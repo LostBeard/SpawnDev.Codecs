@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). CPU reference port of libwebp 1.6.0's lossy (VP8) encoder, BSD
 // licence, see NOTICE.md: src/enc/webp_enc.c (InitVP8Encoder, MapConfigToTools), analysis_enc.c, quant_enc.c (RD_OPT_NONE /
-// RD_OPT_BASIC paths; trellis is not ported yet, so methods 5 and 6 are rejected), iterator_enc.c, cost_enc.c, dsp/cost.c,
+// RD_OPT_BASIC, RD_OPT_TRELLIS (method 5) and RD_OPT_TRELLIS_ALL (method 6) paths, TrellisQuantizeBlock), iterator_enc.c, cost_enc.c, dsp/cost.c,
 // frame_enc.c (VP8EncTokenLoop for methods >= 3, VP8EncLoop for methods <= 2), token_enc.c, tree_enc.c, filter_enc.c
 // (no autofilter), syntax_enc.c. The goal is a BYTE-IDENTICAL bitstream for the same YUV input and config, so the structure,
 // the order of every state update and every integer quirk follow the C source (comments name the C function). This is the
@@ -202,7 +202,7 @@ public static class Vp8LossyEncoderReference
     public static byte[] EncodeVp8(byte[] y, byte[] u, byte[] v, int width, int height, Vp8LossyEncoderConfig config,
         int yStride, int uvStride, out int vp8PayloadOffset)
     {
-        if (config.Method > 4) throw new NotSupportedException("methods 5 and 6 need the trellis quantizer, not ported yet");
+        if (config.Method < 0 || config.Method > 6) throw new ArgumentOutOfRangeException(nameof(config), "method is 0..6");
         if (config.Partitions != 0) throw new NotSupportedException("multiple partitions are not ported yet");
         var enc = InitVP8Encoder(config, y, u, v, width, height, yStride == 0 ? width : yStride, uvStride == 0 ? (width + 1) / 2 : uvStride);
         VP8EncAnalyze(enc);
@@ -1056,10 +1056,27 @@ public static class Vp8LossyEncoderReference
             Vp8EncDsp.FTransform2(it.YuvIn, Vp8EncDsp.Y_OFF_ENC + Vp8EncDsp.Scan[n], it.YuvP, refO + Vp8EncDsp.Scan[n], tmp, n * 16);
         Vp8EncDsp.FTransformWHT(tmp, 0, dcTmp, 0);
         nz |= (uint)Vp8EncDsp.QuantizeBlock(dcTmp, 0, rd.YDcLevels, 0, dqm.Y2) << 24;
-        for (int n = 0; n < 16; n += 2)
+        if (it.DoTrellis)
         {
-            tmp[n * 16] = tmp[(n + 1) * 16] = 0;
-            nz |= (uint)Vp8EncDsp.Quantize2Blocks(tmp, n * 16, rd.YAcLevels, n * 16, dqm.Y1) << n;
+            // DO_TRELLIS_I16: the iterator's top / left nz bytes are rewritten block by block (scratch until the next NzToBytes)
+            NzToBytes(it);
+            for (int y = 0, n = 0; y < 4; ++y)
+                for (int x = 0; x < 4; ++x, ++n)
+                {
+                    int ctx = it.TopNz[x] + it.LeftNz[y];
+                    int nonZero = TrellisQuantizeBlock(enc, tmp, n * 16, rd.YAcLevels, n * 16, ctx, TYPE_I16_AC, dqm.Y1, dqm.LambdaTrellisI16);
+                    it.TopNz[x] = it.LeftNz[y] = nonZero;
+                    rd.YAcLevels[n * 16] = 0;
+                    nz |= (uint)nonZero << n;
+                }
+        }
+        else
+        {
+            for (int n = 0; n < 16; n += 2)
+            {
+                tmp[n * 16] = tmp[(n + 1) * 16] = 0;
+                nz |= (uint)Vp8EncDsp.Quantize2Blocks(tmp, n * 16, rd.YAcLevels, n * 16, dqm.Y1) << n;
+            }
         }
         Vp8EncDsp.TransformWHT(dcTmp, 0, tmp, 0);
         for (int n = 0; n < 16; n += 2)
@@ -1074,7 +1091,13 @@ public static class Vp8LossyEncoderReference
         var dqm = enc.Dqm[enc.MbInfo[it.Mb].Segment];
         var tmp = new short[16];
         Vp8EncDsp.FTransform(src, srcO, it.YuvP, refO, tmp, 0);
-        int nz = Vp8EncDsp.QuantizeBlock(tmp, 0, levels, levelsOff, dqm.Y1);
+        int nz;
+        if (it.DoTrellis)
+        {
+            int ctx = it.TopNz[it.I4 & 3] + it.LeftNz[it.I4 >> 2];
+            nz = TrellisQuantizeBlock(enc, tmp, 0, levels, levelsOff, ctx, TYPE_I4_AC, dqm.Y1, dqm.LambdaTrellisI4);
+        }
+        else nz = Vp8EncDsp.QuantizeBlock(tmp, 0, levels, levelsOff, dqm.Y1);
         Vp8EncDsp.ITransform(it.YuvP, refO, tmp, 0, yuvOut, yuvOutOff, false);
         return nz;
     }
@@ -1403,6 +1426,169 @@ public static class Vp8LossyEncoderReference
         rd.Score = bestScore;
     }
 
+    // ---- trellis (quant_enc.c TrellisQuantizeBlock; USE_TDISTO 1, MIN_DELTA 0, MAX_DELTA 1)
+
+    private const int TYPE_I16_AC = 0, TYPE_I4_AC = 3;
+    private static readonly ushort[] kWeightTrellis = { 30, 27, 19, 11, 27, 24, 17, 10, 19, 17, 12, 8, 11, 10, 8, 6 };
+
+    private static long RDScoreTrellis(int lambda, long rate, long distortion) => rate * lambda + RD_DISTO_MULT * distortion;
+
+    /// <summary>
+    /// TrellisQuantizeBlock: <paramref name="inp"/> (16 coefficients, natural order) quantized to <paramref name="outp"/>
+    /// (zigzag order) choosing each level among level0 and level0 + 1 by rate + distortion; <paramref name="inp"/> gets the
+    /// dequantized coefficients. Returns 1 when a level is non-zero.
+    /// </summary>
+    private static int TrellisQuantizeBlock(Encoder enc, short[] inp, int inO, short[] outp, int outO, int ctx0, int coeffType,
+        Vp8Matrix mtx, int lambda)
+    {
+        var probas = enc.Proba.Coeffs;
+        var costs = enc.Proba.LevelCost;
+        var zigzag = Vp8EncTables.kZigzag;
+        var bands = Vp8EncTables.VP8EncBands;
+        int first = coeffType == TYPE_I16_AC ? 1 : 0;
+        // Node nodes[16][NUM_NODES]: prev, sign, level
+        var nodePrev = new int[16 * 2];
+        var nodeSign = new int[16 * 2];
+        var nodeLevel = new int[16 * 2];
+        // ScoreState score_states[2][NUM_NODES]: score, costs (a level-cost table index)
+        var ssScore = new long[4];
+        var ssCosts = new int[4];
+        int cur = 0, prev = 2;
+        int bestPathN = -1, bestPathM = -1, bestPathPrev = -1;
+        long bestScore;
+        int last;
+        {
+            int thresh = mtx.Q[1] * mtx.Q[1] / 4;
+            int lastProba = probas[PIdx(coeffType, bands[first], ctx0) + 0];
+            last = first - 1;
+            for (int n = 15; n >= first; --n)
+            {
+                int j = zigzag[n];
+                int err = inp[inO + j] * inp[inO + j];
+                if (err > thresh) { last = n; break; }
+            }
+            if (last < 15) ++last;
+            long cost = BitCost(0, lastProba);
+            bestScore = RDScoreTrellis(lambda, cost, 0);
+            for (int m = 0; m <= 1; ++m)
+            {
+                long rate = ctx0 == 0 ? BitCost(1, lastProba) : 0;
+                ssScore[cur + m] = RDScoreTrellis(lambda, rate, 0);
+                ssCosts[cur + m] = RemappedCost(coeffType, first, ctx0);
+            }
+        }
+        for (int n = first; n <= last; ++n)
+        {
+            int j = zigzag[n];
+            uint Q = mtx.Q[j];
+            uint iQ = mtx.IQ[j];
+            const uint B = 0;   // BIAS(0x00): neutral
+            bool sign = inp[inO + j] < 0;
+            uint coeff0 = (uint)((sign ? -inp[inO + j] : inp[inO + j]) + mtx.Sharpen[j]);
+            int level0 = Vp8EncDsp.QuantDiv(coeff0, iQ, B);
+            int threshLevel = Vp8EncDsp.QuantDiv(coeff0, iQ, 0x80 << 9);
+            if (threshLevel > Vp8EncDsp.MAX_LEVEL) threshLevel = Vp8EncDsp.MAX_LEVEL;
+            if (level0 > Vp8EncDsp.MAX_LEVEL) level0 = Vp8EncDsp.MAX_LEVEL;
+            (cur, prev) = (prev, cur);
+            for (int m = 0; m <= 1; ++m)
+            {
+                int level = level0 + m;
+                int ctx = level > 2 ? 2 : level;
+                int band = bands[n + 1];
+                ssCosts[cur + m] = RemappedCost(coeffType, n + 1, ctx);
+                if (level < 0 || level > threshLevel)
+                {
+                    ssScore[cur + m] = MAX_COST;   // dead node
+                    continue;
+                }
+                long baseScore;
+                unchecked
+                {
+                    // C: new_error = coeff0 - level * Q (uint32 math, to int); delta_error = w * (new^2 - coeff0^2) (uint32, to int)
+                    int newError = (int)(coeff0 - (uint)level * Q);
+                    int deltaError = (int)(kWeightTrellis[j] * (uint)(newError * newError - (int)(coeff0 * coeff0)));
+                    baseScore = RDScoreTrellis(lambda, 0, deltaError);
+                }
+                long c = LevelCost(costs, ssCosts[prev + 0], level);
+                long bestCurScore = ssScore[prev + 0] + RDScoreTrellis(lambda, c, 0);
+                int bestPrev = 0;
+                c = LevelCost(costs, ssCosts[prev + 1], level);
+                long score = ssScore[prev + 1] + RDScoreTrellis(lambda, c, 0);
+                if (score < bestCurScore) { bestCurScore = score; bestPrev = 1; }
+                bestCurScore += baseScore;
+                nodeSign[n * 2 + m] = sign ? 1 : 0;
+                nodeLevel[n * 2 + m] = level;
+                nodePrev[n * 2 + m] = bestPrev;
+                ssScore[cur + m] = bestCurScore;
+                if (level != 0 && bestCurScore < bestScore)
+                {
+                    long lastPosCost = n < 15 ? BitCost(0, probas[PIdx(coeffType, band, ctx) + 0]) : 0;
+                    score = bestCurScore + RDScoreTrellis(lambda, lastPosCost, 0);
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        bestPathN = n;
+                        bestPathM = m;
+                        bestPathPrev = bestPrev;
+                    }
+                }
+            }
+        }
+        // fresh start (TYPE_I16_AC keeps in[0] / out[0])
+        if (coeffType == TYPE_I16_AC)
+        {
+            System.Array.Clear(inp, inO + 1, 15);
+            System.Array.Clear(outp, outO + 1, 15);
+        }
+        else
+        {
+            System.Array.Clear(inp, inO, 16);
+            System.Array.Clear(outp, outO, 16);
+        }
+        if (bestPathN == -1) return 0;   // skip
+        {
+            int nz = 0;
+            int bestNode = bestPathM;
+            int n = bestPathN;
+            nodePrev[n * 2 + bestNode] = bestPathPrev;   // force best-prev for terminal
+            for (; n >= first; --n)
+            {
+                int k = n * 2 + bestNode;
+                int j = zigzag[n];
+                outp[outO + n] = (short)(nodeSign[k] != 0 ? -nodeLevel[k] : nodeLevel[k]);
+                nz |= nodeLevel[k];
+                inp[inO + j] = (short)(outp[outO + n] * mtx.Q[j]);
+                bestNode = nodePrev[k];
+            }
+            return nz != 0 ? 1 : 0;
+        }
+    }
+
+    /// <summary>SimpleQuantize: the chosen modes quantized again (RD_OPT_TRELLIS: with the trellis).</summary>
+    private static void SimpleQuantize(Iterator it, ModeScore rd)
+    {
+        var enc = it.Enc;
+        var mb = enc.MbInfo[it.Mb];
+        uint nz = 0;
+        if (mb.Type == 1)
+        {
+            nz = ReconstructIntra16(it, rd, it.YuvOut, Vp8EncDsp.Y_OFF_ENC, enc.Preds[it.Preds]);
+        }
+        else
+        {
+            StartI4(it);
+            do
+            {
+                int mode = enc.Preds[it.Preds + (it.I4 & 3) + (it.I4 >> 2) * enc.PredsW];
+                int srcO = Vp8EncDsp.Y_OFF_ENC + Vp8EncDsp.Scan[it.I4];
+                Vp8EncDsp.Intra4Preds(it.YuvP, it.I4Boundary, it.I4Top);
+                nz |= (uint)ReconstructIntra4(it, rd.YAcLevels, it.I4 * 16, it.YuvIn, srcO, it.YuvOut, srcO, mode) << it.I4;
+            } while (RotateI4(it, it.YuvOut, Vp8EncDsp.Y_OFF_ENC));
+        }
+        nz |= ReconstructUV(it, rd, it.YuvOut, Vp8EncDsp.U_OFF_ENC, mb.UVMode);
+        rd.Nz = nz;
+    }
+
     private static bool VP8Decimate(Iterator it, ModeScore rd, int rdOpt)
     {
         int method = it.Enc.Method;
@@ -1415,7 +1601,12 @@ public static class Vp8LossyEncoderReference
             PickBestIntra16(it, rd);
             if (method >= 2) PickBestIntra4(it, rd);
             PickBestUV(it, rd);
-            if (rdOpt == 2) throw new NotSupportedException("trellis");
+            if (rdOpt == 2)
+            {
+                // RD_OPT_TRELLIS: finish off with trellis-optim now
+                it.DoTrellis = true;
+                SimpleQuantize(it, rd);
+            }
         }
         else
         {

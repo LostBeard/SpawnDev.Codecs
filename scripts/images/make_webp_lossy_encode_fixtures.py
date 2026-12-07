@@ -76,7 +76,7 @@ for (src, w, h, rgb) in SOURCES:
         f.write(gzip.compress(Y.tobytes() + U.tobytes() + V.tobytes(), 6, mtime=0))
     big = w * h > 100000
     for q in ([75, 90] if big else QUALITIES):
-        for m in ([4] if big else [0, 1, 2, 3, 4]):
+        for m in ([4] if big else [0, 1, 2, 3, 4, 5, 6]):
             name = f"{src}_q{q}_m{m}"
             buf = io.BytesIO()
             Image.fromarray(rgb, "RGB").save(buf, "WEBP", lossless=False, quality=q, method=m)
