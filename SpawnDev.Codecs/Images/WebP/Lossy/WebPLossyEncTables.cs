@@ -31,7 +31,8 @@ internal static class WebPLossyEncTables
     public const int Cat6 = Cat5 + 5;                           // 11
     public const int Norm = Cat6 + 11;                          // 128
     public const int NewRange = Norm + 128;                     // 128
-    public const int Size = NewRange + 128;
+    public const int WeightTrellis = NewRange + 128;            // 16 (quant_enc.c kWeightTrellis, USE_TDISTO 1)
+    public const int Size = WeightTrellis + 16;
 
     public static int[] Build()
     {
@@ -64,6 +65,7 @@ internal static class WebPLossyEncTables
         Put(t, Cat6, Vp8EncTables.VP8Cat6);
         Put(t, Norm, Vp8EncTables.kNorm);
         Put(t, NewRange, Vp8EncTables.kNewRange);
+        Put(t, WeightTrellis, new int[] { 30, 27, 19, 11, 27, 24, 17, 10, 19, 17, 12, 8, 11, 10, 8, 6 });
         return t;
     }
 

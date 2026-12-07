@@ -168,11 +168,64 @@ internal static class WebPLossyFinishKernel
         if (meta[M.Error] != 0) return;
         var coeffs = state.SubView(meta[M.StCoeffsOff], WebPLossySetupKernel.ProbaCount);
         var stats = state.SubView(meta[M.StStatsOff], WebPLossySetupKernel.ProbaCount);
-        WebPLossyEncodeRowKernel.FinalizeTokenProbas(coeffs, stats, t, meta);
+        if (meta[M.Method] <= 2)
+        {
+            // VP8EncLoop's StatLoop (RD_OPT_NONE): ModeScore.H is never set, so size_p0 is the segment header's cost alone;
+            // when that is 0 (one segment) OneStatPass returns 0 and StatLoop returns before FinalizeSkipProba /
+            // FinalizeTokenProbas: the default probabilities stay and there is no skip probability (libwebp, ported as is)
+            if (meta[M.SegmentHdrSize] != 0)
+            {
+                // FinalizeSkipProba: the skips counted over the sampled macroblocks, against ALL macroblocks
+                int total = meta[M.MbW] * meta[M.MbH];
+                int sampled = meta[M.StatsEnd];
+                int nbSkip = 0;
+                for (int k = 0; k < sampled; ++k) nbSkip += mbRecs[k * M.MbStride + M.MbSkip] != 0 ? 1 : 0;
+                int skipProba = (int)((long)(total - nbSkip) * 255 / total);   // CalcSkipProba
+                meta[M.NbSkip] = nbSkip;
+                meta[M.SkipProba] = skipProba;
+                meta[M.UseSkipProba] = skipProba < 250 ? 1 : 0;   // SKIP_PROBA_THRESHOLD
+                WebPLossyEncodeRowKernel.FinalizeTokenProbas(coeffs, stats, t, meta);
+            }
+        }
+        else WebPLossyEncodeRowKernel.FinalizeTokenProbas(coeffs, stats, t, meta);
         var tw = new WebPBoolWriter();
         tw.Init(meta[M.Partition0Capacity], meta[M.Token1Capacity]);
         SaveWriter(meta, M.TokWriter, ref tw);
         meta[M.TokNext] = 0;
+    }
+
+    /// <summary>
+    /// Methods 0..2 (VP8EncLoop): a skipped macroblock codes no residuals when the skip probability is used. Its tokens were
+    /// recorded like every macroblock's (the contexts after a skip are those after all-zero blocks, so the other macroblocks'
+    /// tokens are right either way); this pass places each macroblock's tokens in the stream without the skipped ones'
+    /// (one thread, raster order), and sets the token count.
+    /// </summary>
+    public static void CompactPlanKernel(Index1D _, ArrayView<int> mbRecs, ArrayView<int> meta)
+    {
+        if (meta[M.Error] != 0) return;
+        int total = meta[M.MbW] * meta[M.MbH];
+        bool drop = meta[M.UseSkipProba] != 0;
+        int src = 0, dst = 0;
+        for (int k = 0; k < total; ++k)
+        {
+            int r = k * M.MbStride;
+            int n = mbRecs[r + M.MbTokens];
+            mbRecs[r + M.MbTokSrc] = src;
+            mbRecs[r + M.MbTokDst] = dst;
+            src += n;
+            if (!(drop & (mbRecs[r + M.MbSkip] != 0))) dst += n;
+        }
+        meta[M.TokenCount] = dst;
+    }
+
+    /// <summary>Methods 0..2: macroblock <paramref name="mb"/>'s tokens to their place in <paramref name="outTokens"/> (none when skipped).</summary>
+    public static void CompactCopyKernel(Index1D mb, ArrayView<int> mbRecs, ArrayView<int> meta, ArrayView<int> tokens, ArrayView<int> outTokens)
+    {
+        if (meta[M.Error] != 0) return;
+        int r = mb * M.MbStride;
+        if ((meta[M.UseSkipProba] != 0) & (mbRecs[r + M.MbSkip] != 0)) return;
+        int n = mbRecs[r + M.MbTokens], src = mbRecs[r + M.MbTokSrc], dst = mbRecs[r + M.MbTokDst];
+        for (int i = 0; i < n; ++i) outTokens[dst + i] = tokens[src + i];
     }
 
     /// <summary>VP8EmitTokens(parts[0]): the next <see cref="TokensPerLaunch"/> tokens.</summary>
@@ -267,7 +320,8 @@ internal static class WebPLossyFinishKernel
             int update = p0 != t[T.CoeffsProba0 + i] ? 1 : 0;
             if (PutBit(scratch, ref bw, t, update, t[T.CoeffsUpdateProba + i]) != 0) PutBits(scratch, ref bw, t, p0, 8);
         }
-        PutBitUniform(scratch, ref bw, t, 0);    // use_skip_proba is 0 in the token loop
+        // use_skip_proba (always 0 in the token loop, methods 3+; VP8EncLoop may use it, methods 0..2)
+        if (PutBitUniform(scratch, ref bw, t, meta[M.UseSkipProba]) != 0) PutBits(scratch, ref bw, t, meta[M.SkipProba], 8);
         SaveWriter(meta, M.P0Writer, ref bw);
         meta[M.MbNext] = 0;
     }
@@ -300,6 +354,7 @@ internal static class WebPLossyFinishKernel
                 int o = PutBit(scratch, ref bw, t, bitHi, meta[M.SegProba0]) != 0 ? 1 : 0;
                 PutBit(scratch, ref bw, t, sgm & 1, meta[M.SegProba0 + o + 1]);
             }
+            if (meta[M.UseSkipProba] != 0) PutBit(scratch, ref bw, t, mbRecs[rec + M.MbSkip], meta[M.SkipProba]);
             if (PutBit(scratch, ref bw, t, mbRecs[rec + M.MbType] != 0 ? 1 : 0, 145) != 0)
             {
                 int mode = work[pIdx];

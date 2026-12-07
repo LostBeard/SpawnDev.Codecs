@@ -55,7 +55,7 @@ internal static partial class WebPLossyEncodeRowKernel
     /// </summary>
     private static void PickBestIntra16(int lane, ArrayView<byte> sb, ArrayView<int> si, ArrayView<int> meta, ArrayView<int> t,
         ArrayView<int> coeffs, ArrayView<int> lc, ArrayView<int> nzRow, ArrayView<byte> preds, ArrayView<int> mbRecs,
-        ref RowCtx c, ref WebPModeScore rd, ref int rdModeI16)
+        ref RowCtx c, ref WebPModeScore rd, ref int rdModeI16, bool trellis)
     {
         int segBase = M.Seg + c.Seg * M.SegStride;
         int lambda = meta[segBase + M.SLambdaI16];
@@ -85,8 +85,34 @@ internal static partial class WebPLossyEncodeRowKernel
                 si[lo + I16LNzDc] = QuantizeBlock(si, dcTmp, si, slot + LDc, meta, c.Seg, 1, t);
             }
             Group.Barrier();   // the DCs are taken (the AC quantization clears them)
-            si[tmp + n * 16] = 0;
-            si[part + PQ] = QuantizeBlock(si, tmp + n * 16, si, lv, meta, c.Seg, 0, t);
+            if (trellis)
+            {
+                // ReconstructIntra16 with DO_TRELLIS_I16 (methods 5 / 6): a block's nz context is its top / left neighbour's
+                // TRELLIS result (the iterator's nz bytes, rewritten block by block), so the mode's 16 blocks go as a
+                // wavefront over the anti-diagonals x + y = 0..6 (one barrier each; `trellis` is a specialization constant)
+                int tnz = ITrellisNz + mode * 8;   // running top nz 0..3, left nz 4..7
+                int bx = n & 3, by = n >> 2;
+                if (n == 0)
+                    for (int k = 0; k < 4; ++k) { si[tnz + k] = si[lo + I16LTopNz + k]; si[tnz + 4 + k] = si[lo + I16LLeftNz + k]; }
+                for (int k = 0; k < 7; ++k)
+                {
+                    Group.Barrier();   // the previous anti-diagonal's nz bytes
+                    if (bx + by == k)
+                    {
+                        int nzT = TrellisQuantizeBlock(si, tmp + n * 16, si, lv, si[tnz + bx] + si[tnz + 4 + by], 0, meta, c.Seg,
+                            meta[segBase + M.SLambdaTrellisI16], t, coeffs, lc, si, ITrellisNodes + lane * TrellisNodes);
+                        si[tnz + bx] = nzT;
+                        si[tnz + 4 + by] = nzT;
+                        si[lv] = 0;
+                        si[part + PQ] = nzT;
+                    }
+                }
+            }
+            else
+            {
+                si[tmp + n * 16] = 0;
+                si[part + PQ] = QuantizeBlock(si, tmp + n * 16, si, lv, meta, c.Seg, 0, t);
+            }
             si[part + PNzb] = LastNonZero(si, lv) >= 0 ? 1 : 0;
             int nonZeroAc = 0;
             for (int i = 1; i < 16; ++i) nonZeroAc += si[lv + i] != 0 ? 1 : 0;
@@ -229,7 +255,7 @@ internal static partial class WebPLossyEncodeRowKernel
     /// </summary>
     private static bool PickBestIntra4(int lane, ArrayView<byte> sb, ArrayView<int> si, ArrayView<int> meta, ArrayView<int> t,
         ArrayView<int> coeffs, ArrayView<int> lc, ArrayView<int> nzRow, ArrayView<byte> preds, ArrayView<byte> yTop,
-        ArrayView<int> mbRecs, ref RowCtx c, ref WebPModeScore rd)
+        ArrayView<int> mbRecs, ref RowCtx c, ref WebPModeScore rd, bool trellis)
     {
         int segBase = M.Seg + c.Seg * M.SegStride;
         int lambda = meta[segBase + M.SLambdaI4];
@@ -264,7 +290,8 @@ internal static partial class WebPLossyEncodeRowKernel
                 int lo = II4Lanes + lane * I4LaneStride;
                 int dst = I4LaneBlock(mode);
                 var r = new WebPModeScore();
-                r.Nz = (uint)ReconstructIntra4(sb, si, meta, t, c.Seg, lo + I4LLevels, src, dst, mode, lo + I4LTmpA, lo + I4LTmpB) << i4;
+                r.Nz = (uint)ReconstructIntra4(sb, si, meta, t, c.Seg, lo + I4LLevels, src, dst, mode, lo + I4LTmpA,
+                    trellis, si[ITopNz + bx] + si[ILeftNz + by], coeffs, lc, ITrellisNodes + lane * TrellisNodes) << i4;
                 r.D = SSE(sb, src, sb, dst, 4, 4);
                 r.SD = tlambda != 0 ? (tlambda * Disto4x4(sb, src, sb, dst, t, si.SubView(lo + I4LTmpA, 16)) + 128) >> 8 : 0;
                 r.H = t[T.FixedCostsI4 + (top * 10 + left) * 10 + mode];

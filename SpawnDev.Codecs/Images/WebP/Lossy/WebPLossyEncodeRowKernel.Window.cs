@@ -40,7 +40,12 @@ internal static partial class WebPLossyEncodeRowKernel
         for (int r = lane; r < meta[M.MbH]; r += PrepareLanes) RowInts(state, meta, r)[IRowTokens] = 0;
     }
 
-    private static int StatIndex(int v) => (v & 0x3fff) - ((v & StatBelowBit) != 0 ? 1 : 0);
+    /// <summary>
+    /// The statistic a token counts in. The token loop (VP8RecordCoeffTokens, methods 3+) counts a Cat5 / Cat6 token of
+    /// probability 10 in slot 9 (StatBelowBit); VP8EncLoop's StatLoop (VP8RecordCoeffs with the level-code table, methods
+    /// 0..2) counts it in slot 10, its own: <paramref name="ownSlot"/>.
+    /// </summary>
+    private static int StatIndex(int v, bool ownSlot) => (v & 0x3fff) - (((v & StatBelowBit) != 0) & !ownSlot ? 1 : 0);
 
     /// <summary>
     /// Window [<paramref name="first"/>, <paramref name="end"/>) (macroblocks, raster order), group g = row first / mbW + g:
@@ -55,6 +60,7 @@ internal static partial class WebPLossyEncodeRowKernel
         int cap = meta[M.RowTokenCap];
         int y0 = first / mbW, y1 = (end - 1) / mbW, y = y0 + Grid.IdxX;
         var win = state.SubView(meta[M.StWinOff], 2 * WebPLossySetupKernel.ProbaCount);
+        bool ownSlot = meta[M.Method] <= 2;
         int baseN = meta[M.TokenCount];
         int before = 0, total = 0;
         for (int r = y0; r <= y1; ++r)
@@ -81,7 +87,7 @@ internal static partial class WebPLossyEncodeRowKernel
             tokens[dst + i] = v & ~StatBelowBit;
             if ((v & FixedProbaBit) == 0)
             {
-                int idx = StatIndex(v);
+                int idx = StatIndex(v, ownSlot);
                 Atomic.Add(ref win[idx], 1);
                 Atomic.Add(ref win[WebPLossySetupKernel.ProbaCount + idx], (v >> 15) & 1);
             }
@@ -98,9 +104,14 @@ internal static partial class WebPLossyEncodeRowKernel
         int y0 = first / mbW, y1 = (end - 1) / mbW;
         var stats = state.SubView(meta[M.StStatsOff], WebPLossySetupKernel.ProbaCount);
         var win = state.SubView(meta[M.StWinOff], 2 * WebPLossySetupKernel.ProbaCount);
+        bool ownSlot = meta[M.Method] <= 2;
         int n = win[i], ones = win[WebPLossySetupKernel.ProbaCount + i];
         uint p = (uint)stats[i];
-        if (((p >> 16) + (uint)n <= 0xfffeu) & (meta[M.WinReplayAll] == 0))
+        if (first >= meta[M.StatsEnd])
+        {
+            // past the statistics sample (methods 0..2: StatLoop counts its first macroblocks only)
+        }
+        else if (((p >> 16) + (uint)n <= 0xfffeu) & (meta[M.WinReplayAll] == 0))
         {
             // no update of this window finds the counter at 0xfffe0000 or above: no halving, the order does not matter
             stats[i] = (int)(p + ((uint)n << 16) + (uint)ones);
@@ -115,7 +126,7 @@ internal static partial class WebPLossyEncodeRowKernel
                 for (int k = 0; k < count; ++k)
                 {
                     int v = rowTokens[src + k];
-                    if (((v & FixedProbaBit) == 0) && StatIndex(v) == i) RecordStats((v >> 15) & 1, stats, i);
+                    if (((v & FixedProbaBit) == 0) && StatIndex(v, ownSlot) == i) RecordStats((v >> 15) & 1, stats, i);
                 }
             }
         }

@@ -274,6 +274,8 @@ internal static class WebPLossySetupKernel
             meta[SegOff(i, M.SLambdaI16)] = CheckLambda(3 * qI16 * qI16);
             meta[SegOff(i, M.SLambdaUV)] = CheckLambda((3 * qUV * qUV) >> 6);
             meta[SegOff(i, M.SLambdaMode)] = CheckLambda((1 * qI4 * qI4) >> 7);
+            meta[SegOff(i, M.SLambdaTrellisI4)] = CheckLambda((7 * qI4 * qI4) >> 3);
+            meta[SegOff(i, M.SLambdaTrellisI16)] = CheckLambda((qI16 * qI16) >> 2);
             meta[SegOff(i, M.STLambda)] = CheckLambda((tlambdaScale * qI4) >> 5);
             meta[SegOff(i, M.SMinDisto)] = 20 * meta[SegOff(i, M.SQY1)];
             meta[SegOff(i, M.SMaxEdge)] = 0;

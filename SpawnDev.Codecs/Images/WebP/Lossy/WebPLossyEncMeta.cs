@@ -29,6 +29,7 @@ internal static class WebPLossyEncMeta
     public const int Partition0Capacity = 16;
     public const int Token1Capacity = 17;    // bytes of the token partition scratch
     public const int OutCapacity = 18;       // bytes of the caller's output
+    public const int StatsEnd = 19;          // the token statistics count macroblocks [0, StatsEnd) (methods 0..2: StatLoop's sample)
 
     // ---- written by the kernels ----
     public const int Error = 24;             // WebPLossyEncError
@@ -74,6 +75,7 @@ internal static class WebPLossyEncMeta
     public const int SAlpha = 0, SBeta = 1, SQuant = 2, SFStrength = 3, SMaxEdge = 4, SMinDisto = 5;
     public const int SLambdaI16 = 6, SLambdaI4 = 7, SLambdaUV = 8, SLambdaMode = 9, STLambda = 10;
     public const int SI4PenaltyLo = 11, SI4PenaltyHi = 12;
+    public const int SLambdaTrellisI16 = 13, SLambdaTrellisI4 = 14;   // (lambda_trellis_uv unused: DO_TRELLIS_UV 0)
     public const int SQY1 = 16, SQY2 = 18, SQUV = 20;            // q[0], q[1] of each matrix (q[2..15] = q[1])
     public const int SIQY1 = 22, SIQY2 = 24, SIQUV = 26;         // iq[0], iq[1]
     public const int SBiasY1 = 28, SBiasY2 = 30, SBiasUV = 32;   // bias[0], bias[1]
@@ -93,8 +95,10 @@ internal static class WebPLossyEncMeta
 
     /// <summary>Per-macroblock record (ints): type, uv mode, skip, segment, alpha.</summary>
     public const int MbType = 0, MbUVMode = 1, MbSkip = 2, MbSegment = 3, MbAlpha = 4, MbUVAlphaRaw = 5, MbTransparent = 6,
-        MbP0Bits = 7;   // the macroblock's partition-0 cost (ModeScore H), summed in raster order by the window pass
-    public const int MbStride = 8;
+        MbP0Bits = 7,   // the macroblock's partition-0 cost (ModeScore H), summed in raster order by the window pass
+        MbTokens = 8,   // tokens the macroblock recorded
+        MbTokSrc = 9, MbTokDst = 10;   // methods 0..2: its tokens' place in the stream, before / after skipped macroblocks are dropped
+    public const int MbStride = 11;
 }
 
 /// <summary>Errors the encoder kernels can raise.</summary>

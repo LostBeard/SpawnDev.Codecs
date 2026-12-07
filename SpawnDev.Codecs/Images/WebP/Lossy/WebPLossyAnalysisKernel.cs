@@ -1,6 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Lossy WebP encoder, kernel 1: macroblock analysis (libwebp 1.6.0 analysis_enc.c MBAnalyze, methods >= 2), ONE THREAD PER
+// Lossy WebP encoder, kernel 1: macroblock analysis (libwebp 1.6.0 analysis_enc.c MBAnalyze; methods 0 / 1 take FastMBAnalyze
+// for the luma: I16 DC or all-DC I4 from the variance of the 16 block sums, susceptibility 0), ONE THREAD PER
 // MACROBLOCK. libwebp "pretends a perfect lossless reconstruction": the analysis imports the top / left boundary from the
 // SOURCE picture, so macroblocks are independent. Per macroblock: the DCT-coefficient histogram "alpha" of the I16 DC and
 // TM predictions (best = higher alpha) and of the chroma DC and TM predictions (best mode = smaller alpha), mixed into the
@@ -126,7 +127,27 @@ internal static class WebPLossyAnalysisKernel
         else if (hasLeft) dc16 = (sumLeft + sumLeft + 16) >> 5;
         else dc16 = 0x80;
 
-        int bestAlpha = -1, bestMode = 0;
+        int bestAlpha = -1, bestMode = 0, mbType = 1;
+        if (meta[WebPLossyEncMeta.Method] <= 1)
+        {
+            // FastMBAnalyze: the sums of the 16 4x4 blocks (VP8Mean16x4); I16 DC when they vary little, else all-DC I4.
+            // uint32 math as in C (m * m and kThreshold * m2 wrap for bright blocks, as libwebp's do)
+            uint m = 0, m2 = 0;
+            for (int blk = 0; blk < 16; ++blk)
+            {
+                int bx = (blk & 3) * 4, by = (blk >> 2) * 4;
+                uint sum = 0;
+                for (int j = 0; j < 4; ++j)
+                    for (int i = 0; i < 4; ++i) sum += (uint)Src(yP, width, ox, oy, bx + i, by + j, w, h);
+                m += sum;
+                m2 += sum * sum;
+            }
+            int q = meta[WebPLossyEncMeta.QualityX100] / 100;   // (int)config->quality
+            uint kThreshold = (uint)(8 + (17 - 8) * q / 100);
+            mbType = kThreshold * m2 < m * m ? 1 : 0;
+            bestAlpha = 0;   // the modes are DC either way
+        }
+        else
         for (int mode = 0; mode < 2; ++mode)
         {
             for (int k = 0; k <= MaxCoeffThresh; ++k) dist[k] = 0;
@@ -216,7 +237,7 @@ internal static class WebPLossyAnalysisKernel
         mixed = mixed < 0 ? 0 : (mixed > MaxAlpha ? MaxAlpha : mixed);
 
         int rec = mb * WebPLossyEncMeta.MbStride;
-        mbRecs[rec + WebPLossyEncMeta.MbType] = 1;
+        mbRecs[rec + WebPLossyEncMeta.MbType] = mbType;
         mbRecs[rec + WebPLossyEncMeta.MbUVMode] = bestUvMode;
         mbRecs[rec + WebPLossyEncMeta.MbSkip] = 0;
         mbRecs[rec + WebPLossyEncMeta.MbSegment] = 0;

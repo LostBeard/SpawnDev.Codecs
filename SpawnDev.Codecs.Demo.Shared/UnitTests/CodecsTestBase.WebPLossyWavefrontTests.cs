@@ -5,7 +5,7 @@
 // the case that skipped macroblocks when the diagonal loop started at the window's first macroblock), and with row token
 // buffers far too small at first (the grow-and-retry path), and with every probability's window statistics replayed in
 // raster order (the path of a counter that saturates inside a window, rare in real pictures). Byte identity with libwebp itself is
-// WebPLossyEncoderGpu_Methods3And4_ByteIdenticalWithLibwebp's (its fixtures include 640x480).
+// WebPLossyEncoderGpu_PortedMethods_ByteIdenticalWithLibwebp's (its fixtures include 640x480).
 
 using SpawnDev.Codecs.Images.WebP.Lossy;
 using SpawnDev.UnitTesting;

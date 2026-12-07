@@ -102,16 +102,111 @@ internal static partial class WebPLossyEncodeRowKernel
 
     // ================================================================== reconstruction (quant_enc.c)
 
-    // tmpA / tmpB: 16 ints each of si (one pair per mode lane: the lanes reconstruct in parallel)
+    // tmpA: 16 ints of si (one per mode lane: the lanes reconstruct in parallel). With trellis (DO_TRELLIS_I4, methods 5 / 6)
+    // the levels are TrellisQuantizeBlock's at nz context ctx, its nodes at si[nodes ..].
     private static int ReconstructIntra4(ArrayView<byte> sb, ArrayView<int> si, ArrayView<int> meta, ArrayView<int> t,
-        int seg, int levels, int src, int dst, int mode, int tmpA, int tmpB)
+        int seg, int levels, int src, int dst, int mode, int tmpA, bool trellis, int ctx, ArrayView<int> coeffs, ArrayView<int> lc, int nodes)
     {
         int refO = BPred + I4Off(mode);
-        var tmpV = si.SubView(tmpB, 16);
         FTransform(sb, src, sb, refO, si, tmpA);
-        int nz = QuantizeBlock(si, tmpA, si, levels, meta, seg, 0, t);
+        int nz = trellis
+            ? TrellisQuantizeBlock(si, tmpA, si, levels, ctx, 3, meta, seg, meta[M.Seg + seg * M.SegStride + M.SLambdaTrellisI4], t, coeffs, lc, si, nodes)
+            : QuantizeBlock(si, tmpA, si, levels, meta, seg, 0, t);
         ITransformOne(sb, refO, si, tmpA, sb, dst);
         return nz;
+    }
+
+    /// <summary>
+    /// libwebp quant_enc.c TrellisQuantizeBlock with the y1 matrix of segment <paramref name="seg"/> (USE_TDISTO 1, MIN_DELTA 0,
+    /// MAX_DELTA 1: each level is level0 or level0 + 1 of the neutral-bias quantization, scored by rate (the level costs of the
+    /// current probabilities) + weighted distortion). <paramref name="coeffType"/> 0 = I16 AC (coefficient 0 kept), 3 = I4.
+    /// Levels go to output[oo ..] in zigzag order, the dequantized coefficients back to input[io ..]. One lane; its 32 nodes at
+    /// nodes[no ..] (level | sign &lt;&lt; 12 | best predecessor &lt;&lt; 13). Returns 1 when a level is non-zero.
+    /// </summary>
+    private static int TrellisQuantizeBlock(ArrayView<int> input, int io, ArrayView<int> output, int oo, int ctx0, int coeffType,
+        ArrayView<int> meta, int seg, int lambda, ArrayView<int> t, ArrayView<int> coeffs, ArrayView<int> lc, ArrayView<int> nodes, int no)
+    {
+        int sbase = M.Seg + seg * M.SegStride;
+        uint q0 = (uint)meta[sbase + M.SQY1], q1 = (uint)meta[sbase + M.SQY1 + 1];
+        uint iq0 = (uint)meta[sbase + M.SIQY1], iq1 = (uint)meta[sbase + M.SIQY1 + 1];
+        int first = coeffType == 0 ? 1 : 0;
+        int thresh = (int)q1 * (int)q1 / 4;
+        int lastProba = coeffs[PIdx(coeffType, t[T.EncBands + first], ctx0)];
+        // the position of the last interesting coefficient, then one more
+        int last = first - 1;
+        for (int n = 15; n >= first; --n)
+        {
+            int v = input[io + t[T.Zigzag + n]];
+            if ((last < first) & (v * v > thresh)) last = n;
+        }
+        if (last < 15) ++last;
+        // the 'skip' score (the max one can do), the source nodes
+        long bestScore = (long)BitCost(t, 0, lastProba) * lambda;
+        long s0 = (long)(ctx0 == 0 ? BitCost(t, 1, lastProba) : 0) * lambda, s1 = s0;
+        int c0 = CostIdx(coeffType, t[T.EncBands + first], ctx0), c1 = c0;
+        int bestN = -1, bestM = 0, bestP = 0;
+        for (int n = first; n <= last; ++n)
+        {
+            int j = t[T.Zigzag + n];
+            uint Q = j == 0 ? q0 : q1, iQ = j == 0 ? iq0 : iq1;
+            int v = input[io + j];
+            int sign = v < 0 ? 1 : 0;
+            uint coeff0 = (uint)((v < 0 ? -v : v) + meta[sbase + M.SSharpY1 + j]);
+            int level0 = (int)((coeff0 * iQ) >> 17);                    // QUANTDIV(coeff0, iQ, BIAS(0x00))
+            int threshLevel = (int)((coeff0 * iQ + (0x80u << 9)) >> 17);   // QUANTDIV(coeff0, iQ, BIAS(0x80))
+            if (threshLevel > 2047) threshLevel = 2047;
+            if (level0 > 2047) level0 = 2047;
+            long p0 = s0, p1 = s1;   // swap: the previous position's states
+            int pc0 = c0, pc1 = c1;
+            int band = t[T.EncBands + n + 1];
+            int weight = t[T.WeightTrellis + j];
+            for (int m = 0; m <= 1; ++m)
+            {
+                int level = level0 + m;
+                int ctx = level > 2 ? 2 : level;
+                int cIdx = CostIdx(coeffType, band, ctx);
+                long sc = MaxCost;   // dead node
+                if (level <= threshLevel)
+                {
+                    // distortion = sum of (|coeff| - level * Q)^2: uint32 math in C, read as int
+                    int newError = (int)(coeff0 - (uint)level * Q);
+                    int deltaError = (int)((uint)weight * (uint)(newError * newError - (int)(coeff0 * coeff0)));
+                    long best = p0 + (long)LevelCost(t, lc, pc0, level) * lambda;
+                    int bp = 0;
+                    long alt = p1 + (long)LevelCost(t, lc, pc1, level) * lambda;
+                    if (alt < best) { best = alt; bp = 1; }
+                    best += RdDistoMult * (long)deltaError;
+                    nodes[no + n * 2 + m] = level | (sign << 12) | (bp << 13);
+                    sc = best;
+                    if ((level != 0) & (best < bestScore))
+                    {
+                        long lastPosCost = n < 15 ? BitCost(t, 0, coeffs[PIdx(coeffType, band, ctx)]) : 0;
+                        long score = best + lastPosCost * lambda;
+                        if (score < bestScore) { bestScore = score; bestN = n; bestM = m; bestP = bp; }
+                    }
+                }
+                if (m == 0) { s0 = sc; c0 = cIdx; } else { s1 = sc; c1 = cIdx; }
+            }
+        }
+        // fresh start (I16 AC keeps in[0] / out[0])
+        for (int k = first; k < 16; ++k) { input[io + k] = 0; output[oo + k] = 0; }
+        if (bestN < 0) return 0;
+        // unwind the best path (the terminal node's predecessor is best_path[2])
+        int nz = 0;
+        int node = bestM, prev = bestP;
+        for (int n = bestN; n >= first; --n)
+        {
+            int rec = nodes[no + n * 2 + node];
+            int level = rec & 0xfff;
+            int j = t[T.Zigzag + n];
+            int outV = ((rec >> 12) & 1) != 0 ? -level : level;
+            output[oo + n] = outV;
+            nz |= level;
+            input[io + j] = (short)(outV * (int)(j == 0 ? q0 : q1));
+            int nextPrev = (rec >> 13) & 1;
+            node = n == bestN ? prev : nextPrev;
+        }
+        return nz != 0 ? 1 : 0;
     }
 
     private static int QuantizeSingle(ArrayView<int> v, int o, ArrayView<int> meta, int seg)

@@ -20,8 +20,11 @@ namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 
 public abstract partial class CodecsTestBase
 {
-    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
-    public async Task WebPLossyEncoderGpu_Methods3And4_ByteIdenticalWithLibwebp()
+    /// <summary>The libwebp methods WebPLossyEncoderGpu encodes (the others are refused).</summary>
+    private static readonly int[] PortedLossyMethods = { 0, 1, 2, 3, 4, 5, 6 };
+
+    [TestMethod(Timeout = 1200000, Category = "NotOnWebGL")]
+    public async Task WebPLossyEncoderGpu_PortedMethods_ByteIdenticalWithLibwebp()
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -32,6 +35,7 @@ public abstract partial class CodecsTestBase
             var yuvCache = new Dictionary<string, byte[]>();
             var failures = new List<string>();
             int identical = 0, total = 0;
+            var byMethod = new Dictionary<int, (int Ok, int All)>();
             foreach (var line in text.Split('\n'))
             {
                 var row = line.TrimEnd('\r');
@@ -39,7 +43,7 @@ public abstract partial class CodecsTestBase
                 var c = row.Split('\t');
                 string name = c[0], src = c[1];
                 int w = int.Parse(c[2]), h = int.Parse(c[3]), q = int.Parse(c[4]), m = int.Parse(c[5]);
-                if (m < 3) continue;
+                if (!PortedLossyMethods.Contains(m)) continue;
                 total++;
                 try
                 {
@@ -47,7 +51,16 @@ public abstract partial class CodecsTestBase
                         yuvCache[src] = yuv = Gunzip(ReadEmbedded(WebPLossyEncPrefix + src + ".yuv.gz"));
                     var expected = ReadEmbedded(WebPLossyEncPrefix + name + ".webp");
                     var got = await enc.EncodeYuvAsync(yuv, w, h, new WebPLossyEncodeOptions { Quality = q, Method = m });
-                    if (got.AsSpan().SequenceEqual(expected)) { identical++; continue; }
+                    bool same = got.AsSpan().SequenceEqual(expected);
+                    var (ok, all) = byMethod.GetValueOrDefault(m);
+                    byMethod[m] = (ok + (same ? 1 : 0), all + 1);
+                    if (same) { identical++; continue; }
+                    // Debugging aid (desktop): CODECS_DUMP_DIR=<dir> writes our file of every differing fixture next to libwebp's.
+                    if (!OperatingSystem.IsBrowser() && Environment.GetEnvironmentVariable("CODECS_DUMP_DIR") is { Length: > 0 } dumpDir)
+                    {
+                        File.WriteAllBytes(Path.Combine(dumpDir, name + ".ours.webp"), got);
+                        File.WriteAllBytes(Path.Combine(dumpDir, name + ".libwebp.webp"), expected);
+                    }
                     int first = 0, lim = Math.Min(got.Length, expected.Length);
                     while (first < lim && got[first] == expected[first]) first++;
                     failures.Add($"{name}: {got.Length} bytes vs libwebp {expected.Length}, first difference at byte {first}");
@@ -57,28 +70,27 @@ public abstract partial class CodecsTestBase
                     failures.Add($"{name}: {ex.GetType().Name}: {ex.Message}");
                 }
             }
-            True(failures.Count == 0, $"{identical} of {total} byte-identical; {failures.Count} differ:\n" + string.Join("\n", failures.Take(25)));
-            True(total >= 200, $"only {total} fixtures");
+            var summary = string.Join(", ", byMethod.OrderBy(k => k.Key).Select(k => $"m{k.Key} {k.Value.Ok}/{k.Value.All}"));
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {identical} of {total} byte-identical with libwebp ({summary})");
+            True(failures.Count == 0, $"{identical} of {total} byte-identical ({summary}); {failures.Count} differ:\n" + string.Join("\n", failures.Take(25)));
+            foreach (int m in PortedLossyMethods) True(byMethod.GetValueOrDefault(m).All >= 100, $"method {m}: only {byMethod.GetValueOrDefault(m).All} fixtures");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
     [TestMethod(Category = "NotOnWebGL")]
-    public async Task WebPLossyEncoderGpu_UnportedMethods_AreRefused()
+    public async Task WebPLossyEncoderGpu_MethodOutOfRange_IsRefused()
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try
         {
+            // every libwebp method (0..6) is ported (PortedLossyMethods); anything else is refused, not encoded as some method
+            Equal(7, PortedLossyMethods.Length);
             using var enc = new WebPLossyEncoderGpu(acc);
             var rgba = new byte[16 * 16 * 4];
-            foreach (int m in new[] { 0, 1, 2, 5, 6 })
-            {
-                bool threw = false;
-                try { await enc.EncodeAsync(rgba, 16, 16, new WebPLossyEncodeOptions { Method = m }); }
-                catch (NotSupportedException) { threw = true; }
-                True(threw, $"method {m} must be refused, not encoded differently");
-            }
+            foreach (int m in new[] { -1, 7 })
+                await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(rgba, 16, 16, new WebPLossyEncodeOptions { Method = m }));
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

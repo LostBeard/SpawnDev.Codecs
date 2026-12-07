@@ -177,7 +177,7 @@ internal static partial class WebPLossyEncodeRowKernel
     /// <summary>Stage 2: PickBestIntra16, explicitly grouped: one group of <see cref="I16Lanes"/> lanes (a lane per mode).</summary>
     public static void Intra16Stage(
         ArrayView<byte> yuv, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state,
-        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)
+        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x, SpecializedValue<int> trellis)
     {
         // explicitly grouped: one group of I16Lanes lanes (a lane per mode); the error check before the barrier in
         // PickBestIntra16 is made uniform with a group-wide OR (WGSL)
@@ -194,7 +194,7 @@ internal static partial class WebPLossyEncodeRowKernel
         var c = MakeCtx(meta, si, mbRecs, row, x);
         var rd = LoadScore(si);
         int modeI16 = -1;
-        PickBestIntra16(lane, sb, si, meta, t, coeffs, lc, nzRow, preds, mbRecs, ref c, ref rd, ref modeI16);
+        PickBestIntra16(lane, sb, si, meta, t, coeffs, lc, nzRow, preds, mbRecs, ref c, ref rd, ref modeI16, trellis.Value != 0);
         if (lane == 0)
         {
             SaveScore(si, ref rd);
@@ -205,7 +205,7 @@ internal static partial class WebPLossyEncodeRowKernel
     /// <summary>Stage 3: PickBestIntra4, explicitly grouped: one group of <see cref="I4Lanes"/> lanes (a lane per mode).</summary>
     public static void Intra4Stage(
         ArrayView<byte> yuv, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state,
-        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)
+        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x, SpecializedValue<int> trellis)
     {
         // an early return before the barriers in PickBestIntra4 must be uniform for WGSL's validator: a value read from
         // a storage buffer is not, the group-wide OR of it is
@@ -222,7 +222,7 @@ internal static partial class WebPLossyEncodeRowKernel
         var si = RowInts(state, meta, row);
         var c = MakeCtx(meta, si, mbRecs, row, x);
         var rd = LoadScore(si);
-        PickBestIntra4(lane, sb, si, meta, t, coeffs, lc, nzRow, preds, yTop, mbRecs, ref c, ref rd);
+        PickBestIntra4(lane, sb, si, meta, t, coeffs, lc, nzRow, preds, yTop, mbRecs, ref c, ref rd, trellis.Value != 0);
         if (lane == 0)
         {
             SaveScore(si, ref rd);
@@ -277,7 +277,9 @@ internal static partial class WebPLossyEncodeRowKernel
         // ---- RecordTokens, into this row's token buffer (the window pass counts the statistics and appends the rows'
         // tokens to the stream in raster order); the partition-0 cost is summed there too
         int cap = meta[M.RowTokenCap];
+        int tokensBefore = si[IRowTokens];
         RecordTokens(si, nzRow, x, coeffs, t, meta, tokens.SubView((long)row * cap, cap), mbRecs[rec + M.MbType] == 1);
+        mbRecs[rec + M.MbTokens] = si[IRowTokens] - tokensBefore;
         mbRecs[rec + M.MbP0Bits] = (int)rd.H;
 
         // ---- VP8IteratorSaveBoundary

@@ -84,7 +84,7 @@ public abstract partial class CodecsTestBase
                 await enc.EncodeAsync(greyFrames, w, h, 24, 1, null, rgbOptions with { FrameChannels = 1 }), "grey frames vs R = G = B frames");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, rgbOptions with { FrameChannels = 2 }));
             await ThrowsAsync<ArgumentException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, rgbOptions with { FrameChannels = 4 }));
-            Console.WriteLine($"{acc.AcceleratorType}: device-built files = byte path: {string.Join(", ", report)}");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: device-built files = byte path: {string.Join(", ", report)}");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

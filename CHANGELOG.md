@@ -2,6 +2,27 @@
 
 ## 1.1.7 (unreleased)
 
+### Lossy WebP: every libwebp method on the accelerator (2026-12-07, request from Lore: SpawnGen's Save Animated WEBP offers fastest / slowest)
+- `WebPLossyEncoderGpu` encodes libwebp methods 0..6 (was 3 and 4), byte-identical with libwebp 1.6.0 on every fixture (772:
+  methods 0..6 x 10 qualities x the small sources, CUDA and Chrome WebGPU). Stills and animations (the animation encoder uses
+  the same frame encoder).
+  - 6 (RD_OPT_TRELLIS_ALL): trellis quantization (TrellisQuantizeBlock) in every I16 / I4 scoring. The Intra16 / Intra4 stages
+    take it as a specialization constant, so the method 3 / 4 shaders are unchanged; the I16 blocks run as a wavefront over
+    their anti-diagonals (each block's nz context is its neighbours' trellis result).
+  - 5 (RD_OPT_TRELLIS): the chosen modes quantized again with the trellis (SimpleQuantizeStage, after the UV stage).
+  - 0..2 (RD_OPT_NONE, libwebp's VP8EncLoop): FastMBAnalyze (methods 0 / 1), RefineUsingDistortion (RefineStage, replacing
+    the three RD stages), StatLoop's statistics (method 0: the first quarter of the macroblocks, 50 on small pictures;
+    VP8RecordCoeffs' slots: Cat5 / Cat6 probability 10 counts in its own slot, unlike the token loop), libwebp's
+    default-probability quirk (one segment: StatLoop returns before the probabilities), skip flags with the skip
+    probability, the skipped macroblocks' tokens dropped.
+- The partition-0 size check before a retry now adds the segment header's cost, as libwebp's VP8EncTokenLoop does (only
+  pictures near the 512 KB partition-0 limit were affected).
+- CPU reference (Vp8LossyEncoderReference): trellis ported (methods 5 / 6); 220 new method 5 / 6 fixtures
+  (scripts/images/make_webp_lossy_encode_fixtures.py, which now also needs the `webp` cffi package in the oracle venv).
+- Tests: `WebPLossyEncoderGpu_PortedMethods_ByteIdenticalWithLibwebp` (was Methods3And4; per-method counts),
+  `WebPLossyEncoderGpu_MethodOutOfRange_IsRefused` (was UnportedMethods_AreRefused), `Mp3EncoderGpu_Speech24kVbr0_LoadAndEncodeTimes`
+  (kernel loads vs encode, every lane). WebP lossy + animation scope on CUDA + WebGPU 30 / 0.
+
 ### Video files built on the accelerator, clips in parts (2026-12-07, request from Lore for SpawnGen)
 - `VideoFileEncoderGpu` no longer reads the encoded video back: each packet is copied into a payload store on the
   accelerator (only its length is read, and for AV1 the few bytes of temporal delimiter and sequence header the container

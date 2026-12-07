@@ -79,7 +79,11 @@ internal static partial class WebPLossyEncodeRowKernel
     // Per macroblock ROW (each row of macroblocks has its own scratch since the wavefront, 2026-11-20): the iterator's
     // output-buffer swap (yuv_out / yuv_out2), and the tokens this row recorded in the current probability window.
     public const int IRowOut = IUVLanes + 4 * UVLaneStride, IRowOut2 = IRowOut + 1, IRowTokens = IRowOut + 2;
-    public const int IntScratchSize = IRowOut + 4;
+    // Trellis (methods 5 / 6): each lane's trellis nodes (TrellisNodes ints: 16 positions x 2 candidate levels), then each
+    // Intra16 mode's running top / left nz bytes (8 ints: ReconstructIntra16's trellis rewrites them block by block)
+    public const int ITrellisNodes = IRowOut + 4, TrellisNodes = 32;
+    public const int ITrellisNz = ITrellisNodes + 64 * TrellisNodes;
+    public const int IntScratchSize = ITrellisNz + 4 * 8;
     // level-array offsets inside a ModeScore slot
     private const int LDc = 0, LAc = 16, LUv = 272;
 
