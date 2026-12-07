@@ -1,10 +1,22 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// One call from RGB frames (ComfyUI's IMAGE layout: float32 H x W x 3 per frame, values in [0, 1]) + frame rate +
-// optional audio to an MP4 or WebM file. Per frame on the accelerator: float RGB -> RGBA8 (ComfyUI's save: x * 255
-// clamped and truncated), RGBA8 -> YUV 4:2:0 (WebPRgbaToYuvGpu, BT.601 limited range), then the encoder (VP9 or
-// AV1, any picture size); the encoded packet is the one readback per frame. Audio: Opus packets (OggOpusEncoder's
-// encode; 8, 12, 16, 24 or 48 kHz input). Muxing: Mp4Writer or WebMWriter (host-side framing).
+// One call from RGB frames (ComfyUI's IMAGE layout: float32 H x W x 3 per frame, values in [0, 1]; or grey / RGBA, see
+// VideoFileEncodeOptions.FrameChannels) + frame rate + optional audio to an MP4 or WebM file. Per frame on the
+// accelerator: float RGB -> RGBA8 (ComfyUI's save: x * 255 clamped and truncated), RGBA8 -> YUV 4:2:0 (WebPRgbaToYuvGpu,
+// BT.601 limited range), then the encoder (VP9 or AV1, any picture size). Audio: Opus packets (OggOpusEncoder's encode;
+// 8, 12, 16, 24 or 48 kHz input). Muxing: Mp4Writer or WebMWriter.
+//
+// The picture never leaves the accelerator, in or out. Each encoded packet is copied into a payload store on the
+// accelerator; only its length (and for AV1 the few bytes of its temporal delimiter and sequence header, which the
+// container rewrites) is read back. The muxers lay the file out on the host with the payloads held by reference
+// (DeviceFileLayout): framing bytes (box and element headers, sample tables, cues; the Opus packets) plus a segment list,
+// and one kernel gathers framing and payloads into the file on the accelerator. The file comes back as a device view
+// (EncodeToDeviceAsync), a JS Uint8Array (browser: EncodeToUint8ArrayAsync, never the .NET heap), or a byte[] (a
+// terminal readback for desktop callers).
+//
+// Frames come from host arrays (one staged upload per frame), JS typed arrays (browser), one accelerator view of N
+// frames, or several views each of whole frames (a clip larger than one buffer can hold: ML hands long clips back in
+// parts).
 //
 // VP9 (Vp9EncoderGpu): a key frame every VideoFileEncodeOptions.KeyFrameInterval frames, the frames between predicted
 // from the frame before (motion search); the containers mark only the key frames as sync samples. AV1: every frame
@@ -13,6 +25,7 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Audio.Opus;
+using SpawnDev.Codecs.Container;
 using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.Codecs.Images.Yuv;
@@ -35,7 +48,7 @@ public enum VideoContainer
     Mkv,
 }
 
-/// <summary>Options of <see cref="VideoFileEncoderGpu.EncodeAsync"/>.</summary>
+/// <summary>Options of <see cref="VideoFileEncoderGpu.EncodeAsync(IReadOnlyList{float[]}, int, int, int, int, LoadedAudio?, VideoFileEncodeOptions?)"/> and its overloads.</summary>
 public sealed record VideoFileEncodeOptions
 {
     /// <summary>The file format.</summary>
@@ -60,6 +73,11 @@ public sealed record VideoFileEncodeOptions
     /// it really conforms to, which without a limit is a high one, or "maximum parameters", for most picture sizes.
     /// </summary>
     public int? Av1LevelLimit { get; init; }
+    /// <summary>
+    /// Floats per pixel of the input frames: 3 (R, G, B: ComfyUI's IMAGE), 4 (R, G, B, A: alpha is not coded) or 1
+    /// (grey: R = G = B). A frame is <c>height * width * FrameChannels</c> floats.
+    /// </summary>
+    public int FrameChannels { get; init; } = 3;
 
     /// <summary>
     /// The base quantizer index for a libvpx / libaom style quantizer (crf / cq-level, 0..63): their quantizer_to_qindex
@@ -81,7 +99,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private readonly WebPRgbaToYuvGpu _toYuv;
     private Vp9EncoderGpu? _vp9;
     private Av1KeyframeEncoderGpu? _av1;
-    private Action<Index1D, ArrayView<float>, ArrayView<byte>>? _toRgba;
+    private Action<Index1D, ArrayView<float>, ArrayView<byte>, int>? _toRgba;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>? _copy;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>? _gather;
+    private Task? _kernelsLoad;
+    private MemoryBuffer1D<byte, Stride1D.Dense>? _payloads;   // the encoded packets of the current file, back to back
+    private readonly StageBuffer<byte> _framing, _file;
+    private readonly StageBuffer<int> _segments;
 
     /// <summary>Measurements (DemoConsole vp9-encode-bench): called with the VP9 encoder before each file's first frame.</summary>
     internal Action<Vp9EncoderGpu>? Vp9Setup { get; set; }
@@ -91,76 +115,211 @@ public sealed class VideoFileEncoderGpu : IDisposable
     {
         _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
         _toYuv = new WebPRgbaToYuvGpu(accelerator);
+        _framing = new StageBuffer<byte>(accelerator);
+        _file = new StageBuffer<byte>(accelerator);
+        _segments = new StageBuffer<int>(accelerator);
     }
 
+    /// <summary>Where frame k is: a view on the accelerator. With staging, it is handed a one-frame buffer to upload into (and return).</summary>
+    private delegate ArrayView1D<float, Stride1D.Dense> FrameSource(int k, ArrayView1D<float, Stride1D.Dense> stage);
+
+    // ------------------------------------------------------------------ public overloads
+
     /// <summary>
-    /// Encode <paramref name="frames"/> (each <c>height * width * 3</c> floats, R, G, B in [0, 1]) at
+    /// Encode <paramref name="frames"/> (each <c>height * width * FrameChannels</c> floats, R, G, B in [0, 1]) at
     /// <paramref name="fpsNum"/> / <paramref name="fpsDen"/> frames per second, with <paramref name="audio"/> (optional,
     /// interleaved float) as an Opus track. Returns the file.
     /// </summary>
-    public Task<byte[]> EncodeAsync(IReadOnlyList<float[]> frames, int width, int height, int fpsNum, int fpsDen,
+    public async Task<byte[]> EncodeAsync(IReadOnlyList<float[]> frames, int width, int height, int fpsNum, int fpsDen,
         LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
     {
-        ArgumentNullException.ThrowIfNull(frames);
-        long values = CheckArguments(frames.Count, width, height, fpsNum, fpsDen);
-        if (frames.Any(f => f == null || f.LongLength != values)) throw new ArgumentException($"Every frame must hold width * height * 3 = {values} floats.", nameof(frames));
-        return EncodeCoreAsync(frames.Count, true, (k, stage) => { stage.CopyFromCPU(frames[k]); return stage; },
-            width, height, fpsNum, fpsDen, audio, options);
+        options ??= new VideoFileEncodeOptions();
+        var source = HostFrames(frames, width, height, fpsNum, fpsDen, options);
+        return await DownloadAsync(await EncodeCoreAsync(frames.Count, true, source, width, height, fpsNum, fpsDen, audio, options));
     }
 
     /// <summary>
     /// As <see cref="EncodeAsync(IReadOnlyList{float[]}, int, int, int, int, LoadedAudio?, VideoFileEncodeOptions?)"/>
     /// for frames that are already on the accelerator: <paramref name="frames"/> holds
     /// <paramref name="frameCount"/> frames one after the other (ComfyUI's IMAGE batch layout, N x H x W x 3 floats).
-    /// Nothing of the picture crosses to the host; each encoded packet is the one readback per frame.
+    /// Nothing of the picture crosses to the host; the file is read back once, at the end.
     /// </summary>
-    public Task<byte[]> EncodeAsync(ArrayView1D<float, Stride1D.Dense> frames, int frameCount, int width, int height, int fpsNum, int fpsDen,
+    public async Task<byte[]> EncodeAsync(ArrayView1D<float, Stride1D.Dense> frames, int frameCount, int width, int height, int fpsNum, int fpsDen,
         LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
+        => await DownloadAsync(await EncodeToDeviceAsync(frames, frameCount, width, height, fpsNum, fpsDen, audio, options));
+
+    /// <summary>
+    /// As <see cref="EncodeAsync(ArrayView1D{float, Stride1D.Dense}, int, int, int, int, int, LoadedAudio?, VideoFileEncodeOptions?)"/>
+    /// for a clip held in several accelerator buffers: each of <paramref name="parts"/> holds whole frames one after
+    /// the other (its length a multiple of <c>height * width * FrameChannels</c>); the clip is the parts in order.
+    /// </summary>
+    public async Task<byte[]> EncodeAsync(IReadOnlyList<ArrayView1D<float, Stride1D.Dense>> parts, int width, int height, int fpsNum, int fpsDen,
+        LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
+        => await DownloadAsync(await EncodeToDeviceAsync(parts, width, height, fpsNum, fpsDen, audio, options));
+
+    /// <summary>
+    /// Encode frames on the accelerator (as the ArrayView1D overload) and hand the file back where it was built: a view
+    /// of exactly the file's length into a buffer this encoder owns, valid until its next encode or its disposal. The
+    /// picture, the encoded video and the file never cross to the host.
+    /// </summary>
+    public Task<ArrayView1D<byte, Stride1D.Dense>> EncodeToDeviceAsync(ArrayView1D<float, Stride1D.Dense> frames, int frameCount, int width, int height,
+        int fpsNum, int fpsDen, LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
     {
-        long values = CheckArguments(frameCount, width, height, fpsNum, fpsDen);
+        options ??= new VideoFileEncodeOptions();
+        long values = CheckArguments(frameCount, width, height, fpsNum, fpsDen, options);
         if (frames.Length < frameCount * values)
-            throw new ArgumentException($"frames must hold frameCount * width * height * 3 = {frameCount * values} floats; it holds {frames.Length}.", nameof(frames));
+            throw new ArgumentException($"frames must hold frameCount * width * height * {options.FrameChannels} = {frameCount * values} floats; it holds {frames.Length}.", nameof(frames));
         return EncodeCoreAsync(frameCount, false, (k, _) => frames.SubView(k * values, values), width, height, fpsNum, fpsDen, audio, options);
     }
 
     /// <summary>
+    /// As <see cref="EncodeToDeviceAsync(ArrayView1D{float, Stride1D.Dense}, int, int, int, int, int, LoadedAudio?, VideoFileEncodeOptions?)"/>
+    /// for a clip held in several accelerator buffers (see
+    /// <see cref="EncodeAsync(IReadOnlyList{ArrayView1D{float, Stride1D.Dense}}, int, int, int, int, LoadedAudio?, VideoFileEncodeOptions?)"/>).
+    /// </summary>
+    public Task<ArrayView1D<byte, Stride1D.Dense>> EncodeToDeviceAsync(IReadOnlyList<ArrayView1D<float, Stride1D.Dense>> parts, int width, int height,
+        int fpsNum, int fpsDen, LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
+    {
+        options ??= new VideoFileEncodeOptions();
+        var (count, source) = PartFrames(parts, width, height, fpsNum, fpsDen, options);
+        return EncodeCoreAsync(count, false, source, width, height, fpsNum, fpsDen, audio, options);
+    }
+
+    /// <summary>
     /// As <see cref="EncodeAsync(IReadOnlyList{float[]}, int, int, int, int, LoadedAudio?, VideoFileEncodeOptions?)"/>
-    /// in the browser, for frames held as JS typed arrays (each <c>height * width * 3</c> floats): every frame goes
-    /// JS -> GPU, never through the .NET heap. The file (the encoded packets and the container's framing, assembled on
-    /// the host) is returned as a <see cref="Uint8Array"/>.
+    /// in the browser, for frames held as JS typed arrays (each <c>height * width * FrameChannels</c> floats): every
+    /// frame goes JS -> GPU and the file GPU -> JS, never through the .NET heap. The caller disposes the result.
     /// </summary>
     [SupportedOSPlatform("browser")]
     public async Task<Uint8Array> EncodeAsync(IReadOnlyList<Float32Array> frames, int width, int height, int fpsNum, int fpsDen,
         LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(frames);
-        long values = CheckArguments(frames.Count, width, height, fpsNum, fpsDen);
-        if (frames.Any(f => f == null || f.Length != values)) throw new ArgumentException($"Every frame must hold width * height * 3 = {values} floats.", nameof(frames));
+        options ??= new VideoFileEncodeOptions();
+        long values = CheckArguments(frames.Count, width, height, fpsNum, fpsDen, options);
+        if (frames.Any(f => f == null || f.Length != values)) throw new ArgumentException($"Every frame must hold width * height * {options.FrameChannels} = {values} floats.", nameof(frames));
         var file = await EncodeCoreAsync(frames.Count, true, (k, stage) => { DeviceTransfer.Upload(stage, frames[k]); return stage; },
             width, height, fpsNum, fpsDen, audio, options);
-        return new Uint8Array(file);
+        return await DeviceTransfer.DownloadUint8ArrayAsync(file, file.Length);
     }
 
+    /// <summary>
+    /// <see cref="EncodeToDeviceAsync(ArrayView1D{float, Stride1D.Dense}, int, int, int, int, int, LoadedAudio?, VideoFileEncodeOptions?)"/>
+    /// with the file as a JS Uint8Array of exactly its length (browser accelerators; the bytes never enter the .NET
+    /// heap). The caller disposes the result.
+    /// </summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<Uint8Array> EncodeToUint8ArrayAsync(ArrayView1D<float, Stride1D.Dense> frames, int frameCount, int width, int height,
+        int fpsNum, int fpsDen, LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
+    {
+        var file = await EncodeToDeviceAsync(frames, frameCount, width, height, fpsNum, fpsDen, audio, options);
+        return await DeviceTransfer.DownloadUint8ArrayAsync(file, file.Length);
+    }
+
+    /// <summary>
+    /// <see cref="EncodeToDeviceAsync(IReadOnlyList{ArrayView1D{float, Stride1D.Dense}}, int, int, int, int, LoadedAudio?, VideoFileEncodeOptions?)"/>
+    /// with the file as a JS Uint8Array of exactly its length (browser accelerators; the bytes never enter the .NET
+    /// heap). The caller disposes the result.
+    /// </summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<Uint8Array> EncodeToUint8ArrayAsync(IReadOnlyList<ArrayView1D<float, Stride1D.Dense>> parts, int width, int height,
+        int fpsNum, int fpsDen, LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
+    {
+        var file = await EncodeToDeviceAsync(parts, width, height, fpsNum, fpsDen, audio, options);
+        return await DeviceTransfer.DownloadUint8ArrayAsync(file, file.Length);
+    }
+
+    /// <summary>
+    /// Tests: the same file built the way the muxers' public byte path builds it, each packet read back whole and
+    /// handed to the muxer as bytes (no payloads by reference, no gather kernel). The device path must give it byte
+    /// for byte.
+    /// </summary>
+    internal async Task<byte[]> EncodeWithHostPacketsAsync(IReadOnlyList<float[]> frames, int width, int height, int fpsNum, int fpsDen,
+        LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
+    {
+        options ??= new VideoFileEncodeOptions();
+        var source = HostFrames(frames, width, height, fpsNum, fpsDen, options);
+        var layout = await LayoutAsync(frames.Count, true, source, width, height, fpsNum, fpsDen, audio, options, hostPackets: true);
+        if (layout.Segments.Any(s => s.External)) throw new InvalidOperationException("Host packets: a payload by reference.");
+        return layout.Framing.ToArray();
+    }
+
+    // ------------------------------------------------------------------ arguments
+
     /// <summary>The arguments every overload shares; returns the floats per frame.</summary>
-    private static long CheckArguments(int frameCount, int width, int height, int fpsNum, int fpsDen)
+    private static long CheckArguments(int frameCount, int width, int height, int fpsNum, int fpsDen, VideoFileEncodeOptions options)
     {
         if (frameCount <= 0) throw new ArgumentException("No frames.", "frames");
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         if (fpsNum <= 0) throw new ArgumentOutOfRangeException(nameof(fpsNum));
         if (fpsDen <= 0) throw new ArgumentOutOfRangeException(nameof(fpsDen));
-        return (long)width * height * 3;
+        if (options.FrameChannels is not (1 or 3 or 4)) throw new ArgumentOutOfRangeException(nameof(options), "FrameChannels is 1, 3 or 4.");
+        return (long)width * height * options.FrameChannels;
     }
 
-    /// <summary>
-    /// The one encode behind every overload. <paramref name="frame"/> returns frame k as a view on the accelerator;
-    /// with <paramref name="staged"/> it is handed a buffer of one frame to upload into (and return).
-    /// </summary>
-    private async Task<byte[]> EncodeCoreAsync(int frameCount, bool staged,
-        Func<int, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> frame,
-        int width, int height, int fpsNum, int fpsDen, LoadedAudio? audio, VideoFileEncodeOptions? options)
+    private static FrameSource HostFrames(IReadOnlyList<float[]> frames, int width, int height, int fpsNum, int fpsDen, VideoFileEncodeOptions options)
     {
-        options ??= new VideoFileEncodeOptions();
+        ArgumentNullException.ThrowIfNull(frames);
+        long values = CheckArguments(frames.Count, width, height, fpsNum, fpsDen, options);
+        if (frames.Any(f => f == null || f.LongLength != values)) throw new ArgumentException($"Every frame must hold width * height * {options.FrameChannels} = {values} floats.", nameof(frames));
+        return (k, stage) => { stage.CopyFromCPU(frames[k]); return stage; };
+    }
+
+    private static (int Count, FrameSource Source) PartFrames(IReadOnlyList<ArrayView1D<float, Stride1D.Dense>> parts, int width, int height,
+        int fpsNum, int fpsDen, VideoFileEncodeOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(parts);
+        long values = CheckArguments(1, width, height, fpsNum, fpsDen, options);
+        var firstFrame = new int[parts.Count + 1];   // part p holds frames [firstFrame[p], firstFrame[p + 1])
+        for (int p = 0; p < parts.Count; p++)
+        {
+            if (parts[p].Length % values != 0)
+                throw new ArgumentException($"part {p}: {parts[p].Length} floats is not whole frames of width * height * {options.FrameChannels} = {values}.", nameof(parts));
+            firstFrame[p + 1] = checked(firstFrame[p] + (int)(parts[p].Length / values));
+        }
+        int count = firstFrame[^1];
+        if (count == 0) throw new ArgumentException("No frames.", nameof(parts));
+        return (count, (k, _) =>
+        {
+            int p = System.Array.BinarySearch(firstFrame, k);
+            p = p >= 0 ? p : ~p - 1;
+            while (firstFrame[p + 1] == k) p++;   // skip empty parts
+            return parts[p].SubView((k - firstFrame[p]) * values, values);
+        });
+    }
+
+    // ------------------------------------------------------------------ the encode
+
+    private Task EnsureKernelsAsync()
+    {
+        if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled)
+            _kernelsLoad = KernelLoadBatch.RunAsync(_acc, async () =>
+            {
+                _toRgba = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<byte>, int>(ToRgbaKernel);
+                _copy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>(CopyKernel);
+                _gather = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(GatherKernel);
+            });
+        return _kernelsLoad;
+    }
+
+    /// <summary>The one encode behind every overload: the file on the accelerator.</summary>
+    private async Task<ArrayView1D<byte, Stride1D.Dense>> EncodeCoreAsync(int frameCount, bool staged, FrameSource frame,
+        int width, int height, int fpsNum, int fpsDen, LoadedAudio? audio, VideoFileEncodeOptions options)
+    {
+        var layout = await LayoutAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, audio, options, hostPackets: false);
+        return await AssembleAsync(layout);
+    }
+
+    private static Task<byte[]> DownloadAsync(ArrayView1D<byte, Stride1D.Dense> file) => DeviceTransfer.DownloadAsync(file, file.Length);
+
+    /// <summary>A packet for the muxer: <see cref="Prefix"/> on the host, then <see cref="Length"/> bytes at <see cref="Source"/> in the payload store.</summary>
+    private readonly record struct Packet(byte[] Prefix, long Source, int Length, bool Key);
+
+    /// <summary>Encode the video and audio and lay the file out (framing on the host, payloads by reference).</summary>
+    private async Task<DeviceFileLayout> LayoutAsync(int frameCount, bool staged, FrameSource frame,
+        int width, int height, int fpsNum, int fpsDen, LoadedAudio? audio, VideoFileEncodeOptions options, bool hostPackets)
+    {
         if (options.Codec is not (VideoCodec.Vp9 or VideoCodec.Av1)) throw new NotSupportedException($"{options.Codec}: VP9 or AV1.");
         bool av1 = options.Codec == VideoCodec.Av1;
         int q = options.QIndex ?? (av1 ? 32 : 30);
@@ -169,24 +328,23 @@ public sealed class VideoFileEncoderGpu : IDisposable
 
         // video packets (AV1: every frame a key frame; VP9: key frames keyInterval apart, inter frames between)
         var packets = await EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, av1, q, keyInterval,
-            options.Av1LevelLimit ?? Av1Level.MaximumParameters);
+            options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets);
         // audio packets
         OpusPacketStream? opus = null;
         if (audio != null && audio.Samples.Length > 0)
             opus = await OggOpusEncoder.EncodePacketsAsync(_acc, audio.Samples, audio.SampleRate, audio.Channels,
                 new OggOpusEncodeOptions { Bitrate = options.AudioBitrate });
 
-        using var ms = new MemoryStream();
-        if (options.Container == VideoContainer.Mp4) WriteMp4(ms, packets, width, height, fpsNum, fpsDen, av1, opus);
-        else WriteWebM(ms, packets, width, height, fpsNum, fpsDen, av1, opus, options.Container == VideoContainer.Mkv ? "matroska" : "webm");
-        return ms.ToArray();
+        var layout = new DeviceFileLayout();
+        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, av1, opus);
+        else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, av1, opus, options.Container == VideoContainer.Mkv ? "matroska" : "webm");
+        return layout;
     }
 
-    private async Task<List<(byte[] Data, bool Key)>> EncodeVideoAsync(int frameCount, bool staged,
-        Func<int, ArrayView1D<float, Stride1D.Dense>, ArrayView1D<float, Stride1D.Dense>> frame, int width, int height,
-        int fpsNum, int fpsDen, bool av1, int q, int keyInterval, int av1LevelLimit)
+    private async Task<List<Packet>> EncodeVideoAsync(int frameCount, bool staged, FrameSource frame, int width, int height,
+        int fpsNum, int fpsDen, bool av1, int q, int keyInterval, int av1LevelLimit, int channels, bool hostPackets)
     {
-        _toRgba ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<byte>>(ToRgbaKernel));
+        await EnsureKernelsAsync();
         await _toYuv.EnsureKernelsAsync();
         int pixels = width * height;
         long chroma = WebPRgbaToYuvGpu.ChromaPlaneSize(width, height);
@@ -208,17 +366,20 @@ public sealed class VideoFileEncoderGpu : IDisposable
         }
         // separate buffers: WebGPU rejects two read_write bindings of one buffer that share a 4-byte word
         // one frame of floats to upload into: only for sources that are not on the accelerator
-        using var stage = staged ? _acc.Allocate1D<float>((long)pixels * 3) : null;
+        using var stage = staged ? _acc.Allocate1D<float>((long)pixels * channels) : null;
         using var rgba = _acc.Allocate1D<byte>((long)pixels * 4);
         using var y = _acc.Allocate1D<byte>(pixels);
         using var u = _acc.Allocate1D<byte>(chroma);
         using var v = _acc.Allocate1D<byte>(chroma);
         using var alpha = _acc.Allocate1D<byte>(pixels);
         using var output = _acc.Allocate1D<byte>(max);
-        var packets = new List<(byte[] Data, bool Key)>(frameCount);
+        var packets = new List<Packet>(frameCount);
+        var sequenceHeaders = new List<byte[]>(av1 ? frameCount : 0);
+        long used = 0;
+        await EnsurePayloadsAsync(Math.Min((long)frameCount * max / 8, 64L << 20), 0);
         for (int k = 0; k < frameCount; k++)
         {
-            _toRgba(pixels, frame(k, stage != null ? stage.View : default), rgba.View);
+            _toRgba!(pixels, frame(k, stage != null ? stage.View : default), rgba.View, channels);
             _toYuv.Convert(rgba.View, width, height, y.View, u.View, v.View, alpha.View);
             int n;
             bool key = true;
@@ -229,62 +390,172 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 n = encoded.Length;
                 key = encoded.IsKeyFrame;
             }
-            var bytes = await output.View.SubView(0, n).CopyToHostAsync();
-            packets.Add((av1 ? Av1Isobmff.ToSample(bytes) : bytes, key));
+            if (hostPackets)
+            {
+                var bytes = await output.View.SubView(0, n).CopyToHostAsync();
+                packets.Add(new Packet(av1 ? Av1Isobmff.ToSample(bytes) : bytes, 0, 0, key));
+                continue;
+            }
+            // AV1: the temporal delimiter goes, the sequence header is rewritten for the file (below): read those
+            // few bytes; the rest of the packet stays on the accelerator
+            int bodyStart = 0;
+            if (av1)
+            {
+                var (start, sequenceHeader) = await SplitAv1HeadAsync(output.View, n);
+                bodyStart = start;
+                sequenceHeaders.Add(sequenceHeader);
+            }
+            int body = n - bodyStart;
+            if (used + body > int.MaxValue) throw new InvalidOperationException("The video is too large to encode (over 2 GB of encoded frames).");
+            await EnsurePayloadsAsync(used + body, used);
+            if (body > 0) _copy!(body, _payloads!.View, output.View, (int)used, bodyStart);
+            packets.Add(new Packet(System.Array.Empty<byte>(), used, body, key));
+            used += body;
         }
         if (av1 && packets.Count > 0)
         {
             // one file = one sequence = one sequence header: each frame signalled the level a stream of frames of ITS
             // size conforms to; the file takes the highest of them (the level of its largest frame)
-            var units = packets.Select(p => p.Data).ToList();
+            var units = hostPackets ? packets.Select(p => p.Prefix).ToList() : sequenceHeaders;
             Av1Isobmff.UnifySequenceHeaders(units);
-            for (int k = 0; k < packets.Count; k++) packets[k] = (units[k], packets[k].Key);
+            for (int k = 0; k < packets.Count; k++) packets[k] = packets[k] with { Prefix = units[k] };
         }
         return packets;
     }
 
-    /// <summary>ComfyUI's save: each channel x * 255, clamped to [0, 255], truncated to a byte; alpha 255.</summary>
-    private static void ToRgbaKernel(Index1D index, ArrayView<float> rgb, ArrayView<byte> rgba)
+    /// <summary>The AV1 temporal unit's body start and its sequence header OBU, from as few of its first bytes as tell.</summary>
+    private static async Task<(int BodyStart, byte[] SequenceHeader)> SplitAv1HeadAsync(ArrayView1D<byte, Stride1D.Dense> unit, int length)
+    {
+        for (int read = Math.Min(length, 64); ; read = Math.Min(length, read * 2))
+        {
+            var head = await unit.SubView(0, read).CopyToHostAsync();
+            if (Av1Isobmff.SplitHead(head, length, out int bodyStart, out var sequenceHeader)) return (bodyStart, sequenceHeader);
+            if (read == length) throw new InvalidDataException("AV1: the temporal unit ends inside its head.");
+        }
+    }
+
+    /// <summary>
+    /// The payload store holds at least <paramref name="length"/> bytes, its first <paramref name="used"/> kept. Growing
+    /// drains the accelerator before the old buffer goes (queued copies still read it).
+    /// </summary>
+    private async Task EnsurePayloadsAsync(long length, long used)
+    {
+        length = Math.Max(length, 4);
+        var cur = _payloads;
+        if (cur != null && cur.Length >= length) return;
+        long size = Math.Min(int.MaxValue, Math.Max(length, (cur?.Length ?? 0) * 2));
+        var next = _acc.Allocate1D<byte>(size);
+        if (cur != null)
+        {
+            if (used > 0) _copy!((int)used, next.View, cur.View, 0, 0);
+            await _acc.SynchronizeAsync();
+            cur.Dispose();
+        }
+        _payloads = next;
+    }
+
+    /// <summary>The file on the accelerator: framing and segment table up, one gather of framing and payloads.</summary>
+    private async Task<ArrayView1D<byte, Stride1D.Dense>> AssembleAsync(DeviceFileLayout layout)
+    {
+        long total = layout.Length;
+        if (total > int.MaxValue) throw new InvalidOperationException($"The file is too large to build on the accelerator ({total} bytes, over 2 GB).");
+        var segments = layout.Segments;
+        var table = new int[segments.Count * 3];
+        for (int s = 0; s < segments.Count; s++)
+        {
+            table[s * 3] = (int)segments[s].FileStart;
+            table[s * 3 + 1] = (int)segments[s].Source;
+            table[s * 3 + 2] = segments[s].External ? 1 : 0;
+        }
+        var framing = await _framing.EnsureDrainedAsync(layout.Framing.Length);
+        var segmentView = await _segments.EnsureDrainedAsync(table.Length);
+        var file = await _file.EnsureDrainedAsync(total);
+        DeviceTransfer.Upload(framing, layout.Framing);
+        segmentView.SubView(0, table.Length).CopyFromCPU(table);
+        _gather!((int)total, file, framing, _payloads!.View, segmentView, segments.Count);
+        return file.SubView(0, total);
+    }
+
+    // ------------------------------------------------------------------ kernels
+
+    /// <summary>
+    /// ComfyUI's save: each channel x * 255, clamped to [0, 255], truncated to a byte; alpha 255. Input pixels of
+    /// <paramref name="channels"/> floats: R, G, B (3), R, G, B, A (4; alpha not used) or grey (1).
+    /// </summary>
+    private static void ToRgbaKernel(Index1D index, ArrayView<float> src, ArrayView<byte> rgba, int channels)
     {
         int i = index;
         for (int c = 0; c < 3; c++)
         {
-            float x = rgb[i * 3 + c] * 255f;
+            float x = src[i * channels + (channels == 1 ? 0 : c)] * 255f;
             x = x < 0f ? 0f : x > 255f ? 255f : x;
             rgba[i * 4 + c] = (byte)(int)x;
         }
         rgba[i * 4 + 3] = 255;
     }
 
+    /// <summary>dst[dstOffset + i] = src[srcOffset + i] (any byte offsets: the payloads sit back to back).</summary>
+    private static void CopyKernel(Index1D index, ArrayView<byte> dst, ArrayView<byte> src, int dstOffset, int srcOffset)
+    {
+        int i = index;
+        dst[dstOffset + i] = src[srcOffset + i];
+    }
+
+    /// <summary>
+    /// Byte i of the file: the segment holding it (the last whose start is at or before i: <paramref name="segments"/>
+    /// holds file start, source offset, 1 for a payload / 0 for framing, per segment in file order), then the byte from
+    /// the framing or the payload store.
+    /// </summary>
+    private static void GatherKernel(Index1D index, ArrayView<byte> file, ArrayView<byte> framing, ArrayView<byte> payloads,
+        ArrayView<int> segments, int count)
+    {
+        int i = index;
+        int lo = 0, hi = count - 1;
+        while (lo < hi)
+        {
+            int mid = (lo + hi + 1) >> 1;
+            if (segments[mid * 3] <= i) lo = mid; else hi = mid - 1;
+        }
+        int at = segments[lo * 3 + 1] + (i - segments[lo * 3]);
+        if (segments[lo * 3 + 2] != 0) file[i] = payloads[at];
+        else file[i] = framing[at];
+    }
+
+    // ------------------------------------------------------------------ muxing
+
     /// <summary>Round half away from zero (ffmpeg's default rescale rounding).</summary>
     private static long RoundDiv(long num, long den) => num >= 0 ? (num + den / 2) / den : -((-num + den / 2) / den);
 
-    private static void WriteMp4(Stream s, List<(byte[] Data, bool Key)> packets, int width, int height, int fpsNum, int fpsDen, bool av1, OpusPacketStream? opus)
+    /// <summary>The first packet's whole sample, for the av1C record: AV1 packets carry the sequence header in their host prefix.</summary>
+    private static byte[] Av1C(List<Packet> packets) => Av1Isobmff.BuildAv1C(packets[0].Prefix);
+
+    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, bool av1, OpusPacketStream? opus)
     {
         using var w = new Mp4Writer(s, leaveOpen: true);
         int ts = Mp4Writer.VideoTimescale(fpsNum, fpsDen);
         int video = av1
-            ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1Isobmff.BuildAv1C(packets[0].Data), Width = width, Height = height, Timescale = ts })
+            ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1C(packets), Width = width, Height = height, Timescale = ts })
             : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts });
         int audio = opus != null ? w.AddAudioTrack(new Mp4OpusTrack { OpusHead = opus.OpusHead }) : 0;
         for (int k = 0; k < packets.Count; k++)
         {
             long dts = (long)k * ts * fpsDen / fpsNum, next = (long)(k + 1) * ts * fpsDen / fpsNum;
-            w.WriteFrame(video, packets[k].Data, dts, next - dts, packets[k].Key);
+            var p = packets[k];
+            w.WriteFrameExternal(video, p.Prefix, p.Source, p.Length, dts, next - dts, p.Key);
         }
         if (opus != null)
             foreach (var p in opus.Packets) w.WriteFrame(audio, p.Data, p.Pts, p.Duration, true);
         w.Finish();
     }
 
-    private static void WriteWebM(Stream s, List<(byte[] Data, bool Key)> packets, int width, int height, int fpsNum, int fpsDen, bool av1, OpusPacketStream? opus,
+    private static void WriteWebM(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, bool av1, OpusPacketStream? opus,
         string docType)
     {
         using var w = new WebMWriter(s, new WebMWriterOptions { DocType = docType }, leaveOpen: true);
         long frameNs = 1_000_000_000L * fpsDen / fpsNum;
         int video = w.AddVideoTrack(new WebMVideoTrack
         {
-            CodecId = av1 ? "V_AV1" : "V_VP9", CodecPrivate = av1 ? Av1Isobmff.BuildAv1C(packets[0].Data) : null,
+            CodecId = av1 ? "V_AV1" : "V_VP9", CodecPrivate = av1 ? Av1C(packets) : null,
             Width = width, Height = height, DefaultDurationNs = frameNs,
         });
         int audio = opus != null ? w.AddAudioTrack(new WebMAudioTrack
@@ -293,7 +564,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
         }) : 0;
         long frameMs = RoundDiv(1000L * fpsDen, fpsNum);
         for (int k = 0; k < packets.Count; k++)
-            w.WriteFrame(video, packets[k].Data, RoundDiv(1000L * k * fpsDen, fpsNum), packets[k].Key, frameMs);
+        {
+            var p = packets[k];
+            w.WriteFrameExternal(video, p.Prefix, p.Source, p.Length, RoundDiv(1000L * k * fpsDen, fpsNum), p.Key, frameMs);
+        }
         if (opus != null)
             foreach (var p in opus.Packets)
             {
@@ -309,5 +583,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
         _vp9?.Dispose();
         _av1?.Dispose();
         _toYuv.Dispose();
+        _payloads?.Dispose();
+        _payloads = null;
+        _framing.Dispose();
+        _file.Dispose();
+        _segments.Dispose();
     }
 }

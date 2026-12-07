@@ -1,5 +1,25 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.7 (unreleased)
+
+### Video files built on the accelerator, clips in parts (2026-12-07, request from Lore for SpawnGen)
+- `VideoFileEncoderGpu` no longer reads the encoded video back: each packet is copied into a payload store on the
+  accelerator (only its length is read, and for AV1 the few bytes of temporal delimiter and sequence header the container
+  rewrites), the muxers lay the file out with the payloads held by reference (`DeviceFileLayout`: framing bytes + a segment
+  list; `Mp4Writer` / `WebMWriter` / `EbmlBuffer` gained an internal payload-by-reference path, their public byte path is
+  unchanged), and one kernel gathers framing and payloads into the file. New outputs: `EncodeToDeviceAsync` (a device view
+  of the file, valid until the next encode) and, in the browser, `EncodeToUint8ArrayAsync` (never the .NET heap); the
+  Float32Array overload no longer goes through a byte[].
+- Clips in several buffers: `EncodeAsync` / `EncodeToDeviceAsync` / `EncodeToUint8ArrayAsync` over
+  `IReadOnlyList<ArrayView1D<float>>`, each part holding whole frames (long LTX clips come out of SpawnDev.ILGPU.ML in parts
+  past the largest single buffer).
+- `VideoFileEncodeOptions.FrameChannels`: 3 (RGB), 4 (RGBA, alpha not coded) or 1 (grey) floats per pixel, so callers
+  skip their own RGB copy.
+- Tests: `VideoFileEncoderGpu_DeviceFile_MatchesHostPacketMux` (the device-built file equals the muxers' byte path from
+  the same packets, byte for byte: VP9 and AV1, MP4 / WebM / MKV, with and without Opus; parts with an empty part; RGBA
+  and grey frames; red-checked: a gather that flips payload bits fails at byte 44), `DeviceFileLayout_PatchesFramingKeepsPayloadsByReference`.
+  CUDA and Chrome WebGPU 12 / 0, CPU muxer tests (byte-identical with ffmpeg) green.
+
 ## 1.1.6 (2026-11-25)
 
 Release gate (commit 25b43b3, SpawnDev.ILGPU 5.4.49): every class on every lane, no failure. CUDA, OpenCL and Velocity

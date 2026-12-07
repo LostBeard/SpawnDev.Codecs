@@ -26,8 +26,12 @@
 //   - SimpleBlock unless the packet carries BlockAdditional data (alpha), DiscardPadding, or a duration other than the
 //     track's DefaultDuration; then a BlockGroup (Block, BlockAdditions, BlockDuration, ReferenceBlock, DiscardPadding).
 //   - Cues: one per video key frame; without video tracks, one per track per cluster (its first block).
+// Payloads by reference (internal, WriteFrameExternal): a packet's payload may be a host prefix plus bytes that stay in an
+// accelerator buffer; the output stream is then an IExternalPayloadSink (DeviceFileLayout) and the file is identical to
+// the one the same bytes written as a span give.
 
 using System.Buffers;
+using SpawnDev.Codecs.Container;
 using System.Text;
 
 namespace SpawnDev.Codecs.Container.Matroska;
@@ -165,6 +169,8 @@ public sealed class WebMWriter : IDisposable
         public bool Key;
         public byte[] Data = Array.Empty<byte>();
         public int Length;
+        public long ExtSource;      // payload bytes after Data held by reference (IExternalPayloadSink)
+        public int ExtLength;
         public byte[]? Add;
         public int AddLength;
     }
@@ -260,6 +266,24 @@ public sealed class WebMWriter : IDisposable
     /// </summary>
     public void WriteFrame(int trackNumber, ReadOnlySpan<byte> data, long timestampMs, bool keyFrame, long durationMs = 0,
         ReadOnlySpan<byte> blockAdditional = default, long discardPaddingNs = 0)
+        => WriteFrameCore(trackNumber, data, 0, 0, timestampMs, keyFrame, durationMs, blockAdditional, discardPaddingNs);
+
+    /// <summary>
+    /// As <see cref="WriteFrame"/> for a payload of <paramref name="prefix"/> followed by <paramref name="externalLength"/>
+    /// bytes held by reference at <paramref name="externalSource"/> (the output stream must be an
+    /// <see cref="IExternalPayloadSink"/>).
+    /// </summary>
+    internal void WriteFrameExternal(int trackNumber, ReadOnlySpan<byte> prefix, long externalSource, int externalLength,
+        long timestampMs, bool keyFrame, long durationMs = 0)
+    {
+        if (externalLength > 0 && _stream is not IExternalPayloadSink)
+            throw new InvalidOperationException("A payload held by reference needs an output that takes one (IExternalPayloadSink).");
+        ArgumentOutOfRangeException.ThrowIfNegative(externalLength);
+        WriteFrameCore(trackNumber, prefix, externalSource, externalLength, timestampMs, keyFrame, durationMs, default, 0);
+    }
+
+    private void WriteFrameCore(int trackNumber, ReadOnlySpan<byte> data, long extSource, int extLength, long timestampMs,
+        bool keyFrame, long durationMs, ReadOnlySpan<byte> blockAdditional, long discardPaddingNs)
     {
         ThrowIfDone();
         if (trackNumber < 1 || trackNumber > _tracks.Count) throw new ArgumentOutOfRangeException(nameof(trackNumber));
@@ -269,7 +293,7 @@ public sealed class WebMWriter : IDisposable
         var p = new Packet
         {
             Track = t, InputTs = timestampMs, FileTs = timestampMs + t.DelayMs, Duration = durationMs, Discard = discardPaddingNs,
-            Key = keyFrame, Length = data.Length,
+            Key = keyFrame, Length = data.Length, ExtSource = extSource, ExtLength = extLength,
         };
         if (data.Length > 0)
         {
@@ -376,7 +400,7 @@ public sealed class WebMWriter : IDisposable
         _scratch.Clear();
         _scratch.WriteHeader(MatroskaIds.Cluster, _cluster.Length);
         Emit(_scratch.Span);
-        Emit(_cluster.Span);
+        Emit(_cluster);
         foreach (var c in _clusterCues) _cues.Add(c with { ClusterPos = clusterPos });
         _clusterCues.Clear();
         _clusterOpen = false;
@@ -395,12 +419,13 @@ public sealed class WebMWriter : IDisposable
             int blockPos = _cluster.Length;
             bool durationDiffers = p.Duration > 0 && (t.DefaultMs < 0 || p.Duration != t.DefaultMs);
             bool group = p.AddLength > 0 || p.Discard != 0 || (t.DefaultMs >= 0 && durationDiffers);
-            int blockData = 1 + 2 + 1 + p.Length;   // track number VINT (1 byte for 1..126), timestamp, flags, payload
+            int blockData = checked(1 + 2 + 1 + p.Length + p.ExtLength);   // track number VINT (1 byte for 1..126), timestamp, flags, payload
             if (!group)
             {
                 _cluster.WriteHeader(MatroskaIds.SimpleBlock, blockData);
                 WriteBlockHead(t.Number, (short)rel, p.Key ? (byte)0x80 : (byte)0x00);
                 _cluster.WriteBytes(p.Data.AsSpan(0, p.Length));
+                _cluster.WriteHole(p.ExtSource, p.ExtLength);
             }
             else
             {
@@ -412,6 +437,7 @@ public sealed class WebMWriter : IDisposable
                 g.WriteByte((byte)rel);
                 g.WriteByte(0x00);
                 g.WriteBytes(p.Data.AsSpan(0, p.Length));
+                g.WriteHole(p.ExtSource, p.ExtLength);
                 if (p.AddLength > 0)
                 {
                     int moreLen = EbmlBuffer.ElementLength(MatroskaIds.BlockAddId, 1) + EbmlBuffer.ElementLength(MatroskaIds.BlockAdditional, p.AddLength);
@@ -460,6 +486,15 @@ public sealed class WebMWriter : IDisposable
     {
         _stream.Write(bytes);
         _segPos += bytes.Length;
+    }
+
+    /// <summary>A buffer that may hold payloads by reference: its bytes, and each reference passed to the sink.</summary>
+    private void Emit(EbmlBuffer buffer)
+    {
+        if (!buffer.HasHoles) { Emit(buffer.Span); return; }
+        var sink = (IExternalPayloadSink)_stream;
+        buffer.Pieces(b => _stream.Write(b.Span), sink.WriteExternal);
+        _segPos += buffer.Length;
     }
 
     private void WriteHeader()

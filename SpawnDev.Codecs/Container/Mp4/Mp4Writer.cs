@@ -13,9 +13,13 @@
 // chunk. btrt: buffer 0, max = avg = floor(bits * timescale / media duration). Opus: timescale 48000, the pre-skip as
 // negative decode times and the edit list's media time; roll distance -(80 ms / packet duration), the first packets
 // that cannot pre-roll in sample group 0.
+// Payloads by reference (internal, WriteFrameExternal): a packet's payload may be a host prefix plus bytes that stay in an
+// accelerator buffer; the output must then be a seekable IExternalPayloadSink (DeviceFileLayout), and the file is
+// identical to the one the same bytes written as a span give.
 
 using System.Buffers.Binary;
 using System.Text;
+using SpawnDev.Codecs.Container;
 
 namespace SpawnDev.Codecs.Container.Mp4;
 
@@ -83,7 +87,7 @@ public sealed class Mp4Writer : IDisposable
         public int Width => Video?.Width ?? Vp9!.Width;
         public int Height => Video?.Height ?? Vp9!.Height;
         public int Timescale;
-        public readonly Queue<(byte[] Data, long Dts, long Duration, bool Key)> Pending = new();
+        public readonly Queue<(byte[] Data, long ExtSource, int ExtLength, long Dts, long Duration, bool Key)> Pending = new();
         public readonly List<int> Sizes = new();
         public readonly List<long> Durations = new();
         public readonly List<int> Sync = new();          // 1-based sample numbers of sync samples
@@ -190,7 +194,25 @@ public sealed class Mp4Writer : IDisposable
         if (track < 1 || track > _tracks.Count) throw new ArgumentOutOfRangeException(nameof(track));
         if (duration < 0) throw new ArgumentOutOfRangeException(nameof(duration));
         if (!_started) Start();
-        _tracks[track - 1].Pending.Enqueue((data.ToArray(), dts, duration, key));
+        _tracks[track - 1].Pending.Enqueue((data.ToArray(), 0, 0, dts, duration, key));
+        while (_tracks.All(t => t.Pending.Count > 0)) Emit(Next());
+    }
+
+    /// <summary>
+    /// As <see cref="WriteFrame"/> for a payload of <paramref name="prefix"/> followed by <paramref name="externalLength"/>
+    /// bytes held by reference at <paramref name="externalSource"/> (the output must be a seekable
+    /// <see cref="IExternalPayloadSink"/>: media data goes straight to it).
+    /// </summary>
+    internal void WriteFrameExternal(int track, ReadOnlySpan<byte> prefix, long externalSource, int externalLength, long dts, long duration, bool key)
+    {
+        if (_finished) throw new InvalidOperationException("Finish was called.");
+        if (track < 1 || track > _tracks.Count) throw new ArgumentOutOfRangeException(nameof(track));
+        if (duration < 0) throw new ArgumentOutOfRangeException(nameof(duration));
+        ArgumentOutOfRangeException.ThrowIfNegative(externalLength);
+        if (externalLength > 0 && (_mdatBuffer != null || _out is not IExternalPayloadSink))
+            throw new InvalidOperationException("A payload held by reference needs a seekable output that takes one (IExternalPayloadSink).");
+        if (!_started) Start();
+        _tracks[track - 1].Pending.Enqueue((prefix.ToArray(), externalSource, externalLength, dts, duration, key));
         while (_tracks.All(t => t.Pending.Count > 0)) Emit(Next());
     }
 
@@ -244,12 +266,14 @@ public sealed class Mp4Writer : IDisposable
         }
         t.ChunkSamples[^1]++;
         if (t.FirstDts == long.MinValue) t.FirstDts = p.Dts;
-        t.Sizes.Add(p.Data.Length);
+        int size = checked(p.Data.Length + p.ExtLength);
+        t.Sizes.Add(size);
         t.Durations.Add(p.Duration);
-        t.Bytes += p.Data.Length;
+        t.Bytes += size;
         if (p.Key) t.Sync.Add(t.Sizes.Count); else t.AllSync = false;
         if (_mdatBuffer != null) _mdatBuffer.Write(p.Data); else _out.Write(p.Data);
-        _mdatLength += p.Data.Length;
+        if (p.ExtLength > 0) ((IExternalPayloadSink)_out).WriteExternal(p.ExtSource, p.ExtLength);
+        _mdatLength += size;
     }
 
     /// <summary>Write every queued packet, the mdat size and the moov.</summary>

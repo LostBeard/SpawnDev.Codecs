@@ -126,6 +126,56 @@ public static class Av1Isobmff
         return new Av1LevelSignal(bestConfig.SeqLevelIdx0, bestConfig.SeqTier0);
     }
 
+    /// <summary>
+    /// The head of a temporal unit from its first bytes (<paramref name="head"/>; the unit is <paramref name="unitLength"/>
+    /// bytes): the temporal delimiters and the sequence header OBU before its first other OBU are taken off, and
+    /// <paramref name="bodyStart"/> is where the rest begins. <paramref name="sequenceHeader"/> is that sequence header
+    /// OBU (empty when there is none). The sample of the unit (<see cref="ToSample"/>) is then the sequence header
+    /// followed by the body, for a unit with no temporal delimiter after its first other OBU (a temporal unit's
+    /// delimiter is its first OBU). For a unit whose picture data stays on an accelerator: only the head is read.
+    /// </summary>
+    /// <returns>False when <paramref name="head"/> ends before the head does: read more of the unit.</returns>
+    internal static bool SplitHead(ReadOnlySpan<byte> head, int unitLength, out int bodyStart, out byte[] sequenceHeader)
+    {
+        sequenceHeader = Array.Empty<byte>();
+        bodyStart = 0;
+        int pos = 0;
+        while (pos < unitLength)
+        {
+            int start = pos;
+            if (pos >= head.Length) return false;
+            byte h = head[pos++];
+            int type = (h >> 3) & 15;
+            bool ext = (h & 4) != 0, hasSize = (h & 2) != 0;
+            if (type != TemporalDelimiter && (type != SequenceHeader || sequenceHeader.Length > 0)) { bodyStart = start; return true; }
+            if (ext) pos++;
+            long size;
+            if (hasSize)
+            {
+                size = 0;
+                for (int i = 0; ; i++)
+                {
+                    if (pos >= unitLength || i == 8) throw new InvalidDataException("AV1: truncated OBU size.");
+                    if (pos >= head.Length) return false;
+                    byte b = head[pos++];
+                    size |= (long)(b & 0x7F) << (7 * i);
+                    if ((b & 0x80) == 0) break;
+                }
+            }
+            else if (type == SequenceHeader) throw new NotSupportedException("AV1: a sequence header OBU without obu_size (Annex B / low overhead without sizes).");
+            else size = unitLength - pos;
+            if (size > unitLength - pos) throw new InvalidDataException("AV1: OBU size past the end.");
+            pos += (int)size;
+            if (type == SequenceHeader)
+            {
+                if (pos > head.Length) return false;
+                sequenceHeader = head[start..pos].ToArray();
+            }
+        }
+        bodyStart = unitLength;
+        return true;
+    }
+
     /// <summary>The ISOBMFF sample of a temporal unit: its OBUs without the temporal delimiters.</summary>
     public static byte[] ToSample(ReadOnlySpan<byte> temporalUnit)
     {

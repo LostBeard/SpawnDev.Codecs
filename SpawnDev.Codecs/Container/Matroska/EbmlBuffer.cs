@@ -1,6 +1,8 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
 // Growable byte buffer with EBML (RFC 8794) element writers, used by WebMWriter to build headers, clusters and cues.
+// A cluster may hold payloads by reference (WriteHole: a payload that stays in an accelerator buffer, see
+// DeviceFileLayout): a hole counts in Length but has no bytes here; Pieces walks the bytes and the holes in order.
 //
 // Encoding rules (RFC 8794):
 // - Element IDs are written as their full big-endian byte form (the VINT_MARKER is part of the ID value).
@@ -17,14 +19,44 @@ namespace SpawnDev.Codecs.Container.Matroska;
 internal sealed class EbmlBuffer
 {
     private byte[] _data;
-    private int _length;
+    private int _length;                                  // bytes held (holes excluded)
+    private List<(int At, long Source, int Length)>? _holes;   // At: offset in the bytes held
+    private int _holeBytes;
 
     public EbmlBuffer(int capacity = 256) => _data = new byte[Math.Max(16, capacity)];
 
-    public int Length => _length;
-    public ReadOnlySpan<byte> Span => _data.AsSpan(0, _length);
-    public Span<byte> WritableSpan => _data.AsSpan(0, _length);
-    public void Clear() => _length = 0;
+    /// <summary>The element bytes written, payloads held by reference included.</summary>
+    public int Length => checked(_length + _holeBytes);
+    public bool HasHoles => _holeBytes > 0;
+    /// <summary>The bytes (a buffer with holes has no contiguous form: see <see cref="Pieces"/>).</summary>
+    public ReadOnlySpan<byte> Span => HasHoles ? throw new InvalidOperationException("The buffer holds payloads by reference.") : _data.AsSpan(0, _length);
+    public Span<byte> WritableSpan => HasHoles ? throw new InvalidOperationException("The buffer holds payloads by reference.") : _data.AsSpan(0, _length);
+    public void Clear() { _length = 0; _holes?.Clear(); _holeBytes = 0; }
+
+    /// <summary>Append <paramref name="length"/> payload bytes held by reference at <paramref name="source"/>.</summary>
+    public void WriteHole(long source, int length)
+    {
+        if (length <= 0) return;
+        (_holes ??= new()).Add((_length, source, length));
+        _holeBytes = checked(_holeBytes + length);
+    }
+
+    /// <summary>
+    /// The content in order: <paramref name="bytes"/> for each run of bytes held, <paramref name="hole"/> for each
+    /// payload held by reference.
+    /// </summary>
+    public void Pieces(Action<ReadOnlyMemory<byte>> bytes, Action<long, int> hole)
+    {
+        int at = 0;
+        if (_holes != null)
+            foreach (var h in _holes)
+            {
+                if (h.At > at) bytes(_data.AsMemory(at, h.At - at));
+                hole(h.Source, h.Length);
+                at = h.At;
+            }
+        if (_length > at) bytes(_data.AsMemory(at, _length - at));
+    }
 
     private Span<byte> Grow(int count)
     {
@@ -165,7 +197,8 @@ internal sealed class EbmlBuffer
     public void WriteMaster(uint id, EbmlBuffer body, int sizeWidth = 0)
     {
         WriteHeader(id, body.Length, sizeWidth);
-        WriteBytes(body.Span);
+        if (!body.HasHoles) WriteBytes(body.Span);
+        else body.Pieces(b => WriteBytes(b.Span), WriteHole);
     }
 
     /// <summary>
