@@ -24,6 +24,7 @@
 // has one macroblock per diagonal. The statistics (RecordStats halves saturated counters: order-dependent) and the token
 // stream are the window pass's (WindowKernel), in raster order: the same bytes as the serial walk.
 
+using SpawnDev.ILGPU;
 using ILGPU;
 using ILGPU.Runtime;
 using M = SpawnDev.Codecs.Images.WebP.Lossy.WebPLossyEncMeta;
@@ -99,7 +100,7 @@ internal static partial class WebPLossyEncodeRowKernel
     /// items shared out over the lanes (barriers between the steps that read each other's results).
     /// </summary>
     public static void PrepareStage(
-        ArrayView<byte> yuv, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state,
+        ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)
     {
         // an early return before barriers must be uniform for WGSL: the group-wide OR of the flag is
@@ -181,7 +182,7 @@ internal static partial class WebPLossyEncodeRowKernel
 
     /// <summary>Stage 2: PickBestIntra16, explicitly grouped: one group of <see cref="I16Lanes"/> lanes (a lane per mode).</summary>
     public static void Intra16Stage(
-        ArrayView<byte> yuv, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state,
+        ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x, SpecializedValue<int> trellis)
     {
         // explicitly grouped: one group of I16Lanes lanes (a lane per mode); the error check before the barrier in
@@ -209,7 +210,7 @@ internal static partial class WebPLossyEncodeRowKernel
 
     /// <summary>Stage 3: PickBestIntra4, explicitly grouped: one group of <see cref="I4Lanes"/> lanes (a lane per mode).</summary>
     public static void Intra4Stage(
-        ArrayView<byte> yuv, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state,
+        ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x, SpecializedValue<int> trellis)
     {
         // an early return before the barriers in PickBestIntra4 must be uniform for WGSL's validator: a value read from
@@ -237,7 +238,7 @@ internal static partial class WebPLossyEncodeRowKernel
 
     /// <summary>Stage 4: PickBestUV, explicitly grouped: one group of <see cref="UVLanes"/> lanes (a lane per mode).</summary>
     public static void UVStage(
-        ArrayView<byte> yuv, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state,
+        ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)
     {
         // the error check before the barrier in PickBestUV is made uniform with a group-wide OR (WGSL)
@@ -263,7 +264,7 @@ internal static partial class WebPLossyEncodeRowKernel
 
     /// <summary>Stage 5: skip flag, RecordTokens, the partition-0 size, VP8IteratorSaveBoundary.</summary>
     public static void RecordStage(
-        Index1D g, ArrayView<byte> yuv, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state,
+        Index1D g, ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)
     {
         if (meta[M.Error] != 0) return;

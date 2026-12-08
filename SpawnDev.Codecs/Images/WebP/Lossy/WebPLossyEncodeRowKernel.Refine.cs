@@ -13,6 +13,7 @@
 //     nothing stores new errors (only PickBestUV does), so the state is the initial one throughout - as in libwebp.
 //   - no MaxEdge update (only PickBestIntra16 records the blockiness).
 
+using SpawnDev.ILGPU;
 using ILGPU;
 using ILGPU.Runtime;
 using M = SpawnDev.Codecs.Images.WebP.Lossy.WebPLossyEncMeta;
@@ -27,7 +28,7 @@ internal static partial class WebPLossyEncodeRowKernel
     /// Intra4 and UV stages for methods 0..2.
     /// </summary>
     public static void RefineStage(
-        Index1D g, ArrayView<byte> yuv, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state,
+        Index1D g, ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)
     {
         if (meta[M.Error] != 0) return;
@@ -209,7 +210,7 @@ internal static partial class WebPLossyEncodeRowKernel
     /// per macroblock of the diagonal, between the UV stage and RecordStage.
     /// </summary>
     public static void SimpleQuantizeStage(
-        Index1D g, ArrayView<byte> yuv, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state,
+        Index1D g, ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)
     {
         if (meta[M.Error] != 0) return;

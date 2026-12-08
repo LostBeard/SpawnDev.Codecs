@@ -2,6 +2,19 @@
 
 ## 1.1.7 (unreleased)
 
+### Lossy WebP in the browser: a warm frame 17% faster (2026-12-08, report from Lore: 0.5-0.9 s a frame on an RTX 2060)
+- Measured first (`WebPLossyEncoderGpu_WarmFrame_LaunchCost`, RTX 4070, 512x352 method 4): a warm frame is 1,362 small
+  dispatches; in Chrome it is GPU-bound (host loop 34 ms, GPU drain 127 ms) with a per-dispatch GPU floor of ~3 us, and
+  each RD stage ran 3-6x slower than on CUDA. Part of it: every byte the stages wrote went through a WGSL
+  array<atomic<u32>> (a load was an atomicLoad, a store two atomics).
+- The RD stages (Prepare, Intra16, Intra4, UV, Record, Refine, SimpleQuantize) mark their work view
+  `[ExclusiveWordWrites]` (SpawnDev.ILGPU 5.4.66): no two invocations write bytes of one 4-byte word, so on WebGPU it is a
+  plain array<u32>. For that, Prepare's import and the I16 / UV predictions write whole 4-pixel runs a lane, and the
+  intra-mode map's row stride is at least 16 (`PredsStride`: two macroblocks of one wavefront diagonal never share a word).
+- Chrome, warm 512x352 m4 frame 176 -> 147 ms (Intra16 34 -> 19, UV 24 -> 12, Intra4 76 -> 62 ms of GPU); a 25-frame
+  animation m4 461 -> 412, m0 318 -> 295 ms a frame. Byte-identical with libwebp: 772 of 772 on CUDA and WebGPU.
+- Requires SpawnDev.ILGPU 5.4.66 (local builds pin 5.4.66-local.6 until it is on nuget.org).
+
 ### MP3 encoder: first use in the browser 15 s -> 5 s (VBR), 15 s -> ~9 s (CBR); faster quantizer (2026-12-07, report from Lore)
 - Measured first (`Mp3EncoderGpu_Speech24kVbr0_LoadAndEncodeTimes`, RTX 4070): the encode itself was never slow on WebGPU
   (3 s of 24 kHz speech at V0: 0.09 s, CUDA 0.08 s; 60 s: 0.35 s, CUDA 0.48 s). The first use was: 14.5 s of kernel
