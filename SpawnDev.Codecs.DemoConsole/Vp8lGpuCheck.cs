@@ -26,6 +26,7 @@ public static class Vp8lGpuCheck
             "huffman" => Huffman(acc),
             "store" => Store(acc),
             "backrefs" => Backrefs(acc),
+            "entropy" => Entropy(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -451,5 +452,140 @@ public static class Vp8lGpuCheck
         Console.WriteLine($"crlog-exceptions [65536, {limit}): {sorted.Count(f => f.Kind == 's')} FastSLog2Slow, " +
             $"{sorted.Count(f => f.Kind == 'l')} FastLog2Slow, deltas {string.Join(",", sorted.Select(f => f.Delta).Distinct().OrderBy(d => d))} -> {outFile}");
         return 0;
+    }
+    /// <summary>The UCRT exception table (Images/WebP/Lossless/Data/ucrt_fastslog2_exceptions.txt, "s v delta" lines).</summary>
+    private static List<(uint V, long Delta)> LoadCrtExceptions()
+    {
+        string? dir = AppContext.BaseDirectory;
+        while (dir != null && !File.Exists(Path.Combine(dir, "SpawnDev.Codecs", "Images", "WebP", "Lossless", "Data", "ucrt_fastslog2_exceptions.txt")))
+            dir = Path.GetDirectoryName(dir);
+        if (dir == null) throw new FileNotFoundException("ucrt_fastslog2_exceptions.txt");
+        return File.ReadAllLines(Path.Combine(dir, "SpawnDev.Codecs", "Images", "WebP", "Lossless", "Data", "ucrt_fastslog2_exceptions.txt"))
+            .Select(l => l.Split(' ')).Where(f => f[0] == "s").Select(f => (uint.Parse(f[1]), long.Parse(f[2]))).ToList();
+    }
+
+    private static int Entropy(Accelerator acc)
+    {
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var refsType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lBackwardRefsEnc", true)!;
+        var lz77 = refsType.GetMethod("BackwardReferencesLz77", bf)!;
+        var rle = refsType.GetMethod("BackwardReferencesRle", bf)!;
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var dTables = acc.Allocate1D(tables);
+        var storeK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, int>(Vp8lEntropyGpu.StoreRefsKernel);
+        var estK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel);
+        int ok = 0, total = 0;
+
+        // 1. histograms of real references (the pictures of the backrefs stage, LZ77 and RLE, palette code bits 0 / 4 / 10)
+        foreach (var (name, w, h, argb) in RefsPictures())
+        {
+            var hc = new Vp8lHashChain(w * h);
+            Vp8lBackwardRefsEnc.HashChainFill(hc, 40, argb, w, h, false);
+            foreach (string kind in new[] { "lz77", "rle" })
+                foreach (int pcb in new[] { 0, 4, 10 })
+                {
+                    total++;
+                    var refs = new Vp8lBackwardRefs();
+                    if (kind == "lz77") lz77.Invoke(null, new object?[] { w, h, argb, 0, hc, refs });
+                    else rle.Invoke(null, new object?[] { w, h, argb, 0, refs });
+                    if (pcb > 0)   // a few cache indices, as a cached stream has
+                        for (int r = 0; r < refs.Count; r += 7)
+                            if (refs.Data[r].Mode == PixOrCopy.kLiteral) refs.Data[r] = PixOrCopy.CreateCacheIdx(r % (1 << pcb));
+                    var hist = new Vp8lHistogram(pcb);
+                    Vp8lHistogramEnc.HistogramCreate(hist, refs, pcb);
+                    ulong expect = Vp8lHistogramEnc.HistogramEstimateBits(hist);
+                    var refInts = new int[3 * Math.Max(1, refs.Count)];
+                    for (int r = 0; r < refs.Count; r++)
+                    {
+                        refInts[3 * r] = refs.Data[r].Mode; refInts[3 * r + 1] = refs.Data[r].Len; refInts[3 * r + 2] = (int)refs.Data[r].ArgbOrDistance;
+                    }
+                    var buf = new int[Vp8lEntropyGpu.HistoInts];
+                    buf[Vp8lEntropyGpu.HPaletteCodeBits] = pcb;
+                    using var dRefs = acc.Allocate1D(refInts);
+                    using var dBuf = acc.Allocate1D(buf);
+                    using var dOut = acc.Allocate1D<long>(1);
+                    storeK(Math.Max(1, refs.Count), dRefs.View, refs.Count, dBuf.View, 0);
+                    estK(1, dTables.View, dBuf.View, dOut.View);
+                    acc.Synchronize();
+                    var gotBuf = dBuf.GetAsArray1D();
+                    string? diff = CompareHisto(gotBuf, 0, hist);
+                    ulong got = (ulong)dOut.GetAsArray1D()[0];
+                    if (diff == null && got != expect) diff = $"estimate {got} vs {expect}";
+                    if (diff == null) ok++;
+                    else Console.WriteLine($"{name} {kind} cache bits {pcb}: {diff}");
+                }
+        }
+
+        // 2. synthetic populations reaching every log regime: < 256, the integer approximation below 65536, the double
+        // path above, and the CRT exceptions (as single counts and as sums)
+        var rnd = new Random(1208);
+        var exc = LoadCrtExceptions();
+        var special = new List<uint> { 255, 256, 4095, 4096, 65535, 65536, 650066, 650065, 1493940, 99999999 };
+        special.AddRange(exc.Take(20).Select(e => e.V));
+        special.AddRange(Enumerable.Range(0, 20).Select(_ => exc[rnd.Next(exc.Count)].V));
+        var synth = new List<Vp8lHistogram>();
+        foreach (uint v in special)
+        {
+            var hs = new Vp8lHistogram(0);
+            hs.Literal[rnd.Next(280)] = v;                       // one big symbol (sum = v)
+            hs.Red[3] = v; hs.Red[200] = 1;                      // two
+            for (int i = 0; i < 9; i++) hs.Blue[rnd.Next(256)] += v / 9;
+            hs.Alpha[255] = v / 2; hs.Alpha[0] = v - v / 2;      // a sum exactly v
+            hs.Distance[rnd.Next(40)] = 1 + v / 3;
+            synth.Add(hs);
+        }
+        for (int k = 0; k < 40; k++)
+        {
+            var hs = new Vp8lHistogram(0);
+            foreach (var arr in new[] { hs.Literal, hs.Red, hs.Blue, hs.Alpha, hs.Distance })
+                for (int i = 0; i < Math.Min(arr.Length, 280); i++)
+                    arr[i] = rnd.Next(3) == 0 ? 0 : (uint)rnd.Next(1 << rnd.Next(1, 22));
+            synth.Add(hs);
+        }
+        var sbuf = new int[synth.Count * Vp8lEntropyGpu.HistoInts];
+        for (int k = 0; k < synth.Count; k++) WriteHisto(sbuf, k * Vp8lEntropyGpu.HistoInts, synth[k]);
+        using (var dS = acc.Allocate1D(sbuf))
+        using (var dO = acc.Allocate1D<long>(synth.Count))
+        {
+            estK(synth.Count, dTables.View, dS.View, dO.View);
+            acc.Synchronize();
+            var got = dO.GetAsArray1D();
+            for (int k = 0; k < synth.Count; k++)
+            {
+                total++;
+                ulong expect = Vp8lHistogramEnc.HistogramEstimateBits(synth[k]);
+                if ((ulong)got[k] == expect) ok++;
+                else Console.WriteLine($"synthetic {k}: estimate {(ulong)got[k]} vs {expect} (diff {(long)((ulong)got[k] - expect)})");
+            }
+        }
+        Console.WriteLine($"entropy: {ok} of {total} identical (histograms from refs + HistogramEstimateBits; synthetic populations incl. CRT exceptions)");
+        return ok == total ? 0 : 1;
+    }
+
+    private static void WriteHisto(int[] buf, int h, Vp8lHistogram hs)
+    {
+        buf[h + Vp8lEntropyGpu.HPaletteCodeBits] = hs.PaletteCodeBits;
+        for (int i = 0; i < hs.Literal.Length; i++) buf[h + Vp8lEntropyGpu.HLiteral + i] = (int)hs.Literal[i];
+        for (int i = 0; i < 256; i++)
+        {
+            buf[h + Vp8lEntropyGpu.HRed + i] = (int)hs.Red[i];
+            buf[h + Vp8lEntropyGpu.HBlue + i] = (int)hs.Blue[i];
+            buf[h + Vp8lEntropyGpu.HAlpha + i] = (int)hs.Alpha[i];
+        }
+        for (int i = 0; i < 40; i++) buf[h + Vp8lEntropyGpu.HDistance + i] = (int)hs.Distance[i];
+    }
+
+    private static string? CompareHisto(int[] buf, int h, Vp8lHistogram hs)
+    {
+        int n = Vp8lEntropyGpu.HistogramNumCodes(hs.PaletteCodeBits);
+        for (int i = 0; i < n; i++) if ((uint)buf[h + Vp8lEntropyGpu.HLiteral + i] != hs.Literal[i]) return $"literal[{i}] {buf[h + i]} vs {hs.Literal[i]}";
+        for (int i = 0; i < 256; i++)
+        {
+            if ((uint)buf[h + Vp8lEntropyGpu.HRed + i] != hs.Red[i]) return $"red[{i}]";
+            if ((uint)buf[h + Vp8lEntropyGpu.HBlue + i] != hs.Blue[i]) return $"blue[{i}]";
+            if ((uint)buf[h + Vp8lEntropyGpu.HAlpha + i] != hs.Alpha[i]) return $"alpha[{i}]";
+        }
+        for (int i = 0; i < 40; i++) if ((uint)buf[h + Vp8lEntropyGpu.HDistance + i] != hs.Distance[i]) return $"distance[{i}]";
+        return null;
     }
 }

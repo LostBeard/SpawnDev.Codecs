@@ -1,0 +1,284 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// libwebp 1.6.0's VP8L entropy on the accelerator (BSD, see NOTICE.md: src/dsp/lossless_enc.c VP8LFastLog2 / VP8LFastSLog2,
+// FastLog2Slow_C / FastSLog2Slow_C, VP8LBitsEntropyUnrefined, GetEntropyUnrefined_C, GetCombinedEntropyUnrefined_C,
+// ExtraCost_C; src/enc/histogram_enc.c BitsEntropyRefine, InitialHuffmanCost, FinalHuffmanCost, PopulationCost,
+// VP8LHistogramEstimateBits, VP8LHistogramStoreRefs), statement for statement as the CPU reference has them.
+//
+// The fixed-point log tables (kLog2Table, kSLog2Table, 256 entries each) and the Windows-CRT exceptions travel in one long
+// buffer (BuildTables): [0, 256) kLog2Table, [256, 512) kSLog2Table, then the exception count and the (v, delta) pairs in
+// v order. FastSLog2Slow for v >= 65536 is libwebp's double formula with Vp8lCrLog's correctly rounded log, then the
+// CRT's own integer where the table lists v (Plans/PLAN-Image-Codecs.md, "the entropy's doubles"). Doubles are IEEE on CUDA /
+// CPU; WebGPU / WebGL need F64EmulationMode.Ieee for the accelerator that runs these kernels.
+//
+// A histogram is HistoInts ints (VP8LHistogram): literal (256 + 24 + cache codes, room for 1024), red, blue, alpha (256 each),
+// distance (40), then palette_code_bits, trivial_symbol[5], bit_cost (2 ints), costs[5] (2 ints each), is_used[5], bin_id.
+
+using ILGPU;
+using ILGPU.Runtime;
+
+namespace SpawnDev.Codecs.Images.WebP.Lossless;
+
+/// <summary>libwebp's VP8L entropy estimate as accelerator code.</summary>
+public static class Vp8lEntropyGpu
+{
+    public const int Log2PrecisionBits = 23;
+    public const ulong Log2ReciprocalFixed = 12102203UL;
+    public const double Log2ReciprocalFixedDouble = 12102203.161561485379934310913085937500;
+    public const int LogLookupIdxMax = 256, ApproxLogWithCorrectionMax = 65536, ApproxLogMax = 4096;
+    public const int NumLiteralCodes = 256, NumLengthCodes = 24, NumDistanceCodes = 40, CodeLengthCodes = 19;
+    public const int NonTrivialSym = 0xffff;
+
+    // histogram layout (ints)
+    public const int HLiteral = 0, MaxLiteral = NumLiteralCodes + NumLengthCodes + 1024;
+    public const int HRed = HLiteral + MaxLiteral, HBlue = HRed + 256, HAlpha = HBlue + 256, HDistance = HAlpha + 256;
+    public const int HPaletteCodeBits = HDistance + NumDistanceCodes, HTrivial = HPaletteCodeBits + 1, HBitCost = HTrivial + 5,
+        HCosts = HBitCost + 2, HIsUsed = HCosts + 10, HBinId = HIsUsed + 5;
+    public const int HistoInts = HBinId + 1;
+
+    /// <summary>VP8LHistogramNumCodes.</summary>
+    public static int HistogramNumCodes(int paletteCodeBits) =>
+        NumLiteralCodes + NumLengthCodes + ((paletteCodeBits > 0) ? (1 << paletteCodeBits) : 0);
+
+    /// <summary>The table buffer: kLog2Table, kSLog2Table, the exception count, then (v, delta) pairs sorted by v.</summary>
+    public static long[] BuildTables(uint[] log2Table, ulong[] slog2Table, IReadOnlyList<(uint V, long Delta)> exceptions)
+    {
+        var t = new long[2 * LogLookupIdxMax + 1 + 2 * exceptions.Count];
+        for (int i = 0; i < LogLookupIdxMax; i++)
+        {
+            t[i] = log2Table[i];
+            t[LogLookupIdxMax + i] = (long)slog2Table[i];
+        }
+        t[2 * LogLookupIdxMax] = exceptions.Count;
+        for (int k = 0; k < exceptions.Count; k++)
+        {
+            t[2 * LogLookupIdxMax + 1 + 2 * k] = exceptions[k].V;
+            t[2 * LogLookupIdxMax + 2 + 2 * k] = exceptions[k].Delta;
+        }
+        return t;
+    }
+
+    // ------------------------------------------------------------------ logs
+
+    private static int BitsLog2Floor(uint n) => 31 - System.Numerics.BitOperations.LeadingZeroCount(n);
+
+    /// <summary>DivRound for the signed 64-bit values libwebp rounds.</summary>
+    public static long DivRound(long a, long b) => ((a < 0) == (b < 0)) ? ((a + b / 2) / b) : ((a - b / 2) / b);
+
+    /// <summary>VP8LFastLog2.</summary>
+    public static uint FastLog2(ArrayView<long> tables, uint v)
+    {
+        if (v < LogLookupIdxMax) return (uint)tables[(int)v];
+        if (v < ApproxLogWithCorrectionMax)
+        {
+            uint origV = v;
+            int logCnt = BitsLog2Floor(v) - 7;
+            uint y = 1u << logCnt;
+            v >>= logCnt;
+            uint log2 = (uint)tables[(int)v] + ((uint)logCnt << Log2PrecisionBits);
+            if (origV >= ApproxLogMax)
+            {
+                ulong correction = Log2ReciprocalFixed * (origV & (y - 1));
+                log2 += (uint)DivRound((long)correction, origV);
+            }
+            return log2;
+        }
+        // (uint32_t)(LOG_2_RECIPROCAL_FIXED_DOUBLE * log((double)v) + .5): the CRT's log never changes this integer
+        // in [65536, 2^29) (vp8l-gpu-check crlog-exceptions), so the correctly rounded one gives libwebp's value
+        return (uint)(Log2ReciprocalFixedDouble * Vp8lCrLog.Log(v) + .5);
+    }
+
+    /// <summary>VP8LFastSLog2.</summary>
+    public static ulong FastSLog2(ArrayView<long> tables, uint v)
+    {
+        if (v < LogLookupIdxMax) return (ulong)tables[LogLookupIdxMax + (int)v];
+        if (v < ApproxLogWithCorrectionMax)
+        {
+            ulong origV = v;
+            int logCnt = BitsLog2Floor(v) - 7;
+            uint y = 1u << logCnt;
+            v >>= logCnt;
+            ulong correction = Log2ReciprocalFixed * (origV & (y - 1));
+            return origV * ((ulong)tables[(int)v] + ((ulong)logCnt << Log2PrecisionBits)) + correction;
+        }
+        ulong r = (ulong)(Log2ReciprocalFixedDouble * v * Vp8lCrLog.Log(v) + .5);
+        return (ulong)((long)r + CrtException(tables, v));
+    }
+
+    /// <summary>The CRT's integer minus the correctly rounded one at v (0 unless the table lists v): a binary search.</summary>
+    private static long CrtException(ArrayView<long> tables, uint v)
+    {
+        int b = 2 * LogLookupIdxMax;
+        int lo = 0, hi = (int)tables[b] - 1;
+        while (lo <= hi)
+        {
+            int mid = (lo + hi) >> 1;
+            long mv = tables[b + 1 + 2 * mid];
+            if (mv == v) return tables[b + 2 + 2 * mid];
+            if (mv < v) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        return 0;
+    }
+
+    // ------------------------------------------------------------------ entropy of a population
+
+    /// <summary>BitsEntropyRefine (the VP8LBitEntropy fields as values).</summary>
+    public static ulong BitsEntropyRefine(ulong entropy, uint sum, int nonzeros, uint maxVal)
+    {
+        ulong mix;
+        if (nonzeros < 5)
+        {
+            if (nonzeros <= 1) return 0;
+            // two symbols: they will be 0 and 1 in a Huffman code; let's mix in a bit of entropy to favor good clustering
+            // when distributions of these are combined
+            if (nonzeros == 2)
+            {
+                return (ulong)DivRound((long)(99 * ((ulong)sum << Log2PrecisionBits) + entropy), 100);
+            }
+            // no matter what the entropy says, we cannot be better than min_limit with Huffman coding
+            mix = nonzeros == 3 ? 950UL : 700UL;
+        }
+        else
+        {
+            mix = 627;
+        }
+        ulong minLimit = (ulong)(uint)(2 * sum - maxVal) << Log2PrecisionBits;
+        minLimit = (ulong)DivRound((long)(mix * minLimit + (1000 - mix) * entropy), 1000);
+        return (entropy < minLimit) ? minLimit : entropy;
+    }
+
+    /// <summary>InitialHuffmanCost.</summary>
+    private static ulong InitialHuffmanCost()
+    {
+        const ulong kHuffmanCodeOfHuffmanCodeSize = CodeLengthCodes * 3;
+        return (kHuffmanCodeOfHuffmanCodeSize << Log2PrecisionBits) - (ulong)DivRound(91L << Log2PrecisionBits, 10);
+    }
+
+    /// <summary>FinalHuffmanCost (the VP8LStreaks fields as values).</summary>
+    public static ulong FinalHuffmanCost(int counts0, int counts1, int streaks00, int streaks01, int streaks10, int streaks11)
+    {
+        ulong retval = InitialHuffmanCost();
+        uint retvalExtra = (uint)(counts0 * 1600 + 240 * streaks01);
+        retvalExtra += (uint)(counts1 * 2640 + 720 * streaks11);
+        retvalExtra += (uint)(1840 * streaks00);
+        retvalExtra += (uint)(3360 * streaks10);
+        return retval + ((ulong)retvalExtra << (Log2PrecisionBits - 10));
+    }
+
+    /// <summary>
+    /// GetEntropyUnrefined_C (y &lt; 0) or GetCombinedEntropyUnrefined_C (the population is x[i] + y[i]) over one buffer,
+    /// then BitsEntropyRefine + FinalHuffmanCost: libwebp's PopulationCost / GetCombinedEntropy value. Also returns the
+    /// nonzero count and the last nonzero code (trivial_symbol) and whether a nonzero streak exists (is_used).
+    /// </summary>
+    public static ulong PopulationCost(ArrayView<long> tables, ArrayView<int> buf, int x, int y, int length,
+        out int nonzeros, out int nonzeroCode, out bool isUsed)
+    {
+        ulong entropy = 0;
+        uint sum = 0;
+        nonzeros = 0;
+        uint maxVal = 0;
+        nonzeroCode = NonTrivialSym;
+        int counts0 = 0, counts1 = 0, s00 = 0, s01 = 0, s10 = 0, s11 = 0;
+        int iPrev = 0;
+        uint prev = (uint)buf[x] + (y >= 0 ? (uint)buf[y] : 0u);
+        int i;
+        for (i = 1; i <= length; ++i)
+        {
+            uint val = i < length ? (uint)buf[x + i] + (y >= 0 ? (uint)buf[y + i] : 0u) : 0u;
+            if (i < length && val == prev) continue;
+            // GetEntropyUnrefinedHelper(val, i, &prev, &i_prev, ...)
+            int streak = i - iPrev;
+            if (prev != 0)
+            {
+                sum += prev * (uint)streak;
+                nonzeros += streak;
+                nonzeroCode = iPrev;
+                entropy += FastSLog2(tables, prev) * (ulong)(long)streak;
+                if (maxVal < prev) maxVal = prev;
+            }
+            int big = (streak > 3) ? 1 : 0;
+            if (prev != 0)
+            {
+                counts1 += big;
+                if (big != 0) s11 += streak; else s10 += streak;
+            }
+            else
+            {
+                counts0 += big;
+                if (big != 0) s01 += streak; else s00 += streak;
+            }
+            prev = val;
+            iPrev = i;
+        }
+        entropy = FastSLog2(tables, sum) - entropy;
+        isUsed = s10 != 0 || s11 != 0;
+        return BitsEntropyRefine(entropy, sum, nonzeros, maxVal) + FinalHuffmanCost(counts0, counts1, s00, s01, s10, s11);
+    }
+
+    /// <summary>ExtraCost_C.</summary>
+    public static uint ExtraCost(ArrayView<int> buf, int off, int length)
+    {
+        uint cost = (uint)buf[off + 4] + (uint)buf[off + 5];
+        for (int i = 2; i < length / 2 - 1; ++i)
+            cost += (uint)i * ((uint)buf[off + 2 * i + 2] + (uint)buf[off + 2 * i + 3]);
+        return cost;
+    }
+
+    /// <summary>GetPopulationInfo: population k (literal, red, blue, alpha, distance) of the histogram at h.</summary>
+    public static void PopulationOf(ArrayView<int> buf, int h, int k, out int off, out int length)
+    {
+        off = h + (k == 0 ? HLiteral : k == 1 ? HRed : k == 2 ? HBlue : k == 3 ? HAlpha : HDistance);
+        length = k == 0 ? HistogramNumCodes(buf[h + HPaletteCodeBits]) : k == 4 ? NumDistanceCodes : NumLiteralCodes;
+    }
+
+    /// <summary>VP8LHistogramEstimateBits of the histogram at h.</summary>
+    public static ulong HistogramEstimateBits(ArrayView<long> tables, ArrayView<int> buf, int h)
+    {
+        ulong cost = 0;
+        // the five populations through ONE PopulationCost site (in WGSL every call site is a copy of the callee)
+        for (int k = 0; k < 5; k++)
+        {
+            PopulationOf(buf, h, k, out int off, out int length);
+            cost += PopulationCost(tables, buf, off, -1, length, out _, out _, out _);
+        }
+        cost += (ulong)(ExtraCost(buf, h + HLiteral + NumLiteralCodes, NumLengthCodes) +
+                        ExtraCost(buf, h + HDistance, NumDistanceCodes)) << Log2PrecisionBits;
+        return cost;
+    }
+
+    // ------------------------------------------------------------------ kernels
+
+    /// <summary>
+    /// VP8LHistogramStoreRefs without a distance modifier, one thread a reference (counting is order-free: atomics): refs of
+    /// 3 ints (mode, length, argb / distance / cache index). The histogram must be cleared first.
+    /// </summary>
+    public static void StoreRefsKernel(Index1D r, ArrayView<int> refs, int refCount, ArrayView<int> buf, int h)
+    {
+        if (r >= refCount) return;
+        int mode = refs[3 * r], len = refs[3 * r + 1];
+        uint v = (uint)refs[3 * r + 2];
+        if (mode == 0)
+        {
+            Atomic.Add(ref buf[h + HAlpha + (int)((v >> 24) & 0xff)], 1);
+            Atomic.Add(ref buf[h + HRed + (int)((v >> 16) & 0xff)], 1);
+            Atomic.Add(ref buf[h + HLiteral + (int)((v >> 8) & 0xff)], 1);
+            Atomic.Add(ref buf[h + HBlue + (int)(v & 0xff)], 1);
+        }
+        else if (mode == 1)
+        {
+            Atomic.Add(ref buf[h + HLiteral + NumLiteralCodes + NumLengthCodes + (int)v], 1);
+        }
+        else
+        {
+            Vp8lStoreGpu.PrefixEncode(len, out int code, out _, out _);
+            Atomic.Add(ref buf[h + HLiteral + NumLiteralCodes + code], 1);
+            Vp8lStoreGpu.PrefixEncode((int)v, out code, out _, out _);
+            Atomic.Add(ref buf[h + HDistance + code], 1);
+        }
+    }
+
+    /// <summary>VP8LHistogramEstimateBits of histogram i (at i * HistoInts) into out[i] (one thread a histogram).</summary>
+    public static void EstimateBitsKernel(Index1D i, ArrayView<long> tables, ArrayView<int> buf, ArrayView<long> outBits) =>
+        outBits[i] = (long)HistogramEstimateBits(tables, buf, i * HistoInts);
+}
