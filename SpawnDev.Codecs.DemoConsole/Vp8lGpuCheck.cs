@@ -37,6 +37,8 @@ public static class Vp8lGpuCheck
             "crosscolor" => CrossColor(acc),
             "nearlossless" => NearLosslessPre(acc),
             "alpha" => AlphaPre(acc),
+            "encode-fixtures" => EncodeFixtures(acc, args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? int.Parse(args[4]) : -1),
+            "encode" => Encode(acc, args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? args[4] : null),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -1356,6 +1358,127 @@ public static class Vp8lGpuCheck
             }
         }
         Console.WriteLine($"alpha: {ok} of {total} identical (QuantizeLevels, ALPH filters + green dispatch)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>
+    /// `encode [name filter|-] [configs|-]`: the composition harness (Vp8lGpuEncodeHarness) against the reference's
+    /// VP8LEncodeStream on the stage pictures (+ transparent variants) over methods, qualities, near-lossless and exact.
+    /// `encode-fixtures [name filter|-] [method|-]`: the harness with the VP8L header + RIFF wrapper against libwebp 1.6.0's
+    /// files (TestData/WebPLosslessLibwebp).
+    /// </summary>
+    private static int Encode(Accelerator acc, string? filter, string? configFilter)
+    {
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var h = new Vp8lGpuEncodeHarness(acc, tables);
+        var pics = RefsPictures();
+        var rnd = new Random(1208);
+        foreach (var (name, w, hh, argb) in pics.Where(p => p.Name.StartsWith("photo")).ToList())
+        {
+            var t = (uint[])argb.Clone();
+            for (int y = 0; y < hh; y++) for (int x = 0; x < w; x++)
+            {
+                int i = y * w + x;
+                if ((x / 9 + y / 7) % 3 == 0) t[i] = 0;                                                   // transparent (replaced)
+                else if ((x + y) % 5 == 0) t[i] = (t[i] & 0x00ffffffu) | ((uint)rnd.Next(1, 255) << 24);  // soft alpha
+            }
+            pics.Add((name + "_trans", w, hh, t));
+        }
+        var configs = new List<(string Name, float Q, int M, int Nl, bool Exact)>
+        {
+            ("m0", 0, 0, 100, false), ("m1q20", 20, 1, 100, false), ("m2q25", 25, 2, 100, false), ("m3q50", 50, 3, 100, false),
+            ("m4q75", 75, 4, 100, false), ("m5q90", 90, 5, 100, false), ("m6q100", 100, 6, 100, false), ("m4q100", 100, 4, 100, true),
+            ("m6q75", 75, 6, 100, true), ("m4nl60", 75, 4, 60, false), ("m5nl20", 80, 5, 20, false), ("m1nl80", 30, 1, 80, true),
+        };
+        int ok = 0, total = 0;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var (name, w, hh, argb) in pics)
+        {
+            if (filter != null && !name.Contains(filter)) continue;
+            foreach (var c in configs)
+            {
+                if (configFilter != null && !configFilter.Split(',').Contains(c.Name)) continue;
+                total++;
+                var bw = new Vp8lBitWriter();
+                Vp8lEncoderReference.EncodeStream(c.Q, c.M, c.Nl, c.Exact, w, hh, argb, bw);
+                byte[] expected = bw.Finish();
+                string result;
+                try
+                {
+                    byte[] got = h.EncodeStream(argb, w, hh, c.Q, c.M, c.Nl, c.Exact, Array.Empty<(int, int)>());
+                    int diff = -1;
+                    for (int i = 0; i < Math.Min(got.Length, expected.Length) && diff < 0; i++) if (got[i] != expected[i]) diff = i;
+                    if (diff < 0 && got.Length != expected.Length) diff = Math.Min(got.Length, expected.Length);
+                    if (diff < 0) { ok++; result = $"identical ({got.Length} bytes)"; }
+                    else result = $"DIFF at byte {diff} (ours {got.Length} bytes, reference {expected.Length})";
+                }
+                catch (Exception ex) { result = $"EXCEPTION {ex.GetType().Name}: {ex.Message}"; }
+                Console.WriteLine($"{name} {c.Name}: {result}");
+            }
+        }
+        Console.WriteLine($"encode: {ok} of {total} streams identical with the reference's VP8LEncodeStream ({sw.Elapsed.TotalSeconds:F1} s)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>`encode-fixtures [name filter|-] [method|-]`: whole .webp files against libwebp 1.6.0's (WebPLosslessLibwebp).</summary>
+    private static int EncodeFixtures(Accelerator acc, string? filter, int methodFilter)
+    {
+        string dir = Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData", "WebPLosslessLibwebp");
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var h = new Vp8lGpuEncodeHarness(acc, tables);
+        var sources = new Dictionary<string, byte[]>();
+        var perMethodTotal = new int[7];
+        var perMethodOk = new int[7];
+        int ok = 0, total = 0;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var line in File.ReadAllLines(Path.Combine(dir, "manifest.tsv")))
+        {
+            if (line.Length == 0) continue;
+            var f = line.Split('\t');
+            string name = f[0], source = f[1];
+            int width = int.Parse(f[2]), height = int.Parse(f[3]);
+            float quality = float.Parse(f[4], System.Globalization.CultureInfo.InvariantCulture);
+            int method = int.Parse(f[5]);
+            bool exact = f[6] == "1";
+            int nearLossless = int.Parse(f[7]);
+            if (filter != null && !name.Contains(filter)) continue;
+            if (methodFilter >= 0 && method != methodFilter) continue;
+            if (!sources.TryGetValue(source, out var rgba)) sources[source] = rgba = Gunzip(File.ReadAllBytes(Path.Combine(dir, source + ".rgba.gz")));
+            byte[] expected = File.ReadAllBytes(Path.Combine(dir, name + ".webp"));
+            total++;
+            perMethodTotal[method]++;
+            // WebPEncode's import (RGBA -> ARGB), the non-exact transparent-pixel replacement, WebPPictureHasTransparency
+            var argb = new uint[width * height];
+            bool hasAlpha = false;
+            for (int i = 0; i < argb.Length; i++)
+            {
+                argb[i] = ((uint)rgba[4 * i + 3] << 24) | ((uint)rgba[4 * i] << 16) | ((uint)rgba[4 * i + 1] << 8) | rgba[4 * i + 2];
+                if (!exact && (argb[i] >> 24) == 0) argb[i] = 0;
+                if ((argb[i] >> 24) != 0xff) hasAlpha = true;
+            }
+            string result;
+            try
+            {
+                var t0 = sw.Elapsed;
+                byte[] stream = h.EncodeStream(argb, width, height, quality, method, nearLossless, exact,
+                    new[] { (width - 1, 14), (height - 1, 14), (hasAlpha ? 1 : 0, 1), (0, 3) });
+                double ms = (sw.Elapsed - t0).TotalMilliseconds;
+                // WriteImage: RIFF, VP8L chunk, the signature byte, the stream, the pad byte
+                int vp8lSize = 1 + stream.Length, pad = vp8lSize & 1, riffSize = 4 + 8 + vp8lSize + pad;
+                var file = new byte[8 + riffSize];
+                "RIFF"u8.CopyTo(file); BitConverter.GetBytes(riffSize).CopyTo(file, 4); "WEBPVP8L"u8.CopyTo(file.AsSpan(8));
+                BitConverter.GetBytes(vp8lSize).CopyTo(file, 16);
+                file[20] = 0x2f;
+                stream.CopyTo(file, 21);
+                int diff = -1;
+                for (int i = 0; i < Math.Min(file.Length, expected.Length) && diff < 0; i++) if (file[i] != expected[i]) diff = i;
+                if (diff < 0 && file.Length != expected.Length) diff = Math.Min(file.Length, expected.Length);
+                if (diff < 0) { ok++; perMethodOk[method]++; result = $"identical ({file.Length} bytes, {ms:F0} ms)"; }
+                else result = $"DIFF at byte {diff} (ours {file.Length} bytes, libwebp {expected.Length})";
+            }
+            catch (Exception ex) { result = $"EXCEPTION {ex.GetType().Name}: {ex.Message}"; }
+            Console.WriteLine($"{name}: {result}");
+        }
+        for (int m = 0; m < 7; m++) if (perMethodTotal[m] > 0) Console.WriteLine($"method {m}: {perMethodOk[m]} of {perMethodTotal[m]}");
+        Console.WriteLine($"encode-fixtures: {ok} of {total} files byte-identical with libwebp 1.6.0 ({sw.Elapsed.TotalSeconds:F1} s)");
         return ok == total ? 0 : 1;
     }
 }

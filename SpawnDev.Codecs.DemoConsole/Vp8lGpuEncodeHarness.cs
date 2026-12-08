@@ -1,0 +1,864 @@
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.Codecs.Images.WebP.Lossless;
+using SpawnDev.Codecs.References.Images.WebP.Lossless;
+using Buf = ILGPU.Runtime.MemoryBuffer1D<int, ILGPU.Stride1D.Dense>;
+
+namespace SpawnDev.Codecs.DemoConsole;
+
+/// <summary>
+/// The COMPOSITION harness of the VP8L accelerator port: libwebp's VP8LEncodeStream (the reference's
+/// Vp8lEncoderReference, statement for statement in its control flow) with every data step done by the accelerator
+/// stages (Images/WebP/Lossless/Vp8l*Gpu), the harness reading back the decisions libwebp branches on (sizes, chosen
+/// modes, bits, byte counts). A TEST TOOL: it proves the verified stages compose to libwebp's bytes before the library's
+/// device-driven encoder (one readback a frame) is built on the same stages. Not shipped.
+/// </summary>
+internal sealed class Vp8lGpuEncodeHarness : IDisposable
+{
+    private const int kDirect = 0, kSpatial = 1, kSubGreen = 2, kSpatialSubGreen = 3, kPalette = 4, kPaletteAndSpatial = 5, kNumEntropyIx = 6;
+    private const int kSortedDefault = 0, kMinimizeDelta = 1, kModifiedZeng = 2, kUnusedPalette = 3, kPaletteSortingNum = 4;
+    private const int kLZ77Standard = 1, kLZ77RLE = 2, kLZ77Box = 4;
+    private const int kEncoderNone = 0, kEncoderARGB = 1, kEncoderNearLossless = 2, kEncoderPalette = 3;
+    private const int MaxColorCacheBits = 10, MaxPaletteSize = 256, MaxTransformBits = 9, MaxHuffmanBits = 9;
+    private const int MaxPredictorImageSize = 1 << 14;
+
+    private readonly Accelerator _acc;
+    private readonly Buf _dummy;
+    private readonly MemoryBuffer1D<long, Stride1D.Dense> _tables;
+    private readonly List<IDisposable> _arena = new();
+
+    // ------------------------------------------------------------------ kernels
+    private readonly Action<Index1D, ArrayView<int>> _hashInit;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _chainStart;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _chain;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int, int, int> _search;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _extend;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _lz77;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int> _rle;
+    private readonly Action<Index1D, ArrayView<int>, int, int> _loc2d;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, int> _boxCounts;
+    private readonly Action<Index1D, int, ArrayView<int>> _boxWindow;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _box;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, int> _storeRefs;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>> _estimate;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _cacheWalk;
+    private readonly Action<Index1D, ArrayView<long>, int, ArrayView<int>> _cachePick;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int> _localCache;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>> _tracePlane;
+    private readonly Action<Index1D, ArrayView<long>> _traceInit;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<long>> _traceModel;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> _traceDp;
+    private readonly Action<Index1D, ArrayView<int>, int> _traceBack;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _traceFollow;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, int, int> _clWalk;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int> _clClear;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, int, int> _clAdd;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int> _clCost;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, int, int> _clCopy;
+    private readonly Action<Index1D, ArrayView<int>, int, int> _clBin;
+    private readonly Action<Index1D, ArrayView<int>, int, int> _clBinStart;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int> _clCombine;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int> _clImageCost;
+    private readonly Action<Index1D, ArrayView<int>, int> _clStochStart;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int> _clStoch;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int> _clGreedy;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int> _clRemapChoose;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, int, int> _clRemapFix;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _huffman;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _codeDesc;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _storeCodes;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _storeImage;
+    private readonly Action<Index1D, ArrayView<int>> _storeImageStart;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _putBits;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>> _histoImage;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>> _optimizeSampling;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _colorPalette;
+    private readonly Action<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>> _paletteSort;
+    private readonly Action<Index1D, ArrayView<int>> _idxMap;
+    private readonly Action<Index1D, ArrayView<int>> _idxMapSorted;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>> _cooc;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _applyPalette;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _paletteDeltas;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>> _anHisto;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>> _anChoose;
+    private readonly Action<Index1D, ArrayView<int>> _subtractGreen;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, int> _prSearchStart;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int> _prSearch;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, ArrayView<int>> _prChoose;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int> _prLow;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _prBits;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, int> _prCopyStart;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int> _prCopy;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int> _crossColor;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _nearLossless;
+
+    public Vp8lGpuEncodeHarness(Accelerator acc, long[] tables)
+    {
+        _acc = acc;
+        _tables = acc.Allocate1D(tables);
+        _dummy = acc.Allocate1D<int>(8);
+        _hashInit = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lBackwardRefsGpu.HashInitKernel);
+        _chainStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.ChainStartKernel);
+        _chain = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel);
+        _search = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
+        _extend = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel);
+        _lz77 = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
+        _rle = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel);
+        _loc2d = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lBackwardRefsGpu.Locality2DKernel);
+        _boxCounts = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
+        _boxWindow = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
+        _box = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
+        _storeRefs = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, int>(Vp8lEntropyGpu.StoreRefsKernel);
+        _estimate = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel);
+        _cacheWalk = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel);
+        _cachePick = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, int, ArrayView<int>>(Vp8lCacheGpu.PickKernel);
+        _localCache = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.LocalCacheKernel);
+        _tracePlane = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>>(Vp8lTraceGpu.StoreRefsPlaneKernel);
+        _traceInit = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>>(Vp8lTraceGpu.CostsInitKernel);
+        _traceModel = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.ModelKernel);
+        _traceDp = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Vp8lTraceGpu.DistanceOnlyKernel);
+        _traceBack = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lTraceGpu.TraceBackKernel);
+        _traceFollow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lTraceGpu.FollowPathKernel);
+        _clWalk = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, int, int>(Vp8lClusterGpu.TileWalkKernel);
+        _clClear = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int>(Vp8lClusterGpu.ClearOrigKernel);
+        _clAdd = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, int, int>(Vp8lClusterGpu.TileAddKernel);
+        _clCost = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.OrigCostKernel);
+        _clCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.CopyAnalyzeKernel);
+        _clBin = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.AnalyzeEntropyBinKernel);
+        _clBinStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.BinStartKernel);
+        _clCombine = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
+        _clImageCost = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.ImageCostKernel);
+        _clStochStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lClusterGpu.StochasticStartKernel);
+        _clStoch = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.StochasticKernel);
+        _clGreedy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int>(Vp8lClusterGpu.GreedyKernel);
+        _clRemapChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int>(Vp8lClusterGpu.RemapChooseKernel);
+        _clRemapFix = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.RemapFixKernel);
+        _huffman = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lHuffmanGpu.CreateHuffmanTreeKernel);
+        _codeDesc = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.CodeDescKernel);
+        _storeCodes = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lStoreGpu.StoreHuffmanCodesKernel);
+        _storeImage = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lStoreGpu.StoreImageToBitMaskKernel);
+        _storeImageStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lGlueGpu.StoreImageStartKernel);
+        _putBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.PutBitsKernel);
+        _histoImage = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoImageKernel);
+        _optimizeSampling = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
+        _colorPalette = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteKernel);
+        _paletteSort = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.PaletteSortKernel);
+        _idxMap = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapKernel);
+        _idxMapSorted = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapSortedKernel);
+        _cooc = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.CoOccurrenceKernel);
+        _applyPalette = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ApplyPaletteKernel);
+        _paletteDeltas = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.PaletteDeltasKernel);
+        _anHisto = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.HistoKernel);
+        _anChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
+        _subtractGreen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lAnalyzeGpu.SubtractGreenKernel);
+        _prSearchStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.SearchStartKernel);
+        _prSearch = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int>(Vp8lPredictorGpu.SearchKernel);
+        _prChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
+        _prLow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.LowEffortModesKernel);
+        _prBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
+        _prCopyStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.CopyStartKernel);
+        _prCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lPredictorGpu.CopyKernel);
+        _crossColor = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformKernel);
+        _nearLossless = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
+    }
+
+    public void Dispose()
+    {
+        foreach (var d in _arena) d.Dispose();
+        _arena.Clear();
+        _tables.Dispose();
+        _dummy.Dispose();
+    }
+
+    // ------------------------------------------------------------------ buffers
+
+    private Buf Alloc(int n)
+    {
+        var b = _acc.Allocate1D<int>(Math.Max(1, n));
+        b.MemSetToZero();
+        _arena.Add(b);
+        return b;
+    }
+
+    /// <summary>A picture buffer: n pixels and 8 zero ints after (FindMatchLength may look one past the end).</summary>
+    private Buf AllocImage(int n) => Alloc(n + 8);
+
+    private void FreeArena()
+    {
+        _acc.Synchronize();
+        foreach (var d in _arena) d.Dispose();
+        _arena.Clear();
+    }
+
+    private int Read(Buf b, int i)
+    {
+        _acc.Synchronize();
+        return b.View.SubView(i, 1).GetAsArray1D()[0];
+    }
+
+    private void Write(Buf b, int i, params int[] v) => b.View.SubView(i, v.Length).CopyFromCPU(v);
+
+    private static void Copy(Buf src, Buf dst, int n)
+    {
+        if (n <= 0) return;
+        src.View.SubView(0, n).CopyTo(dst.View.SubView(0, n));
+    }
+
+    private static int Sub(int size, int bits) => Vp8lStoreGpu.SubSampleSize(size, bits);
+
+    /// <summary>VP8LBitWriter: words (zero past the cursor) and the writer state.</summary>
+    private sealed class Bw
+    {
+        public Buf Words = null!, State = null!;
+    }
+
+    private int _bwWords;
+
+    private Bw NewBw()
+    {
+        var b = new Bw { Words = Alloc(_bwWords), State = Alloc(Vp8lStoreGpu.StateInts) };
+        return b;
+    }
+
+    private void BwCloneFrom(Bw dst, Bw src)
+    {
+        Copy(src.Words, dst.Words, _bwWords);
+        Copy(src.State, dst.State, Vp8lStoreGpu.StateInts);
+    }
+
+    private Bw BwSnapshot(Bw src)
+    {
+        var s = NewBw();
+        BwCloneFrom(s, src);
+        return s;
+    }
+
+    private static void BwSwap(Bw a, Bw b)
+    {
+        (a.Words, b.Words) = (b.Words, a.Words);
+        (a.State, b.State) = (b.State, a.State);
+    }
+
+    private int BwNumBytes(Bw b) => (Read(b.State, Vp8lStoreGpu.SBitPos) + 7) >> 3;
+
+    private void PutBits(Bw b, int value, int nBits) => _putBits(1, b.Words.View, b.State.View, value, nBits);
+
+    private byte[] BwBytes(Bw b)
+    {
+        _acc.Synchronize();
+        int bits = Read(b.State, Vp8lStoreGpu.SBitPos);
+        var w = b.Words.View.SubView(0, (bits + 31) >> 5 is int nw && nw > 0 ? nw : 1).GetAsArray1D();
+        var got = new byte[(bits + 7) >> 3];
+        for (int i = 0; i < got.Length; i++) got[i] = (byte)(w[i >> 2] >> (8 * (i & 3)));
+        return got;
+    }
+
+    /// <summary>VP8LBackwardRefs: 3 ints a reference, the count.</summary>
+    private sealed class Refs
+    {
+        public Buf Buf = null!;
+        public int Count;
+    }
+
+    private Refs NewRefs(int pix) => new() { Buf = Alloc(Vp8lBackwardRefsGpu.RefInts * pix + 3) };
+
+    private static void RefsSwap(Refs a, Refs b)
+    {
+        (a.Buf, b.Buf) = (b.Buf, a.Buf);
+        (a.Count, b.Count) = (b.Count, a.Count);
+    }
+
+    private void RefsCloneFrom(Refs dst, Refs src)
+    {
+        Copy(src.Buf, dst.Buf, Vp8lBackwardRefsGpu.RefInts * src.Count);
+        dst.Count = src.Count;
+    }
+
+    // ------------------------------------------------------------------ backward references
+
+    /// <summary>VP8LHashChainFill: the offset_length buffer.</summary>
+    private Buf HashChainFill(Buf argb, int w, int h, int quality, bool lowEffort)
+    {
+        int size = w * h;
+        var ol = Alloc(size + 1);
+        if (size <= 2) return ol;   // offset_length[0] = offset_length[size - 1] = 0
+        var hash = Alloc(Vp8lBackwardRefsGpu.HashSize);
+        var chain = Alloc(size + 1);
+        var found = Alloc(size + 1);
+        var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
+        _hashInit(Vp8lBackwardRefsGpu.HashSize, hash.View);
+        _chainStart(1, argb.View, st.View);
+        for (int k = 0; k <= size / 500 + 1; k++) _chain(1, argb.View, size, chain.View, hash.View, st.View, 500);
+        _search(size - 2, argb.View, size, w, chain.View, found.View, Vp8lBackwardRefsGpu.MaxItersForQuality(quality),
+            Vp8lBackwardRefsGpu.WindowSizeForHashChain(quality, w), lowEffort ? 1 : 0);
+        Write(st, 0, size - 2, 0, 0, 0);
+        for (int k = 0; k <= size / 700 + 1; k++) _extend(1, argb.View, size, found.View, ol.View, st.View, 700);
+        return ol;
+    }
+
+    private void Lz77(Buf argb, int pix, Buf ol, Refs dst)
+    {
+        var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
+        Write(st, 0, 0, 0, 0, -1);
+        for (int k = 0; k <= pix / 300 + 1; k++) _lz77(1, argb.View, pix, ol.View, dst.Buf.View, st.View, 300);
+        dst.Count = Read(st, Vp8lBackwardRefsGpu.SCount);
+    }
+
+    private void Rle(Buf argb, int w, int pix, Refs dst)
+    {
+        var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
+        for (int k = 0; k <= pix / 300 + 1; k++) _rle(1, argb.View, w, pix, dst.Buf.View, st.View, 300);
+        dst.Count = Read(st, Vp8lBackwardRefsGpu.SCount);
+    }
+
+    /// <summary>BackwardReferencesLz77Box: returns the box hash chain (offset_length) and the refs.</summary>
+    private Buf Lz77Box(Buf argb, int w, int pix, Buf olBest, Refs dst)
+    {
+        var counts = Alloc(pix);
+        var win = Alloc(Vp8lBoxGpu.WindowInts);
+        var boxOl = Alloc(pix + 1);
+        var st = Alloc(4);
+        Write(st, 0, pix - 1, 0, 0, 0);
+        for (int k = 0; k <= pix / 400 + 1; k++) _boxCounts(1, argb.View, pix, counts.View, st.View, 400);
+        _boxWindow(1, w, win.View);
+        Write(st, 0, 1, -1, -1, 0);
+        for (int k = 0; k <= pix / 173 + 1; k++) _box(1, argb.View, pix, olBest.View, counts.View, win.View, boxOl.View, st.View, 173);
+        Lz77(argb, pix, boxOl, dst);
+        return boxOl;
+    }
+
+    private void Locality2D(Refs r, int w)
+    {
+        if (r.Count > 0) _loc2d(r.Count, r.Buf.View, r.Count, w);
+    }
+
+    /// <summary>HistogramCreate + VP8LHistogramEstimateBits.</summary>
+    private ulong EstimateBits(Refs r, int cacheBits)
+    {
+        var hb = Alloc(Vp8lEntropyGpu.HistoInts);
+        Write(hb, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
+        if (r.Count > 0) _storeRefs(r.Count, r.Buf.View, r.Count, hb.View, 0);
+        using var o = _acc.Allocate1D<long>(1);
+        _estimate(1, _tables.View, hb.View, o.View);
+        _acc.Synchronize();
+        return (ulong)o.GetAsArray1D()[0];
+    }
+
+    /// <summary>CalculateBestCacheSize.</summary>
+    private int BestCacheSize(Buf argb, int quality, Refs r, int bestCacheBits)
+    {
+        int bitsMax = (quality <= 25) ? 0 : bestCacheBits;
+        if (bitsMax == 0) return 0;
+        var histos = Alloc((bitsMax + 1) * Vp8lEntropyGpu.HistoInts);
+        for (int i = 0; i <= bitsMax; i++) Write(histos, i * Vp8lEntropyGpu.HistoInts + Vp8lEntropyGpu.HPaletteCodeBits, i);
+        var caches = Alloc(2 << bitsMax);
+        var walk = Alloc(Vp8lCacheGpu.WalkInts * (bitsMax + 1));
+        using var est = _acc.Allocate1D<long>(bitsMax + 1);
+        var bits = Alloc(1);
+        for (int k = 0; k <= r.Count / 50; k++) _cacheWalk(bitsMax + 1, argb.View, r.Buf.View, r.Count, bitsMax, histos.View, caches.View, walk.View, 50);
+        _estimate(bitsMax + 1, _tables.View, histos.View, est.View);
+        _cachePick(1, est.View, bitsMax, bits.View);
+        return Read(bits, 0);
+    }
+
+    private void LocalCache(Buf argb, Refs r, int cacheBits)
+    {
+        var cache = Alloc(1 << cacheBits);
+        var st = Alloc(2);
+        for (int k = 0; k <= r.Count / 40; k++) _localCache(1, argb.View, r.Buf.View, r.Count, cacheBits, cache.View, st.View, 40);
+    }
+
+    /// <summary>VP8LBackwardReferencesTraceBackwards: src refs to dst refs.</summary>
+    private void TraceBackwards(Buf argb, int w, int pix, int cacheBits, Buf ol, Refs src, Refs dst)
+    {
+        var histo = Alloc(Vp8lEntropyGpu.HistoInts);
+        Write(histo, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
+        var ib = Alloc(Vp8lTraceGpu.IntInts(pix));
+        using var lb = _acc.Allocate1D<long>(Vp8lTraceGpu.LongInts(pix));
+        if (src.Count > 0) _tracePlane(src.Count, src.Buf.View, src.Count, w, histo.View);
+        _traceInit(pix, lb.View);
+        _traceModel(1, _tables.View, histo.View, argb.View, pix, cacheBits, ib.View, lb.View);
+        for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, w, pix, cacheBits, ol.View, ib.View, lb.View, 211);
+        for (int k = 0; k <= pix / 300 + 1; k++) _traceBack(1, ib.View, 300);
+        ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
+        for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, pix, cacheBits, ol.View, ib.View, dst.Buf.View, 250);
+        dst.Count = Read(ib, 13);
+        _acc.Synchronize();
+    }
+
+    /// <summary>VP8LGetBackwardReferences: refs[0] (with the cache), refs[1] (without, when doNoCache); the cache bits.</summary>
+    private int GetBackwardReferences(int w, int h, Buf argb, int quality, bool lowEffort, int lz77TypesToTry, int cacheBitsMax,
+        bool doNoCache, Buf hashChain, Refs[] refs)
+    {
+        int pix = w * h;
+        int cacheBitsBest = 0;
+        if (lowEffort)
+        {
+            // GetBackwardReferencesLowEffort
+            Lz77(argb, pix, hashChain, refs[0]);
+            Locality2D(refs[0], w);
+            return 0;
+        }
+        int[] lz77TypesBest = { 0, 0 };
+        ulong[] bitCostsBest = { ulong.MaxValue, ulong.MaxValue };
+        Buf? hashChainBox = null;
+        Refs refsTmp = refs[doNoCache ? 2 : 1];
+        for (int lz77Type = 1; lz77TypesToTry != 0; lz77TypesToTry &= ~lz77Type, lz77Type <<= 1)
+        {
+            ulong bitCost = 0;
+            if ((lz77TypesToTry & lz77Type) == 0) continue;
+            switch (lz77Type)
+            {
+                case kLZ77RLE: Rle(argb, w, pix, refsTmp); break;
+                case kLZ77Standard: Lz77(argb, pix, hashChain, refsTmp); break;
+                case kLZ77Box: hashChainBox = Lz77Box(argb, w, pix, hashChain, refsTmp); break;
+            }
+            for (int i = 1; i >= 0; --i)
+            {
+                int cacheBits = (i == 1) ? 0 : cacheBitsMax;
+                if (i == 1 && !doNoCache) continue;
+                if (i == 0)
+                {
+                    cacheBits = BestCacheSize(argb, quality, refsTmp, cacheBits);
+                    if (cacheBits > 0) LocalCache(argb, refsTmp, cacheBits);
+                }
+                if (!(i == 0 && doNoCache && cacheBits == 0)) bitCost = EstimateBits(refsTmp, cacheBits);
+                if (bitCost < bitCostsBest[i])
+                {
+                    if (i == 1) RefsCloneFrom(refs[1], refsTmp);
+                    else RefsSwap(refsTmp, refs[0]);
+                    bitCostsBest[i] = bitCost;
+                    lz77TypesBest[i] = lz77Type;
+                    if (i == 0) cacheBitsBest = cacheBits;
+                }
+            }
+        }
+        for (int i = 1; i >= 0; --i)
+        {
+            if (i == 1 && !doNoCache) continue;
+            if ((lz77TypesBest[i] == kLZ77Standard || lz77TypesBest[i] == kLZ77Box) && quality >= 25)
+            {
+                Buf chainTmp = (lz77TypesBest[i] == kLZ77Standard) ? hashChain : hashChainBox!;
+                int cacheBits = (i == 1) ? 0 : cacheBitsBest;
+                TraceBackwards(argb, w, pix, cacheBits, chainTmp, refs[i], refsTmp);
+                ulong bitCostTrace = EstimateBits(refsTmp, cacheBits);
+                if (bitCostTrace < bitCostsBest[i]) RefsSwap(refsTmp, refs[i]);
+            }
+            Locality2D(refs[i], w);
+            if (i == 1 && lz77TypesBest[0] == lz77TypesBest[1] && cacheBitsBest == 0)
+            {
+                RefsCloneFrom(refs[0], refs[1]);
+                break;
+            }
+        }
+        return cacheBitsBest;
+    }
+
+    // ------------------------------------------------------------------ histogram image, codes
+
+    /// <summary>VP8LGetHistoImageSymbols: the clustering work buffer (histograms, symbols) and its layout.</summary>
+    private (Buf W, Vp8lClusterGpu.Layout L) GetHistoImageSymbols(int w, int h, Refs refs, int quality, bool lowEffort, int histoBits,
+        int cacheBits)
+    {
+        int hx = Sub(w, histoBits), hy = Sub(h, histoBits);
+        int raw = hx * hy;
+        var L = new Vp8lClusterGpu.Layout(raw, refs.Count);
+        var dW = Alloc(L.Ints);
+        for (int k = 0; k <= refs.Count / 200; k++) _clWalk(1, refs.Buf.View, refs.Count, w, histoBits, dW.View, L.RefTile, 200);
+        _clClear(raw, dW.View, L.OrigPtr, L.Blocks, cacheBits);
+        if (refs.Count > 0) _clAdd(refs.Count, refs.Buf.View, refs.Count, dW.View, L.RefTile, L.Blocks);
+        _clCost(raw, _tables.View, dW.View, L.OrigPtr);
+        _clCopy(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), cacheBits, lowEffort ? 1 : 0);
+        int size = Read(dW, Vp8lClusterGpu.ImageSizeIndex);
+        int numBins = lowEffort ? 4 : 64;
+        bool entropyCombine = size > numBins * 2 && quality < 100;
+        if (entropyCombine)
+        {
+            _clBin(1, dW.View, L.ImagePtr, lowEffort ? 1 : 0);
+            _clBinStart(64, dW.View, L.BinFirst, L.BinFailures);
+            Write(dW, Vp8lClusterGpu.CurComboIndex, L.ComboBlock);
+            Write(dW, L.ComboBlock + Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
+            for (int k = 0; k <= raw / 50 + 1; k++)
+                _clCombine(1, _tables.View, dW.View, L.ImagePtr, L.BinFirst, L.BinFailures, Vp8lClusterGpu.CombineCostFactor(raw, quality),
+                    lowEffort ? 1 : 0, L.CombineCosts, 50);
+            if (lowEffort) _clImageCost(raw, _tables.View, dW.View, L.ImagePtr);
+        }
+        if (!lowEffort || !entropyCombine)
+        {
+            int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
+            _clStochStart(1, dW.View, thresholdSize);
+            for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(1, _tables.View, dW.View, L.ImagePtr, L.Queue, 7);
+            _clGreedy(1, _tables.View, dW.View, L.ImagePtr, L.Queue);
+        }
+        _clRemapChoose(raw, _tables.View, dW.View, L.OrigPtr, L.ImagePtr, L.Symbols, L.Scratch);
+        _clRemapFix(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), L.Symbols, cacheBits);
+        return (dW, L);
+    }
+
+    /// <summary>GetHuffBitLengthsAndCodes for count histograms (at hist[ptrs[ptrAt + c]]): store descriptors, lengths, codes.</summary>
+    private (Buf CDesc, Buf Lengths, Buf Codes) HuffCodes(Buf ptrs, int ptrAt, Buf hist, int count)
+    {
+        const int slots = 64;
+        var hdesc = Alloc(count * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts);
+        var cdesc = Alloc(count * Vp8lGlueGpu.CodesPerHistogram * Vp8lStoreGpu.CodeDescInts);
+        var lengths = Alloc(count * Vp8lGlueGpu.CodeInts);
+        var codes = Alloc(count * Vp8lGlueGpu.CodeInts);
+        var scratch = Alloc(Math.Min(count, slots) * Vp8lGlueGpu.ScratchPerHistogram);
+        _codeDesc(count, ptrs.View, ptrAt, hist.View, hdesc.View, cdesc.View, slots);
+        for (int first = 0; first < count; first += slots)
+        {
+            int n = Math.Min(slots, count - first);
+            _huffman(n * Vp8lGlueGpu.CodesPerHistogram,
+                hdesc.View.SubView(first * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts, n * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts),
+                hist.View, lengths.View, codes.View, scratch.View, Vp8lHuffmanGpu.MaxAllowedCodeLength);
+        }
+        return (cdesc, lengths, codes);
+    }
+
+    private void StoreCodes(Bw bw, (Buf CDesc, Buf Lengths, Buf Codes) c, int numCodes)
+    {
+        var scratch = Alloc(Vp8lStoreGpu.StoreScratchInts(Vp8lEntropyGpu.MaxLiteral));
+        _storeCodes(1, c.CDesc.View, 0, numCodes, c.Lengths.View, c.Codes.View, bw.Words.View, bw.State.View, scratch.View);
+    }
+
+    private void StoreImage(Bw bw, int width, int histoBits, Refs refs, Buf symbols, (Buf CDesc, Buf Lengths, Buf Codes) c)
+    {
+        _storeImageStart(1, bw.State.View);
+        for (int k = 0; k <= refs.Count / 97 + 1; k++)
+            _storeImage(1, refs.Buf.View, refs.Count, width, histoBits, symbols.View, c.CDesc.View, c.Lengths.View, c.Codes.View,
+                bw.Words.View, bw.State.View, 97);
+    }
+
+    // ------------------------------------------------------------------ image encoders
+
+    /// <summary>EncodeImageNoHuffman.</summary>
+    private void EncodeImageNoHuffman(Bw bw, Buf argb, int w, int h, int quality, bool lowEffort)
+    {
+        int pix = w * h;
+        var hashChain = HashChainFill(argb, w, h, quality, lowEffort);
+        var refs = new[] { NewRefs(pix), NewRefs(pix), NewRefs(pix) };
+        int cacheBits = GetBackwardReferences(w, h, argb, quality, false, kLZ77Standard | kLZ77RLE, 0, false, hashChain, refs);
+        var hist = Alloc(Vp8lEntropyGpu.HistoInts);
+        Write(hist, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
+        if (refs[0].Count > 0) _storeRefs(refs[0].Count, refs[0].Buf.View, refs[0].Count, hist.View, 0);
+        var ptrs = Alloc(1);   // the histogram at 0
+        var codes = HuffCodes(ptrs, 0, hist, 1);
+        PutBits(bw, 0, 1);
+        StoreCodes(bw, codes, 5);
+        var symbols = Alloc(1);   // { 0 }
+        StoreImage(bw, w, 0, refs[0], symbols, codes);
+    }
+
+    /// <summary>EncodeImageInternal: returns the cache bits of the best trial.</summary>
+    private int EncodeImageInternal(Bw bw, Buf argb, int w, int h, int quality, bool lowEffort, (int Lz77, bool DoNoCache)[] subConfigs,
+        int cacheBits, int histogramBitsIn)
+    {
+        int pix = w * h;
+        int histogramImageXysize = Sub(w, histogramBitsIn) * Sub(h, histogramBitsIn);
+        var bwInit = BwSnapshot(bw);
+        var bwBest = NewBw();
+        int bwSizeBest = int.MaxValue;
+        var hashChain = HashChainFill(argb, w, h, quality, lowEffort);
+        int cacheBitsInit = (cacheBits == 0) ? MaxColorCacheBits : cacheBits;
+        if (subConfigs.Length > 1 || subConfigs[0].DoNoCache) BwCloneFrom(bwBest, bw);
+        var refsArray = new[] { NewRefs(pix), NewRefs(pix), NewRefs(pix) };
+        foreach (var sub in subConfigs)
+        {
+            int cacheBitsBest = GetBackwardReferences(w, h, argb, quality, lowEffort, sub.Lz77, cacheBitsInit, sub.DoNoCache, hashChain, refsArray);
+            for (int iCache = 0; iCache < (sub.DoNoCache ? 2 : 1); ++iCache)
+            {
+                int cacheBitsTmp = (iCache == 0) ? cacheBitsBest : 0;
+                int histogramBits = histogramBitsIn;
+                if (iCache == 1 && cacheBitsBest == 0) break;
+                BwCloneFrom(bw, bwInit);
+                var (dW, L) = GetHistoImageSymbols(w, h, refsArray[iCache], quality, lowEffort, histogramBits, cacheBitsTmp);
+                int clusters = Read(dW, Vp8lClusterGpu.ImageSizeIndex);
+                var codes = HuffCodes(dW, L.ImagePtr, dW, clusters);
+                if (cacheBitsTmp > 0)
+                {
+                    PutBits(bw, 1, 1);
+                    PutBits(bw, cacheBitsTmp, 4);
+                }
+                else PutBits(bw, 0, 1);
+                var histogramArgb = AllocImage(histogramImageXysize);
+                var sizeOut = Alloc(1);
+                _histoImage(1, dW.View, L.Symbols, histogramImageXysize, histogramArgb.View, sizeOut.View);
+                int histogramImageSize = Read(sizeOut, 0);
+                bool writeHistogramImage = histogramImageSize > 1;
+                PutBits(bw, writeHistogramImage ? 1 : 0, 1);
+                if (writeHistogramImage)
+                {
+                    var bitsOut = Alloc(1);
+                    _optimizeSampling(1, histogramArgb.View, w, h, histogramBitsIn, MaxHuffmanBits, bitsOut.View);
+                    histogramBits = Read(bitsOut, 0);
+                    PutBits(bw, histogramBits - 2, 3);
+                    EncodeImageNoHuffman(bw, histogramArgb, Sub(w, histogramBits), Sub(h, histogramBits), quality, lowEffort);
+                }
+                StoreCodes(bw, codes, 5 * histogramImageSize);
+                StoreImage(bw, w, histogramBits, refsArray[iCache], histogramArgb, codes);
+                int n = BwNumBytes(bw);
+                if (n < bwSizeBest)
+                {
+                    bwSizeBest = n;
+                    cacheBits = cacheBitsTmp;
+                    BwSwap(bw, bwBest);
+                }
+            }
+        }
+        BwSwap(bw, bwBest);
+        return cacheBits;
+    }
+
+    // ------------------------------------------------------------------ VP8LEncodeStream
+
+    /// <summary>
+    /// VP8LEncodeStream (thread_level 0) of the picture argb (stride = width; libwebp's non-exact transparent-pixel
+    /// replacement already applied, as the reference's EncodeStream expects): the stream bytes, after prefixBits bits of
+    /// prefix (the VP8L header the caller writes: (value, bits) pairs).
+    /// </summary>
+    public byte[] EncodeStream(uint[] picture, int width, int height, float qualityF, int method, int nearLossless, bool exact,
+        (int Value, int Bits)[] prefix)
+    {
+        try
+        {
+            int pix = width * height;
+            _bwWords = 8 * pix + (1 << 16);
+            var bw = NewBw();
+            foreach (var (v, b) in prefix) PutBits(bw, v, b);
+            var picArgb = AllocImage(pix);
+            picArgb.View.SubView(0, pix).CopyFromCPU(picture.Select(v => (int)v).ToArray());
+            EncodeStreamCore(bw, picArgb, width, height, qualityF, method, nearLossless, exact);
+            return BwBytes(bw);
+        }
+        finally
+        {
+            FreeArena();
+        }
+    }
+
+    private void EncodeStreamCore(Bw bw, Buf picArgb, int width, int height, float qualityF, int method, int nearLossless, bool exact)
+    {
+        int pix = width * height;
+        bool lowEffort = method == 0;
+        // ---- EncoderAnalyze
+        var pal = Alloc(Vp8lPaletteGpu.PalInts);
+        var palScratch = Alloc(2048);
+        _colorPalette(1, picArgb.View, width, height, width, palScratch.View, pal.View);
+        int paletteSize = Read(pal, Vp8lPaletteGpu.PCount);
+        bool usePaletteAvail = paletteSize <= MaxPaletteSize;
+        if (!usePaletteAvail) paletteSize = 0;
+        int histoBits = Vp8lAnalyzeGpu.HistoBits(method, usePaletteAvail, width, height);
+        int transformBits = Vp8lAnalyzeGpu.TransformBits(method, histoBits);
+        int predictorTransformBits = transformBits, crossColorTransformBits = transformBits;
+        var configs = new List<(int EntropyIdx, int Sorting)>();
+        int nLz77s;
+        bool doNoCache = false;
+        bool redAndBlueAlwaysZero = false;
+        if (lowEffort)
+        {
+            configs.Add((usePaletteAvail ? kPalette : kSpatialSubGreen, usePaletteAvail ? kSortedDefault : kUnusedPalette));
+            nLz77s = 1;
+        }
+        else
+        {
+            nLz77s = (paletteSize > 0 && paletteSize <= 16) ? 2 : 1;
+            var histo = Alloc(Vp8lAnalyzeGpu.HistoInts);
+            var res = Alloc(Vp8lAnalyzeGpu.ResultInts);
+            _anHisto(pix, picArgb.View, width, height, width, histo.View);
+            _anChoose(1, _tables.View, histo.View, width, height, usePaletteAvail ? 1 : 0, paletteSize, transformBits, res.View);
+            int minEntropyIx = Read(res, 0);
+            redAndBlueAlwaysZero = Read(res, 1) != 0;
+            if (method == 6 && qualityF == 100)
+            {
+                doNoCache = true;
+                for (int i = 0; i < kNumEntropyIx; ++i)
+                {
+                    if ((i != kPalette && i != kPaletteAndSpatial) || usePaletteAvail)
+                    {
+                        if (usePaletteAvail && (i == kPalette || i == kPaletteAndSpatial))
+                        {
+                            for (int sorting = 0; sorting < kPaletteSortingNum; ++sorting)
+                            {
+                                if (sorting == kUnusedPalette || sorting == kSortedDefault) continue;
+                                configs.Add((i, sorting));
+                            }
+                        }
+                        else configs.Add((i, kUnusedPalette));
+                    }
+                }
+            }
+            else
+            {
+                configs.Add((minEntropyIx, usePaletteAvail ? kMinimizeDelta : kUnusedPalette));
+                if (qualityF >= 75 && method == 5)
+                {
+                    doNoCache = true;
+                    if (minEntropyIx == kPalette) configs.Add((kPaletteAndSpatial, kMinimizeDelta));
+                }
+            }
+        }
+        var subConfigs = new (int Lz77, bool DoNoCache)[nLz77s];
+        for (int j = 0; j < nLz77s; ++j) subConfigs[j] = (j == 0 ? kLZ77Standard | kLZ77RLE : kLZ77Box, doNoCache);
+
+        // ---- EncodeStreamHook
+        int quality = (int)qualityF;
+        int bestSize = int.MaxValue;
+        var bwInit = BwSnapshot(bw);
+        var bwBest = NewBw();
+        if (configs.Count > 1) BwCloneFrom(bwBest, bw);
+        // the transform buffer's bookkeeping (AllocateTransformBuffer: argb_content resets when it grows)
+        long transformMemSize = 0;
+        int argbContent = kEncoderNone;
+        int currentWidth = width;
+        var argb = AllocImage(pix);
+        var cooc = Alloc(256 * 256);
+        var sortScratch = Alloc(768);
+        foreach (var (entropyIdx, sorting) in configs)
+        {
+            bool usePalette = entropyIdx == kPalette || entropyIdx == kPaletteAndSpatial;
+            bool useSubtractGreen = entropyIdx == kSubGreen || entropyIdx == kSpatialSubGreen;
+            bool usePredict = entropyIdx == kSpatial || entropyIdx == kSpatialSubGreen || entropyIdx == kPaletteAndSpatial;
+            bool useCrossColor = !(lowEffort || usePalette) && !redAndBlueAlwaysZero && usePredict;
+            int cacheBits = 0;
+
+            void AllocateTransformBuffer(int w, int h)
+            {
+                long imageSize = (long)w * h;
+                long argbScratchSize = usePredict ? (w + 1) * 2 + (w * 2 + 3) / 4 : 0;
+                long transformDataSize = (usePredict || useCrossColor) ? (long)Sub(w, 2) * Sub(h, 2) : 0;
+                const long maxAlignmentInWords = (31 + 3) / 4;
+                long memSize = imageSize + maxAlignmentInWords + argbScratchSize + maxAlignmentInWords + transformDataSize;
+                if (transformMemSize == 0 || memSize > transformMemSize)
+                {
+                    transformMemSize = memSize;
+                    argbContent = kEncoderNone;
+                }
+                currentWidth = w;
+            }
+
+            bool useNearLossless = nearLossless < 100 && !usePalette && !usePredict;
+            if (useNearLossless)
+            {
+                AllocateTransformBuffer(width, height);
+                if (argbContent != kEncoderNearLossless)
+                {
+                    // VP8ApplyNearLossless: limit bits down to 1, ping-ponging; the result into argb
+                    int limitBits = Vp8lDsp.NearLosslessBits(nearLossless);
+                    var tmp = AllocImage(pix);
+                    Buf src = picArgb, dst = (limitBits % 2 == 1) ? argb : tmp;
+                    for (int bits = limitBits; bits >= 1; bits--)
+                    {
+                        _nearLossless(pix, src.View, dst.View, width, height, bits);
+                        src = dst;
+                        dst = (dst == argb) ? tmp : argb;
+                    }
+                }
+                argbContent = kEncoderNearLossless;
+            }
+            else argbContent = kEncoderNone;
+
+            if (usePalette)
+            {
+                // PaletteSort (enc->palette persists across the configs)
+                if (sorting == kModifiedZeng)
+                {
+                    cooc.MemSetToZero();
+                    _idxMapSorted(256, pal.View);
+                    _cooc(pix, picArgb.View, width, height, pal.View, cooc.View);
+                }
+                _paletteSort(1, sorting, pal.View, cooc.View, sortScratch.View);
+                _idxMap(256, pal.View);
+                // EncodePalette
+                var tmpPalette = AllocImage(MaxPaletteSize);
+                var encLen = Alloc(1);
+                _paletteDeltas(1, pal.View, tmpPalette.View, encLen.View);
+                int encodedPaletteSize = Read(encLen, 0);
+                PutBits(bw, 1, 1);
+                PutBits(bw, 3, 2);
+                PutBits(bw, encodedPaletteSize - 1, 8);
+                EncodeImageNoHuffman(bw, tmpPalette, encodedPaletteSize, 1, 20, lowEffort);
+                // MapImageFromPalette
+                int xbits = Vp8lPaletteGpu.XBits(paletteSize);
+                AllocateTransformBuffer(Sub(width, xbits), height);
+                argb.MemSetToZero();
+                _applyPalette(currentWidth * height, picArgb.View, width, height, xbits, pal.View, argb.View);
+                argbContent = kEncoderPalette;
+                if (paletteSize < (1 << MaxColorCacheBits)) cacheBits = Vp8lStoreGpu.BitsLog2Floor((uint)paletteSize) + 1;
+            }
+            if (argbContent != kEncoderNearLossless && argbContent != kEncoderPalette)
+            {
+                // MakeInputImageCopy
+                AllocateTransformBuffer(width, height);
+                if (argbContent != kEncoderARGB)
+                {
+                    Copy(picArgb, argb, pix);
+                    argbContent = kEncoderARGB;
+                }
+            }
+            int cw = currentWidth;
+            if (useSubtractGreen)
+            {
+                PutBits(bw, 1, 1);
+                PutBits(bw, 2, 2);
+                _subtractGreen(cw * height, argb.View);
+            }
+            if (usePredict)
+            {
+                // ApplyPredictFilter
+                int nearLosslessStrength = usePalette ? 100 : nearLossless;
+                int maxBits = Vp8lAnalyzeGpu.ClampBits(cw, height, predictorTransformBits, 2, MaxTransformBits, MaxPredictorImageSize);
+                int minBits = Vp8lAnalyzeGpu.ClampBits(cw, height, maxBits - 2 * (method > 4 ? method - 4 : 0), 2, MaxTransformBits, MaxPredictorImageSize);
+                int maxQ = 1 << Vp8lDsp.NearLosslessBits(nearLosslessStrength);
+                var l = new Vp8lPredictorGpu.Layout(cw, height, minBits, maxBits);
+                var pw = Alloc(l.Ints);
+                var image = AllocImage(Sub(cw, minBits) * Sub(height, minBits));
+                if (lowEffort) _prLow(Sub(cw, maxBits) * Sub(height, maxBits), image.View, pw.View, maxBits);
+                else
+                {
+                    _prSearchStart(1, pw.View, cw, height, minBits, maxBits);
+                    int tiles = Sub(cw, minBits) * Sub(height, minBits);
+                    for (int k = 0; k <= tiles / 13 + 1; k++)
+                        _prSearch(1, _tables.View, argb.View, pw.View, cw, height, minBits, maxBits, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 13);
+                    _prChoose(1, _tables.View, pw.View, cw, height, minBits, maxBits, image.View);
+                }
+                _prCopyStart(1, pw.View, cw, height, minBits, maxBits);
+                for (int k = 0; k <= height / 5 + 1; k++)
+                    _prCopy(1, argb.View, pw.View, image.View, cw, height, lowEffort ? 1 : 0, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 5);
+                var bitsOut = Alloc(1);
+                _prBits(1, pw.View, bitsOut.View);
+                int bestBits = Read(bitsOut, 0);
+                PutBits(bw, 1, 1);
+                PutBits(bw, 0, 2);
+                PutBits(bw, bestBits - 2, 3);
+                EncodeImageNoHuffman(bw, image, Sub(cw, bestBits), Sub(height, bestBits), quality, lowEffort);
+            }
+            if (useCrossColor)
+            {
+                // ApplyCrossColorFilter
+                int bits = crossColorTransformBits;
+                var image = AllocImage(Sub(cw, bits) * Sub(height, bits));
+                var st = Alloc(Vp8lCrossColorGpu.StateInts);
+                int tiles = Sub(cw, bits) * Sub(height, bits);
+                for (int k = 0; k <= tiles / 7 + 1; k++)
+                    _crossColor(1, _tables.View, argb.View, image.View, st.View, cw, height, bits, quality, 7);
+                var bitsOut = Alloc(1);
+                _optimizeSampling(1, image.View, cw, height, bits, MaxTransformBits, bitsOut.View);
+                int bestBits = Read(bitsOut, 0);
+                PutBits(bw, 1, 1);
+                PutBits(bw, 1, 2);
+                PutBits(bw, bestBits - 2, 3);
+                EncodeImageNoHuffman(bw, image, Sub(cw, bestBits), Sub(height, bestBits), quality, lowEffort);
+            }
+            PutBits(bw, 0, 1);   // no more transforms
+            EncodeImageInternal(bw, argb, cw, height, quality, lowEffort, subConfigs, cacheBits, histoBits);
+            int n = BwNumBytes(bw);
+            if (n < bestSize)
+            {
+                bestSize = n;
+                BwSwap(bw, bwBest);
+            }
+            if (configs.Count > 1) BwCloneFrom(bw, bwInit);
+        }
+        BwSwap(bwBest, bw);
+    }
+}

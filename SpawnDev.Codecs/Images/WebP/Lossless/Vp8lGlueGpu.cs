@@ -1,0 +1,104 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// The small steps between libwebp 1.6.0's VP8L encoder stages on the accelerator (BSD, see NOTICE.md:
+// src/enc/vp8l_enc.c EncodeImageInternal / EncodeImageNoHuffman / GetHuffBitLengthsAndCodes, src/utils/bit_writer_utils.c
+// VP8LPutBits, src/enc/backward_references_enc.c VP8LHashChainFill's start): the header bits (from the host's config or
+// from a value a stage left on the device), the StoreImageToBitMask walk's start, the histogram image (symbols << 8 and
+// its size) and the Huffman / store descriptors of a set of histograms. Each is one thread (or one a histogram).
+
+using ILGPU;
+
+namespace SpawnDev.Codecs.Images.WebP.Lossless;
+
+/// <summary>Glue kernels between the VP8L encoder stages.</summary>
+public static class Vp8lGlueGpu
+{
+    /// <summary>The code lengths / codes of one histogram's 5 codes: literal (up to 280 + 1024), red, blue, alpha, distance.</summary>
+    public const int CodesPerHistogram = 5, CodeInts = Vp8lEntropyGpu.MaxLiteral + 3 * 256 + Vp8lEntropyGpu.NumDistanceCodes;
+
+    /// <summary>The Huffman scratch one histogram's 5 trees need.</summary>
+    public const int ScratchPerHistogram = 15 * CodeInts;
+
+    private static int CodeOffset(int k) => k == 0 ? 0 : Vp8lEntropyGpu.MaxLiteral + (k - 1) * 256;
+
+    /// <summary>VP8LPutBits of a host value (one thread).</summary>
+    public static void PutBitsKernel(Index1D _, ArrayView<int> words, ArrayView<int> state, int value, int nBits)
+    {
+        int pos = state[Vp8lStoreGpu.SBitPos];
+        Vp8lStoreGpu.PutBits(words, ref pos, (uint)value, nBits);
+        state[Vp8lStoreGpu.SBitPos] = pos;
+    }
+
+    /// <summary>VP8LPutBits of src[at] + add (a value a stage left on the device), one thread.</summary>
+    public static void PutBitsFromKernel(Index1D _, ArrayView<int> words, ArrayView<int> state, ArrayView<int> src, int at, int add,
+        int nBits)
+    {
+        int pos = state[Vp8lStoreGpu.SBitPos];
+        Vp8lStoreGpu.PutBits(words, ref pos, (uint)(src[at] + add), nBits);
+        state[Vp8lStoreGpu.SBitPos] = pos;
+    }
+
+    /// <summary>StoreImageToBitMask's walk from the start (the bit cursor kept), one thread.</summary>
+    public static void StoreImageStartKernel(Index1D _, ArrayView<int> state)
+    {
+        state[Vp8lStoreGpu.SRef] = 0;
+        state[Vp8lStoreGpu.SX] = 0;
+        state[Vp8lStoreGpu.SY] = 0;
+        state[Vp8lStoreGpu.STileX] = 0;
+        state[Vp8lStoreGpu.STileY] = 0;
+        state[Vp8lStoreGpu.SCodes] = -1;
+    }
+
+    /// <summary>VP8LHashChainFill's start (one thread): position 0 and argb[0] == argb[1] (size &gt; 2).</summary>
+    public static void ChainStartKernel(Index1D _, ArrayView<int> argb, ArrayView<int> state)
+    {
+        state[Vp8lBackwardRefsGpu.SPos] = 0;
+        state[Vp8lBackwardRefsGpu.SFlag] = argb[0] == argb[1] ? 1 : 0;
+        state[Vp8lBackwardRefsGpu.SCount] = 0;
+        state[Vp8lBackwardRefsGpu.SLastCheck] = 0;
+    }
+
+    /// <summary>
+    /// EncodeImageInternal's histogram image (one thread): histogram_argb[i] = symbol &lt;&lt; 8 for the n symbols at
+    /// symbols[at], and its size (the largest symbol + 1) into outSize[0].
+    /// </summary>
+    public static void HistoImageKernel(Index1D _, ArrayView<int> symbols, int at, int n, ArrayView<int> histogramArgb,
+        ArrayView<int> outSize)
+    {
+        int size = 0;
+        for (int i = 0; i < n; i++)
+        {
+            int s = symbols[at + i];
+            if (s >= size) size = s + 1;
+            histogramArgb[i] = s << 8;
+        }
+        outSize[0] = size;
+    }
+
+    /// <summary>
+    /// GetHuffBitLengthsAndCodes' layout for histogram c (one thread a histogram): its histogram at hist[ptrs[ptrAt + c]],
+    /// the Huffman descriptors of its 5 trees (literal with HistogramNumCodes(palette code bits) symbols, red, blue, alpha:
+    /// 256, distance: 40) with outputs at c * CodeInts and scratch at (c % scratchSlots) * ScratchPerHistogram, and the store
+    /// descriptors of its 5 codes.
+    /// </summary>
+    public static void CodeDescKernel(Index1D c, ArrayView<int> ptrs, int ptrAt, ArrayView<int> hist, ArrayView<int> hdesc,
+        ArrayView<int> cdesc, int scratchSlots)
+    {
+        int hAt = ptrs[ptrAt + c];
+        for (int k = 0; k < CodesPerHistogram; k++)
+        {
+            int n = k == 0 ? Vp8lEntropyGpu.HistogramNumCodes(hist[hAt + Vp8lEntropyGpu.HPaletteCodeBits])
+                  : k == 4 ? Vp8lEntropyGpu.NumDistanceCodes : 256;
+            int src = k == 0 ? Vp8lEntropyGpu.HLiteral : k == 1 ? Vp8lEntropyGpu.HRed : k == 2 ? Vp8lEntropyGpu.HBlue
+                    : k == 3 ? Vp8lEntropyGpu.HAlpha : Vp8lEntropyGpu.HDistance;
+            int t = c * CodesPerHistogram + k;
+            int outAt = c * CodeInts + CodeOffset(k);
+            hdesc[t * Vp8lHuffmanGpu.DescInts + Vp8lHuffmanGpu.DHist] = hAt + src;
+            hdesc[t * Vp8lHuffmanGpu.DescInts + Vp8lHuffmanGpu.DNum] = n;
+            hdesc[t * Vp8lHuffmanGpu.DescInts + Vp8lHuffmanGpu.DOut] = outAt;
+            hdesc[t * Vp8lHuffmanGpu.DescInts + Vp8lHuffmanGpu.DScratch] = (c % scratchSlots) * ScratchPerHistogram + 15 * CodeOffset(k);
+            cdesc[t * Vp8lStoreGpu.CodeDescInts + Vp8lStoreGpu.CNum] = n;
+            cdesc[t * Vp8lStoreGpu.CodeDescInts + Vp8lStoreGpu.COff] = outAt;
+        }
+    }
+}
