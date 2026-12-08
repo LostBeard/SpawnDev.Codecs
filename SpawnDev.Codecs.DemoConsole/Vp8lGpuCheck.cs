@@ -31,6 +31,7 @@ public static class Vp8lGpuCheck
             "trace" => Trace(acc),
             "box" => Box(acc),
             "cluster" => Cluster(acc),
+            "palette" => Palette(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -928,6 +929,99 @@ public static class Vp8lGpuCheck
                     }
         }
         Console.WriteLine($"cluster: {ok} of {total} identical (VP8LGetHistoImageSymbols' symbols and clustered histograms)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>GetColorPalette, PaletteSort (default, minimize-delta, modified Zeng), ApplyPalette, EncodePalette's deltas.</summary>
+    private static int Palette(Accelerator acc)
+    {
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public;
+        var encType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lEncoderReference", true)!;
+        var palType = encType.GetNestedType("Palette", System.Reflection.BindingFlags.NonPublic)!;
+        var getPal = palType.GetMethod("GetColorPalette", bf)!;
+        var sortPal = palType.GetMethod("PaletteSort", bf)!;
+        var applyPal = encType.GetMethod("ApplyPalette", bf)!;
+        var colorK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteKernel);
+        var sortK = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.PaletteSortKernel);
+        var idxK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapKernel);
+        var idxSK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapSortedKernel);
+        var coocK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.CoOccurrenceKernel);
+        var applyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ApplyPaletteKernel);
+        int ok = 0, total = 0;
+        var pics = RefsPictures();
+        // ALPH-like planes (green only: 0xff000000 | a << 8) and a few more palettes
+        var rnd = new Random(1208);
+        void AddPlane(string n, int w, int h, Func<int, int, int> a)
+        {
+            var px = new uint[w * h];
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) px[y * w + x] = 0xff000000u | ((uint)a(x, y) << 8);
+            pics.Add((n, w, h, px));
+        }
+        AddPlane("mask_61x45", 61, 45, (x, y) => (x / 7 + y / 5) % 3 == 0 ? 255 : 0);
+        AddPlane("alpha17_50x40", 50, 40, (x, y) => ((x + y) % 17) * 15);
+        AddPlane("alpha40_64x48", 64, 48, (x, y) => ((x * 3 + y) % 40) * 6);
+        AddPlane("alpha256_80x60", 80, 60, (x, y) => rnd.Next(256));
+        // random RGB palettes: non-monotonous deltas (PaletteSortMinimizeDeltas reorders)
+        foreach (int nc in new[] { 5, 12, 24, 200 })
+        {
+            var cols = Enumerable.Range(0, nc).Select(_ => 0xff000000u | (uint)rnd.Next(1 << 24)).ToArray();
+            if (nc > 17) cols[3] = 0;   // a transparent black: the default sort moves it last
+            var px = new uint[60 * 40];
+            for (int i = 0; i < px.Length; i++) px[i] = cols[(i / 3 + i % 7) % nc];
+            pics.Add(($"rgbpal{nc}_60x40", 60, 40, px));
+        }
+        foreach (var (name, w, h, argb) in pics)
+        {
+            int pix = w * h;
+            var sorted = new uint[256];
+            int n = (int)getPal.Invoke(null, new object[] { argb, w, h, w, sorted })!;
+            using var dArgb = acc.Allocate1D(ToInts(argb));
+            using var dScr = acc.Allocate1D<int>(2048);
+            using var dPal = acc.Allocate1D<int>(Vp8lPaletteGpu.PalInts);
+            dScr.MemSetToZero(); dPal.MemSetToZero();
+            colorK(1, dArgb.View, w, h, w, dScr.View, dPal.View);
+            acc.Synchronize();
+            var gp = dPal.GetAsArray1D();
+            total++;
+            string? diff = gp[Vp8lPaletteGpu.PCount] != n ? $"count {gp[Vp8lPaletteGpu.PCount]} vs {n}" : null;
+            for (int i = 0; i < n && n <= 256 && diff == null; i++) if ((uint)gp[Vp8lPaletteGpu.PSorted + i] != sorted[i]) diff = $"sorted[{i}]";
+            if (diff == null) ok++; else Console.WriteLine($"{name}: color palette {diff}");
+            if (diff != null || n > 256) continue;
+            // enc->palette persists across libwebp's crunch configs (a 1-color modified-Zeng sort writes nothing)
+            var palette = new uint[256];
+            foreach (int method in new[] { Vp8lPaletteGpu.SortedDefault, Vp8lPaletteGpu.MinimizeDelta, Vp8lPaletteGpu.ModifiedZeng })
+            {
+                total++;
+                sortPal.Invoke(null, new object[] { method, argb, w, h, sorted, n, palette });
+                using var dCooc = acc.Allocate1D<int>(Math.Max(1, n * n));
+                using var dSc = acc.Allocate1D<int>(768);
+                dCooc.MemSetToZero();
+                if (method == Vp8lPaletteGpu.ModifiedZeng)
+                {
+                    idxSK(256, dPal.View);
+                    coocK(pix, dArgb.View, w, h, dPal.View, dCooc.View);
+                }
+                sortK(1, method, dPal.View, dCooc.View, dSc.View);
+                idxK(256, dPal.View);
+                int xbits = Vp8lPaletteGpu.XBits(n);
+                int dw = Vp8lStoreGpu.SubSampleSize(w, xbits);
+                using var dDst = acc.Allocate1D<int>(dw * h);
+                applyK(dw * h, dArgb.View, w, h, xbits, dPal.View, dDst.View);
+                acc.Synchronize();
+                gp = dPal.GetAsArray1D();
+                string? d2 = null;
+                for (int i = 0; i < n && d2 == null; i++) if ((uint)gp[Vp8lPaletteGpu.PPalette + i] != palette[i]) d2 = $"palette[{i}] {(uint)gp[Vp8lPaletteGpu.PPalette + i]:x} vs {palette[i]:x}";
+                if (d2 == null)
+                {
+                    var expect = new uint[dw * h];
+                    applyPal.Invoke(null, new object[] { argb, w, expect, dw, palette, n, w, h, xbits });
+                    var got = dDst.GetAsArray1D();
+                    for (int i = 0; i < expect.Length && d2 == null; i++) if ((uint)got[i] != expect[i]) d2 = $"packed[{i}] {(uint)got[i]:x} vs {expect[i]:x}";
+                }
+                if (d2 == null) ok++;
+                else Console.WriteLine($"{name} sort {method}: {d2}");
+            }
+        }
+        Console.WriteLine($"palette: {ok} of {total} identical (GetColorPalette, PaletteSort x 3, ApplyPalette + bundling)");
         return ok == total ? 0 : 1;
     }
 }
