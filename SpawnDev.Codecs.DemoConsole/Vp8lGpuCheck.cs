@@ -865,7 +865,8 @@ public static class Vp8lGpuCheck
         var binStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.BinStartKernel);
         var combK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
         var imgCostK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ImageCostKernel);
-        var stStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lClusterGpu.StochasticStartKernel);
+        var stStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.StochasticStartKernel);
+        var decideK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.CombineDecideKernel);
         var stK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel);
         var grK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel);
         var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapChooseKernel);
@@ -904,26 +905,18 @@ public static class Vp8lGpuCheck
                         addK(Math.Max(1, refs.Count), dRefs.View, dJob.View, dW.View);
                         costK(raw, dTables.View, dJob.View, dW.View);
                         copyK(1, dJob.View, dW.View, lowEffort ? 1 : 0);
-                        acc.Synchronize();
-                        int size = dW.GetAsArray1D()[Vp8lClusterGpu.ImageSizeIndex];
-                        int numBins = lowEffort ? 4 : 64;
-                        bool entropyCombine = size > numBins * 2 && quality < 100;
-                        if (entropyCombine)
-                        {
-                            binK(1, dJob.View, dW.View, lowEffort ? 1 : 0);
-                            binStartK(64, dJob.View, dW.View);
-                            for (int k = 0; k <= raw / 50 + 1; k++)
-                                combK(1, dTables.View, dJob.View, dW.View, quality, lowEffort ? 1 : 0, 50);
-                            if (lowEffort) imgCostK(raw, dTables.View, dJob.View, dW.View);
-                        }
-                        if (!lowEffort || !entropyCombine)
-                        {
-                            int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
-                            stStartK(1, dW.View, thresholdSize);
-                            using var dCand = acc.Allocate1D<int>(Vp8lClusterGpu.CandBufferInts(raw));
-                            for (int k = 0; k <= raw / StochIters + 1; k++) stK(new KernelConfig(1, 64), dTables.View, dJob.View, dW.View, dCand.View, StochIters);
-                            grK(new KernelConfig(1, 64), dTables.View, dJob.View, dW.View, dCand.View);
-                        }
+                        // libwebp's branches on the device: the combine decision gates the bin combine and the stochastic start
+                        decideK(1, dW.View, quality, lowEffort ? 1 : 0);
+                        binK(1, dJob.View, dW.View, lowEffort ? 1 : 0);
+                        binStartK(64, dJob.View, dW.View);
+                        for (int k = 0; k <= raw / 50 + 1; k++)
+                            combK(1, dTables.View, dJob.View, dW.View, quality, lowEffort ? 1 : 0, 50);
+                        if (lowEffort) imgCostK(raw, dTables.View, dJob.View, dW.View);
+                        int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
+                        stStartK(1, dW.View, thresholdSize, lowEffort ? 1 : 0);
+                        using var dCand = acc.Allocate1D<int>(Vp8lClusterGpu.CandBufferInts(raw));
+                        for (int k = 0; k <= raw / StochIters + 1; k++) stK(new KernelConfig(1, 64), dTables.View, dJob.View, dW.View, dCand.View, StochIters);
+                        grK(new KernelConfig(1, 64), dTables.View, dJob.View, dW.View, dCand.View);
                         chooseK(raw, dTables.View, dJob.View, dW.View);
                         fixK(1, dJob.View, dW.View);
                         acc.Synchronize();

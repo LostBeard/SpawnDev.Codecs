@@ -29,7 +29,7 @@ public static class Vp8lClusterGpu
     // scalars
     private const int SOrigSize = 0, SImageSize = 1, SCurCombo = 2, SRefPos = 3, SX = 4, SY = 5, SIdx = 6, SSeed = 7,
         STries = 8, SIter = 9, SOuterIters = 10, SNumTriesNoSuccess = 11, SQSize = 12, SDoGreedy = 13, SPhaseDone = 14,
-        SRaw = 15, SMin = 16, SQMax = 17, SRemapI = 18;
+        SRaw = 15, SMin = 16, SQMax = 17, SRemapI = 18, SEntropyCombine = 19;
     private const int Scalars = 32;
     // a queue pair: idx1, idx2, cost_diff (2), cost_combo (2), costs[5] (10)
     public const int PairInts = 16;
@@ -338,9 +338,20 @@ public static class Vp8lClusterGpu
         return 0;
     }
 
+    /// <summary>
+    /// VP8LGetHistoImageSymbols' entropy_combine decision (one thread, after CopyAnalyzeKernel): more histograms than twice
+    /// the bins and quality below 100. The combine kernels and the stochastic start read it.
+    /// </summary>
+    public static void CombineDecideKernel(Index1D _, ArrayView<int> w, int quality, int lowEffort)
+    {
+        int numBins = lowEffort != 0 ? NumPartitions : BinSize;
+        w[SEntropyCombine] = ((w[SImageSize] > numBins * 2) & (quality < 100)) ? 1 : 0;
+    }
+
     /// <summary>HistogramAnalyzeEntropyBin (one thread).</summary>
     public static void AnalyzeEntropyBinKernel(Index1D _, ArrayView<int> job, ArrayView<int> w, int lowEffort)
     {
+        if (w[SEntropyCombine] == 0) return;
         int imagePtr = Layout.FromJob(job).ImagePtr;
         int size = w[SImageSize];
         ulong litMax = 0, litMin = ulong.MaxValue, redMax = 0, redMin = ulong.MaxValue, blueMax = 0, blueMin = ulong.MaxValue;
@@ -377,6 +388,7 @@ public static class Vp8lClusterGpu
     public static void CombineEntropyBinKernel(Index1D _, ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, int quality,
         int lowEffort, int maxSteps)
     {
+        if (w[SEntropyCombine] == 0) return;
         var L = Layout.FromJob(job);
         int imagePtr = L.ImagePtr, binFirst = L.BinFirst, binFailures = L.BinFailures, costsAt = L.CombineCosts;
         int combineCostFactor = CombineCostFactor(L.Raw, quality);
@@ -445,6 +457,7 @@ public static class Vp8lClusterGpu
     /// <summary>bin_first = -1, bin_failures = 0 (one thread a bin).</summary>
     public static void BinStartKernel(Index1D i, ArrayView<int> job, ArrayView<int> w)
     {
+        if (w[SEntropyCombine] == 0) return;
         var L = Layout.FromJob(job);
         int binFirst = L.BinFirst, binFailures = L.BinFailures;
         if (i == 0)
@@ -460,6 +473,7 @@ public static class Vp8lClusterGpu
     /// <summary>ComputeHistogramCost of image histogram i (low effort, after the bin combine; one thread a histogram).</summary>
     public static void ImageCostKernel(Index1D i, ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w)
     {
+        if (w[SEntropyCombine] == 0) return;
         int imagePtr = Layout.FromJob(job).ImagePtr;
         if (i < w[SImageSize]) ComputeHistogramCost(tables, w, w[imagePtr + i]);
     }
@@ -558,8 +572,15 @@ public static class Vp8lClusterGpu
     /// HistogramCombineStochastic's start (one thread): seed 1, the iteration counts, the queue (9 pairs); do_greedy when the
     /// set is already below min_cluster_size.
     /// </summary>
-    public static void StochasticStartKernel(Index1D _, ArrayView<int> w, int minClusterSize)
+    public static void StochasticStartKernel(Index1D _, ArrayView<int> w, int minClusterSize, int lowEffort)
     {
+        // libwebp runs the stochastic (and greedy) combine unless low effort already combined by entropy bins
+        if ((lowEffort != 0) & (w[SEntropyCombine] != 0))
+        {
+            w[SPhaseDone] = 1;
+            w[SDoGreedy] = 0;
+            return;
+        }
         w[SSeed] = 1;
         w[STries] = 0;
         w[SIter] = 0;

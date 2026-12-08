@@ -93,7 +93,8 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _clBinStart;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int> _clCombine;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>> _clImageCost;
-    private readonly Action<Index1D, ArrayView<int>, int> _clStochStart;
+    private readonly Action<Index1D, ArrayView<int>, int, int> _clStochStart;
+    private readonly Action<Index1D, ArrayView<int>, int, int> _clDecide;
     private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _clStoch;
     private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _clGreedy;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>> _clRemapChoose;
@@ -171,7 +172,8 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _clBinStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.BinStartKernel);
         _clCombine = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
         _clImageCost = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ImageCostKernel);
-        _clStochStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lClusterGpu.StochasticStartKernel);
+        _clStochStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.StochasticStartKernel);
+        _clDecide = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.CombineDecideKernel);
         _clStoch = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel);
         _clGreedy = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel);
         _clRemapChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapChooseKernel);
@@ -560,18 +562,17 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             var L = new Vp8lClusterGpu.Layout(raw, refs.Cap);
             var dW = Alloc(L.Ints);
             var job = MakeJob(w, h, cacheBits, histoBits);
-            int size = Stage("cluster build", () =>
+            Stage("cluster build", () =>
             {
                 for (int k = 0; k <= refs.Cap / 200; k++) _clWalk(1, refs.Buf.View, job.View, dW.View, 200);
                 _clClear(raw, job.View, dW.View);
                 _clAdd(refs.Cap, refs.Buf.View, job.View, dW.View);
                 _clCost(raw, _tables.View, job.View, dW.View);
                 _clCopy(1, job.View, dW.View, lowEffort ? 1 : 0);
-                return Read(dW, Vp8lClusterGpu.ImageSizeIndex);
+                _clDecide(1, dW.View, quality, lowEffort ? 1 : 0);
             });
-            int numBins = lowEffort ? 4 : 64;
-            bool entropyCombine = size > numBins * 2 && quality < 100;
-            if (entropyCombine) Stage("cluster combine bin", () =>
+            // libwebp's entropy_combine branch on the device (the kernels read the decision)
+            Stage("cluster combine bin", () =>
             {
                 _clBin(1, job.View, dW.View, lowEffort ? 1 : 0);
                 _clBinStart(64, job.View, dW.View);
@@ -579,10 +580,10 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                     _clCombine(1, _tables.View, job.View, dW.View, quality, lowEffort ? 1 : 0, 50);
                 if (lowEffort) _clImageCost(raw, _tables.View, job.View, dW.View);
             });
-            if (!lowEffort || !entropyCombine) Stage("cluster stoch+greedy", () =>
+            Stage("cluster stoch+greedy", () =>
             {
                 int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
-                _clStochStart(1, dW.View, thresholdSize);
+                _clStochStart(1, dW.View, thresholdSize, lowEffort ? 1 : 0);
                 var cand = Alloc(Vp8lClusterGpu.CandBufferInts(raw));
                 for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(new KernelConfig(1, 64), _tables.View, job.View, dW.View, cand.View, 7);
                 _clGreedy(new KernelConfig(1, 64), _tables.View, job.View, dW.View, cand.View);
