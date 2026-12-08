@@ -29,6 +29,7 @@ public static class Vp8lGpuCheck
             "entropy" => Entropy(acc),
             "cache" => Cache(acc),
             "trace" => Trace(acc),
+            "box" => Box(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -761,5 +762,61 @@ public static class Vp8lGpuCheck
         string? dir = AppContext.BaseDirectory;
         while (dir != null && !Directory.Exists(Path.Combine(dir, "SpawnDev.Codecs.Demo.Shared"))) dir = Path.GetDirectoryName(dir);
         return dir ?? throw new DirectoryNotFoundException("repo root");
+    }
+    /// <summary>BackwardReferencesLz77Box: the box hash chain and its LZ77 refs, against the reference's.</summary>
+    private static int Box(Accelerator acc)
+    {
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var refsType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lBackwardRefsEnc", true)!;
+        var box = refsType.GetMethod("BackwardReferencesLz77Box", bf)!;
+        var countsK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
+        var winK = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
+        var boxK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
+        var lz77K = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
+        int ok = 0, total = 0;
+        foreach (var (name, w, h, argb) in RefsPictures())
+        {
+            int pix = w * h;
+            if (pix < 3) continue;
+            foreach (int quality in new[] { 25, 100 })
+            {
+                total++;
+                var hcBest = new Vp8lHashChain(pix);
+                Vp8lBackwardRefsEnc.HashChainFill(hcBest, quality, argb, w, h, false);
+                var hcBox = new Vp8lHashChain(pix);
+                var refs = new Vp8lBackwardRefs();
+                box.Invoke(null, new object?[] { w, h, argb, 0, hcBest, hcBox, refs });
+
+                using var dArgb = acc.Allocate1D(ToInts(argb).Concat(new int[8]).ToArray());
+                using var dBest = acc.Allocate1D(hcBest.OffsetLength.Select(v => (int)v).ToArray());
+                using var dCounts = acc.Allocate1D<int>(pix);
+                using var dWin = acc.Allocate1D<int>(Vp8lBoxGpu.WindowInts);
+                using var dBox = acc.Allocate1D<int>(pix);
+                using var dState = acc.Allocate1D<int>(4);
+                using var dRefs = acc.Allocate1D<int>(3 * pix);
+                dState.CopyFromCPU(new[] { pix - 1, 0, 0, 0 });
+                for (int k = 0; k <= pix / 400 + 1; k++) countsK(1, dArgb.View, pix, dCounts.View, dState.View, 400);
+                winK(1, w, dWin.View);
+                dState.CopyFromCPU(new[] { 1, -1, -1, 0 });
+                for (int k = 0; k <= pix / 173 + 1; k++) boxK(1, dArgb.View, pix, dBest.View, dCounts.View, dWin.View, dBox.View, dState.View, 173);
+                acc.Synchronize();
+                var gotBox = dBox.GetAsArray1D();
+                string? diff = null;
+                for (int i = 0; i < pix && diff == null; i++)
+                    if ((uint)gotBox[i] != hcBox.OffsetLength[i]) diff = $"box chain[{i}] {(uint)gotBox[i]:x} vs {hcBox.OffsetLength[i]:x}";
+                if (diff == null)
+                {
+                    dState.CopyFromCPU(new[] { 0, 0, 0, -1 });
+                    for (int k = 0; k <= pix / 300 + 1; k++) lz77K(1, dArgb.View, pix, dBox.View, dRefs.View, dState.View, 300);
+                    acc.Synchronize();
+                    int n = dState.GetAsArray1D()[Vp8lBackwardRefsGpu.SCount];
+                    diff = CompareRefs("box lz77", dRefs.GetAsArray1D(), n, refs);
+                }
+                if (diff == null) ok++;
+                else Console.WriteLine($"{name} q{quality}: {diff}");
+            }
+        }
+        Console.WriteLine($"box: {ok} of {total} identical (the box hash chain, its LZ77 refs)");
+        return ok == total ? 0 : 1;
     }
 }
