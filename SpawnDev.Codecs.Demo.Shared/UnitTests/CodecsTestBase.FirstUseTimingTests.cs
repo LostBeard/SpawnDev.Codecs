@@ -4,6 +4,8 @@
 // kernels it loaded, KernelLoadTrace) and a warm encode, and checks the warm encode writes the same bytes. The numbers
 // are the baseline for SpawnDev.ILGPU's WGSL size work (a `return` in a loop multiplied the generated code; Data, 5.4.66).
 
+using ILGPU;
+using ILGPU.Runtime;
 using SpawnDev.Codecs.Audio.Opus;
 using SpawnDev.Codecs.Images.Png;
 using SpawnDev.Codecs.Images.WebP.Lossy;
@@ -169,6 +171,13 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+    private static void EmptyChainKernel(ArrayView<int> a, ArrayView<int> b, ArrayView<int> c, ArrayView<int> d, ArrayView<int> e,
+        ArrayView<int> f, ArrayView<int> g, int k, int flag)
+    {
+        // never true (flag is -1): the stores keep every view bound without writing
+        if (flag >= 0 && Grid.GlobalIndex.X == 0) { a[0] = k; b[0] = k; c[0] = k; d[0] = k; e[0] = k; f[0] = k; g[0] = k; }
+    }
+
     [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
     public async Task WebPLossyEncoderGpu_WarmFrame_LaunchCost()
     {
@@ -200,14 +209,74 @@ public abstract partial class CodecsTestBase
                     LaunchPacer.TotalLaunches = 0;
                     var sw = System.Diagnostics.Stopwatch.StartNew();
                     const int reps = 4;
-                    for (int k = 0; k < reps; k++) await enc.EncodeAsync(rgba, w, h, o);
+                    double hostMs = 0, drainMs = 0;
+                    for (int k = 0; k < reps; k++)
+                    {
+                        await enc.EncodeAsync(rgba, w, h, o);
+                        hostMs += WebPLossyEncoderGpu.LastRdLoopHostMs;
+                        drainMs += WebPLossyEncoderGpu.LastRdLoopDrainMs;
+                    }
                     double per = sw.Elapsed.TotalSeconds / reps;
                     long launches = LaunchPacer.TotalLaunches / reps;
-                    report.Add($"flush {(f?.ToString() ?? "64")} / wait {(wt?.ToString() ?? "256")}: {per * 1000:F1} ms, {launches} paced launches, {per * 1e6 / Math.Max(1, launches):F0} us each");
+                    report.Add($"flush {(f?.ToString() ?? "64")} / wait {(wt?.ToString() ?? "256")}: {per * 1000:F1} ms, {launches} paced launches, " +
+                        $"{per * 1e6 / Math.Max(1, launches):F0} us each; RD loop host {hostMs / reps:F1} ms + drain {drainMs / reps:F1} ms");
                 }
                 finally { LaunchPacer.FlushEveryOverride = null; LaunchPacer.WaitEveryOverride = null; }
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: lossy WebP m4 512x352 warm frame: " + string.Join("; ", report));
+
+            // Where the GPU time goes (no mid-loop waits, so the drain is the GPU time the host loop did not hide): the RD
+            // loop with one stage alone (the file is garbage: the timing is the point), with no stage (the window kernels
+            // only), and a chain of 1,362 empty dispatches of the same shape (7 views + 2 ints, explicitly grouped): the
+            // per-pass floor of the backend
+            var split = new List<string>();
+            LaunchPacer.FlushEveryOverride = 1024; LaunchPacer.WaitEveryOverride = 1 << 20;
+            try
+            {
+                async Task<string> MaskedAsync(int mask, string name)
+                {
+                    WebPLossyEncoderGpu.RdStageMask = mask;
+                    double host = 0, drain = 0, total = 0;
+                    const int reps = 3;
+                    for (int k = 0; k <= reps; k++)
+                    {
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        try { await enc.EncodeAsync(rgba, w, h, o); } catch (Exception) { }
+                        if (k == 0) continue;
+                        total += sw.Elapsed.TotalMilliseconds;
+                        host += WebPLossyEncoderGpu.LastRdLoopHostMs;
+                        drain += WebPLossyEncoderGpu.LastRdLoopDrainMs;
+                    }
+                    return $"{name}: frame {total / reps:F1} ms, RD host {host / reps:F1} + drain {drain / reps:F1}";
+                }
+                split.Add(await MaskedAsync(-1, "all stages"));
+                string[] names = { "prepare", "intra16", "intra4", "uv", "record" };
+                for (int st = 0; st < names.Length; st++) split.Add(await MaskedAsync(1 << st, names[st] + " alone"));
+                split.Add(await MaskedAsync(0, "no stage"));
+            }
+            finally { WebPLossyEncoderGpu.RdStageMask = -1; LaunchPacer.FlushEveryOverride = null; LaunchPacer.WaitEveryOverride = null; }
+
+            using (var b0 = acc.Allocate1D<int>(1024))
+            {
+                var empty = acc.LoadStreamKernel<ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(EmptyChainKernel);
+                var v = b0.View;
+                for (int round = 0; round < 3; round++)
+                {
+                    var pacer = new LaunchPacer(acc, 1024, 1 << 20);
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    for (int k = 0; k < 1362; k++)
+                    {
+                        empty(new KernelConfig(10, 64), v.SubView(0, 128), v.SubView(128, 128), v.SubView(256, 128), v.SubView(384, 128), v.SubView(512, 128), v.SubView(640, 128), v.SubView(768, 128), k, -1);
+                        await pacer.LaunchedAsync();
+                    }
+                    double hostMs = sw.Elapsed.TotalMilliseconds;
+                    sw.Restart();
+                    await acc.SynchronizeAsync();
+                    double drainMs = sw.Elapsed.TotalMilliseconds;
+                    if (round == 2) split.Add($"1362 empty dispatches: host {hostMs:F1} + drain {drainMs:F1} ms = {(hostMs + drainMs) * 1000 / 1362:F0} us each");
+                }
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: lossy WebP m4 512x352 GPU split (flush 1024, no waits): " + string.Join("; ", split));
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

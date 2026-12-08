@@ -125,6 +125,18 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     internal static bool SerialWavefront;
 
     /// <summary>
+    /// Tests only (measurements): the last encode's RD-loop host time (from its first launch to the last one queued, the
+    /// pacer's waits included) and the wait for the GPU after it, in ms.
+    /// </summary>
+    internal static double LastRdLoopHostMs, LastRdLoopDrainMs;
+
+    /// <summary>
+    /// Tests only (measurements): the RD-loop stages launched (bit s = <see cref="StageNames"/>[s]); the others are skipped,
+    /// so the file is garbage, but the GPU time of each stage can be told apart. -1 = all (encoding).
+    /// </summary>
+    internal static int RdStageMask = -1;
+
+    /// <summary>
     /// Tests only: called after every traced step (analysis + setup, each RD stage launch, refresh, window, token
     /// partition) once the accelerator is idle - for <see cref="HashWorkingBuffersAsync"/> dumps that find the first step
     /// where two GPUs part ways.
@@ -571,6 +583,7 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
             // methods 0..2 (VP8EncLoop): no probability refresh; the windows are StatLoop's sample and the rest (the
             // probabilities only code, they decide nothing), the sample's tokens alone counted in the statistics
             int statsEnd = hostMeta[M.StatsEnd];
+            var rdClock = System.Diagnostics.Stopwatch.StartNew();
             for (int first = 0, end = rdNone ? statsEnd : Math.Min(maxCount, l.MbCount); first < l.MbCount;
                 first = end, end = rdNone ? l.MbCount : Math.Min(end + maxCount + 1, l.MbCount))
             {
@@ -598,6 +611,7 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
                     for (int g0 = 0; g0 < count; g0 += step)
                     for (int s = 0; s < _stages.Length; s++)
                     {
+                        if (((RdStageMask >> s) & 1) == 0) continue;
                         int n = step, row = lo + g0, xg = x - 2 * g0;
                         if (rdNone & (s >= 1) & (s <= 3))
                         {
@@ -624,7 +638,10 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
                 if (trace != null) { await _accelerator.SynchronizeAsync(); trace("window"); if (StageDump != null) await StageDump(this, "window"); }
                 else await pacer.LaunchedAsync();
             }
+            LastRdLoopHostMs = rdClock.Elapsed.TotalMilliseconds;
+            rdClock.Restart();
             await _accelerator.SynchronizeAsync();
+            LastRdLoopDrainMs = rdClock.Elapsed.TotalMilliseconds;
             var m = await _meta.View.CopyToHostAsync();
             var err = (WebPLossyEncError)m[M.Error];
             if (err == WebPLossyEncError.TokenBufferTooSmall)
