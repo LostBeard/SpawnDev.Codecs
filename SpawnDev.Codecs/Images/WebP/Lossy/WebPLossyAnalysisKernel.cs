@@ -251,7 +251,7 @@ internal static class WebPLossyAnalysisKernel
                 if (aP[(oy + py) * width + ox + px] != 255) transparent = 1;
         mbRecs[rec + WebPLossyEncMeta.MbTransparent] = transparent;
 
-        int predsW = 4 * mbW + 1;
+        int predsW = WebPLossyEncodeRowKernel.PredsStride(mbW);
         int pBase = 1 + predsW + my * 4 * predsW + mx * 4;
         for (int r = 0; r < 4; ++r)
             for (int c = 0; c < 4; ++c) preds[pBase + r * predsW + c] = (byte)bestMode;

@@ -62,7 +62,7 @@ internal static partial class WebPLossyEncodeRowKernel
     private static RowCtx MakeCtx(ArrayView<int> meta, ArrayView<int> si, ArrayView<int> mbRecs, int row, int x)
     {
         int mbW = meta[M.MbW];
-        int predsW = 4 * mbW + 1;
+        int predsW = PredsStride(mbW);
         return new RowCtx
         {
             Y = row, X = x, MbW = mbW, MbH = meta[M.MbH], Width = meta[M.Width], Height = meta[M.Height], PredsW = predsW,
@@ -139,22 +139,27 @@ internal static partial class WebPLossyEncodeRowKernel
         Group.Barrier();   // the row start (left / top samples, the output buffers) is visible
         var c = MakeCtx(meta, si, mbRecs, row, x);
 
-        // ---- VP8IteratorImport (no boundary): the 16x16 luma and two 8x8 chroma samples, one item each
+        // ---- VP8IteratorImport (no boundary): the 16x16 luma and two 8x8 chroma samples, a lane per 4 samples of a row
+        // (one 4-byte word of the scratch: no two lanes write bytes of the same word)
         int w = Min(width - x * 16, 16), h = Min(height - row * 16, 16);
         int uvW = (w + 1) >> 1, uvH = (h + 1) >> 1;
-        for (int k = lane; k < 256 + 64; k += PrepareLanes)
+        for (int k4 = lane; k4 < (256 + 64) / 4; k4 += PrepareLanes)
         {
-            if (k < 256)
+            for (int e = 0; e < 4; e++)
             {
-                int py = k >> 4, px = k & 15;
-                sb[BIn + py * BPS + px] = yuv[(row * 16 + Min(py, h - 1)) * width + x * 16 + Min(px, w - 1)];
-            }
-            else
-            {
-                int py = (k - 256) >> 3, px = (k - 256) & 7;
-                int s = (row * 8 + Min(py, uvH - 1)) * cw + x * 8 + Min(px, uvW - 1);
-                sb[BIn + 16 + py * BPS + px] = yuv[uOff + s];
-                sb[BIn + 24 + py * BPS + px] = yuv[vOff + s];
+                int k = 4 * k4 + e;
+                if (k < 256)
+                {
+                    int py = k >> 4, px = k & 15;
+                    sb[BIn + py * BPS + px] = yuv[(row * 16 + Min(py, h - 1)) * width + x * 16 + Min(px, w - 1)];
+                }
+                else
+                {
+                    int py = (k - 256) >> 3, px = (k - 256) & 7;
+                    int s = (row * 8 + Min(py, uvH - 1)) * cw + x * 8 + Min(px, uvW - 1);
+                    sb[BIn + 16 + py * BPS + px] = yuv[uOff + s];
+                    sb[BIn + 24 + py * BPS + px] = yuv[vOff + s];
+                }
             }
         }
 
@@ -185,7 +190,7 @@ internal static partial class WebPLossyEncodeRowKernel
         row += Grid.IdxX; x -= 2 * Grid.IdxX;   // the diagonal's macroblock of this group
         int lane = Group.IdxX;
         int mbW = meta[M.MbW], mbH = meta[M.MbH];
-        var preds = work.SubView(0, (4 * mbW + 1) * (4 * mbH + 1));
+        var preds = work.SubView(0, PredsStride(mbW) * (4 * mbH + 1));
         var sb = RowBytes(work, meta, row);
         var nzRow = state.SubView(meta[M.StNzOff], mbW + 1);
         var coeffs = state.SubView(meta[M.StCoeffsOff], WebPLossySetupKernel.ProbaCount);
@@ -213,7 +218,7 @@ internal static partial class WebPLossyEncodeRowKernel
         row += Grid.IdxX; x -= 2 * Grid.IdxX;   // the diagonal's macroblock of this group
         int lane = Group.IdxX;
         int mbW = meta[M.MbW], mbH = meta[M.MbH];
-        var preds = work.SubView(0, (4 * mbW + 1) * (4 * mbH + 1));
+        var preds = work.SubView(0, PredsStride(mbW) * (4 * mbH + 1));
         var yTop = work.SubView(meta[M.WorkYTopOff], 2 * mbW * 16);
         var sb = RowBytes(work, meta, row);
         var nzRow = state.SubView(meta[M.StNzOff], mbW + 1);

@@ -378,7 +378,7 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         l.Cw = (width + 1) >> 1; l.Ch = (height + 1) >> 1;
         int n = width * height, c = l.Cw * l.Ch;
         l.YuvU = AlignPlane(n); l.YuvV = AlignPlane(l.YuvU + c); l.YuvA = AlignPlane(l.YuvV + c); l.YuvSize = l.YuvA + n;
-        int predsW = 4 * l.MbW + 1;
+        int predsW = WebPLossyEncodeRowKernel.PredsStride(l.MbW);
         l.PredsSize = predsW * (4 * l.MbH + 1);
         l.WorkYTop = Align4(l.PredsSize); l.WorkScratch = Align4(l.WorkYTop + 2 * l.MbW * 16);
         l.WorkSize = l.WorkScratch + l.MbH * WebPLossyEncodeRowKernel.ByteScratchSize;   // a scratch per macroblock row

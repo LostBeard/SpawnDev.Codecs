@@ -24,6 +24,13 @@ namespace SpawnDev.Codecs.Images.WebP.Lossy;
 internal static partial class WebPLossyEncodeRowKernel
 {
     public const int BPS = 32;
+
+    /// <summary>
+    /// The row stride of the intra-mode map (libwebp's preds_w = 4 * mb_w + 1), at least 16: two macroblocks of one
+    /// wavefront diagonal (x, y) and (x - 2, y + 1) write their mode rows in the same launch, PredsStride - 11 bytes apart,
+    /// so from 15 up they never share a 4-byte word (word-exclusive byte stores). The padding columns are never read.
+    /// </summary>
+    public static int PredsStride(int mbW) => 4 * mbW + 1 > 16 ? 4 * mbW + 1 : 16;
     // byte scratch
     public const int BIn = 0, BOutA = 512, BOutB = 1024, BPred = 1536, BLeft = 3328, BI4 = 3400;
     // BI4Lanes: the 4x4 reconstruction of each Intra4 mode lane (PickBestIntra4: 10 blocks, 8 per block row of BPS)
@@ -361,8 +368,8 @@ internal static partial class WebPLossyEncodeRowKernel
     /// of FXC compile time alone (the WGSL of the whole stage 134 s); this form compiles in well under a second.
     /// Offsets: -1 = side absent; the left samples are in `b`, the top samples in `top`.
     /// </summary>
-    // lane / lanes: the prediction pixels are independent; lane l of n writes pixels l, l + n, ... (the DC sums are
-    // computed by every lane)
+    // lane / lanes: the prediction pixels are independent; lane l of n writes the 4-pixel runs l, l + n, ... (a run is one
+    // 4-byte word of the scratch: no two lanes write bytes of the same word; the DC sums are computed by every lane)
     private static void PredictAll(int lane, int lanes, ArrayView<byte> b, ArrayView<byte> top,
         int yLeft, int yTop, int uLeft, int uTop, int vLeft, int vTop)
     {
@@ -381,8 +388,10 @@ internal static partial class WebPLossyEncodeRowKernel
         int yDc = PredDc(yTs, yLs, yHasT, yHasL, 16, 5);
         int uDc = PredDc(uTs, uLs, uHasT, uHasL, 8, 4);
         int vDc = PredDc(vTs, vLs, vHasT, vHasL, 8, 4);
-        for (int k = lane; k < 4 * 256 + 4 * 2 * 64; k += lanes)
+        for (int k4 = lane; k4 < (4 * 256 + 4 * 2 * 64) / 4; k4 += lanes)
+        for (int e = 0; e < 4; e++)
         {
+            int k = 4 * k4 + e;
             int mode, x, y, o, leftOff, topOff, dc;
             bool hasL, hasT;
             if (k < 1024)

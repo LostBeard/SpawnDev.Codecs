@@ -336,7 +336,7 @@ internal static class WebPLossyFinishKernel
         int start = meta[M.MbNext];
         int total = mbW * mbH;
         if (start >= total) return;
-        int predsW = 4 * mbW + 1;
+        int predsW = WebPLossyEncodeRowKernel.PredsStride(mbW);
         bool updateMap = meta[M.UpdateMap] != 0;
         var bw = LoadWriter(meta, M.P0Writer);
         int end = start + MbsPerLaunch;

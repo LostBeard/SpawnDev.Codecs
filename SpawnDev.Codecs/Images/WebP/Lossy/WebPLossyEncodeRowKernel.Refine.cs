@@ -33,7 +33,7 @@ internal static partial class WebPLossyEncodeRowKernel
         if (meta[M.Error] != 0) return;
         row += g; x -= 2 * g;   // the diagonal's macroblock of this thread
         int mbW = meta[M.MbW], mbH = meta[M.MbH];
-        var preds = work.SubView(0, (4 * mbW + 1) * (4 * mbH + 1));
+        var preds = work.SubView(0, PredsStride(mbW) * (4 * mbH + 1));
         var yTop = work.SubView(meta[M.WorkYTopOff], 2 * mbW * 16);
         var sb = RowBytes(work, meta, row);
         var nzRow = state.SubView(meta[M.StNzOff], mbW + 1);
@@ -215,7 +215,7 @@ internal static partial class WebPLossyEncodeRowKernel
         if (meta[M.Error] != 0) return;
         row += g; x -= 2 * g;   // the diagonal's macroblock of this thread
         int mbW = meta[M.MbW], mbH = meta[M.MbH];
-        var preds = work.SubView(0, (4 * mbW + 1) * (4 * mbH + 1));
+        var preds = work.SubView(0, PredsStride(mbW) * (4 * mbH + 1));
         var yTop = work.SubView(meta[M.WorkYTopOff], 2 * mbW * 16);
         var sb = RowBytes(work, meta, row);
         var nzRow = state.SubView(meta[M.StNzOff], mbW + 1);
