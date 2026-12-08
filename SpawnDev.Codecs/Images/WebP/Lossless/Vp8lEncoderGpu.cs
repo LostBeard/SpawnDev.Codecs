@@ -344,27 +344,6 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         return b;
     }
 
-    private void BwCloneFrom(Bw dst, Bw src)
-    {
-        Copy(src.Words, dst.Words, _bwWords);
-        Copy(src.State, dst.State, Vp8lStoreGpu.StateInts);
-    }
-
-    private Bw BwSnapshot(Bw src)
-    {
-        var s = NewBw();
-        BwCloneFrom(s, src);
-        return s;
-    }
-
-    private static void BwSwap(Bw a, Bw b)
-    {
-        (a.Words, b.Words) = (b.Words, a.Words);
-        (a.State, b.State) = (b.State, a.State);
-    }
-
-    private int BwNumBytes(Bw b) => (Read(b.State, Vp8lStoreGpu.SBitPos) + 7) >> 3;
-
     private void PutBits(Bw b, int value, int nBits) => _putBits(1, b.Words.View, b.State.View, value, nBits);
 
     private byte[] BwBytes(Bw b)
@@ -408,16 +387,6 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     }
 
     private Refs NewRefs(int pix) => new() { Buf = Alloc(Vp8lBackwardRefsGpu.RefsInts(pix)), Cap = pix };
-
-    private static void RefsSwap(Refs a, Refs b)
-    {
-        (a.Buf, b.Buf) = (b.Buf, a.Buf);
-    }
-
-    private void RefsCloneFrom(Refs dst, Refs src)
-    {
-        Copy(src.Buf, dst.Buf, Vp8lBackwardRefsGpu.RefsInts(src.Cap));
-    }
 
     // ------------------------------------------------------------------ backward references
 
@@ -487,75 +456,6 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         Stage("2d locality", () =>
         {
             _loc2d(r.Cap, r.Buf.View, job.View);
-        });
-    }
-
-    /// <summary>HistogramCreate + VP8LHistogramEstimateBits.</summary>
-    private ulong EstimateBits(Refs r, int cacheBits)
-    {
-        return Stage("estimate bits", () =>
-        {
-            var hb = Alloc(Vp8lEntropyGpu.HistoInts);
-            Write(hb, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
-            _storeRefs(r.Cap, r.Buf.View, hb.View, 0);
-            using var o = _acc.Allocate1D<long>(1);
-            _estimate(1, _tables.View, hb.View, o.View);
-            _acc.Synchronize();
-            return (ulong)o.GetAsArray1D()[0];
-        });
-    }
-
-    /// <summary>CalculateBestCacheSize.</summary>
-    private int BestCacheSize(Buf argb, int quality, Refs r, int bestCacheBits)
-    {
-        return Stage("cache size", () =>
-        {
-            int bitsMax = (quality <= 25) ? 0 : bestCacheBits;
-            if (bitsMax == 0) return 0;
-            var histos = Alloc((bitsMax + 1) * Vp8lEntropyGpu.HistoInts);
-            for (int i = 0; i <= bitsMax; i++) Write(histos, i * Vp8lEntropyGpu.HistoInts + Vp8lEntropyGpu.HPaletteCodeBits, i);
-            var caches = Alloc(2 << bitsMax);
-            var walk = Alloc(Vp8lCacheGpu.WalkInts * (bitsMax + 1));
-            using var est = _acc.Allocate1D<long>(bitsMax + 1);
-            var bits = Alloc(1);
-            var job = MakeJob(0, 0, bitsMax);
-            for (int k = 0; k <= r.Cap / 50; k++) _cacheWalk(bitsMax + 1, argb.View, r.Buf.View, job.View, histos.View, caches.View, walk.View, 50);
-            _estimate(bitsMax + 1, _tables.View, histos.View, est.View);
-            _cachePick(1, est.View, job.View, bits.View);
-            return Read(bits, 0);
-        });
-    }
-
-    private void LocalCache(Buf argb, Refs r, int cacheBits)
-    {
-        Stage("local cache", () =>
-        {
-            var cache = Alloc(1 << cacheBits);
-            var st = Alloc(2);
-            var bitsBuf = Alloc(1);
-            Write(bitsBuf, 0, cacheBits);
-            for (int k = 0; k <= r.Cap / 40; k++) _localCache(1, argb.View, r.Buf.View, bitsBuf.View, cache.View, st.View, 40);
-        });
-    }
-
-    /// <summary>VP8LBackwardReferencesTraceBackwards: src refs to dst refs.</summary>
-    private void TraceBackwards(Buf argb, int w, int pix, int cacheBits, Buf ol, Refs src, Refs dst)
-    {
-        Stage("trace backwards", () =>
-        {
-            var histo = Alloc(Vp8lEntropyGpu.HistoInts);
-            Write(histo, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
-            var ib = Alloc(Vp8lTraceGpu.IntInts(pix));
-            using var lb = _acc.Allocate1D<long>(Vp8lTraceGpu.LongInts(pix));
-            var job = MakeJob(w, pix / w, cacheBits);
-            _tracePlane(src.Cap, src.Buf.View, job.View, histo.View);
-            _traceInit(pix, job.View, lb.View);
-            _traceModel(1, _tables.View, histo.View, argb.View, job.View, ib.View, lb.View);
-            for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, job.View, ol.View, ib.View, lb.View, 211);
-            for (int k = 0; k <= pix / 300 + 1; k++) _traceBack(1, ib.View, 300);
-            ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
-            for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, job.View, ol.View, ib.View, dst.Buf.View, 250);
-            _acc.Synchronize();
         });
     }
 
