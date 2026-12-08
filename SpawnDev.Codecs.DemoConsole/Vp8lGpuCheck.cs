@@ -36,6 +36,7 @@ public static class Vp8lGpuCheck
             "predictor" => Predictor(acc),
             "crosscolor" => CrossColor(acc),
             "nearlossless" => NearLosslessPre(acc),
+            "alpha" => AlphaPre(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -1283,6 +1284,78 @@ public static class Vp8lGpuCheck
                 if (diff == null) ok++; else Console.WriteLine($"{name} q {q}: {diff}");
             }
         Console.WriteLine($"nearlossless: {ok} of {total} identical (VP8ApplyNearLossless)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>QuantizeLevels (alpha_quality below 100) and the ALPH filters + green dispatch against the reference's.</summary>
+    private static int AlphaPre(Accelerator acc)
+    {
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var quant = typeof(Vp8lAlphaEncoderReference).GetMethod("QuantizeLevels", bf)!;
+        var filt = typeof(Vp8lAlphaEncoderReference).GetMethod("ApplyFilter", bf)!;
+        var widenK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
+        var countK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantCountKernel);
+        var quantK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<double>, int, int>(Vp8lAlphaGpu.QuantizeKernel);
+        var remapK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantRemapKernel);
+        var filterK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lAlphaGpu.FilterToGreenKernel);
+        // planes: every picture's alpha, green and red channels, plus a smooth ramp with a few outliers
+        var planes = new List<(string, int, int, byte[])>();
+        foreach (var (name, w, h, argb) in RefsPictures())
+            foreach (var (ch, sh) in new[] { ("a", 24), ("g", 8), ("r", 16) })
+                planes.Add(($"{name}.{ch}", w, h, argb.Select(p => (byte)(p >> sh)).ToArray()));
+        var rnd = new Random(1208);
+        var ramp = new byte[97 * 41];
+        for (int i = 0; i < ramp.Length; i++) ramp[i] = rnd.Next(30) == 0 ? (byte)rnd.Next(256) : (byte)(40 + (i % 97) + (i / 97) / 3);
+        planes.Add(("ramp_97x41", 97, 41, ramp));
+        int ok = 0, total = 0;
+        foreach (var (name, w, h, plane) in planes)
+        {
+            foreach (int quality in new[] { 100, 0, 10, 35, 50, 70, 71, 80, 90, 99 })
+            {
+                var refPlane = (byte[])plane.Clone();
+                if (quality < 100)
+                {
+                    int levels = (quality <= 70) ? (2 + quality / 5) : (16 + (quality - 70) * 8);
+                    quant.Invoke(null, new object[] { refPlane, w, h, levels, 0UL });
+                }
+                using var dB = acc.Allocate1D(plane);
+                using var dP = acc.Allocate1D<int>(w * h);
+                using var dQ = acc.Allocate1D<int>(Vp8lAlphaGpu.QuantInts);
+                using var dD = acc.Allocate1D<double>(Vp8lAlphaGpu.QuantDoubles);
+                using var dArgb = acc.Allocate1D<int>(w * h);
+                using var dF = acc.Allocate1D<int>(w * h);
+                widenK(w * h, dB.View, dP.View);
+                if (quality < 100)
+                {
+                    int levels = (quality <= 70) ? (2 + quality / 5) : (16 + (quality - 70) * 8);
+                    dQ.MemSetToZero();
+                    countK(w * h, dP.View, dQ.View);
+                    quantK(1, dQ.View, dD.View, w * h, levels);
+                    remapK(w * h, dP.View, dQ.View);
+                }
+                acc.Synchronize();
+                total++;
+                var gp = dP.GetAsArray1D();
+                string? diff = null;
+                for (int i = 0; i < refPlane.Length && diff == null; i++) if (gp[i] != refPlane[i]) diff = $"sample[{i}] {gp[i]} vs {refPlane[i]}";
+                if (diff == null) ok++; else Console.WriteLine($"{name} q {quality}: quantize {diff}");
+                if (quality != 100 && quality != 50) continue;
+                for (int filter = 0; filter < 4; filter++)
+                {
+                    total++;
+                    var refF = (byte[])refPlane.Clone();
+                    if (filter != 0) { refF = new byte[w * h]; filt.Invoke(null, new object[] { filter, refPlane, w, h, w, refF }); }
+                    filterK(w * h, dP.View, dArgb.View, dF.View, w, filter);
+                    acc.Synchronize();
+                    var ga = dArgb.GetAsArray1D();
+                    var gf = dF.GetAsArray1D();
+                    string? fd = null;
+                    for (int i = 0; i < refF.Length && fd == null; i++)
+                        if (gf[i] != refF[i] || ga[i] != refF[i] << 8) fd = $"sample[{i}] {gf[i]} / {ga[i]:x} vs {refF[i]}";
+                    if (fd == null) ok++; else Console.WriteLine($"{name} q {quality} filter {filter}: {fd}");
+                }
+            }
+        }
+        Console.WriteLine($"alpha: {ok} of {total} identical (QuantizeLevels, ALPH filters + green dispatch)");
         return ok == total ? 0 : 1;
     }
 }

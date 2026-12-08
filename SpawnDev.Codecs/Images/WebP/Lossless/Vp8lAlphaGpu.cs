@@ -1,0 +1,141 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// libwebp 1.6.0's ALPH preprocessing on the accelerator (BSD, see NOTICE.md: src/utils/quant_levels_utils.c QuantizeLevels,
+// the alpha_quality < 100 level reduction; src/dsp/filters.c HorizontalFilter_C / VerticalFilter_C / GradientFilter_C;
+// WebPDispatchAlphaToGreen_C), as the CPU reference (Vp8lAlphaEncoderReference) has it.
+//
+// The plane is widened to ints first (one thread a sample: a byte write would share its word with three other threads).
+// QuantizeLevels: the value counts (atomics, they commute), the k-means in doubles on one thread exactly as the C orders its
+// arithmetic (CUDA doubles are IEEE; WebGPU / WebGL need F64EmulationMode.Ieee), the remap one thread a sample. The filter
+// and the green dispatch are one thread a sample.
+
+using ILGPU;
+
+namespace SpawnDev.Codecs.Images.WebP.Lossless;
+
+/// <summary>libwebp's ALPH level reduction, filters and green dispatch as accelerator kernels.</summary>
+public static class Vp8lAlphaGpu
+{
+    /// <summary>The quantization buffer (ints, zeroed before the counts): freq[256], q_level / map[256], then the flag and the levels.</summary>
+    public const int QuantInts = 512 + 2;
+    private const int QFreq = 0, QMap = 256, QRemap = 512;
+
+    /// <summary>The doubles QuantizeLevels needs: inv_q_level[256], q_sum[256], q_count[256].</summary>
+    public const int QuantDoubles = 3 * 256;
+    private const int DInv = 0, DSum = 256, DCount = 512;
+
+    /// <summary>The plane widened to ints (one thread a sample).</summary>
+    public static void WidenKernel(Index1D i, ArrayView<byte> plane, ArrayView<int> outv) => outv[i] = plane[i];
+
+    /// <summary>QuantizeLevels' value counts (one thread a sample).</summary>
+    public static void QuantCountKernel(Index1D i, ArrayView<int> plane, ArrayView<int> q) => Atomic.Add(ref q[QFreq + plane[i]], 1);
+
+    /// <summary>
+    /// QuantizeLevels' k-means (one thread): at most 6 iterations from uniformly spread centroids, the minimum and maximum
+    /// fixed, stopping once the error stops improving by 1e-4 a sample; the value map into q[256..512) and q[512] = 1 when
+    /// the plane has more values than numLevels (else it is left alone).
+    /// </summary>
+    public static void QuantizeKernel(Index1D _, ArrayView<int> q, ArrayView<double> d, int dataSize, int numLevels)
+    {
+        const int MaxIter = 6;
+        const double ErrorThreshold = 1e-4;
+        int minS = 255, maxS = 0, numLevelsIn = 0;
+        for (int s = 0; s < 256; s++)
+        {
+            if (q[QFreq + s] == 0) continue;
+            numLevelsIn++;
+            if (minS > s) minS = s;
+            if (maxS < s) maxS = s;
+        }
+        q[QRemap] = 0;
+        if (numLevelsIn <= numLevels) return;
+        double lastErr = 1.0e38, err;
+        double errThreshold = ErrorThreshold * dataSize;
+        // start with uniformly spread centroids
+        for (int i = 0; i < numLevels; ++i) d[DInv + i] = minS + (double)(maxS - minS) * i / (numLevels - 1);
+        for (int s = 0; s < 256; s++) q[QMap + s] = 0;
+        // fixed values, won't be changed
+        q[QMap + minS] = 0;
+        q[QMap + maxS] = numLevels - 1;
+        // k-Means iterations
+        for (int iter = 0; iter < MaxIter; ++iter)
+        {
+            for (int i = 0; i < 256; i++)
+            {
+                d[DSum + i] = 0.0;
+                d[DCount + i] = 0.0;
+            }
+            int slot = 0;
+            // assign classes to representatives
+            for (int s = minS; s <= maxS; ++s)
+            {
+                while (slot < numLevels - 1 && 2 * s > d[DInv + slot] + d[DInv + slot + 1]) ++slot;
+                int f = q[QFreq + s];
+                if (f > 0)
+                {
+                    d[DSum + slot] += s * f;
+                    d[DCount + slot] += f;
+                }
+                q[QMap + s] = slot;
+            }
+            // assign new representatives to classes
+            if (numLevels > 2)
+            {
+                for (slot = 1; slot < numLevels - 1; ++slot)
+                {
+                    double count = d[DCount + slot];
+                    if (count > 0.0) d[DInv + slot] = d[DSum + slot] / count;
+                }
+            }
+            // compute convergence error
+            err = 0.0;
+            for (int s = minS; s <= maxS; ++s)
+            {
+                double error = s - d[DInv + q[QMap + s]];
+                err += q[QFreq + s] * error * error;
+            }
+            // stop as soon as the error is no longer improving
+            if (lastErr - err < errThreshold) break;
+            lastErr = err;
+        }
+        // the value map: each value to its class's representative
+        for (int s = minS; s <= maxS; ++s) q[QMap + s] = (int)(d[DInv + q[QMap + s]] + .5);
+        q[QRemap] = 1;
+    }
+
+    /// <summary>QuantizeLevels' remap (one thread a sample), when the k-means ran.</summary>
+    public static void QuantRemapKernel(Index1D i, ArrayView<int> plane, ArrayView<int> q)
+    {
+        if (q[QRemap] != 0) plane[i] = q[QMap + plane[i]];
+    }
+
+    private static int GradientPredictor(int a, int b, int c)
+    {
+        int g = a + b - c;
+        return ((g & ~0xff) == 0) ? g : (g < 0) ? 0 : 255;
+    }
+
+    /// <summary>The prediction libwebp's filter (0 none, 1 horizontal, 2 vertical, 3 gradient) makes for sample (x, y).</summary>
+    public static int Prediction(ArrayView<int> p, int x, int y, int w, int filter)
+    {
+        int i = y * w + x;
+        if (filter == 0 || (x == 0 && y == 0)) return 0;
+        if (y == 0) return p[i - 1];   // the first row predicts from the left in every filter
+        if (x == 0) return p[i - w];   // the first column from above
+        if (filter == 1) return p[i - 1];
+        if (filter == 2) return p[i - w];
+        return GradientPredictor(p[i - 1], p[i - w], p[i - w - 1]);
+    }
+
+    /// <summary>
+    /// The filtered plane dispatched to green (WebPDispatchAlphaToGreen_C: alpha, red and blue 0), one thread a sample; the
+    /// filtered samples also into filtered (the raw ALPH payload when compression does not pay).
+    /// </summary>
+    public static void FilterToGreenKernel(Index1D i, ArrayView<int> plane, ArrayView<int> argb, ArrayView<int> filtered, int w, int filter)
+    {
+        int y = i / w, x = i - y * w;
+        int r = (plane[i] - Prediction(plane, x, y, w, filter)) & 0xff;
+        argb[i] = r << 8;
+        filtered[i] = r;
+    }
+}
