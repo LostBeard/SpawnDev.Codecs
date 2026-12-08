@@ -33,6 +33,7 @@ public static class Vp8lGpuCheck
             "cluster" => Cluster(acc),
             "palette" => Palette(acc),
             "analyze" => Analyze(acc),
+            "predictor" => Predictor(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -1097,6 +1098,93 @@ public static class Vp8lGpuCheck
                         if (d == null) ok++; else Console.WriteLine($"optimize sampling {fw}x{fh} bits {bits} block {block}: {d}");
                     }
         Console.WriteLine($"analyze: {ok} of {total} identical (AnalyzeEntropy, subtract green, VP8LOptimizeSampling)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>VP8LResidualImage (modes image, chosen bits, residuals) against the reference's.</summary>
+    private static int Predictor(Accelerator acc)
+    {
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var dTables = acc.Allocate1D(tables);
+        var startK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.SearchStartKernel);
+        var searchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int>(Vp8lPredictorGpu.SearchKernel);
+        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
+        var lowK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.LowEffortModesKernel);
+        var bitsK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
+        var copyStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.CopyStartKernel);
+        var copyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lPredictorGpu.CopyKernel);
+        var pics = RefsPictures().Where(p => p.W * p.H >= 16 && p.W * p.H <= 50000).ToList();
+        // transparent variants: alpha 0 regions with RGB noise under them (the non-exact cleanup), soft alpha
+        var rnd = new Random(1208);
+        foreach (var (name, w, h, argb) in pics.Where(p => p.Name.StartsWith("photo") || p.Name.StartsWith("apple")).ToList())
+        {
+            var t = (uint[])argb.Clone();
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+            {
+                int i = y * w + x;
+                if ((x / 9 + y / 7) % 3 == 0) t[i] = (uint)rnd.Next(1 << 24);                         // alpha 0, RGB noise
+                else if ((x + y) % 5 == 0) t[i] = (t[i] & 0x00ffffffu) | ((uint)rnd.Next(1, 255) << 24); // soft alpha
+            }
+            pics.Add((name + "_trans", w, h, t));
+        }
+        int ok = 0, total = 0;
+        foreach (var (name, w, h, argb) in pics)
+        {
+            foreach (var (minB, maxB) in new[] { (3, 3), (4, 4), (2, 4), (2, 5) })
+                foreach (bool lowEffort in new[] { false, true })
+                    foreach (bool exact in new[] { true, false })
+                        foreach (int nl in new[] { 100, 60, 20 })
+                            foreach (bool sg in new[] { false, true })
+                            {
+                                if (lowEffort && (nl != 100 || minB != maxB)) continue;
+                                if (exact && nl != 100) continue;   // libwebp's near-lossless runs without exact
+                                total++;
+                                var refArgb = (uint[])argb.Clone();
+                                var refImage = new uint[Vp8lStoreGpu.SubSampleSize(w, minB) * Vp8lStoreGpu.SubSampleSize(h, minB)];
+                                Vp8lPredictor.ResidualImage(w, h, minB, maxB, lowEffort, refArgb, refImage, nl, exact, sg, out int refBits);
+
+                                var l = new Vp8lPredictorGpu.Layout(w, h, minB, maxB);
+                                int maxQ = 1 << Vp8lDsp.NearLosslessBits(nl);
+                                using var dArgb = acc.Allocate1D(ToInts(argb));
+                                using var dPw = acc.Allocate1D<int>(l.Ints);
+                                using var dImg = acc.Allocate1D<int>(refImage.Length);
+                                using var dBits = acc.Allocate1D<int>(1);
+                                dPw.MemSetToZero();
+                                if (lowEffort)
+                                {
+                                    int n = Vp8lStoreGpu.SubSampleSize(w, maxB) * Vp8lStoreGpu.SubSampleSize(h, maxB);
+                                    lowK(n, dImg.View, dPw.View, maxB);
+                                }
+                                else
+                                {
+                                    startK(1, dPw.View, w, h, minB, maxB);
+                                    int tiles = Vp8lStoreGpu.SubSampleSize(w, minB) * Vp8lStoreGpu.SubSampleSize(h, minB);
+                                    for (int k = 0; k <= tiles / 13 + 1; k++)
+                                        searchK(1, dTables.View, dArgb.View, dPw.View, w, h, minB, maxB, maxQ, exact ? 1 : 0, sg ? 1 : 0, 13);
+                                    chooseK(1, dTables.View, dPw.View, w, h, minB, maxB, dImg.View);
+                                }
+                                copyStartK(1, dPw.View, w, h, minB, maxB);
+                                for (int k = 0; k <= h / 5 + 1; k++)
+                                    copyK(1, dArgb.View, dPw.View, dImg.View, w, h, lowEffort ? 1 : 0, maxQ, exact ? 1 : 0, sg ? 1 : 0, 5);
+                                bitsK(1, dPw.View, dBits.View);
+                                acc.Synchronize();
+                                int gotBits = dBits.GetAsArray1D()[0];
+                                string? diff = gotBits != refBits ? $"bits {gotBits} vs {refBits}" : null;
+                                if (diff == null)
+                                {
+                                    var gi = dImg.GetAsArray1D();
+                                    int n = Vp8lStoreGpu.SubSampleSize(w, refBits) * Vp8lStoreGpu.SubSampleSize(h, refBits);
+                                    for (int i = 0; i < n && diff == null; i++) if ((uint)gi[i] != refImage[i]) diff = $"mode[{i}] {(gi[i] >> 8) & 0xff} vs {(refImage[i] >> 8) & 0xff}";
+                                }
+                                if (diff == null)
+                                {
+                                    var ga = dArgb.GetAsArray1D();
+                                    for (int i = 0; i < refArgb.Length && diff == null; i++) if ((uint)ga[i] != refArgb[i]) diff = $"residual[{i}] {(uint)ga[i]:x} vs {refArgb[i]:x}";
+                                }
+                                if (diff == null) ok++;
+                                else Console.WriteLine($"{name} bits {minB}..{maxB} low {lowEffort} exact {exact} nl {nl} sg {sg}: {diff}");
+                            }
+        }
+        Console.WriteLine($"predictor: {ok} of {total} identical (VP8LResidualImage: bits, modes, residuals)");
         return ok == total ? 0 : 1;
     }
 }

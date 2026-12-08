@@ -147,12 +147,14 @@ public static class Vp8lAnalyzeGpu
     /// the image compacted in place to it; the chosen bits into outBits[0].
     /// </summary>
     public static void OptimizeSamplingKernel(Index1D _, ArrayView<int> image, int fullWidth, int fullHeight, int bits, int maxBits,
-        ArrayView<int> outBits)
+        ArrayView<int> outBits) => outBits[0] = OptimizeSampling(image, fullWidth, fullHeight, bits, maxBits);
+
+    /// <summary>VP8LOptimizeSampling as a device function: returns the chosen bits.</summary>
+    public static int OptimizeSampling(ArrayView<int> image, int fullWidth, int fullHeight, int bits, int maxBits)
     {
         int width = Vp8lStoreGpu.SubSampleSize(fullWidth, bits);
         int height = Vp8lStoreGpu.SubSampleSize(fullHeight, bits);
         int bestBits = bits;
-        outBits[0] = bits;
         // check rows first: whether a row is a copy of the one above at the coarser sampling
         while (bestBits < maxBits)
         {
@@ -173,7 +175,7 @@ public static class Vp8lAnalyzeGpu
             if (isGood) ++bestBits;
             else break;
         }
-        if (bestBits == bits) return;
+        if (bestBits == bits) return bits;
         // then the columns, from the coarsest down
         while (bestBits > bits)
         {
@@ -197,7 +199,7 @@ public static class Vp8lAnalyzeGpu
             if (isGood) break;
             --bestBits;
         }
-        if (bestBits == bits) return;
+        if (bestBits == bits) return bits;
         // subsample the image in place
         int oldWidth = width;
         int sq = 1 << (bestBits - bits);
@@ -205,7 +207,7 @@ public static class Vp8lAnalyzeGpu
         height = Vp8lStoreGpu.SubSampleSize(fullHeight, bestBits);
         for (int y = 0; y < height; ++y)
             for (int x = 0; x < width; ++x) image[y * width + x] = image[sq * (y * oldWidth + x)];
-        outBits[0] = bestBits;
+        return bestBits;
     }
 
     // ------------------------------------------------------------------ bit sizes (host and device)
