@@ -58,6 +58,17 @@ public static class Vp8lClusterGpu
         public int ImageBlock(int i) => Blocks + (Raw + i) * HI;
         public int ComboBlock => Blocks + 2 * Raw * HI;
         public int CombineCosts => Scratch + 10 * Raw;
+
+        /// <summary>
+        /// The layout of a job record's clustering (VP8LGetHistoImageSymbols' raw size: 1 when the histogram bits are 0, else
+        /// the subsampled size; the references at most W x H). Offsets only grow with raw, so a worst-case buffer fits.
+        /// </summary>
+        public static Layout FromJob(ArrayView<int> job)
+        {
+            int w = job[Vp8lJob.W], h = job[Vp8lJob.H], hb = job[Vp8lJob.HistoBits];
+            int raw = hb != 0 ? Vp8lStoreGpu.SubSampleSize(w, hb) * Vp8lStoreGpu.SubSampleSize(h, hb) : 1;
+            return new Layout(raw, w * h);
+        }
     }
 
     // ------------------------------------------------------------------ longs and histogram fields
@@ -210,9 +221,10 @@ public static class Vp8lClusterGpu
     /// HistogramBuild's walk: each reference's tile index (refTile), over refs [w[SRefPos], + maxRefs) (one thread; x = y = 0
     /// and w[SRefPos] = 0 before the first launch).
     /// </summary>
-    public static void TileWalkKernel(Index1D _, ArrayView<int> refs, int xsize, int histoBits, ArrayView<int> w,
-        int refTileAt, int maxRefs)
+    public static void TileWalkKernel(Index1D _, ArrayView<int> refs, ArrayView<int> job, ArrayView<int> w, int maxRefs)
     {
+        var L = Layout.FromJob(job);
+        int xsize = job[Vp8lJob.W], histoBits = job[Vp8lJob.HistoBits], refTileAt = L.RefTile;
         int histoXsize = Vp8lStoreGpu.SubSampleSize(xsize, histoBits);
         int r = w[SRefPos], x = w[SX], y = w[SY];
         int refCount = refs[0];
@@ -233,8 +245,11 @@ public static class Vp8lClusterGpu
     }
 
     /// <summary>VP8LHistogramSetClear of the orig set's block i (one thread a block): palette code bits, zeroed, pointer reset.</summary>
-    public static void ClearOrigKernel(Index1D i, ArrayView<int> w, int origPtr, int blocks, int cacheBits)
+    public static void ClearOrigKernel(Index1D i, ArrayView<int> job, ArrayView<int> w)
     {
+        var L = Layout.FromJob(job);
+        if (i >= L.Raw) return;
+        int origPtr = L.OrigPtr, blocks = L.Blocks, cacheBits = job[Vp8lJob.CacheBits];
         int h = blocks + i * HI;
         for (int k = 0; k < HI; k++) w[h + k] = 0;
         w[h + Vp8lEntropyGpu.HPaletteCodeBits] = cacheBits;
@@ -242,9 +257,11 @@ public static class Vp8lClusterGpu
     }
 
     /// <summary>HistogramBuild's adds: reference r into its tile's histogram (atomics).</summary>
-    public static void TileAddKernel(Index1D r, ArrayView<int> refs, ArrayView<int> w, int refTileAt, int blocks)
+    public static void TileAddKernel(Index1D r, ArrayView<int> refs, ArrayView<int> job, ArrayView<int> w)
     {
         if (r >= refs[0]) return;
+        var L = Layout.FromJob(job);
+        int refTileAt = L.RefTile, blocks = L.Blocks;
         int h = blocks + w[refTileAt + r] * HI;
         int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r], len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
         uint v = (uint)refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2];
@@ -269,17 +286,22 @@ public static class Vp8lClusterGpu
     }
 
     /// <summary>ComputeHistogramCost of orig histogram i (one thread a histogram).</summary>
-    public static void OrigCostKernel(Index1D i, ArrayView<long> tables, ArrayView<int> w, int origPtr) =>
-        ComputeHistogramCost(tables, w, w[origPtr + i]);
+    public static void OrigCostKernel(Index1D i, ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w)
+    {
+        var L = Layout.FromJob(job);
+        if (i >= L.Raw) return;
+        ComputeHistogramCost(tables, w, w[L.OrigPtr + i]);
+    }
 
     /// <summary>
     /// HistogramCopyAndAnalyze's compaction (one thread): unused tiles' orig pointers become -1 (NULL), the used ones are copied
     /// in order into the image set (its pointers reset to its blocks: the set as VP8LAllocateHistogramSet leaves it); then
     /// HistogramAnalyzeEntropyBin's ranges and bin ids when entropyCombine.
     /// </summary>
-    public static void CopyAnalyzeKernel(Index1D _, ArrayView<int> w, int raw, int origPtr, int imagePtr, int imageBlocks,
-        int cacheBits, int lowEffort)
+    public static void CopyAnalyzeKernel(Index1D _, ArrayView<int> job, ArrayView<int> w, int lowEffort)
     {
+        var L = Layout.FromJob(job);
+        int raw = L.Raw, origPtr = L.OrigPtr, imagePtr = L.ImagePtr, imageBlocks = L.ImageBlock(0), cacheBits = job[Vp8lJob.CacheBits];
         for (int i = 0; i < raw; i++)
         {
             int h = imageBlocks + i * HI;
@@ -317,8 +339,9 @@ public static class Vp8lClusterGpu
     }
 
     /// <summary>HistogramAnalyzeEntropyBin (one thread).</summary>
-    public static void AnalyzeEntropyBinKernel(Index1D _, ArrayView<int> w, int imagePtr, int lowEffort)
+    public static void AnalyzeEntropyBinKernel(Index1D _, ArrayView<int> job, ArrayView<int> w, int lowEffort)
     {
+        int imagePtr = Layout.FromJob(job).ImagePtr;
         int size = w[SImageSize];
         ulong litMax = 0, litMin = ulong.MaxValue, redMax = 0, redMin = ulong.MaxValue, blueMax = 0, blueMin = ulong.MaxValue;
         for (int i = 0; i < size; ++i)
@@ -351,9 +374,12 @@ public static class Vp8lClusterGpu
     /// HistogramCombineEntropyBin over idx steps [w[SIdx], + maxSteps) (one thread). Before the first launch: bins cleared
     /// (BinStartKernel), w[SIdx] = 0, w[SCurCombo] = the cur_combo block (palette code bits set). costsAt: 10 scratch ints.
     /// </summary>
-    public static void CombineEntropyBinKernel(Index1D _, ArrayView<long> tables, ArrayView<int> w, int imagePtr, int binFirst,
-        int binFailures, int combineCostFactor, int lowEffort, int costsAt, int maxSteps)
+    public static void CombineEntropyBinKernel(Index1D _, ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, int quality,
+        int lowEffort, int maxSteps)
     {
+        var L = Layout.FromJob(job);
+        int imagePtr = L.ImagePtr, binFirst = L.BinFirst, binFailures = L.BinFailures, costsAt = L.CombineCosts;
+        int combineCostFactor = CombineCostFactor(L.Raw, quality);
         int idx = w[SIdx];
         int curCombo = w[SCurCombo];
         for (int s = 0; s < maxSteps && idx < w[SImageSize]; s++)
@@ -417,15 +443,24 @@ public static class Vp8lClusterGpu
     }
 
     /// <summary>bin_first = -1, bin_failures = 0 (one thread a bin).</summary>
-    public static void BinStartKernel(Index1D i, ArrayView<int> w, int binFirst, int binFailures)
+    public static void BinStartKernel(Index1D i, ArrayView<int> job, ArrayView<int> w)
     {
+        var L = Layout.FromJob(job);
+        int binFirst = L.BinFirst, binFailures = L.BinFailures;
+        if (i == 0)
+        {
+            // the combined histogram's block and its palette code bits
+            w[SCurCombo] = L.ComboBlock;
+            w[L.ComboBlock + Vp8lEntropyGpu.HPaletteCodeBits] = job[Vp8lJob.CacheBits];
+        }
         w[binFirst + i] = -1;
         w[binFailures + i] = 0;
     }
 
     /// <summary>ComputeHistogramCost of image histogram i (low effort, after the bin combine; one thread a histogram).</summary>
-    public static void ImageCostKernel(Index1D i, ArrayView<long> tables, ArrayView<int> w, int imagePtr)
+    public static void ImageCostKernel(Index1D i, ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w)
     {
+        int imagePtr = Layout.FromJob(job).ImagePtr;
         if (i < w[SImageSize]) ComputeHistogramCost(tables, w, w[imagePtr + i]);
     }
 
@@ -517,29 +552,6 @@ public static class Vp8lClusterGpu
         return true;
     }
 
-    /// <summary>HistoQueuePush; returns the pair's cost_diff (0 when not pushed).</summary>
-    private static long Push(ArrayView<long> tables, ArrayView<int> w, int imagePtr, int queue, int idx1, int idx2, long threshold)
-    {
-        // stop here if the queue is full
-        if (w[SQSize] == w[SQMax]) return 0;
-        if (idx1 > idx2)
-        {
-            int tmp = idx2;
-            idx2 = idx1;
-            idx1 = tmp;
-        }
-        int pair = PairAt(queue, w[SQSize]);   // build it in the next slot
-        w[pair + PIdx1] = idx1;
-        w[pair + PIdx2] = idx2;
-        // do not even consider the pair if it does not improve the entropy
-        if (!UpdatePair(tables, w, imagePtr, pair, threshold)) return 0;
-        // libwebp returns the pushed pair's cost_diff from its local copy: read it before UpdateHead may swap the slot
-        long costDiff = GetL(w, pair + PCostDiff);
-        w[SQSize]++;
-        UpdateHead(w, queue, w[SQSize] - 1);
-        return costDiff;
-    }
-
     // ------------------------------------------------------------------ stochastic and greedy
 
     /// <summary>
@@ -560,96 +572,6 @@ public static class Vp8lClusterGpu
         if (w[SImageSize] < minClusterSize)
         {
             w[SDoGreedy] = 1;
-            w[SPhaseDone] = 1;
-        }
-    }
-
-    /// <summary>HistogramCombineStochastic's outer iterations [w[SIter], + maxIters) (one thread); w[SPhaseDone] = 1 at the end.</summary>
-    public static void StochasticKernel(Index1D _, ArrayView<long> tables, ArrayView<int> w, int imagePtr, int queue, int maxIters)
-    {
-        if (w[SPhaseDone] != 0) return;
-        int minClusterSize = w[SMin];
-        int outerIters = w[SOuterIters], numTriesNoSuccess = w[SNumTriesNoSuccess];
-        uint seed = (uint)w[SSeed];
-        int iter = w[SIter];
-        int tries = w[STries];
-        int stop = iter + maxIters;
-        bool finished = false;
-        for (; ; ++iter)
-        {
-            // for (iter = 0; iter < outer_iters && image_histo->size >= min_cluster_size && ++tries_with_no_success <
-            // num_tries_no_success; ++iter)
-            if (!(iter < outerIters && w[SImageSize] >= minClusterSize && ++tries < numTriesNoSuccess)) { finished = true; break; }
-            if (iter >= stop) { --tries; break; }   // resume here next launch (the ++ above is redone then)
-            long bestCost = (w[SQSize] == 0) ? 0 : GetL(w, PairAt(queue, 0) + PCostDiff);
-            int size = w[SImageSize];
-            uint randRange = (uint)((size - 1) * size);
-            // the number of tries is proportional to the number of histograms
-            int numTries = size / 2;
-            for (int j = 0; w[SImageSize] >= 2 && j < numTries; ++j)
-            {
-                // choose two different histograms at random and try to combine them
-                seed = (uint)(((ulong)seed * 48271u) % 2147483647u);
-                uint tmp = seed % randRange;
-                uint idx1 = tmp / (uint)(w[SImageSize] - 1);
-                uint idx2 = tmp % (uint)(w[SImageSize] - 1);
-                if (idx2 >= idx1) ++idx2;
-                // calculate cost reduction on combination
-                long currCost = Push(tables, w, imagePtr, queue, (int)idx1, (int)idx2, bestCost);
-                if (currCost < 0)
-                {
-                    // found a better pair?
-                    bestCost = currCost;
-                    // empty the queue if we reached full capacity
-                    if (w[SQSize] == w[SQMax]) break;
-                }
-            }
-            if (w[SQSize] == 0) continue;
-
-            // merge the two best histograms
-            int bestIdx1 = w[PairAt(queue, 0) + PIdx1];
-            int bestIdx2 = w[PairAt(queue, 0) + PIdx2];
-            int hb1 = w[imagePtr + bestIdx1], hb2 = w[imagePtr + bestIdx2];
-            HistogramAdd(w, hb2, hb1, hb1);
-            UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, hb1);
-            // remove merged histogram
-            RemoveHistogram(w, imagePtr, bestIdx2);
-            // parse the queue and update each pair that deals with best_idx1, best_idx2 or image_histo_size
-            for (int j = 0; j < w[SQSize];)
-            {
-                int p = PairAt(queue, j);
-                bool isIdx1Best = w[p + PIdx1] == bestIdx1 || w[p + PIdx1] == bestIdx2;
-                bool isIdx2Best = w[p + PIdx2] == bestIdx1 || w[p + PIdx2] == bestIdx2;
-                // the front pair could have been duplicated by a random pick so check for it all the time nevertheless
-                if (isIdx1Best && isIdx2Best)
-                {
-                    PopPair(w, queue, j);
-                    continue;
-                }
-                // any pair containing one of the two best indices should only refer to best_idx1; its cost should also be
-                // updated
-                if (isIdx1Best || isIdx2Best)
-                {
-                    FixPair(w, p, bestIdx2, bestIdx1);
-                    // re-evaluate the cost of an updated pair
-                    if (!UpdatePair(tables, w, imagePtr, p, 0))
-                    {
-                        PopPair(w, queue, j);
-                        continue;
-                    }
-                }
-                FixPair(w, p, w[SImageSize], bestIdx2);
-                UpdateHead(w, queue, j);
-                ++j;
-            }
-            tries = 0;
-        }
-        w[SSeed] = (int)seed;
-        w[SIter] = iter;
-        w[STries] = tries;
-        if (finished)
-        {
-            w[SDoGreedy] = (w[SImageSize] <= minClusterSize) ? 1 : 0;
             w[SPhaseDone] = 1;
         }
     }
@@ -712,15 +634,16 @@ public static class Vp8lClusterGpu
 
     /// <summary>
     /// HistogramCombineStochastic on ONE WORKGROUP, at most maxIters outer iterations per launch (StochasticStartKernel
-    /// first). Same results as StochasticKernel: per outer iteration thread 0 draws libwebp's candidate pairs from the
+    /// first). The same results as libwebp's serial loop: per outer iteration thread 0 draws libwebp's candidate pairs from the
     /// Lehmer sequence (the histograms do not change inside the try loop), the group computes every candidate's 5 combined
     /// entropies, then thread 0 runs libwebp's push / queue logic on them (GetCombinedHistogramEntropy's early exit at the
     /// threshold equals comparing the full sum: the parts are not negative; a candidate after a queue-full break is never
     /// consumed, and the seed is the one after the last consumed draw), the merge and the queue update.
     /// </summary>
-    public static void StochasticGroupKernel(ArrayView<long> tables, ArrayView<int> w, ArrayView<int> cand, int imagePtr, int queue,
-        int maxIters)
+    public static void StochasticGroupKernel(ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, ArrayView<int> cand, int maxIters)
     {
+        var L = Layout.FromJob(job);
+        int imagePtr = L.ImagePtr, queue = L.Queue;
         int t = Group.IdxX, g = Group.DimX;
         if (w[SPhaseDone] != 0) return;
         for (int it = 0; it <= maxIters; it++)
@@ -827,56 +750,16 @@ public static class Vp8lClusterGpu
         }
     }
 
-    /// <summary>HistogramCombineGreedy (one thread; when w[SDoGreedy]). The queue holds size^2 pairs (at most 100^2).</summary>
-    public static void GreedyKernel(Index1D _, ArrayView<long> tables, ArrayView<int> w, int imagePtr, int queue)
-    {
-        if (w[SDoGreedy] == 0) return;
-        int imageHistoSize = w[SImageSize];
-        w[SQSize] = 0;
-        w[SQMax] = imageHistoSize * imageHistoSize;
-        for (int i = 0; i < imageHistoSize; ++i)
-            for (int j = i + 1; j < imageHistoSize; ++j) Push(tables, w, imagePtr, queue, i, j, 0);
-        while (w[SQSize] > 0)
-        {
-            int idx1 = w[PairAt(queue, 0) + PIdx1];
-            int idx2 = w[PairAt(queue, 0) + PIdx2];
-            int h1 = w[imagePtr + idx1], h2 = w[imagePtr + idx2];
-            HistogramAdd(w, h2, h1, h1);
-            UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, h1);
-            // remove merged histogram
-            RemoveHistogram(w, imagePtr, idx2);
-            // remove pairs intersecting the just combined best pair
-            for (int i = 0; i < w[SQSize];)
-            {
-                int p = PairAt(queue, i);
-                if (w[p + PIdx1] == idx1 || w[p + PIdx2] == idx1 || w[p + PIdx1] == idx2 || w[p + PIdx2] == idx2)
-                {
-                    PopPair(w, queue, i);
-                }
-                else
-                {
-                    FixPair(w, p, w[SImageSize], idx2);
-                    UpdateHead(w, queue, i);
-                    ++i;
-                }
-            }
-            // push new pairs formed with combined histogram to the queue
-            for (int i = 0; i < w[SImageSize]; ++i)
-            {
-                if (i == idx1) continue;
-                Push(tables, w, imagePtr, queue, idx1, i, 0);
-            }
-        }
-    }
-
     /// <summary>
-    /// HistogramCombineGreedy on ONE WORKGROUP (when w[SDoGreedy]); same results as GreedyKernel: every push uses
+    /// HistogramCombineGreedy on ONE WORKGROUP (when w[SDoGreedy]); the same results as libwebp's serial loop: every push uses
     /// threshold 0 into a queue that cannot fill (size^2 slots), so a pair's push depends on its own costs alone: the group
     /// computes the candidates' combined entropies (all pairs first, then the merged histogram's pairs after each merge),
     /// thread 0 pushes them in libwebp's order and merges.
     /// </summary>
-    public static void GreedyGroupKernel(ArrayView<long> tables, ArrayView<int> w, ArrayView<int> cand, int imagePtr, int queue)
+    public static void GreedyGroupKernel(ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, ArrayView<int> cand)
     {
+        var L = Layout.FromJob(job);
+        int imagePtr = L.ImagePtr, queue = L.Queue;
         int t = Group.IdxX, g = Group.DimX;
         if (w[SDoGreedy] == 0) return;
         if (t == 0)
@@ -951,9 +834,11 @@ public static class Vp8lClusterGpu
     // ------------------------------------------------------------------ remap
 
     /// <summary>HistogramRemap's choice for input i (one thread an input; NULL inputs are left for RemapFixKernel).</summary>
-    public static void RemapChooseKernel(Index1D i, ArrayView<long> tables, ArrayView<int> w, int origPtr, int imagePtr,
-        int symbols, int scratch)
+    public static void RemapChooseKernel(Index1D i, ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w)
     {
+        var L = Layout.FromJob(job);
+        if (i >= L.Raw) return;
+        int origPtr = L.OrigPtr, imagePtr = L.ImagePtr, symbols = L.Symbols, scratch = L.Scratch;
         int outSize = w[SImageSize];
         int inH = w[origPtr + i];
         if (inH < 0) return;
@@ -982,9 +867,11 @@ public static class Vp8lClusterGpu
     /// HistogramRemap's rest (one thread): NULL inputs take the previous symbol, then VP8LHistogramSetClear(output) (the image
     /// blocks zeroed, pointers reset, size kept) and every input added into its output.
     /// </summary>
-    public static void RemapFixKernel(Index1D _, ArrayView<int> w, int raw, int origPtr, int imagePtr, int imageBlocks, int symbols,
-        int cacheBits)
+    public static void RemapFixKernel(Index1D _, ArrayView<int> job, ArrayView<int> w)
     {
+        var L = Layout.FromJob(job);
+        int raw = L.Raw, origPtr = L.OrigPtr, imagePtr = L.ImagePtr, imageBlocks = L.ImageBlock(0), symbols = L.Symbols,
+            cacheBits = job[Vp8lJob.CacheBits];
         int outSize = w[SImageSize];
         for (int i = 0; i < raw; ++i)
         {

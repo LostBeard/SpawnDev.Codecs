@@ -28,6 +28,16 @@ public static class Vp8lGlueGpu
     /// <summary>The Huffman scratch one histogram's 5 trees need.</summary>
     public const int ScratchPerHistogram = 15 * CodeInts;
 
+    /// <summary>A histogram set's info record: where its pointer list starts, how many histograms, how many trees.</summary>
+    public const int InfoInts = 4, InfoPtrAt = 0, InfoCount = 1, InfoTrees = 2;
+
+    /// <summary>The clustered histograms' info record (one thread): the image pointers (the job's layout) and the cluster count.</summary>
+    public static void ClusterInfoKernel(Index1D _, ArrayView<int> job, ArrayView<int> w, ArrayView<int> info)
+    {
+        info[InfoPtrAt] = Vp8lClusterGpu.Layout.FromJob(job).ImagePtr;
+        info[InfoCount] = w[Vp8lClusterGpu.ImageSizeIndex];
+    }
+
     private static int CodeOffset(int k) => k == 0 ? 0 : Vp8lEntropyGpu.MaxLiteral + (k - 1) * 256;
 
     /// <summary>VP8LPutBits of a host value (one thread).</summary>
@@ -72,9 +82,12 @@ public static class Vp8lGlueGpu
     /// EncodeImageInternal's histogram image (one thread): histogram_argb[i] = symbol &lt;&lt; 8 for the n symbols at
     /// symbols[at], and its size (the largest symbol + 1) into outSize[0].
     /// </summary>
-    public static void HistoImageKernel(Index1D _, ArrayView<int> symbols, int at, int n, ArrayView<int> histogramArgb,
+    public static void HistoImageKernel(Index1D _, ArrayView<int> job, ArrayView<int> symbols, ArrayView<int> histogramArgb,
         ArrayView<int> outSize)
     {
+        // the clustering's symbols (its layout from the job record)
+        var L = Vp8lClusterGpu.Layout.FromJob(job);
+        int at = L.Symbols, n = L.Raw;
         int size = 0;
         for (int i = 0; i < n; i++)
         {
@@ -91,9 +104,13 @@ public static class Vp8lGlueGpu
     /// 256, distance: 40) with outputs at c * CodeInts and scratch at (c % scratchSlots) * ScratchPerHistogram, and the store
     /// descriptors of its 5 codes.
     /// </summary>
-    public static void CodeDescKernel(Index1D c, ArrayView<int> ptrs, int ptrAt, ArrayView<int> hist, ArrayView<int> hdesc,
+    public static void CodeDescKernel(Index1D c, ArrayView<int> ptrs, ArrayView<int> info, ArrayView<int> hist, ArrayView<int> hdesc,
         ArrayView<int> cdesc, int scratchSlots)
     {
+        // info: the pointer list's offset in ptrs, the histogram count, then (written here) the tree count
+        int ptrAt = info[InfoPtrAt], count = info[InfoCount];
+        if (c == 0) info[InfoTrees] = CodesPerHistogram * count;
+        if (c >= count) return;
         int hAt = ptrs[ptrAt + c];
         for (int k = 0; k < CodesPerHistogram; k++)
         {

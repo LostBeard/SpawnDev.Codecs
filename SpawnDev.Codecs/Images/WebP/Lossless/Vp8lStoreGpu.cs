@@ -48,9 +48,11 @@ public static class Vp8lStoreGpu
     /// StoreHuffmanCode then ClearHuffmanTreeIfOnlyOneSymbol for each of numCodes codes, in order (one thread). The cursor is
     /// state[SBitPos]; the codes' lengths / codes are changed in place by the clear, as libwebp does.
     /// </summary>
-    public static void StoreHuffmanCodesKernel(Index1D _, ArrayView<int> codeDesc, int firstCode, int numCodes,
+    public static void StoreHuffmanCodesKernel(Index1D _, ArrayView<int> codeDesc, ArrayView<int> numHistograms,
         ArrayView<int> lengths, ArrayView<int> codes, ArrayView<int> words, ArrayView<int> state, ArrayView<int> scratch)
     {
+        // the histogram set's size from the device (5 codes a histogram)
+        int firstCode = 0, numCodes = 5 * numHistograms[0];
         int pos = state[SBitPos];
         for (int c = firstCode; c < firstCode + numCodes; c++)
         {
@@ -304,10 +306,11 @@ public static class Vp8lStoreGpu
     /// distance / cache index). histogramSymbols: the histogram image (the index in bits 8..23, as libwebp stores it).
     /// Codes: 5 per histogram, codeDesc indexed from 0.
     /// </summary>
-    public static void StoreImageToBitMaskKernel(Index1D _, ArrayView<int> refs, int width, int histoBits,
+    public static void StoreImageToBitMaskKernel(Index1D _, ArrayView<int> refs, ArrayView<int> job,
         ArrayView<int> histogramSymbols, ArrayView<int> codeDesc, ArrayView<int> lengths, ArrayView<int> codes,
         ArrayView<int> words, ArrayView<int> state, int maxRefs)
     {
+        int width = job[Vp8lJob.W], histoBits = job[Vp8lJob.HistoBits];
         int histoXsize = histoBits != 0 ? SubSampleSize(width, histoBits) : 1;
         int tileMask = histoBits == 0 ? 0 : -(1 << histoBits);
         int pos = state[SBitPos];

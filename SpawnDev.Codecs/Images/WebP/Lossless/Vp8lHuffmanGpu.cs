@@ -38,8 +38,10 @@ public static class Vp8lHuffmanGpu
 
     /// <summary>VP8LCreateHuffmanTree for tree <paramref name="t"/> (one thread a tree).</summary>
     public static void CreateHuffmanTreeKernel(Index1D t, ArrayView<int> desc, ArrayView<int> hist, ArrayView<int> lengths,
-        ArrayView<int> codes, ArrayView<int> scratch, int treeDepthLimit)
+        ArrayView<int> codes, ArrayView<int> scratch, ArrayView<int> treeCount, int first, int treeDepthLimit)
     {
+        // a batch launched past the live trees does nothing (a stale descriptor would rewrite a live histogram in place)
+        if (first + t >= treeCount[0]) return;
         int o = desc[t * DescInts + DOut];
         CreateHuffmanTree(desc[t * DescInts + DHist], desc[t * DescInts + DNum], o, o, desc[t * DescInts + DScratch],
             treeDepthLimit, hist, lengths, codes, scratch);

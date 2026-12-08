@@ -59,9 +59,10 @@ public static class Vp8lTraceGpu
     /// VP8LHistogramStoreRefs with libwebp's distance modifier (VP8LDistanceToPlaneCode), one thread a reference (atomics):
     /// CostModelBuild's histogram (cleared before).
     /// </summary>
-    public static void StoreRefsPlaneKernel(Index1D r, ArrayView<int> refs, int xsize, ArrayView<int> histo)
+    public static void StoreRefsPlaneKernel(Index1D r, ArrayView<int> refs, ArrayView<int> job, ArrayView<int> histo)
     {
         if (r >= refs[0]) return;
+        int xsize = job[Vp8lJob.W];
         int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r], len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
         uint v = (uint)refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2];
         if (mode == 0)
@@ -132,16 +133,22 @@ public static class Vp8lTraceGpu
     }
 
     /// <summary>costs[i] = WEBP_INT64_MAX (one thread a pixel; CostManagerInit's loop).</summary>
-    public static void CostsInitKernel(Index1D i, ArrayView<long> lb) => lb[LCosts + i] = long.MaxValue;
+    public static void CostsInitKernel(Index1D i, ArrayView<int> job, ArrayView<long> lb)
+    {
+        if (i >= job[Vp8lJob.W] * job[Vp8lJob.H]) return;
+        lb[LCosts + i] = long.MaxValue;
+    }
 
     /// <summary>
     /// CostModelBuild (from the histogram StoreRefsPlaneKernel filled, palette code bits = cacheBits) + CostManagerInit's
     /// cost cache and cache intervals + the walk's start (dist_array[0] = 0, position 0's literal). One thread; costs[] set
     /// by CostsInitKernel before; the color cache zeroed before.
     /// </summary>
-    public static void ModelKernel(Index1D _, ArrayView<long> tables, ArrayView<int> histo, ArrayView<int> argb, int pixCount,
-        int cacheBits, ArrayView<int> ib, ArrayView<long> lb)
+    public static void ModelKernel(Index1D _, ArrayView<long> tables, ArrayView<int> histo, ArrayView<int> argb, ArrayView<int> job,
+        ArrayView<int> ib, ArrayView<long> lb)
     {
+        int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H], cacheBits = job[Vp8lJob.CacheBits];
+        histo[Vp8lEntropyGpu.HPaletteCodeBits] = cacheBits;   // the cost model's literal population (cache codes)
         // the five populations through ONE BitEstimates site (in WGSL every call site is a copy of the callee)
         for (int k = 0; k < 5; k++)
         {
@@ -384,9 +391,10 @@ public static class Vp8lTraceGpu
     /// BackwardReferencesHashChainDistanceOnly's loop over positions [ib[SI], + maxSteps) (one thread; ModelKernel first;
     /// done when ib[SI] reaches pixCount). offsetLength: the hash chain (VP8LHashChainFill's result).
     /// </summary>
-    public static void DistanceOnlyKernel(Index1D _, ArrayView<int> argb, int xsize, int pixCount, int cacheBits,
+    public static void DistanceOnlyKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job,
         ArrayView<int> offsetLength, ArrayView<int> ib, ArrayView<long> lb, int maxSteps)
     {
+        int xsize = job[Vp8lJob.W], pixCount = xsize * job[Vp8lJob.H], cacheBits = job[Vp8lJob.CacheBits];
         int i = ib[SI];
         int offsetPrev = ib[SOffPrev], lenPrev = ib[SLenPrev];
         long offsetCost = lb[LOffsetCost];
@@ -491,9 +499,10 @@ public static class Vp8lTraceGpu
     /// thread; the color cache zeroed before the first launch; done when ib[SFollowIx] reaches pixCount; the reference count
     /// is ib[SRefCount]).
     /// </summary>
-    public static void FollowPathKernel(Index1D _, ArrayView<int> argb, int pixCount, int cacheBits, ArrayView<int> offsetLength,
+    public static void FollowPathKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> offsetLength,
         ArrayView<int> ib, ArrayView<int> refs, int maxSteps)
     {
+        int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H], cacheBits = job[Vp8lJob.CacheBits];
         int i = ib[SFollowI], ix = ib[SFollowIx], count = ib[SRefCount];
         int shift = 32 - cacheBits;
         for (int s = 0; ix < pixCount && s < maxSteps; s++, ix++)

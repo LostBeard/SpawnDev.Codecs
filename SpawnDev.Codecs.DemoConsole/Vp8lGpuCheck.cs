@@ -102,9 +102,10 @@ public static class Vp8lGpuCheck
         using var dLen = acc.Allocate1D<int>(histInts);
         using var dCode = acc.Allocate1D<int>(histInts);
         using var dScratch = acc.Allocate1D<int>(Math.Max(1, scratchInts));
-        var kernel = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
+        var kernel = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
             Vp8lHuffmanGpu.CreateHuffmanTreeKernel);
-        kernel(trees, dDesc.View, dHist.View, dLen.View, dCode.View, dScratch.View, Vp8lHuffmanGpu.MaxAllowedCodeLength);
+        using var dTrees = acc.Allocate1D(new[] { trees });
+        kernel(trees, dDesc.View, dHist.View, dLen.View, dCode.View, dScratch.View, dTrees.View, 0, Vp8lHuffmanGpu.MaxAllowedCodeLength);
         acc.Synchronize();
         var gotHist = dHist.GetAsArray1D();
         var gotLen = dLen.GetAsArray1D();
@@ -228,20 +229,22 @@ public static class Vp8lGpuCheck
             using var dState = acc.Allocate1D<int>(Vp8lStoreGpu.StateInts);
             using var dScratch = acc.Allocate1D<int>(Vp8lStoreGpu.StoreScratchInts(maxSym));
             using var dRefs = acc.Allocate1D(refInts);
+            using var dJob = Job(acc, width, height, cacheBits, histoBits);
             using var dSym = acc.Allocate1D(symbols.Select(v => (int)v).ToArray());
             dWords.MemSetToZero();
             var st = new int[Vp8lStoreGpu.StateInts];
             st[Vp8lStoreGpu.SCodes] = -1;
             dState.CopyFromCPU(st);
-            var storeCodes = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
+            var storeCodes = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
                 Vp8lStoreGpu.StoreHuffmanCodesKernel);
-            var storeImg = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
+            var storeImg = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
                 Vp8lStoreGpu.StoreImageToBitMaskKernel);
-            storeCodes(1, dDesc.View, 0, numCodes, dLen.View, dCode.View, dWords.View, dState.View, dScratch.View);
+            using var dGroups = acc.Allocate1D(new[] { groups });
+            storeCodes(1, dDesc.View, dGroups.View, dLen.View, dCode.View, dWords.View, dState.View, dScratch.View);
             acc.Synchronize();
             int gotHeaderBits = dState.GetAsArray1D()[Vp8lStoreGpu.SBitPos];
             for (int launched = 0; launched < refs.Count; launched += 97)
-                storeImg(1, dRefs.View, width, histoBits, dSym.View, dDesc.View, dLen.View, dCode.View, dWords.View, dState.View, 97);
+                storeImg(1, dRefs.View, dJob.View, dSym.View, dDesc.View, dLen.View, dCode.View, dWords.View, dState.View, 97);
             acc.Synchronize();
             int bits = dState.GetAsArray1D()[Vp8lStoreGpu.SBitPos];
             var w = dWords.GetAsArray1D();
@@ -637,10 +640,10 @@ public static class Vp8lGpuCheck
         var localCache = refsType.GetMethod("BackwardRefsWithLocalCache", bf)!;
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
         using var dTables = acc.Allocate1D(tables);
-        var walkK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel);
+        var walkK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel);
         var estK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel);
-        var pickK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, int, ArrayView<int>>(Vp8lCacheGpu.PickKernel);
-        var localK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.LocalCacheKernel);
+        var pickK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lCacheGpu.PickKernel);
+        var localK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.LocalCacheKernel);
         int ok = 0, total = 0;
         foreach (var (name, w, h, argb) in RefsPictures())
         {
@@ -671,9 +674,10 @@ public static class Vp8lGpuCheck
                     using var dEst = acc.Allocate1D<long>(bitsMax + 1);
                     using var dBits = acc.Allocate1D<int>(1);
                     dCaches.MemSetToZero(); dWalk.MemSetToZero();
-                    for (int k = 0; k <= refs.Count / 50; k++) walkK(bitsMax + 1, dArgb.View, dRefs.View, bitsMax, dHist.View, dCaches.View, dWalk.View, 50);
+                    using var dJob = Job(acc, w, h, bitsMax);
+                    for (int k = 0; k <= refs.Count / 50; k++) walkK(bitsMax + 1, dArgb.View, dRefs.View, dJob.View, dHist.View, dCaches.View, dWalk.View, 50);
                     estK(bitsMax + 1, dTables.View, dHist.View, dEst.View);
-                    pickK(1, dEst.View, bitsMax, dBits.View);
+                    pickK(1, dEst.View, dJob.View, dBits.View);
                     acc.Synchronize();
                     int gotBits = dBits.GetAsArray1D()[0];
                     string? diff = gotBits != expectBits ? $"cache bits {gotBits} vs {expectBits}" : null;
@@ -682,7 +686,7 @@ public static class Vp8lGpuCheck
                         using var dCache = acc.Allocate1D<int>(1 << expectBits);
                         using var dState = acc.Allocate1D<int>(2);
                         dCache.MemSetToZero(); dState.MemSetToZero();
-                        for (int k = 0; k <= refs.Count / 40; k++) localK(1, dArgb.View, dRefs.View, expectBits, dCache.View, dState.View, 40);
+                        for (int k = 0; k <= refs.Count / 40; k++) localK(1, dArgb.View, dRefs.View, dBits.View, dCache.View, dState.View, 40);
                         acc.Synchronize();
                         diff = CompareRefs("local cache", dRefs.GetAsArray1D(), refs.Count, refsCached);
                     }
@@ -701,13 +705,13 @@ public static class Vp8lGpuCheck
         var lz77 = refsType.GetMethod("BackwardReferencesLz77", bf)!;
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
         using var dTables = acc.Allocate1D(tables);
-        var storeK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>>(Vp8lTraceGpu.StoreRefsPlaneKernel);
+        var storeK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lTraceGpu.StoreRefsPlaneKernel);
         var distOnly = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lBackwardRefsCost", true)!.GetMethod("BackwardReferencesHashChainDistanceOnly", bf)!;
-        var initK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>>(Vp8lTraceGpu.CostsInitKernel);
-        var modelK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.ModelKernel);
-        var dpK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Vp8lTraceGpu.DistanceOnlyKernel);
+        var initK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.CostsInitKernel);
+        var modelK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.ModelKernel);
+        var dpK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Vp8lTraceGpu.DistanceOnlyKernel);
         var backK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lTraceGpu.TraceBackKernel);
-        var followK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lTraceGpu.FollowPathKernel);
+        var followK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lTraceGpu.FollowPathKernel);
         int ok = 0, total = 0;
         foreach (var (name, w, h, argb) in RefsPictures())
         {
@@ -736,10 +740,11 @@ public static class Vp8lGpuCheck
                     using var dLb = acc.Allocate1D<long>(Vp8lTraceGpu.LongInts(pix));
                     using var dDst = acc.Allocate1D<int>(Vp8lBackwardRefsGpu.RefsInts(pix));
                     dIb.MemSetToZero();
-                    storeK(Math.Max(1, src.Count), dSrc.View, w, dHisto.View);
-                    initK(pix, dLb.View);
-                    modelK(1, dTables.View, dHisto.View, dArgb.View, pix, cacheBits, dIb.View, dLb.View);
-                    for (int k = 0; k <= pix / 211; k++) dpK(1, dArgb.View, w, pix, cacheBits, dOl.View, dIb.View, dLb.View, 211);
+                    using var dJob = Job(acc, w, h, cacheBits);
+                    storeK(Math.Max(1, src.Count), dSrc.View, dJob.View, dHisto.View);
+                    initK(pix, dJob.View, dLb.View);
+                    modelK(1, dTables.View, dHisto.View, dArgb.View, dJob.View, dIb.View, dLb.View);
+                    for (int k = 0; k <= pix / 211; k++) dpK(1, dArgb.View, dJob.View, dOl.View, dIb.View, dLb.View, 211);
                     // the DP's dist_array against the reference's BackwardReferencesHashChainDistanceOnly (before the trace-back)
                     var refDist = new ushort[pix];
                     distOnly.Invoke(null, new object[] { w, h, argb, cacheBits, hc, src, refDist });
@@ -750,7 +755,7 @@ public static class Vp8lGpuCheck
                         if (ibNow[Vp8lTraceGpu.Da + q] != refDist[q]) distDiff = $"dist_array[{q}] {ibNow[Vp8lTraceGpu.Da + q]} vs {refDist[q]}";
                     for (int k = 0; k <= pix / 300 + 1; k++) backK(1, dIb.View, 300);
                     dIb.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
-                    for (int k = 0; k <= pix / 250 + 1; k++) followK(1, dArgb.View, pix, cacheBits, dOl.View, dIb.View, dDst.View, 250);
+                    for (int k = 0; k <= pix / 250 + 1; k++) followK(1, dArgb.View, dJob.View, dOl.View, dIb.View, dDst.View, 250);
                     acc.Synchronize();
                     int n = dIb.GetAsArray1D()[13];
                     string? diff = distDiff ?? CompareRefs("trace", dDst.GetAsArray1D(), n, dst);
@@ -849,20 +854,20 @@ public static class Vp8lGpuCheck
         var lz77 = refsType.GetMethod("BackwardReferencesLz77", bf)!;
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
         using var dTables = acc.Allocate1D(tables);
-        var walkK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, int, int>(Vp8lClusterGpu.TileWalkKernel);
-        var clearK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int>(Vp8lClusterGpu.ClearOrigKernel);
-        var addK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lClusterGpu.TileAddKernel);
-        var costK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.OrigCostKernel);
-        var copyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.CopyAnalyzeKernel);
-        var binK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.AnalyzeEntropyBinKernel);
-        var binStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.BinStartKernel);
-        var combK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
-        var imgCostK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.ImageCostKernel);
+        var walkK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.TileWalkKernel);
+        var clearK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ClearOrigKernel);
+        var addK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.TileAddKernel);
+        var costK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.OrigCostKernel);
+        var copyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.CopyAnalyzeKernel);
+        var binK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.AnalyzeEntropyBinKernel);
+        var binStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.BinStartKernel);
+        var combK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
+        var imgCostK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ImageCostKernel);
         var stStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lClusterGpu.StochasticStartKernel);
-        var stK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.StochasticGroupKernel);
-        var grK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lClusterGpu.GreedyGroupKernel);
-        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int>(Vp8lClusterGpu.RemapChooseKernel);
-        var fixK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.RemapFixKernel);
+        var stK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel);
+        var grK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel);
+        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapChooseKernel);
+        var fixK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapFixKernel);
         int ok = 0, total = 0;
         foreach (var (name, w, h, argb) in RefsPictures())
         {
@@ -886,41 +891,39 @@ public static class Vp8lGpuCheck
                         var symbols = new uint[raw];
                         Vp8lHistogramEnc.GetHistoImageSymbols(w, h, refs, quality, lowEffort, histoBits, cacheBits, imageHisto, tmpHisto, symbols);
 
-                        var L = new Vp8lClusterGpu.Layout(raw, refs.Count);
+                        var L = new Vp8lClusterGpu.Layout(raw, w * h);
                         var refInts = ToRefInts(refs);
                         using var dRefs = acc.Allocate1D(refInts);
                         using var dW = acc.Allocate1D<int>(L.Ints);
+                        using var dJob = Job(acc, w, h, cacheBits, histoBits);
                         dW.MemSetToZero();
-                        for (int k = 0; k <= refs.Count / 200; k++) walkK(1, dRefs.View, w, histoBits, dW.View, L.RefTile, 200);
-                        clearK(raw, dW.View, L.OrigPtr, L.Blocks, cacheBits);
-                        addK(Math.Max(1, refs.Count), dRefs.View, dW.View, L.RefTile, L.Blocks);
-                        costK(raw, dTables.View, dW.View, L.OrigPtr);
-                        copyK(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), cacheBits, lowEffort ? 1 : 0);
+                        for (int k = 0; k <= refs.Count / 200; k++) walkK(1, dRefs.View, dJob.View, dW.View, 200);
+                        clearK(raw, dJob.View, dW.View);
+                        addK(Math.Max(1, refs.Count), dRefs.View, dJob.View, dW.View);
+                        costK(raw, dTables.View, dJob.View, dW.View);
+                        copyK(1, dJob.View, dW.View, lowEffort ? 1 : 0);
                         acc.Synchronize();
                         int size = dW.GetAsArray1D()[Vp8lClusterGpu.ImageSizeIndex];
                         int numBins = lowEffort ? 4 : 64;
                         bool entropyCombine = size > numBins * 2 && quality < 100;
                         if (entropyCombine)
                         {
-                            binK(1, dW.View, L.ImagePtr, lowEffort ? 1 : 0);
-                            binStartK(64, dW.View, L.BinFirst, L.BinFailures);
-                            var sc = new int[] { L.ComboBlock };
-                            dW.View.SubView(Vp8lClusterGpu.CurComboIndex, 1).CopyFromCPU(sc);
-                            dW.View.SubView(L.ComboBlock + Vp8lEntropyGpu.HPaletteCodeBits, 1).CopyFromCPU(new[] { cacheBits });
+                            binK(1, dJob.View, dW.View, lowEffort ? 1 : 0);
+                            binStartK(64, dJob.View, dW.View);
                             for (int k = 0; k <= raw / 50 + 1; k++)
-                                combK(1, dTables.View, dW.View, L.ImagePtr, L.BinFirst, L.BinFailures, Vp8lClusterGpu.CombineCostFactor(raw, quality), lowEffort ? 1 : 0, L.CombineCosts, 50);
-                            if (lowEffort) imgCostK(raw, dTables.View, dW.View, L.ImagePtr);
+                                combK(1, dTables.View, dJob.View, dW.View, quality, lowEffort ? 1 : 0, 50);
+                            if (lowEffort) imgCostK(raw, dTables.View, dJob.View, dW.View);
                         }
                         if (!lowEffort || !entropyCombine)
                         {
                             int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
                             stStartK(1, dW.View, thresholdSize);
                             using var dCand = acc.Allocate1D<int>(Vp8lClusterGpu.CandBufferInts(raw));
-                            for (int k = 0; k <= raw / StochIters + 1; k++) stK(new KernelConfig(1, 64), dTables.View, dW.View, dCand.View, L.ImagePtr, L.Queue, StochIters);
-                            grK(new KernelConfig(1, 64), dTables.View, dW.View, dCand.View, L.ImagePtr, L.Queue);
+                            for (int k = 0; k <= raw / StochIters + 1; k++) stK(new KernelConfig(1, 64), dTables.View, dJob.View, dW.View, dCand.View, StochIters);
+                            grK(new KernelConfig(1, 64), dTables.View, dJob.View, dW.View, dCand.View);
                         }
-                        chooseK(raw, dTables.View, dW.View, L.OrigPtr, L.ImagePtr, L.Symbols, L.Scratch);
-                        fixK(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), L.Symbols, cacheBits);
+                        chooseK(raw, dTables.View, dJob.View, dW.View);
+                        fixK(1, dJob.View, dW.View);
                         acc.Synchronize();
                         var got = dW.GetAsArray1D();
                         string? diff = null;
@@ -1224,10 +1227,11 @@ public static class Vp8lGpuCheck
     {
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
         using var dTables = acc.Allocate1D(tables);
-        var txK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformKernel);
+        var txK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
         var osK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
         int ok = 0, total = 0;
-        foreach (var (name, w, h, argb0) in RefsPictures().Where(p => p.W * p.H >= 16 && p.W * p.H <= 50000))
+        foreach (var (name, w, h, argb0) in RefsPictures().Where(p => p.W * p.H >= 16 && p.W * p.H <= 50000 &&
+            (Environment.GetEnvironmentVariable("VP8L_ONLY") is not string only || only.Split(',').Contains(p.Name))))
         {
             // the transform runs on the predictor's residuals in libwebp; the raw pictures (and their subtract-green
             // versions) exercise it as well
@@ -1248,7 +1252,7 @@ public static class Vp8lGpuCheck
                         using var dBits = acc.Allocate1D<int>(1);
                         dSt.MemSetToZero();
                         for (int k = 0; k <= refImage.Length / 7 + 1; k++)
-                            txK(1, dTables.View, dArgb.View, dImg.View, dSt.View, w, h, bits, quality, 7);
+                            txK(new KernelConfig(1, 64), dTables.View, dArgb.View, dImg.View, dSt.View, w, h, bits, quality, 7);
                         osK(1, dImg.View, w, h, bits, Vp8lPredictorGpu.MaxTransformBits, dBits.View);
                         acc.Synchronize();
                         int gotBits = dBits.GetAsArray1D()[0];

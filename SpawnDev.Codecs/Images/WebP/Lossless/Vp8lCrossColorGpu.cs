@@ -18,8 +18,14 @@ namespace SpawnDev.Codecs.Images.WebP.Lossless;
 public static class Vp8lCrossColorGpu
 {
     /// <summary>The state buffer (ints, zeroed before the first launch): next tile, prev_x, the red / blue accumulated histograms, a tile histogram.</summary>
-    public const int StateInts = 8 + 3 * 256;
+    public const int StateInts = 8 + 3 * 256 + 4 * MaxGroup + 8;
     private const int STile = 0, SPrevX = 1, SRed = 8, SBlue = 8 + 256, SHisto = 8 + 512;
+
+    /// <summary>The group kernel's largest group: its per-thread partials (retval lo / hi, sum_x, sum_xy: a MaxGroup slice
+    /// each) and broadcasts.</summary>
+    public const int MaxGroup = 256;
+    private const int SPart = 8 + 3 * 256, SCast = SPart + 4 * MaxGroup;
+    private const int CGx = 0, CRb = 1, CBlue = 2, CDone = 3, CG2r = 4, CG2b = 5, CR2b = 6;
 
     private static int S8(int v) => ((v & 0xff) ^ 0x80) - 0x80;
     private static int ColorTransformDelta(int colorPred, int color) => (S8(colorPred) * S8(color)) >> 5;
@@ -88,6 +94,235 @@ public static class Vp8lCrossColorGpu
         if (greenToX == 0) curDiff -= bonus;
         if (redToBlue == 0) curDiff -= bonus;
         return curDiff;
+    }
+
+    /// <summary>
+    /// VP8LColorSpaceTransform on ONE WORKGROUP (at most MaxGroup threads), tiles in raster order, at most maxTiles per
+    /// launch; same results as TransformKernel. Thread 0 runs libwebp's candidate sequence (each candidate depends on the
+    /// best so far); a candidate's cost is the group's: the transformed tile histogram (atomics), the combined entropy's
+    /// per-bin logs split over the threads (integer partial sums, order-free), then thread 0 adds the sums' logs, the bias
+    /// and the bonuses. The chosen multipliers transform the tile (one thread a pixel), then the accumulation with libwebp's
+    /// repeat skips (one thread a pixel: the pixels it compares are already transformed).
+    /// </summary>
+    public static void TransformGroupKernel(ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> image, ArrayView<int> st,
+        int width, int height, int bits, int quality, int maxTiles)
+    {
+        int t = Group.IdxX, g = Group.DimX;
+        int maxTileSize = 1 << bits;
+        int tileXsize = Vp8lStoreGpu.SubSampleSize(width, bits);
+        int tileYsize = Vp8lStoreGpu.SubSampleSize(height, bits);
+        int tile = st[STile];
+        int stop = tile + maxTiles;
+        for (; tile < tileXsize * tileYsize && tile < stop; tile++)
+        {
+            int tileY = tile / tileXsize, tileX = tile - tileY * tileXsize;
+            int tileXOffset = tileX * maxTileSize;
+            int tileYOffset = tileY * maxTileSize;
+            int allXMax = tileXOffset + maxTileSize < width ? tileXOffset + maxTileSize : width;
+            int allYMax = tileYOffset + maxTileSize < height ? tileYOffset + maxTileSize : height;
+            int offset = tileY * tileXsize + tileX;
+            int tileWidth = allXMax - tileXOffset, tileHeight = allYMax - tileYOffset;
+            int tileArgb = tileYOffset * width + tileXOffset;
+            int tilePixels = tileWidth * tileHeight;
+            uint prevX = (uint)st[SPrevX];
+            uint prevY = tileY != 0 ? (uint)image[offset - tileXsize] & 0xffffffu : 0u;
+            // thread 0's candidate state (libwebp's GetBestGreenToRed then GetBestGreenRedToBlue)
+            int kMaxIters = 4 + ((7 * quality) >> 8);
+            int iters = (quality < 25) ? 1 : (quality > 50) ? 7 : 4;
+            int greenToRedBest = 0, greenToBlueBest = 0, redToBlueBest = 0;
+            long bestDiff = 0;
+            bool blueState = false;
+            int c = -1, iter = 0, axis = 0;
+            while (true)
+            {
+                if (t == 0)
+                {
+                    int gx = 0, rb = 0;
+                    if (!blueState)
+                    {
+                        if (c >= 0)
+                        {
+                            int delta = 32 >> (c >> 1);
+                            gx = ((c & 1) == 0 ? -delta : delta) + greenToRedBest;
+                        }
+                    }
+                    else if (c >= 0)
+                    {
+                        int delta = DeltaLut(iter);
+                        gx = OffsetG(axis) * delta + greenToBlueBest;
+                        rb = OffsetR(axis) * delta + redToBlueBest;
+                    }
+                    st[SCast + CGx] = gx;
+                    st[SCast + CRb] = rb;
+                    st[SCast + CBlue] = blueState ? 1 : 0;
+                }
+                for (int i = t; i < 256; i += g) st[SHisto + i] = 0;
+                Group.Barrier();
+                int cgx = st[SCast + CGx], crb = st[SCast + CRb];
+                bool blue = st[SCast + CBlue] != 0;
+                // the transformed tile's histogram
+                for (int q = t; q < tilePixels; q += g)
+                {
+                    int y = q / tileWidth, x = q - y * tileWidth;
+                    uint p = (uint)argb[tileArgb + y * width + x];
+                    int bin = blue ? TransformColorBlue(cgx, crb, p) : TransformColorRed(cgx, p);
+                    Atomic.Add(ref st[SHisto + bin], 1);
+                }
+                Group.Barrier();
+                // CombinedShannonEntropy's per-bin logs, split over the threads (one FastSLog2 call site)
+                {
+                    int ya = blue ? SBlue : SRed;
+                    ulong retval = 0;
+                    uint sumX = 0, sumXY = 0;
+                    for (int k = t; k < 512; k += g)
+                    {
+                        int i = k >> 1;
+                        bool second = (k & 1) != 0;
+                        uint x = (uint)st[SHisto + i], y = (uint)st[ya + i];
+                        uint v;
+                        bool use;
+                        if (x != 0)
+                        {
+                            v = second ? x + y : x;
+                            use = true;
+                            if (second)
+                            {
+                                sumX += x;
+                                sumXY += x + y;
+                            }
+                        }
+                        else
+                        {
+                            v = y;
+                            use = (!second) & (y != 0);
+                            if (use) sumXY += y;
+                        }
+                        if (use) retval += Vp8lEntropyGpu.FastSLog2(tables, v);
+                    }
+                    st[SPart + t] = (int)(uint)retval;
+                    st[SPart + MaxGroup + t] = (int)(uint)(retval >> 32);
+                    st[SPart + 2 * MaxGroup + t] = (int)sumX;
+                    st[SPart + 3 * MaxGroup + t] = (int)sumXY;
+                }
+                Group.Barrier();
+                if (t == 0)
+                {
+                    ulong retval = 0;
+                    uint sumX = 0, sumXY = 0;
+                    for (int k = 0; k < g; k++)
+                    {
+                        retval += (ulong)(uint)st[SPart + k] | ((ulong)(uint)st[SPart + MaxGroup + k] << 32);
+                        sumX += (uint)st[SPart + 2 * MaxGroup + k];
+                        sumXY += (uint)st[SPart + 3 * MaxGroup + k];
+                    }
+                    ulong sums = 0;
+                    for (int k = 0; k < 2; k++) sums += Vp8lEntropyGpu.FastSLog2(tables, k == 0 ? sumX : sumXY);
+                    // PredictionCostCrossColor + the bonuses (as CrossColorCost)
+                    const ulong kExpValue = 240;
+                    long curDiff = (long)(sums - retval) + PredictionCostBias(st, SHisto, 3, kExpValue);
+                    const long bonus = 3L << Vp8lEntropyGpu.Log2PrecisionBits;
+                    if (!blue)
+                    {
+                        if ((cgx & 0xff) == (int)(prevX & 0xff)) curDiff -= bonus;
+                        if ((cgx & 0xff) == (int)(prevY & 0xff)) curDiff -= bonus;
+                        if (cgx == 0) curDiff -= bonus;
+                    }
+                    else
+                    {
+                        if ((cgx & 0xff) == (int)((prevX >> 8) & 0xff)) curDiff -= bonus;
+                        if ((cgx & 0xff) == (int)((prevY >> 8) & 0xff)) curDiff -= bonus;
+                        if ((crb & 0xff) == (int)((prevX >> 16) & 0xff)) curDiff -= bonus;
+                        if ((crb & 0xff) == (int)((prevY >> 16) & 0xff)) curDiff -= bonus;
+                        if (cgx == 0) curDiff -= bonus;
+                        if (crb == 0) curDiff -= bonus;
+                    }
+                    if (c < 0 || curDiff < bestDiff)
+                    {
+                        bestDiff = curDiff;
+                        if (!blue) greenToRedBest = cgx;
+                        else
+                        {
+                            greenToBlueBest = cgx;
+                            redToBlueBest = crb;
+                        }
+                    }
+                    // advance libwebp's sequence
+                    int done = 0;
+                    if (!blueState)
+                    {
+                        if (++c >= 2 * kMaxIters)
+                        {
+                            blueState = true;
+                            c = -1;
+                        }
+                    }
+                    else if (c < 0) c = 0;
+                    else
+                    {
+                        bool axisBreak = quality < 25 && iter == 4;
+                        if (axisBreak || ++axis == 8)
+                        {
+                            if (DeltaLut(iter) == 2 && greenToBlueBest == 0 && redToBlueBest == 0) done = 1;
+                            else
+                            {
+                                axis = 0;
+                                if (++iter >= iters) done = 1;
+                            }
+                        }
+                    }
+                    st[SCast + CDone] = done;
+                    if (done != 0)
+                    {
+                        st[SCast + CG2r] = greenToRedBest & 0xff;
+                        st[SCast + CG2b] = greenToBlueBest & 0xff;
+                        st[SCast + CR2b] = redToBlueBest & 0xff;
+                    }
+                }
+                Group.Barrier();
+                if (st[SCast + CDone] != 0) break;
+            }
+            int g2r = st[SCast + CG2r], g2b = st[SCast + CG2b], r2b = st[SCast + CR2b];
+            if (t == 0)
+            {
+                uint code = (uint)(g2r | (g2b << 8) | (r2b << 16));
+                st[SPrevX] = (int)code;
+                image[offset] = unchecked((int)(0xff000000u | code));
+            }
+            // CopyTileWithColorTransform (VP8LTransformColor_C), one thread a pixel
+            for (int q = t; q < tilePixels; q += g)
+            {
+                int y = q / tileWidth, x = q - y * tileWidth;
+                int at = tileArgb + y * width + x;
+                uint p = (uint)argb[at];
+                int green = (int)(p >> 8), red = (int)(p >> 16);
+                int newRed = red & 0xff;
+                int newBlue = (int)(p & 0xff);
+                newRed -= ColorTransformDelta(g2r, green);
+                newRed &= 0xff;
+                newBlue -= ColorTransformDelta(g2b, green);
+                newBlue -= ColorTransformDelta(r2b, red);
+                newBlue &= 0xff;
+                argb[at] = (int)((p & 0xff00ff00u) | ((uint)newRed << 16) | (uint)newBlue);
+            }
+            Group.Barrier();
+            // the accumulated histograms with libwebp's repeat skips, one thread a pixel (counts commute)
+            for (int q = t; q < tilePixels; q += g)
+            {
+                int y = q / tileWidth, x = q - y * tileWidth;
+                int ix = (tileYOffset + y) * width + tileXOffset + x;
+                int pix = argb[ix];
+                bool skipLeft = (ix >= 2) && pix == argb[ix - 2] && pix == argb[ix - 1];
+                bool skipAbove = (ix >= width + 2) && argb[ix - 2] == argb[ix - width - 2] && argb[ix - 1] == argb[ix - width - 1] &&
+                                 pix == argb[ix - width];
+                if (!(skipLeft | skipAbove))
+                {
+                    Atomic.Add(ref st[SRed + (int)(((uint)pix >> 16) & 0xff)], 1);
+                    Atomic.Add(ref st[SBlue + (int)((uint)pix & 0xff)], 1);
+                }
+            }
+            Group.Barrier();
+        }
+        if (t == 0) st[STile] = tile;
     }
 
     // kOffset (green, red) per axis and kDeltaLut

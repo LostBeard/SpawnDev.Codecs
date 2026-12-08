@@ -75,36 +75,37 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _box;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int> _storeRefs;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>> _estimate;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _cacheWalk;
-    private readonly Action<Index1D, ArrayView<long>, int, ArrayView<int>> _cachePick;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, int> _localCache;
-    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>> _tracePlane;
-    private readonly Action<Index1D, ArrayView<long>> _traceInit;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<long>> _traceModel;
-    private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> _traceDp;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _cacheWalk;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>> _cachePick;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _localCache;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _tracePlane;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<long>> _traceInit;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>> _traceModel;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> _traceDp;
     private readonly Action<Index1D, ArrayView<int>, int> _traceBack;
-    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _traceFollow;
-    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, int, int> _clWalk;
-    private readonly Action<Index1D, ArrayView<int>, int, int, int> _clClear;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _clAdd;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int> _clCost;
-    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, int, int> _clCopy;
-    private readonly Action<Index1D, ArrayView<int>, int, int> _clBin;
-    private readonly Action<Index1D, ArrayView<int>, int, int> _clBinStart;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int> _clCombine;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int> _clImageCost;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _traceFollow;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _clWalk;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _clClear;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _clAdd;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>> _clCost;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int> _clCopy;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int> _clBin;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _clBinStart;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int> _clCombine;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>> _clImageCost;
     private readonly Action<Index1D, ArrayView<int>, int> _clStochStart;
-    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int> _clStoch;
-    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int> _clGreedy;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int> _clRemapChoose;
-    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, int, int> _clRemapFix;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _huffman;
-    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _codeDesc;
-    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _storeCodes;
-    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _storeImage;
+    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _clStoch;
+    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _clGreedy;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>> _clRemapChoose;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _clRemapFix;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _huffman;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _codeDesc;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _clusterInfo;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _storeCodes;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _storeImage;
     private readonly Action<Index1D, ArrayView<int>> _storeImageStart;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _putBits;
-    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>> _histoImage;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _histoImage;
     private readonly Action<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>> _optimizeSampling;
     private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _colorPalette;
     private readonly Action<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>> _paletteSort;
@@ -124,7 +125,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>, int, int, int, int> _prCopyStart;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int> _prCopy;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _prResiduals;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int> _crossColor;
+    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int> _crossColor;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _nearLossless;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _widen;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _quantCount;
@@ -152,36 +153,37 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _box = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
         _storeRefs = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lEntropyGpu.StoreRefsKernel);
         _estimate = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel);
-        _cacheWalk = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel);
-        _cachePick = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, int, ArrayView<int>>(Vp8lCacheGpu.PickKernel);
-        _localCache = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.LocalCacheKernel);
-        _tracePlane = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>>(Vp8lTraceGpu.StoreRefsPlaneKernel);
-        _traceInit = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>>(Vp8lTraceGpu.CostsInitKernel);
-        _traceModel = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.ModelKernel);
-        _traceDp = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Vp8lTraceGpu.DistanceOnlyKernel);
+        _cacheWalk = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel);
+        _cachePick = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lCacheGpu.PickKernel);
+        _localCache = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.LocalCacheKernel);
+        _tracePlane = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lTraceGpu.StoreRefsPlaneKernel);
+        _traceInit = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.CostsInitKernel);
+        _traceModel = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.ModelKernel);
+        _traceDp = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Vp8lTraceGpu.DistanceOnlyKernel);
         _traceBack = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lTraceGpu.TraceBackKernel);
-        _traceFollow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lTraceGpu.FollowPathKernel);
-        _clWalk = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, int, int>(Vp8lClusterGpu.TileWalkKernel);
-        _clClear = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int>(Vp8lClusterGpu.ClearOrigKernel);
-        _clAdd = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lClusterGpu.TileAddKernel);
-        _clCost = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.OrigCostKernel);
-        _clCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.CopyAnalyzeKernel);
-        _clBin = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.AnalyzeEntropyBinKernel);
-        _clBinStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.BinStartKernel);
-        _clCombine = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
-        _clImageCost = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.ImageCostKernel);
+        _traceFollow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lTraceGpu.FollowPathKernel);
+        _clWalk = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.TileWalkKernel);
+        _clClear = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ClearOrigKernel);
+        _clAdd = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.TileAddKernel);
+        _clCost = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.OrigCostKernel);
+        _clCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.CopyAnalyzeKernel);
+        _clBin = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.AnalyzeEntropyBinKernel);
+        _clBinStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.BinStartKernel);
+        _clCombine = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
+        _clImageCost = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ImageCostKernel);
         _clStochStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lClusterGpu.StochasticStartKernel);
-        _clStoch = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.StochasticGroupKernel);
-        _clGreedy = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lClusterGpu.GreedyGroupKernel);
-        _clRemapChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int>(Vp8lClusterGpu.RemapChooseKernel);
-        _clRemapFix = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.RemapFixKernel);
-        _huffman = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lHuffmanGpu.CreateHuffmanTreeKernel);
-        _codeDesc = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.CodeDescKernel);
-        _storeCodes = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lStoreGpu.StoreHuffmanCodesKernel);
-        _storeImage = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lStoreGpu.StoreImageToBitMaskKernel);
+        _clStoch = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel);
+        _clGreedy = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel);
+        _clRemapChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapChooseKernel);
+        _clRemapFix = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapFixKernel);
+        _huffman = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lHuffmanGpu.CreateHuffmanTreeKernel);
+        _codeDesc = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.CodeDescKernel);
+        _clusterInfo = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.ClusterInfoKernel);
+        _storeCodes = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lStoreGpu.StoreHuffmanCodesKernel);
+        _storeImage = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lStoreGpu.StoreImageToBitMaskKernel);
         _storeImageStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lGlueGpu.StoreImageStartKernel);
         _putBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.PutBitsKernel);
-        _histoImage = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoImageKernel);
+        _histoImage = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoImageKernel);
         _optimizeSampling = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
         _colorPalette = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteKernel);
         _paletteSort = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.PaletteSortKernel);
@@ -201,7 +203,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _prCopyStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.CopyStartKernel);
         _prResiduals = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
         _prCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lPredictorGpu.CopyKernel);
-        _crossColor = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformKernel);
+        _crossColor = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
         _nearLossless = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
         _widen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
         _quantCount = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantCountKernel);
@@ -436,9 +438,10 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             var walk = Alloc(Vp8lCacheGpu.WalkInts * (bitsMax + 1));
             using var est = _acc.Allocate1D<long>(bitsMax + 1);
             var bits = Alloc(1);
-            for (int k = 0; k <= r.Cap / 50; k++) _cacheWalk(bitsMax + 1, argb.View, r.Buf.View, bitsMax, histos.View, caches.View, walk.View, 50);
+            var job = MakeJob(0, 0, bitsMax);
+            for (int k = 0; k <= r.Cap / 50; k++) _cacheWalk(bitsMax + 1, argb.View, r.Buf.View, job.View, histos.View, caches.View, walk.View, 50);
             _estimate(bitsMax + 1, _tables.View, histos.View, est.View);
-            _cachePick(1, est.View, bitsMax, bits.View);
+            _cachePick(1, est.View, job.View, bits.View);
             return Read(bits, 0);
         });
     }
@@ -449,7 +452,9 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         {
             var cache = Alloc(1 << cacheBits);
             var st = Alloc(2);
-            for (int k = 0; k <= r.Cap / 40; k++) _localCache(1, argb.View, r.Buf.View, cacheBits, cache.View, st.View, 40);
+            var bitsBuf = Alloc(1);
+            Write(bitsBuf, 0, cacheBits);
+            for (int k = 0; k <= r.Cap / 40; k++) _localCache(1, argb.View, r.Buf.View, bitsBuf.View, cache.View, st.View, 40);
         });
     }
 
@@ -462,13 +467,14 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             Write(histo, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
             var ib = Alloc(Vp8lTraceGpu.IntInts(pix));
             using var lb = _acc.Allocate1D<long>(Vp8lTraceGpu.LongInts(pix));
-            _tracePlane(src.Cap, src.Buf.View, w, histo.View);
-            _traceInit(pix, lb.View);
-            _traceModel(1, _tables.View, histo.View, argb.View, pix, cacheBits, ib.View, lb.View);
-            for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, w, pix, cacheBits, ol.View, ib.View, lb.View, 211);
+            var job = MakeJob(w, pix / w, cacheBits);
+            _tracePlane(src.Cap, src.Buf.View, job.View, histo.View);
+            _traceInit(pix, job.View, lb.View);
+            _traceModel(1, _tables.View, histo.View, argb.View, job.View, ib.View, lb.View);
+            for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, job.View, ol.View, ib.View, lb.View, 211);
             for (int k = 0; k <= pix / 300 + 1; k++) _traceBack(1, ib.View, 300);
             ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
-            for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, pix, cacheBits, ol.View, ib.View, dst.Buf.View, 250);
+            for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, job.View, ol.View, ib.View, dst.Buf.View, 250);
             _acc.Synchronize();
         });
     }
@@ -547,47 +553,53 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private (Buf W, Vp8lClusterGpu.Layout L) GetHistoImageSymbols(int w, int h, Refs refs, int quality, bool lowEffort, int histoBits,
         int cacheBits)
     {
-        return Stage("cluster", () =>
+        // timed by phase (VP8L_TIMING): build, combine bin, stochastic + greedy, remap
         {
             int hx = Sub(w, histoBits), hy = Sub(h, histoBits);
             int raw = hx * hy;
             var L = new Vp8lClusterGpu.Layout(raw, refs.Cap);
             var dW = Alloc(L.Ints);
-            for (int k = 0; k <= refs.Cap / 200; k++) _clWalk(1, refs.Buf.View, w, histoBits, dW.View, L.RefTile, 200);
-            _clClear(raw, dW.View, L.OrigPtr, L.Blocks, cacheBits);
-            _clAdd(refs.Cap, refs.Buf.View, dW.View, L.RefTile, L.Blocks);
-            _clCost(raw, _tables.View, dW.View, L.OrigPtr);
-            _clCopy(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), cacheBits, lowEffort ? 1 : 0);
-            int size = Read(dW, Vp8lClusterGpu.ImageSizeIndex);
+            var job = MakeJob(w, h, cacheBits, histoBits);
+            int size = Stage("cluster build", () =>
+            {
+                for (int k = 0; k <= refs.Cap / 200; k++) _clWalk(1, refs.Buf.View, job.View, dW.View, 200);
+                _clClear(raw, job.View, dW.View);
+                _clAdd(refs.Cap, refs.Buf.View, job.View, dW.View);
+                _clCost(raw, _tables.View, job.View, dW.View);
+                _clCopy(1, job.View, dW.View, lowEffort ? 1 : 0);
+                return Read(dW, Vp8lClusterGpu.ImageSizeIndex);
+            });
             int numBins = lowEffort ? 4 : 64;
             bool entropyCombine = size > numBins * 2 && quality < 100;
-            if (entropyCombine)
+            if (entropyCombine) Stage("cluster combine bin", () =>
             {
-                _clBin(1, dW.View, L.ImagePtr, lowEffort ? 1 : 0);
-                _clBinStart(64, dW.View, L.BinFirst, L.BinFailures);
-                Write(dW, Vp8lClusterGpu.CurComboIndex, L.ComboBlock);
-                Write(dW, L.ComboBlock + Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
+                _clBin(1, job.View, dW.View, lowEffort ? 1 : 0);
+                _clBinStart(64, job.View, dW.View);
                 for (int k = 0; k <= raw / 50 + 1; k++)
-                    _clCombine(1, _tables.View, dW.View, L.ImagePtr, L.BinFirst, L.BinFailures, Vp8lClusterGpu.CombineCostFactor(raw, quality),
-                        lowEffort ? 1 : 0, L.CombineCosts, 50);
-                if (lowEffort) _clImageCost(raw, _tables.View, dW.View, L.ImagePtr);
-            }
-            if (!lowEffort || !entropyCombine)
+                    _clCombine(1, _tables.View, job.View, dW.View, quality, lowEffort ? 1 : 0, 50);
+                if (lowEffort) _clImageCost(raw, _tables.View, job.View, dW.View);
+            });
+            if (!lowEffort || !entropyCombine) Stage("cluster stoch+greedy", () =>
             {
                 int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
                 _clStochStart(1, dW.View, thresholdSize);
                 var cand = Alloc(Vp8lClusterGpu.CandBufferInts(raw));
-                for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(new KernelConfig(1, 64), _tables.View, dW.View, cand.View, L.ImagePtr, L.Queue, 7);
-                _clGreedy(new KernelConfig(1, 64), _tables.View, dW.View, cand.View, L.ImagePtr, L.Queue);
-            }
-            _clRemapChoose(raw, _tables.View, dW.View, L.OrigPtr, L.ImagePtr, L.Symbols, L.Scratch);
-            _clRemapFix(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), L.Symbols, cacheBits);
+                for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(new KernelConfig(1, 64), _tables.View, job.View, dW.View, cand.View, 7);
+                _clGreedy(new KernelConfig(1, 64), _tables.View, job.View, dW.View, cand.View);
+            });
+            Stage("cluster remap", () =>
+            {
+                _clRemapChoose(raw, _tables.View, job.View, dW.View);
+                _clRemapFix(1, job.View, dW.View);
+            });
             return (dW, L);
-        });
+        }
     }
 
     /// <summary>GetHuffBitLengthsAndCodes for count histograms (at hist[ptrs[ptrAt + c]]): store descriptors, lengths, codes.</summary>
-    private (Buf CDesc, Buf Lengths, Buf Codes) HuffCodes(Buf ptrs, int ptrAt, Buf hist, int count)
+    /// <summary>GetHuffBitLengthsAndCodes for the histogram set info describes (device: its pointer list and count), launched
+    /// over count (the most it can hold).</summary>
+    private (Buf CDesc, Buf Lengths, Buf Codes) HuffCodes(Buf ptrs, Buf info, Buf hist, int count)
     {
         return Stage("huffman", () =>
         {
@@ -597,24 +609,27 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             var lengths = Alloc(count * Vp8lGlueGpu.CodeInts);
             var codes = Alloc(count * Vp8lGlueGpu.CodeInts);
             var scratch = Alloc(Math.Min(count, slots) * Vp8lGlueGpu.ScratchPerHistogram);
-            _codeDesc(count, ptrs.View, ptrAt, hist.View, hdesc.View, cdesc.View, slots);
+            _codeDesc(count, ptrs.View, info.View, hist.View, hdesc.View, cdesc.View, slots);
             for (int first = 0; first < count; first += slots)
             {
                 int n = Math.Min(slots, count - first);
                 _huffman(n * Vp8lGlueGpu.CodesPerHistogram,
                     hdesc.View.SubView(first * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts, n * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts),
-                    hist.View, lengths.View, codes.View, scratch.View, Vp8lHuffmanGpu.MaxAllowedCodeLength);
+                    hist.View, lengths.View, codes.View, scratch.View, info.View.SubView(Vp8lGlueGpu.InfoTrees, 1),
+                    first * Vp8lGlueGpu.CodesPerHistogram, Vp8lHuffmanGpu.MaxAllowedCodeLength);
             }
             return (cdesc, lengths, codes);
         });
     }
 
-    private void StoreCodes(Bw bw, (Buf CDesc, Buf Lengths, Buf Codes) c, int numCodes)
+    private void StoreCodes(Bw bw, (Buf CDesc, Buf Lengths, Buf Codes) c, int numHistograms)
     {
         Stage("store codes", () =>
         {
             var scratch = Alloc(Vp8lStoreGpu.StoreScratchInts(Vp8lEntropyGpu.MaxLiteral));
-            _storeCodes(1, c.CDesc.View, 0, numCodes, c.Lengths.View, c.Codes.View, bw.Words.View, bw.State.View, scratch.View);
+            var nh = Alloc(1);
+            Write(nh, 0, numHistograms);
+            _storeCodes(1, c.CDesc.View, nh.View, c.Lengths.View, c.Codes.View, bw.Words.View, bw.State.View, scratch.View);
         });
     }
 
@@ -622,9 +637,10 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     {
         Stage("store image", () =>
         {
+            var job = MakeJob(width, 1, 0, histoBits);   // StoreImageToBitMask reads the width and the histogram bits
             _storeImageStart(1, bw.State.View);
             for (int k = 0; k <= refs.Cap / 97 + 1; k++)
-                _storeImage(1, refs.Buf.View, width, histoBits, symbols.View, c.CDesc.View, c.Lengths.View, c.Codes.View,
+                _storeImage(1, refs.Buf.View, job.View, symbols.View, c.CDesc.View, c.Lengths.View, c.Codes.View,
                     bw.Words.View, bw.State.View, 97);
         });
     }
@@ -642,9 +658,11 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         Write(hist, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
         _storeRefs(refs[0].Cap, refs[0].Buf.View, hist.View, 0);
         var ptrs = Alloc(1);   // the histogram at 0
-        var codes = HuffCodes(ptrs, 0, hist, 1);
+        var info = Alloc(Vp8lGlueGpu.InfoInts);
+        Write(info, 0, 0, 1);   // the histogram at ptrs[0], one histogram
+        var codes = HuffCodes(ptrs, info, hist, 1);
         PutBits(bw, 0, 1);
-        StoreCodes(bw, codes, 5);
+        StoreCodes(bw, codes, 1);
         var symbols = Alloc(1);   // { 0 }
         StoreImage(bw, w, 0, refs[0], symbols, codes);
     }
@@ -673,7 +691,9 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 BwCloneFrom(bw, bwInit);
                 var (dW, L) = GetHistoImageSymbols(w, h, refsArray[iCache], quality, lowEffort, histogramBits, cacheBitsTmp);
                 int clusters = Read(dW, Vp8lClusterGpu.ImageSizeIndex);
-                var codes = HuffCodes(dW, L.ImagePtr, dW, clusters);
+                var info = Alloc(Vp8lGlueGpu.InfoInts);
+                _clusterInfo(1, MakeJob(w, h, cacheBitsTmp, histogramBits).View, dW.View, info.View);
+                var codes = HuffCodes(dW, info, dW, clusters);
                 if (cacheBitsTmp > 0)
                 {
                     PutBits(bw, 1, 1);
@@ -682,7 +702,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 else PutBits(bw, 0, 1);
                 var histogramArgb = AllocImage(histogramImageXysize);
                 var sizeOut = Alloc(1);
-                _histoImage(1, dW.View, L.Symbols, histogramImageXysize, histogramArgb.View, sizeOut.View);
+                _histoImage(1, MakeJob(w, h, cacheBitsTmp, histogramBits).View, dW.View, histogramArgb.View, sizeOut.View);
                 int histogramImageSize = Read(sizeOut, 0);
                 bool writeHistogramImage = histogramImageSize > 1;
                 PutBits(bw, writeHistogramImage ? 1 : 0, 1);
@@ -694,7 +714,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                     PutBits(bw, histogramBits - 2, 3);
                     EncodeImageNoHuffman(bw, histogramArgb, Sub(w, histogramBits), Sub(h, histogramBits), quality, lowEffort);
                 }
-                StoreCodes(bw, codes, 5 * histogramImageSize);
+                StoreCodes(bw, codes, histogramImageSize);
                 StoreImage(bw, w, histogramBits, refsArray[iCache], histogramArgb, codes);
                 int n = BwNumBytes(bw);
                 if (n < bwSizeBest)
@@ -1045,7 +1065,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                     var st = Alloc(Vp8lCrossColorGpu.StateInts);
                     int tiles = Sub(cw, bits) * Sub(height, bits);
                     for (int k = 0; k <= tiles / 7 + 1; k++)
-                        _crossColor(1, _tables.View, argb.View, image.View, st.View, cw, height, bits, quality, 7);
+                        _crossColor(new KernelConfig(1, 64), _tables.View, argb.View, image.View, st.View, cw, height, bits, quality, 7);
                     var bitsOut = Alloc(1);
                     _optimizeSampling(1, image.View, cw, height, bits, MaxTransformBits, bitsOut.View);
                     return Read(bitsOut, 0);

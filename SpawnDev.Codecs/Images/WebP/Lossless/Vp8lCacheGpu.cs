@@ -30,9 +30,12 @@ public static class Vp8lCacheGpu
     /// histogram i at histos + i * HistoInts (cleared, palette code bits i, before the first launch), color cache i at
     /// caches + (1 &lt;&lt; i) (zeroed before the first launch; caches holds 2 &lt;&lt; cacheBitsMax ints). Refs: 3 ints each.
     /// </summary>
-    public static void CacheWalkKernel(Index1D i, ArrayView<int> argb, ArrayView<int> refs, int cacheBitsMax,
+    public static void CacheWalkKernel(Index1D i, ArrayView<int> argb, ArrayView<int> refs, ArrayView<int> job,
         ArrayView<int> histos, ArrayView<int> caches, ArrayView<int> walk, int maxRefs)
     {
+        // the largest cache bits from the job record (launch MaxColorCacheBits + 1 threads)
+        int cacheBitsMax = job[Vp8lJob.CacheBits];
+        if (i > cacheBitsMax) return;
         int h = i * Vp8lEntropyGpu.HistoInts;
         int c = 1 << i;   // cache i's slots: [2^i, 2^(i+1))
         int r = walk[WalkInts * i], a = walk[WalkInts * i + 1];
@@ -93,8 +96,9 @@ public static class Vp8lCacheGpu
     }
 
     /// <summary>CalculateBestCacheSize's pick: the first size with the lowest estimate (one thread) into out[0].</summary>
-    public static void PickKernel(Index1D _, ArrayView<long> estimates, int cacheBitsMax, ArrayView<int> outBits)
+    public static void PickKernel(Index1D _, ArrayView<long> estimates, ArrayView<int> job, ArrayView<int> outBits)
     {
+        int cacheBitsMax = job[Vp8lJob.CacheBits];
         ulong entropyMin = ulong.MaxValue;
         int best = 0;
         for (int i = 0; i <= cacheBitsMax; ++i)
@@ -114,9 +118,12 @@ public static class Vp8lCacheGpu
     /// cache indices, the rest go into it; copies insert every pixel. state = (next ref, pixel cursor); the cache (1 &lt;&lt;
     /// cacheBits ints) zeroed before the first launch.
     /// </summary>
-    public static void LocalCacheKernel(Index1D _, ArrayView<int> argb, ArrayView<int> refs, int cacheBits,
+    public static void LocalCacheKernel(Index1D _, ArrayView<int> argb, ArrayView<int> refs, ArrayView<int> bits,
         ArrayView<int> cache, ArrayView<int> state, int maxRefs)
     {
+        // the cache bits CalculateBestCacheSize chose (bits[0]); none: the refs stay as they are
+        int cacheBits = bits[0];
+        if (cacheBits == 0) return;
         int shift = 32 - cacheBits;
         int r = state[0], pixelIndex = state[1];
         int refCount = refs[0];
