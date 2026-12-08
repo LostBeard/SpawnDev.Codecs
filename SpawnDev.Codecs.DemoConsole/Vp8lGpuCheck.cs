@@ -10,7 +10,7 @@ namespace SpawnDev.Codecs.DemoConsole;
 /// <summary>
 /// `vp8l-gpu-check &lt;stage&gt; [cpu|cuda]`: the accelerator stages of the libwebp-faithful VP8L encoder against the CPU
 /// reference port (SpawnDev.Codecs.References/Images/WebP/Lossless), stage by stage. The CPU accelerator (default) runs the
-/// kernels on the CPU: no GPU needed. Stages: huffman, store, backrefs.
+/// kernels on the CPU: no GPU needed. Stages: huffman, store, backrefs, crlog [expectation file].
 /// </summary>
 public static class Vp8lGpuCheck
 {
@@ -26,6 +26,7 @@ public static class Vp8lGpuCheck
             "huffman" => Huffman(acc),
             "store" => Store(acc),
             "backrefs" => Backrefs(acc),
+            "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             _ => throw new ArgumentException($"unknown stage {stage}"),
         };
     }
@@ -369,5 +370,34 @@ public static class Vp8lGpuCheck
                 return $"{what} ref {r}: ({got[3 * r]}, {got[3 * r + 1]}, {(uint)got[3 * r + 2]:x}) vs ({e.Mode}, {e.Len}, {e.ArgbOrDistance:x})";
         }
         return null;
+    }
+    private static void CrLogKernel(Index1D i, ArrayView<int> v, ArrayView<long> outBits) =>
+        outBits[i] = (long)Interop.FloatAsInt(Vp8lCrLog.Log((uint)v[i]));
+
+    /// <summary>Vp8lCrLog.Log against mpmath's correctly rounded log (lines "v bits", from crlog_expect.py), host and kernel.</summary>
+    private static int CrLog(Accelerator acc, string? file)
+    {
+        file ??= Path.Combine(Path.GetTempPath(), "claude", "s", "667910575524", "scratchpad", "crlog_expect.txt");
+        var lines = File.ReadAllLines(file).Where(l => l.Length > 0).Select(l => l.Split(' ')).ToArray();
+        var vs = lines.Select(f => (int)uint.Parse(f[0])).ToArray();
+        var expect = lines.Select(f => ulong.Parse(f[1])).ToArray();
+        int hostBad = 0, devBad = 0, platformBad = 0;
+        for (int k = 0; k < vs.Length; k++)
+        {
+            ulong got = BitConverter.DoubleToUInt64Bits(Vp8lCrLog.Log((uint)vs[k]));
+            if (got != expect[k] && hostBad++ < 5) Console.WriteLine($"host: log({(uint)vs[k]}) {got:X16} vs {expect[k]:X16}");
+            if (BitConverter.DoubleToUInt64Bits(Math.Log((uint)vs[k])) != expect[k]) platformBad++;
+        }
+        using var dV = acc.Allocate1D(vs);
+        using var dOut = acc.Allocate1D<long>(vs.Length);
+        var k1 = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>>(CrLogKernel);
+        k1(vs.Length, dV.View, dOut.View);
+        acc.Synchronize();
+        var dev = dOut.GetAsArray1D();
+        for (int k = 0; k < vs.Length; k++)
+            if ((ulong)dev[k] != expect[k] && devBad++ < 5) Console.WriteLine($"kernel: log({(uint)vs[k]}) {(ulong)dev[k]:X16} vs {expect[k]:X16}");
+        Console.WriteLine($"crlog: {vs.Length - hostBad} of {vs.Length} correctly rounded on the host, {vs.Length - devBad} in the kernel " +
+            $"(this platform's Math.Log: {vs.Length - platformBad})");
+        return hostBad == 0 && devBad == 0 ? 0 : 1;
     }
 }
