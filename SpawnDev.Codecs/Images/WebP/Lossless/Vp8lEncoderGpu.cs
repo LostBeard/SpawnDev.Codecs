@@ -159,6 +159,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _noHuffInfo;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _subsampleJob;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _lengthJob;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, int, ArrayView<int>> _importRgba;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>> _riff;
     private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _analysisPlan;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>, ArrayView<int>,
         ArrayView<int>> _slotPlan;
@@ -273,6 +275,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _noHuffInfo = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.NoHuffInfoKernel);
         _subsampleJob = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.SubsampleJobKernel);
         _lengthJob = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.LengthJobKernel);
+        _importRgba = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, int, ArrayView<int>>(Vp8lContainerGpu.ImportRgbaKernel);
+        _riff = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.RiffKernel);
         _analysisPlan = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.AnalysisPlanKernel);
         _slotPlan = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>,
             ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.SlotPlanKernel);
@@ -814,6 +818,38 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             picArgb.View.SubView(0, pix).CopyFromCPU(picture.Select(v => (int)v).ToArray());
             EncodeStreamCore(bw, picArgb, width, height, qualityF, method, nearLossless, exact);
             return BwBytes(bw);
+        }
+        finally
+        {
+            FreeArena();
+        }
+    }
+
+    /// <summary>
+    /// libwebp's lossless still (WebPEncode with config->lossless = 1: the import, the transparent-pixel replacement
+    /// without exact, VP8LEncodeImage's header, VP8LEncodeStream, the RIFF container), from RGBA bytes on the device into
+    /// output (its capacity at least the file's length); returns the file's length, the one value read back.
+    /// </summary>
+    public int EncodeStill(ArrayView<byte> rgba, int width, int height, float quality, int method, int nearLossless, bool exact,
+        ArrayView<byte> output)
+    {
+        try
+        {
+            int pix = width * height;
+            _bwWords = 8 * pix + (1 << 16);
+            var bw = NewBw();
+            var argb = AllocImage(pix);
+            var flags = Alloc(1);
+            _importRgba(pix, rgba, argb.View, exact ? 1 : 0, flags.View);
+            // WriteImageSize, WriteRealAlphaAndVersion
+            PutBits(bw, width - 1, 14);
+            PutBits(bw, height - 1, 14);
+            _putBitsFrom(1, bw.Words.View, bw.State.View, flags.View, 0, 0, 1);
+            PutBits(bw, 0, 3);
+            EncodeStreamCore(bw, argb, width, height, quality, method, nearLossless, exact);
+            var outLen = Alloc(1);
+            _riff((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, outLen.View);
+            return Read(outLen, 0);
         }
         finally
         {

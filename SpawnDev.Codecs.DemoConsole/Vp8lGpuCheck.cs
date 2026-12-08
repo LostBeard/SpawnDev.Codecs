@@ -1488,29 +1488,16 @@ public static class Vp8lGpuCheck
             byte[] expected = File.ReadAllBytes(Path.Combine(dir, name + ".webp"));
             total++;
             perMethodTotal[method]++;
-            // WebPEncode's import (RGBA -> ARGB), the non-exact transparent-pixel replacement, WebPPictureHasTransparency
-            var argb = new uint[width * height];
-            bool hasAlpha = false;
-            for (int i = 0; i < argb.Length; i++)
-            {
-                argb[i] = ((uint)rgba[4 * i + 3] << 24) | ((uint)rgba[4 * i] << 16) | ((uint)rgba[4 * i + 1] << 8) | rgba[4 * i + 2];
-                if (!exact && (argb[i] >> 24) == 0) argb[i] = 0;
-                if ((argb[i] >> 24) != 0xff) hasAlpha = true;
-            }
             string result;
             try
             {
                 var t0 = sw.Elapsed;
-                byte[] stream = h.EncodeStream(argb, width, height, quality, method, nearLossless, exact,
-                    new[] { (width - 1, 14), (height - 1, 14), (hasAlpha ? 1 : 0, 1), (0, 3) });
+                // the library's device path: RGBA in, the .webp file assembled on the device, its length read back
+                using var dRgba = acc.Allocate1D(rgba.AsSpan(0, 4 * width * height).ToArray());
+                using var dOut = acc.Allocate1D<byte>(8 * width * height + 4096);
+                int len = h.EncodeStill(dRgba.View, width, height, quality, method, nearLossless, exact, dOut.View);
+                var file = dOut.View.SubView(0, len).GetAsArray1D();
                 double ms = (sw.Elapsed - t0).TotalMilliseconds;
-                // WriteImage: RIFF, VP8L chunk, the signature byte, the stream, the pad byte
-                int vp8lSize = 1 + stream.Length, pad = vp8lSize & 1, riffSize = 4 + 8 + vp8lSize + pad;
-                var file = new byte[8 + riffSize];
-                "RIFF"u8.CopyTo(file); BitConverter.GetBytes(riffSize).CopyTo(file, 4); "WEBPVP8L"u8.CopyTo(file.AsSpan(8));
-                BitConverter.GetBytes(vp8lSize).CopyTo(file, 16);
-                file[20] = 0x2f;
-                stream.CopyTo(file, 21);
                 int diff = -1;
                 for (int i = 0; i < Math.Min(file.Length, expected.Length) && diff < 0; i++) if (file[i] != expected[i]) diff = i;
                 if (diff < 0 && file.Length != expected.Length) diff = Math.Min(file.Length, expected.Length);
