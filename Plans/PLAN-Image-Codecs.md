@@ -177,6 +177,33 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
       Lehmer generator from seed 1, a 9-entry pair queue. Floating point only in GetBinIdForEntropy and the log helpers for
       values >= 65536 (Math.Log); everything else integer.
 - [ ] NEXT: the accelerator path (byte-identical with the reference, stage by stage, as the lossy encoder went).
+      SCOPE (TJ 2026-12-08: Codecs' goal is 100% coverage of every codec it supports, whatever a consumer uses): this is
+      libwebp's whole VP8L encoder, not an ALPH special case. The same port encodes lossless stills, lossless animation
+      frames and ALPH planes, with every libwebp option (exact, near-lossless, methods 0..6, qualities, -z presets,
+      alpha_quality / alpha_filtering / alpha_compression), and replaces the current VP8L coder (WebPLosslessEncoderGpu's
+      pixel half, which decodes exactly but is our own design) once it is byte-identical everywhere.
+      Oracle: libwebp 1.6.0 built with MSVC (_ext/libwebp_1_6_0_build: cwebp / dwebp / img2webp, PAM input); the CPU
+      reference (SpawnDev.Codecs.References/Images/WebP/Lossless) extended to the full option surface.
+      DESIGN (Vp8lEncoderGpu, kernels in stage files mirroring the reference's C files; host = coordinator):
+      - Every stage first as the reference's statements in ONE thread (bounded launches with state on the device for
+        the long serial loops: LZ77 parse, TraceBackwards, the bit writer), checked stage by stage against the reference
+        (the intermediate buffers, then the bytes) on the CPU accelerator through a DemoConsole check (no GPU needed),
+        then CUDA / WebGPU. Then the measured hot stages in parallel, byte-identical by construction:
+        - palette (GetColorPalette: a 256-entry presence pass for ALPH, a hash for RGBA), mapping + bundling,
+          subtract green, the predictor / cross-colour residuals: per pixel (the per-tile mode choices stay serial over
+          tiles: each tile's cost uses the accumulated histogram of the tiles before it).
+        - histograms (AnalyzeEntropy, per-tile histograms): atomics; the entropy sums serial over the bins.
+        - HashChainFill: pass 1 (each position's pair hash, from the run structure; chain = the previous position with
+          that hash) by position + a sort or per-bucket scan; pass 2 (each position's best match through its chain)
+          for EVERY position in parallel, then the reference's backward extension loop serially (which positions it
+          searches vs extends), taking searched results from the parallel pass.
+        - CalculateBestCacheSize: the 11 cache sizes in parallel (each serial over the refs).
+        - the bit writer: each token's code length is known, so offsets by prefix sum and the words written in
+          parallel (OR into words), the same bits.
+        - clustering (Lehmer RNG, pair queue), Huffman trees, TraceBackwards' DP: serial; measure before deciding more.
+      - Gate: ALPH fixtures (105 + the option set), lossless still fixtures, lossless animation fixtures byte-identical
+        on CPU, CUDA, WebGPU (Chrome), WebGL where the kernels fit; then speed against the current coder (it must not
+        be slower on Lore's LTX clip at the default settings, or the gap is the next item).
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
