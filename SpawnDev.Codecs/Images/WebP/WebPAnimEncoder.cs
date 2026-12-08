@@ -514,6 +514,10 @@ internal sealed class WebPAnimEncoder : IDisposable
         _rowsReduce(1, meta, _rowFlags.View, slot, emptyAllowed);
     }
 
+    /// <summary>Tests only (measurements): frame encodes (candidates and re-encodes) since the last reset, and their time.</summary>
+    internal static int StatEncodes;
+    internal static double StatEncodeMs, StatSetFrameMs;
+
     /// <summary>libwebp SetFrame for a single-mode encoder: one candidate. Returns true when the frame is skipped.</summary>
     private async Task<bool> SetFrameAsync(Run run, ArrayView1D<byte, Stride1D.Dense> curr, bool isKey, Frame f)
     {
@@ -546,8 +550,10 @@ internal sealed class WebPAnimEncoder : IDisposable
                 _any(1, meta, _rowFlags.View, 0, run.Height, K.FlagBlendImpossible + 1);
             }
         }
+        var setClock = System.Diagnostics.Stopwatch.StartNew();
         await _acc.SynchronizeAsync();
         var m = await meta.CopyToHostAsync();
+        StatSetFrameMs += setClock.Elapsed.TotalMilliseconds;
 
         var none = new Rect(m[slotNone], m[slotNone + 1], m[slotNone + 2], m[slotNone + 3]);
         if (none.IsEmpty) return true;   // nothing changed: the previous frame shows longer
@@ -627,7 +633,9 @@ internal sealed class WebPAnimEncoder : IDisposable
             }
         }
         var file = RentFile();
+        var encClock = System.Diagnostics.Stopwatch.StartNew();
         var e = await run.Encode(picture, r.W, r.H, blend, file);
+        StatEncodes++; StatEncodeMs += encClock.Elapsed.TotalMilliseconds;
         return new Variant { File = file, Length = e.Length, Skip = e.ImageChunksStart, HasAlpha = e.HasAlpha, Rect = r, Blend = blend };
     }
 
@@ -760,7 +768,9 @@ internal sealed class WebPAnimEncoder : IDisposable
         _clearCanvas(pixels, canvas);
         _place(v.Rect.W * v.Rect.H, picture, canvas, run.Width, v.Rect.X, v.Rect.Y, v.Rect.W);
         var file = RentFile();
+        var encClock = System.Diagnostics.Stopwatch.StartNew();
         var e = await run.Encode(canvas, run.Width, run.Height, false, file);
+        StatEncodes++; StatEncodeMs += encClock.Elapsed.TotalMilliseconds;
         return new Variant { File = file, Length = e.Length, Skip = e.ImageChunksStart, HasAlpha = e.HasAlpha, Rect = new Rect(0, 0, run.Width, run.Height) };
     }
 

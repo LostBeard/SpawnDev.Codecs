@@ -170,7 +170,7 @@ public abstract partial class CodecsTestBase
                     await File.WriteAllTextAsync(stem + ".size", $"{w} {h}");
                 }
 
-                foreach (var filter in new[] { WebPAlphaFilter.None, WebPAlphaFilter.Horizontal, WebPAlphaFilter.Vertical, WebPAlphaFilter.Gradient, WebPAlphaFilter.Auto })
+                foreach (var filter in new[] { WebPAlphaFilter.None, WebPAlphaFilter.Horizontal, WebPAlphaFilter.Vertical, WebPAlphaFilter.Gradient, WebPAlphaFilter.Auto, WebPAlphaFilter.Fast })
                 {
                     foreach (int quality in big ? new[] { 50 } : new[] { 0, 30, 60, 100 })
                     {
@@ -181,7 +181,7 @@ public abstract partial class CodecsTestBase
                             if (length > maxSize) failures.Add($"{tag}: {length} bytes exceeds GetMaxAlphaEncodedSize");
                             int method = header & 3, chosen = (header >> 2) & 3, pre = (header >> 4) & 3, rsv = header >> 6;
                             if (pre != 0 || rsv != 0 || method > 1) failures.Add($"{tag}: header byte 0x{header:X2} has pre-processing {pre}, reserved {rsv}, method {method}");
-                            if (filter != WebPAlphaFilter.Auto && chosen != (int)filter)
+                            if (filter is not (WebPAlphaFilter.Auto or WebPAlphaFilter.Fast) && chosen != (int)filter)
                                 failures.Add($"{tag}: asked for filter {(int)filter}, header says {chosen}");
                             sizes[(filter, quality)] = length;
                             if (filter == WebPAlphaFilter.Auto) report.Add($"{name}\tq{quality}\tauto picked filter {chosen}\tmethod {method}\tbytes {length}");

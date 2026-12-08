@@ -15,6 +15,21 @@
   animation m4 461 -> 412, m0 318 -> 295 ms a frame. Byte-identical with libwebp: 772 of 772 on CUDA and WebGPU.
 - Requires SpawnDev.ILGPU 5.4.66 (local builds pin 5.4.66-local.6 until it is on nuget.org).
 
+### Lossy WebP with transparency: libwebp's alpha coding by default (2026-12-08; most of an animated frame's time)
+- Measured (25-frame 512x352 animation, RTX 4070): 24 of the 34 frame encodes carry an ALPH plane (blended sub-frames
+  mark unchanged blocks transparent), and those took 5.4 of the 10.3 s in Chrome (2.8 of 4.7 s on CUDA). The lossy
+  encoder passed WebPAlphaEncodeOptions' defaults: the exact filter choice, four lossless encodes at effort 75 a plane.
+- libwebp's EncodeAlpha (its default alpha_filtering 1): GetFilterMap with WEBP_FILTER_FAST (a plane of at most 16 values
+  is not filtered, else WebPEstimateBestFilter picks; None is tried too above effort level 3 or 192 values) and the
+  lossless coder at quality 8 x method (100 at method 6). New `WebPAlphaFilter.Fast` is that choice (on the
+  accelerator: GetNumColors + the sampled estimate), and a lossy encode without `Alpha` options now uses it at
+  8 x `Method`: one lossless encode a plane, at most two.
+- 25-frame 512x352 q90 animation, warm, RTX 4070: Chrome m4 412 -> 251 ms a frame, m0 300 -> 121; CUDA m4 188 -> 80,
+  m0 146 -> 36 (the m4 file 282,028 -> 282,212 bytes).
+- Tests: `WebPLosslessEncoderGpu_AlphaFastFilterMap_MatchesLibwebp` (the accelerator's map against a transcription of
+  libwebp's on 43 planes x 4 effort levels, every branch reached; red-checked), Fast in the ALPH round trip (decodes
+  bit-exact). Timing hooks (tests only): the encode's phases, the animation encoder's encode / ALPH counts, an m0 split.
+
 ### MP3 encoder: first use in the browser 15 s -> 5 s (VBR), 15 s -> ~9 s (CBR); faster quantizer (2026-12-07, report from Lore)
 - Measured first (`Mp3EncoderGpu_Speech24kVbr0_LoadAndEncodeTimes`, RTX 4070): the encode itself was never slow on WebGPU
   (3 s of 24 kHz speech at V0: 0.09 s, CUDA 0.08 s; 60 s: 0.35 s, CUDA 0.48 s). The first use was: 14.5 s of kernel

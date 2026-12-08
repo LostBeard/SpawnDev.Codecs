@@ -66,7 +66,9 @@ public sealed record WebPLossyEncodeOptions
 
     /// <summary>
     /// How the ALPH chunk of a picture with transparency is coded (filter, compression, effort of the lossless coder). The
-    /// alpha is always kept exactly (libwebp's alpha_quality 100). Null = <see cref="WebPAlphaEncodeOptions"/> defaults.
+    /// alpha is always kept exactly (libwebp's alpha_quality 100). Null = libwebp's defaults for <see cref="Method"/>:
+    /// <see cref="WebPAlphaFilter.Fast"/> (alpha_filtering 1) at effort 8 x method (100 at method 6), as libwebp's
+    /// EncodeAlpha codes the plane.
     /// </summary>
     public WebPAlphaEncodeOptions? Alpha { get; init; }
 
@@ -135,6 +137,19 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     /// so the file is garbage, but the GPU time of each stage can be told apart. -1 = all (encoding).
     /// </summary>
     internal static int RdStageMask = -1;
+
+    /// <summary>Tests only (measurements): the last encode's phases (name, ms from the previous mark), host clock.</summary>
+    internal static readonly List<(string Name, double Ms)> LastPhases = new();
+
+    /// <summary>Tests only (measurements): ALPH payload encodes since the last reset, and their time.</summary>
+    internal static int StatAlphaEncodes;
+    internal static double StatAlphaMs;
+    private static readonly System.Diagnostics.Stopwatch PhaseClock = new();
+    private static void Phase(string name)
+    {
+        LastPhases.Add((name, PhaseClock.Elapsed.TotalMilliseconds));
+        PhaseClock.Restart();
+    }
 
     /// <summary>
     /// Tests only: called after every traced step (analysis + setup, each RD stage launch, refresh, window, token
@@ -473,7 +488,10 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         _alphaEncoder ??= new WebPLosslessEncoderGpu(_accelerator);
         var l = MakeLayout(width, height, _tokenCapacity);
         var payload = _alphaPayload.Ensure(WebPLosslessEncoderGpu.GetMaxAlphaEncodedSize(width, height));
-        return await _alphaEncoder.EncodeAlphaAsync(_yuv.View.SubView(l.YuvA, (long)width * height), width, height, payload, o.Alpha);
+        // libwebp EncodeAlpha: alpha_filtering 1 (fast), the lossless coder at quality 8 x method (100 at method 6 with
+        // alpha_quality 100), compression on
+        var alphaOptions = o.Alpha ?? new WebPAlphaEncodeOptions { Filter = WebPAlphaFilter.Fast, Quality = o.Method == 6 ? 100 : 8 * o.Method };
+        return await _alphaEncoder.EncodeAlphaAsync(_yuv.View.SubView(l.YuvA, (long)width * height), width, height, payload, alphaOptions);
     }
 
     private Layout PrepareBuffers(int width, int height, WebPLossyEncodeOptions o)
@@ -503,7 +521,9 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         _toYuv.Convert(rgba, width, height, yuv.SubView(0, (long)width * height), yuv.SubView(l0.YuvU, (long)l0.Cw * l0.Ch),
             yuv.SubView(l0.YuvV, (long)l0.Cw * l0.Ch), yuv.SubView(l0.YuvA, (long)width * height), cleanupTransparent: !o.Exact);
         var (simpleLength, hasAlpha) = await EncodePlanesToScratchAsync(width, height, o, alphaPlanePresent: true);
+        var alphaClock = System.Diagnostics.Stopwatch.StartNew();
         int alphaLength = hasAlpha ? await EncodeAlphaPlaneAsync(width, height, o) : -1;
+        if (hasAlpha) { StatAlphaEncodes++; StatAlphaMs += alphaClock.Elapsed.TotalMilliseconds; }
         return (simpleLength, alphaLength);
     }
 
@@ -531,6 +551,7 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     {
         // Every encode reaches its launches through here or EncodeToScratchAsync (both await the kernels first).
         await EnsureKernelsAsync();
+        LastPhases.Clear(); PhaseClock.Restart();
         bool rdNone = o.Method <= 2;   // RD_OPT_NONE: libwebp's VP8EncLoop
         if (rdNone) await EnsureRdNoneKernelsAsync();
         if (o.Method == 5) await EnsureSimpleQuantizeKernelAsync();
@@ -583,6 +604,7 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
             // methods 0..2 (VP8EncLoop): no probability refresh; the windows are StatLoop's sample and the rest (the
             // probabilities only code, they decide nothing), the sample's tokens alone counted in the statistics
             int statsEnd = hostMeta[M.StatsEnd];
+            Phase("pre-RD queued");
             var rdClock = System.Diagnostics.Stopwatch.StartNew();
             for (int first = 0, end = rdNone ? statsEnd : Math.Min(maxCount, l.MbCount); first < l.MbCount;
                 first = end, end = rdNone ? l.MbCount : Math.Min(end + maxCount + 1, l.MbCount))
@@ -642,7 +664,9 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
             rdClock.Restart();
             await _accelerator.SynchronizeAsync();
             LastRdLoopDrainMs = rdClock.Elapsed.TotalMilliseconds;
+            Phase("RD loop + drain");
             var m = await _meta.View.CopyToHostAsync();
+            Phase("meta readback");
             var err = (WebPLossyEncError)m[M.Error];
             if (err == WebPLossyEncError.TokenBufferTooSmall)
             {
@@ -674,7 +698,9 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
                 _compactPlan(1, _mbRecs.View, _meta.View);
                 _compactCopy(l.MbCount, _mbRecs.View, _meta.View, _tokens.View, tokenView);
                 await _accelerator.SynchronizeAsync();
+                Phase("probas + compact + sync");
                 tokenCount = (await _meta.View.SubView(M.TokenCount, 1).CopyToHostAsync())[0];
+                Phase("token count readback");
             }
             if (SerialTokenPartition)
             {
@@ -711,9 +737,12 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
                 await pacer.LaunchedAsync();
             }
             _finishEnd(1, _mbRecs.View, _work.View, state, _meta.View, _tables.View, tokenView, _scratch.View);
+            Phase("finish queued");
             await _accelerator.SynchronizeAsync();
+            Phase("finish drain");
             trace?.Invoke("finish");
             var f = await _meta.View.SubView(0, M.Seg).CopyToHostAsync();
+            Phase("final readback");
             var ferr = (WebPLossyEncError)f[M.Error];
             if (ferr != WebPLossyEncError.None) throw new InvalidOperationException($"lossy WebP encode failed: {ferr}");
             return (f[M.OutLength], hasAlpha);

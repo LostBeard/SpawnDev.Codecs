@@ -111,10 +111,18 @@ public abstract partial class CodecsTestBase
             {
                 var o = new WebPLossyEncodeOptions { Quality = 90, Method = m };
                 await enc.EncodeAnimationAsync(frames.Take(2).ToList(), w, h, durations.Take(2).ToList(), o);   // the animation kernels loaded
+                SpawnDev.Codecs.Images.WebP.WebPAnimEncoder.StatEncodes = 0;
+                SpawnDev.Codecs.Images.WebP.WebPAnimEncoder.StatEncodeMs = 0;
+                SpawnDev.Codecs.Images.WebP.WebPAnimEncoder.StatSetFrameMs = 0;
+                WebPLossyEncoderGpu.StatAlphaEncodes = 0; WebPLossyEncoderGpu.StatAlphaMs = 0;
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 var file = await enc.EncodeAnimationAsync(frames, w, h, durations, o);
                 double t = sw.Elapsed.TotalSeconds;
-                anim.Add($"m{m} {t:F2} s ({t / frames.Count * 1000:F0} ms a frame, {file.Length} B)");
+                anim.Add($"m{m} {t:F2} s ({t / frames.Count * 1000:F0} ms a frame, {file.Length} B; " +
+                    $"{SpawnDev.Codecs.Images.WebP.WebPAnimEncoder.StatEncodes} frame encodes, " +
+                    $"{SpawnDev.Codecs.Images.WebP.WebPAnimEncoder.StatEncodeMs:F0} ms in them, " +
+                    $"{SpawnDev.Codecs.Images.WebP.WebPAnimEncoder.StatSetFrameMs:F0} ms in SetFrame's rectangle readbacks, " +
+                    $"{WebPLossyEncoderGpu.StatAlphaEncodes} ALPH encodes, {WebPLossyEncoderGpu.StatAlphaMs:F0} ms in them)");
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: lossy WebP animation 25 x {w}x{h} q90, warm: " + string.Join("; ", anim));
         }
@@ -233,7 +241,7 @@ public abstract partial class CodecsTestBase
             LaunchPacer.FlushEveryOverride = 1024; LaunchPacer.WaitEveryOverride = 1 << 20;
             try
             {
-                async Task<string> MaskedAsync(int mask, string name)
+                async Task<string> MaskedAsync(int mask, string name, WebPLossyEncodeOptions? opt = null)
                 {
                     WebPLossyEncoderGpu.RdStageMask = mask;
                     double host = 0, drain = 0, total = 0;
@@ -241,7 +249,7 @@ public abstract partial class CodecsTestBase
                     for (int k = 0; k <= reps; k++)
                     {
                         var sw = System.Diagnostics.Stopwatch.StartNew();
-                        try { await enc.EncodeAsync(rgba, w, h, o); } catch (Exception) { }
+                        try { await enc.EncodeAsync(rgba, w, h, opt ?? o); } catch (Exception) { }
                         if (k == 0) continue;
                         total += sw.Elapsed.TotalMilliseconds;
                         host += WebPLossyEncoderGpu.LastRdLoopHostMs;
@@ -253,6 +261,23 @@ public abstract partial class CodecsTestBase
                 string[] names = { "prepare", "intra16", "intra4", "uv", "record" };
                 for (int st = 0; st < names.Length; st++) split.Add(await MaskedAsync(1 << st, names[st] + " alone"));
                 split.Add(await MaskedAsync(0, "no stage"));
+                // method 0 (RD_OPT_NONE): prepare, RefineStage (in stage 1's slot), record
+                var o0 = new WebPLossyEncodeOptions { Quality = 90, Method = 0 };
+                split.Add(await MaskedAsync(-1, "m0 all stages", o0));
+                split.Add(await MaskedAsync(1 << 0, "m0 prepare alone", o0));
+                split.Add(await MaskedAsync(1 << 1, "m0 refine alone", o0));
+                split.Add(await MaskedAsync(1 << 4, "m0 record alone", o0));
+                split.Add(await MaskedAsync(0, "m0 no stage", o0));
+                // the phases of one whole warm encode, from outside the RD loop's split (host clock, ms since the previous mark)
+                foreach (var (po, pname) in new[] { (o, "m4"), (o0, "m0") })
+                {
+                    WebPLossyEncoderGpu.RdStageMask = -1;
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    await enc.EncodeAsync(rgba, w, h, po);
+                    double whole = sw.Elapsed.TotalMilliseconds;
+                    split.Add($"{pname} phases (whole EncodeAsync {whole:F1} ms): " +
+                        string.Join(", ", WebPLossyEncoderGpu.LastPhases.Select(ph => $"{ph.Name} {ph.Ms:F1}")));
+                }
             }
             finally { WebPLossyEncoderGpu.RdStageMask = -1; LaunchPacer.FlushEveryOverride = null; LaunchPacer.WaitEveryOverride = null; }
 

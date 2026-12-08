@@ -136,7 +136,8 @@ public sealed partial class WebPLosslessEncoderGpu
         int n = (int)pixels;
         var meta = _meta.View;
         var plane = alpha;
-        var rowCost = _rowCost.Ensure(4L * height);
+        // the filter costs (4 x height), or first the flags of the fast filter map
+        var rowCost = _rowCost.Ensure(Math.Max(4L * height, WebPEncodeKernels.AlphaFastBinsInts));
 
         if (!options.Compress)
         {
@@ -151,7 +152,27 @@ public sealed partial class WebPLosslessEncoderGpu
         {
             var job = new StreamJob(width, height, options.Quality, a => _kernels.AlphaToArgb(plane, a, meta, n), Plane: true,
                 AfterMeta: () => _kernels.AlphaPickFilter(plane, rowCost, meta, height));
-            if (options.Filter == WebPAlphaFilter.Auto && options.ExactFilterChoice && options.Quality >= AlphaExactFilterTrialQuality)
+            // the filters to encode with, keeping the smallest stream (null: one encode, the requested or estimated filter)
+            int[]? trials = null;
+            if (options.Filter == WebPAlphaFilter.Fast)
+            {
+                // libwebp GetFilterMap (WEBP_FILTER_FAST): the filter (None for <= 16 values, else WebPEstimateBestFilter), and
+                // None tried too above effort level 3 or 192 values; libwebp tries the filters in order, keeping a strictly
+                // smaller stream (a tie keeps None)
+                hostMeta[WebPEncMeta.AlphaFastEffort] = options.Quality / 8;
+                meta.CopyFromCPU(hostMeta);
+                _kernels.AlphaFastFilterMap(plane, rowCost.SubView(0, WebPEncodeKernels.AlphaFastBinsInts), meta, height);
+                await _accelerator.SynchronizeAsync();
+                var map = await meta.CopyToHostAsync();
+                int estimated = map[WebPEncMeta.AlphaFilter];
+                hostMeta[WebPEncMeta.AlphaFilterRequest] = estimated;
+                if (map[WebPEncMeta.AlphaFastTryNone] != 0 && estimated != 0) trials = new[] { 0, estimated };
+            }
+            else if (options.Filter == WebPAlphaFilter.Auto && options.ExactFilterChoice && options.Quality >= AlphaExactFilterTrialQuality)
+            {
+                trials = new[] { 0, 1, 2, 3 };
+            }
+            if (trials != null)
             {
                 // Exact choice: encode with each filter and keep the smallest stream. The estimate the filter pick kernel makes
                 // (used below this effort) cannot see LZ77 runs, which decide masks and flat areas.
@@ -163,7 +184,7 @@ public sealed partial class WebPLosslessEncoderGpu
                 // it (WebPLosslessEncoderGpu_Alpha_ArrayViewOverload_WritesOnlyThePayload). A stream that overflows its 1 + n
                 // capacity still counts every byte (and flags the overflow), so the lengths compare as before; such a winner is
                 // replaced by the raw plane below.
-                if (LockstepAlphaTrials)
+                if (LockstepAlphaTrials && trials.Length == 4)
                 {
                     await EncodeAlphaTrialsLockstepAsync(plane, width, height, options.Quality, maxSize, output, hostMeta);
                 }
@@ -174,7 +195,7 @@ public sealed partial class WebPLosslessEncoderGpu
                 int bestLength = int.MaxValue;
                 int bestIn = 1;           // the half holding the best stream; the first trial goes to half 0
                 int[]? bestMeta = null;
-                for (int f = 0; f < 4; f++)
+                foreach (int f in trials)
                 {
                     int into = 1 - bestIn;
                     hostMeta[WebPEncMeta.AlphaFilterRequest] = f;
@@ -207,7 +228,7 @@ public sealed partial class WebPLosslessEncoderGpu
             {
                 // the coder did not beat storing the plane (its stream overflowed the raw size): method 0, like libwebp
                 // stored raw, a filter only costs the decoder time: an automatic choice becomes None (an explicit one is honoured)
-                if (options.Filter == WebPAlphaFilter.Auto) meta.SubView(WebPEncMeta.AlphaFilter, 1).CopyFromCPU(new[] { 0 });
+                if (options.Filter is WebPAlphaFilter.Auto or WebPAlphaFilter.Fast) meta.SubView(WebPEncMeta.AlphaFilter, 1).CopyFromCPU(new[] { 0 });
                 _kernels.AlphaRaw(plane, output, meta, n);
                 _kernels.FinalizeAlpha(output, meta, 1);
             }
@@ -219,6 +240,25 @@ public sealed partial class WebPLosslessEncoderGpu
             throw new InvalidOperationException(
                 $"ALPH encode overflowed the output buffer (needed {result[WebPEncMeta.Total]} bytes, GetMaxAlphaEncodedSize said {maxSize}).");
         return result[WebPEncMeta.Total];
+    }
+
+    /// <summary>Tests only: libwebp's fast filter map of a plane, on the accelerator (the filter, try None too, distinct values).</summary>
+    internal async Task<(int Filter, bool TryNone, int Colors)> AlphaFastFilterMapAsync(
+        ArrayView1D<byte, Stride1D.Dense> alpha, int width, int height, int effort)
+    {
+        ValidateSize(width, height);
+        await _kernels.EnsureKernelsAsync();
+        var hostMeta = new int[WebPEncMeta.Size];
+        hostMeta[WebPEncMeta.Width] = width;
+        hostMeta[WebPEncMeta.Height] = height;
+        hostMeta[WebPEncMeta.AlphaFastEffort] = effort;
+        var meta = _meta.View;
+        meta.CopyFromCPU(hostMeta);
+        var bins = _rowCost.Ensure(Math.Max(4L * height, WebPEncodeKernels.AlphaFastBinsInts));
+        _kernels.AlphaFastFilterMap(alpha, bins.SubView(0, WebPEncodeKernels.AlphaFastBinsInts), meta, height);
+        await _accelerator.SynchronizeAsync();
+        var m = await meta.CopyToHostAsync();
+        return (m[WebPEncMeta.AlphaFilter], m[WebPEncMeta.AlphaFastTryNone] != 0, m[WebPEncMeta.AlphaFastColors]);
     }
 
     /// <summary>

@@ -93,6 +93,14 @@ public enum WebPAlphaFilter
     /// stream; below, a fast estimate of the residual cost chooses.
     /// </summary>
     Auto = 4,
+    /// <summary>
+    /// libwebp's default choice (alpha_filtering = 1, WEBP_FILTER_FAST): a plane of at most 16 distinct values is not
+    /// filtered; otherwise libwebp's sampled estimate (WebPEstimateBestFilter) picks one filter, and the plane is also
+    /// encoded unfiltered (the smaller stream is kept) when the effort level is above 3 or the plane has more than 192
+    /// distinct values. The effort level is <see cref="WebPAlphaEncodeOptions.Quality"/> / 8 (libwebp codes the plane at
+    /// quality 8 x method). One encode, at most two; what the lossy encoder uses by default.
+    /// </summary>
+    Fast = 5,
 }
 
 /// <summary>Options of <see cref="WebPLosslessEncoderGpu.EncodeAlphaAsync(ILGPU.ArrayView1D{byte, ILGPU.Stride1D.Dense}, int, int, ILGPU.ArrayView1D{byte, ILGPU.Stride1D.Dense}, WebPAlphaEncodeOptions?)"/>.</summary>

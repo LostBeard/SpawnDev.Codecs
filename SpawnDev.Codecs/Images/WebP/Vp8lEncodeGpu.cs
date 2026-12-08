@@ -109,6 +109,11 @@ public static class WebPEncMeta
     public const int AlphaFilterRequest = 60;
     /// <summary><see cref="AlphaFilterRequest"/> value that asks the accelerator to pick the filter.</summary>
     public const int AlphaAuto = 4;
+    /// <summary>
+    /// libwebp's fast alpha filter map (<see cref="WebPAlphaFilter.Fast"/>): the effort level (in), whether the plane is
+    /// also encoded unfiltered (out: 1 = try None besides <see cref="AlphaFilter"/>), the plane's distinct values (out).
+    /// </summary>
+    public const int AlphaFastEffort = 71, AlphaFastTryNone = 72, AlphaFastColors = 73;
     /// <summary>Animation frame: x offset, y offset, duration (ms), ANMF flag byte.</summary>
     public const int FrameX = 61, FrameY = 62, FrameDuration = 63, FrameFlags = 64;
     /// <summary>Animation file: canvas width, canvas height, loop count, background colour (as the uint B,G,R,A bytes), end of the last ANMF chunk, 1 when any frame has alpha.</summary>

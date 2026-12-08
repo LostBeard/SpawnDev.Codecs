@@ -137,6 +137,8 @@ public sealed class WebPEncodeKernels : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _buildGroupCodes = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _alphaCost = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _alphaPick = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _alphaFastBins = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>> _alphaFastPick = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<uint>, ArrayView<int>> _alphaToArgb = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>> _alphaRaw = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, int> _finalizeAlpha = null!;
@@ -268,6 +270,9 @@ public sealed class WebPEncodeKernels : IDisposable
         _alphaCost = await a.LoadAutoGroupedStreamKernelAsync<
             Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AlphaCostKernel);
         _alphaPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AlphaPickKernel);
+        _alphaFastBins = await a.LoadAutoGroupedStreamKernelAsync<
+            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AlphaFastBinsKernel);
+        _alphaFastPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AlphaFastPickKernel);
         _alphaToArgb = await a.LoadAutoGroupedStreamKernelAsync<
             Index1D, ArrayView<byte>, ArrayView<uint>, ArrayView<int>>(AlphaToArgbKernel);
         _alphaRaw = await a.LoadAutoGroupedStreamKernelAsync<
@@ -715,6 +720,82 @@ public sealed class WebPEncodeKernels : IDisposable
     {
         _alphaCost(4 * height, plane, rowCost, meta);
         _alphaPick(1, rowCost, meta);
+    }
+
+    /// <summary>Ints of the work buffer of <see cref="AlphaFastFilterMap"/>: 4 x 16 estimate flags, then 256 value flags.</summary>
+    public const int AlphaFastBinsInts = 4 * AlphaFastSmax + 256;
+    private const int AlphaFastSmax = 16;   // libwebp SMAX
+
+    /// <summary>
+    /// libwebp's GetFilterMap for WEBP_FILTER_FAST (<see cref="WebPAlphaFilter.Fast"/>): the filter into
+    /// <see cref="WebPEncMeta.AlphaFilter"/>, the try-None flag into <see cref="WebPEncMeta.AlphaFastTryNone"/>, the number of
+    /// distinct values into <see cref="WebPEncMeta.AlphaFastColors"/>. <paramref name="bins"/>: <see cref="AlphaFastBinsInts"/> ints.
+    /// </summary>
+    public void AlphaFastFilterMap(ArrayView<byte> plane, ArrayView<int> bins, ArrayView<int> meta, int height)
+    {
+        bins.MemSetToZero();
+        _alphaFastBins(AlphaFastSampleRows(height) + height, plane, bins, meta);
+        _alphaFastPick(1, bins, meta);
+    }
+
+    /// <summary>The rows WebPEstimateBestFilter samples: j = 2, 4, ... while j &lt; height - 1.</summary>
+    private static int AlphaFastSampleRows(int height) => height > 2 ? (height - 2) / 2 : 0;
+
+    /// <summary>
+    /// One thread per sampled row (libwebp WebPEstimateBestFilter: every other pixel of every other row, its running mean
+    /// per row, presence flags of the scaled differences per filter), then one thread per row marking the values present
+    /// (GetNumColors). Every store writes 1: threads that meet on a flag agree.
+    /// </summary>
+    private static void AlphaFastBinsKernel(Index1D index, ArrayView<byte> plane, ArrayView<int> bins, ArrayView<int> meta)
+    {
+        int w = meta[WebPEncMeta.Width];
+        int h = meta[WebPEncMeta.Height];
+        int sampleRows = AlphaFastSampleRows(h);
+        if (index.X < sampleRows)
+        {
+            int p = (2 + 2 * index.X) * w;
+            int mean = plane[p];
+            for (int i = 2; i < w - 1; i += 2)
+            {
+                int v = plane[p + i];
+                int left = plane[p + i - 1], up = plane[p + i - w], upLeft = plane[p + i - w - 1];
+                int g = left + up - upLeft;
+                int grad = (g & ~0xff) == 0 ? g : (g < 0 ? 0 : 255);
+                bins[0 * AlphaFastSmax + (Math.Abs(v - mean) >> 4)] = 1;
+                bins[1 * AlphaFastSmax + (Math.Abs(v - left) >> 4)] = 1;
+                bins[2 * AlphaFastSmax + (Math.Abs(v - up) >> 4)] = 1;
+                bins[3 * AlphaFastSmax + (Math.Abs(v - grad) >> 4)] = 1;
+                mean = (3 * mean + v + 2) >> 2;
+            }
+        }
+        else
+        {
+            int y = index.X - sampleRows;
+            for (int x = 0; x < w; x++) bins[4 * AlphaFastSmax + plane[y * w + x]] = 1;
+        }
+    }
+
+    /// <summary>GetFilterMap's decision from the flags of <see cref="AlphaFastBinsKernel"/> (one thread).</summary>
+    private static void AlphaFastPickKernel(Index1D _, ArrayView<int> bins, ArrayView<int> meta)
+    {
+        int colors = 0;
+        for (int c = 0; c < 256; c++) colors += bins[4 * AlphaFastSmax + c];
+        int filter = 0;   // WEBP_FILTER_NONE: at most 16 values
+        if (colors > 16)
+        {
+            int bestScore = 0x7fffffff;
+            for (int f = 0; f < 4; f++)
+            {
+                int score = 0;
+                for (int i = 0; i < AlphaFastSmax; i++)
+                    if (bins[f * AlphaFastSmax + i] > 0) score += i;
+                if (score < bestScore) { bestScore = score; filter = f; }
+            }
+        }
+        bool tryNone = meta[WebPEncMeta.AlphaFastEffort] > 3 || colors > 192;
+        meta[WebPEncMeta.AlphaFilter] = filter;
+        meta[WebPEncMeta.AlphaFastTryNone] = tryNone ? 1 : 0;
+        meta[WebPEncMeta.AlphaFastColors] = colors;
     }
 
     /// <summary>The filtered alpha plane as an ARGB working image (alpha 255, green = residual).</summary>
