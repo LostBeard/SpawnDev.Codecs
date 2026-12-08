@@ -225,6 +225,21 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
       - Gate: ALPH fixtures (105 + the option set), lossless still fixtures, lossless animation fixtures byte-identical
         on CPU, CUDA, WebGPU (Chrome), WebGL where the kernels fit; then speed against the current coder (it must not
         be slower on Lore's LTX clip at the default settings, or the gap is the next item).
+      - STATE 2026-12-08: every stage is on the accelerator and identical with the reference on the CPU accelerator
+        (`vp8l-gpu-check` huffman, store, backrefs, entropy, cache, trace, box, cluster, palette, analyze, predictor,
+        crosscolor, nearlossless, alpha), each red-checked. Doubles (QuantizeLevels, CrLog) still to run on CUDA / WebGPU.
+      - ORCHESTRATION DECISION (2026-12-08): device-driven, no host readback before the final stream. In the composed
+        encoder nearly every size is data-dependent (the palette's packed width, histo / transform bits after the palette
+        choice, the predictor / cross-colour / histogram / palette sub-image sizes, cache bits, ref counts), so reading
+        them back would cost a sync at each of libwebp's decision points. Instead: an encode is a chain of IMAGE ENCODES
+        (palette, predictor image, cross-colour image, main image + its histogram image), each with a device JOB record
+        (width, height, quality, low effort, cache bits, histo bits, ref count, chosen bits ...). One-thread PLANNER
+        kernels write the records from libwebp's control flow (EncoderAnalyze's crunch configs, EncodeStreamHook's flags,
+        ApplyPredictFilter's bits clamps, EncodeImageInternal's cache / histogram-image decisions). Every stage kernel
+        reads its sizes from its job record (the host ints become the record; launch bounds such as max steps stay host
+        ints); launch extents are the static worst case (from width, height, method, quality: host-known config) with
+        guards and done flags. Best-of trials (crunch configs, LZ77 sub-configs, the cache / no-cache pair, ALPH filters)
+        compare byte counts on the device (strict <, libwebp's order). The host reads back the final stream only.
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
