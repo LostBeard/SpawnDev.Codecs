@@ -30,6 +30,7 @@ public static class Vp8lGpuCheck
             "cache" => Cache(acc),
             "trace" => Trace(acc),
             "box" => Box(acc),
+            "cluster" => Cluster(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -817,6 +818,116 @@ public static class Vp8lGpuCheck
             }
         }
         Console.WriteLine($"box: {ok} of {total} identical (the box hash chain, its LZ77 refs)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>VP8LGetHistoImageSymbols: the histogram image symbols and the clustered histograms, against the reference's.</summary>
+    private static int StochIters => int.TryParse(Environment.GetEnvironmentVariable("VP8L_STOCH_ITERS"), out int n) ? n : 7;
+
+    private static int Cluster(Accelerator acc)
+    {
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var refsType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lBackwardRefsEnc", true)!;
+        var lz77 = refsType.GetMethod("BackwardReferencesLz77", bf)!;
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var dTables = acc.Allocate1D(tables);
+        var walkK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, int, int>(Vp8lClusterGpu.TileWalkKernel);
+        var clearK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int>(Vp8lClusterGpu.ClearOrigKernel);
+        var addK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, int, int>(Vp8lClusterGpu.TileAddKernel);
+        var costK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.OrigCostKernel);
+        var copyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.CopyAnalyzeKernel);
+        var binK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.AnalyzeEntropyBinKernel);
+        var binStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.BinStartKernel);
+        var combK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
+        var imgCostK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.ImageCostKernel);
+        var stStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lClusterGpu.StochasticStartKernel);
+        var stK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.StochasticKernel);
+        var grK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int>(Vp8lClusterGpu.GreedyKernel);
+        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int>(Vp8lClusterGpu.RemapChooseKernel);
+        var fixK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.RemapFixKernel);
+        int ok = 0, total = 0;
+        foreach (var (name, w, h, argb) in RefsPictures())
+        {
+            int pix = w * h;
+            if (pix < 16) continue;
+            if (Environment.GetEnvironmentVariable("VP8L_ONLY") is string only && name != only) continue;
+            var hc = new Vp8lHashChain(pix);
+            Vp8lBackwardRefsEnc.HashChainFill(hc, 40, argb, w, h, false);
+            var refs = new Vp8lBackwardRefs();
+            lz77.Invoke(null, new object?[] { w, h, argb, 0, hc, refs });
+            foreach (int histoBits in new[] { 2, 3, 5 })
+                foreach (int quality in new[] { 25, 75, 100 })
+                    foreach (bool lowEffort in new[] { false, true })
+                    {
+                        int cacheBits = 0;
+                        int hx = Vp8lStoreGpu.SubSampleSize(w, histoBits), hy = Vp8lStoreGpu.SubSampleSize(h, histoBits);
+                        int raw = hx * hy;
+                        total++;
+                        var imageHisto = Vp8lHistogramEnc.AllocateHistogramSet(raw, cacheBits);
+                        var tmpHisto = Vp8lHistogramEnc.AllocateHistogram(cacheBits);
+                        var symbols = new uint[raw];
+                        Vp8lHistogramEnc.GetHistoImageSymbols(w, h, refs, quality, lowEffort, histoBits, cacheBits, imageHisto, tmpHisto, symbols);
+
+                        var L = new Vp8lClusterGpu.Layout(raw, refs.Count);
+                        var refInts = new int[3 * Math.Max(1, refs.Count)];
+                        for (int r = 0; r < refs.Count; r++)
+                        {
+                            refInts[3 * r] = refs.Data[r].Mode; refInts[3 * r + 1] = refs.Data[r].Len; refInts[3 * r + 2] = (int)refs.Data[r].ArgbOrDistance;
+                        }
+                        using var dRefs = acc.Allocate1D(refInts);
+                        using var dW = acc.Allocate1D<int>(L.Ints);
+                        dW.MemSetToZero();
+                        for (int k = 0; k <= refs.Count / 200; k++) walkK(1, dRefs.View, refs.Count, w, histoBits, dW.View, L.RefTile, 200);
+                        clearK(raw, dW.View, L.OrigPtr, L.Blocks, cacheBits);
+                        addK(Math.Max(1, refs.Count), dRefs.View, refs.Count, dW.View, L.RefTile, L.Blocks);
+                        costK(raw, dTables.View, dW.View, L.OrigPtr);
+                        copyK(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), cacheBits, lowEffort ? 1 : 0);
+                        acc.Synchronize();
+                        int size = dW.GetAsArray1D()[Vp8lClusterGpu.ImageSizeIndex];
+                        int numBins = lowEffort ? 4 : 64;
+                        bool entropyCombine = size > numBins * 2 && quality < 100;
+                        if (entropyCombine)
+                        {
+                            binK(1, dW.View, L.ImagePtr, lowEffort ? 1 : 0);
+                            binStartK(64, dW.View, L.BinFirst, L.BinFailures);
+                            var sc = new int[] { L.ComboBlock };
+                            dW.View.SubView(Vp8lClusterGpu.CurComboIndex, 1).CopyFromCPU(sc);
+                            dW.View.SubView(L.ComboBlock + Vp8lEntropyGpu.HPaletteCodeBits, 1).CopyFromCPU(new[] { cacheBits });
+                            for (int k = 0; k <= raw / 50 + 1; k++)
+                                combK(1, dTables.View, dW.View, L.ImagePtr, L.BinFirst, L.BinFailures, Vp8lClusterGpu.CombineCostFactor(raw, quality), lowEffort ? 1 : 0, L.CombineCosts, 50);
+                            if (lowEffort) imgCostK(raw, dTables.View, dW.View, L.ImagePtr);
+                        }
+                        if (!lowEffort || !entropyCombine)
+                        {
+                            int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
+                            stStartK(1, dW.View, thresholdSize);
+                            for (int k = 0; k <= raw / StochIters + 1; k++) stK(1, dTables.View, dW.View, L.ImagePtr, L.Queue, StochIters);
+                            grK(1, dTables.View, dW.View, L.ImagePtr, L.Queue);
+                        }
+                        chooseK(raw, dTables.View, dW.View, L.OrigPtr, L.ImagePtr, L.Symbols, L.Scratch);
+                        fixK(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), L.Symbols, cacheBits);
+                        acc.Synchronize();
+                        var got = dW.GetAsArray1D();
+                        string? diff = null;
+                        if (got[Vp8lClusterGpu.ImageSizeIndex] != imageHisto.Size) diff = $"clusters {got[Vp8lClusterGpu.ImageSizeIndex]} vs {imageHisto.Size}";
+                        for (int i = 0; i < raw && diff == null; i++)
+                            if ((uint)got[L.Symbols + i] != symbols[i]) diff = $"symbol[{i}] {got[L.Symbols + i]} vs {symbols[i]}";
+                        for (int c = 0; c < imageHisto.Size && diff == null; c++)
+                        {
+                            int hAt = got[L.ImagePtr + c];
+                            var e = imageHisto.Histograms[c];
+                            diff = CompareHisto(got, hAt, e);
+                            for (int k = 0; k < 5 && diff == null; k++)
+                            {
+                                if (got[hAt + Vp8lEntropyGpu.HIsUsed + k] != e.IsUsed[k]) diff = $"cluster {c} is_used[{k}]";
+                                else if (got[hAt + Vp8lEntropyGpu.HTrivial + k] != e.TrivialSymbol[k]) diff = $"cluster {c} trivial[{k}]";
+                            }
+                            if (diff != null) diff = $"cluster {c}: {diff}";
+                        }
+                        if (diff == null) ok++;
+                        else Console.WriteLine($"{name} bits {histoBits} q{quality} low {lowEffort} ({raw} tiles): {diff}");
+                    }
+        }
+        Console.WriteLine($"cluster: {ok} of {total} identical (VP8LGetHistoImageSymbols' symbols and clustered histograms)");
         return ok == total ? 0 : 1;
     }
 }

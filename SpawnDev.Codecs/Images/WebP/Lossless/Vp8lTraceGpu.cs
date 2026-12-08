@@ -136,11 +136,14 @@ public static class Vp8lTraceGpu
     public static void ModelKernel(Index1D _, ArrayView<long> tables, ArrayView<int> histo, ArrayView<int> argb, int pixCount,
         int cacheBits, ArrayView<int> ib, ArrayView<long> lb)
     {
-        BitEstimates(tables, Vp8lEntropyGpu.HistogramNumCodes(cacheBits), histo, Vp8lEntropyGpu.HLiteral, ib, MLit);
-        BitEstimates(tables, ValuesInByte, histo, Vp8lEntropyGpu.HRed, ib, MRed);
-        BitEstimates(tables, ValuesInByte, histo, Vp8lEntropyGpu.HBlue, ib, MBlue);
-        BitEstimates(tables, ValuesInByte, histo, Vp8lEntropyGpu.HAlpha, ib, MAlpha);
-        BitEstimates(tables, Vp8lEntropyGpu.NumDistanceCodes, histo, Vp8lEntropyGpu.HDistance, ib, MDist);
+        // the five populations through ONE BitEstimates site (in WGSL every call site is a copy of the callee)
+        for (int k = 0; k < 5; k++)
+        {
+            int n = k == 0 ? Vp8lEntropyGpu.HistogramNumCodes(cacheBits) : k == 4 ? Vp8lEntropyGpu.NumDistanceCodes : ValuesInByte;
+            int from = k == 0 ? Vp8lEntropyGpu.HLiteral : k == 1 ? Vp8lEntropyGpu.HRed : k == 2 ? Vp8lEntropyGpu.HBlue : k == 3 ? Vp8lEntropyGpu.HAlpha : Vp8lEntropyGpu.HDistance;
+            int to = k == 0 ? MLit : k == 1 ? MRed : k == 2 ? MBlue : k == 3 ? MAlpha : MDist;
+            BitEstimates(tables, n, histo, from, ib, to);
+        }
 
         // CostManagerInit
         int costCacheSize = (pixCount > MaxLength) ? MaxLength : pixCount;
