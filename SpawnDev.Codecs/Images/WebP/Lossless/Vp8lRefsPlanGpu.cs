@@ -73,9 +73,10 @@ public static class Vp8lRefsPlanGpu
     /// least 25, and not when the break skipped slot 0. The trace job gets the size (0 x 0 when off) and the cache bits
     /// (0 for slot 1, the best ones for slot 0); the locality job the width (0 when skipped).
     /// </summary>
-    public static void TracePlanKernel(Index1D _, ArrayView<int> plan, int i, int quality, int width, int height,
+    public static void TracePlanKernel(Index1D _, ArrayView<int> plan, int i, int quality, ArrayView<int> imageJob,
         ArrayView<int> traceJob, ArrayView<int> localityJob)
     {
+        int width = imageJob[Vp8lJob.W], height = imageJob[Vp8lJob.H];
         int type = plan[PType + i];
         bool skipped = (i == 0) & (plan[PSkip] != 0);
         bool trace = ((type == LZ77Standard) | (type == LZ77Box)) & (quality >= 25) & !skipped;
@@ -113,6 +114,19 @@ public static class Vp8lRefsPlanGpu
         bool skip = (plan[PType] == plan[PType + 1]) & (plan[PCacheBest] == 0);
         plan[PSkip] = skip ? 1 : 0;
         plan[PCopy] = skip ? 1 : 0;
+    }
+
+    /// <summary>
+    /// EncodeImageInternal's trial job (one thread): the image's size and histogram bits (also as Bits, for the histogram
+    /// image's VP8LOptimizeSampling); the cache bits: the chosen ones for trial 0, none for trial 1 (the no-cache refs).
+    /// </summary>
+    public static void TrialJobKernel(Index1D _, ArrayView<int> plan, ArrayView<int> imageJob, int iCache, ArrayView<int> dst)
+    {
+        dst[Vp8lJob.W] = imageJob[Vp8lJob.W];
+        dst[Vp8lJob.H] = imageJob[Vp8lJob.H];
+        dst[Vp8lJob.HistoBits] = imageJob[Vp8lJob.HistoBits];
+        dst[Vp8lJob.Bits] = imageJob[Vp8lJob.HistoBits];
+        dst[Vp8lJob.CacheBits] = iCache == 0 ? plan[PCacheBest] : 0;
     }
 
     /// <summary>The chosen cache bits into out[0] (one thread).</summary>

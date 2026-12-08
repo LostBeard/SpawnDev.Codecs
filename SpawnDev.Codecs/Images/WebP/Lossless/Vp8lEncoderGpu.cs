@@ -150,7 +150,16 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _setHistoBits;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int, int, ArrayView<int>> _planDecide;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _planCopyIf;
-    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>, ArrayView<int>> _planTrace;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>> _planTrace;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>> _trialJob;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _putCacheHeader;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _putHistoHeader;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _histoSubJob;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _putBitsGated;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _noHuffInfo;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _subsampleJob;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _lengthJob;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _putBitsFrom;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _planChain;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int> _planTraceDecide;
     private readonly Action<Index1D, ArrayView<int>> _planBreak;
@@ -244,7 +253,16 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _setHistoBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.SetHistoBitsKernel);
         _planDecide = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int, int, ArrayView<int>>(Vp8lRefsPlanGpu.DecideKernel);
         _planCopyIf = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.CopyIfKernel);
-        _planTrace = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.TracePlanKernel);
+        _planTrace = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.TracePlanKernel);
+        _trialJob = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lRefsPlanGpu.TrialJobKernel);
+        _putCacheHeader = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.PutCacheHeaderKernel);
+        _putHistoHeader = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.PutHistoHeaderKernel);
+        _histoSubJob = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoSubJobKernel);
+        _putBitsGated = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.PutBitsGatedKernel);
+        _noHuffInfo = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.NoHuffInfoKernel);
+        _subsampleJob = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.SubsampleJobKernel);
+        _lengthJob = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.LengthJobKernel);
+        _putBitsFrom = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lGlueGpu.PutBitsFromKernel);
         _planChain = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lRefsPlanGpu.TraceChainKernel);
         _planTraceDecide = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int>(Vp8lRefsPlanGpu.TraceDecideKernel);
         _planBreak = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lRefsPlanGpu.BreakKernel);
@@ -404,11 +422,12 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     // ------------------------------------------------------------------ backward references
 
     /// <summary>VP8LHashChainFill: the offset_length buffer.</summary>
-    private Buf HashChainFill(Buf argb, int w, int h, int quality, bool lowEffort)
+    /// <summary>VP8LHashChainFill of the job's image (pix: the most pixels it can have).</summary>
+    private Buf HashChainFill(Buf argb, Buf job, int pix, int quality, bool lowEffort)
     {
         return Stage("hash chain", () =>
         {
-            int size = w * h;
+            int size = pix;   // the extent: the job's size is on the device (the kernels do nothing below 3 pixels)
             var ol = Alloc(size + 1);
             if (size <= 2) return ol;   // offset_length[0] = offset_length[size - 1] = 0
             var hash = Alloc(Vp8lBackwardRefsGpu.HashSize);
@@ -416,7 +435,6 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             var found = Alloc(size + 1);
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
             _hashInit(Vp8lBackwardRefsGpu.HashSize, hash.View);
-            var job = MakeJob(w, h);
             _chainStart(1, argb.View, job.View, st.View);
             for (int k = 0; k <= size / 500 + 1; k++) _chain(1, argb.View, job.View, chain.View, hash.View, st.View, 500);
             _search(size - 2, argb.View, job.View, chain.View, found.View, quality, lowEffort ? 1 : 0);
@@ -426,36 +444,30 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         });
     }
 
-    private void Lz77(Buf argb, int w, int h, Buf ol, Refs dst)
+    private void Lz77(Buf argb, Buf job, int pix, Buf ol, Refs dst)
     {
         Stage("lz77", () =>
         {
-            int pix = w * h;
-            var job = MakeJob(w, h);
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
             Write(st, 0, 0, 0, 0, -1);
             for (int k = 0; k <= pix / 300 + 1; k++) _lz77(1, argb.View, job.View, ol.View, dst.Buf.View, st.View, 300);
         });
     }
 
-    private void Rle(Buf argb, int w, int h, Refs dst)
+    private void Rle(Buf argb, Buf job, int pix, Refs dst)
     {
         Stage("rle", () =>
         {
-            int pix = w * h;
-            var job = MakeJob(w, h);
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
             for (int k = 0; k <= pix / 300 + 1; k++) _rle(1, argb.View, job.View, dst.Buf.View, st.View, 300);
         });
     }
 
     /// <summary>BackwardReferencesLz77Box: returns the box hash chain (offset_length) and the refs.</summary>
-    private Buf Lz77Box(Buf argb, int w, int h, Buf olBest, Refs dst)
+    private Buf Lz77Box(Buf argb, Buf job, int pix, Buf olBest, Refs dst)
     {
         return Stage("box", () =>
         {
-            int pix = w * h;
-            var job = MakeJob(w, h);
             var counts = Alloc(pix);
             var win = Alloc(Vp8lBoxGpu.WindowInts);
             var boxOl = Alloc(pix + 1);
@@ -465,16 +477,16 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             _boxWindow(1, job.View, win.View);
             Write(st, 0, 1, -1, -1, 0);
             for (int k = 0; k <= pix / 173 + 1; k++) _box(1, argb.View, job.View, olBest.View, counts.View, win.View, boxOl.View, st.View, 173);
-            Lz77(argb, w, h, boxOl, dst);
+            Lz77(argb, job, pix, boxOl, dst);
             return boxOl;
         });
     }
 
-    private void Locality2D(Refs r, int w, int h)
+    private void Locality2D(Refs r, Buf job)
     {
         Stage("2d locality", () =>
         {
-            _loc2d(r.Cap, r.Buf.View, MakeJob(w, h).View);
+            _loc2d(r.Cap, r.Buf.View, job.View);
         });
     }
 
@@ -614,21 +626,20 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     }
 
     /// <summary>VP8LGetBackwardReferences: refs[0] (with the cache), refs[1] (without, when doNoCache); the cache bits.</summary>
-    private int GetBackwardReferences(int w, int h, Buf argb, int quality, bool lowEffort, int lz77TypesToTry, int cacheBitsMax,
+    private Buf GetBackwardReferences(Buf job, int pix, Buf argb, int quality, bool lowEffort, int lz77TypesToTry, int cacheBitsMax,
         bool doNoCache, Buf hashChain, Refs[] refs)
     {
-        int pix = w * h;
-        int cacheBitsBest = 0;
+        // libwebp's decisions on the device (Vp8lRefsPlanGpu): the host launches its whole sequence, nothing is read back;
+        // the plan holds the chosen cache bits (0 at low effort)
+        var plan = Alloc(Vp8lRefsPlanGpu.PlanInts);
+        _planStart(1, plan.View);
         if (lowEffort)
         {
             // GetBackwardReferencesLowEffort
-            Lz77(argb, w, h, hashChain, refs[0]);
-            Locality2D(refs[0], w, h);
-            return 0;
+            Lz77(argb, job, pix, hashChain, refs[0]);
+            Locality2D(refs[0], job);
+            return plan;
         }
-        // libwebp's decisions on the device (Vp8lRefsPlanGpu): the host launches its whole sequence, nothing is read back
-        var plan = Alloc(Vp8lRefsPlanGpu.PlanInts);
-        _planStart(1, plan.View);
         Refs refsTmp = refs[doNoCache ? 2 : 1];
         var zeroBits = Alloc(1);
         Buf? hashChainBox = null;
@@ -638,9 +649,9 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             if ((lz77TypesToTry & lz77Type) == 0) continue;
             switch (lz77Type)
             {
-                case kLZ77RLE: Rle(argb, w, h, refsTmp); break;
-                case kLZ77Standard: Lz77(argb, w, h, hashChain, refsTmp); break;
-                case kLZ77Box: hashChainBox = Lz77Box(argb, w, h, hashChain, refsTmp); break;
+                case kLZ77RLE: Rle(argb, job, pix, refsTmp); break;
+                case kLZ77Standard: Lz77(argb, job, pix, hashChain, refsTmp); break;
+                case kLZ77Box: hashChainBox = Lz77Box(argb, job, pix, hashChain, refsTmp); break;
             }
             for (int i = 1; i >= 0; --i)
             {
@@ -663,7 +674,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         for (int i = 1; i >= 0; --i)
         {
             if (i == 1 && !doNoCache) continue;
-            _planTrace(1, plan.View, i, quality, w, h, traceJob.View, locJob.View);
+            _planTrace(1, plan.View, i, quality, job.View, traceJob.View, locJob.View);
             if (hashChainBox != null) _planChain(pix + 1, plan.View, hashChain.View, hashChainBox.View, traceChain.View, pix + 1);
             TraceBackwardsJob(argb, traceJob, pix, traceChain, refs[i], refsTmp);
             var est = EstimateBitsDev(refsTmp, traceJob.View.SubView(Vp8lJob.CacheBits, 1));
@@ -677,25 +688,20 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 _planCopyIf(refsInts, plan.View, refs[1].Buf.View, refs[0].Buf.View);
             }
         }
-        var outBits = Alloc(1);
-        _planCacheBits(1, plan.View, outBits.View);
-        cacheBitsBest = Read(outBits, 0);   // EncodeImageInternal's decisions are the host's for now
-        return cacheBitsBest;
+        return plan;
     }
 
     // ------------------------------------------------------------------ histogram image, codes
 
     /// <summary>VP8LGetHistoImageSymbols: the clustering work buffer (histograms, symbols) and its layout.</summary>
-    private (Buf W, Vp8lClusterGpu.Layout L) GetHistoImageSymbols(int w, int h, Refs refs, int quality, bool lowEffort, int histoBits,
-        int cacheBits)
+    /// <summary>VP8LGetHistoImageSymbols for the job (size, cache bits, histogram bits on the device); rawMax: the most tiles.</summary>
+    private (Buf W, Vp8lClusterGpu.Layout L) GetHistoImageSymbols(Buf job, int rawMax, Refs refs, int quality, bool lowEffort)
     {
         // timed by phase (VP8L_TIMING): build, combine bin, stochastic + greedy, remap
         {
-            int hx = Sub(w, histoBits), hy = Sub(h, histoBits);
-            int raw = hx * hy;
+            int raw = rawMax;   // the extent (the job's own raw size is on the device)
             var L = new Vp8lClusterGpu.Layout(raw, refs.Cap);
             var dW = Alloc(L.Ints);
-            var job = MakeJob(w, h, cacheBits, histoBits);
             Stage("cluster build", () =>
             {
                 for (int k = 0; k <= refs.Cap / 200; k++) _clWalk(1, refs.Buf.View, job.View, dW.View, 200);
@@ -757,22 +763,20 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         });
     }
 
-    private void StoreCodes(Bw bw, (Buf CDesc, Buf Lengths, Buf Codes) c, int numHistograms)
+    private void StoreCodes(Bw bw, (Buf CDesc, Buf Lengths, Buf Codes) c, ArrayView<int> numHistograms)
     {
         Stage("store codes", () =>
         {
             var scratch = Alloc(Vp8lStoreGpu.StoreScratchInts(Vp8lEntropyGpu.MaxLiteral));
-            var nh = Alloc(1);
-            Write(nh, 0, numHistograms);
-            _storeCodes(1, c.CDesc.View, nh.View, c.Lengths.View, c.Codes.View, bw.Words.View, bw.State.View, scratch.View);
+            _storeCodes(1, c.CDesc.View, numHistograms, c.Lengths.View, c.Codes.View, bw.Words.View, bw.State.View, scratch.View);
         });
     }
 
-    private void StoreImage(Bw bw, int width, int histoBits, Refs refs, Buf symbols, (Buf CDesc, Buf Lengths, Buf Codes) c)
+    /// <summary>StoreImageToBitMask (the job: width, histogram bits).</summary>
+    private void StoreImage(Bw bw, Buf job, Refs refs, Buf symbols, (Buf CDesc, Buf Lengths, Buf Codes) c)
     {
         Stage("store image", () =>
         {
-            var job = MakeJob(width, 1, 0, histoBits);   // StoreImageToBitMask reads the width and the histogram bits
             _storeImageStart(1, bw.State.View);
             for (int k = 0; k <= refs.Cap / 97 + 1; k++)
                 _storeImage(1, refs.Buf.View, job.View, symbols.View, c.CDesc.View, c.Lengths.View, c.Codes.View,
@@ -782,82 +786,86 @@ internal sealed class Vp8lEncoderGpu : IDisposable
 
     // ------------------------------------------------------------------ image encoders
 
-    /// <summary>EncodeImageNoHuffman.</summary>
-    private void EncodeImageNoHuffman(Bw bw, Buf argb, int w, int h, int quality, bool lowEffort)
+    /// <summary>EncodeImageNoHuffman of a host-sized image.</summary>
+    private void EncodeImageNoHuffman(Bw bw, Buf argb, int w, int h, int quality, bool lowEffort) =>
+        EncodeImageNoHuffman(bw, argb, MakeJob(w, h), w * h, quality, lowEffort);
+
+    /// <summary>
+    /// EncodeImageNoHuffman of the job's image (its size on the device; 0 x 0 writes nothing: libwebp skipped the image);
+    /// pix: the most pixels it can have.
+    /// </summary>
+    private void EncodeImageNoHuffman(Bw bw, Buf argb, Buf job, int pix, int quality, bool lowEffort)
     {
-        int pix = w * h;
-        var hashChain = HashChainFill(argb, w, h, quality, lowEffort);
+        var hashChain = HashChainFill(argb, job, pix, quality, lowEffort);
         var refs = new[] { NewRefs(pix), NewRefs(pix), NewRefs(pix) };
-        int cacheBits = GetBackwardReferences(w, h, argb, quality, false, kLZ77Standard | kLZ77RLE, 0, false, hashChain, refs);
+        var plan = GetBackwardReferences(job, pix, argb, quality, false, kLZ77Standard | kLZ77RLE, 0, false, hashChain, refs);
         var hist = Alloc(Vp8lEntropyGpu.HistoInts);
-        Write(hist, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
+        var cacheBits = Alloc(1);
+        _planCacheBits(1, plan.View, cacheBits.View);
+        _setHistoBits(1, hist.View, cacheBits.View);
         _storeRefs(refs[0].Cap, refs[0].Buf.View, hist.View, 0);
         var ptrs = Alloc(1);   // the histogram at 0
         var info = Alloc(Vp8lGlueGpu.InfoInts);
-        Write(info, 0, 0, 1);   // the histogram at ptrs[0], one histogram
+        _noHuffInfo(1, job.View, info.View);
         var codes = HuffCodes(ptrs, info, hist, 1);
-        PutBits(bw, 0, 1);
-        StoreCodes(bw, codes, 1);
+        _putBitsGated(1, bw.Words.View, bw.State.View, job.View, 0, 1);
+        StoreCodes(bw, codes, info.View.SubView(Vp8lGlueGpu.InfoCount, 1));
         var symbols = Alloc(1);   // { 0 }
-        StoreImage(bw, w, 0, refs[0], symbols, codes);
+        StoreImage(bw, job, refs[0], symbols, codes);
     }
 
-    /// <summary>EncodeImageInternal: returns the cache bits of the best trial.</summary>
-    private int EncodeImageInternal(Bw bw, Buf argb, int w, int h, int quality, bool lowEffort, (int Lz77, bool DoNoCache)[] subConfigs,
+    /// <summary>
+    /// EncodeImageInternal. Its decisions are the device's: the trial jobs from GetBackwardReferences' plan (the chosen
+    /// cache bits), the cache and histogram-image headers, the histogram image's bits and whether it is written, the best
+    /// trial. The host sizes buffers and launches from the worst case (w, h, histogramBitsIn).
+    /// </summary>
+    private void EncodeImageInternal(Bw bw, Buf argb, int w, int h, int quality, bool lowEffort, (int Lz77, bool DoNoCache)[] subConfigs,
         int cacheBits, int histogramBitsIn)
     {
         int pix = w * h;
-        int histogramImageXysize = Sub(w, histogramBitsIn) * Sub(h, histogramBitsIn);
+        int rawMax = Sub(w, histogramBitsIn) * Sub(h, histogramBitsIn);
+        var imgJob = MakeJob(w, h, histoBits: histogramBitsIn);
         // the best-of on the device: the prefix, the best trial and its size never come back to the host
         var best = NewBest();
         var bwInit = NewBw();
         BwCopyDev(bw, bwInit, best, Vp8lGlueGpu.BestOn);
         var bwBest = NewBw();
-        var hashChain = HashChainFill(argb, w, h, quality, lowEffort);
+        var hashChain = HashChainFill(argb, imgJob, pix, quality, lowEffort);
         int cacheBitsInit = (cacheBits == 0) ? MaxColorCacheBits : cacheBits;
         var refsArray = new[] { NewRefs(pix), NewRefs(pix), NewRefs(pix) };
         foreach (var sub in subConfigs)
         {
-            int cacheBitsBest = GetBackwardReferences(w, h, argb, quality, lowEffort, sub.Lz77, cacheBitsInit, sub.DoNoCache, hashChain, refsArray);
+            var plan = GetBackwardReferences(imgJob, pix, argb, quality, lowEffort, sub.Lz77, cacheBitsInit, sub.DoNoCache, hashChain, refsArray);
             for (int iCache = 0; iCache < (sub.DoNoCache ? 2 : 1); ++iCache)
             {
-                int cacheBitsTmp = (iCache == 0) ? cacheBitsBest : 0;
-                int histogramBits = histogramBitsIn;
                 // libwebp skips the no-cache trial when the chosen cache bits are 0; it would write the same bytes as the
                 // first trial (same refs after libwebp's break, same cache bits), which never wins a strict <: run it anyway
                 BwCopyDev(bwInit, bw, best, Vp8lGlueGpu.BestOn);
-                var (dW, L) = GetHistoImageSymbols(w, h, refsArray[iCache], quality, lowEffort, histogramBits, cacheBitsTmp);
-                int clusters = Read(dW, Vp8lClusterGpu.ImageSizeIndex);
+                var trialJob = Alloc(Vp8lJob.Ints);
+                _trialJob(1, plan.View, imgJob.View, iCache, trialJob.View);
+                var (dW, L) = GetHistoImageSymbols(trialJob, rawMax, refsArray[iCache], quality, lowEffort);
                 var info = Alloc(Vp8lGlueGpu.InfoInts);
-                _clusterInfo(1, MakeJob(w, h, cacheBitsTmp, histogramBits).View, dW.View, info.View);
-                var codes = HuffCodes(dW, info, dW, clusters);
-                if (cacheBitsTmp > 0)
-                {
-                    PutBits(bw, 1, 1);
-                    PutBits(bw, cacheBitsTmp, 4);
-                }
-                else PutBits(bw, 0, 1);
-                var histogramArgb = AllocImage(histogramImageXysize);
+                _clusterInfo(1, trialJob.View, dW.View, info.View);
+                var codes = HuffCodes(dW, info, dW, rawMax);
+                _putCacheHeader(1, bw.Words.View, bw.State.View, trialJob.View);
+                var histogramArgb = AllocImage(rawMax);
                 var sizeOut = Alloc(1);
-                _histoImage(1, MakeJob(w, h, cacheBitsTmp, histogramBits).View, dW.View, histogramArgb.View, sizeOut.View);
-                int histogramImageSize = Read(sizeOut, 0);
-                bool writeHistogramImage = histogramImageSize > 1;
-                PutBits(bw, writeHistogramImage ? 1 : 0, 1);
-                if (writeHistogramImage)
-                {
-                    var bitsOut = Alloc(1);
-                    _optimizeSampling(1, histogramArgb.View, MakeJob(w, h, bits: histogramBitsIn).View, MaxHuffmanBits, bitsOut.View);
-                    histogramBits = Read(bitsOut, 0);
-                    PutBits(bw, histogramBits - 2, 3);
-                    EncodeImageNoHuffman(bw, histogramArgb, Sub(w, histogramBits), Sub(h, histogramBits), quality, lowEffort);
-                }
-                StoreCodes(bw, codes, histogramImageSize);
-                StoreImage(bw, w, histogramBits, refsArray[iCache], histogramArgb, codes);
+                _histoImage(1, trialJob.View, dW.View, histogramArgb.View, sizeOut.View);
+                // VP8LOptimizeSampling runs whether or not libwebp writes the histogram image: with one histogram every
+                // symbol is 0, so whatever it compacts, StoreImageToBitMask reads 0
+                var bitsOut = Alloc(1);
+                _optimizeSampling(1, histogramArgb.View, trialJob.View, MaxHuffmanBits, bitsOut.View);
+                _putHistoHeader(1, bw.Words.View, bw.State.View, sizeOut.View, bitsOut.View);
+                var subJob = Alloc(Vp8lJob.Ints);
+                var storeJob = Alloc(Vp8lJob.Ints);
+                _histoSubJob(1, sizeOut.View, bitsOut.View, trialJob.View, subJob.View, storeJob.View);
+                EncodeImageNoHuffman(bw, histogramArgb, subJob, rawMax, quality, lowEffort);
+                StoreCodes(bw, codes, sizeOut.View);
+                StoreImage(bw, storeJob, refsArray[iCache], histogramArgb, codes);
                 KeepIfSmaller(bw, bwBest, best);
             }
         }
         BwCopyDev(bwBest, bw, best, Vp8lGlueGpu.BestOn);
-        return 0;   // libwebp's chosen cache bits are not read after the call
     }
 
     // ------------------------------------------------------------------ VP8LEncodeStream
@@ -1111,11 +1119,12 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 var tmpPalette = AllocImage(MaxPaletteSize);
                 var encLen = Alloc(1);
                 _paletteDeltas(1, pal.View, tmpPalette.View, encLen.View);
-                int encodedPaletteSize = Read(encLen, 0);
                 PutBits(bw, 1, 1);
                 PutBits(bw, 3, 2);
-                PutBits(bw, encodedPaletteSize - 1, 8);
-                EncodeImageNoHuffman(bw, tmpPalette, encodedPaletteSize, 1, 20, lowEffort);
+                _putBitsFrom(1, bw.Words.View, bw.State.View, encLen.View, 0, -1, 8);   // encoded_palette_size - 1
+                var palJob = Alloc(Vp8lJob.Ints);
+                _lengthJob(1, encLen.View, palJob.View);
+                EncodeImageNoHuffman(bw, tmpPalette, palJob, MaxPaletteSize, 20, lowEffort);
                 // MapImageFromPalette
                 int xbits = Vp8lPaletteGpu.XBits(paletteSize);
                 AllocateTransformBuffer(Sub(width, xbits), height);
@@ -1150,7 +1159,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 int maxQ = 1 << NearLosslessBits(nearLosslessStrength);
                 var image = AllocImage(Sub(cw, minBits) * Sub(height, minBits));
                 var pjob = MakeJob(cw, height, bits: maxBits, minBits: minBits, maxQuant: maxQ, flags: useSubtractGreen ? Vp8lJob.FlagSubGreen : 0);
-                int bestBits = Stage("predictor", () =>
+                var bestBits = Stage("predictor", () =>
                 {
                     var l = new Vp8lPredictorGpu.Layout(cw, height, minBits, maxBits);
                     var pw = Alloc(l.Ints);
@@ -1180,12 +1189,14 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                     }
                     var bitsOut = Alloc(1);
                     _prBits(1, pw.View, bitsOut.View);
-                    return Read(bitsOut, 0);
+                    return bitsOut;
                 });
                 PutBits(bw, 1, 1);
                 PutBits(bw, 0, 2);
-                PutBits(bw, bestBits - 2, 3);
-                EncodeImageNoHuffman(bw, image, Sub(cw, bestBits), Sub(height, bestBits), quality, lowEffort);
+                _putBitsFrom(1, bw.Words.View, bw.State.View, bestBits.View, 0, -2, 3);
+                var subJob = Alloc(Vp8lJob.Ints);
+                _subsampleJob(1, pjob.View, bestBits.View, subJob.View);
+                EncodeImageNoHuffman(bw, image, subJob, Sub(cw, minBits) * Sub(height, minBits), quality, lowEffort);
             }
             if (useCrossColor)
             {
@@ -1193,7 +1204,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 int bits = crossColorTransformBits;
                 var image = AllocImage(Sub(cw, bits) * Sub(height, bits));
                 var xjob = MakeJob(cw, height, bits: bits);
-                int bestBits = Stage("cross color", () =>
+                var bestBits = Stage("cross color", () =>
                 {
                     var st = Alloc(Vp8lCrossColorGpu.StateInts);
                     int tiles = Sub(cw, bits) * Sub(height, bits);
@@ -1201,12 +1212,14 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                         _crossColor(new KernelConfig(1, 64), _tables.View, argb.View, image.View, st.View, xjob.View, quality, 7);
                     var bitsOut = Alloc(1);
                     _optimizeSampling(1, image.View, xjob.View, MaxTransformBits, bitsOut.View);
-                    return Read(bitsOut, 0);
+                    return bitsOut;
                 });
                 PutBits(bw, 1, 1);
                 PutBits(bw, 1, 2);
-                PutBits(bw, bestBits - 2, 3);
-                EncodeImageNoHuffman(bw, image, Sub(cw, bestBits), Sub(height, bestBits), quality, lowEffort);
+                _putBitsFrom(1, bw.Words.View, bw.State.View, bestBits.View, 0, -2, 3);
+                var subJob = Alloc(Vp8lJob.Ints);
+                _subsampleJob(1, xjob.View, bestBits.View, subJob.View);
+                EncodeImageNoHuffman(bw, image, subJob, Sub(cw, bits) * Sub(height, bits), quality, lowEffort);
             }
             PutBits(bw, 0, 1);   // no more transforms
             EncodeImageInternal(bw, argb, cw, height, quality, lowEffort, subConfigs, cacheBits, histoBits);

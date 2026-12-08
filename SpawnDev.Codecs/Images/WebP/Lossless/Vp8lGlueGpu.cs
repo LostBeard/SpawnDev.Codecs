@@ -110,6 +110,86 @@ public static class Vp8lGlueGpu
         if (better) best[BestSize] = n;
     }
 
+    /// <summary>EncodeImageInternal's color-cache header from the trial job (one thread): 1 + 4 bits of cache bits, or 0.</summary>
+    public static void PutCacheHeaderKernel(Index1D _, ArrayView<int> words, ArrayView<int> state, ArrayView<int> job)
+    {
+        int pos = state[Vp8lStoreGpu.SBitPos];
+        int bits = job[Vp8lJob.CacheBits];
+        if (bits > 0)
+        {
+            Vp8lStoreGpu.PutBits(words, ref pos, 1, 1);
+            Vp8lStoreGpu.PutBits(words, ref pos, (uint)bits, 4);
+        }
+        else Vp8lStoreGpu.PutBits(words, ref pos, 0, 1);
+        state[Vp8lStoreGpu.SBitPos] = pos;
+    }
+
+    /// <summary>
+    /// EncodeImageInternal's histogram-image header (one thread): write_histogram_image (more than one histogram), then
+    /// its bits - 2 in 3 bits.
+    /// </summary>
+    public static void PutHistoHeaderKernel(Index1D _, ArrayView<int> words, ArrayView<int> state, ArrayView<int> size, ArrayView<int> bits)
+    {
+        int pos = state[Vp8lStoreGpu.SBitPos];
+        bool write = size[0] > 1;
+        Vp8lStoreGpu.PutBits(words, ref pos, write ? 1u : 0u, 1);
+        if (write) Vp8lStoreGpu.PutBits(words, ref pos, (uint)(bits[0] - 2), 3);
+        state[Vp8lStoreGpu.SBitPos] = pos;
+    }
+
+    /// <summary>
+    /// The histogram image's jobs (one thread): its EncodeImageNoHuffman job (the subsampled size, or 0 x 0 when libwebp
+    /// writes no histogram image) and the main image's StoreImageToBitMask job (width, the histogram bits chosen).
+    /// </summary>
+    public static void HistoSubJobKernel(Index1D _, ArrayView<int> size, ArrayView<int> bits, ArrayView<int> trialJob,
+        ArrayView<int> subJob, ArrayView<int> storeJob)
+    {
+        int w = trialJob[Vp8lJob.W], h = trialJob[Vp8lJob.H], b = bits[0];
+        bool write = size[0] > 1;
+        subJob[Vp8lJob.W] = write ? Vp8lStoreGpu.SubSampleSize(w, b) : 0;
+        subJob[Vp8lJob.H] = write ? Vp8lStoreGpu.SubSampleSize(h, b) : 0;
+        subJob[Vp8lJob.CacheBits] = 0;
+        subJob[Vp8lJob.HistoBits] = 0;
+        storeJob[Vp8lJob.W] = w;
+        storeJob[Vp8lJob.H] = h;
+        storeJob[Vp8lJob.HistoBits] = b;
+    }
+
+    /// <summary>VP8LPutBits of a host value when the job is not empty (one thread): a gated image encode writes nothing.</summary>
+    public static void PutBitsGatedKernel(Index1D _, ArrayView<int> words, ArrayView<int> state, ArrayView<int> job, int value, int nBits)
+    {
+        if (job[Vp8lJob.W] * job[Vp8lJob.H] == 0) return;
+        int pos = state[Vp8lStoreGpu.SBitPos];
+        Vp8lStoreGpu.PutBits(words, ref pos, (uint)value, nBits);
+        state[Vp8lStoreGpu.SBitPos] = pos;
+    }
+
+    /// <summary>A transform's sub-image job (one thread): the source job's size subsampled by the chosen bits (bits[0]).</summary>
+    public static void SubsampleJobKernel(Index1D _, ArrayView<int> srcJob, ArrayView<int> bits, ArrayView<int> dst)
+    {
+        int b = bits[0];
+        dst[Vp8lJob.W] = Vp8lStoreGpu.SubSampleSize(srcJob[Vp8lJob.W], b);
+        dst[Vp8lJob.H] = Vp8lStoreGpu.SubSampleSize(srcJob[Vp8lJob.H], b);
+        dst[Vp8lJob.CacheBits] = 0;
+        dst[Vp8lJob.HistoBits] = 0;
+    }
+
+    /// <summary>A one-row sub-image job (one thread): length[0] x 1 (EncodePalette's deltas).</summary>
+    public static void LengthJobKernel(Index1D _, ArrayView<int> length, ArrayView<int> dst)
+    {
+        dst[Vp8lJob.W] = length[0];
+        dst[Vp8lJob.H] = 1;
+        dst[Vp8lJob.CacheBits] = 0;
+        dst[Vp8lJob.HistoBits] = 0;
+    }
+
+    /// <summary>EncodeImageNoHuffman's single-histogram info record (one thread): the histogram at 0, none when the job is empty.</summary>
+    public static void NoHuffInfoKernel(Index1D _, ArrayView<int> job, ArrayView<int> info)
+    {
+        info[InfoPtrAt] = 0;
+        info[InfoCount] = job[Vp8lJob.W] * job[Vp8lJob.H] > 0 ? 1 : 0;
+    }
+
     /// <summary>StoreImageToBitMask's walk from the start (the bit cursor kept), one thread.</summary>
     public static void StoreImageStartKernel(Index1D _, ArrayView<int> state)
     {
