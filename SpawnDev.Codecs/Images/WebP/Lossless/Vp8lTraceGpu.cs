@@ -59,11 +59,11 @@ public static class Vp8lTraceGpu
     /// VP8LHistogramStoreRefs with libwebp's distance modifier (VP8LDistanceToPlaneCode), one thread a reference (atomics):
     /// CostModelBuild's histogram (cleared before).
     /// </summary>
-    public static void StoreRefsPlaneKernel(Index1D r, ArrayView<int> refs, int refCount, int xsize, ArrayView<int> histo)
+    public static void StoreRefsPlaneKernel(Index1D r, ArrayView<int> refs, int xsize, ArrayView<int> histo)
     {
-        if (r >= refCount) return;
-        int mode = refs[3 * r], len = refs[3 * r + 1];
-        uint v = (uint)refs[3 * r + 2];
+        if (r >= refs[0]) return;
+        int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r], len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
+        uint v = (uint)refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2];
         if (mode == 0)
         {
             Atomic.Add(ref histo[Vp8lEntropyGpu.HAlpha + (int)((v >> 24) & 0xff)], 1);
@@ -496,9 +496,9 @@ public static class Vp8lTraceGpu
             if (len != 1)
             {
                 int offset = (int)((uint)offsetLength[i] >> Vp8lBackwardRefsGpu.MaxLengthBits);
-                refs[3 * count] = Vp8lBackwardRefsGpu.ModeCopy;
-                refs[3 * count + 1] = len;
-                refs[3 * count + 2] = offset;
+                refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * count] = Vp8lBackwardRefsGpu.ModeCopy;
+                refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * count + 1] = len;
+                refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * count + 2] = offset;
                 count++;
                 if (cacheBits > 0)
                 {
@@ -517,16 +517,16 @@ public static class Vp8lTraceGpu
                 int key = cacheBits > 0 ? Vp8lCacheGpu.HashPix(p, shift) : 0;
                 if (cacheBits > 0 && (uint)ib[Cc + key] == p)
                 {
-                    refs[3 * count] = Vp8lBackwardRefsGpu.ModeCacheIdx;
-                    refs[3 * count + 1] = 1;
-                    refs[3 * count + 2] = key;
+                    refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * count] = Vp8lBackwardRefsGpu.ModeCacheIdx;
+                    refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * count + 1] = 1;
+                    refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * count + 2] = key;
                 }
                 else
                 {
                     if (cacheBits > 0) ib[Cc + key] = (int)p;
-                    refs[3 * count] = Vp8lBackwardRefsGpu.ModeLiteral;
-                    refs[3 * count + 1] = 1;
-                    refs[3 * count + 2] = (int)p;
+                    refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * count] = Vp8lBackwardRefsGpu.ModeLiteral;
+                    refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * count + 1] = 1;
+                    refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * count + 2] = (int)p;
                 }
                 count++;
                 ++i;
@@ -535,5 +535,6 @@ public static class Vp8lTraceGpu
         ib[SFollowI] = i;
         ib[SFollowIx] = ix;
         ib[SRefCount] = count;
+        refs[0] = count;
     }
 }

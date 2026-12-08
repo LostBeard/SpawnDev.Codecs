@@ -30,16 +30,17 @@ public static class Vp8lCacheGpu
     /// histogram i at histos + i * HistoInts (cleared, palette code bits i, before the first launch), color cache i at
     /// caches + (1 &lt;&lt; i) (zeroed before the first launch; caches holds 2 &lt;&lt; cacheBitsMax ints). Refs: 3 ints each.
     /// </summary>
-    public static void CacheWalkKernel(Index1D i, ArrayView<int> argb, ArrayView<int> refs, int refCount, int cacheBitsMax,
+    public static void CacheWalkKernel(Index1D i, ArrayView<int> argb, ArrayView<int> refs, int cacheBitsMax,
         ArrayView<int> histos, ArrayView<int> caches, ArrayView<int> walk, int maxRefs)
     {
         int h = i * Vp8lEntropyGpu.HistoInts;
         int c = 1 << i;   // cache i's slots: [2^i, 2^(i+1))
         int r = walk[WalkInts * i], a = walk[WalkInts * i + 1];
+        int refCount = refs[0];
         int end = r + maxRefs < refCount ? r + maxRefs : refCount;
         for (; r < end; ++r)
         {
-            int mode = refs[3 * r];
+            int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r];
             if (mode == Vp8lBackwardRefsGpu.ModeLiteral)
             {
                 uint pix = (uint)argb[a++];
@@ -72,7 +73,7 @@ public static class Vp8lCacheGpu
             else
             {
                 // a copy (libwebp's refs here hold no cache indices: they come from LZ77 / RLE / box without a cache)
-                int len = refs[3 * r + 1];
+                int len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
                 uint argbPrev = (uint)argb[a] ^ 0xffffffffu;
                 Vp8lStoreGpu.PrefixEncode(len, out int code, out _, out _);
                 histos[h + Vp8lEntropyGpu.HLiteral + Vp8lEntropyGpu.NumLiteralCodes + code]++;
@@ -113,23 +114,24 @@ public static class Vp8lCacheGpu
     /// cache indices, the rest go into it; copies insert every pixel. state = (next ref, pixel cursor); the cache (1 &lt;&lt;
     /// cacheBits ints) zeroed before the first launch.
     /// </summary>
-    public static void LocalCacheKernel(Index1D _, ArrayView<int> argb, ArrayView<int> refs, int refCount, int cacheBits,
+    public static void LocalCacheKernel(Index1D _, ArrayView<int> argb, ArrayView<int> refs, int cacheBits,
         ArrayView<int> cache, ArrayView<int> state, int maxRefs)
     {
         int shift = 32 - cacheBits;
         int r = state[0], pixelIndex = state[1];
+        int refCount = refs[0];
         int end = r + maxRefs < refCount ? r + maxRefs : refCount;
         for (; r < end; ++r)
         {
-            if (refs[3 * r] == Vp8lBackwardRefsGpu.ModeLiteral)
+            if (refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r] == Vp8lBackwardRefsGpu.ModeLiteral)
             {
-                uint argbLiteral = (uint)refs[3 * r + 2];
+                uint argbLiteral = (uint)refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2];
                 int key = HashPix(argbLiteral, shift);
                 if ((uint)cache[key] == argbLiteral)
                 {
-                    refs[3 * r] = Vp8lBackwardRefsGpu.ModeCacheIdx;
-                    refs[3 * r + 1] = 1;
-                    refs[3 * r + 2] = key;
+                    refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r] = Vp8lBackwardRefsGpu.ModeCacheIdx;
+                    refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1] = 1;
+                    refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2] = key;
                 }
                 else
                 {
@@ -140,7 +142,7 @@ public static class Vp8lCacheGpu
             else
             {
                 // refs was created without local cache, so it can not have cache indexes
-                int len = refs[3 * r + 1];
+                int len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
                 for (int k = 0; k < len; ++k)
                 {
                     uint p = (uint)argb[pixelIndex++];

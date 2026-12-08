@@ -210,16 +210,17 @@ public static class Vp8lClusterGpu
     /// HistogramBuild's walk: each reference's tile index (refTile), over refs [w[SRefPos], + maxRefs) (one thread; x = y = 0
     /// and w[SRefPos] = 0 before the first launch).
     /// </summary>
-    public static void TileWalkKernel(Index1D _, ArrayView<int> refs, int refCount, int xsize, int histoBits, ArrayView<int> w,
+    public static void TileWalkKernel(Index1D _, ArrayView<int> refs, int xsize, int histoBits, ArrayView<int> w,
         int refTileAt, int maxRefs)
     {
         int histoXsize = Vp8lStoreGpu.SubSampleSize(xsize, histoBits);
         int r = w[SRefPos], x = w[SX], y = w[SY];
+        int refCount = refs[0];
         int end = r + maxRefs < refCount ? r + maxRefs : refCount;
         for (; r < end; ++r)
         {
             w[refTileAt + r] = (y >> histoBits) * histoXsize + (x >> histoBits);
-            x += refs[3 * r + 1];
+            x += refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
             while (x >= xsize)
             {
                 x -= xsize;
@@ -241,12 +242,12 @@ public static class Vp8lClusterGpu
     }
 
     /// <summary>HistogramBuild's adds: reference r into its tile's histogram (atomics).</summary>
-    public static void TileAddKernel(Index1D r, ArrayView<int> refs, int refCount, ArrayView<int> w, int refTileAt, int blocks)
+    public static void TileAddKernel(Index1D r, ArrayView<int> refs, ArrayView<int> w, int refTileAt, int blocks)
     {
-        if (r >= refCount) return;
+        if (r >= refs[0]) return;
         int h = blocks + w[refTileAt + r] * HI;
-        int mode = refs[3 * r], len = refs[3 * r + 1];
-        uint v = (uint)refs[3 * r + 2];
+        int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r], len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
+        uint v = (uint)refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2];
         if (mode == 0)
         {
             Atomic.Add(ref w[h + Vp8lEntropyGpu.HAlpha + (int)((v >> 24) & 0xff)], 1);

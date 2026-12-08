@@ -304,7 +304,7 @@ public static class Vp8lStoreGpu
     /// distance / cache index). histogramSymbols: the histogram image (the index in bits 8..23, as libwebp stores it).
     /// Codes: 5 per histogram, codeDesc indexed from 0.
     /// </summary>
-    public static void StoreImageToBitMaskKernel(Index1D _, ArrayView<int> refs, int refCount, int width, int histoBits,
+    public static void StoreImageToBitMaskKernel(Index1D _, ArrayView<int> refs, int width, int histoBits,
         ArrayView<int> histogramSymbols, ArrayView<int> codeDesc, ArrayView<int> lengths, ArrayView<int> codes,
         ArrayView<int> words, ArrayView<int> state, int maxRefs)
     {
@@ -323,11 +323,12 @@ public static class Vp8lStoreGpu
             tileY = y & tileMask;
             cd = 5 * ((histogramSymbols[0] >> 8) & 0xffff);
         }
+        int refCount = refs[0];
         int end = r + maxRefs < refCount ? r + maxRefs : refCount;
         for (; r < end; ++r)
         {
-            int mode = refs[3 * r], len = refs[3 * r + 1];
-            uint v = (uint)refs[3 * r + 2];
+            int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r], len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
+            uint v = (uint)refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2];
             if ((tileX != (x & tileMask)) || (tileY != (y & tileMask)))
             {
                 tileX = x & tileMask;

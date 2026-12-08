@@ -274,11 +274,11 @@ public static class Vp8lEntropyGpu
     /// VP8LHistogramStoreRefs without a distance modifier, one thread a reference (counting is order-free: atomics): refs of
     /// 3 ints (mode, length, argb / distance / cache index). The histogram must be cleared first.
     /// </summary>
-    public static void StoreRefsKernel(Index1D r, ArrayView<int> refs, int refCount, ArrayView<int> buf, int h)
+    public static void StoreRefsKernel(Index1D r, ArrayView<int> refs, ArrayView<int> buf, int h)
     {
-        if (r >= refCount) return;
-        int mode = refs[3 * r], len = refs[3 * r + 1];
-        uint v = (uint)refs[3 * r + 2];
+        if (r >= refs[0]) return;
+        int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r], len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
+        uint v = (uint)refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2];
         if (mode == 0)
         {
             Atomic.Add(ref buf[h + HAlpha + (int)((v >> 24) & 0xff)], 1);

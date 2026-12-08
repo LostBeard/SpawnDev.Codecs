@@ -26,6 +26,12 @@ public static class Vp8lBackwardRefsGpu
     public const int WindowSize = (1 << 20) - 120;
     public const int MinLength = 4;
     public const int RefInts = 3, RMode = 0, RLen = 1, RValue = 2;
+
+    /// <summary>A reference list: its count at refs[0], the references from refs[RefsHeader] (3 ints each).</summary>
+    public const int RefsHeader = 3;
+
+    /// <summary>The ints a reference list of at most maxRefs references needs.</summary>
+    public static int RefsInts(int maxRefs) => RefsHeader + RefInts * maxRefs;
     public const int ModeLiteral = 0, ModeCacheIdx = 1, ModeCopy = 2;
 
     /// <summary>The walks' state (ints): position, flag, reference count.</summary>
@@ -228,9 +234,9 @@ public static class Vp8lBackwardRefsGpu
 
     private static int AddRef(ArrayView<int> refs, int count, int mode, int len, int value)
     {
-        refs[RefInts * count + RMode] = mode;
-        refs[RefInts * count + RLen] = len;
-        refs[RefInts * count + RValue] = value;
+        refs[RefsHeader + RefInts * count + RMode] = mode;
+        refs[RefsHeader + RefInts * count + RLen] = len;
+        refs[RefsHeader + RefInts * count + RValue] = value;
         return count + 1;
     }
 
@@ -282,6 +288,7 @@ public static class Vp8lBackwardRefsGpu
         state[SPos] = i;
         state[SCount] = count;
         state[SLastCheck] = iLastCheck;
+        refs[0] = count;
     }
 
     /// <summary>
@@ -325,16 +332,17 @@ public static class Vp8lBackwardRefsGpu
         }
         state[SPos] = i;
         state[SCount] = count;
+        refs[0] = count;
     }
 
     /// <summary>BackwardReferences2DLocality: every copy's distance to its plane code (one thread a reference).</summary>
-    public static void Locality2DKernel(Index1D r, ArrayView<int> refs, int refCount, int xsize)
+    public static void Locality2DKernel(Index1D r, ArrayView<int> refs, int xsize)
     {
-        if (r >= refCount) return;
-        if (refs[RefInts * r + RMode] == ModeCopy)
+        if (r >= refs[0]) return;
+        if (refs[RefsHeader + RefInts * r + RMode] == ModeCopy)
         {
-            int dist = refs[RefInts * r + RValue];
-            refs[RefInts * r + RValue] = DistanceToPlaneCode(xsize, dist);
+            int dist = refs[RefsHeader + RefInts * r + RValue];
+            refs[RefsHeader + RefInts * r + RValue] = DistanceToPlaneCode(xsize, dist);
         }
     }
 
