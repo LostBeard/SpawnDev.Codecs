@@ -236,6 +236,51 @@ internal static class Vp8lEntropyGpu
         return sums - retval;
     }
 
+    /// <summary>
+    /// CombinedShannonEntropy's bins [lo, hi) of X at xa, Y at ya: the bins' FastSLog2 sum (retval) and their sum_x /
+    /// sum_xy; CombinedShannonEntropy = SumsSLog2(sum_x, sum_xy) - retval over all bins (integer sums: split anyhow).
+    /// </summary>
+    public static void CombinedShannonEntropyPart(ArrayView<long> tables, ArrayView<int> b, int xa, int ya, int lo, int hi,
+        out ulong retval, out uint sumX, out uint sumXY)
+    {
+        retval = 0;
+        sumX = 0;
+        sumXY = 0;
+        for (int k = 2 * lo; k < 2 * hi; k++)
+        {
+            int i = k >> 1;
+            bool second = (k & 1) != 0;
+            uint x = (uint)b[xa + i], y = (uint)b[ya + i];
+            uint v;
+            bool use;
+            if (x != 0)
+            {
+                v = second ? x + y : x;
+                use = true;
+                if (second)
+                {
+                    sumX += x;
+                    sumXY += x + y;
+                }
+            }
+            else
+            {
+                v = y;
+                use = (!second) & (y != 0);
+                if (use) sumXY += y;
+            }
+            if (use) retval += FastSLog2(tables, v);
+        }
+    }
+
+    /// <summary>FastSLog2(sum_x) + FastSLog2(sum_xy) (CombinedShannonEntropy's tail; one FastSLog2 call site).</summary>
+    public static ulong SumsSLog2(ArrayView<long> tables, uint sumX, uint sumXY)
+    {
+        ulong sums = 0;
+        for (int k = 0; k < 2; k++) sums += FastSLog2(tables, k == 0 ? sumX : sumXY);
+        return sums;
+    }
+
     /// <summary>ShannonEntropy_C of n counts at b[off] (one FastSLog2 call site: the last iteration takes the sum).</summary>
     public static ulong ShannonEntropy(ArrayView<long> tables, ArrayView<int> b, int off, int n)
     {

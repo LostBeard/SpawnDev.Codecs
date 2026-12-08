@@ -1183,7 +1183,7 @@ public static class Vp8lGpuCheck
         using var dTables = acc.Allocate1D(tables);
         var startK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.SearchStartKernel);
         var searchK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
-        using var dCosts = acc.Allocate1D<long>(64);
+        using var dCosts = acc.Allocate1D<long>(Vp8lPredictorGpu.SearchCostsLongs);
         // VP8L_SEARCH=serial: the single-thread search (fast on the CPU accelerator, whose group barriers are emulated)
         bool serialSearch = Environment.GetEnvironmentVariable("VP8L_SEARCH") == "serial";
         var searchSerialK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchKernel);
@@ -1243,7 +1243,7 @@ public static class Vp8lGpuCheck
                                     for (int k = 0; k <= tiles / 13 + 1; k++)
                                         {
                                             if (serialSearch) searchSerialK(1, dTables.View, dArgb.View, dPw.View, dJob.View, exact ? 1 : 0, 13);
-                                            else searchK(new KernelConfig(1, 64), dTables.View, dArgb.View, dPw.View, dCosts.View, dJob.View, exact ? 1 : 0, 13);
+                                            else searchK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dArgb.View, dPw.View, dCosts.View, dJob.View, exact ? 1 : 0, 13);
                                         }
                                     chooseK(1, dTables.View, dPw.View, dJob.View, dImg.View);
                                 }

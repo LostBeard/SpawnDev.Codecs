@@ -28,6 +28,12 @@ internal static class Vp8lPredictorGpu
     public const int PredLowEffort = 11;
     private const uint kMaskAlpha = 0xff000000u;
     private const int kNumPredModes = 14;
+
+    /// <summary>
+    /// The search's costs buffer: [0, 56) the (mode, plane) costs, [56] the best mode, then from SearchPartAt three longs
+    /// (retval, sum_x, sum_xy) per thread of the split entropies (at most Vp8lCrossColorGpu.MaxGroup threads).
+    /// </summary>
+    public const int SearchPartAt = 64, SearchCostsLongs = SearchPartAt + 3 * Vp8lCrossColorGpu.MaxGroup;
     public const int MaxTransformBits = 9;
     private const uint ArgbBlack = 0xff000000u;
 
@@ -535,15 +541,40 @@ internal static class Vp8lPredictorGpu
                 uint superTileX = tileX >> (int)s;
                 uint superTileY = tileY >> (int)s;
                 int superTilesPerRow = Vp8lStoreGpu.SubSampleSize(width, minBits + (int)s);
-                // GetBestPredictorForTile(s): the (mode, plane) costs
+                // GetBestPredictorForTile(s): the (mode, plane) costs. Each task's CombinedShannonEntropy over 256 bins is
+                // split over `parts` threads (integer partial sums: the same result in any order), then summed
                 int acc = l.Acc + (int)s * HistoSize;
+                int parts = g / (kNumPredModes * 4);
+                if (parts < 1) parts = 1;
+                for (int u = t; u < kNumPredModes * 4 * parts; u += g)
+                {
+                    int task = u / parts, part = u - task * parts;
+                    int mode = task >> 2, plane = task & 3;
+                    int histo = l.AllArgb + ((int)s * kNumPredModes + mode) * HistoSize + plane * 256;
+                    int binLo = part * 256 / parts, binHi = (part + 1) * 256 / parts;
+                    Vp8lEntropyGpu.CombinedShannonEntropyPart(tables, pw, histo, acc + plane * 256, binLo, binHi,
+                        out ulong retval, out uint sumX, out uint sumXY);
+                    costs[SearchPartAt + 3 * u] = (long)retval;
+                    costs[SearchPartAt + 3 * u + 1] = sumX;
+                    costs[SearchPartAt + 3 * u + 2] = sumXY;
+                }
+                Group.Barrier();
                 for (int task = t; task < kNumPredModes * 4; task += g)
                 {
                     int mode = task >> 2, plane = task & 3;
                     int histo = l.AllArgb + ((int)s * kNumPredModes + mode) * HistoSize + plane * 256;
+                    ulong retval = 0;
+                    uint sumX = 0, sumXY = 0;
+                    for (int part = 0; part < parts; part++)
+                    {
+                        int u = task * parts + part;
+                        retval += (ulong)costs[SearchPartAt + 3 * u];
+                        sumX += (uint)costs[SearchPartAt + 3 * u + 1];
+                        sumXY += (uint)costs[SearchPartAt + 3 * u + 2];
+                    }
                     const ulong kExpValue = 94;
                     costs[task] = PredictionCostBias(pw, histo, 1, kExpValue) +
-                                  (long)Vp8lEntropyGpu.CombinedShannonEntropy(tables, pw, histo, acc + plane * 256);
+                                  (long)(Vp8lEntropyGpu.SumsSLog2(tables, sumX, sumXY) - retval);
                 }
                 Group.Barrier();
                 if (t == 0)

@@ -1225,14 +1225,14 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 {
                     var l = new Vp8lPredictorGpu.Layout(width, height, 2, MaxTransformBits);
                     var pw = Alloc(l.Ints);
-                    var costs = _acc.Allocate1D<long>(64);
+                    var costs = _acc.Allocate1D<long>(Vp8lPredictorGpu.SearchCostsLongs);
                     _arena.Add(costs);
                     if (lowEffort) _prLow(tileMax, image.View, pw.View, predJob.View);
                     else
                     {
                         _prSearchStart(1, pw.View, predJob.View);
                         for (int k = 0; k <= tileMax / 13 + 1; k++)
-                            _prSearch(new KernelConfig(1, 64), _tables.View, argb.View, pw.View, costs.View, predJob.View, exact ? 1 : 0, 13);
+                            _prSearch(new KernelConfig(1, WideGroup), _tables.View, argb.View, pw.View, costs.View, predJob.View, exact ? 1 : 0, 13);
                         _prChoose(1, _tables.View, pw.View, predJob.View, image.View);
                     }
                     // the residual pass: one thread a pixel without source rewrites (low effort, or exact without
