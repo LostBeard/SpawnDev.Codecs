@@ -60,6 +60,56 @@ public static class Vp8lGlueGpu
         state[Vp8lStoreGpu.SBitPos] = pos;
     }
 
+    // ------------------------------------------------------------------ device-side bit writers (VP8LBitWriter copies)
+
+    /// <summary>Words a writer's bits occupy.</summary>
+    private static int UsedWords(ArrayView<int> state) => (state[Vp8lStoreGpu.SBitPos] + 31) >> 5;
+
+    /// <summary>
+    /// A writer copy, the words (one thread a word, launched over the most a writer holds): dst = src up to src's length,
+    /// zeroes beyond it up to dst's old length (a writer ORs into zeroed words). Only when flag[at] is set (an always-on
+    /// view for a plain copy). The states follow with BwCopyStateKernel (this kernel reads both).
+    /// </summary>
+    public static void BwCopyWordsKernel(Index1D i, ArrayView<int> srcWords, ArrayView<int> srcState, ArrayView<int> dstWords,
+        ArrayView<int> dstState, ArrayView<int> flag, int at)
+    {
+        if (flag[at] == 0) return;
+        int ns = UsedWords(srcState), nd = UsedWords(dstState);
+        int n = ns > nd ? ns : nd;
+        if (i >= n) return;
+        dstWords[i] = i < ns ? srcWords[i] : 0;
+    }
+
+    /// <summary>A writer copy, the state (one thread), after BwCopyWordsKernel; only when flag[at] is set.</summary>
+    public static void BwCopyStateKernel(Index1D i, ArrayView<int> srcState, ArrayView<int> dstState, ArrayView<int> flag, int at)
+    {
+        if (flag[at] == 0) return;
+        if (i < Vp8lStoreGpu.StateInts) dstState[i] = srcState[i];
+    }
+
+    /// <summary>The best-of decision state: the best byte count so far (int.MaxValue = none), the latest decision.</summary>
+    public const int BestInts = 4, BestSize = 0, BestFlag = 1, BestOn = 2;
+
+    /// <summary>The best-of start (one thread): no best yet; BestOn = 1 (an always-on flag for plain copies).</summary>
+    public static void BestStartKernel(Index1D _, ArrayView<int> best)
+    {
+        best[BestSize] = int.MaxValue;
+        best[BestFlag] = 0;
+        best[BestOn] = 1;
+    }
+
+    /// <summary>
+    /// libwebp's "if (VP8LBitWriterNumBytes(bw) &lt; best) keep it" (one thread): the trial's byte count against the best
+    /// so far, strict &lt;; BestFlag says whether the trial becomes the best (the copy kernels read it).
+    /// </summary>
+    public static void BestDecideKernel(Index1D _, ArrayView<int> trialState, ArrayView<int> best)
+    {
+        int n = (trialState[Vp8lStoreGpu.SBitPos] + 7) >> 3;
+        bool better = n < best[BestSize];
+        best[BestFlag] = better ? 1 : 0;
+        if (better) best[BestSize] = n;
+    }
+
     /// <summary>StoreImageToBitMask's walk from the start (the bit cursor kept), one thread.</summary>
     public static void StoreImageStartKernel(Index1D _, ArrayView<int> state)
     {

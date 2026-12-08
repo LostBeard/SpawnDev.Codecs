@@ -130,6 +130,10 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _nearLossless;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _widen;
     private readonly Action<Index1D, ArrayView<int>> _planStart;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _bwCopyWords;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _bwCopyState;
+    private readonly Action<Index1D, ArrayView<int>> _bestStart;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _bestDecide;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _setHistoBits;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int, int, ArrayView<int>> _planDecide;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _planCopyIf;
@@ -218,6 +222,10 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _nearLossless = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
         _widen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
         _planStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lRefsPlanGpu.StartKernel);
+        _bwCopyWords = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.BwCopyWordsKernel);
+        _bwCopyState = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.BwCopyStateKernel);
+        _bestStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lGlueGpu.BestStartKernel);
+        _bestDecide = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.BestDecideKernel);
         _setHistoBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.SetHistoBitsKernel);
         _planDecide = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int, int, ArrayView<int>>(Vp8lRefsPlanGpu.DecideKernel);
         _planCopyIf = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.CopyIfKernel);
@@ -331,6 +339,28 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         var got = new byte[(bits + 7) >> 3];
         for (int i = 0; i < got.Length; i++) got[i] = (byte)(w[i >> 2] >> (8 * (i & 3)));
         return got;
+    }
+
+    /// <summary>A device-side best-of: the decision state (Vp8lGlueGpu.Best*).</summary>
+    private Buf NewBest()
+    {
+        var b = Alloc(Vp8lGlueGpu.BestInts);
+        _bestStart(1, b.View);
+        return b;
+    }
+
+    /// <summary>dst = src on the device, when best[at] is set (BestOn: always).</summary>
+    private void BwCopyDev(Bw src, Bw dst, Buf best, int at)
+    {
+        _bwCopyWords(_bwWords, src.Words.View, src.State.View, dst.Words.View, dst.State.View, best.View, at);
+        _bwCopyState(Vp8lStoreGpu.StateInts, src.State.View, dst.State.View, best.View, at);
+    }
+
+    /// <summary>libwebp's "keep the trial if it is smaller" on the device: the decision, then the copy into best.</summary>
+    private void KeepIfSmaller(Bw trial, Bw bestBw, Buf best)
+    {
+        _bestDecide(1, trial.State.View, best.View);
+        BwCopyDev(trial, bestBw, best, Vp8lGlueGpu.BestFlag);
     }
 
     /// <summary>VP8LBackwardRefs: the count at [0], 3 ints a reference; Cap = the picture's pixel count (the most a list
@@ -760,12 +790,13 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     {
         int pix = w * h;
         int histogramImageXysize = Sub(w, histogramBitsIn) * Sub(h, histogramBitsIn);
-        var bwInit = BwSnapshot(bw);
+        // the best-of on the device: the prefix, the best trial and its size never come back to the host
+        var best = NewBest();
+        var bwInit = NewBw();
+        BwCopyDev(bw, bwInit, best, Vp8lGlueGpu.BestOn);
         var bwBest = NewBw();
-        int bwSizeBest = int.MaxValue;
         var hashChain = HashChainFill(argb, w, h, quality, lowEffort);
         int cacheBitsInit = (cacheBits == 0) ? MaxColorCacheBits : cacheBits;
-        if (subConfigs.Length > 1 || subConfigs[0].DoNoCache) BwCloneFrom(bwBest, bw);
         var refsArray = new[] { NewRefs(pix), NewRefs(pix), NewRefs(pix) };
         foreach (var sub in subConfigs)
         {
@@ -774,8 +805,9 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             {
                 int cacheBitsTmp = (iCache == 0) ? cacheBitsBest : 0;
                 int histogramBits = histogramBitsIn;
-                if (iCache == 1 && cacheBitsBest == 0) break;
-                BwCloneFrom(bw, bwInit);
+                // libwebp skips the no-cache trial when the chosen cache bits are 0; it would write the same bytes as the
+                // first trial (same refs after libwebp's break, same cache bits), which never wins a strict <: run it anyway
+                BwCopyDev(bwInit, bw, best, Vp8lGlueGpu.BestOn);
                 var (dW, L) = GetHistoImageSymbols(w, h, refsArray[iCache], quality, lowEffort, histogramBits, cacheBitsTmp);
                 int clusters = Read(dW, Vp8lClusterGpu.ImageSizeIndex);
                 var info = Alloc(Vp8lGlueGpu.InfoInts);
@@ -803,17 +835,11 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 }
                 StoreCodes(bw, codes, histogramImageSize);
                 StoreImage(bw, w, histogramBits, refsArray[iCache], histogramArgb, codes);
-                int n = BwNumBytes(bw);
-                if (n < bwSizeBest)
-                {
-                    bwSizeBest = n;
-                    cacheBits = cacheBitsTmp;
-                    BwSwap(bw, bwBest);
-                }
+                KeepIfSmaller(bw, bwBest, best);
             }
         }
-        BwSwap(bw, bwBest);
-        return cacheBits;
+        BwCopyDev(bwBest, bw, best, Vp8lGlueGpu.BestOn);
+        return 0;   // libwebp's chosen cache bits are not read after the call
     }
 
     // ------------------------------------------------------------------ VP8LEncodeStream
@@ -991,10 +1017,10 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
 
         // ---- EncodeStreamHook
         int quality = (int)qualityF;
-        int bestSize = int.MaxValue;
-        var bwInit = BwSnapshot(bw);
+        var best = NewBest();
+        var bwInit = NewBw();
+        BwCopyDev(bw, bwInit, best, Vp8lGlueGpu.BestOn);
         var bwBest = NewBw();
-        if (configs.Count > 1) BwCloneFrom(bwBest, bw);
         // the transform buffer's bookkeeping (AllocateTransformBuffer: argb_content resets when it grows)
         long transformMemSize = 0;
         int argbContent = kEncoderNone;
@@ -1166,14 +1192,9 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             }
             PutBits(bw, 0, 1);   // no more transforms
             EncodeImageInternal(bw, argb, cw, height, quality, lowEffort, subConfigs, cacheBits, histoBits);
-            int n = BwNumBytes(bw);
-            if (n < bestSize)
-            {
-                bestSize = n;
-                BwSwap(bw, bwBest);
-            }
-            if (configs.Count > 1) BwCloneFrom(bw, bwInit);
+            KeepIfSmaller(bw, bwBest, best);
+            BwCopyDev(bwInit, bw, best, Vp8lGlueGpu.BestOn);   // VP8LBitWriterReset
         }
-        BwSwap(bwBest, bw);
+        BwCopyDev(bwBest, bw, best, Vp8lGlueGpu.BestOn);
     }
 }
