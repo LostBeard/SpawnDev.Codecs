@@ -65,3 +65,7 @@
 # VP8 lossy fixtures: raw frames and planes must never be line-ending converted.
 SpawnDev.Codecs.Demo.Shared/TestData/Vp8Lossy/*.vp8 -text
 SpawnDev.Codecs.Demo.Shared/TestData/Vp8Lossy/*.yuv -text
+
+# fixture payloads: exact bytes (an ALPH payload without a NUL byte would pass as text)
+*.alph binary
+*.alpha8 binary
