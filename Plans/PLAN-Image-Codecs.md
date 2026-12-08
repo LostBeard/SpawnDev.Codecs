@@ -246,6 +246,25 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         byte-identical with libwebp 1.6.0 on the CPU accelerator (`vp8l-gpu-check encode-fixtures`, `encode-alph`,
         `encode-alph options`), and 228 of 228 streams identical with the reference (`encode`). Next: the same gates on
         CUDA / WebGPU, then the library's device-driven Vp8lEncoderGpu (job records) under those gates, then speed.
+      - LIBRARY ENCODER DESIGN (each harness readback -> a device mechanism; the harness is the template):
+        * Host-known per call: width, height, method, quality, near_lossless, exact (+ ALPH: alpha options). From these
+          the host lays out a STATIC launch plan: the most crunch configs this config can produce (m6 q100: 8 = direct,
+          spatial, sub-green, spatial+sub-green, palette x 2 sortings, palette+spatial x 2; m5 q >= 75: 2; else 1), the
+          LZ77 sub-configs (1, or 2 when a palette <= 16 is possible), the cache / no-cache trials (doNoCache: 2), the
+          ALPH filter trials (none / fast: up to 2; best: 4). Every slot's kernels are launched; a slot's ACTIVE flag
+          (written by a planner kernel) makes them return at once when libwebp would not run that slot.
+        * Job records (ints, in one control buffer): picture (w, h, palette size, histo / transform bits,
+          red_and_blue_always_zero, the crunch configs), per config slot (flags, current width, cache bits, predictor
+          min / max bits, chosen bits, sub-image sizes), per image encode (w, h, quality, cache bits max / chosen,
+          histogram bits, cluster count, histogram image size). Planner kernels (one thread) write them from libwebp's
+          control flow; stage kernels read their sizes from the record (host ints become record reads), launch over the
+          static worst case (from w, h) and guard on the record's size.
+        * Reference lists carry their count (refs[0], done: 238f5f9); libwebp's swap / clone of lists become device
+          copies under a flag (copy-if-better: a decision kernel, then the copy over the worst-case extent).
+        * Bit writers: words + state on the device. A trial = copy the prefix writer (bwInit), write, then
+          select-if-smaller into the best writer (decision kernel -> words copy -> state copy; strict <, libwebp's order).
+          Three writers live per level (prefix, trial, best), reused across slots.
+        * Readback: the best writer's state + words once at the end (size first if the caller's buffer needs sizing).
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
