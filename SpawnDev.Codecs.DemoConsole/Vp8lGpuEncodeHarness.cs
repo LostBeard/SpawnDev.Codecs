@@ -301,25 +301,24 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         return got;
     }
 
-    /// <summary>VP8LBackwardRefs: 3 ints a reference, the count.</summary>
+    /// <summary>VP8LBackwardRefs: the count at [0], 3 ints a reference; Cap = the picture's pixel count (the most a list
+    /// holds), the launch extent of the kernels that read the list (they guard on the count).</summary>
     private sealed class Refs
     {
         public Buf Buf = null!;
-        public int Count;
+        public int Cap;
     }
 
-    private Refs NewRefs(int pix) => new() { Buf = Alloc(Vp8lBackwardRefsGpu.RefsInts(pix)) };
+    private Refs NewRefs(int pix) => new() { Buf = Alloc(Vp8lBackwardRefsGpu.RefsInts(pix)), Cap = pix };
 
     private static void RefsSwap(Refs a, Refs b)
     {
         (a.Buf, b.Buf) = (b.Buf, a.Buf);
-        (a.Count, b.Count) = (b.Count, a.Count);
     }
 
     private void RefsCloneFrom(Refs dst, Refs src)
     {
-        Copy(src.Buf, dst.Buf, Vp8lBackwardRefsGpu.RefsHeader + Vp8lBackwardRefsGpu.RefInts * src.Count);
-        dst.Count = src.Count;
+        Copy(src.Buf, dst.Buf, Vp8lBackwardRefsGpu.RefsInts(src.Cap));
     }
 
     // ------------------------------------------------------------------ backward references
@@ -354,7 +353,6 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
             Write(st, 0, 0, 0, 0, -1);
             for (int k = 0; k <= pix / 300 + 1; k++) _lz77(1, argb.View, pix, ol.View, dst.Buf.View, st.View, 300);
-            dst.Count = Read(st, Vp8lBackwardRefsGpu.SCount);
         });
     }
 
@@ -364,7 +362,6 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         {
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
             for (int k = 0; k <= pix / 300 + 1; k++) _rle(1, argb.View, w, pix, dst.Buf.View, st.View, 300);
-            dst.Count = Read(st, Vp8lBackwardRefsGpu.SCount);
         });
     }
 
@@ -391,7 +388,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     {
         Stage("2d locality", () =>
         {
-            if (r.Count > 0) _loc2d(r.Count, r.Buf.View, w);
+            _loc2d(r.Cap, r.Buf.View, w);
         });
     }
 
@@ -402,7 +399,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         {
             var hb = Alloc(Vp8lEntropyGpu.HistoInts);
             Write(hb, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
-            if (r.Count > 0) _storeRefs(r.Count, r.Buf.View, hb.View, 0);
+            _storeRefs(r.Cap, r.Buf.View, hb.View, 0);
             using var o = _acc.Allocate1D<long>(1);
             _estimate(1, _tables.View, hb.View, o.View);
             _acc.Synchronize();
@@ -423,7 +420,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             var walk = Alloc(Vp8lCacheGpu.WalkInts * (bitsMax + 1));
             using var est = _acc.Allocate1D<long>(bitsMax + 1);
             var bits = Alloc(1);
-            for (int k = 0; k <= r.Count / 50; k++) _cacheWalk(bitsMax + 1, argb.View, r.Buf.View, bitsMax, histos.View, caches.View, walk.View, 50);
+            for (int k = 0; k <= r.Cap / 50; k++) _cacheWalk(bitsMax + 1, argb.View, r.Buf.View, bitsMax, histos.View, caches.View, walk.View, 50);
             _estimate(bitsMax + 1, _tables.View, histos.View, est.View);
             _cachePick(1, est.View, bitsMax, bits.View);
             return Read(bits, 0);
@@ -436,7 +433,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         {
             var cache = Alloc(1 << cacheBits);
             var st = Alloc(2);
-            for (int k = 0; k <= r.Count / 40; k++) _localCache(1, argb.View, r.Buf.View, cacheBits, cache.View, st.View, 40);
+            for (int k = 0; k <= r.Cap / 40; k++) _localCache(1, argb.View, r.Buf.View, cacheBits, cache.View, st.View, 40);
         });
     }
 
@@ -449,14 +446,13 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             Write(histo, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
             var ib = Alloc(Vp8lTraceGpu.IntInts(pix));
             using var lb = _acc.Allocate1D<long>(Vp8lTraceGpu.LongInts(pix));
-            if (src.Count > 0) _tracePlane(src.Count, src.Buf.View, w, histo.View);
+            _tracePlane(src.Cap, src.Buf.View, w, histo.View);
             _traceInit(pix, lb.View);
             _traceModel(1, _tables.View, histo.View, argb.View, pix, cacheBits, ib.View, lb.View);
             for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, w, pix, cacheBits, ol.View, ib.View, lb.View, 211);
             for (int k = 0; k <= pix / 300 + 1; k++) _traceBack(1, ib.View, 300);
             ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
             for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, pix, cacheBits, ol.View, ib.View, dst.Buf.View, 250);
-            dst.Count = Read(ib, 13);
             _acc.Synchronize();
         });
     }
@@ -539,11 +535,11 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         {
             int hx = Sub(w, histoBits), hy = Sub(h, histoBits);
             int raw = hx * hy;
-            var L = new Vp8lClusterGpu.Layout(raw, refs.Count);
+            var L = new Vp8lClusterGpu.Layout(raw, refs.Cap);
             var dW = Alloc(L.Ints);
-            for (int k = 0; k <= refs.Count / 200; k++) _clWalk(1, refs.Buf.View, w, histoBits, dW.View, L.RefTile, 200);
+            for (int k = 0; k <= refs.Cap / 200; k++) _clWalk(1, refs.Buf.View, w, histoBits, dW.View, L.RefTile, 200);
             _clClear(raw, dW.View, L.OrigPtr, L.Blocks, cacheBits);
-            if (refs.Count > 0) _clAdd(refs.Count, refs.Buf.View, dW.View, L.RefTile, L.Blocks);
+            _clAdd(refs.Cap, refs.Buf.View, dW.View, L.RefTile, L.Blocks);
             _clCost(raw, _tables.View, dW.View, L.OrigPtr);
             _clCopy(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), cacheBits, lowEffort ? 1 : 0);
             int size = Read(dW, Vp8lClusterGpu.ImageSizeIndex);
@@ -610,7 +606,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         Stage("store image", () =>
         {
             _storeImageStart(1, bw.State.View);
-            for (int k = 0; k <= refs.Count / 97 + 1; k++)
+            for (int k = 0; k <= refs.Cap / 97 + 1; k++)
                 _storeImage(1, refs.Buf.View, width, histoBits, symbols.View, c.CDesc.View, c.Lengths.View, c.Codes.View,
                     bw.Words.View, bw.State.View, 97);
         });
@@ -627,7 +623,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         int cacheBits = GetBackwardReferences(w, h, argb, quality, false, kLZ77Standard | kLZ77RLE, 0, false, hashChain, refs);
         var hist = Alloc(Vp8lEntropyGpu.HistoInts);
         Write(hist, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
-        if (refs[0].Count > 0) _storeRefs(refs[0].Count, refs[0].Buf.View, hist.View, 0);
+        _storeRefs(refs[0].Cap, refs[0].Buf.View, hist.View, 0);
         var ptrs = Alloc(1);   // the histogram at 0
         var codes = HuffCodes(ptrs, 0, hist, 1);
         PutBits(bw, 0, 1);
