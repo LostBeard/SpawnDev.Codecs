@@ -154,7 +154,9 @@ public sealed class WebPAlphaEncodeOptions
     /// When set (or <see cref="AlphaQuality"/> is below 100) the plane is encoded by the libwebp 1.6.0-exact encoder and the
     /// payload is byte-identical with libwebp's: <see cref="Filter"/> None, Fast or Auto is its alpha_filtering 0 (none),
     /// 1 (fast) or 2 (best), <see cref="Compress"/> its alpha_compression, AlphaQuality its alpha_quality
-    /// (<see cref="Quality"/> and the filter options of this library's coding do not apply).
+    /// (<see cref="Quality"/> and the filter options of this library's coding do not apply). libwebp's own lossy encode with
+    /// its default alpha options is Method = the lossy method, Filter = <see cref="WebPAlphaFilter.Fast"/>, AlphaQuality 100,
+    /// Compress true.
     /// </summary>
     public int? Method { get; set; }
 
