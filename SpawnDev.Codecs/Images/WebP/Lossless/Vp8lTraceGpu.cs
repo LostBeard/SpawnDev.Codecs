@@ -101,8 +101,14 @@ public static class Vp8lTraceGpu
         }
         else
         {
-            uint logsum = Vp8lEntropyGpu.FastLog2(tables, sum);
-            for (int i = 0; i < n; ++i) ib[to + i] = (int)(logsum - Vp8lEntropyGpu.FastLog2(tables, (uint)histo[from + i]));
+            // i == -1 takes the sum's log (one FastLog2 call site: a shader inlines every call)
+            uint logsum = 0;
+            for (int i = -1; i < n; ++i)
+            {
+                uint l = Vp8lEntropyGpu.FastLog2(tables, i < 0 ? sum : (uint)histo[from + i]);
+                if (i < 0) logsum = l;
+                else ib[to + i] = (int)(logsum - l);
+            }
         }
     }
 

@@ -358,32 +358,6 @@ public static class Vp8lPredictorGpu
         return -Vp8lEntropyGpu.DivRound((long)bits, 10);
     }
 
-    /// <summary>CombinedShannonEntropy_C (X[256] at x, Y[256] at y).</summary>
-    private static ulong CombinedShannonEntropy(ArrayView<long> tables, ArrayView<int> pw, int xa, int ya)
-    {
-        ulong retval = 0;
-        uint sumX = 0, sumXY = 0;
-        for (int i = 0; i < 256; ++i)
-        {
-            uint x = (uint)pw[xa + i];
-            if (x != 0)
-            {
-                uint xy = x + (uint)pw[ya + i];
-                sumX += x;
-                retval += Vp8lEntropyGpu.FastSLog2(tables, x);
-                sumXY += xy;
-                retval += Vp8lEntropyGpu.FastSLog2(tables, xy);
-            }
-            else if (pw[ya + i] != 0)
-            {
-                sumXY += (uint)pw[ya + i];
-                retval += Vp8lEntropyGpu.FastSLog2(tables, (uint)pw[ya + i]);
-            }
-        }
-        retval = Vp8lEntropyGpu.FastSLog2(tables, sumX) + Vp8lEntropyGpu.FastSLog2(tables, sumXY) - retval;
-        return retval;
-    }
-
     /// <summary>GetBestPredictorForTile at subsampling index s.</summary>
     private static void GetBestPredictorForTile(ArrayView<long> tables, ArrayView<int> pw, Layout l, int s, int tileX, int tileY,
         int tilesPerRow)
@@ -405,7 +379,7 @@ public static class Vp8lPredictorGpu
             {
                 const ulong kExpValue = 94;
                 curDiff += PredictionCostBias(pw, histo + i * 256, 1, kExpValue);
-                curDiff += (long)CombinedShannonEntropy(tables, pw, histo + i * 256, acc + i * 256);
+                curDiff += (long)Vp8lEntropyGpu.CombinedShannonEntropy(tables, pw, histo + i * 256, acc + i * 256);
             }
             if (mode == leftMode) curDiff -= kSpatialPredictorBias;
             if (mode == aboveMode) curDiff -= kSpatialPredictorBias;
@@ -581,23 +555,6 @@ public static class Vp8lPredictorGpu
         if (tileY >= tilesPerCol) pw[SSearchDone] = 1;
     }
 
-    /// <summary>ShannonEntropy_C of n counts at pw[off].</summary>
-    private static ulong ShannonEntropy(ArrayView<long> tables, ArrayView<int> pw, int off, int n)
-    {
-        ulong retval = 0;
-        uint sumX = 0;
-        for (int i = 0; i < n; ++i)
-        {
-            uint x = (uint)pw[off + i];
-            if (x != 0)
-            {
-                sumX += x;
-                retval += Vp8lEntropyGpu.FastSLog2(tables, x);
-            }
-        }
-        return Vp8lEntropyGpu.FastSLog2(tables, sumX) - retval;
-    }
-
     /// <summary>
     /// The search's end (one thread): the subsampling with the lowest cost (the predictor and accumulated entropies), its
     /// modes image copied into image and VP8LOptimizeSampling'd; the chosen bits into pw[SBestBits].
@@ -611,8 +568,14 @@ public static class Vp8lPredictorGpu
         for (int s = 0; s <= l.MaxSub; ++s)
         {
             int accumulated = l.Acc + s * HistoSize;
-            long cost = (long)ShannonEntropy(tables, pw, l.PredHistos + s * kNumPredModes, kNumPredModes);
-            for (int plane = 0; plane < 4; ++plane) cost += (long)ShannonEntropy(tables, pw, accumulated + plane * 256, 256);
+            // the predictor histogram's entropy, then the 4 planes' (one ShannonEntropy call site)
+            long cost = 0;
+            for (int part = 0; part < 5; ++part)
+            {
+                bool pred = part == 0;
+                cost += (long)Vp8lEntropyGpu.ShannonEntropy(tables, pw, pred ? l.PredHistos + s * kNumPredModes : accumulated + (part - 1) * 256,
+                    pred ? kNumPredModes : 256);
+            }
             if (cost < bestCost)
             {
                 bestCost = cost;

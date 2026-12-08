@@ -91,17 +91,25 @@ public static class Vp8lAnalyzeGpu
         histo[HGreenPred * NumBuckets]++;
         histo[HBluePred * NumBuckets]++;
         histo[HAlphaPred * NumBuckets]++;
-        ulong eAlpha = E(tables, histo, HAlpha), eAlphaPred = E(tables, histo, HAlphaPred), eGreen = E(tables, histo, HGreen),
-            eGreenPred = E(tables, histo, HGreenPred), eRed = E(tables, histo, HRed), eRedPred = E(tables, histo, HRedPred),
-            eBlue = E(tables, histo, HBlue), eBluePred = E(tables, histo, HBluePred), eRedSub = E(tables, histo, HRedSubGreen),
-            eRedPredSub = E(tables, histo, HRedPredSubGreen), eBlueSub = E(tables, histo, HBlueSubGreen),
-            eBluePredSub = E(tables, histo, HBluePredSubGreen), ePalette = E(tables, histo, HPalette);
+        // the 13 entropies in one loop (one BitsEntropy call site), each added to the modes that use it
+        ulong direct = 0, spatial = 0, subGreen = 0, spatialSubGreen = 0, palette = 0;
+        for (int k = 0; k < HTotal; k++)
+        {
+            ulong e = E(tables, histo, k);
+            bool inDirect = (k == HAlpha) | (k == HRed) | (k == HGreen) | (k == HBlue);
+            bool inSpatial = (k == HAlphaPred) | (k == HRedPred) | (k == HGreenPred) | (k == HBluePred);
+            bool inSubGreen = (k == HAlpha) | (k == HRedSubGreen) | (k == HGreen) | (k == HBlueSubGreen);
+            bool inSpatialSubGreen = (k == HAlphaPred) | (k == HRedPredSubGreen) | (k == HGreenPred) | (k == HBluePredSubGreen);
+            if (inDirect) direct += e;
+            if (inSpatial) spatial += e;
+            if (inSubGreen) subGreen += e;
+            if (inSpatialSubGreen) spatialSubGreen += e;
+            if (k == HPalette) palette += e;
+        }
         ulong tiles = (ulong)Vp8lStoreGpu.SubSampleSize(width, transformBits) * (ulong)Vp8lStoreGpu.SubSampleSize(height, transformBits);
-        ulong direct = eAlpha + eRed + eGreen + eBlue;
-        ulong spatial = eAlphaPred + eRedPred + eGreenPred + eBluePred + tiles * Vp8lEntropyGpu.FastLog2(tables, 14);
-        ulong subGreen = eAlpha + eRedSub + eGreen + eBlueSub;
-        ulong spatialSubGreen = eAlphaPred + eRedPredSub + eGreenPred + eBluePredSub + tiles * Vp8lEntropyGpu.FastLog2(tables, 24);
-        ulong palette = ePalette + (((ulong)paletteSize * 8UL) << Vp8lEntropyGpu.Log2PrecisionBits);
+        spatial += tiles * Vp8lEntropyGpu.FastLog2Small(tables, 14);
+        spatialSubGreen += tiles * Vp8lEntropyGpu.FastLog2Small(tables, 24);
+        palette += ((ulong)paletteSize * 8UL) << Vp8lEntropyGpu.Log2PrecisionBits;
         // find the minimum entropy (the first minimum)
         int minIx = Direct;
         ulong minE = direct;

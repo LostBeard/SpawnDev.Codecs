@@ -88,6 +88,9 @@ public static class Vp8lEntropyGpu
         return (uint)(Log2ReciprocalFixedDouble * Vp8lCrLog.Log(v) + .5);
     }
 
+    /// <summary>VP8LFastLog2 of v below 256 (the table alone).</summary>
+    public static uint FastLog2Small(ArrayView<long> tables, int v) => (uint)tables[v];
+
     /// <summary>VP8LFastSLog2.</summary>
     public static ulong FastSLog2(ArrayView<long> tables, uint v)
     {
@@ -154,19 +157,93 @@ public static class Vp8lEntropyGpu
         ulong entropy = 0;
         uint sum = 0, maxVal = 0;
         int nonzeros = 0;
-        for (int i = 0; i < n; ++i)
+        // the counts' logs, then (i == n) the sum's: one FastSLog2 call site (a shader inlines every call)
+        for (int i = 0; i <= n; ++i)
         {
-            uint a = (uint)buf[off + i];
-            if (a != 0)
+            bool last = i == n;
+            uint a = last ? sum : (uint)buf[off + i];
+            if (last | (a != 0))
             {
-                sum += a;
-                ++nonzeros;
-                entropy += FastSLog2(tables, a);
-                if (maxVal < a) maxVal = a;
+                if (!last)
+                {
+                    sum += a;
+                    ++nonzeros;
+                    if (maxVal < a) maxVal = a;
+                }
+                ulong l = FastSLog2(tables, a);
+                entropy = last ? l - entropy : entropy + l;
             }
         }
-        entropy = FastSLog2(tables, sum) - entropy;
         return BitsEntropyRefine(entropy, sum, nonzeros, maxVal);
+    }
+
+    /// <summary>
+    /// CombinedShannonEntropy_C of X[256] at b[xa] and Y[256] at b[ya]: an element contributes the logs of x and x + y (x
+    /// nonzero) or of y (x zero, y nonzero), then the sums' logs. One FastSLog2 call site (a shader inlines every call).
+    /// </summary>
+    public static ulong CombinedShannonEntropy(ArrayView<long> tables, ArrayView<int> b, int xa, int ya)
+    {
+        ulong retval = 0, sums = 0;
+        uint sumX = 0, sumXY = 0;
+        for (int k = 0; k < 2 * 256 + 2; k++)
+        {
+            int i = k >> 1;
+            bool second = (k & 1) != 0;
+            bool tail = i == 256;
+            uint v = 0;
+            bool use;
+            if (tail)
+            {
+                v = second ? sumXY : sumX;
+                use = true;
+            }
+            else
+            {
+                uint x = (uint)b[xa + i], y = (uint)b[ya + i];
+                if (x != 0)
+                {
+                    v = second ? x + y : x;
+                    use = true;
+                    if (second)
+                    {
+                        sumX += x;
+                        sumXY += x + y;
+                    }
+                }
+                else
+                {
+                    v = y;
+                    use = (!second) & (y != 0);
+                    if (use) sumXY += y;
+                }
+            }
+            if (use)
+            {
+                ulong l = FastSLog2(tables, v);
+                if (tail) sums += l;
+                else retval += l;
+            }
+        }
+        return sums - retval;
+    }
+
+    /// <summary>ShannonEntropy_C of n counts at b[off] (one FastSLog2 call site: the last iteration takes the sum).</summary>
+    public static ulong ShannonEntropy(ArrayView<long> tables, ArrayView<int> b, int off, int n)
+    {
+        ulong retval = 0;
+        uint sumX = 0;
+        for (int i = 0; i <= n; ++i)
+        {
+            bool last = i == n;
+            uint x = last ? sumX : (uint)b[off + i];
+            if (last | (x != 0))
+            {
+                if (!last) sumX += x;
+                ulong l = FastSLog2(tables, x);
+                retval = last ? l - retval : retval + l;
+            }
+        }
+        return retval;
     }
 
     /// <summary>InitialHuffmanCost.</summary>
@@ -204,35 +281,45 @@ public static class Vp8lEntropyGpu
         int iPrev = 0;
         uint prev = (uint)buf[x] + (y >= 0 ? (uint)buf[y] : 0u);
         int i;
-        for (i = 1; i <= length; ++i)
+        // i == length + 1 takes the sum's log (one FastSLog2 call site: a shader inlines every call)
+        for (i = 1; i <= length + 1; ++i)
         {
+            bool fin = i > length;
             uint val = i < length ? (uint)buf[x + i] + (y >= 0 ? (uint)buf[y + i] : 0u) : 0u;
-            if (i < length && val == prev) continue;
+            bool same = (i < length) & (val == prev);
+            if (same) continue;
             // GetEntropyUnrefinedHelper(val, i, &prev, &i_prev, ...)
             int streak = i - iPrev;
-            if (prev != 0)
+            bool live = (!fin) & (prev != 0);
+            if (live)
             {
                 sum += prev * (uint)streak;
                 nonzeros += streak;
                 nonzeroCode = iPrev;
-                entropy += FastSLog2(tables, prev) * (ulong)(long)streak;
                 if (maxVal < prev) maxVal = prev;
             }
-            int big = (streak > 3) ? 1 : 0;
-            if (prev != 0)
+            if (fin | live)
             {
-                counts1 += big;
-                if (big != 0) s11 += streak; else s10 += streak;
+                ulong l = FastSLog2(tables, fin ? sum : prev);
+                entropy = fin ? l - entropy : entropy + l * (ulong)(long)streak;
             }
-            else
+            if (!fin)
             {
-                counts0 += big;
-                if (big != 0) s01 += streak; else s00 += streak;
+                int big = (streak > 3) ? 1 : 0;
+                if (prev != 0)
+                {
+                    counts1 += big;
+                    if (big != 0) s11 += streak; else s10 += streak;
+                }
+                else
+                {
+                    counts0 += big;
+                    if (big != 0) s01 += streak; else s00 += streak;
+                }
+                prev = val;
+                iPrev = i;
             }
-            prev = val;
-            iPrev = i;
         }
-        entropy = FastSLog2(tables, sum) - entropy;
         isUsed = s10 != 0 || s11 != 0;
         return BitsEntropyRefine(entropy, sum, nonzeros, maxVal) + FinalHuffmanCost(counts0, counts1, s00, s01, s10, s11);
     }

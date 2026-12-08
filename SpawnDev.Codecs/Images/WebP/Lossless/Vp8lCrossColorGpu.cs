@@ -56,31 +56,6 @@ public static class Vp8lCrossColorGpu
         return -Vp8lEntropyGpu.DivRound((long)bits, 10);
     }
 
-    /// <summary>CombinedShannonEntropy_C (X = the tile histogram, Y = the accumulated one).</summary>
-    private static ulong CombinedShannonEntropy(ArrayView<long> tables, ArrayView<int> st, int xa, int ya)
-    {
-        ulong retval = 0;
-        uint sumX = 0, sumXY = 0;
-        for (int i = 0; i < 256; ++i)
-        {
-            uint x = (uint)st[xa + i];
-            if (x != 0)
-            {
-                uint xy = x + (uint)st[ya + i];
-                sumX += x;
-                retval += Vp8lEntropyGpu.FastSLog2(tables, x);
-                sumXY += xy;
-                retval += Vp8lEntropyGpu.FastSLog2(tables, xy);
-            }
-            else if (st[ya + i] != 0)
-            {
-                sumXY += (uint)st[ya + i];
-                retval += Vp8lEntropyGpu.FastSLog2(tables, (uint)st[ya + i]);
-            }
-        }
-        return Vp8lEntropyGpu.FastSLog2(tables, sumX) + Vp8lEntropyGpu.FastSLog2(tables, sumXY) - retval;
-    }
-
     /// <summary>
     /// GetPredictionCostCrossColorRed (blue = false: greenToX = green_to_red) / Blue: the tile's transformed histogram, its
     /// PredictionCostCrossColor against the accumulated histogram and the prev_x / prev_y / zero bonuses.
@@ -97,7 +72,7 @@ public static class Vp8lCrossColorGpu
             }
         // PredictionCostCrossColor
         const ulong kExpValue = 240;
-        long curDiff = (long)CombinedShannonEntropy(tables, st, SHisto, blue ? SBlue : SRed) + PredictionCostBias(st, SHisto, 3, kExpValue);
+        long curDiff = (long)Vp8lEntropyGpu.CombinedShannonEntropy(tables, st, SHisto, blue ? SBlue : SRed) + PredictionCostBias(st, SHisto, 3, kExpValue);
         const long bonus = 3L << Vp8lEntropyGpu.Log2PrecisionBits;
         if (!blue)
         {
