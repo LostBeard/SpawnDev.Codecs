@@ -276,6 +276,16 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         clustering 19.7 -> 5.6 s). Stills profile: cross color 61% (107 s over 398 calls, still one thread: each tile's
         candidate costs are serial in libwebp, but one cost's transformed histogram and 256-bin entropy are not), then
         clustering 25%. Next: cross color on one workgroup.
+      - LIBRARY ENCODER (2026-12-08 evening): Vp8lEncoderGpu (internal, SpawnDev.Codecs/Images/WebP/Lossless) is fully
+        device-driven: GetBackwardReferences (Vp8lRefsPlanGpu), EncodeImageInternal's trials, clustering's
+        entropy-combine branch, the best-of writers, the transforms' bits / sub-images, ALPH's trials and raw fallback,
+        and EncoderAnalyze / EncodeStreamHook as per-slot plans (Vp8lStreamPlanGpu: the host launches the most crunch
+        configs the config can produce; gates and 0-sized jobs switch off what libwebp skips). EncodeStill: device RGBA
+        in, the .webp assembled on the device (Vp8lContainerGpu), the length the one value read back; EncodeAlph from a
+        device plane likewise. The checks run these paths (CPU accelerator: composed encodes, ALPH options, fixtures).
+        Cross color on one workgroup: 384 / 384 on CUDA, the stills' cross-color time 107 -> 28 s.
+        NEXT: CUDA gates on this build; `vp8l-bench` on Lore's LTX frame (512x352) against the current coder, then the
+        hot stages it shows; the public API (Method, NearLossless options; defaults) and replacing the current coder.
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
