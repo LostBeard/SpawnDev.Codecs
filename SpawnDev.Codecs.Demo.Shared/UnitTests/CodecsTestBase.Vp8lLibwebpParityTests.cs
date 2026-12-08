@@ -5,9 +5,8 @@
 // near_lossless and -z preset) and ALPH payloads (TestData/WebPAlphLibwebp at the default alpha options,
 // TestData/WebPAlphOptionsLibwebp with every alpha_quality / alpha_filtering / alpha_compression class). The whole
 // encode runs on the device (EncodeStillAsync / EncodeAlphAsync read back only the length). Each lane runs a
-// deterministic sample (every 8th lossless still, every 6th option payload, the whole base ALPH set on a GPU); the
-// CPU-family accelerators (CPU, Velocity, Wasm: group barriers emulated, the encoder's group kernels run slowly) take a
-// sparser sample spread over the same sets (Vp8lSampleStep). The DemoConsole gates (vp8l-gpu-check encode-fixtures /
+// deterministic sample (every 8th lossless still, every 6th option payload, the whole base ALPH set on a desktop GPU;
+// sparser on WebGPU and the CPU family: Vp8lSampleStep). The DemoConsole gates (vp8l-gpu-check encode-fixtures /
 // encode-alph) run every fixture.
 
 using System.IO.Compression;
@@ -29,9 +28,19 @@ public abstract partial class CodecsTestBase
     /// <summary>The VP8L encoder's kernels: serial streams (bit writers, LZ77 walks) and atomics (histograms).</summary>
     private static readonly AcceleratorRequirements Vp8lEncoderKernels = new() { RequiresScatterStores = true, RequiresAtomics = true };
 
-    /// <summary>The sampling step over a fixture set: as given on a GPU, 16x sparser on the CPU-family accelerators.</summary>
+    /// <summary>The CPU-family accelerators: group barriers emulated, the encoder's group kernels slow.</summary>
+    private static bool Vp8lCpuFamily(Accelerator acc) =>
+        acc.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity or AcceleratorType.Wasm;
+
+    /// <summary>
+    /// The sampling step over a fixture set: as given on a desktop GPU; 4x sparser on WebGPU (the browser lane's flat 30 s
+    /// per test: ~10 s of kernel compiles, then ~0.3 s an item); 16x sparser on the CPU family, which also skips methods
+    /// 5 and 6 (Vp8lSkipOnCpuFamily: the heaviest searches, covered by the GPU lanes and the console gates).
+    /// </summary>
     private static int Vp8lSampleStep(Accelerator acc, int gpuStep) =>
-        acc.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity or AcceleratorType.Wasm ? 16 * gpuStep : gpuStep;
+        Vp8lCpuFamily(acc) ? 16 * gpuStep : acc.AcceleratorType == AcceleratorType.WebGPU ? 4 * gpuStep : gpuStep;
+
+    private static bool Vp8lSkipOnCpuFamily(Accelerator acc, int method) => Vp8lCpuFamily(acc) && method > 4;
 
     private static byte[] Vp8lGunzip(byte[] gz)
     {
@@ -74,6 +83,7 @@ public abstract partial class CodecsTestBase
                 int method = int.Parse(f[5]);
                 bool exact = f[6] == "1";
                 int nearLossless = int.Parse(f[7]);
+                if (Vp8lSkipOnCpuFamily(acc, method)) continue;
                 if (!sources.TryGetValue(source, out var rgba))
                     sources[source] = rgba = Vp8lGunzip(ReadEmbedded(Vp8lLosslessPrefix + source + ".rgba.gz"));
                 byte[] expected = ReadEmbedded(Vp8lLosslessPrefix + name + ".webp");
@@ -132,6 +142,7 @@ public abstract partial class CodecsTestBase
                 var f = manifest[row].TrimEnd('\r').Split('\t');
                 string name = f[0], source = f[1];
                 int width = int.Parse(f[2]), height = int.Parse(f[3]);
+                if (Vp8lSkipOnCpuFamily(acc, int.Parse(f[5]))) continue;
                 var options = new WebPEncodeOptions
                 {
                     Quality = float.Parse(f[4], System.Globalization.CultureInfo.InvariantCulture),
@@ -202,6 +213,7 @@ public abstract partial class CodecsTestBase
                     var f = manifest[row].TrimEnd('\r').Split('\t');
                     string name = f[0];
                     int width = int.Parse(f[1]), height = int.Parse(f[2]), method = int.Parse(f[3]);
+                    if (Vp8lSkipOnCpuFamily(acc, method)) continue;
                     int alphaQ = options ? int.Parse(f[4]) : 100, alphaFilter = options ? int.Parse(f[5]) : 1, alphaMethod = options ? int.Parse(f[6]) : 1;
                     byte[] plane = Vp8lGunzip(ReadEmbedded(prefix + name + ".alpha8.gz"));
                     string payloadName = options ? $"{name}_m{method}_q{alphaQ}_f{alphaFilter}_c{alphaMethod}" : $"{name}_m{method}";
@@ -252,6 +264,7 @@ public abstract partial class CodecsTestBase
                     var f = manifest[row].TrimEnd('\r').Split('\t');
                     string name = f[0];
                     int width = int.Parse(f[1]), height = int.Parse(f[2]), method = int.Parse(f[3]);
+                    if (Vp8lSkipOnCpuFamily(acc, method)) continue;
                     int alphaQ = options ? int.Parse(f[4]) : 100, alphaFilter = options ? int.Parse(f[5]) : 1, alphaMethod = options ? int.Parse(f[6]) : 1;
                     string key = prefix + name;
                     if (!planes.TryGetValue(key, out var plane)) planes[key] = plane = Vp8lGunzip(ReadEmbedded(prefix + name + ".alpha8.gz"));

@@ -49,8 +49,15 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     /// </summary>
     public static int GroupThreadsOverride { get; set; }
 
-    internal static int WideGroupSize(Accelerator acc) => Math.Min(GroupThreadsOverride > 0 ? GroupThreadsOverride : Vp8lCrossColorGpu.MaxGroup,
+    internal static int WideGroupSize(Accelerator acc) => Math.Min(GroupThreadsOverride > 0 ? GroupThreadsOverride : DefaultWideGroup(acc),
         Math.Min(Vp8lCrossColorGpu.MaxGroup, acc.MaxNumThreadsPerGroup));
+
+    /// <summary>
+    /// 256 threads on a GPU; 64 where a group's threads and barriers are emulated (the CPU accelerators: a 256-thread
+    /// search took the first CPU encode from seconds to 309 s). The results do not depend on the width.
+    /// </summary>
+    private static int DefaultWideGroup(Accelerator acc) =>
+        acc.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity ? 64 : Vp8lCrossColorGpu.MaxGroup;
 
     private int WideGroup => WideGroupSize(_acc);
     public static readonly Dictionary<string, (double Ms, int Calls)> Profile = new();
@@ -59,9 +66,128 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private double _stageStart;
 
     /// <summary>Times a stage (nested stages count only in the outermost).</summary>
+    // ------------------------------------------------------------------ launch recording (the browser's pacing)
+    //
+    // The async entry points RECORD the encode's launches and host stream operations (no value is read back before the
+    // end: every decision is on the device), then replay them through a LaunchPacer: a browser's WebGPU records every
+    // dispatch into one command encoder until a flush, and an encode is thousands of short launches (one command buffer
+    // with thousands of live bind groups ran Dawn's D3D12 descriptor heaps out: device lost). The sync entry points launch
+    // directly (desktop).
+
+    private List<Action>? _recording;
+
+    /// <summary>A loaded kernel that is recorded while an async entry point records, launched directly otherwise.</summary>
+    private Action<T1, T2> D<T1, T2>(Action<T1, T2> k) => (a1, a2) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2));
+        else k(a1, a2);
+    };
+
+    private Action<T1, T2, T3> D<T1, T2, T3>(Action<T1, T2, T3> k) => (a1, a2, a3) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3));
+        else k(a1, a2, a3);
+    };
+
+    private Action<T1, T2, T3, T4> D<T1, T2, T3, T4>(Action<T1, T2, T3, T4> k) => (a1, a2, a3, a4) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4));
+        else k(a1, a2, a3, a4);
+    };
+
+    private Action<T1, T2, T3, T4, T5> D<T1, T2, T3, T4, T5>(Action<T1, T2, T3, T4, T5> k) => (a1, a2, a3, a4, a5) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5));
+        else k(a1, a2, a3, a4, a5);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6> D<T1, T2, T3, T4, T5, T6>(Action<T1, T2, T3, T4, T5, T6> k) => (a1, a2, a3, a4, a5, a6) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6));
+        else k(a1, a2, a3, a4, a5, a6);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7> D<T1, T2, T3, T4, T5, T6, T7>(Action<T1, T2, T3, T4, T5, T6, T7> k) => (a1, a2, a3, a4, a5, a6, a7) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7));
+        else k(a1, a2, a3, a4, a5, a6, a7);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7, T8> D<T1, T2, T3, T4, T5, T6, T7, T8>(Action<T1, T2, T3, T4, T5, T6, T7, T8> k) => (a1, a2, a3, a4, a5, a6, a7, a8) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8));
+        else k(a1, a2, a3, a4, a5, a6, a7, a8);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9> D<T1, T2, T3, T4, T5, T6, T7, T8, T9>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9));
+        else k(a1, a2, a3, a4, a5, a6, a7, a8, a9);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10));
+        else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11));
+        else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12));
+        else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13));
+        else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14));
+        else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15));
+        else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+    };
+
+    private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16) =>
+    {
+        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16));
+        else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16);
+    };
+
+    /// <summary>A host stream operation (upload, memset, device copy) in launch order: recorded or run.</summary>
+    private void Op(Action a)
+    {
+        if (_recording != null) _recording.Add(a);
+        else a();
+    }
+
+    /// <summary>Replays the recorded operations, paced (a flush every few, a wait for the GPU every few dozen).</summary>
+    private async Task ReplayAsync(List<Action> ops)
+    {
+        var pacer = new LaunchPacer(_acc);
+        foreach (var op in ops)
+        {
+            op();
+            await pacer.LaunchedAsync();
+        }
+    }
+
     private T Stage<T>(string name, Func<T> f)
     {
-        if (!Timing || _stage != null) return f();
+        if (!Timing || _stage != null || _recording != null) return f();
         _acc.Synchronize();
         _stage = name;
         _stageStart = _sw.Elapsed.TotalMilliseconds;
@@ -222,117 +348,117 @@ internal sealed class Vp8lEncoderGpu : IDisposable
 
     private async Task LoadKernelsAsync()
     {
-        _hashInit = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lBackwardRefsGpu.HashInitKernel);
-        _chainStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.ChainStartKernel);
-        _chain = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel);
-        _search = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
-        _extend = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel);
-        _lz77 = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
-        _rle = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel);
-        _loc2d = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBackwardRefsGpu.Locality2DKernel);
-        _boxCounts = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
-        _boxWindow = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
-        _box = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
-        _storeRefs = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lEntropyGpu.StoreRefsKernel);
-        _estimate = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel);
-        _cacheWalk = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel);
-        _cachePick = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lCacheGpu.PickKernel);
-        _localCache = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.LocalCacheKernel);
-        _tracePlane = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lTraceGpu.StoreRefsPlaneKernel);
-        _traceInit = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.CostsInitKernel);
-        _traceModel = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.ModelKernel);
-        _traceDp = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Vp8lTraceGpu.DistanceOnlyKernel);
-        _traceBack = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Vp8lTraceGpu.TraceBackKernel);
-        _traceFollow = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lTraceGpu.FollowPathKernel);
-        _clWalk = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.TileWalkKernel);
-        _clClear = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ClearOrigKernel);
-        _clAdd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.TileAddKernel);
-        _clCost = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.OrigCostKernel);
-        _clCopy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.CopyAnalyzeKernel);
-        _clBin = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.AnalyzeEntropyBinKernel);
-        _clBinStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.BinStartKernel);
-        _clCombine = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
-        _clImageCost = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ImageCostKernel);
-        _clStochStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.StochasticStartKernel);
-        _clDecide = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.CombineDecideKernel);
-        _clStoch = await _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel);
-        _clGreedy = await _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel);
-        _clRemapChoose = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapChooseKernel);
-        _clRemapFix = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapFixKernel);
-        _huffman = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lHuffmanGpu.CreateHuffmanTreeKernel);
-        _codeDesc = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.CodeDescKernel);
-        _codeDescShared = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.CodeDescSharedKernel);
-        _clusterInfo = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.ClusterInfoKernel);
-        _storeCodes = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lStoreGpu.StoreHuffmanCodesKernel);
-        _storeImage = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lStoreGpu.StoreImageToBitMaskKernel);
-        _storeImageStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lGlueGpu.StoreImageStartKernel);
-        _putBits = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.PutBitsKernel);
-        _histoImage = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoImageKernel);
-        _optimizeSampling = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
-        _colorPalette = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteKernel);
-        _paletteSort = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.PaletteSortKernel);
-        _idxMap = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.IdxMapKernel);
-        _idxMapSorted = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.IdxMapSortedKernel);
-        _cooc = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.CoOccurrenceKernel);
-        _applyPalette = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.ApplyPaletteKernel);
-        _paletteDeltas = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.PaletteDeltasKernel);
-        _anHisto = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.HistoKernel);
-        _anChoose = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
-        _subtractGreen = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lAnalyzeGpu.SubtractGreenKernel);
-        _prSearchStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.SearchStartKernel);
-        _prSearch = await _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
-        _prChoose = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
-        _prLow = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.LowEffortModesKernel);
-        _prBits = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
-        _prCopyStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.CopyStartKernel);
-        _prResiduals = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
-        _prCopy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lPredictorGpu.CopyKernel);
-        _crossColor = await _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
-        _nearLossless = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, ArrayView<int>, int>(Vp8lNearLosslessGpu.PassKernel);
-        _widen = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
-        _planStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lRefsPlanGpu.StartKernel);
-        _bwCopyWords = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.BwCopyWordsKernel);
-        _bwCopyState = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.BwCopyStateKernel);
-        _bestStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lGlueGpu.BestStartKernel);
-        _bestDecide = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.BestDecideKernel);
-        _setHistoBits = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.SetHistoBitsKernel);
-        _planDecide = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int, ArrayView<int>>(Vp8lRefsPlanGpu.DecideKernel);
-        _planCopyIf = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.CopyIfKernel);
-        _planTrace = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.TracePlanKernel);
-        _trialJob = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lRefsPlanGpu.TrialJobKernel);
-        _putCacheHeader = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.PutCacheHeaderKernel);
-        _putHistoHeader = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.PutHistoHeaderKernel);
-        _histoSubJob = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoSubJobKernel);
-        _putBitsGated = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.PutBitsGatedKernel);
-        _noHuffInfo = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.NoHuffInfoKernel);
-        _subsampleJob = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.SubsampleJobKernel);
-        _lengthJob = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.LengthJobKernel);
-        _importRgba = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, ArrayView<int>>(Vp8lContainerGpu.ImportRgbaKernel);
-        _riff = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.RiffKernel);
-        _payload = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.PayloadKernel);
-        _writerBytes = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.WriterBytesKernel);
-        _analysisPlan = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.AnalysisPlanKernel);
-        _slotPlan = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.SlotPlanKernel);
-        _gatedCopy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lStreamPlanGpu.GatedCopyKernel);
-        _putBitsFromGated = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lGlueGpu.PutBitsFromGatedKernel);
-        _filterToGreenFrom = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int>(Vp8lAlphaGpu.FilterToGreenFromKernel);
-        _alphHeader = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int, int>(Vp8lAlphaGpu.HeaderKernel);
-        _alphRawDecide = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, ArrayView<int>>(Vp8lAlphaGpu.RawDecideKernel);
-        _alphRawWords = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAlphaGpu.RawWordsKernel);
-        _alphRawState = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, ArrayView<int>>(Vp8lAlphaGpu.RawStateKernel);
-        _bestDecideGated = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.BestDecideGatedKernel);
-        _putBitsFrom = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lGlueGpu.PutBitsFromKernel);
-        _planChain = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lRefsPlanGpu.TraceChainKernel);
-        _planTraceDecide = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int>(Vp8lRefsPlanGpu.TraceDecideKernel);
-        _planBreak = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lRefsPlanGpu.BreakKernel);
-        _planCacheBits = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.CacheBitsKernel);
-        _quantCount = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantCountKernel);
-        _quantize = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<double>, int, int>(Vp8lAlphaGpu.QuantizeKernel);
-        _quantRemap = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantRemapKernel);
-        _filterToGreen = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lAlphaGpu.FilterToGreenKernel);
-        _filterBins = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lAlphaGpu.FilterBinsKernel);
-        _filterPick = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, ArrayView<int>>(Vp8lAlphaGpu.FilterPickKernel);
+        _hashInit = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lBackwardRefsGpu.HashInitKernel));
+        _chainStart = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.ChainStartKernel));
+        _chain = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel));
+        _search = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lBackwardRefsGpu.SearchKernel));
+        _extend = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel));
+        _lz77 = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel));
+        _rle = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel));
+        _loc2d = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBackwardRefsGpu.Locality2DKernel));
+        _boxCounts = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel));
+        _boxWindow = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.WindowKernel));
+        _box = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel));
+        _storeRefs = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lEntropyGpu.StoreRefsKernel));
+        _estimate = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel));
+        _cacheWalk = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel));
+        _cachePick = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lCacheGpu.PickKernel));
+        _localCache = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.LocalCacheKernel));
+        _tracePlane = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lTraceGpu.StoreRefsPlaneKernel));
+        _traceInit = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.CostsInitKernel));
+        _traceModel = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.ModelKernel));
+        _traceDp = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Vp8lTraceGpu.DistanceOnlyKernel));
+        _traceBack = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Vp8lTraceGpu.TraceBackKernel));
+        _traceFollow = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lTraceGpu.FollowPathKernel));
+        _clWalk = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.TileWalkKernel));
+        _clClear = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ClearOrigKernel));
+        _clAdd = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.TileAddKernel));
+        _clCost = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.OrigCostKernel));
+        _clCopy = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.CopyAnalyzeKernel));
+        _clBin = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.AnalyzeEntropyBinKernel));
+        _clBinStart = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.BinStartKernel));
+        _clCombine = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel));
+        _clImageCost = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ImageCostKernel));
+        _clStochStart = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.StochasticStartKernel));
+        _clDecide = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.CombineDecideKernel));
+        _clStoch = D(await _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel));
+        _clGreedy = D(await _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel));
+        _clRemapChoose = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapChooseKernel));
+        _clRemapFix = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapFixKernel));
+        _huffman = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lHuffmanGpu.CreateHuffmanTreeKernel));
+        _codeDesc = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.CodeDescKernel));
+        _codeDescShared = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.CodeDescSharedKernel));
+        _clusterInfo = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.ClusterInfoKernel));
+        _storeCodes = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lStoreGpu.StoreHuffmanCodesKernel));
+        _storeImage = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lStoreGpu.StoreImageToBitMaskKernel));
+        _storeImageStart = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lGlueGpu.StoreImageStartKernel));
+        _putBits = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.PutBitsKernel));
+        _histoImage = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoImageKernel));
+        _optimizeSampling = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel));
+        _colorPalette = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteKernel));
+        _paletteSort = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.PaletteSortKernel));
+        _idxMap = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.IdxMapKernel));
+        _idxMapSorted = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.IdxMapSortedKernel));
+        _cooc = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.CoOccurrenceKernel));
+        _applyPalette = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.ApplyPaletteKernel));
+        _paletteDeltas = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.PaletteDeltasKernel));
+        _anHisto = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.HistoKernel));
+        _anChoose = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel));
+        _subtractGreen = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lAnalyzeGpu.SubtractGreenKernel));
+        _prSearchStart = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.SearchStartKernel));
+        _prSearch = D(await _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel));
+        _prChoose = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel));
+        _prLow = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.LowEffortModesKernel));
+        _prBits = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel));
+        _prCopyStart = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.CopyStartKernel));
+        _prResiduals = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.ResidualsParallelKernel));
+        _prCopy = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lPredictorGpu.CopyKernel));
+        _crossColor = D(await _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel));
+        _nearLossless = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, ArrayView<int>, int>(Vp8lNearLosslessGpu.PassKernel));
+        _widen = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel));
+        _planStart = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lRefsPlanGpu.StartKernel));
+        _bwCopyWords = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.BwCopyWordsKernel));
+        _bwCopyState = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.BwCopyStateKernel));
+        _bestStart = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lGlueGpu.BestStartKernel));
+        _bestDecide = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.BestDecideKernel));
+        _setHistoBits = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.SetHistoBitsKernel));
+        _planDecide = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int, ArrayView<int>>(Vp8lRefsPlanGpu.DecideKernel));
+        _planCopyIf = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.CopyIfKernel));
+        _planTrace = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.TracePlanKernel));
+        _trialJob = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lRefsPlanGpu.TrialJobKernel));
+        _putCacheHeader = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.PutCacheHeaderKernel));
+        _putHistoHeader = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.PutHistoHeaderKernel));
+        _histoSubJob = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoSubJobKernel));
+        _putBitsGated = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.PutBitsGatedKernel));
+        _noHuffInfo = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.NoHuffInfoKernel));
+        _subsampleJob = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.SubsampleJobKernel));
+        _lengthJob = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.LengthJobKernel));
+        _importRgba = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, ArrayView<int>>(Vp8lContainerGpu.ImportRgbaKernel));
+        _riff = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.RiffKernel));
+        _payload = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.PayloadKernel));
+        _writerBytes = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.WriterBytesKernel));
+        _analysisPlan = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.AnalysisPlanKernel));
+        _slotPlan = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.SlotPlanKernel));
+        _gatedCopy = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lStreamPlanGpu.GatedCopyKernel));
+        _putBitsFromGated = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lGlueGpu.PutBitsFromGatedKernel));
+        _filterToGreenFrom = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int>(Vp8lAlphaGpu.FilterToGreenFromKernel));
+        _alphHeader = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int, int>(Vp8lAlphaGpu.HeaderKernel));
+        _alphRawDecide = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, ArrayView<int>>(Vp8lAlphaGpu.RawDecideKernel));
+        _alphRawWords = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAlphaGpu.RawWordsKernel));
+        _alphRawState = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, ArrayView<int>>(Vp8lAlphaGpu.RawStateKernel));
+        _bestDecideGated = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.BestDecideGatedKernel));
+        _putBitsFrom = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lGlueGpu.PutBitsFromKernel));
+        _planChain = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lRefsPlanGpu.TraceChainKernel));
+        _planTraceDecide = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int>(Vp8lRefsPlanGpu.TraceDecideKernel));
+        _planBreak = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lRefsPlanGpu.BreakKernel));
+        _planCacheBits = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.CacheBitsKernel));
+        _quantCount = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantCountKernel));
+        _quantize = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<double>, int, int>(Vp8lAlphaGpu.QuantizeKernel));
+        _quantRemap = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantRemapKernel));
+        _filterToGreen = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lAlphaGpu.FilterToGreenKernel));
+        _filterBins = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lAlphaGpu.FilterBinsKernel));
+        _filterPick = D(await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, ArrayView<int>>(Vp8lAlphaGpu.FilterPickKernel));
     }
 
     public void Dispose()
@@ -348,7 +474,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Buf Alloc(int n)
     {
         var b = _acc.Allocate1D<int>(Math.Max(1, n));
-        b.MemSetToZero();
+        Op(() => b.MemSetToZero());
         _arena.Add(b);
         return b;
     }
@@ -385,12 +511,12 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         return b.View.SubView(i, 1).GetAsArray1D()[0];
     }
 
-    private void Write(Buf b, int i, params int[] v) => b.View.SubView(i, v.Length).CopyFromCPU(v);
+    private void Write(Buf b, int i, params int[] v) => Op(() => b.View.SubView(i, v.Length).CopyFromCPU(v));
 
-    private static void Copy(Buf src, Buf dst, int n)
+    private void Copy(Buf src, Buf dst, int n)
     {
         if (n <= 0) return;
-        src.View.SubView(0, n).CopyTo(dst.View.SubView(0, n));
+        Op(() => src.View.SubView(0, n).CopyTo(dst.View.SubView(0, n)));
     }
 
     private static int Sub(int size, int bits) => Vp8lStoreGpu.SubSampleSize(size, bits);
@@ -595,7 +721,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             _traceModel(1, _tables.View, histo.View, argb.View, job.View, ib.View, lb.View);
             for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, job.View, ol.View, ib.View, lb.View, 211);
             for (int k = 0; k <= pix / 300 + 1; k++) _traceBack(1, ib.View, 300);
-            ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
+            Op(() => ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero());
             for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, job.View, ol.View, ib.View, dst.Buf.View, 250);
         });
     }
@@ -866,7 +992,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             var bw = NewBw();
             foreach (var (v, b) in prefix) PutBits(bw, v, b);
             var picArgb = AllocImage(pix);
-            picArgb.View.SubView(0, pix).CopyFromCPU(picture.Select(v => (int)v).ToArray());
+            var picInts = picture.Select(v => (int)v).ToArray();
+            Op(() => picArgb.View.SubView(0, pix).CopyFromCPU(picInts));
             EncodeStreamCore(bw, picArgb, width, height, qualityF, method, nearLossless, exact);
             return BwBytes(bw);
         }
@@ -900,10 +1027,16 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         try
         {
-            return await ReadAsync(LaunchStill(rgba, width, height, quality, method, nearLossless, exact, output));
+            _recording = new List<Action>();
+            var len = LaunchStill(rgba, width, height, quality, method, nearLossless, exact, output);
+            var ops = _recording;
+            _recording = null;
+            await ReplayAsync(ops);
+            return await ReadAsync(len);
         }
         finally
         {
+            _recording = null;
             await FreeArenaAsync();
         }
     }
@@ -927,11 +1060,16 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         try
         {
+            _recording = new List<Action>();
             var bw = LaunchStillStream(rgba, width, height, quality, method, nearLossless, exact);
             _payload((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, meta);
+            var ops = _recording;
+            _recording = null;
+            await ReplayAsync(ops);
         }
         finally
         {
+            _recording = null;
             await FreeArenaAsync();
         }
     }
@@ -998,10 +1136,16 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         try
         {
-            return await ReadAsync(LaunchAlph(plane, width, height, effort, alphaQuality, alphaFiltering, alphaCompression, output));
+            _recording = new List<Action>();
+            var len = LaunchAlph(plane, width, height, effort, alphaQuality, alphaFiltering, alphaCompression, output);
+            var ops = _recording;
+            _recording = null;
+            await ReplayAsync(ops);
+            return await ReadAsync(len);
         }
         finally
         {
+            _recording = null;
             await FreeArenaAsync();
         }
     }
@@ -1164,7 +1308,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             Buf JobOf(int at)
             {
                 var j = Alloc(Vp8lJob.Ints);
-                jobs.View.SubView(at, Vp8lJob.Ints).CopyTo(j.View.SubView(0, Vp8lJob.Ints));
+                Op(() => jobs.View.SubView(at, Vp8lJob.Ints).CopyTo(j.View.SubView(0, Vp8lJob.Ints)));
                 return j;
             }
             var mainJob = JobOf(Vp8lStreamPlanGpu.JobMain);
@@ -1193,7 +1337,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             {
                 if (sorting == kModifiedZeng)
                 {
-                    cooc.MemSetToZero();
+                    Op(() => cooc.MemSetToZero());
                     _idxMapSorted(256, pal.View, slot.View, Vp8lStreamPlanGpu.SZeng);
                     _cooc(pix, picArgb.View, width, height, pal.View, cooc.View, slot.View, Vp8lStreamPlanGpu.SZeng);
                 }
