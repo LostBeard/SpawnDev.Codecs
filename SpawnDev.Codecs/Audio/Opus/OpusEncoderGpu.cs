@@ -195,21 +195,21 @@ public sealed class OpusEncoderGpu : IDisposable
         public static async Task<SharedKernels> LoadAsync(Accelerator a)
         {
             var k = new SharedKernels();
-            k.DelayHead = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int>(DelayHeadKernel);
-            k.DcReject = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int, ArrayView<int>, int, int, int>(DcRejectKernel);
-            k.HpCutoff = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int, ArrayView<int>, int, int, HpBiquad>(HpCutoffKernel);
-            k.DelayUpdate = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int>(DelayUpdateKernel);
-            k.StereoFade = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int>(StereoFadeKernel);
-            k.Assemble = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, ArrayView<int>, int, int, int, int, ArrayView<byte>, ArrayView<int>>(AssembleKernel);
+            k.DelayHead = await KernelLoadTrace.Timed("DelayHeadKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int>(DelayHeadKernel));
+            k.DcReject = await KernelLoadTrace.Timed("DcRejectKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int, ArrayView<int>, int, int, int>(DcRejectKernel));
+            k.HpCutoff = await KernelLoadTrace.Timed("HpCutoffKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int, ArrayView<int>, int, int, HpBiquad>(HpCutoffKernel));
+            k.DelayUpdate = await KernelLoadTrace.Timed("DelayUpdateKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int>(DelayUpdateKernel));
+            k.StereoFade = await KernelLoadTrace.Timed("StereoFadeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int>(StereoFadeKernel));
+            k.Assemble = await KernelLoadTrace.Timed("AssembleKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, ArrayView<int>, int, int, int, int, ArrayView<byte>, ArrayView<int>>(AssembleKernel));
             k.CeltStages = new[]
             {
-                await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>(CeltEncoderGpu.AnalysisKernel),
-                await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>(CeltEncoderGpu.CodingKernel),
-                await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>(CeltEncoderGpu.BandsKernel),
-                await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>(CeltEncoderGpu.FinishKernel),
+                await KernelLoadTrace.Timed("AnalysisKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>(CeltEncoderGpu.AnalysisKernel)),
+                await KernelLoadTrace.Timed("CodingKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>(CeltEncoderGpu.CodingKernel)),
+                await KernelLoadTrace.Timed("BandsKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>(CeltEncoderGpu.BandsKernel)),
+                await KernelLoadTrace.Timed("FinishKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>(CeltEncoderGpu.FinishKernel)),
             };
-            k.CeltReset = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(CeltEncoderGpu.ResetKernel);
-            k.FloatToS16 = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<short>>(PcmConvertKernels.FloatToS16Kernel);
+            k.CeltReset = await KernelLoadTrace.Timed("ResetKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(CeltEncoderGpu.ResetKernel));
+            k.FloatToS16 = await KernelLoadTrace.Timed("FloatToS16Kernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<short>>(PcmConvertKernels.FloatToS16Kernel));
             return k;
         }
     }

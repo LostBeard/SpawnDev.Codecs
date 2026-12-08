@@ -42,7 +42,7 @@ public abstract partial class CodecsTestBase
             using var enc = new Mp3EncoderGpu(acc);
             // each kernel's load time (on WebGPU the shader compile and pipeline creation)
             var loads = new List<(string Name, double Seconds)>();
-            Mp3EncoderGpu.LoadTrace = (name, sec) => loads.Add((name, sec));
+            KernelLoadTrace.Sink = (name, sec) => loads.Add((name, sec));
             var sw = System.Diagnostics.Stopwatch.StartNew();
             byte[] first;
             double t1, warm;
@@ -57,7 +57,7 @@ public abstract partial class CodecsTestBase
                 await enc.WarmUpAsync();   // the rest of the kernels, and two short encodes
                 warm = sw.Elapsed.TotalSeconds;
             }
-            finally { Mp3EncoderGpu.LoadTrace = null; }
+            finally { KernelLoadTrace.Sink = null; }
             Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 V0 cold first encode {t1:F2} s ({coldLoads.Sum(l => l.Seconds):F2} s of kernel loads: " +
                 string.Join(", ", coldLoads.OrderByDescending(l => l.Seconds).Take(6).Select(l => $"{l.Name} {l.Seconds:F2}")) + ")");
             Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 warm-up {warm:F2} s ({loads.Sum(l => l.Seconds):F2} s of loads of the other kernels: " +

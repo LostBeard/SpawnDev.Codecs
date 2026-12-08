@@ -272,6 +272,21 @@ namespace PlaywrightMultiTest
                             try { if (Directory.Exists(cachePath)) Directory.Delete(cachePath, true); }
                             catch (Exception ex) { LogStatus($"Could not clear the profile's {cacheDir} ({ex.Message}); a corrupt entry there can stop the test page from starting"); }
                         }
+                        // PMT_CLEAR_GPU_CACHE=1: the GPU shader caches go too (Dawn keeps every compiled WebGPU pipeline on disk,
+                        // keyed by the WGSL: a kernel whose WGSL an earlier run compiled loads from it). For first-use timing:
+                        // without it a "first use" is a cache hit whenever the WGSL did not change since an earlier run
+                        // (Opus measured 9.0 s warm-cached vs 21.8 s cold on the same machine, 2026-12-07). Off by default: a
+                        // normal run reuses the compiled shaders.
+                        if (Environment.GetEnvironmentVariable("PMT_CLEAR_GPU_CACHE") == "1")
+                        {
+                            foreach (var gpuDir in new[] { @"Default\DawnWebGPUCache", @"Default\DawnGraphiteCache", @"Default\GPUCache", "ShaderCache", "GPUPersistentCache", "GrShaderCache", "GraphiteDawnCache" })
+                            {
+                                var gpuPath = Path.Combine(userDataDir, gpuDir);
+                                try { if (Directory.Exists(gpuPath)) Directory.Delete(gpuPath, true); }
+                                catch (Exception ex) { LogStatus($"Could not clear the profile's {gpuDir} ({ex.Message}): first-use timings would include cache hits"); }
+                            }
+                            LogStatus("PMT_CLEAR_GPU_CACHE=1: the profile's GPU shader caches were cleared (every shader compiles cold)");
+                        }
                         LogStatus($"Launching Chrome (persistent profile: {userDataDir})...");
                         testableProject.BrowserContext = await testableProject.Playwright.Chromium.LaunchPersistentContextAsync(
                             userDataDir,
