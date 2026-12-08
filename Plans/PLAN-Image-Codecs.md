@@ -164,6 +164,20 @@ Fixtures: a python generator (the oracle venv's libwebp via cffi) encoding plane
 planes of Lore's LTX clip (dumped from our animation encoder, which decides the same rectangles and blending as libwebp).
 Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole-file identical with ComfyUI's (EXIF aside).
 
+- [x] 2026-12-08 CPU reference (SpawnDev.Codecs.References/Images/WebP/Lossless/, `DemoConsole alph-ref-check`):
+      105 of 105 fixtures byte-identical, methods 0..6 (5536b4c, cf718db). The fixtures must come from Pillow's libwebp
+      1.6.0: the `webp` cffi package bundles an older libwebp (float log tables; e.g. a 1x1 predictor image stays at bits
+      6 where 1.6.0 raises it to 9), which wrote 14 of the first 105 payloads differently.
+      Quirks for the accelerator port: method 0 runs standard LZ77 only (no RLE, no cache, no TraceBackwards) with
+      kSortedDefault (a zero colour moves last above 17 colours and EncodePalette leaves it out); methods 1..3 (quality
+      8..24) no cache, no TraceBackwards; 4..5 (32 / 40) the cache search and TraceBackwards; 6 (quality 100) 8 configs,
+      each also without cache, plus box LZ77 at <= 16 colours. Colour caches start zeroed (0x00000000 hits at once).
+      VP8LOptimizeSampling raises a uniform predictor / histogram image to 9 bits. A cleared histogram set zeroes is_used
+      (HistogramRemap adds into the cleared outputs). OptimizeHuffmanForRle changes the counts in place. Clustering: a
+      Lehmer generator from seed 1, a 9-entry pair queue. Floating point only in GetBinIdForEntropy and the log helpers for
+      values >= 65536 (Math.Log); everything else integer.
+- [ ] NEXT: the accelerator path (byte-identical with the reference, stage by stage, as the lossy encoder went).
+
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
 State 2026-10-22: lossy DECODE is done (VP8 full decoder + libwebp-exact YUV->RGBA + ALPH, bit-exact with libwebp on 168
