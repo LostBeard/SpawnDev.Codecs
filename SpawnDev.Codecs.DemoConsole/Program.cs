@@ -61,7 +61,7 @@ if (args.Length > 0 && args[0] == "vp9-psnr")
 
 // `dump-ptx|dump-glsl <Namespace.Type> <MethodName> <out>`: one kernel's PTX (for ptxas -v) or WebGL GLSL (+ its
 // transform-feedback output count).
-if (args.Length > 0 && (args[0] == "dump-ptx" || args[0] == "dump-glsl"))
+if (args.Length > 0 && (args[0] == "dump-ptx" || args[0] == "dump-glsl" || args[0] == "dump-wgsl"))
     return DumpPtx.Run(args);
 
 // Run SpawnDev.UnitTesting unit tests on desktop .NET via PlaywrightMultiTest harness.

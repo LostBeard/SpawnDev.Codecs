@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.7-local.2</Version>
-		<PackageReleaseNotes>1.1.7: video files built on the accelerator, clips in parts; lossy WebP methods 0..6 byte-identical with libwebp. Full list: CHANGELOG.md.</PackageReleaseNotes>
+		<Version>1.1.7-local.3</Version>
+		<PackageReleaseNotes>1.1.7: video files built on the accelerator, clips in parts; lossy WebP methods 0..6 byte-identical with libwebp; MP3 first use in the browser 3x faster. Full list: CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

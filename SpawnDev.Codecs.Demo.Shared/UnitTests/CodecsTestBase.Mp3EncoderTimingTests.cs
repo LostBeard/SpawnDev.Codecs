@@ -1,6 +1,11 @@
-// MP3 encode time by phase, on every lane (browser included): the kernel loads (WarmUpAsync), a first encode and a
-// second encode of 3 s of 24 kHz mono speech-like audio at V0 (Lore, SpawnGen 2026-12-07: Save Audio mp3 V0 of a few
-// seconds of Kokoro speech took 55 s in Chrome WebGPU, 5 s on CUDA, first use). The two encodes must give the same file.
+// MP3 encode time by phase, on every lane (browser included), for 3 s of 24 kHz mono speech-like audio at V0 (Lore,
+// SpawnGen 2026-12-07: Save Audio mp3 V0 of a few seconds of Kokoro speech took 55 s in Chrome WebGPU, 5 s on CUDA, first
+// use): a cold first encode on a fresh encoder (the kernels it loads, by group), the rest of the kernels (WarmUpAsync), a
+// warm encode, and 60 s of audio. Measured 2026-12-07 (RTX 4070, Chrome WebGPU): the encode itself is 0.08 s on both
+// lanes, the first use was kernel loads (14.5 s, the budgeted quantizer alone 9.2 s, which a VBR encode needs only for
+// frames over the highest rate). The encodes of the same input must give the same file.
+// Mp3EncoderGpu_VbrOverTheTopRate_RequantizedFramesDecode: noise bursts at V0 need more than 320 kbps in some frames: those
+// are re-quantized to the top rate's budget (the quantizer then loads), and the file still decodes.
 
 using SpawnDev.Codecs.Audio.Mp3;
 using SpawnDev.UnitTesting;
@@ -35,20 +40,95 @@ public abstract partial class CodecsTestBase
             }
             var options = new Mp3EncodeOptions { VbrQuality = 0 };
             using var enc = new Mp3EncoderGpu(acc);
+            // each kernel's load time (on WebGPU the shader compile and pipeline creation)
+            var loads = new List<(string Name, double Seconds)>();
+            Mp3EncoderGpu.LoadTrace = (name, sec) => loads.Add((name, sec));
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            await enc.WarmUpAsync();
-            double warm = sw.Elapsed.TotalSeconds;
-            sw.Restart();
-            var first = await enc.EncodeAsync(pcm, 1, rate, options);
-            double t1 = sw.Elapsed.TotalSeconds;
+            byte[] first;
+            double t1, warm;
+            List<(string Name, double Seconds)> coldLoads;
+            try
+            {
+                first = await enc.EncodeAsync(pcm, 1, rate, options);   // cold: loads what a mono V0 encode needs
+                t1 = sw.Elapsed.TotalSeconds;
+                coldLoads = loads.ToList();
+                loads.Clear();
+                sw.Restart();
+                await enc.WarmUpAsync();   // the rest of the kernels, and two short encodes
+                warm = sw.Elapsed.TotalSeconds;
+            }
+            finally { Mp3EncoderGpu.LoadTrace = null; }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 V0 cold first encode {t1:F2} s ({coldLoads.Sum(l => l.Seconds):F2} s of kernel loads: " +
+                string.Join(", ", coldLoads.OrderByDescending(l => l.Seconds).Take(6).Select(l => $"{l.Name} {l.Seconds:F2}")) + ")");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 warm-up {warm:F2} s ({loads.Sum(l => l.Seconds):F2} s of loads of the other kernels: " +
+                string.Join(", ", loads.OrderByDescending(l => l.Seconds).Take(6).Select(l => $"{l.Name} {l.Seconds:F2}")) + ")");
+            True(!coldLoads.Any(l => l.Name == "QuantizeKernel"), "a VBR encode with no frame over the top rate loaded the budgeted quantizer");
             sw.Restart();
             var second = await enc.EncodeAsync(pcm, 1, rate, options);
             double t2 = sw.Elapsed.TotalSeconds;
-            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 V0, {seconds} s of 24 kHz mono: kernel loads + warm-up {warm:F2} s, " +
-                $"first encode {t1:F2} s, second {t2:F2} s, {first.Length} B");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 V0, {seconds} s of 24 kHz mono: first encode {t1:F2} s (cold), " +
+                $"second {t2:F2} s, {first.Length} B");
             True(first.Length > 1000, $"{first.Length} B");
             EqualBytes(first, second, "the same input encodes to the same file");
+            // throughput on a longer clip (the speech 20 times, 60 s)
+            var longPcm = new float[pcm.Length * 20];
+            for (int k = 0; k < 20; k++) pcm.CopyTo(longPcm, k * pcm.Length);
+            sw.Restart();
+            var longFile = await enc.EncodeAsync(longPcm, 1, rate, options);
+            double tLong = sw.Elapsed.TotalSeconds;
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 V0, 60 s of 24 kHz mono: encode {tLong:F2} s, {longFile.Length} B");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task Mp3EncoderGpu_VbrOverTheTopRate_RequantizedFramesDecode()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            // bursts of full-scale noise (10 ms on, 10 ms off), stereo 48 kHz, V0: each attack's short blocks ask for more than
+            // a 320 kbps frame holds (measured 2026-12-07 on CUDA: 36 of 43 frames; steady noise, dense tones and clicks reach
+            // no such frame)
+            const int rate = 48000, ch = 2, n = rate;
+            var r = new Random(320);
+            var pcm = new float[n * ch];
+            for (int i = 0; i < n; i++)
+                for (int c = 0; c < ch; c++) pcm[i * ch + c] = (i / 480) % 2 == 0 ? (float)(r.NextDouble() * 2 - 1) * 0.98f : 0f;
+            using var enc = new Mp3EncoderGpu(acc);
+            var file = await enc.EncodeAsync(pcm, ch, rate, new Mp3EncodeOptions { VbrQuality = 0 });
+            long requant = enc.LastRequantFrames;
+            True(requant > 0, "no frame went over the highest rate: the test does not reach the re-quantization");
+            // every frame after the Info frame at 320 kbps or under, frame headers in sequence (walk the headers)
+            int at = 0, frames = 0, top = 0;
+            if (file.AsSpan().StartsWith("ID3"u8))
+            {
+                // an ID3v2 tag first: 10-byte header, syncsafe size, a 10-byte footer when flagged
+                int size = (file[6] << 21) | (file[7] << 14) | (file[8] << 7) | file[9];
+                at = 10 + size + ((file[5] & 0x10) != 0 ? 10 : 0);
+            }
+            while (at + 4 <= file.Length && file[at] == 0xFF && (file[at + 1] & 0xE0) == 0xE0)
+            {
+                int brIndex = file[at + 2] >> 4, pad = (file[at + 2] >> 1) & 1;
+                True(brIndex is > 0 and < 15, $"frame {frames}: bit rate index {brIndex}");
+                if (brIndex == 14) top++;
+                at += 144000 * Mp3Rate(brIndex) / rate + pad;
+                frames++;
+            }
+            True(at == file.Length || file.AsSpan(at).StartsWith("TAG"u8), $"the frame walk stops at {at} of {file.Length}");
+            True(top >= requant, $"{requant} re-quantized frames, {top} frames at 320 kbps");
+            if (!OperatingSystem.IsBrowser())
+            {
+                // FFmpeg decodes it without an error (strict), to at least the input's length (stereo, interleaved)
+                var decoded = FfmpegOracle.DecodeFloat(file, ".mp3");
+                True(decoded.Length / ch >= n, $"{decoded.Length / ch} samples decoded of {n}");
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 V0 noise: {requant} of {frames} frames re-quantized to 320 kbps, {file.Length} B");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>MPEG-1 Layer III bit rates (kbps) by index.</summary>
+    private static int Mp3Rate(int index) => new[] { 0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320 }[index];
 }

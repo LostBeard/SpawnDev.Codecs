@@ -38,7 +38,7 @@ public static class Mp3EncodeKernels
     public const int XStride = 39;
 
     /// <summary>The VBR layout's meta view (longs): total bytes of the audio frames.</summary>
-    public const int VAudioBytes = 0, VMeta = 1;
+    public const int VAudioBytes = 0, VRequantFrames = 1, VMeta = 2;
 
     /// <summary>The psychoacoustic constants view (floats): per long band the Bark centre [0..22) and the threshold of
     /// hearing as an MDCT energy [22..44); the same per short band [44..57), [57..70).</summary>
@@ -73,7 +73,9 @@ public static class Mp3EncodeKernels
     /// [2560..3208), long window sin 36 [3208..3244), cs 8 [3244..3252), ca 8 [3252..3260), start window 36
     /// [3260..3296), stop window 36 [3296..3332), short window 12 [3332..3344), short MDCT cos 6 x 12 [3344..3416).</summary>
     public const int FWin = 0, FMat = 512, FCos = 2560, FSin = 3208, FCs = 3244, FCa = 3252, FStart = 3260, FStop = 3296,
-        FShortWin = 3332, FShortCos = 3344, FloatConsts = 3416;
+        FShortWin = 3332, FShortCos = 3344,
+        FPow43 = 3416,   // q^(4/3) for q = 0..8206 (the dequantizer's power, exact from the host)
+        FloatConsts = 3416 + 8207;
 
     /// <summary>The int tables view: Huffman codes [0..8192) (32 x 256), lengths [8192..16384), linbits [16384..16416),
     /// max value [16416..16448), count1 codes [16448..16480), count1 lengths [16480..16512), long band bounds of the
@@ -83,7 +85,8 @@ public static class Mp3EncodeKernels
         IShort = 16535, IGroup = 16549, IntConsts = 16589;
 
     // ------------------------------------------------------------------ math through Exp2 / Log2 only
-    // Every backend maps Exp2 / Log2 to a native instruction; Log, Log10, Exp and Pow need ILGPU.Algorithms on CUDA.
+    // CUDA maps Exp2 / Log2 to native instructions; WebGPU / WebGL compute Log2 in software (SpawnDev.ILGPU, 1 ulp): keep
+    // logarithms out of per-value loops. Log, Log10, Exp and Pow need ILGPU.Algorithms on CUDA.
 
     private static float PowP(float a, float b) => a <= 0 ? 0 : XMath.Exp2(b * XMath.Log2(a));
     private static float Ln(float x) => XMath.Log2(x) * 0.6931472f;
@@ -583,11 +586,22 @@ public static class Mp3EncodeKernels
 
     // ------------------------------------------------------------------ quantization + bit counting
 
-    private static int Quant(float x, float stepInv)
+    // The quantizer: nint(|x| ^ (3/4) * k ^ (3/4) - 0.0946) with k = 2^(log2 k) the step (global gain, scalefactor, subblock
+    // gain: all powers of two). |x| ^ (3/4) is computed once per value (ThreeQuarterPowerKernel, xr34), k ^ (3/4) once per
+    // (gain, group), and the dequantizer's q ^ (4/3) comes from a table (FPow43): no logarithm per value. The loops below
+    // run per value for every gain and scalefactor tried; a logarithm there is one native instruction on CUDA but an
+    // accurate software log on WebGPU / WebGL (SpawnDev.ILGPU's 1-ulp _f32_log2), which made the WebGPU encode ~10x CUDA's.
+    private static int Quant34(float x34, float k34)
     {
-        float a = XMath.Abs(x) * stepInv;
-        float v = PowP(a, 0.75f) - 0.0946f;
+        float v = x34 * k34 - 0.0946f;
         return v <= 0 ? 0 : (int)(v + 0.5f);
+    }
+
+    /// <summary>One thread per value: xr34 = |xr| ^ (3/4) (after the mid / side pass, which rewrites xr).</summary>
+    public static void ThreeQuarterPowerKernel(Index1D index, ArrayView<float> xr, ArrayView<float> xr34, long first)
+    {
+        long i = first + index;
+        xr34[i] = PowP(XMath.Abs(xr[i]), 0.75f);
     }
 
     /// <summary>Bits of the pairs [from, to) (sample indices) with table t (0 = all zero).</summary>
@@ -789,36 +803,37 @@ public static class Mp3EncodeKernels
     /// times 2^(2 * subblock_gain) of the group's window in a short granule (the decoder's step is 2^((global_gain - 210
     /// - 8 subblock_gain) / 4) 2^(-multiplier * scalefactor)).
     /// </summary>
-    private static float Amp(ArrayView<int> side, long s, int bt, int q)
+    private static float AmpLog2(ArrayView<int> side, long s, int bt, int q)
     {
         float e = q < ScfCount(bt) ? (side[s + SScfScale] != 0 ? 1f : 0.5f) * side[s + SScf + q] : 0f;
         if (bt == 2) e += 2f * side[s + SSubGain + q % 3];
-        return XMath.Exp2(e);
+        return e;
     }
 
     /// <summary>Quantize the granule at gain g with the current scalefactors into ix.</summary>
-    private static void QuantizeAll(ArrayView<float> xr, ArrayView<int> ix, long at, ArrayView<int> side, long s, ArrayView<int> tables, int g)
+    private static void QuantizeAll(ArrayView<float> xr, ArrayView<float> xr34, ArrayView<int> ix, long at, ArrayView<int> side, long s,
+        ArrayView<int> tables, int g)
     {
         int bt = side[s + SBlockType];
-        float stepInv = XMath.Exp2(-(g - 210) / 4f);
+        float stepInvLog2 = -(g - 210) / 4f;
         for (int b = 0; b < Groups(bt); b++)
         {
-            float k = stepInv * Amp(side, s, bt, b);
+            float k34 = XMath.Exp2(0.75f * (stepInvLog2 + AmpLog2(side, s, bt, b)));
             int lo = GroupLo(tables, bt, b), hi = GroupLo(tables, bt, b + 1);
-            for (int i = lo; i < hi; i++) ix[at + i] = Quant(xr[at + i], k) * (xr[at + i] < 0 ? -1 : 1);
+            for (int i = lo; i < hi; i++) ix[at + i] = Quant34(xr34[at + i], k34) * (xr[at + i] < 0 ? -1 : 1);
         }
     }
 
     /// <summary>Inner loop: the smallest gain in [lo, 255] whose Huffman bits fit; -1 when none does.</summary>
-    private static int InnerLoop(ArrayView<float> xr, ArrayView<int> ix, long at, ArrayView<int> side, long s, ArrayView<int> tables,
-        int lo, int huffBudget)
+    private static int InnerLoop(ArrayView<float> xr, ArrayView<float> xr34, ArrayView<int> ix, long at, ArrayView<int> side, long s,
+        ArrayView<int> tables, int lo, int huffBudget)
     {
         int bt = side[s + SBlockType];
         int hi = 255, found = -1;
         while (lo <= hi)
         {
             int g = (lo + hi) >> 1;
-            QuantizeAll(xr, ix, at, side, s, tables, g);
+            QuantizeAll(xr, xr34, ix, at, side, s, tables, g);
             Regions(ix, at, tables, out int bv, out _, out _, out int c1Bits);
             int bits = BigValueBits(ix, at, tables, bv, bt, false, out _, out _, out _, out _, out _) + c1Bits;
             if (bits <= huffBudget && MaxAbs(ix, at, 0, 576) <= 8206) { found = g; hi = g - 1; }
@@ -900,8 +915,8 @@ public static class Mp3EncodeKernels
     /// amplified. The iteration with the fewest groups over (then the least noise above the masks) is kept; ix and the
     /// side info written.
     /// </summary>
-    public static void QuantizeKernel(Index1D i0, ArrayView<float> xr, ArrayView<int> ix, ArrayView<int> side, ArrayView<int> tables,
-        ArrayView<float> xmin, ArrayView<int> work, int lsf, int requantOnly, int first)
+    public static void QuantizeKernel(Index1D i0, ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, ArrayView<int> ix,
+        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, ArrayView<int> work, int lsf, int requantOnly, int first)
     {
         int index = first + i0;
         long at = (long)index * 576;
@@ -930,21 +945,21 @@ public static class Mp3EncodeKernels
         {
             int part2 = ScfBits(side, s, lsf, out _);
             if (part2 < 0) break;
-            int g = InnerLoop(xr, ix, at, side, s, tables, gMin, budget - part2);
+            int g = InnerLoop(xr, xr34, ix, at, side, s, tables, gMin, budget - part2);
             if (g < 0) break;
-            QuantizeAll(xr, ix, at, side, s, tables, g);
+            QuantizeAll(xr, xr34, ix, at, side, s, tables, g);
             // noise per group against its mask
-            float step = XMath.Exp2((g - 210) / 4f);
+            float stepLog2 = (g - 210) / 4f;
             int over = 0;
             float overDb = 0;
             for (int b = 0; b < groups; b++)
             {
-                float inv = step / Amp(side, s, bt, b);
+                float inv = XMath.Exp2(stepLog2 - AmpLog2(side, s, bt, b));   // step / amplification (powers of two)
                 int lo = GroupLo(tables, bt, b), hi = GroupLo(tables, bt, b + 1);
                 float noise = 0;
                 for (int i = lo; i < hi; i++)
                 {
-                    float q = PowP(XMath.Abs(ix[at + i]), 4f / 3f) * inv;
+                    float q = consts[FPow43 + XMath.Abs(ix[at + i])] * inv;
                     float d = XMath.Abs(xr[at + i]) - q;
                     noise += d * d;
                 }
@@ -991,13 +1006,13 @@ public static class Mp3EncodeKernels
             side[s + SScfScale] = 0;
             for (int b = 0; b < nScf; b++) side[s + SScf + b] = 0;
             p2 = 0; compress = 0;
-            bestGain = XMath.Max(InnerLoop(xr, ix, at, side, s, tables, gMin, budget), 0);
+            bestGain = XMath.Max(InnerLoop(xr, xr34, ix, at, side, s, tables, gMin, budget), 0);
         }
         int gain = bestGain;
         bool plainTried = false;
         while (true)
         {
-            QuantizeAll(xr, ix, at, side, s, tables, gain);
+            QuantizeAll(xr, xr34, ix, at, side, s, tables, gain);
             Regions(ix, at, tables, out int bv, out _, out int c1t, out int c1Bits);
             int bits = BigValueBits(ix, at, tables, bv, bt, true, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
             if (bits + p2 > budget && gain == 255)
@@ -1015,7 +1030,7 @@ public static class Mp3EncodeKernels
                 for (int w = 0; w < 3; w++) side[s + SSubGain + w] = 0;
                 p2 = 0;
                 compress = 0;
-                int plain = InnerLoop(xr, ix, at, side, s, tables, gMin, budget);
+                int plain = InnerLoop(xr, xr34, ix, at, side, s, tables, gMin, budget);
                 if (plain < 0)
                 {
                     ZeroGranule(ix, at, side, s);
@@ -1042,16 +1057,16 @@ public static class Mp3EncodeKernels
     // ------------------------------------------------------------------ variable bit rate
 
     /// <summary>Noise of a group at gain g with amplification amp; float.MaxValue when a value leaves the escape range.</summary>
-    private static float BandNoise(ArrayView<float> xr, long at, int lo, int hi, float stepInv, float amp)
+    private static float BandNoise(ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, long at, int lo, int hi, float kLog2)
     {
-        float k = stepInv * amp;
-        float back = 1f / k;   // dequantization: |ix|^(4/3) / (stepInv * amp)
+        float k34 = XMath.Exp2(0.75f * kLog2);
+        float back = XMath.Exp2(-kLog2);   // dequantization: |ix|^(4/3) / k
         float noise = 0;
         for (int i = lo; i < hi; i++)
         {
-            int q = Quant(xr[at + i], k);
+            int q = Quant34(xr34[at + i], k34);
             if (q > 8206) return float.MaxValue;
-            float d = XMath.Abs(xr[at + i]) - PowP(q, 4f / 3f) * back;
+            float d = XMath.Abs(xr[at + i]) - consts[FPow43 + q] * back;
             noise += d * d;
         }
         return noise;
@@ -1061,11 +1076,11 @@ public static class Mp3EncodeKernels
     /// At gain g: the smallest scalefactor of each group whose noise is within its mask (written to side), and whether
     /// every group found one.
     /// </summary>
-    private static bool FitScalefactors(ArrayView<float> xr, long at, ArrayView<int> side, long s, ArrayView<int> tables,
-        ArrayView<float> xmin, long xo, int g, bool commitBest)
+    private static bool FitScalefactors(ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, long at, ArrayView<int> side,
+        long s, ArrayView<int> tables, ArrayView<float> xmin, long xo, int g, bool commitBest)
     {
         int bt = side[s + SBlockType];
-        float stepInv = XMath.Exp2(-(g - 210) / 4f);
+        float stepInvLog2 = -(g - 210) / 4f;
         bool all = true;
         for (int b = 0; b < Groups(bt); b++)
         {
@@ -1075,7 +1090,7 @@ public static class Mp3EncodeKernels
             int chosen = -1;
             for (int sf = 0; sf <= max; sf++)
             {
-                if (BandNoise(xr, at, lo, hi, stepInv, XMath.Exp2(0.5f * sf + sub)) <= xmin[xo + b]) { chosen = sf; break; }
+                if (BandNoise(xr, xr34, consts, at, lo, hi, stepInvLog2 + 0.5f * sf + sub) <= xmin[xo + b]) { chosen = sf; break; }
             }
             if (chosen < 0) { all = false; chosen = max; }
             if (b < ScfCount(bt) && commitBest) side[s + SScf + b] = chosen;
@@ -1089,8 +1104,8 @@ public static class Mp3EncodeKernels
     /// split and tables. side[SRequant] = 1 when the granule needs more than 4095 bits (the layout re-quantizes it to a
     /// budget).
     /// </summary>
-    public static void VbrQuantizeKernel(Index1D i0, ArrayView<float> xr, ArrayView<int> ix, ArrayView<int> side, ArrayView<int> tables,
-        ArrayView<float> xmin, int lsf, int first)
+    public static void VbrQuantizeKernel(Index1D i0, ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, ArrayView<int> ix,
+        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, int lsf, int first)
     {
         int index = first + i0;
         long at = (long)index * 576;
@@ -1112,11 +1127,11 @@ public static class Mp3EncodeKernels
         while (lo <= hi)
         {
             int g = (lo + hi) >> 1;
-            if (FitScalefactors(xr, at, side, s, tables, xmin, xo, g, false)) { best = g; lo = g + 1; }
+            if (FitScalefactors(xr, xr34, consts, at, side, s, tables, xmin, xo, g, false)) { best = g; lo = g + 1; }
             else hi = g - 1;
         }
-        FitScalefactors(xr, at, side, s, tables, xmin, xo, best, true);
-        QuantizeAll(xr, ix, at, side, s, tables, best);
+        FitScalefactors(xr, xr34, consts, at, side, s, tables, xmin, xo, best, true);
+        QuantizeAll(xr, xr34, ix, at, side, s, tables, best);
         int p2 = ScfBits(side, s, lsf, out int compress);
         Regions(ix, at, tables, out int bv, out _, out int c1t, out int c1Bits);
         int bits = BigValueBits(ix, at, tables, bv, bt, true, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
@@ -1141,6 +1156,7 @@ public static class Mp3EncodeKernels
     {
         long offset = baseOffset;
         int units = granulesPerFrame * channels;
+        long requantFrames = 0;
         for (int f = 0; f < frames; f++)
         {
             frameOffsets[f] = offset;
@@ -1168,6 +1184,7 @@ public static class Mp3EncodeKernels
             frameInfo[f * 2 + 1] = 0;
             if (requant)
             {
+                requantFrames++;
                 int per = (int)XMath.Min(4095L, (size - 4 - sideBytes) * 8 / units);
                 for (int u = 0; u < units; u++)
                 {
@@ -1180,6 +1197,7 @@ public static class Mp3EncodeKernels
         }
         frameOffsets[frames] = offset;
         meta[VAudioBytes] = offset - baseOffset;
+        meta[VRequantFrames] = requantFrames;
     }
 
     // ------------------------------------------------------------------ bit writing

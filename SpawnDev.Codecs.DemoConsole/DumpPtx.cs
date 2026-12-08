@@ -17,6 +17,7 @@ namespace SpawnDev.Codecs.DemoConsole;
 ///
 /// Run: SpawnDev.Codecs.DemoConsole dump-ptx Namespace.Type MethodName out.ptx
 ///      SpawnDev.Codecs.DemoConsole dump-glsl Namespace.Type MethodName out.glsl
+///      SpawnDev.Codecs.DemoConsole dump-wgsl Namespace.Type MethodName out.wgsl   (WebGPU; counts the emulated 64-bit helper calls)
 /// </summary>
 internal static class DumpPtx
 {
@@ -24,12 +25,21 @@ internal static class DumpPtx
     {
         if (args.Length < 4)
         {
-            Console.WriteLine("usage: dump-ptx|dump-glsl <Namespace.Type> <MethodName> <out file>");
+            Console.WriteLine("usage: dump-ptx|dump-glsl|dump-wgsl <Namespace.Type> <MethodName> <out file>");
             return 2;
         }
         var type = typeof(BcnEncoderGpu).Assembly.GetType(args[1], throwOnError: true)!;
         var method = type.GetMethod(args[2], BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
             ?? throw new ArgumentException($"{args[1]}.{args[2]} not found");
+        if (args[0] == "dump-wgsl")
+        {
+            var gen = ShaderCompiler.Generate(method, CapabilityProfiles.WebGPUBaseline);
+            File.WriteAllText(args[3], gen.Source);
+            // WGSL has no 64-bit integers: SpawnDev.ILGPU emulates them (vec2<u32>) with helper functions named _i64_* / _u64_*
+            int i64 = Regex.Matches(gen.Source, @"\b_[iu]64_\w+\(").Count;
+            Console.WriteLine($"{args[1]}.{args[2]}: {gen.Source.Length} chars of WGSL, {i64} emulated 64-bit helper calls -> {args[3]}");
+            return 0;
+        }
         if (args[0] == "dump-glsl")
         {
             var gen = ShaderCompiler.Generate(method, CapabilityProfiles.WebGL2Baseline);

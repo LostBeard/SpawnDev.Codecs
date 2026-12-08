@@ -2,6 +2,25 @@
 
 ## 1.1.7 (unreleased)
 
+### MP3 encoder: first use in the browser 15 s -> 5 s (VBR); faster quantizer (2026-12-07, report from Lore)
+- Measured first (`Mp3EncoderGpu_Speech24kVbr0_LoadAndEncodeTimes`, RTX 4070): the encode itself was never slow on WebGPU
+  (3 s of 24 kHz speech at V0: 0.09 s, CUDA 0.08 s; 60 s: 0.35 s, CUDA 0.48 s). The first use was: 14.5 s of kernel
+  loads (shader compiles), 9.2 s of it the budgeted quantizer (QuantizeKernel, 620k characters of WGSL), which a VBR
+  encode needs only for frames over the highest bit rate. SpawnGen's 55 s Save Audio (RTX 2060) was that first use.
+- Kernels load by group, each when an encode first needs it (core, window switching, stereo, CBR, the budgeted quantizer,
+  VBR, the Info frame, int32 input); `WarmUpAsync` still loads all. A VBR encode loads the budgeted quantizer only when its
+  layout re-quantizes a frame (VbrLayoutKernel counts them). A cold first V0 encode on WebGPU: 15 s -> 5.1 s.
+- The quantizer computes |x|^(3/4) once per value (ThreeQuarterPowerKernel) instead of once per value per gain and
+  scalefactor tried, k^(3/4) once per (gain, group), and the dequantizer's q^(4/3) from a table: no logarithm in the
+  per-value loops (WebGPU / WebGL compute log2 in software, 1 ulp). 60 s V0: WebGPU 0.35 -> 0.29 s, CUDA 0.48 -> 0.45 s;
+  the same file sizes; the CUDA MP3 quality tests (FFmpeg decode, SNR floors) pass.
+- The managed `EncodeAsync` overloads upload the input in place (was a `ToArray()` copy of the whole input).
+- Still open: a CBR encode's first use compiles the budgeted quantizer (7.9 s in Chrome on an RTX 4070): its WGSL needs to
+  shrink (one 327k-character `main`, everything inlined).
+- Tests: the timing test above (cold first encode by kernel group, warm-up, 60 s), `Mp3EncoderGpu_VbrOverTheTopRate_RequantizedFramesDecode`
+  (noise bursts at V0: 34 of 44 frames re-quantized to 320 kbps, FFmpeg decodes it strictly, CUDA and WebGPU write the same bytes).
+- DemoConsole `dump-wgsl <Type> <Kernel> <out>`: one kernel's WGSL, with its count of emulated 64-bit helper calls.
+
 ### Lossy WebP: every libwebp method on the accelerator (2026-12-07, request from Lore: SpawnGen's Save Animated WEBP offers fastest / slowest)
 - `WebPLossyEncoderGpu` encodes libwebp methods 0..6 (was 3 and 4), byte-identical with libwebp 1.6.0 on every fixture (772:
   methods 0..6 x 10 qualities x the small sources, CUDA and Chrome WebGPU). Stills and animations (the animation encoder uses
