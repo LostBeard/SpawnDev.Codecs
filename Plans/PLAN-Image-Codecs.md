@@ -240,6 +240,12 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         ints); launch extents are the static worst case (from width, height, method, quality: host-known config) with
         guards and done flags. Best-of trials (crunch configs, LZ77 sub-configs, the cache / no-cache pair, ALPH filters)
         compare byte counts on the device (strict <, libwebp's order). The host reads back the final stream only.
+      - COMPOSITION PROVEN (2026-12-08, d919005 + 9ea42ff): Vp8lGpuEncodeHarness (DemoConsole test tool: libwebp's
+        VP8LEncodeStream / EncodeAlph control flow with every data step on the accelerator stages, the harness reading
+        the decisions back) gives 1039 of 1039 lossless .webp files, 105 of 105 ALPH and 911 of 911 ALPH-option payloads
+        byte-identical with libwebp 1.6.0 on the CPU accelerator (`vp8l-gpu-check encode-fixtures`, `encode-alph`,
+        `encode-alph options`), and 228 of 228 streams identical with the reference (`encode`). Next: the same gates on
+        CUDA / WebGPU, then the library's device-driven Vp8lEncoderGpu (job records) under those gates, then speed.
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
