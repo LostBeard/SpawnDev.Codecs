@@ -1411,7 +1411,7 @@ public static class Vp8lGpuCheck
     private static int Encode(Accelerator acc, string? filter, string? configFilter)
     {
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
-        using var h = new Vp8lEncoderGpu(acc, tables);
+        using var h = Vp8lEncoderGpu.CreateAsync(acc, tables).GetAwaiter().GetResult();
         var pics = RefsPictures();
         var rnd = new Random(1208);
         foreach (var (name, w, hh, argb) in pics.Where(p => p.Name.StartsWith("photo")).ToList())
@@ -1466,7 +1466,7 @@ public static class Vp8lGpuCheck
     {
         string dir = Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData", "WebPLosslessLibwebp");
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
-        using var h = new Vp8lEncoderGpu(acc, tables);
+        using var h = Vp8lEncoderGpu.CreateAsync(acc, tables).GetAwaiter().GetResult();
         var sources = new Dictionary<string, byte[]>();
         var perMethodTotal = new int[7];
         var perMethodOk = new int[7];
@@ -1518,7 +1518,7 @@ public static class Vp8lGpuCheck
     {
         string dir = Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData", options ? "WebPAlphOptionsLibwebp" : "WebPAlphLibwebp");
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
-        using var h = new Vp8lEncoderGpu(acc, tables);
+        using var h = Vp8lEncoderGpu.CreateAsync(acc, tables).GetAwaiter().GetResult();
         var planes = new Dictionary<string, byte[]>();
         int ok = 0, total = 0;
         var sw = System.Diagnostics.Stopwatch.StartNew();

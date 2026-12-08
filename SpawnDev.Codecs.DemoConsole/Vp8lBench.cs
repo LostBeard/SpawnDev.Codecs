@@ -42,7 +42,7 @@ public static class Vp8lBench
         using var dPlane = acc.Allocate1D(plane.AsSpan(0, pw * ph).ToArray());
 
         var sw = Stopwatch.StartNew();
-        using var enc = new Vp8lEncoderGpu(acc);
+        using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
         Console.WriteLine($"  Vp8lEncoderGpu: kernels loaded in {sw.Elapsed.TotalSeconds:F1} s");
         sw.Restart();
         using var cur = new WebPLosslessEncoderGpu(acc);
