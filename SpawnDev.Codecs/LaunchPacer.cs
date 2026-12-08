@@ -24,6 +24,9 @@ public sealed class LaunchPacer
     /// <summary>Tests only (measurements): replace <see cref="FlushEvery"/> / <see cref="WaitEvery"/> for every pacer.</summary>
     internal static int? FlushEveryOverride, WaitEveryOverride;
 
+    /// <summary>Tests only (measurements): launches reported to every pacer since the last reset.</summary>
+    internal static long TotalLaunches;
+
     private readonly Accelerator _accelerator;
     private readonly int _flushEvery, _waitEvery;
     private int _count;
@@ -49,6 +52,7 @@ public sealed class LaunchPacer
     public ValueTask LaunchedAsync()
     {
         _count++;
+        Interlocked.Increment(ref TotalLaunches);
         if (_count % (WaitEveryOverride ?? _waitEvery) == 0) return new ValueTask(_accelerator.SynchronizeAsync());
         if (_count % (FlushEveryOverride ?? _flushEvery) == 0) _accelerator.Flush();
         return default;

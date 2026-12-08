@@ -169,4 +169,46 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task WebPLossyEncoderGpu_WarmFrame_LaunchCost()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 512, h = 352;
+            var rgba = new byte[w * h * 4];
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    int i = (y * w + x) * 4;
+                    rgba[i] = (byte)(128 + 100 * Math.Sin(x / 17.0) * Math.Cos(y / 23.0));
+                    rgba[i + 1] = (byte)(128 + 80 * Math.Sin((x + y) / 31.0));
+                    rgba[i + 2] = (byte)(255 * x / w);
+                    rgba[i + 3] = 255;
+                }
+            using var enc = new WebPLossyEncoderGpu(acc);
+            var o = new WebPLossyEncodeOptions { Quality = 90, Method = 4 };
+            await enc.EncodeAsync(rgba, w, h, o);
+            var report = new List<string>();
+            foreach (var (f, wt) in new (int?, int?)[] { (null, null), (256, 1024), (1024, 1 << 20), (8, 32) })
+            {
+                LaunchPacer.FlushEveryOverride = f; LaunchPacer.WaitEveryOverride = wt;
+                try
+                {
+                    await enc.EncodeAsync(rgba, w, h, o);
+                    LaunchPacer.TotalLaunches = 0;
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    const int reps = 4;
+                    for (int k = 0; k < reps; k++) await enc.EncodeAsync(rgba, w, h, o);
+                    double per = sw.Elapsed.TotalSeconds / reps;
+                    long launches = LaunchPacer.TotalLaunches / reps;
+                    report.Add($"flush {(f?.ToString() ?? "64")} / wait {(wt?.ToString() ?? "256")}: {per * 1000:F1} ms, {launches} paced launches, {per * 1e6 / Math.Max(1, launches):F0} us each");
+                }
+                finally { LaunchPacer.FlushEveryOverride = null; LaunchPacer.WaitEveryOverride = null; }
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: lossy WebP m4 512x352 warm frame: " + string.Join("; ", report));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

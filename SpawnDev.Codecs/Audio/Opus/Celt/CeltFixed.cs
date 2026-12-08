@@ -70,24 +70,10 @@ internal static class CeltFixed
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static int EC_ILOG(uint x)
-    {
-        if (x == 0)
-        {
-            return 1;
-        }
-        x |= x >> 1;
-        x |= x >> 2;
-        x |= x >> 4;
-        x |= x >> 8;
-        x |= x >> 16;
-        uint num = x - ((x >> 1) & 0x55555555);
-        num = ((num >> 2) & 0x33333333) + (num & 0x33333333);
-        num = ((num >> 4) + num) & 0xF0F0F0F;
-        num += num >> 8;
-        num += num >> 16;
-        return (int)(num & 0x3F);
-    }
+    // The bit length of x (1 for 0, as libopus' EC_ILOG). Through LeadingZeroCount: one native instruction on every
+    // backend (WGSL countLeadingZeros, PTX clz, Wasm i32.clz, the GLSL emulation), where the smear + popcount form inlined
+    // ~45 WGSL lines at each of its 28 sites in the CELT bands stage (~8% of its shader; Data, 2026-12-07).
+    internal static int EC_ILOG(uint x) => x == 0 ? 1 : 32 - System.Numerics.BitOperations.LeadingZeroCount(x);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int EXTEND32(short x)
