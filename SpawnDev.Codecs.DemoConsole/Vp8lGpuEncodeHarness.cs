@@ -91,6 +91,13 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int> _prCopy;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int> _crossColor;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _nearLossless;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _widen;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _quantCount;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<double>, int, int> _quantize;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _quantRemap;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _filterToGreen;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _filterBins;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>> _filterPick;
 
     public Vp8lGpuEncodeHarness(Accelerator acc, long[] tables)
     {
@@ -160,6 +167,13 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _prCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lPredictorGpu.CopyKernel);
         _crossColor = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformKernel);
         _nearLossless = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
+        _widen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
+        _quantCount = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantCountKernel);
+        _quantize = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<double>, int, int>(Vp8lAlphaGpu.QuantizeKernel);
+        _quantRemap = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantRemapKernel);
+        _filterToGreen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lAlphaGpu.FilterToGreenKernel);
+        _filterBins = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lAlphaGpu.FilterBinsKernel);
+        _filterPick = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>>(Vp8lAlphaGpu.FilterPickKernel);
     }
 
     public void Dispose()
@@ -629,6 +643,82 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             picArgb.View.SubView(0, pix).CopyFromCPU(picture.Select(v => (int)v).ToArray());
             EncodeStreamCore(bw, picArgb, width, height, qualityF, method, nearLossless, exact);
             return BwBytes(bw);
+        }
+        finally
+        {
+            FreeArena();
+        }
+    }
+
+    /// <summary>
+    /// libwebp's ALPH payload (EncodeAlpha / ApplyFiltersAndEncode / EncodeAlphaInternal / EncodeLossless): alpha_quality
+    /// (below 100: QuantizeLevels), alpha_filtering (0 none, 1 fast, 2 best), alpha_compression (0 raw, 1 lossless), effort
+    /// level = config->method. Header byte + data.
+    /// </summary>
+    public byte[] EncodeAlph(byte[] plane, int width, int height, int effort, int alphaQuality, int alphaFiltering, int alphaCompression)
+    {
+        try
+        {
+            int n = width * height;
+            _bwWords = 8 * n + (1 << 16);
+            const int FilterNone = 0, FilterFast = 1, FilterBest = 2;
+            int filter = alphaFiltering == 0 ? FilterNone : alphaFiltering == 1 ? FilterFast : FilterBest;
+            if (alphaCompression == 0) filter = FilterNone;   // filtering makes no impact on the raw size
+            var bytes = _acc.Allocate1D(plane);
+            _arena.Add(bytes);
+            var p = Alloc(n);
+            _widen(n, bytes.View, p.View);
+            bool reduceLevels = alphaQuality < 100;
+            if (reduceLevels)
+            {
+                int levels = (alphaQuality <= 70) ? (2 + alphaQuality / 5) : (16 + (alphaQuality - 70) * 8);
+                var q = Alloc(Vp8lAlphaGpu.QuantInts);
+                var d = _acc.Allocate1D<double>(Vp8lAlphaGpu.QuantDoubles);
+                _arena.Add(d);
+                _quantCount(n, p.View, q.View);
+                _quantize(1, q.View, d.View, n, levels);
+                _quantRemap(n, p.View, q.View);
+            }
+            // GetFilterMap
+            int tryMap;
+            if (filter == FilterFast)
+            {
+                var bins = Alloc(Vp8lAlphaGpu.FilterBinsInts);
+                var mapOut = Alloc(1);
+                _filterBins(Vp8lAlphaGpu.FilterSampleRows(height) + height, p.View, bins.View, width, height);
+                _filterPick(1, bins.View, effort, mapOut.View);
+                tryMap = Read(mapOut, 0);
+            }
+            else tryMap = filter == FilterNone ? 1 : 15;
+            byte[]? best = null;
+            for (int f = 0; tryMap != 0; ++f, tryMap >>= 1)
+            {
+                if ((tryMap & 1) == 0) continue;
+                // EncodeAlphaInternal
+                var argb = AllocImage(n);
+                var filtered = Alloc(n);
+                _filterToGreen(n, p.View, argb.View, filtered.View, width, f);
+                int method = alphaCompression;
+                byte[]? output = null;
+                if (method != 0)
+                {
+                    float quality = (!reduceLevels && effort == 6) ? 100f : 8f * effort;
+                    var bw = NewBw();
+                    EncodeStreamCore(bw, argb, width, height, quality, effort, 100, true);
+                    output = BwBytes(bw);
+                    if (output.Length > n) method = 0;
+                }
+                if (method == 0)
+                {
+                    _acc.Synchronize();
+                    output = filtered.View.SubView(0, n).GetAsArray1D().Select(v => (byte)v).ToArray();
+                }
+                var trial = new byte[1 + output!.Length];
+                trial[0] = (byte)(method | (f << 2) | (reduceLevels ? 1 << 4 : 0));
+                output.CopyTo(trial, 1);
+                if (best == null || trial.Length < best.Length) best = trial;
+            }
+            return best!;
         }
         finally
         {

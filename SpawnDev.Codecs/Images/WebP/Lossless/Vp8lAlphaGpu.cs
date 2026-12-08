@@ -138,4 +138,74 @@ public static class Vp8lAlphaGpu
         argb[i] = r << 8;
         filtered[i] = r;
     }
+
+    // ------------------------------------------------------------------ GetFilterMap (alpha_filtering fast)
+
+    /// <summary>The filter-choice buffer: presence flags of the scaled differences per filter (4 x 16), of the values (256).</summary>
+    public const int FilterBinsInts = 4 * 16 + 256;
+    private const int BColors = 4 * 16;
+
+    /// <summary>The rows WebPEstimateBestFilter samples: j = 2, 4, ... while j &lt; height - 1.</summary>
+    public static int FilterSampleRows(int height) => height > 2 ? (height - 2) / 2 : 0;
+
+    /// <summary>
+    /// WebPEstimateBestFilter's flags (one thread a sampled row: every other pixel, the row's running mean) then GetNumColors'
+    /// presence flags (one thread a row): FilterSampleRows(height) + height threads; the buffer zeroed before. Every store
+    /// writes 1, so threads that meet on a flag agree.
+    /// </summary>
+    public static void FilterBinsKernel(Index1D index, ArrayView<int> plane, ArrayView<int> bins, int w, int h)
+    {
+        int sampleRows = FilterSampleRows(h);
+        if (index < sampleRows)
+        {
+            int p = (2 + 2 * index) * w;
+            int mean = plane[p];
+            for (int i = 2; i < w - 1; i += 2)
+            {
+                int v = plane[p + i];
+                int left = plane[p + i - 1], up = plane[p + i - w];
+                int grad = GradientPredictor(left, up, plane[p + i - w - 1]);
+                int d0 = v - mean, d1 = v - left, d2 = v - up, d3 = v - grad;
+                bins[0 * 16 + ((d0 < 0 ? -d0 : d0) >> 4)] = 1;
+                bins[1 * 16 + ((d1 < 0 ? -d1 : d1) >> 4)] = 1;
+                bins[2 * 16 + ((d2 < 0 ? -d2 : d2) >> 4)] = 1;
+                bins[3 * 16 + ((d3 < 0 ? -d3 : d3) >> 4)] = 1;
+                mean = (3 * mean + v + 2) >> 2;
+            }
+        }
+        else
+        {
+            int y = index - sampleRows;
+            for (int x = 0; x < w; x++) bins[BColors + plane[y * w + x]] = 1;
+        }
+    }
+
+    /// <summary>
+    /// GetFilterMap for alpha_filtering fast (one thread): at most 16 values -> none, else WebPEstimateBestFilter's lowest
+    /// score; filter none is tried too at effort &gt; 3 or above 192 values. out[0] = the filter map (bit f: try filter f).
+    /// </summary>
+    public static void FilterPickKernel(Index1D _, ArrayView<int> bins, int effortLevel, ArrayView<int> outv)
+    {
+        int colors = 0;
+        for (int c = 0; c < 256; c++) colors += bins[BColors + c];
+        int filter = 0;
+        if (colors > 16)
+        {
+            int bestScore = 0x7fffffff;
+            for (int f = 0; f < 4; f++)
+            {
+                int score = 0;
+                for (int i = 0; i < 16; i++)
+                    if (bins[f * 16 + i] > 0) score += i;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    filter = f;
+                }
+            }
+        }
+        int map = 1 << filter;
+        if (effortLevel > 3 || colors > 192) map |= 1;
+        outv[0] = map;
+    }
 }

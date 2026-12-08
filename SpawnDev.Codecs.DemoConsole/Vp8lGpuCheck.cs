@@ -37,6 +37,7 @@ public static class Vp8lGpuCheck
             "crosscolor" => CrossColor(acc),
             "nearlossless" => NearLosslessPre(acc),
             "alpha" => AlphaPre(acc),
+            "encode-alph" => EncodeAlphFixtures(acc, args.Length > 3 && args[3] == "options", args.Length > 4 && args[4] != "-" ? args[4] : null),
             "encode-fixtures" => EncodeFixtures(acc, args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? int.Parse(args[4]) : -1),
             "encode" => Encode(acc, args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? args[4] : null),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
@@ -1479,6 +1480,46 @@ public static class Vp8lGpuCheck
         }
         for (int m = 0; m < 7; m++) if (perMethodTotal[m] > 0) Console.WriteLine($"method {m}: {perMethodOk[m]} of {perMethodTotal[m]}");
         Console.WriteLine($"encode-fixtures: {ok} of {total} files byte-identical with libwebp 1.6.0 ({sw.Elapsed.TotalSeconds:F1} s)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>`encode-alph [options] [name filter|-]`: the harness's ALPH payloads against libwebp 1.6.0's (WebPAlphLibwebp,
+    /// or every alpha option: WebPAlphOptionsLibwebp).</summary>
+    private static int EncodeAlphFixtures(Accelerator acc, bool options, string? filter)
+    {
+        string dir = Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData", options ? "WebPAlphOptionsLibwebp" : "WebPAlphLibwebp");
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var h = new Vp8lGpuEncodeHarness(acc, tables);
+        var planes = new Dictionary<string, byte[]>();
+        int ok = 0, total = 0;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        foreach (var line in File.ReadAllLines(Path.Combine(dir, "manifest.tsv")))
+        {
+            if (line.Length == 0) continue;
+            var f = line.Split('\t');
+            string name = f[0];
+            int width = int.Parse(f[1]), height = int.Parse(f[2]), method = int.Parse(f[3]);
+            int alphaQ = options ? int.Parse(f[4]) : 100, alphaFilter = options ? int.Parse(f[5]) : 1, alphaMethod = options ? int.Parse(f[6]) : 1;
+            if (filter != null && !name.Contains(filter)) continue;
+            if (!planes.TryGetValue(name, out var plane)) planes[name] = plane = Gunzip(File.ReadAllBytes(Path.Combine(dir, name + ".alpha8.gz")));
+            string payloadName = options ? $"{name}_m{method}_q{alphaQ}_f{alphaFilter}_c{alphaMethod}" : $"{name}_m{method}";
+            byte[] expected = File.ReadAllBytes(Path.Combine(dir, payloadName + ".alph"));
+            total++;
+            string result;
+            try
+            {
+                var t0 = sw.Elapsed;
+                byte[] got = h.EncodeAlph(plane, width, height, method, alphaQ, alphaFilter, alphaMethod);
+                double ms = (sw.Elapsed - t0).TotalMilliseconds;
+                int diff = -1;
+                for (int i = 0; i < Math.Min(got.Length, expected.Length) && diff < 0; i++) if (got[i] != expected[i]) diff = i;
+                if (diff < 0 && got.Length != expected.Length) diff = Math.Min(got.Length, expected.Length);
+                if (diff < 0) { ok++; result = $"identical ({got.Length} bytes, {ms:F0} ms)"; }
+                else result = $"DIFF at byte {diff} (ours {got.Length} bytes, header 0x{got[0]:x2}; libwebp {expected.Length}, header 0x{expected[0]:x2})";
+            }
+            catch (Exception ex) { result = $"EXCEPTION {ex.GetType().Name}: {ex.Message}"; }
+            Console.WriteLine($"{payloadName}: {result}");
+        }
+        Console.WriteLine($"encode-alph{(options ? " options" : "")}: {ok} of {total} ALPH payloads byte-identical with libwebp 1.6.0 ({sw.Elapsed.TotalSeconds:F1} s)");
         return ok == total ? 0 : 1;
     }
 }
