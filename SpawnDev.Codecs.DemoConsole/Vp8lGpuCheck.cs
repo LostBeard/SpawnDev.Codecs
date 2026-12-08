@@ -44,6 +44,7 @@ public static class Vp8lGpuCheck
             "nearlossless" => NearLosslessPre(acc),
             "alpha" => AlphaPre(acc),
             "tables" => Tables(),
+            "intlog" => IntLog(acc, args.Length > 3 ? uint.Parse(args[3]) : 1u << 29),
             "api" => Api(acc),
             "encode-alph" => EncodeAlphFixtures(acc, args.Length > 3 && args[3] == "options", args.Length > 4 && args[4] != "-" ? args[4] : null),
             "encode-fixtures" => EncodeFixtures(acc, args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? int.Parse(args[4]) : -1),
@@ -511,6 +512,51 @@ public static class Vp8lGpuCheck
             $"{sorted.Count(f => f.Kind == 'l')} FastLog2Slow, deltas {string.Join(",", sorted.Select(f => f.Delta).Distinct().OrderBy(d => d))} -> {outFile}");
         return 0;
     }
+    /// <summary>
+    /// Vp8lIntLog (integer arithmetic) against the double formulas with Vp8lCrLog's correctly rounded log, for every v in
+    /// [65536, limit): (uint32)(C * log(v) + .5) and (uint64)(C * v * log(v) + .5) must be equal.
+    /// </summary>
+    private static int IntLog(Accelerator acc, uint limit)
+    {
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var dTables = acc.Allocate1D(tables);
+        using var dRes = acc.Allocate1D<int>(4);
+        var k = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, uint>(IntLogCheckKernel);
+        dRes.View.CopyFromCPU(new[] { 0, 0, int.MaxValue, int.MaxValue });
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        const uint chunk = 1u << 22;
+        for (uint lo = 65536; lo < limit; lo += chunk)
+        {
+            uint n = Math.Min(chunk, limit - lo);
+            k((int)n, dTables.View, dRes.View, lo);
+            acc.Synchronize();
+        }
+        var r = dRes.GetAsArray1D();
+        Console.WriteLine($"intlog [65536, {limit}): FastLog2 {r[0]} differ (first v {(r[2] == int.MaxValue ? "-" : r[2].ToString())}), " +
+            $"FastSLog2 {r[1]} differ (first v {(r[3] == int.MaxValue ? "-" : r[3].ToString())}) ({sw.Elapsed.TotalSeconds:F0} s)");
+        return r[0] == 0 && r[1] == 0 ? 0 : 1;
+    }
+
+    private static void IntLogCheckKernel(Index1D i, ArrayView<long> tables, ArrayView<int> res, uint start)
+    {
+        uint v = start + (uint)i.X;
+        double l = Vp8lCrLog.Log(v);
+        uint a = (uint)(Vp8lEntropyGpu.Log2ReciprocalFixedDouble * l + .5);
+        uint b = Vp8lIntLog.FastLog2(tables, Vp8lEntropyGpu.LnAt, v);
+        ulong c = (ulong)(Vp8lEntropyGpu.Log2ReciprocalFixedDouble * v * l + .5);
+        ulong d = Vp8lIntLog.FastSLog2(tables, Vp8lEntropyGpu.LnAt, v);
+        if (a != b)
+        {
+            Atomic.Add(ref res[0], 1);
+            Atomic.Min(ref res[2], (int)v);
+        }
+        if (c != d)
+        {
+            Atomic.Add(ref res[1], 1);
+            Atomic.Min(ref res[3], (int)v);
+        }
+    }
+
     /// <summary>The UCRT exception table (Images/WebP/Lossless/Data/ucrt_fastslog2_exceptions.txt, "s v delta" lines).</summary>
     private static List<(uint V, long Delta)> LoadCrtExceptions()
     {

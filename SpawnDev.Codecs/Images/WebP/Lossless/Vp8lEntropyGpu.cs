@@ -6,10 +6,10 @@
 // VP8LHistogramEstimateBits, VP8LHistogramStoreRefs), statement for statement as the CPU reference has them.
 //
 // The fixed-point log tables (kLog2Table, kSLog2Table, 256 entries each) and the Windows-CRT exceptions travel in one long
-// buffer (BuildTables): [0, 256) kLog2Table, [256, 512) kSLog2Table, then the exception count and the (v, delta) pairs in
-// v order. FastSLog2Slow for v >= 65536 is libwebp's double formula with Vp8lCrLog's correctly rounded log, then the
-// CRT's own integer where the table lists v (Plans/PLAN-Image-Codecs.md, "the entropy's doubles"). Doubles are IEEE on CUDA /
-// CPU; WebGPU / WebGL need F64EmulationMode.Ieee for the accelerator that runs these kernels.
+// buffer (BuildTables): [0, 256) kLog2Table, [256, 512) kSLog2Table, Vp8lIntLog's ln constants (LnAt), then the exception
+// count and the (v, delta) pairs in v order (ExceptionsAt). FastSLog2Slow / FastLog2Slow for v >= 65536 are libwebp's double
+// formulas with the correctly rounded log, computed in integer arithmetic (Vp8lIntLog: the same integers, no f64), then
+// the CRT's own integer where the table lists v (Plans/PLAN-Image-Codecs.md, "the entropy's doubles").
 //
 // A histogram is HistoInts ints (VP8LHistogram): literal (256 + 24 + cache codes, room for 1024), red, blue, alpha (256 each),
 // distance (40), then palette_code_bits, trivial_symbol[5], bit_cost (2 ints), costs[5] (2 ints each), is_used[5], bin_id.
@@ -43,20 +43,24 @@ internal static class Vp8lEntropyGpu
     /// <summary>The table buffer: kLog2Table, kSLog2Table, the exception count, then (v, delta) pairs sorted by v.</summary>
     public static long[] BuildTables(uint[] log2Table, ulong[] slog2Table, IReadOnlyList<(uint V, long Delta)> exceptions)
     {
-        var t = new long[2 * LogLookupIdxMax + 1 + 2 * exceptions.Count];
+        var t = new long[ExceptionsAt + 1 + 2 * exceptions.Count];
         for (int i = 0; i < LogLookupIdxMax; i++)
         {
             t[i] = log2Table[i];
             t[LogLookupIdxMax + i] = (long)slog2Table[i];
         }
-        t[2 * LogLookupIdxMax] = exceptions.Count;
+        for (int i = 0; i < Vp8lIntLog.LnTableLongs; i++) t[LnAt + i] = (long)Vp8lIntLog.LnTable[i];
+        t[ExceptionsAt] = exceptions.Count;
         for (int k = 0; k < exceptions.Count; k++)
         {
-            t[2 * LogLookupIdxMax + 1 + 2 * k] = exceptions[k].V;
-            t[2 * LogLookupIdxMax + 2 + 2 * k] = exceptions[k].Delta;
+            t[ExceptionsAt + 1 + 2 * k] = exceptions[k].V;
+            t[ExceptionsAt + 2 + 2 * k] = exceptions[k].Delta;
         }
         return t;
     }
+
+    /// <summary>The entropy tables' layout: log2, slog2 (LogLookupIdxMax each), Vp8lIntLog's ln constants, the CRT exceptions.</summary>
+    public const int LnAt = 2 * LogLookupIdxMax, ExceptionsAt = LnAt + Vp8lIntLog.LnTableLongs;
 
     // ------------------------------------------------------------------ logs
 
@@ -85,8 +89,9 @@ internal static class Vp8lEntropyGpu
             return log2;
         }
         // (uint32_t)(LOG_2_RECIPROCAL_FIXED_DOUBLE * log((double)v) + .5): the CRT's log never changes this integer
-        // in [65536, 2^29) (vp8l-gpu-check crlog-exceptions), so the correctly rounded one gives libwebp's value
-        return (uint)(Log2ReciprocalFixedDouble * Vp8lCrLog.Log(v) + .5);
+        // in [65536, 2^29) (vp8l-gpu-check crlog-exceptions), so the correctly rounded one gives libwebp's value; computed
+        // in integers (Vp8lIntLog: no f64 in the kernels, vp8l-gpu-check intlog)
+        return Vp8lIntLog.FastLog2(tables, LnAt, v);
     }
 
     /// <summary>VP8LFastLog2 of v below 256 (the table alone).</summary>
@@ -106,14 +111,16 @@ internal static class Vp8lEntropyGpu
             ulong correction = Log2ReciprocalFixed * (origV & (y - 1));
             return origV * ((ulong)tables[(int)v] + ((ulong)logCnt << Log2PrecisionBits)) + correction;
         }
-        ulong r = (ulong)(Log2ReciprocalFixedDouble * v * Vp8lCrLog.Log(v) + .5);
+        // (uint64_t)(LOG_2_RECIPROCAL_FIXED_DOUBLE * v * log((double)v) + .5) with the correctly rounded log, in integers
+        // (Vp8lIntLog), then the CRT's own log where it differs
+        ulong r = Vp8lIntLog.FastSLog2(tables, LnAt, v);
         return (ulong)((long)r + CrtException(tables, v));
     }
 
     /// <summary>The CRT's integer minus the correctly rounded one at v (0 unless the table lists v): a binary search.</summary>
     private static long CrtException(ArrayView<long> tables, uint v)
     {
-        int b = 2 * LogLookupIdxMax;
+        int b = ExceptionsAt;
         int lo = 0, hi = (int)tables[b] - 1;
         while (lo <= hi)
         {
