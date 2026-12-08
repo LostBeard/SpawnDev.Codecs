@@ -71,6 +71,11 @@ if (args.Length > 0 && args[0] == "lossless-ref-check")
     return LosslessRefCheck.Run(args);
 
 // `vp8l-gpu-check <stage> [cpu|cuda]`: the libwebp-faithful VP8L encoder's accelerator stages against the CPU reference
+if (args.Length > 0 && args[0] == "vp8l-bench")
+{
+    SpawnDev.Codecs.Images.WebP.Lossless.Vp8lEncoderGpu.Timing = Environment.GetEnvironmentVariable("VP8L_TIMING") == "1";
+    return await SpawnDev.Codecs.DemoConsole.Vp8lBench.Run(args);
+}
 if (args.Length > 0 && args[0] == "vp8l-gpu-check")
     return SpawnDev.Codecs.DemoConsole.Vp8lGpuCheck.Run(args);
 
