@@ -143,8 +143,10 @@ public static class Vp8lPaletteGpu
     /// PaletteSort for the sorting method (one thread). ModifiedZeng needs the co-occurrence matrix (CoOccurrenceKernel, after
     /// IdxMapFromSortedKernel) in cooc and 3 x 256 ints of scratch.
     /// </summary>
-    public static void PaletteSortKernel(Index1D _, int method, ArrayView<int> pal, ArrayView<int> cooc, ArrayView<int> scratch)
+    public static void PaletteSortKernel(Index1D _, int method, ArrayView<int> pal, ArrayView<int> cooc, ArrayView<int> scratch,
+        ArrayView<int> gate, int gateAt)
     {
+        if (gate[gateAt] == 0) return;   // the crunch config does not use this step
         int numColors = pal[PCount];
         if (method == SortedDefault)
         {
@@ -308,8 +310,9 @@ public static class Vp8lPaletteGpu
     }
 
     /// <summary>The index map (PrepareMapToPalette): pal[PIdxMap + position in palette_sorted] = position in palette (one thread an entry).</summary>
-    public static void IdxMapKernel(Index1D i, ArrayView<int> pal)
+    public static void IdxMapKernel(Index1D i, ArrayView<int> pal, ArrayView<int> gate, int gateAt)
     {
+        if (gate[gateAt] == 0) return;   // the crunch config does not use this step
         int numColors = pal[PCount];
         if (i >= numColors) return;
         pal[PIdxMap + SearchColor(pal, (uint)pal[PPalette + i], numColors)] = i;
@@ -319,8 +322,9 @@ public static class Vp8lPaletteGpu
     /// The identity index map over palette_sorted (CoOccurrenceBuild runs on palette_in = palette_sorted: its
     /// PrepareMapToPalette maps sorted onto itself). One thread an entry.
     /// </summary>
-    public static void IdxMapSortedKernel(Index1D i, ArrayView<int> pal)
+    public static void IdxMapSortedKernel(Index1D i, ArrayView<int> pal, ArrayView<int> gate, int gateAt)
     {
+        if (gate[gateAt] == 0) return;   // the crunch config does not use this step
         if (i < pal[PCount]) pal[PIdxMap + i] = i;
     }
 
@@ -328,8 +332,10 @@ public static class Vp8lPaletteGpu
     /// CoOccurrenceBuild's counts, one thread a pixel (counting is order-free: atomics): the pixel's index against its left
     /// and top neighbours' (the index map must be IdxMapSortedKernel's). cooc: num_colors^2 ints, zeroed before.
     /// </summary>
-    public static void CoOccurrenceKernel(Index1D p, ArrayView<int> argb, int width, int height, ArrayView<int> pal, ArrayView<int> cooc)
+    public static void CoOccurrenceKernel(Index1D p, ArrayView<int> argb, int width, int height, ArrayView<int> pal, ArrayView<int> cooc,
+        ArrayView<int> gate, int gateAt)
     {
+        if (gate[gateAt] == 0) return;   // the crunch config does not use this step
         int numColors = pal[PCount];
         int y = p / width, x = p - y * width;
         int idx = pal[PIdxMap + SearchColor(pal, (uint)argb[p], numColors)];
@@ -361,8 +367,10 @@ public static class Vp8lPaletteGpu
     /// ApplyPalette + VP8LBundleColorMap: output pixel o (of width SubSampleSize(width, xbits) per row) bundles 1 &lt;&lt; xbits
     /// palette indices (one thread an output pixel; the index map must be IdxMapKernel's).
     /// </summary>
-    public static void ApplyPaletteKernel(Index1D o, ArrayView<int> argb, int width, int height, ArrayView<int> pal, ArrayView<int> dst)
+    public static void ApplyPaletteKernel(Index1D o, ArrayView<int> argb, int width, int height, ArrayView<int> pal, ArrayView<int> dst,
+        ArrayView<int> gate, int gateAt)
     {
+        if (gate[gateAt] == 0) return;   // the crunch config does not use this step
         // the bundling bits from the palette size (launch width x height threads: the packed image is at most that)
         int numColors = pal[PCount];
         int xbits = XBits(numColors);
@@ -393,8 +401,14 @@ public static class Vp8lPaletteGpu
     /// EncodePalette's image (one thread): the palette as deltas (tmp_palette[i] = palette[i] - palette[i - 1]) without a
     /// trailing 0 above 17 colors; the encoded length into outLen[0]. dst: the 1-row image.
     /// </summary>
-    public static void PaletteDeltasKernel(Index1D _, ArrayView<int> pal, ArrayView<int> dst, ArrayView<int> outLen)
+    public static void PaletteDeltasKernel(Index1D _, ArrayView<int> pal, ArrayView<int> dst, ArrayView<int> outLen, ArrayView<int> gate,
+        int gateAt)
     {
+        if (gate[gateAt] == 0)
+        {
+            outLen[0] = 0;   // no palette in this crunch config: its sub-image is empty
+            return;
+        }
         int paletteSize = pal[PCount];
         int encoded = (pal[PPalette + paletteSize - 1] == 0 && paletteSize > 17) ? paletteSize - 1 : paletteSize;
         for (int i = encoded - 1; i >= 1; --i) dst[i] = (int)SubPixels((uint)pal[PPalette + i], (uint)pal[PPalette + i - 1]);

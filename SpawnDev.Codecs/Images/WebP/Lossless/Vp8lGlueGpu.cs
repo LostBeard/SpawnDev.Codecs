@@ -199,6 +199,16 @@ public static class Vp8lGlueGpu
         info[InfoCount] = job[Vp8lJob.W] * job[Vp8lJob.H] > 0 ? 1 : 0;
     }
 
+    /// <summary>VP8LPutBits of src[at] + add when the job is not empty (one thread).</summary>
+    public static void PutBitsFromGatedKernel(Index1D _, ArrayView<int> words, ArrayView<int> state, ArrayView<int> job, ArrayView<int> src,
+        int at, int add, int nBits)
+    {
+        if (job[Vp8lJob.W] * job[Vp8lJob.H] == 0) return;
+        int pos = state[Vp8lStoreGpu.SBitPos];
+        Vp8lStoreGpu.PutBits(words, ref pos, (uint)(src[at] + add), nBits);
+        state[Vp8lStoreGpu.SBitPos] = pos;
+    }
+
     /// <summary>StoreImageToBitMask's walk from the start (the bit cursor kept), one thread.</summary>
     public static void StoreImageStartKernel(Index1D _, ArrayView<int> state)
     {

@@ -307,6 +307,9 @@ public static class Vp8lGpuCheck
 
     private static int[] ToInts(uint[] a) => a.Select(v => (int)v).ToArray();
 
+    /// <summary>An always-on gate for the crunch-config-gated kernels.</summary>
+    private static MemoryBuffer1D<int, Stride1D.Dense> On(Accelerator acc) => acc.Allocate1D(new[] { 1 });
+
     /// <summary>A job record (Vp8lJob) on the device for a w x h image.</summary>
     private static MemoryBuffer1D<int, Stride1D.Dense> Job(Accelerator acc, int w, int h, int cacheBits = 0, int histoBits = 0, int bits = 0,
         int minBits = 0, int maxQuant = 1, int flags = 0)
@@ -956,11 +959,12 @@ public static class Vp8lGpuCheck
         var sortPal = palType.GetMethod("PaletteSort", bf)!;
         var applyPal = encType.GetMethod("ApplyPalette", bf)!;
         var colorK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteKernel);
-        var sortK = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.PaletteSortKernel);
-        var idxK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapKernel);
-        var idxSK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapSortedKernel);
-        var coocK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.CoOccurrenceKernel);
-        var applyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ApplyPaletteKernel);
+        var sortK = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.PaletteSortKernel);
+        using var dOn = On(acc);
+        var idxK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.IdxMapKernel);
+        var idxSK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.IdxMapSortedKernel);
+        var coocK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.CoOccurrenceKernel);
+        var applyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.ApplyPaletteKernel);
         int ok = 0, total = 0;
         var pics = RefsPictures();
         // ALPH-like planes (green only: 0xff000000 | a << 8) and a few more palettes
@@ -1012,15 +1016,15 @@ public static class Vp8lGpuCheck
                 dCooc.MemSetToZero();
                 if (method == Vp8lPaletteGpu.ModifiedZeng)
                 {
-                    idxSK(256, dPal.View);
-                    coocK(pix, dArgb.View, w, h, dPal.View, dCooc.View);
+                    idxSK(256, dPal.View, dOn.View, 0);
+                    coocK(pix, dArgb.View, w, h, dPal.View, dCooc.View, dOn.View, 0);
                 }
-                sortK(1, method, dPal.View, dCooc.View, dSc.View);
-                idxK(256, dPal.View);
+                sortK(1, method, dPal.View, dCooc.View, dSc.View, dOn.View, 0);
+                idxK(256, dPal.View, dOn.View, 0);
                 int xbits = Vp8lPaletteGpu.XBits(n);
                 int dw = Vp8lStoreGpu.SubSampleSize(w, xbits);
                 using var dDst = acc.Allocate1D<int>(dw * h);
-                applyK(w * h, dArgb.View, w, h, dPal.View, dDst.View);
+                applyK(w * h, dArgb.View, w, h, dPal.View, dDst.View, dOn.View, 0);
                 acc.Synchronize();
                 gp = dPal.GetAsArray1D();
                 string? d2 = null;
@@ -1049,7 +1053,8 @@ public static class Vp8lGpuCheck
         using var dTables = acc.Allocate1D(tables);
         var histoK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.HistoKernel);
         var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
-        var sgK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lAnalyzeGpu.SubtractGreenKernel);
+        var sgK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lAnalyzeGpu.SubtractGreenKernel);
+        using var dOnSg = On(acc);
         var osK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
         int ok = 0, total = 0;
         foreach (var (name, w, h, argb) in RefsPictures())
@@ -1082,7 +1087,7 @@ public static class Vp8lGpuCheck
             Vp8lDsp.SubtractGreenFromBlueAndRed(sg, sg.Length);
             using (var dS = acc.Allocate1D(ToInts(argb)))
             {
-                sgK(argb.Length, dS.View);
+                sgK(argb.Length, dS.View, dOnSg.View, 0);
                 acc.Synchronize();
                 var got = dS.GetAsArray1D();
                 bool same = true;
@@ -1284,7 +1289,8 @@ public static class Vp8lGpuCheck
     /// <summary>VP8ApplyNearLossless against the reference's (every near_lossless quality below 100).</summary>
     private static int NearLosslessPre(Accelerator acc)
     {
-        var passK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
+        var passK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, ArrayView<int>, int>(Vp8lNearLosslessGpu.PassKernel);
+        using var dOnNl = On(acc);
         var pics = RefsPictures();
         // smooth gradients with noise (IsSmooth both ways at every limit), a tall narrow and a 2-row picture
         var rnd = new Random(1208);
@@ -1312,7 +1318,7 @@ public static class Vp8lGpuCheck
                 var src = dA; var dst = dB;
                 for (int bits = limitBits; bits >= 1; bits--)
                 {
-                    passK(w * h, src.View, dst.View, w, h, bits);
+                    passK(w * h, src.View, dst.View, w, h, bits, dOnNl.View, 0);
                     (src, dst) = (dst, src);
                 }
                 acc.Synchronize();

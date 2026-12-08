@@ -59,6 +59,13 @@ public static class Vp8lBoxGpu
     public static void WindowKernel(Index1D _, ArrayView<int> job, ArrayView<int> win)
     {
         int xsize = job[Vp8lJob.W];
+        if (xsize == 0)
+        {
+            // a 0-sized job (the box sub-config is off): no window (the plane codes divide by the width)
+            win[WSize] = 0;
+            win[WNewSize] = 0;
+            return;
+        }
         for (int k = 0; k < WindowOffsetsSizeMax; k++) win[WOff + k] = 0;
         // the closest neighbours (plane codes 1..32 are offsets up to 6 rows / columns away)
         for (int y = 0; y <= 6; ++y)

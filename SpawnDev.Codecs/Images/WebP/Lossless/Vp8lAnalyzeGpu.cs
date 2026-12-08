@@ -147,8 +147,9 @@ public static class Vp8lAnalyzeGpu
         Vp8lEntropyGpu.BitsEntropy(tables, histo, k * NumBuckets, NumBuckets);
 
     /// <summary>VP8LSubtractGreenFromBlueAndRed_C, one thread a pixel.</summary>
-    public static void SubtractGreenKernel(Index1D i, ArrayView<int> argb)
+    public static void SubtractGreenKernel(Index1D i, ArrayView<int> argb, ArrayView<int> gate, int gateAt)
     {
+        if (gate[gateAt] == 0) return;   // the crunch config does not use this step
         uint argbV = (uint)argb[i];
         uint green = (argbV >> 8) & 0xff;
         uint r = ((argbV >> 16) - green) & 0xff, b = (argbV - green) & 0xff;

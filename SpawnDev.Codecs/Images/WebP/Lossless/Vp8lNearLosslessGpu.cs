@@ -44,8 +44,10 @@ public static class Vp8lNearLosslessGpu
     /// under 3 rows, which libwebp leaves alone) copied, an inner pixel kept when its four neighbours are near, else
     /// quantized to the closest multiple of 1 &lt;&lt; limitBits.
     /// </summary>
-    public static void PassKernel(Index1D i, ArrayView<int> src, ArrayView<int> dst, int xsize, int ysize, int limitBits)
+    public static void PassKernel(Index1D i, ArrayView<int> src, ArrayView<int> dst, int xsize, int ysize, int limitBits,
+        ArrayView<int> gate, int gateAt)
     {
+        if (gate[gateAt] == 0) return;   // the crunch config does not use this step
         int y = i / xsize, x = i - y * xsize;
         uint p = (uint)src[i];
         bool keep = (xsize < MinDimForNearLossless && ysize < MinDimForNearLossless) || ysize < 3 ||
