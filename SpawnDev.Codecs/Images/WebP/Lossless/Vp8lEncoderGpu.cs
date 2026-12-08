@@ -161,6 +161,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _lengthJob;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, int, ArrayView<int>> _importRgba;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>> _riff;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>> _writerBytes;
     private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _analysisPlan;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>, ArrayView<int>,
         ArrayView<int>> _slotPlan;
@@ -277,6 +278,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _lengthJob = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.LengthJobKernel);
         _importRgba = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, int, ArrayView<int>>(Vp8lContainerGpu.ImportRgbaKernel);
         _riff = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.RiffKernel);
+        _writerBytes = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.WriterBytesKernel);
         _analysisPlan = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.AnalysisPlanKernel);
         _slotPlan = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>,
             ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.SlotPlanKernel);
@@ -866,15 +868,47 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         try
         {
+            var bytes = _acc.Allocate1D(plane);
+            _arena.Add(bytes);
+            return BwBytes(EncodeAlphCore(bytes.View, width, height, effort, alphaQuality, alphaFiltering, alphaCompression));
+        }
+        finally
+        {
+            FreeArena();
+        }
+    }
+
+    /// <summary>
+    /// libwebp's ALPH payload from an alpha plane on the device into output (its capacity at least 1 + width x height);
+    /// returns the payload's length, the one value read back.
+    /// </summary>
+    public int EncodeAlph(ArrayView<byte> plane, int width, int height, int effort, int alphaQuality, int alphaFiltering, int alphaCompression,
+        ArrayView<byte> output)
+    {
+        try
+        {
+            var bw = EncodeAlphCore(plane, width, height, effort, alphaQuality, alphaFiltering, alphaCompression);
+            var outLen = Alloc(1);
+            _writerBytes((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, outLen.View);
+            return Read(outLen, 0);
+        }
+        finally
+        {
+            FreeArena();
+        }
+    }
+
+    /// <summary>EncodeAlpha / ApplyFiltersAndEncode on a device plane: the best trial's writer (the payload).</summary>
+    private Bw EncodeAlphCore(ArrayView<byte> plane, int width, int height, int effort, int alphaQuality, int alphaFiltering, int alphaCompression)
+    {
+        {
             int n = width * height;
             _bwWords = 8 * n + (1 << 16);
             const int FilterNone = 0, FilterFast = 1, FilterBest = 2;
             int filter = alphaFiltering == 0 ? FilterNone : alphaFiltering == 1 ? FilterFast : FilterBest;
             if (alphaCompression == 0) filter = FilterNone;   // filtering makes no impact on the raw size
-            var bytes = _acc.Allocate1D(plane);
-            _arena.Add(bytes);
             var p = Alloc(n);
-            _widen(n, bytes.View, p.View);
+            _widen(n, plane, p.View);
             bool reduceLevels = alphaQuality < 100;
             if (reduceLevels) Stage("quantize levels", () =>
             {
@@ -924,11 +958,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 _bestDecideGated(1, bw.State.View, best.View, map.View, 0, mask);
                 BwCopyDev(bw, bestBw, best, Vp8lGlueGpu.BestFlag);
             }
-            return BwBytes(bestBw);
-        }
-        finally
-        {
-            FreeArena();
+            return bestBw;
         }
     }
 

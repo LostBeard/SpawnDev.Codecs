@@ -65,4 +65,18 @@ public static class Vp8lContainerGpu
             output[at] = (byte)v;
         }
     }
+
+    /// <summary>A writer's bytes into output (one thread a 4-byte word); outLen[0] = their count. Launch over the output's words.</summary>
+    public static void WriterBytesKernel(Index1D k, ArrayView<int> words, ArrayView<int> state, [ExclusiveWordWrites] ArrayView<byte> output,
+        ArrayView<int> outLen)
+    {
+        int total = (state[Vp8lStoreGpu.SBitPos] + 7) >> 3;
+        if (k == 0) outLen[0] = total;
+        for (int j = 0; j < 4; j++)
+        {
+            int at = 4 * k + j;
+            bool inside = (at < total) & (at < output.IntLength);
+            if (inside) output[at] = (byte)((words[at >> 2] >> (8 * (at & 3))) & 0xff);
+        }
+    }
 }

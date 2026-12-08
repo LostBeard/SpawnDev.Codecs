@@ -1538,7 +1538,11 @@ public static class Vp8lGpuCheck
             try
             {
                 var t0 = sw.Elapsed;
-                byte[] got = h.EncodeAlph(plane, width, height, method, alphaQ, alphaFilter, alphaMethod);
+                // the library's device path: the plane on the device, the payload copied into a device buffer, its length read back
+                using var dPlane = acc.Allocate1D(plane.AsSpan(0, width * height).ToArray());
+                using var dOut = acc.Allocate1D<byte>(width * height + 64);
+                int len = h.EncodeAlph(dPlane.View, width, height, method, alphaQ, alphaFilter, alphaMethod, dOut.View);
+                byte[] got = dOut.View.SubView(0, len).GetAsArray1D();
                 double ms = (sw.Elapsed - t0).TotalMilliseconds;
                 int diff = -1;
                 for (int i = 0; i < Math.Min(got.Length, expected.Length) && diff < 0; i++) if (got[i] != expected[i]) diff = i;
