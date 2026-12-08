@@ -69,3 +69,4 @@ SpawnDev.Codecs.Demo.Shared/TestData/Vp8Lossy/*.yuv -text
 # fixture payloads: exact bytes (an ALPH payload without a NUL byte would pass as text)
 *.alph binary
 *.alpha8 binary
+*.bin binary

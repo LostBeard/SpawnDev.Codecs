@@ -37,6 +37,7 @@ public static class Vp8lGpuCheck
             "crosscolor" => CrossColor(acc),
             "nearlossless" => NearLosslessPre(acc),
             "alpha" => AlphaPre(acc),
+            "tables" => Tables(),
             "encode-alph" => EncodeAlphFixtures(acc, args.Length > 3 && args[3] == "options", args.Length > 4 && args[4] != "-" ? args[4] : null),
             "encode-fixtures" => EncodeFixtures(acc, args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? int.Parse(args[4]) : -1),
             "encode" => Encode(acc, args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? args[4] : null),
@@ -1557,5 +1558,16 @@ public static class Vp8lGpuCheck
         Vp8lGpuEncodeHarness.PrintProfile();
         Console.WriteLine($"encode-alph{(options ? " options" : "")}: {ok} of {total} ALPH payloads byte-identical with libwebp 1.6.0 ({sw.Elapsed.TotalSeconds:F1} s)");
         return ok == total ? 0 : 1;
+    }
+    /// <summary>`tables`: the library's embedded entropy table (Vp8lTables) against the one the checks build from the
+    /// reference's log tables and the text exception table.</summary>
+    private static int Tables()
+    {
+        var expected = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        var got = Vp8lTables.EntropyTables;
+        string? diff = got.Length != expected.Length ? $"{got.Length} entries vs {expected.Length}" : null;
+        for (int i = 0; i < got.Length && diff == null; i++) if (got[i] != expected[i]) diff = $"entry {i}: {got[i]} vs {expected[i]}";
+        Console.WriteLine(diff == null ? $"tables: identical ({got.Length} entries, {Vp8lTables.LoadExceptions().Count} CRT exceptions)" : $"tables: {diff}");
+        return diff == null ? 0 : 1;
     }
 }
