@@ -302,6 +302,14 @@ public static class Vp8lGpuCheck
 
     private static int[] ToInts(uint[] a) => a.Select(v => (int)v).ToArray();
 
+    /// <summary>A job record (Vp8lJob) on the device for a w x h image.</summary>
+    private static MemoryBuffer1D<int, Stride1D.Dense> Job(Accelerator acc, int w, int h, int cacheBits = 0, int histoBits = 0, int bits = 0)
+    {
+        var j = new int[Vp8lJob.Ints];
+        j[Vp8lJob.W] = w; j[Vp8lJob.H] = h; j[Vp8lJob.CacheBits] = cacheBits; j[Vp8lJob.HistoBits] = histoBits; j[Vp8lJob.Bits] = bits;
+        return acc.Allocate1D(j);
+    }
+
     /// <summary>A reference list in the accelerator's form: the count, then 3 ints a reference.</summary>
     private static int[] ToRefInts(Vp8lBackwardRefs refs)
     {
@@ -323,12 +331,12 @@ public static class Vp8lGpuCheck
         var rle = refsType.GetMethod("BackwardReferencesRle", bf)!;
         var loc2d = refsType.GetMethod("BackwardReferences2DLocality", bf)!;
         var hashInit = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lBackwardRefsGpu.HashInitKernel);
-        var chainK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel);
-        var searchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
-        var extendK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel);
-        var lz77K = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
-        var rleK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel);
-        var locK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Locality2DKernel);
+        var chainK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel);
+        var searchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
+        var extendK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel);
+        var lz77K = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
+        var rleK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel);
+        var locK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBackwardRefsGpu.Locality2DKernel);
         int ok = 0, total = 0;
         using var dHash = acc.Allocate1D<int>(Vp8lBackwardRefsGpu.HashSize);
         using var dState = acc.Allocate1D<int>(Vp8lBackwardRefsGpu.StateInts);
@@ -336,6 +344,7 @@ public static class Vp8lGpuCheck
         {
             int size = w * h;
             using var dArgb = acc.Allocate1D(ToInts(argb).Concat(new int[8]).ToArray());
+            using var dJob = Job(acc, w, h);
             using var dChain = acc.Allocate1D<int>(size + 1);
             using var dFound = acc.Allocate1D<int>(size + 1);
             using var dOl = acc.Allocate1D<int>(size + 1);
@@ -359,11 +368,10 @@ public static class Vp8lGpuCheck
                     {
                         hashInit(Vp8lBackwardRefsGpu.HashSize, dHash.View);
                         dState.CopyFromCPU(new[] { 0, argb[0] == argb[1] ? 1 : 0, 0, 0 });
-                        for (int k = 0; k <= size / 500 + 1; k++) chainK(1, dArgb.View, size, dChain.View, dHash.View, dState.View, 500);
-                        searchK(size - 2, dArgb.View, size, w, dChain.View, dFound.View,
-                            Vp8lBackwardRefsGpu.MaxItersForQuality(quality), Vp8lBackwardRefsGpu.WindowSizeForHashChain(quality, w), lowEffort ? 1 : 0);
-                        dState.CopyFromCPU(new[] { size - 2, 0, 0, 0 });
-                        for (int k = 0; k <= size / 700 + 1; k++) extendK(1, dArgb.View, size, dFound.View, dOl.View, dState.View, 700);
+                        for (int k = 0; k <= size / 500 + 1; k++) chainK(1, dArgb.View, dJob.View, dChain.View, dHash.View, dState.View, 500);
+                        searchK(size - 2, dArgb.View, dJob.View, dChain.View, dFound.View, quality, lowEffort ? 1 : 0);
+                        dState.CopyFromCPU(new[] { -1, 0, 0, 0 });
+                        for (int k = 0; k <= size / 700 + 1; k++) extendK(1, dArgb.View, dJob.View, dFound.View, dOl.View, dState.View, 700);
                         acc.Synchronize();
                         ol = dOl.GetAsArray1D().Take(size).ToArray();
                     }
@@ -373,17 +381,17 @@ public static class Vp8lGpuCheck
                     if (diff == null)
                     {
                         dState.CopyFromCPU(new[] { 0, 0, 0, -1 });
-                        for (int k = 0; k <= size / 300 + 1; k++) lz77K(1, dArgb.View, size, dOl.View, dRefs.View, dState.View, 300);
+                        for (int k = 0; k <= size / 300 + 1; k++) lz77K(1, dArgb.View, dJob.View, dOl.View, dRefs.View, dState.View, 300);
                         acc.Synchronize();
                         int n = dState.GetAsArray1D()[Vp8lBackwardRefsGpu.SCount];
-                        locK(Math.Max(1, n), dRefs.View, w);
+                        locK(Math.Max(1, n), dRefs.View, dJob.View);
                         acc.Synchronize();
                         diff = CompareRefs("lz77", dRefs.GetAsArray1D(), n, refLz);
                     }
                     if (diff == null && quality == 0 && !lowEffort)
                     {
                         dState.CopyFromCPU(new[] { 0, 0, 0, 0 });
-                        for (int k = 0; k <= size / 300 + 1; k++) rleK(1, dArgb.View, w, size, dRefs.View, dState.View, 300);
+                        for (int k = 0; k <= size / 300 + 1; k++) rleK(1, dArgb.View, dJob.View, dRefs.View, dState.View, 300);
                         acc.Synchronize();
                         int n = dState.GetAsArray1D()[Vp8lBackwardRefsGpu.SCount];
                         diff = CompareRefs("rle", dRefs.GetAsArray1D(), n, refRle);
@@ -775,10 +783,10 @@ public static class Vp8lGpuCheck
         var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
         var refsType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lBackwardRefsEnc", true)!;
         var box = refsType.GetMethod("BackwardReferencesLz77Box", bf)!;
-        var countsK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
-        var winK = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
-        var boxK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
-        var lz77K = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
+        var countsK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
+        var winK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
+        var boxK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
+        var lz77K = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
         int ok = 0, total = 0;
         foreach (var (name, w, h, argb) in RefsPictures())
         {
@@ -794,17 +802,18 @@ public static class Vp8lGpuCheck
                 box.Invoke(null, new object?[] { w, h, argb, 0, hcBest, hcBox, refs });
 
                 using var dArgb = acc.Allocate1D(ToInts(argb).Concat(new int[8]).ToArray());
+                using var dJob = Job(acc, w, h);
                 using var dBest = acc.Allocate1D(hcBest.OffsetLength.Select(v => (int)v).ToArray());
                 using var dCounts = acc.Allocate1D<int>(pix);
                 using var dWin = acc.Allocate1D<int>(Vp8lBoxGpu.WindowInts);
                 using var dBox = acc.Allocate1D<int>(pix);
                 using var dState = acc.Allocate1D<int>(4);
                 using var dRefs = acc.Allocate1D<int>(Vp8lBackwardRefsGpu.RefsInts(pix));
-                dState.CopyFromCPU(new[] { pix - 1, 0, 0, 0 });
-                for (int k = 0; k <= pix / 400 + 1; k++) countsK(1, dArgb.View, pix, dCounts.View, dState.View, 400);
-                winK(1, w, dWin.View);
+                dState.CopyFromCPU(new[] { int.MaxValue, 0, 0, 0 });
+                for (int k = 0; k <= pix / 400 + 1; k++) countsK(1, dArgb.View, dJob.View, dCounts.View, dState.View, 400);
+                winK(1, dJob.View, dWin.View);
                 dState.CopyFromCPU(new[] { 1, -1, -1, 0 });
-                for (int k = 0; k <= pix / 173 + 1; k++) boxK(1, dArgb.View, pix, dBest.View, dCounts.View, dWin.View, dBox.View, dState.View, 173);
+                for (int k = 0; k <= pix / 173 + 1; k++) boxK(1, dArgb.View, dJob.View, dBest.View, dCounts.View, dWin.View, dBox.View, dState.View, 173);
                 acc.Synchronize();
                 var gotBox = dBox.GetAsArray1D();
                 string? diff = null;
@@ -813,7 +822,7 @@ public static class Vp8lGpuCheck
                 if (diff == null)
                 {
                     dState.CopyFromCPU(new[] { 0, 0, 0, -1 });
-                    for (int k = 0; k <= pix / 300 + 1; k++) lz77K(1, dArgb.View, pix, dBox.View, dRefs.View, dState.View, 300);
+                    for (int k = 0; k <= pix / 300 + 1; k++) lz77K(1, dArgb.View, dJob.View, dBox.View, dRefs.View, dState.View, 300);
                     acc.Synchronize();
                     int n = dState.GetAsArray1D()[Vp8lBackwardRefsGpu.SCount];
                     diff = CompareRefs("box lz77", dRefs.GetAsArray1D(), n, refs);

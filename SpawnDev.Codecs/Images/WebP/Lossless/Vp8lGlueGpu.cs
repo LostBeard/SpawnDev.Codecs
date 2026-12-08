@@ -10,6 +10,15 @@ using ILGPU;
 
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
+/// <summary>
+/// An image encode's job record (ints on the device): the sizes and bits the stage kernels read instead of host values, so
+/// a planner kernel can size (or switch off, with a zero size) a stage without a readback.
+/// </summary>
+public static class Vp8lJob
+{
+    public const int W = 0, H = 1, CacheBits = 2, HistoBits = 3, Bits = 4, Ints = 8;
+}
+
 /// <summary>Glue kernels between the VP8L encoder stages.</summary>
 public static class Vp8lGlueGpu
 {
@@ -49,9 +58,10 @@ public static class Vp8lGlueGpu
         state[Vp8lStoreGpu.SCodes] = -1;
     }
 
-    /// <summary>VP8LHashChainFill's start (one thread): position 0 and argb[0] == argb[1] (size &gt; 2).</summary>
-    public static void ChainStartKernel(Index1D _, ArrayView<int> argb, ArrayView<int> state)
+    /// <summary>VP8LHashChainFill's start (one thread): position 0 and argb[0] == argb[1] (nothing below 3 pixels).</summary>
+    public static void ChainStartKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> state)
     {
+        if (job[Vp8lJob.W] * job[Vp8lJob.H] <= 2) return;
         state[Vp8lBackwardRefsGpu.SPos] = 0;
         state[Vp8lBackwardRefsGpu.SFlag] = argb[0] == argb[1] ? 1 : 0;
         state[Vp8lBackwardRefsGpu.SCount] = 0;

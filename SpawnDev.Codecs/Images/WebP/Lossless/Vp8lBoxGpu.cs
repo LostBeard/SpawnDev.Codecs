@@ -27,11 +27,14 @@ public static class Vp8lBoxGpu
     /// <summary>
     /// counts_ini from the end, positions [state[SI], down) at most maxSteps per launch (one thread): counts[pixCount - 1] =
     /// 1, then counts[i] = counts[i + 1] + 1 (capped at MAX_LENGTH) while argb[i] == argb[i + 1], else 1. state[SI] =
-    /// pixCount - 1 before the first launch; done when it is below 0.
+    /// int.MaxValue (start at pixCount - 1) before the first launch; done when it is below 0.
     /// </summary>
-    public static void CountsKernel(Index1D _, ArrayView<int> argb, int pixCount, ArrayView<int> counts, ArrayView<int> state, int maxSteps)
+    public static void CountsKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> counts, ArrayView<int> state, int maxSteps)
     {
+        int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H];
+        if (pixCount <= 0) return;
         int i = state[SI];
+        if (i == int.MaxValue) i = pixCount - 1;   // the first launch
         if (i == pixCount - 1)
         {
             counts[pixCount - 1] = 1;
@@ -53,8 +56,9 @@ public static class Vp8lBoxGpu
     }
 
     /// <summary>The window offsets (one thread): the offsets whose plane codes are below 32, then those not reachable as another plus 1.</summary>
-    public static void WindowKernel(Index1D _, int xsize, ArrayView<int> win)
+    public static void WindowKernel(Index1D _, ArrayView<int> job, ArrayView<int> win)
     {
+        int xsize = job[Vp8lJob.W];
         for (int k = 0; k < WindowOffsetsSizeMax; k++) win[WOff + k] = 0;
         // the closest neighbours (plane codes 1..32 are offsets up to 6 rows / columns away)
         for (int y = 0; y <= 6; ++y)
@@ -91,9 +95,11 @@ public static class Vp8lBoxGpu
     /// The box search over positions [state[SI], + maxSteps) (one thread), into the box chain boxOl. state = (1, -1, -1)
     /// before the first launch; done when state[SI] reaches pixCount (then boxOl[0] = 0).
     /// </summary>
-    public static void BoxKernel(Index1D _, ArrayView<int> argb, int pixCount, ArrayView<int> bestOl, ArrayView<int> counts,
+    public static void BoxKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> bestOl, ArrayView<int> counts,
         ArrayView<int> win, ArrayView<int> boxOl, ArrayView<int> state, int maxSteps)
     {
+        int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H];
+        if (pixCount <= 0) return;
         int i = state[SI];
         int bestOffsetPrev = state[SBestOffsetPrev], bestLengthPrev = state[SBestLengthPrev];
         int windowOffsetsSize = win[WSize], windowOffsetsNewSize = win[WNewSize];

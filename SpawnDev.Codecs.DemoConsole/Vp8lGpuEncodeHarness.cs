@@ -63,16 +63,16 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
 
     // ------------------------------------------------------------------ kernels
     private readonly Action<Index1D, ArrayView<int>> _hashInit;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _chainStart;
-    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _chain;
-    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int, int, int> _search;
-    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _extend;
-    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _lz77;
-    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int> _rle;
-    private readonly Action<Index1D, ArrayView<int>, int> _loc2d;
-    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, int> _boxCounts;
-    private readonly Action<Index1D, int, ArrayView<int>> _boxWindow;
-    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _box;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _chainStart;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _chain;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _search;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _extend;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _lz77;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _rle;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _loc2d;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _boxCounts;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _boxWindow;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _box;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int> _storeRefs;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>> _estimate;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _cacheWalk;
@@ -139,16 +139,16 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _tables = acc.Allocate1D(tables);
         _dummy = acc.Allocate1D<int>(8);
         _hashInit = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lBackwardRefsGpu.HashInitKernel);
-        _chainStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.ChainStartKernel);
-        _chain = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel);
-        _search = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
-        _extend = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel);
-        _lz77 = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
-        _rle = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel);
-        _loc2d = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Locality2DKernel);
-        _boxCounts = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
-        _boxWindow = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
-        _box = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
+        _chainStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.ChainStartKernel);
+        _chain = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel);
+        _search = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
+        _extend = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel);
+        _lz77 = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
+        _rle = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel);
+        _loc2d = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBackwardRefsGpu.Locality2DKernel);
+        _boxCounts = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
+        _boxWindow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
+        _box = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
         _storeRefs = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lEntropyGpu.StoreRefsKernel);
         _estimate = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel);
         _cacheWalk = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel);
@@ -254,6 +254,14 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
 
     private static int Sub(int size, int bits) => Vp8lStoreGpu.SubSampleSize(size, bits);
 
+    /// <summary>A job record (Vp8lJob) for a w x h image encode.</summary>
+    private Buf MakeJob(int w, int h, int cacheBits = 0, int histoBits = 0, int bits = 0)
+    {
+        var j = Alloc(Vp8lJob.Ints);
+        Write(j, 0, w, h, cacheBits, histoBits, bits);
+        return j;
+    }
+
     /// <summary>VP8LBitWriter: words (zero past the cursor) and the writer state.</summary>
     private sealed class Bw
     {
@@ -336,59 +344,65 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             var found = Alloc(size + 1);
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
             _hashInit(Vp8lBackwardRefsGpu.HashSize, hash.View);
-            _chainStart(1, argb.View, st.View);
-            for (int k = 0; k <= size / 500 + 1; k++) _chain(1, argb.View, size, chain.View, hash.View, st.View, 500);
-            _search(size - 2, argb.View, size, w, chain.View, found.View, Vp8lBackwardRefsGpu.MaxItersForQuality(quality),
-                Vp8lBackwardRefsGpu.WindowSizeForHashChain(quality, w), lowEffort ? 1 : 0);
-            Write(st, 0, size - 2, 0, 0, 0);
-            for (int k = 0; k <= size / 700 + 1; k++) _extend(1, argb.View, size, found.View, ol.View, st.View, 700);
+            var job = MakeJob(w, h);
+            _chainStart(1, argb.View, job.View, st.View);
+            for (int k = 0; k <= size / 500 + 1; k++) _chain(1, argb.View, job.View, chain.View, hash.View, st.View, 500);
+            _search(size - 2, argb.View, job.View, chain.View, found.View, quality, lowEffort ? 1 : 0);
+            Write(st, 0, -1, 0, 0, 0);
+            for (int k = 0; k <= size / 700 + 1; k++) _extend(1, argb.View, job.View, found.View, ol.View, st.View, 700);
             return ol;
         });
     }
 
-    private void Lz77(Buf argb, int pix, Buf ol, Refs dst)
+    private void Lz77(Buf argb, int w, int h, Buf ol, Refs dst)
     {
         Stage("lz77", () =>
         {
+            int pix = w * h;
+            var job = MakeJob(w, h);
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
             Write(st, 0, 0, 0, 0, -1);
-            for (int k = 0; k <= pix / 300 + 1; k++) _lz77(1, argb.View, pix, ol.View, dst.Buf.View, st.View, 300);
+            for (int k = 0; k <= pix / 300 + 1; k++) _lz77(1, argb.View, job.View, ol.View, dst.Buf.View, st.View, 300);
         });
     }
 
-    private void Rle(Buf argb, int w, int pix, Refs dst)
+    private void Rle(Buf argb, int w, int h, Refs dst)
     {
         Stage("rle", () =>
         {
+            int pix = w * h;
+            var job = MakeJob(w, h);
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
-            for (int k = 0; k <= pix / 300 + 1; k++) _rle(1, argb.View, w, pix, dst.Buf.View, st.View, 300);
+            for (int k = 0; k <= pix / 300 + 1; k++) _rle(1, argb.View, job.View, dst.Buf.View, st.View, 300);
         });
     }
 
     /// <summary>BackwardReferencesLz77Box: returns the box hash chain (offset_length) and the refs.</summary>
-    private Buf Lz77Box(Buf argb, int w, int pix, Buf olBest, Refs dst)
+    private Buf Lz77Box(Buf argb, int w, int h, Buf olBest, Refs dst)
     {
         return Stage("box", () =>
         {
+            int pix = w * h;
+            var job = MakeJob(w, h);
             var counts = Alloc(pix);
             var win = Alloc(Vp8lBoxGpu.WindowInts);
             var boxOl = Alloc(pix + 1);
             var st = Alloc(4);
-            Write(st, 0, pix - 1, 0, 0, 0);
-            for (int k = 0; k <= pix / 400 + 1; k++) _boxCounts(1, argb.View, pix, counts.View, st.View, 400);
-            _boxWindow(1, w, win.View);
+            Write(st, 0, int.MaxValue, 0, 0, 0);
+            for (int k = 0; k <= pix / 400 + 1; k++) _boxCounts(1, argb.View, job.View, counts.View, st.View, 400);
+            _boxWindow(1, job.View, win.View);
             Write(st, 0, 1, -1, -1, 0);
-            for (int k = 0; k <= pix / 173 + 1; k++) _box(1, argb.View, pix, olBest.View, counts.View, win.View, boxOl.View, st.View, 173);
-            Lz77(argb, pix, boxOl, dst);
+            for (int k = 0; k <= pix / 173 + 1; k++) _box(1, argb.View, job.View, olBest.View, counts.View, win.View, boxOl.View, st.View, 173);
+            Lz77(argb, w, h, boxOl, dst);
             return boxOl;
         });
     }
 
-    private void Locality2D(Refs r, int w)
+    private void Locality2D(Refs r, int w, int h)
     {
         Stage("2d locality", () =>
         {
-            _loc2d(r.Cap, r.Buf.View, w);
+            _loc2d(r.Cap, r.Buf.View, MakeJob(w, h).View);
         });
     }
 
@@ -466,8 +480,8 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         if (lowEffort)
         {
             // GetBackwardReferencesLowEffort
-            Lz77(argb, pix, hashChain, refs[0]);
-            Locality2D(refs[0], w);
+            Lz77(argb, w, h, hashChain, refs[0]);
+            Locality2D(refs[0], w, h);
             return 0;
         }
         int[] lz77TypesBest = { 0, 0 };
@@ -480,9 +494,9 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             if ((lz77TypesToTry & lz77Type) == 0) continue;
             switch (lz77Type)
             {
-                case kLZ77RLE: Rle(argb, w, pix, refsTmp); break;
-                case kLZ77Standard: Lz77(argb, pix, hashChain, refsTmp); break;
-                case kLZ77Box: hashChainBox = Lz77Box(argb, w, pix, hashChain, refsTmp); break;
+                case kLZ77RLE: Rle(argb, w, h, refsTmp); break;
+                case kLZ77Standard: Lz77(argb, w, h, hashChain, refsTmp); break;
+                case kLZ77Box: hashChainBox = Lz77Box(argb, w, h, hashChain, refsTmp); break;
             }
             for (int i = 1; i >= 0; --i)
             {
@@ -515,7 +529,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 ulong bitCostTrace = EstimateBits(refsTmp, cacheBits);
                 if (bitCostTrace < bitCostsBest[i]) RefsSwap(refsTmp, refs[i]);
             }
-            Locality2D(refs[i], w);
+            Locality2D(refs[i], w, h);
             if (i == 1 && lz77TypesBest[0] == lz77TypesBest[1] && cacheBitsBest == 0)
             {
                 RefsCloneFrom(refs[0], refs[1]);

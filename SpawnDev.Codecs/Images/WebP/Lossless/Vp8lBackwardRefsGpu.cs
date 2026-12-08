@@ -71,9 +71,11 @@ public static class Vp8lBackwardRefsGpu
     /// state[SPos] = 0 and state[SFlag] = (argb[0] == argb[1]) before the first launch; done when state[SPos] reaches size - 2,
     /// then the last entry is written. size &gt; 2 (libwebp's size &lt;= 2 case writes no chain).
     /// </summary>
-    public static void ChainKernel(Index1D _, ArrayView<int> argb, int size, ArrayView<int> chain, ArrayView<int> hashToFirst,
+    public static void ChainKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> chain, ArrayView<int> hashToFirst,
         ArrayView<int> state, int maxPositions)
     {
+        int size = job[Vp8lJob.W] * job[Vp8lJob.H];
+        if (size <= 2) return;
         int pos = state[SPos];
         bool argbComp = state[SFlag] != 0;
         int stop = pos + maxPositions;
@@ -133,9 +135,13 @@ public static class Vp8lBackwardRefsGpu
     /// VP8LHashChainFill pass 2's search at base_position = 1 + index (index &lt; size - 2): (distance &lt;&lt; 12) | length into
     /// found[base_position]. One thread a position.
     /// </summary>
-    public static void SearchKernel(Index1D index, ArrayView<int> argb, int size, int xsize, ArrayView<int> chain,
-        ArrayView<int> found, int iterMax, int windowSize, int lowEffort)
+    public static void SearchKernel(Index1D index, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> chain,
+        ArrayView<int> found, int quality, int lowEffort)
     {
+        int xsize = job[Vp8lJob.W], size = xsize * job[Vp8lJob.H];
+        if (index >= size - 2) return;
+        int iterMax = MaxItersForQuality(quality);
+        int windowSize = WindowSizeForHashChain(quality, xsize);
         int basePosition = 1 + index;
         int maxLen = MaxFindCopyLength(size - 1 - basePosition);
         int argbStart = basePosition;
@@ -190,15 +196,19 @@ public static class Vp8lBackwardRefsGpu
 
     /// <summary>
     /// VP8LHashChainFill pass 2's walk from base_position = size - 2 down (one thread), at most maxSteps entries per launch:
-    /// a searched result where libwebp searches, the extension loop's derivation where it derives. state[SPos] = size - 2
-    /// before the first launch (offset_length[0] and [size - 1] are 0); done when state[SPos] reaches 0.
+    /// a searched result where libwebp searches, the extension loop's derivation where it derives. state[SPos] = -1 (start at
+    /// size - 2) before the first launch (offset_length[0] and [size - 1] are 0); done when state[SPos] reaches 0.
     /// </summary>
-    public static void ExtendKernel(Index1D _, ArrayView<int> argb, int size, ArrayView<int> found,
+    public static void ExtendKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> found,
         ArrayView<int> offsetLength, ArrayView<int> state, int maxSteps)
     {
+        int size = job[Vp8lJob.W] * job[Vp8lJob.H];
+        if (size <= 2) return;
         int basePosition = state[SPos];
-        if (basePosition == size - 2)
+        if (basePosition < 0)
         {
+            // the first launch (state[SPos] = -1): start at size - 2
+            basePosition = size - 2;
             offsetLength[0] = 0;
             offsetLength[size - 1] = 0;
         }
@@ -245,9 +255,10 @@ public static class Vp8lBackwardRefsGpu
     /// state[SPos], at most maxPositions per launch (one thread). state = (0, -, 0, -1) before the first launch (SPos,
     /// SFlag, SCount, SLastCheck = i_last_check); done when state[SPos] reaches size.
     /// </summary>
-    public static void Lz77Kernel(Index1D _, ArrayView<int> argb, int pixCount, ArrayView<int> offsetLength,
+    public static void Lz77Kernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> offsetLength,
         ArrayView<int> refs, ArrayView<int> state, int maxPositions)
     {
+        int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H];
         int i = state[SPos];
         int count = state[SCount];
         int iLastCheck = state[SLastCheck];
@@ -296,9 +307,11 @@ public static class Vp8lBackwardRefsGpu
     /// state[SPos], at most maxPositions per launch (one thread). state[SPos] = 0, state[SCount] = 0 before the first launch;
     /// done when state[SPos] reaches pixCount.
     /// </summary>
-    public static void RleKernel(Index1D _, ArrayView<int> argb, int xsize, int pixCount, ArrayView<int> refs,
+    public static void RleKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> refs,
         ArrayView<int> state, int maxPositions)
     {
+        int xsize = job[Vp8lJob.W], pixCount = xsize * job[Vp8lJob.H];
+        if (pixCount == 0) return;
         int i = state[SPos];
         int count = state[SCount];
         if (i == 0)
@@ -336,8 +349,9 @@ public static class Vp8lBackwardRefsGpu
     }
 
     /// <summary>BackwardReferences2DLocality: every copy's distance to its plane code (one thread a reference).</summary>
-    public static void Locality2DKernel(Index1D r, ArrayView<int> refs, int xsize)
+    public static void Locality2DKernel(Index1D r, ArrayView<int> refs, ArrayView<int> job)
     {
+        int xsize = job[Vp8lJob.W];
         if (r >= refs[0]) return;
         if (refs[RefsHeader + RefInts * r + RMode] == ModeCopy)
         {
