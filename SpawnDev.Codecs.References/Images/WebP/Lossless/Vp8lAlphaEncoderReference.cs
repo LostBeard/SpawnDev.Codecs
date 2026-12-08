@@ -1,10 +1,12 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). CPU reference port of libwebp 1.6.0's alpha-plane (ALPH chunk)
-// encoder, BSD licence, see NOTICE.md: src/enc/alpha_enc.c (EncodeAlpha, ApplyFiltersAndEncode, GetFilterMap,
-// GetNumColors, EncodeAlphaInternal, EncodeLossless), src/utils/filters_utils.c (WebPEstimateBestFilter) and the C filters
-// of src/dsp/filters.c (HorizontalFilter_C, VerticalFilter_C, GradientFilter_C), WebPDispatchAlphaToGreen_C, on top of the
-// VP8L encoder port in this folder. Settings: alpha_quality 100 (no level reduction), alpha_filtering 1
-// (WEBP_FILTER_FAST), alpha_compression 1 (lossless), effort level = config->method. The goal is the BYTE-IDENTICAL ALPH
-// payload libwebp writes (header byte + headerless VP8L stream, or the raw plane when compression does not win).
+// encoder, BSD licence, see NOTICE.md: src/enc/alpha_enc.c (CompressAlphaJob's option mapping, EncodeAlpha,
+// ApplyFiltersAndEncode, GetFilterMap, GetNumColors, EncodeAlphaInternal, EncodeLossless), src/utils/quant_levels_utils.c
+// (QuantizeLevels, the alpha_quality < 100 level reduction), src/utils/filters_utils.c (WebPEstimateBestFilter) and the C
+// filters of src/dsp/filters.c (HorizontalFilter_C, VerticalFilter_C, GradientFilter_C), WebPDispatchAlphaToGreen_C, on
+// top of the VP8L encoder port in this folder. Every WebPConfig alpha option: alpha_quality 0..100, alpha_filtering 0
+// (none) / 1 (fast) / 2 (best), alpha_compression 0 (raw) / 1 (lossless), effort level = config->method. The goal is the
+// BYTE-IDENTICAL ALPH payload libwebp writes (header byte + headerless VP8L stream, or the raw plane when compression does
+// not win or is off).
 
 namespace SpawnDev.Codecs.References.Images.WebP.Lossless;
 
@@ -26,11 +28,30 @@ public static class Vp8lAlphaEncoderReference
     /// <param name="height">Plane height.</param>
     /// <param name="method">libwebp config->method (0..6).</param>
     /// <returns>Header byte followed by the compressed (or raw) data.</returns>
-    public static byte[] EncodeAlph(byte[] plane, int width, int height, int method)
+    public static byte[] EncodeAlph(byte[] plane, int width, int height, int method) =>
+        EncodeAlph(plane, width, height, method, 100, 1, 1);
+
+    /// <summary>
+    /// The ALPH chunk payload libwebp 1.6.0 writes for an alpha plane with the given WebPConfig alpha options
+    /// (CompressAlphaJob), at effort level 'method' (config->method, 0..6).
+    /// </summary>
+    /// <param name="plane">width * height alpha bytes, row-major.</param>
+    /// <param name="width">Plane width.</param>
+    /// <param name="height">Plane height.</param>
+    /// <param name="method">libwebp config->method (0..6).</param>
+    /// <param name="alphaQuality">config->alpha_quality (0..100; below 100 the levels are reduced by QuantizeLevels).</param>
+    /// <param name="alphaFiltering">config->alpha_filtering: 0 none, 1 fast, 2 (or more) best.</param>
+    /// <param name="alphaCompression">config->alpha_compression: 0 raw, 1 lossless.</param>
+    /// <returns>Header byte followed by the compressed (or raw) data.</returns>
+    public static byte[] EncodeAlph(byte[] plane, int width, int height, int method, int alphaQuality, int alphaFiltering,
+                                    int alphaCompression)
     {
         if (width <= 0 || height <= 0 || plane.Length < width * height) throw new ArgumentException("bad plane size");
         if (method < 0 || method > 6) throw new ArgumentOutOfRangeException(nameof(method));
-        return EncodeAlpha(plane, width, height, 100, ALPHA_LOSSLESS_COMPRESSION, WEBP_FILTER_FAST, method);
+        if (alphaFiltering < 0) throw new ArgumentOutOfRangeException(nameof(alphaFiltering));
+        // CompressAlphaJob.
+        int filter = (alphaFiltering == 0) ? WEBP_FILTER_NONE : (alphaFiltering == 1) ? WEBP_FILTER_FAST : WEBP_FILTER_BEST;
+        return EncodeAlpha(plane, width, height, alphaQuality, alphaCompression, filter, method);
     }
 
     /// <summary>EncodeAlpha.</summary>
@@ -38,11 +59,105 @@ public static class Vp8lAlphaEncoderReference
     {
         int dataSize = width * height;
         bool reduceLevels = quality < 100;
-        if (reduceLevels) throw new NotSupportedException("alpha_quality < 100 (QuantizeLevels) is not ported");
-        if (method == ALPHA_NO_COMPRESSION) filter = WEBP_FILTER_NONE;
+        if (quality < 0 || quality > 100) throw new ArgumentOutOfRangeException(nameof(quality));
+        if (method < ALPHA_NO_COMPRESSION || method > ALPHA_LOSSLESS_COMPRESSION) throw new ArgumentOutOfRangeException(nameof(method));
+        if (method == ALPHA_NO_COMPRESSION) filter = WEBP_FILTER_NONE; // filtering makes no impact on the raw size
         byte[] quantAlpha = new byte[dataSize];
         Array.Copy(alpha, quantAlpha, dataSize); // WebPCopyPlane
+        if (reduceLevels)
+        {
+            // Quality [0, 70] -> levels [2, 16], ]70, 100] -> ]16, 256].
+            int alphaLevels = (quality <= 70) ? (2 + quality / 5) : (16 + (quality - 70) * 8);
+            QuantizeLevels(quantAlpha, width, height, alphaLevels, out _);
+        }
         return ApplyFiltersAndEncode(quantAlpha, width, height, dataSize, method, filter, reduceLevels, effortLevel);
+    }
+
+    // ------------------------------------------------------------------ quant_levels_utils.c
+
+    /// <summary>QuantizeLevels: k-means (at most 6 iterations, doubles) of the plane's values into num_levels levels, the
+    /// minimum and maximum kept; the plane is remapped in place.</summary>
+    private static void QuantizeLevels(byte[] data, int width, int height, int numLevels, out ulong sse)
+    {
+        const int NUM_SYMBOLS = 256;
+        const int MAX_ITER = 6;
+        const double ERROR_THRESHOLD = 1e-4;
+        int[] freq = new int[NUM_SYMBOLS];
+        int[] qLevel = new int[NUM_SYMBOLS];
+        double[] invQLevel = new double[NUM_SYMBOLS];
+        int minS = 255, maxS = 0;
+        int dataSize = height * width;
+        int numLevelsIn;
+        double lastErr = 1.0e38, err = 0.0;
+        double errThreshold = ERROR_THRESHOLD * dataSize;
+        if (numLevels < 2 || numLevels > 256) throw new ArgumentOutOfRangeException(nameof(numLevels));
+
+        numLevelsIn = 0;
+        for (int n = 0; n < dataSize; ++n)
+        {
+            numLevelsIn += (freq[data[n]] == 0) ? 1 : 0;
+            if (minS > data[n]) minS = data[n];
+            if (maxS < data[n]) maxS = data[n];
+            ++freq[data[n]];
+        }
+
+        if (numLevelsIn > numLevels)
+        {
+            // Start with uniformly spread centroids.
+            for (int i = 0; i < numLevels; ++i) invQLevel[i] = minS + (double)(maxS - minS) * i / (numLevels - 1);
+
+            // Fixed values. Won't be changed.
+            qLevel[minS] = 0;
+            qLevel[maxS] = numLevels - 1;
+
+            // k-Means iterations.
+            for (int iter = 0; iter < MAX_ITER; ++iter)
+            {
+                double[] qSum = new double[NUM_SYMBOLS];
+                double[] qCount = new double[NUM_SYMBOLS];
+                int slot = 0;
+                // Assign classes to representatives.
+                for (int s = minS; s <= maxS; ++s)
+                {
+                    while (slot < numLevels - 1 && 2 * s > invQLevel[slot] + invQLevel[slot + 1]) ++slot;
+                    if (freq[s] > 0)
+                    {
+                        qSum[slot] += s * freq[s];
+                        qCount[slot] += freq[s];
+                    }
+                    qLevel[s] = slot;
+                }
+                // Assign new representatives to classes.
+                if (numLevels > 2)
+                {
+                    for (slot = 1; slot < numLevels - 1; ++slot)
+                    {
+                        double count = qCount[slot];
+                        if (count > 0.0) invQLevel[slot] = qSum[slot] / count;
+                    }
+                }
+                // Compute convergence error.
+                err = 0.0;
+                for (int s = minS; s <= maxS; ++s)
+                {
+                    double error = s - invQLevel[qLevel[s]];
+                    err += freq[s] * error * error;
+                }
+                // Stop as soon as the error is no longer improving.
+                if (lastErr - err < errThreshold) break;
+                lastErr = err;
+            }
+
+            // Remap the alpha plane to quantized values.
+            byte[] map = new byte[NUM_SYMBOLS];
+            for (int s = minS; s <= maxS; ++s)
+            {
+                int slot = qLevel[s];
+                map[s] = (byte)(invQLevel[slot] + .5);
+            }
+            for (int n = 0; n < dataSize; ++n) data[n] = map[data[n]];
+        }
+        sse = (ulong)err;
     }
 
     /// <summary>GetNumColors.</summary>
