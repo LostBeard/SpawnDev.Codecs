@@ -27,6 +27,7 @@ public static class Vp8lGpuCheck
             "store" => Store(acc),
             "backrefs" => Backrefs(acc),
             "entropy" => Entropy(acc),
+            "cache" => Cache(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -587,5 +588,76 @@ public static class Vp8lGpuCheck
         }
         for (int i = 0; i < 40; i++) if ((uint)buf[h + Vp8lEntropyGpu.HDistance + i] != hs.Distance[i]) return $"distance[{i}]";
         return null;
+    }
+    /// <summary>CalculateBestCacheSize (the chosen size and every size's estimate) and BackwardRefsWithLocalCache.</summary>
+    private static int Cache(Accelerator acc)
+    {
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var refsType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lBackwardRefsEnc", true)!;
+        var lz77 = refsType.GetMethod("BackwardReferencesLz77", bf)!;
+        var rle = refsType.GetMethod("BackwardReferencesRle", bf)!;
+        var bestSize = refsType.GetMethod("CalculateBestCacheSize", bf)!;
+        var localCache = refsType.GetMethod("BackwardRefsWithLocalCache", bf)!;
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var dTables = acc.Allocate1D(tables);
+        var walkK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel);
+        var estK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel);
+        var pickK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, int, ArrayView<int>>(Vp8lCacheGpu.PickKernel);
+        var localK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.LocalCacheKernel);
+        int ok = 0, total = 0;
+        foreach (var (name, w, h, argb) in RefsPictures())
+        {
+            var hc = new Vp8lHashChain(w * h);
+            Vp8lBackwardRefsEnc.HashChainFill(hc, 40, argb, w, h, false);
+            foreach (string kind in new[] { "lz77", "rle" })
+                foreach (int bitsMax in new[] { 10, 4, 1 })
+                {
+                    total++;
+                    var refs = new Vp8lBackwardRefs();
+                    if (kind == "lz77") lz77.Invoke(null, new object?[] { w, h, argb, 0, hc, refs });
+                    else rle.Invoke(null, new object?[] { w, h, argb, 0, refs });
+                    var args = new object[] { argb, 40, refs, bitsMax };
+                    bestSize.Invoke(null, args);
+                    int expectBits = (int)args[3];
+                    var refsCached = new Vp8lBackwardRefs();
+                    refsCached.CloneFrom(refs);
+                    if (expectBits > 0) localCache.Invoke(null, new object[] { argb, expectBits, refsCached });
+
+                    var refInts = new int[3 * Math.Max(1, refs.Count)];
+                    for (int r = 0; r < refs.Count; r++)
+                    {
+                        refInts[3 * r] = refs.Data[r].Mode; refInts[3 * r + 1] = refs.Data[r].Len; refInts[3 * r + 2] = (int)refs.Data[r].ArgbOrDistance;
+                    }
+                    var histos = new int[(bitsMax + 1) * Vp8lEntropyGpu.HistoInts];
+                    for (int i = 0; i <= bitsMax; i++) histos[i * Vp8lEntropyGpu.HistoInts + Vp8lEntropyGpu.HPaletteCodeBits] = i;
+                    using var dArgb = acc.Allocate1D(ToInts(argb));
+                    using var dRefs = acc.Allocate1D(refInts);
+                    using var dHist = acc.Allocate1D(histos);
+                    using var dCaches = acc.Allocate1D<int>(2 << bitsMax);
+                    using var dWalk = acc.Allocate1D<int>(Vp8lCacheGpu.WalkInts * (bitsMax + 1));
+                    using var dEst = acc.Allocate1D<long>(bitsMax + 1);
+                    using var dBits = acc.Allocate1D<int>(1);
+                    dCaches.MemSetToZero(); dWalk.MemSetToZero();
+                    for (int k = 0; k <= refs.Count / 50; k++) walkK(bitsMax + 1, dArgb.View, dRefs.View, refs.Count, bitsMax, dHist.View, dCaches.View, dWalk.View, 50);
+                    estK(bitsMax + 1, dTables.View, dHist.View, dEst.View);
+                    pickK(1, dEst.View, bitsMax, dBits.View);
+                    acc.Synchronize();
+                    int gotBits = dBits.GetAsArray1D()[0];
+                    string? diff = gotBits != expectBits ? $"cache bits {gotBits} vs {expectBits}" : null;
+                    if (diff == null && expectBits > 0)
+                    {
+                        using var dCache = acc.Allocate1D<int>(1 << expectBits);
+                        using var dState = acc.Allocate1D<int>(2);
+                        dCache.MemSetToZero(); dState.MemSetToZero();
+                        for (int k = 0; k <= refs.Count / 40; k++) localK(1, dArgb.View, dRefs.View, refs.Count, expectBits, dCache.View, dState.View, 40);
+                        acc.Synchronize();
+                        diff = CompareRefs("local cache", dRefs.GetAsArray1D(), refs.Count, refsCached);
+                    }
+                    if (diff == null) ok++;
+                    else Console.WriteLine($"{name} {kind} bits max {bitsMax}: {diff}");
+                }
+        }
+        Console.WriteLine($"cache: {ok} of {total} identical (CalculateBestCacheSize's pick, BackwardRefsWithLocalCache's refs)");
+        return ok == total ? 0 : 1;
     }
 }
