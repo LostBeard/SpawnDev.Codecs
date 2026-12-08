@@ -159,6 +159,12 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _noHuffInfo;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _subsampleJob;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _lengthJob;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int> _filterToGreenFrom;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int, int> _alphHeader;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>> _alphRawDecide;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>> _alphRawWords;
+    private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>> _alphRawState;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _bestDecideGated;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _putBitsFrom;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _planChain;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int> _planTraceDecide;
@@ -262,6 +268,12 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _noHuffInfo = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.NoHuffInfoKernel);
         _subsampleJob = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.SubsampleJobKernel);
         _lengthJob = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.LengthJobKernel);
+        _filterToGreenFrom = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int>(Vp8lAlphaGpu.FilterToGreenFromKernel);
+        _alphHeader = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int, int>(Vp8lAlphaGpu.HeaderKernel);
+        _alphRawDecide = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>>(Vp8lAlphaGpu.RawDecideKernel);
+        _alphRawWords = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAlphaGpu.RawWordsKernel);
+        _alphRawState = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>>(Vp8lAlphaGpu.RawStateKernel);
+        _bestDecideGated = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.BestDecideGatedKernel);
         _putBitsFrom = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lGlueGpu.PutBitsFromKernel);
         _planChain = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lRefsPlanGpu.TraceChainKernel);
         _planTraceDecide = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int>(Vp8lRefsPlanGpu.TraceDecideKernel);
@@ -824,46 +836,45 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 _quantize(1, q.View, d.View, n, levels);
                 _quantRemap(n, p.View, q.View);
             });
-            // GetFilterMap
-            int tryMap;
+            // GetFilterMap: fast on the device (the map: bit f = try filter f), none / best fixed by the config
+            var map = Alloc(1);
             if (filter == FilterFast)
             {
                 var bins = Alloc(Vp8lAlphaGpu.FilterBinsInts);
-                var mapOut = Alloc(1);
                 _filterBins(Vp8lAlphaGpu.FilterSampleRows(height) + height, p.View, bins.View, width, height);
-                _filterPick(1, bins.View, effort, mapOut.View);
-                tryMap = Read(mapOut, 0);
+                _filterPick(1, bins.View, effort, map.View);
             }
-            else tryMap = filter == FilterNone ? 1 : 15;
-            byte[]? best = null;
-            for (int f = 0; tryMap != 0; ++f, tryMap >>= 1)
+            else Write(map, 0, filter == FilterNone ? 1 : 15);
+            // ApplyFiltersAndEncode's trials in libwebp's order, kept on the device (strict <). Fast tries none (when the
+            // map's bit 0 is set) then its chosen filter (the map's highest bit; a duplicate of none never wins).
+            var trials = new List<(int Fixed, int Mask)>();
+            if (filter == FilterFast)
             {
-                if ((tryMap & 1) == 0) continue;
-                // EncodeAlphaInternal
+                trials.Add((0, 1));
+                trials.Add((-1, ~0));
+            }
+            else if (filter == FilterNone) trials.Add((0, ~0));
+            else for (int f = 0; f < 4; f++) trials.Add((f, ~0));
+            var best = NewBest();
+            var bestBw = NewBw();
+            var raw = Alloc(1);
+            float quality = (!reduceLevels && effort == 6) ? 100f : 8f * effort;
+            foreach (var (fixedFilter, mask) in trials)
+            {
+                // EncodeAlphaInternal: the filter, the header byte, the VP8L stream, the raw fallback
                 var argb = AllocImage(n);
                 var filtered = Alloc(n);
-                Stage("alpha filter", () => _filterToGreen(n, p.View, argb.View, filtered.View, width, f));
-                int method = alphaCompression;
-                byte[]? output = null;
-                if (method != 0)
-                {
-                    float quality = (!reduceLevels && effort == 6) ? 100f : 8f * effort;
-                    var bw = NewBw();
-                    EncodeStreamCore(bw, argb, width, height, quality, effort, 100, true);
-                    output = BwBytes(bw);
-                    if (output.Length > n) method = 0;
-                }
-                if (method == 0)
-                {
-                    _acc.Synchronize();
-                    output = filtered.View.SubView(0, n).GetAsArray1D().Select(v => (byte)v).ToArray();
-                }
-                var trial = new byte[1 + output!.Length];
-                trial[0] = (byte)(method | (f << 2) | (reduceLevels ? 1 << 4 : 0));
-                output.CopyTo(trial, 1);
-                if (best == null || trial.Length < best.Length) best = trial;
+                Stage("alpha filter", () => _filterToGreenFrom(n, p.View, argb.View, filtered.View, width, map.View, fixedFilter));
+                var bw = NewBw();
+                _alphHeader(1, bw.Words.View, bw.State.View, alphaCompression != 0 ? 1 : 0, map.View, fixedFilter, reduceLevels ? 1 : 0);
+                if (alphaCompression != 0) EncodeStreamCore(bw, argb, width, height, quality, effort, 100, true);
+                _alphRawDecide(1, bw.State.View, n, alphaCompression == 0 ? 1 : 0, raw.View);
+                _alphRawWords(_bwWords, filtered.View, bw.Words.View, bw.State.View, n, raw.View);
+                _alphRawState(1, bw.State.View, n, raw.View);
+                _bestDecideGated(1, bw.State.View, best.View, map.View, 0, mask);
+                BwCopyDev(bw, bestBw, best, Vp8lGlueGpu.BestFlag);
             }
-            return best!;
+            return BwBytes(bestBw);
         }
         finally
         {

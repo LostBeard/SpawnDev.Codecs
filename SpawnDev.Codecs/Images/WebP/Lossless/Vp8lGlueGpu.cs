@@ -110,6 +110,15 @@ public static class Vp8lGlueGpu
         if (better) best[BestSize] = n;
     }
 
+    /// <summary>BestDecideKernel for a trial that only counts when (gate[at] &amp; mask) != 0 (libwebp did not try it otherwise).</summary>
+    public static void BestDecideGatedKernel(Index1D _, ArrayView<int> trialState, ArrayView<int> best, ArrayView<int> gate, int at, int mask)
+    {
+        int n = (trialState[Vp8lStoreGpu.SBitPos] + 7) >> 3;
+        bool better = ((gate[at] & mask) != 0) & (n < best[BestSize]);
+        best[BestFlag] = better ? 1 : 0;
+        if (better) best[BestSize] = n;
+    }
+
     /// <summary>EncodeImageInternal's color-cache header from the trial job (one thread): 1 + 4 bits of cache bits, or 0.</summary>
     public static void PutCacheHeaderKernel(Index1D _, ArrayView<int> words, ArrayView<int> state, ArrayView<int> job)
     {

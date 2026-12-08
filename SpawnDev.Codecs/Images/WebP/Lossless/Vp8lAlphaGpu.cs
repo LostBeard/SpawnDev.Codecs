@@ -208,4 +208,76 @@ public static class Vp8lAlphaGpu
         if (effortLevel > 3 || colors > 192) map |= 1;
         outv[0] = map;
     }
+
+    // ------------------------------------------------------------------ ALPH payloads on the device (ApplyFiltersAndEncode)
+
+    /// <summary>A trial's filter: fixedFilter, or (fixedFilter &lt; 0) the filter map's highest bit (GetFilterMap's choice).</summary>
+    private static int TrialFilter(ArrayView<int> map, int fixedFilter)
+    {
+        if (fixedFilter >= 0) return fixedFilter;
+        int m = map[0], f = 0;
+        for (int k = 1; k < 4; k++) if ((m >> k) != 0) f = k;
+        return f;
+    }
+
+    /// <summary>FilterToGreenKernel with the trial's filter (fixed, or from the device's filter map).</summary>
+    public static void FilterToGreenFromKernel(Index1D i, ArrayView<int> plane, ArrayView<int> argb, ArrayView<int> filtered, int w,
+        ArrayView<int> map, int fixedFilter)
+    {
+        int filter = TrialFilter(map, fixedFilter);
+        int y = i / w, x = i - y * w;
+        int r = (plane[i] - Prediction(plane, x, y, w, filter)) & 0xff;
+        argb[i] = r << 8;
+        filtered[i] = r;
+    }
+
+    /// <summary>The ALPH header byte (one thread): method | filter &lt;&lt; 2 | pre-processing &lt;&lt; 4, 8 bits.</summary>
+    public static void HeaderKernel(Index1D _, ArrayView<int> words, ArrayView<int> state, int method, ArrayView<int> map, int fixedFilter,
+        int reduceLevels)
+    {
+        int header = method | (TrialFilter(map, fixedFilter) << 2) | (reduceLevels << 4);
+        int pos = state[Vp8lStoreGpu.SBitPos];
+        Vp8lStoreGpu.PutBits(words, ref pos, (uint)header, 8);
+        state[Vp8lStoreGpu.SBitPos] = pos;
+    }
+
+    /// <summary>
+    /// EncodeAlphaInternal's fallback decision (one thread): raw when compression is off (force) or the VP8L stream after
+    /// the header byte is longer than the plane.
+    /// </summary>
+    public static void RawDecideKernel(Index1D _, ArrayView<int> state, int n, int force, ArrayView<int> flag)
+    {
+        int streamBytes = (state[Vp8lStoreGpu.SBitPos] - 8 + 7) >> 3;
+        flag[0] = ((force != 0) | (streamBytes > n)) ? 1 : 0;
+    }
+
+    /// <summary>
+    /// The raw payload (one thread a word, launched over the most words): the header byte with method 0, then the n
+    /// filtered samples; zeroes after it up to the writer's old length.
+    /// </summary>
+    public static void RawWordsKernel(Index1D i, ArrayView<int> filtered, ArrayView<int> words, ArrayView<int> state, int n, ArrayView<int> flag)
+    {
+        if (flag[0] == 0) return;
+        int oldWords = (state[Vp8lStoreGpu.SBitPos] + 31) >> 5;
+        int newBytes = 1 + n;
+        int newWords = (newBytes + 3) >> 2;
+        int limit = oldWords > newWords ? oldWords : newWords;
+        if (i >= limit) return;
+        uint word = 0;
+        for (int k = 0; k < 4; k++)
+        {
+            int b = 4 * i + k;
+            uint v = 0;
+            if (b == 0) v = (uint)words[0] & 0xfcu;   // the header byte, method 0
+            else if (b < newBytes) v = (uint)filtered[b - 1] & 0xff;
+            word |= v << (8 * k);
+        }
+        words[i] = (int)word;
+    }
+
+    /// <summary>The raw payload's length (one thread, after RawWordsKernel): 8 + 8 n bits.</summary>
+    public static void RawStateKernel(Index1D _, ArrayView<int> state, int n, ArrayView<int> flag)
+    {
+        if (flag[0] != 0) state[Vp8lStoreGpu.SBitPos] = 8 + 8 * n;
+    }
 }
