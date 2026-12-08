@@ -27,6 +27,8 @@ public static class Vp8lGpuCheck
             "store" => Store(acc),
             "backrefs" => Backrefs(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
+            "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
+            "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
             _ => throw new ArgumentException($"unknown stage {stage}"),
         };
     }
@@ -399,5 +401,55 @@ public static class Vp8lGpuCheck
         Console.WriteLine($"crlog: {vs.Length - hostBad} of {vs.Length} correctly rounded on the host, {vs.Length - devBad} in the kernel " +
             $"(this platform's Math.Log: {vs.Length - platformBad})");
         return hostBad == 0 && devBad == 0 ? 0 : 1;
+    }
+    /// <summary>
+    /// Whether the log choice reaches libwebp's integers: FastSLog2Slow / FastLog2Slow (v &gt;= 65536) with this platform's
+    /// Math.Log against Vp8lCrLog.Log, for every v in [65536, limit).
+    /// </summary>
+    private static int CrLogImpact(uint limit)
+    {
+        const double C = 12102203.161561485379934310913085937500;   // LOG_2_RECIPROCAL_FIXED_DOUBLE
+        long sDiff = 0, lDiff = 0, logDiff = 0;
+        uint firstS = 0, firstL = 0;
+        for (uint v = 65536; v < limit; v++)
+        {
+            double a = Math.Log(v), b = Vp8lCrLog.Log(v);
+            if (a == b) continue;
+            logDiff++;
+            if ((ulong)(C * v * a + .5) != (ulong)(C * v * b + .5)) { if (sDiff++ == 0) firstS = v; }
+            if ((uint)(C * a + .5) != (uint)(C * b + .5)) { if (lDiff++ == 0) firstL = v; }
+        }
+        Console.WriteLine($"crlog-impact [65536, {limit}): the logs differ for {logDiff} v; FastSLog2Slow differs for {sDiff} (first {firstS}), " +
+            $"FastLog2Slow for {lDiff} (first {firstL})");
+        return 0;
+    }
+    /// <summary>
+    /// Every v in [65536, limit) where FastSLog2Slow / FastLog2Slow with this platform's Math.Log differ from the same
+    /// formulas with Vp8lCrLog.Log: "s v delta" / "l v delta" lines (delta = platform - correctly rounded), in v order.
+    /// </summary>
+    private static int CrLogExceptions(uint limit, string outFile)
+    {
+        const double C = 12102203.161561485379934310913085937500;
+        const uint chunk = 1u << 20;
+        int chunks = (int)((limit - 65536 + chunk - 1) / chunk);
+        var found = new System.Collections.Concurrent.ConcurrentBag<(uint V, char Kind, long Delta)>();
+        Parallel.For(0, chunks, c =>
+        {
+            uint lo = 65536 + (uint)c * chunk, hi = Math.Min(limit, lo + chunk);
+            for (uint v = lo; v < hi; v++)
+            {
+                double a = Math.Log(v), b = Vp8lCrLog.Log(v);
+                if (a == b) continue;
+                ulong sa = (ulong)(C * v * a + .5), sb = (ulong)(C * v * b + .5);
+                if (sa != sb) found.Add((v, 's', (long)(sa - sb)));
+                uint la = (uint)(C * a + .5), lb = (uint)(C * b + .5);
+                if (la != lb) found.Add((v, 'l', (long)la - lb));
+            }
+        });
+        var sorted = found.OrderBy(f => f.V).ThenBy(f => f.Kind).ToList();
+        File.WriteAllLines(outFile, sorted.Select(f => $"{f.Kind} {f.V} {f.Delta}"));
+        Console.WriteLine($"crlog-exceptions [65536, {limit}): {sorted.Count(f => f.Kind == 's')} FastSLog2Slow, " +
+            $"{sorted.Count(f => f.Kind == 'l')} FastLog2Slow, deltas {string.Join(",", sorted.Select(f => f.Delta).Distinct().OrderBy(d => d))} -> {outFile}");
+        return 0;
     }
 }

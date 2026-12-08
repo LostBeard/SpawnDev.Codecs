@@ -176,6 +176,27 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
       (HistogramRemap adds into the cleared outputs). OptimizeHuffmanForRle changes the counts in place. Clustering: a
       Lehmer generator from seed 1, a 9-entry pair queue. Floating point only in GetBinIdForEntropy and the log helpers for
       values >= 65536 (Math.Log); everything else integer.
+- [x] 2026-12-08 CPU reference extended to libwebp's whole lossless + ALPH option surface (68099b5, 60613c5, b5e7b44):
+      lossless stills 1039 of 1039 (methods 0..6, exact, near_lossless 0/40/60/80, -z 0..9, qualities 0..100, 22 sources:
+      TestData/WebPLosslessLibwebp, `lossless-ref-check`), ALPH options 911 of 911 (alpha_q < 100 level reduction,
+      alpha_filter none / fast / best, alpha_method 0 / 1: TestData/WebPAlphOptionsLibwebp, `alph-ref-check options`).
+      Oracle: cwebp WITHOUT WIC (_ext/libwebp_1_6_0_build/cwebp-nowic/cwebp.exe; the Makefile.vc build reads input through
+      WIC, which cannot read PAM); 1079 cross-checked identical with Pillow's libwebp. More quirks for the port: default
+      lossless is not exact (alpha-0 pixels -> 0x00000000 before analysis; the predictor rewrites alpha-0 sources to the
+      prediction's RGB pixel by pixel, in the per-tile trials and the final pass, and at x == 0 the previous row's top-right
+      context); near-lossless = whole-image preprocessing only for direct / subtract-green configs (not below 64 x 64 / 3
+      rows, strongest limit down to 1) + residual quantization inside the predictor otherwise (not mode 0, not borders,
+      off with a palette); ALPH quality < 100: levels 2 + q / 5 up to 70 then 16 + (q - 70) 8, the pre-processing bit, no
+      quality-100 search (m6 at lossless quality 48); QuantizeLevels is k-means in doubles (F64 Ieee on WebGPU); ALPH raw
+      forces filter none; a larger lossless stream falls back to the raw filtered plane keeping the filter bits.
+      Warm reference times 512x352: lossless photo m0 18.8 / m4 126 / m6 341 ms; ALPH mask m0 1.8 / m4 5.0 / m6 903 ms.
+- [x] 2026-12-08 the entropy's doubles: FastSLog2Slow / FastLog2Slow (v >= 65536) use C * v * log(v) with the C library's
+      log, so libwebp's bytes depend on the libm. The Windows CRT log (UCRT 10.0.26100.8521) is not correctly rounded;
+      through libwebp's formulas it changes FastSLog2Slow at 10,455 v in [65536, 2^29) (deltas +-1 .. +-32, first 650066)
+      and FastLog2Slow at none. Decision: parity is defined against the libm the fixtures and Pillow / ComfyUI on Windows
+      use, so the accelerator computes Vp8lCrLog (correctly rounded, c557152) and applies that exception table
+      (vp8l-gpu-check crlog-exceptions regenerates it); doubles via F64EmulationMode.Ieee on WebGPU / WebGL, native IEEE on
+      CUDA (no FP contraction). A glibc libwebp may differ from both at such counts: libwebp's own platform dependence.
 - [ ] NEXT: the accelerator path (byte-identical with the reference, stage by stage, as the lossy encoder went).
       SCOPE (TJ 2026-12-08: Codecs' goal is 100% coverage of every codec it supports, whatever a consumer uses): this is
       libwebp's whole VP8L encoder, not an ALPH special case. The same port encodes lossless stills, lossless animation
