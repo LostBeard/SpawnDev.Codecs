@@ -35,6 +35,7 @@ public static class Vp8lGpuCheck
             "analyze" => Analyze(acc),
             "predictor" => Predictor(acc),
             "crosscolor" => CrossColor(acc),
+            "nearlossless" => NearLosslessPre(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -1239,6 +1240,49 @@ public static class Vp8lGpuCheck
             }
         }
         Console.WriteLine($"crosscolor: {ok} of {total} identical (VP8LColorSpaceTransform: bits, multipliers, pixels)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>VP8ApplyNearLossless against the reference's (every near_lossless quality below 100).</summary>
+    private static int NearLosslessPre(Accelerator acc)
+    {
+        var passK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
+        var pics = RefsPictures();
+        // smooth gradients with noise (IsSmooth both ways at every limit), a tall narrow and a 2-row picture
+        var rnd = new Random(1208);
+        foreach (var (w, h) in new[] { (100, 70), (1, 80), (90, 2), (64, 3) })
+        {
+            var g = new uint[w * h];
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
+            {
+                int n = rnd.Next(4) == 0 ? rnd.Next(-40, 40) : rnd.Next(-3, 4);
+                uint c(int v) => (uint)Math.Clamp(v + n, 0, 255);
+                g[y * w + x] = (c(200 + x / 8) << 24) | (c(x * 2) << 16) | (c(y * 3) << 8) | c(x + y);
+            }
+            pics.Add(($"gradient_{w}x{h}", w, h, g));
+        }
+        int ok = 0, total = 0;
+        foreach (var (name, w, h, argb) in pics)
+            foreach (int q in new[] { 0, 20, 40, 60, 80, 99 })
+            {
+                total++;
+                var refDst = new uint[w * h];
+                Vp8lNearLossless.ApplyNearLossless(argb, w, h, q, refDst);
+                int limitBits = Vp8lDsp.NearLosslessBits(q);
+                using var dA = acc.Allocate1D(ToInts(argb));
+                using var dB = acc.Allocate1D<int>(w * h);
+                var src = dA; var dst = dB;
+                for (int bits = limitBits; bits >= 1; bits--)
+                {
+                    passK(w * h, src.View, dst.View, w, h, bits);
+                    (src, dst) = (dst, src);
+                }
+                acc.Synchronize();
+                var got = src.GetAsArray1D();
+                string? diff = null;
+                for (int i = 0; i < refDst.Length && diff == null; i++) if ((uint)got[i] != refDst[i]) diff = $"pixel[{i}] {(uint)got[i]:x} vs {refDst[i]:x}";
+                if (diff == null) ok++; else Console.WriteLine($"{name} q {q}: {diff}");
+            }
+        Console.WriteLine($"nearlossless: {ok} of {total} identical (VP8ApplyNearLossless)");
         return ok == total ? 0 : 1;
     }
 }
