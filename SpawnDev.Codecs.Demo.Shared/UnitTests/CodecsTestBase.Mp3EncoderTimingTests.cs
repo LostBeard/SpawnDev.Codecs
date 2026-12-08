@@ -77,6 +77,10 @@ public abstract partial class CodecsTestBase
             var longFile = await enc.EncodeAsync(longPcm, 1, rate, options);
             double tLong = sw.Elapsed.TotalSeconds;
             Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 V0, 60 s of 24 kHz mono: encode {tLong:F2} s, {longFile.Length} B");
+            // the files' identity across code changes that must not change them (hash in the run log)
+            var cbr = await enc.EncodeAsync(longPcm, 1, rate, new Mp3EncodeOptions { BitrateKbps = 64 });
+            static string H(byte[] f) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(f)).Substring(0, 16);
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 hashes: V0 3 s {H(first)}, V0 60 s {H(longFile)}, CBR 64k 60 s {H(cbr)} ({cbr.Length} B)");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

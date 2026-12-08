@@ -2,7 +2,7 @@
 
 ## 1.1.7 (unreleased)
 
-### MP3 encoder: first use in the browser 15 s -> 5 s (VBR); faster quantizer (2026-12-07, report from Lore)
+### MP3 encoder: first use in the browser 15 s -> 5 s (VBR), 15 s -> ~9 s (CBR); faster quantizer (2026-12-07, report from Lore)
 - Measured first (`Mp3EncoderGpu_Speech24kVbr0_LoadAndEncodeTimes`, RTX 4070): the encode itself was never slow on WebGPU
   (3 s of 24 kHz speech at V0: 0.09 s, CUDA 0.08 s; 60 s: 0.35 s, CUDA 0.48 s). The first use was: 14.5 s of kernel
   loads (shader compiles), 9.2 s of it the budgeted quantizer (QuantizeKernel, 620k characters of WGSL), which a VBR
@@ -15,8 +15,11 @@
   per-value loops (WebGPU / WebGL compute log2 in software, 1 ulp). 60 s V0: WebGPU 0.35 -> 0.29 s, CUDA 0.48 -> 0.45 s;
   the same file sizes; the CUDA MP3 quality tests (FFmpeg decode, SNR floors) pass.
 - The managed `EncodeAsync` overloads upload the input in place (was a `ToArray()` copy of the whole input).
-- Still open: a CBR encode's first use compiles the budgeted quantizer (7.9 s in Chrome on an RTX 4070): its WGSL needs to
-  shrink (one 327k-character `main`, everything inlined).
+- The quantizer's WGSL halved (QuantizeKernel 620k -> 323k characters, VbrQuantizeKernel 231k -> 131k): BestTable tries
+  its candidate tables in one loop with one PairBits call, and BigValueBits walks the regions of a split with one BestTable
+  call (in WGSL every call site is a copy of the callee). The same files, byte for byte (hashes of V0 and CBR encodes,
+  CUDA and WebGPU). First use in Chrome (RTX 4070): QuantizeKernel 8.8 -> 3.7 s, so a CBR encode's first use is ~5 s
+  less too; VbrQuantizeKernel 1.8 -> 1.5 s.
 - Tests: the timing test above (cold first encode by kernel group, warm-up, 60 s), `Mp3EncoderGpu_VbrOverTheTopRate_RequantizedFramesDecode`
   (noise bursts at V0: 34 of 44 frames re-quantized to 320 kbps, FFmpeg decodes it strictly, CUDA and WebGPU write the same bytes).
 - DemoConsole `dump-wgsl <Type> <Kernel> <out>`: one kernel's WGSL, with its count of emulated 64-bit helper calls.

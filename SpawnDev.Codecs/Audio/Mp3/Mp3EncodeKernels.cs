@@ -623,27 +623,32 @@ public static class Mp3EncodeKernels
         return bits;
     }
 
-    /// <summary>The table with the fewest bits for pairs [from, to) whose largest value is <paramref name="max"/>; bits out.</summary>
+    /// <summary>
+    /// The table with the fewest bits for pairs [from, to) whose largest value is <paramref name="max"/>; bits out. The
+    /// candidates in order: tables 1..15 (when max &lt;= 15; not 4 or 14, not one whose largest value is under max), then
+    /// in each escape group (16..23, 24..31, codes shared) the one with the fewest linbits that reaches max; the first
+    /// with the fewest bits wins. One loop with one PairBits call: in WGSL every call site is a copy of the callee (the
+    /// browser compilers inline them all), and this function's copies were most of QuantizeKernel's 620k characters.
+    /// </summary>
     private static int BestTable(ArrayView<int> ix, long at, int from, int to, int max, ArrayView<int> tables, out int bits)
     {
         bits = 0;
         if (from >= to || max == 0) return 0;
         int best = -1, bestBits = int.MaxValue;
-        if (max <= 15)
-        {
-            for (int t = 1; t < 16; t++)
-            {
-                if (t == 4 || t == 14 || tables[IMax + t] < max) continue;
-                int b = PairBits(ix, at, from, to, t, tables);
-                if (b < bestBits) { bestBits = b; best = t; }
-            }
-        }
-        // escape tables: in each group (16..23, 24..31) the codes are shared, the fewest linbits that reach max is best
-        for (int grp = 16; grp < 32; grp += 8)
+        for (int k = 0; k < 17; k++)
         {
             int t = -1;
-            for (int u = grp; u < grp + 8; u++)
-                if (max - 15 < (1 << tables[ILinbits + u]) || (max <= 15 && u == grp)) { t = u; break; }
+            if (k < 15)
+            {
+                int c = k + 1;
+                if ((max <= 15) & (c != 4) & (c != 14) && tables[IMax + c] >= max) t = c;
+            }
+            else
+            {
+                int grp = 16 + (k - 15) * 8;
+                for (int u = grp; u < grp + 8; u++)
+                    if (max - 15 < (1 << tables[ILinbits + u]) || (max <= 15 && u == grp)) { t = u; break; }
+            }
             if (t < 0) continue;
             int b = PairBits(ix, at, from, to, t, tables);
             if (b < bestBits) { bestBits = b; best = t; }
@@ -713,32 +718,35 @@ public static class Mp3EncodeKernels
         int end = bigValues * 2;
         region0 = 0; region1 = 0; t0 = 0; t1 = 0; t2 = 0;
         if (end == 0) return 0;
-        if (bt != 0)
-        {
-            int e = XMath.Min(SwitchedRegion0End(tables, bt), end);
-            t0 = BestTable(ix, at, 0, e, MaxAbs(ix, at, 0, e), tables, out int y0);
-            t1 = BestTable(ix, at, e, end, MaxAbs(ix, at, e, end), tables, out int y1);
-            return y0 + y1;
-        }
+        // a window-switched granule is one split (its two implicit regions, the third empty); a long one tries every
+        // (region0_count, region1_count) when exhaustive, else (7, 7). The regions of a split go through one BestTable
+        // call (one copy of it in the WGSL, see BestTable).
+        bool switched = bt != 0;
+        int rLo = switched ? 0 : exhaustive ? 0 : 7;
+        int r0Hi = switched ? 0 : exhaustive ? 15 : 7, r1Hi = switched ? 0 : 7;
         int best = int.MaxValue;
-        int r0Max = exhaustive ? 15 : 0, r1Max = exhaustive ? 7 : 0;
-        for (int r0 = exhaustive ? 0 : 7; r0 <= (exhaustive ? r0Max : 7); r0++)
+        for (int r0 = rLo; r0 <= r0Hi; r0++)
         {
-            int b0 = tables[IBounds + XMath.Min(r0 + 1, 22)];
-            for (int r1 = exhaustive ? 0 : 7; r1 <= (exhaustive ? r1Max : 7); r1++)
+            int b0 = switched ? SwitchedRegion0End(tables, bt) : tables[IBounds + XMath.Min(r0 + 1, 22)];
+            for (int r1 = rLo; r1 <= r1Hi; r1++)
             {
-                if (r0 + r1 + 2 > 22) break;
-                int b1 = tables[IBounds + XMath.Min(r0 + r1 + 2, 22)];
+                if (!switched && r0 + r1 + 2 > 22) break;
+                int b1 = switched ? end : tables[IBounds + XMath.Min(r0 + r1 + 2, 22)];
                 int e0 = XMath.Min(b0, end), e1 = XMath.Min(b1, end);
-                int m0 = MaxAbs(ix, at, 0, e0), m1 = MaxAbs(ix, at, e0, e1), m2 = MaxAbs(ix, at, e1, end);
-                int a0 = BestTable(ix, at, 0, e0, m0, tables, out int x0);
-                int a1 = BestTable(ix, at, e0, e1, m1, tables, out int x1);
-                int a2 = BestTable(ix, at, e1, end, m2, tables, out int x2);
-                int bits = x0 + x1 + x2;
+                int bits = 0, a0 = 0, a1 = 0, a2 = 0;
+                for (int reg = 0; reg < 3; reg++)
+                {
+                    int from = reg == 0 ? 0 : reg == 1 ? e0 : e1;
+                    int to = reg == 0 ? e0 : reg == 1 ? e1 : end;
+                    int a = BestTable(ix, at, from, to, MaxAbs(ix, at, from, to), tables, out int x);
+                    bits += x;
+                    if (reg == 0) a0 = a; else if (reg == 1) a1 = a; else a2 = a;
+                }
                 if (bits < best)
                 {
                     best = bits;
-                    region0 = r0; region1 = r1; t0 = a0; t1 = a1; t2 = a2;
+                    if (!switched) { region0 = r0; region1 = r1; }
+                    t0 = a0; t1 = a1; t2 = a2;
                 }
             }
         }
