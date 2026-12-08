@@ -17,7 +17,8 @@ namespace SpawnDev.Codecs.DemoConsole;
 ///
 /// Run: SpawnDev.Codecs.DemoConsole dump-ptx Namespace.Type MethodName out.ptx
 ///      SpawnDev.Codecs.DemoConsole dump-glsl Namespace.Type MethodName out.glsl
-///      SpawnDev.Codecs.DemoConsole dump-wgsl Namespace.Type MethodName out.wgsl   (WebGPU; counts the emulated 64-bit helper calls)
+///      SpawnDev.Codecs.DemoConsole dump-wgsl Namespace.Type MethodName out.wgsl   (WebGPU; counts the emulated 64-bit helper calls;
+///      DUMP_F64=ieee for kernels loaded under F64EmulationMode.Ieee)
 /// </summary>
 internal static class DumpPtx
 {
@@ -33,6 +34,8 @@ internal static class DumpPtx
             ?? throw new ArgumentException($"{args[1]}.{args[2]} not found");
         if (args[0] == "dump-wgsl")
         {
+            // DUMP_F64=ieee: the F64 emulation of kernels loaded under F64EmulationScope.Use(Ieee) (the VP8L encoder's)
+            using var f64 = Environment.GetEnvironmentVariable("DUMP_F64") == "ieee" ? F64EmulationScope.Use(F64EmulationMode.Ieee) : null;
             var gen = ShaderCompiler.Generate(method, CapabilityProfiles.WebGPUBaseline);
             File.WriteAllText(args[3], gen.Source);
             // WGSL has no 64-bit integers: SpawnDev.ILGPU emulates them (vec2<u32>) with helper functions named _i64_* / _u64_*

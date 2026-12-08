@@ -783,9 +783,11 @@ internal static class Vp8lClusterGpu
             // every candidate's 5 combined entropies
             CandidateCosts(tables, w, cand, imagePtr, nc, t, g);
             Group.Barrier();
-            if (!reeval)
+            // every barrier of a pass sits at loop level (WGSL: barriers in uniform control flow; a value read from storage
+            // is not uniform to Tint), only the work is gated
+            if (t == 0)
             {
-                if (t == 0)
+                if (!reeval)
                 {
                     long bestCost = (w[SQSize] == 0) ? 0 : GetL(w, PairAt(queue, 0) + PCostDiff);
                     int consumed = 0;
@@ -806,52 +808,10 @@ internal static class Vp8lClusterGpu
                     cand[2] = merge ? w[PairAt(queue, 0) + PIdx1] : -1;
                     cand[3] = merge ? w[PairAt(queue, 0) + PIdx2] : -1;
                 }
-                Group.Barrier();
-                int b1 = cand[2], b2 = cand[3];
-                if (b1 >= 0)
-                {
-                    // HistogramAdd(hb2, hb1, hb1): the counts over the group
-                    HistogramAddCountsParallel(w, w[imagePtr + b2], w[imagePtr + b1], t, g);
-                    Group.Barrier();
-                    if (t == 0)
-                    {
-                        int hb1 = w[imagePtr + b1], hb2 = w[imagePtr + b2];
-                        HistogramAddFlags(w, hb2, hb1);
-                        UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, hb1);
-                        RemoveHistogram(w, imagePtr, b2);
-                        // the pairs the queue update re-evaluates (one best index: after FixPair(b2 -> b1)), costed next pass
-                        int e = 0;
-                        for (int j = 0; j < w[SQSize]; j++)
-                        {
-                            int p = PairAt(queue, j);
-                            int i1 = w[p + PIdx1], i2 = w[p + PIdx2];
-                            bool isIdx1Best = (i1 == b1) | (i1 == b2);
-                            bool isIdx2Best = (i2 == b1) | (i2 == b2);
-                            if (isIdx1Best == isIdx2Best) continue;
-                            if (i1 == b2) i1 = b1;
-                            if (i2 == b2) i2 = b1;
-                            int c = CandHeader + e * CandInts;
-                            cand[c + CIdx1] = i1 < i2 ? i1 : i2;
-                            cand[c + CIdx2] = i1 < i2 ? i2 : i1;
-                            e++;
-                        }
-                        cand[0] = e;
-                        cand[1] = 0;
-                    }
-                    reeval = true;
-                }
                 else
                 {
-                    if (t == 0) w[SIter] = w[SIter] + 1;
-                    it++;
-                }
-            }
-            else
-            {
-                // the queue update on the re-evaluated pairs' costs
-                int b1 = cand[2], b2 = cand[3];
-                if (t == 0)
-                {
+                    // the queue update on the re-evaluated pairs' costs
+                    int b1 = cand[2], b2 = cand[3];
                     for (int j = 0; j < w[SQSize];)
                     {
                         int p = PairAt(queue, j);
@@ -878,9 +838,45 @@ internal static class Vp8lClusterGpu
                     w[STries] = 0;
                     w[SIter] = w[SIter] + 1;
                 }
-                reeval = false;
-                it++;
             }
+            Group.Barrier();
+            // a merge after the random draws: HistogramAdd(hb2, hb1, hb1)'s counts over the group
+            bool doAdd = !reeval & (cand[2] >= 0);
+            if (doAdd) HistogramAddCountsParallel(w, w[imagePtr + cand[3]], w[imagePtr + cand[2]], t, g);
+            Group.Barrier();
+            if (t == 0)
+            {
+                if (doAdd)
+                {
+                    int b1 = cand[2], b2 = cand[3];
+                    int hb1 = w[imagePtr + b1], hb2 = w[imagePtr + b2];
+                    HistogramAddFlags(w, hb2, hb1);
+                    UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, hb1);
+                    RemoveHistogram(w, imagePtr, b2);
+                    // the pairs the queue update re-evaluates (one best index: after FixPair(b2 -> b1)), costed next pass
+                    int e = 0;
+                    for (int j = 0; j < w[SQSize]; j++)
+                    {
+                        int p = PairAt(queue, j);
+                        int i1 = w[p + PIdx1], i2 = w[p + PIdx2];
+                        bool isIdx1Best = (i1 == b1) | (i1 == b2);
+                        bool isIdx2Best = (i2 == b1) | (i2 == b2);
+                        if (isIdx1Best == isIdx2Best) continue;
+                        if (i1 == b2) i1 = b1;
+                        if (i2 == b2) i2 = b1;
+                        int c = CandHeader + e * CandInts;
+                        cand[c + CIdx1] = i1 < i2 ? i1 : i2;
+                        cand[c + CIdx2] = i1 < i2 ? i2 : i1;
+                        e++;
+                    }
+                    cand[0] = e;
+                    cand[1] = 0;
+                }
+                else if (!reeval) w[SIter] = w[SIter] + 1;   // an outer iteration without a merge
+            }
+            // the next pass: the re-evaluated pairs after a merge, else the next outer iteration
+            if (!doAdd) it++;
+            reeval = doAdd;
             Group.Barrier();
         }
     }
@@ -927,11 +923,10 @@ internal static class Vp8lClusterGpu
                 cand[3] = merge ? w[PairAt(queue, 0) + PIdx2] : -1;
             }
             Group.Barrier();
-            if (cand[2] >= 0)
-            {
-                HistogramAddCountsParallel(w, w[imagePtr + cand[3]], w[imagePtr + cand[2]], t, g);
-                Group.Barrier();
-            }
+            // the barrier stays outside the branch: WGSL wants barriers in uniform control flow, and a value read from
+            // storage is not uniform to Tint
+            if (cand[2] >= 0) HistogramAddCountsParallel(w, w[imagePtr + cand[3]], w[imagePtr + cand[2]], t, g);
+            Group.Barrier();
             if (t == 0)
             {
                 int next = 0;
