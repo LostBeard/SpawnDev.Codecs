@@ -106,16 +106,16 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>> _storeImageStart;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _putBits;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _histoImage;
-    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>> _optimizeSampling;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>> _optimizeSampling;
     private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _colorPalette;
     private readonly Action<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>> _paletteSort;
     private readonly Action<Index1D, ArrayView<int>> _idxMap;
     private readonly Action<Index1D, ArrayView<int>> _idxMapSorted;
     private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>> _cooc;
-    private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _applyPalette;
+    private readonly Action<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>> _applyPalette;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _paletteDeltas;
     private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>> _anHisto;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>> _anChoose;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _anChoose;
     private readonly Action<Index1D, ArrayView<int>> _subtractGreen;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _prSearchStart;
     private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int> _prSearch;
@@ -125,7 +125,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _prCopyStart;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _prCopy;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _prResiduals;
-    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int> _crossColor;
+    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _crossColor;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _nearLossless;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _widen;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _quantCount;
@@ -184,16 +184,16 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _storeImageStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lGlueGpu.StoreImageStartKernel);
         _putBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.PutBitsKernel);
         _histoImage = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoImageKernel);
-        _optimizeSampling = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
+        _optimizeSampling = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
         _colorPalette = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteKernel);
         _paletteSort = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.PaletteSortKernel);
         _idxMap = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapKernel);
         _idxMapSorted = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapSortedKernel);
         _cooc = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.CoOccurrenceKernel);
-        _applyPalette = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ApplyPaletteKernel);
+        _applyPalette = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ApplyPaletteKernel);
         _paletteDeltas = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.PaletteDeltasKernel);
         _anHisto = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.HistoKernel);
-        _anChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
+        _anChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
         _subtractGreen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lAnalyzeGpu.SubtractGreenKernel);
         _prSearchStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.SearchStartKernel);
         _prSearch = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
@@ -203,7 +203,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _prCopyStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.CopyStartKernel);
         _prResiduals = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
         _prCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lPredictorGpu.CopyKernel);
-        _crossColor = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
+        _crossColor = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
         _nearLossless = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
         _widen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
         _quantCount = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantCountKernel);
@@ -709,7 +709,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 if (writeHistogramImage)
                 {
                     var bitsOut = Alloc(1);
-                    _optimizeSampling(1, histogramArgb.View, w, h, histogramBitsIn, MaxHuffmanBits, bitsOut.View);
+                    _optimizeSampling(1, histogramArgb.View, MakeJob(w, h, bits: histogramBitsIn).View, MaxHuffmanBits, bitsOut.View);
                     histogramBits = Read(bitsOut, 0);
                     PutBits(bw, histogramBits - 2, 3);
                     EncodeImageNoHuffman(bw, histogramArgb, Sub(w, histogramBits), Sub(h, histogramBits), quality, lowEffort);
@@ -866,7 +866,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             int minEntropyIx = Stage("analyze entropy", () =>
             {
                 _anHisto(pix, picArgb.View, width, height, width, histo.View);
-                _anChoose(1, _tables.View, histo.View, width, height, usePaletteAvail ? 1 : 0, paletteSize, transformBits, res.View);
+                _anChoose(1, _tables.View, histo.View, pal.View, MakeJob(width, height, bits: transformBits).View, res.View);
                 return Read(res, 0);
             });
             redAndBlueAlwaysZero = Read(res, 1) != 0;
@@ -989,7 +989,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 int xbits = Vp8lPaletteGpu.XBits(paletteSize);
                 AllocateTransformBuffer(Sub(width, xbits), height);
                 argb.MemSetToZero();
-                Stage("apply palette", () => _applyPalette(currentWidth * height, picArgb.View, width, height, xbits, pal.View, argb.View));
+                Stage("apply palette", () => _applyPalette(width * height, picArgb.View, width, height, pal.View, argb.View));
                 argbContent = kEncoderPalette;
                 if (paletteSize < (1 << MaxColorCacheBits)) cacheBits = Vp8lStoreGpu.BitsLog2Floor((uint)paletteSize) + 1;
             }
@@ -1061,14 +1061,15 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 // ApplyCrossColorFilter
                 int bits = crossColorTransformBits;
                 var image = AllocImage(Sub(cw, bits) * Sub(height, bits));
+                var xjob = MakeJob(cw, height, bits: bits);
                 int bestBits = Stage("cross color", () =>
                 {
                     var st = Alloc(Vp8lCrossColorGpu.StateInts);
                     int tiles = Sub(cw, bits) * Sub(height, bits);
                     for (int k = 0; k <= tiles / 7 + 1; k++)
-                        _crossColor(new KernelConfig(1, 64), _tables.View, argb.View, image.View, st.View, cw, height, bits, quality, 7);
+                        _crossColor(new KernelConfig(1, 64), _tables.View, argb.View, image.View, st.View, xjob.View, quality, 7);
                     var bitsOut = Alloc(1);
-                    _optimizeSampling(1, image.View, cw, height, bits, MaxTransformBits, bitsOut.View);
+                    _optimizeSampling(1, image.View, xjob.View, MaxTransformBits, bitsOut.View);
                     return Read(bitsOut, 0);
                 });
                 PutBits(bw, 1, 1);

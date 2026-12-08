@@ -105,8 +105,9 @@ public static class Vp8lCrossColorGpu
     /// repeat skips (one thread a pixel: the pixels it compares are already transformed).
     /// </summary>
     public static void TransformGroupKernel(ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> image, ArrayView<int> st,
-        int width, int height, int bits, int quality, int maxTiles)
+        ArrayView<int> job, int quality, int maxTiles)
     {
+        int width = job[Vp8lJob.W], height = job[Vp8lJob.H], bits = job[Vp8lJob.Bits];
         int t = Group.IdxX, g = Group.DimX;
         int maxTileSize = 1 << bits;
         int tileXsize = Vp8lStoreGpu.SubSampleSize(width, bits);
@@ -335,8 +336,9 @@ public static class Vp8lCrossColorGpu
     /// image, the tile transformed in place in argb, its pixels added to the accumulated histograms.
     /// </summary>
     public static void TransformKernel(Index1D _, ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> image, ArrayView<int> st,
-        int width, int height, int bits, int quality, int maxTiles)
+        ArrayView<int> job, int quality, int maxTiles)
     {
+        int width = job[Vp8lJob.W], height = job[Vp8lJob.H], bits = job[Vp8lJob.Bits];
         int maxTileSize = 1 << bits;
         int tileXsize = Vp8lStoreGpu.SubSampleSize(width, bits);
         int tileYsize = Vp8lStoreGpu.SubSampleSize(height, bits);

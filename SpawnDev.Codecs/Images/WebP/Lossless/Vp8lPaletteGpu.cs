@@ -361,11 +361,13 @@ public static class Vp8lPaletteGpu
     /// ApplyPalette + VP8LBundleColorMap: output pixel o (of width SubSampleSize(width, xbits) per row) bundles 1 &lt;&lt; xbits
     /// palette indices (one thread an output pixel; the index map must be IdxMapKernel's).
     /// </summary>
-    public static void ApplyPaletteKernel(Index1D o, ArrayView<int> argb, int width, int height, int xbits, ArrayView<int> pal,
-        ArrayView<int> dst)
+    public static void ApplyPaletteKernel(Index1D o, ArrayView<int> argb, int width, int height, ArrayView<int> pal, ArrayView<int> dst)
     {
+        // the bundling bits from the palette size (launch width x height threads: the packed image is at most that)
         int numColors = pal[PCount];
+        int xbits = XBits(numColors);
         int dstWidth = Vp8lStoreGpu.SubSampleSize(width, xbits);
+        if (o >= dstWidth * height) return;
         int y = o / dstWidth, xo = o - y * dstWidth;
         if (xbits > 0)
         {

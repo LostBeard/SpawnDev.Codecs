@@ -965,7 +965,7 @@ public static class Vp8lGpuCheck
         var idxK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapKernel);
         var idxSK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lPaletteGpu.IdxMapSortedKernel);
         var coocK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.CoOccurrenceKernel);
-        var applyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ApplyPaletteKernel);
+        var applyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ApplyPaletteKernel);
         int ok = 0, total = 0;
         var pics = RefsPictures();
         // ALPH-like planes (green only: 0xff000000 | a << 8) and a few more palettes
@@ -1025,7 +1025,7 @@ public static class Vp8lGpuCheck
                 int xbits = Vp8lPaletteGpu.XBits(n);
                 int dw = Vp8lStoreGpu.SubSampleSize(w, xbits);
                 using var dDst = acc.Allocate1D<int>(dw * h);
-                applyK(dw * h, dArgb.View, w, h, xbits, dPal.View, dDst.View);
+                applyK(w * h, dArgb.View, w, h, dPal.View, dDst.View);
                 acc.Synchronize();
                 gp = dPal.GetAsArray1D();
                 string? d2 = null;
@@ -1053,9 +1053,9 @@ public static class Vp8lGpuCheck
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
         using var dTables = acc.Allocate1D(tables);
         var histoK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.HistoKernel);
-        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
+        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
         var sgK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lAnalyzeGpu.SubtractGreenKernel);
-        var osK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
+        var osK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
         int ok = 0, total = 0;
         foreach (var (name, w, h, argb) in RefsPictures())
         {
@@ -1070,7 +1070,12 @@ public static class Vp8lGpuCheck
                     analyze.Invoke(null, args);
                     dH.MemSetToZero();
                     histoK(w * h, dArgb.View, w, h, w, dH.View);
-                    chooseK(1, dTables.View, dH.View, w, h, usePal ? 1 : 0, palSize, tb, dR.View);
+                    // the palette count as GetColorPalette leaves it (257: no palette), the transform bits in the record
+                    var palInts = new int[Vp8lPaletteGpu.PalInts];
+                    palInts[Vp8lPaletteGpu.PCount] = usePal ? palSize : Vp8lPaletteGpu.MaxPaletteSize + 1;
+                    using var dPalC = acc.Allocate1D(palInts);
+                    using var dJobC = Job(acc, w, h, bits: tb);
+                    chooseK(1, dTables.View, dH.View, dPalC.View, dJobC.View, dR.View);
                     acc.Synchronize();
                     var r = dR.GetAsArray1D();
                     if (r[0] == (int)args[7] && (r[1] != 0) == (bool)args[8]) ok++;
@@ -1106,7 +1111,8 @@ public static class Vp8lGpuCheck
                         Vp8lPredictor.OptimizeSampling(refImg, fw, fh, bits, 9, out int refBits);
                         using var dI = acc.Allocate1D(ToInts(img));
                         using var dB = acc.Allocate1D<int>(1);
-                        osK(1, dI.View, fw, fh, bits, 9, dB.View);
+                        using var dJobO = Job(acc, fw, fh, bits: bits);
+                        osK(1, dI.View, dJobO.View, 9, dB.View);
                         acc.Synchronize();
                         var gi = dI.GetAsArray1D();
                         int gb = dB.GetAsArray1D()[0];
@@ -1230,8 +1236,8 @@ public static class Vp8lGpuCheck
     {
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
         using var dTables = acc.Allocate1D(tables);
-        var txK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
-        var osK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
+        var txK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
+        var osK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
         int ok = 0, total = 0;
         foreach (var (name, w, h, argb0) in RefsPictures().Where(p => p.W * p.H >= 16 && p.W * p.H <= 50000 &&
             (Environment.GetEnvironmentVariable("VP8L_ONLY") is not string only || only.Split(',').Contains(p.Name))))
@@ -1252,11 +1258,12 @@ public static class Vp8lGpuCheck
                         using var dArgb = acc.Allocate1D(ToInts(argb));
                         using var dImg = acc.Allocate1D<int>(refImage.Length);
                         using var dSt = acc.Allocate1D<int>(Vp8lCrossColorGpu.StateInts);
+                        using var dJobX = Job(acc, w, h, bits: bits);
                         using var dBits = acc.Allocate1D<int>(1);
                         dSt.MemSetToZero();
                         for (int k = 0; k <= refImage.Length / 7 + 1; k++)
-                            txK(new KernelConfig(1, 64), dTables.View, dArgb.View, dImg.View, dSt.View, w, h, bits, quality, 7);
-                        osK(1, dImg.View, w, h, bits, Vp8lPredictorGpu.MaxTransformBits, dBits.View);
+                            txK(new KernelConfig(1, 64), dTables.View, dArgb.View, dImg.View, dSt.View, dJobX.View, quality, 7);
+                        osK(1, dImg.View, dJobX.View, Vp8lPredictorGpu.MaxTransformBits, dBits.View);
                         acc.Synchronize();
                         int gotBits = dBits.GetAsArray1D()[0];
                         string? diff = gotBits != refBits ? $"bits {gotBits} vs {refBits}" : null;

@@ -73,9 +73,14 @@ public static class Vp8lAnalyzeGpu
     /// AnalyzeEntropy's choice (one thread): min_entropy_ix and red_and_blue_always_zero into result. A palette of at most 16
     /// colors is chosen outright (usePalette and paletteSize from the caller).
     /// </summary>
-    public static void ChooseKernel(Index1D _, ArrayView<long> tables, ArrayView<int> histo, int width, int height, int usePalette,
-        int paletteSize, int transformBits, ArrayView<int> result)
+    public static void ChooseKernel(Index1D _, ArrayView<long> tables, ArrayView<int> histo, ArrayView<int> pal, ArrayView<int> job,
+        ArrayView<int> result)
     {
+        // the palette's use and size from GetColorPalette's count; the transform bits from the job record
+        int width = job[Vp8lJob.W], height = job[Vp8lJob.H], transformBits = job[Vp8lJob.Bits];
+        int count = pal[Vp8lPaletteGpu.PCount];
+        int usePalette = count <= Vp8lPaletteGpu.MaxPaletteSize ? 1 : 0;
+        int paletteSize = usePalette != 0 ? count : 0;
         if (usePalette != 0 && paletteSize <= 16)
         {
             // in the case of small palettes, we pick it all the time when it is in the set of possible modes
@@ -154,8 +159,8 @@ public static class Vp8lAnalyzeGpu
     /// VP8LOptimizeSampling (one thread): the coarsest bits (up to maxBits) at which the image at bits is uniform in blocks,
     /// the image compacted in place to it; the chosen bits into outBits[0].
     /// </summary>
-    public static void OptimizeSamplingKernel(Index1D _, ArrayView<int> image, int fullWidth, int fullHeight, int bits, int maxBits,
-        ArrayView<int> outBits) => outBits[0] = OptimizeSampling(image, fullWidth, fullHeight, bits, maxBits);
+    public static void OptimizeSamplingKernel(Index1D _, ArrayView<int> image, ArrayView<int> job, int maxBits, ArrayView<int> outBits) =>
+        outBits[0] = OptimizeSampling(image, job[Vp8lJob.W], job[Vp8lJob.H], job[Vp8lJob.Bits], maxBits);
 
     /// <summary>VP8LOptimizeSampling as a device function: returns the chosen bits.</summary>
     public static int OptimizeSampling(ArrayView<int> image, int fullWidth, int fullHeight, int bits, int maxBits)
