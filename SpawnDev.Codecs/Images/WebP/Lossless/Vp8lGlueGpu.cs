@@ -16,7 +16,10 @@ namespace SpawnDev.Codecs.Images.WebP.Lossless;
 /// </summary>
 public static class Vp8lJob
 {
-    public const int W = 0, H = 1, CacheBits = 2, HistoBits = 3, Bits = 4, Ints = 8;
+    public const int W = 0, H = 1, CacheBits = 2, HistoBits = 3, Bits = 4, MinBits = 5, MaxQuant = 6, Flags = 7, Ints = 8;
+
+    /// <summary>Flags bit: the subtract-green transform ran before this one (the predictor's near-lossless needs it).</summary>
+    public const int FlagSubGreen = 1;
 }
 
 /// <summary>Glue kernels between the VP8L encoder stages.</summary>

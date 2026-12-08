@@ -505,8 +505,10 @@ public static class Vp8lPredictorGpu
     /// the accumulation, the next level's sums and the clears spread over the group. costs: 56 longs + 1.
     /// </summary>
     public static void SearchGroupKernel(ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> pw, ArrayView<long> costs,
-        int width, int height, int minBits, int maxBits, int maxQuantization, int exact, int usedSubtractGreen, int maxTiles)
+        ArrayView<int> job, int exact, int maxTiles)
     {
+        int width = job[Vp8lJob.W], height = job[Vp8lJob.H], minBits = job[Vp8lJob.MinBits], maxBits = job[Vp8lJob.Bits];
+        int maxQuantization = job[Vp8lJob.MaxQuant], usedSubtractGreen = job[Vp8lJob.Flags] & Vp8lJob.FlagSubGreen;
         int t = Group.IdxX, g = Group.DimX;
         if (pw[SSearchDone] != 0) return;   // uniform: every thread reads the same value
         var l = new Layout(width, height, minBits, maxBits);
@@ -646,8 +648,9 @@ public static class Vp8lPredictorGpu
     }
 
     /// <summary>The search's start (one thread): the modes offsets, the zigzag walk at tile (0, 0); the histograms zeroed before.</summary>
-    public static void SearchStartKernel(Index1D _, ArrayView<int> pw, int width, int height, int minBits, int maxBits)
+    public static void SearchStartKernel(Index1D _, ArrayView<int> pw, ArrayView<int> job)
     {
+        int width = job[Vp8lJob.W], height = job[Vp8lJob.H], minBits = job[Vp8lJob.MinBits], maxBits = job[Vp8lJob.Bits];
         var l = new Layout(width, height, minBits, maxBits);
         for (int s = 0; s <= l.MaxSub; s++) pw[SModesAt + s] = l.ModesOf(s);
         pw[STileX] = 0; pw[STileY] = 0; pw[SLocalX] = 0; pw[SLocalY] = 0; pw[SMaxTileX] = 0; pw[SMaxTileY] = 0;
@@ -658,9 +661,11 @@ public static class Vp8lPredictorGpu
     /// GetBestPredictorsAndSubSampling's zigzag walk over at most maxTiles tiles per launch (one thread); pw[SSearchDone] = 1
     /// once every tile is done.
     /// </summary>
-    public static void SearchKernel(Index1D _, ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> pw, int width, int height,
-        int minBits, int maxBits, int maxQuantization, int exact, int usedSubtractGreen, int maxTiles)
+    public static void SearchKernel(Index1D _, ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> pw, ArrayView<int> job,
+        int exact, int maxTiles)
     {
+        int width = job[Vp8lJob.W], height = job[Vp8lJob.H], minBits = job[Vp8lJob.MinBits], maxBits = job[Vp8lJob.Bits];
+        int maxQuantization = job[Vp8lJob.MaxQuant], usedSubtractGreen = job[Vp8lJob.Flags] & Vp8lJob.FlagSubGreen;
         if (pw[SSearchDone] != 0) return;
         var l = new Layout(width, height, minBits, maxBits);
         uint tilesPerRow = (uint)Vp8lStoreGpu.SubSampleSize(width, minBits);
@@ -755,9 +760,9 @@ public static class Vp8lPredictorGpu
     /// The search's end (one thread): the subsampling with the lowest cost (the predictor and accumulated entropies), its
     /// modes image copied into image and VP8LOptimizeSampling'd; the chosen bits into pw[SBestBits].
     /// </summary>
-    public static void ChooseKernel(Index1D _, ArrayView<long> tables, ArrayView<int> pw, int width, int height, int minBits,
-        int maxBits, ArrayView<int> image)
+    public static void ChooseKernel(Index1D _, ArrayView<long> tables, ArrayView<int> pw, ArrayView<int> job, ArrayView<int> image)
     {
+        int width = job[Vp8lJob.W], height = job[Vp8lJob.H], minBits = job[Vp8lJob.MinBits], maxBits = job[Vp8lJob.Bits];
         var l = new Layout(width, height, minBits, maxBits);
         long bestCost = long.MaxValue;
         int bestBits = 0, bestSub = 0;
@@ -786,8 +791,10 @@ public static class Vp8lPredictorGpu
     }
 
     /// <summary>VP8LResidualImage's low-effort modes (one thread an entry): every tile predicts with mode 11 at maxBits.</summary>
-    public static void LowEffortModesKernel(Index1D i, ArrayView<int> image, ArrayView<int> pw, int maxBits)
+    public static void LowEffortModesKernel(Index1D i, ArrayView<int> image, ArrayView<int> pw, ArrayView<int> job)
     {
+        int maxBits = job[Vp8lJob.Bits];
+        if (i >= Vp8lStoreGpu.SubSampleSize(job[Vp8lJob.W], maxBits) * Vp8lStoreGpu.SubSampleSize(job[Vp8lJob.H], maxBits)) return;
         image[i] = unchecked((int)(ArgbBlack | ((uint)PredLowEffort << 8)));
         if (i == 0) pw[SBestBits] = maxBits;
     }
@@ -804,8 +811,10 @@ public static class Vp8lPredictorGpu
     /// bits are pw[SBestBits] (mode 11 everywhere at low effort).
     /// </summary>
     public static void ResidualsParallelKernel(Index1D i, ArrayView<int> src, ArrayView<int> dst, ArrayView<int> image,
-        ArrayView<int> pw, int width, int height, int lowEffort)
+        ArrayView<int> pw, ArrayView<int> job, int lowEffort)
     {
+        int width = job[Vp8lJob.W];
+        if (i >= width * job[Vp8lJob.H]) return;
         int y = i / width, x = i - y * width;
         uint pred;
         if (y == 0) pred = x == 0 ? ArgbBlack : (uint)src[i - 1];   // PredictorSub0, then PredictorSub1 along row 0
@@ -825,8 +834,9 @@ public static class Vp8lPredictorGpu
     }
 
     /// <summary>CopyImageWithPrediction's start (one thread).</summary>
-    public static void CopyStartKernel(Index1D _, ArrayView<int> pw, int width, int height, int minBits, int maxBits)
+    public static void CopyStartKernel(Index1D _, ArrayView<int> pw, ArrayView<int> job)
     {
+        int width = job[Vp8lJob.W], height = job[Vp8lJob.H], minBits = job[Vp8lJob.MinBits], maxBits = job[Vp8lJob.Bits];
         var l = new Layout(width, height, minBits, maxBits);
         pw[SCopyY] = 0;
         pw[SUpper] = l.Scratch;
@@ -839,9 +849,11 @@ public static class Vp8lPredictorGpu
     /// CopyImageWithPrediction over rows [pw[SCopyY], + maxRows) (one thread): argb's rows become their residuals with the
     /// chosen modes (image at bits = pw[SBestBits]), or mode 11 everywhere at low effort.
     /// </summary>
-    public static void CopyKernel(Index1D _, ArrayView<int> argb, ArrayView<int> pw, ArrayView<int> image, int width, int height,
-        int lowEffort, int maxQuantization, int exact, int usedSubtractGreen, int maxRows)
+    public static void CopyKernel(Index1D _, ArrayView<int> argb, ArrayView<int> pw, ArrayView<int> image, ArrayView<int> job,
+        int lowEffort, int exact, int maxRows)
     {
+        int width = job[Vp8lJob.W], height = job[Vp8lJob.H];
+        int maxQuantization = job[Vp8lJob.MaxQuant], usedSubtractGreen = job[Vp8lJob.Flags] & Vp8lJob.FlagSubGreen;
         int bits = pw[SBestBits];
         int tilesPerRow = Vp8lStoreGpu.SubSampleSize(width, bits);
         int y = pw[SCopyY];

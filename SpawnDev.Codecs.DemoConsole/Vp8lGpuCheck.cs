@@ -306,10 +306,12 @@ public static class Vp8lGpuCheck
     private static int[] ToInts(uint[] a) => a.Select(v => (int)v).ToArray();
 
     /// <summary>A job record (Vp8lJob) on the device for a w x h image.</summary>
-    private static MemoryBuffer1D<int, Stride1D.Dense> Job(Accelerator acc, int w, int h, int cacheBits = 0, int histoBits = 0, int bits = 0)
+    private static MemoryBuffer1D<int, Stride1D.Dense> Job(Accelerator acc, int w, int h, int cacheBits = 0, int histoBits = 0, int bits = 0,
+        int minBits = 0, int maxQuant = 1, int flags = 0)
     {
         var j = new int[Vp8lJob.Ints];
         j[Vp8lJob.W] = w; j[Vp8lJob.H] = h; j[Vp8lJob.CacheBits] = cacheBits; j[Vp8lJob.HistoBits] = histoBits; j[Vp8lJob.Bits] = bits;
+        j[Vp8lJob.MinBits] = minBits; j[Vp8lJob.MaxQuant] = maxQuant; j[Vp8lJob.Flags] = flags;
         return acc.Allocate1D(j);
     }
 
@@ -1121,18 +1123,18 @@ public static class Vp8lGpuCheck
     {
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
         using var dTables = acc.Allocate1D(tables);
-        var startK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.SearchStartKernel);
-        var searchK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
+        var startK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.SearchStartKernel);
+        var searchK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
         using var dCosts = acc.Allocate1D<long>(64);
         // VP8L_SEARCH=serial: the single-thread search (fast on the CPU accelerator, whose group barriers are emulated)
         bool serialSearch = Environment.GetEnvironmentVariable("VP8L_SEARCH") == "serial";
-        var searchSerialK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int>(Vp8lPredictorGpu.SearchKernel);
-        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
-        var lowK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.LowEffortModesKernel);
+        var searchSerialK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchKernel);
+        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
+        var lowK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.LowEffortModesKernel);
         var bitsK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
-        var copyStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.CopyStartKernel);
-        var copyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lPredictorGpu.CopyKernel);
-        var parK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
+        var copyStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.CopyStartKernel);
+        var copyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lPredictorGpu.CopyKernel);
+        var parK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
         var pics = RefsPictures().Where(p => p.W * p.H >= 16 && p.W * p.H <= 50000).ToList();
         // transparent variants: alpha 0 regions with RGB noise under them (the non-exact cleanup), soft alpha
         var rnd = new Random(1208);
@@ -1167,38 +1169,39 @@ public static class Vp8lGpuCheck
                                 int maxQ = 1 << Vp8lDsp.NearLosslessBits(nl);
                                 using var dArgb = acc.Allocate1D(ToInts(argb));
                                 using var dPw = acc.Allocate1D<int>(l.Ints);
+                                using var dJob = Job(acc, w, h, bits: maxB, minBits: minB, maxQuant: maxQ, flags: sg ? Vp8lJob.FlagSubGreen : 0);
                                 using var dImg = acc.Allocate1D<int>(refImage.Length);
                                 using var dBits = acc.Allocate1D<int>(1);
                                 dPw.MemSetToZero();
                                 if (lowEffort)
                                 {
                                     int n = Vp8lStoreGpu.SubSampleSize(w, maxB) * Vp8lStoreGpu.SubSampleSize(h, maxB);
-                                    lowK(n, dImg.View, dPw.View, maxB);
+                                    lowK(n, dImg.View, dPw.View, dJob.View);
                                 }
                                 else
                                 {
-                                    startK(1, dPw.View, w, h, minB, maxB);
+                                    startK(1, dPw.View, dJob.View);
                                     int tiles = Vp8lStoreGpu.SubSampleSize(w, minB) * Vp8lStoreGpu.SubSampleSize(h, minB);
                                     for (int k = 0; k <= tiles / 13 + 1; k++)
                                         {
-                                            if (serialSearch) searchSerialK(1, dTables.View, dArgb.View, dPw.View, w, h, minB, maxB, maxQ, exact ? 1 : 0, sg ? 1 : 0, 13);
-                                            else searchK(new KernelConfig(1, 64), dTables.View, dArgb.View, dPw.View, dCosts.View, w, h, minB, maxB, maxQ, exact ? 1 : 0, sg ? 1 : 0, 13);
+                                            if (serialSearch) searchSerialK(1, dTables.View, dArgb.View, dPw.View, dJob.View, exact ? 1 : 0, 13);
+                                            else searchK(new KernelConfig(1, 64), dTables.View, dArgb.View, dPw.View, dCosts.View, dJob.View, exact ? 1 : 0, 13);
                                         }
-                                    chooseK(1, dTables.View, dPw.View, w, h, minB, maxB, dImg.View);
+                                    chooseK(1, dTables.View, dPw.View, dJob.View, dImg.View);
                                 }
                                 if (lowEffort || (exact && maxQ == 1))
                                 {
                                     // no source rewrites: one thread a pixel
                                     using var dRes = acc.Allocate1D<int>(w * h);
-                                    parK(w * h, dArgb.View, dRes.View, dImg.View, dPw.View, w, h, lowEffort ? 1 : 0);
+                                    parK(w * h, dArgb.View, dRes.View, dImg.View, dPw.View, dJob.View, lowEffort ? 1 : 0);
                                     dRes.View.CopyTo(dArgb.View.SubView(0, w * h));
                                     acc.Synchronize();
                                 }
                                 else
                                 {
-                                    copyStartK(1, dPw.View, w, h, minB, maxB);
+                                    copyStartK(1, dPw.View, dJob.View);
                                     for (int k = 0; k <= h / 5 + 1; k++)
-                                        copyK(1, dArgb.View, dPw.View, dImg.View, w, h, lowEffort ? 1 : 0, maxQ, exact ? 1 : 0, sg ? 1 : 0, 5);
+                                        copyK(1, dArgb.View, dPw.View, dImg.View, dJob.View, lowEffort ? 1 : 0, exact ? 1 : 0, 5);
                                 }
                                 bitsK(1, dPw.View, dBits.View);
                                 acc.Synchronize();

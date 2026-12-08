@@ -117,14 +117,14 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>> _anHisto;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>> _anChoose;
     private readonly Action<Index1D, ArrayView<int>> _subtractGreen;
-    private readonly Action<Index1D, ArrayView<int>, int, int, int, int> _prSearchStart;
-    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int, int, int> _prSearch;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, ArrayView<int>> _prChoose;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int> _prLow;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _prSearchStart;
+    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int> _prSearch;
+    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _prChoose;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _prLow;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _prBits;
-    private readonly Action<Index1D, ArrayView<int>, int, int, int, int> _prCopyStart;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int> _prCopy;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _prResiduals;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _prCopyStart;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _prCopy;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _prResiduals;
     private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int> _crossColor;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _nearLossless;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _widen;
@@ -195,14 +195,14 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _anHisto = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.HistoKernel);
         _anChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
         _subtractGreen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lAnalyzeGpu.SubtractGreenKernel);
-        _prSearchStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.SearchStartKernel);
-        _prSearch = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
-        _prChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
-        _prLow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.LowEffortModesKernel);
+        _prSearchStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.SearchStartKernel);
+        _prSearch = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
+        _prChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
+        _prLow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.LowEffortModesKernel);
         _prBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
-        _prCopyStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.CopyStartKernel);
-        _prResiduals = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
-        _prCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lPredictorGpu.CopyKernel);
+        _prCopyStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.CopyStartKernel);
+        _prResiduals = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
+        _prCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lPredictorGpu.CopyKernel);
         _crossColor = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
         _nearLossless = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
         _widen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
@@ -259,10 +259,10 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private static int Sub(int size, int bits) => Vp8lStoreGpu.SubSampleSize(size, bits);
 
     /// <summary>A job record (Vp8lJob) for a w x h image encode.</summary>
-    private Buf MakeJob(int w, int h, int cacheBits = 0, int histoBits = 0, int bits = 0)
+    private Buf MakeJob(int w, int h, int cacheBits = 0, int histoBits = 0, int bits = 0, int minBits = 0, int maxQuant = 1, int flags = 0)
     {
         var j = Alloc(Vp8lJob.Ints);
-        Write(j, 0, w, h, cacheBits, histoBits, bits);
+        Write(j, 0, w, h, cacheBits, histoBits, bits, minBits, maxQuant, flags);
         return j;
     }
 
@@ -1018,33 +1018,34 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 int minBits = Vp8lAnalyzeGpu.ClampBits(cw, height, maxBits - 2 * (method > 4 ? method - 4 : 0), 2, MaxTransformBits, MaxPredictorImageSize);
                 int maxQ = 1 << Vp8lDsp.NearLosslessBits(nearLosslessStrength);
                 var image = AllocImage(Sub(cw, minBits) * Sub(height, minBits));
+                var pjob = MakeJob(cw, height, bits: maxBits, minBits: minBits, maxQuant: maxQ, flags: useSubtractGreen ? Vp8lJob.FlagSubGreen : 0);
                 int bestBits = Stage("predictor", () =>
                 {
                     var l = new Vp8lPredictorGpu.Layout(cw, height, minBits, maxBits);
                     var pw = Alloc(l.Ints);
                     var costs = _acc.Allocate1D<long>(64);
                     _arena.Add(costs);
-                    if (lowEffort) _prLow(Sub(cw, maxBits) * Sub(height, maxBits), image.View, pw.View, maxBits);
+                    if (lowEffort) _prLow(Sub(cw, maxBits) * Sub(height, maxBits), image.View, pw.View, pjob.View);
                     else
                     {
-                        _prSearchStart(1, pw.View, cw, height, minBits, maxBits);
+                        _prSearchStart(1, pw.View, pjob.View);
                         int tiles = Sub(cw, minBits) * Sub(height, minBits);
                         for (int k = 0; k <= tiles / 13 + 1; k++)
-                            _prSearch(new KernelConfig(1, 64), _tables.View, argb.View, pw.View, costs.View, cw, height, minBits, maxBits, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 13);
-                        _prChoose(1, _tables.View, pw.View, cw, height, minBits, maxBits, image.View);
+                            _prSearch(new KernelConfig(1, 64), _tables.View, argb.View, pw.View, costs.View, pjob.View, exact ? 1 : 0, 13);
+                        _prChoose(1, _tables.View, pw.View, pjob.View, image.View);
                     }
                     if (lowEffort || (exact && maxQ == 1))
                     {
                         // no source rewrites: one thread a pixel
                         var res = Alloc(cw * height);
-                        _prResiduals(cw * height, argb.View, res.View, image.View, pw.View, cw, height, lowEffort ? 1 : 0);
+                        _prResiduals(cw * height, argb.View, res.View, image.View, pw.View, pjob.View, lowEffort ? 1 : 0);
                         Copy(res, argb, cw * height);
                     }
                     else
                     {
-                        _prCopyStart(1, pw.View, cw, height, minBits, maxBits);
+                        _prCopyStart(1, pw.View, pjob.View);
                         for (int k = 0; k <= height / 5 + 1; k++)
-                            _prCopy(1, argb.View, pw.View, image.View, cw, height, lowEffort ? 1 : 0, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 5);
+                            _prCopy(1, argb.View, pw.View, image.View, pjob.View, lowEffort ? 1 : 0, exact ? 1 : 0, 5);
                     }
                     var bitsOut = Alloc(1);
                     _prBits(1, pw.View, bitsOut.View);
