@@ -34,6 +34,7 @@ public static class Vp8lGpuCheck
             "palette" => Palette(acc),
             "analyze" => Analyze(acc),
             "predictor" => Predictor(acc),
+            "crosscolor" => CrossColor(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -1185,6 +1186,59 @@ public static class Vp8lGpuCheck
                             }
         }
         Console.WriteLine($"predictor: {ok} of {total} identical (VP8LResidualImage: bits, modes, residuals)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>VP8LColorSpaceTransform (multipliers image, chosen bits, transformed pixels) against the reference's.</summary>
+    private static int CrossColor(Accelerator acc)
+    {
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var dTables = acc.Allocate1D(tables);
+        var txK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformKernel);
+        var osK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
+        int ok = 0, total = 0;
+        foreach (var (name, w, h, argb0) in RefsPictures().Where(p => p.W * p.H >= 16 && p.W * p.H <= 50000))
+        {
+            // the transform runs on the predictor's residuals in libwebp; the raw pictures (and their subtract-green
+            // versions) exercise it as well
+            foreach (bool sg in new[] { false, true })
+            {
+                var argb = (uint[])argb0.Clone();
+                if (sg) Vp8lDsp.SubtractGreenFromBlueAndRed(argb, argb.Length);
+                foreach (int bits in new[] { 2, 3, 5 })
+                    foreach (int quality in new[] { 10, 30, 75, 100 })
+                    {
+                        total++;
+                        var refArgb = (uint[])argb.Clone();
+                        var refImage = new uint[Vp8lStoreGpu.SubSampleSize(w, bits) * Vp8lStoreGpu.SubSampleSize(h, bits)];
+                        Vp8lPredictor.ColorSpaceTransform(w, h, bits, quality, refArgb, refImage, out int refBits);
+                        using var dArgb = acc.Allocate1D(ToInts(argb));
+                        using var dImg = acc.Allocate1D<int>(refImage.Length);
+                        using var dSt = acc.Allocate1D<int>(Vp8lCrossColorGpu.StateInts);
+                        using var dBits = acc.Allocate1D<int>(1);
+                        dSt.MemSetToZero();
+                        for (int k = 0; k <= refImage.Length / 7 + 1; k++)
+                            txK(1, dTables.View, dArgb.View, dImg.View, dSt.View, w, h, bits, quality, 7);
+                        osK(1, dImg.View, w, h, bits, Vp8lPredictorGpu.MaxTransformBits, dBits.View);
+                        acc.Synchronize();
+                        int gotBits = dBits.GetAsArray1D()[0];
+                        string? diff = gotBits != refBits ? $"bits {gotBits} vs {refBits}" : null;
+                        if (diff == null)
+                        {
+                            var gi = dImg.GetAsArray1D();
+                            int n = Vp8lStoreGpu.SubSampleSize(w, refBits) * Vp8lStoreGpu.SubSampleSize(h, refBits);
+                            for (int i = 0; i < n && diff == null; i++) if ((uint)gi[i] != refImage[i]) diff = $"code[{i}] {(uint)gi[i]:x} vs {refImage[i]:x}";
+                        }
+                        if (diff == null)
+                        {
+                            var ga = dArgb.GetAsArray1D();
+                            for (int i = 0; i < refArgb.Length && diff == null; i++) if ((uint)ga[i] != refArgb[i]) diff = $"pixel[{i}] {(uint)ga[i]:x} vs {refArgb[i]:x}";
+                        }
+                        if (diff == null) ok++;
+                        else Console.WriteLine($"{name} sg {sg} bits {bits} q {quality}: {diff}");
+                    }
+            }
+        }
+        Console.WriteLine($"crosscolor: {ok} of {total} identical (VP8LColorSpaceTransform: bits, multipliers, pixels)");
         return ok == total ? 0 : 1;
     }
 }
