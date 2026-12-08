@@ -10,7 +10,7 @@ namespace SpawnDev.Codecs.DemoConsole;
 /// <summary>
 /// `vp8l-gpu-check &lt;stage&gt; [cpu|cuda]`: the accelerator stages of the libwebp-faithful VP8L encoder against the CPU
 /// reference port (SpawnDev.Codecs.References/Images/WebP/Lossless), stage by stage. The CPU accelerator (default) runs the
-/// kernels on the CPU: no GPU needed. Stages: huffman, store.
+/// kernels on the CPU: no GPU needed. Stages: huffman, store, backrefs.
 /// </summary>
 public static class Vp8lGpuCheck
 {
@@ -25,6 +25,7 @@ public static class Vp8lGpuCheck
         {
             "huffman" => Huffman(acc),
             "store" => Store(acc),
+            "backrefs" => Backrefs(acc),
             _ => throw new ArgumentException($"unknown stage {stage}"),
         };
     }
@@ -245,5 +246,128 @@ public static class Vp8lGpuCheck
         }
         Console.WriteLine($"store: {ok} of {total} streams identical (Huffman code headers + StoreImageToBitMask)");
         return ok == total ? 0 : 1;
+    }
+    /// <summary>Pictures for the backward references: runs, repeats along rows / columns, palettes, noise, tiny sizes.</summary>
+    private static List<(string Name, int W, int H, uint[] Argb)> RefsPictures()
+    {
+        var rnd = new Random(1208);
+        var list = new List<(string, int, int, uint[])>();
+        void Add(string name, int w, int h, Func<int, int, uint> f)
+        {
+            var a = new uint[w * h];
+            for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) a[y * w + x] = f(x, y);
+            list.Add((name, w, h, a));
+        }
+        Add("noise_64x48", 64, 48, (x, y) => (uint)rnd.Next() | 0xff000000u);
+        Add("pal4_96x40", 96, 40, (x, y) => 0xff000000u | (uint)(rnd.Next(4) * 0x404040));
+        Add("rows_120x30", 120, 30, (x, y) => 0xff000000u | (uint)((x * 7 + (y / 3) * 13) % 50));
+        Add("runs_512x16", 512, 16, (x, y) => 0xff000000u | (uint)(((x / 37) + y) % 3));
+        Add("flat_300x7", 300, 7, (x, y) => 0xff336699u);
+        Add("blocks_256x128", 256, 128, (x, y) => ((x / 8 + y / 8) % 2 == 0 ? 0xff00ff00u : 0xff00cc00u) ^ (uint)(rnd.Next(20) == 0 ? 1 : 0));
+        Add("repeat_77x55", 77, 55, (x, y) => 0xff000000u | (uint)(((x % 11) * 31 + (y % 5) * 7) & 0xff));
+        Add("one_1x37", 1, 37, (x, y) => 0xff000000u | (uint)(y / 4));
+        Add("tiny_3x1", 3, 1, (x, y) => 0xff000000u | (uint)x);
+        Add("long_4500x2", 4500, 2, (x, y) => 0xff445566u);
+        // chain matches of 255+ at an odd distance, and of the full 4095 at distance 2 (the extension's limit rule)
+        var seg = Enumerable.Range(0, 600).Select(_ => 0xff000000u | (uint)rnd.Next(1 << 24)).ToArray();
+        Add("rep600_2100x1", 2100, 1, (x, y) => x % 700 < 600 ? seg[x % 700] : 0xff000000u | (uint)rnd.Next(1 << 24));
+        Add("alt_9000x1", 9000, 1, (x, y) => (x & 1) == 0 ? 0xff102030u : 0xff405060u);
+        Add("alt3_3000x4", 3000, 4, (x, y) => 0xff000000u | (uint)(((x + 2 * y) % 3) * 77));
+        return list;
+    }
+
+    private static int[] ToInts(uint[] a) => a.Select(v => (int)v).ToArray();
+
+    private static int Backrefs(Accelerator acc)
+    {
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var refsType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lBackwardRefsEnc", true)!;
+        var lz77 = refsType.GetMethod("BackwardReferencesLz77", bf)!;
+        var rle = refsType.GetMethod("BackwardReferencesRle", bf)!;
+        var loc2d = refsType.GetMethod("BackwardReferences2DLocality", bf)!;
+        var hashInit = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lBackwardRefsGpu.HashInitKernel);
+        var chainK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel);
+        var searchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
+        var extendK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel);
+        var lz77K = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
+        var rleK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel);
+        var locK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lBackwardRefsGpu.Locality2DKernel);
+        int ok = 0, total = 0;
+        using var dHash = acc.Allocate1D<int>(Vp8lBackwardRefsGpu.HashSize);
+        using var dState = acc.Allocate1D<int>(Vp8lBackwardRefsGpu.StateInts);
+        foreach (var (name, w, h, argb) in RefsPictures())
+        {
+            int size = w * h;
+            using var dArgb = acc.Allocate1D(ToInts(argb).Concat(new int[8]).ToArray());
+            using var dChain = acc.Allocate1D<int>(size + 1);
+            using var dFound = acc.Allocate1D<int>(size + 1);
+            using var dOl = acc.Allocate1D<int>(size + 1);
+            using var dRefs = acc.Allocate1D<int>(Vp8lBackwardRefsGpu.RefInts * size + 3);
+            foreach (int quality in new[] { 0, 25, 40, 75, 100 })
+                foreach (bool lowEffort in new[] { false, true })
+                {
+                    total++;
+                    // the reference
+                    var hc = new Vp8lHashChain(size);
+                    Vp8lBackwardRefsEnc.HashChainFill(hc, quality, argb, w, h, lowEffort);
+                    var refLz = new Vp8lBackwardRefs();
+                    lz77.Invoke(null, new object?[] { w, h, argb, 0, hc, refLz });
+                    loc2d.Invoke(null, new object[] { w, refLz });
+                    var refRle = new Vp8lBackwardRefs();
+                    rle.Invoke(null, new object?[] { w, h, argb, 0, refRle });
+                    // the accelerator
+                    string? diff = null;
+                    var ol = new int[size];
+                    if (size > 2)
+                    {
+                        hashInit(Vp8lBackwardRefsGpu.HashSize, dHash.View);
+                        dState.CopyFromCPU(new[] { 0, argb[0] == argb[1] ? 1 : 0, 0, 0 });
+                        for (int k = 0; k <= size / 500 + 1; k++) chainK(1, dArgb.View, size, dChain.View, dHash.View, dState.View, 500);
+                        searchK(size - 2, dArgb.View, size, w, dChain.View, dFound.View,
+                            Vp8lBackwardRefsGpu.MaxItersForQuality(quality), Vp8lBackwardRefsGpu.WindowSizeForHashChain(quality, w), lowEffort ? 1 : 0);
+                        dState.CopyFromCPU(new[] { size - 2, 0, 0, 0 });
+                        for (int k = 0; k <= size / 700 + 1; k++) extendK(1, dArgb.View, size, dFound.View, dOl.View, dState.View, 700);
+                        acc.Synchronize();
+                        ol = dOl.GetAsArray1D().Take(size).ToArray();
+                    }
+                    else dOl.CopyFromCPU(new int[size + 1]);
+                    for (int i = 0; i < size && diff == null; i++)
+                        if ((uint)ol[i] != hc.OffsetLength[i]) diff = $"offset_length[{i}] {(uint)ol[i]:x} vs {hc.OffsetLength[i]:x}";
+                    if (diff == null)
+                    {
+                        dState.CopyFromCPU(new[] { 0, 0, 0, -1 });
+                        for (int k = 0; k <= size / 300 + 1; k++) lz77K(1, dArgb.View, size, dOl.View, dRefs.View, dState.View, 300);
+                        acc.Synchronize();
+                        int n = dState.GetAsArray1D()[Vp8lBackwardRefsGpu.SCount];
+                        locK(Math.Max(1, n), dRefs.View, n, w);
+                        acc.Synchronize();
+                        diff = CompareRefs("lz77", dRefs.GetAsArray1D(), n, refLz);
+                    }
+                    if (diff == null && quality == 0 && !lowEffort)
+                    {
+                        dState.CopyFromCPU(new[] { 0, 0, 0, 0 });
+                        for (int k = 0; k <= size / 300 + 1; k++) rleK(1, dArgb.View, w, size, dRefs.View, dState.View, 300);
+                        acc.Synchronize();
+                        int n = dState.GetAsArray1D()[Vp8lBackwardRefsGpu.SCount];
+                        diff = CompareRefs("rle", dRefs.GetAsArray1D(), n, refRle);
+                    }
+                    if (diff == null) ok++;
+                    else Console.WriteLine($"{name} q{quality} lowEffort {lowEffort}: {diff}");
+                }
+        }
+        Console.WriteLine($"backrefs: {ok} of {total} identical (hash chain offset_length, LZ77 + 2D locality, RLE)");
+        return ok == total ? 0 : 1;
+    }
+
+    private static string? CompareRefs(string what, int[] got, int n, Vp8lBackwardRefs expected)
+    {
+        if (n != expected.Count) return $"{what}: {n} refs vs {expected.Count}";
+        for (int r = 0; r < n; r++)
+        {
+            var e = expected.Data[r];
+            if (got[3 * r] != e.Mode || got[3 * r + 1] != e.Len || (uint)got[3 * r + 2] != e.ArgbOrDistance)
+                return $"{what} ref {r}: ({got[3 * r]}, {got[3 * r + 1]}, {(uint)got[3 * r + 2]:x}) vs ({e.Mode}, {e.Len}, {e.ArgbOrDistance:x})";
+        }
+        return null;
     }
 }
