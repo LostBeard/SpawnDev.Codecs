@@ -40,15 +40,24 @@ public static class Vp8lHuffmanGpu
     public static void CreateHuffmanTreeKernel(Index1D t, ArrayView<int> desc, ArrayView<int> hist, ArrayView<int> lengths,
         ArrayView<int> codes, ArrayView<int> scratch, int treeDepthLimit)
     {
-        int h = desc[t * DescInts + DHist];
-        int n = desc[t * DescInts + DNum];
         int o = desc[t * DescInts + DOut];
-        int s = desc[t * DescInts + DScratch];
+        CreateHuffmanTree(desc[t * DescInts + DHist], desc[t * DescInts + DNum], o, o, desc[t * DescInts + DScratch],
+            treeDepthLimit, hist, lengths, codes, scratch);
+    }
+
+    /// <summary>
+    /// VP8LCreateHuffmanTree as a device function: the n counts at hist[h] (changed in place), the lengths out at
+    /// lengths[oLen], the codes at codes[oCode], <see cref="ScratchInts"/>(n) ints of scratch at scratch[s]. The views may be
+    /// one buffer (the regions must not overlap).
+    /// </summary>
+    public static void CreateHuffmanTree(int h, int n, int oLen, int oCode, int s, int treeDepthLimit, ArrayView<int> hist,
+        ArrayView<int> lengths, ArrayView<int> codes, ArrayView<int> scratch)
+    {
         int nodes = s, depths = s + 12 * n, rle = s + 14 * n;
-        for (int i = 0; i < n; i++) { lengths[o + i] = 0; scratch[rle + i] = 0; }
+        for (int i = 0; i < n; i++) { lengths[oLen + i] = 0; scratch[rle + i] = 0; }
         OptimizeHuffmanForRle(n, rle, h, hist, scratch);
-        GenerateOptimalTree(h, n, nodes, depths, treeDepthLimit, o, hist, scratch, lengths);
-        ConvertBitDepthsToSymbols(n, o, lengths, codes);
+        GenerateOptimalTree(h, n, nodes, depths, treeDepthLimit, oLen, hist, scratch, lengths);
+        ConvertBitDepthsToSymbols(n, oLen, oCode, lengths, codes);
     }
 
     private static bool CollapseToStrideAverage(uint a, uint b) => (int)a - (int)b < 4 && (int)b - (int)a < 4;
@@ -293,7 +302,7 @@ public static class Vp8lHuffmanGpu
     private static uint Reverse4(uint v) => ((v & 1) << 3) | ((v & 2) << 1) | ((v & 4) >> 1) | ((v & 8) >> 3);
 
     /// <summary>ConvertBitDepthsToSymbols.</summary>
-    private static void ConvertBitDepthsToSymbols(int len, int o, ArrayView<int> lengths, ArrayView<int> codes)
+    private static void ConvertBitDepthsToSymbols(int len, int o, int oc, ArrayView<int> lengths, ArrayView<int> codes)
     {
         // depth_count[0..15] and next_code[0..15] in registers would need arrays: walk the lengths per depth instead
         // (next_code[d] = the code of the first symbol of depth d; symbols of one depth take consecutive codes in order)
@@ -309,13 +318,13 @@ public static class Vp8lHuffmanGpu
             {
                 if (lengths[o + i] == d)
                 {
-                    codes[o + i] = ReverseBits(d, next++);
+                    codes[oc + i] = ReverseBits(d, next++);
                     count++;
                 }
             }
             prevCount = count;
         }
         for (int i = 0; i < len; i++)
-            if (lengths[o + i] == 0) codes[o + i] = ReverseBits(0, 0);
+            if (lengths[o + i] == 0) codes[oc + i] = ReverseBits(0, 0);
     }
 }

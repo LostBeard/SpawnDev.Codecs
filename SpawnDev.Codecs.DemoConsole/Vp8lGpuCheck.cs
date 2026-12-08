@@ -10,7 +10,7 @@ namespace SpawnDev.Codecs.DemoConsole;
 /// <summary>
 /// `vp8l-gpu-check &lt;stage&gt; [cpu|cuda]`: the accelerator stages of the libwebp-faithful VP8L encoder against the CPU
 /// reference port (SpawnDev.Codecs.References/Images/WebP/Lossless), stage by stage. The CPU accelerator (default) runs the
-/// kernels on the CPU: no GPU needed. Stages: huffman.
+/// kernels on the CPU: no GPU needed. Stages: huffman, store.
 /// </summary>
 public static class Vp8lGpuCheck
 {
@@ -24,6 +24,7 @@ public static class Vp8lGpuCheck
         return stage switch
         {
             "huffman" => Huffman(acc),
+            "store" => Store(acc),
             _ => throw new ArgumentException($"unknown stage {stage}"),
         };
     }
@@ -110,5 +111,139 @@ public static class Vp8lGpuCheck
         }
         Console.WriteLine($"huffman: {ok} of {trees} trees identical (counts after OptimizeHuffmanForRle, lengths, codes)");
         return ok == trees ? 0 : 1;
+    }
+
+    /// <summary>
+    /// StoreHuffmanCode + ClearHuffmanTreeIfOnlyOneSymbol for every code of a histogram image, then StoreImageToBitMask of
+    /// random references, against the reference's own functions (private there: reached by reflection) on the same codes.
+    /// </summary>
+    private static int Store(Accelerator acc)
+    {
+        var refType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lEncoderReference", true)!;
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var storeCode = refType.GetMethod("StoreHuffmanCode", bf)!;
+        var clearCode = refType.GetMethod("ClearHuffmanTreeIfOnlyOneSymbol", bf)!;
+        var storeImage = refType.GetMethod("StoreImageToBitMask", bf)!;
+        var rnd = new Random(1208);
+        int ok = 0, total = 0;
+        foreach (var (width, height, histoBits, cacheBits, groups) in new[] {
+            (37, 21, 0, 0, 1), (64, 48, 3, 0, 4), (300, 7, 2, 4, 9), (128, 128, 5, 10, 6), (1, 50, 0, 1, 1), (513, 3, 4, 3, 3) })
+        {
+            total++;
+            int litSize = 256 + 24 + (cacheBits > 0 ? 1 << cacheBits : 0);
+            int[] sizes = { litSize, 256, 256, 256, 40 };
+            // histograms with every kind of code: empty, one / two symbols (the small form), full
+            var refCodes = new HuffmanTreeCode[5 * groups];
+            for (int g = 0; g < groups; g++)
+                for (int k = 0; k < 5; k++)
+                {
+                    int n = sizes[k];
+                    var h = new uint[n];
+                    int kind = rnd.Next(6);
+                    if (kind == 1) h[rnd.Next(Math.Min(n, 300))] = 5;
+                    else if (kind == 2) { h[rnd.Next(2)] = 3; h[rnd.Next(n)] += 9; }
+                    else if (kind >= 3)
+                        for (int i = 0; i < n; i++) h[i] = rnd.Next(4) == 0 ? (uint)rnd.Next(1, 1 << rnd.Next(1, 12)) : 0;
+                    var code = new HuffmanTreeCode(n);
+                    Vp8lHuffman.CreateHuffmanTree(h, 15, code);
+                    refCodes[5 * g + k] = code;
+                }
+            // references covering the picture: literals, cache indices, copies
+            var refs = new Vp8lBackwardRefs();
+            int pixels = width * height, at = 0;
+            while (at < pixels)
+            {
+                int kind = rnd.Next(8) < 5 ? 0 : (cacheBits > 0 && rnd.Next(2) == 0 ? 2 : 1);
+                if (kind == 0 || at == 0) { refs.Add(PixOrCopy.CreateLiteral((uint)rnd.Next() ^ ((uint)rnd.Next() << 16))); at++; }
+                else if (kind == 2) { refs.Add(PixOrCopy.CreateCacheIdx(rnd.Next(1 << cacheBits))); at++; }
+                else
+                {
+                    int len = Math.Min(pixels - at, rnd.Next(40) == 0 ? rnd.Next(1, 4096) : rnd.Next(1, 12));
+                    refs.Add(PixOrCopy.CreateCopy((uint)rnd.Next(1, rnd.Next(2) == 0 ? 120 : 1 << 20), (ushort)len));
+                    at += len;
+                }
+            }
+            int hx = histoBits != 0 ? (width + (1 << histoBits) - 1) >> histoBits : 1;
+            int hy = histoBits != 0 ? (height + (1 << histoBits) - 1) >> histoBits : 1;
+            var symbols = new uint[hx * hy];
+            for (int i = 0; i < symbols.Length; i++) symbols[i] = (uint)rnd.Next(groups) << 8;
+
+            // the GPU inputs: the reference's codes before the writers touch them
+            int numCodes = 5 * groups;
+            var codeDesc = new int[numCodes * Vp8lStoreGpu.CodeDescInts];
+            int symTotal = 0, maxSym = 0;
+            for (int c = 0; c < numCodes; c++)
+            {
+                codeDesc[c * Vp8lStoreGpu.CodeDescInts + Vp8lStoreGpu.CNum] = refCodes[c].NumSymbols;
+                codeDesc[c * Vp8lStoreGpu.CodeDescInts + Vp8lStoreGpu.COff] = symTotal;
+                symTotal += refCodes[c].NumSymbols;
+                maxSym = Math.Max(maxSym, refCodes[c].NumSymbols);
+            }
+            var lens = new int[symTotal];
+            var cds = new int[symTotal];
+            for (int c = 0; c < numCodes; c++)
+                for (int i = 0; i < refCodes[c].NumSymbols; i++)
+                {
+                    lens[codeDesc[c * 2 + 1] + i] = refCodes[c].CodeLengths[i];
+                    cds[codeDesc[c * 2 + 1] + i] = refCodes[c].Codes[i];
+                }
+            var refInts = new int[3 * refs.Count];
+            for (int r = 0; r < refs.Count; r++)
+            {
+                refInts[3 * r] = refs.Data[r].Mode;
+                refInts[3 * r + 1] = refs.Data[r].Len;
+                refInts[3 * r + 2] = (int)refs.Data[r].ArgbOrDistance;
+            }
+
+            // the reference
+            var bw = new Vp8lBitWriter();
+            var tokens = new HuffmanTreeToken[maxSym];
+            for (int c = 0; c < numCodes; c++)
+            {
+                storeCode.Invoke(null, new object[] { bw, tokens, refCodes[c] });
+                clearCode.Invoke(null, new object[] { refCodes[c] });
+            }
+            int headerBits = 8 * bw.Cur + bw.Used;
+            storeImage.Invoke(null, new object[] { bw, width, histoBits, refs, symbols, refCodes });
+            byte[] expected = bw.Finish();
+
+            // the accelerator
+            int words = expected.Length / 4 + 8;
+            using var dDesc = acc.Allocate1D(codeDesc);
+            using var dLen = acc.Allocate1D(lens);
+            using var dCode = acc.Allocate1D(cds);
+            using var dWords = acc.Allocate1D<int>(words);
+            using var dState = acc.Allocate1D<int>(Vp8lStoreGpu.StateInts);
+            using var dScratch = acc.Allocate1D<int>(Vp8lStoreGpu.StoreScratchInts(maxSym));
+            using var dRefs = acc.Allocate1D(refInts.Length == 0 ? new int[1] : refInts);
+            using var dSym = acc.Allocate1D(symbols.Select(v => (int)v).ToArray());
+            dWords.MemSetToZero();
+            var st = new int[Vp8lStoreGpu.StateInts];
+            st[Vp8lStoreGpu.SCodes] = -1;
+            dState.CopyFromCPU(st);
+            var storeCodes = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
+                Vp8lStoreGpu.StoreHuffmanCodesKernel);
+            var storeImg = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
+                Vp8lStoreGpu.StoreImageToBitMaskKernel);
+            storeCodes(1, dDesc.View, 0, numCodes, dLen.View, dCode.View, dWords.View, dState.View, dScratch.View);
+            acc.Synchronize();
+            int gotHeaderBits = dState.GetAsArray1D()[Vp8lStoreGpu.SBitPos];
+            for (int launched = 0; launched < refs.Count; launched += 97)
+                storeImg(1, dRefs.View, refs.Count, width, histoBits, dSym.View, dDesc.View, dLen.View, dCode.View, dWords.View, dState.View, 97);
+            acc.Synchronize();
+            int bits = dState.GetAsArray1D()[Vp8lStoreGpu.SBitPos];
+            var w = dWords.GetAsArray1D();
+            var got = new byte[(bits + 7) >> 3];
+            for (int i = 0; i < got.Length; i++) got[i] = (byte)(w[i >> 2] >> (8 * (i & 3)));
+            string? diff = null;
+            if (gotHeaderBits != headerBits) diff = $"code headers {gotHeaderBits} bits vs {headerBits}";
+            else if (got.Length != expected.Length) diff = $"{got.Length} bytes vs {expected.Length}";
+            else for (int i = 0; i < got.Length && diff == null; i++) if (got[i] != expected[i]) diff = $"first difference at byte {i}";
+            string what = $"{width}x{height} histo bits {histoBits} cache {cacheBits} groups {groups}: {refs.Count} refs, {expected.Length} bytes";
+            if (diff == null) { ok++; Console.WriteLine($"{what}: identical"); }
+            else Console.WriteLine($"{what}: {diff}");
+        }
+        Console.WriteLine($"store: {ok} of {total} streams identical (Huffman code headers + StoreImageToBitMask)");
+        return ok == total ? 0 : 1;
     }
 }
