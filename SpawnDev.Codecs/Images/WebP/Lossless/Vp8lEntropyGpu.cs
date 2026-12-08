@@ -148,6 +148,27 @@ public static class Vp8lEntropyGpu
         return (entropy < minLimit) ? minLimit : entropy;
     }
 
+    /// <summary>VP8LBitsEntropy: VP8LBitsEntropyUnrefined then BitsEntropyRefine, of n counts at buf[off].</summary>
+    public static ulong BitsEntropy(ArrayView<long> tables, ArrayView<int> buf, int off, int n)
+    {
+        ulong entropy = 0;
+        uint sum = 0, maxVal = 0;
+        int nonzeros = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            uint a = (uint)buf[off + i];
+            if (a != 0)
+            {
+                sum += a;
+                ++nonzeros;
+                entropy += FastSLog2(tables, a);
+                if (maxVal < a) maxVal = a;
+            }
+        }
+        entropy = FastSLog2(tables, sum) - entropy;
+        return BitsEntropyRefine(entropy, sum, nonzeros, maxVal);
+    }
+
     /// <summary>InitialHuffmanCost.</summary>
     private static ulong InitialHuffmanCost()
     {

@@ -1,0 +1,243 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// libwebp 1.6.0's VP8L analysis and small transforms on the accelerator (BSD, see NOTICE.md: src/enc/vp8l_enc.c
+// AnalyzeEntropy (AddSingle, AddSingleSubGreen, HashPix), ClampBits / GetHistoBits / GetTransformBits;
+// src/enc/predictor_enc.c VP8LOptimizeSampling; src/dsp/lossless_enc.c VP8LSubtractGreenFromBlueAndRed_C), statement for
+// statement as the CPU reference has them.
+//
+// AnalyzeEntropy's histograms: libwebp walks the pixels in raster order, but a pixel's contribution depends only on itself,
+// the pixel before it in raster order and the one above, and counts commute: one thread a pixel, atomics. The entropies
+// and the choice follow in one thread.
+
+using ILGPU;
+
+namespace SpawnDev.Codecs.Images.WebP.Lossless;
+
+/// <summary>libwebp's VP8L analysis as accelerator kernels.</summary>
+public static class Vp8lAnalyzeGpu
+{
+    public const int Direct = 0, Spatial = 1, SubGreen = 2, SpatialSubGreen = 3, Palette = 4, PaletteAndSpatial = 5;
+    private const int HAlpha = 0, HAlphaPred = 1, HGreen = 2, HGreenPred = 3, HRed = 4, HRedPred = 5, HBlue = 6, HBluePred = 7,
+        HRedSubGreen = 8, HRedPredSubGreen = 9, HBlueSubGreen = 10, HBluePredSubGreen = 11, HPalette = 12, HTotal = 13;
+    public const int NumBuckets = 256;
+
+    /// <summary>The histogram buffer's size (13 x 256 ints).</summary>
+    public const int HistoInts = HTotal * NumBuckets;
+
+    /// <summary>The result buffer: min_entropy_ix, red_and_blue_always_zero.</summary>
+    public const int ResultInts = 2;
+
+    /// <summary>HashPix (vp8l_enc.c).</summary>
+    private static int HashPix(uint pix) => (int)((((ulong)pix + (pix >> 19)) * 0x39c5fba7UL & 0xffffffffUL) >> 24);
+
+    private static uint SubPixels(uint a, uint b)
+    {
+        uint alphaAndGreen = 0x00ff00ffu + (a & 0xff00ff00u) - (b & 0xff00ff00u);
+        uint redAndBlue = 0xff00ff00u + (a & 0x00ff00ffu) - (b & 0x00ff00ffu);
+        return (alphaAndGreen & 0xff00ff00u) | (redAndBlue & 0x00ff00ffu);
+    }
+
+    private static void AddSingle(ArrayView<int> h, uint p, int a, int r, int g, int b)
+    {
+        Atomic.Add(ref h[a * NumBuckets + (int)((p >> 24) & 0xff)], 1);
+        Atomic.Add(ref h[r * NumBuckets + (int)((p >> 16) & 0xff)], 1);
+        Atomic.Add(ref h[g * NumBuckets + (int)((p >> 8) & 0xff)], 1);
+        Atomic.Add(ref h[b * NumBuckets + (int)((p >> 0) & 0xff)], 1);
+    }
+
+    private static void AddSingleSubGreen(ArrayView<int> h, uint p, int r, int b)
+    {
+        int green = (int)p >> 8;   // the upper bits are masked away later
+        Atomic.Add(ref h[r * NumBuckets + ((((int)p >> 16) - green) & 0xff)], 1);
+        Atomic.Add(ref h[b * NumBuckets + ((((int)p >> 0) - green) & 0xff)], 1);
+    }
+
+    /// <summary>AnalyzeEntropy's histograms, one thread a pixel (histo: HistoInts ints, zeroed before).</summary>
+    public static void HistoKernel(Index1D p, ArrayView<int> argb, int width, int height, int stride, ArrayView<int> histo)
+    {
+        int y = p / width, x = p - y * width;
+        int at = y * stride + x;
+        uint pix = (uint)argb[at];
+        // pix_prev: the pixel before in raster order (argb[0] for the first)
+        uint pixPrev = p == 0 ? (uint)argb[0] : (x == 0 ? (uint)argb[(y - 1) * stride + width - 1] : (uint)argb[at - 1]);
+        uint pixDiff = SubPixels(pix, pixPrev);
+        if ((pixDiff == 0) || (y > 0 && pix == (uint)argb[at - stride])) return;
+        AddSingle(histo, pix, HAlpha, HRed, HGreen, HBlue);
+        AddSingle(histo, pixDiff, HAlphaPred, HRedPred, HGreenPred, HBluePred);
+        AddSingleSubGreen(histo, pix, HRedSubGreen, HBlueSubGreen);
+        AddSingleSubGreen(histo, pixDiff, HRedPredSubGreen, HBluePredSubGreen);
+        Atomic.Add(ref histo[HPalette * NumBuckets + HashPix(pix)], 1);
+    }
+
+    /// <summary>
+    /// AnalyzeEntropy's choice (one thread): min_entropy_ix and red_and_blue_always_zero into result. A palette of at most 16
+    /// colors is chosen outright (usePalette and paletteSize from the caller).
+    /// </summary>
+    public static void ChooseKernel(Index1D _, ArrayView<long> tables, ArrayView<int> histo, int width, int height, int usePalette,
+        int paletteSize, int transformBits, ArrayView<int> result)
+    {
+        if (usePalette != 0 && paletteSize <= 16)
+        {
+            // in the case of small palettes, we pick it all the time when it is in the set of possible modes
+            result[0] = Palette;
+            result[1] = 1;
+            return;
+        }
+        int lastModeToAnalyze = usePalette != 0 ? Palette : SpatialSubGreen;
+        // the pixels counted once more in each spatial histogram's zero bucket
+        histo[HRedPredSubGreen * NumBuckets]++;
+        histo[HBluePredSubGreen * NumBuckets]++;
+        histo[HRedPred * NumBuckets]++;
+        histo[HGreenPred * NumBuckets]++;
+        histo[HBluePred * NumBuckets]++;
+        histo[HAlphaPred * NumBuckets]++;
+        ulong eAlpha = E(tables, histo, HAlpha), eAlphaPred = E(tables, histo, HAlphaPred), eGreen = E(tables, histo, HGreen),
+            eGreenPred = E(tables, histo, HGreenPred), eRed = E(tables, histo, HRed), eRedPred = E(tables, histo, HRedPred),
+            eBlue = E(tables, histo, HBlue), eBluePred = E(tables, histo, HBluePred), eRedSub = E(tables, histo, HRedSubGreen),
+            eRedPredSub = E(tables, histo, HRedPredSubGreen), eBlueSub = E(tables, histo, HBlueSubGreen),
+            eBluePredSub = E(tables, histo, HBluePredSubGreen), ePalette = E(tables, histo, HPalette);
+        ulong tiles = (ulong)Vp8lStoreGpu.SubSampleSize(width, transformBits) * (ulong)Vp8lStoreGpu.SubSampleSize(height, transformBits);
+        ulong direct = eAlpha + eRed + eGreen + eBlue;
+        ulong spatial = eAlphaPred + eRedPred + eGreenPred + eBluePred + tiles * Vp8lEntropyGpu.FastLog2(tables, 14);
+        ulong subGreen = eAlpha + eRedSub + eGreen + eBlueSub;
+        ulong spatialSubGreen = eAlphaPred + eRedPredSub + eGreenPred + eBluePredSub + tiles * Vp8lEntropyGpu.FastLog2(tables, 24);
+        ulong palette = ePalette + (((ulong)paletteSize * 8UL) << Vp8lEntropyGpu.Log2PrecisionBits);
+        // find the minimum entropy (the first minimum)
+        int minIx = Direct;
+        ulong minE = direct;
+        for (int k = Direct + 1; k <= lastModeToAnalyze; ++k)
+        {
+            ulong ek = k == Spatial ? spatial : k == SubGreen ? subGreen : k == SpatialSubGreen ? spatialSubGreen : palette;
+            if (minE > ek)
+            {
+                minE = ek;
+                minIx = k;
+            }
+        }
+        // red_and_blue_always_zero over the chosen mode's red / blue histograms (kHistoPairs)
+        int redH = minIx == Spatial ? HRedPred : minIx == SubGreen ? HRedSubGreen : minIx == SpatialSubGreen ? HRedPredSubGreen : HRed;
+        int blueH = minIx == Spatial ? HBluePred : minIx == SubGreen ? HBlueSubGreen : minIx == SpatialSubGreen ? HBluePredSubGreen : HBlue;
+        int zero = 1;
+        for (int i = 1; i < NumBuckets; ++i)
+        {
+            if ((histo[redH * NumBuckets + i] | histo[blueH * NumBuckets + i]) != 0)
+            {
+                zero = 0;
+                break;
+            }
+        }
+        result[0] = minIx;
+        result[1] = zero;
+    }
+
+    private static ulong E(ArrayView<long> tables, ArrayView<int> histo, int k) =>
+        Vp8lEntropyGpu.BitsEntropy(tables, histo, k * NumBuckets, NumBuckets);
+
+    /// <summary>VP8LSubtractGreenFromBlueAndRed_C, one thread a pixel.</summary>
+    public static void SubtractGreenKernel(Index1D i, ArrayView<int> argb)
+    {
+        uint argbV = (uint)argb[i];
+        uint green = (argbV >> 8) & 0xff;
+        uint r = ((argbV >> 16) - green) & 0xff, b = (argbV - green) & 0xff;
+        argb[i] = (int)((argbV & 0xff00ff00u) | (r << 16) | b);
+    }
+
+    /// <summary>
+    /// VP8LOptimizeSampling (one thread): the coarsest bits (up to maxBits) at which the image at bits is uniform in blocks,
+    /// the image compacted in place to it; the chosen bits into outBits[0].
+    /// </summary>
+    public static void OptimizeSamplingKernel(Index1D _, ArrayView<int> image, int fullWidth, int fullHeight, int bits, int maxBits,
+        ArrayView<int> outBits)
+    {
+        int width = Vp8lStoreGpu.SubSampleSize(fullWidth, bits);
+        int height = Vp8lStoreGpu.SubSampleSize(fullHeight, bits);
+        int bestBits = bits;
+        outBits[0] = bits;
+        // check rows first: whether a row is a copy of the one above at the coarser sampling
+        while (bestBits < maxBits)
+        {
+            int newSquareSize = 1 << (bestBits + 1 - bits);
+            bool isGood = true;
+            int squareSize = 1 << (bestBits - bits);
+            for (int y = 0; y + squareSize < height && isGood; y += newSquareSize)
+            {
+                for (int x = 0; x < width; x++)
+                {
+                    if (image[y * width + x] != image[(y + squareSize) * width + x])
+                    {
+                        isGood = false;
+                        break;
+                    }
+                }
+            }
+            if (isGood) ++bestBits;
+            else break;
+        }
+        if (bestBits == bits) return;
+        // then the columns, from the coarsest down
+        while (bestBits > bits)
+        {
+            bool isGood = true;
+            int squareSize = 1 << (bestBits - bits);
+            for (int y = 0; isGood && y < height; ++y)
+            {
+                for (int x = 0; isGood && x < width; x += squareSize)
+                {
+                    int lim = x + squareSize < width ? x + squareSize : width;
+                    for (int i = x + 1; i < lim; ++i)
+                    {
+                        if (image[y * width + i] != image[y * width + x])
+                        {
+                            isGood = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (isGood) break;
+            --bestBits;
+        }
+        if (bestBits == bits) return;
+        // subsample the image in place
+        int oldWidth = width;
+        int sq = 1 << (bestBits - bits);
+        width = Vp8lStoreGpu.SubSampleSize(fullWidth, bestBits);
+        height = Vp8lStoreGpu.SubSampleSize(fullHeight, bestBits);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x) image[y * width + x] = image[sq * (y * oldWidth + x)];
+        outBits[0] = bestBits;
+    }
+
+    // ------------------------------------------------------------------ bit sizes (host and device)
+
+    /// <summary>ClampBits.</summary>
+    public static int ClampBits(int width, int height, int bits, int minBits, int maxBits, int imageSizeMax)
+    {
+        bits = (bits < minBits) ? minBits : (bits > maxBits) ? maxBits : bits;
+        int imageSize = Vp8lStoreGpu.SubSampleSize(width, bits) * Vp8lStoreGpu.SubSampleSize(height, bits);
+        while (bits < maxBits && imageSize > imageSizeMax)
+        {
+            ++bits;
+            imageSize = Vp8lStoreGpu.SubSampleSize(width, bits) * Vp8lStoreGpu.SubSampleSize(height, bits);
+        }
+        // in case the bits reduce the image too much, choose the smallest value setting the histogram image size to 1
+        while (bits > minBits && imageSize == 1)
+        {
+            imageSize = Vp8lStoreGpu.SubSampleSize(width, bits - 1) * Vp8lStoreGpu.SubSampleSize(height, bits - 1);
+            if (imageSize != 1) break;
+            --bits;
+        }
+        return bits;
+    }
+
+    /// <summary>GetHistoBits.</summary>
+    public static int HistoBits(int method, bool usePalette, int width, int height) =>
+        ClampBits(width, height, (usePalette ? 9 : 7) - method, 2, 9, 2600);
+
+    /// <summary>GetTransformBits.</summary>
+    public static int TransformBits(int method, int histoBits)
+    {
+        int maxTransformBits = (method < 4) ? 6 : (method > 4) ? 4 : 5;
+        return (histoBits > maxTransformBits) ? maxTransformBits : histoBits;
+    }
+}

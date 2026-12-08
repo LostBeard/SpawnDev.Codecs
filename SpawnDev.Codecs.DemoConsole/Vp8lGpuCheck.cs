@@ -32,6 +32,7 @@ public static class Vp8lGpuCheck
             "box" => Box(acc),
             "cluster" => Cluster(acc),
             "palette" => Palette(acc),
+            "analyze" => Analyze(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -1022,6 +1023,80 @@ public static class Vp8lGpuCheck
             }
         }
         Console.WriteLine($"palette: {ok} of {total} identical (GetColorPalette, PaletteSort x 3, ApplyPalette + bundling)");
+        return ok == total ? 0 : 1;
+    }
+    /// <summary>AnalyzeEntropy (choice + red/blue flag), VP8LOptimizeSampling, VP8LSubtractGreenFromBlueAndRed.</summary>
+    private static int Analyze(Accelerator acc)
+    {
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public;
+        var encType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lEncoderReference", true)!;
+        var analyze = encType.GetMethod("AnalyzeEntropy", bf)!;
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var dTables = acc.Allocate1D(tables);
+        var histoK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.HistoKernel);
+        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
+        var sgK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lAnalyzeGpu.SubtractGreenKernel);
+        var osK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
+        int ok = 0, total = 0;
+        foreach (var (name, w, h, argb) in RefsPictures())
+        {
+            using var dArgb = acc.Allocate1D(ToInts(argb));
+            using var dH = acc.Allocate1D<int>(Vp8lAnalyzeGpu.HistoInts);
+            using var dR = acc.Allocate1D<int>(Vp8lAnalyzeGpu.ResultInts);
+            foreach (var (usePal, palSize) in new[] { (false, 0), (true, 16), (true, 40), (true, 256) })
+                foreach (int tb in new[] { 2, 4, 6 })
+                {
+                    total++;
+                    var args = new object[] { argb, w, h, w, usePal, palSize, tb, 0, false };
+                    analyze.Invoke(null, args);
+                    dH.MemSetToZero();
+                    histoK(w * h, dArgb.View, w, h, w, dH.View);
+                    chooseK(1, dTables.View, dH.View, w, h, usePal ? 1 : 0, palSize, tb, dR.View);
+                    acc.Synchronize();
+                    var r = dR.GetAsArray1D();
+                    if (r[0] == (int)args[7] && (r[1] != 0) == (bool)args[8]) ok++;
+                    else Console.WriteLine($"{name} pal {usePal}/{palSize} tb {tb}: analyze ({r[0]}, {r[1]}) vs ({args[7]}, {args[8]})");
+                }
+            // subtract green
+            total++;
+            var sg = (uint[])argb.Clone();
+            Vp8lDsp.SubtractGreenFromBlueAndRed(sg, sg.Length);
+            using (var dS = acc.Allocate1D(ToInts(argb)))
+            {
+                sgK(argb.Length, dS.View);
+                acc.Synchronize();
+                var got = dS.GetAsArray1D();
+                bool same = true;
+                for (int i = 0; i < sg.Length && same; i++) same = (uint)got[i] == sg[i];
+                if (same) ok++; else Console.WriteLine($"{name}: subtract green differs");
+            }
+        }
+        // VP8LOptimizeSampling on sub-images with uniform blocks of several sizes
+        var rnd = new Random(1208);
+        foreach (int fw in new[] { 64, 100, 37 })
+            foreach (int fh in new[] { 48, 13 })
+                foreach (int bits in new[] { 2, 3 })
+                    foreach (int block in new[] { 1, 2, 4, 8 })
+                    {
+                        total++;
+                        int iw = Vp8lStoreGpu.SubSampleSize(fw, bits), ih = Vp8lStoreGpu.SubSampleSize(fh, bits);
+                        var img = new uint[iw * ih];
+                        for (int y = 0; y < ih; y++) for (int x = 0; x < iw; x++) img[y * iw + x] = (uint)((x / block) * 7 + (y / block) * 13) | 0xff000000u;
+                        if (block == 4) img[iw * ih / 2] ^= 1;   // a broken block
+                        var refImg = (uint[])img.Clone();
+                        Vp8lPredictor.OptimizeSampling(refImg, fw, fh, bits, 9, out int refBits);
+                        using var dI = acc.Allocate1D(ToInts(img));
+                        using var dB = acc.Allocate1D<int>(1);
+                        osK(1, dI.View, fw, fh, bits, 9, dB.View);
+                        acc.Synchronize();
+                        var gi = dI.GetAsArray1D();
+                        int gb = dB.GetAsArray1D()[0];
+                        string? d = gb != refBits ? $"bits {gb} vs {refBits}" : null;
+                        int n = Vp8lStoreGpu.SubSampleSize(fw, refBits) * Vp8lStoreGpu.SubSampleSize(fh, refBits);
+                        for (int i = 0; i < n && d == null; i++) if ((uint)gi[i] != refImg[i]) d = $"image[{i}]";
+                        if (d == null) ok++; else Console.WriteLine($"optimize sampling {fw}x{fh} bits {bits} block {block}: {d}");
+                    }
+        Console.WriteLine($"analyze: {ok} of {total} identical (AnalyzeEntropy, subtract green, VP8LOptimizeSampling)");
         return ok == total ? 0 : 1;
     }
 }
