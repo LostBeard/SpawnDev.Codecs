@@ -257,6 +257,16 @@ internal static class Vp8lGlueGpu
     /// descriptors of its 5 codes.
     /// </summary>
     public static void CodeDescKernel(Index1D c, ArrayView<int> ptrs, ArrayView<int> info, ArrayView<int> hist, ArrayView<int> hdesc,
+        ArrayView<int> cdesc, int scratchSlots) => CodeDesc(c, ptrs, info, hist, hdesc, cdesc, scratchSlots);
+
+    /// <summary>
+    /// CodeDescKernel when the pointer list and the histograms are one buffer (clustering's work buffer): WebGPU refuses one
+    /// buffer bound to two read_write slots, so it is bound once.
+    /// </summary>
+    public static void CodeDescSharedKernel(Index1D c, ArrayView<int> info, ArrayView<int> buf, ArrayView<int> hdesc,
+        ArrayView<int> cdesc, int scratchSlots) => CodeDesc(c, buf, info, buf, hdesc, cdesc, scratchSlots);
+
+    private static void CodeDesc(Index1D c, ArrayView<int> ptrs, ArrayView<int> info, ArrayView<int> hist, ArrayView<int> hdesc,
         ArrayView<int> cdesc, int scratchSlots)
     {
         // info: the pointer list's offset in ptrs, the histogram count, then (written here) the tree count
