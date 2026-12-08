@@ -1,19 +1,30 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// libwebp 1.6.0's VP8L encoder (BSD, see NOTICE.md: src/enc/vp8l_enc.c VP8LEncodeStream, EncoderAnalyze, EncodeStreamHook,
+// EncodeImageInternal, EncodeImageNoHuffman, EncodePalette, ApplyPredictFilter, ApplyCrossColorFilter; src/enc/alpha_enc.c
+// EncodeAlpha, ApplyFiltersAndEncode, EncodeAlphaInternal, EncodeLossless) composed from the accelerator stages in this
+// folder, byte-identical with libwebp (vp8l-gpu-check encode / encode-fixtures / encode-alph gates).
+//
+// STATE (2026-12-08): moved here from the DemoConsole composition harness. Most of libwebp's decisions are already on the
+// device (GetBackwardReferences, clustering's entropy-combine branch, the best-of writers); the rest are still read back
+// (the cache bits for the histogram-image trials, the cluster count, the histogram image's size / bits, the crunch
+// configs, the transforms' chosen bits, ALPH's filter trials), to become device mechanisms before this replaces the
+// current coder (Plans/PLAN-Image-Codecs.md, "LIBRARY ENCODER DESIGN"). Internal until then.
+
 using ILGPU;
 using ILGPU.Runtime;
-using SpawnDev.Codecs.Images.WebP.Lossless;
-using SpawnDev.Codecs.References.Images.WebP.Lossless;
 using Buf = ILGPU.Runtime.MemoryBuffer1D<int, ILGPU.Stride1D.Dense>;
 
-namespace SpawnDev.Codecs.DemoConsole;
+namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>
-/// The COMPOSITION harness of the VP8L accelerator port: libwebp's VP8LEncodeStream (the reference's
+/// libwebp's VP8L encoder on the accelerator (stills and ALPH planes). Formerly the COMPOSITION harness of the port: libwebp's VP8LEncodeStream (the reference's
 /// Vp8lEncoderReference, statement for statement in its control flow) with every data step done by the accelerator
 /// stages (Images/WebP/Lossless/Vp8l*Gpu), the harness reading back the decisions libwebp branches on (sizes, chosen
 /// modes, bits, byte counts). A TEST TOOL: it proves the verified stages compose to libwebp's bytes before the library's
 /// device-driven encoder (one readback a frame) is built on the same stages. Not shipped.
 /// </summary>
-internal sealed class Vp8lGpuEncodeHarness : IDisposable
+internal sealed class Vp8lEncoderGpu : IDisposable
 {
     private const int kDirect = 0, kSpatial = 1, kSubGreen = 2, kSpatialSubGreen = 3, kPalette = 4, kPaletteAndSpatial = 5, kNumEntropyIx = 6;
     private const int kSortedDefault = 0, kMinimizeDelta = 1, kModifiedZeng = 2, kUnusedPalette = 3, kPaletteSortingNum = 4;
@@ -28,7 +39,8 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly List<IDisposable> _arena = new();
 
     // ------------------------------------------------------------------ stage timing (VP8L_TIMING=1: synchronize around each stage)
-    private static readonly bool Timing = Environment.GetEnvironmentVariable("VP8L_TIMING") == "1";
+    /// <summary>Times every stage (synchronizing around each): for profiling, off by default.</summary>
+    public static bool Timing { get; set; }
     public static readonly Dictionary<string, (double Ms, int Calls)> Profile = new();
     private readonly System.Diagnostics.Stopwatch _sw = System.Diagnostics.Stopwatch.StartNew();
     private string? _stage;
@@ -53,12 +65,13 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
 
     private void Stage(string name, Action a) => Stage(name, () => { a(); return 0; });
 
-    public static void PrintProfile()
+    /// <summary>The profile as lines (the slowest stage first), empty when Timing was off.</summary>
+    public static IEnumerable<string> ProfileLines()
     {
-        if (Profile.Count == 0) return;
+        if (Profile.Count == 0) yield break;
         double total = Profile.Values.Sum(v => v.Ms);
         foreach (var kv in Profile.OrderByDescending(k => k.Value.Ms))
-            Console.WriteLine($"  {kv.Key,-22} {kv.Value.Ms,10:F1} ms {100 * kv.Value.Ms / total,5:F1}%  {kv.Value.Calls,7} calls");
+            yield return $"  {kv.Key,-22} {kv.Value.Ms,10:F1} ms {100 * kv.Value.Ms / total,5:F1}%  {kv.Value.Calls,7} calls";
     }
 
     // ------------------------------------------------------------------ kernels
@@ -149,7 +162,9 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _filterBins;
     private readonly Action<Index1D, ArrayView<int>, int, ArrayView<int>> _filterPick;
 
-    public Vp8lGpuEncodeHarness(Accelerator acc, long[] tables)
+    public Vp8lEncoderGpu(Accelerator acc) : this(acc, Vp8lTables.EntropyTables) { }
+
+    public Vp8lEncoderGpu(Accelerator acc, long[] tables)
     {
         _acc = acc;
         _tables = acc.Allocate1D(tables);
@@ -285,6 +300,9 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     }
 
     private static int Sub(int size, int bits) => Vp8lStoreGpu.SubSampleSize(size, bits);
+
+    /// <summary>VP8LNearLosslessBits: 100 -> 0, 80..99 -> 1, ... 0..19 -> 5.</summary>
+    private static int NearLosslessBits(int nearLosslessQuality) => 5 - nearLosslessQuality / 20;
 
     /// <summary>A job record (Vp8lJob) for a w x h image encode.</summary>
     private Buf MakeJob(int w, int h, int cacheBits = 0, int histoBits = 0, int bits = 0, int minBits = 0, int maxQuant = 1, int flags = 0)
@@ -1058,7 +1076,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 if (argbContent != kEncoderNearLossless)
                 {
                     // VP8ApplyNearLossless: limit bits down to 1, ping-ponging; the result into argb
-                    int limitBits = Vp8lDsp.NearLosslessBits(nearLossless);
+                    int limitBits = NearLosslessBits(nearLossless);
                     var tmp = AllocImage(pix);
                     Buf src = picArgb, dst = (limitBits % 2 == 1) ? argb : tmp;
                     Stage("near-lossless", () =>
@@ -1129,7 +1147,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 int nearLosslessStrength = usePalette ? 100 : nearLossless;
                 int maxBits = Vp8lAnalyzeGpu.ClampBits(cw, height, predictorTransformBits, 2, MaxTransformBits, MaxPredictorImageSize);
                 int minBits = Vp8lAnalyzeGpu.ClampBits(cw, height, maxBits - 2 * (method > 4 ? method - 4 : 0), 2, MaxTransformBits, MaxPredictorImageSize);
-                int maxQ = 1 << Vp8lDsp.NearLosslessBits(nearLosslessStrength);
+                int maxQ = 1 << NearLosslessBits(nearLosslessStrength);
                 var image = AllocImage(Sub(cw, minBits) * Sub(height, minBits));
                 var pjob = MakeJob(cw, height, bits: maxBits, minBits: minBits, maxQuant: maxQ, flags: useSubtractGreen ? Vp8lJob.FlagSubGreen : 0);
                 int bestBits = Stage("predictor", () =>

@@ -21,6 +21,7 @@ public static class Vp8lGpuCheck
         using var ctx = accName == "cuda" ? Context.Create(b => b.Cuda()) : Context.Create(b => b.CPU());
         using Accelerator acc = accName == "cuda" ? ctx.CreateCudaAccelerator(0) : ctx.CreateCPUAccelerator(0);
         Console.WriteLine($"vp8l-gpu-check {stage} on {acc.AcceleratorType} ({acc.Name})");
+        Vp8lEncoderGpu.Timing = Environment.GetEnvironmentVariable("VP8L_TIMING") == "1";
         return stage switch
         {
             "huffman" => Huffman(acc),
@@ -1396,7 +1397,7 @@ public static class Vp8lGpuCheck
         return ok == total ? 0 : 1;
     }
     /// <summary>
-    /// `encode [name filter|-] [configs|-]`: the composition harness (Vp8lGpuEncodeHarness) against the reference's
+    /// `encode [name filter|-] [configs|-]`: the library encoder (Vp8lEncoderGpu) against the reference's
     /// VP8LEncodeStream on the stage pictures (+ transparent variants) over methods, qualities, near-lossless and exact.
     /// `encode-fixtures [name filter|-] [method|-]`: the harness with the VP8L header + RIFF wrapper against libwebp 1.6.0's
     /// files (TestData/WebPLosslessLibwebp).
@@ -1404,7 +1405,7 @@ public static class Vp8lGpuCheck
     private static int Encode(Accelerator acc, string? filter, string? configFilter)
     {
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
-        using var h = new Vp8lGpuEncodeHarness(acc, tables);
+        using var h = new Vp8lEncoderGpu(acc, tables);
         var pics = RefsPictures();
         var rnd = new Random(1208);
         foreach (var (name, w, hh, argb) in pics.Where(p => p.Name.StartsWith("photo")).ToList())
@@ -1450,7 +1451,7 @@ public static class Vp8lGpuCheck
                 Console.WriteLine($"{name} {c.Name}: {result}");
             }
         }
-        Vp8lGpuEncodeHarness.PrintProfile();
+        foreach (var line in Vp8lEncoderGpu.ProfileLines()) Console.WriteLine(line);
         Console.WriteLine($"encode: {ok} of {total} streams identical with the reference's VP8LEncodeStream ({sw.Elapsed.TotalSeconds:F1} s)");
         return ok == total ? 0 : 1;
     }
@@ -1459,7 +1460,7 @@ public static class Vp8lGpuCheck
     {
         string dir = Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData", "WebPLosslessLibwebp");
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
-        using var h = new Vp8lGpuEncodeHarness(acc, tables);
+        using var h = new Vp8lEncoderGpu(acc, tables);
         var sources = new Dictionary<string, byte[]>();
         var perMethodTotal = new int[7];
         var perMethodOk = new int[7];
@@ -1514,7 +1515,7 @@ public static class Vp8lGpuCheck
             Console.WriteLine($"{name}: {result}");
         }
         for (int m = 0; m < 7; m++) if (perMethodTotal[m] > 0) Console.WriteLine($"method {m}: {perMethodOk[m]} of {perMethodTotal[m]}");
-        Vp8lGpuEncodeHarness.PrintProfile();
+        foreach (var line in Vp8lEncoderGpu.ProfileLines()) Console.WriteLine(line);
         Console.WriteLine($"encode-fixtures: {ok} of {total} files byte-identical with libwebp 1.6.0 ({sw.Elapsed.TotalSeconds:F1} s)");
         return ok == total ? 0 : 1;
     }
@@ -1524,7 +1525,7 @@ public static class Vp8lGpuCheck
     {
         string dir = Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData", options ? "WebPAlphOptionsLibwebp" : "WebPAlphLibwebp");
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
-        using var h = new Vp8lGpuEncodeHarness(acc, tables);
+        using var h = new Vp8lEncoderGpu(acc, tables);
         var planes = new Dictionary<string, byte[]>();
         int ok = 0, total = 0;
         var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -1555,7 +1556,7 @@ public static class Vp8lGpuCheck
             catch (Exception ex) { result = $"EXCEPTION {ex.GetType().Name}: {ex.Message}"; }
             Console.WriteLine($"{payloadName}: {result}");
         }
-        Vp8lGpuEncodeHarness.PrintProfile();
+        foreach (var line in Vp8lEncoderGpu.ProfileLines()) Console.WriteLine(line);
         Console.WriteLine($"encode-alph{(options ? " options" : "")}: {ok} of {total} ALPH payloads byte-identical with libwebp 1.6.0 ({sw.Elapsed.TotalSeconds:F1} s)");
         return ok == total ? 0 : 1;
     }
