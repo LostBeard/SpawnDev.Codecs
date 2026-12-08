@@ -13,6 +13,7 @@
 
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.ILGPU;
 using Buf = ILGPU.Runtime.MemoryBuffer1D<int, ILGPU.Stride1D.Dense>;
 
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
@@ -342,6 +343,22 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private void FreeArena()
     {
         _acc.Synchronize();
+        foreach (var d in _arena) d.Dispose();
+        _arena.Clear();
+    }
+
+    /// <summary>The first int of a buffer, awaited (no blocking wait: the browser backends).</summary>
+    private async Task<int> ReadAsync(Buf b)
+    {
+        await _acc.SynchronizeAsync();
+        var a = await b.CopyToHostAsync();
+        return a[0];
+    }
+
+    /// <summary>FreeArena without blocking: the queue drains (awaited) before the buffers go.</summary>
+    private async Task FreeArenaAsync()
+    {
+        await _acc.SynchronizeAsync();
         foreach (var d in _arena) d.Dispose();
         _arena.Clear();
     }
@@ -852,6 +869,33 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         try
         {
+            return Read(LaunchStill(rgba, width, height, quality, method, nearLossless, exact, output), 0);
+        }
+        finally
+        {
+            FreeArena();
+        }
+    }
+
+    /// <summary>EncodeStill without blocking (the browser backends): the same launches, an awaited readback of the length.</summary>
+    public async Task<int> EncodeStillAsync(ArrayView<byte> rgba, int width, int height, float quality, int method, int nearLossless,
+        bool exact, ArrayView<byte> output)
+    {
+        try
+        {
+            return await ReadAsync(LaunchStill(rgba, width, height, quality, method, nearLossless, exact, output));
+        }
+        finally
+        {
+            await FreeArenaAsync();
+        }
+    }
+
+    /// <summary>EncodeStill's launches: returns the 1-int buffer the file's length lands in.</summary>
+    private Buf LaunchStill(ArrayView<byte> rgba, int width, int height, float quality, int method, int nearLossless, bool exact,
+        ArrayView<byte> output)
+    {
+        {
             int pix = width * height;
             _bwWords = 8 * pix + (1 << 16);
             var bw = NewBw();
@@ -866,11 +910,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             EncodeStreamCore(bw, argb, width, height, quality, method, nearLossless, exact);
             var outLen = Alloc(1);
             _riff((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, outLen.View);
-            return Read(outLen, 0);
-        }
-        finally
-        {
-            FreeArena();
+            return outLen;
         }
     }
 
@@ -902,15 +942,35 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         try
         {
-            var bw = EncodeAlphCore(plane, width, height, effort, alphaQuality, alphaFiltering, alphaCompression);
-            var outLen = Alloc(1);
-            _writerBytes((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, outLen.View);
-            return Read(outLen, 0);
+            return Read(LaunchAlph(plane, width, height, effort, alphaQuality, alphaFiltering, alphaCompression, output), 0);
         }
         finally
         {
             FreeArena();
         }
+    }
+
+    /// <summary>EncodeAlph (device) without blocking (the browser backends).</summary>
+    public async Task<int> EncodeAlphAsync(ArrayView<byte> plane, int width, int height, int effort, int alphaQuality, int alphaFiltering,
+        int alphaCompression, ArrayView<byte> output)
+    {
+        try
+        {
+            return await ReadAsync(LaunchAlph(plane, width, height, effort, alphaQuality, alphaFiltering, alphaCompression, output));
+        }
+        finally
+        {
+            await FreeArenaAsync();
+        }
+    }
+
+    private Buf LaunchAlph(ArrayView<byte> plane, int width, int height, int effort, int alphaQuality, int alphaFiltering, int alphaCompression,
+        ArrayView<byte> output)
+    {
+        var bw = EncodeAlphCore(plane, width, height, effort, alphaQuality, alphaFiltering, alphaCompression);
+        var outLen = Alloc(1);
+        _writerBytes((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, outLen.View);
+        return outLen;
     }
 
     /// <summary>EncodeAlpha / ApplyFiltersAndEncode on a device plane: the best trial's writer (the payload).</summary>
