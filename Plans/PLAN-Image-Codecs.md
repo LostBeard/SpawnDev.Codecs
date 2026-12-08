@@ -286,6 +286,11 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         Cross color on one workgroup: 384 / 384 on CUDA, the stills' cross-color time 107 -> 28 s.
         NEXT: CUDA gates on this build; `vp8l-bench` on Lore's LTX frame (512x352) against the current coder, then the
         hot stages it shows; the public API (Method, NearLossless options; defaults) and replacing the current coder.
+      - PUBLIC OPTIONS (2026-12-08, ccd055e): WebPEncodeOptions.Method / NearLossless (Quality now a float) and
+        WebPAlphaEncodeOptions.Method / AlphaQuality route to the libwebp-exact encoder (plain files = cwebp's bytes;
+        VP8X / ICCP / EXIF / XMP around the identical VP8L chunk). Defaults still the current coder until the CUDA bench.
+        Clustering's merge runs over the group (958e1a8). Fixed: StochasticGroupKernel's entry flag read raced thread 0
+        (hang at a barrier). Unit tests Vp8lEncoderGpu_* / WebPLosslessEncoderGpu_*MethodOption* await the GPU lanes.
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
