@@ -19,6 +19,8 @@ public static class Vp8lBench
     public static async Task<int> Run(string[] args)
     {
         string accName = args.Length > 1 ? args[1] : "cuda";
+        Vp8lEncoderGpu.Timing = Environment.GetEnvironmentVariable("VP8L_TIMING") == "1";
+        if (int.TryParse(Environment.GetEnvironmentVariable("VP8L_GROUP"), out int vg)) Vp8lEncoderGpu.GroupThreadsOverride = vg;
         string rgbaPath = args.Length > 2 ? args[2] : Path.Combine(Path.GetTempPath(), "claude", "s", "667910575524", "scratchpad", "apple_512x512.rgba");
         int w = args.Length > 3 ? int.Parse(args[3]) : 512, h = args.Length > 4 ? int.Parse(args[4]) : 512;
         string root = FindRepoRoot();

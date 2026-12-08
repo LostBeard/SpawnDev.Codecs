@@ -26,6 +26,7 @@ public static class Vp8lGpuCheck
         using Accelerator acc = accName == "cuda" ? ctx.CreateCudaAccelerator(0) : ctx.CreateCPUAccelerator(0);
         Console.WriteLine($"vp8l-gpu-check {stage} on {acc.AcceleratorType} ({acc.Name})");
         Vp8lEncoderGpu.Timing = Environment.GetEnvironmentVariable("VP8L_TIMING") == "1";
+        if (int.TryParse(Environment.GetEnvironmentVariable("VP8L_GROUP"), out int vg)) Vp8lEncoderGpu.GroupThreadsOverride = vg;
         return stage switch
         {
             "huffman" => Huffman(acc),
@@ -925,8 +926,8 @@ public static class Vp8lGpuCheck
                         int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
                         stStartK(1, dW.View, thresholdSize, lowEffort ? 1 : 0);
                         using var dCand = acc.Allocate1D<int>(Vp8lClusterGpu.CandBufferInts(raw));
-                        for (int k = 0; k <= raw / StochIters + 1; k++) stK(new KernelConfig(1, 64), dTables.View, dJob.View, dW.View, dCand.View, StochIters);
-                        grK(new KernelConfig(1, 64), dTables.View, dJob.View, dW.View, dCand.View);
+                        for (int k = 0; k <= raw / StochIters + 1; k++) stK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dJob.View, dW.View, dCand.View, StochIters);
+                        grK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dJob.View, dW.View, dCand.View);
                         chooseK(raw, dTables.View, dJob.View, dW.View);
                         fixK(1, dJob.View, dW.View);
                         acc.Synchronize();
@@ -1267,7 +1268,7 @@ public static class Vp8lGpuCheck
                         using var dBits = acc.Allocate1D<int>(1);
                         dSt.MemSetToZero();
                         for (int k = 0; k <= refImage.Length / 7 + 1; k++)
-                            txK(new KernelConfig(1, 64), dTables.View, dArgb.View, dImg.View, dSt.View, dJobX.View, quality, 7);
+                            txK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dArgb.View, dImg.View, dSt.View, dJobX.View, quality, 7);
                         osK(1, dImg.View, dJobX.View, Vp8lPredictorGpu.MaxTransformBits, dBits.View);
                         acc.Synchronize();
                         int gotBits = dBits.GetAsArray1D()[0];

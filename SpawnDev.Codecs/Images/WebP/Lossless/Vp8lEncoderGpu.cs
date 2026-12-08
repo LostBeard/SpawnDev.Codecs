@@ -42,6 +42,17 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     // ------------------------------------------------------------------ stage timing (VP8L_TIMING=1: synchronize around each stage)
     /// <summary>Times every stage (synchronizing around each): for profiling, off by default.</summary>
     public static bool Timing { get; set; }
+
+    /// <summary>
+    /// Threads of the cross color and clustering group kernels' one workgroup (0 = auto: 256, or the accelerator's limit
+    /// if lower); the per-tile / per-candidate work is split over them. A bench setting (VP8L_GROUP).
+    /// </summary>
+    public static int GroupThreadsOverride { get; set; }
+
+    internal static int WideGroupSize(Accelerator acc) => Math.Min(GroupThreadsOverride > 0 ? GroupThreadsOverride : Vp8lCrossColorGpu.MaxGroup,
+        Math.Min(Vp8lCrossColorGpu.MaxGroup, acc.MaxNumThreadsPerGroup));
+
+    private int WideGroup => WideGroupSize(_acc);
     public static readonly Dictionary<string, (double Ms, int Calls)> Profile = new();
     private readonly System.Diagnostics.Stopwatch _sw = System.Diagnostics.Stopwatch.StartNew();
     private string? _stage;
@@ -686,8 +697,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
                 _clStochStart(1, dW.View, thresholdSize, lowEffort ? 1 : 0);
                 var cand = Alloc(Vp8lClusterGpu.CandBufferInts(raw));
-                for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(new KernelConfig(1, 64), _tables.View, job.View, dW.View, cand.View, 7);
-                _clGreedy(new KernelConfig(1, 64), _tables.View, job.View, dW.View, cand.View);
+                for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(new KernelConfig(1, WideGroup), _tables.View, job.View, dW.View, cand.View, 7);
+                _clGreedy(new KernelConfig(1, WideGroup), _tables.View, job.View, dW.View, cand.View);
             });
             Stage("cluster remap", () =>
             {
@@ -1265,7 +1276,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 {
                     var st = Alloc(Vp8lCrossColorGpu.StateInts);
                     for (int k = 0; k <= crossTiles / 7 + 1; k++)
-                        _crossColor(new KernelConfig(1, 64), _tables.View, argb.View, image.View, st.View, crossJob.View, quality, 7);
+                        _crossColor(new KernelConfig(1, WideGroup), _tables.View, argb.View, image.View, st.View, crossJob.View, quality, 7);
                     var bitsOut = Alloc(1);
                     _optimizeSampling(1, image.View, crossJob.View, MaxTransformBits, bitsOut.View);
                     return bitsOut;
