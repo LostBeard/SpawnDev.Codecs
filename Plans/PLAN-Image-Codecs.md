@@ -265,6 +265,12 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
           select-if-smaller into the best writer (decision kernel -> words copy -> state copy; strict <, libwebp's order).
           Three writers live per level (prefix, trial, best), reused across slots.
         * Readback: the best writer's state + words once at the end (size first if the caller's buffer needs sizing).
+      - CUDA (2026-12-08, RTX 4070, 72cb9e2): ALPH 105 of 105 and lossless 677 of 677 run byte-identical (the rest not
+        yet run: slot cap), QuantizeLevels' doubles 936 / 936. SPEED is the gap: the predictor search is 86% of the ALPH
+        gate (169.6 s over 84 calls: libwebp's tile walk on one thread), clustering 10%. Next: the predictor search on
+        one workgroup (the tile walk stays serial; inside a tile the 14 modes' residual histograms and their costs are
+        independent, computed in parallel between barriers; the first-minimum pick and the accumulation serial), then
+        clustering's hot loops, measured on CUDA after each.
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
