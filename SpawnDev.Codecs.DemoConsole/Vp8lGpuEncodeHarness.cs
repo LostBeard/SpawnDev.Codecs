@@ -123,6 +123,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _prBits;
     private readonly Action<Index1D, ArrayView<int>, int, int, int, int> _prCopyStart;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int> _prCopy;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _prResiduals;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int> _crossColor;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _nearLossless;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _widen;
@@ -198,6 +199,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _prLow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.LowEffortModesKernel);
         _prBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
         _prCopyStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.CopyStartKernel);
+        _prResiduals = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
         _prCopy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lPredictorGpu.CopyKernel);
         _crossColor = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int, int>(Vp8lCrossColorGpu.TransformKernel);
         _nearLossless = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
@@ -1011,9 +1013,19 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                             _prSearch(new KernelConfig(1, 64), _tables.View, argb.View, pw.View, costs.View, cw, height, minBits, maxBits, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 13);
                         _prChoose(1, _tables.View, pw.View, cw, height, minBits, maxBits, image.View);
                     }
-                    _prCopyStart(1, pw.View, cw, height, minBits, maxBits);
-                    for (int k = 0; k <= height / 5 + 1; k++)
-                        _prCopy(1, argb.View, pw.View, image.View, cw, height, lowEffort ? 1 : 0, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 5);
+                    if (lowEffort || (exact && maxQ == 1))
+                    {
+                        // no source rewrites: one thread a pixel
+                        var res = Alloc(cw * height);
+                        _prResiduals(cw * height, argb.View, res.View, image.View, pw.View, cw, height, lowEffort ? 1 : 0);
+                        Copy(res, argb, cw * height);
+                    }
+                    else
+                    {
+                        _prCopyStart(1, pw.View, cw, height, minBits, maxBits);
+                        for (int k = 0; k <= height / 5 + 1; k++)
+                            _prCopy(1, argb.View, pw.View, image.View, cw, height, lowEffort ? 1 : 0, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 5);
+                    }
                     var bitsOut = Alloc(1);
                     _prBits(1, pw.View, bitsOut.View);
                     return Read(bitsOut, 0);

@@ -797,6 +797,33 @@ public static class Vp8lPredictorGpu
 
     // ------------------------------------------------------------------ CopyImageWithPrediction
 
+    /// <summary>
+    /// CopyImageWithPrediction where libwebp never rewrites a source pixel (low effort, or exact without near-lossless):
+    /// every residual depends on the original picture alone, so one thread a pixel, src to dst. libwebp's row copies hold
+    /// width + 1 pixels, so the top-right of a row's last pixel is the next row's first: plain linear indexing. The chosen
+    /// bits are pw[SBestBits] (mode 11 everywhere at low effort).
+    /// </summary>
+    public static void ResidualsParallelKernel(Index1D i, ArrayView<int> src, ArrayView<int> dst, ArrayView<int> image,
+        ArrayView<int> pw, int width, int height, int lowEffort)
+    {
+        int y = i / width, x = i - y * width;
+        uint pred;
+        if (y == 0) pred = x == 0 ? ArgbBlack : (uint)src[i - 1];   // PredictorSub0, then PredictorSub1 along row 0
+        else if (x == 0) pred = (uint)src[i - width];                 // PredictorSub2
+        else
+        {
+            int mode = PredLowEffort;
+            if (lowEffort == 0)
+            {
+                int bits = pw[SBestBits];
+                int tilesPerRow = Vp8lStoreGpu.SubSampleSize(width, bits);
+                mode = (int)(((uint)image[(y >> bits) * tilesPerRow + (x >> bits)] >> 8) & 0xff);
+            }
+            pred = Predict(mode, (uint)src[i - 1], (uint)src[i - width - 1], (uint)src[i - width], (uint)src[i - width + 1]);
+        }
+        dst[i] = (int)SubPixels((uint)src[i], pred);
+    }
+
     /// <summary>CopyImageWithPrediction's start (one thread).</summary>
     public static void CopyStartKernel(Index1D _, ArrayView<int> pw, int width, int height, int minBits, int maxBits)
     {
