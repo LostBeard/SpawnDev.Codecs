@@ -352,7 +352,7 @@ public static class Vp8lBackwardRefsGpu
     public static void Locality2DKernel(Index1D r, ArrayView<int> refs, ArrayView<int> job)
     {
         int xsize = job[Vp8lJob.W];
-        if (r >= refs[0]) return;
+        if ((r >= refs[0]) | (xsize == 0)) return;   // a 0-sized job: skipped (libwebp's break)
         if (refs[RefsHeader + RefInts * r + RMode] == ModeCopy)
         {
             int dist = refs[RefsHeader + RefInts * r + RValue];

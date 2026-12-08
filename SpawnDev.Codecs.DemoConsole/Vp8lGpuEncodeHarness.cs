@@ -129,6 +129,15 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _crossColor;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _nearLossless;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _widen;
+    private readonly Action<Index1D, ArrayView<int>> _planStart;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _setHistoBits;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int, int, ArrayView<int>> _planDecide;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _planCopyIf;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>, ArrayView<int>> _planTrace;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _planChain;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int> _planTraceDecide;
+    private readonly Action<Index1D, ArrayView<int>> _planBreak;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _planCacheBits;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _quantCount;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<double>, int, int> _quantize;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _quantRemap;
@@ -208,6 +217,15 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _crossColor = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
         _nearLossless = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lNearLosslessGpu.PassKernel);
         _widen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
+        _planStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lRefsPlanGpu.StartKernel);
+        _setHistoBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.SetHistoBitsKernel);
+        _planDecide = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int, int, ArrayView<int>>(Vp8lRefsPlanGpu.DecideKernel);
+        _planCopyIf = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.CopyIfKernel);
+        _planTrace = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.TracePlanKernel);
+        _planChain = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lRefsPlanGpu.TraceChainKernel);
+        _planTraceDecide = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int>(Vp8lRefsPlanGpu.TraceDecideKernel);
+        _planBreak = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lRefsPlanGpu.BreakKernel);
+        _planCacheBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lRefsPlanGpu.CacheBitsKernel);
         _quantCount = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantCountKernel);
         _quantize = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<double>, int, int>(Vp8lAlphaGpu.QuantizeKernel);
         _quantRemap = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lAlphaGpu.QuantRemapKernel);
@@ -481,6 +499,72 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         });
     }
 
+    /// <summary>HistogramCreate + VP8LHistogramEstimateBits with the cache bits from the device: the estimate stays there.</summary>
+    private MemoryBuffer1D<long, Stride1D.Dense> EstimateBitsDev(Refs r, ArrayView<int> bits)
+    {
+        return Stage("estimate bits", () =>
+        {
+            var hb = Alloc(Vp8lEntropyGpu.HistoInts);
+            _setHistoBits(1, hb.View, bits);
+            _storeRefs(r.Cap, r.Buf.View, hb.View, 0);
+            var o = _acc.Allocate1D<long>(1);
+            _arena.Add(o);
+            _estimate(1, _tables.View, hb.View, o.View);
+            return o;
+        });
+    }
+
+    /// <summary>CalculateBestCacheSize, the chosen bits left on the device (quality and the largest bits are the host's).</summary>
+    private Buf BestCacheSizeDev(Buf argb, int quality, Refs r, int bestCacheBits)
+    {
+        return Stage("cache size", () =>
+        {
+            var bits = Alloc(1);
+            int bitsMax = (quality <= 25) ? 0 : bestCacheBits;
+            if (bitsMax == 0) return bits;   // 0
+            var histos = Alloc((bitsMax + 1) * Vp8lEntropyGpu.HistoInts);
+            for (int i = 0; i <= bitsMax; i++) Write(histos, i * Vp8lEntropyGpu.HistoInts + Vp8lEntropyGpu.HPaletteCodeBits, i);
+            var caches = Alloc(2 << bitsMax);
+            var walk = Alloc(Vp8lCacheGpu.WalkInts * (bitsMax + 1));
+            var est = _acc.Allocate1D<long>(bitsMax + 1);
+            _arena.Add(est);
+            var job = MakeJob(0, 0, bitsMax);
+            for (int k = 0; k <= r.Cap / 50; k++) _cacheWalk(bitsMax + 1, argb.View, r.Buf.View, job.View, histos.View, caches.View, walk.View, 50);
+            _estimate(bitsMax + 1, _tables.View, histos.View, est.View);
+            _cachePick(1, est.View, job.View, bits.View);
+            return bits;
+        });
+    }
+
+    private void LocalCacheDev(Buf argb, Refs r, Buf bits)
+    {
+        Stage("local cache", () =>
+        {
+            var cache = Alloc(1 << MaxColorCacheBits);
+            var st = Alloc(2);
+            for (int k = 0; k <= r.Cap / 40; k++) _localCache(1, argb.View, r.Buf.View, bits.View, cache.View, st.View, 40);
+        });
+    }
+
+    /// <summary>TraceBackwards with its job on the device (0 x 0: off).</summary>
+    private void TraceBackwardsJob(Buf argb, Buf job, int pix, Buf ol, Refs src, Refs dst)
+    {
+        Stage("trace backwards", () =>
+        {
+            var histo = Alloc(Vp8lEntropyGpu.HistoInts);
+            var ib = Alloc(Vp8lTraceGpu.IntInts(pix));
+            var lb = _acc.Allocate1D<long>(Vp8lTraceGpu.LongInts(pix));
+            _arena.Add(lb);
+            _tracePlane(src.Cap, src.Buf.View, job.View, histo.View);
+            _traceInit(pix, job.View, lb.View);
+            _traceModel(1, _tables.View, histo.View, argb.View, job.View, ib.View, lb.View);
+            for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, job.View, ol.View, ib.View, lb.View, 211);
+            for (int k = 0; k <= pix / 300 + 1; k++) _traceBack(1, ib.View, 300);
+            ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
+            for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, job.View, ol.View, ib.View, dst.Buf.View, 250);
+        });
+    }
+
     /// <summary>VP8LGetBackwardReferences: refs[0] (with the cache), refs[1] (without, when doNoCache); the cache bits.</summary>
     private int GetBackwardReferences(int w, int h, Buf argb, int quality, bool lowEffort, int lz77TypesToTry, int cacheBitsMax,
         bool doNoCache, Buf hashChain, Refs[] refs)
@@ -494,13 +578,15 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             Locality2D(refs[0], w, h);
             return 0;
         }
-        int[] lz77TypesBest = { 0, 0 };
-        ulong[] bitCostsBest = { ulong.MaxValue, ulong.MaxValue };
-        Buf? hashChainBox = null;
+        // libwebp's decisions on the device (Vp8lRefsPlanGpu): the host launches its whole sequence, nothing is read back
+        var plan = Alloc(Vp8lRefsPlanGpu.PlanInts);
+        _planStart(1, plan.View);
         Refs refsTmp = refs[doNoCache ? 2 : 1];
+        var zeroBits = Alloc(1);
+        Buf? hashChainBox = null;
+        int refsInts = Vp8lBackwardRefsGpu.RefsInts(pix);
         for (int lz77Type = 1; lz77TypesToTry != 0; lz77TypesToTry &= ~lz77Type, lz77Type <<= 1)
         {
-            ulong bitCost = 0;
             if ((lz77TypesToTry & lz77Type) == 0) continue;
             switch (lz77Type)
             {
@@ -510,42 +596,42 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             }
             for (int i = 1; i >= 0; --i)
             {
-                int cacheBits = (i == 1) ? 0 : cacheBitsMax;
                 if (i == 1 && !doNoCache) continue;
+                Buf bits = zeroBits;
                 if (i == 0)
                 {
-                    cacheBits = BestCacheSize(argb, quality, refsTmp, cacheBits);
-                    if (cacheBits > 0) LocalCache(argb, refsTmp, cacheBits);
+                    bits = BestCacheSizeDev(argb, quality, refsTmp, cacheBitsMax);
+                    LocalCacheDev(argb, refsTmp, bits);
                 }
-                if (!(i == 0 && doNoCache && cacheBits == 0)) bitCost = EstimateBits(refsTmp, cacheBits);
-                if (bitCost < bitCostsBest[i])
-                {
-                    if (i == 1) RefsCloneFrom(refs[1], refsTmp);
-                    else RefsSwap(refsTmp, refs[0]);
-                    bitCostsBest[i] = bitCost;
-                    lz77TypesBest[i] = lz77Type;
-                    if (i == 0) cacheBitsBest = cacheBits;
-                }
+                // libwebp reuses the no-cache cost when the chosen bits are 0: the same histogram, the same estimate
+                var est = EstimateBitsDev(refsTmp, bits.View);
+                _planDecide(1, plan.View, est.View, i, lz77Type, bits.View);
+                _planCopyIf(refsInts, plan.View, refsTmp.Buf.View, refs[i].Buf.View);   // clone (i = 1) / swap (i = 0) as a copy
             }
         }
+        var traceJob = Alloc(Vp8lJob.Ints);
+        var locJob = Alloc(Vp8lJob.Ints);
+        var traceChain = hashChainBox != null ? Alloc(pix + 1) : hashChain;
         for (int i = 1; i >= 0; --i)
         {
             if (i == 1 && !doNoCache) continue;
-            if ((lz77TypesBest[i] == kLZ77Standard || lz77TypesBest[i] == kLZ77Box) && quality >= 25)
+            _planTrace(1, plan.View, i, quality, w, h, traceJob.View, locJob.View);
+            if (hashChainBox != null) _planChain(pix + 1, plan.View, hashChain.View, hashChainBox.View, traceChain.View, pix + 1);
+            TraceBackwardsJob(argb, traceJob, pix, traceChain, refs[i], refsTmp);
+            var est = EstimateBitsDev(refsTmp, traceJob.View.SubView(Vp8lJob.CacheBits, 1));
+            _planTraceDecide(1, plan.View, est.View, i);
+            _planCopyIf(refsInts, plan.View, refsTmp.Buf.View, refs[i].Buf.View);
+            Stage("2d locality", () => _loc2d(refs[i].Cap, refs[i].Buf.View, locJob.View));
+            if (i == 1)
             {
-                Buf chainTmp = (lz77TypesBest[i] == kLZ77Standard) ? hashChain : hashChainBox!;
-                int cacheBits = (i == 1) ? 0 : cacheBitsBest;
-                TraceBackwards(argb, w, pix, cacheBits, chainTmp, refs[i], refsTmp);
-                ulong bitCostTrace = EstimateBits(refsTmp, cacheBits);
-                if (bitCostTrace < bitCostsBest[i]) RefsSwap(refsTmp, refs[i]);
-            }
-            Locality2D(refs[i], w, h);
-            if (i == 1 && lz77TypesBest[0] == lz77TypesBest[1] && cacheBitsBest == 0)
-            {
-                RefsCloneFrom(refs[0], refs[1]);
-                break;
+                // libwebp's break: refs[0] = refs[1] and slot 0 skipped when both chose the same type without a cache
+                _planBreak(1, plan.View);
+                _planCopyIf(refsInts, plan.View, refs[1].Buf.View, refs[0].Buf.View);
             }
         }
+        var outBits = Alloc(1);
+        _planCacheBits(1, plan.View, outBits.View);
+        cacheBitsBest = Read(outBits, 0);   // EncodeImageInternal's decisions are the host's for now
         return cacheBitsBest;
     }
 

@@ -61,8 +61,8 @@ public static class Vp8lTraceGpu
     /// </summary>
     public static void StoreRefsPlaneKernel(Index1D r, ArrayView<int> refs, ArrayView<int> job, ArrayView<int> histo)
     {
-        if (r >= refs[0]) return;
         int xsize = job[Vp8lJob.W];
+        if ((r >= refs[0]) | (xsize == 0)) return;   // a 0-sized job: the trace is off
         int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r], len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
         uint v = (uint)refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2];
         if (mode == 0)
@@ -148,6 +148,7 @@ public static class Vp8lTraceGpu
         ArrayView<int> ib, ArrayView<long> lb)
     {
         int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H], cacheBits = job[Vp8lJob.CacheBits];
+        if (pixCount == 0) return;   // the trace is off (the DP's end then leaves the trace-back nothing to do)
         histo[Vp8lEntropyGpu.HPaletteCodeBits] = cacheBits;   // the cost model's literal population (cache codes)
         // the five populations through ONE BitEstimates site (in WGSL every call site is a copy of the callee)
         for (int k = 0; k < 5; k++)
