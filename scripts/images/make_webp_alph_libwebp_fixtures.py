@@ -1,8 +1,11 @@
 """ALPH payloads written by libwebp's own EncodeAlpha, for the byte-parity port of its VP8L path (Plans/PLAN-Image-Codecs.md,
 "ALPH byte parity with libwebp").
 
-For every source plane and every method 0..6, a lossy WebP is encoded by libwebp 1.6.0 (the oracle venv's `webp` package,
-WebPEncode) with alpha_quality 100 (no level reduction), alpha_filtering 1 (fast: libwebp's default and what
+For every source plane and every method 0..6, a lossy WebP is encoded by libwebp 1.6.0 (Pillow's bundled libwebp, its
+_webp.WebPEncode: WebPConfigPreset default + method + alpha_quality; the script asserts features.version("webp") ==
+"1.6.0". NOT the `webp` (pywebp 0.4.0) package: its statically linked libwebp is an older release with the float log
+tables (no fixed-point kLog2Table in the binary) and its payloads differ from 1.6.0's on 14 of the 105 fixtures) with
+alpha_quality 100 (no level reduction), alpha_filtering 1 (fast: libwebp's default and what
 WebPAnimEncoder / Pillow / ComfyUI use), alpha_compression 1 (lossless), and the ALPH chunk's payload (header byte + the
 headerless VP8L stream, or the raw plane) is taken from the file. The payload depends on the plane and the method only
 (EncodeAlpha: effort level = method, lossless quality 8 x method), so the RGB under it is a constant grey.
@@ -18,13 +21,14 @@ the animation encoder's blended frames of a SpawnGen clip).
 """
 import argparse
 import gzip
+import io
 import os
 import re
 import struct
 import sys
 
 import numpy as np
-from webp import ffi, lib
+from PIL import Image, features
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.normpath(os.path.join(HERE, "..", "..", "SpawnDev.Codecs.Demo.Shared", "TestData", "WebPAlphLibwebp"))
@@ -89,27 +93,11 @@ def alph_payload(plane, method):
     rgba[..., :3] = 128
     rgba[..., 3] = plane
     rgba = np.ascontiguousarray(rgba)
-    config = ffi.new("WebPConfig*")
-    assert lib.WebPConfigPreset(config, lib.WEBP_PRESET_DEFAULT, 75.0)
-    config.method = method
-    config.alpha_quality = 100
-    config.alpha_filtering = 1
-    config.alpha_compression = 1
-    assert lib.WebPValidateConfig(config)
-    pic = ffi.new("WebPPicture*")
-    assert lib.WebPPictureInit(pic)
-    pic.width, pic.height, pic.use_argb = w, h, 0
-    buf = ffi.from_buffer(rgba)
-    assert lib.WebPPictureImportRGBA(pic, ffi.cast("uint8_t*", buf), w * 4)
-    writer = ffi.new("WebPMemoryWriter*")
-    lib.WebPMemoryWriterInit(writer)
-    pic.writer = lib.WebPMemoryWrite
-    pic.custom_ptr = writer
-    ok = lib.WebPEncode(config, pic)
-    data = bytes(ffi.buffer(writer.mem, writer.size))
-    lib.WebPMemoryWriterClear(writer)
-    lib.WebPPictureFree(pic)
-    assert ok, f"WebPEncode failed {w}x{h} m{method}"
+    # Pillow's _webp.WebPEncode: WebPConfigPreset(DEFAULT, quality), config.method, config.alpha_quality; alpha_filtering
+    # and alpha_compression keep WebPConfigInit's 1 / 1.
+    bio = io.BytesIO()
+    Image.fromarray(rgba, "RGBA").save(bio, "WEBP", lossless=False, quality=75, method=method, alpha_quality=100)
+    data = bio.getvalue()
     # the ALPH chunk of the VP8X file
     assert data[:4] == b"RIFF" and data[8:12] == b"WEBP"
     i = 12
@@ -125,6 +113,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--planes", help="a directory of real planes <name>_<w>x<h>.alpha8")
     args = ap.parse_args()
+    assert features.version("webp") == "1.6.0", f"Pillow's libwebp is {features.version('webp')}, the fixtures need 1.6.0"
     planes = synthetic_planes()
     if args.planes:
         planes += real_planes(args.planes)
