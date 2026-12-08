@@ -35,7 +35,9 @@ and reads back the finished file or picture. The same library and the same kerne
   decode, layered PSD (write), plus one `ImageDecoderGpu` that recognizes the format. BC1, BC3, BC4, BC5 and BC7 texture blocks and the byte compressors
   (zlib / deflate, LZ4, Snappy, GDeflate, shuffle filters) run on the accelerator too.
 - **Byte-identical with the reference encoders where the format allows it:** WebP lossy encode matches libwebp 1.6.0
-  (methods 3 and 4, 222 opaque and 145 transparent test pictures) and JPEG encode matches libjpeg-turbo file for file;
+  (methods 3 and 4, 222 opaque and 145 transparent test pictures), WebP lossless encode with `WebPEncodeOptions.Method`
+  matches libwebp 1.6.0 (`cwebp -lossless`) for every method 0-6, quality, `-exact` and `-near_lossless` (1,039 files;
+  ALPH payloads with every alpha option: 1,016), and JPEG encode matches libjpeg-turbo file for file;
   WebP and JPEG decode match libwebp and libjpeg-turbo pixel for pixel.
 - **Video:** VP8, VP9 and AV1 encoders and decoders. The VP9 encoder writes inter frames (motion search, parallel entropy
   coding, tiles) and the VP9 decoder is a full profile-0 decoder that matches libvpx bit for bit on its 303 conformance
@@ -229,7 +231,8 @@ Correctness is checked against the reference implementations, never against this
 |-------|--------|-----|
 | WebP lossy encode | libwebp 1.6.0 (through Pillow) | byte-identical files (methods 3 / 4) |
 | WebP lossy / lossless decode | libwebp | identical pixels |
-| WebP lossless encode, PNG, GIF, BMP encode | libwebp / Pillow and our decoders | exact round trip; Pillow decodes our files to the same pixels |
+| WebP lossless encode with `Method` (and ALPH with `Method` / `AlphaQuality`) | libwebp 1.6.0 (cwebp) | byte-identical files (1,039) and ALPH payloads (1,016) |
+| WebP lossless encode (default coder), PNG, GIF, BMP encode | libwebp / Pillow and our decoders | exact round trip; Pillow decodes our files to the same pixels |
 | JPEG encode / decode | libjpeg-turbo (through Pillow) | byte-identical files / identical pixels |
 | VP8 keyframe decode | ffmpeg | identical planes on 182 files |
 | VP9 decode | libvpx v1.17.0 (built from source) | bit-exact on every frame of 303 conformance vectors and 6 ComfyUI files |
