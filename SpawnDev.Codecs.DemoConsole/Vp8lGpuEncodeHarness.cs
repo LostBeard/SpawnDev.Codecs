@@ -27,6 +27,40 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly MemoryBuffer1D<long, Stride1D.Dense> _tables;
     private readonly List<IDisposable> _arena = new();
 
+    // ------------------------------------------------------------------ stage timing (VP8L_TIMING=1: synchronize around each stage)
+    private static readonly bool Timing = Environment.GetEnvironmentVariable("VP8L_TIMING") == "1";
+    public static readonly Dictionary<string, (double Ms, int Calls)> Profile = new();
+    private readonly System.Diagnostics.Stopwatch _sw = System.Diagnostics.Stopwatch.StartNew();
+    private string? _stage;
+    private double _stageStart;
+
+    /// <summary>Times a stage (nested stages count only in the outermost).</summary>
+    private T Stage<T>(string name, Func<T> f)
+    {
+        if (!Timing || _stage != null) return f();
+        _acc.Synchronize();
+        _stage = name;
+        _stageStart = _sw.Elapsed.TotalMilliseconds;
+        try { var r = f(); _acc.Synchronize(); return r; }
+        finally
+        {
+            double ms = _sw.Elapsed.TotalMilliseconds - _stageStart;
+            var e = Profile.GetValueOrDefault(name);
+            Profile[name] = (e.Ms + ms, e.Calls + 1);
+            _stage = null;
+        }
+    }
+
+    private void Stage(string name, Action a) => Stage(name, () => { a(); return 0; });
+
+    public static void PrintProfile()
+    {
+        if (Profile.Count == 0) return;
+        double total = Profile.Values.Sum(v => v.Ms);
+        foreach (var kv in Profile.OrderByDescending(k => k.Value.Ms))
+            Console.WriteLine($"  {kv.Key,-22} {kv.Value.Ms,10:F1} ms {100 * kv.Value.Ms / total,5:F1}%  {kv.Value.Calls,7} calls");
+    }
+
     // ------------------------------------------------------------------ kernels
     private readonly Action<Index1D, ArrayView<int>> _hashInit;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _chainStart;
@@ -293,111 +327,138 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     /// <summary>VP8LHashChainFill: the offset_length buffer.</summary>
     private Buf HashChainFill(Buf argb, int w, int h, int quality, bool lowEffort)
     {
-        int size = w * h;
-        var ol = Alloc(size + 1);
-        if (size <= 2) return ol;   // offset_length[0] = offset_length[size - 1] = 0
-        var hash = Alloc(Vp8lBackwardRefsGpu.HashSize);
-        var chain = Alloc(size + 1);
-        var found = Alloc(size + 1);
-        var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
-        _hashInit(Vp8lBackwardRefsGpu.HashSize, hash.View);
-        _chainStart(1, argb.View, st.View);
-        for (int k = 0; k <= size / 500 + 1; k++) _chain(1, argb.View, size, chain.View, hash.View, st.View, 500);
-        _search(size - 2, argb.View, size, w, chain.View, found.View, Vp8lBackwardRefsGpu.MaxItersForQuality(quality),
-            Vp8lBackwardRefsGpu.WindowSizeForHashChain(quality, w), lowEffort ? 1 : 0);
-        Write(st, 0, size - 2, 0, 0, 0);
-        for (int k = 0; k <= size / 700 + 1; k++) _extend(1, argb.View, size, found.View, ol.View, st.View, 700);
-        return ol;
+        return Stage("hash chain", () =>
+        {
+            int size = w * h;
+            var ol = Alloc(size + 1);
+            if (size <= 2) return ol;   // offset_length[0] = offset_length[size - 1] = 0
+            var hash = Alloc(Vp8lBackwardRefsGpu.HashSize);
+            var chain = Alloc(size + 1);
+            var found = Alloc(size + 1);
+            var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
+            _hashInit(Vp8lBackwardRefsGpu.HashSize, hash.View);
+            _chainStart(1, argb.View, st.View);
+            for (int k = 0; k <= size / 500 + 1; k++) _chain(1, argb.View, size, chain.View, hash.View, st.View, 500);
+            _search(size - 2, argb.View, size, w, chain.View, found.View, Vp8lBackwardRefsGpu.MaxItersForQuality(quality),
+                Vp8lBackwardRefsGpu.WindowSizeForHashChain(quality, w), lowEffort ? 1 : 0);
+            Write(st, 0, size - 2, 0, 0, 0);
+            for (int k = 0; k <= size / 700 + 1; k++) _extend(1, argb.View, size, found.View, ol.View, st.View, 700);
+            return ol;
+        });
     }
 
     private void Lz77(Buf argb, int pix, Buf ol, Refs dst)
     {
-        var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
-        Write(st, 0, 0, 0, 0, -1);
-        for (int k = 0; k <= pix / 300 + 1; k++) _lz77(1, argb.View, pix, ol.View, dst.Buf.View, st.View, 300);
-        dst.Count = Read(st, Vp8lBackwardRefsGpu.SCount);
+        Stage("lz77", () =>
+        {
+            var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
+            Write(st, 0, 0, 0, 0, -1);
+            for (int k = 0; k <= pix / 300 + 1; k++) _lz77(1, argb.View, pix, ol.View, dst.Buf.View, st.View, 300);
+            dst.Count = Read(st, Vp8lBackwardRefsGpu.SCount);
+        });
     }
 
     private void Rle(Buf argb, int w, int pix, Refs dst)
     {
-        var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
-        for (int k = 0; k <= pix / 300 + 1; k++) _rle(1, argb.View, w, pix, dst.Buf.View, st.View, 300);
-        dst.Count = Read(st, Vp8lBackwardRefsGpu.SCount);
+        Stage("rle", () =>
+        {
+            var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
+            for (int k = 0; k <= pix / 300 + 1; k++) _rle(1, argb.View, w, pix, dst.Buf.View, st.View, 300);
+            dst.Count = Read(st, Vp8lBackwardRefsGpu.SCount);
+        });
     }
 
     /// <summary>BackwardReferencesLz77Box: returns the box hash chain (offset_length) and the refs.</summary>
     private Buf Lz77Box(Buf argb, int w, int pix, Buf olBest, Refs dst)
     {
-        var counts = Alloc(pix);
-        var win = Alloc(Vp8lBoxGpu.WindowInts);
-        var boxOl = Alloc(pix + 1);
-        var st = Alloc(4);
-        Write(st, 0, pix - 1, 0, 0, 0);
-        for (int k = 0; k <= pix / 400 + 1; k++) _boxCounts(1, argb.View, pix, counts.View, st.View, 400);
-        _boxWindow(1, w, win.View);
-        Write(st, 0, 1, -1, -1, 0);
-        for (int k = 0; k <= pix / 173 + 1; k++) _box(1, argb.View, pix, olBest.View, counts.View, win.View, boxOl.View, st.View, 173);
-        Lz77(argb, pix, boxOl, dst);
-        return boxOl;
+        return Stage("box", () =>
+        {
+            var counts = Alloc(pix);
+            var win = Alloc(Vp8lBoxGpu.WindowInts);
+            var boxOl = Alloc(pix + 1);
+            var st = Alloc(4);
+            Write(st, 0, pix - 1, 0, 0, 0);
+            for (int k = 0; k <= pix / 400 + 1; k++) _boxCounts(1, argb.View, pix, counts.View, st.View, 400);
+            _boxWindow(1, w, win.View);
+            Write(st, 0, 1, -1, -1, 0);
+            for (int k = 0; k <= pix / 173 + 1; k++) _box(1, argb.View, pix, olBest.View, counts.View, win.View, boxOl.View, st.View, 173);
+            Lz77(argb, pix, boxOl, dst);
+            return boxOl;
+        });
     }
 
     private void Locality2D(Refs r, int w)
     {
-        if (r.Count > 0) _loc2d(r.Count, r.Buf.View, r.Count, w);
+        Stage("2d locality", () =>
+        {
+            if (r.Count > 0) _loc2d(r.Count, r.Buf.View, r.Count, w);
+        });
     }
 
     /// <summary>HistogramCreate + VP8LHistogramEstimateBits.</summary>
     private ulong EstimateBits(Refs r, int cacheBits)
     {
-        var hb = Alloc(Vp8lEntropyGpu.HistoInts);
-        Write(hb, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
-        if (r.Count > 0) _storeRefs(r.Count, r.Buf.View, r.Count, hb.View, 0);
-        using var o = _acc.Allocate1D<long>(1);
-        _estimate(1, _tables.View, hb.View, o.View);
-        _acc.Synchronize();
-        return (ulong)o.GetAsArray1D()[0];
+        return Stage("estimate bits", () =>
+        {
+            var hb = Alloc(Vp8lEntropyGpu.HistoInts);
+            Write(hb, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
+            if (r.Count > 0) _storeRefs(r.Count, r.Buf.View, r.Count, hb.View, 0);
+            using var o = _acc.Allocate1D<long>(1);
+            _estimate(1, _tables.View, hb.View, o.View);
+            _acc.Synchronize();
+            return (ulong)o.GetAsArray1D()[0];
+        });
     }
 
     /// <summary>CalculateBestCacheSize.</summary>
     private int BestCacheSize(Buf argb, int quality, Refs r, int bestCacheBits)
     {
-        int bitsMax = (quality <= 25) ? 0 : bestCacheBits;
-        if (bitsMax == 0) return 0;
-        var histos = Alloc((bitsMax + 1) * Vp8lEntropyGpu.HistoInts);
-        for (int i = 0; i <= bitsMax; i++) Write(histos, i * Vp8lEntropyGpu.HistoInts + Vp8lEntropyGpu.HPaletteCodeBits, i);
-        var caches = Alloc(2 << bitsMax);
-        var walk = Alloc(Vp8lCacheGpu.WalkInts * (bitsMax + 1));
-        using var est = _acc.Allocate1D<long>(bitsMax + 1);
-        var bits = Alloc(1);
-        for (int k = 0; k <= r.Count / 50; k++) _cacheWalk(bitsMax + 1, argb.View, r.Buf.View, r.Count, bitsMax, histos.View, caches.View, walk.View, 50);
-        _estimate(bitsMax + 1, _tables.View, histos.View, est.View);
-        _cachePick(1, est.View, bitsMax, bits.View);
-        return Read(bits, 0);
+        return Stage("cache size", () =>
+        {
+            int bitsMax = (quality <= 25) ? 0 : bestCacheBits;
+            if (bitsMax == 0) return 0;
+            var histos = Alloc((bitsMax + 1) * Vp8lEntropyGpu.HistoInts);
+            for (int i = 0; i <= bitsMax; i++) Write(histos, i * Vp8lEntropyGpu.HistoInts + Vp8lEntropyGpu.HPaletteCodeBits, i);
+            var caches = Alloc(2 << bitsMax);
+            var walk = Alloc(Vp8lCacheGpu.WalkInts * (bitsMax + 1));
+            using var est = _acc.Allocate1D<long>(bitsMax + 1);
+            var bits = Alloc(1);
+            for (int k = 0; k <= r.Count / 50; k++) _cacheWalk(bitsMax + 1, argb.View, r.Buf.View, r.Count, bitsMax, histos.View, caches.View, walk.View, 50);
+            _estimate(bitsMax + 1, _tables.View, histos.View, est.View);
+            _cachePick(1, est.View, bitsMax, bits.View);
+            return Read(bits, 0);
+        });
     }
 
     private void LocalCache(Buf argb, Refs r, int cacheBits)
     {
-        var cache = Alloc(1 << cacheBits);
-        var st = Alloc(2);
-        for (int k = 0; k <= r.Count / 40; k++) _localCache(1, argb.View, r.Buf.View, r.Count, cacheBits, cache.View, st.View, 40);
+        Stage("local cache", () =>
+        {
+            var cache = Alloc(1 << cacheBits);
+            var st = Alloc(2);
+            for (int k = 0; k <= r.Count / 40; k++) _localCache(1, argb.View, r.Buf.View, r.Count, cacheBits, cache.View, st.View, 40);
+        });
     }
 
     /// <summary>VP8LBackwardReferencesTraceBackwards: src refs to dst refs.</summary>
     private void TraceBackwards(Buf argb, int w, int pix, int cacheBits, Buf ol, Refs src, Refs dst)
     {
-        var histo = Alloc(Vp8lEntropyGpu.HistoInts);
-        Write(histo, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
-        var ib = Alloc(Vp8lTraceGpu.IntInts(pix));
-        using var lb = _acc.Allocate1D<long>(Vp8lTraceGpu.LongInts(pix));
-        if (src.Count > 0) _tracePlane(src.Count, src.Buf.View, src.Count, w, histo.View);
-        _traceInit(pix, lb.View);
-        _traceModel(1, _tables.View, histo.View, argb.View, pix, cacheBits, ib.View, lb.View);
-        for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, w, pix, cacheBits, ol.View, ib.View, lb.View, 211);
-        for (int k = 0; k <= pix / 300 + 1; k++) _traceBack(1, ib.View, 300);
-        ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
-        for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, pix, cacheBits, ol.View, ib.View, dst.Buf.View, 250);
-        dst.Count = Read(ib, 13);
-        _acc.Synchronize();
+        Stage("trace backwards", () =>
+        {
+            var histo = Alloc(Vp8lEntropyGpu.HistoInts);
+            Write(histo, Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
+            var ib = Alloc(Vp8lTraceGpu.IntInts(pix));
+            using var lb = _acc.Allocate1D<long>(Vp8lTraceGpu.LongInts(pix));
+            if (src.Count > 0) _tracePlane(src.Count, src.Buf.View, src.Count, w, histo.View);
+            _traceInit(pix, lb.View);
+            _traceModel(1, _tables.View, histo.View, argb.View, pix, cacheBits, ib.View, lb.View);
+            for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, w, pix, cacheBits, ol.View, ib.View, lb.View, 211);
+            for (int k = 0; k <= pix / 300 + 1; k++) _traceBack(1, ib.View, 300);
+            ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
+            for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, pix, cacheBits, ol.View, ib.View, dst.Buf.View, 250);
+            dst.Count = Read(ib, 13);
+            _acc.Synchronize();
+        });
     }
 
     /// <summary>VP8LGetBackwardReferences: refs[0] (with the cache), refs[1] (without, when doNoCache); the cache bits.</summary>
@@ -474,73 +535,85 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private (Buf W, Vp8lClusterGpu.Layout L) GetHistoImageSymbols(int w, int h, Refs refs, int quality, bool lowEffort, int histoBits,
         int cacheBits)
     {
-        int hx = Sub(w, histoBits), hy = Sub(h, histoBits);
-        int raw = hx * hy;
-        var L = new Vp8lClusterGpu.Layout(raw, refs.Count);
-        var dW = Alloc(L.Ints);
-        for (int k = 0; k <= refs.Count / 200; k++) _clWalk(1, refs.Buf.View, refs.Count, w, histoBits, dW.View, L.RefTile, 200);
-        _clClear(raw, dW.View, L.OrigPtr, L.Blocks, cacheBits);
-        if (refs.Count > 0) _clAdd(refs.Count, refs.Buf.View, refs.Count, dW.View, L.RefTile, L.Blocks);
-        _clCost(raw, _tables.View, dW.View, L.OrigPtr);
-        _clCopy(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), cacheBits, lowEffort ? 1 : 0);
-        int size = Read(dW, Vp8lClusterGpu.ImageSizeIndex);
-        int numBins = lowEffort ? 4 : 64;
-        bool entropyCombine = size > numBins * 2 && quality < 100;
-        if (entropyCombine)
+        return Stage("cluster", () =>
         {
-            _clBin(1, dW.View, L.ImagePtr, lowEffort ? 1 : 0);
-            _clBinStart(64, dW.View, L.BinFirst, L.BinFailures);
-            Write(dW, Vp8lClusterGpu.CurComboIndex, L.ComboBlock);
-            Write(dW, L.ComboBlock + Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
-            for (int k = 0; k <= raw / 50 + 1; k++)
-                _clCombine(1, _tables.View, dW.View, L.ImagePtr, L.BinFirst, L.BinFailures, Vp8lClusterGpu.CombineCostFactor(raw, quality),
-                    lowEffort ? 1 : 0, L.CombineCosts, 50);
-            if (lowEffort) _clImageCost(raw, _tables.View, dW.View, L.ImagePtr);
-        }
-        if (!lowEffort || !entropyCombine)
-        {
-            int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
-            _clStochStart(1, dW.View, thresholdSize);
-            for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(1, _tables.View, dW.View, L.ImagePtr, L.Queue, 7);
-            _clGreedy(1, _tables.View, dW.View, L.ImagePtr, L.Queue);
-        }
-        _clRemapChoose(raw, _tables.View, dW.View, L.OrigPtr, L.ImagePtr, L.Symbols, L.Scratch);
-        _clRemapFix(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), L.Symbols, cacheBits);
-        return (dW, L);
+            int hx = Sub(w, histoBits), hy = Sub(h, histoBits);
+            int raw = hx * hy;
+            var L = new Vp8lClusterGpu.Layout(raw, refs.Count);
+            var dW = Alloc(L.Ints);
+            for (int k = 0; k <= refs.Count / 200; k++) _clWalk(1, refs.Buf.View, refs.Count, w, histoBits, dW.View, L.RefTile, 200);
+            _clClear(raw, dW.View, L.OrigPtr, L.Blocks, cacheBits);
+            if (refs.Count > 0) _clAdd(refs.Count, refs.Buf.View, refs.Count, dW.View, L.RefTile, L.Blocks);
+            _clCost(raw, _tables.View, dW.View, L.OrigPtr);
+            _clCopy(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), cacheBits, lowEffort ? 1 : 0);
+            int size = Read(dW, Vp8lClusterGpu.ImageSizeIndex);
+            int numBins = lowEffort ? 4 : 64;
+            bool entropyCombine = size > numBins * 2 && quality < 100;
+            if (entropyCombine)
+            {
+                _clBin(1, dW.View, L.ImagePtr, lowEffort ? 1 : 0);
+                _clBinStart(64, dW.View, L.BinFirst, L.BinFailures);
+                Write(dW, Vp8lClusterGpu.CurComboIndex, L.ComboBlock);
+                Write(dW, L.ComboBlock + Vp8lEntropyGpu.HPaletteCodeBits, cacheBits);
+                for (int k = 0; k <= raw / 50 + 1; k++)
+                    _clCombine(1, _tables.View, dW.View, L.ImagePtr, L.BinFirst, L.BinFailures, Vp8lClusterGpu.CombineCostFactor(raw, quality),
+                        lowEffort ? 1 : 0, L.CombineCosts, 50);
+                if (lowEffort) _clImageCost(raw, _tables.View, dW.View, L.ImagePtr);
+            }
+            if (!lowEffort || !entropyCombine)
+            {
+                int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
+                _clStochStart(1, dW.View, thresholdSize);
+                for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(1, _tables.View, dW.View, L.ImagePtr, L.Queue, 7);
+                _clGreedy(1, _tables.View, dW.View, L.ImagePtr, L.Queue);
+            }
+            _clRemapChoose(raw, _tables.View, dW.View, L.OrigPtr, L.ImagePtr, L.Symbols, L.Scratch);
+            _clRemapFix(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), L.Symbols, cacheBits);
+            return (dW, L);
+        });
     }
 
     /// <summary>GetHuffBitLengthsAndCodes for count histograms (at hist[ptrs[ptrAt + c]]): store descriptors, lengths, codes.</summary>
     private (Buf CDesc, Buf Lengths, Buf Codes) HuffCodes(Buf ptrs, int ptrAt, Buf hist, int count)
     {
-        const int slots = 64;
-        var hdesc = Alloc(count * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts);
-        var cdesc = Alloc(count * Vp8lGlueGpu.CodesPerHistogram * Vp8lStoreGpu.CodeDescInts);
-        var lengths = Alloc(count * Vp8lGlueGpu.CodeInts);
-        var codes = Alloc(count * Vp8lGlueGpu.CodeInts);
-        var scratch = Alloc(Math.Min(count, slots) * Vp8lGlueGpu.ScratchPerHistogram);
-        _codeDesc(count, ptrs.View, ptrAt, hist.View, hdesc.View, cdesc.View, slots);
-        for (int first = 0; first < count; first += slots)
+        return Stage("huffman", () =>
         {
-            int n = Math.Min(slots, count - first);
-            _huffman(n * Vp8lGlueGpu.CodesPerHistogram,
-                hdesc.View.SubView(first * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts, n * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts),
-                hist.View, lengths.View, codes.View, scratch.View, Vp8lHuffmanGpu.MaxAllowedCodeLength);
-        }
-        return (cdesc, lengths, codes);
+            const int slots = 64;
+            var hdesc = Alloc(count * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts);
+            var cdesc = Alloc(count * Vp8lGlueGpu.CodesPerHistogram * Vp8lStoreGpu.CodeDescInts);
+            var lengths = Alloc(count * Vp8lGlueGpu.CodeInts);
+            var codes = Alloc(count * Vp8lGlueGpu.CodeInts);
+            var scratch = Alloc(Math.Min(count, slots) * Vp8lGlueGpu.ScratchPerHistogram);
+            _codeDesc(count, ptrs.View, ptrAt, hist.View, hdesc.View, cdesc.View, slots);
+            for (int first = 0; first < count; first += slots)
+            {
+                int n = Math.Min(slots, count - first);
+                _huffman(n * Vp8lGlueGpu.CodesPerHistogram,
+                    hdesc.View.SubView(first * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts, n * Vp8lGlueGpu.CodesPerHistogram * Vp8lHuffmanGpu.DescInts),
+                    hist.View, lengths.View, codes.View, scratch.View, Vp8lHuffmanGpu.MaxAllowedCodeLength);
+            }
+            return (cdesc, lengths, codes);
+        });
     }
 
     private void StoreCodes(Bw bw, (Buf CDesc, Buf Lengths, Buf Codes) c, int numCodes)
     {
-        var scratch = Alloc(Vp8lStoreGpu.StoreScratchInts(Vp8lEntropyGpu.MaxLiteral));
-        _storeCodes(1, c.CDesc.View, 0, numCodes, c.Lengths.View, c.Codes.View, bw.Words.View, bw.State.View, scratch.View);
+        Stage("store codes", () =>
+        {
+            var scratch = Alloc(Vp8lStoreGpu.StoreScratchInts(Vp8lEntropyGpu.MaxLiteral));
+            _storeCodes(1, c.CDesc.View, 0, numCodes, c.Lengths.View, c.Codes.View, bw.Words.View, bw.State.View, scratch.View);
+        });
     }
 
     private void StoreImage(Bw bw, int width, int histoBits, Refs refs, Buf symbols, (Buf CDesc, Buf Lengths, Buf Codes) c)
     {
-        _storeImageStart(1, bw.State.View);
-        for (int k = 0; k <= refs.Count / 97 + 1; k++)
-            _storeImage(1, refs.Buf.View, refs.Count, width, histoBits, symbols.View, c.CDesc.View, c.Lengths.View, c.Codes.View,
-                bw.Words.View, bw.State.View, 97);
+        Stage("store image", () =>
+        {
+            _storeImageStart(1, bw.State.View);
+            for (int k = 0; k <= refs.Count / 97 + 1; k++)
+                _storeImage(1, refs.Buf.View, refs.Count, width, histoBits, symbols.View, c.CDesc.View, c.Lengths.View, c.Codes.View,
+                    bw.Words.View, bw.State.View, 97);
+        });
     }
 
     // ------------------------------------------------------------------ image encoders
@@ -669,7 +742,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             var p = Alloc(n);
             _widen(n, bytes.View, p.View);
             bool reduceLevels = alphaQuality < 100;
-            if (reduceLevels)
+            if (reduceLevels) Stage("quantize levels", () =>
             {
                 int levels = (alphaQuality <= 70) ? (2 + alphaQuality / 5) : (16 + (alphaQuality - 70) * 8);
                 var q = Alloc(Vp8lAlphaGpu.QuantInts);
@@ -678,7 +751,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 _quantCount(n, p.View, q.View);
                 _quantize(1, q.View, d.View, n, levels);
                 _quantRemap(n, p.View, q.View);
-            }
+            });
             // GetFilterMap
             int tryMap;
             if (filter == FilterFast)
@@ -697,7 +770,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 // EncodeAlphaInternal
                 var argb = AllocImage(n);
                 var filtered = Alloc(n);
-                _filterToGreen(n, p.View, argb.View, filtered.View, width, f);
+                Stage("alpha filter", () => _filterToGreen(n, p.View, argb.View, filtered.View, width, f));
                 int method = alphaCompression;
                 byte[]? output = null;
                 if (method != 0)
@@ -733,8 +806,11 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         // ---- EncoderAnalyze
         var pal = Alloc(Vp8lPaletteGpu.PalInts);
         var palScratch = Alloc(2048);
-        _colorPalette(1, picArgb.View, width, height, width, palScratch.View, pal.View);
-        int paletteSize = Read(pal, Vp8lPaletteGpu.PCount);
+        int paletteSize = Stage("color palette", () =>
+        {
+            _colorPalette(1, picArgb.View, width, height, width, palScratch.View, pal.View);
+            return Read(pal, Vp8lPaletteGpu.PCount);
+        });
         bool usePaletteAvail = paletteSize <= MaxPaletteSize;
         if (!usePaletteAvail) paletteSize = 0;
         int histoBits = Vp8lAnalyzeGpu.HistoBits(method, usePaletteAvail, width, height);
@@ -754,9 +830,12 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             nLz77s = (paletteSize > 0 && paletteSize <= 16) ? 2 : 1;
             var histo = Alloc(Vp8lAnalyzeGpu.HistoInts);
             var res = Alloc(Vp8lAnalyzeGpu.ResultInts);
-            _anHisto(pix, picArgb.View, width, height, width, histo.View);
-            _anChoose(1, _tables.View, histo.View, width, height, usePaletteAvail ? 1 : 0, paletteSize, transformBits, res.View);
-            int minEntropyIx = Read(res, 0);
+            int minEntropyIx = Stage("analyze entropy", () =>
+            {
+                _anHisto(pix, picArgb.View, width, height, width, histo.View);
+                _anChoose(1, _tables.View, histo.View, width, height, usePaletteAvail ? 1 : 0, paletteSize, transformBits, res.View);
+                return Read(res, 0);
+            });
             redAndBlueAlwaysZero = Read(res, 1) != 0;
             if (method == 6 && qualityF == 100)
             {
@@ -836,12 +915,15 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                     int limitBits = Vp8lDsp.NearLosslessBits(nearLossless);
                     var tmp = AllocImage(pix);
                     Buf src = picArgb, dst = (limitBits % 2 == 1) ? argb : tmp;
-                    for (int bits = limitBits; bits >= 1; bits--)
+                    Stage("near-lossless", () =>
                     {
-                        _nearLossless(pix, src.View, dst.View, width, height, bits);
-                        src = dst;
-                        dst = (dst == argb) ? tmp : argb;
-                    }
+                        for (int bits = limitBits; bits >= 1; bits--)
+                        {
+                            _nearLossless(pix, src.View, dst.View, width, height, bits);
+                            src = dst;
+                            dst = (dst == argb) ? tmp : argb;
+                        }
+                    });
                 }
                 argbContent = kEncoderNearLossless;
             }
@@ -850,14 +932,17 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             if (usePalette)
             {
                 // PaletteSort (enc->palette persists across the configs)
-                if (sorting == kModifiedZeng)
+                Stage("palette sort", () =>
                 {
-                    cooc.MemSetToZero();
-                    _idxMapSorted(256, pal.View);
-                    _cooc(pix, picArgb.View, width, height, pal.View, cooc.View);
-                }
-                _paletteSort(1, sorting, pal.View, cooc.View, sortScratch.View);
-                _idxMap(256, pal.View);
+                    if (sorting == kModifiedZeng)
+                    {
+                        cooc.MemSetToZero();
+                        _idxMapSorted(256, pal.View);
+                        _cooc(pix, picArgb.View, width, height, pal.View, cooc.View);
+                    }
+                    _paletteSort(1, sorting, pal.View, cooc.View, sortScratch.View);
+                    _idxMap(256, pal.View);
+                });
                 // EncodePalette
                 var tmpPalette = AllocImage(MaxPaletteSize);
                 var encLen = Alloc(1);
@@ -871,7 +956,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 int xbits = Vp8lPaletteGpu.XBits(paletteSize);
                 AllocateTransformBuffer(Sub(width, xbits), height);
                 argb.MemSetToZero();
-                _applyPalette(currentWidth * height, picArgb.View, width, height, xbits, pal.View, argb.View);
+                Stage("apply palette", () => _applyPalette(currentWidth * height, picArgb.View, width, height, xbits, pal.View, argb.View));
                 argbContent = kEncoderPalette;
                 if (paletteSize < (1 << MaxColorCacheBits)) cacheBits = Vp8lStoreGpu.BitsLog2Floor((uint)paletteSize) + 1;
             }
@@ -890,7 +975,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             {
                 PutBits(bw, 1, 1);
                 PutBits(bw, 2, 2);
-                _subtractGreen(cw * height, argb.View);
+                Stage("subtract green", () => _subtractGreen(cw * height, argb.View));
             }
             if (usePredict)
             {
@@ -899,24 +984,27 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 int maxBits = Vp8lAnalyzeGpu.ClampBits(cw, height, predictorTransformBits, 2, MaxTransformBits, MaxPredictorImageSize);
                 int minBits = Vp8lAnalyzeGpu.ClampBits(cw, height, maxBits - 2 * (method > 4 ? method - 4 : 0), 2, MaxTransformBits, MaxPredictorImageSize);
                 int maxQ = 1 << Vp8lDsp.NearLosslessBits(nearLosslessStrength);
-                var l = new Vp8lPredictorGpu.Layout(cw, height, minBits, maxBits);
-                var pw = Alloc(l.Ints);
                 var image = AllocImage(Sub(cw, minBits) * Sub(height, minBits));
-                if (lowEffort) _prLow(Sub(cw, maxBits) * Sub(height, maxBits), image.View, pw.View, maxBits);
-                else
+                int bestBits = Stage("predictor", () =>
                 {
-                    _prSearchStart(1, pw.View, cw, height, minBits, maxBits);
-                    int tiles = Sub(cw, minBits) * Sub(height, minBits);
-                    for (int k = 0; k <= tiles / 13 + 1; k++)
-                        _prSearch(1, _tables.View, argb.View, pw.View, cw, height, minBits, maxBits, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 13);
-                    _prChoose(1, _tables.View, pw.View, cw, height, minBits, maxBits, image.View);
-                }
-                _prCopyStart(1, pw.View, cw, height, minBits, maxBits);
-                for (int k = 0; k <= height / 5 + 1; k++)
-                    _prCopy(1, argb.View, pw.View, image.View, cw, height, lowEffort ? 1 : 0, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 5);
-                var bitsOut = Alloc(1);
-                _prBits(1, pw.View, bitsOut.View);
-                int bestBits = Read(bitsOut, 0);
+                    var l = new Vp8lPredictorGpu.Layout(cw, height, minBits, maxBits);
+                    var pw = Alloc(l.Ints);
+                    if (lowEffort) _prLow(Sub(cw, maxBits) * Sub(height, maxBits), image.View, pw.View, maxBits);
+                    else
+                    {
+                        _prSearchStart(1, pw.View, cw, height, minBits, maxBits);
+                        int tiles = Sub(cw, minBits) * Sub(height, minBits);
+                        for (int k = 0; k <= tiles / 13 + 1; k++)
+                            _prSearch(1, _tables.View, argb.View, pw.View, cw, height, minBits, maxBits, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 13);
+                        _prChoose(1, _tables.View, pw.View, cw, height, minBits, maxBits, image.View);
+                    }
+                    _prCopyStart(1, pw.View, cw, height, minBits, maxBits);
+                    for (int k = 0; k <= height / 5 + 1; k++)
+                        _prCopy(1, argb.View, pw.View, image.View, cw, height, lowEffort ? 1 : 0, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 5);
+                    var bitsOut = Alloc(1);
+                    _prBits(1, pw.View, bitsOut.View);
+                    return Read(bitsOut, 0);
+                });
                 PutBits(bw, 1, 1);
                 PutBits(bw, 0, 2);
                 PutBits(bw, bestBits - 2, 3);
@@ -927,13 +1015,16 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 // ApplyCrossColorFilter
                 int bits = crossColorTransformBits;
                 var image = AllocImage(Sub(cw, bits) * Sub(height, bits));
-                var st = Alloc(Vp8lCrossColorGpu.StateInts);
-                int tiles = Sub(cw, bits) * Sub(height, bits);
-                for (int k = 0; k <= tiles / 7 + 1; k++)
-                    _crossColor(1, _tables.View, argb.View, image.View, st.View, cw, height, bits, quality, 7);
-                var bitsOut = Alloc(1);
-                _optimizeSampling(1, image.View, cw, height, bits, MaxTransformBits, bitsOut.View);
-                int bestBits = Read(bitsOut, 0);
+                int bestBits = Stage("cross color", () =>
+                {
+                    var st = Alloc(Vp8lCrossColorGpu.StateInts);
+                    int tiles = Sub(cw, bits) * Sub(height, bits);
+                    for (int k = 0; k <= tiles / 7 + 1; k++)
+                        _crossColor(1, _tables.View, argb.View, image.View, st.View, cw, height, bits, quality, 7);
+                    var bitsOut = Alloc(1);
+                    _optimizeSampling(1, image.View, cw, height, bits, MaxTransformBits, bitsOut.View);
+                    return Read(bitsOut, 0);
+                });
                 PutBits(bw, 1, 1);
                 PutBits(bw, 1, 2);
                 PutBits(bw, bestBits - 2, 3);

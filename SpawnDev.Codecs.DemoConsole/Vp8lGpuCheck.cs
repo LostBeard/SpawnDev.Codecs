@@ -1416,6 +1416,7 @@ public static class Vp8lGpuCheck
                 Console.WriteLine($"{name} {c.Name}: {result}");
             }
         }
+        Vp8lGpuEncodeHarness.PrintProfile();
         Console.WriteLine($"encode: {ok} of {total} streams identical with the reference's VP8LEncodeStream ({sw.Elapsed.TotalSeconds:F1} s)");
         return ok == total ? 0 : 1;
     }
@@ -1479,6 +1480,7 @@ public static class Vp8lGpuCheck
             Console.WriteLine($"{name}: {result}");
         }
         for (int m = 0; m < 7; m++) if (perMethodTotal[m] > 0) Console.WriteLine($"method {m}: {perMethodOk[m]} of {perMethodTotal[m]}");
+        Vp8lGpuEncodeHarness.PrintProfile();
         Console.WriteLine($"encode-fixtures: {ok} of {total} files byte-identical with libwebp 1.6.0 ({sw.Elapsed.TotalSeconds:F1} s)");
         return ok == total ? 0 : 1;
     }
@@ -1519,6 +1521,7 @@ public static class Vp8lGpuCheck
             catch (Exception ex) { result = $"EXCEPTION {ex.GetType().Name}: {ex.Message}"; }
             Console.WriteLine($"{payloadName}: {result}");
         }
+        Vp8lGpuEncodeHarness.PrintProfile();
         Console.WriteLine($"encode-alph{(options ? " options" : "")}: {ok} of {total} ALPH payloads byte-identical with libwebp 1.6.0 ({sw.Elapsed.TotalSeconds:F1} s)");
         return ok == total ? 0 : 1;
     }
