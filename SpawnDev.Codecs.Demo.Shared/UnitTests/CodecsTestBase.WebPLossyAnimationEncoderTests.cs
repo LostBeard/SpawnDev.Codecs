@@ -218,6 +218,76 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    /// <summary>
+    /// Measurement (the ALPH default's size): every libwebp fixture whose file has ALPH chunks, encoded with the lossy
+    /// default (the exact filter trial at effort 75; "exact-75" encodes the same explicitly) and with libwebp's fast filter
+    /// choice at libwebp's effort 8 x method, against libwebp's own file. Everything but the ALPH coding is byte-identical, so the file sizes compare the ALPH
+    /// coding alone.
+    /// </summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task WebPLossyEncoderGpu_Animation_AlphSize_DefaultVsExactVsLibwebp()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var enc = new WebPLossyEncoderGpu(acc);
+            var cache = new Dictionary<string, byte[]>();
+            var rows = new List<string>();
+            long tLib = 0, tDef = 0, tExact = 0, tLow = 0;
+            foreach (var c in WebPAnimLossyCases())
+            {
+                var libwebp = ReadEmbedded(WebPAnimLossyPrefix + c.Name + ".webp");
+                if (!WebPHasAlph(libwebp)) continue;
+                var frames = WebPAnimFrames(c, cache);
+                byte[]? exif = c.Exif ? ReadEmbedded(WebPAnimLossyPrefix + c.Name + ".exif") : null;
+                var def = await enc.EncodeAnimationAsync(frames, c.Width, c.Height, c.Durations, c.Options, c.Animation(exif));
+                var exactOptions = new WebPLossyEncodeOptions { Quality = c.Quality, Method = c.Method, Alpha = new WebPAlphaEncodeOptions() };
+                var exact = await enc.EncodeAnimationAsync(frames, c.Width, c.Height, c.Durations, exactOptions, c.Animation(exif));
+                var lowOptions = new WebPLossyEncodeOptions { Quality = c.Quality, Method = c.Method,
+                    Alpha = new WebPAlphaEncodeOptions { Filter = WebPAlphaFilter.Fast, FilterEffort = c.Method, Quality = c.Method == 6 ? 100 : 8 * c.Method } };
+                var low = await enc.EncodeAnimationAsync(frames, c.Width, c.Height, c.Durations, lowOptions, c.Animation(exif));
+                tLib += libwebp.Length; tDef += def.Length; tExact += exact.Length; tLow += low.Length;
+                rows.Add($"{c.Name}: libwebp {libwebp.Length}, default {def.Length} ({def.Length - libwebp.Length:+#;-#;0}), exact-75 {exact.Length} ({exact.Length - libwebp.Length:+#;-#;0}), fast-8m {low.Length} ({low.Length - libwebp.Length:+#;-#;0})");
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: ALPH sizes, {rows.Count} animations with ALPH: libwebp {tLib} B, default {tDef} B ({tDef - tLib:+#;-#;0}), exact-75 {tExact} B ({tExact - tLib:+#;-#;0}), fast-8m {tLow} B ({tLow - tLib:+#;-#;0}); " + string.Join("; ", rows));
+            // optional (desktop, a local clip): CODECS_LTX_DIR holds ltx25.rgba (25 x 512x352 RGBA) and ComfyUI's Pillow files
+            // ltx25_pillow_lossy_q90_m{4,0}.webp (fps 24: 41 ms frames), from Lore 2026-12-08
+            string? ltx = Environment.GetEnvironmentVariable("CODECS_LTX_DIR");
+            if (ltx != null && File.Exists(Path.Combine(ltx, "ltx25.rgba")))
+            {
+                const int lw = 512, lh = 352, ln = 25;
+                var all = await File.ReadAllBytesAsync(Path.Combine(ltx, "ltx25.rgba"));
+                var lframes = Enumerable.Range(0, ln).Select(f => (ReadOnlyMemory<byte>)all.AsMemory(f * lw * lh * 4, lw * lh * 4)).ToList();
+                var ldur = Enumerable.Repeat(41, ln).ToList();
+                using var dec = new WebPDecoderGpu(acc);
+                var lrows = new List<string>();
+                foreach (int m in new[] { 4, 0 })
+                {
+                    var pillow = await File.ReadAllBytesAsync(Path.Combine(ltx, $"ltx25_pillow_lossy_q90_m{m}.webp"));
+                    var configs = new (string Name, WebPAlphaEncodeOptions? Alpha)[]
+                    {
+                        ("default (exact, 75)", null),
+                        ("fast, effort level m, 75", new WebPAlphaEncodeOptions { Filter = WebPAlphaFilter.Fast, FilterEffort = m, Quality = 75 }),
+                        ("fast, effort level m, 8 x m", new WebPAlphaEncodeOptions { Filter = WebPAlphaFilter.Fast, FilterEffort = m, Quality = m == 6 ? 100 : 8 * m }),
+                    };
+                    var parts = new List<string> { $"m{m} Pillow {pillow.Length}" };
+                    foreach (var (name, alpha) in configs)
+                    {
+                        var ours = await enc.EncodeAnimationAsync(lframes, lw, lh, ldur, new WebPLossyEncodeOptions { Quality = 90, Method = m, Alpha = alpha });
+                        var diff = await CompareWebPAnimExceptAlphCoding(dec, ours, pillow);
+                        parts.Add($"{name} {ours.Length} ({ours.Length - pillow.Length:+#;-#;0}{(diff == null ? "" : "; NOT equal except ALPH: " + diff)})");
+                    }
+                    lrows.Add(string.Join(", ", parts));
+                }
+                Console.WriteLine($"[report] {acc.AcceleratorType}: LTX 25 x 512x352 q90 vs ComfyUI's Pillow files: " + string.Join(" | ", lrows));
+            }
+            True(rows.Count > 0, "no fixture with ALPH");
+            True(tDef <= tExact && tDef <= tLow, $"the default ALPH coding must be the smallest measured: default {tDef}, exact-75 {tExact}, fast-8m {tLow}");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task WebPLossyEncoderGpu_Animation_ArrayViewOverload_WritesOnlyTheFile()
     {

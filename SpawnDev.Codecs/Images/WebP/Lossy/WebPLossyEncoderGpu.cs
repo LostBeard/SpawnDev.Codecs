@@ -66,9 +66,11 @@ public sealed record WebPLossyEncodeOptions
 
     /// <summary>
     /// How the ALPH chunk of a picture with transparency is coded (filter, compression, effort of the lossless coder). The
-    /// alpha is always kept exactly (libwebp's alpha_quality 100). Null = libwebp's defaults for <see cref="Method"/>:
-    /// <see cref="WebPAlphaFilter.Fast"/> (alpha_filtering 1) at effort 8 x method (100 at method 6), as libwebp's
-    /// EncodeAlpha codes the plane.
+    /// alpha is always kept exactly (libwebp's alpha_quality 100). Null = <see cref="WebPAlphaEncodeOptions"/> defaults: the
+    /// exact four-filter trial at effort 75, the smallest ALPH measured (2026-12-08: the WebP animation fixtures and
+    /// SpawnGen's LTX clip, against libwebp's filter choice at effort 8 x method and at 75). For speed over size, pass
+    /// <c>new WebPAlphaEncodeOptions { Filter = WebPAlphaFilter.Fast, FilterEffort = Method }</c> (libwebp's choice: one
+    /// encode, at most two; with <c>Quality = 8 * Method</c> libwebp's effort too).
     /// </summary>
     public WebPAlphaEncodeOptions? Alpha { get; init; }
 
@@ -488,10 +490,7 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         _alphaEncoder ??= new WebPLosslessEncoderGpu(_accelerator);
         var l = MakeLayout(width, height, _tokenCapacity);
         var payload = _alphaPayload.Ensure(WebPLosslessEncoderGpu.GetMaxAlphaEncodedSize(width, height));
-        // libwebp EncodeAlpha: alpha_filtering 1 (fast), the lossless coder at quality 8 x method (100 at method 6 with
-        // alpha_quality 100), compression on
-        var alphaOptions = o.Alpha ?? new WebPAlphaEncodeOptions { Filter = WebPAlphaFilter.Fast, Quality = o.Method == 6 ? 100 : 8 * o.Method };
-        return await _alphaEncoder.EncodeAlphaAsync(_yuv.View.SubView(l.YuvA, (long)width * height), width, height, payload, alphaOptions);
+        return await _alphaEncoder.EncodeAlphaAsync(_yuv.View.SubView(l.YuvA, (long)width * height), width, height, payload, o.Alpha);
     }
 
     private Layout PrepareBuffers(int width, int height, WebPLossyEncodeOptions o)

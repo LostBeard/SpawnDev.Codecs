@@ -159,7 +159,7 @@ public sealed partial class WebPLosslessEncoderGpu
                 // libwebp GetFilterMap (WEBP_FILTER_FAST): the filter (None for <= 16 values, else WebPEstimateBestFilter), and
                 // None tried too above effort level 3 or 192 values; libwebp tries the filters in order, keeping a strictly
                 // smaller stream (a tie keeps None)
-                hostMeta[WebPEncMeta.AlphaFastEffort] = options.Quality / 8;
+                hostMeta[WebPEncMeta.AlphaFastEffort] = options.FilterEffort ?? options.Quality / 8;
                 meta.CopyFromCPU(hostMeta);
                 _kernels.AlphaFastFilterMap(plane, rowCost.SubView(0, WebPEncodeKernels.AlphaFastBinsInts), meta, height);
                 await _accelerator.SynchronizeAsync();

@@ -15,20 +15,26 @@
   animation m4 461 -> 412, m0 318 -> 295 ms a frame. Byte-identical with libwebp: 772 of 772 on CUDA and WebGPU.
 - Requires SpawnDev.ILGPU 5.4.66 (local builds pin 5.4.66-local.6 until it is on nuget.org).
 
-### Lossy WebP with transparency: libwebp's alpha coding by default (2026-12-08; most of an animated frame's time)
+### Lossy WebP with transparency: WebPAlphaFilter.Fast (libwebp's alpha filter choice) as an option (2026-12-08)
 - Measured (25-frame 512x352 animation, RTX 4070): 24 of the 34 frame encodes carry an ALPH plane (blended sub-frames
-  mark unchanged blocks transparent), and those took 5.4 of the 10.3 s in Chrome (2.8 of 4.7 s on CUDA). The lossy
-  encoder passed WebPAlphaEncodeOptions' defaults: the exact filter choice, four lossless encodes at effort 75 a plane.
-- libwebp's EncodeAlpha (its default alpha_filtering 1): GetFilterMap with WEBP_FILTER_FAST (a plane of at most 16 values
-  is not filtered, else WebPEstimateBestFilter picks; None is tried too above effort level 3 or 192 values) and the
-  lossless coder at quality 8 x method (100 at method 6). New `WebPAlphaFilter.Fast` is that choice (on the
-  accelerator: GetNumColors + the sampled estimate), and a lossy encode without `Alpha` options now uses it at
-  8 x `Method`: one lossless encode a plane, at most two.
-- 25-frame 512x352 q90 animation, warm, RTX 4070: Chrome m4 412 -> 251 ms a frame, m0 300 -> 121; CUDA m4 188 -> 80,
-  m0 146 -> 36 (the m4 file 282,028 -> 282,212 bytes).
+  mark unchanged blocks transparent), and those take about half of an animated frame's time (5.4 of 10.3 s in Chrome
+  at m4): the lossy default codes alpha with the exact filter trial, four lossless encodes at effort 75.
+- `WebPAlphaFilter.Fast` = libwebp's EncodeAlpha default (alpha_filtering 1): GetFilterMap with WEBP_FILTER_FAST (a plane
+  of at most 16 values is not filtered, else WebPEstimateBestFilter picks; None is tried too above effort level 3 or 192
+  values) on the accelerator (GetNumColors + the sampled estimate); `WebPAlphaEncodeOptions.FilterEffort` = libwebp's
+  effort level (the lossy method). One lossless encode a plane, at most two.
+- The lossy default stays the exact trial at effort 75: it is the smallest measured. ALPH bytes over libwebp's, the 10
+  animation fixtures with ALPH: exact-75 +22 B, Fast at effort 75 +36, Fast at libwebp's 8 x method +320; SpawnGen's LTX
+  clip (25 frames, q90) vs ComfyUI's files: m4 exact-75 = Fast-75 +1,352 B, Fast-8m +1,900; m0 exact-75 = Fast-75 -2,134,
+  Fast-8m -1,714. Speed is not bought with size; callers who want it pass Fast (Chrome, that animation: m4 412 -> 251 ms a
+  frame at 8 x method, 323 at 75; m0 300 -> 121 / 217).
+- The remaining gap to ComfyUI's files is the ALPH bytes themselves (our VP8L coder decodes to the same plane but is not
+  libwebp's lossless encoder): everything else in those animations is byte-identical.
 - Tests: `WebPLosslessEncoderGpu_AlphaFastFilterMap_MatchesLibwebp` (the accelerator's map against a transcription of
   libwebp's on 43 planes x 4 effort levels, every branch reached; red-checked), Fast in the ALPH round trip (decodes
-  bit-exact). Timing hooks (tests only): the encode's phases, the animation encoder's encode / ALPH counts, an m0 split.
+  bit-exact), `WebPLossyEncoderGpu_Animation_AlphSize_DefaultVsExactVsLibwebp` (the sizes above; fails if the default is
+  not the smallest; the LTX part runs with CODECS_LTX_DIR). Timing hooks (tests only): the encode's phases, the animation
+  encoder's encode / ALPH counts, an m0 split.
 
 ### MP3 encoder: first use in the browser 15 s -> 5 s (VBR), 15 s -> ~9 s (CBR); faster quantizer (2026-12-07, report from Lore)
 - Measured first (`Mp3EncoderGpu_Speech24kVbr0_LoadAndEncodeTimes`, RTX 4070): the encode itself was never slow on WebGPU

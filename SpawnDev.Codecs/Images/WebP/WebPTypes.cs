@@ -97,8 +97,9 @@ public enum WebPAlphaFilter
     /// libwebp's default choice (alpha_filtering = 1, WEBP_FILTER_FAST): a plane of at most 16 distinct values is not
     /// filtered; otherwise libwebp's sampled estimate (WebPEstimateBestFilter) picks one filter, and the plane is also
     /// encoded unfiltered (the smaller stream is kept) when the effort level is above 3 or the plane has more than 192
-    /// distinct values. The effort level is <see cref="WebPAlphaEncodeOptions.Quality"/> / 8 (libwebp codes the plane at
-    /// quality 8 x method). One encode, at most two; what the lossy encoder uses by default.
+    /// distinct values. The effort level is <see cref="WebPAlphaEncodeOptions.FilterEffort"/> (libwebp: the lossy method),
+    /// or <see cref="WebPAlphaEncodeOptions.Quality"/> / 8 when that is null. One encode, at most two (the exact trial of
+    /// <see cref="Auto"/> encodes four times and was smaller on every measured animation: the speed choice).
     /// </summary>
     Fast = 5,
 }
@@ -118,6 +119,12 @@ public sealed class WebPAlphaEncodeOptions
     /// estimate at any effort and encodes once, as libwebp's default (alpha_filtering = 1) does.
     /// </summary>
     public bool ExactFilterChoice { get; set; } = true;
+
+    /// <summary>
+    /// The effort level 0..6 of <see cref="WebPAlphaFilter.Fast"/>'s choice (libwebp's effort_level, the lossy encoder's
+    /// method): above 3 the plane is also encoded unfiltered. Null = <see cref="Quality"/> / 8.
+    /// </summary>
+    public int? FilterEffort { get; set; }
 
     /// <summary>
     /// Compress the filtered plane with the lossless coder (default true; the plane is stored raw instead when that is not

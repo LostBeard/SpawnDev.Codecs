@@ -123,6 +123,47 @@ image at the measured bits (and the uniform-block coarsening). Check: size on Lo
 today; the existing decode / libwebp oracle tests keep the pixels exact. Next after it: cross-colour choice
 (PredictionCostCrossColor, the same accumulated scheme) and the entropy-image clustering.
 
+## ALPH byte parity with libwebp (planned 2026-12-08; Lore / SpawnGen: Save Animated WEBP vs ComfyUI)
+
+State: lossy stills and animations are byte-identical with libwebp except the ALPH chunk's VP8L stream (our coder decodes
+to the same plane but is not libwebp's lossless encoder). Every blended sub-frame of an animation carries ALPH, so a real
+clip (Lore's LTX t2v, 25 x 512x352 q90: 19 of 25 frames) differs from ComfyUI's Pillow file there. Measured 2026-12-08
+(CodecsTestBase.WebPLossyEncoderGpu_Animation_AlphSize_DefaultVsExactVsLibwebp): our exact-75 default is the smallest of
+our settings (fixtures +22 B over libwebp, LTX m4 +1,352 / m0 -2,134); libwebp's own choice (`WebPAlphaFilter.Fast`,
+on the accelerator, checked against a transcription) at 8 x method is larger in our coder (+320 / +1,900 / -1,714).
+
+Goal: the ALPH payload byte-identical with libwebp's EncodeAlpha for alpha_quality 100, alpha_filtering 1, compression 1,
+effort level = method 0..6. Then whole files match libwebp / Pillow / ComfyUI, and the default can be libwebp's own
+(1-2 lossless encodes at quality 8 x method instead of 4 at 75: libwebp's sizes are the reference, parity first).
+
+The path (libwebp 1.6.0 src/enc/alpha_enc.c EncodeLossless -> vp8l_enc.c VP8LEncodeStream): a green-only ARGB picture
+(WebPDispatchAlphaToGreen: 0xff000000 | a << 8), exact, at most 256 values, so a palette is always possible.
+- method 0 (low_effort): kPalette, kSortedDefault, LZ77 standard | RLE, one configuration.
+- methods 1..6: AnalyzeEntropy picks the transform set (direct / spatial / subtract-green / spatial + subtract-green /
+  palette); palette sorting kMinimizeDelta; two LZ77 trials (standard | RLE, box) when the palette has <= 16 entries;
+  palette + spatial and no-cache trials only at method 5 quality >= 75 (never for ALPH: quality 40) and method 6 quality
+  100 (brute force over every transform and sorting).
+- quality 8 x method decides the rest: hash chain iterations 8 + q^2 / 128, the window (xsize << 6 above 25, else
+  smaller), the colour cache search (off at <= 25), TraceBackwards (>= 25: methods 4..6), the histogram combining
+  (GetCombineCostFactor, greedy / stochastic by quality); histo bits (9 - method with a palette, ClampBits),
+  transform bits (method < 4: 6, 4: 5, > 4: 4).
+
+Port order: a CPU reference (SpawnDev.Codecs.References, a statement-for-statement port), byte-identical with libwebp's
+ALPH payloads first, then the accelerator path stage by stage against it (as the lossy encoder went):
+1. Palette: GetColorPalette, the sortings (default, minimize-delta), the palette transform with pixel bundling (<= 16).
+2. AnalyzeEntropy + the bit-size rules.
+3. Transforms for the spatial choices: predictor (predictor_enc.c), subtract green, cross colour.
+4. Backward references: hash chain, LZ77 standard / RLE / box, cache bits, TraceBackwards (backward_references_cost_enc.c),
+   the choice by entropy.
+5. Histograms: per tile, the histogram image, clustering (entropy bins, stochastic, greedy), bit costs.
+6. Huffman: VP8LCreateHuffmanTree (libwebp's length limiting), StoreHuffmanCode, the VP8L bit writer.
+In scope: ~6k lines of C (vp8l_enc 1.9k, backward references 1.9k, histogram 1.2k, predictor 1.1k, huffman 0.4k,
+dsp/lossless_enc 0.8k). Near-lossless and the RIFF / VP8L header are not on the ALPH path.
+Fixtures: a python generator (the oracle venv's libwebp via cffi) encoding planes through the lossy encoder with alpha
+(alpha_filtering 1, methods 0..6) and extracting ALPH: masks, gradients, noise, small and odd sizes, and the blended
+planes of Lore's LTX clip (dumped from our animation encoder, which decides the same rectangles and blending as libwebp).
+Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole-file identical with ComfyUI's (EXIF aside).
+
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
 State 2026-10-22: lossy DECODE is done (VP8 full decoder + libwebp-exact YUV->RGBA + ALPH, bit-exact with libwebp on 168
