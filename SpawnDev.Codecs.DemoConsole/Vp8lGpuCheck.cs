@@ -859,8 +859,8 @@ public static class Vp8lGpuCheck
         var combK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
         var imgCostK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.ImageCostKernel);
         var stStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lClusterGpu.StochasticStartKernel);
-        var stK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.StochasticKernel);
-        var grK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int>(Vp8lClusterGpu.GreedyKernel);
+        var stK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.StochasticGroupKernel);
+        var grK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lClusterGpu.GreedyGroupKernel);
         var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int>(Vp8lClusterGpu.RemapChooseKernel);
         var fixK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.RemapFixKernel);
         int ok = 0, total = 0;
@@ -915,8 +915,9 @@ public static class Vp8lGpuCheck
                         {
                             int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
                             stStartK(1, dW.View, thresholdSize);
-                            for (int k = 0; k <= raw / StochIters + 1; k++) stK(1, dTables.View, dW.View, L.ImagePtr, L.Queue, StochIters);
-                            grK(1, dTables.View, dW.View, L.ImagePtr, L.Queue);
+                            using var dCand = acc.Allocate1D<int>(Vp8lClusterGpu.CandBufferInts(raw));
+                            for (int k = 0; k <= raw / StochIters + 1; k++) stK(new KernelConfig(1, 64), dTables.View, dW.View, dCand.View, L.ImagePtr, L.Queue, StochIters);
+                            grK(new KernelConfig(1, 64), dTables.View, dW.View, dCand.View, L.ImagePtr, L.Queue);
                         }
                         chooseK(raw, dTables.View, dW.View, L.OrigPtr, L.ImagePtr, L.Symbols, L.Scratch);
                         fixK(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), L.Symbols, cacheBits);

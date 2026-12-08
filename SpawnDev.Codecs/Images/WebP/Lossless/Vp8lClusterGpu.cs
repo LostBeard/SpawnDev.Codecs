@@ -654,6 +654,179 @@ public static class Vp8lClusterGpu
         }
     }
 
+    /// <summary>The stochastic group kernel's candidate buffer: a header (count, status), then 14 ints a candidate (sorted
+    /// indices, the seed after it, 5 component costs as longs).</summary>
+    public const int CandHeader = 4, CandInts = 14;
+    private const int CIdx1 = 0, CIdx2 = 1, CSeed = 2, CCosts = 4;
+
+    /// <summary>The candidate buffer's size for a raw histogram image of raw tiles.</summary>
+    public static int CandBufferInts(int raw) => CandHeader + CandInts * ((raw / 2 + 1) > MaxGreedyPairs ? raw / 2 + 1 : MaxGreedyPairs);
+
+    /// <summary>The most pairs HistogramCombineGreedy starts with (MAX_HISTO_GREEDY = 100 histograms).</summary>
+    private const int MaxGreedyPairs = 100 * 99 / 2;
+
+    /// <summary>
+    /// HistoQueuePush of candidate c (sorted indices, its 5 combined entropies precomputed): returns the pair's cost_diff (0
+    /// when not pushed). GetCombinedHistogramEntropy's early exit at the threshold equals comparing the full sum (the parts
+    /// are not negative).
+    /// </summary>
+    private static long PushPrecomputed(ArrayView<int> w, ArrayView<int> cand, int c, int imagePtr, int queue, long threshold)
+    {
+        if (w[SQSize] == w[SQMax]) return 0;
+        int pair = PairAt(queue, w[SQSize]);
+        w[pair + PIdx1] = cand[c + CIdx1];
+        w[pair + PIdx2] = cand[c + CIdx2];
+        int h1 = w[imagePtr + cand[c + CIdx1]], h2 = w[imagePtr + cand[c + CIdx2]];
+        long sumCost = (long)(BitCost(w, h1) + BitCost(w, h2));
+        long costThreshold = SaturateAdd((ulong)sumCost, threshold);
+        ulong combo = 0;
+        for (int k = 0; k < 5; ++k)
+        {
+            long v = GetL(cand, c + CCosts + 2 * k);
+            SetL(w, pair + PCosts + 2 * k, v);
+            combo += (ulong)v;
+        }
+        bool ok = (costThreshold > 0) & (combo < (ulong)costThreshold);
+        if (!ok) return 0;
+        SetL(w, pair + PCostCombo, (long)combo);
+        long costDiff = (long)combo - sumCost;
+        SetL(w, pair + PCostDiff, costDiff);
+        w[SQSize]++;
+        UpdateHead(w, queue, w[SQSize] - 1);
+        return costDiff;
+    }
+
+    /// <summary>The group kernels' combined entropies of candidates [0, n) (the whole group; 5 tasks a candidate).</summary>
+    private static void CandidateCosts(ArrayView<long> tables, ArrayView<int> w, ArrayView<int> cand, int imagePtr, int n, int t, int g)
+    {
+        for (int task = t; task < 5 * n; task += g)
+        {
+            int c = CandHeader + (task / 5) * CandInts;
+            int k = task % 5;
+            int h1 = w[imagePtr + cand[c + CIdx1]], h2 = w[imagePtr + cand[c + CIdx2]];
+            ulong v = GetCombinedEntropy(tables, w, h1, h2, k);
+            cand[c + CCosts + 2 * k] = (int)(uint)v;
+            cand[c + CCosts + 2 * k + 1] = (int)(uint)(v >> 32);
+        }
+    }
+
+    /// <summary>
+    /// HistogramCombineStochastic on ONE WORKGROUP, at most maxIters outer iterations per launch (StochasticStartKernel
+    /// first). Same results as StochasticKernel: per outer iteration thread 0 draws libwebp's candidate pairs from the
+    /// Lehmer sequence (the histograms do not change inside the try loop), the group computes every candidate's 5 combined
+    /// entropies, then thread 0 runs libwebp's push / queue logic on them (GetCombinedHistogramEntropy's early exit at the
+    /// threshold equals comparing the full sum: the parts are not negative; a candidate after a queue-full break is never
+    /// consumed, and the seed is the one after the last consumed draw), the merge and the queue update.
+    /// </summary>
+    public static void StochasticGroupKernel(ArrayView<long> tables, ArrayView<int> w, ArrayView<int> cand, int imagePtr, int queue,
+        int maxIters)
+    {
+        int t = Group.IdxX, g = Group.DimX;
+        if (w[SPhaseDone] != 0) return;
+        for (int it = 0; it <= maxIters; it++)
+        {
+            if (t == 0)
+            {
+                int minClusterSize = w[SMin];
+                int iter = w[SIter], tries = w[STries];
+                int status = 0, n = 0;
+                bool go = iter < w[SOuterIters] && w[SImageSize] >= minClusterSize && ++tries < w[SNumTriesNoSuccess];
+                if (!go)
+                {
+                    status = 2;   // finished
+                    w[SDoGreedy] = (w[SImageSize] <= minClusterSize) ? 1 : 0;
+                    w[SPhaseDone] = 1;
+                }
+                else if (it == maxIters)
+                {
+                    status = 1;   // resume here next launch (the ++tries is redone then)
+                    --tries;
+                }
+                else
+                {
+                    int size = w[SImageSize];
+                    uint randRange = (uint)((size - 1) * size);
+                    n = size >= 2 ? size / 2 : 0;
+                    uint seed = (uint)w[SSeed];
+                    for (int j = 0; j < n; ++j)
+                    {
+                        seed = (uint)(((ulong)seed * 48271u) % 2147483647u);
+                        uint tmp = seed % randRange;
+                        uint idx1 = tmp / (uint)(size - 1);
+                        uint idx2 = tmp % (uint)(size - 1);
+                        if (idx2 >= idx1) ++idx2;
+                        int c = CandHeader + j * CandInts;
+                        cand[c + CIdx1] = (int)(idx1 < idx2 ? idx1 : idx2);
+                        cand[c + CIdx2] = (int)(idx1 < idx2 ? idx2 : idx1);
+                        cand[c + CSeed] = (int)seed;
+                    }
+                }
+                w[STries] = tries;
+                cand[0] = n;
+                cand[1] = status;
+            }
+            Group.Barrier();
+            int nc = cand[0], st = cand[1];
+            if (st != 0) break;
+            // every candidate's 5 combined entropies
+            CandidateCosts(tables, w, cand, imagePtr, nc, t, g);
+            Group.Barrier();
+            if (t == 0)
+            {
+                long bestCost = (w[SQSize] == 0) ? 0 : GetL(w, PairAt(queue, 0) + PCostDiff);
+                int consumed = 0;
+                for (int j = 0; j < nc; ++j)
+                {
+                    consumed = j + 1;
+                    int c = CandHeader + j * CandInts;
+                    long currCost = PushPrecomputed(w, cand, c, imagePtr, queue, bestCost);
+                    if (currCost < 0)
+                    {
+                        bestCost = currCost;
+                        if (w[SQSize] == w[SQMax]) break;
+                    }
+                }
+                if (consumed > 0) w[SSeed] = cand[CandHeader + (consumed - 1) * CandInts + CSeed];
+                if (w[SQSize] != 0)
+                {
+                    // merge the two best histograms
+                    int bestIdx1 = w[PairAt(queue, 0) + PIdx1];
+                    int bestIdx2 = w[PairAt(queue, 0) + PIdx2];
+                    int hb1 = w[imagePtr + bestIdx1], hb2 = w[imagePtr + bestIdx2];
+                    HistogramAdd(w, hb2, hb1, hb1);
+                    UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, hb1);
+                    RemoveHistogram(w, imagePtr, bestIdx2);
+                    for (int j = 0; j < w[SQSize];)
+                    {
+                        int p = PairAt(queue, j);
+                        bool isIdx1Best = w[p + PIdx1] == bestIdx1 || w[p + PIdx1] == bestIdx2;
+                        bool isIdx2Best = w[p + PIdx2] == bestIdx1 || w[p + PIdx2] == bestIdx2;
+                        if (isIdx1Best && isIdx2Best)
+                        {
+                            PopPair(w, queue, j);
+                            continue;
+                        }
+                        if (isIdx1Best || isIdx2Best)
+                        {
+                            FixPair(w, p, bestIdx2, bestIdx1);
+                            if (!UpdatePair(tables, w, imagePtr, p, 0))
+                            {
+                                PopPair(w, queue, j);
+                                continue;
+                            }
+                        }
+                        FixPair(w, p, w[SImageSize], bestIdx2);
+                        UpdateHead(w, queue, j);
+                        ++j;
+                    }
+                    w[STries] = 0;
+                }
+                w[SIter] = w[SIter] + 1;
+            }
+            Group.Barrier();
+        }
+    }
+
     /// <summary>HistogramCombineGreedy (one thread; when w[SDoGreedy]). The queue holds size^2 pairs (at most 100^2).</summary>
     public static void GreedyKernel(Index1D _, ArrayView<long> tables, ArrayView<int> w, int imagePtr, int queue)
     {
@@ -693,6 +866,85 @@ public static class Vp8lClusterGpu
                 if (i == idx1) continue;
                 Push(tables, w, imagePtr, queue, idx1, i, 0);
             }
+        }
+    }
+
+    /// <summary>
+    /// HistogramCombineGreedy on ONE WORKGROUP (when w[SDoGreedy]); same results as GreedyKernel: every push uses
+    /// threshold 0 into a queue that cannot fill (size^2 slots), so a pair's push depends on its own costs alone: the group
+    /// computes the candidates' combined entropies (all pairs first, then the merged histogram's pairs after each merge),
+    /// thread 0 pushes them in libwebp's order and merges.
+    /// </summary>
+    public static void GreedyGroupKernel(ArrayView<long> tables, ArrayView<int> w, ArrayView<int> cand, int imagePtr, int queue)
+    {
+        int t = Group.IdxX, g = Group.DimX;
+        if (w[SDoGreedy] == 0) return;
+        if (t == 0)
+        {
+            int imageHistoSize = w[SImageSize];
+            w[SQSize] = 0;
+            w[SQMax] = imageHistoSize * imageHistoSize;
+            int n = 0;
+            for (int i = 0; i < imageHistoSize; ++i)
+                for (int j = i + 1; j < imageHistoSize; ++j)
+                {
+                    int c = CandHeader + n * CandInts;
+                    cand[c + CIdx1] = i;
+                    cand[c + CIdx2] = j;
+                    n++;
+                }
+            cand[0] = n;
+        }
+        Group.Barrier();
+        while (true)
+        {
+            int nc = cand[0];
+            CandidateCosts(tables, w, cand, imagePtr, nc, t, g);
+            Group.Barrier();
+            if (t == 0)
+            {
+                for (int j = 0; j < nc; ++j) PushPrecomputed(w, cand, CandHeader + j * CandInts, imagePtr, queue, 0);
+                int next = 0;
+                if (w[SQSize] > 0)
+                {
+                    int idx1 = w[PairAt(queue, 0) + PIdx1];
+                    int idx2 = w[PairAt(queue, 0) + PIdx2];
+                    int h1 = w[imagePtr + idx1], h2 = w[imagePtr + idx2];
+                    HistogramAdd(w, h2, h1, h1);
+                    UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, h1);
+                    // remove merged histogram
+                    RemoveHistogram(w, imagePtr, idx2);
+                    // remove pairs intersecting the just combined best pair
+                    for (int i = 0; i < w[SQSize];)
+                    {
+                        int p = PairAt(queue, i);
+                        if (w[p + PIdx1] == idx1 || w[p + PIdx2] == idx1 || w[p + PIdx1] == idx2 || w[p + PIdx2] == idx2)
+                        {
+                            PopPair(w, queue, i);
+                        }
+                        else
+                        {
+                            FixPair(w, p, w[SImageSize], idx2);
+                            UpdateHead(w, queue, i);
+                            ++i;
+                        }
+                    }
+                    // the new pairs formed with the combined histogram, pushed next round (sorted as Push sorts them)
+                    for (int i = 0; i < w[SImageSize]; ++i)
+                    {
+                        if (i == idx1) continue;
+                        int c = CandHeader + next * CandInts;
+                        cand[c + CIdx1] = idx1 < i ? idx1 : i;
+                        cand[c + CIdx2] = idx1 < i ? i : idx1;
+                        next++;
+                    }
+                    cand[1] = 1;   // go on
+                }
+                else cand[1] = 0;   // the queue is empty: done
+                cand[0] = next;
+            }
+            Group.Barrier();
+            if (cand[1] == 0) break;
         }
     }
 

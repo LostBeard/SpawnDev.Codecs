@@ -94,8 +94,8 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int> _clCombine;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int> _clImageCost;
     private readonly Action<Index1D, ArrayView<int>, int> _clStochStart;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int> _clStoch;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int> _clGreedy;
+    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int> _clStoch;
+    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int> _clGreedy;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int> _clRemapChoose;
     private readonly Action<Index1D, ArrayView<int>, int, int, int, int, int, int> _clRemapFix;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _huffman;
@@ -170,8 +170,8 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _clCombine = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
         _clImageCost = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int>(Vp8lClusterGpu.ImageCostKernel);
         _clStochStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lClusterGpu.StochasticStartKernel);
-        _clStoch = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.StochasticKernel);
-        _clGreedy = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int>(Vp8lClusterGpu.GreedyKernel);
+        _clStoch = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.StochasticGroupKernel);
+        _clGreedy = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lClusterGpu.GreedyGroupKernel);
         _clRemapChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int>(Vp8lClusterGpu.RemapChooseKernel);
         _clRemapFix = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int, int>(Vp8lClusterGpu.RemapFixKernel);
         _huffman = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lHuffmanGpu.CreateHuffmanTreeKernel);
@@ -574,8 +574,9 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
             {
                 int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
                 _clStochStart(1, dW.View, thresholdSize);
-                for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(1, _tables.View, dW.View, L.ImagePtr, L.Queue, 7);
-                _clGreedy(1, _tables.View, dW.View, L.ImagePtr, L.Queue);
+                var cand = Alloc(Vp8lClusterGpu.CandBufferInts(raw));
+                for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(new KernelConfig(1, 64), _tables.View, dW.View, cand.View, L.ImagePtr, L.Queue, 7);
+                _clGreedy(new KernelConfig(1, 64), _tables.View, dW.View, cand.View, L.ImagePtr, L.Queue);
             }
             _clRemapChoose(raw, _tables.View, dW.View, L.OrigPtr, L.ImagePtr, L.Symbols, L.Scratch);
             _clRemapFix(1, dW.View, raw, L.OrigPtr, L.ImagePtr, L.ImageBlock(0), L.Symbols, cacheBits);
