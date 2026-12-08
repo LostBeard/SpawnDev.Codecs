@@ -59,7 +59,7 @@ if (args.Length > 0 && args[0] == "webp-anim-bench")
 if (args.Length > 0 && args[0] == "vp9-psnr")
     return await Vp9PsnrCompare.Run(args);
 
-// `alph-ref-check [fixture dir|options|-] [name filter|-] [method]`: the CPU reference port of libwebp's ALPH encoder
+// `alph-ref-check [fixture dir|options|-] [name filter|-] [method|-] [repeat]`: the CPU reference port of libwebp's ALPH encoder
 // against libwebp 1.6.0's own payloads (TestData/WebPAlphLibwebp; 'options': every alpha option,
 // TestData/WebPAlphOptionsLibwebp): identical / first differing byte per fixture.
 if (args.Length > 0 && args[0] == "alph-ref-check")

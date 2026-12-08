@@ -4,7 +4,7 @@ using SpawnDev.Codecs.References.Images.WebP.Lossless;
 namespace SpawnDev.Codecs.DemoConsole;
 
 /// <summary>
-/// `alph-ref-check [fixture dir|options|-] [name filter] [method filter]`: runs the CPU reference port of libwebp's ALPH
+/// `alph-ref-check [fixture dir|options|-] [name filter|-] [method filter|-] [repeat]`: runs the CPU reference port of libwebp's ALPH
 /// encoder (Vp8lAlphaEncoderReference) on every fixture of SpawnDev.Codecs.Demo.Shared/TestData/WebPAlphLibwebp
 /// (alpha_quality 100, fast filter, lossless; manifest.tsv: name, width, height, method, payload length, header byte;
 /// plane = name.alpha8.gz, libwebp payload = name_m{method}.alph) or, with 'options', of TestData/WebPAlphOptionsLibwebp
@@ -20,7 +20,8 @@ public static class AlphRefCheck
         string? dir = options ? FindFixtureDir("WebPAlphOptionsLibwebp")
                     : args.Length > 1 && args[1] != "-" ? args[1] : FindFixtureDir("WebPAlphLibwebp");
         string? nameFilter = args.Length > 2 && args[2] != "-" ? args[2] : null;
-        int methodFilter = args.Length > 3 ? int.Parse(args[3]) : -1;
+        int methodFilter = args.Length > 3 && args[3] != "-" ? int.Parse(args[3]) : -1;
+        int repeat = args.Length > 4 ? int.Parse(args[4]) : 1; // > 1: the fastest (warm) of that many encodes
         if (dir == null || !Directory.Exists(dir))
         {
             Console.WriteLine("alph-ref-check: fixture folder not found");
@@ -70,9 +71,15 @@ public static class AlphRefCheck
             string result;
             try
             {
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                byte[] actual = Vp8lAlphaEncoderReference.EncodeAlph(plane, width, height, method, alphaQ, alphaFilter, alphaMethod);
-                sw.Stop();
+                byte[] actual = Array.Empty<byte>();
+                double bestMs = double.MaxValue;
+                for (int r = 0; r < Math.Max(1, repeat); ++r)
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    actual = Vp8lAlphaEncoderReference.EncodeAlph(plane, width, height, method, alphaQ, alphaFilter, alphaMethod);
+                    sw.Stop();
+                    bestMs = Math.Min(bestMs, sw.Elapsed.TotalMilliseconds);
+                }
                 int diff = -1;
                 int n = Math.Min(actual.Length, expected.Length);
                 for (int i = 0; i < n; ++i)
@@ -85,7 +92,7 @@ public static class AlphRefCheck
                     identical++;
                     perMethodOk[method]++;
                     foreach (var k in optionKeys) perOptionOk[k] = perOptionOk.GetValueOrDefault(k) + 1;
-                    result = $"identical ({actual.Length} bytes, {sw.Elapsed.TotalMilliseconds:F1} ms)";
+                    result = $"identical ({actual.Length} bytes, {bestMs:F1} ms)";
                 }
                 else
                 {
