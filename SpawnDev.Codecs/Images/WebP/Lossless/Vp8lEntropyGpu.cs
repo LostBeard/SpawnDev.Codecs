@@ -20,7 +20,7 @@ using ILGPU.Runtime;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's VP8L entropy estimate as accelerator code.</summary>
-public static class Vp8lEntropyGpu
+internal static class Vp8lEntropyGpu
 {
     public const int Log2PrecisionBits = 23;
     public const ulong Log2ReciprocalFixed = 12102203UL;

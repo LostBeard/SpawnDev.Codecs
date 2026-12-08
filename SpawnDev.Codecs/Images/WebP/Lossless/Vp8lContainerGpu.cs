@@ -11,7 +11,7 @@ using SpawnDev.ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>The VP8L still's import and RIFF container as accelerator kernels.</summary>
-public static class Vp8lContainerGpu
+internal static class Vp8lContainerGpu
 {
     /// <summary>The .webp bytes before the VP8L stream: RIFF header (12), VP8L chunk header (8), the signature byte.</summary>
     public const int HeaderBytes = 21;
@@ -35,6 +35,37 @@ public static class Vp8lContainerGpu
     /// size, 0x2f, the stream (the writer's bytes), the pad byte; outLen[0] = the file's length. Launch over the output's
     /// words.
     /// </summary>
+    /// <summary>
+    /// The VP8L chunk's payload (signature byte + the bit writer's stream) at meta[PayloadStart] of WebPLosslessEncoderGpu's
+    /// file layout (one thread per output word, launched over the output's capacity), for its FinalizeKernel to wrap
+    /// (RIFF / VP8X / ICCP / EXIF / XMP): sets meta's PayloadLength, HasAlpha (the header's alpha_is_used bit) and Error
+    /// when the payload and its pad byte do not fit.
+    /// </summary>
+    public static void PayloadKernel(Index1D k, ArrayView<int> words, ArrayView<int> state, [ExclusiveWordWrites] ArrayView<byte> output,
+        ArrayView<int> meta)
+    {
+        int start = meta[WebPEncMeta.PayloadStart];
+        int streamBytes = (state[Vp8lStoreGpu.SBitPos] + 7) >> 3;
+        int payload = 1 + streamBytes;
+        bool fits = (long)start + payload + 1 <= meta[WebPEncMeta.OutputCapacity];
+        if (k == 0)
+        {
+            meta[WebPEncMeta.PayloadLength] = payload;
+            meta[WebPEncMeta.HasAlpha] = (words[0] >> 28) & 1;
+            if (!fits) meta[WebPEncMeta.Error] = 1;
+        }
+        if (!fits) return;
+        for (int j = 0; j < 4; j++)
+        {
+            int at = 4 * k + j;
+            int s = at - start;
+            bool inside = (s >= 0) & (s < payload) & (at < output.IntLength);
+            if (!inside) continue;
+            int v = s == 0 ? 0x2f : (words[(s - 1) >> 2] >> (8 * ((s - 1) & 3))) & 0xff;
+            output[at] = (byte)v;
+        }
+    }
+
     public static void RiffKernel(Index1D k, ArrayView<int> words, ArrayView<int> state, [ExclusiveWordWrites] ArrayView<byte> output,
         ArrayView<int> outLen)
     {

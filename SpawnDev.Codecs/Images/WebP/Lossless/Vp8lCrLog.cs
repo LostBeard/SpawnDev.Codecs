@@ -16,7 +16,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>A correctly rounded log of an unsigned integer (see the file header).</summary>
-public static class Vp8lCrLog
+internal static class Vp8lCrLog
 {
     private const ulong Ln2Hi = 0x3FE62E42FEFA39EFUL, Ln2Lo = 0x3C7ABC9E3B39803FUL;
 

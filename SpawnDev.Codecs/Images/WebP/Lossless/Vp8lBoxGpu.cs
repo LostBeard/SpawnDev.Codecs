@@ -11,7 +11,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's box LZ77 as accelerator kernels.</summary>
-public static class Vp8lBoxGpu
+internal static class Vp8lBoxGpu
 {
     private const int MaxLength = Vp8lBackwardRefsGpu.MaxLength;
     private const int MinLength = Vp8lBackwardRefsGpu.MinLength;

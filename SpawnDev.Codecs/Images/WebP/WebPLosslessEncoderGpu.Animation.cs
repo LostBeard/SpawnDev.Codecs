@@ -34,7 +34,7 @@ public sealed partial class WebPLosslessEncoderGpu
         if ((long)canvasWidth * canvasHeight >= (1L << 32)) throw new ArgumentOutOfRangeException(nameof(canvasWidth), "Canvas has too many pixels (width x height must be below 2^32).");
         if (options != null)
         {
-            if (options.Quality < 0 || options.Quality > 100) throw new ArgumentOutOfRangeException(nameof(options), "Quality must be 0..100.");
+            if (!(options.Quality is >= 0 and <= 100)) throw new ArgumentOutOfRangeException(nameof(options), "Quality must be 0..100.");
             if (options.LoopCount < 0 || options.LoopCount > 65535) throw new ArgumentOutOfRangeException(nameof(options), "LoopCount must be 0..65535.");
         }
         for (int k = 0; k < frames.Count; k++)
@@ -135,7 +135,7 @@ public sealed partial class WebPLosslessEncoderGpu
             hostMeta[WebPEncMeta.FrameDuration] = f.DurationMs;
             hostMeta[WebPEncMeta.FrameFlags] = (f.Dispose == FrameDispose.Background ? 1 : 0) | (f.Blend == FrameBlend.Source ? 2 : 0);
             await EncodeStreamAsync(
-                new StreamJob(f.Width, f.Height, options.Quality, a => _kernels.ToArgb(pixels, a, _meta.View, n, exact), Plane: false),
+                new StreamJob(f.Width, f.Height, (int)options.Quality, a => _kernels.ToArgb(pixels, a, _meta.View, n, exact), Plane: false),
                 hostMeta, output);
             _kernels.FinalizeFrame(output, meta);
             await _accelerator.SynchronizeAsync();

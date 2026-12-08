@@ -19,7 +19,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's VP8L backward references as accelerator kernels.</summary>
-public static class Vp8lBackwardRefsGpu
+internal static class Vp8lBackwardRefsGpu
 {
     public const int HashBits = 18, HashSize = 1 << HashBits;
     public const int MaxLengthBits = 12, MaxLength = (1 << MaxLengthBits) - 1;

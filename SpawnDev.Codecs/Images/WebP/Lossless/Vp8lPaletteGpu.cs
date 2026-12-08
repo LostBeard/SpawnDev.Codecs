@@ -15,7 +15,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's VP8L palette as accelerator kernels.</summary>
-public static class Vp8lPaletteGpu
+internal static class Vp8lPaletteGpu
 {
     public const int MaxPaletteSize = 256;
     public const int PCount = 0, PSorted = 1, PPalette = 1 + MaxPaletteSize, PIdxMap = 1 + 2 * MaxPaletteSize;

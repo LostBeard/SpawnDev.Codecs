@@ -57,15 +57,32 @@ public class WebPEncodeOptions
     /// most 256 colours also tries the palette with a predictor. 50..74: the encoder tries several ways to transform the image
     /// (none, green + predictor, + cross colour, palette, palette + predictor) and keeps the one that entropy-codes smallest, and
     /// also tries a colour cache. 75..100: all 14 predictor modes, longer hash chains and
-    /// more colour cache sizes.
+    /// more colour cache sizes. A float, as libwebp's quality is: the libwebp-exact encoder (<see cref="Method"/> set) uses the
+    /// value as given (fractions move its thresholds, as in libwebp); this library's own coder uses the integer part.
     /// </summary>
-    public int Quality { get; set; } = 75;
+    public float Quality { get; set; } = 75;
 
     /// <summary>
     /// Preserve the RGB values of fully transparent pixels (default true). When false the encoder is free to replace them
     /// (it zeroes RGB under alpha 0, which compresses better), like libwebp without <c>exact</c>.
     /// </summary>
     public bool Exact { get; set; } = true;
+
+    /// <summary>
+    /// libwebp's compression method 0..6 (cwebp -m), or null (default) for this library's own lossless coder. When set (or
+    /// <see cref="NearLossless"/> is below 100) the image is encoded by the libwebp 1.6.0-exact encoder with every libwebp
+    /// lossless option: Quality is libwebp's quality, Method its method, Exact its exact flag, NearLossless its
+    /// near_lossless, and the VP8L stream is byte-identical with libwebp's (cwebp -lossless -q Quality -m Method [-exact]
+    /// [-near_lossless NearLossless]). Method 0 is the fastest, 6 the smallest.
+    /// </summary>
+    public int? Method { get; set; }
+
+    /// <summary>
+    /// libwebp's near_lossless 0..100 (default 100 = off): below 100 the pixels are pre-adjusted for better compression,
+    /// lower values more strongly (cwebp -near_lossless). Below 100 the libwebp-exact encoder is used (see <see cref="Method"/>,
+    /// whose default there is 4).
+    /// </summary>
+    public int NearLossless { get; set; } = 100;
 
     /// <summary>ICC colour profile written as an ICCP chunk (null = none).</summary>
     public byte[]? IccProfile { get; set; }
@@ -131,6 +148,22 @@ public sealed class WebPAlphaEncodeOptions
     /// larger). False always stores it raw (compression method 0).
     /// </summary>
     public bool Compress { get; set; } = true;
+
+    /// <summary>
+    /// libwebp's effort level 0..6 (the lossy encoder's method, cwebp -m), or null (default) for this library's own coding.
+    /// When set (or <see cref="AlphaQuality"/> is below 100) the plane is encoded by the libwebp 1.6.0-exact encoder and the
+    /// payload is byte-identical with libwebp's: <see cref="Filter"/> None, Fast or Auto is its alpha_filtering 0 (none),
+    /// 1 (fast) or 2 (best), <see cref="Compress"/> its alpha_compression, AlphaQuality its alpha_quality
+    /// (<see cref="Quality"/> and the filter options of this library's coding do not apply).
+    /// </summary>
+    public int? Method { get; set; }
+
+    /// <summary>
+    /// libwebp's alpha_quality 0..100 (default 100 = lossless; cwebp -alpha_q): below 100 the plane's levels are quantized
+    /// first (fewer levels at lower values), as libwebp does. Below 100 the libwebp-exact encoder is used (see
+    /// <see cref="Method"/>, whose default there is 4).
+    /// </summary>
+    public int AlphaQuality { get; set; } = 100;
 }
 
 /// <summary>Options of the animated <see cref="WebPLosslessEncoderGpu"/> encode: <see cref="WebPEncodeOptions"/> apply to every frame.</summary>

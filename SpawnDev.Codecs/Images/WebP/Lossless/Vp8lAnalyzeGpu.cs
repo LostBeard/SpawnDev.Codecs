@@ -14,7 +14,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's VP8L analysis as accelerator kernels.</summary>
-public static class Vp8lAnalyzeGpu
+internal static class Vp8lAnalyzeGpu
 {
     public const int Direct = 0, Spatial = 1, SubGreen = 2, SpatialSubGreen = 3, Palette = 4, PaletteAndSpatial = 5;
     private const int HAlpha = 0, HAlphaPred = 1, HGreen = 2, HGreenPred = 3, HRed = 4, HRedPred = 5, HBlue = 6, HBluePred = 7,

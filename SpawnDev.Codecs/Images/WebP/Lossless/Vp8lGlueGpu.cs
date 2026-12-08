@@ -14,7 +14,7 @@ namespace SpawnDev.Codecs.Images.WebP.Lossless;
 /// An image encode's job record (ints on the device): the sizes and bits the stage kernels read instead of host values, so
 /// a planner kernel can size (or switch off, with a zero size) a stage without a readback.
 /// </summary>
-public static class Vp8lJob
+internal static class Vp8lJob
 {
     public const int W = 0, H = 1, CacheBits = 2, HistoBits = 3, Bits = 4, MinBits = 5, MaxQuant = 6, Flags = 7, Ints = 8;
 
@@ -23,7 +23,7 @@ public static class Vp8lJob
 }
 
 /// <summary>Glue kernels between the VP8L encoder stages.</summary>
-public static class Vp8lGlueGpu
+internal static class Vp8lGlueGpu
 {
     /// <summary>The code lengths / codes of one histogram's 5 codes: literal (up to 280 + 1024), red, blue, alpha, distance.</summary>
     public const int CodesPerHistogram = 5, CodeInts = Vp8lEntropyGpu.MaxLiteral + 3 * 256 + Vp8lEntropyGpu.NumDistanceCodes;

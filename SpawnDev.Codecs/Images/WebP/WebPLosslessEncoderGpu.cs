@@ -23,6 +23,7 @@
 using System.Runtime.Versioning;
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Images.WebP.Lossless;
 using SpawnDev.ILGPU;
 using SpawnDev.SpawnJS.JSObjects;
 
@@ -101,6 +102,9 @@ public sealed partial class WebPLosslessEncoderGpu : IDisposable
             return exif.AsSpan(6).ToArray();
         return exif;
     }
+
+    /// <summary>The libwebp 1.6.0-exact encoder (WebPEncodeOptions.Method / NearLossless), created on first use.</summary>
+    private Vp8lEncoderGpu? _libwebpExact;
 
     /// <summary>
     /// Upper bound on the size of the file for a <paramref name="width"/> x <paramref name="height"/> image, for sizing the
@@ -550,7 +554,9 @@ public sealed partial class WebPLosslessEncoderGpu : IDisposable
     {
         ValidateSize(width, height);
         options ??= new WebPEncodeOptions();
-        if (options.Quality < 0 || options.Quality > 100) throw new ArgumentOutOfRangeException(nameof(options), "Quality must be 0..100.");
+        if (!(options.Quality is >= 0 and <= 100)) throw new ArgumentOutOfRangeException(nameof(options), "Quality must be 0..100.");
+        if (options.Method is < 0 or > 6) throw new ArgumentOutOfRangeException(nameof(options), "Method must be 0..6.");
+        if (options.NearLossless is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(options), "NearLossless must be 0..100.");
         long pixels = (long)width * height;
         if (rgba.Length < pixels * 4)
             throw new ArgumentException($"rgba must hold {pixels * 4} bytes for {width}x{height}.", nameof(rgba));
@@ -581,9 +587,22 @@ public sealed partial class WebPLosslessEncoderGpu : IDisposable
 
         int n = (int)pixels;
         int exact = options.Exact ? 1 : 0;
-        await EncodeStreamAsync(
-            new StreamJob(width, height, options.Quality, a => _kernels.ToArgb(rgba, a, _meta.View, n, exact), Plane: false),
-            hostMeta, output);
+        if (options.Method != null || options.NearLossless < 100)
+        {
+            // the libwebp 1.6.0-exact encoder: its VP8L payload at PayloadStart, this coder's container around it
+            hostMeta[WebPEncMeta.Width] = width;
+            hostMeta[WebPEncMeta.Height] = height;
+            _meta.View.CopyFromCPU(hostMeta);
+            _libwebpExact ??= await Vp8lEncoderGpu.CreateAsync(_accelerator);
+            await _libwebpExact.EncodeStillPayloadAsync(rgba, width, height, options.Quality, options.Method ?? 4, options.NearLossless,
+                options.Exact, output, _meta.View);
+        }
+        else
+        {
+            await EncodeStreamAsync(
+                new StreamJob(width, height, (int)options.Quality, a => _kernels.ToArgb(rgba, a, _meta.View, n, exact), Plane: false),
+                hostMeta, output);
+        }
 
         _kernels.FinalizeFile(output, _meta.View);
         CopyBlobs(blobs, output, icc, exif, xmp);
@@ -644,6 +663,7 @@ public sealed partial class WebPLosslessEncoderGpu : IDisposable
     /// <summary>Release kernel resources and buffers.</summary>
     public void Dispose()
     {
+        _libwebpExact?.Dispose();
         _animEncoder?.Dispose();
         _kernels.Dispose();
         _meta.Dispose();

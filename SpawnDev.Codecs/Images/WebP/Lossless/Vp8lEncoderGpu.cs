@@ -162,6 +162,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _lengthJob;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, int, ArrayView<int>> _importRgba;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>> _riff;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>> _payload;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>> _writerBytes;
     private Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _analysisPlan;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>, ArrayView<int>,
@@ -294,6 +295,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _lengthJob = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.LengthJobKernel);
         _importRgba = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, ArrayView<int>>(Vp8lContainerGpu.ImportRgbaKernel);
         _riff = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.RiffKernel);
+        _payload = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.PayloadKernel);
         _writerBytes = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(Vp8lContainerGpu.WriterBytesKernel);
         _analysisPlan = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.AnalysisPlanKernel);
         _slotPlan = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>,
@@ -895,6 +897,33 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Buf LaunchStill(ArrayView<byte> rgba, int width, int height, float quality, int method, int nearLossless, bool exact,
         ArrayView<byte> output)
     {
+        var bw = LaunchStillStream(rgba, width, height, quality, method, nearLossless, exact);
+        var outLen = Alloc(1);
+        _riff((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, outLen.View);
+        return outLen;
+    }
+
+    /// <summary>
+    /// The VP8L payload (VP8LEncodeStream with the 0x2f signature) of a still at meta[PayloadStart] of WebPLosslessEncoderGpu's
+    /// file layout, for its container kernels (Vp8lContainerGpu.PayloadKernel). Nothing is read back.
+    /// </summary>
+    internal async Task EncodeStillPayloadAsync(ArrayView<byte> rgba, int width, int height, float quality, int method, int nearLossless,
+        bool exact, ArrayView<byte> output, ArrayView<int> meta)
+    {
+        try
+        {
+            var bw = LaunchStillStream(rgba, width, height, quality, method, nearLossless, exact);
+            _payload((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, meta);
+        }
+        finally
+        {
+            await FreeArenaAsync();
+        }
+    }
+
+    /// <summary>VP8LEncodeStream of a still (WriteImageSize, WriteRealAlphaAndVersion, the image) into a new bit writer.</summary>
+    private Bw LaunchStillStream(ArrayView<byte> rgba, int width, int height, float quality, int method, int nearLossless, bool exact)
+    {
         {
             int pix = width * height;
             _bwWords = 8 * pix + (1 << 16);
@@ -908,9 +937,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             _putBitsFrom(1, bw.Words.View, bw.State.View, flags.View, 0, 0, 1);
             PutBits(bw, 0, 3);
             EncodeStreamCore(bw, argb, width, height, quality, method, nearLossless, exact);
-            var outLen = Alloc(1);
-            _riff((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, outLen.View);
-            return outLen;
+            return bw;
         }
     }
 

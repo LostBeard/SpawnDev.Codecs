@@ -19,7 +19,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's TraceBackwards as accelerator kernels.</summary>
-public static class Vp8lTraceGpu
+internal static class Vp8lTraceGpu
 {
     public const int MaxLength = Vp8lBackwardRefsGpu.MaxLength;
     private const int CostCacheIntervalSizeMax = 500;

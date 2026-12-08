@@ -14,7 +14,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>GetBackwardReferences' decisions as device kernels.</summary>
-public static class Vp8lRefsPlanGpu
+internal static class Vp8lRefsPlanGpu
 {
     public const int PlanInts = 16;
     private const int PBest = 0, PType = 4, PCacheBest = 6, PCopy = 7, PTrace = 8, PUseBox = 9, PSkip = 10, PTraceBits = 11;

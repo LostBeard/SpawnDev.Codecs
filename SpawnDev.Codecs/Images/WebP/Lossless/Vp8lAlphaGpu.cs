@@ -14,7 +14,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's ALPH level reduction, filters and green dispatch as accelerator kernels.</summary>
-public static class Vp8lAlphaGpu
+internal static class Vp8lAlphaGpu
 {
     /// <summary>The quantization buffer (ints, zeroed before the counts): freq[256], q_level / map[256], then the flag and the levels.</summary>
     public const int QuantInts = 512 + 2;

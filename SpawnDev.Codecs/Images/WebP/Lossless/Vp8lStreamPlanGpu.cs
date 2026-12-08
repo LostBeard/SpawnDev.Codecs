@@ -16,7 +16,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>VP8LEncodeStream's analysis and crunch-config decisions as device kernels.</summary>
-public static class Vp8lStreamPlanGpu
+internal static class Vp8lStreamPlanGpu
 {
     public const int Direct = 0, Spatial = 1, SubGreen = 2, SpatialSubGreen = 3, Palette = 4, PaletteAndSpatial = 5;
 

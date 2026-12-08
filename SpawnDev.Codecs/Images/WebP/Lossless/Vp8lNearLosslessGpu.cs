@@ -11,7 +11,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's near-lossless preprocessing as an accelerator kernel.</summary>
-public static class Vp8lNearLosslessGpu
+internal static class Vp8lNearLosslessGpu
 {
     public const int MinDimForNearLossless = 64;
 

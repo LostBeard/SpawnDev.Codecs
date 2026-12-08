@@ -15,7 +15,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's VP8L color cache passes as accelerator kernels.</summary>
-public static class Vp8lCacheGpu
+internal static class Vp8lCacheGpu
 {
     public const int MaxColorCacheBits = 10;
 

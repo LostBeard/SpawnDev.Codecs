@@ -11,6 +11,7 @@
 using System.Runtime.Versioning;
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Images.WebP.Lossless;
 using SpawnDev.ILGPU;
 using SpawnDev.SpawnJS.JSObjects;
 
@@ -33,16 +34,6 @@ public sealed partial class WebPLosslessEncoderGpu
         return (int)size;
     }
 
-    /// <summary>
-    /// Encode an alpha plane that is already on the accelerator into an ALPH chunk payload in a caller-owned view. Only
-    /// scalars cross to the host.
-    /// </summary>
-    /// <param name="alpha">One byte per pixel, rows top to bottom, at least width x height bytes.</param>
-    /// <param name="width">Width in pixels (1..16384).</param>
-    /// <param name="height">Height in pixels (1..16384).</param>
-    /// <param name="output">Receives the payload; at least <see cref="GetMaxAlphaEncodedSize"/> bytes.</param>
-    /// <param name="options">Encoder options (null = defaults).</param>
-    /// <returns>The length of the payload in <paramref name="output"/>.</returns>
     /// <summary>
     /// The four exact filter trials of an ALPH plane in LOCKSTEP on WebGPU in a browser: each trial on its own encoder
     /// (its own buffers and metadata), the four started together, so their host round trips overlap: one synchronize
@@ -109,6 +100,16 @@ public sealed partial class WebPLosslessEncoderGpu
         return await meta.CopyToHostAsync();
     }
 
+    /// <summary>
+    /// Encode an alpha plane that is already on the accelerator into an ALPH chunk payload in a caller-owned view. Only
+    /// scalars cross to the host.
+    /// </summary>
+    /// <param name="alpha">One byte per pixel, rows top to bottom, at least width x height bytes.</param>
+    /// <param name="width">Width in pixels (1..16384).</param>
+    /// <param name="height">Height in pixels (1..16384).</param>
+    /// <param name="output">Receives the payload; at least <see cref="GetMaxAlphaEncodedSize"/> bytes.</param>
+    /// <param name="options">Encoder options (null = defaults).</param>
+    /// <returns>The length of the payload in <paramref name="output"/>.</returns>
     public async Task<int> EncodeAlphaAsync(
         ArrayView1D<byte, Stride1D.Dense> alpha, int width, int height,
         ArrayView1D<byte, Stride1D.Dense> output, WebPAlphaEncodeOptions? options = null)
@@ -124,6 +125,23 @@ public sealed partial class WebPLosslessEncoderGpu
         if (output.Length < maxSize)
             throw new ArgumentException($"output must hold {maxSize} bytes (GetMaxAlphaEncodedSize) for {width}x{height}.", nameof(output));
         await _kernels.EnsureKernelsAsync();
+        if (options.Method != null || options.AlphaQuality < 100)
+        {
+            if (options.Method is < 0 or > 6) throw new ArgumentOutOfRangeException(nameof(options), "Method must be 0..6.");
+            if (options.AlphaQuality is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(options), "AlphaQuality must be 0..100.");
+            // libwebp 1.6.0's EncodeAlpha: alpha_filtering 0 none, 1 fast, 2 best
+            int filtering = options.Filter switch
+            {
+                WebPAlphaFilter.None => 0,
+                WebPAlphaFilter.Fast => 1,
+                WebPAlphaFilter.Auto => 2,
+                _ => throw new ArgumentOutOfRangeException(nameof(options),
+                    "With Method or AlphaQuality set the filter is libwebp's alpha_filtering: None, Fast or Auto (best)."),
+            };
+            _libwebpExact ??= await Vp8lEncoderGpu.CreateAsync(_accelerator);
+            return await _libwebpExact.EncodeAlphAsync(alpha, width, height, options.Method ?? 4, options.AlphaQuality, filtering,
+                options.Compress ? 1 : 0, output);
+        }
 
         var hostMeta = new int[WebPEncMeta.Size];
         // the coded stream may use at most the raw size (1 header byte + the plane): longer, and the plane is stored raw instead

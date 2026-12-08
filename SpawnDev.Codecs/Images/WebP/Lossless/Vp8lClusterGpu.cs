@@ -19,7 +19,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's histogram image clustering as accelerator kernels.</summary>
-public static class Vp8lClusterGpu
+internal static class Vp8lClusterGpu
 {
     private const int HI = Vp8lEntropyGpu.HistoInts;
     private const int NumPartitions = 4, BinSize = NumPartitions * NumPartitions * NumPartitions, MaxHistoGreedy = 100;
@@ -726,7 +726,11 @@ public static class Vp8lClusterGpu
         var L = Layout.FromJob(job);
         int imagePtr = L.ImagePtr, queue = L.Queue;
         int t = Group.IdxX, g = Group.DimX;
-        if (w[SPhaseDone] != 0) return;
+        // every thread reads the flag before thread 0 can set it (the first pass's thread-0 block does, before the loop's
+        // first barrier): a thread reading it late would return while the rest wait at that barrier
+        bool phaseDone = w[SPhaseDone] != 0;
+        Group.Barrier();
+        if (phaseDone) return;
         for (int it = 0; it <= maxIters; it++)
         {
             if (t == 0)

@@ -21,7 +21,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's Huffman code construction (VP8LCreateHuffmanTree) as an accelerator kernel.</summary>
-public static class Vp8lHuffmanGpu
+internal static class Vp8lHuffmanGpu
 {
     /// <summary>MAX_ALLOWED_CODE_LENGTH.</summary>
     public const int MaxAllowedCodeLength = 15;

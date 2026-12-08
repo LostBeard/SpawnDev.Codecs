@@ -21,7 +21,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's predictor transform as accelerator kernels.</summary>
-public static class Vp8lPredictorGpu
+internal static class Vp8lPredictorGpu
 {
     private const int HistoSize = 4 * 256;
     private const long kSpatialPredictorBias = 15L << Vp8lEntropyGpu.Log2PrecisionBits;

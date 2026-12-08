@@ -16,7 +16,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's VP8L code writers as accelerator kernels.</summary>
-public static class Vp8lStoreGpu
+internal static class Vp8lStoreGpu
 {
     public const int NumLiteralCodes = 256, NumLengthCodes = 24, NumDistanceCodes = 40, CodeLengthCodes = 19;
 

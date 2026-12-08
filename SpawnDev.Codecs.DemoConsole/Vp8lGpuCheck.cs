@@ -2,6 +2,10 @@ using ILGPU;
 using ILGPU.Runtime;
 using ILGPU.Runtime.CPU;
 using ILGPU.Runtime.Cuda;
+using WebPLosslessEncoderGpu = SpawnDev.Codecs.Images.WebP.WebPLosslessEncoderGpu;
+using WebPEncodeOptions = SpawnDev.Codecs.Images.WebP.WebPEncodeOptions;
+using WebPAlphaEncodeOptions = SpawnDev.Codecs.Images.WebP.WebPAlphaEncodeOptions;
+using WebPAlphaFilter = SpawnDev.Codecs.Images.WebP.WebPAlphaFilter;
 using SpawnDev.Codecs.Images.WebP.Lossless;
 using SpawnDev.Codecs.References.Images.WebP.Lossless;
 
@@ -39,6 +43,7 @@ public static class Vp8lGpuCheck
             "nearlossless" => NearLosslessPre(acc),
             "alpha" => AlphaPre(acc),
             "tables" => Tables(),
+            "api" => Api(acc),
             "encode-alph" => EncodeAlphFixtures(acc, args.Length > 3 && args[3] == "options", args.Length > 4 && args[4] != "-" ? args[4] : null),
             "encode-fixtures" => EncodeFixtures(acc, args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? int.Parse(args[4]) : -1),
             "encode" => Encode(acc, args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? args[4] : null),
@@ -1462,6 +1467,80 @@ public static class Vp8lGpuCheck
         return ok == total ? 0 : 1;
     }
     /// <summary>`encode-fixtures [name filter|-] [method|-]`: whole .webp files against libwebp 1.6.0's (WebPLosslessLibwebp).</summary>
+    /// <summary>
+    /// The public options routing to the libwebp-exact encoder, on a few fixtures: WebPLosslessEncoderGpu with
+    /// WebPEncodeOptions.Method (plain: the whole file equals cwebp's; with EXIF: VP8X, EXIF, the same VP8L chunk) and
+    /// EncodeAlphaAsync with WebPAlphaEncodeOptions.Method / AlphaQuality. The unit tests
+    /// (WebPLosslessEncoderGpu_MethodOption_MatchesLibwebp, _AlphaMethodOption_MatchesLibwebp) run larger samples.
+    /// </summary>
+    private static int Api(Accelerator acc)
+    {
+        string root = Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData");
+        using var enc = new WebPLosslessEncoderGpu(acc);
+        int ok = 0, total = 0;
+        var exif = new byte[] { (byte)'I', (byte)'I', 42, 0, 8, 0, 0, 0, 0, 0, 0 };
+        string dir = Path.Combine(root, "WebPLosslessLibwebp");
+        foreach (var line in File.ReadAllLines(Path.Combine(dir, "manifest.tsv")))
+        {
+            var f = line.Split('\t');
+            if (f.Length < 8 || !(f[0] is "pal16_64x40_q75_m2" or "gray_70x50_q74p9_m2" or "photoa_80x60_q75_m4_nl60")) continue;
+            int w = int.Parse(f[2]), h = int.Parse(f[3]);
+            var rgba = Gunzip(File.ReadAllBytes(Path.Combine(dir, f[1] + ".rgba.gz")));
+            var expected = File.ReadAllBytes(Path.Combine(dir, f[0] + ".webp"));
+            var o = new WebPEncodeOptions
+            {
+                Quality = float.Parse(f[4], System.Globalization.CultureInfo.InvariantCulture),
+                Method = int.Parse(f[5]),
+                Exact = f[6] == "1",
+                NearLossless = int.Parse(f[7]),
+            };
+            var file = enc.EncodeAsync(rgba.AsMemory(0, 4 * w * h), w, h, o).GetAwaiter().GetResult();
+            bool same = file.AsSpan().SequenceEqual(expected);
+            o.Exif = exif;
+            var ext = enc.EncodeAsync(rgba.AsMemory(0, 4 * w * h), w, h, o).GetAwaiter().GetResult();
+            // VP8X (18) then VP8L: its payload must equal cwebp's (from byte 20 of the plain file)
+            int vp8lAt = 12 + 18;
+            int len = BitConverter.ToInt32(ext, vp8lAt + 4);
+            bool extOk = System.Text.Encoding.ASCII.GetString(ext, 12, 4) == "VP8X" && (ext[20] & 0x08) != 0
+                && System.Text.Encoding.ASCII.GetString(ext, vp8lAt, 4) == "VP8L"
+                && len == BitConverter.ToInt32(expected, 16) && ext.AsSpan(vp8lAt + 8, len).SequenceEqual(expected.AsSpan(20, len));
+            Console.WriteLine($"  {f[0]}: file {(same ? "identical" : $"DIFFERS ({file.Length} vs {expected.Length})")}, +EXIF {(extOk ? "ok" : "WRONG")}");
+            total += 2;
+            ok += (same ? 1 : 0) + (extOk ? 1 : 0);
+        }
+        foreach (var (sub, opts) in new[] { ("WebPAlphLibwebp", false), ("WebPAlphOptionsLibwebp", true) })
+        {
+            string ad = Path.Combine(root, sub);
+            int n = 0;
+            foreach (var line in File.ReadAllLines(Path.Combine(ad, "manifest.tsv")))
+            {
+                var f = line.Split('\t');
+                if (f[0] != "mask_61x45") continue;
+                int w = int.Parse(f[1]), h = int.Parse(f[2]), m = int.Parse(f[3]);
+                int q = opts ? int.Parse(f[4]) : 100, flt = opts ? int.Parse(f[5]) : 1, c = opts ? int.Parse(f[6]) : 1;
+                if (opts && !((q < 100 && flt == 2) || (q == 100 && flt == 0 && c == 0))) continue;
+                if (n++ >= 3) break;
+                var plane = Gunzip(File.ReadAllBytes(Path.Combine(ad, f[0] + ".alpha8.gz")));
+                string pn = opts ? $"{f[0]}_m{m}_q{q}_f{flt}_c{c}" : $"{f[0]}_m{m}";
+                var expected = File.ReadAllBytes(Path.Combine(ad, pn + ".alph"));
+                using var dPlane = acc.Allocate1D(plane.AsSpan(0, w * h).ToArray());
+                using var dOut = acc.Allocate1D<byte>(WebPLosslessEncoderGpu.GetMaxAlphaEncodedSize(w, h));
+                var ao = new WebPAlphaEncodeOptions
+                {
+                    Method = m, AlphaQuality = q, Compress = c == 1,
+                    Filter = flt == 0 ? WebPAlphaFilter.None : flt == 1 ? WebPAlphaFilter.Fast : WebPAlphaFilter.Auto,
+                };
+                int got = enc.EncodeAlphaAsync(dPlane.View, w, h, dOut.View, ao).GetAwaiter().GetResult();
+                bool same = got == expected.Length && dOut.GetAsArray1D().AsSpan(0, got).SequenceEqual(expected);
+                Console.WriteLine($"  ALPH {pn}: {(same ? "identical" : $"DIFFERS ({got} vs {expected.Length})")}");
+                total++;
+                ok += same ? 1 : 0;
+            }
+        }
+        Console.WriteLine($"api: {ok} of {total} identical with libwebp 1.6.0 through the public options");
+        return ok == total ? 0 : 1;
+    }
+
     private static int EncodeFixtures(Accelerator acc, string? filter, int methodFilter)
     {
         string dir = Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData", "WebPLosslessLibwebp");

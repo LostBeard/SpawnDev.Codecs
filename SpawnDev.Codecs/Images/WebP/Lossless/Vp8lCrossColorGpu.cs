@@ -15,7 +15,7 @@ using ILGPU;
 namespace SpawnDev.Codecs.Images.WebP.Lossless;
 
 /// <summary>libwebp's cross-color transform as accelerator kernels.</summary>
-public static class Vp8lCrossColorGpu
+internal static class Vp8lCrossColorGpu
 {
     /// <summary>The state buffer (ints, zeroed before the first launch): next tile, prev_x, the red / blue accumulated histograms, a tile histogram.</summary>
     public const int StateInts = 8 + 3 * 256 + 4 * MaxGroup + 8;
