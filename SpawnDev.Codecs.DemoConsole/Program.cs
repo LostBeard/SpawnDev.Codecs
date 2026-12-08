@@ -64,6 +64,10 @@ if (args.Length > 0 && args[0] == "vp9-psnr")
 if (args.Length > 0 && args[0] == "alph-ref-check")
     return AlphRefCheck.Run(args);
 
+// `vp8l-gpu-check <stage> [cpu|cuda]`: the libwebp-faithful VP8L encoder's accelerator stages against the CPU reference
+if (args.Length > 0 && args[0] == "vp8l-gpu-check")
+    return SpawnDev.Codecs.DemoConsole.Vp8lGpuCheck.Run(args);
+
 // `dump-ptx|dump-glsl <Namespace.Type> <MethodName> <out>`: one kernel's PTX (for ptxas -v) or WebGL GLSL (+ its
 // transform-feedback output count).
 if (args.Length > 0 && (args[0] == "dump-ptx" || args[0] == "dump-glsl" || args[0] == "dump-wgsl"))

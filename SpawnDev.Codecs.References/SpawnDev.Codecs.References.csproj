@@ -46,6 +46,7 @@
 
 	<ItemGroup>
 		<InternalsVisibleTo Include="SpawnDev.Codecs.Demo.Shared" />
+		<InternalsVisibleTo Include="SpawnDev.Codecs.DemoConsole" />
 	</ItemGroup>
 
 	<ItemGroup>
