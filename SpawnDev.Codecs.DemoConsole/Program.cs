@@ -64,6 +64,11 @@ if (args.Length > 0 && args[0] == "vp9-psnr")
 if (args.Length > 0 && args[0] == "alph-ref-check")
     return AlphRefCheck.Run(args);
 
+// `lossless-ref-check [fixture dir|-] [name filter|-] [method|-] [repeat]`: the CPU reference port of libwebp's lossless
+// still encoder against libwebp 1.6.0's own files (TestData/WebPLosslessLibwebp): identical / first differing byte.
+if (args.Length > 0 && args[0] == "lossless-ref-check")
+    return LosslessRefCheck.Run(args);
+
 // `vp8l-gpu-check <stage> [cpu|cuda]`: the libwebp-faithful VP8L encoder's accelerator stages against the CPU reference
 if (args.Length > 0 && args[0] == "vp8l-gpu-check")
     return SpawnDev.Codecs.DemoConsole.Vp8lGpuCheck.Run(args);

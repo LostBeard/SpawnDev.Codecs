@@ -1,9 +1,11 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). CPU reference port of libwebp 1.6.0, BSD licence, see NOTICE.md:
-// src/enc/predictor_enc.c for the exact (lossless, config->exact = 1, no near-lossless) path: PredictionCostBias,
-// PredictionCostSpatialHistogram, PredictBatch, GetResidual, GetBestPredictorForTile, ComputeResidualsForTile,
-// CopyImageWithPrediction, VP8LOptimizeSampling, GetBestPredictorsAndSubSampling (zigzag super-tile traversal),
-// VP8LResidualImage, and the cross-color transform (GetBestGreenToRed, GetBestGreenRedToBlue, VP8LColorSpaceTransform).
-// Near-lossless (max_quantization > 1) is not on the ALPH path (near_lossless = 100) and is not ported.
+// src/enc/predictor_enc.c: PredictionCostBias, PredictionCostSpatialHistogram, PredictBatch, the near-lossless helpers
+// (MaxDiffBetweenPixels, MaxDiffAroundPixel, AddGreenToBlueAndRed, MaxDiffsForRow, NearLosslessComponent,
+// NearLosslessDiff, NearLossless), GetResidual (exact and non-exact paths: the non-exact one predicts pixel by pixel,
+// quantizes residuals when max_quantization > 1 and clears the RGB of transparent pixels, updating the source rows),
+// GetBestPredictorForTile, ComputeResidualsForTile, CopyImageWithPrediction, VP8LOptimizeSampling,
+// GetBestPredictorsAndSubSampling (zigzag super-tile traversal), VP8LResidualImage, and the cross-color transform
+// (GetBestGreenToRed, GetBestGreenRedToBlue, VP8LColorSpaceTransform). WEBP_NEAR_LOSSLESS == 1 (libwebp's default).
 
 namespace SpawnDev.Codecs.References.Images.WebP.Lossless;
 
@@ -74,11 +76,168 @@ internal static class Vp8lPredictor
         else Vp8lDsp.PredictorSub(mode, buf, cur + xStart, buf, up + xStart, numPixels, outArr, outOff);
     }
 
-    /// <summary>GetResidual (exact = 1 path: PredictBatch).</summary>
-    private static void GetResidual(int mode, int xStart, int xEnd, int y, uint[] buf, int upperRow, int currentRow,
-                                    uint[] outArr, int outOff)
+    // ------------------------------------------------------------------ near-lossless (WEBP_NEAR_LOSSLESS == 1)
+
+    /// <summary>MaxDiffBetweenPixels.</summary>
+    private static int MaxDiffBetweenPixels(uint p1, uint p2)
     {
-        PredictBatch(mode, xStart, y, xEnd - xStart, buf, currentRow, upperRow, outArr, outOff);
+        int diffA = Math.Abs((int)(p1 >> 24) - (int)(p2 >> 24));
+        int diffR = Math.Abs((int)((p1 >> 16) & 0xff) - (int)((p2 >> 16) & 0xff));
+        int diffG = Math.Abs((int)((p1 >> 8) & 0xff) - (int)((p2 >> 8) & 0xff));
+        int diffB = Math.Abs((int)(p1 & 0xff) - (int)(p2 & 0xff));
+        return GetMax(GetMax(diffA, diffR), GetMax(diffG, diffB));
+    }
+
+    /// <summary>MaxDiffAroundPixel.</summary>
+    private static int MaxDiffAroundPixel(uint current, uint up, uint down, uint left, uint right)
+    {
+        int diffUp = MaxDiffBetweenPixels(current, up);
+        int diffDown = MaxDiffBetweenPixels(current, down);
+        int diffLeft = MaxDiffBetweenPixels(current, left);
+        int diffRight = MaxDiffBetweenPixels(current, right);
+        return GetMax(GetMax(diffUp, diffDown), GetMax(diffLeft, diffRight));
+    }
+
+    /// <summary>AddGreenToBlueAndRed.</summary>
+    private static uint AddGreenToBlueAndRed(uint argb)
+    {
+        uint green = (argb >> 8) & 0xff;
+        uint redBlue = argb & 0x00ff00ffu;
+        redBlue += (green << 16) | green;
+        redBlue &= 0x00ff00ffu;
+        return (argb & 0xff00ff00u) | redBlue;
+    }
+
+    /// <summary>MaxDiffsForRow: argb = argbArr[a..] (rows above / below at -stride / +stride), max_diffs = maxDiffs[m..].</summary>
+    private static void MaxDiffsForRow(int width, int stride, uint[] argbArr, int a, byte[] maxDiffs, int m,
+                                       bool usedSubtractGreen)
+    {
+        uint current, up, down, left, right;
+        if (width <= 2) return;
+        current = argbArr[a + 0];
+        right = argbArr[a + 1];
+        if (usedSubtractGreen)
+        {
+            current = AddGreenToBlueAndRed(current);
+            right = AddGreenToBlueAndRed(right);
+        }
+        for (int x = 1; x < width - 1; ++x)
+        {
+            up = argbArr[a - stride + x];
+            down = argbArr[a + stride + x];
+            left = current;
+            current = right;
+            right = argbArr[a + x + 1];
+            if (usedSubtractGreen)
+            {
+                up = AddGreenToBlueAndRed(up);
+                down = AddGreenToBlueAndRed(down);
+                right = AddGreenToBlueAndRed(right);
+            }
+            maxDiffs[m + x] = (byte)MaxDiffAroundPixel(current, up, down, left, right);
+        }
+    }
+
+    /// <summary>NearLosslessComponent.</summary>
+    private static byte NearLosslessComponent(byte value, byte predict, byte boundary, int quantization)
+    {
+        int residual = (value - predict) & 0xff;
+        int boundaryResidual = (boundary - predict) & 0xff;
+        int lower = residual & ~(quantization - 1);
+        int upper = lower + quantization;
+        int bias = (((boundary - value) & 0xff) < boundaryResidual) ? 1 : 0;
+        if (residual - lower < upper - residual + bias)
+        {
+            if (residual > boundaryResidual && lower <= boundaryResidual) return (byte)(lower + (quantization >> 1));
+            return (byte)lower;
+        }
+        else
+        {
+            if (residual <= boundaryResidual && upper > boundaryResidual) return (byte)(lower + (quantization >> 1));
+            return (byte)(upper & 0xff);
+        }
+    }
+
+    /// <summary>NearLosslessDiff.</summary>
+    private static byte NearLosslessDiff(byte a, byte b) => (byte)((a - b) & 0xff);
+
+    /// <summary>NearLossless (predictor_enc.c).</summary>
+    private static uint NearLossless(uint value, uint predict, int maxQuantization, int maxDiff, bool usedSubtractGreen)
+    {
+        int quantization;
+        byte newGreen = 0;
+        byte greenDiff = 0;
+        byte a, r, g, b;
+        if (maxDiff <= 2) return Vp8lDsp.SubPixels(value, predict);
+        quantization = maxQuantization;
+        while (quantization >= maxDiff) quantization >>= 1;
+        if ((value >> 24) == 0 || (value >> 24) == 0xff)
+        {
+            a = NearLosslessDiff((byte)((value >> 24) & 0xff), (byte)((predict >> 24) & 0xff));
+        }
+        else
+        {
+            a = NearLosslessComponent((byte)(value >> 24), (byte)(predict >> 24), 0xff, quantization);
+        }
+        g = NearLosslessComponent((byte)((value >> 8) & 0xff), (byte)((predict >> 8) & 0xff), 0xff, quantization);
+        if (usedSubtractGreen)
+        {
+            newGreen = (byte)(((predict >> 8) + g) & 0xff);
+            greenDiff = NearLosslessDiff(newGreen, (byte)((value >> 8) & 0xff));
+        }
+        r = NearLosslessComponent(NearLosslessDiff((byte)((value >> 16) & 0xff), greenDiff), (byte)((predict >> 16) & 0xff),
+                                  (byte)(0xff - newGreen), quantization);
+        b = NearLosslessComponent(NearLosslessDiff((byte)(value & 0xff), greenDiff), (byte)(predict & 0xff),
+                                  (byte)(0xff - newGreen), quantization);
+        return ((uint)a << 24) | ((uint)r << 16) | ((uint)g << 8) | b;
+    }
+
+    /// <summary>GetResidual. upper_row = buf[upperRow..], current_row = buf[currentRow..], max_diffs = maxDiffs[md..],
+    /// out = outArr[outOff..]. Non-exact: updates current_row (and upper_row[width]) like the C.</summary>
+    private static void GetResidual(int width, int height, uint[] buf, int upperRow, int currentRow, byte[] maxDiffs, int md,
+                                    int mode, int xStart, int xEnd, int y, int maxQuantization, bool exact,
+                                    bool usedSubtractGreen, uint[] outArr, int outOff)
+    {
+        if (exact)
+        {
+            PredictBatch(mode, xStart, y, xEnd - xStart, buf, currentRow, upperRow, outArr, outOff);
+            return;
+        }
+        for (int x = xStart; x < xEnd; ++x)
+        {
+            uint predict;
+            uint residual;
+            if (y == 0)
+            {
+                predict = (x == 0) ? Vp8lDsp.ARGB_BLACK : buf[currentRow + x - 1]; // Left.
+            }
+            else if (x == 0)
+            {
+                predict = buf[upperRow + x]; // Top.
+            }
+            else
+            {
+                predict = Vp8lDsp.Predictor(mode, buf, currentRow + x - 1, buf, upperRow + x); // VP8LPredictors[mode]
+            }
+            if (maxQuantization == 1 || mode == 0 || y == 0 || y == height - 1 || x == 0 || x == width - 1)
+            {
+                residual = Vp8lDsp.SubPixels(buf[currentRow + x], predict);
+            }
+            else
+            {
+                residual = NearLossless(buf[currentRow + x], predict, maxQuantization, maxDiffs[md + x], usedSubtractGreen);
+                // Update the source image.
+                buf[currentRow + x] = Vp8lDsp.AddPixels(predict, residual);
+            }
+            if ((buf[currentRow + x] & kMaskAlpha) == 0)
+            {
+                // If alpha is 0, cleanup RGB: the residual's RGB is 0 and the source pixel becomes the prediction's RGB.
+                residual &= kMaskAlpha;
+                buf[currentRow + x] = predict & ~kMaskAlpha;
+                if (x == 0 && y != 0) buf[upperRow + width] = buf[currentRow + 0];
+            }
+            outArr[outOff + x - xStart] = residual;
+        }
     }
 
     /// <summary>GetBestPredictorForTile.</summary>
@@ -110,9 +269,10 @@ internal static class Vp8lPredictor
         ++allPredHistos[predOff + (int)bestMode];
     }
 
-    /// <summary>ComputeResidualsForTile (exact, max_quantization == 1).</summary>
+    /// <summary>ComputeResidualsForTile. scratch = argb_scratch's two rows (width + 1 each), maxDiffs = its byte area.</summary>
     private static void ComputeResidualsForTile(int width, int height, int tileX, int tileY, int minBits, uint updateUpToIndex,
-                                                uint[] allArgb, uint[] scratch, uint[] argb)
+                                                uint[] allArgb, uint[] scratch, byte[] maxDiffs, uint[] argb,
+                                                int maxQuantization, bool exact, bool usedSubtractGreen)
     {
         int startX = tileX << minBits;
         int startY = tileY << minBits;
@@ -121,6 +281,7 @@ internal static class Vp8lPredictor
         int maxX = GetMin(tileSize, width - startX);
         int haveLeft = (startX > 0) ? 1 : 0;
         int contextStartX = startX - haveLeft;
+        int contextWidth = maxX + haveLeft + ((maxX < width - startX) ? 1 : 0);
         int upperRow = 0;
         int currentRow = width + 1;
         uint[] residuals = new uint[1 << Vp8lDsp.MAX_TRANSFORM_BITS];
@@ -139,7 +300,13 @@ internal static class Vp8lPredictor
                 currentRow = tmp;
                 Array.Copy(argb, y * width + contextStartX, scratch, currentRow + contextStartX,
                            maxX + haveLeft + ((y + 1 < height) ? 1 : 0));
-                GetResidual(mode, startX, startX + maxX, y, scratch, upperRow, currentRow, residuals, 0);
+                if (maxQuantization > 1 && y >= 1 && y + 1 < height)
+                {
+                    MaxDiffsForRow(contextWidth, width, argb, y * width + contextStartX, maxDiffs, contextStartX,
+                                   usedSubtractGreen);
+                }
+                GetResidual(width, height, scratch, upperRow, currentRow, maxDiffs, 0, mode, startX, startX + maxX, y,
+                            maxQuantization, exact, usedSubtractGreen, residuals, 0);
                 for (int relativeX = 0; relativeX < maxX; ++relativeX) UpdateHisto(allArgb, histoArgb, residuals[relativeX]);
                 if (updateUpToIndex > 0)
                 {
@@ -156,13 +323,16 @@ internal static class Vp8lPredictor
         }
     }
 
-    /// <summary>CopyImageWithPrediction (exact, max_quantization == 1).</summary>
-    private static void CopyImageWithPrediction(int width, int height, int bits, uint[] modes, uint[] scratch, uint[] argb,
-                                                bool lowEffort)
+    /// <summary>CopyImageWithPrediction. maxDiffs holds current_max_diffs (offset 0) and lower_max_diffs (offset width).</summary>
+    private static void CopyImageWithPrediction(int width, int height, int bits, uint[] modes, uint[] scratch, byte[] maxDiffs,
+                                                uint[] argb, bool lowEffort, int maxQuantization, bool exact,
+                                                bool usedSubtractGreen)
     {
         int tilesPerRow = Vp8lDsp.SubSampleSize(width, bits);
         int upperRow = 0;
         int currentRow = width + 1;
+        int currentMaxDiffs = 0;
+        int lowerMaxDiffs = width;
         for (int y = 0; y < height; ++y)
         {
             int tmp32 = upperRow;
@@ -175,12 +345,24 @@ internal static class Vp8lPredictor
             }
             else
             {
+                if (maxQuantization > 1)
+                {
+                    // max_diffs of the lower row now: it needs argb's current row before it becomes residuals.
+                    int tmp8 = currentMaxDiffs;
+                    currentMaxDiffs = lowerMaxDiffs;
+                    lowerMaxDiffs = tmp8;
+                    if (y + 2 < height)
+                    {
+                        MaxDiffsForRow(width, width, argb, (y + 1) * width, maxDiffs, lowerMaxDiffs, usedSubtractGreen);
+                    }
+                }
                 for (int x = 0; x < width;)
                 {
                     int mode = (int)((modes[(y >> bits) * tilesPerRow + (x >> bits)] >> 8) & 0xff);
                     int xEnd = x + (1 << bits);
                     if (xEnd > width) xEnd = width;
-                    GetResidual(mode, x, xEnd, y, scratch, upperRow, currentRow, argb, y * width + x);
+                    GetResidual(width, height, scratch, upperRow, currentRow, maxDiffs, currentMaxDiffs, mode, x, xEnd, y,
+                                maxQuantization, exact, usedSubtractGreen, argb, y * width + x);
                     x = xEnd;
                 }
             }
@@ -249,7 +431,9 @@ internal static class Vp8lPredictor
 
     /// <summary>GetBestPredictorsAndSubSampling.</summary>
     private static void GetBestPredictorsAndSubSampling(int width, int height, int minBits, int maxBits, uint[] scratch,
-                                                        uint[] argb, uint[][] allModes, out int bestBits, out uint[] bestMode)
+                                                        byte[] maxDiffs, uint[] argb, int maxQuantization, bool exact,
+                                                        bool usedSubtractGreen, uint[][] allModes, out int bestBits,
+                                                        out uint[] bestMode)
     {
         uint tilesPerRow = (uint)Vp8lDsp.SubSampleSize(width, minBits);
         uint tilesPerCol = (uint)Vp8lDsp.SubSampleSize(height, minBits);
@@ -270,7 +454,8 @@ internal static class Vp8lPredictor
 
         while (tileY < tilesPerCol)
         {
-            ComputeResidualsForTile(width, height, (int)tileX, (int)tileY, minBits, updateUpToIndex, allArgb, scratch, argb);
+            ComputeResidualsForTile(width, height, (int)tileX, (int)tileY, minBits, updateUpToIndex, allArgb, scratch, maxDiffs,
+                                    argb, maxQuantization, exact, usedSubtractGreen);
 
             subsamplingIndex = 0;
             while (true)
@@ -360,11 +545,16 @@ internal static class Vp8lPredictor
         OptimizeSampling(bestMode, width, height, bestBits, Vp8lDsp.MAX_TRANSFORM_BITS, out bestBits);
     }
 
-    /// <summary>VP8LResidualImage (exact = 1, near_lossless_quality = 100). 'image' receives the predictor modes.</summary>
+    /// <summary>VP8LResidualImage. 'image' receives the predictor modes; argb becomes the residuals. near_lossless_quality
+    /// 100 (max_quantization 1) and exact = true are the lossless-exact path (the ALPH encoder's).</summary>
     public static void ResidualImage(int width, int height, int minBits, int maxBits, bool lowEffort, uint[] argb,
-                                     uint[] image, out int bestBits)
+                                     uint[] image, int nearLosslessQuality, bool exact, bool usedSubtractGreen,
+                                     out int bestBits)
     {
-        uint[] scratch = new uint[(width + 1) * 2 + (width * 2 + 3) / 4];
+        int maxQuantization = 1 << Vp8lDsp.NearLosslessBits(nearLosslessQuality);
+        // argb_scratch: two rows of width + 1 pixels, then 2 * width bytes of max_diffs.
+        uint[] scratch = new uint[(width + 1) * 2];
+        byte[] maxDiffs = new byte[width * 2];
         if (lowEffort)
         {
             int tilesPerRow = Vp8lDsp.SubSampleSize(width, maxBits);
@@ -381,11 +571,12 @@ internal static class Vp8lPredictor
             }
             var allModes = new uint[maxBits - minBits + 1][];
             for (int bits = minBits; bits <= maxBits; ++bits) allModes[bits - minBits] = modes[bits];
-            GetBestPredictorsAndSubSampling(width, height, minBits, maxBits, scratch, argb, allModes, out bestBits,
-                                            out uint[] bestMode);
+            GetBestPredictorsAndSubSampling(width, height, minBits, maxBits, scratch, maxDiffs, argb, maxQuantization, exact,
+                                            usedSubtractGreen, allModes, out bestBits, out uint[] bestMode);
             Array.Copy(bestMode, image, Vp8lDsp.SubSampleSize(width, bestBits) * Vp8lDsp.SubSampleSize(height, bestBits));
         }
-        CopyImageWithPrediction(width, height, bestBits, image, scratch, argb, lowEffort);
+        CopyImageWithPrediction(width, height, bestBits, image, scratch, maxDiffs, argb, lowEffort, maxQuantization, exact,
+                                usedSubtractGreen);
     }
 
     // ------------------------------------------------------------------ color transform

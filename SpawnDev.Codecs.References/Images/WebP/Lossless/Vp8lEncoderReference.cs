@@ -6,7 +6,9 @@
 // MapImageFromPalette with pixel bundling, EncodePalette, EncodeStreamHook, VP8LEncodeStream with thread_level 0) and
 // src/utils/palette.c (GetColorPalette, PaletteSortMinimizeDeltas, PaletteSortModifiedZeng, PaletteSort). The goal is a
 // BYTE-IDENTICAL VP8L stream for the same ARGB picture and config, so every loop order, tie-break and integer quirk follows
-// the C source (comments name the C function). Near-lossless and the stats / progress hooks are not ported.
+// the C source (comments name the C function). Near-lossless (VP8ApplyNearLossless for the direct / subtract-green
+// configurations, the predictor's residual quantization otherwise) and config->exact follow EncodeStreamHook; the stats /
+// progress hooks are not ported.
 
 namespace SpawnDev.Codecs.References.Images.WebP.Lossless;
 
@@ -54,6 +56,8 @@ internal sealed class Vp8lEncoderReference
     // WebPConfig fields used.
     private readonly float _quality;
     private readonly int _method;
+    private readonly int _nearLossless;
+    private readonly bool _exact;
     // WebPPicture.
     private readonly int _width, _height;
     private readonly uint[] _picArgb;
@@ -68,24 +72,34 @@ internal sealed class Vp8lEncoderReference
     private uint[] _argb = Array.Empty<uint>();
     private uint[] _transformData = Array.Empty<uint>();
     private int _currentWidth;
+    private long _transformMemSize;
     private int _argbContent = kEncoderNone;
     private Vp8lHashChain _hashChain = null!;
     private readonly Vp8lBackwardRefs[] _refs = { new(), new(), new(), new() };
 
-    private Vp8lEncoderReference(float quality, int method, int width, int height, uint[] argb)
+    private Vp8lEncoderReference(float quality, int method, int nearLossless, bool exact, int width, int height, uint[] argb)
     {
         _quality = quality;
         _method = method;
+        _nearLossless = nearLossless;
+        _exact = exact;
         _width = width;
         _height = height;
         _picArgb = argb;
     }
 
     /// <summary>VP8LEncodeStream(config, picture, bw) with config->thread_level == 0 (WebPConfigInit) and
-    /// config->near_lossless == 100. 'argb' is the picture (stride = width).</summary>
-    public static void EncodeStream(float quality, int method, int width, int height, uint[] argb, Vp8lBitWriter bw)
+    /// config->near_lossless == 100, config->exact = 1 (the ALPH encoder's lossless config). 'argb' is the picture
+    /// (stride = width).</summary>
+    public static void EncodeStream(float quality, int method, int width, int height, uint[] argb, Vp8lBitWriter bw) =>
+        EncodeStream(quality, method, 100, true, width, height, argb, bw);
+
+    /// <summary>VP8LEncodeStream(config, picture, bw) with config->thread_level == 0: quality, method, near_lossless
+    /// (0..100, 100 = off) and exact from the config. 'argb' is the picture (stride = width); it is not modified.</summary>
+    public static void EncodeStream(float quality, int method, int nearLossless, bool exact, int width, int height, uint[] argb,
+                                    Vp8lBitWriter bw)
     {
-        var enc = new Vp8lEncoderReference(quality, method, width, height, argb);
+        var enc = new Vp8lEncoderReference(quality, method, nearLossless, exact, width, height, argb);
         var crunchConfigs = new CrunchConfig[CRUNCH_CONFIGS_MAX];
         for (int i = 0; i < CRUNCH_CONFIGS_MAX; ++i) crunchConfigs[i] = new CrunchConfig();
         bool redAndBlueAlwaysZero = false;
@@ -724,13 +738,16 @@ internal sealed class Vp8lEncoderReference
     }
 
     /// <summary>ApplyPredictFilter.</summary>
-    private void ApplyPredictFilter(int width, int height, int quality, bool lowEffort, Vp8lBitWriter bw, out int bestBits)
+    private void ApplyPredictFilter(int width, int height, int quality, bool lowEffort, bool usedSubtractGreen, Vp8lBitWriter bw,
+                                    out int bestBits)
     {
+        int nearLosslessStrength = _usePalette ? 100 : _nearLossless;
         int maxBits = ClampBits(width, height, _predictorTransformBits, Vp8lDsp.MIN_TRANSFORM_BITS, Vp8lDsp.MAX_TRANSFORM_BITS,
                                 MAX_PREDICTOR_IMAGE_SIZE);
         int minBits = ClampBits(width, height, maxBits - 2 * (_method > 4 ? _method - 4 : 0), Vp8lDsp.MIN_TRANSFORM_BITS,
                                 Vp8lDsp.MAX_TRANSFORM_BITS, MAX_PREDICTOR_IMAGE_SIZE);
-        Vp8lPredictor.ResidualImage(width, height, minBits, maxBits, lowEffort, _argb, _transformData, out bestBits);
+        Vp8lPredictor.ResidualImage(width, height, minBits, maxBits, lowEffort, _argb, _transformData, nearLosslessStrength,
+                                    _exact, usedSubtractGreen, out bestBits);
         bw.PutBits(TRANSFORM_PRESENT, 1);
         bw.PutBits(PREDICTOR_TRANSFORM, 2);
         bw.PutBits((uint)(bestBits - Vp8lDsp.MIN_TRANSFORM_BITS), Vp8lDsp.NUM_TRANSFORM_BITS);
@@ -750,19 +767,27 @@ internal sealed class Vp8lEncoderReference
                              Vp8lDsp.SubSampleSize(height, bestBits), quality, lowEffort);
     }
 
-    /// <summary>AllocateTransformBuffer.</summary>
+    /// <summary>AllocateTransformBuffer: the C carves argb, argb_scratch and transform_data out of one allocation and
+    /// resets argb_content when that allocation grows; the size bookkeeping is kept so argb_content follows the C (the
+    /// scratch rows are allocated by Vp8lPredictor.ResidualImage).</summary>
     private void AllocateTransformBuffer(int width, int height)
     {
-        int imageSize = width * height;
-        int transformDataSize = (_usePredict || _useCrossColor)
-            ? Vp8lDsp.SubSampleSize(width, Vp8lDsp.MIN_TRANSFORM_BITS) * Vp8lDsp.SubSampleSize(height, Vp8lDsp.MIN_TRANSFORM_BITS)
+        long imageSize = (long)width * height;
+        long argbScratchSize = _usePredict ? (width + 1) * 2 + (width * 2 + sizeof(uint) - 1) / sizeof(uint) : 0;
+        long transformDataSize = (_usePredict || _useCrossColor)
+            ? (long)Vp8lDsp.SubSampleSize(width, Vp8lDsp.MIN_TRANSFORM_BITS) *
+              Vp8lDsp.SubSampleSize(height, Vp8lDsp.MIN_TRANSFORM_BITS)
             : 0;
-        if (_argb.Length < imageSize)
+        const long maxAlignmentInWords = (31 + sizeof(uint) - 1) / sizeof(uint); // WEBP_ALIGN_CST = 31
+        long memSize = imageSize + maxAlignmentInWords + argbScratchSize + maxAlignmentInWords + transformDataSize;
+        if (_transformMemSize == 0 || memSize > _transformMemSize)
         {
-            _argb = new uint[imageSize];
+            // The argb and transform_data views of the C buffer are each at most mem_size words.
+            _argb = new uint[memSize];
+            _transformData = new uint[memSize];
+            _transformMemSize = memSize;
             _argbContent = kEncoderNone;
         }
-        if (_transformData.Length < transformDataSize) _transformData = new uint[transformDataSize];
         _currentWidth = width;
     }
 
@@ -856,8 +881,21 @@ internal sealed class Vp8lEncoderReference
             _refs[0].Clear();
             _refs[1].Clear();
 
-            // near_lossless == 100: no near-lossless preprocessing.
-            _argbContent = kEncoderNone;
+            // Apply near-lossless preprocessing.
+            bool useNearLossless = (_nearLossless < 100) && !_usePalette && !_usePredict;
+            if (useNearLossless)
+            {
+                AllocateTransformBuffer(_width, _height);
+                if (_argbContent != kEncoderNearLossless)
+                {
+                    Vp8lNearLossless.ApplyNearLossless(_picArgb, _width, _height, _nearLossless, _argb);
+                }
+                _argbContent = kEncoderNearLossless;
+            }
+            else
+            {
+                _argbContent = kEncoderNone;
+            }
 
             if (_usePalette)
             {
@@ -873,7 +911,7 @@ internal sealed class Vp8lEncoderReference
             if (_argbContent != kEncoderNearLossless && _argbContent != kEncoderPalette) MakeInputImageCopy();
 
             if (_useSubtractGreen) ApplySubtractGreen(_currentWidth, height, bw);
-            if (_usePredict) ApplyPredictFilter(_currentWidth, height, quality, lowEffort, bw, out _);
+            if (_usePredict) ApplyPredictFilter(_currentWidth, height, quality, lowEffort, _useSubtractGreen, bw, out _);
             if (_useCrossColor) ApplyCrossColorFilter(_currentWidth, height, quality, lowEffort, bw, out _);
 
             bw.PutBits(0, 1); // No more transforms.

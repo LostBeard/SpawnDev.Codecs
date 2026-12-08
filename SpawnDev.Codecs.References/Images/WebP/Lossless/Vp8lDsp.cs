@@ -64,6 +64,10 @@ internal static partial class Vp8lDsp
     /// <summary>VP8LSubSampleSize.</summary>
     public static int SubSampleSize(int size, int samplingBits) => (int)(((uint)size + (1u << samplingBits) - 1) >> samplingBits);
 
+    /// <summary>VP8LNearLosslessBits (lossless_common.h): 100 -> 0, 80..99 -> 1, 60..79 -> 2, 40..59 -> 3, 20..39 -> 4,
+    /// 0..19 -> 5.</summary>
+    public static int NearLosslessBits(int nearLosslessQuality) => 5 - nearLosslessQuality / 20;
+
     /// <summary>DivRound (lossless_common.h).</summary>
     public static long DivRound(long a, long b) => ((a < 0) == (b < 0)) ? ((a + b / 2) / b) : ((a - b / 2) / b);
 
@@ -522,6 +526,10 @@ internal static partial class Vp8lDsp
             default: return ARGB_BLACK; // 14, 15: PredictorSub0_C padding sentinels.
         }
     }
+
+    /// <summary>VP8LPredictors[mode] (VP8LPredictor0_C .. VP8LPredictor13_C): left = cur[l], top = top[t] (t - 1 / t + 1
+    /// are top-left / top-right).</summary>
+    public static uint Predictor(int mode, uint[] cur, int l, uint[] top, int t) => Predict(mode, cur, l, top, t);
 
     /// <summary>VP8LPredictorsSub[mode] (PredictorSub0_C .. PredictorSub13_C): out[i] = in[i] - pred, in = inArr[inOff..],
     /// upper = upArr[upOff..] (may be null for modes 0 and 1).</summary>

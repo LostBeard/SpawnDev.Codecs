@@ -69,6 +69,7 @@
 		<EmbeddedResource Include="TestData\WebPLossyAlpha\*" />
 		<EmbeddedResource Include="TestData\WebPAnimLossy\*" />
 		<EmbeddedResource Include="TestData\WebPAlphLibwebp\*" />
+		<EmbeddedResource Include="TestData\WebPLosslessLibwebp\*" />
 		<EmbeddedResource Include="TestData\WebPLossyEncFilter\*" />
 		<EmbeddedResource Include="TestData\WebMMux\*" />
 		<EmbeddedResource Include="TestData\WebPLossyMeta\*" />
