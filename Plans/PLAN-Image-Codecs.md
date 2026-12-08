@@ -291,6 +291,12 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         VP8X / ICCP / EXIF / XMP around the identical VP8L chunk). Defaults still the current coder until the CUDA bench.
         Clustering's merge runs over the group (958e1a8). Fixed: StochasticGroupKernel's entry flag read raced thread 0
         (hang at a barrier). Unit tests Vp8lEncoderGpu_* / WebPLosslessEncoderGpu_*MethodOption* await the GPU lanes.
+      - WGSL (2026-12-08, 333f8d6): all 109 encoder kernels validate with naga; 3.74M chars in all. Largest:
+        StoreHuffmanCodesKernel 422k, StochasticGroupKernel 262k (one CandidateCosts site), SearchGroupKernel 250k,
+        TransformGroupKernel 227k, GreedyGroupKernel 206k, CombineEntropyBinKernel 199k, Trace DistanceOnlyKernel 186k,
+        Predictor CopyKernel 133k (why so big for a copy: look). Browser compile time is the cost to measure.
+        Explicit-frame animations honour Method / NearLossless (9855e29). Cross color + clustering launch 256 threads
+        (af1683c; VP8L_GROUP=64 to A/B on CUDA).
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
