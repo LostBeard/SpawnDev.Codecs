@@ -28,6 +28,7 @@ public static class Vp8lGpuCheck
             "backrefs" => Backrefs(acc),
             "entropy" => Entropy(acc),
             "cache" => Cache(acc),
+            "trace" => Trace(acc),
             "crlog" => CrLog(acc, args.Length > 3 ? args[3] : null),
             "crlog-impact" => CrLogImpact(args.Length > 3 ? uint.Parse(args[3]) : 1u << 24),
             "crlog-exceptions" => CrLogExceptions(args.Length > 3 ? uint.Parse(args[3]) : 1u << 29, args.Length > 4 ? args[4] : "crlog_exceptions.txt"),
@@ -278,6 +279,19 @@ public static class Vp8lGpuCheck
         Add("rep600_2100x1", 2100, 1, (x, y) => x % 700 < 600 ? seg[x % 700] : 0xff000000u | (uint)rnd.Next(1 << 24));
         Add("alt_9000x1", 9000, 1, (x, y) => (x & 1) == 0 ? 0xff102030u : 0xff405060u);
         Add("alt3_3000x4", 3000, 4, (x, y) => 0xff000000u | (uint)(((x + 2 * y) % 3) * 77));
+        // natural content: the lossless fixtures' photo sources and a crop of the apple photo (many overlapping partial
+        // matches: TraceBackwards' interval list at work)
+        foreach (var (file, pw, ph) in new[] { ("photo_96x64", 96, 64), ("photoa_80x60", 80, 60), ("synth_64x48", 64, 48) })
+        {
+            var raw = Gunzip(File.ReadAllBytes(Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData", "WebPLosslessLibwebp", file + ".rgba.gz")));
+            Add(file, pw, ph, (x, y) => BitConverter.ToUInt32(raw, 4 * (y * pw + x)) is uint v ? (v & 0xff00ff00u) | ((v & 0xff) << 16) | ((v >> 16) & 0xff) : 0);
+        }
+        string apple = Path.Combine(Path.GetTempPath(), "claude", "s", "667910575524", "scratchpad", "apple_256x160.rgba");
+        if (File.Exists(apple))
+        {
+            var raw = File.ReadAllBytes(apple);
+            Add("apple_256x160", 256, 160, (x, y) => BitConverter.ToUInt32(raw, 4 * (y * 256 + x)) is uint v ? (v & 0xff00ff00u) | ((v & 0xff) << 16) | ((v >> 16) & 0xff) : 0);
+        }
         return list;
     }
 
@@ -659,5 +673,93 @@ public static class Vp8lGpuCheck
         }
         Console.WriteLine($"cache: {ok} of {total} identical (CalculateBestCacheSize's pick, BackwardRefsWithLocalCache's refs)");
         return ok == total ? 0 : 1;
+    }
+    /// <summary>VP8LBackwardReferencesTraceBackwards' refs against the reference's.</summary>
+    private static int Trace(Accelerator acc)
+    {
+        var bf = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+        var refsType = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lBackwardRefsEnc", true)!;
+        var lz77 = refsType.GetMethod("BackwardReferencesLz77", bf)!;
+        var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
+        using var dTables = acc.Allocate1D(tables);
+        var storeK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>>(Vp8lTraceGpu.StoreRefsPlaneKernel);
+        var distOnly = typeof(Vp8lHuffman).Assembly.GetType("SpawnDev.Codecs.References.Images.WebP.Lossless.Vp8lBackwardRefsCost", true)!.GetMethod("BackwardReferencesHashChainDistanceOnly", bf)!;
+        var initK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>>(Vp8lTraceGpu.CostsInitKernel);
+        var modelK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, ArrayView<int>, ArrayView<long>>(Vp8lTraceGpu.ModelKernel);
+        var dpK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Vp8lTraceGpu.DistanceOnlyKernel);
+        var backK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8lTraceGpu.TraceBackKernel);
+        var followK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lTraceGpu.FollowPathKernel);
+        int ok = 0, total = 0;
+        foreach (var (name, w, h, argb) in RefsPictures())
+        {
+            int pix = w * h;
+            if (pix < 3) continue;
+            foreach (int quality in new[] { 25, 50, 100 })
+            {
+                var hc = new Vp8lHashChain(pix);
+                Vp8lBackwardRefsEnc.HashChainFill(hc, quality, argb, w, h, false);
+                var src = new Vp8lBackwardRefs();
+                lz77.Invoke(null, new object?[] { w, h, argb, 0, hc, src });
+                foreach (int cacheBits in new[] { 0, 3, 10 })
+                {
+                    total++;
+                    var dst = new Vp8lBackwardRefs();
+                    Vp8lBackwardRefsCost.TraceBackwards(w, h, argb, cacheBits, hc, src, dst);
+
+                    var refInts = new int[3 * Math.Max(1, src.Count)];
+                    for (int r = 0; r < src.Count; r++)
+                    {
+                        refInts[3 * r] = src.Data[r].Mode; refInts[3 * r + 1] = src.Data[r].Len; refInts[3 * r + 2] = (int)src.Data[r].ArgbOrDistance;
+                    }
+                    var histo = new int[Vp8lEntropyGpu.HistoInts];
+                    histo[Vp8lEntropyGpu.HPaletteCodeBits] = cacheBits;
+                    using var dArgb = acc.Allocate1D(ToInts(argb));
+                    using var dSrc = acc.Allocate1D(refInts);
+                    using var dHisto = acc.Allocate1D(histo);
+                    using var dOl = acc.Allocate1D(hc.OffsetLength.Select(v => (int)v).ToArray());
+                    using var dIb = acc.Allocate1D<int>(Vp8lTraceGpu.IntInts(pix));
+                    using var dLb = acc.Allocate1D<long>(Vp8lTraceGpu.LongInts(pix));
+                    using var dDst = acc.Allocate1D<int>(3 * pix);
+                    dIb.MemSetToZero();
+                    storeK(Math.Max(1, src.Count), dSrc.View, src.Count, w, dHisto.View);
+                    initK(pix, dLb.View);
+                    modelK(1, dTables.View, dHisto.View, dArgb.View, pix, cacheBits, dIb.View, dLb.View);
+                    for (int k = 0; k <= pix / 211; k++) dpK(1, dArgb.View, w, pix, cacheBits, dOl.View, dIb.View, dLb.View, 211);
+                    // the DP's dist_array against the reference's BackwardReferencesHashChainDistanceOnly (before the trace-back)
+                    var refDist = new ushort[pix];
+                    distOnly.Invoke(null, new object[] { w, h, argb, cacheBits, hc, src, refDist });
+                    acc.Synchronize();
+                    var ibNow = dIb.GetAsArray1D();
+                    string? distDiff = null;
+                    for (int q = 0; q < pix && distDiff == null; q++)
+                        if (ibNow[Vp8lTraceGpu.Da + q] != refDist[q]) distDiff = $"dist_array[{q}] {ibNow[Vp8lTraceGpu.Da + q]} vs {refDist[q]}";
+                    for (int k = 0; k <= pix / 300 + 1; k++) backK(1, dIb.View, 300);
+                    dIb.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero();
+                    for (int k = 0; k <= pix / 250 + 1; k++) followK(1, dArgb.View, pix, cacheBits, dOl.View, dIb.View, dDst.View, 250);
+                    acc.Synchronize();
+                    int n = dIb.GetAsArray1D()[13];
+                    string? diff = distDiff ?? CompareRefs("trace", dDst.GetAsArray1D(), n, dst);
+                    if (diff == null) ok++;
+                    else Console.WriteLine($"{name} q{quality} cache {cacheBits}: {diff}");
+                }
+            }
+        }
+        Console.WriteLine($"trace: {ok} of {total} identical (the DP's dist_array, then VP8LBackwardReferencesTraceBackwards' refs)");
+        return ok == total ? 0 : 1;
+    }
+    private static byte[] Gunzip(byte[] gz)
+    {
+        using var ms = new MemoryStream(gz);
+        using var g = new System.IO.Compression.GZipStream(ms, System.IO.Compression.CompressionMode.Decompress);
+        using var o = new MemoryStream();
+        g.CopyTo(o);
+        return o.ToArray();
+    }
+
+    private static string FindRepoRoot()
+    {
+        string? dir = AppContext.BaseDirectory;
+        while (dir != null && !Directory.Exists(Path.Combine(dir, "SpawnDev.Codecs.Demo.Shared"))) dir = Path.GetDirectoryName(dir);
+        return dir ?? throw new DirectoryNotFoundException("repo root");
     }
 }
