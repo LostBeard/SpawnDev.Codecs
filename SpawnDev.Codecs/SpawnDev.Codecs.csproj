@@ -4,7 +4,7 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.7-local.7</Version>
+		<Version>1.1.7</Version>
 		<PackageReleaseNotes>1.1.7: video files built on the accelerator, clips in parts; lossy WebP methods 0..6 byte-identical with libwebp; lossless WebP with Method byte-identical with libwebp (opt-in); MP3 first use in the browser 3x faster. Full list: CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
@@ -38,7 +38,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-	  <PackageReference Include="SpawnDev.ILGPU" Version="5.4.67-local.1" />
+	  <PackageReference Include="SpawnDev.ILGPU" Version="5.4.67" />
 	  <PackageReference Include="SpawnDev.EBML" Version="3.0.1" />
 	  <!-- ZERO external dependencies past this line. The CPU reference Opus
 	       encoder + decoder (which use Concentus) live in
