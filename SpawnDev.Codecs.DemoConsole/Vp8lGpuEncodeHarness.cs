@@ -117,7 +117,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>> _anChoose;
     private readonly Action<Index1D, ArrayView<int>> _subtractGreen;
     private readonly Action<Index1D, ArrayView<int>, int, int, int, int> _prSearchStart;
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int> _prSearch;
+    private readonly Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int, int, int> _prSearch;
     private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, ArrayView<int>> _prChoose;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, int> _prLow;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>> _prBits;
@@ -193,7 +193,7 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
         _anChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, int, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
         _subtractGreen = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lAnalyzeGpu.SubtractGreenKernel);
         _prSearchStart = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.SearchStartKernel);
-        _prSearch = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int>(Vp8lPredictorGpu.SearchKernel);
+        _prSearch = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
         _prChoose = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
         _prLow = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.LowEffortModesKernel);
         _prBits = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
@@ -999,13 +999,15 @@ internal sealed class Vp8lGpuEncodeHarness : IDisposable
                 {
                     var l = new Vp8lPredictorGpu.Layout(cw, height, minBits, maxBits);
                     var pw = Alloc(l.Ints);
+                    var costs = _acc.Allocate1D<long>(64);
+                    _arena.Add(costs);
                     if (lowEffort) _prLow(Sub(cw, maxBits) * Sub(height, maxBits), image.View, pw.View, maxBits);
                     else
                     {
                         _prSearchStart(1, pw.View, cw, height, minBits, maxBits);
                         int tiles = Sub(cw, minBits) * Sub(height, minBits);
                         for (int k = 0; k <= tiles / 13 + 1; k++)
-                            _prSearch(1, _tables.View, argb.View, pw.View, cw, height, minBits, maxBits, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 13);
+                            _prSearch(new KernelConfig(1, 64), _tables.View, argb.View, pw.View, costs.View, cw, height, minBits, maxBits, maxQ, exact ? 1 : 0, useSubtractGreen ? 1 : 0, 13);
                         _prChoose(1, _tables.View, pw.View, cw, height, minBits, maxBits, image.View);
                     }
                     _prCopyStart(1, pw.View, cw, height, minBits, maxBits);

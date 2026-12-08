@@ -66,6 +66,7 @@ public static class Vp8lEntropyGpu
     public static long DivRound(long a, long b) => ((a < 0) == (b < 0)) ? ((a + b / 2) / b) : ((a - b / 2) / b);
 
     /// <summary>VP8LFastLog2.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     public static uint FastLog2(ArrayView<long> tables, uint v)
     {
         if (v < LogLookupIdxMax) return (uint)tables[(int)v];
@@ -92,6 +93,7 @@ public static class Vp8lEntropyGpu
     public static uint FastLog2Small(ArrayView<long> tables, int v) => (uint)tables[v];
 
     /// <summary>VP8LFastSLog2.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     public static ulong FastSLog2(ArrayView<long> tables, uint v)
     {
         if (v < LogLookupIdxMax) return (ulong)tables[LogLookupIdxMax + (int)v];

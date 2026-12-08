@@ -40,7 +40,8 @@ public static class Vp8lPredictorGpu
     /// <summary>The work buffer's regions for a picture and its bits range.</summary>
     public readonly struct Layout
     {
-        public readonly int Width, Height, MinBits, MaxBits, MaxSub, AllArgb, Acc, PredHistos, Modes, Scratch, MaxDiffs, Residuals, Ints;
+        public readonly int Width, Height, MinBits, MaxBits, MaxSub, AllArgb, Acc, PredHistos, Modes, Scratch, MaxDiffs, Residuals,
+            MScratch, MStride, Ints;
         public Layout(int width, int height, int minBits, int maxBits)
         {
             Width = width; Height = height; MinBits = minBits; MaxBits = maxBits;
@@ -55,7 +56,10 @@ public static class Vp8lPredictorGpu
             Scratch = Modes + modes;
             MaxDiffs = Scratch + 2 * (width + 1);
             Residuals = MaxDiffs + 2 * width;
-            Ints = Residuals + (1 << MaxTransformBits);
+            // the group search's per-mode scratch (two rows, max_diffs rows, a residual row each)
+            MScratch = Residuals + (1 << MaxTransformBits);
+            MStride = 2 * (width + 1) + 2 * width + (1 << MaxTransformBits);
+            Ints = MScratch + kNumPredModes * MStride;
         }
         public int ModesOf(int sub)
         {
@@ -446,6 +450,198 @@ public static class Vp8lPredictorGpu
                     for (int relativeX = 0; relativeX < maxX; ++relativeX) UpdateHisto(pw, superHisto, (uint)pw[l.Residuals + relativeX]);
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// ComputeResidualsForTile for one mode with its own scratch (rows at sc, max_diffs at sc + 2 (width + 1), residuals
+    /// after): a mode's histograms depend on the source and the mode alone (each mode re-copies its context rows), so the
+    /// 14 modes can run side by side.
+    /// </summary>
+    private static void ComputeResidualsForTileMode(ArrayView<int> argb, ArrayView<int> pw, Layout l, int tileX, int tileY,
+        int updateUpToIndex, int maxQuantization, bool exact, bool usedSubtractGreen, int mode, int sc)
+    {
+        int width = l.Width, height = l.Height, minBits = l.MinBits;
+        int startX = tileX << minBits, startY = tileY << minBits;
+        int tileSize = 1 << minBits;
+        int maxY = tileSize < height - startY ? tileSize : height - startY;
+        int maxX = tileSize < width - startX ? tileSize : width - startX;
+        int haveLeft = (startX > 0) ? 1 : 0;
+        int contextStartX = startX - haveLeft;
+        int contextWidth = maxX + haveLeft + ((maxX < width - startX) ? 1 : 0);
+        int maxDiffs = sc + 2 * (width + 1), residuals = maxDiffs + 2 * width;
+        int upperRow = sc, currentRow = sc + width + 1;
+        int histoArgb = l.AllArgb + mode * HistoSize;
+        if (startY > 0)
+        {
+            for (int k = 0; k < maxX + haveLeft + 1; k++) pw[currentRow + contextStartX + k] = argb[(startY - 1) * width + contextStartX + k];
+        }
+        for (int relativeY = 0; relativeY < maxY; ++relativeY)
+        {
+            int y = startY + relativeY;
+            int tmp = upperRow;
+            upperRow = currentRow;
+            currentRow = tmp;
+            int copy = maxX + haveLeft + ((y + 1 < height) ? 1 : 0);
+            for (int k = 0; k < copy; k++) pw[currentRow + contextStartX + k] = argb[y * width + contextStartX + k];
+            bool nl = (maxQuantization > 1) & (y >= 1) & (y + 1 < height);
+            if (nl) MaxDiffsForRow(contextWidth, width, argb, y * width + contextStartX, pw, maxDiffs + contextStartX, usedSubtractGreen);
+            GetResidual(width, height, pw, upperRow, currentRow, maxDiffs, mode, startX, startX + maxX, y, maxQuantization,
+                        exact, usedSubtractGreen, pw, residuals);
+            // the tile's histogram, then the super-tiles' up to update_up_to_index (one UpdateHisto call site)
+            for (int s = 0; s <= updateUpToIndex; ++s)
+            {
+                int h = s == 0 ? histoArgb : l.AllArgb + (s * kNumPredModes + mode) * HistoSize;
+                for (int relativeX = 0; relativeX < maxX; ++relativeX) UpdateHisto(pw, h, (uint)pw[residuals + relativeX]);
+            }
+        }
+    }
+
+    /// <summary>
+    /// GetBestPredictorsAndSubSampling's zigzag walk on ONE WORKGROUP (the walk serial, the work inside a tile parallel),
+    /// at most maxTiles tiles per launch; pw[SSearchDone] = 1 once every tile is done. Same results as SearchKernel:
+    /// threads 0..13 each build one mode's residual histograms (its own scratch); the 14 x 4 (mode, plane) costs
+    /// (PredictionCostBias + CombinedShannonEntropy) one a thread into costs[]; thread 0 takes libwebp's first minimum;
+    /// the accumulation, the next level's sums and the clears spread over the group. costs: 56 longs + 1.
+    /// </summary>
+    public static void SearchGroupKernel(ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> pw, ArrayView<long> costs,
+        int width, int height, int minBits, int maxBits, int maxQuantization, int exact, int usedSubtractGreen, int maxTiles)
+    {
+        int t = Group.IdxX, g = Group.DimX;
+        if (pw[SSearchDone] != 0) return;   // uniform: every thread reads the same value
+        var l = new Layout(width, height, minBits, maxBits);
+        uint tilesPerRow = (uint)Vp8lStoreGpu.SubSampleSize(width, minBits);
+        uint tilesPerCol = (uint)Vp8lStoreGpu.SubSampleSize(height, minBits);
+        uint maxSubsamplingIndex = (uint)l.MaxSub;
+        int maxTileSize = 1 << (int)maxSubsamplingIndex;
+        int lo = maxBits < 4 ? maxBits : 4;
+        uint updateUpToIndex = (uint)((lo > minBits ? lo : minBits) - minBits);
+        uint tileX = (uint)pw[STileX], tileY = (uint)pw[STileY];
+        uint localTileX = (uint)pw[SLocalX], localTileY = (uint)pw[SLocalY];
+        uint maxTileX = (uint)pw[SMaxTileX], maxTileY = (uint)pw[SMaxTileY];
+        for (int tt = 0; tt < maxTiles; tt++)
+        {
+            bool more = tileY < tilesPerCol;
+            if (!more) break;
+            if (t < kNumPredModes)
+                ComputeResidualsForTileMode(argb, pw, l, (int)tileX, (int)tileY, (int)updateUpToIndex, maxQuantization, exact != 0,
+                    usedSubtractGreen != 0, t, l.MScratch + t * l.MStride);
+            Group.Barrier();
+            uint s = 0;
+            while (true)
+            {
+                uint superTileX = tileX >> (int)s;
+                uint superTileY = tileY >> (int)s;
+                int superTilesPerRow = Vp8lStoreGpu.SubSampleSize(width, minBits + (int)s);
+                // GetBestPredictorForTile(s): the (mode, plane) costs
+                int acc = l.Acc + (int)s * HistoSize;
+                for (int task = t; task < kNumPredModes * 4; task += g)
+                {
+                    int mode = task >> 2, plane = task & 3;
+                    int histo = l.AllArgb + ((int)s * kNumPredModes + mode) * HistoSize + plane * 256;
+                    const ulong kExpValue = 94;
+                    costs[task] = PredictionCostBias(pw, histo, 1, kExpValue) +
+                                  (long)Vp8lEntropyGpu.CombinedShannonEntropy(tables, pw, histo, acc + plane * 256);
+                }
+                Group.Barrier();
+                if (t == 0)
+                {
+                    int modes = pw[SModesAt + (int)s];
+                    int ix = (int)superTileY * superTilesPerRow + (int)superTileX;
+                    int leftMode = (superTileX > 0) ? (int)(((uint)pw[modes + ix - 1] >> 8) & 0xff) : 0xff;
+                    int aboveMode = (superTileY > 0) ? (int)(((uint)pw[modes + ix - superTilesPerRow] >> 8) & 0xff) : 0xff;
+                    long bestDiff = long.MaxValue;
+                    int bestMode = 0;
+                    for (int mode = 0; mode < kNumPredModes; ++mode)
+                    {
+                        long curDiff = costs[4 * mode] + costs[4 * mode + 1] + costs[4 * mode + 2] + costs[4 * mode + 3];
+                        if (mode == leftMode) curDiff -= kSpatialPredictorBias;
+                        if (mode == aboveMode) curDiff -= kSpatialPredictorBias;
+                        if (curDiff < bestDiff)
+                        {
+                            bestDiff = curDiff;
+                            bestMode = mode;
+                        }
+                    }
+                    pw[modes + ix] = (int)(ArgbBlack | ((uint)bestMode << 8));
+                    ++pw[l.PredHistos + (int)s * kNumPredModes + bestMode];
+                    costs[kNumPredModes * 4] = bestMode;
+                }
+                Group.Barrier();
+                int best = (int)costs[kNumPredModes * 4];
+                int bestHisto = l.AllArgb + ((int)s * kNumPredModes + best) * HistoSize;
+                for (int i = t; i < HistoSize; i += g) pw[acc + i] += pw[bestHisto + i];
+                if (s == maxSubsamplingIndex) break;
+                // update the histograms of the next level if they were not done by ComputeResidualsForTile
+                ++s;
+                if (s > updateUpToIndex && s <= maxSubsamplingIndex)
+                {
+                    int src = l.AllArgb + (int)(s - 1) * kNumPredModes * HistoSize;
+                    int dst = l.AllArgb + (int)s * kNumPredModes * HistoSize;
+                    for (int i = t; i < HistoSize * kNumPredModes; i += g) pw[dst + i] += pw[src + i];
+                }
+                Group.Barrier();
+                // check whether the super-tile is complete
+                bool doneX = (tileX == (tilesPerRow - 1)) | ((localTileX + 1) % (1u << (int)s) == 0);
+                bool doneY = (tileY == (tilesPerCol - 1)) | ((localTileY + 1) % (1u << (int)s) == 0);
+                if (!(doneX & doneY))
+                {
+                    --s;
+                    break;
+                }
+            }
+            Group.Barrier();
+            // reset all the histograms used by this tile and the ones that are complete
+            int clear = HistoSize * kNumPredModes * (int)(s + 1);
+            for (int i = t; i < clear; i += g) pw[l.AllArgb + i] = 0;
+            Group.Barrier();
+            // go to the next tile: the zigzag (the same on every thread)
+            if (s == maxSubsamplingIndex)
+            {
+                if (tileX == (tilesPerRow - 1))
+                {
+                    maxTileX = 0;
+                    ++maxTileY;
+                }
+                else
+                {
+                    ++maxTileX;
+                }
+                localTileX = 0;
+                localTileY = 0;
+            }
+            else
+            {
+                uint coordX = localTileX >> (int)s;
+                uint coordY = localTileY >> (int)s;
+                if (tileX == (tilesPerRow - 1) && coordX % 2 == 0)
+                {
+                    ++coordY;
+                }
+                else
+                {
+                    if (coordX % 2 == 0)
+                    {
+                        ++coordX;
+                    }
+                    else
+                    {
+                        ++coordY;
+                        --coordX;
+                    }
+                }
+                localTileX = coordX << (int)s;
+                localTileY = coordY << (int)s;
+            }
+            tileX = maxTileX * (uint)maxTileSize + localTileX;
+            tileY = maxTileY * (uint)maxTileSize + localTileY;
+        }
+        if (t == 0)
+        {
+            pw[STileX] = (int)tileX; pw[STileY] = (int)tileY;
+            pw[SLocalX] = (int)localTileX; pw[SLocalY] = (int)localTileY;
+            pw[SMaxTileX] = (int)maxTileX; pw[SMaxTileY] = (int)maxTileY;
+            if (tileY >= tilesPerCol) pw[SSearchDone] = 1;
         }
     }
 

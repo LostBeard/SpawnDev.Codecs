@@ -498,7 +498,7 @@ public static class Vp8lGpuCheck
     /// <summary>The UCRT exception table (Images/WebP/Lossless/Data/ucrt_fastslog2_exceptions.txt, "s v delta" lines).</summary>
     private static List<(uint V, long Delta)> LoadCrtExceptions()
     {
-        string? dir = AppContext.BaseDirectory;
+        string? dir = FindRepoRoot();
         while (dir != null && !File.Exists(Path.Combine(dir, "SpawnDev.Codecs", "Images", "WebP", "Lossless", "Data", "ucrt_fastslog2_exceptions.txt")))
             dir = Path.GetDirectoryName(dir);
         if (dir == null) throw new FileNotFoundException("ucrt_fastslog2_exceptions.txt");
@@ -773,9 +773,14 @@ public static class Vp8lGpuCheck
 
     private static string FindRepoRoot()
     {
-        string? dir = AppContext.BaseDirectory;
-        while (dir != null && !Directory.Exists(Path.Combine(dir, "SpawnDev.Codecs.Demo.Shared"))) dir = Path.GetDirectoryName(dir);
-        return dir ?? throw new DirectoryNotFoundException("repo root");
+        // from the exe's folder, else from the working folder (an exe built elsewhere, e.g. with -o)
+        foreach (string? start in new[] { AppContext.BaseDirectory, Environment.CurrentDirectory })
+        {
+            string? dir = start;
+            while (dir != null && !Directory.Exists(Path.Combine(dir, "SpawnDev.Codecs.Demo.Shared"))) dir = Path.GetDirectoryName(dir);
+            if (dir != null) return dir;
+        }
+        throw new DirectoryNotFoundException("repo root");
     }
     /// <summary>BackwardReferencesLz77Box: the box hash chain and its LZ77 refs, against the reference's.</summary>
     private static int Box(Accelerator acc)
@@ -1113,7 +1118,8 @@ public static class Vp8lGpuCheck
         var tables = Vp8lEntropyGpu.BuildTables(Vp8lDsp.kLog2Table, Vp8lDsp.kSLog2Table, LoadCrtExceptions());
         using var dTables = acc.Allocate1D(tables);
         var startK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int>(Vp8lPredictorGpu.SearchStartKernel);
-        var searchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int>(Vp8lPredictorGpu.SearchKernel);
+        var searchK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
+        using var dCosts = acc.Allocate1D<long>(64);
         var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, int, int, int, int, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
         var lowK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.LowEffortModesKernel);
         var bitsK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
@@ -1166,7 +1172,7 @@ public static class Vp8lGpuCheck
                                     startK(1, dPw.View, w, h, minB, maxB);
                                     int tiles = Vp8lStoreGpu.SubSampleSize(w, minB) * Vp8lStoreGpu.SubSampleSize(h, minB);
                                     for (int k = 0; k <= tiles / 13 + 1; k++)
-                                        searchK(1, dTables.View, dArgb.View, dPw.View, w, h, minB, maxB, maxQ, exact ? 1 : 0, sg ? 1 : 0, 13);
+                                        searchK(new KernelConfig(1, 64), dTables.View, dArgb.View, dPw.View, dCosts.View, w, h, minB, maxB, maxQ, exact ? 1 : 0, sg ? 1 : 0, 13);
                                     chooseK(1, dTables.View, dPw.View, w, h, minB, maxB, dImg.View);
                                 }
                                 copyStartK(1, dPw.View, w, h, minB, maxB);
