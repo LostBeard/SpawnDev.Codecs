@@ -639,6 +639,66 @@ public static class Vp8lClusterGpu
         return costDiff;
     }
 
+    /// <summary>
+    /// HistogramAdd(h1, hout, hout)'s counts over the whole group (one element a thread): a population used in h1 is added
+    /// to (or copied into) hout's. The flags are left for HistogramAddFlags (the element phase reads hout's old ones).
+    /// </summary>
+    private static void HistogramAddCountsParallel(ArrayView<int> w, int h1, int hout, int t, int g)
+    {
+        for (int task = t; task < Vp8lEntropyGpu.MaxLiteral + 3 * 256 + Vp8lEntropyGpu.NumDistanceCodes; task += g)
+        {
+            int k = task < Vp8lEntropyGpu.MaxLiteral ? 0 : task < Vp8lEntropyGpu.MaxLiteral + 256 ? 1
+                  : task < Vp8lEntropyGpu.MaxLiteral + 512 ? 2 : task < Vp8lEntropyGpu.MaxLiteral + 768 ? 3 : 4;
+            int e = k == 0 ? task : task - Vp8lEntropyGpu.MaxLiteral - (k - 1) * 256;
+            Vp8lEntropyGpu.PopulationOf(w, h1, k, out int p1, out int length);
+            Vp8lEntropyGpu.PopulationOf(w, hout, k, out int po, out _);
+            if ((e >= length) | !IsUsed(w, h1, k)) continue;
+            if (IsUsed(w, hout, k)) w[po + e] += w[p1 + e];
+            else w[po + e] = w[p1 + e];
+        }
+    }
+
+    /// <summary>HistogramAdd(h1, hout, hout)'s trivial symbols and used flags (one thread, after the counts).</summary>
+    private static void HistogramAddFlags(ArrayView<int> w, int h1, int hout)
+    {
+        for (int i = 0; i < 5; ++i)
+        {
+            int t1 = Trivial(w, h1, i), t2 = Trivial(w, hout, i);
+            w[hout + Vp8lEntropyGpu.HTrivial + i] = t1 == t2 ? t1 : NonTrivial;
+            w[hout + Vp8lEntropyGpu.HIsUsed + i] = (IsUsed(w, h1, i) || IsUsed(w, hout, i)) ? 1 : 0;
+        }
+    }
+
+    /// <summary>
+    /// HistoQueueUpdatePair with threshold 0 on precomputed costs (the entry of cand whose indices are the pair's): the
+    /// combined entropy's early exit at the threshold equals comparing the full sum (the parts are not negative).
+    /// </summary>
+    private static bool UpdatePairPrecomputed(ArrayView<int> w, ArrayView<int> cand, int entries, int imagePtr, int pair)
+    {
+        int a = w[pair + PIdx1], b = w[pair + PIdx2];
+        int c = CandHeader;
+        for (int j = 0; j < entries; j++)
+        {
+            int cj = CandHeader + j * CandInts;
+            if ((cand[cj + CIdx1] == a) & (cand[cj + CIdx2] == b)) c = cj;
+        }
+        int h1 = w[imagePtr + a], h2 = w[imagePtr + b];
+        long sumCost = (long)(BitCost(w, h1) + BitCost(w, h2));
+        long costThreshold = SaturateAdd((ulong)sumCost, 0);
+        ulong combo = 0;
+        for (int k = 0; k < 5; ++k)
+        {
+            long v = GetL(cand, c + CCosts + 2 * k);
+            SetL(w, pair + PCosts + 2 * k, v);
+            combo += (ulong)v;
+        }
+        SetL(w, pair + PCostCombo, (long)combo);
+        bool ok = (costThreshold > 0) & (combo < (ulong)costThreshold);
+        if (!ok) return false;
+        SetL(w, pair + PCostDiff, (long)combo - sumCost);
+        return true;
+    }
+
     /// <summary>The group kernels' combined entropies of candidates [0, n) (the whole group; 5 tasks a candidate).</summary>
     private static void CandidateCosts(ArrayView<long> tables, ArrayView<int> w, ArrayView<int> cand, int imagePtr, int n, int t, int g)
     {
@@ -731,20 +791,53 @@ public static class Vp8lClusterGpu
                     }
                 }
                 if (consumed > 0) w[SSeed] = cand[CandHeader + (consumed - 1) * CandInts + CSeed];
-                if (w[SQSize] != 0)
+                // the merge (if any): the two best histograms of the queue's head
+                bool merge = w[SQSize] != 0;
+                cand[2] = merge ? w[PairAt(queue, 0) + PIdx1] : -1;
+                cand[3] = merge ? w[PairAt(queue, 0) + PIdx2] : -1;
+            }
+            Group.Barrier();
+            int b1 = cand[2], b2 = cand[3];
+            if (b1 >= 0)
+            {
+                // HistogramAdd(hb2, hb1, hb1): the counts over the group
+                HistogramAddCountsParallel(w, w[imagePtr + b2], w[imagePtr + b1], t, g);
+                Group.Barrier();
+                if (t == 0)
                 {
-                    // merge the two best histograms
-                    int bestIdx1 = w[PairAt(queue, 0) + PIdx1];
-                    int bestIdx2 = w[PairAt(queue, 0) + PIdx2];
-                    int hb1 = w[imagePtr + bestIdx1], hb2 = w[imagePtr + bestIdx2];
-                    HistogramAdd(w, hb2, hb1, hb1);
+                    int hb1 = w[imagePtr + b1], hb2 = w[imagePtr + b2];
+                    HistogramAddFlags(w, hb2, hb1);
                     UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, hb1);
-                    RemoveHistogram(w, imagePtr, bestIdx2);
+                    RemoveHistogram(w, imagePtr, b2);
+                    // the pairs the queue update re-evaluates (one best index: after FixPair(b2 -> b1)), for the group
+                    int e = 0;
+                    for (int j = 0; j < w[SQSize]; j++)
+                    {
+                        int p = PairAt(queue, j);
+                        int i1 = w[p + PIdx1], i2 = w[p + PIdx2];
+                        bool isIdx1Best = (i1 == b1) | (i1 == b2);
+                        bool isIdx2Best = (i2 == b1) | (i2 == b2);
+                        if (isIdx1Best == isIdx2Best) continue;
+                        if (i1 == b2) i1 = b1;
+                        if (i2 == b2) i2 = b1;
+                        int c = CandHeader + e * CandInts;
+                        cand[c + CIdx1] = i1 < i2 ? i1 : i2;
+                        cand[c + CIdx2] = i1 < i2 ? i2 : i1;
+                        e++;
+                    }
+                    cand[0] = e;
+                }
+                Group.Barrier();
+                CandidateCosts(tables, w, cand, imagePtr, cand[0], t, g);
+                Group.Barrier();
+                if (t == 0)
+                {
+                    int entries = cand[0];
                     for (int j = 0; j < w[SQSize];)
                     {
                         int p = PairAt(queue, j);
-                        bool isIdx1Best = w[p + PIdx1] == bestIdx1 || w[p + PIdx1] == bestIdx2;
-                        bool isIdx2Best = w[p + PIdx2] == bestIdx1 || w[p + PIdx2] == bestIdx2;
+                        bool isIdx1Best = w[p + PIdx1] == b1 || w[p + PIdx1] == b2;
+                        bool isIdx2Best = w[p + PIdx2] == b1 || w[p + PIdx2] == b2;
                         if (isIdx1Best && isIdx2Best)
                         {
                             PopPair(w, queue, j);
@@ -752,21 +845,21 @@ public static class Vp8lClusterGpu
                         }
                         if (isIdx1Best || isIdx2Best)
                         {
-                            FixPair(w, p, bestIdx2, bestIdx1);
-                            if (!UpdatePair(tables, w, imagePtr, p, 0))
+                            FixPair(w, p, b2, b1);
+                            if (!UpdatePairPrecomputed(w, cand, entries, imagePtr, p))
                             {
                                 PopPair(w, queue, j);
                                 continue;
                             }
                         }
-                        FixPair(w, p, w[SImageSize], bestIdx2);
+                        FixPair(w, p, w[SImageSize], b2);
                         UpdateHead(w, queue, j);
                         ++j;
                     }
                     w[STries] = 0;
                 }
-                w[SIter] = w[SIter] + 1;
             }
+            if (t == 0) w[SIter] = w[SIter] + 1;
             Group.Barrier();
         }
     }
@@ -808,13 +901,25 @@ public static class Vp8lClusterGpu
             if (t == 0)
             {
                 for (int j = 0; j < nc; ++j) PushPrecomputed(w, cand, CandHeader + j * CandInts, imagePtr, queue, 0);
+                bool merge = w[SQSize] > 0;
+                cand[2] = merge ? w[PairAt(queue, 0) + PIdx1] : -1;
+                cand[3] = merge ? w[PairAt(queue, 0) + PIdx2] : -1;
+            }
+            Group.Barrier();
+            if (cand[2] >= 0)
+            {
+                HistogramAddCountsParallel(w, w[imagePtr + cand[3]], w[imagePtr + cand[2]], t, g);
+                Group.Barrier();
+            }
+            if (t == 0)
+            {
                 int next = 0;
-                if (w[SQSize] > 0)
+                if (cand[2] >= 0)
                 {
-                    int idx1 = w[PairAt(queue, 0) + PIdx1];
-                    int idx2 = w[PairAt(queue, 0) + PIdx2];
+                    int idx1 = cand[2];
+                    int idx2 = cand[3];
                     int h1 = w[imagePtr + idx1], h2 = w[imagePtr + idx2];
-                    HistogramAdd(w, h2, h1, h1);
+                    HistogramAddFlags(w, h2, h1);
                     UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, h1);
                     // remove merged histogram
                     RemoveHistogram(w, imagePtr, idx2);

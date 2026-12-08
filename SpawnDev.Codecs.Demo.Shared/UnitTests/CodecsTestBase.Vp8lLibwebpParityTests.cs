@@ -1,0 +1,126 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// The libwebp-exact VP8L encoder (Vp8lEncoderGpu: libwebp 1.6.0's VP8LEncodeStream / EncodeAlpha on the accelerator)
+// against libwebp's own files: lossless stills (TestData/WebPLosslessLibwebp, cwebp -lossless with every method, exact,
+// near_lossless and -z preset) and ALPH payloads (TestData/WebPAlphLibwebp at the default alpha options,
+// TestData/WebPAlphOptionsLibwebp with every alpha_quality / alpha_filtering / alpha_compression class). The whole
+// encode runs on the device (EncodeStillAsync / EncodeAlphAsync read back only the length). Each lane runs a
+// deterministic sample of the lossless and option sets (every 8th / 6th fixture) and the whole base ALPH set; the
+// DemoConsole gates (vp8l-gpu-check encode-fixtures / encode-alph) run every fixture.
+
+using System.IO.Compression;
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.Codecs.Images.WebP.Lossless;
+using SpawnDev.ILGPU;
+using SpawnDev.UnitTesting;
+
+namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
+
+public abstract partial class CodecsTestBase
+{
+    private const string Vp8lLosslessPrefix = "SpawnDev.Codecs.Demo.Shared.TestData.WebPLosslessLibwebp.";
+    private const string Vp8lAlphPrefix = "SpawnDev.Codecs.Demo.Shared.TestData.WebPAlphLibwebp.";
+    private const string Vp8lAlphOptionsPrefix = "SpawnDev.Codecs.Demo.Shared.TestData.WebPAlphOptionsLibwebp.";
+
+    /// <summary>The VP8L encoder's kernels: serial streams (bit writers, LZ77 walks) and atomics (histograms).</summary>
+    private static readonly AcceleratorRequirements Vp8lEncoderKernels = new() { RequiresScatterStores = true, RequiresAtomics = true };
+
+    private static byte[] Vp8lGunzip(byte[] gz)
+    {
+        using var ms = new MemoryStream(gz);
+        using var g = new GZipStream(ms, CompressionMode.Decompress);
+        using var o = new MemoryStream();
+        g.CopyTo(o);
+        return o.ToArray();
+    }
+
+    private static string? Vp8lFirstDifference(byte[] got, byte[] expected)
+    {
+        int n = Math.Min(got.Length, expected.Length);
+        for (int i = 0; i < n; i++)
+            if (got[i] != expected[i]) return $"first difference at byte {i} (ours 0x{got[i]:x2}, libwebp 0x{expected[i]:x2}; {got.Length} vs {expected.Length} bytes)";
+        return got.Length != expected.Length ? $"{got.Length} bytes vs libwebp's {expected.Length}" : null;
+    }
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public async Task Vp8lEncoderGpu_LosslessStills_MatchLibwebp()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, Vp8lEncoderKernels);
+        try
+        {
+            using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
+            var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(Vp8lLosslessPrefix + "manifest.tsv"))
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var sources = new Dictionary<string, byte[]>();
+            var failures = new List<string>();
+            int tested = 0;
+            for (int row = 0; row < manifest.Length; row += 8)
+            {
+                var f = manifest[row].TrimEnd('\r').Split('\t');
+                string name = f[0], source = f[1];
+                int width = int.Parse(f[2]), height = int.Parse(f[3]);
+                float quality = float.Parse(f[4], System.Globalization.CultureInfo.InvariantCulture);
+                int method = int.Parse(f[5]);
+                bool exact = f[6] == "1";
+                int nearLossless = int.Parse(f[7]);
+                if (!sources.TryGetValue(source, out var rgba))
+                    sources[source] = rgba = Vp8lGunzip(ReadEmbedded(Vp8lLosslessPrefix + source + ".rgba.gz"));
+                byte[] expected = ReadEmbedded(Vp8lLosslessPrefix + name + ".webp");
+                using var dRgba = acc.Allocate1D(rgba.AsSpan(0, 4 * width * height).ToArray());
+                using var dOut = acc.Allocate1D<byte>(8 * width * height + 4096);
+                int len = await enc.EncodeStillAsync(dRgba.View, width, height, quality, method, nearLossless, exact, dOut.View);
+                var all = await dOut.CopyToHostAsync();
+                string? diff = Vp8lFirstDifference(all.AsSpan(0, len).ToArray(), expected);
+                if (diff != null) failures.Add($"{name}: {diff}");
+                tested++;
+            }
+            if (failures.Count > 0)
+                throw new Exception($"{failures.Count} of {tested} lossless stills differ from libwebp 1.6.0: " + string.Join("; ", failures));
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} lossless stills byte-identical with libwebp 1.6.0");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public async Task Vp8lEncoderGpu_AlphPayloads_MatchLibwebp()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, Vp8lEncoderKernels);
+        try
+        {
+            using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
+            var failures = new List<string>();
+            int tested = 0;
+            var planes = new Dictionary<string, byte[]>();
+            foreach (var (prefix, options, step) in new[] { (Vp8lAlphPrefix, false, 1), (Vp8lAlphOptionsPrefix, true, 6) })
+            {
+                var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(prefix + "manifest.tsv"))
+                    .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                for (int row = 0; row < manifest.Length; row += step)
+                {
+                    var f = manifest[row].TrimEnd('\r').Split('\t');
+                    string name = f[0];
+                    int width = int.Parse(f[1]), height = int.Parse(f[2]), method = int.Parse(f[3]);
+                    int alphaQ = options ? int.Parse(f[4]) : 100, alphaFilter = options ? int.Parse(f[5]) : 1, alphaMethod = options ? int.Parse(f[6]) : 1;
+                    string key = prefix + name;
+                    if (!planes.TryGetValue(key, out var plane)) planes[key] = plane = Vp8lGunzip(ReadEmbedded(prefix + name + ".alpha8.gz"));
+                    string payloadName = options ? $"{name}_m{method}_q{alphaQ}_f{alphaFilter}_c{alphaMethod}" : $"{name}_m{method}";
+                    byte[] expected = ReadEmbedded(prefix + payloadName + ".alph");
+                    using var dPlane = acc.Allocate1D(plane.AsSpan(0, width * height).ToArray());
+                    using var dOut = acc.Allocate1D<byte>(width * height + 64);
+                    int len = await enc.EncodeAlphAsync(dPlane.View, width, height, method, alphaQ, alphaFilter, alphaMethod, dOut.View);
+                    var all = await dOut.CopyToHostAsync();
+                    string? diff = Vp8lFirstDifference(all.AsSpan(0, len).ToArray(), expected);
+                    if (diff != null) failures.Add($"{payloadName}: {diff}");
+                    tested++;
+                }
+            }
+            if (failures.Count > 0)
+                throw new Exception($"{failures.Count} of {tested} ALPH payloads differ from libwebp 1.6.0: " + string.Join("; ", failures));
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} ALPH payloads byte-identical with libwebp 1.6.0");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+}
