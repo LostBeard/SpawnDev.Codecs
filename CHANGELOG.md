@@ -2,6 +2,29 @@
 
 ## 1.1.7 (unreleased)
 
+### WebP lossless: libwebp 1.6.0's own encoder, byte-identical, as an option (2026-12-08)
+- `WebPEncodeOptions.Method` (0..6) / `NearLossless` route the lossless encode to a port of libwebp 1.6.0's VP8L encoder
+  on the accelerator (`Vp8lEncoderGpu`, internal): the file equals `cwebp -lossless -q Quality -m Method [-exact]
+  [-near_lossless N]` byte for byte (1,039 of 1,039 fixtures: every method, quality class incl. fractional thresholds,
+  exact, near_lossless and -z preset); with ICC / EXIF / XMP the VP8X file carries the identical VP8L chunk. Explicit-frame
+  and WebPAnimEncoder animations honour the options. `WebPAlphaEncodeOptions.Method` / `AlphaQuality` do the same for ALPH
+  payloads (libwebp's EncodeAlpha: alpha_filtering, alpha_compression, alpha_quality; 1,016 of 1,016).
+- `WebPEncodeOptions.Quality` is a float (libwebp's type; this library's own coder uses its integer part). Assignments
+  compile as before; code reading it into an int needs a cast.
+- Defaults unchanged (this library's lossless coder; lossy alpha exact-75): the libwebp-exact path is slower today (RTX
+  4070, 512x512: m0 0.28 s, m4 3.0 s, m6 4.3 s vs 66 ms) and becomes the default only when it is not.
+- The whole encode runs on the device, the length the one value read back. Its entropy needs libwebp's
+  `(uint64)(C * v * log(v) + .5)` above 65535 exactly: computed in integer arithmetic (a correctly rounded ln in 128-bit
+  fixed point, then binary64 rounding emulated), identical to the double formula for every v in [65536, 2^29); so its
+  kernels need no f64 and compile in seconds on WebGPU (the IEEE f64 emulation took D3D's compiler minutes a kernel).
+- In a browser the async entry points record the encode's launches and replay them paced (an encode is thousands of
+  short launches; one command buffer of them ran Dawn's D3D12 descriptor heaps out).
+- Requires SpawnDev.ILGPU 5.4.67 (WGSL: a loop's mid-body exit on a memory value in a loop with barriers takes its
+  condition through workgroupUniformLoad; Tint refused the encoder's group kernels before).
+- Tests: `Vp8lEncoderGpu_LosslessStills_MatchLibwebp`, `Vp8lEncoderGpu_AlphPayloads_MatchLibwebp`,
+  `WebPLosslessEncoderGpu_MethodOption_MatchesLibwebp`, `WebPLosslessEncoderGpu_AlphaMethodOption_MatchesLibwebp`; the
+  DemoConsole gates `vp8l-gpu-check encode-fixtures | encode-alph [options] | api | intlog`, the bench `vp8l-bench`.
+
 ### Lossy WebP in the browser: a warm frame 17% faster (2026-12-08, report from Lore: 0.5-0.9 s a frame on an RTX 2060)
 - Measured first (`WebPLossyEncoderGpu_WarmFrame_LaunchCost`, RTX 4070, 512x352 method 4): a warm frame is 1,362 small
   dispatches; in Chrome it is GPU-bound (host loop 34 ms, GPU drain 127 ms) with a per-dispatch GPU floor of ~3 us, and
