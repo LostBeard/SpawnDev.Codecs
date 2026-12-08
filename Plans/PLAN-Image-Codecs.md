@@ -271,6 +271,11 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         one workgroup (the tile walk stays serial; inside a tile the 14 modes' residual histograms and their costs are
         independent, computed in parallel between barriers; the first-minimum pick and the accumulation serial), then
         clustering's hot loops, measured on CUDA after each.
+      - CUDA after the group kernels (362bdf9): lossless 1039 of 1039 and ALPH 105 of 105 byte-identical on CUDA (the
+        whole lossless gate now passes on a GPU). ALPH gate stage time ~197 s -> ~20 s (predictor search 169.6 -> 5.2 s,
+        clustering 19.7 -> 5.6 s). Stills profile: cross color 61% (107 s over 398 calls, still one thread: each tile's
+        candidate costs are serial in libwebp, but one cost's transformed histogram and 256-bin entropy are not), then
+        clustering 25%. Next: cross color on one workgroup.
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
