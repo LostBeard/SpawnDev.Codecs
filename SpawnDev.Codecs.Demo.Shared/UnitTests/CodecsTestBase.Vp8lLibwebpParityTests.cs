@@ -57,6 +57,8 @@ public abstract partial class CodecsTestBase
         RequireFeatures(acc, Vp8lEncoderKernels);
         try
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            double firstMs = -1;
             using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
             var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(Vp8lLosslessPrefix + "manifest.tsv"))
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries);
@@ -82,10 +84,11 @@ public abstract partial class CodecsTestBase
                 string? diff = Vp8lFirstDifference(all.AsSpan(0, len).ToArray(), expected);
                 if (diff != null) failures.Add($"{name}: {diff}");
                 tested++;
+                if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
             }
             if (failures.Count > 0)
                 throw new Exception($"{failures.Count} of {tested} lossless stills differ from libwebp 1.6.0: " + string.Join("; ", failures));
-            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} lossless stills byte-identical with libwebp 1.6.0");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} lossless stills byte-identical with libwebp 1.6.0 (first item incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -115,6 +118,8 @@ public abstract partial class CodecsTestBase
         RequireFeatures(acc, Vp8lEncoderKernels);
         try
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            double firstMs = -1;
             using var enc = new WebPLosslessEncoderGpu(acc);
             var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(Vp8lLosslessPrefix + "manifest.tsv"))
                 .Split('\n', StringSplitOptions.RemoveEmptyEntries);
@@ -163,10 +168,11 @@ public abstract partial class CodecsTestBase
                     if (!ext.AsSpan(chunks[2].Offset, chunks[2].Length).SequenceEqual(exif)) failures.Add($"{name} +EXIF: EXIF payload differs");
                 }
                 tested++;
+                if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
             }
             if (failures.Count > 0)
                 throw new Exception($"{failures.Count} failures over {tested} fixtures: " + string.Join("; ", failures));
-            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} files (and their EXIF-extended forms) byte-identical with cwebp's through WebPEncodeOptions.Method");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} files (and their EXIF-extended forms) byte-identical with cwebp's through WebPEncodeOptions.Method (first item incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -182,6 +188,8 @@ public abstract partial class CodecsTestBase
         RequireFeatures(acc, Vp8lEncoderKernels);
         try
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            double firstMs = -1;
             using var enc = new WebPLosslessEncoderGpu(acc);
             var failures = new List<string>();
             int tested = 0;
@@ -212,11 +220,12 @@ public abstract partial class CodecsTestBase
                     string? diff = Vp8lFirstDifference(all.AsSpan(0, len).ToArray(), expected);
                     if (diff != null) failures.Add($"{payloadName}: {diff}");
                     tested++;
+                if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
                 }
             }
             if (failures.Count > 0)
                 throw new Exception($"{failures.Count} of {tested} ALPH payloads differ from libwebp 1.6.0: " + string.Join("; ", failures));
-            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} ALPH payloads byte-identical with libwebp 1.6.0 through WebPAlphaEncodeOptions.Method");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} ALPH payloads byte-identical with libwebp 1.6.0 through WebPAlphaEncodeOptions.Method (first item incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -228,6 +237,8 @@ public abstract partial class CodecsTestBase
         RequireFeatures(acc, Vp8lEncoderKernels);
         try
         {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            double firstMs = -1;
             using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
             var failures = new List<string>();
             int tested = 0;
@@ -253,11 +264,12 @@ public abstract partial class CodecsTestBase
                     string? diff = Vp8lFirstDifference(all.AsSpan(0, len).ToArray(), expected);
                     if (diff != null) failures.Add($"{payloadName}: {diff}");
                     tested++;
+                if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
                 }
             }
             if (failures.Count > 0)
                 throw new Exception($"{failures.Count} of {tested} ALPH payloads differ from libwebp 1.6.0: " + string.Join("; ", failures));
-            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} ALPH payloads byte-identical with libwebp 1.6.0");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} ALPH payloads byte-identical with libwebp 1.6.0 (first item incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
