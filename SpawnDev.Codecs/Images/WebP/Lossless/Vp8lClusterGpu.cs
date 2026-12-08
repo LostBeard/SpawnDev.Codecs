@@ -731,9 +731,13 @@ internal static class Vp8lClusterGpu
         bool phaseDone = w[SPhaseDone] != 0;
         Group.Barrier();
         if (phaseDone) return;
-        for (int it = 0; it <= maxIters; it++)
+        // one CandidateCosts call site (in WGSL every call site is a copy of the callee): a pass costs either the outer
+        // iteration's random draws or, after a merge, the queue pairs the update re-evaluates (reeval: uniform)
+        int it = 0;
+        bool reeval = false;
+        while (true)
         {
-            if (t == 0)
+            if ((t == 0) & !reeval)
             {
                 int minClusterSize = w[SMin];
                 int iter = w[SIter], tries = w[STries];
@@ -779,64 +783,75 @@ internal static class Vp8lClusterGpu
             // every candidate's 5 combined entropies
             CandidateCosts(tables, w, cand, imagePtr, nc, t, g);
             Group.Barrier();
-            if (t == 0)
+            if (!reeval)
             {
-                long bestCost = (w[SQSize] == 0) ? 0 : GetL(w, PairAt(queue, 0) + PCostDiff);
-                int consumed = 0;
-                for (int j = 0; j < nc; ++j)
+                if (t == 0)
                 {
-                    consumed = j + 1;
-                    int c = CandHeader + j * CandInts;
-                    long currCost = PushPrecomputed(w, cand, c, imagePtr, queue, bestCost);
-                    if (currCost < 0)
+                    long bestCost = (w[SQSize] == 0) ? 0 : GetL(w, PairAt(queue, 0) + PCostDiff);
+                    int consumed = 0;
+                    for (int j = 0; j < nc; ++j)
                     {
-                        bestCost = currCost;
-                        if (w[SQSize] == w[SQMax]) break;
+                        consumed = j + 1;
+                        int c = CandHeader + j * CandInts;
+                        long currCost = PushPrecomputed(w, cand, c, imagePtr, queue, bestCost);
+                        if (currCost < 0)
+                        {
+                            bestCost = currCost;
+                            if (w[SQSize] == w[SQMax]) break;
+                        }
                     }
+                    if (consumed > 0) w[SSeed] = cand[CandHeader + (consumed - 1) * CandInts + CSeed];
+                    // the merge (if any): the two best histograms of the queue's head
+                    bool merge = w[SQSize] != 0;
+                    cand[2] = merge ? w[PairAt(queue, 0) + PIdx1] : -1;
+                    cand[3] = merge ? w[PairAt(queue, 0) + PIdx2] : -1;
                 }
-                if (consumed > 0) w[SSeed] = cand[CandHeader + (consumed - 1) * CandInts + CSeed];
-                // the merge (if any): the two best histograms of the queue's head
-                bool merge = w[SQSize] != 0;
-                cand[2] = merge ? w[PairAt(queue, 0) + PIdx1] : -1;
-                cand[3] = merge ? w[PairAt(queue, 0) + PIdx2] : -1;
+                Group.Barrier();
+                int b1 = cand[2], b2 = cand[3];
+                if (b1 >= 0)
+                {
+                    // HistogramAdd(hb2, hb1, hb1): the counts over the group
+                    HistogramAddCountsParallel(w, w[imagePtr + b2], w[imagePtr + b1], t, g);
+                    Group.Barrier();
+                    if (t == 0)
+                    {
+                        int hb1 = w[imagePtr + b1], hb2 = w[imagePtr + b2];
+                        HistogramAddFlags(w, hb2, hb1);
+                        UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, hb1);
+                        RemoveHistogram(w, imagePtr, b2);
+                        // the pairs the queue update re-evaluates (one best index: after FixPair(b2 -> b1)), costed next pass
+                        int e = 0;
+                        for (int j = 0; j < w[SQSize]; j++)
+                        {
+                            int p = PairAt(queue, j);
+                            int i1 = w[p + PIdx1], i2 = w[p + PIdx2];
+                            bool isIdx1Best = (i1 == b1) | (i1 == b2);
+                            bool isIdx2Best = (i2 == b1) | (i2 == b2);
+                            if (isIdx1Best == isIdx2Best) continue;
+                            if (i1 == b2) i1 = b1;
+                            if (i2 == b2) i2 = b1;
+                            int c = CandHeader + e * CandInts;
+                            cand[c + CIdx1] = i1 < i2 ? i1 : i2;
+                            cand[c + CIdx2] = i1 < i2 ? i2 : i1;
+                            e++;
+                        }
+                        cand[0] = e;
+                        cand[1] = 0;
+                    }
+                    reeval = true;
+                }
+                else
+                {
+                    if (t == 0) w[SIter] = w[SIter] + 1;
+                    it++;
+                }
             }
-            Group.Barrier();
-            int b1 = cand[2], b2 = cand[3];
-            if (b1 >= 0)
+            else
             {
-                // HistogramAdd(hb2, hb1, hb1): the counts over the group
-                HistogramAddCountsParallel(w, w[imagePtr + b2], w[imagePtr + b1], t, g);
-                Group.Barrier();
+                // the queue update on the re-evaluated pairs' costs
+                int b1 = cand[2], b2 = cand[3];
                 if (t == 0)
                 {
-                    int hb1 = w[imagePtr + b1], hb2 = w[imagePtr + b2];
-                    HistogramAddFlags(w, hb2, hb1);
-                    UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, hb1);
-                    RemoveHistogram(w, imagePtr, b2);
-                    // the pairs the queue update re-evaluates (one best index: after FixPair(b2 -> b1)), for the group
-                    int e = 0;
-                    for (int j = 0; j < w[SQSize]; j++)
-                    {
-                        int p = PairAt(queue, j);
-                        int i1 = w[p + PIdx1], i2 = w[p + PIdx2];
-                        bool isIdx1Best = (i1 == b1) | (i1 == b2);
-                        bool isIdx2Best = (i2 == b1) | (i2 == b2);
-                        if (isIdx1Best == isIdx2Best) continue;
-                        if (i1 == b2) i1 = b1;
-                        if (i2 == b2) i2 = b1;
-                        int c = CandHeader + e * CandInts;
-                        cand[c + CIdx1] = i1 < i2 ? i1 : i2;
-                        cand[c + CIdx2] = i1 < i2 ? i2 : i1;
-                        e++;
-                    }
-                    cand[0] = e;
-                }
-                Group.Barrier();
-                CandidateCosts(tables, w, cand, imagePtr, cand[0], t, g);
-                Group.Barrier();
-                if (t == 0)
-                {
-                    int entries = cand[0];
                     for (int j = 0; j < w[SQSize];)
                     {
                         int p = PairAt(queue, j);
@@ -850,7 +865,7 @@ internal static class Vp8lClusterGpu
                         if (isIdx1Best || isIdx2Best)
                         {
                             FixPair(w, p, b2, b1);
-                            if (!UpdatePairPrecomputed(w, cand, entries, imagePtr, p))
+                            if (!UpdatePairPrecomputed(w, cand, nc, imagePtr, p))
                             {
                                 PopPair(w, queue, j);
                                 continue;
@@ -861,9 +876,11 @@ internal static class Vp8lClusterGpu
                         ++j;
                     }
                     w[STries] = 0;
+                    w[SIter] = w[SIter] + 1;
                 }
+                reeval = false;
+                it++;
             }
-            if (t == 0) w[SIter] = w[SIter] + 1;
             Group.Barrier();
         }
     }
