@@ -5,8 +5,10 @@
 // near_lossless and -z preset) and ALPH payloads (TestData/WebPAlphLibwebp at the default alpha options,
 // TestData/WebPAlphOptionsLibwebp with every alpha_quality / alpha_filtering / alpha_compression class). The whole
 // encode runs on the device (EncodeStillAsync / EncodeAlphAsync read back only the length). Each lane runs a
-// deterministic sample of the lossless and option sets (every 8th / 6th fixture) and the whole base ALPH set; the
-// DemoConsole gates (vp8l-gpu-check encode-fixtures / encode-alph) run every fixture.
+// deterministic sample (every 8th lossless still, every 6th option payload, the whole base ALPH set on a GPU); the
+// CPU-family accelerators (CPU, Velocity, Wasm: group barriers emulated, the encoder's group kernels run slowly) take a
+// sparser sample spread over the same sets (Vp8lSampleStep). The DemoConsole gates (vp8l-gpu-check encode-fixtures /
+// encode-alph) run every fixture.
 
 using System.IO.Compression;
 using ILGPU;
@@ -26,6 +28,10 @@ public abstract partial class CodecsTestBase
 
     /// <summary>The VP8L encoder's kernels: serial streams (bit writers, LZ77 walks) and atomics (histograms).</summary>
     private static readonly AcceleratorRequirements Vp8lEncoderKernels = new() { RequiresScatterStores = true, RequiresAtomics = true };
+
+    /// <summary>The sampling step over a fixture set: as given on a GPU, 16x sparser on the CPU-family accelerators.</summary>
+    private static int Vp8lSampleStep(Accelerator acc, int gpuStep) =>
+        acc.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity or AcceleratorType.Wasm ? 16 * gpuStep : gpuStep;
 
     private static byte[] Vp8lGunzip(byte[] gz)
     {
@@ -57,7 +63,7 @@ public abstract partial class CodecsTestBase
             var sources = new Dictionary<string, byte[]>();
             var failures = new List<string>();
             int tested = 0;
-            for (int row = 0; row < manifest.Length; row += 8)
+            for (int row = 0; row < manifest.Length; row += Vp8lSampleStep(acc, 8))
             {
                 var f = manifest[row].TrimEnd('\r').Split('\t');
                 string name = f[0], source = f[1];
@@ -116,7 +122,7 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             int tested = 0;
             byte[] exif = { (byte)'I', (byte)'I', 42, 0, 8, 0, 0, 0, 0, 0, 0 };
-            for (int row = 5; row < manifest.Length; row += 32)
+            for (int row = 5; row < manifest.Length; row += Vp8lSampleStep(acc, 32))
             {
                 var f = manifest[row].TrimEnd('\r').Split('\t');
                 string name = f[0], source = f[1];
@@ -183,7 +189,7 @@ public abstract partial class CodecsTestBase
             {
                 var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(prefix + "manifest.tsv"))
                     .Split('\n', StringSplitOptions.RemoveEmptyEntries);
-                for (int row = start; row < manifest.Length; row += step)
+                for (int row = start; row < manifest.Length; row += Vp8lSampleStep(acc, step))
                 {
                     var f = manifest[row].TrimEnd('\r').Split('\t');
                     string name = f[0];
@@ -226,11 +232,11 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             int tested = 0;
             var planes = new Dictionary<string, byte[]>();
-            foreach (var (prefix, options, step) in new[] { (Vp8lAlphPrefix, false, 1), (Vp8lAlphOptionsPrefix, true, 6) })
+            foreach (var (prefix, options, gpuStep) in new[] { (Vp8lAlphPrefix, false, 1), (Vp8lAlphOptionsPrefix, true, 6) })
             {
                 var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(prefix + "manifest.tsv"))
                     .Split('\n', StringSplitOptions.RemoveEmptyEntries);
-                for (int row = 0; row < manifest.Length; row += step)
+                for (int row = 0; row < manifest.Length; row += Vp8lSampleStep(acc, gpuStep))
                 {
                     var f = manifest[row].TrimEnd('\r').Split('\t');
                     string name = f[0];
