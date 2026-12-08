@@ -258,16 +258,26 @@ internal static class Vp8lIntLog
         rl = (w2c << 1) | (w1b >> 63);
     }
 
-    /// <summary>(hi, lo) /= d (d below 2^32), by 32-bit limbs.</summary>
+    /// <summary>
+    /// (hi, lo) /= d for d below 2^16, by 16-bit limbs: every step is a 32-bit division (rem &lt; d, so rem &lt;&lt; 16 | limb
+    /// &lt; 2^32), native on every backend (a 64-bit division is an emulated loop on WebGPU / WebGL).
+    /// </summary>
     private static void DivSmall(ref ulong hi, ref ulong lo, uint d)
     {
-        ulong rem = 0;
-        ulong q3 = ((rem << 32) | (hi >> 32)) / d; rem = ((rem << 32) | (hi >> 32)) % d;
-        ulong q2 = ((rem << 32) | (hi & 0xFFFFFFFFUL)) / d; rem = ((rem << 32) | (hi & 0xFFFFFFFFUL)) % d;
-        ulong q1 = ((rem << 32) | (lo >> 32)) / d; rem = ((rem << 32) | (lo >> 32)) % d;
-        ulong q0 = ((rem << 32) | (lo & 0xFFFFFFFFUL)) / d;
-        hi = (q3 << 32) | q2;
-        lo = (q1 << 32) | q0;
+        uint rem = 0;
+        ulong qh = 0, ql = 0;
+        for (int k = 7; k >= 0; k--)
+        {
+            ulong word = k >= 4 ? hi : lo;
+            uint limb = (uint)(word >> (16 * (k & 3))) & 0xFFFFu;
+            uint cur = (rem << 16) | limb;
+            uint q = cur / d;
+            rem = cur - q * d;
+            if (k >= 4) qh |= (ulong)q << (16 * (k & 3));
+            else ql |= (ulong)q << (16 * (k & 3));
+        }
+        hi = qh;
+        lo = ql;
     }
 
     /// <summary>(hi, lo) *= k (the product below 2^128).</summary>

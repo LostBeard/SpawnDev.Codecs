@@ -206,8 +206,9 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     public static async Task<Vp8lEncoderGpu> CreateAsync(Accelerator acc, long[]? tables = null)
     {
         var enc = new Vp8lEncoderGpu(acc, tables ?? Vp8lTables.EntropyTables);
+        // one batch: the ILGPU compiler cache is released after it (KernelLoadBatch: the browser's .NET heap)
         using (SpawnDev.ILGPU.F64EmulationScope.Use(SpawnDev.ILGPU.F64EmulationMode.Ieee))
-            await enc.LoadKernelsAsync();
+            await KernelLoadBatch.RunAsync(acc, enc.LoadKernelsAsync);
         return enc;
     }
 
