@@ -409,6 +409,12 @@ internal static class Vp8lTraceGpu
             int offset = (int)((uint)ol >> Vp8lBackwardRefsGpu.MaxLengthBits);
             int len = ol & MaxLength;
             AddSingleLiteral(argb, ib, lb, i, cacheBits, prevCost);
+            // the cost-manager calls of this position, in libwebp's order, through ONE call site each (in WGSL every
+            // call site is a copy of the callee): steps 0, 1 UpdateCostAtIndex(j - 1), (j); 2 PushInterval; 3
+            // UpdateCostAtIndex(i, true). firstStep 2 = no extended interval; push = whether step 2 pushes.
+            int firstStep = 2;
+            bool push = false, pushFromJ = false;
+            int pushAt = i, pushLen = len, jUpd = 0;
             // if we are dealing with a non-literal
             if (len >= 2)
             {
@@ -417,7 +423,7 @@ internal static class Vp8lTraceGpu
                     int code = Vp8lBackwardRefsGpu.DistanceToPlaneCode(xsize, offset);
                     offsetCost = DistanceCost(ib, code);
                     firstOffsetIsConstant = 1;
-                    PushInterval(ib, lb, pixCount, prevCost + offsetCost, i, len);
+                    push = true;   // PushInterval(prevCost + offsetCost, i, len)
                 }
                 else
                 {
@@ -446,14 +452,26 @@ internal static class Vp8lTraceGpu
                                 break;
                             }
                         }
-                        UpdateCostAtIndex(ib, lb, pixCount, j - 1, false);
-                        UpdateCostAtIndex(ib, lb, pixCount, j, false);
-                        PushInterval(ib, lb, pixCount, lb[LCosts + j - 1] + offsetCost, j, lenJ);
+                        // UpdateCostAtIndex(j - 1), (j), then PushInterval(costs[j - 1] + offsetCost, j, lenJ)
+                        firstStep = 0;
+                        jUpd = j;
+                        push = true;
+                        pushFromJ = true;
+                        pushAt = j;
+                        pushLen = lenJ;
                         reach = j + lenJ - 1;
                     }
                 }
             }
-            UpdateCostAtIndex(ib, lb, pixCount, i, true);
+            for (int step = firstStep; step < 4; step++)
+            {
+                if (step == 2)
+                {
+                    if (push)
+                        PushInterval(ib, lb, pixCount, (pushFromJ ? lb[LCosts + jUpd - 1] : prevCost) + offsetCost, pushAt, pushLen);
+                }
+                else UpdateCostAtIndex(ib, lb, pixCount, step == 3 ? i : jUpd - 1 + step, step == 3);
+            }
             offsetPrev = offset;
             lenPrev = len;
         }
