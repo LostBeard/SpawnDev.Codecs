@@ -59,6 +59,11 @@ if (args.Length > 0 && args[0] == "webp-anim-bench")
 if (args.Length > 0 && args[0] == "vp9-psnr")
     return await Vp9PsnrCompare.Run(args);
 
+// `alph-ref-check [fixture dir|-] [name filter|-] [method]`: the CPU reference port of libwebp's ALPH encoder against
+// libwebp 1.6.0's own payloads (TestData/WebPAlphLibwebp): identical / first differing byte per fixture.
+if (args.Length > 0 && args[0] == "alph-ref-check")
+    return AlphRefCheck.Run(args);
+
 // `dump-ptx|dump-glsl <Namespace.Type> <MethodName> <out>`: one kernel's PTX (for ptxas -v) or WebGL GLSL (+ its
 // transform-feedback output count).
 if (args.Length > 0 && (args[0] == "dump-ptx" || args[0] == "dump-glsl" || args[0] == "dump-wgsl"))
