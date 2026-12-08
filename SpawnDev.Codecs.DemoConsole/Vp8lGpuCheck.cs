@@ -1145,7 +1145,7 @@ public static class Vp8lGpuCheck
         var lowK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.LowEffortModesKernel);
         var bitsK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
         var copyStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.CopyStartKernel);
-        var copyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lPredictorGpu.CopyKernel);
+        var copyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lPredictorGpu.CopyKernel);
         var parK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
         var pics = RefsPictures().Where(p => p.W * p.H >= 16 && p.W * p.H <= 50000).ToList();
         // transparent variants: alpha 0 regions with RGB noise under them (the non-exact cleanup), soft alpha
@@ -1213,7 +1213,7 @@ public static class Vp8lGpuCheck
                                 {
                                     copyStartK(1, dPw.View, dJob.View);
                                     for (int k = 0; k <= h / 5 + 1; k++)
-                                        copyK(1, dArgb.View, dPw.View, dImg.View, dJob.View, lowEffort ? 1 : 0, exact ? 1 : 0, 5);
+                                        copyK(1, dArgb.View, dPw.View, dImg.View, dJob.View, exact ? 1 : 0, 5);
                                 }
                                 bitsK(1, dPw.View, dBits.View);
                                 acc.Synchronize();

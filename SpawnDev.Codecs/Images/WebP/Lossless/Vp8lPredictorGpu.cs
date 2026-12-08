@@ -847,10 +847,11 @@ internal static class Vp8lPredictorGpu
 
     /// <summary>
     /// CopyImageWithPrediction over rows [pw[SCopyY], + maxRows) (one thread): argb's rows become their residuals with the
-    /// chosen modes (image at bits = pw[SBestBits]), or mode 11 everywhere at low effort.
+    /// chosen modes (image at bits = pw[SBestBits]). Not for low effort: its residuals never rewrite a source pixel, so
+    /// ResidualsParallelKernel computes them.
     /// </summary>
     public static void CopyKernel(Index1D _, ArrayView<int> argb, ArrayView<int> pw, ArrayView<int> image, ArrayView<int> job,
-        int lowEffort, int exact, int maxRows)
+        int exact, int maxRows)
     {
         int width = job[Vp8lJob.W], height = job[Vp8lJob.H];
         int maxQuantization = job[Vp8lJob.MaxQuant], usedSubtractGreen = job[Vp8lJob.Flags] & Vp8lJob.FlagSubGreen;
@@ -867,30 +868,23 @@ internal static class Vp8lPredictorGpu
             currentRow = tmp32;
             int copy = width + ((y + 1 < height) ? 1 : 0);
             for (int k = 0; k < copy; k++) pw[currentRow + k] = argb[y * width + k];
-            if (lowEffort != 0)
+            if (maxQuantization > 1)
             {
-                PredictBatch(PredLowEffort, 0, y, width, pw, currentRow, upperRow, argb, y * width);
+                // compute max_diffs for the lower row now, because that needs the contents of argb for the current
+                // row, which we will overwrite with residuals before proceeding with the next row
+                int tmp8 = currentMaxDiffs;
+                currentMaxDiffs = lowerMaxDiffs;
+                lowerMaxDiffs = tmp8;
+                if (y + 2 < height) MaxDiffsForRow(width, width, argb, (y + 1) * width, pw, lowerMaxDiffs, usedSubtractGreen != 0);
             }
-            else
+            for (int x = 0; x < width;)
             {
-                if (maxQuantization > 1)
-                {
-                    // compute max_diffs for the lower row now, because that needs the contents of argb for the current
-                    // row, which we will overwrite with residuals before proceeding with the next row
-                    int tmp8 = currentMaxDiffs;
-                    currentMaxDiffs = lowerMaxDiffs;
-                    lowerMaxDiffs = tmp8;
-                    if (y + 2 < height) MaxDiffsForRow(width, width, argb, (y + 1) * width, pw, lowerMaxDiffs, usedSubtractGreen != 0);
-                }
-                for (int x = 0; x < width;)
-                {
-                    int mode = (int)(((uint)image[(y >> bits) * tilesPerRow + (x >> bits)] >> 8) & 0xff);
-                    int xEnd = x + (1 << bits);
-                    if (xEnd > width) xEnd = width;
-                    GetResidual(width, height, pw, upperRow, currentRow, currentMaxDiffs, mode, x, xEnd, y, maxQuantization,
-                                exact != 0, usedSubtractGreen != 0, argb, y * width + x);
-                    x = xEnd;
-                }
+                int mode = (int)(((uint)image[(y >> bits) * tilesPerRow + (x >> bits)] >> 8) & 0xff);
+                int xEnd = x + (1 << bits);
+                if (xEnd > width) xEnd = width;
+                GetResidual(width, height, pw, upperRow, currentRow, currentMaxDiffs, mode, x, xEnd, y, maxQuantization,
+                            exact != 0, usedSubtractGreen != 0, argb, y * width + x);
+                x = xEnd;
             }
         }
         pw[SCopyY] = y;

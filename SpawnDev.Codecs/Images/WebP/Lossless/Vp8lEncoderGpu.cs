@@ -149,7 +149,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _prLow;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _prBits;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _prCopyStart;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _prCopy;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _prCopy;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _prResiduals;
     private Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _crossColor;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, ArrayView<int>, int> _nearLossless;
@@ -283,7 +283,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _prBits = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
         _prCopyStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.CopyStartKernel);
         _prResiduals = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
-        _prCopy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lPredictorGpu.CopyKernel);
+        _prCopy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lPredictorGpu.CopyKernel);
         _crossColor = await _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
         _nearLossless = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, ArrayView<int>, int>(Vp8lNearLosslessGpu.PassKernel);
         _widen = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
@@ -1248,14 +1248,14 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                         {
                             _prCopyStart(1, pw.View, predJob.View);
                             for (int k = 0; k <= height / 5 + 1; k++)
-                                _prCopy(1, argb.View, pw.View, image.View, predJob.View, lowEffort ? 1 : 0, exact ? 1 : 0, 5);
+                                _prCopy(1, argb.View, pw.View, image.View, predJob.View, exact ? 1 : 0, 5);
                         }
                     }
                     else
                     {
                         _prCopyStart(1, pw.View, predJob.View);
                         for (int k = 0; k <= height / 5 + 1; k++)
-                            _prCopy(1, argb.View, pw.View, image.View, predJob.View, lowEffort ? 1 : 0, exact ? 1 : 0, 5);
+                            _prCopy(1, argb.View, pw.View, image.View, predJob.View, exact ? 1 : 0, 5);
                     }
                     var bitsOut = Alloc(1);
                     _prBits(1, pw.View, bitsOut.View);
