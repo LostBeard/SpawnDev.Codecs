@@ -297,6 +297,22 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         Predictor CopyKernel 133k (why so big for a copy: look). Browser compile time is the cost to measure.
         Explicit-frame animations honour Method / NearLossless (9855e29). Cross color + clustering launch 256 threads
         (af1683c; VP8L_GROUP=64 to A/B on CUDA).
+      - CUDA SLOT 2026-12-08 13:23 (RTX 4070, this build): fixtures 1039/1039, ALPH 105/105, ALPH options pass, api 13/13,
+        the 4 new unit tests pass on CPU / CUDA / OpenCL / Velocity (PMT). BENCH (warm, best of 3): apple 512x512 still
+        m0 281 ms, m4 4.3 s, m6 7.0 s vs the current coder 66 ms (285,522 B; m4 276,628 B); LTX 512x352 m0 166 ms, m4 2.5 s,
+        m6 4.3 s vs 97 ms (111,948 B; m4 104,186 B). ALPH blocks8: m0 126 ms, m4 0.7 s, m6 26.8 s (!) vs 87 ms. Group 64 vs
+        256: stills ~4% faster at 64, ALPH 10-25% faster at 256 (kept 256). Profile (all runs): predictor search 30%,
+        cross color 14%, trace backwards 12%, clustering 12%, cache size + local cache 14%. DEFAULTS STAY the current coder
+        (libwebp-exact = opt-in via Method) until the speed gap closes.
+      - BROWSER (WebGPU) findings: (1) every VP8L group kernel exited its loop mid-body on storage values: Tint refused
+        them; fixed in SpawnDev.ILGPU 5.4.67-local.1 (Data) + barriers at loop level in clustering (8e51640): all 109
+        kernels pass Tint. (2) COMPILE TIME: the IEEE f64 emulation (F64EmulationMode.Ieee, for Vp8lCrLog's correctly
+        rounded log in FastLog2 / FastSLog2 above 65535) makes D3D's FXC take minutes per kernel under Dawn/Node
+        (CombineEntropyBin 905 s, Analyze.Choose 399 s; Dekker 7 s); Chrome did the whole encoder in ~200 s (DXC?), still
+        far over the browser lane's flat 30 s test cap. NEXT: an f64-free slow path (the double expression's exact
+        rounding emulated in integers: CR ln(v) in fixed point, then libwebp's fl(fl(K v) L) + .5 as positive-normal soft
+        double ops) so the entropy kernels need no f64 at all; lazy kernel loads per stage; a browser-sized test sample.
+        Offline checker: scratchpad wgslcheck.mjs (node + @kmamal/gpu; MODULE_ONLY=1 = Tint only).
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
