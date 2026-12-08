@@ -1508,6 +1508,39 @@ public static class Vp8lGpuCheck
             Console.WriteLine($"  {f[0]}: file {(same ? "identical" : $"DIFFERS ({file.Length} vs {expected.Length})")}, +EXIF {(extOk ? "ok" : "WRONG")}");
             total += 2;
             ok += (same ? 1 : 0) + (extOk ? 1 : 0);
+            if (f[0] == "photoa_80x60_q75_m4_nl60")
+            {
+                // explicit frames: two ANMF frames of this image, each frame's VP8L chunk = cwebp's
+                var ao = new SpawnDev.Codecs.Images.WebP.WebPAnimationEncodeOptions { Quality = o.Quality, Method = o.Method, Exact = o.Exact, NearLossless = o.NearLossless };
+                var infos = new[]
+                {
+                    new SpawnDev.Codecs.Images.ImageFrameInfo(0, 0, 0, w, h, 40, SpawnDev.Codecs.Images.FrameDispose.None, SpawnDev.Codecs.Images.FrameBlend.Source),
+                    new SpawnDev.Codecs.Images.ImageFrameInfo(1, 0, 0, w, h, 40, SpawnDev.Codecs.Images.FrameDispose.None, SpawnDev.Codecs.Images.FrameBlend.Over),
+                };
+                using var dFrame = acc.Allocate1D(rgba.AsSpan(0, 4 * w * h).ToArray());
+                using var dAnim = acc.Allocate1D<byte>(WebPLosslessEncoderGpu.GetMaxAnimationEncodedSize(infos, ao));
+                int alen = enc.EncodeAnimationAsync(new[] { dFrame.View, dFrame.View }, infos, w, h, dAnim.View, ao).GetAwaiter().GetResult();
+                var anim = dAnim.GetAsArray1D().AsSpan(0, alen).ToArray();
+                int frameOk = 0, anmf = 0;
+                int want = BitConverter.ToInt32(expected, 16);
+                for (int p = 12; p + 8 <= anim.Length;)
+                {
+                    string cc = System.Text.Encoding.ASCII.GetString(anim, p, 4);
+                    int clen = BitConverter.ToInt32(anim, p + 4);
+                    if (cc == "ANMF")
+                    {
+                        anmf++;
+                        int q = p + 8 + 16;   // the frame's image chunk
+                        if (System.Text.Encoding.ASCII.GetString(anim, q, 4) == "VP8L" && BitConverter.ToInt32(anim, q + 4) == want
+                            && anim.AsSpan(q + 8, want).SequenceEqual(expected.AsSpan(20, want))) frameOk++;
+                    }
+                    p += 8 + clen + (clen & 1);
+                }
+                bool animOk = anmf == 2 && frameOk == 2;
+                Console.WriteLine($"  {f[0]} as a 2-frame animation: {(animOk ? "both frames' VP8L identical" : $"WRONG ({anmf} ANMF, {frameOk} identical)")}");
+                total++;
+                ok += animOk ? 1 : 0;
+            }
         }
         foreach (var (sub, opts) in new[] { ("WebPAlphLibwebp", false), ("WebPAlphOptionsLibwebp", true) })
         {

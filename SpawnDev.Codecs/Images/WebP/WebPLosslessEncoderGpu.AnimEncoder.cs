@@ -36,6 +36,7 @@ public sealed partial class WebPLosslessEncoderGpu
         WebPAnimEncoder.ValidateDurations(frameCount, durationsMs);
         ValidateSize(width, height);
         if (!(o.Quality is >= 0 and <= 100)) throw new ArgumentOutOfRangeException(nameof(o), "Quality must be 0..100.");
+        ValidateLibwebpOptions(o);
         if (o.IccProfile != null || o.Exif != null || o.Xmp != null)
             throw new ArgumentException("An animation takes its ICC / EXIF / XMP from WebPAnimEncoderOptions, not the per-frame options.");
     }

@@ -35,6 +35,7 @@ public sealed partial class WebPLosslessEncoderGpu
         if (options != null)
         {
             if (!(options.Quality is >= 0 and <= 100)) throw new ArgumentOutOfRangeException(nameof(options), "Quality must be 0..100.");
+            ValidateLibwebpOptions(options);
             if (options.LoopCount < 0 || options.LoopCount > 65535) throw new ArgumentOutOfRangeException(nameof(options), "LoopCount must be 0..65535.");
         }
         for (int k = 0; k < frames.Count; k++)
@@ -134,9 +135,12 @@ public sealed partial class WebPLosslessEncoderGpu
             hostMeta[WebPEncMeta.FrameY] = f.Y;
             hostMeta[WebPEncMeta.FrameDuration] = f.DurationMs;
             hostMeta[WebPEncMeta.FrameFlags] = (f.Dispose == FrameDispose.Background ? 1 : 0) | (f.Blend == FrameBlend.Source ? 2 : 0);
-            await EncodeStreamAsync(
-                new StreamJob(f.Width, f.Height, (int)options.Quality, a => _kernels.ToArgb(pixels, a, _meta.View, n, exact), Plane: false),
-                hostMeta, output);
+            if (UsesLibwebpExact(options))
+                await LibwebpExactPayloadAsync(pixels, f.Width, f.Height, options, hostMeta, output);
+            else
+                await EncodeStreamAsync(
+                    new StreamJob(f.Width, f.Height, (int)options.Quality, a => _kernels.ToArgb(pixels, a, _meta.View, n, exact), Plane: false),
+                    hostMeta, output);
             _kernels.FinalizeFrame(output, meta);
             await _accelerator.SynchronizeAsync();
             var m = await meta.CopyToHostAsync();
