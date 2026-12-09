@@ -95,6 +95,24 @@ public static class Vp8lBench
             Console.WriteLine($"  ALPH m{m} (libwebp-exact, fast filter): {ms,8:F0} ms, {len} bytes");
         }
         {
+            // the async (recorded, paced) path the public API takes: warm time, replayed operations, per-stage profile
+            var (ms, len) = Best(() =>
+            {
+                int n = enc.EncodeAlphAsync(dPlane.View, pw, ph, 4, 100, 1, 1, dOut.View).GetAwaiter().GetResult();
+                acc.Synchronize();
+                return n;
+            });
+            Console.WriteLine($"  ALPH m4 async (recorded + paced): {ms,8:F0} ms, {len} bytes, {Vp8lEncoderGpu.LastReplayOps} replayed operations");
+            if (Environment.GetEnvironmentVariable("VP8L_REPLAY_PROFILE") == "1")
+            {
+                WebPLosslessEncoderGpu.LibwebpProfileReset();
+                WebPLosslessEncoderGpu.LibwebpProfiling = true;
+                enc.EncodeAlphAsync(dPlane.View, pw, ph, 4, 100, 1, 1, dOut.View).GetAwaiter().GetResult();
+                WebPLosslessEncoderGpu.LibwebpProfiling = false;
+                foreach (var line in WebPLosslessEncoderGpu.LibwebpProfileLines()) Console.WriteLine("    " + line);
+            }
+        }
+        {
             var (ms, len) = Best(() =>
             {
                 int n = cur.EncodeAlphaAsync(dPlane.View, pw, ph, dOut.View, null).GetAwaiter().GetResult();

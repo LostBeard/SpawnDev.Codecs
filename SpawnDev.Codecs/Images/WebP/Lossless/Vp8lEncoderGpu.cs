@@ -60,7 +60,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         acc.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity ? 64 : Vp8lCrossColorGpu.MaxGroup;
 
     private int WideGroup => WideGroupSize(_acc);
-    public static readonly Dictionary<string, (double Ms, int Calls)> Profile = new();
+    public static readonly Dictionary<string, (double Ms, int Calls, int Ops)> Profile = new();
     private readonly System.Diagnostics.Stopwatch _sw = System.Diagnostics.Stopwatch.StartNew();
     private string? _stage;
     private double _stageStart;
@@ -214,7 +214,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         }
         LastReplayOps = ops.Count;
         var pacer = new LaunchPacer(_acc, ReplayFlushEvery, ReplayWaitEvery);
-        int m = 0;
+        int m = 0, startOp = 0;
         double start = 0;
         for (int i = 0; i <= ops.Count; i++)
         {
@@ -222,11 +222,11 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             {
                 await _acc.SynchronizeAsync();
                 double now = _sw.Elapsed.TotalMilliseconds;
-                if (markers[m].Begin) start = now;
+                if (markers[m].Begin) { start = now; startOp = i; }
                 else
                 {
                     var e = Profile.GetValueOrDefault(markers[m].Name);
-                    Profile[markers[m].Name] = (e.Ms + now - start, e.Calls + 1);
+                    Profile[markers[m].Name] = (e.Ms + now - start, e.Calls + 1, e.Ops + i - startOp);
                 }
             }
             if (i == ops.Count) break;
@@ -270,7 +270,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         {
             double ms = _sw.Elapsed.TotalMilliseconds - _stageStart;
             var e = Profile.GetValueOrDefault(name);
-            Profile[name] = (e.Ms + ms, e.Calls + 1);
+            Profile[name] = (e.Ms + ms, e.Calls + 1, e.Ops);
             _stage = null;
         }
     }
@@ -286,7 +286,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         if (Profile.Count == 0) yield break;
         double total = Profile.Values.Sum(v => v.Ms);
         foreach (var kv in Profile.OrderByDescending(k => k.Value.Ms))
-            yield return $"  {kv.Key,-22} {kv.Value.Ms,10:F1} ms {100 * kv.Value.Ms / total,5:F1}%  {kv.Value.Calls,7} calls";
+            yield return $"  {kv.Key,-22} {kv.Value.Ms,10:F1} ms {100 * kv.Value.Ms / total,5:F1}%  {kv.Value.Calls,7} calls{(kv.Value.Ops > 0 ? $" {kv.Value.Ops,7} ops" : "")}";
         if (ClusterStats.Count > 0)
         {
             yield return $"  clustering calls {ClusterStats.Count}: histograms before stochastic avg {ClusterStats.Average(c => c.Before):F0} max {ClusterStats.Max(c => c.Before)}, after avg {ClusterStats.Average(c => c.After):F0}; iterations avg {ClusterStats.Average(c => c.Iters):F0} max {ClusterStats.Max(c => c.Iters)} (outer limit avg {ClusterStats.Average(c => c.Outer):F0})";
