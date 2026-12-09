@@ -916,16 +916,18 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     /// <summary>
     /// The one-thread stages' per-launch budgets (positions, references, histograms) times this (bench:
     /// VP8L_LAUNCH_SCALE): their per-item work is tiny, so launch overhead dominated (RTX 4070, blocks8 ALPH: m4 358 ->
-    /// 216 ms at 4, 181 at 16); 8 keeps a launch to a few ms (the OS watchdog; a browser keeps 32 launches in flight).
-    /// The group kernels (predictor search, cross color, stochastic clustering) and the predictor's row copy scale too
-    /// (2026-12-09: a browser pays per dispatch; on CUDA a search launch of 13 tiles was ~70 us).
+    /// 216 ms at 4, 181 at 16). The group kernels (predictor search, cross color, stochastic clustering), the predictor's
+    /// row copy and the cache walks scale too. A browser pays per operation, so the count matters most there (CUDA, 512x352
+    /// ALPH m4, recorded + paced: 6199 operations at 8, 4285 at 16, 3323 at 32, 2845 at 64; 201 / 187 / 181 / 180 ms, the
+    /// same bytes). 32: a launch averages ~0.15 ms on an RTX 4070, so a flushed batch of ReplayFlushEvery (256) stays far
+    /// below the OS watchdog's 2 s even on a GPU ten times slower.
     /// </summary>
-    public static int LaunchScale { get; set; } = 8;
+    public static int LaunchScale { get; set; } = 32;
 
     private static int S(int n) => n * LaunchScale;
 
-    /// <summary>Pixels a cache walk launch consumes (whole references): ~1 ms of one GPU thread.</summary>
-    private const int CacheLaunchPixels = 8192;
+    /// <summary>Pixels a cache walk launch consumes (whole references): 1024 times <see cref="LaunchScale"/>.</summary>
+    private static int CacheLaunchPixels => 1024 * LaunchScale;
 
     private void LocalCacheDev(Buf argb, Refs r, Buf bits)
     {

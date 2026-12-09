@@ -10,8 +10,9 @@ by SpawnGen in Chrome on an RTX 2060 (25-frame 512x352 lossy m4 save with libweb
   each pipeline's first-use cost (a browser pays that at a pipeline's first dispatch even with its shader compiled: Chrome, RTX 4070,
   a first encode after the loads 6.8 s, after this warm-up 0.2 s). `WebPLosslessEncoderGpu.WarmUpLibwebpAsync(method)` does the
   libwebp part alone. SpawnGen: first save 58-60 s to 19.7 s.
-- **Fewer, larger launches.** The predictor search, cross color, stochastic clustering and the predictor's row copy scale their launch
-  budgets like the one-thread loops (8x); the explicitly grouped kernels' pipelines are built together when the encoder is created.
+- **Fewer, larger launches.** Launch budgets 4x larger (`LaunchScale` 8 to 32), and the predictor search, cross color, stochastic
+  clustering, the predictor's row copy and the cache walks scale with it: a 512x352 m4 ALPH plane replays 3111 operations instead of
+  6199 (CUDA 193 to 181 ms, the same bytes); the explicitly grouped kernels' pipelines are built together when the encoder is created.
 - **Replay pacing 256 / 1024** (was 8 / 32 in 1.1.8): warm m4 save 43.7 s to 18.4 s, m0 15.1 s to 8.2 s.
 - **Diagnostics:** `WebPLosslessEncoderGpu.LibwebpProfiling`, `LibwebpProfileLines()`, `LibwebpProfileReset()` (per-stage timing,
   slower while on) and `LibwebpReplayPacing`.
