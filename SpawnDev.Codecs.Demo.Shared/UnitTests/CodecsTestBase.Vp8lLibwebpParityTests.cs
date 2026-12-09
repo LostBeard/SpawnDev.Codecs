@@ -84,7 +84,9 @@ public abstract partial class CodecsTestBase
             var sources = new Dictionary<string, byte[]>();
             var failures = new List<string>();
             int tested = 0;
-            for (int row = 0; row < manifest.Length; row += Vp8lSampleStep(acc, 8))
+            // a browser: half the smoke sample again (this test pays the encoder's cold kernel compiles, 17-21 s in Chrome)
+            int stillsStep = Vp8lSampleStep(acc, 8) * (Vp8lBrowser(acc) ? 2 : 1);
+            for (int row = 0; row < manifest.Length; row += stillsStep)
             {
                 var f = manifest[row].TrimEnd('\r').Split('\t');
                 string name = f[0], source = f[1];
