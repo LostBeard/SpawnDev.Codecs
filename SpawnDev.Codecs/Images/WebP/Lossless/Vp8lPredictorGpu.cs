@@ -531,7 +531,49 @@ internal static class Vp8lPredictorGpu
         {
             bool more = tileY < tilesPerCol;
             if (!more) break;
-            if (t < kNumPredModes)
+            // ComputeResidualsForTile. Without near-lossless, and exact or no fully transparent pixel in the tile (the
+            // non-exact clean-up rewrites only those), every residual depends on the source alone: the 14 modes x 4 planes
+            // run as 56 tasks, each counting its plane's histograms (no atomics: a task owns them). Every thread scans the
+            // tile itself, so the choice is the same on every thread without a barrier. Otherwise a thread a mode, in order.
+            int tStartX = (int)tileX << minBits, tStartY = (int)tileY << minBits;
+            int tSize = 1 << minBits;
+            int tMaxX = tSize < width - tStartX ? tSize : width - tStartX;
+            int tMaxY = tSize < height - tStartY ? tSize : height - tStartY;
+            bool sourceOnly = maxQuantization == 1;
+            if (sourceOnly & (exact == 0))
+            {
+                for (int ty = 0; ty < tMaxY; ty++)
+                    for (int tx = 0; tx < tMaxX; tx++)
+                        if (((uint)argb[(tStartY + ty) * width + tStartX + tx] & kMaskAlpha) == 0) sourceOnly = false;
+            }
+            if (sourceOnly)
+            {
+                for (int task = t; task < kNumPredModes * 4; task += g)
+                {
+                    int mode = task >> 2, plane = task & 3;
+                    int shift = 24 - 8 * plane;
+                    for (int ty = 0; ty < tMaxY; ty++)
+                    {
+                        int y = tStartY + ty;
+                        for (int tx = 0; tx < tMaxX; tx++)
+                        {
+                            int x = tStartX + tx;
+                            int i = y * width + x;
+                            uint pred;
+                            if (y == 0) pred = x == 0 ? ArgbBlack : (uint)argb[i - 1];
+                            else if (x == 0) pred = (uint)argb[i - width];
+                            else pred = Predict(mode, (uint)argb[i - 1], (uint)argb[i - width - 1], (uint)argb[i - width], (uint)argb[i - width + 1]);
+                            int bin = (int)((SubPixels((uint)argb[i], pred) >> shift) & 0xff);
+                            for (int sl = 0; sl <= (int)updateUpToIndex; ++sl)
+                            {
+                                int h = l.AllArgb + (sl * kNumPredModes + mode) * HistoSize;
+                                ++pw[h + plane * 256 + bin];
+                            }
+                        }
+                    }
+                }
+            }
+            else if (t < kNumPredModes)
                 ComputeResidualsForTileMode(argb, pw, l, (int)tileX, (int)tileY, (int)updateUpToIndex, maxQuantization, exact != 0,
                     usedSubtractGreen != 0, t, l.MScratch + t * l.MStride);
             Group.Barrier();
