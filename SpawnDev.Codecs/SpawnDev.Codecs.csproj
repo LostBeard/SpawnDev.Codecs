@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.7</Version>
-		<PackageReleaseNotes>1.1.7: video files built on the accelerator, clips in parts; lossy WebP methods 0..6 byte-identical with libwebp; lossless WebP with Method byte-identical with libwebp (opt-in); MP3 first use in the browser 3x faster. Full list: CHANGELOG.md.</PackageReleaseNotes>
+		<Version>1.1.8</Version>
+		<PackageReleaseNotes>1.1.8: lossy WebP with libwebp's alpha coding = whole files byte-identical with libwebp; libwebp-exact lossless / ALPH faster (CUDA ALPH m4 ~0.7 -> 0.2 s) and faster first use in browsers. Full list: CHANGELOG.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>

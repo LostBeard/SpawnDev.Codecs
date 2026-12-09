@@ -1,6 +1,22 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.7 (2026-12-09)
+## 1.1.8 (unreleased)
+
+### Lossy WebP with transparency: whole files byte-identical with libwebp (2026-12-09, request from Lore)
+- With libwebp's own alpha coding, `Alpha = new WebPAlphaEncodeOptions { Method = <the lossy method>, Filter =
+  WebPAlphaFilter.Fast }` (libwebp's EncodeAlpha defaults: alpha_filtering 1, alpha_quality 100, alpha_compression 1,
+  effort level = the method), a lossy file with transparency equals libwebp's byte for byte: the VP8 chunk, the ALPH
+  chunk and the container (145 of 145 fixtures; `WebPLossyEncoderGpu_Transparency_FileIdenticalWithLibwebp_LibwebpAlpha`,
+  red-checked). The default alpha coding stays this library's exact-75 trial.
+
+### libwebp-exact VP8L (lossless with Method, ALPH with Method) faster (2026-12-09)
+- The color cache walks launch by pixels, not references (a flat plane paid thousands of near-empty launches), and the
+  one-thread stages run 8x larger launches (`Vp8lEncoderGpu.LaunchScale`): RTX 4070, a 512x352 ALPH plane m4 ~700 ->
+  ~200 ms, m0 ~120 -> ~55 ms; the CUDA gates 117 -> 104 s (lossless), 193 -> 111 s (ALPH options).
+- The predictor search's source-only tiles run as 56 (mode, plane) tasks (512x512 still m4 2.6 -> 2.5 s, m6 3.9 -> 3.7 s).
+- The encoder's kernel loads start together: a browser compiles them side by side (Chrome WebGPU, cold first use 22 ->
+  13 s).
+
 
 Gate: the release sweep (every class, every lane; SpawnDev.ILGPU 5.4.67) and, for the two fixes below, a rerun of the
 affected tests on all six lanes (desktop CUDA / OpenCL / Velocity / CPU, browser WebGPU / Wasm): green.
