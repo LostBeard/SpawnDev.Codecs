@@ -198,6 +198,51 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    /// <summary>
+    /// With libwebp's own alpha coding (WebPAlphaEncodeOptions.Method = the lossy method, Filter = Fast: EncodeAlpha with
+    /// alpha_filtering 1, alpha_quality 100, alpha_compression 1, effort_level = method) the WHOLE lossy file with
+    /// transparency equals libwebp's: the VP8 chunk, the ALPH chunk and the container (SpawnGen's Save Animated WEBP vs
+    /// ComfyUI's files).
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task WebPLossyEncoderGpu_Transparency_FileIdenticalWithLibwebp_LibwebpAlpha()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var enc = new WebPLossyEncoderGpu(acc);
+            var cache = new Dictionary<string, byte[]>();
+            var failures = new List<string>();
+            var all = WebPLossyAlphaCases();
+            // a browser lane: every 8th case (the flat 30 s per test); the desktop lanes run them all
+            bool browser = acc.AcceleratorType is global::ILGPU.Runtime.AcceleratorType.WebGPU or global::ILGPU.Runtime.AcceleratorType.Wasm;
+            var cases = browser ? all.Where((k, i) => i % 8 == 0).ToList() : all;
+            foreach (var c in cases)
+            {
+                if (!cache.TryGetValue(c.Source, out var rgba))
+                    cache[c.Source] = rgba = Gunzip(ReadEmbedded(WebPLossyAlphaPrefix + c.Source + ".rgba.gz"));
+                var options = new WebPLossyEncodeOptions
+                {
+                    Quality = c.Quality, Method = c.Method,
+                    Alpha = new WebPAlphaEncodeOptions { Method = c.Method, Filter = WebPAlphaFilter.Fast },
+                };
+                var ours = await enc.EncodeAsync(rgba, c.Width, c.Height, options);
+                var libwebp = ReadEmbedded(WebPLossyAlphaPrefix + c.Name + ".webp");
+                if (!ours.AsSpan().SequenceEqual(libwebp))
+                {
+                    int i = 0, n = Math.Min(ours.Length, libwebp.Length);
+                    while (i < n && ours[i] == libwebp[i]) i++;
+                    failures.Add($"{c.Name}: {ours.Length} vs libwebp's {libwebp.Length} bytes, first difference at {i}");
+                }
+            }
+            True(cases.Count > 0, "no case sampled");
+            True(failures.Count == 0, $"{failures.Count} of {cases.Count} files differ from libwebp's: " + string.Join("; ", failures.Take(25)));
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {cases.Count} lossy files with transparency byte-identical with libwebp (libwebp's alpha coding)");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task WebPLossyEncoderGpu_Transparency_ArrayViewOverload_WritesOnlyTheFile()
     {
