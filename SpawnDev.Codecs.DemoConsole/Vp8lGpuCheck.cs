@@ -1524,6 +1524,10 @@ public static class Vp8lGpuCheck
     private static int Api(Accelerator acc)
     {
         string root = Path.Combine(FindRepoRoot(), "SpawnDev.Codecs.Demo.Shared", "TestData");
+        // VP8L_REPLAY_PROFILE=1: the public per-stage profile of the libwebp-exact path (WebPLosslessEncoderGpu.LibwebpProfiling)
+        bool profile = Environment.GetEnvironmentVariable("VP8L_REPLAY_PROFILE") == "1";
+        WebPLosslessEncoderGpu.LibwebpProfiling = profile;
+        WebPLosslessEncoderGpu.LibwebpProfileReset();
         using var enc = new WebPLosslessEncoderGpu(acc);
         int ok = 0, total = 0;
         var exif = new byte[] { (byte)'I', (byte)'I', 42, 0, 8, 0, 0, 0, 0, 0, 0 };
@@ -1619,6 +1623,7 @@ public static class Vp8lGpuCheck
             }
         }
         Console.WriteLine($"api: {ok} of {total} identical with libwebp 1.6.0 through the public options");
+        if (profile) foreach (var line in WebPLosslessEncoderGpu.LibwebpProfileLines()) Console.WriteLine(line);
         return ok == total ? 0 : 1;
     }
 

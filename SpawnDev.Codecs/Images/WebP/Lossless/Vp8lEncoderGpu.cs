@@ -185,6 +185,56 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     /// <summary>Operations of the last replay (measurements).</summary>
     internal static int LastReplayOps;
 
+    /// <summary>
+    /// Diagnostics (WebPLosslessEncoderGpu.LibwebpProfiling): the replay of a recorded encode synchronizes with the GPU at
+    /// every top-level stage boundary and adds the stage's time to Profile (GPU-honest per stage, the encode slower).
+    /// </summary>
+    internal static bool ReplayProfiling;
+
+    // the recorded encode's stage boundaries (operation index, stage, begin), when ReplayProfiling
+    private List<(int At, string Name, bool Begin)>? _markers;
+
+    private void BeginRecording()
+    {
+        _recording = new List<Action>();
+        _markers = ReplayProfiling ? new List<(int, string, bool)>() : null;
+    }
+
+    /// <summary>Replays what BeginRecording started recording, paced; profiled per stage when ReplayProfiling.</summary>
+    private async Task ReplayRecordedAsync()
+    {
+        var ops = _recording!;
+        var markers = _markers;
+        _recording = null;
+        _markers = null;
+        if (markers == null)
+        {
+            await ReplayAsync(ops);
+            return;
+        }
+        LastReplayOps = ops.Count;
+        var pacer = new LaunchPacer(_acc, ReplayFlushEvery, ReplayWaitEvery);
+        int m = 0;
+        double start = 0;
+        for (int i = 0; i <= ops.Count; i++)
+        {
+            for (; m < markers.Count && markers[m].At == i; m++)
+            {
+                await _acc.SynchronizeAsync();
+                double now = _sw.Elapsed.TotalMilliseconds;
+                if (markers[m].Begin) start = now;
+                else
+                {
+                    var e = Profile.GetValueOrDefault(markers[m].Name);
+                    Profile[markers[m].Name] = (e.Ms + now - start, e.Calls + 1);
+                }
+            }
+            if (i == ops.Count) break;
+            ops[i]();
+            await pacer.LaunchedAsync();
+        }
+    }
+
     /// <summary>Replays the recorded operations, paced (see ReplayFlushEvery / ReplayWaitEvery).</summary>
     private async Task ReplayAsync(List<Action> ops)
     {
@@ -199,6 +249,18 @@ internal sealed class Vp8lEncoderGpu : IDisposable
 
     private T Stage<T>(string name, Func<T> f)
     {
+        if (_recording != null && ReplayProfiling && _stage == null)
+        {
+            // a recorded encode being profiled: the replay synchronizes at these boundaries (ReplayRecordedAsync)
+            _stage = name;
+            _markers!.Add((_recording.Count, name, true));
+            try { return f(); }
+            finally
+            {
+                _markers.Add((_recording.Count, name, false));
+                _stage = null;
+            }
+        }
         if (!Timing || _stage != null || _recording != null) return f();
         _acc.Synchronize();
         _stage = name;
@@ -1182,16 +1244,15 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         try
         {
-            _recording = new List<Action>();
+            BeginRecording();
             var len = LaunchStill(rgba, width, height, quality, method, nearLossless, exact, output);
-            var ops = _recording;
-            _recording = null;
-            await ReplayAsync(ops);
+            await ReplayRecordedAsync();
             return await ReadAsync(len);
         }
         finally
         {
             _recording = null;
+            _markers = null;
             await FreeArenaAsync();
         }
     }
@@ -1215,16 +1276,15 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         try
         {
-            _recording = new List<Action>();
+            BeginRecording();
             var bw = LaunchStillStream(rgba, width, height, quality, method, nearLossless, exact);
             _payload((int)((output.Length + 3) / 4), bw.Words.View, bw.State.View, output, meta);
-            var ops = _recording;
-            _recording = null;
-            await ReplayAsync(ops);
+            await ReplayRecordedAsync();
         }
         finally
         {
             _recording = null;
+            _markers = null;
             await FreeArenaAsync();
         }
     }
@@ -1291,16 +1351,15 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         try
         {
-            _recording = new List<Action>();
+            BeginRecording();
             var len = LaunchAlph(plane, width, height, effort, alphaQuality, alphaFiltering, alphaCompression, output);
-            var ops = _recording;
-            _recording = null;
-            await ReplayAsync(ops);
+            await ReplayRecordedAsync();
             return await ReadAsync(len);
         }
         finally
         {
             _recording = null;
+            _markers = null;
             await FreeArenaAsync();
         }
     }

@@ -103,6 +103,39 @@ public sealed partial class WebPLosslessEncoderGpu : IDisposable
         return exif;
     }
 
+    /// <summary>
+    /// Diagnostics for the libwebp-exact path (WebPEncodeOptions.Method, WebPAlphaEncodeOptions.Method / AlphaQuality):
+    /// when true, each encode synchronizes with the GPU at every stage boundary (it runs slower) and the stages' times add
+    /// up in <see cref="LibwebpProfileLines"/>. For measuring a browser's per-stage cost; off by default.
+    /// </summary>
+    public static bool LibwebpProfiling
+    {
+        get => Vp8lEncoderGpu.ReplayProfiling;
+        set => Vp8lEncoderGpu.ReplayProfiling = value;
+    }
+
+    /// <summary>The libwebp-exact path's per-stage times since the last reset (slowest first; see <see cref="LibwebpProfiling"/>).</summary>
+    public static IReadOnlyList<string> LibwebpProfileLines() => Vp8lEncoderGpu.ProfileLines().ToList();
+
+    /// <summary>Clears the libwebp-exact path's per-stage times.</summary>
+    public static void LibwebpProfileReset() => Vp8lEncoderGpu.Profile.Clear();
+
+    /// <summary>
+    /// The libwebp-exact path's launch pacing in a browser (and every async encode): a submit to the GPU every FlushEvery
+    /// operations, a wait for it every WaitEvery (default 64 / 256). Larger values mean fewer round trips and more work in
+    /// flight; for measurements.
+    /// </summary>
+    public static (int FlushEvery, int WaitEvery) LibwebpReplayPacing
+    {
+        get => (Vp8lEncoderGpu.ReplayFlushEvery, Vp8lEncoderGpu.ReplayWaitEvery);
+        set
+        {
+            if (value.FlushEvery < 1 || value.WaitEvery < value.FlushEvery) throw new ArgumentOutOfRangeException(nameof(value));
+            Vp8lEncoderGpu.ReplayFlushEvery = value.FlushEvery;
+            Vp8lEncoderGpu.ReplayWaitEvery = value.WaitEvery;
+        }
+    }
+
     /// <summary>The libwebp 1.6.0-exact encoder (WebPEncodeOptions.Method / NearLossless), created on first use.</summary>
     private Vp8lEncoderGpu? _libwebpExact;
 
