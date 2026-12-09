@@ -102,7 +102,7 @@ public static class Vp8lBench
                 acc.Synchronize();
                 return n;
             });
-            Console.WriteLine($"  ALPH m4 async (recorded + paced): {ms,8:F0} ms, {len} bytes, {Vp8lEncoderGpu.LastReplayOps} replayed operations");
+            Console.WriteLine($"  ALPH m4 async (recorded + paced): {ms,8:F0} ms, {len} bytes, {Vp8lEncoderGpu.LastReplayOps} replayed operations, {Vp8lEncoderGpu.LastArenaBuffers} device buffers");
             if (Environment.GetEnvironmentVariable("VP8L_REPLAY_PROFILE") == "1")
             {
                 WebPLosslessEncoderGpu.LibwebpProfileReset();

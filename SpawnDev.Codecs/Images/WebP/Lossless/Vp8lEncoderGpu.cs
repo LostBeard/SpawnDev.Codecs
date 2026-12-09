@@ -679,6 +679,10 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         foreach (var d in _arena) d.Dispose();
         _arena.Clear();
+        foreach (var b in _arenaInts) b.Dispose();
+        _arenaInts.Clear();
+        foreach (var free in _pool.Values) foreach (var e in free) e.Buffer.Dispose();
+        _pool.Clear();
         _tables.Dispose();
         _dummy.Dispose();
     }
@@ -687,10 +691,49 @@ internal sealed class Vp8lEncoderGpu : IDisposable
 
     private Buf Alloc(int n)
     {
-        var b = _acc.Allocate1D<int>(Math.Max(1, n));
+        n = Math.Max(1, n);
+        Buf b;
+        if (_pool.TryGetValue(n, out var free) && free.Count > 0) b = free.Pop().Buffer;
+        else b = _acc.Allocate1D<int>(n);
         Op(() => b.MemSetToZero());
-        _arena.Add(b);
+        _arenaInts.Add(b);
         return b;
+    }
+
+    /// <summary>
+    /// The int buffers of finished encodes, by exact length, for the next encodes (Alloc): a 512x352 ALPH plane allocated
+    /// 776 buffers, each a createBuffer / destroy in a browser. Zeroed when taken, as a new one was; a buffer no encode took
+    /// for <see cref="PoolKeepEncodes"/> encodes is released (sizes change with the picture: animation candidates).
+    /// </summary>
+    private readonly Dictionary<int, Stack<(Buf Buffer, int Encode)>> _pool = new();
+    private readonly List<Buf> _arenaInts = new();
+    private int _encodeCount;
+    private const int PoolKeepEncodes = 8;
+
+    /// <summary>Back to the pool: this encode's int buffers; then the pooled buffers idle for PoolKeepEncodes encodes go.</summary>
+    private void ReturnArenaInts()
+    {
+        _encodeCount++;
+        foreach (var b in _arenaInts)
+        {
+            int n = (int)b.Length;
+            if (!_pool.TryGetValue(n, out var free)) _pool[n] = free = new Stack<(Buf, int)>();
+            free.Push((b, _encodeCount));
+        }
+        _arenaInts.Clear();
+        List<int>? empty = null;
+        foreach (var (n, free) in _pool)
+        {
+            if (free.Count == 0) { (empty ??= new()).Add(n); continue; }
+            var keep = new List<(Buf, int)>(free.Count);
+            foreach (var e in free)   // newest first
+                if (e.Encode > _encodeCount - PoolKeepEncodes) keep.Add(e); else e.Buffer.Dispose();
+            if (keep.Count == free.Count) continue;
+            free.Clear();
+            for (int k = keep.Count - 1; k >= 0; k--) free.Push(keep[k]);   // the newest back on top
+            if (free.Count == 0) (empty ??= new()).Add(n);
+        }
+        if (empty != null) foreach (int n in empty) _pool.Remove(n);
     }
 
     /// <summary>A picture buffer: n pixels and 8 zero ints after (FindMatchLength may look one past the end).</summary>
@@ -699,8 +742,10 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private void FreeArena()
     {
         _acc.Synchronize();
+        LastArenaBuffers = _arena.Count + _arenaInts.Count;
         foreach (var d in _arena) d.Dispose();
         _arena.Clear();
+        ReturnArenaInts();
     }
 
     /// <summary>The first int of a buffer, awaited (no blocking wait: the browser backends).</summary>
@@ -711,12 +756,17 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         return a[0];
     }
 
+    /// <summary>Diagnostics: the device buffers the last encode allocated (FreeArena / FreeArenaAsync).</summary>
+    internal static int LastArenaBuffers;
+
     /// <summary>FreeArena without blocking: the queue drains (awaited) before the buffers go.</summary>
     private async Task FreeArenaAsync()
     {
         await _acc.SynchronizeAsync();
+        LastArenaBuffers = _arena.Count + _arenaInts.Count;
         foreach (var d in _arena) d.Dispose();
         _arena.Clear();
+        ReturnArenaInts();
     }
 
     private int Read(Buf b, int i)

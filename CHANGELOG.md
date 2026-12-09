@@ -1,5 +1,11 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.10 (unreleased)
+
+- **libwebp-exact path: device buffers reused across encodes.** A 512x352 ALPH plane allocated 776 buffers, each a createBuffer /
+  destroy in a browser; they now return to a pool by exact length (zeroed when taken, as before; released after 8 encodes unused).
+  CUDA: ALPH m4 173 to 164 ms, m0 50 to 44 ms; the same bytes.
+
 ## 1.1.9 (2026-12-09)
 
 Browser speed of the libwebp-exact WebP path (`WebPEncodeOptions.Method`, `WebPAlphaEncodeOptions.Method` / `AlphaQuality`), measured
