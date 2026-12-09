@@ -204,12 +204,21 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private void Stage(string name, Action a) => Stage(name, () => { a(); return 0; });
 
     /// <summary>The profile as lines (the slowest stage first), empty when Timing was off.</summary>
+    /// <summary>Timing only: per clustering call, the histograms before / after the stochastic + greedy phase, its iterations and outer limit.</summary>
+    private static readonly List<(int Before, int After, int Iters, int Outer)> ClusterStats = new();
+
     public static IEnumerable<string> ProfileLines()
     {
         if (Profile.Count == 0) yield break;
         double total = Profile.Values.Sum(v => v.Ms);
         foreach (var kv in Profile.OrderByDescending(k => k.Value.Ms))
             yield return $"  {kv.Key,-22} {kv.Value.Ms,10:F1} ms {100 * kv.Value.Ms / total,5:F1}%  {kv.Value.Calls,7} calls";
+        if (ClusterStats.Count > 0)
+        {
+            yield return $"  clustering calls {ClusterStats.Count}: histograms before stochastic avg {ClusterStats.Average(c => c.Before):F0} max {ClusterStats.Max(c => c.Before)}, after avg {ClusterStats.Average(c => c.After):F0}; iterations avg {ClusterStats.Average(c => c.Iters):F0} max {ClusterStats.Max(c => c.Iters)} (outer limit avg {ClusterStats.Average(c => c.Outer):F0})";
+            foreach (var g in ClusterStats.GroupBy(c => c.Before < 32 ? "<32" : c.Before < 64 ? "32-63" : c.Before < 128 ? "64-127" : c.Before < 256 ? "128-255" : ">=256"))
+                yield return $"    before {g.Key,-8} {g.Count(),5} calls, iterations sum {g.Sum(c => c.Iters)}";
+        }
     }
 
     // ------------------------------------------------------------------ kernels
@@ -949,6 +958,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                     _clCombine(1, _tables.View, job.View, dW.View, quality, lowEffort ? 1 : 0, S(50));
                 if (lowEffort) _clImageCost(raw, _tables.View, job.View, dW.View);
             });
+            int sizeBefore = Timing ? dW.View.SubView(Vp8lClusterGpu.StatImageSize, 1).GetAsArray1D()[0] : 0;
             Stage("cluster stoch+greedy", () =>
             {
                 int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
@@ -957,6 +967,11 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(new KernelConfig(1, WideGroup), _tables.View, job.View, dW.View, cand.View, 7);
                 _clGreedy(new KernelConfig(1, WideGroup), _tables.View, job.View, dW.View, cand.View);
             });
+            if (Timing)
+            {
+                var stat = dW.View.SubView(0, 16).GetAsArray1D();
+                ClusterStats.Add((sizeBefore, stat[Vp8lClusterGpu.StatImageSize], stat[Vp8lClusterGpu.StatIter], stat[Vp8lClusterGpu.StatOuterIters]));
+            }
             Stage("cluster remap", () =>
             {
                 _clRemapChoose(raw, _tables.View, job.View, dW.View);

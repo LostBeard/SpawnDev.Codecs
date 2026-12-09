@@ -324,6 +324,11 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         (pair, population) PopulationCost: split its bins over threads with per-part VP8LBitEntropy stats + streak runs,
         merging the parts' boundary runs in order (a streak crossing a part edge joins); trace backwards is libwebp's
         sequential cost-manager DP (no split: fewer launches only); box 10%.
+        MEASURED (VP8L_TIMING cluster stats, CUDA): 85-89% of the stochastic iterations are in calls that start with >= 256
+        histograms (ALPH blocks8 m0..m6: 8,848 of 10,364; stills: 35,392 of 40,064), whose >= 128 candidate pairs x 5
+        populations already fill a 256-thread group: the bin split would help only the tail. Cost ~0.46 ms an iteration
+        (ALPH), far above the arithmetic: NEXT measure where (suspects: FastSLog2's slow integer path on large merged counts
+        of flat planes, thread 0's serial push / queue work, launch shape 7 iterations a launch).
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 

@@ -31,6 +31,8 @@ internal static class Vp8lClusterGpu
         STries = 8, SIter = 9, SOuterIters = 10, SNumTriesNoSuccess = 11, SQSize = 12, SDoGreedy = 13, SPhaseDone = 14,
         SRaw = 15, SMin = 16, SQMax = 17, SRemapI = 18, SEntropyCombine = 19;
     private const int Scalars = 32;
+    /// <summary>The work buffer's scalars the encoder's diagnostics read (Timing only).</summary>
+    internal const int StatImageSize = SImageSize, StatIter = SIter, StatOuterIters = SOuterIters;
     // a queue pair: idx1, idx2, cost_diff (2), cost_combo (2), costs[5] (10)
     public const int PairInts = 16;
     private const int PIdx1 = 0, PIdx2 = 1, PCostDiff = 2, PCostCombo = 4, PCosts = 6;
