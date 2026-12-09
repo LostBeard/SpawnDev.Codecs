@@ -441,15 +441,19 @@ public abstract partial class CodecsTestBase
             };
             using var enc = new WebPLossyEncoderGpu(acc);
             long c0 = Count();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             await enc.WarmUpAsync(options);
+            long warmMs = sw.ElapsedMilliseconds;
             long warm = Count() - c0;
             long c1 = Count();
+            sw.Restart();
             var file = await enc.EncodeAsync(rgba, c.Width, c.Height, options);
+            long encodeMs = sw.ElapsedMilliseconds;
             long encode = Count() - c1;
             True(file.AsSpan().SequenceEqual(ReadEmbedded(WebPLossyAlphaPrefix + c.Name + ".webp")), $"{c.Name}: the file differs from libwebp's");
             True(warm > 0, "the warm-up loaded no kernel");
             True(encode == 0, $"{acc.AcceleratorType}: the encode after WarmUpAsync(options) loaded {encode} kernels (the warm-up loaded {warm})");
-            Console.WriteLine($"[report] {acc.AcceleratorType}: WarmUpAsync(libwebp alpha m4) loaded {warm} kernels; the encode after it 0");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: WarmUpAsync(libwebp alpha m4) loaded {warm} kernels in {warmMs} ms; the encode after it 0 ({c.Width}x{c.Height}, {encodeMs} ms)");
         }
         finally
         {

@@ -372,10 +372,13 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// <see cref="WarmUpAsync()"/>, and when <paramref name="options"/> select libwebp's own alpha coding
-    /// (<see cref="WebPAlphaEncodeOptions.Method"/> or <see cref="WebPAlphaEncodeOptions.AlphaQuality"/> below 100) that path
-    /// too, at its method (<see cref="WebPLosslessEncoderGpu.WarmUpLibwebpAsync"/>): its encoder's kernel loads and the
-    /// first launches a browser compiles. Pass the options the app will encode with.
+    /// Everything a first encode with <paramref name="options"/> would wait for, so it does not: <see cref="WarmUpAsync()"/>'s
+    /// kernel loads; when the options select libwebp's own alpha coding (<see cref="WebPAlphaEncodeOptions.Method"/> or
+    /// <see cref="WebPAlphaEncodeOptions.AlphaQuality"/> below 100) that path's encoder at its method
+    /// (<see cref="WebPLosslessEncoderGpu.WarmUpLibwebpAsync"/>); then one 16x16 encode with transparency and these options,
+    /// whose launches take each pipeline's first-use cost. A browser pays that at a pipeline's first dispatch even when its
+    /// shader is compiled (Chrome, RTX 4070: a 1x1 encode after the loads took 6.8 s, the next 0.2 s). Pass the options the
+    /// app will encode with; call it while the page is idle.
     /// </summary>
     public async Task WarmUpAsync(WebPLossyEncodeOptions options)
     {
@@ -384,6 +387,17 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         var alpha = options.Alpha;
         if (alpha != null && (alpha.Method != null || alpha.AlphaQuality < 100))
             await _alphaEncoder!.WarmUpLibwebpAsync(alpha.Method ?? 4);
+        // a small picture with structure, opaque, translucent and transparent pixels (the alpha plane gets coded)
+        const int w = 16, h = 16;
+        var rgba = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int i = (y * w + x) * 4;
+                rgba[i] = (byte)(x * 16); rgba[i + 1] = (byte)(y * 16); rgba[i + 2] = (byte)((x ^ y) * 16);
+                rgba[i + 3] = (byte)(x < 4 ? 0 : x < 8 ? 128 + y * 4 : 255);
+            }
+        await EncodeAsync(rgba, w, h, options);
     }
 
     private static async Task<Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>> LoadStage(

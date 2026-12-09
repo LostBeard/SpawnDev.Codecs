@@ -418,8 +418,28 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         var enc = new Vp8lEncoderGpu(acc, tables ?? Vp8lTables.EntropyTables);
         // one batch: the ILGPU compiler cache is released after it (KernelLoadBatch: the browser's .NET heap)
         using (SpawnDev.ILGPU.F64EmulationScope.Use(SpawnDev.ILGPU.F64EmulationMode.Ieee))
+        {
             await KernelLoadBatch.RunAsync(acc, enc.LoadKernelsAsync);
+            await enc.PrecompileGroupKernelsAsync();
+        }
         return enc;
+    }
+
+    /// <summary>
+    /// WebGPU: build the explicitly grouped kernels' pipelines (stochastic and greedy clustering, predictor search, cross
+    /// color) for <see cref="WideGroup"/> now, all at once on the browser's compile threads. Otherwise each compiles at its
+    /// first launch, one at a time with the queue waiting (SpawnGen, Chrome on an RTX 2060: ~12 s of a first save). The
+    /// caller's F64 scope must be the loads' (the same compiled kernels). Other backends: nothing to do.
+    /// </summary>
+    private Task PrecompileGroupKernelsAsync()
+    {
+        if (_acc is not SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) return Task.CompletedTask;
+        var group = new Index3D(WideGroup, 1, 1);
+        return Task.WhenAll(
+            web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel), group),
+            web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel), group),
+            web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel), group),
+            web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel), group));
     }
 
     private Vp8lEncoderGpu(Accelerator acc, long[] tables)

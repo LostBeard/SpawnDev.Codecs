@@ -1,5 +1,21 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.9 (unreleased)
+
+Browser speed of the libwebp-exact WebP path (`WebPEncodeOptions.Method`, `WebPAlphaEncodeOptions.Method` / `AlphaQuality`), measured
+by SpawnGen in Chrome on an RTX 2060 (25-frame 512x352 lossy m4 save with libwebp's alpha coding):
+
+- **Warm-ups that reach it.** `WebPLossyEncoderGpu.WarmUpAsync(WebPLossyEncodeOptions)` prepares everything a first encode with those
+  options waits for: the kernel loads, the libwebp-exact encoder when the options select it, and one 16x16 encode whose launches take
+  each pipeline's first-use cost (a browser pays that at a pipeline's first dispatch even with its shader compiled: Chrome, RTX 4070,
+  a first encode after the loads 6.8 s, after this warm-up 0.2 s). `WebPLosslessEncoderGpu.WarmUpLibwebpAsync(method)` does the
+  libwebp part alone. SpawnGen: first save 58-60 s to 19.7 s.
+- **Fewer, larger launches.** The predictor search, cross color, stochastic clustering and the predictor's row copy scale their launch
+  budgets like the one-thread loops (8x); the explicitly grouped kernels' pipelines are built together when the encoder is created.
+- **Replay pacing 256 / 1024** (was 8 / 32 in 1.1.8): warm m4 save 43.7 s to 18.4 s, m0 15.1 s to 8.2 s.
+- **Diagnostics:** `WebPLosslessEncoderGpu.LibwebpProfiling`, `LibwebpProfileLines()`, `LibwebpProfileReset()` (per-stage timing,
+  slower while on) and `LibwebpReplayPacing`.
+
 ## 1.1.8 (2026-12-09)
 
 Gate: the release sweep (every class, every lane; SpawnDev.ILGPU 5.4.67): green (CUDA / OpenCL / Velocity 1279/0, CPU 3455/0, browser 2956/0).
