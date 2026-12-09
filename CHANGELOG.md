@@ -1,6 +1,17 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.7 (unreleased)
+## 1.1.7 (2026-12-09)
+
+Gate: the release sweep (every class, every lane; SpawnDev.ILGPU 5.4.67) and, for the two fixes below, a rerun of the
+affected tests on all six lanes (desktop CUDA / OpenCL / Velocity / CPU, browser WebGPU / Wasm): green.
+
+### Fixes from the release sweep (2026-12-09)
+- Lossy WebP: the warm-up compiles what an encode uses again. Since the methods 0..6 work the Intra16 / Intra4 stages
+  took a SpecializedValue<int> trellis flag, and a specialization compiles at its first launch (after WarmUpAsync);
+  they are plain entry points now (Intra16Stage / Intra16StageTrellis, Intra4 likewise), method 6's pair loaded on its
+  first encode. Same shaders, same bytes (PortedMethods byte-identical incl. methods 5 / 6).
+- VP8L parity tests: the browser lanes take a smoke sample of small pictures (a paced WebGPU encode is ~1 s a still,
+  ~3 s a large ALPH plane: over the flat 30 s per test); every item was byte-identical with libwebp on WebGPU and Wasm.
 
 ### WebP lossless: libwebp 1.6.0's own encoder, byte-identical, as an option (2026-12-08)
 - `WebPEncodeOptions.Method` (0..6) / `NearLossless` route the lossless encode to a port of libwebp 1.6.0's VP8L encoder
