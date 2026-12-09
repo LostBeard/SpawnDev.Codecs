@@ -122,7 +122,7 @@ public sealed partial class WebPLosslessEncoderGpu : IDisposable
 
     /// <summary>
     /// The libwebp-exact path's launch pacing in a browser (and every async encode): a submit to the GPU every FlushEvery
-    /// operations, a wait for it every WaitEvery (default 64 / 256). Larger values mean fewer round trips and more work in
+    /// operations, a wait for it every WaitEvery (default 256 / 1024). Larger values mean fewer round trips and more work in
     /// flight; for measurements.
     /// </summary>
     public static (int FlushEvery, int WaitEvery) LibwebpReplayPacing

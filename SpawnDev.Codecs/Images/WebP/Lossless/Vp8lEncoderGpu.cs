@@ -176,11 +176,11 @@ internal sealed class Vp8lEncoderGpu : IDisposable
 
     /// <summary>
     /// The replay's pacing: a submit every ReplayFlushEvery operations, a wait for the GPU every ReplayWaitEvery. The
-    /// launches are short and bounded (LaunchScale keeps each to a few ms), so the lossy encoder's RD-loop setting:
-    /// 8 / 32 made a browser pay a round trip every 32 of an encode's thousands of operations (SpawnGen, Chrome on an RTX
-    /// 2060: ~1.5 s more a 512x352 m4 ALPH plane than CUDA's ~0.2 s). Settable for measurements.
+    /// launches are short and bounded (LaunchScale keeps each to a few ms). Measured by SpawnGen (Chrome on an RTX 2060, a
+    /// 25-frame 512x352 m4 save with libwebp's alpha, warm): 8 / 32 43.7 s, 64 / 256 23.6, 256 / 1024 20.4, 1024 / 4096
+    /// 19.7, no pacing 22.8; 256 / 1024 keeps most of it with less work in flight. Settable (WebPLosslessEncoderGpu.LibwebpReplayPacing).
     /// </summary>
-    internal static int ReplayFlushEvery = 64, ReplayWaitEvery = 256;
+    internal static int ReplayFlushEvery = 256, ReplayWaitEvery = 1024;
 
     /// <summary>Operations of the last replay (measurements).</summary>
     internal static int LastReplayOps;
@@ -897,8 +897,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     /// The one-thread stages' per-launch budgets (positions, references, histograms) times this (bench:
     /// VP8L_LAUNCH_SCALE): their per-item work is tiny, so launch overhead dominated (RTX 4070, blocks8 ALPH: m4 358 ->
     /// 216 ms at 4, 181 at 16); 8 keeps a launch to a few ms (the OS watchdog; a browser keeps 32 launches in flight).
-    /// The group kernels (predictor search, cross color, stochastic clustering) and the predictor's row copy keep their
-    /// own budgets.
+    /// The group kernels (predictor search, cross color, stochastic clustering) and the predictor's row copy scale too
+    /// (2026-12-09: a browser pays per dispatch; on CUDA a search launch of 13 tiles was ~70 us).
     /// </summary>
     public static int LaunchScale { get; set; } = 8;
 
@@ -1038,7 +1038,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
                 _clStochStart(1, dW.View, thresholdSize, lowEffort ? 1 : 0);
                 var cand = Alloc(Vp8lClusterGpu.CandBufferInts(raw));
-                for (int k = 0; k <= raw / 7 + 1; k++) _clStoch(new KernelConfig(1, WideGroup), _tables.View, job.View, dW.View, cand.View, 7);
+                for (int k = 0; k <= raw / S(7) + 1; k++) _clStoch(new KernelConfig(1, WideGroup), _tables.View, job.View, dW.View, cand.View, S(7));
                 _clGreedy(new KernelConfig(1, WideGroup), _tables.View, job.View, dW.View, cand.View);
             });
             if (Timing)
@@ -1592,8 +1592,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                     else
                     {
                         _prSearchStart(1, pw.View, predJob.View);
-                        for (int k = 0; k <= tileMax / 13 + 1; k++)
-                            _prSearch(new KernelConfig(1, WideGroup), _tables.View, argb.View, pw.View, costs.View, predJob.View, exact ? 1 : 0, 13);
+                        for (int k = 0; k <= tileMax / S(13) + 1; k++)
+                            _prSearch(new KernelConfig(1, WideGroup), _tables.View, argb.View, pw.View, costs.View, predJob.View, exact ? 1 : 0, S(13));
                         _prChoose(1, _tables.View, pw.View, predJob.View, image.View);
                     }
                     // the residual pass: one thread a pixel without source rewrites (low effort, or exact without
@@ -1609,15 +1609,15 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                         else
                         {
                             _prCopyStart(1, pw.View, predJob.View);
-                            for (int k = 0; k <= height / 5 + 1; k++)
-                                _prCopy(1, argb.View, pw.View, image.View, predJob.View, exact ? 1 : 0, 5);
+                            for (int k = 0; k <= height / S(5) + 1; k++)
+                                _prCopy(1, argb.View, pw.View, image.View, predJob.View, exact ? 1 : 0, S(5));
                         }
                     }
                     else
                     {
                         _prCopyStart(1, pw.View, predJob.View);
-                        for (int k = 0; k <= height / 5 + 1; k++)
-                            _prCopy(1, argb.View, pw.View, image.View, predJob.View, exact ? 1 : 0, 5);
+                        for (int k = 0; k <= height / S(5) + 1; k++)
+                            _prCopy(1, argb.View, pw.View, image.View, predJob.View, exact ? 1 : 0, S(5));
                     }
                     var bitsOut = Alloc(1);
                     _prBits(1, pw.View, bitsOut.View);
@@ -1637,8 +1637,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 var bestBits = Stage("cross color", () =>
                 {
                     var st = Alloc(Vp8lCrossColorGpu.StateInts);
-                    for (int k = 0; k <= crossTiles / 7 + 1; k++)
-                        _crossColor(new KernelConfig(1, WideGroup), _tables.View, argb.View, image.View, st.View, crossJob.View, quality, 7);
+                    for (int k = 0; k <= crossTiles / S(7) + 1; k++)
+                        _crossColor(new KernelConfig(1, WideGroup), _tables.View, argb.View, image.View, st.View, crossJob.View, quality, S(7));
                     var bitsOut = Alloc(1);
                     _optimizeSampling(1, image.View, crossJob.View, MaxTransformBits, bitsOut.View);
                     return bitsOut;
