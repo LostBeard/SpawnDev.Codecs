@@ -1,6 +1,8 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.8 (unreleased)
+## 1.1.8 (2026-12-09)
+
+Gate: the release sweep (every class, every lane; SpawnDev.ILGPU 5.4.67): green (CUDA / OpenCL / Velocity 1279/0, CPU 3455/0, browser 2956/0).
 
 ### Lossy WebP with transparency: whole files byte-identical with libwebp (2026-12-09, request from Lore)
 - With libwebp's own alpha coding, `Alpha = new WebPAlphaEncodeOptions { Method = <the lossy method>, Filter =
