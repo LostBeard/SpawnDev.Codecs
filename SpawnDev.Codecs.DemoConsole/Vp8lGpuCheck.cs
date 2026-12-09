@@ -734,7 +734,7 @@ public static class Vp8lGpuCheck
                     using var dBits = acc.Allocate1D<int>(1);
                     dCaches.MemSetToZero(); dWalk.MemSetToZero();
                     using var dJob = Job(acc, w, h, bitsMax);
-                    for (int k = 0; k <= refs.Count / 50; k++) walkK(bitsMax + 1, dArgb.View, dRefs.View, dJob.View, dHist.View, dCaches.View, dWalk.View, 50);
+                    for (int k = 0; k <= w * h / 50 + 1; k++) walkK(bitsMax + 1, dArgb.View, dRefs.View, dJob.View, dHist.View, dCaches.View, dWalk.View, 50);
                     estK(bitsMax + 1, dTables.View, dHist.View, dEst.View);
                     pickK(1, dEst.View, dJob.View, dBits.View);
                     acc.Synchronize();
@@ -745,7 +745,7 @@ public static class Vp8lGpuCheck
                         using var dCache = acc.Allocate1D<int>(1 << expectBits);
                         using var dState = acc.Allocate1D<int>(2);
                         dCache.MemSetToZero(); dState.MemSetToZero();
-                        for (int k = 0; k <= refs.Count / 40; k++) localK(1, dArgb.View, dRefs.View, dBits.View, dCache.View, dState.View, 40);
+                        for (int k = 0; k <= w * h / 40 + 1; k++) localK(1, dArgb.View, dRefs.View, dBits.View, dCache.View, dState.View, 40);
                         acc.Synchronize();
                         diff = CompareRefs("local cache", dRefs.GetAsArray1D(), refs.Count, refsCached);
                     }

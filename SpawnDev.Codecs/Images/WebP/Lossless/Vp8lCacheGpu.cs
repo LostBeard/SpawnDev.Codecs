@@ -26,12 +26,14 @@ internal static class Vp8lCacheGpu
     public static int HashPix(uint argb, int shift) => (int)((argb * 0x1e35a7bdu) >> shift);
 
     /// <summary>
-    /// CalculateBestCacheSize's walk for cache size i = thread (0..cacheBitsMax) over references [walk[i].r, + maxRefs):
+    /// CalculateBestCacheSize's walk for cache size i = thread (0..cacheBitsMax) from reference walk[i].r until maxPixels
+    /// pixels are consumed (whole references: a launch until the walk ends covers at least maxPixels, so pixels / maxPixels
+    /// + 2 launches finish it however few references there are):
     /// histogram i at histos + i * HistoInts (cleared, palette code bits i, before the first launch), color cache i at
     /// caches + (1 &lt;&lt; i) (zeroed before the first launch; caches holds 2 &lt;&lt; cacheBitsMax ints). Refs: 3 ints each.
     /// </summary>
     public static void CacheWalkKernel(Index1D i, ArrayView<int> argb, ArrayView<int> refs, ArrayView<int> job,
-        ArrayView<int> histos, ArrayView<int> caches, ArrayView<int> walk, int maxRefs)
+        ArrayView<int> histos, ArrayView<int> caches, ArrayView<int> walk, int maxPixels)
     {
         // the largest cache bits from the job record (launch MaxColorCacheBits + 1 threads)
         int cacheBitsMax = job[Vp8lJob.CacheBits];
@@ -40,8 +42,8 @@ internal static class Vp8lCacheGpu
         int c = 1 << i;   // cache i's slots: [2^i, 2^(i+1))
         int r = walk[WalkInts * i], a = walk[WalkInts * i + 1];
         int refCount = refs[0];
-        int end = r + maxRefs < refCount ? r + maxRefs : refCount;
-        for (; r < end; ++r)
+        int stopAt = a + maxPixels;
+        for (; (r < refCount) & (a < stopAt); ++r)
         {
             int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r];
             if (mode == Vp8lBackwardRefsGpu.ModeLiteral)
@@ -114,12 +116,13 @@ internal static class Vp8lCacheGpu
     }
 
     /// <summary>
-    /// BackwardRefsWithLocalCache over references [state[0], + maxRefs) (one thread): literals found in the cache become
+    /// BackwardRefsWithLocalCache from reference state[0] until maxPixels pixels are consumed (whole references; see
+    /// CacheWalkKernel) (one thread): literals found in the cache become
     /// cache indices, the rest go into it; copies insert every pixel. state = (next ref, pixel cursor); the cache (1 &lt;&lt;
     /// cacheBits ints) zeroed before the first launch.
     /// </summary>
     public static void LocalCacheKernel(Index1D _, ArrayView<int> argb, ArrayView<int> refs, ArrayView<int> bits,
-        ArrayView<int> cache, ArrayView<int> state, int maxRefs)
+        ArrayView<int> cache, ArrayView<int> state, int maxPixels)
     {
         // the cache bits CalculateBestCacheSize chose (bits[0]); none: the refs stay as they are
         int cacheBits = bits[0];
@@ -127,8 +130,8 @@ internal static class Vp8lCacheGpu
         int shift = 32 - cacheBits;
         int r = state[0], pixelIndex = state[1];
         int refCount = refs[0];
-        int end = r + maxRefs < refCount ? r + maxRefs : refCount;
-        for (; r < end; ++r)
+        int stopAt = pixelIndex + maxPixels;
+        for (; (r < refCount) & (pixelIndex < stopAt); ++r)
         {
             if (refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r] == Vp8lBackwardRefsGpu.ModeLiteral)
             {

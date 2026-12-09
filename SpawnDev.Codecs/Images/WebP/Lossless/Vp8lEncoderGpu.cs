@@ -801,12 +801,17 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             var walk = Alloc(Vp8lCacheGpu.WalkInts * n);
             var est = _acc.Allocate1D<long>(n);
             _arena.Add(est);
-            for (int k = 0; k <= r.Cap / 50; k++) _cacheWalk(n, argb.View, r.Buf.View, cacheJob.View, histos.View, caches.View, walk.View, 50);
+            // launches by pixels (r.Cap >= the pixel count), not references: a few hundred references need no thousands of launches
+            for (int k = 0; k <= r.Cap / CacheLaunchPixels + 1; k++)
+                _cacheWalk(n, argb.View, r.Buf.View, cacheJob.View, histos.View, caches.View, walk.View, CacheLaunchPixels);
             _estimate(n, _tables.View, histos.View, est.View);
             _cachePick(1, est.View, cacheJob.View, bits.View);
             return bits;
         });
     }
+
+    /// <summary>Pixels a cache walk launch consumes (whole references): ~1 ms of one GPU thread.</summary>
+    private const int CacheLaunchPixels = 8192;
 
     private void LocalCacheDev(Buf argb, Refs r, Buf bits)
     {
@@ -814,7 +819,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         {
             var cache = Alloc(1 << MaxColorCacheBits);
             var st = Alloc(2);
-            for (int k = 0; k <= r.Cap / 40; k++) _localCache(1, argb.View, r.Buf.View, bits.View, cache.View, st.View, 40);
+            for (int k = 0; k <= r.Cap / CacheLaunchPixels + 1; k++)
+                _localCache(1, argb.View, r.Buf.View, bits.View, cache.View, st.View, CacheLaunchPixels);
         });
     }
 
