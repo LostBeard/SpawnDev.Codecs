@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.9 (unreleased)
+## 1.1.9 (2026-12-09)
 
 Browser speed of the libwebp-exact WebP path (`WebPEncodeOptions.Method`, `WebPAlphaEncodeOptions.Method` / `AlphaQuality`), measured
 by SpawnGen in Chrome on an RTX 2060 (25-frame 512x352 lossy m4 save with libwebp's alpha coding):
