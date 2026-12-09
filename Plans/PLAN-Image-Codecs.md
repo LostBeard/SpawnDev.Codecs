@@ -313,6 +313,12 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         rounding emulated in integers: CR ln(v) in fixed point, then libwebp's fl(fl(K v) L) + .5 as positive-normal soft
         double ops) so the entropy kernels need no f64 at all; lazy kernel loads per stage; a browser-sized test sample.
         Offline checker: scratchpad wgslcheck.mjs (node + @kmamal/gpu; MODULE_ONLY=1 = Tint only).
+      - 2026-12-09 (after 1.1.7): integer slow logs (no f64 in the entropy kernels: FXC 905 s -> 8 s), paced replay in
+        browsers (WebGPU lane byte-identical, no device loss), kernel loads started together (Chrome cold 22 -> 13 s),
+        cache walks budgeted by pixels + LaunchScale 8 on the one-thread loops. RTX 4070 now: still 512x512 m0 245 ms,
+        m4 2.6 s, m6 3.9 s (current coder 65 ms); ALPH 512x352 m0-m5 0.18-0.26 s (current exact-75 85 ms, 645 B vs
+        libwebp's 527 B), m6 17 s = libwebp's q100 m6 (every entropy mode and cache trial) on serial stages: stochastic
+        clustering 27%, predictor search 25%, trace backwards 21%, box 10%. NEXT for m6 / stills: those four.
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
