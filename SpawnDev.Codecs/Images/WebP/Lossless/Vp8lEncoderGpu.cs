@@ -174,10 +174,22 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         else a();
     }
 
-    /// <summary>Replays the recorded operations, paced (a flush every few, a wait for the GPU every few dozen).</summary>
+    /// <summary>
+    /// The replay's pacing: a submit every ReplayFlushEvery operations, a wait for the GPU every ReplayWaitEvery. The
+    /// launches are short and bounded (LaunchScale keeps each to a few ms), so the lossy encoder's RD-loop setting:
+    /// 8 / 32 made a browser pay a round trip every 32 of an encode's thousands of operations (SpawnGen, Chrome on an RTX
+    /// 2060: ~1.5 s more a 512x352 m4 ALPH plane than CUDA's ~0.2 s). Settable for measurements.
+    /// </summary>
+    internal static int ReplayFlushEvery = 64, ReplayWaitEvery = 256;
+
+    /// <summary>Operations of the last replay (measurements).</summary>
+    internal static int LastReplayOps;
+
+    /// <summary>Replays the recorded operations, paced (see ReplayFlushEvery / ReplayWaitEvery).</summary>
     private async Task ReplayAsync(List<Action> ops)
     {
-        var pacer = new LaunchPacer(_acc);
+        LastReplayOps = ops.Count;
+        var pacer = new LaunchPacer(_acc, ReplayFlushEvery, ReplayWaitEvery);
         foreach (var op in ops)
         {
             op();

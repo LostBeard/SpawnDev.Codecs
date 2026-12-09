@@ -218,6 +218,8 @@ public abstract partial class CodecsTestBase
             // a browser lane: every 8th case (the flat 30 s per test); the desktop lanes run them all
             bool browser = acc.AcceleratorType is global::ILGPU.Runtime.AcceleratorType.WebGPU or global::ILGPU.Runtime.AcceleratorType.Wasm;
             var cases = browser ? all.Where((k, i) => i % 8 == 0).ToList() : all;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            double firstMs = -1;
             foreach (var c in cases)
             {
                 if (!cache.TryGetValue(c.Source, out var rgba))
@@ -228,6 +230,7 @@ public abstract partial class CodecsTestBase
                     Alpha = new WebPAlphaEncodeOptions { Method = c.Method, Filter = WebPAlphaFilter.Fast },
                 };
                 var ours = await enc.EncodeAsync(rgba, c.Width, c.Height, options);
+                if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
                 var libwebp = ReadEmbedded(WebPLossyAlphaPrefix + c.Name + ".webp");
                 if (!ours.AsSpan().SequenceEqual(libwebp))
                 {
@@ -238,7 +241,7 @@ public abstract partial class CodecsTestBase
             }
             True(cases.Count > 0, "no case sampled");
             True(failures.Count == 0, $"{failures.Count} of {cases.Count} files differ from libwebp's: " + string.Join("; ", failures.Take(25)));
-            Console.WriteLine($"[report] {acc.AcceleratorType}: {cases.Count} lossy files with transparency byte-identical with libwebp (libwebp's alpha coding)");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {cases.Count} lossy files with transparency byte-identical with libwebp (libwebp's alpha coding; first file incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
