@@ -371,6 +371,21 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         await Anim.EnsureKernelsAsync();
     }
 
+    /// <summary>
+    /// <see cref="WarmUpAsync()"/>, and when <paramref name="options"/> select libwebp's own alpha coding
+    /// (<see cref="WebPAlphaEncodeOptions.Method"/> or <see cref="WebPAlphaEncodeOptions.AlphaQuality"/> below 100) that path
+    /// too, at its method (<see cref="WebPLosslessEncoderGpu.WarmUpLibwebpAsync"/>): its encoder's kernel loads and the
+    /// first launches a browser compiles. Pass the options the app will encode with.
+    /// </summary>
+    public async Task WarmUpAsync(WebPLossyEncodeOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        await WarmUpAsync();
+        var alpha = options.Alpha;
+        if (alpha != null && (alpha.Method != null || alpha.AlphaQuality < 100))
+            await _alphaEncoder!.WarmUpLibwebpAsync(alpha.Method ?? 4);
+    }
+
     private static async Task<Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>> LoadStage(
         Accelerator accelerator, Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> kernel)
         => await accelerator.LoadAutoGroupedStreamKernelAsync(kernel);

@@ -415,4 +415,46 @@ public abstract partial class CodecsTestBase
             ctx.Dispose();
         }
     }
+
+    /// <summary>
+    /// WebPLossyEncoderGpu.WarmUpAsync(options) with libwebp's alpha coding selected prepares that path too: a lossy encode
+    /// with transparency and those options loads no kernel afterwards (SpawnGen: the first real save after an idle warm-up
+    /// paid ~40 s in Chrome while the libwebp alpha path created its encoder and compiled its first launches).
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task WebPLossyEncoderGpu_WarmUpWithLibwebpAlpha_LoadsWhatTheEncodeUses()
+    {
+        (Context ctx, Accelerator acc) fresh;
+        try { fresh = await CreateKernelAcceleratorAsync(); }
+        catch (NotSupportedException ex) { throw new UnsupportedTestException(ex.Message); }
+        var (ctx, acc) = fresh;
+        try
+        {
+            if (!acc.Device.Satisfies(SerialStreamKernels)) throw new UnsupportedTestException("needs scatter stores");
+            long Count() => acc.LoadedKernelCount;
+            var c = WebPLossyAlphaCases().First(k => k.Method == 4);
+            var rgba = Gunzip(ReadEmbedded(WebPLossyAlphaPrefix + c.Source + ".rgba.gz"));
+            var options = new WebPLossyEncodeOptions
+            {
+                Quality = c.Quality, Method = 4,
+                Alpha = new WebPAlphaEncodeOptions { Method = 4, Filter = WebPAlphaFilter.Fast },
+            };
+            using var enc = new WebPLossyEncoderGpu(acc);
+            long c0 = Count();
+            await enc.WarmUpAsync(options);
+            long warm = Count() - c0;
+            long c1 = Count();
+            var file = await enc.EncodeAsync(rgba, c.Width, c.Height, options);
+            long encode = Count() - c1;
+            True(file.AsSpan().SequenceEqual(ReadEmbedded(WebPLossyAlphaPrefix + c.Name + ".webp")), $"{c.Name}: the file differs from libwebp's");
+            True(warm > 0, "the warm-up loaded no kernel");
+            True(encode == 0, $"{acc.AcceleratorType}: the encode after WarmUpAsync(options) loaded {encode} kernels (the warm-up loaded {warm})");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: WarmUpAsync(libwebp alpha m4) loaded {warm} kernels; the encode after it 0");
+        }
+        finally
+        {
+            acc.Dispose();
+            ctx.Dispose();
+        }
+    }
 }

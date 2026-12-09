@@ -66,6 +66,38 @@ public sealed partial class WebPLosslessEncoderGpu : IDisposable
         await AnimEncoder.EnsureKernelsAsync();
     }
 
+    /// <summary>
+    /// Prepare the libwebp-exact path (WebPEncodeOptions.Method, WebPAlphaEncodeOptions.Method / AlphaQuality) for
+    /// <paramref name="method"/>, so its first real encode does not wait: creates its encoder (about a hundred kernel loads)
+    /// and runs one small ALPH encode at that method, which launches every kernel the method uses (a browser compiles the
+    /// explicitly grouped ones, the predictor search, cross color and clustering, at their first launch). Call it once per
+    /// method an app uses; a second call for a method costs one small encode. In a browser this is seconds: call it while
+    /// the page is idle.
+    /// </summary>
+    /// <param name="method">libwebp's method / effort level 0..6 the app will use.</param>
+    public async Task WarmUpLibwebpAsync(int method = 4)
+    {
+        if (method is < 0 or > 6) throw new ArgumentOutOfRangeException(nameof(method), "Method must be 0..6.");
+        using var kernelLoads = KernelLoadBatch.Scope(_accelerator);
+        await _kernels.EnsureKernelsAsync();
+        _libwebpExact ??= await Vp8lEncoderGpu.CreateAsync(_accelerator);
+        // a small plane with structure (a gradient, a disc, noise), so the encode takes the general paths
+        const int w = 48, h = 40;
+        var plane = new byte[w * h];
+        uint seed = 12345;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                seed = seed * 1103515245u + 12345u;
+                int dx = x - 20, dy = y - 18;
+                int v = dx * dx + dy * dy < 120 ? 255 : (x * 5 + y * 3) & 255;
+                plane[y * w + x] = (byte)(x > 36 ? (int)(seed >> 24) : v);
+            }
+        using var dPlane = _accelerator.Allocate1D(plane);
+        using var dOut = _accelerator.Allocate1D<byte>(GetMaxAlphaEncodedSize(w, h));
+        await _libwebpExact.EncodeAlphAsync(dPlane.View, w, h, method, 100, 1, 1, dOut.View);
+    }
+
     /// <summary>The VP8L coder's kernels only (still, alpha and frame-list animation; not the WebPAnimEncoder's).</summary>
     internal Task EnsureStreamKernelsAsync() => _kernels.EnsureKernelsAsync();
 

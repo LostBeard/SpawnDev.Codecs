@@ -4,7 +4,7 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.9-local.3</Version>
+		<Version>1.1.9-local.4</Version>
 		<PackageReleaseNotes>1.1.8: lossy WebP with libwebp's alpha coding = whole files byte-identical with libwebp; libwebp-exact lossless / ALPH faster (CUDA ALPH m4 ~0.7 -> 0.2 s) and faster first use in browsers. Full list: CHANGELOG.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
