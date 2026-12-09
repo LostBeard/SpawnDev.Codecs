@@ -319,6 +319,11 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         m4 2.6 s, m6 3.9 s (current coder 65 ms); ALPH 512x352 m0-m5 0.18-0.26 s (current exact-75 85 ms, 645 B vs
         libwebp's 527 B), m6 17 s = libwebp's q100 m6 (every entropy mode and cache trial) on serial stages: stochastic
         clustering 27%, predictor search 25%, trace backwards 21%, box 10%. NEXT for m6 / stills: those four.
+        Since: predictor search source-only residual tasks (61377ce; m4 2.48 s, m6 3.70 s, ALPH m6 16.2 s); group 512 /
+        1024 measured no help (1024: CUDA too many resources). NEXT (design): clustering's CandidateCosts is one thread a
+        (pair, population) PopulationCost: split its bins over threads with per-part VP8LBitEntropy stats + streak runs,
+        merging the parts' boundary runs in order (a streak crossing a part edge joins); trace backwards is libwebp's
+        sequential cost-manager DP (no split: fewer launches only); box 10%.
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
