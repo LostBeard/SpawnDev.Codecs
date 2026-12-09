@@ -329,6 +329,12 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         populations already fill a 256-thread group: the bin split would help only the tail. Cost ~0.46 ms an iteration
         (ALPH), far above the arithmetic: NEXT measure where (suspects: FastSLog2's slow integer path on large merged counts
         of flat planes, thread 0's serial push / queue work, launch shape 7 iterations a launch).
+        A/B (a cheap placeholder for the slow log): same bytes, same time: the slow log is not hit. The cost is the SHAPE:
+        the whole stochastic phase is ONE workgroup (one SM of 46), each candidate cost a per-thread serial loop over two
+        global histograms (~560 uncoalesced loads, little latency hiding). DESIGN NEXT: per iteration, the candidate costs
+        as their own launch over a grid (5 x pairs tasks, a warp a task reading coalesced bins), the draw / push / merge
+        decisions as small one-group launches between them, a done flag making extra launches no-ops (host launches
+        3 x the outer limit); measure CUDA (launch count vs the 4.7 s) and the browser (paced launches) before adopting.
 
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
