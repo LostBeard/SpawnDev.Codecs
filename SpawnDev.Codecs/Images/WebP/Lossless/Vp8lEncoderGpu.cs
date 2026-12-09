@@ -718,10 +718,10 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
             _hashInit(Vp8lBackwardRefsGpu.HashSize, hash.View);
             _chainStart(1, argb.View, job.View, st.View);
-            for (int k = 0; k <= size / 500 + 1; k++) _chain(1, argb.View, job.View, chain.View, hash.View, st.View, 500);
+            for (int k = 0; k <= size / S(500) + 1; k++) _chain(1, argb.View, job.View, chain.View, hash.View, st.View, S(500));
             _search(size - 2, argb.View, job.View, chain.View, found.View, quality, lowEffort ? 1 : 0);
             Write(st, 0, -1, 0, 0, 0);
-            for (int k = 0; k <= size / 700 + 1; k++) _extend(1, argb.View, job.View, found.View, ol.View, st.View, 700);
+            for (int k = 0; k <= size / S(700) + 1; k++) _extend(1, argb.View, job.View, found.View, ol.View, st.View, S(700));
             return ol;
         });
     }
@@ -732,7 +732,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         {
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
             Write(st, 0, 0, 0, 0, -1);
-            for (int k = 0; k <= pix / 300 + 1; k++) _lz77(1, argb.View, job.View, ol.View, dst.Buf.View, st.View, 300);
+            for (int k = 0; k <= pix / S(300) + 1; k++) _lz77(1, argb.View, job.View, ol.View, dst.Buf.View, st.View, S(300));
         });
     }
 
@@ -741,7 +741,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         Stage("rle", () =>
         {
             var st = Alloc(Vp8lBackwardRefsGpu.StateInts);
-            for (int k = 0; k <= pix / 300 + 1; k++) _rle(1, argb.View, job.View, dst.Buf.View, st.View, 300);
+            for (int k = 0; k <= pix / S(300) + 1; k++) _rle(1, argb.View, job.View, dst.Buf.View, st.View, S(300));
         });
     }
 
@@ -755,10 +755,10 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             var boxOl = Alloc(pix + 1);
             var st = Alloc(4);
             Write(st, 0, int.MaxValue, 0, 0, 0);
-            for (int k = 0; k <= pix / 400 + 1; k++) _boxCounts(1, argb.View, job.View, counts.View, st.View, 400);
+            for (int k = 0; k <= pix / S(400) + 1; k++) _boxCounts(1, argb.View, job.View, counts.View, st.View, S(400));
             _boxWindow(1, job.View, win.View);
             Write(st, 0, 1, -1, -1, 0);
-            for (int k = 0; k <= pix / 173 + 1; k++) _box(1, argb.View, job.View, olBest.View, counts.View, win.View, boxOl.View, st.View, 173);
+            for (int k = 0; k <= pix / S(173) + 1; k++) _box(1, argb.View, job.View, olBest.View, counts.View, win.View, boxOl.View, st.View, S(173));
             Lz77(argb, job, pix, boxOl, dst);
             return boxOl;
         });
@@ -810,6 +810,17 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         });
     }
 
+    /// <summary>
+    /// The one-thread stages' per-launch budgets (positions, references, histograms) times this (bench:
+    /// VP8L_LAUNCH_SCALE): their per-item work is tiny, so launch overhead dominated (RTX 4070, blocks8 ALPH: m4 358 ->
+    /// 216 ms at 4, 181 at 16); 8 keeps a launch to a few ms (the OS watchdog; a browser keeps 32 launches in flight).
+    /// The group kernels (predictor search, cross color, stochastic clustering) and the predictor's row copy keep their
+    /// own budgets.
+    /// </summary>
+    public static int LaunchScale { get; set; } = 8;
+
+    private static int S(int n) => n * LaunchScale;
+
     /// <summary>Pixels a cache walk launch consumes (whole references): ~1 ms of one GPU thread.</summary>
     private const int CacheLaunchPixels = 8192;
 
@@ -836,10 +847,10 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             _tracePlane(src.Cap, src.Buf.View, job.View, histo.View);
             _traceInit(pix, job.View, lb.View);
             _traceModel(1, _tables.View, histo.View, argb.View, job.View, ib.View, lb.View);
-            for (int k = 0; k <= pix / 211; k++) _traceDp(1, argb.View, job.View, ol.View, ib.View, lb.View, 211);
-            for (int k = 0; k <= pix / 300 + 1; k++) _traceBack(1, ib.View, 300);
+            for (int k = 0; k <= pix / S(211); k++) _traceDp(1, argb.View, job.View, ol.View, ib.View, lb.View, S(211));
+            for (int k = 0; k <= pix / S(300) + 1; k++) _traceBack(1, ib.View, S(300));
             Op(() => ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero());
-            for (int k = 0; k <= pix / 250 + 1; k++) _traceFollow(1, argb.View, job.View, ol.View, ib.View, dst.Buf.View, 250);
+            for (int k = 0; k <= pix / S(250) + 1; k++) _traceFollow(1, argb.View, job.View, ol.View, ib.View, dst.Buf.View, S(250));
         });
     }
 
@@ -922,7 +933,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             var dW = Alloc(L.Ints);
             Stage("cluster build", () =>
             {
-                for (int k = 0; k <= refs.Cap / 200; k++) _clWalk(1, refs.Buf.View, job.View, dW.View, 200);
+                for (int k = 0; k <= refs.Cap / S(200); k++) _clWalk(1, refs.Buf.View, job.View, dW.View, S(200));
                 _clClear(raw, job.View, dW.View);
                 _clAdd(refs.Cap, refs.Buf.View, job.View, dW.View);
                 _clCost(raw, _tables.View, job.View, dW.View);
@@ -934,8 +945,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             {
                 _clBin(1, job.View, dW.View, lowEffort ? 1 : 0);
                 _clBinStart(64, job.View, dW.View);
-                for (int k = 0; k <= raw / 50 + 1; k++)
-                    _clCombine(1, _tables.View, job.View, dW.View, quality, lowEffort ? 1 : 0, 50);
+                for (int k = 0; k <= raw / S(50) + 1; k++)
+                    _clCombine(1, _tables.View, job.View, dW.View, quality, lowEffort ? 1 : 0, S(50));
                 if (lowEffort) _clImageCost(raw, _tables.View, job.View, dW.View);
             });
             Stage("cluster stoch+greedy", () =>
@@ -997,9 +1008,9 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         Stage("store image", () =>
         {
             _storeImageStart(1, bw.State.View);
-            for (int k = 0; k <= refs.Cap / 97 + 1; k++)
+            for (int k = 0; k <= refs.Cap / S(97) + 1; k++)
                 _storeImage(1, refs.Buf.View, job.View, symbols.View, c.CDesc.View, c.Lengths.View, c.Codes.View,
-                    bw.Words.View, bw.State.View, 97);
+                    bw.Words.View, bw.State.View, S(97));
         });
     }
 

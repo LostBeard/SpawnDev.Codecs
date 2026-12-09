@@ -27,6 +27,7 @@ public static class Vp8lGpuCheck
         Console.WriteLine($"vp8l-gpu-check {stage} on {acc.AcceleratorType} ({acc.Name})");
         Vp8lEncoderGpu.Timing = Environment.GetEnvironmentVariable("VP8L_TIMING") == "1";
         if (int.TryParse(Environment.GetEnvironmentVariable("VP8L_GROUP"), out int vg)) Vp8lEncoderGpu.GroupThreadsOverride = vg;
+        if (int.TryParse(Environment.GetEnvironmentVariable("VP8L_LAUNCH_SCALE"), out int ls) && ls > 0) Vp8lEncoderGpu.LaunchScale = ls;
         return stage switch
         {
             "huffman" => Huffman(acc),
