@@ -98,9 +98,9 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _setup = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>[] _stages = null!;
     // the Intra4 stage: one explicit group, a lane per mode (WebPLossyEncodeRowKernel.I4Lanes)
-    private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, SpecializedValue<int>> _intra4 = null!;
+    private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _intra4 = null!, _intra4Trellis = null!;
     // the Intra16 stage: one explicit group, a lane per mode (WebPLossyEncodeRowKernel.I16Lanes)
-    private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, SpecializedValue<int>> _intra16 = null!;
+    private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _intra16 = null!, _intra16Trellis = null!;
     // the prepare stage: one explicit group (WebPLossyEncodeRowKernel.PrepareLanes)
     private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _prepare = null!;
     // the UV stage: one explicit group, a lane per mode (WebPLossyEncodeRowKernel.UVLanes)
@@ -218,6 +218,8 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     // method 5 (RD_OPT_TRELLIS): SimpleQuantize with the trellis after the RD stages; loaded on the first method 5 encode
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _simpleQuantize = null!;
     private Task? _trellisLoad;
+    // method 6 (RD_OPT_TRELLIS_ALL): the I16 / I4 stages with the trellis in every scoring; loaded on the first method 6 encode
+    private Task? _trellisAllLoad;
     private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, int> _assembleExtended = null!;
     private Task? _kernelsLoad;
     private WebPLosslessEncoderGpu? _alphaEncoder;   // created on the first picture with transparency
@@ -277,6 +279,20 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         return _rdNoneLoad;
     }
 
+    private Task EnsureTrellisAllKernelsAsync()
+    {
+        if (_trellisAllLoad == null || _trellisAllLoad.IsFaulted || _trellisAllLoad.IsCanceled)
+            _trellisAllLoad = KernelLoadBatch.RunAsync(_accelerator, async () =>
+            {
+                var a = _accelerator;
+                _intra16Trellis = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+                    ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra16StageTrellis);
+                _intra4Trellis = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+                    ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra4StageTrellis);
+            });
+        return _trellisAllLoad;
+    }
+
     private Task EnsureSimpleQuantizeKernelAsync()
     {
         if (_trellisLoad == null || _trellisLoad.IsFaulted || _trellisLoad.IsCanceled)
@@ -316,9 +332,9 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         _uv = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.UVStage);
         _intra16 = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int, SpecializedValue<int>>(WebPLossyEncodeRowKernel.Intra16Stage);
+            ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra16Stage);
         _intra4 = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int, SpecializedValue<int>>(WebPLossyEncodeRowKernel.Intra4Stage);
+            ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra4Stage);
         _refresh = await a.LoadStreamKernelAsync<ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossyEncodeRowKernel.RefreshKernel);
         _window = await a.LoadStreamKernelAsync<ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
             WebPLossyEncodeRowKernel.WindowKernel);
@@ -554,6 +570,7 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         bool rdNone = o.Method <= 2;   // RD_OPT_NONE: libwebp's VP8EncLoop
         if (rdNone) await EnsureRdNoneKernelsAsync();
         if (o.Method == 5) await EnsureSimpleQuantizeKernelAsync();
+        if (o.Method >= 6) await EnsureTrellisAllKernelsAsync();
         var yuv = _yuv.View;
         int maxI4 = 256 * 16 * 16;
         while (true)
@@ -591,9 +608,10 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
             // the RD loop's launches are tiny (one macroblock diagonal of one stage, tens of us): a wait every 256 of them
             // still bounds the work in flight to a few tens of ms (8 / 32 cost ~17% of a 512x352 frame in Chrome WebGPU)
             var pacer = new LaunchPacer(_accelerator, RdFlushEvery, RdWaitEvery);
-            // RD_OPT_TRELLIS_ALL (method 6): trellis quantization in every I16 / I4 scoring; a specialization constant, so
-            // the method 3 / 4 shaders carry no trellis code
-            var trellis = new SpecializedValue<int>(o.Method >= 6 ? 1 : 0);
+            // RD_OPT_TRELLIS_ALL (method 6): trellis quantization in every I16 / I4 scoring, its own entry points (the
+            // method 3 / 4 shaders carry no trellis code)
+            var intra16 = o.Method >= 6 ? _intra16Trellis : _intra16;
+            var intra4 = o.Method >= 6 ? _intra4Trellis : _intra4;
             var rowTokens = _rowTokens.View;
             // The RD loop as a wavefront inside each probability window (WebPLossyEncodeRowKernel.Stages.cs): VP8EncTokenLoop
             // refreshes the probabilities before macroblock maxCount, then every maxCount + 1 macroblocks (`if (--cnt < 0)`,
@@ -641,14 +659,14 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
                             _refine(n, yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
                         }
                         else if (s == 0) _prepare(new KernelConfig(n, WebPLossyEncodeRowKernel.PrepareLanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
-                        else if (s == 1) _intra16(new KernelConfig(n, WebPLossyEncodeRowKernel.I16Lanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg, trellis);
+                        else if (s == 1) intra16(new KernelConfig(n, WebPLossyEncodeRowKernel.I16Lanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
                         else if (s == 3)
                         {
                             _uv(new KernelConfig(n, WebPLossyEncodeRowKernel.UVLanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
                             // RD_OPT_TRELLIS (method 5): finish off with trellis-optim now
                             if (o.Method == 5) _simpleQuantize(n, yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
                         }
-                        else if (s == 2) _intra4(new KernelConfig(n, WebPLossyEncodeRowKernel.I4Lanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg, trellis);
+                        else if (s == 2) intra4(new KernelConfig(n, WebPLossyEncodeRowKernel.I4Lanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
                         else _stages[s](n, yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
                         if (trace != null) { await _accelerator.SynchronizeAsync(); trace(StageNames[s]); if (StageDump != null) await StageDump(this, StageNames[s]); }
                         else await pacer.LaunchedAsync();

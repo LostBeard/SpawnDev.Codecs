@@ -183,7 +183,19 @@ internal static partial class WebPLossyEncodeRowKernel
     /// <summary>Stage 2: PickBestIntra16, explicitly grouped: one group of <see cref="I16Lanes"/> lanes (a lane per mode).</summary>
     public static void Intra16Stage(
         ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
-        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x, SpecializedValue<int> trellis)
+        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x) => Intra16(yuv, mbRecs, work, state, meta, t, tokens, row, x, false);
+
+    /// <summary>
+    /// Intra16Stage with trellis quantization in every mode decision (method 6). Two entry points, not a specialization
+    /// value: the constant folds away at load, so each compiles when it is loaded (a warm-up loads method 0..5's).
+    /// </summary>
+    public static void Intra16StageTrellis(
+        ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
+        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x) => Intra16(yuv, mbRecs, work, state, meta, t, tokens, row, x, true);
+
+    private static void Intra16(
+        ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
+        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x, bool trellis)
     {
         // explicitly grouped: one group of I16Lanes lanes (a lane per mode); the error check before the barrier in
         // PickBestIntra16 is made uniform with a group-wide OR (WGSL)
@@ -200,7 +212,7 @@ internal static partial class WebPLossyEncodeRowKernel
         var c = MakeCtx(meta, si, mbRecs, row, x);
         var rd = LoadScore(si);
         int modeI16 = -1;
-        PickBestIntra16(lane, sb, si, meta, t, coeffs, lc, nzRow, preds, mbRecs, ref c, ref rd, ref modeI16, trellis.Value != 0);
+        PickBestIntra16(lane, sb, si, meta, t, coeffs, lc, nzRow, preds, mbRecs, ref c, ref rd, ref modeI16, trellis);
         if (lane == 0)
         {
             SaveScore(si, ref rd);
@@ -211,7 +223,16 @@ internal static partial class WebPLossyEncodeRowKernel
     /// <summary>Stage 3: PickBestIntra4, explicitly grouped: one group of <see cref="I4Lanes"/> lanes (a lane per mode).</summary>
     public static void Intra4Stage(
         ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
-        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x, SpecializedValue<int> trellis)
+        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x) => Intra4(yuv, mbRecs, work, state, meta, t, tokens, row, x, false);
+
+    /// <summary>Intra4Stage with trellis quantization in every mode decision (method 6; see Intra16StageTrellis).</summary>
+    public static void Intra4StageTrellis(
+        ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
+        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x) => Intra4(yuv, mbRecs, work, state, meta, t, tokens, row, x, true);
+
+    private static void Intra4(
+        ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
+        ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x, bool trellis)
     {
         // an early return before the barriers in PickBestIntra4 must be uniform for WGSL's validator: a value read from
         // a storage buffer is not, the group-wide OR of it is
@@ -228,7 +249,7 @@ internal static partial class WebPLossyEncodeRowKernel
         var si = RowInts(state, meta, row);
         var c = MakeCtx(meta, si, mbRecs, row, x);
         var rd = LoadScore(si);
-        PickBestIntra4(lane, sb, si, meta, t, coeffs, lc, nzRow, preds, yTop, mbRecs, ref c, ref rd, trellis.Value != 0);
+        PickBestIntra4(lane, sb, si, meta, t, coeffs, lc, nzRow, preds, yTop, mbRecs, ref c, ref rd, trellis);
         if (lane == 0)
         {
             SaveScore(si, ref rd);

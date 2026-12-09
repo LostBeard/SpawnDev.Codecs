@@ -32,15 +32,25 @@ public abstract partial class CodecsTestBase
     private static bool Vp8lCpuFamily(Accelerator acc) =>
         acc.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity or AcceleratorType.Wasm;
 
+    /// <summary>The browser accelerators: a flat 30 s per test, kernel compiles included, and paced launches.</summary>
+    private static bool Vp8lBrowser(Accelerator acc) =>
+        acc.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.WebGL or AcceleratorType.Wasm;
+
     /// <summary>
-    /// The sampling step over a fixture set: as given on a desktop GPU; 4x sparser on WebGPU (the browser lane's flat 30 s
-    /// per test: ~10 s of kernel compiles, then ~0.3 s an item); 16x sparser on the CPU family, which also skips methods
-    /// 5 and 6 (Vp8lSkipOnCpuFamily: the heaviest searches, covered by the GPU lanes and the console gates).
+    /// The sampling step over a fixture set: as given on a desktop GPU (CUDA, OpenCL: the full samples); 16x sparser on
+    /// the CPU family and in a browser, a smoke sample of the same spread (2026-12-09 release sweep: a paced WebGPU encode
+    /// is ~1 s a still and ~3 s an ALPH plane, over the browser's 30 s with a 4x sample). The console gates
+    /// (vp8l-gpu-check encode-fixtures / encode-alph) run every fixture.
     /// </summary>
     private static int Vp8lSampleStep(Accelerator acc, int gpuStep) =>
-        Vp8lCpuFamily(acc) ? 16 * gpuStep : acc.AcceleratorType == AcceleratorType.WebGPU ? 4 * gpuStep : gpuStep;
+        Vp8lCpuFamily(acc) || Vp8lBrowser(acc) ? 16 * gpuStep : gpuStep;
 
-    private static bool Vp8lSkipOnCpuFamily(Accelerator acc, int method) => Vp8lCpuFamily(acc) && method > 4;
+    /// <summary>
+    /// The CPU family skips methods 5 and 6 (the heaviest searches, emulated barriers); a browser also skips pictures
+    /// above 80x60 (the large ALPH planes take seconds each there). Both are covered by the desktop GPU lanes.
+    /// </summary>
+    private static bool Vp8lSkip(Accelerator acc, int method, int width, int height) =>
+        (Vp8lCpuFamily(acc) && method > 4) || (Vp8lBrowser(acc) && width * height > 80 * 60);
 
     private static byte[] Vp8lGunzip(byte[] gz)
     {
@@ -83,7 +93,7 @@ public abstract partial class CodecsTestBase
                 int method = int.Parse(f[5]);
                 bool exact = f[6] == "1";
                 int nearLossless = int.Parse(f[7]);
-                if (Vp8lSkipOnCpuFamily(acc, method)) continue;
+                if (Vp8lSkip(acc, method, width, height)) continue;
                 if (!sources.TryGetValue(source, out var rgba))
                     sources[source] = rgba = Vp8lGunzip(ReadEmbedded(Vp8lLosslessPrefix + source + ".rgba.gz"));
                 byte[] expected = ReadEmbedded(Vp8lLosslessPrefix + name + ".webp");
@@ -96,6 +106,7 @@ public abstract partial class CodecsTestBase
                 tested++;
                 if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
             }
+            if (tested == 0) throw new Exception("the sample selected no fixture on this lane");
             if (failures.Count > 0)
                 throw new Exception($"{failures.Count} of {tested} lossless stills differ from libwebp 1.6.0: " + string.Join("; ", failures));
             Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} lossless stills byte-identical with libwebp 1.6.0 (first item incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
@@ -142,7 +153,7 @@ public abstract partial class CodecsTestBase
                 var f = manifest[row].TrimEnd('\r').Split('\t');
                 string name = f[0], source = f[1];
                 int width = int.Parse(f[2]), height = int.Parse(f[3]);
-                if (Vp8lSkipOnCpuFamily(acc, int.Parse(f[5]))) continue;
+                if (Vp8lSkip(acc, int.Parse(f[5]), width, height)) continue;
                 var options = new WebPEncodeOptions
                 {
                     Quality = float.Parse(f[4], System.Globalization.CultureInfo.InvariantCulture),
@@ -181,6 +192,7 @@ public abstract partial class CodecsTestBase
                 tested++;
                 if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
             }
+            if (tested == 0) throw new Exception("the sample selected no fixture on this lane");
             if (failures.Count > 0)
                 throw new Exception($"{failures.Count} failures over {tested} fixtures: " + string.Join("; ", failures));
             Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} files (and their EXIF-extended forms) byte-identical with cwebp's through WebPEncodeOptions.Method (first item incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
@@ -213,7 +225,7 @@ public abstract partial class CodecsTestBase
                     var f = manifest[row].TrimEnd('\r').Split('\t');
                     string name = f[0];
                     int width = int.Parse(f[1]), height = int.Parse(f[2]), method = int.Parse(f[3]);
-                    if (Vp8lSkipOnCpuFamily(acc, method)) continue;
+                    if (Vp8lSkip(acc, method, width, height)) continue;
                     int alphaQ = options ? int.Parse(f[4]) : 100, alphaFilter = options ? int.Parse(f[5]) : 1, alphaMethod = options ? int.Parse(f[6]) : 1;
                     byte[] plane = Vp8lGunzip(ReadEmbedded(prefix + name + ".alpha8.gz"));
                     string payloadName = options ? $"{name}_m{method}_q{alphaQ}_f{alphaFilter}_c{alphaMethod}" : $"{name}_m{method}";
@@ -235,6 +247,7 @@ public abstract partial class CodecsTestBase
                 if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
                 }
             }
+            if (tested == 0) throw new Exception("the sample selected no fixture on this lane");
             if (failures.Count > 0)
                 throw new Exception($"{failures.Count} of {tested} ALPH payloads differ from libwebp 1.6.0: " + string.Join("; ", failures));
             Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} ALPH payloads byte-identical with libwebp 1.6.0 through WebPAlphaEncodeOptions.Method (first item incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
@@ -264,7 +277,7 @@ public abstract partial class CodecsTestBase
                     var f = manifest[row].TrimEnd('\r').Split('\t');
                     string name = f[0];
                     int width = int.Parse(f[1]), height = int.Parse(f[2]), method = int.Parse(f[3]);
-                    if (Vp8lSkipOnCpuFamily(acc, method)) continue;
+                    if (Vp8lSkip(acc, method, width, height)) continue;
                     int alphaQ = options ? int.Parse(f[4]) : 100, alphaFilter = options ? int.Parse(f[5]) : 1, alphaMethod = options ? int.Parse(f[6]) : 1;
                     string key = prefix + name;
                     if (!planes.TryGetValue(key, out var plane)) planes[key] = plane = Vp8lGunzip(ReadEmbedded(prefix + name + ".alpha8.gz"));
@@ -280,6 +293,7 @@ public abstract partial class CodecsTestBase
                 if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
                 }
             }
+            if (tested == 0) throw new Exception("the sample selected no fixture on this lane");
             if (failures.Count > 0)
                 throw new Exception($"{failures.Count} of {tested} ALPH payloads differ from libwebp 1.6.0: " + string.Join("; ", failures));
             Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} ALPH payloads byte-identical with libwebp 1.6.0 (first item incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
