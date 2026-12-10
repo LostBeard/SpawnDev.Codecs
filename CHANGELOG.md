@@ -1,6 +1,10 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.10 (unreleased)
+## 1.1.10 (2026-12-10)
+
+SpawnGen, Chrome on an RTX 2060, 25-frame 512x352 lossy save with libwebp's alpha coding (byte-identical with ComfyUI): m4 first
+save 15.4 s, warm 14.1 s (1.1.9: 18.0 / 16.0; the non-matching exact-75 default: 25.7 / 14.9); m0 6.8 s (exact-75: 11.9).
+
 
 - **libwebp-exact path: device buffers reused across encodes.** A 512x352 ALPH plane allocated 776 buffers, each a createBuffer /
   destroy in a browser; they now return to a pool by exact length (zeroed when taken, as before; released after 8 encodes unused).

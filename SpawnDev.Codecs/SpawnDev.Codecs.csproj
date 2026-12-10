@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.10-local.3</Version>
-		<PackageReleaseNotes>1.1.9: libwebp-exact WebP faster in browsers (half the GPU operations, warm-ups that reach the path); diagnostics. Full list: CHANGELOG.</PackageReleaseNotes>
+		<Version>1.1.10</Version>
+		<PackageReleaseNotes>1.1.10: libwebp-exact WebP faster again in browsers (buffers reused across encodes, fewer GPU operations). Full list: CHANGELOG.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
