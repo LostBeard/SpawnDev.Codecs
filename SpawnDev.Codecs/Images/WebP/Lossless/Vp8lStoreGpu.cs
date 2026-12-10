@@ -9,7 +9,7 @@
 // written bits in order, least significant first. Here a bit cursor ORs each value into zeroed little-endian words
 // (words[pos >> 5]), so the bytes are the same; a writer reset (VP8LBitWriterReset) must clear the words past the cursor.
 // Both kernels are serial (each value's position depends on every value before it) and keep their state on the device:
-// StoreImageToBitMaskKernel walks a bounded number of references per launch.
+// StoreImageToBitMaskKernel walks the references covering a bounded number of pixels per launch.
 
 using ILGPU;
 
@@ -301,14 +301,15 @@ internal static class Vp8lStoreGpu
     // ------------------------------------------------------------------ the image
 
     /// <summary>
-    /// StoreImageToBitMask over references [state[SRef], state[SRef] + maxRefs) (one thread; call until state[SRef] reaches
-    /// refCount; state[SRef] = 0 and state[SCodes] = -1 before the first launch). Refs: 3 ints each (mode, len, argb or
+    /// StoreImageToBitMask from reference state[SRef] on, whole references until they cover maxPixels pixels (one thread; call
+    /// until state[SRef] reaches refCount: at most pixels / maxPixels + 1 launches; state[SRef] = 0 and state[SCodes] = -1
+    /// before the first launch). By pixels, not references: an image of few long references needs few launches. Refs: 3 ints each (mode, len, argb or
     /// distance / cache index). histogramSymbols: the histogram image (the index in bits 8..23, as libwebp stores it).
     /// Codes: 5 per histogram, codeDesc indexed from 0.
     /// </summary>
     public static void StoreImageToBitMaskKernel(Index1D _, ArrayView<int> refs, ArrayView<int> job,
         ArrayView<int> histogramSymbols, ArrayView<int> codeDesc, ArrayView<int> lengths, ArrayView<int> codes,
-        ArrayView<int> words, ArrayView<int> state, int maxRefs)
+        ArrayView<int> words, ArrayView<int> state, int maxPixels)
     {
         int width = job[Vp8lJob.W], histoBits = job[Vp8lJob.HistoBits];
         int histoXsize = histoBits != 0 ? SubSampleSize(width, histoBits) : 1;
@@ -327,8 +328,8 @@ internal static class Vp8lStoreGpu
             cd = 5 * ((histogramSymbols[0] >> 8) & 0xffff);
         }
         int refCount = refs[0];
-        int end = r + maxRefs < refCount ? r + maxRefs : refCount;
-        for (; r < end; ++r)
+        int covered = 0;
+        for (; r < refCount && covered < maxPixels; ++r)
         {
             int mode = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r], len = refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 1];
             uint v = (uint)refs[Vp8lBackwardRefsGpu.RefsHeader + 3 * r + 2];
@@ -361,6 +362,7 @@ internal static class Vp8lStoreGpu
                 PutBits(words, ref pos, (uint)bits, nBits);
             }
             x += len;
+            covered += len;
             while (x >= width)
             {
                 x -= width;

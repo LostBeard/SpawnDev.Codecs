@@ -6,7 +6,9 @@
   destroy in a browser; they now return to a pool by exact length (zeroed when taken, as before; released after 8 encodes unused).
   CUDA: ALPH m4 173 to 164 ms, m0 50 to 44 ms; the same bytes.
 - **Fewer operations a plane:** CalculateBestCacheSize's histograms start as one device copy of a constant template instead of a memset
-  and 11 single-value uploads per call: a 512x352 ALPH plane replays 2825 operations (was 3111).
+  and 11 single-value uploads per call, and StoreImageToBitMask's launches are budgeted by the pixels their references cover (not by
+  references against the buffer's capacity: an image of few long references needed dozens of empty launches): a 512x352 ALPH plane
+  replays 2607 operations (was 3111).
 
 ## 1.1.9 (2026-12-09)
 

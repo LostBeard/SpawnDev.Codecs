@@ -1188,9 +1188,10 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         Stage("store image", () =>
         {
             _storeImageStart(1, bw.State.View);
-            for (int k = 0; k <= refs.Cap / S(97) + 1; k++)
+            // refs.Cap is the most pixels: each launch but the last covers CacheLaunchPixels or more
+            for (int k = 0; k <= refs.Cap / CacheLaunchPixels + 1; k++)
                 _storeImage(1, refs.Buf.View, job.View, symbols.View, c.CDesc.View, c.Lengths.View, c.Codes.View,
-                    bw.Words.View, bw.State.View, S(97));
+                    bw.Words.View, bw.State.View, CacheLaunchPixels);
         });
     }
 
