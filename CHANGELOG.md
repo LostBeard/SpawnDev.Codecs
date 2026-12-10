@@ -1,6 +1,11 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.11 (unreleased)
+## 1.1.11 (2026-12-10)
+
+Found by the 1.1.9 release sweep on an RTX 2060 PC (Chrome 158, ANGLE on D3D11): Plans/findings-nv1080-rtx2060-2026-12-09.md. On
+that PC, each test alone with a cold shader cache: BC7 and BCn partial-block WebGL encodes, a link error after ~144 s before,
+pass in ~90 s; the first VP9 keyframe decode 26.2 s to 11.8 s.
+
 
 - **BCn encoders: smaller WebGL programs.** An RTX 2060 PC's Chrome (ANGLE on D3D11) failed to link the BCn encoders' WebGL
   programs (an empty link error after ~144 s). BC1-5's kernel calls each block helper once (GLSL 189K to 80K characters), and BC7
