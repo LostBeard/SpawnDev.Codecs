@@ -36,6 +36,10 @@ internal sealed class Vp8lEncoderGpu : IDisposable
 
     private readonly Accelerator _acc;
     private readonly Buf _dummy;
+
+    /// <summary>CalculateBestCacheSize's starting histograms, one per cache size: zero but HPaletteCodeBits = the size (one copy
+    /// a call instead of a memset and MaxColorCacheBits + 1 uploads).</summary>
+    private readonly Buf _cacheHistoTemplate;
     private readonly MemoryBuffer1D<long, Stride1D.Dense> _tables;
     private readonly List<IDisposable> _arena = new();
 
@@ -447,6 +451,9 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _acc = acc;
         _tables = acc.Allocate1D(tables);
         _dummy = acc.Allocate1D<int>(8);
+        var histos = new int[(MaxColorCacheBits + 1) * Vp8lEntropyGpu.HistoInts];
+        for (int i = 0; i <= MaxColorCacheBits; i++) histos[i * Vp8lEntropyGpu.HistoInts + Vp8lEntropyGpu.HPaletteCodeBits] = i;
+        _cacheHistoTemplate = acc.Allocate1D(histos);
     }
 
     private async Task LoadKernelsAsync()
@@ -685,6 +692,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _pool.Clear();
         _tables.Dispose();
         _dummy.Dispose();
+        _cacheHistoTemplate.Dispose();
     }
 
     // ------------------------------------------------------------------ buffers
@@ -734,6 +742,18 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             if (free.Count == 0) (empty ??= new()).Add(n);
         }
         if (empty != null) foreach (int n in empty) _pool.Remove(n);
+    }
+
+    /// <summary>A buffer holding a copy of <paramref name="template"/> (its length): one device copy, no memset.</summary>
+    private Buf AllocCopy(Buf template)
+    {
+        int n = (int)template.Length;
+        Buf b;
+        if (_pool.TryGetValue(n, out var free) && free.Count > 0) b = free.Pop().Buffer;
+        else b = _acc.Allocate1D<int>(n);
+        Op(() => template.View.CopyTo(b.View));
+        _arenaInts.Add(b);
+        return b;
     }
 
     /// <summary>A picture buffer: n pixels and 8 zero ints after (FindMatchLength may look one past the end).</summary>
@@ -948,8 +968,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         {
             const int n = MaxColorCacheBits + 1;
             var bits = Alloc(1);
-            var histos = Alloc(n * Vp8lEntropyGpu.HistoInts);
-            for (int i = 0; i < n; i++) Write(histos, i * Vp8lEntropyGpu.HistoInts + Vp8lEntropyGpu.HPaletteCodeBits, i);
+            var histos = AllocCopy(_cacheHistoTemplate);
             var caches = Alloc(2 << MaxColorCacheBits);
             var walk = Alloc(Vp8lCacheGpu.WalkInts * n);
             var est = _acc.Allocate1D<long>(n);
