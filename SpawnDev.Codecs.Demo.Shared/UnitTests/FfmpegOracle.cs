@@ -83,7 +83,7 @@ internal static class FfmpegOracle
             {
                 RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
             };
-            foreach (var arg in new[] { "-hide_banner", "-v", "error", "-i", input, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-vsync", "passthrough", "-y", output })
+            foreach (var arg in new[] { "-hide_banner", "-v", "error", "-i", input, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-y", output })
                 psi.ArgumentList.Add(arg);
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("could not start ffmpeg");
             string stderr = proc.StandardError.ReadToEnd();
@@ -127,7 +127,7 @@ internal static class FfmpegOracle
             };
             foreach (var arg in new[] { "-hide_banner", "-v", "error" }) psi.ArgumentList.Add(arg);
             foreach (var arg in inputOptions) psi.ArgumentList.Add(arg);
-            foreach (var arg in new[] { "-i", input, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-vsync", "passthrough", "-y", output })
+            foreach (var arg in new[] { "-i", input, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-y", output })
                 psi.ArgumentList.Add(arg);
             var stderr = new System.Text.StringBuilder();
             using var proc = new Process { StartInfo = psi };
