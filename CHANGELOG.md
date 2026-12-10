@@ -6,6 +6,9 @@
   programs (an empty link error after ~144 s). BC1-5's kernel calls each block helper once (GLSL 189K to 80K characters), and BC7
   runs one kernel per mode (6, 1, 5, 7) instead of one for all four (713K characters to 258K-451K each): cold WebGL compile of
   the BC7 test on an RTX 4070 PC 74.5 s to 43.5 s. The same blocks, bit for bit.
+- **VP9 keyframe decoder: half the shader.** Its decode kernel decoded Y, U and V through three inlined copies of the
+  coefficient decode, prediction and IDCT (1.06M characters of WGSL); one call in a loop over the planes now (492K): a first
+  decode in Chrome (cold) 10.8 s to 4.8 s on an RTX 4070 PC. The same pixels.
 
 ## 1.1.10 (2026-12-10)
 

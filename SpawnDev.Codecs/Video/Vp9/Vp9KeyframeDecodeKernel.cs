@@ -396,61 +396,45 @@ public sealed class Vp9KeyframeDecodeKernel : IDisposable
         long yBase = (long)mbR * 16 * yStride + mbC * 16;
         long uvBase = (long)mbR * 8 * uvStride + mbC * 8;
 
-        // Y plane: Tx16x16 at this 16x16 block.
-        DecodePlaneCoefsAndRecon(
-            ref state, tileBytes,
-            ySrc: default, yRecon: yRecon, yBase, yStride,
-            byteConsts, ushortConsts,
-            mbC * 4, (mbR & 3) * 4, cellsPerTx: 4,
-            isTx4x4: 0, txSizeForCoefProbs: (int)Vp9TxSize.Tx16x16,
-            n: 16, planeType: (int)Vp9BlockCoefEnums.PlaneType.Y,
-            coefsShort, idctScratch, tokenCache,
-            aboveLuma, leftLuma,
-            aboveYEntropyCtx, leftYEntropyCtx,
-            mbR, mbC,
-            dcQ: yDcQ, acQ: yAcQ);
-
-        // U plane.
-        DecodePlaneCoefsAndRecon(
-            ref state, tileBytes,
-            ySrc: default, yRecon: uRecon, uvBase, uvStride,
-            byteConsts, ushortConsts,
-            mbC * 2, (mbR & 3) * 2, cellsPerTx: 2,
-            isTx4x4: 0, txSizeForCoefProbs: (int)Vp9TxSize.Tx8x8,
-            n: 8, planeType: (int)Vp9BlockCoefEnums.PlaneType.Uv,
-            coefsShort, idctScratch, tokenCache,
-            aboveChroma, leftChroma,
-            aboveUEntropyCtx, leftUEntropyCtx,
-            mbR, mbC,
-            dcQ: uvDcQ, acQ: uvAcQ);
-
-        // V plane.
-        DecodePlaneCoefsAndRecon(
-            ref state, tileBytes,
-            ySrc: default, yRecon: vRecon, uvBase, uvStride,
-            byteConsts, ushortConsts,
-            mbC * 2, (mbR & 3) * 2, cellsPerTx: 2,
-            isTx4x4: 0, txSizeForCoefProbs: (int)Vp9TxSize.Tx8x8,
-            n: 8, planeType: (int)Vp9BlockCoefEnums.PlaneType.Uv,
-            coefsShort, idctScratch, tokenCache,
-            aboveChroma, leftChroma,
-            aboveVEntropyCtx, leftVEntropyCtx,
-            mbR, mbC,
-            dcQ: uvDcQ, acQ: uvAcQ);
+        // Y (Tx16x16), U, V (Tx8x8): ONE call site in a loop over the planes. A shader compiler inlines every call, and three
+        // sites made this kernel 1.06M characters of WGSL (the first decode in a browser compiled for seconds; ~30 s on an RTX
+        // 2060 PC). The plane is a value: its buffers are picked at each access (PlaneRead / PlaneWrite / CtxRead / CtxWrite),
+        // never as a chosen view.
+        for (int plane = 0; plane < 3; plane++)
+        {
+            bool luma = plane == 0;
+            DecodePlaneCoefsAndRecon(
+                ref state, tileBytes,
+                yRecon, uRecon, vRecon, plane,
+                luma ? yBase : uvBase, luma ? yStride : uvStride,
+                byteConsts, ushortConsts,
+                luma ? mbC * 4 : mbC * 2, luma ? (mbR & 3) * 4 : (mbR & 3) * 2, cellsPerTx: luma ? 4 : 2,
+                txSizeForCoefProbs: luma ? (int)Vp9TxSize.Tx16x16 : (int)Vp9TxSize.Tx8x8,
+                n: luma ? 16 : 8, planeType: luma ? (int)Vp9BlockCoefEnums.PlaneType.Y : (int)Vp9BlockCoefEnums.PlaneType.Uv,
+                coefsShort, idctScratch, tokenCache,
+                aboveLuma, leftLuma,
+                aboveYEntropyCtx, aboveUEntropyCtx, aboveVEntropyCtx,
+                leftYEntropyCtx, leftUEntropyCtx, leftVEntropyCtx,
+                mbR, mbC,
+                dcQ: luma ? yDcQ : uvDcQ, acQ: luma ? yAcQ : uvAcQ);
+        }
     }
 
     private static void DecodePlaneCoefsAndRecon(
         ref Vp8BoolDecoderGpuState state, ArrayView<byte> tileBytes,
-        ArrayView<byte> ySrc /* unused */, ArrayView<byte> yRecon, long planeBase, int planeStride,
+        ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon, int plane, long planeBase, int planeStride,
         ArrayView<byte> byteConsts, ArrayView<ushort> ushortConsts,
         int aboveCellOff, int leftCellOff, int cellsPerTx,
-        int isTx4x4, int txSizeForCoefProbs, int n, int planeType,
+        int txSizeForCoefProbs, int n, int planeType,
         ArrayView<short> coefsShort, ArrayView<int> idctScratch, ArrayView<byte> tokenCache,
         ArrayView<byte> aboveBuf, ArrayView<byte> leftBuf,
-        ArrayView<byte> aboveEntropyCtx, ArrayView<byte> leftEntropyCtx,
+        ArrayView<byte> aboveY, ArrayView<byte> aboveU, ArrayView<byte> aboveV,
+        ArrayView<byte> leftY, ArrayView<byte> leftU, ArrayView<byte> leftV,
         int mbR, int mbC,
         int dcQ, int acQ)
     {
+        long aboveLen = plane == 0 ? aboveY.Length : plane == 1 ? aboveU.Length : aboveV.Length;
+        long leftLen = plane == 0 ? leftY.Length : plane == 1 ? leftU.Length : leftV.Length;
         // Initial coef context.
         int aboveAgg = 0;
         int leftAgg = 0;
@@ -458,8 +442,8 @@ public sealed class Vp9KeyframeDecodeKernel : IDisposable
         {
             int aIdx = aboveCellOff + i;
             int lIdx = leftCellOff + i;
-            if (aIdx < aboveEntropyCtx.Length) aboveAgg |= aboveEntropyCtx[aIdx];
-            if (lIdx < leftEntropyCtx.Length) leftAgg |= leftEntropyCtx[lIdx];
+            if (aIdx < aboveLen) aboveAgg |= CtxRead(plane, aboveY, aboveU, aboveV, aIdx);
+            if (lIdx < leftLen) leftAgg |= CtxRead(plane, leftY, leftU, leftV, lIdx);
         }
         int initialCtx = (aboveAgg != 0 ? 1 : 0) + (leftAgg != 0 ? 1 : 0);
 
@@ -503,29 +487,24 @@ public sealed class Vp9KeyframeDecodeKernel : IDisposable
         {
             int aIdx = aboveCellOff + i;
             int lIdx = leftCellOff + i;
-            if (aIdx < aboveEntropyCtx.Length) aboveEntropyCtx[aIdx] = ec;
-            if (lIdx < leftEntropyCtx.Length) leftEntropyCtx[lIdx] = ec;
+            if (aIdx < aboveLen) CtxWrite(plane, aboveY, aboveU, aboveV, aIdx, ec);
+            if (lIdx < leftLen) CtxWrite(plane, leftY, leftU, leftV, lIdx, ec);
         }
 
-        // ---- Build prediction edges from already-decoded neighbors ----
-        bool topAvail = mbR > 0 || (n == 8 && false); // for chroma we use same MB-level avail
+        // ---- Prediction edges from already-decoded neighbors ----
+        // Edge availability is per block position in the plane: for the v1 walk, mbR > 0 / mbC > 0 for luma and chroma
+        // alike (4:2:0 makes the chroma grid coincide with the luma MB grid).
+        bool topAvail = mbR > 0;
         bool leftAvail = mbC > 0;
-        // Actually edge avail is per-block-position relative to the
-        // PLANE: top edge available if any pixel above this block's
-        // first row exists in the plane. For the v1 walk that means
-        // mbR > 0 for both luma and chroma (4:2:0 makes the chroma
-        // grid coincide with the luma MB grid).
-        topAvail = mbR > 0;
-
         if (topAvail)
         {
             for (int i = 0; i < n; i++)
-                aboveBuf[i] = yRecon[planeBase - planeStride + i];
+                aboveBuf[i] = PlaneRead(plane, yRecon, uRecon, vRecon, planeBase - planeStride + i);
         }
         if (leftAvail)
         {
             for (int r = 0; r < n; r++)
-                leftBuf[r] = yRecon[planeBase + (long)r * planeStride - 1];
+                leftBuf[r] = PlaneRead(plane, yRecon, uRecon, vRecon, planeBase + (long)r * planeStride - 1);
         }
 
         int variant;
@@ -534,19 +513,56 @@ public sealed class Vp9KeyframeDecodeKernel : IDisposable
         else if (leftAvail) variant = (int)Vp9DcVariant.LeftOnly;
         else variant = (int)Vp9DcVariant.None;
 
-        Vp9DcPredictorGpu.Predict(
-            aboveBuf, 0, leftBuf, 0,
-            yRecon, planeBase, planeStride,
-            n, variant);
+        // The block is predicted and reconstructed in a local n x n tile (tokenCache: its token pass is over), then stored to
+        // the plane: the prediction and the IDCT read and write only the block, so the values are the plane's own.
+        var tile = tokenCache;
+        Vp9DcPredictorGpu.Predict(aboveBuf, 0, leftBuf, 0, tile, 0, n, n, variant);
 
         // Dequantize coefs in place.
         Vp9DequantBlockGpu.DequantizeBlock(coefsShort, 0, coefCount, dcQ, acQ);
 
-        // IDCT + add to recon.
+        // IDCT + add to the prediction.
         if (n == 16)
-            Vp9Idct16x16Gpu.Idct16x16(coefsShort, 0, yRecon, planeBase, planeStride, idctScratch);
+            Vp9Idct16x16Gpu.Idct16x16(coefsShort, 0, tile, 0, 16, idctScratch);
         else
-            Vp9Idct8x8Gpu.Idct8x8(coefsShort, 0, yRecon, planeBase, planeStride, idctScratch);
+            Vp9Idct8x8Gpu.Idct8x8(coefsShort, 0, tile, 0, 8, idctScratch);
+
+        for (int r = 0; r < n; r++)
+            for (int c = 0; c < n; c++)
+                PlaneWrite(plane, yRecon, uRecon, vRecon, planeBase + (long)r * planeStride + c, tile[r * n + c]);
+    }
+
+    /// <summary>Pixel <paramref name="i"/> of plane <paramref name="plane"/> (0 Y, 1 U, 2 V): the buffer picked at the access.</summary>
+    private static byte PlaneRead(int plane, ArrayView<byte> y, ArrayView<byte> u, ArrayView<byte> v, long i)
+    {
+        byte r;
+        if (plane == 0) r = y[i];
+        else if (plane == 1) r = u[i];
+        else r = v[i];
+        return r;
+    }
+
+    private static void PlaneWrite(int plane, ArrayView<byte> y, ArrayView<byte> u, ArrayView<byte> v, long i, byte value)
+    {
+        if (plane == 0) y[i] = value;
+        else if (plane == 1) u[i] = value;
+        else v[i] = value;
+    }
+
+    private static int CtxRead(int plane, ArrayView<byte> y, ArrayView<byte> u, ArrayView<byte> v, int i)
+    {
+        int r;
+        if (plane == 0) r = y[i];
+        else if (plane == 1) r = u[i];
+        else r = v[i];
+        return r;
+    }
+
+    private static void CtxWrite(int plane, ArrayView<byte> y, ArrayView<byte> u, ArrayView<byte> v, int i, byte value)
+    {
+        if (plane == 0) y[i] = value;
+        else if (plane == 1) u[i] = value;
+        else v[i] = value;
     }
 
     /// <summary>Release kernel resources.</summary>
