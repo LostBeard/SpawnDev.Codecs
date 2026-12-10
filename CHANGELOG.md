@@ -1,5 +1,12 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.11 (unreleased)
+
+- **BCn encoders: smaller WebGL programs.** An RTX 2060 PC's Chrome (ANGLE on D3D11) failed to link the BCn encoders' WebGL
+  programs (an empty link error after ~144 s). BC1-5's kernel calls each block helper once (GLSL 189K to 80K characters), and BC7
+  runs one kernel per mode (6, 1, 5, 7) instead of one for all four (713K characters to 258K-451K each): cold WebGL compile of
+  the BC7 test on an RTX 4070 PC 74.5 s to 43.5 s. The same blocks, bit for bit.
+
 ## 1.1.10 (2026-12-10)
 
 SpawnGen, Chrome on an RTX 2060, 25-frame 512x352 lossy save with libwebp's alpha coding (byte-identical with ComfyUI): m4 first

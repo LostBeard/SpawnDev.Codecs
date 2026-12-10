@@ -151,12 +151,16 @@ public sealed class BcnEncoderGpu : IDisposable
         int wi = word - block * wordsPerBlock;
         int bw = (width + 3) >> 2;
         int x0 = (block % bw) * 4, y0 = (block / bw) * 4;
+        // one call site per helper (a shader compiler inlines each call: five sites made the WebGL program too large for
+        // ANGLE's D3D11 compiler on an RTX 2060 PC, an empty link error after ~144 s): pick the word's arguments first.
+        // BC1: colour word wi. BC3: alpha (channel 3) words 0..1, colour words 2..3. BC4: red words 0..1. BC5: red 0..1, green 2..3.
+        bool colour = format == (int)BcnFormat.Bc1 || (format == (int)BcnFormat.Bc3 && wi >= 2);
+        int cwi = format == (int)BcnFormat.Bc3 ? wi - 2 : wi;
+        int channel = format == (int)BcnFormat.Bc3 ? 3 : format == (int)BcnFormat.Bc5 && wi >= 2 ? 1 : 0;
+        int chwi = format == (int)BcnFormat.Bc5 ? wi & 1 : wi;
         uint v;
-        if (format == (int)BcnFormat.Bc1) v = ColourWord(rgba, t, x0, y0, width, height, wi);
-        else if (format == (int)BcnFormat.Bc3)
-            v = wi < 2 ? ChannelWord(rgba, t, x0, y0, width, height, 3, wi) : ColourWord(rgba, t, x0, y0, width, height, wi - 2);
-        else if (format == (int)BcnFormat.Bc4) v = ChannelWord(rgba, t, x0, y0, width, height, 0, wi);
-        else v = ChannelWord(rgba, t, x0, y0, width, height, wi < 2 ? 0 : 1, wi & 1);
+        if (colour) v = ColourWord(rgba, t, x0, y0, width, height, cwi);
+        else v = ChannelWord(rgba, t, x0, y0, width, height, channel, chwi);
         int o = word * 4;
         blocks[o] = (byte)v;
         blocks[o + 1] = (byte)(v >> 8);

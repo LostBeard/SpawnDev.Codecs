@@ -52,7 +52,9 @@ internal sealed class Bc7EncoderGpu : IDisposable
     // Loaded on first use: awaited by WarmUpAsync (each compile yields to the browser's event loop first); the synchronous
     // Encode loads synchronously when nothing has loaded them yet.
     private readonly Accelerator _accelerator;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int, int>? _mode;
+    // one kernel per mode, in bc7enc's order (6, 1, 5, 7): one program for all four was too large for ANGLE's D3D11 compiler
+    // (WebGL on an RTX 2060 PC: an empty link error after ~144 s; ~74 s to compile on an RTX 4070 PC)
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int>[]? _modes;
     private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>>? _pack;
     private Task? _kernelsLoad;
     // Threads per block in a mode launch: 1 (it stores the whole best), or BlockInts where a thread may store only its
@@ -73,15 +75,21 @@ internal sealed class Bc7EncoderGpu : IDisposable
     /// <summary>Compile and load the kernels, awaited (call before the synchronous <see cref="Encode"/> in a browser).</summary>
     public Task WarmUpAsync()
     {
-        if (_mode != null && _pack != null) return Task.CompletedTask;
+        if (_modes != null && _pack != null) return Task.CompletedTask;
         if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = KernelLoadBatch.RunAsync(_accelerator, LoadKernelsAsync);
         return _kernelsLoad;
     }
 
     private async Task LoadKernelsAsync()
     {
-        _mode = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int, int>(ModeKernel);
-        _pack = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(PackKernel);
+        // started together: a browser compiles the programs side by side
+        var t6 = _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int>(Mode6Kernel);
+        var t1 = _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int>(Mode1Kernel);
+        var t5 = _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int>(Mode5Kernel);
+        var t7 = _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int>(Mode7Kernel);
+        var tp = _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(PackKernel);
+        _modes = new[] { await t6, await t1, await t5, await t7 };
+        _pack = await tp;
     }
 
     /// <summary>The tables bc7enc_compress_block_init builds, the static ones, and the default perceptual weights.</summary>
@@ -197,13 +205,19 @@ internal sealed class Bc7EncoderGpu : IDisposable
     /// </summary>
     public void Encode(ArrayView<byte> rgba, int width, int height, ArrayView<int> scratchA, ArrayView<int> scratchB, ArrayView<byte> blocks)
     {
-        var mode = _mode ??= KernelLoadBatch.Run(_accelerator, () => _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int, int>(ModeKernel));
+        var modes = _modes ??= KernelLoadBatch.Run(_accelerator, () => new[]
+        {
+            _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int>(Mode6Kernel),
+            _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int>(Mode1Kernel),
+            _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int>(Mode5Kernel),
+            _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int, int>(Mode7Kernel),
+        });
         var pack = _pack ??= KernelLoadBatch.Run(_accelerator, () => _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(PackKernel));
         int count = ((width + 3) / 4) * ((height + 3) / 4);
         for (int which = 0; which < 4; which++)
         {
             bool even = (which & 1) == 0;
-            mode(count * _lanes, rgba, even ? scratchB : scratchA, even ? scratchA : scratchB, _ti.View, _tf.View, which, width, height, _lanes);
+            modes[which](count * _lanes, rgba, even ? scratchB : scratchA, even ? scratchA : scratchB, _ti.View, _tf.View, width, height, _lanes);
         }
         pack(count * 4, scratchB, blocks, _ti.View);
     }
@@ -243,7 +257,20 @@ internal sealed class Bc7EncoderGpu : IDisposable
     /// and 1, blocks with alpha 6, 5 and 7; once the best error is 0 the later modes are skipped. With one lane a thread
     /// stores the whole best, with BlockInts lanes thread j stores its int j (whose index is the thread's).
     /// </summary>
-    private static void ModeKernel(Index1D index, ArrayView<byte> rgba, ArrayView<int> prev, ArrayView<int> next, ArrayView<int> ti,
+    private static void Mode6Kernel(Index1D index, ArrayView<byte> rgba, ArrayView<int> prev, ArrayView<int> next, ArrayView<int> ti,
+        ArrayView<float> tf, int width, int height, int lanes) => ModeBody(index, rgba, prev, next, ti, tf, 0, width, height, lanes);
+
+    private static void Mode1Kernel(Index1D index, ArrayView<byte> rgba, ArrayView<int> prev, ArrayView<int> next, ArrayView<int> ti,
+        ArrayView<float> tf, int width, int height, int lanes) => ModeBody(index, rgba, prev, next, ti, tf, 1, width, height, lanes);
+
+    private static void Mode5Kernel(Index1D index, ArrayView<byte> rgba, ArrayView<int> prev, ArrayView<int> next, ArrayView<int> ti,
+        ArrayView<float> tf, int width, int height, int lanes) => ModeBody(index, rgba, prev, next, ti, tf, 2, width, height, lanes);
+
+    private static void Mode7Kernel(Index1D index, ArrayView<byte> rgba, ArrayView<int> prev, ArrayView<int> next, ArrayView<int> ti,
+        ArrayView<float> tf, int width, int height, int lanes) => ModeBody(index, rgba, prev, next, ti, tf, 3, width, height, lanes);
+
+    /// <summary>One mode's launch (<paramref name="which"/> a constant in each entry point above, so the others' paths fold away).</summary>
+    private static void ModeBody(Index1D index, ArrayView<byte> rgba, ArrayView<int> prev, ArrayView<int> next, ArrayView<int> ti,
         ArrayView<float> tf, int which, int width, int height, int lanes)
     {
         int block = index / lanes;
