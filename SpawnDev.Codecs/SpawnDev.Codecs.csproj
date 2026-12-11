@@ -4,9 +4,14 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.14-local.1</Version>
+		<Version>1.1.14-local.2</Version>
 		<PackageReleaseNotes>1.1.13: libwebp-exact alpha coding no longer runs a duplicate FAST filter trial (planes of 16 colors or fewer: about a third faster saves). Full list: CHANGELOG.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
+		<!-- WebGPU shaders of the [PrecompiledKernel] kernels generated at build time and embedded in this DLL (SpawnDev.ILGPU
+		     registers them itself on the first lookup of a Codecs kernel: consumers do nothing); the three WebGPU device classes -->
+		<SpawnDevPrecompileShaders>true</SpawnDevPrecompileShaders>
+		<SpawnDevPrecompilePackaging>Embedded</SpawnDevPrecompilePackaging>
+		<SpawnDevPrecompileProfiles>WebGPU-Dekker-Subgroups-NativeF16;WebGPU-Dekker-NativeF16;WebGPU-Dekker</SpawnDevPrecompileProfiles>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 		<EmbedAllSources>true</EmbedAllSources>
 		<DebugType>Embedded</DebugType>
@@ -38,7 +43,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-	  <PackageReference Include="SpawnDev.ILGPU" Version="5.4.67" />
+	  <PackageReference Include="SpawnDev.ILGPU" Version="5.4.72-local.2" />
 	  <PackageReference Include="SpawnDev.EBML" Version="3.0.1" />
 	  <!-- ZERO external dependencies past this line. The CPU reference Opus
 	       encoder + decoder (which use Concentus) live in

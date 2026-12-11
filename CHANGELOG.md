@@ -1,5 +1,13 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.14 (unreleased)
+
+- **The PNG (zlib) encoder's heavy WebGPU shaders ship precompiled in the DLL.** Its five DEFLATE kernels took 0.3-2.3 s each to
+  generate on a cold first save in Chrome (SpawnGen, RTX 2060: EmitKernel 2.3 s). They are now generated at build time for the
+  three WebGPU device classes and embedded in SpawnDev.Codecs.dll (SpawnDev.ILGPU's Embedded precompiled shaders, registered by
+  ILGPU itself: callers do nothing). Cold first 768x768 PNG in Chrome on an RTX 4070: 3.88 s to 3.07 s; the same file.
+  Requires SpawnDev.ILGPU 5.4.72.
+
 ## 1.1.13 (2026-12-11)
 
 SpawnGen, Chrome on an RTX 2060, 65 frames of 1344x960 (lossy q80 m4, libwebp's alpha coding): 154.8 s to 110.5 s; the file
