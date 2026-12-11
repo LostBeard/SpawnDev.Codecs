@@ -9,6 +9,8 @@
   libwebp seeds a position from the previous one's best. That seed only changes which of two scans wins, so one thread per position
   now runs both scans (independent of the previous position) and one thread applies libwebp's serial choice at O(1) a position: box
   3539 to 1819 ms for those 23 ALPH encodes. The 1344x960 x 24 save on CUDA: 25.3 s to 19.4 s, the same bytes.
+- TraceBackwards' back walk and path follow launch by the pixels their entries cover (not by entries against the capacity): 41% fewer
+  trace operations (a browser pays each).
 
 ## 1.1.11 (2026-12-10)
 

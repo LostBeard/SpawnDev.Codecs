@@ -490,18 +490,20 @@ internal static class Vp8lTraceGpu
     }
 
     /// <summary>
-    /// TraceBackwards: the chosen path packed at the end of dist_array, at most maxSteps entries per launch (one thread; done
-    /// when ib[SCur] &lt; 0, then the path is [ib[SPath], pixCount)).
+    /// TraceBackwards: the chosen path packed at the end of dist_array, entries covering at least maxPixels pixels per launch
+    /// (one thread; at most pixels / maxPixels + 1 launches; done when ib[SCur] &lt; 0, then the path is [ib[SPath], pixCount)).
+    /// By pixels: a path of few long matches needs few launches.
     /// </summary>
-    public static void TraceBackKernel(Index1D _, ArrayView<int> ib, int maxSteps)
+    public static void TraceBackKernel(Index1D _, ArrayView<int> ib, int maxPixels)
     {
         int path = ib[SPath], cur = ib[SCur];
-        for (int s = 0; cur >= 0 && s < maxSteps; s++)
+        for (int covered = 0; cur >= 0 && covered < maxPixels;)
         {
             int k = ib[Da + cur];
             --path;
             ib[Da + path] = k;
             cur -= k;
+            covered += k;
         }
         ib[SPath] = path;
         ib[SCur] = cur;
@@ -514,19 +516,20 @@ internal static class Vp8lTraceGpu
     }
 
     /// <summary>
-    /// BackwardReferencesHashChainFollowChosenPath over path entries from ib[SFollowIx], at most maxSteps per launch (one
-    /// thread; the color cache zeroed before the first launch; done when ib[SFollowIx] reaches pixCount; the reference count
-    /// is ib[SRefCount]).
+    /// BackwardReferencesHashChainFollowChosenPath over path entries from ib[SFollowIx], entries covering at least maxPixels
+    /// pixels per launch (one thread; at most pixels / maxPixels + 1 launches; the color cache zeroed before the first launch;
+    /// done when ib[SFollowIx] reaches pixCount; the reference count is ib[SRefCount]).
     /// </summary>
     public static void FollowPathKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> offsetLength,
-        ArrayView<int> ib, ArrayView<int> refs, int maxSteps)
+        ArrayView<int> ib, ArrayView<int> refs, int maxPixels)
     {
         int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H], cacheBits = job[Vp8lJob.CacheBits];
         int i = ib[SFollowI], ix = ib[SFollowIx], count = ib[SRefCount];
         int shift = 32 - cacheBits;
-        for (int s = 0; ix < pixCount && s < maxSteps; s++, ix++)
+        for (int covered = 0; ix < pixCount && covered < maxPixels; ix++)
         {
             int len = ib[Da + ix];
+            covered += len;
             if (len != 1)
             {
                 int offset = (int)((uint)offsetLength[i] >> Vp8lBackwardRefsGpu.MaxLengthBits);

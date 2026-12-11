@@ -1031,9 +1031,10 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             _traceInit(pix, job.View, lb.View);
             _traceModel(1, _tables.View, histo.View, argb.View, job.View, ib.View, lb.View);
             for (int k = 0; k <= pix / S(211); k++) _traceDp(1, argb.View, job.View, ol.View, ib.View, lb.View, S(211));
-            for (int k = 0; k <= pix / S(300) + 1; k++) _traceBack(1, ib.View, S(300));
+            // the back walk and the follow cover the path by pixels (a path of few long matches: few launches)
+            for (int k = 0; k <= pix / CacheLaunchPixels + 1; k++) _traceBack(1, ib.View, CacheLaunchPixels);
             Op(() => ib.View.SubView(Vp8lTraceGpu.Cc, 1024).MemSetToZero());
-            for (int k = 0; k <= pix / S(250) + 1; k++) _traceFollow(1, argb.View, job.View, ol.View, ib.View, dst.Buf.View, S(250));
+            for (int k = 0; k <= pix / CacheLaunchPixels + 1; k++) _traceFollow(1, argb.View, job.View, ol.View, ib.View, dst.Buf.View, CacheLaunchPixels);
         });
     }
 
