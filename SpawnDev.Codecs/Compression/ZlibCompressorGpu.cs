@@ -232,6 +232,9 @@ internal sealed class DeflateKernels : IDisposable
         DeflateGpu.InitBlockThread(k, BlockLength(prm, block), prm[PrmLevel], scratch, b * prm[PrmScratchPer], prm[PrmBlockSize]);
     }
 
+    // The five kernels below are precompiled at build time for WebGPU (ILGPU's [PrecompiledKernel]; inert until the csproj's
+    // SpawnDevPrecompileShaders is on): a cold first PNG save in Chrome spent 0.3-2.3 s each generating their WGSL on the page.
+    [PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ParseKernel(Index1D idx, ArrayView<byte> data, ArrayView<int> scratch, ArrayView<int> prm, int waveBase)
     {
         int block = waveBase + idx.X;
@@ -276,6 +279,7 @@ internal sealed class DeflateKernels : IDisposable
             DeflateGpu.ParallelParseChunk, false);
     }
 
+    [PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void PendingKernel(Index1D _, ArrayView<int> scratch, ArrayView<int> prm, int waveBase, int count)
     {
         int pending = 0;
@@ -287,6 +291,7 @@ internal sealed class DeflateKernels : IDisposable
         prm[PrmPending] = pending;
     }
 
+    [PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void PlanKernel(
         Index1D idx, ArrayView<byte> data, ArrayView<byte> slots, ArrayView<int> scratch, ArrayView<int> prm, int waveBase)
     {
@@ -299,6 +304,7 @@ internal sealed class DeflateKernels : IDisposable
             slots, block * slotCap, slotCap, scratch, idx.X * prm[PrmScratchPer], bs);
     }
 
+    [PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void EmitKernel(
         Index1D idx, ArrayView<byte> data, ArrayView<byte> slots, ArrayView<int> scratch, ArrayView<int> prm, int waveBase)
     {
@@ -342,6 +348,7 @@ internal sealed class DeflateKernels : IDisposable
             (long)b * DeflateGpu.EmitWordsPerBlock(bs), part, Group.IdxX, Group.DimX);
     }
 
+    [PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ResultKernel(Index1D idx, ArrayView<int> scratch, ArrayView<int> res, ArrayView<int> prm, int waveBase)
     {
         int block = waveBase + idx.X;
