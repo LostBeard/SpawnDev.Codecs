@@ -855,7 +855,8 @@ public static class Vp8lGpuCheck
         var box = refsType.GetMethod("BackwardReferencesLz77Box", bf)!;
         var countsK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
         var winK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
-        var boxK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
+        var boxSearchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.BoxSearchKernel);
+        var boxPickK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxPickKernel);
         var lz77K = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
         int ok = 0, total = 0;
         foreach (var (name, w, h, argb) in RefsPictures())
@@ -883,7 +884,9 @@ public static class Vp8lGpuCheck
                 for (int k = 0; k <= pix / 400 + 1; k++) countsK(1, dArgb.View, dJob.View, dCounts.View, dState.View, 400);
                 winK(1, dJob.View, dWin.View);
                 dState.CopyFromCPU(new[] { 1, -1, -1, 0 });
-                for (int k = 0; k <= pix / 173 + 1; k++) boxK(1, dArgb.View, dJob.View, dBest.View, dCounts.View, dWin.View, dBox.View, dState.View, 173);
+                using var dCand = acc.Allocate1D<int>(Vp8lBoxGpu.CandInts(pix));
+                boxSearchK(pix, dArgb.View, dJob.View, dBest.View, dCounts.View, dWin.View, dCand.View);
+                for (int k = 0; k <= pix / 173 + 1; k++) boxPickK(1, dJob.View, dCand.View, dBox.View, dState.View, 173);
                 acc.Synchronize();
                 var gotBox = dBox.GetAsArray1D();
                 string? diff = null;

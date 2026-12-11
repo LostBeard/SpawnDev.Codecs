@@ -5,6 +5,10 @@
 - **libwebp-exact path: GetColorPalette in parallel.** It walked the whole picture on one GPU thread: ~87 ms a 1344x960 ALPH
   plane (SpawnGen's LTX saves). Many threads now insert into the shared hash with compare-exchange, then one sorts (the result is
   a sorted set, so the same palette): 23 ALPH encodes of a 1344x960 x 24 save 3988 ms to 11 ms on CUDA; the same bytes.
+- **libwebp-exact path: the box LZ77 search in parallel.** BackwardReferencesLz77Box searched each position on one thread because
+  libwebp seeds a position from the previous one's best. That seed only changes which of two scans wins, so one thread per position
+  now runs both scans (independent of the previous position) and one thread applies libwebp's serial choice at O(1) a position: box
+  3539 to 1819 ms for those 23 ALPH encodes. The 1344x960 x 24 save on CUDA: 25.3 s to 19.4 s, the same bytes.
 
 ## 1.1.11 (2026-12-10)
 

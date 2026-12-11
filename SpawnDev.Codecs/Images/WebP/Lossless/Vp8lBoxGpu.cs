@@ -2,9 +2,9 @@
 //
 // libwebp 1.6.0's BackwardReferencesLz77Box on the accelerator (BSD, see NOTICE.md: src/enc/backward_references_enc.c),
 // statement for statement as the CPU reference has it: the run counts (counts_ini, from the end), the window offsets (the
-// plane codes up to 6 rows / columns away), the box search per position (serial: each position starts from the previous
-// one's best), then BackwardReferencesLz77 over the box hash chain (Vp8lBackwardRefsGpu.Lz77Kernel). Bounded steps per
-// launch, the walks' state on the device.
+// plane codes up to 6 rows / columns away), the box search per position (in parallel, then libwebp's serial choice from
+// the previous position's best: BoxSearchKernel / BoxPickKernel), then BackwardReferencesLz77 over the box hash chain
+// (Vp8lBackwardRefsGpu.Lz77Kernel). Bounded steps per launch for the serial walks, their state on the device.
 
 using ILGPU;
 
@@ -98,84 +98,134 @@ internal static class Vp8lBoxGpu
         win[WNewSize] = newSize;
     }
 
+    // The box search in two kernels. libwebp's loop is serial only through the previous position's best: when its length is
+    // in (1, MAX_LENGTH), the search starts from (that offset, length - 1) and inspects window_offsets_new only, updating on a
+    // strictly longer match. Scanning those offsets from (0, 0) instead gives their first longest match M at offset o, and the
+    // serial result is (o, M) when M > length - 1, else (the previous offset, length - 1): the same values. So
+    // BoxSearchKernel (one thread per position) finds both scans' results, independent of the previous position, and
+    // BoxPickKernel (one thread, O(1) a position) applies libwebp's order.
+
+    /// <summary>Per-position candidates: 2 ints a position.</summary>
+    public static int CandInts(int pix) => 2 * pix;
+
     /// <summary>
-    /// The box search over positions [state[SI], + maxSteps) (one thread), into the box chain boxOl. state = (1, -1, -1)
-    /// before the first launch; done when state[SI] reaches pixCount (then boxOl[0] = 0).
+    /// Position i (1 .. pixCount - 1): cand[2i] = the scan of window_offsets from (0, 0), cand[2i + 1] = the scan of
+    /// window_offsets_new from (0, 0), each (offset &lt;&lt; MAX_LENGTH_BITS) | length (0 when no match). When bestOl already
+    /// holds a maximal match at a window offset (libwebp's "do not recompute"), cand[2i] = that match and cand[2i + 1] = -1.
     /// </summary>
-    public static void BoxKernel(Index1D _, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> bestOl, ArrayView<int> counts,
-        ArrayView<int> win, ArrayView<int> boxOl, ArrayView<int> state, int maxSteps)
+    public static void BoxSearchKernel(Index1D i, ArrayView<int> argb, ArrayView<int> job, ArrayView<int> bestOl, ArrayView<int> counts,
+        ArrayView<int> win, ArrayView<int> cand)
+    {
+        int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H];
+        if (i < 1 || i >= pixCount) return;
+        int windowOffsetsSize = win[WSize], windowOffsetsNewSize = win[WNewSize];
+        int bestLength = bestOl[i] & MaxLength;
+        if (bestLength >= MaxLength)
+        {
+            // do not recompute the best match if we already have a maximal one in the window
+            int bestOffset = (int)((uint)bestOl[i] >> Vp8lBackwardRefsGpu.MaxLengthBits);
+            for (int ind = 0; ind < windowOffsetsSize; ++ind)
+            {
+                if (bestOffset == win[WOff + ind])
+                {
+                    cand[2 * i] = (bestOffset << Vp8lBackwardRefsGpu.MaxLengthBits) | MaxLength;
+                    cand[2 * i + 1] = -1;
+                    return;
+                }
+            }
+        }
+        // the two scans (one loop: the new offsets after the full window's)
+        int fullOffset = 0, fullLength = 0, newOffset = 0, newLength = 0;
+        for (int pass = 0; pass < 2; pass++)
+        {
+            int numInd = pass == 0 ? windowOffsetsSize : windowOffsetsNewSize;
+            int bo = 0, bl = 0;
+            for (int ind = 0; ind < numInd; ++ind)
+            {
+                int wo = pass == 0 ? win[WOff + ind] : win[WNew + ind];
+                int currLength = MatchLength(argb, counts, i, wo, pixCount);
+                if (bl < currLength)
+                {
+                    bo = wo;
+                    if (currLength >= MaxLength)
+                    {
+                        bl = MaxLength;
+                        break;
+                    }
+                    bl = currLength;
+                }
+            }
+            if (pass == 0) { fullOffset = bo; fullLength = bl; }
+            else { newOffset = bo; newLength = bl; }
+        }
+        cand[2 * i] = (fullOffset << Vp8lBackwardRefsGpu.MaxLengthBits) | fullLength;
+        cand[2 * i + 1] = (newOffset << Vp8lBackwardRefsGpu.MaxLengthBits) | newLength;
+    }
+
+    /// <summary>The length of the match at position i with offset wo: the sum of how many times each pixel is repeated.</summary>
+    private static int MatchLength(ArrayView<int> argb, ArrayView<int> counts, int i, int wo, int pixCount)
+    {
+        int currLength = 0;
+        int j = i;
+        int jOffset = i - wo;
+        if (jOffset < 0 || argb[jOffset] != argb[i]) return 0;
+        do
+        {
+            int countsJOffset = counts[jOffset];
+            int countsJ = counts[j];
+            if (countsJOffset != countsJ)
+            {
+                currLength += (countsJOffset < countsJ) ? countsJOffset : countsJ;
+                break;
+            }
+            // the same color is repeated counts_pos times at j_offset and j
+            currLength += countsJOffset;
+            jOffset += countsJOffset;
+            j += countsJOffset;
+        } while (currLength <= MaxLength && j < pixCount && argb[jOffset] == argb[j]);
+        return currLength;
+    }
+
+    /// <summary>
+    /// libwebp's serial choice over positions [state[SI], + maxSteps) (one thread) from BoxSearchKernel's candidates, into the
+    /// box chain boxOl. state = (1, -1, -1) before the first launch; done when state[SI] reaches pixCount (then boxOl[0] = 0).
+    /// </summary>
+    public static void BoxPickKernel(Index1D _, ArrayView<int> job, ArrayView<int> cand, ArrayView<int> boxOl, ArrayView<int> state, int maxSteps)
     {
         int pixCount = job[Vp8lJob.W] * job[Vp8lJob.H];
         if (pixCount <= 0) return;
         int i = state[SI];
         int bestOffsetPrev = state[SBestOffsetPrev], bestLengthPrev = state[SBestLengthPrev];
-        int windowOffsetsSize = win[WSize], windowOffsetsNewSize = win[WNewSize];
         if (i == 1) boxOl[0] = 0;
         int stop = i + maxSteps;
         for (; i < pixCount && i < stop; ++i)
         {
-            int ind;
-            int bestLength = bestOl[i] & MaxLength;
-            int bestOffset = 0;
-            bool doCompute = true;
-            if (bestLength >= MaxLength)
+            int full = cand[2 * i], fresh = cand[2 * i + 1];
+            int bestLength, bestOffset;
+            if (fresh < 0)
             {
-                // do not recompute the best match if we already have a maximal one in the window
-                bestOffset = (int)((uint)bestOl[i] >> Vp8lBackwardRefsGpu.MaxLengthBits);
-                for (ind = 0; ind < windowOffsetsSize; ++ind)
+                bestLength = MaxLength;
+                bestOffset = (int)((uint)full >> Vp8lBackwardRefsGpu.MaxLengthBits);
+            }
+            else if ((bestLengthPrev > 1) && (bestLengthPrev < MaxLength))
+            {
+                // libwebp starts from the previous position's guess and inspects window_offsets_new only
+                int m = fresh & MaxLength;
+                if (m > bestLengthPrev - 1)
                 {
-                    if (bestOffset == win[WOff + ind])
-                    {
-                        doCompute = false;
-                        break;
-                    }
+                    bestLength = m;
+                    bestOffset = (int)((uint)fresh >> Vp8lBackwardRefsGpu.MaxLengthBits);
+                }
+                else
+                {
+                    bestLength = bestLengthPrev - 1;
+                    bestOffset = bestOffsetPrev;
                 }
             }
-            if (doCompute)
+            else
             {
-                // figure out if we should use the offset/length from the previous pixel as an initial guess and therefore
-                // only inspect the offsets in window_offsets_new[]
-                bool usePrev = (bestLengthPrev > 1) && (bestLengthPrev < MaxLength);
-                int numInd = usePrev ? windowOffsetsNewSize : windowOffsetsSize;
-                bestLength = usePrev ? bestLengthPrev - 1 : 0;
-                bestOffset = usePrev ? bestOffsetPrev : 0;
-                // find the longest match in a window around the pixel
-                for (ind = 0; ind < numInd; ++ind)
-                {
-                    int currLength = 0;
-                    int j = i;
-                    int wo = usePrev ? win[WNew + ind] : win[WOff + ind];
-                    int jOffset = i - wo;
-                    if (jOffset < 0 || argb[jOffset] != argb[i]) continue;
-                    // the longest match is the sum of how many times each pixel is repeated
-                    do
-                    {
-                        int countsJOffset = counts[jOffset];
-                        int countsJ = counts[j];
-                        if (countsJOffset != countsJ)
-                        {
-                            currLength += (countsJOffset < countsJ) ? countsJOffset : countsJ;
-                            break;
-                        }
-                        // the same color is repeated counts_pos times at j_offset and j
-                        currLength += countsJOffset;
-                        jOffset += countsJOffset;
-                        j += countsJOffset;
-                    } while (currLength <= MaxLength && j < pixCount && argb[jOffset] == argb[j]);
-                    if (bestLength < currLength)
-                    {
-                        bestOffset = wo;
-                        if (currLength >= MaxLength)
-                        {
-                            bestLength = MaxLength;
-                            break;
-                        }
-                        else
-                        {
-                            bestLength = currLength;
-                        }
-                    }
-                }
+                bestLength = full & MaxLength;
+                bestOffset = (int)((uint)full >> Vp8lBackwardRefsGpu.MaxLengthBits);
             }
             if (bestLength <= MinLength)
             {

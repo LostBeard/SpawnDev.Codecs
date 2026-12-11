@@ -310,7 +310,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _loc2d;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _boxCounts;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _boxWindow;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _box;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _boxSearch;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _boxPick;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _storeRefs;
     private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>> _estimate;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _cacheWalk;
@@ -470,7 +471,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         var t7 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBackwardRefsGpu.Locality2DKernel);
         var t8 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
         var t9 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
-        var t10 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxKernel);
+        var t10 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.BoxSearchKernel);
+        var t10b = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxPickKernel);
         var t11 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lEntropyGpu.StoreRefsKernel);
         var t12 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel);
         var t13 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lCacheGpu.CacheWalkKernel);
@@ -582,7 +584,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _loc2d = D(await t7);
         _boxCounts = D(await t8);
         _boxWindow = D(await t9);
-        _box = D(await t10);
+        _boxSearch = D(await t10);
+        _boxPick = D(await t10b);
         _storeRefs = D(await t11);
         _estimate = D(await t12);
         _cacheWalk = D(await t13);
@@ -933,8 +936,11 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             Write(st, 0, int.MaxValue, 0, 0, 0);
             for (int k = 0; k <= pix / S(400) + 1; k++) _boxCounts(1, argb.View, job.View, counts.View, st.View, S(400));
             _boxWindow(1, job.View, win.View);
+            // the search per position in parallel, then libwebp's serial choice (O(1) a position: budgeted like the cache walks)
+            var cand = Alloc(Vp8lBoxGpu.CandInts(pix));
+            _boxSearch(pix, argb.View, job.View, olBest.View, counts.View, win.View, cand.View);
             Write(st, 0, 1, -1, -1, 0);
-            for (int k = 0; k <= pix / S(173) + 1; k++) _box(1, argb.View, job.View, olBest.View, counts.View, win.View, boxOl.View, st.View, S(173));
+            for (int k = 0; k <= pix / CacheLaunchPixels + 1; k++) _boxPick(1, job.View, cand.View, boxOl.View, st.View, CacheLaunchPixels);
             Lz77(argb, job, pix, boxOl, dst);
             return boxOl;
         });
