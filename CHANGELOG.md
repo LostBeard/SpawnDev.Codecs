@@ -1,6 +1,9 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.14 (unreleased)
+## 1.1.14 (2026-12-11)
+
+SpawnGen, Chrome on an RTX 2060, cold first visit: the first 768x768 PNG save 7.3 s to 5.7 s (the five kernels no longer generate).
+
 
 - **The PNG (zlib) encoder's heavy WebGPU shaders ship precompiled in the DLL.** Its five DEFLATE kernels took 0.3-2.3 s each to
   generate on a cold first save in Chrome (SpawnGen, RTX 2060: EmitKernel 2.3 s). They are now generated at build time for the
