@@ -1,6 +1,10 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.12 (unreleased)
+## 1.1.12 (2026-12-11)
+
+SpawnGen, Chrome on an RTX 2060, 65 frames of 1344x960 (lossy q80 m4, libwebp's alpha coding, ComfyUI-identical files): 188 s to
+154 s.
+
 
 - **libwebp-exact path: GetColorPalette in parallel.** It walked the whole picture on one GPU thread: ~87 ms a 1344x960 ALPH
   plane (SpawnGen's LTX saves). Many threads now insert into the shared hash with compare-exchange, then one sorts (the result is
