@@ -1,6 +1,10 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.13 (unreleased)
+## 1.1.13 (2026-12-11)
+
+SpawnGen, Chrome on an RTX 2060, 65 frames of 1344x960 (lossy q80 m4, libwebp's alpha coding): 154.8 s to 110.5 s; the file
+byte-identical (ComfyUI's).
+
 
 - **libwebp-exact ALPH: FAST filtering encodes each filter once, as libwebp does.** libwebp's FAST map holds "none" and / or its
   estimated filter, and libwebp encodes each filter in the map once. The device-side port always ran two trials (none, then
