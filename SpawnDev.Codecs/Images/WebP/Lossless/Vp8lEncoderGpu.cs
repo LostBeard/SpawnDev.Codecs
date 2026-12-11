@@ -347,7 +347,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _putBits;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _histoImage;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>> _optimizeSampling;
-    private Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _colorPalette;
+    private Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>> _colorPalette;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>> _colorPaletteFinish;
     private Action<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _paletteSort;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _idxMap;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _idxMapSorted;
@@ -506,7 +507,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         var t44 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp8lGlueGpu.PutBitsKernel);
         var t45 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.HistoImageKernel);
         var t46 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(Vp8lAnalyzeGpu.OptimizeSamplingKernel);
-        var t47 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteKernel);
+        var t47 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteInsertKernel);
+        var t47b = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteFinishKernel);
         var t48 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.PaletteSortKernel);
         var t49 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.IdxMapKernel);
         var t50 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.IdxMapSortedKernel);
@@ -618,6 +620,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _histoImage = D(await t45);
         _optimizeSampling = D(await t46);
         _colorPalette = D(await t47);
+        _colorPaletteFinish = D(await t47b);
         _paletteSort = D(await t48);
         _idxMap = D(await t49);
         _idxMapSorted = D(await t50);
@@ -1542,7 +1545,12 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         // ---- EncoderAnalyze
         var pal = Alloc(Vp8lPaletteGpu.PalInts);
         var palScratch = Alloc(2048);
-        Stage("color palette", () => _colorPalette(1, picArgb.View, width, height, width, palScratch.View, pal.View));
+        Stage("color palette", () =>
+        {
+            // GetColorPalette in parallel (Vp8lPaletteGpu.ColorPaletteInsertKernel): one thread over a 1344x960 plane took ~87 ms
+            _colorPalette(Vp8lPaletteGpu.PalThreads, picArgb.View, width, height, width, palScratch.View);
+            _colorPaletteFinish(1, palScratch.View, pal.View);
+        });
         var picture = Alloc(Vp8lStreamPlanGpu.PictureInts);
         var anJob = Alloc(Vp8lJob.Ints);
         _analysisPlan(1, pal.View, width, height, method, picture.View, anJob.View);

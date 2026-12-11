@@ -37,7 +37,9 @@ internal static class WebPAnimBench
         string backend = "cuda", mode = "anim";
         string? outPath = null;
         int maxFrames = int.MaxValue, quality = 80, runs = 2;
-        bool alphaFast = false;   // --alpha-fast 1: lossy mode, the ALPH filter from the fast estimate (WebPAlphaEncodeOptions.ExactFilterChoice = false)
+        bool alphaFast = false;
+        int lossyMethod = 4;
+        string alphaMethod = "none";   // --alpha-method 0..6: libwebp's alpha coding (WebPAlphaEncodeOptions.Method); none: the default coder   // --alpha-fast 1: lossy mode, the ALPH filter from the fast estimate (WebPAlphaEncodeOptions.ExactFilterChoice = false)
         bool stages = false;
         for (int i = 2; i < args.Length; i++)
         {
@@ -48,6 +50,9 @@ internal static class WebPAnimBench
             else if (a == "--frames") maxFrames = int.Parse(v, CultureInfo.InvariantCulture);
             else if (a == "--quality") quality = int.Parse(v, CultureInfo.InvariantCulture);
             else if (a == "--alpha-fast") alphaFast = v == "1";
+            else if (a == "--method") lossyMethod = int.Parse(v, CultureInfo.InvariantCulture);
+            else if (a == "--alpha-method") alphaMethod = v;
+            else if (a == "--profile") WebPLosslessEncoderGpu.LibwebpProfiling = v == "1";
             else if (a == "--mode") mode = v;
             else if (a == "--runs") runs = int.Parse(v, CultureInfo.InvariantCulture);
             else if (a == "--stages") stages = v == "1";
@@ -117,7 +122,19 @@ internal static class WebPAnimBench
                 else if (mode == "anim")
                     file = await lossless.EncodeAnimationAsync(frames, w, h, durations, new WebPEncodeOptions { Quality = quality, Exact = false });
                 else
-                    file = await lossy.EncodeAnimationAsync(frames, w, h, durations, new WebPLossyEncodeOptions { Quality = quality, Alpha = alphaFast ? new WebPAlphaEncodeOptions { ExactFilterChoice = false } : null });
+                {
+                    WebPAlphaEncodeOptions? alpha = alphaMethod != "none"
+                        ? new WebPAlphaEncodeOptions { Method = int.Parse(alphaMethod, CultureInfo.InvariantCulture), Filter = WebPAlphaFilter.Fast }
+                        : alphaFast ? new WebPAlphaEncodeOptions { ExactFilterChoice = false } : null;
+                    int a0 = WebPLossyEncoderGpu.StatAlphaEncodes; double am0 = WebPLossyEncoderGpu.StatAlphaMs;
+                    file = await lossy.EncodeAnimationAsync(frames, w, h, durations, new WebPLossyEncodeOptions { Quality = quality, Method = lossyMethod, Alpha = alpha });
+                    Console.WriteLine($"  alpha encodes {WebPLossyEncoderGpu.StatAlphaEncodes - a0}, alpha ms {WebPLossyEncoderGpu.StatAlphaMs - am0:F0} (method {lossyMethod}, alpha {alphaMethod})");
+                    if (WebPLosslessEncoderGpu.LibwebpProfiling)
+                    {
+                        foreach (var line in WebPLosslessEncoderGpu.LibwebpProfileLines()) Console.WriteLine("    " + line);
+                        WebPLosslessEncoderGpu.LibwebpProfileReset();
+                    }
+                }
             }
             finally { WebPLosslessEncoderGpu.Trace = null; WebPEncodeKernels.Trace = null; WebPLossyEncoderGpu.Trace = null; }
             sw.Stop();

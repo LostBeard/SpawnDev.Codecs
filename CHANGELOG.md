@@ -1,5 +1,11 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.12 (unreleased)
+
+- **libwebp-exact path: GetColorPalette in parallel.** It walked the whole picture on one GPU thread: ~87 ms a 1344x960 ALPH
+  plane (SpawnGen's LTX saves). Many threads now insert into the shared hash with compare-exchange, then one sorts (the result is
+  a sorted set, so the same palette): 23 ALPH encodes of a 1344x960 x 24 save 3988 ms to 11 ms on CUDA; the same bytes.
+
 ## 1.1.11 (2026-12-10)
 
 Found by the 1.1.9 release sweep on an RTX 2060 PC (Chrome 158, ANGLE on D3D11): Plans/findings-nv1080-rtx2060-2026-12-09.md. On

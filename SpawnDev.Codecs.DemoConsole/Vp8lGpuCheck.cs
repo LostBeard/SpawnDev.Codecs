@@ -1011,7 +1011,9 @@ public static class Vp8lGpuCheck
         var getPal = palType.GetMethod("GetColorPalette", bf)!;
         var sortPal = palType.GetMethod("PaletteSort", bf)!;
         var applyPal = encType.GetMethod("ApplyPalette", bf)!;
-        var colorK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteKernel);
+        // the encoder's GetColorPalette: the parallel insert, then the one-thread finish
+        var colorK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteInsertKernel);
+        var colorFinishK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPaletteGpu.ColorPaletteFinishKernel);
         var sortK = acc.LoadAutoGroupedStreamKernel<Index1D, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.PaletteSortKernel);
         using var dOn = On(acc);
         var idxK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lPaletteGpu.IdxMapKernel);
@@ -1050,7 +1052,8 @@ public static class Vp8lGpuCheck
             using var dScr = acc.Allocate1D<int>(2048);
             using var dPal = acc.Allocate1D<int>(Vp8lPaletteGpu.PalInts);
             dScr.MemSetToZero(); dPal.MemSetToZero();
-            colorK(1, dArgb.View, w, h, w, dScr.View, dPal.View);
+            colorK(Vp8lPaletteGpu.PalThreads, dArgb.View, w, h, w, dScr.View);
+            colorFinishK(1, dScr.View, dPal.View);
             acc.Synchronize();
             var gp = dPal.GetAsArray1D();
             total++;

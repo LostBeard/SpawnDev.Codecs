@@ -23,6 +23,88 @@ internal static class Vp8lPaletteGpu
     public const int SortedDefault = 0, MinimizeDelta = 1, ModifiedZeng = 2;
     private const int ColorHashSize = MaxPaletteSize * 4, ColorHashRightShift = 22;
 
+    // GetColorPalette in parallel: ColorPaletteInsertKernel (many threads) then ColorPaletteFinishKernel (one). The result is
+    // a set (the distinct colors, sorted ascending), so the order the threads find them in does not matter. scratch:
+    // [0, 1024) the hash slots (a color, 0 = empty), [SCount] the distinct colors found, [SZero] 1 once color 0 was seen
+    // (0 marks an empty slot, so color 0 is counted by its own flag); zeroed before.
+    public const int PalThreads = 4096, SCount = ColorHashSize, SZero = ColorHashSize + 1;
+
+    /// <summary>
+    /// Thread t inserts the colors of its chunk of the picture (pixels [t * chunk, (t + 1) * chunk) in raster order) into the
+    /// shared hash: a plain read first (a color already there costs no atomic), compare-exchange to claim an empty slot,
+    /// linear probing as libwebp. Every thread stops once more than MAX_PALETTE_SIZE colors are counted (the exact count is
+    /// no longer needed; it also bounds the table's fill).
+    /// </summary>
+    public static void ColorPaletteInsertKernel(Index1D t, ArrayView<int> argb, int width, int height, int stride, ArrayView<int> scratch)
+    {
+        long pix = (long)width * height;
+        long chunk = (pix + PalThreads - 1) / PalThreads;
+        long start = t * chunk;
+        long end = start + chunk < pix ? start + chunk : pix;
+        bool havePrev = false;
+        uint prev = 0;
+        for (long i = start; i < end; i++)
+        {
+            int y = (int)(i / width), x = (int)(i - (long)y * width);
+            uint c = (uint)argb[y * stride + x];
+            if (havePrev && c == prev) continue;
+            havePrev = true;
+            prev = c;
+            if (scratch[SCount] > MaxPaletteSize) return;
+            if (c == 0)
+            {
+                if (scratch[SZero] == 0 && Atomic.CompareExchange(ref scratch[SZero], 0, 1) == 0) Atomic.Add(ref scratch[SCount], 1);
+                continue;
+            }
+            int key = Vp8lCacheGpu.HashPix(c, ColorHashRightShift);
+            bool done = false;
+            while (!done)
+            {
+                int seen = scratch[key];
+                if ((uint)seen == c) done = true;
+                else if (seen == 0)
+                {
+                    int old = Atomic.CompareExchange(ref scratch[key], 0, (int)c);
+                    if (old == 0) { Atomic.Add(ref scratch[SCount], 1); done = true; }
+                    else if ((uint)old == c) done = true;
+                    else key = (key + 1) & (ColorHashSize - 1);
+                }
+                else key = (key + 1) & (ColorHashSize - 1);
+                if (!done && scratch[SCount] > MaxPaletteSize) return;
+            }
+        }
+    }
+
+    /// <summary>GetColorPalette's result from ColorPaletteInsertKernel's hash (one thread): the colors sorted ascending, or the
+    /// count MAX_PALETTE_SIZE + 1 when there are more.</summary>
+    public static void ColorPaletteFinishKernel(Index1D _, ArrayView<int> scratch, ArrayView<int> pal)
+    {
+        if (scratch[SCount] > MaxPaletteSize)
+        {
+            pal[PCount] = MaxPaletteSize + 1;
+            return;
+        }
+        int numColors = 0;
+        if (scratch[SZero] != 0) pal[PSorted + numColors++] = 0;
+        for (int i = 0; i < ColorHashSize; ++i)
+        {
+            if (scratch[i] != 0) pal[PSorted + numColors++] = scratch[i];
+        }
+        // sorted ascending (qsort with PaletteCompareColorsForQsort)
+        for (int i = 1; i < numColors; i++)
+        {
+            uint v = (uint)pal[PSorted + i];
+            int j = i - 1;
+            while (j >= 0 && (uint)pal[PSorted + j] > v)
+            {
+                pal[PSorted + j + 1] = pal[PSorted + j];
+                j--;
+            }
+            pal[PSorted + j + 1] = (int)v;
+        }
+        pal[PCount] = numColors;
+    }
+
     /// <summary>
     /// GetColorPalette (one thread): the colors in a 1024-slot open-addressing hash (libwebp's), then sorted ascending; the
     /// count MAX_PALETTE_SIZE + 1 when there are more. scratch: 2 x 1024 ints (in use, colors), zeroed before.
