@@ -4,7 +4,7 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.13</Version>
+		<Version>1.1.14-local.1</Version>
 		<PackageReleaseNotes>1.1.13: libwebp-exact alpha coding no longer runs a duplicate FAST filter trial (planes of 16 colors or fewer: about a third faster saves). Full list: CHANGELOG.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<GenerateDocumentationFile>true</GenerateDocumentationFile>
