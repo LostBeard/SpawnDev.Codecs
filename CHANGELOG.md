@@ -6,7 +6,7 @@
   generate on a cold first save in Chrome (SpawnGen, RTX 2060: EmitKernel 2.3 s). They are now generated at build time for the
   three WebGPU device classes and embedded in SpawnDev.Codecs.dll (SpawnDev.ILGPU's Embedded precompiled shaders, registered by
   ILGPU itself: callers do nothing). Cold first 768x768 PNG in Chrome on an RTX 4070: 3.88 s to 3.07 s; the same file.
-  Requires SpawnDev.ILGPU 5.4.72.
+  Requires SpawnDev.ILGPU 5.4.72 (its contraction wildcard: apps whose ILGPU context enables floating-point contraction, as ML's does, match too).
 
 ## 1.1.13 (2026-12-11)
 
