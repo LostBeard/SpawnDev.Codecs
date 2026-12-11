@@ -363,6 +363,14 @@ batched DistanceOnlyKernel, one thread per sub-config job; phase 3: each sub-con
 order). The ALPH encode's two filter trials (FAST: none + the chosen one) are a second, independent pair above that. First
 measure the split: the main image's traces vs the sub-images' (histogram / transform images, tiny but many calls).
 
+Measured + tried (2026-12-11, CUDA, 1344x960 x 24, 23 ALPH encodes): the main image's traces are 5858 ms of 5880 (92 calls =
+4 per encode: 2 filter trials x 2 sub-configs; sub-images 22 ms). Batching the 2 SUB-CONFIGS' DPs (DistanceOnlyBatchKernel, one
+workgroup a candidate, per-sub-config refs, GetBackwardReferences split at the trace) was byte-identical on every gate but gave
+NOTHING (save 19.40 -> 19.25 s, trace 5952 ms): on these 2-color ALPH planes the box sub-config's trace is near-trivial, so the
+heavy pair is the 2 FAST FILTER TRIALS (two whole VP8L encodes of different planes). Reverted (it doubled the refs memory for
+no gain); the patch is kept outside the repo. Next attempt: the filter trials, which needs the two encodes' recordings merged
+step by step (same host op sequence shape for the same plane size and options) or a candidate dimension at the stream level.
+
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
 State 2026-10-22: lossy DECODE is done (VP8 full decoder + libwebp-exact YUV->RGBA + ALPH, bit-exact with libwebp on 168
