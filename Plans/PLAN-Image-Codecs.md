@@ -371,6 +371,12 @@ heavy pair is the 2 FAST FILTER TRIALS (two whole VP8L encodes of different plan
 no gain); the patch is kept outside the repo. Next attempt: the filter trials, which needs the two encodes' recordings merged
 step by step (same host op sequence shape for the same plane size and options) or a candidate dimension at the stream level.
 
+**Resolved better (2026-12-11, 5d35822a):** the second FAST trial was a port bug, not a libwebp cost. libwebp encodes each filter in
+its FAST map once, and for planes of at most 16 colors the map is NONE alone; the port always ran two trials, the second a full
+duplicate that never wins. GateSlotKernel now switches off the trial libwebp does not run: 1344x960 x 24 on CUDA 19.4 -> 13.3 s,
+trace 5952 -> 3027 ms, the same bytes. Batching the filter trials is moot for such planes (one trial left); it only matters
+for planes over 16 colors whose map holds none + a filter.
+
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
 State 2026-10-22: lossy DECODE is done (VP8 full decoder + libwebp-exact YUV->RGBA + ALPH, bit-exact with libwebp on 168
