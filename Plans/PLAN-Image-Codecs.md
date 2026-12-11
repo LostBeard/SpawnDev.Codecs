@@ -354,6 +354,15 @@ kernels take a job index and per-candidate buffers). Requires: every serial stag
 per-candidate scratch (no shared buffers between concurrent candidates: see the concurrent-streams rule); the final pick
 unchanged. Expected: the serial stages' time divided by the candidates in flight (2-7), on CUDA and in browsers alike.
 
+Code facts for the first step (2026-12-11): at m4 a VP8L encode has ONE crunch slot (KindAnalyzed) and TWO sub-configs in
+EncodeImageInternal (Standard|RLE, then Box: Box's job is 0 x 0 unless the palette has at most 16 colors, so an LTX ALPH plane,
+2 colors, runs both). The sub-configs share mutable state: one bit writer `bw` (reset from bwInit per trial), one refsArray (3
+Refs reused by both), `best` / bwBest (KeepIfSmaller / _bestDecideGated in order). So batching even only their traces needs:
+per-sub-config Refs and Bw, GetBackwardReferences split at the trace (phase 1: LZ77 / RLE / box + plan for both; phase 2: a
+batched DistanceOnlyKernel, one thread per sub-config job; phase 3: each sub-config's follow, trials and best-of in libwebp's
+order). The ALPH encode's two filter trials (FAST: none + the chosen one) are a second, independent pair above that. First
+measure the split: the main image's traces vs the sub-images' (histogram / transform images, tiny but many calls).
+
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
 State 2026-10-22: lossy DECODE is done (VP8 full decoder + libwebp-exact YUV->RGBA + ALPH, bit-exact with libwebp on 168
