@@ -336,6 +336,24 @@ Gate: ALPH byte-identical on every fixture, methods 0..6; then Lore's clip whole
         decisions as small one-group launches between them, a done flag making extra launches no-ops (host launches
         3 x the outer limit); measure CUDA (launch count vs the 4.7 s) and the browser (paced launches) before adopting.
 
+### Large-frame ALPH speed (2026-12-10, SpawnGen LTX saves at 1344x960)
+
+Measured (Chrome, RTX 2060, 1344x960 x 65, lossy q80 m4): lossy + anim ~43 s in every alpha mode; the alpha coder 241 s with
+libwebp's m4 alpha (ComfyUI-exact), 78 s at alpha m0, 45 s for the old default. CUDA (RTX 4070, 24 frames) agrees: alpha ~75%.
+Done in 1.1.12-local: GetColorPalette parallel (one thread scanned the plane), the box search parallel (libwebp's serial seed
+reduced to an O(1) pick), TraceBackwards' back walk / follow budgeted by pixels. CUDA save 25.3 -> 19.4 s, the same bytes.
+
+**Left: the trace DP (CostManager), ~45% of the alpha time.** BackwardReferencesHashChainDistanceOnly is an exact shortest
+path over a sorted interval list: serial within one trace. But one 1344x960 plane runs ~14 traces from INDEPENDENT encodes:
+libwebp's FAST alpha filter encodes the plane twice (no filter, the chosen filter), and each VP8L encode tries several crunch
+configs; the candidates only meet when the smallest is picked. Their DPs (and the other serial one-thread stages: hash
+chain, lz77, rle, cache walks) could run side by side, a thread (or group) per candidate, in one launch.
+Design sketch: record each candidate's launches into its own list (the recording already exists for the paced replay), then
+replay the lists interleaved so each "step k" of all candidates goes out as one launch with one thread per candidate (the
+kernels take a job index and per-candidate buffers). Requires: every serial stage's kernel to accept a candidate dimension;
+per-candidate scratch (no shared buffers between concurrent candidates: see the concurrent-streams rule); the final pick
+unchanged. Expected: the serial stages' time divided by the candidates in flight (2-7), on CUDA and in browsers alike.
+
 ## WebP lossy ENCODE (next; Lore/SpawnGen priority 2)
 
 State 2026-10-22: lossy DECODE is done (VP8 full decoder + libwebp-exact YUV->RGBA + ALPH, bit-exact with libwebp on 168
