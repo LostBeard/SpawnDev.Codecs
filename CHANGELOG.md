@@ -1,5 +1,13 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.13 (unreleased)
+
+- **libwebp-exact ALPH: FAST filtering encodes each filter once, as libwebp does.** libwebp's FAST map holds "none" and / or its
+  estimated filter, and libwebp encodes each filter in the map once. The device-side port always ran two trials (none, then
+  the map's highest filter), so when the map held one filter (every plane of at most 16 colors: "none" alone), it ran a full
+  duplicate VP8L encode that could never win. The trial libwebp does not run is now switched off on the device (its slot
+  inactive, every job 0 x 0). 1344x960 x 24 lossy m4 save with libwebp alpha m4 on CUDA: 19.4 s to 13.3 s; the same bytes.
+
 ## 1.1.12 (2026-12-11)
 
 SpawnGen, Chrome on an RTX 2060, 65 frames of 1344x960 (lossy q80 m4, libwebp's alpha coding, ComfyUI-identical files): 188 s to

@@ -394,6 +394,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>> _analysisPlan;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>, ArrayView<int>,
         ArrayView<int>> _slotPlan;
+    private Action<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>> _gateSlot;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _gatedCopy;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _putBitsFromGated;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int> _filterToGreenFrom;
@@ -555,6 +556,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         var t89 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.AnalysisPlanKernel);
         var t90 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int, int, int, int, int, ArrayView<int>,
             ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.SlotPlanKernel);
+        var tGate = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, ArrayView<int>, ArrayView<int>>(Vp8lStreamPlanGpu.GateSlotKernel);
         var t91 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lStreamPlanGpu.GatedCopyKernel);
         var t92 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lGlueGpu.PutBitsFromGatedKernel);
         var t93 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>, int>(Vp8lAlphaGpu.FilterToGreenFromKernel);
@@ -667,6 +669,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _writerBytes = D(await t88);
         _analysisPlan = D(await t89);
         _slotPlan = D(await t90);
+        _gateSlot = D(await tGate);
         _gatedCopy = D(await t91);
         _putBitsFromGated = D(await t92);
         _filterToGreenFrom = D(await t93);
@@ -1506,13 +1509,15 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 _filterPick(1, bins.View, effort, map.View);
             }
             else Write(map, 0, filter == FilterNone ? 1 : 15);
-            // ApplyFiltersAndEncode's trials in libwebp's order, kept on the device (strict <). Fast tries none (when the
-            // map's bit 0 is set) then its chosen filter (the map's highest bit; a duplicate of none never wins).
+            // ApplyFiltersAndEncode's trials in libwebp's order, kept on the device (strict <). FAST's map holds none (bit 0)
+            // and / or its chosen filter: the none trial runs only when bit 0 is set, the chosen one (the map's highest bit)
+            // only when a filter other than none is set; libwebp encodes each filter of the map once, so the trial it does
+            // not run is gated off on the device (its stream does no work: a 2-color plane's map is none alone).
             var trials = new List<(int Fixed, int Mask)>();
             if (filter == FilterFast)
             {
                 trials.Add((0, 1));
-                trials.Add((-1, ~0));
+                trials.Add((-1, ~1));
             }
             else if (filter == FilterNone) trials.Add((0, ~0));
             else for (int f = 0; f < 4; f++) trials.Add((f, ~0));
@@ -1528,7 +1533,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 Stage("alpha filter", () => _filterToGreenFrom(n, p.View, argb.View, filtered.View, width, map.View, fixedFilter));
                 var bw = NewBw();
                 _alphHeader(1, bw.Words.View, bw.State.View, alphaCompression != 0 ? 1 : 0, map.View, fixedFilter, reduceLevels ? 1 : 0);
-                if (alphaCompression != 0) EncodeStreamCore(bw, argb, width, height, quality, effort, 100, true);
+                if (alphaCompression != 0) EncodeStreamCore(bw, argb, width, height, quality, effort, 100, true, map, mask);
                 _alphRawDecide(1, bw.State.View, n, alphaCompression == 0 ? 1 : 0, raw.View);
                 _alphRawWords(_bwWords, filtered.View, bw.Words.View, bw.State.View, n, raw.View);
                 _alphRawState(1, bw.State.View, n, raw.View);
@@ -1544,7 +1549,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     /// (Vp8lStreamPlanGpu): the host launches the most crunch configs this config can produce, in libwebp's order, each
     /// gated by its slot plan; the best is kept on the device.
     /// </summary>
-    private void EncodeStreamCore(Bw bw, Buf picArgb, int width, int height, float qualityF, int method, int nearLossless, bool exact)
+    private void EncodeStreamCore(Bw bw, Buf picArgb, int width, int height, float qualityF, int method, int nearLossless, bool exact,
+        Buf? gate = null, int gateMask = ~0)
     {
         int pix = width * height;
         bool lowEffort = method == 0;
@@ -1625,6 +1631,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             var jobs = Alloc(Vp8lStreamPlanGpu.JobsInts);
             _slotPlan(1, picture.View, res.View, kind, fixedIdx, sorting, method, quality, nearLossless, width, height, state.View, slot.View,
                 jobs.View);
+            // a stream libwebp does not encode (gate[0] & gateMask == 0): every slot inactive, so its launches do nothing
+            if (gate != null) _gateSlot(1, gate.View, gateMask, slot.View, jobs.View);
             // the slot's job records, split into their own buffers on the device
             Buf JobOf(int at)
             {

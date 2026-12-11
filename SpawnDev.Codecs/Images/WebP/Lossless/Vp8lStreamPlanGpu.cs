@@ -100,6 +100,23 @@ internal static class Vp8lStreamPlanGpu
     }
 
     /// <summary>
+    /// Turns a planned slot off (one thread) unless (gate[0] &amp; mask) != 0: the inactive slot's state (SlotPlanKernel's
+    /// early return: the slot zeroed, every job 0 x 0), so the stream's launches find nothing to do. ALPH's filter trials
+    /// that libwebp does not run (FAST's map has one bit: none alone, or the chosen filter alone).
+    /// </summary>
+    public static void GateSlotKernel(Index1D _, ArrayView<int> gate, int mask, ArrayView<int> slot, ArrayView<int> jobs)
+    {
+        if ((gate[0] & mask) != 0) return;
+        for (int k = 0; k < SlotInts; k++) slot[k] = 0;
+        ClearJob(jobs.SubView(JobMain, Vp8lJob.Ints));
+        ClearJob(jobs.SubView(JobCache, Vp8lJob.Ints));
+        ClearJob(jobs.SubView(JobPred, Vp8lJob.Ints));
+        ClearJob(jobs.SubView(JobCross, Vp8lJob.Ints));
+        ClearJob(jobs.SubView(JobSubGreen, Vp8lJob.Ints));
+        ClearJob(jobs.SubView(JobPalette, Vp8lJob.Ints));
+    }
+
+    /// <summary>
     /// One crunch config slot of EncodeStreamHook (one thread, slots in libwebp's order): whether libwebp runs it, its
     /// transforms, libwebp's argb_content / near-lossless / input-copy decisions, and the jobs: the main image (EncodeImage
     /// Internal: current width, cache bits, histo bits), its cache-size job (no cache at quality &lt;= 25), the predictor
