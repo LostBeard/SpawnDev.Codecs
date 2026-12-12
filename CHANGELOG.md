@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.15 (unreleased)
+## 1.1.15 (2026-12-12)
 
 - **The WebP encoders' heaviest WebGPU shaders ship precompiled in the DLL.** 21 kernels (the lossy encoder's stages, setup,
   analysis and finish; the default lossless coder's heavy ones; the libwebp-exact VP8L group kernels, which load in the IEEE f64

@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.15-local.2</Version>
-		<PackageReleaseNotes>1.1.14: the PNG encoder's heavy WebGPU shaders ship precompiled in the DLL (a cold first save no longer generates them). Requires SpawnDev.ILGPU 5.4.72. Full list: CHANGELOG.</PackageReleaseNotes>
+		<Version>1.1.15</Version>
+		<PackageReleaseNotes>1.1.15: the WebP encoders' heaviest WebGPU shaders ship precompiled in the DLL (a cold first WebP save in Chrome: about a third faster on slower PCs). Requires SpawnDev.ILGPU 5.4.74. Full list: CHANGELOG.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<!-- WebGPU shaders of the [PrecompiledKernel] kernels generated at build time and embedded in this DLL (SpawnDev.ILGPU
 		     registers them itself on the first lookup of a Codecs kernel: consumers do nothing); the three WebGPU device classes -->
