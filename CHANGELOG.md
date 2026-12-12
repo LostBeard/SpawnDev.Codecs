@@ -6,7 +6,7 @@
   analysis and finish; the default lossless coder's heavy ones; the libwebp-exact VP8L group kernels, which load in the IEEE f64
   scope) are generated at build time and embedded, as the PNG encoder's are since 1.1.14. SpawnGen's cold LTX WebP warm-up in
   Chrome on an RTX 2060: 43.7 s to 27.1 s (an RTX 4070 PC: 32.4 to 29.6 s; a slower CPU makes each kernel worth more). The DLL
-  grows from 7.8 to 18.4 MB (gzip 4.2 to 5.5 MB). Requires SpawnDev.ILGPU 5.4.74 (the IEEE f64 mode and de-duplicated shaders).
+  grows from 7.8 to 18.4 MB (gzip 4.2 to 5.5 MB). Requires SpawnDev.ILGPU 5.4.74 (the IEEE f64 mode and de-duplicated shaders). The four explicitly grouped VP8L kernels load specialized at their launch width (KernelSpecialization + GroupSize = 256), so their precompiled shader is the one their dispatches use and its pipeline is prebuilt.
 
 ## 1.1.14 (2026-12-11)
 

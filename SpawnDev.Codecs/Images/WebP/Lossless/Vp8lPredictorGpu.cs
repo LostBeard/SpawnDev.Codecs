@@ -510,7 +510,7 @@ internal static class Vp8lPredictorGpu
     /// (PredictionCostBias + CombinedShannonEntropy) one a thread into costs[]; thread 0 takes libwebp's first minimum;
     /// the accumulation, the next level's sums and the clears spread over the group. costs: 56 longs + 1.
     /// </summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     public static void SearchGroupKernel(ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> pw, ArrayView<long> costs,
         ArrayView<int> job, int exact, int maxTiles)
     {

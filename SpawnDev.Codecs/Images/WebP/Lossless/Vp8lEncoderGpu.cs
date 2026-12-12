@@ -432,6 +432,13 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         return enc;
     }
 
+    /// <summary>A synchronous load (the loaders have no async overload with a specialization) after a yield to the event loop.</summary>
+    private static async Task<T> LoadSpecializedAsync<T>(Func<T> load)
+    {
+        await Task.Yield();
+        return load();
+    }
+
     /// <summary>
     /// WebGPU: build the explicitly grouped kernels' pipelines (stochastic and greedy clustering, predictor search, cross
     /// color) for <see cref="WideGroup"/> now, all at once on the browser's compile threads. Otherwise each compiles at its
@@ -441,7 +448,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Task PrecompileGroupKernelsAsync()
     {
         if (_acc is not SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web) return Task.CompletedTask;
-        var group = new Index3D(WideGroup, 1, 1);
+        var group = new KernelSpecialization(WideGroup, null);   // the loads' specialization: the exact shaders they dispatch
         return Task.WhenAll(
             web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel), group),
             web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel), group),
@@ -496,8 +503,11 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         var t30 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.ImageCostKernel);
         var t31 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.StochasticStartKernel);
         var t32 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.CombineDecideKernel);
-        var t33 = _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel);
-        var t34 = _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel);
+        // the explicitly grouped kernels load specialized at their launch width: their WGSL is generated (or found precompiled,
+        // [PrecompiledKernel(GroupSize = 256)]) at that width, so a dispatch uses it as is and its pipeline can be prebuilt
+        var groupSpec = new KernelSpecialization(WideGroup, null);
+        var t33 = LoadSpecializedAsync(() => _acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel, groupSpec));
+        var t34 = LoadSpecializedAsync(() => _acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel, groupSpec));
         var t35 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapChooseKernel);
         var t36 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapFixKernel);
         var t37 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lHuffmanGpu.CreateHuffmanTreeKernel);
@@ -522,14 +532,14 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         var t55 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lAnalyzeGpu.ChooseKernel);
         var t56 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lAnalyzeGpu.SubtractGreenKernel);
         var t57 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.SearchStartKernel);
-        var t58 = _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel);
+        var t58 = LoadSpecializedAsync(() => _acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel, groupSpec));
         var t59 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.ChooseKernel);
         var t60 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.LowEffortModesKernel);
         var t61 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.BestBitsKernel);
         var t62 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lPredictorGpu.CopyStartKernel);
         var t63 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lPredictorGpu.ResidualsParallelKernel);
         var t64 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lPredictorGpu.CopyKernel);
-        var t65 = _acc.LoadStreamKernelAsync<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel);
+        var t65 = LoadSpecializedAsync(() => _acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel, groupSpec));
         var t66 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, ArrayView<int>, int>(Vp8lNearLosslessGpu.PassKernel);
         var t67 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8lAlphaGpu.WidenKernel);
         var t68 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lRefsPlanGpu.StartKernel);
