@@ -2,8 +2,20 @@
 
 What is verified, on which backend, and how. "Verified" means a test that compares against a reference
 implementation (never against this library's own output) passed on that backend, with its guard red-checked. Dates are
-the last run of the named lane. Updated 2026-11-25 (the 1.1.6 gate below; a cell keeps the date of the run behind it; counts are
+the last run of the named lane. Updated 2026-12-12 (the 1.1.15 gate below; a cell keeps the date of the run behind it; counts are
 passed / failed, skips are gated or CPU-only tests).
+
+**2026-12-12, release 1.1.15 (commit 0f209243), SpawnDev.ILGPU 5.4.74: every class on every lane.** CUDA, OpenCL and Velocity
+1280 / 0 each, the CPU accelerator 3456 / 0, WebGPU 1273 / 0, Wasm 1273 / 0, WebGL 410 / 0 (5 h), no failure. New since 1.1.6:
+lossy WebP methods 0-6 (1.1.7); libwebp-exact lossless (`WebPEncodeOptions.Method` / `NearLossless`) and ALPH
+(`WebPAlphaEncodeOptions.Method` / `AlphaQuality`) (1.1.8), so lossy files with transparency are byte-identical with libwebp;
+their speed in browsers (1.1.9 - 1.1.13); smaller BCn and VP9 shaders (1.1.11); the PNG (1.1.14) and WebP (1.1.15) encoders'
+heaviest WebGPU kernels precompiled into the DLL.
+
+**2026-12-10, release 1.1.11 (commit 19601f9d), SpawnDev.ILGPU 5.4.67, on an RTX 2060 PC (NV1080).** Every desktop lane green,
+including the AV1 tests that read with ffmpeg 9.1; the browser phase 2958 / 0 after four WebGPU GIF tests that had timed out
+while another session shared the GPU passed alone. Its 1.1.9 gate on the same PC found the WebGL BCn programs too large for
+ANGLE's D3D11 compiler and the VP9 keyframe decoder near the 30 s cap (Plans/findings-nv1080-rtx2060-2026-12-09.md), fixed in 1.1.11.
 
 **2026-11-25, release 1.1.6 (commit 25b43b3), SpawnDev.ILGPU 5.4.49: every class on every lane.** CUDA, OpenCL and Velocity 1265 / 0 each, the CPU accelerator 3440 / 0, WebGPU 1258 / 0, Wasm 1258 / 0, WebGL 410 / 0
 (4 h 9 min), no failure. New: the layered PSD writer (6 tests per class; psd-tools reads every layer exactly).

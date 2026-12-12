@@ -38,6 +38,16 @@ awaited loads that yield to the browser's event loop first (on WebGPU the pipeli
 ahead of the first real call; a test (`Codecs_ConstructorsCompileNothing_WarmUpCompilesWhatTheyUse`) fails when a
 constructor compiles again.
 
+The heaviest WebGPU kernels (the PNG encoder's DEFLATE stages, the WebP encoders' RD stages and libwebp-exact VP8L group
+kernels: 26 kernels, marked `[PrecompiledKernel]`) are generated at build time and embedded in SpawnDev.Codecs.dll
+(SpawnDev.ILGPU's Embedded precompiled shaders: `SpawnDevPrecompileShaders` in the csproj). SpawnDev.ILGPU registers them on
+the first lookup of a Codecs kernel, so a cold first load reads the shader instead of generating it from IL; consumers do
+nothing. Explicitly grouped kernels are loaded with `KernelSpecialization(groupSize)` and marked with the same `GroupSize`,
+so the embedded shader is the one their dispatches use and its pipeline can be prebuilt. Cost: the DLL carries about 12 MB
+of WGSL (gzip about 1.3 MB more). Gain on a cold visit in Chrome: SpawnGen's WebP warm-up 43.7 -> 27.1 s on an RTX 2060 PC,
+its first 768x768 PNG save 7.3 -> 5.7 s. `EmbeddedShaderBundles.LogMatching = true` logs how many embedded shaders match the
+device when a kernel misses.
+
 ## The browser shader-compile budget
 
 Browser backends compile each kernel at first use: WGSL goes through Tint and the platform's shader compiler (DXC or

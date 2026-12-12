@@ -35,10 +35,11 @@ and reads back the finished file or picture. The same library and the same kerne
   decode, layered PSD (write), plus one `ImageDecoderGpu` that recognizes the format. BC1, BC3, BC4, BC5 and BC7 texture blocks and the byte compressors
   (zlib / deflate, LZ4, Snappy, GDeflate, shuffle filters) run on the accelerator too.
 - **Byte-identical with the reference encoders where the format allows it:** WebP lossy encode matches libwebp 1.6.0
-  (methods 3 and 4, 222 opaque and 145 transparent test pictures), WebP lossless encode with `WebPEncodeOptions.Method`
-  matches libwebp 1.6.0 (`cwebp -lossless`) for every method 0-6, quality, `-exact` and `-near_lossless` (1,039 files;
-  ALPH payloads with every alpha option: 1,016), and JPEG encode matches libjpeg-turbo file for file;
-  WebP and JPEG decode match libwebp and libjpeg-turbo pixel for pixel.
+  for every method 0-6 (stills and animations; with libwebp's own alpha coding, `WebPAlphaEncodeOptions.Method`, files
+  with transparency are byte-identical too: 145 transparent test pictures, and SpawnGen's animations equal ComfyUI's
+  files), WebP lossless encode with `WebPEncodeOptions.Method` matches libwebp 1.6.0 (`cwebp -lossless`) for every
+  method 0-6, quality, `-exact` and `-near_lossless` (1,039 files; ALPH payloads with every alpha option: 1,016), and
+  JPEG encode matches libjpeg-turbo file for file; WebP and JPEG decode match libwebp and libjpeg-turbo pixel for pixel.
 - **Video:** VP8, VP9 and AV1 encoders and decoders. The VP9 encoder writes inter frames (motion search, parallel entropy
   coding, tiles) and the VP9 decoder is a full profile-0 decoder that matches libvpx bit for bit on its 303 conformance
   vectors; the VP8 and AV1 coders are keyframe-only. A full-syntax VP8 keyframe decoder matches ffmpeg pixel for pixel
@@ -51,11 +52,17 @@ and reads back the finished file or picture. The same library and the same kerne
   a JS typed array in the browser (`TypedArray`, never touching the .NET heap) and managed memory (`byte[]`).
 - **Bounded launches.** Serial stages (bit writers, entropy coders) are resumable chains of short launches, so no kernel
   holds the GPU long enough to stall the desktop or trip the OS watchdog.
+- **Fast first use in the browser.** The PNG and WebP encoders' heaviest WebGPU kernels ship precompiled inside the DLL
+  (SpawnDev.ILGPU's embedded precompiled shaders; nothing to configure), so a cold first save skips most shader
+  generation: SpawnGen's WebP warm-up in Chrome on an RTX 2060 PC went from 43.7 s to 27.1 s. Every codec's
+  `WarmUpAsync` prepares the rest while a page is idle (`WebPLossyEncoderGpu.WarmUpAsync(options)` also prepares
+  libwebp's alpha coding and the first dispatches of the options you will encode with).
 
 ## Status
 
-The 1.1.6 release gate (2026-11-25, SpawnDev.ILGPU 5.4.49) ran every class on every lane: CUDA, OpenCL and Velocity
-1265 / 0 each, the CPU accelerator 3440 / 0, and in Chrome WebGPU 1258 / 0, Wasm 1258 / 0 and WebGL 410 / 0. WebGL has no scatter stores, so the serial frame coders (the video frame coders, the Opus coders)
+The 1.1.15 release gate (2026-12-12, SpawnDev.ILGPU 5.4.74) ran every class on every lane: CUDA, OpenCL and Velocity
+1280 / 0 each, the CPU accelerator 3456 / 0, and in Chrome WebGPU 1273 / 0, Wasm 1273 / 0 and WebGL 410 / 0. The 1.1.9 and
+1.1.11 gates also ran on an RTX 2060 PC. WebGL has no scatter stores, so the serial frame coders (the video frame coders, the Opus coders)
 are not offered there; their building blocks are. [**Docs/status.md**](Docs/status.md) lists every codec by backend
 with the evidence and the open items; where it disagrees with this page, that file wins.
 
@@ -65,7 +72,7 @@ with the evidence and the open items; where it disagrees with this page, that fi
 dotnet add package SpawnDev.Codecs
 ```
 
-Requires **.NET 10**. Depends on [SpawnDev.ILGPU](https://github.com/LostBeard/SpawnDev.ILGPU) 5.4.35 (which brings
+Requires **.NET 10**. Depends on [SpawnDev.ILGPU](https://github.com/LostBeard/SpawnDev.ILGPU) 5.4.74 (which brings
 [SpawnDev.SpawnJS](https://github.com/LostBeard/SpawnDev.SpawnJS)) and [SpawnDev.EBML](https://github.com/LostBeard/SpawnDev.EBML).
 The CPU reference implementations (for verification, with Concentus for Opus) are a separate project,
 `SpawnDev.Codecs.References`, so the main library has no third-party codec dependency.
@@ -229,7 +236,7 @@ Correctness is checked against the reference implementations, never against this
 
 | Codec | Oracle | Bar |
 |-------|--------|-----|
-| WebP lossy encode | libwebp 1.6.0 (through Pillow) | byte-identical files (methods 3 / 4) |
+| WebP lossy encode | libwebp 1.6.0 (through Pillow) | byte-identical files (methods 0-6; with transparency when `Alpha.Method` selects libwebp's alpha coding) |
 | WebP lossy / lossless decode | libwebp | identical pixels |
 | WebP lossless encode with `Method` (and ALPH with `Method` / `AlphaQuality`) | libwebp 1.6.0 (cwebp) | byte-identical files (1,039) and ALPH payloads (1,016) |
 | WebP lossless encode (default coder), PNG, GIF, BMP encode | libwebp / Pillow and our decoders | exact round trip; Pillow decodes our files to the same pixels |

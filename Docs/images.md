@@ -75,13 +75,22 @@ estimated size, LZ77 with a colour cache, meta prefix codes for images whose til
 writer and the per-tile histograms run in parallel with the same bytes as the serial versions; on CUDA (RTX 4070) the
 frames of a 512x352 q80 animation went from 4.26 s to 0.24 s each. `WebPEncodeOptions`:
 `Quality` (effort, 0 to 100, default 75), `Exact` (default true: keep the RGB under transparent pixels), `IccProfile`,
-`Exif`, `Xmp`. Also `EncodeAnimationAsync` (one RGBA view and one `ImageFrameInfo` per frame: rectangle, duration,
+`Exif`, `Xmp`. With `Method` (0 to 6) or `NearLossless` set, the encode instead runs a port of libwebp 1.6.0's own VP8L
+encoder (every decision on the device) and the file is **byte-identical** with `cwebp -lossless -q Quality -m Method`
+(`-exact`, `-near_lossless`): 1,039 fixture files on every backend. Also `EncodeAnimationAsync` (one RGBA view and one `ImageFrameInfo` per frame: rectangle, duration,
 disposal, blending; `WebPAnimationEncodeOptions` adds the loop count and background colour) and
 `EncodeAlphaAsync`, which writes the ALPH chunk payload of a lossy file (`WebPAlphaEncodeOptions`: filter none /
 horizontal / vertical / gradient or automatic, compression, effort, `ExactFilterChoice`: with the automatic filter at
 effort 50 and above the plane is coded with each of the four filters and the smallest kept (the default); false picks the
 filter from a fast estimate and codes once, as libwebp's default does). The output decodes to exactly the input pixels in
-libwebp and in our decoder.
+libwebp and in our decoder. With `WebPAlphaEncodeOptions.Method` (0 to 6) or `AlphaQuality` below 100 (libwebp's lossy
+alpha levels), the payload is libwebp's own ALPH coding instead, byte-identical with libwebp 1.6.0 for every filter,
+method and quality (1,016 payloads).
+
+The libwebp-exact path (lossless with `Method`, ALPH with `Method`) records its launches and replays them paced. Its
+diagnostics: `WebPLosslessEncoderGpu.LibwebpProfiling` with `LibwebpProfileLines()` / `LibwebpProfileReset()` (per-stage
+time and operation counts; slower while on) and `LibwebpReplayPacing` (flush / wait every N operations, default 256 / 1024).
+`WarmUpLibwebpAsync(method)` prepares it ahead of a first encode.
 
 A second `EncodeAnimationAsync(frames, width, height, durationsMs, options, animation)` takes full-canvas frames and makes
 libwebp's lossless WebPAnimEncoder decisions: exact change rectangles, disposal by the smaller rectangle, blending when
@@ -92,22 +101,24 @@ is chosen the way libwebp 1.6.0 does at method 4 (all 14 modes scored on the til
 histograms of the tiles before it); on 25 frames of a 512x352 clip that animation went from 3,772,426 to 3,415,440 bytes
 (libwebp: 3,240,800). The VP8L bytes are ours, so these files are not byte-identical with libwebp's.
 
-`WebPLossyEncoderGpu` is a port of libwebp 1.6.0's lossy encoder (methods 3 and 4). For the same pixels and settings
-its files are **byte-identical** with libwebp's:
+`WebPLossyEncoderGpu` is a port of libwebp 1.6.0's lossy encoder (methods 0 to 6: RD_OPT_NONE, the RD loop and the
+trellis). For the same pixels and settings its files are **byte-identical** with libwebp's:
 
 | `WebPLossyEncodeOptions` | Default | |
 |---|---|---|
 | `Quality` | 75 | 0 to 100 (Pillow passes 80) |
-| `Method` | 4 | 3 or 4; other methods throw `NotSupportedException` (never a different file) |
+| `Method` | 4 | 0 to 6, as libwebp's `method` |
 | `Exact` | false | false runs libwebp's transparent-area cleanup |
 | `Alpha` | null | how the ALPH chunk is coded (`WebPAlphaEncodeOptions`) |
 | `FilterStrength` | 60 | libwebp's `filter_strength`; 0 writes VP8 profile 2 (byte-identical with libwebp at 0, 25, 60 and 100) |
 | `IccProfile`, `Exif`, `Xmp` | null | written verbatim in libwebp's still layout (RIFF, VP8X, ICCP, ALPH, VP8, EXIF, XMP); pass EXIF without the `Exif\0\0` prefix, as Pillow's still save does |
 
-A picture with transparency is written as RIFF + VP8X + ALPH + VP8: the VP8 chunk is byte-identical with libwebp's,
-and the alpha is lossless (libwebp's `alpha_quality` 100). The ALPH bytes themselves differ from libwebp's (a different
-lossless coder) and decode to the same plane. Not yet: methods 0 to 2 and 5 / 6 (trellis), more than one token
-partition.
+A picture with transparency is written as RIFF + VP8X + ALPH + VP8: the VP8 chunk is byte-identical with libwebp's.
+With `Alpha` = null the alpha plane goes through this library's default lossless coder (the same plane, different ALPH
+bytes). With `Alpha.Method` set (libwebp's alpha coding; `AlphaQuality` below 100 for its lossy alpha levels) the ALPH
+chunk is libwebp's too and the whole file is byte-identical (145 transparent fixtures; with Pillow's alpha options this
+is what Pillow and ComfyUI write). `WarmUpAsync(options)` prepares exactly what an encode with those options uses,
+libwebp's alpha coding and the first dispatches included. Not yet: more than one token partition.
 
 `WebPLossyEncoderGpu.EncodeAnimationAsync` (managed, `TypedArray` and `ArrayView1D` overloads) takes full-canvas RGBA8
 frames and per-frame durations and makes libwebp 1.6.0's WebPAnimEncoder decisions frame for frame: change rectangles,
@@ -115,7 +126,9 @@ disposal, blending (similar 8x8 blocks made transparent), dropped frames whose d
 frames between `KeyframeMin` and `KeyframeMax` (null = Pillow's lossy defaults 3 / 5) and a lone frame written as a still.
 `WebPAnimEncoderOptions` also carries the loop count, the background colour and the ICCP / EXIF / XMP chunks (EXIF is
 written exactly as given). Against Pillow 13 / libwebp 1.6.0 on 26 fixtures, 19 files are byte-identical and the 7 whose
-frames carry transparent pixels are identical except for their ALPH chunks.
+frames carry transparent pixels are identical except for their ALPH chunks with the default alpha coder; with libwebp's
+alpha coding (`Alpha.Method`) the whole file matches (SpawnGen's LTX clips are byte-identical with ComfyUI's Save
+Animated WEBP).
 
 The mode decisions of the macroblock walk run in parallel: `PickBestIntra4`, `PickBestIntra16` and `PickBestUV` each use a
 thread group per macroblock with a lane per mode, and one lane keeps libwebp's choice, so the files do not change. On
