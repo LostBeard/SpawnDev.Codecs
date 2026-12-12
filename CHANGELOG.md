@@ -1,5 +1,13 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.15 (unreleased)
+
+- **The WebP encoders' heaviest WebGPU shaders ship precompiled in the DLL.** 21 kernels (the lossy encoder's stages, setup,
+  analysis and finish; the default lossless coder's heavy ones; the libwebp-exact VP8L group kernels, which load in the IEEE f64
+  scope) are generated at build time and embedded, as the PNG encoder's are since 1.1.14. SpawnGen's cold LTX WebP warm-up in
+  Chrome on an RTX 2060: 43.7 s to 27.1 s (an RTX 4070 PC: 32.4 to 29.6 s; a slower CPU makes each kernel worth more). The DLL
+  grows from 7.8 to 18.4 MB (gzip 4.2 to 5.5 MB). Requires SpawnDev.ILGPU 5.4.74 (the IEEE f64 mode and de-duplicated shaders).
+
 ## 1.1.14 (2026-12-11)
 
 SpawnGen, Chrome on an RTX 2060, cold first visit: the first 768x768 PNG save 7.3 s to 5.7 s (the five kernels no longer generate).

@@ -104,6 +104,7 @@ internal static class Vp8lCrossColorGpu
     /// and the bonuses. The chosen multipliers transform the tile (one thread a pixel), then the accumulation with libwebp's
     /// repeat skips (one thread a pixel: the pixels it compares are already transformed).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void TransformGroupKernel(ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> image, ArrayView<int> st,
         ArrayView<int> job, int quality, int maxTiles)
     {

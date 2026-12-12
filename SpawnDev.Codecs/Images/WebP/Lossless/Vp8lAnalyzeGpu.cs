@@ -73,6 +73,7 @@ internal static class Vp8lAnalyzeGpu
     /// AnalyzeEntropy's choice (one thread): min_entropy_ix and red_and_blue_always_zero into result. A palette of at most 16
     /// colors is chosen outright (usePalette and paletteSize from the caller).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ChooseKernel(Index1D _, ArrayView<long> tables, ArrayView<int> histo, ArrayView<int> pal, ArrayView<int> job,
         ArrayView<int> result)
     {

@@ -253,6 +253,7 @@ internal static class WebPLossyFinishKernel
     }
 
     /// <summary>VP8BitWriterFinish of the token partition, VP8AdjustFilterStrength, partition 0 up to the intra modes.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FinishHeaderKernel(
         Index1D _, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state, ArrayView<int> meta,
         ArrayView<int> t, ArrayView<int> tokens, ArrayView<byte> scratch)
@@ -327,6 +328,7 @@ internal static class WebPLossyFinishKernel
     }
 
     /// <summary>VP8CodeIntraModes: the next <see cref="MbsPerLaunch"/> macroblocks (raster order) of partition 0.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FinishModesKernel(
         Index1D _, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state, ArrayView<int> meta,
         ArrayView<int> t, ArrayView<int> tokens, ArrayView<byte> scratch)

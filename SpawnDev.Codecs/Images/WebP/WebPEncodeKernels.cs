@@ -1348,6 +1348,7 @@ public sealed class WebPEncodeKernels : IDisposable
         }
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void PredictorResidualKernel(
         Index1D index, ArrayView<uint> src, ArrayView<uint> dst, ArrayView<int> w, ArrayView<int> meta)
     {
@@ -1747,6 +1748,7 @@ public sealed class WebPEncodeKernels : IDisposable
     /// <paramref name="which"/> (preceded by its "no colour cache" bit at k = 0), otherwise prefix group <paramref name="set"/>
     /// of the main image (the main code set when there is a single group). A set the stream does not have writes nothing.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void EmitCodeKernel(Index1D _, ArrayView<byte> output, ArrayView<int> w, ArrayView<int> meta, int set, int k, int which)
     {
         bool active;
@@ -1835,6 +1837,7 @@ public sealed class WebPEncodeKernels : IDisposable
     }
 
     /// <summary>The next <see cref="Vp8lEncLayout.StepChunk"/> tokens (a launch after the last token does nothing).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void EmitTokensKernel(
         Index1D _, ArrayView<byte> output, ArrayView<int> w, ArrayView<int> tok, ArrayView<int> meta, ArrayView<int> tables)
     {

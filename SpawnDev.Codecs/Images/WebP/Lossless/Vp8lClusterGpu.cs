@@ -387,6 +387,7 @@ internal static class Vp8lClusterGpu
     /// HistogramCombineEntropyBin over idx steps [w[SIdx], + maxSteps) (one thread). Before the first launch: bins cleared
     /// (BinStartKernel), w[SIdx] = 0, w[SCurCombo] = the cur_combo block (palette code bits set). costsAt: 10 scratch ints.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CombineEntropyBinKernel(Index1D _, ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, int quality,
         int lowEffort, int maxSteps)
     {
@@ -723,6 +724,7 @@ internal static class Vp8lClusterGpu
     /// threshold equals comparing the full sum: the parts are not negative; a candidate after a queue-full break is never
     /// consumed, and the seed is the one after the last consumed draw), the merge and the queue update.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void StochasticGroupKernel(ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, ArrayView<int> cand, int maxIters)
     {
         var L = Layout.FromJob(job);
@@ -889,6 +891,7 @@ internal static class Vp8lClusterGpu
     /// computes the candidates' combined entropies (all pairs first, then the merged histogram's pairs after each merge),
     /// thread 0 pushes them in libwebp's order and merges.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void GreedyGroupKernel(ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, ArrayView<int> cand)
     {
         var L = Layout.FromJob(job);

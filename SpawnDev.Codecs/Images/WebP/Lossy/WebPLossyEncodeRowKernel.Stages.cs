@@ -99,6 +99,7 @@ internal static partial class WebPLossyEncodeRowKernel
     /// bookkeeping; the import, the probability update, the level-cost tables and the prediction pixels are independent
     /// items shared out over the lanes (barriers between the steps that read each other's results).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void PrepareStage(
         ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)
@@ -181,6 +182,7 @@ internal static partial class WebPLossyEncodeRowKernel
     }
 
     /// <summary>Stage 2: PickBestIntra16, explicitly grouped: one group of <see cref="I16Lanes"/> lanes (a lane per mode).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void Intra16Stage(
         ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x) => Intra16(yuv, mbRecs, work, state, meta, t, tokens, row, x, false);
@@ -221,6 +223,7 @@ internal static partial class WebPLossyEncodeRowKernel
     }
 
     /// <summary>Stage 3: PickBestIntra4, explicitly grouped: one group of <see cref="I4Lanes"/> lanes (a lane per mode).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void Intra4Stage(
         ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x) => Intra4(yuv, mbRecs, work, state, meta, t, tokens, row, x, false);
@@ -258,6 +261,7 @@ internal static partial class WebPLossyEncodeRowKernel
     }
 
     /// <summary>Stage 4: PickBestUV, explicitly grouped: one group of <see cref="UVLanes"/> lanes (a lane per mode).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void UVStage(
         ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)
@@ -284,6 +288,7 @@ internal static partial class WebPLossyEncodeRowKernel
     }
 
     /// <summary>Stage 5: skip flag, RecordTokens, the partition-0 size, VP8IteratorSaveBoundary.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RecordStage(
         Index1D g, ArrayView<byte> yuv, ArrayView<int> mbRecs, [ExclusiveWordWrites] ArrayView<byte> work, ArrayView<int> state,
         ArrayView<int> meta, ArrayView<int> t, ArrayView<int> tokens, int row, int x)

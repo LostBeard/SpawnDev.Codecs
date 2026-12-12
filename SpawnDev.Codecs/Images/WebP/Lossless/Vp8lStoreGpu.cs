@@ -48,6 +48,7 @@ internal static class Vp8lStoreGpu
     /// StoreHuffmanCode then ClearHuffmanTreeIfOnlyOneSymbol for each of numCodes codes, in order (one thread). The cursor is
     /// state[SBitPos]; the codes' lengths / codes are changed in place by the clear, as libwebp does.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void StoreHuffmanCodesKernel(Index1D _, ArrayView<int> codeDesc, ArrayView<int> numHistograms,
         ArrayView<int> lengths, ArrayView<int> codes, ArrayView<int> words, ArrayView<int> state, ArrayView<int> scratch)
     {

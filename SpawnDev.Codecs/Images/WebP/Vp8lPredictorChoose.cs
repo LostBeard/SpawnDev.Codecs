@@ -187,6 +187,7 @@ public static class Vp8lPredictorChoose
     /// (w[RegionPredictor + t] = 0xff000000 | mode &lt;&lt; 8). The accumulated histograms must be zero before the first
     /// tile of an image (<see cref="ClearKernel"/>).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ChooseKernel(ArrayView<uint> argb, ArrayView<int> w, ArrayView<int> meta, ArrayView<int> pc, ArrayView<long> lt, int options, int first)
     {
         var hist = SharedMemory.Allocate<int>(Batch * Bins);   // atomics only

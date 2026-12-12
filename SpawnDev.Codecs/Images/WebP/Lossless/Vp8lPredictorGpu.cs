@@ -510,6 +510,7 @@ internal static class Vp8lPredictorGpu
     /// (PredictionCostBias + CombinedShannonEntropy) one a thread into costs[]; thread 0 takes libwebp's first minimum;
     /// the accumulation, the next level's sums and the clears spread over the group. costs: 56 longs + 1.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SearchGroupKernel(ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> pw, ArrayView<long> costs,
         ArrayView<int> job, int exact, int maxTiles)
     {
@@ -833,6 +834,7 @@ internal static class Vp8lPredictorGpu
     /// The search's end (one thread): the subsampling with the lowest cost (the predictor and accumulated entropies), its
     /// modes image copied into image and VP8LOptimizeSampling'd; the chosen bits into pw[SBestBits].
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ChooseKernel(Index1D _, ArrayView<long> tables, ArrayView<int> pw, ArrayView<int> job, ArrayView<int> image)
     {
         int width = job[Vp8lJob.W], height = job[Vp8lJob.H], minBits = job[Vp8lJob.MinBits], maxBits = job[Vp8lJob.Bits];
