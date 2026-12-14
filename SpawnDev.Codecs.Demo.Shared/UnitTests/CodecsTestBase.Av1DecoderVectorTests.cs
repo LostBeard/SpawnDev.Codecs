@@ -798,6 +798,51 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    /// <summary>
+    /// The public decoder: every conformance vector (IVF and Matroska files, read by Av1Packets) decoded with
+    /// Av1DecoderGpu.DecodeFileAsync gives each output picture the vector's MD5 (aomdec --rawvideo: tight planar, 16-bit
+    /// little endian above 8 bits, grey chroma for monochrome), show-existing frames and film grain included. Vectors
+    /// using intra block copy (not decoded yet) are counted, not failed.
+    /// </summary>
+    [TestMethod(Timeout = 3600000, Category = "NotOnWebGL")]
+    public async Task Av1Decoder_ConformanceVectors_MatchOutputMd5()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            int vectors = 0, pictures = 0, intrabcVectors = 0;
+            foreach (var v in Av1Vectors())
+            {
+                using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
+                int i = 0;
+                try
+                {
+                    await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(Av1VectorPrefix + v.Name)))
+                    {
+                        if (i >= v.Frames.Length) { failures.Add($"{v.Name}: more pictures than the MD5 list ({v.Frames.Length})"); break; }
+                        var (md5, w, h) = v.Frames[i];
+                        string got = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(pic.Planes)).ToLowerInvariant();
+                        if (pic.Format.Width != w || pic.Format.Height != h) failures.Add($"{v.Name} picture {i + 1}: {pic.Format.Width}x{pic.Format.Height}, want {w}x{h}");
+                        else if (got != md5) failures.Add($"{v.Name} picture {i + 1}: MD5 differs");
+                        i++;
+                        pictures++;
+                    }
+                    if (i < v.Frames.Length && !failures.Any(f => f.StartsWith(v.Name))) failures.Add($"{v.Name}: {i} pictures, want {v.Frames.Length}");
+                }
+                catch (NotSupportedException) { intrabcVectors++; }
+                catch (Exception ex) { failures.Add($"{v.Name} picture {i + 1}: {ex.GetType().Name}: {ex.Message}"); }
+                vectors++;
+                if (failures.Count > 40) break;
+            }
+            Console.WriteLine($"Av1DecoderGpu: {vectors} vectors, {pictures} pictures equal to the vectors' MD5s ({intrabcVectors} vectors use intra block copy, not decoded yet)");
+            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            True(pictures > 500, $"only {pictures} pictures compared");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>av1hdr_dump.c's inter-frame "mii=" hash over the mode-info grid (fields by block kind).</summary>
     private static string Av1InterMiHash(int[] mi, int miRows, int miCols, System.Text.StringBuilder? dump = null)
     {

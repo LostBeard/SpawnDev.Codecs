@@ -22,6 +22,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _ctx, _st, _mi, _coef, _txr, _frameCtx, _slotCtx;
     private Action<Index1D, ArrayView<int>, ArrayView<int>>? _resetCounters;
     private Action<Index1D, ArrayView<int>, int, int, int>? _fill;
+    private Action<Index1D, ArrayView<int>, ArrayView<byte>, int, int, int, int, int, int, int, int, int, int, int>? _pack;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _project;
     private MemoryBuffer1D<int, Stride1D.Dense>? _slotMvs;
     private int _slotMvsStride, _mvsAt, _mvsInts;
@@ -95,6 +96,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             ArrayView<int>, ArrayView<int>, int>(Av1Superres.UpscaleKernel));
         _project ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, int, int>(Av1ReconKernels.ProjectMotionFieldKernel));
+        _pack ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>,
+            int, int, int, int, int, int, int, int, int, int, int>(Av1ReconKernels.PackOutputKernel));
         _fill ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int>(Av1ReconKernels.FillKernel));
         _resetCounters ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>,
             ArrayView<int>>(Av1ReconKernels.ResetCdfCountersKernel));
@@ -407,7 +410,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             while (Array.IndexOf(_slotEntry, e) >= 0) e++;
             pool.View.SubView(e * _poolEntryInts, _fbInts).CopyFrom(_fb!.View.SubView(0, _fbInts));
             _entryLayout[e] = new[] { _planeAt[0], _planeAt[1], _planeAt[2], _planeStride[0], _planeStride[1], _planeStride[2],
-                _refW[0], _refW[1], _refW[2], _planeH[0], _planeH[1], _planeH[2] };
+                _refW[0], _refW[1], _refW[2], _planeH[0], _planeH[1], _planeH[2], checked((int)_fbInts) };
             for (int s = 0; s < 8; s++)
                 if ((_refreshFlags >> s & 1) != 0) _slotEntry[s] = e;
         }
@@ -498,6 +501,42 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         if (RelDist(sh, RefHint(6), cur) > 0 && Project(6, 0)) --refStamp;
         if (RelDist(sh, RefHint(7), cur) > 0 && refStamp >= 0 && Project(7, 0)) --refStamp;
         if (refStamp >= 0) Project(2, 2);
+    }
+
+    /// <summary>
+    /// show_existing_frame: the frame a slot holds back in the frame buffer (one device copy), so <see cref="FilmGrainAsync"/>,
+    /// <see cref="OutputFrame"/> and <see cref="Plane"/> give its output picture.
+    /// </summary>
+    public void ShowExistingFrame(int slot)
+    {
+        int e = _slotEntry[slot];
+        if (e < 0 || _pool == null) throw new InvalidDataException("AV1: show_existing_frame of an empty reference slot.");
+        var lay = _entryLayout[e];
+        _fbInts = lay[12];
+        var fb = Ensure(_acc, ref _fb, _fbInts);
+        fb.View.SubView(0, _fbInts).CopyFrom(_pool.View.SubView(e * _poolEntryInts, _fbInts));
+        for (int p = 0; p < 3; p++)
+        {
+            _planeAt[p] = lay[p]; _planeStride[p] = lay[3 + p]; _planeW[p] = lay[6 + p]; _planeH[p] = lay[9 + p];
+        }
+        _upscaledWidth = lay[6]; _frameHeight = lay[9];
+        _superresRan = false; _grainRan = false; _cdefRan = false;
+        // the film grain kernel reads the plane layout from the frame state
+        _st!.View.SubView(Av1FrameMeta.PlaneAt, 6).CopyFromCPU(new[] { lay[0], lay[1], lay[2], lay[3], lay[4], lay[5] });
+    }
+
+    /// <summary>
+    /// The output picture packed tight into dst (Y, then U, then V at the crop size; 8-bit as bytes, deeper as 16-bit
+    /// little endian; a monochrome stream's chroma neutral grey, as aomdec writes it).
+    /// </summary>
+    public void PackOutput(ArrayView1D<byte, Stride1D.Dense> dst, int bitDepth, bool monochrome)
+    {
+        var (_, _, w, h) = Plane(0);
+        int cw = (w + _ssx) >> _ssx, ch = (h + _ssy) >> _ssy;
+        int bps = bitDepth > 8 ? 2 : 1;
+        long bytes = ((long)w * h + 2L * cw * ch) * bps;
+        _pack!(checked((int)bytes), OutputFrame, dst, w, h, cw, ch, _planeAt[0], monochrome ? -1 : _planeAt[1], monochrome ? -1 : _planeAt[2],
+            _planeStride[0], monochrome ? 0 : _planeStride[1], bps, 1 << (bitDepth - 1));
     }
 
     /// <summary>show_existing_frame of a key frame: every slot takes that slot's state (libaom refresh of all frames).</summary>

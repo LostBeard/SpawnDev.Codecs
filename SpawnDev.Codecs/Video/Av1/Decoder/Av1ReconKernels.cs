@@ -80,6 +80,27 @@ internal static class Av1ReconKernels
             }
     }
 
+    /// <summary>
+    /// Output packing, one thread per output byte: the cropped planes (int samples) into a tight buffer, Y then U then V,
+    /// bps bytes a sample (little endian); uAt &lt; 0 = monochrome: grey chroma.
+    /// </summary>
+    public static void PackOutputKernel(Index1D i, ArrayView<int> src, ArrayView<byte> dst, int w, int h, int cw, int ch,
+        int yAt, int uAt, int vAt, int yStride, int uvStride, int bps, int grey)
+    {
+        int s = i / bps, half = i - s * bps;
+        int ySize = w * h, cSize = cw * ch;
+        int v;
+        if (s < ySize) v = src[yAt + (s / w) * yStride + s % w];
+        else
+        {
+            s -= ySize;
+            int plane = s < cSize ? uAt : vAt;
+            if (s >= cSize) s -= cSize;
+            v = uAt < 0 ? grey : src[plane + (s / cw) * uvStride + s % cw];
+        }
+        dst[i] = (byte)(half == 0 ? v : v >> 8);
+    }
+
     /// <summary>Fills n ints of a buffer with a value (device-side initialisation).</summary>
     public static void FillKernel(Index1D i, ArrayView<int> buf, int at, int n, int value)
     {
