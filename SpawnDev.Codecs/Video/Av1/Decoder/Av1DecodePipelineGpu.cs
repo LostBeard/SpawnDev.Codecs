@@ -19,7 +19,10 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _tab;
     private MemoryBuffer1D<int, Stride1D.Dense>? _defaults;   // the 4 default contexts
     private MemoryBuffer1D<byte, Stride1D.Dense>? _data;
-    private MemoryBuffer1D<int, Stride1D.Dense>? _ctx, _st, _mi, _coef, _txr;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _ctx, _st, _mi, _coef, _txr, _frameCtx, _slotCtx;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>>? _resetCounters;
+    private bool _refreshContext;
+    private int _contextUpdateTile, _refreshFlags;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _parse;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _itx;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _recon;
@@ -71,6 +74,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             ArrayView<int>, ArrayView<int>, int>(Av1FilmGrain.ApplyKernel));
         _superres ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, int>(Av1Superres.UpscaleKernel));
+        _resetCounters ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>,
+            ArrayView<int>>(Av1ReconKernels.ResetCdfCountersKernel));
         if (_tab == null)
         {
             _tab = _acc.Allocate1D(Av1TableData.Data);
@@ -234,12 +239,19 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         var dataB = Ensure(_acc, ref _data, tu.Length);
         DeviceTransfer.Upload(dataB.View, tu.Span);   // the compressed temporal unit (necessary input)
 
-        // ---- every tile starts from the frame's context (key / primary-ref-none frames: the default for the q context) ----
+        // ---- every tile starts from the frame's context: primary_ref_frame NONE = the default for the q context, else the
+        // context saved with that reference (libaom: *cm->fc = get_primary_ref_frame_buf(cm)->frame_context) ----
         var ctxB = Ensure(_acc, ref _ctx, (long)tiles * Av1ContextLayout.Size);
-        if (fh.PrimaryRefFrame != Av1FrameHeader.PrimaryRefNone)
-            return Av1DecodeError.Unsupported;   // saved contexts of the reference slots: phase 4
-        var def = _defaults!.View.SubView((long)m[Av1FrameMeta.QCtx] * Av1ContextLayout.Size, Av1ContextLayout.Size);
-        for (int t = 0; t < tiles; t++) ctxB.View.SubView((long)t * Av1ContextLayout.Size, Av1ContextLayout.Size).CopyFrom(def);
+        var frameCtx = Ensure(_acc, ref _frameCtx, Av1ContextLayout.Size);
+        var slotCtx = Ensure(_acc, ref _slotCtx, 8L * Av1ContextLayout.Size);
+        var initial = fh.PrimaryRefFrame == Av1FrameHeader.PrimaryRefNone
+            ? _defaults!.View.SubView((long)m[Av1FrameMeta.QCtx] * Av1ContextLayout.Size, Av1ContextLayout.Size)
+            : slotCtx.View.SubView((long)fh.RefFrameIdx[fh.PrimaryRefFrame] * Av1ContextLayout.Size, Av1ContextLayout.Size);
+        frameCtx.View.SubView(0, Av1ContextLayout.Size).CopyFrom(initial);
+        for (int t = 0; t < tiles; t++) ctxB.View.SubView((long)t * Av1ContextLayout.Size, Av1ContextLayout.Size).CopyFrom(initial);
+        _refreshContext = !fh.DisableCdfUpdate && !fh.DisableFrameEndUpdateCdf;
+        _contextUpdateTile = fh.ContextUpdateTileId;
+        _refreshFlags = fh.RefreshFrameFlags;
 
         _tiles = tiles; _maxSbRows = maxSbRows; _txRecords = checked((int)txAt);
         Ensure(_acc, ref _reconScratch, (long)tiles * Av1IntraPred.ScratchInts);
@@ -251,6 +263,24 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         }
         await _acc.SynchronizeAsync();
         return (await stB.View.SubView(Av1FrameMeta.Error, 1).CopyToHostAsync())[0];
+    }
+
+    /// <summary>
+    /// The end of a frame's entropy decoding (libaom decodeframe.c): with backward adaptation the frame context becomes the
+    /// adapted context of context_update_tile_id with every symbol counter reset (av1_reset_cdf_symbol_counters), else it
+    /// stays the context the frame started from; it is saved with every reference slot the frame refreshes.
+    /// </summary>
+    public void SaveFrameContext()
+    {
+        if (_refreshContext)
+        {
+            _frameCtx!.View.SubView(0, Av1ContextLayout.Size).CopyFrom(_ctx!.View.SubView((long)_contextUpdateTile * Av1ContextLayout.Size, Av1ContextLayout.Size));
+            int counters = Av1TableData.Data[Av1Tables.CdfCounters];   // constant table metadata: the launch size
+            _resetCounters!(counters, _frameCtx!.View, _tab!.View);
+        }
+        for (int s = 0; s < 8; s++)
+            if ((_refreshFlags >> s & 1) != 0)
+                _slotCtx!.View.SubView((long)s * Av1ContextLayout.Size, Av1ContextLayout.Size).CopyFrom(_frameCtx!.View.SubView(0, Av1ContextLayout.Size));
     }
 
     /// <summary>The reconstructed frame (planes at <see cref="Plane"/>).</summary>
@@ -410,6 +440,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
 
     public void Dispose()
     {
+        _frameCtx?.Dispose(); _slotCtx?.Dispose();
         _itxScratch?.Dispose(); _reconScratch?.Dispose(); _fb?.Dispose(); _fbSrc?.Dispose(); _cdefScratch?.Dispose(); _lrSrc?.Dispose(); _srSrc?.Dispose(); _debUp?.Dispose(); _grain?.Dispose(); _grainOut?.Dispose();
         _tab?.Dispose(); _defaults?.Dispose(); _data?.Dispose(); _ctx?.Dispose();
         _st?.Dispose(); _mi?.Dispose(); _coef?.Dispose(); _txr?.Dispose();

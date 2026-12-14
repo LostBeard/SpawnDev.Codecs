@@ -13,6 +13,7 @@
 #include "av1/common/scan.h"
 #include "av1/common/txb_common.h"
 #include "av1/common/entropymode.h"
+#include "av1/common/entropy.h"
 #include "av1/common/restoration.h"
 #include "av1/common/resize.h"
 #include "aom_dsp/intrapred_common.h"
@@ -168,6 +169,19 @@ int main(int argc, char **argv) {
   begin("AcQ");
   for (int b = 0; b < 3; b++) for (int q = 0; q < 256; q++) data[n++] = av1_ac_quant_QTX(q, 0, (aom_bit_depth_t)(8 + 2 * b));
 
+  /* CdfCounters: [count, index...] of the counter entry of every CDF in FRAME_CONTEXT (uint16 index, the layout of
+   * Av1ContextLayout): the entries libaom's own av1_reset_cdf_symbol_counters zeroes in a context filled with a marker */
+  {
+    static FRAME_CONTEXT fc;
+    memset(&fc, 0x77, sizeof(fc));
+    av1_reset_cdf_symbol_counters(&fc);
+    const uint16_t *u = (const uint16_t *)&fc;
+    begin("CdfCounters");
+    int base = n++;
+    for (int i = 0; i < (int)(sizeof(fc) / 2); i++)
+      if (u[i] == 0) data[n++] = i;
+    data[base] = n - base - 1;
+  }
   /* film grain: gaussian_sequence[2048] */
   I32(GaussianSequence, gaussian_sequence, 2048);
   /* superres: av1_resize_filter_normative[64][UPSCALE_NORMATIVE_TAPS] */

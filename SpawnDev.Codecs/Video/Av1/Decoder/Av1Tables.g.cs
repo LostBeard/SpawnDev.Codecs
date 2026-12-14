@@ -72,16 +72,17 @@ internal static class Av1Tables
     public const int ScanOffset = 10491;
     public const int DcQ = 281643;
     public const int AcQ = 282411;
-    public const int GaussianSequence = 283179;
-    public const int ResizeFilterNormative = 285227;
-    public const int XByXplus1 = 285739;
-    public const int OneByX = 285995;
-    public const int ExtendModes = 286020;
-    public const int SmoothWeights = 286033;
-    public const int HasTrAt = 286157;
-    public const int HasTrVertAt = 286607;
-    public const int HasBlAt = 286753;
-    public const int HasBlVertAt = 287203;
+    public const int CdfCounters = 283179;
+    public const int GaussianSequence = 284731;
+    public const int ResizeFilterNormative = 286779;
+    public const int XByXplus1 = 287291;
+    public const int OneByX = 287547;
+    public const int ExtendModes = 287572;
+    public const int SmoothWeights = 287585;
+    public const int HasTrAt = 287709;
+    public const int HasTrVertAt = 288159;
+    public const int HasBlAt = 288305;
+    public const int HasBlVertAt = 288755;
     /// <summary>Entries of the packed data.</summary>
-    public const int Total = 287349;
+    public const int Total = 288901;
 }
