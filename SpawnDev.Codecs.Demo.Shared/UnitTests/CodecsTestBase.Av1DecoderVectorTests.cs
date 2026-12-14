@@ -709,16 +709,17 @@ public abstract partial class CodecsTestBase
                 {
                     foreach (var tu in v.TemporalUnits)
                     {
-                        var tuFrames = parser.ParseTemporalUnit(tu).ToList();
-                        int lastShown = tuFrames.FindLastIndex(x => x.Header.ShowFrame || x.Header.ShowExistingFrame);
-                        for (int fi = 0; fi < tuFrames.Count; fi++)
+                        // frames parsed one at a time (a frame header reads the reference state its predecessors left);
+                        // aomdec outputs one picture per temporal unit: its last shown frame
+                        string? tuMd5 = null;
+                        bool tuShown = false;
+                        foreach (var f in parser.ParseTemporalUnit(tu))
                         {
-                            var f = tuFrames[fi];
                             var sh = parser.Sequence!;
                             if (f.Header.ShowExistingFrame)
                             {
                                 if (f.Header.FrameType == Av1FrameType.Key) pipe.ShowExistingKeyFrame(f.Header.FrameToShowMapIdx);
-                                if (fi == lastShown) existingSkipped++;   // its output: the slot's picture (next)
+                                tuShown = true; tuMd5 = null;   // its output: the slot's picture (not compared yet)
                             }
                             else
                             {
@@ -752,17 +753,20 @@ public abstract partial class CodecsTestBase
                                                 for (int y = 0; y < ph; y++)
                                                     for (int x = 0; x < pw; x++) fs.Write(BitConverter.GetBytes(fb[at + y * stride + x]));
                                             }
+                                            var grid = await pipe.ModeInfo.SubView(0, (long)f.Header.MiRows * f.Header.MiCols * Av1Mi.Stride).CopyToHostAsync();
+                                            var sbm = new System.Text.StringBuilder();
+                                            Av1InterMiHash(grid, f.Header.MiRows, f.Header.MiCols, sbm);
+                                            File.WriteAllText(Path.Combine(dumpDir, $"{v.Name}.f{n + 1}.mi.txt"), sbm.ToString());
                                         }
                                     }
                                     else
                                     {
                                         if (f.Header.FrameIsIntra) intraOk++; else interOk++;
-                                        if (f.Header.ShowFrame && fi == lastShown && outIdx < v.Frames.Length)
+                                        if (f.Header.ShowFrame)
                                         {
                                             await pipe.FilmGrainAsync(f.Header.FilmGrain, sh);
-                                            if (await OutputMd5(sh) != v.Frames[outIdx].Md5)
-                                                failures.Add($"{v.Name} output {outIdx + 1}: MD5 differs");
-                                            outputs++;
+                                            tuMd5 = await OutputMd5(sh);
+                                            tuShown = true;
                                         }
                                     }
                                     if (!broken) pipe.EndFrame();
@@ -772,7 +776,16 @@ public abstract partial class CodecsTestBase
                             Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
                             if (failures.Count > 40) goto done;
                         }
-                        if (lastShown >= 0) outIdx++;
+                        if (tuShown)
+                        {
+                            if (tuMd5 == null) existingSkipped++;
+                            else if (outIdx < v.Frames.Length)
+                            {
+                                if (tuMd5 != v.Frames[outIdx].Md5) failures.Add($"{v.Name} output {outIdx + 1}: MD5 differs");
+                                outputs++;
+                            }
+                            outIdx++;
+                        }
                     }
                 }
                 catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }

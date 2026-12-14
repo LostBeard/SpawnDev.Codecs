@@ -94,7 +94,9 @@ internal static class Av1FrameMeta
     public const int RefScaleY = 584;        // 8
     public const int RefStepX = 592;         // 8: x_step_q4 (1/1024 sample)
     public const int RefStepY = 600;         // 8
-    public const int Size = 608;
+    public const int GmWarp = 608;           // 8 x Av1Warp.WarpInts: each reference's global motion model + shear (valid)
+    public const int WarpAt = 696;           // the local warp models: Av1Warp.WarpInts per mode-info cell (a block's origin)
+    public const int Size = 704;
 }
 
 /// <summary>Errors the kernels store in <see cref="Av1FrameMeta.Error"/>.</summary>
@@ -171,6 +173,7 @@ internal static class Av1TxRec
     public const int NonZero = 1 << 16;      // eob > 0: a residual
     public const int Valid = 1 << 17;        // a record (the buffer is zeroed per frame)
     public const int Lossless = 1 << 18;     // the segment is lossless: the 4x4 Walsh-Hadamard
+    public const int BlockPred = 1 << 19;    // not a transform block: an inter-intra block's plane (its intra part, blended)
     public const int Mi = 2;                 // the block's mode-info cell (mi_row * stride + mi_col of its top-left)
     public const int Eob = 3;
 }

@@ -8,6 +8,7 @@ From av1/common/reconintra.c: extend_modes, has_tr_* / has_tr_tables, has_tr_ver
 has_bl_* / has_bl_tables, has_bl_vert_* / has_bl_vert_tables (top-right / bottom-left availability of intra edges).
 From av1/decoder/grain_synthesis.c: gaussian_sequence (film grain). From av1/common/mvref_common.c: div_mult.
 From av1/common/reconinter.c: obmc_mask_1 .. obmc_mask_64 (OBMC blending weights).
+From av1/common/warped_motion.c: div_lut (the warp model's divisor reciprocals).
 """
 import os, re, sys
 
@@ -61,6 +62,11 @@ parts.append(m.group(0))
 ri = open(os.path.join(src, 'av1', 'common', 'reconinter.c'), encoding='utf-8').read().replace('\r\n', '\n')
 m = re.search(r'^// obmc_mask_N\[overlap_position\]\n(.*?)\n(?=const uint8_t \*av1_get_obmc_mask)', ri, re.M | re.S)
 parts.append(m.group(1).rstrip())
+wm = open(os.path.join(src, 'av1', 'common', 'warped_motion.c'), encoding='utf-8').read().replace('\r\n', '\n')
+m = re.search(r'^#define DIV_LUT_PREC_BITS .*?\n#define DIV_LUT_NUM .*?\n', wm, re.M | re.S)
+parts.append(m.group(0).rstrip())
+m = re.search(r'^static const uint16_t div_lut\[DIV_LUT_NUM \+ 1\] = \{.*?^\};', wm, re.M | re.S)
+parts.append(m.group(0))
 parts.append('#endif')
 with open(out, 'w', encoding='utf-8', newline='\n') as f:
     f.write('\n'.join(parts) + '\n')

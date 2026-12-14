@@ -44,7 +44,8 @@ internal static partial class Av1ParseKernels
     private const int LCache = LevelsSize, LCached = LCache + 16, LOrder = LCached + 16, LPcdf = LOrder + 16, LStack = LPcdf + 4;
     private const int LMvRef = LStack + StackDepth * StackInts, LCnt = LMvRef + Av1MvRef.Ints, LTxWalk = LCnt + 8;
     private const int TxWalkDepth = 6, TxWalkInts = 6;
-    public const int LocalInts = LTxWalk + TxWalkDepth * TxWalkInts;
+    private const int LWarpPts = LTxWalk + TxWalkDepth * TxWalkInts, LWarpInref = LWarpPts + 16;   // av1_findSamples: 8 x (x, y)
+    public const int LocalInts = LWarpInref + 16;
 
     /// <summary>
     /// Parse superblock row <paramref name="sbRow"/> of every tile (thread = tile). <paramref name="st"/> holds the frame meta at 0

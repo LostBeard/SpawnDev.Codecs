@@ -276,6 +276,14 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
                     }
             }
         }
+        // each reference's global motion model with its shear parameters (av1_get_shear_params; read_global_motion marks
+        // a model without valid shear invalid): frame-header metadata
+        for (int rf = 1; rf < 8; rf++)
+        {
+            int g = Av1FrameMeta.GmWarp + rf * Av1Warp.WarpInts;
+            for (int k = 0; k < 6; k++) m[g + k] = fh.GmParams[rf, k];
+            m[g + Av1Warp.Valid] = GmShear(m, g) ? 1 : 0;
+        }
         m[Av1FrameMeta.AllowHp] = fh.AllowHighPrecisionMv ? 1 : 0; m[Av1FrameMeta.ForceIntegerMv] = fh.ForceIntegerMv ? 1 : 0;
         m[Av1FrameMeta.AllowRefFrameMvs] = fh.UseRefFrameMvs ? 1 : 0;
         m[Av1FrameMeta.SkipModeFlag] = fh.SkipModePresent ? 1 : 0;
@@ -301,6 +309,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         // the projected motion field (av1_setup_motion_field, phase 4c): per 8x8 mfmv0 + offset; INVALID_MV until then
         int tplCount = ((miRows + 32) >> 1) * (((miCols + 31) & ~31) >> 1);   // (mi_rows + MAX_MIB_SIZE) >> 1 rows of mi_stride >> 1
         m[Av1FrameMeta.TplAt] = at; int tplAt = at; at += tplCount * 2;
+        m[Av1FrameMeta.WarpAt] = at; at += miRows * miCols * Av1Warp.WarpInts;
         // this frame's MV field (av1_copy_frame_mvs) and av1_calculate_ref_frame_side
         m[Av1FrameMeta.SeqEnableRefFrameMvs] = sh.EnableRefFrameMvs ? 1 : 0;
         _mvsInts = ((miRows + 1) >> 1) * ((miCols + 1) >> 1) * 2;
@@ -331,7 +340,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             int sbMask = (1 << mibLog2) - 1;   // transform blocks at the frame edge may reach to the superblock's edge
             long px = (long)((tMiW + sbMask) & ~sbMask) * 4 * (((tMiH + sbMask) & ~sbMask) * 4);
             tileState[b + Av1TileState.CoefBase] = checked((int)coefAt); coefAt += px * numPlanesFactor;
-            tileState[b + Av1TileState.TxBase] = checked((int)txAt); txAt += (long)tMiW * tMiH * numPlanesFactor;
+            tileState[b + Av1TileState.TxBase] = checked((int)txAt); txAt += (long)tMiW * tMiH * (numPlanesFactor + 1);   // + inter-intra block records
             maxSbRows = Math.Max(maxSbRows, (tMiH + (1 << mibLog2) - 1) >> mibLog2);
         }
 
@@ -367,7 +376,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         _refreshFlags = fh.RefreshFrameFlags;
 
         _tiles = tiles; _maxSbRows = maxSbRows; _txRecords = checked((int)txAt);
-        Ensure(_acc, ref _reconScratch, (long)tiles * Av1IntraPred.ScratchInts);
+        Ensure(_acc, ref _reconScratch, (long)tiles * Av1ReconKernels.ReconScratchInts);
         var pacer = new LaunchPacer(_acc);
         for (int row = 0; row < maxSbRows; row++)
         {
@@ -417,6 +426,28 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
                 seg.View.SubView((long)s * _slotSegStride, _segCells).CopyFrom(_st!.View.SubView(_segMapAt, _segCells));
                 _slotSegRows[s] = _segRows; _slotSegCols[s] = _segCols;
             }
+    }
+
+    /// <summary>av1_get_shear_params of a global motion model (header metadata) at m[g]: alpha .. delta; false = invalid.</summary>
+    private static bool GmShear(int[] m, int g)
+    {
+        static long R64(long v, int n) => (v + ((1L << n) >> 1)) >> n;
+        static long RS64(long v, int n) => v < 0 ? -R64(-v, n) : R64(v, n);
+        static int RS(int v, int n) => v < 0 ? -((-v + ((1 << n) >> 1)) >> n) : (v + ((1 << n) >> 1)) >> n;
+        int m2 = m[g + 2], m3 = m[g + 3], m4 = m[g + 4], m5 = m[g + 5];
+        if (m2 <= 0) return false;
+        int alpha = Math.Clamp(m2 - (1 << 16), -32768, 32767), beta = Math.Clamp(m3, -32768, 32767);
+        int shift = 31 - System.Numerics.BitOperations.LeadingZeroCount((uint)m2);
+        int e = m2 - (1 << shift);
+        int f = shift > 8 ? (int)R64(e, shift - 8) : e << (8 - shift);
+        shift += 14;
+        int y = (short)Av1TableData.Data[Av1Tables.DivLut + f];
+        int gamma = Math.Clamp((int)RS64((long)m4 * (1 << 16) * y, shift), -32768, 32767);
+        int delta = Math.Clamp(m5 - (int)RS64((long)m3 * m4 * y, shift) - (1 << 16), -32768, 32767);
+        alpha = (short)(RS(alpha, 6) * 64); beta = (short)(RS(beta, 6) * 64);
+        gamma = (short)(RS(gamma, 6) * 64); delta = (short)(RS(delta, 6) * 64);
+        m[g + Av1Warp.Alpha] = alpha; m[g + Av1Warp.Beta] = beta; m[g + Av1Warp.Gamma] = gamma; m[g + Av1Warp.Delta] = delta;
+        return 4 * Math.Abs(alpha) + 7 * Math.Abs(beta) < (1 << 16) && 4 * Math.Abs(gamma) + 4 * Math.Abs(delta) < (1 << 16);
     }
 
     private static int RelDist(Av1SequenceHeader sh, int a, int b)

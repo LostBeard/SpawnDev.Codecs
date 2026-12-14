@@ -292,6 +292,23 @@ internal static partial class Av1ParseKernels
 
         if (isInterBlock)
         {
+            // inter-intra (dec_build_inter_predictor: each plane's intra part blended before any residual): a record per
+            // plane ahead of the block's transform blocks, replayed by the reconstruction in decode order
+            if (rf1 == 0)
+            {
+                int ssxI = st[fm + Av1FrameMeta.SsX], ssyI = st[fm + Av1FrameMeta.SsY];
+                for (int plane = 0; plane < (chromaRef ? st[fm + Av1FrameMeta.NumPlanes] : 1); plane++)
+                {
+                    int k = st[ts + Av1TileState.TxBase] + st[ts + Av1TileState.TxCount];
+                    st[ts + Av1TileState.TxCount] += 1;
+                    int rec = k * Av1TxRec.Stride;
+                    int pRow = plane > 0 ? miRow >> ssyI : miRow, pCol = plane > 0 ? miCol >> ssxI : miCol;
+                    txr[rec + Av1TxRec.PlaneRowCol] = plane | (pRow << 2) | (pCol << 17);
+                    txr[rec + Av1TxRec.SizeType] = Av1TxRec.Valid | Av1TxRec.BlockPred;
+                    txr[rec + Av1TxRec.Mi] = here;
+                    txr[rec + Av1TxRec.Eob] = -1;
+                }
+            }
             // decode_token_recon_block, inter: the var-tx walk (a skipped inter block has no transform blocks)
             if (skip == 0)
                 DecodeInterCoeffs(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, here,

@@ -172,6 +172,181 @@ internal static class Av1InterPred
         return Clip(Round(rv - roundOffset, 2 * FilterBits - r0 - r1), bd);
     }
 
+    /// <summary>
+    /// OBMC (av1_build_obmc_inter_prediction) of one sample: the block's prediction blended with the above neighbours'
+    /// predictions over the top half (vertical mask), then with the left neighbours' over the left half (horizontal mask);
+    /// each neighbour predicts from its first reference and MV at this block's position (dec_build_prediction_by_*_pred).
+    /// </summary>
+    private static int Obmc(ArrayView<int> pool, ArrayView<int> st, ArrayView<int> mi, ArrayView<int> tab, int plane, int ssx, int ssy,
+        int bs, int bRow, int bCol, int bw4, int bh4, int x, int y, int preX, int preY,
+        int toLeft, int toRight, int toTop, int toBottom, int pred, int bd)
+    {
+        int miRows = st[Av1FrameMeta.MiRows], miCols = st[Av1FrameMeta.MiCols];
+        int bwPx = bw4 * 4, bhPx = bh4 * 4;
+        // av1_skip_u4x4_pred_in_obmc: a plane block of 4x4 / 8x4 / 4x8 blends with the left only
+        int pbw = bwPx >> ssx, pbh = bhPx >> ssy;
+        bool smallPlane = (pbw == 4 && pbh == 4) || (pbw == 8 && pbh == 4) || (pbw == 4 && pbh == 8);
+        int cx = x - preX, cy = y - preY;
+        // up / left availability: the tile's first row / column (xd->up_available / left_available)
+        int tileRowStart = TileStart(st, Av1FrameMeta.MiRowStarts, Av1FrameMeta.TileRows, bRow);
+        int tileColStart = TileStart(st, Av1FrameMeta.MiColStarts, Av1FrameMeta.TileCols, bCol);
+        // above
+        int overlapA = ((bhPx < 64 ? bhPx : 64) >> 1) >> ssy;
+        if (!smallPlane && bRow > tileRowStart && cy < overlapA)
+        {
+            int nbMax = MaxNeighborObmc(T(tab, Av1Tables.MiSizeWideLog2, bs));
+            int endCol = bCol + bw4 < miCols ? bCol + bw4 : miCols;
+            int count = 0;
+            int predHeight = (bhPx >> 1) < 32 ? bhPx >> 1 : 32;   // min(this_height / 2, 32), luma
+            for (int ac = bCol; ac < endCol && count < nbMax;)
+            {
+                int am = MiAt(st, bRow - 1, ac);
+                int step = T(tab, Av1Tables.MiSizeWide, mi[am + Av1Mi.BSize] - 1);
+                step = step < 16 ? step : 16;
+                if (step == 1) { ac &= ~1; am = MiAt(st, bRow - 1, ac + 1); step = 2; }
+                if (mi[am + Av1Mi.RefFrame] > 0)
+                {
+                    ++count;
+                    int rel = ac - bCol;
+                    int op = bw4 < step ? bw4 : step;
+                    int c0 = (rel * 4) >> ssx, cw = (op * 4) >> ssx;
+                    if (cx >= c0 && cx < c0 + cw)
+                    {
+                        int pbh2 = (bhPx >> (ssy + 1)) < 4 ? 4 : ((bhPx >> (ssy + 1)) > (64 >> (ssy + 1)) ? 64 >> (ssy + 1) : bhPx >> (ssy + 1));
+                        int pixCol = (ac * 4) >> ssx, pixRow = (bRow * 4) >> ssy;
+                        int nl = -(ac * 32), nr = toRight + (bw4 - rel - op) * 32;
+                        int nb = toBottom + (bhPx - predHeight) * 8;
+                        int tmp = PredictTranslation(pool, st, tab, mi[am + Av1Mi.RefFrame], plane, ssx, ssy, mi[am + Av1Mi.Mv0],
+                            mi[am + Av1Mi.InterpFilter], cw, pbh2, pixCol, pixRow, x - pixCol, y - pixRow, nl, nr, toTop, nb, false, bd);
+                        int m = tab[Av1Tables.ObmcMask + overlapA - 1 + cy];
+                        pred = Round(m * pred + (64 - m) * tmp, 6);   // aom_blend_a64_vmask
+                    }
+                }
+                ac += step;
+            }
+        }
+        // left
+        int overlapL = ((bwPx < 64 ? bwPx : 64) >> 1) >> ssx;
+        if (bCol > tileColStart && cx < overlapL)
+        {
+            int nbMax = MaxNeighborObmc(T(tab, Av1Tables.MiSizeHighLog2, bs));
+            int endRow = bRow + bh4 < miRows ? bRow + bh4 : miRows;
+            int count = 0;
+            int predWidth = (bwPx >> 1) < 32 ? bwPx >> 1 : 32;
+            for (int lr = bRow; lr < endRow && count < nbMax;)
+            {
+                int lm = MiAt(st, lr, bCol - 1);
+                int step = T(tab, Av1Tables.MiSizeHigh, mi[lm + Av1Mi.BSize] - 1);
+                step = step < 16 ? step : 16;
+                if (step == 1) { lr &= ~1; lm = MiAt(st, lr + 1, bCol - 1); step = 2; }
+                if (mi[lm + Av1Mi.RefFrame] > 0)
+                {
+                    ++count;
+                    int rel = lr - bRow;
+                    int op = bh4 < step ? bh4 : step;
+                    int r0 = (rel * 4) >> ssy, rh = (op * 4) >> ssy;
+                    if (cy >= r0 && cy < r0 + rh)
+                    {
+                        int pbw2 = (bwPx >> (ssx + 1)) < 4 ? 4 : ((bwPx >> (ssx + 1)) > (64 >> (ssx + 1)) ? 64 >> (ssx + 1) : bwPx >> (ssx + 1));
+                        int pixCol = (bCol * 4) >> ssx, pixRow = (lr * 4) >> ssy;
+                        int nr = toRight + (bwPx - predWidth) * 8;
+                        int nt = -(lr * 32), nbot = toBottom + (bh4 - rel - op) * 32;
+                        int tmp = PredictTranslation(pool, st, tab, mi[lm + Av1Mi.RefFrame], plane, ssx, ssy, mi[lm + Av1Mi.Mv0],
+                            mi[lm + Av1Mi.InterpFilter], pbw2, rh, pixCol, pixRow, x - pixCol, y - pixRow, toLeft, nr, nt, nbot, false, bd);
+                        int m = tab[Av1Tables.ObmcMask + overlapL - 1 + cx];
+                        pred = Round(m * pred + (64 - m) * tmp, 6);   // aom_blend_a64_hmask
+                    }
+                }
+                lr += step;
+            }
+        }
+        return pred;
+    }
+
+    /// <summary>max_neighbor_obmc[log2 of the block's 4x4 width / height].</summary>
+    private static int MaxNeighborObmc(int log2) => log2 == 0 ? 0 : (log2 == 1 ? 1 : (log2 == 2 ? 2 : (log2 == 3 ? 3 : 4)));
+
+    /// <summary>The start (mi) of the tile row / column containing <paramref name="v"/>.</summary>
+    private static int TileStart(ArrayView<int> st, int starts, int countAt, int v)
+    {
+        int n = st[countAt], s = st[starts];
+        for (int i = 1; i < n; i++)
+            if (st[starts + i] <= v) s = st[starts + i];
+        return s;
+    }
+
+    /// <summary>
+    /// av1_init_warp_params + allow_warp: the warp model (its index in st) a reference predicts with, or -1 for translation.
+    /// A plane block 8x8 or larger, no integer-MV frame, an unscaled reference: the block's valid local model (WARPED_CAUSAL),
+    /// else the reference's valid global model for a GLOBALMV block with non-translational global motion.
+    /// </summary>
+    private static int WarpModel(ArrayView<int> st, ArrayView<int> mi, int b, int rf, int motionMode, int pbw, int pbh,
+        int bwPx, int bhPx, int bRow, int bCol)
+    {
+        if (pbw < 8 || pbh < 8 || st[Av1FrameMeta.ForceIntegerMv] != 0) return -1;
+        if (st[Av1FrameMeta.RefScaleX + rf] != RefNoScale || st[Av1FrameMeta.RefScaleY + rf] != RefNoScale) return -1;
+        if (motionMode == WarpedCausal)
+        {
+            int w = st[Av1FrameMeta.WarpAt] + (bRow * st[Av1FrameMeta.MiCols] + bCol) * Av1Warp.WarpInts;
+            if (st[w + Av1Warp.Valid] != 0) return w;
+        }
+        int mode = mi[b + Av1Mi.YMode];
+        bool global = (mode == 15 || mode == 23) && st[Av1FrameMeta.GmType + rf] > 1 && (bwPx < bhPx ? bwPx : bhPx) >= 8;
+        int g = Av1FrameMeta.GmWarp + rf * Av1Warp.WarpInts;
+        if (global && st[g + Av1Warp.Valid] != 0) return g;
+        return -1;
+    }
+
+    /// <summary>
+    /// av1_warp_affine (highbd C path) for one sample (x, y) of a plane block at (pCol, pRow): its 8x8 group's projected
+    /// position, 8 rows of the horizontal warp filter at its column, then the vertical filter. The final sample (single)
+    /// or the CONV_BUF value (compound).
+    /// </summary>
+    private static int PredictWarp(ArrayView<int> pool, ArrayView<int> st, ArrayView<int> tab, int w, int rf, int plane,
+        int ssx, int ssy, int pCol, int pRow, int pWidth, int pHeight, int x, int y, bool compound, int bd)
+    {
+        int at = st[Av1FrameMeta.RefPlaneAt + rf * 3 + plane], stride = st[Av1FrameMeta.RefPlaneStride + rf * 3 + plane];
+        int width = st[Av1FrameMeta.RefPlaneW + rf * 3 + plane], height = st[Av1FrameMeta.RefPlaneH + rf * 3 + plane];
+        ConvRounds(bd, compound, out int r0, out int r1);
+        int reduceVert = compound ? r1 : 2 * FilterBits - r0;
+        int alpha = st[w + Av1Warp.Alpha], beta = st[w + Av1Warp.Beta], gamma = st[w + Av1Warp.Gamma], delta = st[w + Av1Warp.Delta];
+        int i = pRow + ((y - pRow) & ~7), j = pCol + ((x - pCol) & ~7);
+        int k = y - i - 4, l = x - j - 4;
+        long srcX = (j + 4) << ssx, srcY = (i + 4) << ssy;
+        long dstX = st[w + 2] * srcX + st[w + 3] * srcY + st[w + 0];
+        long dstY = st[w + 4] * srcX + st[w + 5] * srcY + st[w + 1];
+        long x4 = dstX >> ssx, y4 = dstY >> ssy;
+        int ix4 = (int)(x4 >> 16), sx4 = (int)(x4 & 0xFFFF);
+        int iy4 = (int)(y4 >> 16), sy4 = (int)(y4 & 0xFFFF);
+        sx4 += alpha * (-4) + beta * (-4);
+        sy4 += gamma * (-4) + delta * (-4);
+        sx4 &= ~63;   // WARP_PARAM_REDUCE_BITS
+        sy4 &= ~63;
+        int sy = sy4 + delta * (k + 4) + gamma * (l + 4);
+        int voffs = Round(sy, 10) + 64;   // WARPEDDIFF_PREC_BITS, WARPEDPIXEL_PREC_SHIFTS
+        int sum = 1 << (bd + 2 * FilterBits - r0);
+        for (int m = 0; m < 8; m++)
+        {
+            int kk = k + m - 3;   // the horizontal row of tmp[(k + m + 4)]
+            int iy = iy4 + kk;
+            iy = iy < 0 ? 0 : (iy >= height ? height - 1 : iy);
+            int sx = sx4 + beta * (kk + 4) + alpha * (l + 4);
+            int hoffs = Round(sx, 10) + 64;
+            int hs = 1 << (bd + FilterBits - 1);
+            int ix = ix4 + l - 3;
+            for (int t = 0; t < 8; t++)
+            {
+                int sxp = ix + t;
+                sxp = sxp < 0 ? 0 : (sxp >= width ? width - 1 : sxp);
+                hs += pool[at + iy * stride + sxp] * tab[Av1Tables.WarpedFilter + hoffs * 8 + t];
+            }
+            sum += Round(hs, r0) * tab[Av1Tables.WarpedFilter + voffs * 8 + m];
+        }
+        sum = Round(sum, reduceVert);
+        if (compound) return sum & 0xFFFF;
+        return Clip(sum - (1 << (bd - 1)) - (1 << bd), bd);
+    }
+
     /// <summary>av1_dist_wtd_comp_weight_assign (compound_idx 0): the forward / backward weights.</summary>
     private static void DistWeights(ArrayView<int> st, ArrayView<int> tab, int rf0, int rf1, out int fwd, out int bck)
     {
@@ -259,26 +434,26 @@ internal static class Av1InterPred
         int rf0 = mi[b + Av1Mi.RefFrame], rf1 = mi[b + Av1Mi.RefFrame1];
         bool compound = rf1 > 0;
         int motionMode = mi[b + Av1Mi.MotionMode];
-        if (motionMode == ObmcCausal || rf1 == 0) { SetUnsupported(st); return; }   // OBMC / inter-intra: next
-        bool forceInt = st[Av1FrameMeta.ForceIntegerMv] != 0;
-        if (pbw >= 8 && pbh >= 8 && !forceInt)
-        {
-            // av1_init_warp_params: a local warp, or a global non-translational motion, on an unscaled reference
-            for (int k = 0; k < (compound ? 2 : 1); k++)
-            {
-                int rf = k == 0 ? rf0 : rf1;
-                bool scaled = st[Av1FrameMeta.RefScaleX + rf] != RefNoScale || st[Av1FrameMeta.RefScaleY + rf] != RefNoScale;
-                int mode = mi[b + Av1Mi.YMode];
-                bool global = (mode == 15 || mode == 23) && st[Av1FrameMeta.GmType + rf] > 1 && (bwPx < bhPx ? bwPx : bhPx) >= 8;
-                if (!scaled && (motionMode == WarpedCausal || global)) { SetUnsupported(st); return; }   // warped: next
-            }
-        }
+        // rf1 == INTRA_FRAME (inter-intra): the inter part here, the recon pass blends the intra part in
         int filters = mi[b + Av1Mi.InterpFilter];
-        int p0 = PredictTranslation(pool, st, tab, rf0, plane, ssx, ssy, mi[b + Av1Mi.Mv0], filters, pbw, pbh, preX, preY, dx, dy,
-            toLeft, toRight, toTop, toBottom, compound, bd);
-        if (!compound) { fb[dst] = p0; return; }
-        int p1 = PredictTranslation(pool, st, tab, rf1, plane, ssx, ssy, mi[b + Av1Mi.Mv1], filters, pbw, pbh, preX, preY, dx, dy,
-            toLeft, toRight, toTop, toBottom, true, bd);
+        int warp0 = WarpModel(st, mi, b, rf0, motionMode, pbw, pbh, bwPx, bhPx, bRow, bCol);
+        int p0 = warp0 >= 0
+            ? PredictWarp(pool, st, tab, warp0, rf0, plane, ssx, ssy, preX, preY, pbw, pbh, x, y, compound, bd)
+            : PredictTranslation(pool, st, tab, rf0, plane, ssx, ssy, mi[b + Av1Mi.Mv0], filters, pbw, pbh, preX, preY, dx, dy,
+                toLeft, toRight, toTop, toBottom, compound, bd);
+        if (!compound)
+        {
+            if (motionMode == ObmcCausal)
+                p0 = Obmc(pool, st, mi, tab, plane, ssx, ssy, bs, bRow, bCol, bw4, bh4, x, y, preX, preY,
+                    toLeft, toRight, toTop, toBottom, p0, bd);
+            fb[dst] = p0;
+            return;
+        }
+        int warp1 = WarpModel(st, mi, b, rf1, 0, pbw, pbh, bwPx, bhPx, bRow, bCol);
+        int p1 = warp1 >= 0
+            ? PredictWarp(pool, st, tab, warp1, rf1, plane, ssx, ssy, preX, preY, pbw, pbh, x, y, true, bd)
+            : PredictTranslation(pool, st, tab, rf1, plane, ssx, ssy, mi[b + Av1Mi.Mv1], filters, pbw, pbh, preX, preY, dx, dy,
+                toLeft, toRight, toTop, toBottom, true, bd);
         ConvRounds(bd, true, out int r0, out int r1);
         int offsetBits = bd + 2 * FilterBits - r0;
         int roundOffset = (1 << (offsetBits - r1)) + (1 << (offsetBits - r1 - 1));
@@ -327,8 +502,4 @@ internal static class Av1InterPred
         fb[dst] = Clip(Round(tmp - roundOffset, roundBits), bd);
     }
 
-    private static void SetUnsupported(ArrayView<int> st)
-    {
-        if (st[Av1FrameMeta.Error] == 0) st[Av1FrameMeta.Error] = (int)Av1DecodeError.Unsupported;
-    }
 }

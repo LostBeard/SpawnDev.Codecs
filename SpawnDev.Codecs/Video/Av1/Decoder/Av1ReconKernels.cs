@@ -102,6 +102,9 @@ internal static class Av1ReconKernels
     /// records of that row in decode order (from its cursor), each predicted (av1_predict_intra_block_facade: palette, CfL,
     /// filter intra, directional, DC / smooth / Paeth) and its residual added (highbd_clip_pixel_add).
     /// </summary>
+    /// <summary>Scratch a tile: the intra predictor's, then an inter-intra block's inter prediction (32x32).</summary>
+    public const int ReconScratchInts = Av1IntraPred.ScratchInts + 32 * 32;
+
     public static void ReconSbRowKernel(
         Index1D tile, ArrayView<int> fb, ArrayView<int> st, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr,
         ArrayView<int> tab, ArrayView<int> scratch, int sbRow)
@@ -119,7 +122,7 @@ internal static class Av1ReconKernels
         int ts = st[Av1FrameMeta.TileStateAt] + t * Av1TileState.Stride;
         int k = sbRow == 0 ? st[ts + Av1TileState.TxBase] : st[ts + Av1TileState.ReconCursor];
         int end = st[ts + Av1TileState.TxBase] + st[ts + Av1TileState.TxCount];
-        int sAt = t * Av1IntraPred.ScratchInts;
+        int sAt = t * ReconScratchInts;
         int miRows = st[Av1FrameMeta.MiRows], miCols = st[Av1FrameMeta.MiCols];
         int bd = st[Av1FrameMeta.BitDepth];
         int sbSize = st[Av1FrameMeta.Sb128] != 0 ? 15 : 12;
@@ -167,6 +170,65 @@ internal static class Av1ReconKernels
                 angleDelta = ((ang >> 4) - 3) * 3;
                 fim = -1;
                 pal = mi[here + Av1Mi.PaletteSize] >> 8;
+            }
+            if ((sizeType & Av1TxRec.BlockPred) != 0)
+            {
+                // inter-intra (av1_build_interintra_predictor): the plane's intra prediction (interintra_to_intra_mode,
+                // the block's largest transform size) blended over InterPredKernel's inter prediction
+                int ii = mi[here + Av1Mi.InterIntra];
+                int iiMode = ii & 15;
+                int imode = iiMode == 3 ? 9 : iiMode;   // II_DC, II_V, II_H, II_SMOOTH -> DC, V, H, SMOOTH
+                int pbs = plane == 0 ? bsize : tab[Av1Tables.SsSizeLookup + bsize * 4 + ssx * 2 + ssy];
+                int pw = tab[Av1Tables.BlockSizeWide + pbs], ph = tab[Av1Tables.BlockSizeHigh + pbs];
+                int ptx = tab[Av1Tables.MaxTxsizeRectLookup + pbs];
+                int saveAt = sAt + Av1IntraPred.ScratchInts;
+                for (int r = 0; r < ph; r++)
+                    for (int c = 0; c < pw; c++) scratch[saveAt + r * pw + c] = fb[dst + r * stride + c];
+                int edgeTypeI = 0;
+                if (plane == 0)
+                {
+                    if (upAv && IsSmooth(mi[MiAt(st, bMiRow - 1, bMiCol) + Av1Mi.YMode])) edgeTypeI = 1;
+                    if (leftAv && IsSmooth(mi[MiAt(st, bMiRow, bMiCol - 1) + Av1Mi.YMode])) edgeTypeI = 1;
+                }
+                else
+                {
+                    int baseRow = bMiRow - (bMiRow & ssyC), baseCol = bMiCol - (bMiCol & ssxC);
+                    if (chromaUp && IsSmooth(mi[MiAt(st, baseRow - 1, baseCol + ssxC) + Av1Mi.UvMode])) edgeTypeI = 1;
+                    if (chromaLeft && IsSmooth(mi[MiAt(st, baseRow + ssyC, baseCol - 1) + Av1Mi.UvMode])) edgeTypeI = 1;
+                }
+                Av1IntraPred.Predict(fb, dst, stride, tab, scratch, sAt, ptx, imode, 0, -1, plane, ssx, ssy, bd,
+                    wpx, hpx, 0, 0, mbRight, mbBottom, ssy != 0 ? chromaUp : upAv, ssx != 0 ? chromaLeft : leftAv, bMiRow, bMiCol, bsize,
+                    mi[here + Av1Mi.Partition], sbSize, colEnd, rowEnd, edgeFilter, edgeTypeI);
+                bool useWedge = ((ii >> 4) & 1) != 0;
+                int mAt, mStride;
+                bool subw = false, subh = false;
+                if (useWedge)
+                {
+                    // the wedge mask of the luma block (sign 0), subsampled for chroma (2 * mi width == plane width)
+                    mAt = Av1Tables.WedgeMaskBuf + tab[Av1Tables.WedgeMaskOffset + (bsize * 2) * 16 + (ii >> 5)];
+                    mStride = tab[Av1Tables.BlockSizeWide + bsize];
+                    subw = 2 * tab[Av1Tables.MiSizeWide + bsize] == pw;
+                    subh = 2 * tab[Av1Tables.MiSizeHigh + bsize] == ph;
+                }
+                else
+                {
+                    mAt = Av1Tables.SmoothInterintraMask + (iiMode * 22 + pbs) * 1024;   // [mode][plane bsize][MAX_WEDGE_SQUARE]
+                    mStride = pw;
+                }
+                for (int r = 0; r < ph; r++)
+                    for (int c = 0; c < pw; c++)
+                    {
+                        int m;
+                        if (subw && subh)
+                            m = (tab[mAt + 2 * r * mStride + 2 * c] + tab[mAt + 2 * r * mStride + 2 * c + 1]
+                                 + tab[mAt + (2 * r + 1) * mStride + 2 * c] + tab[mAt + (2 * r + 1) * mStride + 2 * c + 1] + 2) >> 2;
+                        else if (subw) m = (tab[mAt + r * mStride + 2 * c] + tab[mAt + r * mStride + 2 * c + 1] + 1) >> 1;
+                        else if (subh) m = (tab[mAt + 2 * r * mStride + c] + tab[mAt + (2 * r + 1) * mStride + c] + 1) >> 1;
+                        else m = tab[mAt + r * mStride + c];
+                        // aom_blend_a64_mask(dst, intra, inter): ROUND_POWER_OF_TWO(m * intra + (64 - m) * inter, 6)
+                        fb[dst + r * stride + c] = (m * fb[dst + r * stride + c] + (64 - m) * scratch[saveAt + r * pw + c] + 32) >> 6;
+                    }
+                continue;
             }
             if (mi[here + Av1Mi.RefFrame] > 0)
             {

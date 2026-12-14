@@ -226,6 +226,8 @@ int main(int argc, char **argv) {
   }
   /* warped motion: av1_warped_filter[WARPEDPIXEL_PREC_SHIFTS * 3 + 1][8] */
   I16(WarpedFilter, av1_warped_filter, (WARPEDPIXEL_PREC_SHIFTS * 3 + 1) * 8);
+  /* warped motion: div_lut[DIV_LUT_NUM + 1] (warped_motion.c resolve_divisor_*) */
+  U16(DivLut, div_lut, DIV_LUT_NUM + 1);
 
   /* argv[1]: the packed tables as little-endian int32 (gen: gzip -> Av1Tables.bin.gz, embedded). stdout: the offsets class. */
   if (argc > 1) {

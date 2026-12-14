@@ -92,6 +92,7 @@ internal static class Av1Tables
     public const int SmoothInterintraMask = 421755;
     public const int ObmcMask = 511867;
     public const int WarpedFilter = 511994;
+    public const int DivLut = 513538;
     /// <summary>Entries of the packed data.</summary>
-    public const int Total = 513538;
+    public const int Total = 513795;
 }

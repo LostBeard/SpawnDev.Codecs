@@ -107,6 +107,15 @@ Speed follows correctness: per-tile entropy threads, wavefront recon, then the s
   (av1hdr_dump AV1_SYM_TRACE via stage_hooks.patch's od_ec_trace_fp, against Av1SymbolGpu.Trace = true, a compile-time
   switch; compare with _runs-style script: first differing CDF read, named by its context offset): interp filter context
   offsets swapped, MV scan use_step_16 threshold, tx size context with inter neighbours.
+- Progress 12-14 (night): 4d in progress (3ac93a45 + uncommitted). Av1InterPred.InterPredKernel, one thread per sample of
+  every inter block (luma pass, then chroma): libaom convolve paths (copy / x / y / 2-D, single + compound CONV_BUF),
+  scaled references, 4-tap filters, sub-8x8 chroma, compound average / distance / wedge / DIFFWTD, OBMC (neighbour
+  predictions blended per sample in libaom's above-then-left order), warped motion (local model solved in the parse:
+  Av1Warp.FindProjection; global model shear on the host; per-sample av1_warp_affine). Inter-intra: BlockPred records
+  replayed by the recon pass (intra predictor in place, blended over the saved inter prediction). References: a pool of
+  frames after all loop filters (one device copy per frame), slots point at entries. Test Av1Recon_AllFrames_MatchLibaom-
+  Reconstruction (stage hashes + output MD5, AV1_REC_DUMP_DIR / av1hdr_dump AV1_REC_DUMP pixel dumps). Remaining: intrabc,
+  show-existing outputs, the first mismatch (b10-24-monochrome frame 3: a skipped zero-MV LAST copy reads ~f1 - 1).
 - 4e Filters on inter frames (deblock skip / var-tx / ref + mode deltas; CDEF / LR as is), then every output MD5 of every
   8-bit and 10-bit vector, then the public Av1DecoderGpu API (phase 6).
 
