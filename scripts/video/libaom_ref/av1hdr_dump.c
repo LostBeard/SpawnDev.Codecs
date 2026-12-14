@@ -186,6 +186,53 @@ static void on_frame(void *decoder, void *ctx) {
       }
     pos += snprintf(line + pos, sizeof(line) - pos, "mi=%08x ", h);
     if (getenv("AV1_MI_DUMP")) fprintf(stderr, "end mi=%08x\n", h);
+  } else {
+    /* inter frames: mii= over every 4x4 cell of the fields libaom sets for the block's kind (the rest is stale):
+     * all blocks bsize, mode, skip_txfm, skip_mode, segment_id, ref_frame[0..1]; intra blocks (ref_frame[0] == INTRA)
+     * uv_mode, angle deltas (uv only for directional uv), cfl (uv CFL only), palette sizes, filter intra; inter blocks
+     * mv[0..1] (as_int; mv[1] only compound), interp filters (as_int), motion_mode, inter-intra (ref_frame[1] == INTRA:
+     * interintra_mode, use_wedge, wedge index if used), compound (ref_frame[1] > INTRA: type, wedge index + sign for
+     * WEDGE, mask_type for DIFFWTD, compound_idx, comp_group_idx). Same as the C# Av1InterMiHash. */
+    unsigned int h = 2166136261u;
+    const CommonModeInfoParams *mp = &cm->mi_params;
+    for (int r = 0; r < mp->mi_rows; r++)
+      for (int c = 0; c < mp->mi_cols; c++) {
+        const MB_MODE_INFO *m = mp->mi_grid_base[r * mp->mi_stride + c];
+        int v[24];
+        int n = 0;
+        v[n++] = m->bsize; v[n++] = m->mode; v[n++] = m->skip_txfm; v[n++] = m->skip_mode; v[n++] = m->segment_id;
+        v[n++] = m->ref_frame[0]; v[n++] = m->ref_frame[1];
+        if (m->ref_frame[0] <= INTRA_FRAME) {
+          v[n++] = m->uv_mode; v[n++] = m->angle_delta[0];
+          v[n++] = (m->uv_mode >= UV_V_PRED && m->uv_mode <= UV_D67_PRED) ? m->angle_delta[1] : 0;
+          v[n++] = m->uv_mode == UV_CFL_PRED ? (m->cfl_alpha_idx | (m->cfl_alpha_signs << 8)) : 0;
+          v[n++] = m->palette_mode_info.palette_size[0]; v[n++] = m->palette_mode_info.palette_size[1];
+          v[n++] = m->filter_intra_mode_info.use_filter_intra;
+          v[n++] = m->filter_intra_mode_info.use_filter_intra ? m->filter_intra_mode_info.filter_intra_mode : 0;
+        } else {
+          v[n++] = (int)m->mv[0].as_int;
+          v[n++] = m->ref_frame[1] > INTRA_FRAME ? (int)m->mv[1].as_int : 0;
+          v[n++] = (int)m->interp_filters.as_int; v[n++] = m->motion_mode;
+          if (m->ref_frame[1] == INTRA_FRAME) {
+            v[n++] = m->interintra_mode; v[n++] = m->use_wedge_interintra;
+            v[n++] = m->use_wedge_interintra ? m->interintra_wedge_index : 0;
+          } else if (m->ref_frame[1] > INTRA_FRAME) {
+            v[n++] = m->interinter_comp.type;
+            v[n++] = m->interinter_comp.type == COMPOUND_WEDGE ? m->interinter_comp.wedge_index : 0;
+            v[n++] = m->interinter_comp.type == COMPOUND_WEDGE ? m->interinter_comp.wedge_sign : 0;
+            v[n++] = m->interinter_comp.type == COMPOUND_DIFFWTD ? m->interinter_comp.mask_type : 0;
+            v[n++] = m->compound_idx; v[n++] = m->comp_group_idx;
+          }
+        }
+        for (int i = 0; i < n; i++) { h ^= (unsigned int)v[i]; h *= 16777619u; }
+        if (getenv("AV1_MI_DUMP")) {
+          fprintf(stderr, "%d %d", r, c);
+          for (int i = 0; i < n; i++) fprintf(stderr, " %d", v[i]);
+          fprintf(stderr, "\n");
+        }
+      }
+    pos += snprintf(line + pos, sizeof(line) - pos, "mii=%08x ", h);
+    if (getenv("AV1_MI_DUMP")) fprintf(stderr, "end mii=%08x\n", h);
   }
   static const char *const stage_name[6] = { "rec", "lf", "cdef", "sr", "lr", "out" };
   for (int i = 0; i < 6; i++)

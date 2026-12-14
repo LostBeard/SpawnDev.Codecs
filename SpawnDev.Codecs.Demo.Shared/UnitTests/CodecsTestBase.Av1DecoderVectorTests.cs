@@ -223,7 +223,7 @@ public abstract partial class CodecsTestBase
                 if (tab < 0) continue;
                 string file = l[..tab];
                 if (!want.TryGetValue(file, out var list)) want[file] = list = new List<string>();
-                list.Add(System.Text.RegularExpressions.Regex.Replace(l[(tab + 1)..], @" ?(mi|rec|lf|cdef|sr|lr|out)=[0-9a-f]{8}", ""));   // mode-info / pixel-stage hashes: the parse and reconstruction tests
+                list.Add(System.Text.RegularExpressions.Regex.Replace(l[(tab + 1)..], @" ?(mi|mii|rec|lf|cdef|sr|lr|out)=[0-9a-f]{8}", ""));   // mode-info / pixel-stage hashes: the parse and reconstruction tests
             }
         }
         var failures = new List<string>();
