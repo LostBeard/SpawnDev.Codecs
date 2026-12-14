@@ -287,6 +287,14 @@ namespace PlaywrightMultiTest
                             }
                             LogStatus("PMT_CLEAR_GPU_CACHE=1: the profile's GPU shader caches were cleared (every shader compiles cold)");
                         }
+                        if (BrowserStackRemote.Enabled)
+                        {
+                            // PMT_REMOTE=browserstack: a BrowserStack browser (Apple Metal etc.) through the Local tunnel
+                            (testableProject.Browser, testableProject.BrowserContext) =
+                                await BrowserStackRemote.ConnectAsync(testableProject.Playwright, LogStatus).ConfigureAwait(false);
+                        }
+                        else
+                        {
                         LogStatus($"Launching Chrome (persistent profile: {userDataDir})...");
                         testableProject.BrowserContext = await testableProject.Playwright.Chromium.LaunchPersistentContextAsync(
                             userDataDir,
@@ -308,9 +316,14 @@ namespace PlaywrightMultiTest
                                 Args = BuildChromiumArgs()
                             }).ConfigureAwait(false);
                         testableProject.Browser = testableProject.BrowserContext.Browser;
+                        }
                         // Grant all available permissions to avoid prompts
-                        await testableProject.BrowserContext.GrantPermissionsAsync(
-                            new[] { "clipboard-read", "clipboard-write" }).ConfigureAwait(false);
+                        try
+                        {
+                            await testableProject.BrowserContext.GrantPermissionsAsync(
+                                new[] { "clipboard-read", "clipboard-write" }).ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (BrowserStackRemote.Enabled) { LogStatus($"BrowserStack: clipboard permissions not granted ({ex.Message})"); }
 
                         // PMT_INIT_SCRIPT: a JS file every page of this context runs before its own scripts (recycled pages
                         // too), e.g. a WebGPU call recorder for a driver-bug reproduction.
@@ -591,6 +604,7 @@ namespace PlaywrightMultiTest
                     try { if (blazorProj.Page != null) await blazorProj.Page.CloseAsync().ConfigureAwait(false); } catch { }
                     try { if (blazorProj.BrowserContext != null) await blazorProj.BrowserContext.CloseAsync().ConfigureAwait(false); } catch { }
                     try { if (blazorProj.Browser != null) await blazorProj.Browser.CloseAsync().ConfigureAwait(false); } catch { }
+                    BrowserStackRemote.Stop();
                     try { blazorProj.Playwright?.Dispose(); } catch { }
                     try { if (blazorProj.Server != null) await blazorProj.Server.Stop().ConfigureAwait(false); } catch { }
                 }
