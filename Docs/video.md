@@ -1,8 +1,8 @@
 # Video codecs
 
 Namespaces `SpawnDev.Codecs.Video.Vp8`, `.Vp9`, `.Av1`. Patent-clean through the AOMedia patent pledge. Inter frames
-exist in two places only: the VP9 encoder (`Vp9EncoderGpu`) and the VP9 decoder (`Vp9DecoderGpu`). The VP8 and AV1
-classes handle key frames (intra frames) only. Planes are 8-bit YUV 4:2:0, tightly packed unless a stride argument says
+are decoded by `Vp8DecoderGpu` and `Vp9DecoderGpu` and encoded by `Vp9EncoderGpu`; the other VP8 and AV1 classes handle
+key frames (intra frames) only. Planes are 8-bit YUV 4:2:0, tightly packed unless a stride argument says
 otherwise.
 
 ## VP8
@@ -10,6 +10,7 @@ otherwise.
 | Class | What it does |
 |-------|--------------|
 | `Vp8KeyframeEncoderGpu` | Keyframes: prediction, forward DCT / WHT, quantization, reconstruction, bool-coded tokens and the frame header, all as kernels. One token partition. Any width and height (odd sizes pad on the device). |
+| `Vp8DecoderGpu` | The VP8 stream decoder: key and inter frames, every libvpx feature (last / golden / alt-ref references with sign bias, golden / alt-ref refresh and copy, hidden frames, NEAREST / NEAR / ZERO / NEW / SPLIT motion vectors, six-tap, bilinear and full-pixel prediction for versions 0-3, inherited probabilities, persistent segment maps, loop-filter deltas). Every output frame of libvpx's 62 VP8 conformance vectors has libvpx's MD5. `DecodePacketAsync` (managed, `ArrayView1D` into a caller view, browser `TypedArray`) returns the picture as tight I420 or null for a hidden frame; `DecodeFileAsync` reads IVF or WebM (with a WebM alpha stream). |
 | `Vp8FullKeyframeDecoderGpu` | Decodes the whole keyframe syntax libvpx / libwebp write: segmentation, per-segment quantizers and filter levels, all intra modes including B_PRED, multiple token partitions, the normal and simple loop filters. Identical planes to ffmpeg on 182 real files. Hostile input (truncated or corrupt partitions) throws `Vp8DecodeException` with the reason. |
 | `Vp8KeyframeDecoderGpu` | The decoder matched to this library's own encoder (needs `baseQIndex`); use `Vp8FullKeyframeDecoderGpu` for files from elsewhere. |
 

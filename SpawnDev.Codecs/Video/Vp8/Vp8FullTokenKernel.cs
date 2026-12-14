@@ -1,15 +1,15 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Full-syntax VP8 keyframe decoder, kernel 3: DCT token decoding (RFC 6386 section 13, libvpx detokenize.c), ONE
+// Full-syntax VP8 decoder, kernel 3: DCT token decoding (RFC 6386 section 13, libvpx detokenize.c), ONE
 // macroblock row per launch on ONE GPU thread. Macroblock row N is coded in token partition (N mod number of
 // partitions); each partition's bool decoder lives in the state buffer between launches. The entropy contexts (does the
 // block above / to the left have coefficients) are shared by all partitions, which is why the rows run in order.
 //
-// Per macroblock: Y2 first (block type 1) when the macroblock is not B_PRED, then 16 luma blocks (type 0 starting at
+// Per macroblock: Y2 first (block type 1) when the macroblock is not B_PRED or SPLITMV, then 16 luma blocks (type 0 starting at
 // position 1 when there is a Y2 block, else type 3 from position 0), then 4 U and 4 V blocks (type 2). Coefficients are
 // stored RAW (not dequantized) in zig-zag-undone raster order at coeffs[mb * 400 + block * 16 + position]. A macroblock
 // with mb_skip_coeff has no tokens: its contexts are cleared (the Y2 context only when the macroblock has a Y2 block,
-// because a skipped B_PRED macroblock leaves the Y2 context of its neighbours alone).
+// because a skipped B_PRED or SPLITMV macroblock leaves the Y2 context of its neighbours alone).
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -53,7 +53,7 @@ internal static class Vp8FullTokenKernel
             long cBase = mb * CoeffsPerMb;
             int yMode = recs[rec + Vp8MbRecord.YMode];
             int skip = recs[rec + Vp8MbRecord.Skip];
-            bool hasY2 = yMode != 4;
+            bool hasY2 = (yMode != Vp8MbRecord.BPred) & (yMode != Vp8MbRecord.SplitMv);
 
             if (skip != 0)
             {

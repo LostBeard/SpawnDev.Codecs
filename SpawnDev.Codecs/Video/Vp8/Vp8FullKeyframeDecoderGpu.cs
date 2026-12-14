@@ -6,16 +6,10 @@
 // table, per-frame coefficient probability updates, quantizer deltas, and the in-loop deblocking filter (normal and
 // simple, sharpness, mode/ref deltas). The v1 decoder (Vp8KeyframeDecoderGpu) only decodes what OUR encoder emits.
 //
-// Pipeline (host = pure coordinator: allocate, upload the frame, dispatch, read back the meta block):
-//   1. header kernel   one thread: frame header -> meta block, coefficient probabilities, dequantizers, partition table
-//   2. mode kernel     one thread per launch, one macroblock row per launch: segment / skip / modes -> macroblock records
-//   3. token kernel    one thread per launch, one macroblock row per launch: DCT tokens -> raw coefficients
-//   4. recon kernel    one thread per macroblock, one launch per wavefront diagonal d = col + 2 * row (see the kernel)
-//   5. loop filter     one thread per macroblock, one launch per wavefront diagonal (see the kernel)
-//   6. crop            the macroblock grid is cropped to the signalled size on the accelerator
-// Entropy decoding is sequential by nature (a single GPU thread, chunked per macroblock row so no launch runs long);
-// the pixel stages are parallel across the wavefront. Truncated or corrupt input throws Vp8DecodeException with the
-// specific reason: the bool decoders detect reads past the end of their partition on the accelerator.
+// The pipeline (header, modes, tokens, intra wavefront, loop filter, crop) is Vp8FullKernels', shared with the stream
+// decoder Vp8DecoderGpu; a key frame resets everything a stream inherits, so each call decodes independently. Truncated or
+// corrupt input throws Vp8DecodeException with the specific reason: the bool decoders detect reads past the end of their
+// partition on the accelerator.
 //
 // API: three overloads funnelling into the ArrayView1D one (see Vp8KeyframeDecoderGpu): ArrayView1D (frame already on the
 // accelerator, planes written into caller views), managed (ReadOnlyMemory in, byte[] planes out), browser TypedArray
@@ -34,26 +28,8 @@ namespace SpawnDev.Codecs.Video.Vp8;
 public sealed class Vp8FullKeyframeDecoderGpu : IDisposable
 {
     private readonly Accelerator _accelerator;
-
-    // Loaded lazily (EnsureKernelsAsync, awaited by the decode): the constructor compiles nothing.
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-        ArrayView<int>, ArrayView<int>> _header = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<byte>, int> _modes = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>,
-        ArrayView<byte>, ArrayView<byte>, int, int, int> _tokens = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>,
-        int, int> _recon = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
-        int, int> _loopFilter = null!;
-    private Task? _kernelsLoad;
-    private readonly Vp8StridedPlanePackKernel _crop;
-
-    // Constants uploaded once per accelerator.
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _dcQ;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _acQ;
-    private readonly MemoryBuffer1D<byte, Stride1D.Dense> _defaultProbs;
-    private readonly MemoryBuffer1D<byte, Stride1D.Dense> _updateProbs;
-    private readonly MemoryBuffer1D<byte, Stride1D.Dense> _tables;
+    private readonly Vp8FullKernels _kernels;
+    private readonly Vp8FullStreamState _state;
 
     // Grow-only staging for the encoded bytes of the managed and TypedArray overloads.
     private readonly StageBuffer<byte> _stageIn;
@@ -63,46 +39,16 @@ public sealed class Vp8FullKeyframeDecoderGpu : IDisposable
     {
         ArgumentNullException.ThrowIfNull(accelerator);
         _accelerator = accelerator;
-        _crop = new Vp8StridedPlanePackKernel(accelerator);
+        _kernels = new Vp8FullKernels(accelerator);
+        _state = new Vp8FullStreamState(accelerator);
         _stageIn = new StageBuffer<byte>(accelerator);
-
-        _dcQ = accelerator.Allocate1D<int>(128);
-        _acQ = accelerator.Allocate1D<int>(128);
-        _defaultProbs = accelerator.Allocate1D<byte>(4 * 264);
-        _updateProbs = accelerator.Allocate1D<byte>(4 * 264);
-        _tables = accelerator.Allocate1D<byte>(Vp8FullTables.Total);
-        _dcQ.View.CopyFromCPU(Vp8FrameSetupKernel.BuildDcQLookup());
-        _acQ.View.CopyFromCPU(Vp8FrameSetupKernel.BuildAcQLookup());
-        _defaultProbs.View.CopyFromCPU(Vp8FrameSetupKernel.BuildDefaultCoefProbs());
-        _updateProbs.View.CopyFromCPU(Vp8FrameSetupKernel.BuildUpdateCoefProbs());
-        _tables.View.CopyFromCPU(Vp8FullTables.Build());
     }
 
     /// <summary>
     /// Load every kernel the decode uses, once (awaited loads: each compile yields to the browser's event loop first).
     /// The decode calls it itself; call it early to keep the first decode from waiting for the compiles.
     /// </summary>
-    public Task EnsureKernelsAsync()
-    {
-        if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = KernelLoadBatch.RunAsync(_accelerator, LoadKernelsAsync);
-        return _kernelsLoad;
-    }
-
-    private async Task LoadKernelsAsync()
-    {
-        var a = _accelerator;
-        _header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(Vp8FullHeaderKernel.HeaderKernel);
-        _modes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<byte>, int>(Vp8FullModeKernel.ModeKernel);
-        _tokens = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<byte>, int, int, int>(Vp8FullTokenKernel.TokenKernel);
-        _recon = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<short>, ArrayView<int>, int, int>(Vp8FullReconKernel.ReconKernel);
-        _loopFilter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<int>, int, int>(Vp8FullLoopFilterKernel.LoopFilterKernel);
-        await _crop.EnsureKernelsAsync();
-    }
+    public Task EnsureKernelsAsync() => _kernels.EnsureKernelsAsync();
 
     /// <summary>Luma plane size in bytes for a <paramref name="width"/> x <paramref name="height"/> picture.</summary>
     public static long GetLumaPlaneSize(int width, int height) => (long)width * height;
@@ -172,7 +118,6 @@ public sealed class Vp8FullKeyframeDecoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> uOut,
         ArrayView1D<byte, Stride1D.Dense> vOut)
     {
-        await EnsureKernelsAsync();
         int width = tag.Width!.Value;
         int height = tag.Height!.Value;
         int mbCols = (width + 15) / 16;
@@ -180,34 +125,12 @@ public sealed class Vp8FullKeyframeDecoderGpu : IDisposable
         int workWidth = mbCols * 16, workHeight = mbRows * 16;
         int uvWorkWidth = mbCols * 8, uvWorkHeight = mbRows * 8;
         int uvWidth = (width + 1) / 2, uvHeight = (height + 1) / 2;
-        long mbCount = (long)mbCols * mbRows;
 
         long yBytes = GetLumaPlaneSize(width, height);
         long uvBytes = GetChromaPlaneSize(width, height);
         if (yOut.Length < yBytes) throw new ArgumentException($"yOut must hold {yBytes} bytes.", nameof(yOut));
         if (uOut.Length < uvBytes) throw new ArgumentException($"uOut must hold {uvBytes} bytes.", nameof(uOut));
         if (vOut.Length < uvBytes) throw new ArgumentException($"vOut must hold {uvBytes} bytes.", nameof(vOut));
-
-        // Host-known metadata: the tiny blob the header kernel starts from.
-        var hostMeta = new int[Vp8FullMeta.Size];
-        hostMeta[Vp8FullMeta.Width] = width;
-        hostMeta[Vp8FullMeta.Height] = height;
-        hostMeta[Vp8FullMeta.MbCols] = mbCols;
-        hostMeta[Vp8FullMeta.MbRows] = mbRows;
-        hostMeta[Vp8FullMeta.FrameLength] = encodedLength;
-        hostMeta[Vp8FullMeta.FirstPartLen] = tag.FirstPartitionSize;
-
-        using var dMeta = _accelerator.Allocate1D<int>(Vp8FullMeta.Size);
-        using var dBd = _accelerator.Allocate1D<int>(Vp8FullMeta.BdCount * Vp8FullMeta.BdStateInts);
-        using var dProbs = _accelerator.Allocate1D<byte>(4 * 264);
-        using var dRecs = _accelerator.Allocate1D<byte>(mbCount * Vp8MbRecord.Size);
-        using var dCoeffs = _accelerator.Allocate1D<short>(mbCount * Vp8FullTokenKernel.CoeffsPerMb);
-        using var dAbove = _accelerator.Allocate1D<byte>((long)mbCols * 9 + 9);   // above context + the left context of the token kernel
-        dMeta.View.CopyFromCPU(hostMeta);
-        dBd.View.MemSetToZero();
-        dRecs.View.MemSetToZero();
-        dCoeffs.View.MemSetToZero();
-        dAbove.View.MemSetToZero();
 
         // A picture that is already macroblock-aligned decodes straight into the caller's planes; otherwise the grid is
         // decoded into working planes and cropped on the accelerator.
@@ -229,54 +152,20 @@ public sealed class Vp8FullKeyframeDecoderGpu : IDisposable
                 wV = _accelerator.Allocate1D<byte>((long)uvWorkWidth * uvWorkHeight);
                 yT = wY.View; uT = wU.View; vT = wV.View;
             }
-            yT.MemSetToZero();
-            uT.MemSetToZero();
-            vT.MemSetToZero();
 
-            ArrayView<byte> enc = encoded;
-            _header(1, enc, dMeta.View, dBd.View, dProbs.View, _defaultProbs.View, _updateProbs.View, _dcQ.View, _acQ.View);
-            // Every launch is bounded; the pacer keeps the GPU work in flight short (see LaunchPacer).
-            var pacer = new LaunchPacer(_accelerator);
-            for (int row = 0; row < mbRows; row++)
-            {
-                _modes(1, enc, dMeta.View, dBd.View, dRecs.View, _tables.View, row);
-                await pacer.LaunchedAsync();
-            }
-            for (int row = 0; row < mbRows; row++)
-                for (int col = 0; col < mbCols; col += Vp8FullTokenKernel.MbsPerLaunch)
-                {
-                    _tokens(1, enc, dMeta.View, dBd.View, dRecs.View, dProbs.View, dCoeffs.View, dAbove.View, _tables.View, row, col, col + Vp8FullTokenKernel.MbsPerLaunch);
-                    await pacer.LaunchedAsync();
-                }
-
-            int diagonals = mbCols + Vp8FullMeta.WaveRowWeight * (mbRows - 1);
-            for (int d = 0; d < diagonals; d++)
-            {
-                WaveRange(d, mbCols, mbRows, out int rowLo, out int count);
-                if (count <= 0) continue;                // a single-column picture has no macroblock on odd diagonals
-                _recon(count, yT, uT, vT, dRecs.View, dCoeffs.View, dMeta.View, d, rowLo);
-                await pacer.LaunchedAsync();
-            }
-            for (int d = 0; d < diagonals; d++)
-            {
-                WaveRange(d, mbCols, mbRows, out int rowLo, out int count);
-                if (count <= 0) continue;                // a single-column picture has no macroblock on odd diagonals
-                _loopFilter(count, yT, uT, vT, dRecs.View, dMeta.View, d, rowLo);
-                await pacer.LaunchedAsync();
-            }
+            var job = new Vp8FullFrameJob(encoded, encodedLength, KeyFrame: true, (int)tag.Version, tag.FirstPartitionSize, width, height);
+            int[] meta = await _kernels.DecodeFrameAsync(_state, job, yT, uT, vT);
+            if (meta[Vp8FullMeta.Error] != 0) throw Vp8DecodeException.From((Vp8DecodeError)meta[Vp8FullMeta.Error]);
 
             if (!aligned)
             {
-                _crop.Run(wY!.View, 0, workWidth, yOut, 0, width, height);
-                _crop.Run(wU!.View, 0, uvWorkWidth, uOut, 0, uvWidth, uvHeight);
-                _crop.Run(wV!.View, 0, uvWorkWidth, vOut, 0, uvWidth, uvHeight);
+                _kernels.Crop.Run(wY!.View, 0, workWidth, yOut, 0, width, height);
+                _kernels.Crop.Run(wU!.View, 0, uvWorkWidth, uOut, 0, uvWidth, uvHeight);
+                _kernels.Crop.Run(wV!.View, 0, uvWorkWidth, vOut, 0, uvWidth, uvHeight);
+                // Drain before the scoped buffers dispose: on the browser backends a dispatch that still references a freed
+                // buffer reads freed memory.
+                await _accelerator.SynchronizeAsync();
             }
-
-            // Drain before the scoped buffers dispose: on the browser backends a dispatch that still references a freed
-            // buffer reads freed memory.
-            await _accelerator.SynchronizeAsync();
-            int[] meta = await dMeta.View.SubView(0, 1).CopyToHostAsync();
-            if (meta[Vp8FullMeta.Error] != 0) throw Vp8DecodeException.From((Vp8DecodeError)meta[Vp8FullMeta.Error]);
         }
         finally
         {
@@ -370,15 +259,11 @@ public sealed class Vp8FullKeyframeDecoderGpu : IDisposable
         return new Vp8KeyframeDecoderGpu.DecodedFrameJS(y, u, v, width, height);
     }
 
-    /// <summary>Release the staging buffer and constant tables.</summary>
+    /// <summary>Release the staging buffer, the state buffers and the constant tables.</summary>
     public void Dispose()
     {
-        _crop.Dispose();
-        _dcQ.Dispose();
-        _acQ.Dispose();
-        _defaultProbs.Dispose();
-        _updateProbs.Dispose();
-        _tables.Dispose();
+        _kernels.Dispose();
+        _state.Dispose();
         _stageIn.Dispose();
     }
 }

@@ -42,8 +42,8 @@ and reads back the finished file or picture. The same library and the same kerne
   JPEG encode matches libjpeg-turbo file for file; WebP and JPEG decode match libwebp and libjpeg-turbo pixel for pixel.
 - **Video:** VP8, VP9 and AV1 encoders and decoders. The VP9 encoder writes inter frames (motion search, parallel entropy
   coding, tiles) and the VP9 decoder is a full profile-0 decoder that matches libvpx bit for bit on its 303 conformance
-  vectors; the VP8 and AV1 coders are keyframe-only. A full-syntax VP8 keyframe decoder matches ffmpeg pixel for pixel
-  on 182 real files. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
+  vectors; the VP8 decoder (`Vp8DecoderGpu`, key and inter frames) matches libvpx bit for bit on its 62 VP8 conformance
+  vectors; the VP8 encoder and the AV1 coders are keyframe-only. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
   `WebMVideoLoaderGpu` loads a VP9 WebM back as RGB frames.
 - **Audio:** an Opus decoder (SILK, CELT, hybrid, loss concealment) and a CELT-only Opus encoder that are byte-identical
   with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
@@ -181,7 +181,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **BMP** | `BmpEncoderGpu` | `BmpDecoderGpu` |
 | **PSD** (layered, write) | `PsdEncoderGpu`: PSD version 1, RGB 8-bit, RLE; layers (position, opacity, 26 blend modes, visibility, Unicode names), merged image with or without alpha | n/a |
 | **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, GIF and BMP on the device and dispatches |
-| **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames) | `Vp8FullKeyframeDecoderGpu` (full keyframe syntax, loop filter, segments, B_PRED) |
+| **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames) | `Vp8DecoderGpu` (key and inter frames, bit-exact with libvpx on its 62 conformance vectors); `Vp8FullKeyframeDecoderGpu` (one key frame) |
 | **VP9** | `Vp9EncoderGpu` (key frames, then inter frames with motion search; parallel entropy coding; fixed quantizer) and `Vp9KeyframeEncoderGpu` (keyframes, batches) | `Vp9DecoderGpu` (profile 0, every libvpx profile-0 feature, WebM alpha); `Vp9KeyframeDecoderGpu` is obsolete |
 | **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device) | `Av1KeyframeDecoderGpu` (single tile) |
 | **Vorbis** | `VorbisAudioEncoderGpu` (first version: mono, fixed block size) | `VorbisAudioDecoderGpu` (any channel count, block switching, libvorbis parity) |
@@ -193,8 +193,8 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP9 or AV1 video and Opus audio) | `WebMVideoLoaderGpu` (VP9 WebM to RGB frames, frame rate and Opus audio) |
 | **Containers** | Ogg (`OggOpusWriter`), IVF, `WebMWriter` (WebM and MKV), `Mp4Writer` (AV1 or VP9 video, Opus audio) | Ogg, IVF, Matroska / WebM, an MP4 box reader |
 
-RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 and AV1 coders are keyframe-only;
-the VP9 encoder and decoder do inter frames. Limits that remain (for example `Av1KeyframeDecoderGpu` at 64-pixel
+RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 encoder and the AV1 coders are
+keyframe-only; the VP9 encoder and the VP8 and VP9 decoders do inter frames. Limits that remain (for example `Av1KeyframeDecoderGpu` at 64-pixel
 multiples) are listed per codec in [Docs/video.md](Docs/video.md) and [Docs/status.md](Docs/status.md).
 
 ## Backends
@@ -241,6 +241,7 @@ Correctness is checked against the reference implementations, never against this
 | WebP lossless encode with `Method` (and ALPH with `Method` / `AlphaQuality`) | libwebp 1.6.0 (cwebp) | byte-identical files (1,039) and ALPH payloads (1,016) |
 | WebP lossless encode (default coder), PNG, GIF, BMP encode | libwebp / Pillow and our decoders | exact round trip; Pillow decodes our files to the same pixels |
 | JPEG encode / decode | libjpeg-turbo (through Pillow) | byte-identical files / identical pixels |
+| VP8 decode (key + inter frames) | libvpx | every output frame's MD5 on its 62 VP8 conformance vectors |
 | VP8 keyframe decode | ffmpeg | identical planes on 182 files |
 | VP9 decode | libvpx v1.17.0 (built from source) | bit-exact on every frame of 303 conformance vectors and 6 ComfyUI files |
 | Vorbis decode | libvorbis (through libsndfile) | within 1e-4 per sample (observed 7.5e-7) |

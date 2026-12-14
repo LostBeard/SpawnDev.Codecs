@@ -2,6 +2,14 @@
 
 ## 1.1.16 (unreleased)
 
+- **`Vp8DecoderGpu`: VP8 inter frames.** The VP8 stream decoder, every libvpx feature: inter prediction from the last,
+  golden and alt-ref frames with their sign biases, the near / nearest vector search, NEAREST / NEAR / ZERO / NEW / SPLIT
+  (16x8, 8x16, 8x8, 4x4) motion vectors, six-tap and bilinear sub-pixel filters and full-pixel chroma (versions 0-3), intra
+  macroblocks in inter frames, golden / alt-ref refresh and copy, hidden frames, refresh_entropy_probs / refresh_last,
+  inherited coefficient / mode / motion vector probabilities, persistent segment maps and loop-filter deltas, the inter-frame
+  loop-filter thresholds. Every output frame of libvpx's 62 VP8 conformance vectors has libvpx's MD5 (CUDA, OpenCL,
+  Velocity, CPU, WebGPU, Wasm). `DecodePacketAsync` (managed / `ArrayView1D` / `TypedArray`), `DecodeFileAsync` (IVF or WebM,
+  WebM alpha included), `Vp8Packets` (demux). `Vp8FullKeyframeDecoderGpu` (WebP's lossy decode) now runs the same kernels.
 - **`WebPDecoderGpu.DecodeFramesAsync`: every frame of an animation in one pass.** `DecodeFrameAsync(file, k)` decodes and
   composites frames 0..k on every call, so reading m frames of an n-frame animation cost up to m x n frame decodes (SpawnGen's
   clip checks, every 8th frame of a 257-frame 1344x960 clip: ~4,200). `DecodeFramesAsync` composites the canvas once, frame after

@@ -1,7 +1,12 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Full-syntax VP8 keyframe decoder, kernel 5: the in-loop deblocking filter (RFC 6386 section 15, libvpx
+// Full-syntax VP8 decoder, kernel 5: the in-loop deblocking filter (RFC 6386 section 15, libvpx
 // loopfilter.c), run after the whole frame is reconstructed. Bit-exact port of Vp8LoopFilter (the CPU reference).
+// Per macroblock (libvpx vp8_loop_filter_frame_init / vp8_loop_filter_row_*): the level is the frame level, replaced or
+// offset by the segment's, then with mode_ref_lf_delta_enabled offset by the reference frame's delta and the mode's
+// (intra: B_PRED only; inter: ZEROMV 1, NEAREST / NEAR / NEWMV 2, SPLITMV 3), clamped to 0..63. The high-edge-variance
+// threshold depends on the frame type (key: >= 40 -> 2, >= 15 -> 1; inter: >= 40 -> 3, >= 20 -> 2, >= 15 -> 1). Inner edges
+// are skipped for a macroblock without coefficients unless it is B_PRED or SPLITMV.
 //
 // Schedule. The reference filters macroblocks in raster order, each macroblock reading pixels its left and top
 // neighbours already filtered, and the top-edge filter of (r, c) reads bottom rows of (r-1, c) that the LEFT-edge filter
@@ -37,7 +42,9 @@ internal static class Vp8FullLoopFilterKernel
         int yMode = recs[rec + Vp8MbRecord.YMode];
         int seg = recs[rec + Vp8MbRecord.Segment];
         int hasCoef = recs[rec + Vp8MbRecord.HasCoef];
-        bool bpred = yMode == 4;
+        int refFrame = recs[rec + Vp8MbRecord.RefFrame];
+        bool bpred = yMode == Vp8MbRecord.BPred;
+        bool split = yMode == Vp8MbRecord.SplitMv;
 
         int level = frameLevel;
         if (meta[Vp8FullMeta.SegEnabled] != 0)
@@ -48,8 +55,16 @@ internal static class Vp8FullLoopFilterKernel
         }
         if (meta[Vp8FullMeta.LfDeltaEnabled] != 0)
         {
-            level += meta[Vp8FullMeta.RefLfDelta];
-            if (bpred) level += meta[Vp8FullMeta.ModeLfDelta];
+            level += meta[Vp8FullMeta.RefLfDelta + refFrame];
+            if (refFrame == 0)
+            {
+                if (bpred) level += meta[Vp8FullMeta.ModeLfDelta];
+            }
+            else
+            {
+                int modeIndex = yMode == Vp8MbRecord.ZeroMv ? 1 : (split ? 3 : 2);
+                level += meta[Vp8FullMeta.ModeLfDelta + modeIndex];
+            }
             level = level < 0 ? 0 : (level > 63 ? 63 : level);
         }
         if (level == 0) return;
@@ -65,9 +80,10 @@ internal static class Vp8FullLoopFilterKernel
         // (24 of 182 VP8 fixtures wrong on the GPU lanes); this line keeps exercising the fix. Canary:
         // KernelDialect_NestedThresholdTernary_MatchesIfChain.
         int hev = level >= 40 ? 2 : (level >= 15 ? 1 : 0);
+        if (meta[Vp8FullMeta.KeyFrame] == 0) hev = level >= 40 ? 3 : (level >= 20 ? 2 : (level >= 15 ? 1 : 0));
         int mbLimit = (level + 2) * 2 + interior;
         int subLimit = level * 2 + interior;
-        bool inner = bpred | (hasCoef != 0);
+        bool inner = bpred | split | (hasCoef != 0);
 
         int ys = mbCols * 16;
         int uvs = mbCols * 8;

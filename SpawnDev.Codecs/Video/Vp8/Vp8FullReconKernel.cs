@@ -1,7 +1,10 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Full-syntax VP8 keyframe decoder, kernel 4: reconstruction (RFC 6386 sections 12, 14): intra prediction + inverse
-// transforms, ONE GPU thread per macroblock, macroblocks on one WAVEFRONT DIAGONAL per launch.
+// Full-syntax VP8 decoder, kernel 4: reconstruction (RFC 6386 sections 12, 14): intra prediction + inverse transforms,
+// ONE GPU thread per macroblock, macroblocks on one WAVEFRONT DIAGONAL per launch (intra pass), or every macroblock in one
+// launch (inter pass: the residual of the inter macroblocks, whose prediction Vp8FullInterKernel has already written).
+// Inter macroblocks read only reference frames, so the inter pass runs first; the intra pass then skips them and its intra
+// macroblocks see their inter neighbours finished, as in libvpx's raster order.
 //
 // Schedule. Macroblock (row r, column c) needs its left neighbour (r, c-1), the one above (r-1, c), the one above-left
 // (r-1, c-1) and the one above-right (r-1, c+1) (B_PRED reads 4 pixels above and to the right of the macroblock). With the
@@ -38,12 +41,21 @@ internal static class Vp8FullReconKernel
         Index1D idx,
         ArrayView<byte> yP, ArrayView<byte> uP, ArrayView<byte> vP,
         ArrayView<byte> recs, ArrayView<short> coeffs, ArrayView<int> meta,
-        int diag, int rowLo)
+        int diag, int rowLo, int interPass)
     {
         if (meta[Vp8FullMeta.Error] != 0) return;
         int mbCols = meta[Vp8FullMeta.MbCols];
-        int r = rowLo + idx.X;
-        int c = diag - Vp8FullMeta.WaveRowWeight * r;
+        int r, c;
+        if (interPass != 0)
+        {
+            r = idx.X / mbCols;
+            c = idx.X - r * mbCols;
+        }
+        else
+        {
+            r = rowLo + idx.X;
+            c = diag - Vp8FullMeta.WaveRowWeight * r;
+        }
         long mb = (long)r * mbCols + c;
         long rec = mb * Vp8MbRecord.Size;
         long cBase = mb * Vp8FullTokenKernel.CoeffsPerMb;
@@ -58,7 +70,36 @@ internal static class Vp8FullReconKernel
         int y1Dc = meta[dq + 0], y1Ac = meta[dq + 1], y2Dc = meta[dq + 2], y2Ac = meta[dq + 3];
         int uvDc = meta[dq + 4], uvAc = meta[dq + 5];
 
+        int refFrame = recs[rec + Vp8MbRecord.RefFrame];
         var s = LocalMemory.Allocate<int>(64);
+
+        if (interPass != 0)
+        {
+            // Inter macroblock: the prediction is in the planes; add the residual (libvpx decode_macroblock after
+            // vp8_build_inter_predictors_mb). SPLITMV has no Y2: each luma block carries its own DC, like B_PRED.
+            if ((refFrame == 0) | (hasCoef == 0)) return;
+            if (yMode != Vp8MbRecord.SplitMv)
+            {
+                InverseWalsh(coeffs, cBase + 24 * 16, y2Dc, y2Ac, s);
+                for (int i = 0; i < 16; i++)
+                {
+                    int off = (r * 16 + (i >> 2) * 4) * yStride + c * 16 + (i & 3) * 4;
+                    IdctAdd(coeffs, cBase + i * 16, s[ScDc + i], y1Ac, s, yP, off, yStride);
+                }
+            }
+            else
+            {
+                for (int i = 0; i < 16; i++)
+                {
+                    int off = (r * 16 + (i >> 2) * 4) * yStride + c * 16 + (i & 3) * 4;
+                    int dc = (short)(coeffs[cBase + i * 16] * y1Dc);
+                    IdctAdd(coeffs, cBase + i * 16, dc, y1Ac, s, yP, off, yStride);
+                }
+            }
+            ChromaResidual(coeffs, cBase, uvDc, uvAc, s, uP, vP, r, c, uvStride);
+            return;
+        }
+        if (refFrame != 0) return;
 
         // ---------------- luma ----------------
         if (yMode != 4)
@@ -98,16 +139,19 @@ internal static class Vp8FullReconKernel
         // ---------------- chroma ----------------
         PredictBlock(uP, uvStride, r, c, 8, uvMode);
         PredictBlock(vP, uvStride, r, c, 8, uvMode);
-        if (hasCoef != 0)
+        if (hasCoef != 0) ChromaResidual(coeffs, cBase, uvDc, uvAc, s, uP, vP, r, c, uvStride);
+    }
+
+    private static void ChromaResidual(ArrayView<short> coeffs, long cBase, int uvDc, int uvAc, ArrayView<int> s,
+                                       ArrayView<byte> uP, ArrayView<byte> vP, int r, int c, int uvStride)
+    {
+        for (int j = 0; j < 4; j++)
         {
-            for (int j = 0; j < 4; j++)
-            {
-                int off = (r * 8 + (j >> 1) * 4) * uvStride + c * 8 + (j & 1) * 4;
-                int dcU = (short)(coeffs[cBase + (16 + j) * 16] * uvDc);
-                IdctAdd(coeffs, cBase + (16 + j) * 16, dcU, uvAc, s, uP, off, uvStride);
-                int dcV = (short)(coeffs[cBase + (20 + j) * 16] * uvDc);
-                IdctAdd(coeffs, cBase + (20 + j) * 16, dcV, uvAc, s, vP, off, uvStride);
-            }
+            int off = (r * 8 + (j >> 1) * 4) * uvStride + c * 8 + (j & 1) * 4;
+            int dcU = (short)(coeffs[cBase + (16 + j) * 16] * uvDc);
+            IdctAdd(coeffs, cBase + (16 + j) * 16, dcU, uvAc, s, uP, off, uvStride);
+            int dcV = (short)(coeffs[cBase + (20 + j) * 16] * uvDc);
+            IdctAdd(coeffs, cBase + (20 + j) * 16, dcV, uvAc, s, vP, off, uvStride);
         }
     }
 
