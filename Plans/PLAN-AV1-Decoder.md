@@ -55,3 +55,33 @@ everything that touches coefficients or pixels in kernels. Planes are 16-bit on 
 
 Speed follows correctness: per-tile entropy threads, wavefront recon, then the same profiling the VP9 decoder went through
 (Plans/PLAN-VP9-Decoder-GPU-Speed.md).
+
+## Status
+
+- 2026-12-14: phase 1 front end done (Av1ObuParser, Av1FrameHeaderReader, Av1ReferenceState; e7a93cae). Gate 1 (sizes,
+  counts, tiles) green. Gate 2 (every field vs libaom) ready: scripts/video/libaom_ref/av1hdr_dump.c (inspection callback,
+  canonical line) + make_headers_tsv.py -> TestData/Av1Conformance/libaom_headers.tsv.gz + test
+  Av1FrameHeader_EveryDecodedFrame_MatchesLibaom (C# side Av1HeaderLine). Needs the tool built + the TSV generated.
+- Default entropy context: Av1DefaultContext.bin (libaom FRAME_CONTEXT, 4 q contexts) + Av1ContextLayout.g.cs (838fcd84).
+
+## Phase 2 design (intra frames on the GPU)
+
+- **Context on the device**: one int (or ushort) buffer per saved context slot (8 refs + current + per-tile copies), libaom's
+  FRAME_CONTEXT layout (Av1ContextLayout): inverse CDFs + the adaptation counter after each CDF. Frame start: copy the
+  primary reference's saved context (load_cdfs) or the default for the frame's q context (init); coefficient CDFs from the
+  default when primary_ref_frame = NONE (init_coeff_cdfs). Each tile starts from the frame's context; at frame end, if
+  !disable_frame_end_update_cdf, the context of tile context_update_tile_id (counters reset) becomes the frame's
+  (av1_reset_cdf_symbol_counters) and is saved to every refreshed slot.
+- **Symbol reads**: Av1RangeDecoderGpu.DecodeCdfQ15 (= od_ec_decode_cdf_q15) + libaom update_cdf (rate 3 + (cnt > 15) +
+  (cnt > 31) + min(floorlog2 N, 2); counter saturates at 32) unless disable_cdf_update; booleans as 2-symbol CDFs;
+  literals via DecodeBoolQ15(128 << 7).
+- **Parse kernel**: one thread per tile (tiles in parallel), libaom decode_partition order: partition (incl. 128x128, 4-way,
+  ext partitions), intra_frame_mode_info (segment id with spatial prediction, cdef idx per 64x64, delta q / lf, skip,
+  intrabc + dv via ndvc, y mode with above/left ctx, angle delta, uv mode + CfL alphas, palette sizes / colors (cache) /
+  color index map in wavefront order, filter intra), tx size (+ var-tx for intra? intra uses tx_size depth), tx type per tx
+  block (reduced sets), coefficients (txb: all_zero, eob pt/extra, base levels with libaom's level contexts, br, golomb,
+  dc sign ctx, culLevel above/left contexts). Output: per-4x4 mode-info grid + per-tx-block coefficient runs. Chunked by
+  superblock rows with state in buffers (like Vp9ParseKernels) so no launch runs long.
+- **Recon**: per tx block in libaom order within a superblock wavefront (intra needs left / above / above-right / below-left
+  availability exactly as libaom's has_top_right / has_bottom_left), 16-bit planes. Oracle per stage: libaom inspection
+  (mode info JSON via inspect.exe) and pre-filter reconstruction hashes (extend av1hdr_dump's callback).
