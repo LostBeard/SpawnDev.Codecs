@@ -635,4 +635,134 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>av1hdr_dump.c's inter-frame "mii=" hash over the mode-info grid (fields by block kind).</summary>
+    private static string Av1InterMiHash(int[] mi, int miRows, int miCols)
+    {
+        uint h = 2166136261u;
+        Span<int> v = stackalloc int[24];
+        for (int r = 0; r < miRows; r++)
+            for (int c = 0; c < miCols; c++)
+            {
+                int b = (r * miCols + c) * Av1Mi.Stride;
+                int n = 0;
+                int rf0 = mi[b + Av1Mi.RefFrame], rf1 = mi[b + Av1Mi.RefFrame1];
+                v[n++] = mi[b + Av1Mi.BSize] - 1; v[n++] = mi[b + Av1Mi.YMode]; v[n++] = mi[b + Av1Mi.Skip]; v[n++] = mi[b + Av1Mi.SkipMode];
+                v[n++] = mi[b + Av1Mi.Segment]; v[n++] = rf0; v[n++] = rf1;
+                if (rf0 <= 0)
+                {
+                    int uv = mi[b + Av1Mi.UvMode], ang = mi[b + Av1Mi.AngleDelta], fi = mi[b + Av1Mi.FilterIntra], pal = mi[b + Av1Mi.PaletteSize];
+                    v[n++] = uv; v[n++] = (ang & 15) - 3; v[n++] = uv >= 1 && uv <= 8 ? (ang >> 4) - 3 : 0;
+                    v[n++] = uv == 13 ? mi[b + Av1Mi.Cfl] : 0;
+                    v[n++] = pal & 0xFF; v[n++] = pal >> 8; v[n++] = fi & 1; v[n++] = (fi & 1) != 0 ? fi >> 1 : 0;
+                }
+                else
+                {
+                    v[n++] = mi[b + Av1Mi.Mv0]; v[n++] = rf1 > 0 ? mi[b + Av1Mi.Mv1] : 0;
+                    v[n++] = mi[b + Av1Mi.InterpFilter]; v[n++] = mi[b + Av1Mi.MotionMode];
+                    if (rf1 == 0)
+                    {
+                        int ii = mi[b + Av1Mi.InterIntra];
+                        v[n++] = ii & 15; v[n++] = (ii >> 4) & 1; v[n++] = ((ii >> 4) & 1) != 0 ? ii >> 5 : 0;
+                    }
+                    else if (rf1 > 0)
+                    {
+                        int ct = mi[b + Av1Mi.CompType], type = ct & 15, ci = mi[b + Av1Mi.CompIdx];
+                        v[n++] = type; v[n++] = type == 2 ? (ct >> 4) & 15 : 0; v[n++] = type == 2 ? (ct >> 8) & 1 : 0;
+                        v[n++] = type == 3 ? (ct >> 9) & 1 : 0; v[n++] = ci & 1; v[n++] = ci >> 1;
+                    }
+                }
+                for (int i = 0; i < n; i++) { h ^= (uint)v[i]; h *= 16777619u; }
+            }
+        return h.ToString("x8");
+    }
+
+    /// <summary>
+    /// Phase 4b: every frame of every vector parsed in decode order on the accelerator (entropy contexts, segmentation maps
+    /// and show-existing key frames carried through the reference slots) gives libaom's mode info: mi= on intra frames,
+    /// mii= on inter frames. Frames using temporal MVs (use_ref_frame_mvs) need 4c's motion field projection and are
+    /// counted, not failed, until then.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1Parse_AllFrames_ModeInfoMatchesLibaom()
+    {
+        var want = new Dictionary<string, List<string>>();
+        using (var gz = new System.IO.Compression.GZipStream(new MemoryStream(ReadEmbedded(Av1VectorPrefix + "libaom_headers.tsv.gz")), System.IO.Compression.CompressionMode.Decompress))
+        using (var rd = new StreamReader(gz))
+        {
+            string? l;
+            while ((l = rd.ReadLine()) != null)
+            {
+                int tab = l.IndexOf('\t');
+                if (tab < 0) continue;
+                if (!want.TryGetValue(l[..tab], out var list)) want[l[..tab]] = list = new List<string>();
+                var mm = System.Text.RegularExpressions.Regex.Match(l, @" (mi|mii)=([0-9a-f]{8})");
+                list.Add(mm.Success ? mm.Groups[2].Value : "");
+            }
+        }
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            int intraOk = 0, interOk = 0, interCompared = 0, refMvFrames = 0, refMvMismatch = 0, intrabc = 0;
+            foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
+            {
+                if (!want.TryGetValue(v.Name, out var lines)) continue;
+                using var pipe = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecodePipelineGpu(acc);
+                var parser = new Av1ObuParser();
+                int n = 0;
+                bool broken = false;
+                try
+                {
+                    foreach (var tu in v.TemporalUnits)
+                        foreach (var f in parser.ParseTemporalUnit(tu))
+                        {
+                            if (f.Header.ShowExistingFrame)
+                            {
+                                if (f.Header.FrameType == Av1FrameType.Key) pipe.ShowExistingKeyFrame(f.Header.FrameToShowMapIdx);
+                            }
+                            else
+                            {
+                                if (f.Header.AllowIntrabc) { intrabc++; broken = true; }
+                                if (!broken && n < lines.Count)
+                                {
+                                    int err = await pipe.ParseFrameAsync(tu, f, parser.Sequence!, parser.References);
+                                    if (err != 0) { failures.Add($"{v.Name} frame {n + 1}: parse error {err}"); broken = true; }
+                                    else
+                                    {
+                                        var grid = await pipe.ModeInfo.SubView(0, (long)f.Header.MiRows * f.Header.MiCols * Av1Mi.Stride).CopyToHostAsync();
+                                        bool intra = f.Header.FrameIsIntra;
+                                        string got = intra ? Av1MiHash(grid, f.Header.MiRows, f.Header.MiCols) : Av1InterMiHash(grid, f.Header.MiRows, f.Header.MiCols);
+                                        bool ok = got == lines[n];
+                                        if (intra) { if (ok) intraOk++; }
+                                        else
+                                        {
+                                            interCompared++;
+                                            if (ok) interOk++;
+                                        }
+                                        if (!ok)
+                                        {
+                                            if (!intra && f.Header.UseRefFrameMvs) { refMvMismatch++; }
+                                            else failures.Add($"{v.Name} frame {n + 1} ({(intra ? "intra" : "inter")}): mode info differs");
+                                            broken = true;   // later frames depend on this one
+                                        }
+                                        if (!intra && f.Header.UseRefFrameMvs) refMvFrames++;
+                                        pipe.EndFrame();
+                                    }
+                                }
+                                n++;
+                            }
+                            Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
+                            if (failures.Count > 40) goto done;
+                        }
+                }
+                catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
+            }
+        done:
+            Console.WriteLine($"AV1 parse, all frames: intra {intraOk} equal, inter {interOk} of {interCompared} equal; use_ref_frame_mvs frames {refMvFrames} ({refMvMismatch} differ until 4c); intrabc {intrabc}");
+            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

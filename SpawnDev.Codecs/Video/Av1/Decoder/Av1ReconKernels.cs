@@ -39,6 +39,12 @@ internal static class Av1ReconKernels
         }
     }
 
+    /// <summary>Fills n ints of a buffer with a value (device-side initialisation).</summary>
+    public static void FillKernel(Index1D i, ArrayView<int> buf, int at, int n, int value)
+    {
+        if (i < n) buf[at + i] = value;
+    }
+
     /// <summary>av1_reset_cdf_symbol_counters over a context: thread k zeroes the k-th counter entry (Av1Tables.CdfCounters).</summary>
     public static void ResetCdfCountersKernel(Index1D k, ArrayView<int> ctx, ArrayView<int> tab)
     {

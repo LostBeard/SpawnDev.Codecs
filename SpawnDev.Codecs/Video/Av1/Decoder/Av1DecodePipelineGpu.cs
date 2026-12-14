@@ -21,6 +21,11 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private MemoryBuffer1D<byte, Stride1D.Dense>? _data;
     private MemoryBuffer1D<int, Stride1D.Dense>? _ctx, _st, _mi, _coef, _txr, _frameCtx, _slotCtx;
     private Action<Index1D, ArrayView<int>, ArrayView<int>>? _resetCounters;
+    private Action<Index1D, ArrayView<int>, int, int, int>? _fill;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _slotSeg;
+    private readonly int[] _slotSegRows = new int[8], _slotSegCols = new int[8];
+    private int _segMapAt, _segCells, _segRows, _segCols;
+    private int _slotSegStride;   // mode-info cells of a slot's map: the sequence's largest frame
     private bool _refreshContext;
     private int _contextUpdateTile, _refreshFlags;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _parse;
@@ -74,6 +79,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             ArrayView<int>, ArrayView<int>, int>(Av1FilmGrain.ApplyKernel));
         _superres ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, int>(Av1Superres.UpscaleKernel));
+        _fill ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int>(Av1ReconKernels.FillKernel));
         _resetCounters ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>,
             ArrayView<int>>(Av1ReconKernels.ResetCdfCountersKernel));
         if (_tab == null)
@@ -97,7 +103,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     /// Parse one intra frame's tiles on the accelerator. <paramref name="tu"/> = the temporal unit (the tiles' offsets are into
     /// it). Returns the frame meta's error (0 = parsed).
     /// </summary>
-    public async Task<int> ParseFrameAsync(ReadOnlyMemory<byte> tu, Av1ParsedFrame frame, Av1SequenceHeader sh)
+    public async Task<int> ParseFrameAsync(ReadOnlyMemory<byte> tu, Av1ParsedFrame frame, Av1SequenceHeader sh, Av1ReferenceState? refs = null)
     {
         await EnsureKernelsAsync();
         var fh = frame.Header;
@@ -181,6 +187,9 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         _doCdef = !fh.CodedLossless && (fh.CdefBits != 0 || fh.CdefYPriStrength[0] != 0 || fh.CdefYSecStrength[0] != 0
             || fh.CdefUvPriStrength[0] != 0 || fh.CdefUvSecStrength[0] != 0);
         _bitDepth = sh.BitDepth;
+        _segRows = miRows; _segCols = miCols;
+        int maxCells = (2 * ((sh.MaxFrameWidth + 7) >> 3)) * (2 * ((sh.MaxFrameHeight + 7) >> 3));
+        if (maxCells > _slotSegStride) { _slotSeg?.Dispose(); _slotSeg = null; _slotSegStride = maxCells; Array.Clear(_slotSegRows); Array.Clear(_slotSegCols); }
         for (int i = 0; i < 4; i++) { m[Av1FrameMeta.LfLevel + i] = fh.LoopFilterLevel[i]; _lfLevel[i] = fh.LoopFilterLevel[i]; }
         m[Av1FrameMeta.LfSharpness] = fh.LoopFilterSharpness;
         m[Av1FrameMeta.LfDeltaEnabled] = fh.LoopFilterDeltaEnabled ? 1 : 0;
@@ -203,6 +212,46 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             m[Av1FrameMeta.LrUnitSize + p] = size; m[Av1FrameMeta.LrUnitCols + p] = hu; m[Av1FrameMeta.LrUnitRows + p] = vu;
             m[Av1FrameMeta.LrUnitsAt + p] = at; at += hu * vu * Av1LrUnit.Stride;
         }
+        // inter frames (phase 4): order hints, sign bias, global motion, skip mode, reference mode, filters, enables
+        m[Av1FrameMeta.EnableOrderHint] = sh.EnableOrderHint ? 1 : 0; m[Av1FrameMeta.OrderHintBits] = sh.OrderHintBits;
+        m[Av1FrameMeta.CurOrderHint] = fh.OrderHint;
+        for (int rf = 0; rf < 8; rf++)
+        {
+            m[Av1FrameMeta.RefOrderHint + rf] = fh.OrderHints[rf];
+            m[Av1FrameMeta.RefSignBias + rf] = fh.RefFrameSignBias[rf];
+            m[Av1FrameMeta.GmType + rf] = fh.GmType[rf];
+            for (int k = 0; k < 6; k++) m[Av1FrameMeta.GmParams + rf * 6 + k] = fh.GmParams[rf, k];
+            if (rf > 0 && !fh.FrameIsIntra && refs != null)
+            {
+                var slot = refs.Slots[fh.RefFrameIdx[rf - 1]];
+                m[Av1FrameMeta.RefScaled + rf] = slot.UpscaledWidth != fh.FrameWidth || slot.FrameHeight != fh.FrameHeight ? 1 : 0;
+            }
+        }
+        m[Av1FrameMeta.AllowHp] = fh.AllowHighPrecisionMv ? 1 : 0; m[Av1FrameMeta.ForceIntegerMv] = fh.ForceIntegerMv ? 1 : 0;
+        m[Av1FrameMeta.AllowRefFrameMvs] = fh.UseRefFrameMvs ? 1 : 0;
+        m[Av1FrameMeta.SkipModeFlag] = fh.SkipModePresent ? 1 : 0;
+        m[Av1FrameMeta.SkipModeRef0] = fh.SkipModeFrame[0]; m[Av1FrameMeta.SkipModeRef1] = fh.SkipModeFrame[1];
+        m[Av1FrameMeta.ReferenceMode] = fh.ReferenceSelect ? 2 : 0;
+        m[Av1FrameMeta.InterpFilterFrame] = fh.InterpolationFilter;
+        m[Av1FrameMeta.EnableDualFilter] = sh.EnableDualFilter ? 1 : 0;
+        m[Av1FrameMeta.EnableInterintra] = sh.EnableInterintraCompound ? 1 : 0;
+        m[Av1FrameMeta.EnableMaskedCompound] = sh.EnableMaskedCompound ? 1 : 0;
+        m[Av1FrameMeta.EnableDistWtd] = sh.EnableJntComp ? 1 : 0;
+        m[Av1FrameMeta.SwitchableMotionMode] = fh.IsMotionModeSwitchable ? 1 : 0;
+        m[Av1FrameMeta.AllowWarpedMotion] = fh.AllowWarpedMotion ? 1 : 0;
+        // segmentation maps: this frame's, and the primary reference's (libaom last_frame_seg_map: only with matching size)
+        int cells = miRows * miCols;
+        m[Av1FrameMeta.SegMapAt] = at; _segMapAt = at; _segCells = cells; at += cells;
+        int prevSegAt = -1;
+        if (fh.SegmentationEnabled && fh.PrimaryRefFrame != Av1FrameHeader.PrimaryRefNone)
+        {
+            int ps = fh.RefFrameIdx[fh.PrimaryRefFrame];
+            if (_slotSegRows[ps] == miRows && _slotSegCols[ps] == miCols) { prevSegAt = at; at += cells; }
+        }
+        m[Av1FrameMeta.PrevSegMapAt] = prevSegAt;
+        // the projected motion field (av1_setup_motion_field, phase 4c): per 8x8 mfmv0 + offset; INVALID_MV until then
+        int tplCount = ((miRows + 1) >> 1) * (miCols >> 1);
+        m[Av1FrameMeta.TplAt] = at; int tplAt = at; at += tplCount * 2;
         m[Av1FrameMeta.TileStateAt] = at; int tileStateAt = at; at += tiles * Av1TileState.Stride;
         m[Av1FrameMeta.AboveAt] = at; at += fh.TileRows * Av1Above.RowStride(miCols);
         m[Av1FrameMeta.LeftAt] = at; at += tiles * Av1Left.Stride;
@@ -231,6 +280,9 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         stB.View.SubView(0, stInts).MemSetToZero();
         stB.View.SubView(0, Av1FrameMeta.Size).CopyFromCPU(m);
         stB.View.SubView(tileStateAt, tileState.Length).CopyFromCPU(tileState);
+        _fill!(tplCount * 2, stB.View, tplAt, tplCount * 2, Av1Mv.Invalid);
+        if (prevSegAt >= 0)
+            stB.View.SubView(prevSegAt, cells).CopyFrom(_slotSeg!.View.SubView((long)fh.RefFrameIdx[fh.PrimaryRefFrame] * _slotSegStride, cells));
         var miB = Ensure(_acc, ref _mi, (long)miRows * miCols * Av1Mi.Stride);
         miB.View.SubView(0, (long)miRows * miCols * Av1Mi.Stride).MemSetToZero();
         Ensure(_acc, ref _coef, coefAt);
@@ -270,6 +322,35 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     /// adapted context of context_update_tile_id with every symbol counter reset (av1_reset_cdf_symbol_counters), else it
     /// stays the context the frame started from; it is saved with every reference slot the frame refreshes.
     /// </summary>
+    /// <summary>
+    /// The end of a frame (decode order): its entropy context and segmentation map saved with every slot it refreshes.
+    /// </summary>
+    public void EndFrame()
+    {
+        SaveFrameContext();
+        var seg = Ensure(_acc, ref _slotSeg, 8L * _slotSegStride);
+        for (int s = 0; s < 8; s++)
+            if ((_refreshFlags >> s & 1) != 0)
+            {
+                seg.View.SubView((long)s * _slotSegStride, _segCells).CopyFrom(_st!.View.SubView(_segMapAt, _segCells));
+                _slotSegRows[s] = _segRows; _slotSegCols[s] = _segCols;
+            }
+    }
+
+    /// <summary>show_existing_frame of a key frame: every slot takes that slot's state (libaom refresh of all frames).</summary>
+    public void ShowExistingKeyFrame(int slot)
+    {
+        var seg = Ensure(_acc, ref _slotSeg, 8L * _slotSegStride);
+        var ctx = Ensure(_acc, ref _slotCtx, 8L * Av1ContextLayout.Size);
+        for (int s = 0; s < 8; s++)
+        {
+            if (s == slot) continue;
+            ctx.View.SubView((long)s * Av1ContextLayout.Size, Av1ContextLayout.Size).CopyFrom(ctx.View.SubView((long)slot * Av1ContextLayout.Size, Av1ContextLayout.Size));
+            seg.View.SubView((long)s * _slotSegStride, _slotSegStride).CopyFrom(seg.View.SubView((long)slot * _slotSegStride, _slotSegStride));
+            _slotSegRows[s] = _slotSegRows[slot]; _slotSegCols[s] = _slotSegCols[slot];
+        }
+    }
+
     public void SaveFrameContext()
     {
         if (_refreshContext)
