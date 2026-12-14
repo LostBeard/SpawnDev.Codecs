@@ -461,4 +461,178 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>
+    /// Phase 3: every intra frame's reconstruction (prediction + residual, before any in-loop filter) and then its deblocked
+    /// frame equal libaom's: the visible samples of each plane hashed as av1hdr_dump.c's "rec=" / "lf=" (libaom's stage hooks
+    /// after its tiles decode and after its loop filter).
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1Recon_IntraFrames_MatchLibaomReconstruction()
+    {
+        var want = new Dictionary<string, List<string>>();
+        var wantLf = new Dictionary<string, List<string>>();
+        var wantCdef = new Dictionary<string, List<string>>();
+        var wantLr = new Dictionary<string, List<string>>();
+        var wantSr = new Dictionary<string, List<string>>();
+        using (var gz = new System.IO.Compression.GZipStream(new MemoryStream(ReadEmbedded(Av1VectorPrefix + "libaom_headers.tsv.gz")), System.IO.Compression.CompressionMode.Decompress))
+        using (var rd = new StreamReader(gz))
+        {
+            string? l;
+            while ((l = rd.ReadLine()) != null)
+            {
+                int tab = l.IndexOf('\t');
+                if (tab < 0) continue;
+                if (!want.TryGetValue(l[..tab], out var list)) want[l[..tab]] = list = new List<string>();
+                var mm = System.Text.RegularExpressions.Regex.Match(l, @" rec=([0-9a-f]{8})");
+                list.Add(mm.Success ? mm.Groups[1].Value : "");
+                if (!wantLf.TryGetValue(l[..tab], out var lfl)) wantLf[l[..tab]] = lfl = new List<string>();
+                var ml = System.Text.RegularExpressions.Regex.Match(l, @" lf=([0-9a-f]{8})");
+                lfl.Add(ml.Success ? ml.Groups[1].Value : "");
+                if (!wantCdef.TryGetValue(l[..tab], out var cdl)) wantCdef[l[..tab]] = cdl = new List<string>();
+                var mc = System.Text.RegularExpressions.Regex.Match(l, @" cdef=([0-9a-f]{8})");
+                cdl.Add(mc.Success ? mc.Groups[1].Value : "");
+                if (!wantLr.TryGetValue(l[..tab], out var lrl)) wantLr[l[..tab]] = lrl = new List<string>();
+                var mr = System.Text.RegularExpressions.Regex.Match(l, @" lr=([0-9a-f]{8})");
+                lrl.Add(mr.Success ? mr.Groups[1].Value : "");
+                if (!wantSr.TryGetValue(l[..tab], out var srl)) wantSr[l[..tab]] = srl = new List<string>();
+                var ms = System.Text.RegularExpressions.Regex.Match(l, @" sr=([0-9a-f]{8})");
+                srl.Add(ms.Success ? ms.Groups[1].Value : "");
+            }
+        }
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var pipe = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecodePipelineGpu(acc);
+            var failures = new List<string>();
+            int compared = 0, intrabc = 0, deblocked = 0, cdefed = 0, restored = 0, superres = 0, outputs = 0;
+            async Task<string> OutputMd5(SpawnDev.Codecs.Video.Av1.Av1SequenceHeader sh)
+            {
+                // aomdec --rawvideo --i420: each plane's visible samples, 8-bit as bytes, deeper as 16-bit little endian;
+                // a monochrome stream's chroma planes neutral grey
+                var fb = await pipe.OutputFrame.CopyToHostAsync();
+                var bytes = new List<byte>();
+                for (int p = 0; p < 3; p++)
+                {
+                    var (at, stride, w, ht) = pipe.Plane(p < sh.NumPlanes ? p : 1);
+                    if (p >= sh.NumPlanes) { var (_, _, w0, h0) = pipe.Plane(0); w = (w0 + 1) >> 1; ht = (h0 + 1) >> 1; }
+                    for (int y = 0; y < ht; y++)
+                        for (int x = 0; x < w; x++)
+                        {
+                            int v = p < sh.NumPlanes ? fb[at + y * stride + x] : 1 << (sh.BitDepth - 1);
+                            bytes.Add((byte)v);
+                            if (sh.BitDepth > 8) bytes.Add((byte)(v >> 8));
+                        }
+                }
+                return Convert.ToHexString(System.Security.Cryptography.MD5.HashData(bytes.ToArray())).ToLowerInvariant();
+            }
+            async Task<string> FrameHash(int planes)
+            {
+                var fb = await pipe.FrameBuffer.CopyToHostAsync();
+                uint h = 2166136261u;
+                for (int p = 0; p < planes; p++)
+                {
+                    var (at, stride, w, ht) = pipe.Plane(p);
+                    for (int y = 0; y < ht; y++)
+                        for (int x = 0; x < w; x++) { h ^= (uint)fb[at + y * stride + x]; h *= 16777619u; }
+                }
+                return h.ToString("x8");
+            }
+            foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
+            {
+                if (!want.TryGetValue(v.Name, out var lines)) continue;
+                var parser = new Av1ObuParser();
+                int n = 0, outIdx = 0;
+                try
+                {
+                    foreach (var tu in v.TemporalUnits)
+                    {
+                        // aomdec (output_all_layers 0) outputs one picture per temporal unit: its last shown frame
+                        var tuFrames = parser.ParseTemporalUnit(tu).ToList();
+                        int lastShown = tuFrames.FindLastIndex(x => x.Header.ShowFrame || x.Header.ShowExistingFrame);
+                        for (int fi = 0; fi < tuFrames.Count; fi++)
+                        {
+                            var f = tuFrames[fi];
+                            if (!f.Header.ShowExistingFrame)
+                            {
+                                if (f.Header.FrameIsIntra && f.Header.AllowIntrabc) intrabc++;
+                                else if (f.Header.FrameIsIntra && n < lines.Count && lines[n].Length > 0)
+                                {
+                                    bool allOk = false;
+                                    int err = await pipe.ParseFrameAsync(tu, f, parser.Sequence!);
+                                    if (err == 0) err = await pipe.ReconstructAsync();
+                                    if (err != 0) failures.Add($"{v.Name} frame {n + 1}: error {err}");
+                                    else if (await FrameHash(parser.Sequence!.NumPlanes) != lines[n])
+                                        failures.Add($"{v.Name} frame {n + 1}: reconstruction differs ({f.Header.FrameWidth}x{f.Header.FrameHeight}, {parser.Sequence!.BitDepth}-bit)");
+                                    else if (wantLf[v.Name][n].Length > 0)
+                                    {
+                                        await pipe.DeblockAsync();
+                                        if (await FrameHash(parser.Sequence!.NumPlanes) != wantLf[v.Name][n])
+                                            failures.Add($"{v.Name} frame {n + 1}: deblocked frame differs (levels {string.Join(",", f.Header.LoopFilterLevel)}, sharpness {f.Header.LoopFilterSharpness})");
+                                        else
+                                        {
+                                            bool ok = true;
+                                            if (wantCdef[v.Name][n].Length > 0)
+                                            {
+                                                await pipe.CdefAsync();
+                                                if (await FrameHash(parser.Sequence!.NumPlanes) != wantCdef[v.Name][n])
+                                                {
+                                                    failures.Add($"{v.Name} frame {n + 1}: CDEF output differs (bits {f.Header.CdefBits}, damping {f.Header.CdefDamping}, sb128 {parser.Sequence!.Use128x128Superblock})");
+                                                    ok = false;
+                                                }
+                                                cdefed++;
+                                            }
+                                            if (ok && f.Header.UseSuperres)
+                                            {
+                                                await pipe.SuperresAsync();
+                                                if (await FrameHash(parser.Sequence!.NumPlanes) != wantSr[v.Name][n])
+                                                {
+                                                    failures.Add($"{v.Name} frame {n + 1}: superres upscale differs (denom {f.Header.SuperresDenom}, {f.Header.FrameWidth} -> {f.Header.UpscaledWidth})");
+                                                    ok = false;
+                                                }
+                                                superres++;
+                                            }
+                                            if (ok && wantLr[v.Name][n].Length > 0)
+                                            {
+                                                await pipe.LoopRestorationAsync();
+                                                if (await FrameHash(parser.Sequence!.NumPlanes) != wantLr[v.Name][n])
+                                                {
+                                                    failures.Add($"{v.Name} frame {n + 1}: loop restoration differs (types {string.Join(",", f.Header.FrameRestorationType)}, sizes {string.Join(",", f.Header.LoopRestorationSize)})");
+                                                    ok = false;
+                                                }
+                                                restored++;
+                                            }
+                                            allOk = ok;
+                                        }
+                                        deblocked++;
+                                    }
+                                    compared++;
+                                    if (allOk && f.Header.ShowFrame && fi == lastShown && outIdx < v.Frames.Length)
+                                    {
+                                        // the output picture (film grain applied) against the vector's MD5
+                                        await pipe.FilmGrainAsync(f.Header.FilmGrain, parser.Sequence!);
+                                        string md5 = await OutputMd5(parser.Sequence!);
+                                        if (md5 != v.Frames[outIdx].Md5)
+                                            failures.Add($"{v.Name} output {outIdx + 1}: MD5 differs{(f.Header.FilmGrain.ApplyGrain ? " (film grain)" : "")}");
+                                        outputs++;
+                                    }
+                                }
+                                n++;
+                            }
+                            Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
+                            if (failures.Count > 40) goto done;
+                        }
+                        if (lastShown >= 0) outIdx++;
+                    }
+                }
+                catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
+            }
+        done:
+            Console.WriteLine($"AV1 intra reconstruction: {compared} frames compared with libaom, {deblocked} deblocked, {cdefed} CDEF, {restored} restored, {superres} superres, {outputs} output MD5s ({intrabc} intrabc frames not yet decoded)");
+            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            True(compared > 250, $"only {compared} intra frames compared");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

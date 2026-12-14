@@ -38,4 +38,157 @@ internal static class Av1ReconKernels
             Av1Itx.Inverse2d(coef, at, tx, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], bd, scratch, sAt);
         }
     }
+
+    private static int MiAt(ArrayView<int> st, int miRow, int miCol) => (miRow * st[Av1FrameMeta.MiStride] + miCol) * Av1Mi.Stride;
+
+    private static bool IsSmooth(int mode) => mode >= 9 && mode <= 11;   // SMOOTH, SMOOTH_V, SMOOTH_H (Y and UV numbering)
+
+    /// <summary>
+    /// Intra reconstruction of superblock row <paramref name="sbRow"/> of every tile (thread = tile): the tile's transform
+    /// records of that row in decode order (from its cursor), each predicted (av1_predict_intra_block_facade: palette, CfL,
+    /// filter intra, directional, DC / smooth / Paeth) and its residual added (highbd_clip_pixel_add).
+    /// </summary>
+    public static void ReconSbRowKernel(
+        Index1D tile, ArrayView<int> fb, ArrayView<int> st, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr,
+        ArrayView<int> tab, ArrayView<int> scratch, int sbRow)
+    {
+        int t = tile;
+        int tileCols = st[Av1FrameMeta.TileCols];
+        if (t >= tileCols * st[Av1FrameMeta.TileRows] || st[Av1FrameMeta.Error] != 0) return;
+        int tileRow = t / tileCols, tileCol = t - tileRow * tileCols;
+        int mibLog2 = st[Av1FrameMeta.MibSizeLog2];
+        int rowStart = st[Av1FrameMeta.MiRowStarts + tileRow], rowEnd = st[Av1FrameMeta.MiRowStarts + tileRow + 1];
+        int colStart = st[Av1FrameMeta.MiColStarts + tileCol], colEnd = st[Av1FrameMeta.MiColStarts + tileCol + 1];
+        int sbMiRow = rowStart + (sbRow << mibLog2);
+        if (sbMiRow >= rowEnd) return;
+        int rowLimit = sbMiRow + (1 << mibLog2);
+        int ts = st[Av1FrameMeta.TileStateAt] + t * Av1TileState.Stride;
+        int k = sbRow == 0 ? st[ts + Av1TileState.TxBase] : st[ts + Av1TileState.ReconCursor];
+        int end = st[ts + Av1TileState.TxBase] + st[ts + Av1TileState.TxCount];
+        int sAt = t * Av1IntraPred.ScratchInts;
+        int miRows = st[Av1FrameMeta.MiRows], miCols = st[Av1FrameMeta.MiCols];
+        int bd = st[Av1FrameMeta.BitDepth];
+        int sbSize = st[Av1FrameMeta.Sb128] != 0 ? 15 : 12;
+        bool edgeFilter = st[Av1FrameMeta.EnableIntraEdgeFilter] != 0;
+        int ssxC = st[Av1FrameMeta.SsX], ssyC = st[Av1FrameMeta.SsY];
+        for (; k < end; k++)
+        {
+            int rec = k * Av1TxRec.Stride;
+            int here = txr[rec + Av1TxRec.Mi];
+            int origin = mi[here + Av1Mi.Origin];
+            int bMiRow = origin >> 16, bMiCol = origin & 0xFFFF;
+            if (bMiRow >= rowLimit) break;
+            int prc = txr[rec + Av1TxRec.PlaneRowCol];
+            int sizeType = txr[rec + Av1TxRec.SizeType];
+            int plane = prc & 3, row4 = (prc >> 2) & 0x7FFF, col4 = prc >> 17;
+            int tx = sizeType & 31;
+            int bsize = mi[here + Av1Mi.BSize] - 1;
+            int ssx = plane > 0 ? ssxC : 0, ssy = plane > 0 ? ssyC : 0;
+            int bw4 = tab[Av1Tables.MiSizeWide + bsize], bh4 = tab[Av1Tables.MiSizeHigh + bsize];
+            int rowOff = row4 - (bMiRow >> ssy), colOff = col4 - (bMiCol >> ssx);
+            int wpx = (bw4 * 4) >> ssx, hpx = (bh4 * 4) >> ssy;
+            wpx = wpx < 4 ? 4 : wpx;
+            hpx = hpx < 4 ? 4 : hpx;
+            int mbRight = (miCols - bw4 - bMiCol) * 32, mbBottom = (miRows - bh4 - bMiRow) * 32;
+            bool upAv = bMiRow > rowStart, leftAv = bMiCol > colStart;
+            bool chromaUp = (ssyC != 0 && bh4 < 2) ? (bMiRow - 1) > rowStart : upAv;
+            bool chromaLeft = (ssxC != 0 && bw4 < 2) ? (bMiCol - 1) > colStart : leftAv;
+            int stride = st[Av1FrameMeta.PlaneStride + plane];
+            int dst = st[Av1FrameMeta.PlaneAt + plane] + (row4 * 4) * stride + col4 * 4;
+            int txw = tab[Av1Tables.TxSizeWide + tx], txh = tab[Av1Tables.TxSizeHigh + tx];
+            int ang = mi[here + Av1Mi.AngleDelta];
+            int mode, angleDelta, fim, pal;
+            int uvMode = mi[here + Av1Mi.UvMode];
+            if (plane == 0)
+            {
+                mode = mi[here + Av1Mi.YMode];
+                angleDelta = ((ang & 15) - 3) * 3;   // ANGLE_STEP
+                int fi = mi[here + Av1Mi.FilterIntra];
+                fim = (fi & 1) != 0 ? fi >> 1 : -1;
+                pal = mi[here + Av1Mi.PaletteSize] & 0xFF;
+            }
+            else
+            {
+                mode = uvMode == 13 ? 0 : uvMode;   // get_uv_mode: UV_CFL_PRED predicts DC first
+                angleDelta = ((ang >> 4) - 3) * 3;
+                fim = -1;
+                pal = mi[here + Av1Mi.PaletteSize] >> 8;
+            }
+            if (pal != 0)
+            {
+                // palette: dst = palette[color map]
+                int mapStride = miCols * 4;
+                int mapAt = st[Av1FrameMeta.ColorMapAt] + (plane != 0 ? mapStride * miRows * 4 : 0)
+                    + ((bMiRow * 4) >> ssy) * mapStride + ((bMiCol * 4) >> ssx);
+                int colors = Av1ParseKernels.PaletteAt(st, 0, bMiRow, bMiCol) + plane * 8;
+                int x0 = colOff * 4, y0 = rowOff * 4;
+                for (int r = 0; r < txh; r++)
+                    for (int c = 0; c < txw; c++)
+                        fb[dst + r * stride + c] = st[colors + st[mapAt + (r + y0) * mapStride + c + x0]];
+            }
+            else
+            {
+                // get_intra_edge_filter_type: a smooth neighbour (above / left, chroma: of the chroma reference)
+                int edgeType = 0;
+                if (plane == 0)
+                {
+                    if (upAv && IsSmooth(mi[MiAt(st, bMiRow - 1, bMiCol) + Av1Mi.YMode])) edgeType = 1;
+                    if (leftAv && IsSmooth(mi[MiAt(st, bMiRow, bMiCol - 1) + Av1Mi.YMode])) edgeType = 1;
+                }
+                else
+                {
+                    int baseRow = bMiRow - (bMiRow & ssyC), baseCol = bMiCol - (bMiCol & ssxC);
+                    if (chromaUp && IsSmooth(mi[MiAt(st, baseRow - 1, baseCol + ssxC) + Av1Mi.UvMode])) edgeType = 1;
+                    if (chromaLeft && IsSmooth(mi[MiAt(st, baseRow + ssyC, baseCol - 1) + Av1Mi.UvMode])) edgeType = 1;
+                }
+                bool haveTopBlk = ssy != 0 ? chromaUp : upAv;
+                bool haveLeftBlk = ssx != 0 ? chromaLeft : leftAv;
+                Av1IntraPred.Predict(fb, dst, stride, tab, scratch, sAt, tx, mode, angleDelta, fim, plane, ssx, ssy, bd,
+                    wpx, hpx, colOff, rowOff, mbRight, mbBottom, haveTopBlk, haveLeftBlk, bMiRow, bMiCol, bsize,
+                    mi[here + Av1Mi.Partition], sbSize, colEnd, rowEnd, edgeFilter, edgeType);
+                if (plane != 0 && uvMode == 13)
+                {
+                    // CfL over the DC prediction: the luma the decoder stored (cfl_store_tx) is the reconstructed luma of
+                    // the block's transform blocks inside the frame (sub-8x8: the whole 8x8 group), padded beyond
+                    int lumaStride = st[Av1FrameMeta.PlaneStride];
+                    int lumaRow = (bMiRow >> ssy) << ssy, lumaCol = (bMiCol >> ssx) << ssx;
+                    int lumaAt = st[Av1FrameMeta.PlaneAt] + lumaRow * 4 * lumaStride + lumaCol * 4;
+                    int lumaW = 0, lumaH = 0;
+                    int gy = (ssy != 0 && bh4 == 1) ? 1 : 0, gx = (ssx != 0 && bw4 == 1) ? 1 : 0;
+                    for (int dy = 0; dy <= gy; dy++)
+                        for (int dx = 0; dx <= gx; dx++)
+                        {
+                            int mRow = lumaRow + dy, mCol = lumaCol + dx;
+                            int m = MiAt(st, mRow, mCol);
+                            int mBs = mi[m + Av1Mi.BSize] - 1;
+                            int mtx = mi[m + Av1Mi.TxSize];
+                            int mbw = tab[Av1Tables.BlockSizeWide + mBs], mbh = tab[Av1Tables.BlockSizeHigh + mBs];
+                            int mRight = (miCols - tab[Av1Tables.MiSizeWide + mBs] - mCol) * 32;
+                            int mBottom = (miRows - tab[Av1Tables.MiSizeHigh + mBs] - mRow) * 32;
+                            int maxW = (mbw + (mRight < 0 ? mRight >> 3 : 0)) >> 2 << 2;
+                            int maxH = (mbh + (mBottom < 0 ? mBottom >> 3 : 0)) >> 2 << 2;
+                            int ltw = tab[Av1Tables.TxSizeWide + mtx], lth = tab[Av1Tables.TxSizeHigh + mtx];
+                            int ew = dx * 4 + ((maxW + ltw - 1) / ltw) * ltw;   // ALIGN_POWER_OF_TWO(max_blocks_wide, tx width)
+                            int eh = dy * 4 + ((maxH + lth - 1) / lth) * lth;
+                            lumaW = ew > lumaW ? ew : lumaW;
+                            lumaH = eh > lumaH ? eh : lumaH;
+                        }
+                    Av1IntraPred.Cfl(fb, dst, stride, scratch, sAt, lumaAt, lumaStride, lumaW, lumaH, txw, txh, ssx, ssy,
+                        mi[here + Av1Mi.Cfl], plane, bd);
+                }
+            }
+            if ((sizeType & Av1TxRec.NonZero) != 0)
+            {
+                int at = txr[rec + Av1TxRec.Eob];
+                int max = (1 << bd) - 1;
+                for (int r = 0; r < txh; r++)
+                    for (int c = 0; c < txw; c++)
+                    {
+                        int v = fb[dst + r * stride + c] + coef[at + c * txh + r];
+                        fb[dst + r * stride + c] = v < 0 ? 0 : (v > max ? max : v);
+                    }
+            }
+        }
+        st[ts + Av1TileState.ReconCursor] = k;
+    }
 }

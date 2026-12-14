@@ -22,7 +22,27 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _ctx, _st, _mi, _coef, _txr;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _parse;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _itx;
-    private MemoryBuffer1D<int, Stride1D.Dense>? _itxScratch;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _recon;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _deblock;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>? _cdef;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _lr;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _lrSrc, _srSrc, _debUp;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _superres;
+    private bool _useSuperres, _superresRan, _grainRan;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>>? _grainSetup;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _grainApply;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _grain, _grainOut;
+    private bool _cdefRan;
+    private readonly int[] _lrType = new int[3];
+    private int _upscaledWidth, _frameHeight;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _fbSrc, _cdefScratch;
+    private bool _doCdef;
+    private long _fbInts;
+    private readonly int[] _lfLevel = new int[4];
+    private int _miRows, _miCols, _ssx, _ssy, _numPlanes;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _itxScratch, _reconScratch, _fb;
+    private int _tiles, _maxSbRows, _txRecords, _bitDepth;
+    private readonly int[] _planeAt = new int[3], _planeStride = new int[3], _planeW = new int[3], _planeH = new int[3];
 
     public Av1DecodePipelineGpu(Accelerator accelerator) { _acc = accelerator; }
 
@@ -38,6 +58,19 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         _itx ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, int, int>(Av1ReconKernels.InverseTransformKernel));
         _itxScratch ??= _acc.Allocate1D<int>((long)Av1ReconKernels.ItxThreads * Av1Itx.ScratchInts);
+        _recon ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ReconKernels.ReconSbRowKernel));
+        _deblock ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, int, int>(Av1Deblock.DeblockKernel));
+        _cdef ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>>(Av1Cdef.CdefKernel));
+        _lr ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1LoopRestoration.LrKernel));
+        _grainSetup ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Av1FilmGrain.SetupKernel));
+        _grainApply ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, int>(Av1FilmGrain.ApplyKernel));
+        _superres ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, int>(Av1Superres.UpscaleKernel));
         if (_tab == null)
         {
             _tab = _acc.Allocate1D(Av1TableData.Data);
@@ -113,6 +146,42 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         for (int i = 0; i <= fh.TileCols; i++) m[Av1FrameMeta.MiColStarts + i] = fh.MiColStarts[i];
         for (int i = 0; i <= fh.TileRows; i++) m[Av1FrameMeta.MiRowStarts + i] = fh.MiRowStarts[i];
         m[Av1FrameMeta.ContextUpdateTileId] = fh.ContextUpdateTileId;
+        m[Av1FrameMeta.EnableIntraEdgeFilter] = sh.EnableIntraEdgeFilter ? 1 : 0;
+        m[Av1FrameMeta.FrameWidth] = fh.FrameWidth; m[Av1FrameMeta.FrameHeight] = fh.FrameHeight;
+        // the frame buffer: each plane aligned to 128 (every transform block of a superblock fits), one int per sample
+        int fbW = (Math.Max(miCols * 4, fh.UpscaledWidth) + 127) & ~127, fbH = (miRows * 4 + 127) & ~127;   // room for superres
+        long fbAt = 0;
+        for (int p = 0; p < 3; p++)
+        {
+            int sx = p > 0 ? sh.SubsamplingX : 0, sy = p > 0 ? sh.SubsamplingY : 0;
+            _planeAt[p] = checked((int)fbAt); _planeStride[p] = fbW >> sx;
+            _planeW[p] = (fh.FrameWidth + sx) >> sx; _planeH[p] = (fh.FrameHeight + sy) >> sy;
+            m[Av1FrameMeta.PlaneAt + p] = _planeAt[p]; m[Av1FrameMeta.PlaneStride + p] = _planeStride[p];
+            if (p < sh.NumPlanes) fbAt += (long)(fbW >> sx) * (fbH >> sy);
+        }
+        Ensure(_acc, ref _fb, fbAt);
+        _fbInts = fbAt;
+        _cdefRan = false; _superresRan = false; _grainRan = false;
+        _useSuperres = fh.UseSuperres;
+        m[Av1FrameMeta.UpscaledWidth] = fh.UpscaledWidth;
+        _upscaledWidth = fh.UpscaledWidth; _frameHeight = fh.FrameHeight;
+        for (int p = 0; p < 3; p++) _lrType[p] = p < sh.NumPlanes ? fh.FrameRestorationType[p] : 0;
+        m[Av1FrameMeta.CdefDamping] = fh.CdefDamping;
+        for (int i = 0; i < 8; i++)
+        {
+            m[Av1FrameMeta.CdefYPri + i] = fh.CdefYPriStrength[i]; m[Av1FrameMeta.CdefYSec + i] = fh.CdefYSecStrength[i];
+            m[Av1FrameMeta.CdefUvPri + i] = fh.CdefUvPriStrength[i]; m[Av1FrameMeta.CdefUvSec + i] = fh.CdefUvSecStrength[i];
+        }
+        // libaom's do_cdef: !coded_lossless && (cdef_bits || cdef_strengths[0] || cdef_uv_strengths[0])
+        _doCdef = !fh.CodedLossless && (fh.CdefBits != 0 || fh.CdefYPriStrength[0] != 0 || fh.CdefYSecStrength[0] != 0
+            || fh.CdefUvPriStrength[0] != 0 || fh.CdefUvSecStrength[0] != 0);
+        _bitDepth = sh.BitDepth;
+        for (int i = 0; i < 4; i++) { m[Av1FrameMeta.LfLevel + i] = fh.LoopFilterLevel[i]; _lfLevel[i] = fh.LoopFilterLevel[i]; }
+        m[Av1FrameMeta.LfSharpness] = fh.LoopFilterSharpness;
+        m[Av1FrameMeta.LfDeltaEnabled] = fh.LoopFilterDeltaEnabled ? 1 : 0;
+        for (int i = 0; i < 8; i++) m[Av1FrameMeta.LfRefDeltas + i] = fh.LoopFilterRefDeltas[i];
+        for (int i = 0; i < 2; i++) m[Av1FrameMeta.LfModeDeltas + i] = fh.LoopFilterModeDeltas[i];
+        _miRows = miRows; _miCols = miCols; _ssx = sh.SubsamplingX; _ssy = sh.SubsamplingY; _numPlanes = sh.NumPlanes;
 
         // ---- regions of the state buffer ----
         int at = Av1FrameMeta.Size;
@@ -172,6 +241,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         var def = _defaults!.View.SubView((long)m[Av1FrameMeta.QCtx] * Av1ContextLayout.Size, Av1ContextLayout.Size);
         for (int t = 0; t < tiles; t++) ctxB.View.SubView((long)t * Av1ContextLayout.Size, Av1ContextLayout.Size).CopyFrom(def);
 
+        _tiles = tiles; _maxSbRows = maxSbRows; _txRecords = checked((int)txAt);
+        Ensure(_acc, ref _reconScratch, (long)tiles * Av1IntraPred.ScratchInts);
         var pacer = new LaunchPacer(_acc);
         for (int row = 0; row < maxSbRows; row++)
         {
@@ -180,6 +251,151 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         }
         await _acc.SynchronizeAsync();
         return (await stB.View.SubView(Av1FrameMeta.Error, 1).CopyToHostAsync())[0];
+    }
+
+    /// <summary>The reconstructed frame (planes at <see cref="Plane"/>).</summary>
+    public ArrayView1D<int, Stride1D.Dense> FrameBuffer => _fb!.View;
+
+    /// <summary>The output picture: the frame, or after <see cref="FilmGrainAsync"/> the frame with its film grain.</summary>
+    public ArrayView1D<int, Stride1D.Dense> OutputFrame => _grainRan ? _grainOut!.View : _fb!.View;
+
+    /// <summary>
+    /// Film grain over the output picture (the frame itself stays the clean reference): the parameter block from the frame
+    /// header (metadata), the grain templates / scaling tables / block offsets in one setup thread, then every sample.
+    /// </summary>
+    public async Task FilmGrainAsync(Av1FilmGrainParams fg, Av1SequenceHeader sh)
+    {
+        if (!fg.ApplyGrain) return;
+        int w = _upscaledWidth, h = _frameHeight;
+        var p = new int[Av1Grain.Params];
+        p[Av1Grain.Seed] = fg.GrainSeed; p[Av1Grain.NumY] = fg.NumYPoints;
+        for (int i = 0; i < 14; i++) { p[Av1Grain.PointYValue + i] = fg.PointYValue[i]; p[Av1Grain.PointYScaling + i] = fg.PointYScaling[i]; }
+        p[Av1Grain.Csfl] = fg.ChromaScalingFromLuma ? 1 : 0;
+        p[Av1Grain.NumCb] = fg.NumCbPoints; p[Av1Grain.NumCr] = fg.NumCrPoints;
+        for (int i = 0; i < 10; i++)
+        {
+            p[Av1Grain.PointCbValue + i] = fg.PointCbValue[i]; p[Av1Grain.PointCbScaling + i] = fg.PointCbScaling[i];
+            p[Av1Grain.PointCrValue + i] = fg.PointCrValue[i]; p[Av1Grain.PointCrScaling + i] = fg.PointCrScaling[i];
+        }
+        p[Av1Grain.ScalingShift] = fg.GrainScalingMinus8 + 8; p[Av1Grain.ArLag] = fg.ArCoeffLag;
+        for (int i = 0; i < 24; i++) p[Av1Grain.ArY + i] = fg.ArCoeffsYPlus128[i];
+        for (int i = 0; i < 25; i++) { p[Av1Grain.ArCb + i] = fg.ArCoeffsCbPlus128[i]; p[Av1Grain.ArCr + i] = fg.ArCoeffsCrPlus128[i]; }
+        p[Av1Grain.ArShift] = fg.ArCoeffShiftMinus6 + 6; p[Av1Grain.GrainScaleShift] = fg.GrainScaleShift;
+        p[Av1Grain.CbMult] = fg.CbMult; p[Av1Grain.CbLumaMult] = fg.CbLumaMult; p[Av1Grain.CbOffset] = fg.CbOffset;
+        p[Av1Grain.CrMult] = fg.CrMult; p[Av1Grain.CrLumaMult] = fg.CrLumaMult; p[Av1Grain.CrOffset] = fg.CrOffset;
+        p[Av1Grain.Overlap] = fg.OverlapFlag ? 1 : 0; p[Av1Grain.ClipRestricted] = fg.ClipToRestrictedRange ? 1 : 0;
+        p[Av1Grain.McIdentity] = sh.MatrixCoefficients == 0 ? 1 : 0;
+        p[Av1Grain.BitDepth] = sh.BitDepth; p[Av1Grain.SsX] = sh.SubsamplingX; p[Av1Grain.SsY] = sh.SubsamplingY;
+        p[Av1Grain.Width] = (w + 1) & ~1; p[Av1Grain.Height] = (h + 1) & ~1;   // libaom works on the even-extended picture
+        p[Av1Grain.NumPlanes] = sh.NumPlanes;
+        var gb = Ensure(_acc, ref _grain, Av1Grain.Size(p[Av1Grain.Width], p[Av1Grain.Height]));
+        gb.View.SubView(0, Av1Grain.Params).CopyFromCPU(p);
+        var outB = Ensure(_acc, ref _grainOut, _fbInts);
+        _grainSetup!(1, gb.View, _tab!.View);
+        for (int pl = 0; pl < sh.NumPlanes; pl++)
+        {
+            int sx = pl > 0 ? sh.SubsamplingX : 0, sy = pl > 0 ? sh.SubsamplingY : 0;
+            int n = ((p[Av1Grain.Width] + sx) >> sx) * ((p[Av1Grain.Height] + sy) >> sy);
+            _grainApply!(n, outB.View, _fb!.View, gb.View, _st!.View, pl);
+        }
+        _grainRan = true;
+        await _acc.SynchronizeAsync();
+    }
+
+    /// <summary>Plane <paramref name="p"/> of the frame buffer: first sample, stride, visible width and height.</summary>
+    public (int At, int Stride, int Width, int Height) Plane(int p)
+        => (_planeAt[p], _planeStride[p], _superresRan ? (_upscaledWidth + (p > 0 ? _ssx : 0)) >> (p > 0 ? _ssx : 0) : _planeW[p], _planeH[p]);
+
+    /// <summary>
+    /// Superres: the frame upscaled horizontally (libaom's normative upscale), and with it the deblocked copy loop
+    /// restoration takes its stripe boundary lines from (libaom upscales those lines too).
+    /// </summary>
+    public async Task SuperresAsync()
+    {
+        if (!_useSuperres) return;
+        var src = Ensure(_acc, ref _srSrc, _fbInts);
+        src.View.SubView(0, _fbInts).CopyFrom(_fb!.View.SubView(0, _fbInts));
+        for (int p = 0; p < _numPlanes; p++)
+        {
+            int sx = p > 0 ? _ssx : 0, sy = p > 0 ? _ssy : 0;
+            int n = ((_upscaledWidth + sx) >> sx) * ((_frameHeight + sy) >> sy);
+            _superres!(n, _fb!.View, src.View, _st!.View, _tab!.View, p);
+            if (_cdefRan)
+            {
+                var up = Ensure(_acc, ref _debUp, _fbInts);
+                _superres!(n, up.View, _fbSrc!.View, _st!.View, _tab!.View, p);
+            }
+        }
+        _superresRan = true;
+        await _acc.SynchronizeAsync();
+    }
+
+    /// <summary>
+    /// Phase 3: reconstruct the frame <see cref="ParseFrameAsync"/> parsed (intra): every coded block's residual (inverse
+    /// transforms, all at once), then prediction + residual per superblock row of every tile. Returns the frame's error.
+    /// </summary>
+    public async Task<int> ReconstructAsync()
+    {
+        _itx!(Av1ReconKernels.ItxThreads, _txr!.View, _coef!.View, _tab!.View, _itxScratch!.View, _txRecords, _bitDepth);
+        var pacer = new LaunchPacer(_acc);
+        for (int row = 0; row < _maxSbRows; row++)
+        {
+            _recon!(_tiles, _fb!.View, _st!.View, _mi!.View, _coef!.View, _txr!.View, _tab!.View, _reconScratch!.View, row);
+            await pacer.LaunchedAsync();
+        }
+        await _acc.SynchronizeAsync();
+        return (await _st!.View.SubView(Av1FrameMeta.Error, 1).CopyToHostAsync())[0];
+    }
+
+    /// <summary>
+    /// The deblocking filter over the reconstructed frame (libaom's loop_filter_rows: no luma level = no filtering; a chroma
+    /// plane without its level is skipped), vertical edges then horizontal edges of each plane.
+    /// </summary>
+    public async Task DeblockAsync()
+    {
+        if (_lfLevel[0] == 0 && _lfLevel[1] == 0) return;
+        for (int p = 0; p < _numPlanes; p++)
+        {
+            if (p > 0 && _lfLevel[1 + p] == 0) continue;
+            int sx = p > 0 ? _ssx : 0, sy = p > 0 ? _ssy : 0;
+            int n = ((_miCols + sx) >> sx) * ((_miRows + sy) >> sy);
+            _deblock!(n, _fb!.View, _st!.View, _mi!.View, _tab!.View, p, 0);
+            _deblock!(n, _fb!.View, _st!.View, _mi!.View, _tab!.View, p, 1);
+        }
+        await _acc.SynchronizeAsync();
+    }
+
+    /// <summary>CDEF over the deblocked frame (from a copy of it, as libaom's line / column buffers), when the frame uses it.</summary>
+    public async Task CdefAsync()
+    {
+        if (!_doCdef) return;
+        var src = Ensure(_acc, ref _fbSrc, _fbInts);
+        src.View.SubView(0, _fbInts).CopyFrom(_fb!.View.SubView(0, _fbInts));
+        int blocks = ((_miCols + 1) >> 1) * ((_miRows + 1) >> 1);
+        Ensure(_acc, ref _cdefScratch, (long)blocks * 128);
+        _cdef!(blocks, _fb!.View, src.View, _st!.View, _mi!.View, _cdefScratch!.View);
+        _cdefRan = true;
+        await _acc.SynchronizeAsync();
+    }
+
+    /// <summary>
+    /// Loop restoration of every plane that uses it, from a copy of the frame (libaom restores into a second frame), with
+    /// the stripe boundary lines from the deblocked frame (CDEF's input copy, or the frame itself when CDEF did not run).
+    /// </summary>
+    public async Task LoopRestorationAsync()
+    {
+        if (_lrType[0] == 0 && _lrType[1] == 0 && _lrType[2] == 0) return;
+        var src = Ensure(_acc, ref _lrSrc, _fbInts);
+        src.View.SubView(0, _fbInts).CopyFrom(_fb!.View.SubView(0, _fbInts));
+        var deb = _cdefRan ? (_superresRan ? _debUp!.View : _fbSrc!.View) : src.View;
+        for (int p = 0; p < _numPlanes; p++)
+        {
+            if (_lrType[p] == 0) continue;
+            int sx = p > 0 ? _ssx : 0, sy = p > 0 ? _ssy : 0;
+            int n = ((_upscaledWidth + sx) >> sx) * ((_frameHeight + sy) >> sy);
+            _lr!(n, _fb!.View, src.View, deb, _st!.View, _tab!.View, p);
+        }
+        await _acc.SynchronizeAsync();
     }
 
     /// <summary>
@@ -194,7 +410,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
 
     public void Dispose()
     {
-        _itxScratch?.Dispose();
+        _itxScratch?.Dispose(); _reconScratch?.Dispose(); _fb?.Dispose(); _fbSrc?.Dispose(); _cdefScratch?.Dispose(); _lrSrc?.Dispose(); _srSrc?.Dispose(); _debUp?.Dispose(); _grain?.Dispose(); _grainOut?.Dispose();
         _tab?.Dispose(); _defaults?.Dispose(); _data?.Dispose(); _ctx?.Dispose();
         _st?.Dispose(); _mi?.Dispose(); _coef?.Dispose(); _txr?.Dispose();
     }

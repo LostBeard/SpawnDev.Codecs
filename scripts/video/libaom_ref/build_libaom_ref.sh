@@ -23,6 +23,7 @@ ls -la "$BUILD/Release/"aomdec.exe "$BUILD/Release/"inspect.exe
 VCVARS="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)/VC/Auxiliary/Build/vcvars64.bat"
 HERE="$(cd "$(dirname "$0")" && pwd -W)"
 SRCW="$(cd "$SRC" && pwd -W)"; BUILDW="$(cd "$BUILD" && pwd -W)"
+py -3 "$HERE0/gen_libaom_statics.py" "$SRC" "$BUILD/libaom_statics.h"   # reconintra.c's static tables for av1tables_dump
 BAT="$BUILD/cdf_dump_build.bat"
 printf '@call "%s" >nul\r\ncl /nologo /O2 /MD /I"%s" /I"%s" "%s/cdf_dump.c" /Fe"%s/Release/cdf_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
   "$(cygpath -w "$VCVARS")" "$SRCW" "$BUILDW" "$HERE" "$BUILDW" "$BUILDW" "$BUILDW" > "$BAT"

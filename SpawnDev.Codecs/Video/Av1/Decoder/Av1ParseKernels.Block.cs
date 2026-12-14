@@ -24,7 +24,7 @@ internal static partial class Av1ParseKernels
     private static void DecodeBlock(
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
         ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr, ArrayView<int> loc,
-        int ts, int aboveRow, int aw, int left, int miRow, int miCol, int bsize, int tileRow0, int tileCol0)
+        int ts, int aboveRow, int aw, int left, int miRow, int miCol, int bsize, int tileRow0, int tileCol0, int partition)
     {
         if (st[fm + Av1FrameMeta.FrameIsIntra] == 0 || st[fm + Av1FrameMeta.AllowIntrabc] != 0)
         {
@@ -177,6 +177,7 @@ internal static partial class Av1ParseKernels
                 mi[c + Av1Mi.QIndex] = qIndex;
                 mi[c + Av1Mi.DeltaLf] = deltaLfPacked;
                 mi[c + Av1Mi.Origin] = (miRow << 16) | miCol;
+                mi[c + Av1Mi.Partition] = partition;
             }
 
         // palette color maps (av1_visit_palette)

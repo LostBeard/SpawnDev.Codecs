@@ -52,7 +52,21 @@ internal static class Av1FrameMeta
     public const int TileStateAt = 282;      // Av1TileState.Stride ints per tile
     public const int AboveAt = 283;          // above contexts (Av1Above), per tile column range by mi col
     public const int LeftAt = 284;           // left contexts (Av1Left), Av1Left.Stride per tile
-    public const int Size = 288;
+    // reconstruction
+    public const int PlaneAt = 288;          // 3: each plane's first pixel in the frame buffer (ints, one per sample)
+    public const int PlaneStride = 291;      // 3
+    public const int EnableIntraEdgeFilter = 294;
+    public const int FrameWidth = 295, FrameHeight = 296;   // the coded (downscaled) size
+    // deblocking
+    public const int LfLevel = 300;          // 4: Y vertical edges, Y horizontal, U, V
+    public const int LfSharpness = 304, LfDeltaEnabled = 305;
+    public const int LfRefDeltas = 306;      // 8
+    public const int LfModeDeltas = 314;     // 2
+    // CDEF (secondary strengths as libaom uses them: 3 coded means 4)
+    public const int CdefDamping = 320;
+    public const int CdefYPri = 321, CdefYSec = 329, CdefUvPri = 337, CdefUvSec = 345;   // 8 each
+    public const int UpscaledWidth = 360;    // superres_upscaled_width (= FrameWidth without superres)
+    public const int Size = 368;
 }
 
 /// <summary>Errors the kernels store in <see cref="Av1FrameMeta.Error"/>.</summary>
@@ -80,13 +94,14 @@ internal static class Av1Mi
     public const int Cfl = 7;                // cfl_alpha_idx | joint sign << 8
     public const int PaletteSize = 8;        // y | uv << 8
     public const int FilterIntra = 9;        // use | mode << 1
-    public const int RefFrame = 10;          // ref_frame[0] (+1: 0 INTRA)
+    public const int RefFrame = 10;          // ref_frame[0] (INTRA_FRAME 0, LAST_FRAME 1 ..)
     public const int CdefStrength = 11;      // per 64x64: stored in that unit's first cell, -1 = not coded
     public const int QIndex = 12;            // current_qindex
     public const int DeltaLf = 13;           // delta_lf_from_base, or the 4 multi deltas packed as 4 x 8-bit two's complement
     public const int TxSkip = 14;            // luma all-zero flag of this 4x4's transform block (tx_skip)
     public const int TxType = 15;            // luma tx type of the transform block covering this 4x4 (tx_type_map)
     public const int Origin = 16;            // the block's top-left: mi_row << 16 | mi_col
+    public const int Partition = 17;         // the partition the block came from (mbmi->partition)
 }
 
 /// <summary>Per-tile parse state (int buffer, <see cref="Stride"/> per tile).</summary>
@@ -105,6 +120,7 @@ internal static class Av1TileState
     public const int CoefBase = 48;          // the tile's region of the coefficient buffer (host)
     public const int CoefCount = 49;         // coefficient ints used so far
     public const int TxBase = 50;            // the tile's first transform record (host)
+    public const int ReconCursor = 51;       // the next transform record to reconstruct
     public const int Stride = 56;
 }
 
