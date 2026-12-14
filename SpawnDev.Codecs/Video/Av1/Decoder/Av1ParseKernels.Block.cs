@@ -240,6 +240,9 @@ internal static partial class Av1ParseKernels
                 int maxW = T(tab, Av1Tables.TxSizeWide, maxRect), maxH = T(tab, Av1Tables.TxSizeHigh, maxRect);
                 int above = st[aboveRow + Av1Above.Txfm * aw + miCol] >= maxW ? 1 : 0;
                 int lft = st[left + Av1Left.Txfm + (miRow & 31)] >= maxH ? 1 : 0;
+                // get_tx_size_context: an inter neighbour counts by its block size
+                if (up && IsInter(mi, aboveMi)) above = T(tab, Av1Tables.BlockSizeWide, mi[aboveMi + Av1Mi.BSize] - 1) >= maxW ? 1 : 0;
+                if (leftAv && IsInter(mi, leftMi)) lft = T(tab, Av1Tables.BlockSizeHigh, mi[leftMi + Av1Mi.BSize] - 1) >= maxH ? 1 : 0;
                 int tctx = up && leftAv ? above + lft : (up ? above : (leftAv ? lft : 0));
                 int cat = TxSizeCat(bsize);
                 int maxDepth = bsize <= 3 ? (bsize == 0 ? 0 : 1) : 2;   // bsize_to_max_depth

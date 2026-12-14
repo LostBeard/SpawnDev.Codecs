@@ -204,7 +204,7 @@ internal static class Av1MvRef
             colOffset = 1;
             if ((b.MiCol & 1) != 0 && b.W4 < 2) --colOffset;
         }
-        bool step16 = b.W4 >= 4;
+        bool step16 = b.W4 >= 16;   // use_step_16: xd->width (4x4 units) >= 16
         for (int i = 0; i < endMi;)
         {
             int m = MiAt(st, b.MiRow + rowOffset, b.MiCol + colOffset + i);
@@ -240,7 +240,7 @@ internal static class Av1MvRef
             rowOffset = 1;
             if ((b.MiRow & 1) != 0 && b.H4 < 2) --rowOffset;
         }
-        bool step16 = b.H4 >= 4;
+        bool step16 = b.H4 >= 16;   // use_step_16: xd->height (4x4 units) >= 16
         for (int i = 0; i < endMi;)
         {
             int m = MiAt(st, b.MiRow + rowOffset + i, b.MiCol + colOffset);

@@ -686,8 +686,7 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// Phase 4b: every frame of every vector parsed in decode order on the accelerator (entropy contexts, segmentation maps
     /// and show-existing key frames carried through the reference slots) gives libaom's mode info: mi= on intra frames,
-    /// mii= on inter frames. Frames using temporal MVs (use_ref_frame_mvs) need 4c's motion field projection and are
-    /// counted, not failed, until then.
+    /// mii= on inter frames (temporal MVs from the projected motion field included). Intrabc frames wait for phase 4d.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task Av1Parse_AllFrames_ModeInfoMatchesLibaom()
@@ -711,7 +710,7 @@ public abstract partial class CodecsTestBase
         try
         {
             var failures = new List<string>();
-            int intraOk = 0, interOk = 0, interCompared = 0, refMvFrames = 0, refMvMismatch = 0, intrabc = 0;
+            int intraOk = 0, interOk = 0, interCompared = 0, refMvFrames = 0, intrabc = 0;
             foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
             {
                 if (!want.TryGetValue(v.Name, out var lines)) continue;
@@ -757,22 +756,21 @@ public abstract partial class CodecsTestBase
                                         }
                                         if (!ok)
                                         {
-                                            if (!intra && f.Header.UseRefFrameMvs) { refMvMismatch++; }
-                                            else failures.Add($"{v.Name} frame {n + 1} ({(intra ? "intra" : "inter")}): mode info differs");
+                                            failures.Add($"{v.Name} frame {n + 1} ({(intra ? "intra" : "inter")}): mode info differs");
                                             broken = true;   // later frames depend on this one
                                         }
                                         if (!intra && f.Header.UseRefFrameMvs) refMvFrames++;
                                         pipe.EndFrame();
                                         string? symDir = Environment.GetEnvironmentVariable("AV1_SYM_TRACE_DIR");
                                         if (SpawnDev.Codecs.Video.Av1.Decoder.Av1SymbolGpu.Trace && !string.IsNullOrEmpty(symDir)
-                                            && v.Name == Environment.GetEnvironmentVariable("AV1_SYM_TRACE_VECTOR"))
+                                            && (Environment.GetEnvironmentVariable("AV1_SYM_TRACE_VECTOR") ?? "").Split(',').Contains(v.Name))
                                         {
-                                            // diagnosis: the frame's CDF reads ("symbol nsyms rng icdf0", av1hdr_dump.c's AV1_SYM_TRACE lines)
+                                            // diagnosis: the frame's CDF reads ("symbol nsyms rng icdf0" as av1hdr_dump.c's AV1_SYM_TRACE lines, then the CDF offset)
                                             var tr = await pipe.SymbolTrace.CopyToHostAsync();
                                             var sbt = new System.Text.StringBuilder();
                                             int cnt = Math.Min(tr[0], SpawnDev.Codecs.Video.Av1.Decoder.Av1SymbolGpu.TraceEntries);
                                             for (int k = 0; k < cnt; k++)
-                                                sbt.Append(tr[1 + k * 4]).Append(' ').Append(tr[2 + k * 4]).Append(' ').Append((uint)tr[3 + k * 4]).Append(' ').Append(tr[4 + k * 4]).Append('\n');
+                                                sbt.Append(tr[1 + k * 5]).Append(' ').Append(tr[2 + k * 5]).Append(' ').Append((uint)tr[3 + k * 5]).Append(' ').Append(tr[4 + k * 5]).Append(' ').Append(tr[5 + k * 5]).Append('\n');
                                             File.WriteAllText(Path.Combine(symDir, $"{v.Name}.f{n + 1}.sym"), sbt.ToString());
                                         }
                                         string? fcDir = Environment.GetEnvironmentVariable("AV1_FC_DUMP_DIR");
@@ -794,7 +792,7 @@ public abstract partial class CodecsTestBase
                 catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
             }
         done:
-            Console.WriteLine($"AV1 parse, all frames: intra {intraOk} equal, inter {interOk} of {interCompared} equal; use_ref_frame_mvs frames {refMvFrames} ({refMvMismatch} differ until 4c); intrabc {intrabc}");
+            Console.WriteLine($"AV1 parse, all frames: intra {intraOk} equal, inter {interOk} of {interCompared} equal; use_ref_frame_mvs frames {refMvFrames}; intrabc {intrabc}");
             True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
         }
         finally { ReleaseAccelerator(ctx, acc); }
