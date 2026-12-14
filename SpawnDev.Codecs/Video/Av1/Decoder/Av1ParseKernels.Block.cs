@@ -412,19 +412,13 @@ internal static partial class Av1ParseKernels
                     txType = T(tab, Av1Tables.UvModeToTxType, uvMode);
                     if (T(tab, Av1Tables.ExtTxUsed, setType * 16 + txType) == 0) txType = 0;
                 }
-                int adj = AdjustedTxSize(tx);
-                int area = T(tab, Av1Tables.TxSizeWide, adj) * T(tab, Av1Tables.TxSizeHigh, adj);
-                for (int i = 0; i < area; i++) coef[coefAt + i] = 0;
                 int dqDc = DcQ(tab, segQ, plane == 1 ? st[fm + Av1FrameMeta.DeltaQUDc] : st[fm + Av1FrameMeta.DeltaQVDc], bitDepth);
                 int dqAc = AcQ(tab, segQ, plane == 1 ? st[fm + Av1FrameMeta.DeltaQUAc] : st[fm + Av1FrameMeta.DeltaQVAc], bitDepth);
                 int cul = ReadCoeffsTxb(ref r, d, ctx, cx, upd, tab, coef, coefAt, loc, tx, plane, txbCtx, txType, dqDc, dqAc, bitDepth, out eob);
                 SetEntropyContexts(st, aAt, lAt, tab, tx, cul, toRight, toBottom, pbw, pbh, bc, br);
             }
             if (eob > 0)
-            {
-                int adj = AdjustedTxSize(tx);
-                st[ts + Av1TileState.CoefCount] += T(tab, Av1Tables.TxSizeWide, adj) * T(tab, Av1Tables.TxSizeHigh, adj);
-            }
+                st[ts + Av1TileState.CoefCount] += T(tab, Av1Tables.TxSizeWide, tx) * T(tab, Av1Tables.TxSizeHigh, tx);
         }
         if (plane == 0)
         {
@@ -446,7 +440,7 @@ internal static partial class Av1ParseKernels
         st[ts + Av1TileState.TxCount] += 1;
         int rec = k * Av1TxRec.Stride;
         txr[rec + Av1TxRec.PlaneRowCol] = plane | ((pRow + br) << 2) | ((pCol + bc) << 17);
-        txr[rec + Av1TxRec.SizeType] = tx | (txType << 8) | ((eob > 0 ? 1 : 0) << 16);
+        txr[rec + Av1TxRec.SizeType] = tx | (txType << 8) | (eob > 0 ? Av1TxRec.NonZero : 0) | Av1TxRec.Valid | (lossless ? Av1TxRec.Lossless : 0);
         txr[rec + Av1TxRec.Mi] = here;
         txr[rec + Av1TxRec.Eob] = eob > 0 ? coefAt : -1;
     }
@@ -508,9 +502,6 @@ internal static partial class Av1ParseKernels
             }
         }
         if (lossless || sqrUp > 3) txType = 0;   // av1_get_tx_type
-        int adj = AdjustedTxSize(tx);
-        int area = T(tab, Av1Tables.TxSizeWide, adj) * T(tab, Av1Tables.TxSizeHigh, adj);
-        for (int i = 0; i < area; i++) coef[coefAt + i] = 0;
         int dqDc = DcQ(tab, segQ, st[fm + Av1FrameMeta.DeltaQYDc], bitDepth);
         int dqAc = AcQ(tab, segQ, 0, bitDepth);
         cul = ReadCoeffsTxbAfterSkip(ref r, d, ctx, cx, upd, tab, coef, coefAt, loc, tx, 0, txbCtx, txType, dqDc, dqAc, bitDepth, out eob);

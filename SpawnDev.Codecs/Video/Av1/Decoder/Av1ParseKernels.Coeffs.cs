@@ -214,6 +214,10 @@ internal static partial class Av1ParseKernels
         int width = T(tab, Av1Tables.TxSizeWide, adj);
         int height = T(tab, Av1Tables.TxSizeHigh, adj);
         int dcSignCtx = txbCtx >> 8;
+        // the block's coefficient area, full size (the in-place inverse transform needs it): zeroed only for a coded block,
+        // so a tile never writes past what it counts (CoefCount)
+        int fullArea = T(tab, Av1Tables.TxSizeWide, tx) * T(tab, Av1Tables.TxSizeHigh, tx);
+        for (int k = 0; k < fullArea; k++) coef[coefAt + k] = 0;
 
         int txClass = T(tab, Av1Tables.TxTypeToClass, txType);
         int scanAt = tab[Av1Tables.ScanOffset + tx * 16 + txType];
@@ -291,6 +295,7 @@ internal static partial class Av1ParseKernels
         int maxValue = (1 << (7 + bitDepth)) - 1;
         int minValue = -(1 << (7 + bitDepth));
         int shift = TxScale(tx);
+        int realH = T(tab, Av1Tables.TxSizeHigh, tx);   // stored column-major with the real height (Av1Itx.Inverse2d)
         int culLevel = 0, dcVal = 0;
         for (int c = 0; c < eob; ++c)
         {
@@ -309,7 +314,8 @@ internal static partial class Av1ParseKernels
             int dq = (int)(prod & 0xFFFFFF);
             dq >>= shift;
             if (sign != 0) dq = -dq;
-            coef[coefAt + pos] = dq < minValue ? minValue : (dq > maxValue ? maxValue : dq);
+            int col = pos >> bhl;
+            coef[coefAt + col * realH + (pos - (col << bhl))] = dq < minValue ? minValue : (dq > maxValue ? maxValue : dq);
         }
         culLevel = culLevel < CoeffContextMask ? culLevel : CoeffContextMask;
         if (dcVal < 0) culLevel |= 1 << CoeffContextBits;

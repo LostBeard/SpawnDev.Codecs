@@ -113,7 +113,10 @@ internal static class Av1TxRec
 {
     public const int Stride = 4;
     public const int PlaneRowCol = 0;        // plane | (row4 << 2) | (col4 << 17): position in 4x4 units of that plane
-    public const int SizeType = 1;           // tx size | tx type << 8 | (eob > 0) << 16
+    public const int SizeType = 1;           // tx size | tx type << 8 | NonZero | Valid | Lossless
+    public const int NonZero = 1 << 16;      // eob > 0: a residual
+    public const int Valid = 1 << 17;        // a record (the buffer is zeroed per frame)
+    public const int Lossless = 1 << 18;     // the segment is lossless: the 4x4 Walsh-Hadamard
     public const int Mi = 2;                 // the block's mode-info cell (mi_row * stride + mi_col of its top-left)
     public const int Eob = 3;
 }

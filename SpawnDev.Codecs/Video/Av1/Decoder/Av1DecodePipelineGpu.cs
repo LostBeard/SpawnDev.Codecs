@@ -21,6 +21,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private MemoryBuffer1D<byte, Stride1D.Dense>? _data;
     private MemoryBuffer1D<int, Stride1D.Dense>? _ctx, _st, _mi, _coef, _txr;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _parse;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _itx;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _itxScratch;
 
     public Av1DecodePipelineGpu(Accelerator accelerator) { _acc = accelerator; }
 
@@ -33,6 +35,9 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     {
         _parse ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseSbRowKernel));
+        _itx ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, int, int>(Av1ReconKernels.InverseTransformKernel));
+        _itxScratch ??= _acc.Allocate1D<int>((long)Av1ReconKernels.ItxThreads * Av1Itx.ScratchInts);
         if (_tab == null)
         {
             _tab = _acc.Allocate1D(Av1TableData.Data);
@@ -141,7 +146,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             tileState[b + Av1TileState.DataOffset] = t.Offset;
             tileState[b + Av1TileState.DataLength] = t.Length;
             int tMiW = fh.MiColStarts[tc + 1] - fh.MiColStarts[tc], tMiH = fh.MiRowStarts[tr + 1] - fh.MiRowStarts[tr];
-            long px = (long)tMiW * 4 * tMiH * 4;
+            int sbMask = (1 << mibLog2) - 1;   // transform blocks at the frame edge may reach to the superblock's edge
+            long px = (long)((tMiW + sbMask) & ~sbMask) * 4 * (((tMiH + sbMask) & ~sbMask) * 4);
             tileState[b + Av1TileState.CoefBase] = checked((int)coefAt); coefAt += px * numPlanesFactor;
             tileState[b + Av1TileState.TxBase] = checked((int)txAt); txAt += (long)tMiW * tMiH * numPlanesFactor;
             maxSbRows = Math.Max(maxSbRows, (tMiH + (1 << mibLog2) - 1) >> mibLog2);
@@ -154,7 +160,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         var miB = Ensure(_acc, ref _mi, (long)miRows * miCols * Av1Mi.Stride);
         miB.View.SubView(0, (long)miRows * miCols * Av1Mi.Stride).MemSetToZero();
         Ensure(_acc, ref _coef, coefAt);
-        Ensure(_acc, ref _txr, txAt * Av1TxRec.Stride);
+        var txrB = Ensure(_acc, ref _txr, txAt * Av1TxRec.Stride);
+        txrB.View.SubView(0, txAt * Av1TxRec.Stride).MemSetToZero();   // Av1TxRec.Valid marks the records written
         var dataB = Ensure(_acc, ref _data, tu.Length);
         DeviceTransfer.Upload(dataB.View, tu.Span);   // the compressed temporal unit (necessary input)
 
@@ -175,8 +182,19 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         return (await stB.View.SubView(Av1FrameMeta.Error, 1).CopyToHostAsync())[0];
     }
 
+    /// <summary>
+    /// The inverse transform of <paramref name="count"/> transform records (Av1TxRec) over <paramref name="coef"/>: each
+    /// coded block's residual in place of its coefficients.
+    /// </summary>
+    public async Task InverseTransformAsync(ArrayView<int> txr, ArrayView<int> coef, int count, int bitDepth)
+    {
+        await EnsureKernelsAsync();
+        _itx!(Av1ReconKernels.ItxThreads, txr, coef, _tab!.View, _itxScratch!.View, count, bitDepth);
+    }
+
     public void Dispose()
     {
+        _itxScratch?.Dispose();
         _tab?.Dispose(); _defaults?.Dispose(); _data?.Dispose(); _ctx?.Dispose();
         _st?.Dispose(); _mi?.Dispose(); _coef?.Dispose(); _txr?.Dispose();
     }

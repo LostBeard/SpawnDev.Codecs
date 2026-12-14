@@ -223,7 +223,7 @@ public abstract partial class CodecsTestBase
                 if (tab < 0) continue;
                 string file = l[..tab];
                 if (!want.TryGetValue(file, out var list)) want[file] = list = new List<string>();
-                list.Add(System.Text.RegularExpressions.Regex.Replace(l[(tab + 1)..], @" ?mi=[0-9a-f]{8}", ""));   // the mode-info hash: the parse test
+                list.Add(System.Text.RegularExpressions.Regex.Replace(l[(tab + 1)..], @" ?(mi|rec|lf|cdef|sr|lr|out)=[0-9a-f]{8}", ""));   // mode-info / pixel-stage hashes: the parse and reconstruction tests
             }
         }
         var failures = new List<string>();
@@ -368,6 +368,96 @@ public abstract partial class CodecsTestBase
             Console.WriteLine($"AV1 intra parse: {compared} frames compared with libaom ({intrabc} intrabc frames not yet decoded)");
             True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
             True(compared > 250, $"only {compared} intra frames compared");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// Phase 3: the inverse transforms (Av1Itx, every TX_SIZE x every 2-D type its 1-D transforms exist for x bit depth 8 /
+    /// 10 / 12, and the lossless Walsh-Hadamard) equal libaom's on deterministic coefficient blocks: libaom_itx.txt.gz from
+    /// scripts/video/libaom_ref/itx_dump.c (the same LCG and loop regenerate its coefficients here), each block's residual
+    /// added to mid-grey and hashed.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task Av1InverseTransform_EverySizeTypeAndDepth_MatchesLibaom()
+    {
+        var want = new List<(int Tx, int Type, int Bd, int Trial, string Hash)>();
+        using (var gz = new System.IO.Compression.GZipStream(new MemoryStream(ReadEmbedded(Av1VectorPrefix + "libaom_itx.txt.gz")), System.IO.Compression.CompressionMode.Decompress))
+        using (var rd = new StreamReader(gz))
+        {
+            string? l;
+            while ((l = rd.ReadLine()) != null)
+            {
+                var p = l.Split(' ');
+                if (p.Length == 5) want.Add((int.Parse(p[0]), int.Parse(p[1]), int.Parse(p[2]), int.Parse(p[3]), p[4]));
+            }
+        }
+        int[] tw = { 4, 8, 16, 32, 64, 4, 8, 8, 16, 16, 32, 32, 64, 4, 16, 8, 32, 16, 64 };
+        int[] th = { 4, 8, 16, 32, 64, 8, 4, 16, 8, 32, 16, 64, 32, 16, 4, 32, 8, 64, 16 };
+        uint lcg = 12345u;
+        uint Next() { lcg = lcg * 1103515245u + 12345u; return lcg >> 8; }
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var pipe = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecodePipelineGpu(acc);
+            var failures = new List<string>();
+            int compared = 0;
+            foreach (int bd in new[] { 8, 10, 12 })
+            {
+                // itx_dump.c's loop for this depth: coefficients (its column-major <= 32x32 layout) into ours (real height)
+                var cases = want.Where(w => w.Bd == bd).ToList();
+                int maxv = (1 << (7 + bd)) - 1;
+                var coefAt = new int[cases.Count];
+                int total = 0;
+                for (int k = 0; k < cases.Count; k++) { coefAt[k] = total; total += tw[cases[k].Tx] * th[cases[k].Tx]; }
+                var coef = new int[total];
+                var txr = new int[cases.Count * Av1TxRec.Stride];
+                for (int k = 0; k < cases.Count; k++)
+                {
+                    var (tx, type, _, trial, _) = cases[k];
+                    int aw = Math.Min(tw[tx], 32), ah = Math.Min(th[tx], 32), h = th[tx];
+                    int density = 1 + (trial & 3);
+                    for (int c = 0; c < aw; c++)
+                        for (int r = 0; r < ah; r++)
+                        {
+                            int v = 0;
+                            if ((int)(Next() & 3) < density)
+                            {
+                                uint n = Next();
+                                int sh = Math.Min(r + c, 12);
+                                int range = ((bd == 8 ? 1500 : bd == 10 ? 6000 : 24000) >> (sh >> 1)) + 1;
+                                v = (int)(n % (uint)(2 * range + 1)) - range;
+                                if (((n >> 18) & 31) == 0) v = (n & 1) != 0 ? maxv : -maxv - 1;
+                            }
+                            coef[coefAt[k] + c * h + r] = v;
+                        }
+                    txr[k * Av1TxRec.Stride + Av1TxRec.SizeType] = tx | ((type == 16 ? 0 : type) << 8) | Av1TxRec.NonZero | Av1TxRec.Valid | (type == 16 ? Av1TxRec.Lossless : 0);
+                    txr[k * Av1TxRec.Stride + Av1TxRec.Eob] = coefAt[k];
+                }
+                using var dCoef = acc.Allocate1D(coef);
+                using var dTxr = acc.Allocate1D(txr);
+                await pipe.InverseTransformAsync(dTxr.View, dCoef.View, cases.Count, bd);
+                await acc.SynchronizeAsync();
+                var res = await dCoef.View.CopyToHostAsync();
+                int grey = 1 << (bd - 1), pmax = (1 << bd) - 1;
+                for (int k = 0; k < cases.Count; k++)
+                {
+                    var (tx, type, _, trial, hash) = cases[k];
+                    uint hv = 2166136261u;
+                    for (int r = 0; r < th[tx]; r++)
+                        for (int c = 0; c < tw[tx]; c++)
+                        {
+                            int px = Math.Clamp(grey + res[coefAt[k] + c * th[tx] + r], 0, pmax);
+                            hv ^= (uint)px; hv *= 16777619u;
+                        }
+                    if (hv.ToString("x8") != hash && failures.Count < 40) failures.Add($"tx {tx} type {type} bd {bd} trial {trial}: {hv:x8} vs libaom {hash}");
+                    compared++;
+                }
+            }
+            Console.WriteLine($"AV1 inverse transforms: {compared} blocks compared with libaom");
+            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures));
+            True(compared == want.Count && compared > 3000, $"compared {compared} of {want.Count}");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

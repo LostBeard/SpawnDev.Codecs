@@ -21,6 +21,30 @@ static void puta(const char *k, const int *v, int n) {
   pos += snprintf(line + pos, sizeof(line) - pos, " ");
 }
 
+/* Pixel hashes per decode stage from libaom's stage hook (stage_hooks.patch): FNV-1a over every visible sample of every
+ * plane, row-major, plane after plane (as int: 8-bit and high-bitdepth alike). Printed as rec= (reconstruction, before any
+ * in-loop filter), lf= (deblocked), cdef=, sr= (superres upscaled), lr= (loop restored), out= (the decoded frame); a stage
+ * libaom skips is not printed. Same as the C# Av1PlaneHash. */
+extern void (*av1_ref_stage_hook)(int stage, const AV1_COMMON *cm, const YV12_BUFFER_CONFIG *buf);
+static unsigned int stage_hash[6];
+static int stage_seen[6];
+static void on_stage(int stage, const AV1_COMMON *cm, const YV12_BUFFER_CONFIG *b) {
+  unsigned int h = 2166136261u;
+  const int planes = cm->seq_params->monochrome ? 1 : 3;
+  for (int p = 0; p < planes; p++) {
+    const int w = p ? b->uv_crop_width : b->y_crop_width, ht = p ? b->uv_crop_height : b->y_crop_height;
+    const int stride = p ? b->uv_stride : b->y_stride;
+    const uint8_t *base = p == 0 ? b->y_buffer : (p == 1 ? b->u_buffer : b->v_buffer);
+    for (int y = 0; y < ht; y++)
+      for (int x = 0; x < w; x++) {
+        unsigned int v = (b->flags & YV12_FLAG_HIGHBITDEPTH) ? CONVERT_TO_SHORTPTR(base)[y * stride + x] : base[y * stride + x];
+        h ^= v; h *= 16777619u;
+      }
+  }
+  stage_hash[stage] = h;
+  stage_seen[stage] = 1;
+}
+
 static void on_frame(void *decoder, void *ctx) {
   (void)ctx;
   AV1Decoder *pbi = (AV1Decoder *)decoder;
@@ -163,6 +187,10 @@ static void on_frame(void *decoder, void *ctx) {
     pos += snprintf(line + pos, sizeof(line) - pos, "mi=%08x ", h);
     if (getenv("AV1_MI_DUMP")) fprintf(stderr, "end mi=%08x\n", h);
   }
+  static const char *const stage_name[6] = { "rec", "lf", "cdef", "sr", "lr", "out" };
+  for (int i = 0; i < 6; i++)
+    if (stage_seen[i]) pos += snprintf(line + pos, sizeof(line) - pos, "%s=%08x ", stage_name[i], stage_hash[i]);
+  memset(stage_seen, 0, sizeof(stage_seen));
   if (pos > 0) line[pos - 1] = 0;
   printf("%s\n", line);
 }
@@ -178,6 +206,7 @@ int main(int argc, char **argv) {
   aom_codec_ctx_t codec;
   if (aom_codec_dec_init(&codec, aom_codec_av1_dx(), NULL, 0)) { fprintf(stderr, "init failed\n"); return 1; }
   aom_inspect_init ii = { on_frame, NULL };
+  av1_ref_stage_hook = on_stage;
   aom_codec_control(&codec, AV1_SET_INSPECTION_CALLBACK, &ii);
   unsigned char fh[12];
   while (fread(fh, 1, 12, fp) == 12) {

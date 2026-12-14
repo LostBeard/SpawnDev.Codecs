@@ -1,0 +1,53 @@
+diff --git a/av1/decoder/decodeframe.c b/av1/decoder/decodeframe.c
+index b6ee3ac..3cb5fe9 100644
+--- a/av1/decoder/decodeframe.c
++++ b/av1/decoder/decodeframe.c
+@@ -73,6 +73,11 @@
+ #include "av1/decoder/inspection.h"
+ #endif
+ 
++/* SpawnDev.Codecs reference hooks (scripts/video/libaom_ref/stage_hooks.patch; diagnostics only, no effect on decoding):
++ * called with the frame buffer after each stage: 0 = reconstruction (all tiles, before any in-loop filter), 1 = deblocked,
++ * 2 = CDEF, 3 = superres upscaled, 4 = loop restoration, 5 = the decoded frame (every filter that applied). */
++void (*av1_ref_stage_hook)(int stage, const AV1_COMMON *cm, const YV12_BUFFER_CONFIG *buf) = NULL;
++
+ #define ACCT_STR __func__
+ 
+ #define AOM_MIN_THREADS_PER_TILE 1
+@@ -5396,6 +5401,7 @@ void av1_decode_tg_tiles_and_wrapup(AV1Decoder *pbi, const uint8_t *data,
+   if (end_tile != tiles->rows * tiles->cols - 1) {
+     return;
+   }
++  if (av1_ref_stage_hook) av1_ref_stage_hook(0, cm, &cm->cur_frame->buf);
+ 
+   av1_alloc_cdef_buffers(cm, &pbi->cdef_worker, &pbi->cdef_sync,
+                          pbi->num_workers, 1);
+@@ -5413,6 +5419,7 @@ void av1_decode_tg_tiles_and_wrapup(AV1Decoder *pbi, const uint8_t *data,
+ #if CONFIG_COLLECT_COMPONENT_TIMING
+     end_timing(pbi, av1_loop_filter_frame_time);
+ #endif
++    if (av1_ref_stage_hook) av1_ref_stage_hook(1, cm, &cm->cur_frame->buf);
+ 
+     const int do_cdef =
+         !pbi->skip_loop_filter && !cm->features.coded_lossless &&
+@@ -5447,8 +5454,10 @@ void av1_decode_tg_tiles_and_wrapup(AV1Decoder *pbi, const uint8_t *data,
+                          av1_cdef_init_fb_row);
+         }
+       }
++      if (av1_ref_stage_hook) av1_ref_stage_hook(2, cm, &cm->cur_frame->buf);
+ 
+       superres_post_decode(pbi);
++      if (av1_ref_stage_hook) av1_ref_stage_hook(3, cm, &cm->cur_frame->buf);
+ 
+       if (do_loop_restoration) {
+         av1_loop_restoration_save_boundary_lines(&pbi->common.cur_frame->buf,
+@@ -5483,7 +5492,9 @@ void av1_decode_tg_tiles_and_wrapup(AV1Decoder *pbi, const uint8_t *data,
+ #if CONFIG_COLLECT_COMPONENT_TIMING
+     end_timing(pbi, cdef_and_lr_time);
+ #endif
++    if (av1_ref_stage_hook) av1_ref_stage_hook(4, cm, &cm->cur_frame->buf);
+   }
++  if (av1_ref_stage_hook) av1_ref_stage_hook(5, cm, &cm->cur_frame->buf);
+ 
+   if (!pbi->dcb.corrupted) {
+     if (cm->features.refresh_frame_context == REFRESH_FRAME_CONTEXT_BACKWARD) {
