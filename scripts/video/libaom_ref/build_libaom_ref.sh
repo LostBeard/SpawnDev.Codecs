@@ -11,12 +11,15 @@ GEN="${LIBAOM_REF_GENERATOR:-Visual Studio 18 2026}"
 cmake -S "$SRC" -B "$BUILD" -G "$GEN" -A x64 \
   -DAOM_TARGET_CPU=generic -DCONFIG_AV1_ENCODER=0 -DCONFIG_MULTITHREAD=0 -DCONFIG_INSPECTION=1 \
   -DENABLE_TESTS=0 -DENABLE_DOCS=0 -DENABLE_TOOLS=0 -DENABLE_EXAMPLES=1
-cmake --build "$BUILD" --config Release --target aomdec inspect -- /m:2 /p:Priority=BelowNormal
+cmake --build "$BUILD" --config Release --target aomdec inspect -- -maxCpuCount:2
 ls -la "$BUILD/Release/"aomdec.exe "$BUILD/Release/"inspect.exe
 
 # cdf_dump: libaom's default FRAME_CONTEXT (4 q contexts) + field layout, compiled against the build above.
 VCVARS="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)/VC/Auxiliary/Build/vcvars64.bat"
 HERE="$(cd "$(dirname "$0")" && pwd -W)"
 SRCW="$(cd "$SRC" && pwd -W)"; BUILDW="$(cd "$BUILD" && pwd -W)"
-cmd //c "\"$VCVARS\" >nul && cl /nologo /O2 /I\"$SRCW\" /I\"$BUILDW\" \"$HERE/cdf_dump.c\" /Fe\"$BUILDW/Release/cdf_dump.exe\" /Fo\"$BUILDW/\" \"$BUILDW/Release/aom.lib\""
+BAT="$BUILD/cdf_dump_build.bat"
+printf '@call "%s" >nul\r\ncl /nologo /O2 /I"%s" /I"%s" "%s/cdf_dump.c" /Fe"%s/Release/cdf_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
+  "$(cygpath -w "$VCVARS")" "$SRCW" "$BUILDW" "$HERE" "$BUILDW" "$BUILDW" "$BUILDW" > "$BAT"
+cmd //c "$(cygpath -w "$BAT")"
 ls -la "$BUILD/Release/cdf_dump.exe"
