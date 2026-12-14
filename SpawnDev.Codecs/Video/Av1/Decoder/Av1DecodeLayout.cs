@@ -66,7 +66,15 @@ internal static class Av1FrameMeta
     public const int CdefDamping = 320;
     public const int CdefYPri = 321, CdefYSec = 329, CdefUvPri = 337, CdefUvSec = 345;   // 8 each
     public const int UpscaledWidth = 360;    // superres_upscaled_width (= FrameWidth without superres)
-    public const int Size = 368;
+    // inter frames (phase 4)
+    public const int EnableOrderHint = 368, OrderHintBits = 369, CurOrderHint = 370;
+    public const int RefOrderHint = 371;     // 8: by reference frame (LAST_FRAME 1 .. ALTREF_FRAME 7)
+    public const int RefSignBias = 379;      // 8
+    public const int GmType = 387;           // 8: TransformationType of each reference's global motion
+    public const int GmParams = 395;         // 8 x 6: wmmat
+    public const int AllowHp = 443, ForceIntegerMv = 444, AllowRefFrameMvs = 445;
+    public const int TplAt = 446;            // the projected motion field (av1_setup_motion_field): per 8x8, mfmv0 + ref offset
+    public const int Size = 448;
 }
 
 /// <summary>Errors the kernels store in <see cref="Av1FrameMeta.Error"/>.</summary>
@@ -83,7 +91,7 @@ internal static class Av1DecodeError
 /// <summary>Per-4x4 mode-info cell (int fields; every 4x4 unit of a block holds the block's values).</summary>
 internal static class Av1Mi
 {
-    public const int Stride = 20;
+    public const int Stride = 32;
     public const int BSize = 0;              // BLOCK_SIZE (+1, so 0 = not yet decoded)
     public const int YMode = 1;
     public const int UvMode = 2;
@@ -102,6 +110,15 @@ internal static class Av1Mi
     public const int TxType = 15;            // luma tx type of the transform block covering this 4x4 (tx_type_map)
     public const int Origin = 16;            // the block's top-left: mi_row << 16 | mi_col
     public const int Partition = 17;         // the partition the block came from (mbmi->partition)
+    public const int RefFrame1 = 18;         // ref_frame[1]: NONE_FRAME -1, INTRA_FRAME 0 (inter-intra), or a second reference
+    public const int Mv0 = 19, Mv1 = 20;     // int_mv (row low 16 bits, col high 16)
+    public const int InterpFilter = 21;      // interp_filters.as_int: y_filter | x_filter << 16
+    public const int MotionMode = 22;
+    public const int SkipMode = 23;
+    public const int CompType = 24;          // interinter_comp: type | wedge_index << 4 | wedge_sign << 8 | mask_type << 9
+    public const int CompIdx = 25;           // compound_idx | comp_group_idx << 1
+    public const int InterIntra = 26;        // interintra_mode | use_wedge << 4 | wedge_index << 5
+    public const int SegPredicted = 27;      // seg_id_predicted
 }
 
 /// <summary>Per-tile parse state (int buffer, <see cref="Stride"/> per tile).</summary>

@@ -182,6 +182,8 @@ int main(int argc, char **argv) {
       if (u[i] == 0) data[n++] = i;
     data[base] = n - base - 1;
   }
+  /* motion vector projection: div_mult[32] (mvref_common.c) */
+  I32(DivMult, div_mult, 32);
   /* film grain: gaussian_sequence[2048] */
   I32(GaussianSequence, gaussian_sequence, 2048);
   /* superres: av1_resize_filter_normative[64][UPSCALE_NORMATIVE_TAPS] */

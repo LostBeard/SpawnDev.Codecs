@@ -173,7 +173,11 @@ internal static partial class Av1ParseKernels
                 mi[c + Av1Mi.Cfl] = cfl;
                 mi[c + Av1Mi.PaletteSize] = pal;
                 mi[c + Av1Mi.FilterIntra] = filterIntra;
-                mi[c + Av1Mi.RefFrame] = 0;
+                mi[c + Av1Mi.RefFrame] = 0;        // INTRA_FRAME
+                mi[c + Av1Mi.RefFrame1] = -1;      // NONE_FRAME
+                mi[c + Av1Mi.Mv0] = 0;
+                mi[c + Av1Mi.Mv1] = 0;
+                mi[c + Av1Mi.SkipMode] = 0;
                 mi[c + Av1Mi.QIndex] = qIndex;
                 mi[c + Av1Mi.DeltaLf] = deltaLfPacked;
                 mi[c + Av1Mi.Origin] = (miRow << 16) | miCol;

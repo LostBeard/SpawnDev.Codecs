@@ -84,6 +84,12 @@ Speed follows correctness: per-tile entropy threads, wavefront recon, then the s
 - 4c Motion field projection (av1_setup_motion_field) for use_ref_frame_mvs. Gate: 4b's hash on mfmv vectors.
 - 4d Inter prediction (reconinter.c / convolve.c: 8-tap regular / smooth / sharp, scaled references, compound average /
   distance / wedge / difference-weighted, inter-intra, OBMC, warped local + global, intrabc). Gate: rec= on every frame.
+- Progress 12-14: 4a contexts done (06d05cb4: primary-ref load, frame-end save, CdfCounters). Oracle mii= for 310 inter
+  frames (504f31d8). Av1MvRef.cs = mvref_common.c port (stack, tpl, compound / single extras, gm MVs, mode ctx, drl ctx;
+  compiles, untested). Mi stride 32 with inter fields; frame meta 368..447 inter slots. NEXT: Av1ParseKernels.Inter.cs
+  (read_inter_frame_mode_info: segment pred / skip mode / is_inter / intra-in-inter / read_ref_frames + pred_common.c
+  contexts / modes + drl / read_mv / inter-intra / motion mode (av1_findSamples count) / compound type / interp filter /
+  var-tx + inter tx types + inter coefficient order), host fills the inter meta, seg map + tpl buffers per slot.
 - 4e Filters on inter frames (deblock skip / var-tx / ref + mode deltas; CDEF / LR as is), then every output MD5 of every
   8-bit and 10-bit vector, then the public Av1DecoderGpu API (phase 6).
 

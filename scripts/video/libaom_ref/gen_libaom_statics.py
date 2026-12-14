@@ -6,7 +6,7 @@ Usage: py -3 gen_libaom_statics.py <libaom source dir> <out .h>
 
 From av1/common/reconintra.c: extend_modes, has_tr_* / has_tr_tables, has_tr_vert_* / has_tr_vert_tables,
 has_bl_* / has_bl_tables, has_bl_vert_* / has_bl_vert_tables (top-right / bottom-left availability of intra edges).
-From av1/decoder/grain_synthesis.c: gaussian_sequence (film grain).
+From av1/decoder/grain_synthesis.c: gaussian_sequence (film grain). From av1/common/mvref_common.c: div_mult.
 """
 import os, re, sys
 
@@ -53,6 +53,9 @@ parts.append('typedef struct { const uint8_t *p; int n; } st_entry;   /* an arra
 parts += indexes
 g = open(os.path.join(src, 'av1', 'decoder', 'grain_synthesis.c'), encoding='utf-8').read().replace('\r\n', '\n')
 m = re.search(r'^static const int gaussian_sequence\[2048\] = \{.*?^\};', g, re.M | re.S)
+parts.append(m.group(0))
+mv = open(os.path.join(src, 'av1', 'common', 'mvref_common.c'), encoding='utf-8').read().replace('\r\n', '\n')
+m = re.search(r'^static const int div_mult\[32\] = \{.*?\};', mv, re.M | re.S)
 parts.append(m.group(0))
 parts.append('#endif')
 with open(out, 'w', encoding='utf-8', newline='\n') as f:
