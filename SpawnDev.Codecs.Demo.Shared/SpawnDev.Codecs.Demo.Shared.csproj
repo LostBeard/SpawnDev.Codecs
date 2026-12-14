@@ -87,6 +87,8 @@
 		<EmbeddedResource Include="TestData\Vp9Conformance\*" Exclude="TestData\Vp9Conformance\SOURCES.md" />
 		<!-- VP8 decoder: libvpx's VP8 conformance vectors + per-frame MD5s (TestData/Vp8Conformance/SOURCES.md) -->
 		<EmbeddedResource Include="TestData\Vp8Conformance\*" Exclude="TestData\Vp8Conformance\SOURCES.md" />
+		<!-- AV1 decoder: libaom's AV1 test vectors + per-frame MD5s (TestData/Av1Conformance/SOURCES.md) -->
+		<EmbeddedResource Include="TestData\Av1Conformance\*" Exclude="TestData\Av1Conformance\SOURCES.md" />
 		<EmbeddedResource Include="TestData\Vp9ComfyUI\*" />
 		<EmbeddedResource Include="TestData\Vp9Synthetic\*" />
 		<EmbeddedResource Include="TestData\Vp9Dsp\*" Exclude="TestData\Vp9Dsp\README.md" />
