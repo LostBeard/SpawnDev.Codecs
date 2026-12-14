@@ -7,6 +7,7 @@ Usage: py -3 gen_libaom_statics.py <libaom source dir> <out .h>
 From av1/common/reconintra.c: extend_modes, has_tr_* / has_tr_tables, has_tr_vert_* / has_tr_vert_tables,
 has_bl_* / has_bl_tables, has_bl_vert_* / has_bl_vert_tables (top-right / bottom-left availability of intra edges).
 From av1/decoder/grain_synthesis.c: gaussian_sequence (film grain). From av1/common/mvref_common.c: div_mult.
+From av1/common/reconinter.c: obmc_mask_1 .. obmc_mask_64 (OBMC blending weights).
 """
 import os, re, sys
 
@@ -57,6 +58,9 @@ parts.append(m.group(0))
 mv = open(os.path.join(src, 'av1', 'common', 'mvref_common.c'), encoding='utf-8').read().replace('\r\n', '\n')
 m = re.search(r'^static const int div_mult\[32\] = \{.*?\};', mv, re.M | re.S)
 parts.append(m.group(0))
+ri = open(os.path.join(src, 'av1', 'common', 'reconinter.c'), encoding='utf-8').read().replace('\r\n', '\n')
+m = re.search(r'^// obmc_mask_N\[overlap_position\]\n(.*?)\n(?=const uint8_t \*av1_get_obmc_mask)', ri, re.M | re.S)
+parts.append(m.group(1).rstrip())
 parts.append('#endif')
 with open(out, 'w', encoding='utf-8', newline='\n') as f:
     f.write('\n'.join(parts) + '\n')

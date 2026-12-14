@@ -636,6 +636,155 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    /// <summary>
+    /// Phase 4d: every frame of every vector decoded in order on the accelerator (inter prediction from the reference
+    /// pool, each loop filter stage libaom ran, the frame then kept for its refreshed slots) gives libaom's stage hashes
+    /// (rec / lf / cdef / sr / lr) and each output picture the vector's MD5. A vector stops at its first difference (later
+    /// frames predict from it). AV1_REC_DUMP_DIR: the reconstruction of a differing frame (int32 samples, plane by plane,
+    /// crop size) for comparison with av1hdr_dump's AV1_REC_DUMP.
+    /// </summary>
+    [TestMethod(Timeout = 3600000, Category = "NotOnWebGL")]
+    public async Task Av1Recon_AllFrames_MatchLibaomReconstruction()
+    {
+        var want = new Dictionary<string, List<Dictionary<string, string>>>();
+        using (var gz = new System.IO.Compression.GZipStream(new MemoryStream(ReadEmbedded(Av1VectorPrefix + "libaom_headers.tsv.gz")), System.IO.Compression.CompressionMode.Decompress))
+        using (var rd = new StreamReader(gz))
+        {
+            string? l;
+            while ((l = rd.ReadLine()) != null)
+            {
+                int tab = l.IndexOf('\t');
+                if (tab < 0) continue;
+                if (!want.TryGetValue(l[..tab], out var list)) want[l[..tab]] = list = new List<Dictionary<string, string>>();
+                var d = new Dictionary<string, string>();
+                foreach (System.Text.RegularExpressions.Match mm in System.Text.RegularExpressions.Regex.Matches(l, @" (rec|lf|cdef|sr|lr)=([0-9a-f]{8})"))
+                    d[mm.Groups[1].Value] = mm.Groups[2].Value;
+                list.Add(d);
+            }
+        }
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            int intraOk = 0, interOk = 0, outputs = 0, intrabc = 0, unsupported = 0, existingSkipped = 0;
+            foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
+            {
+                if (!want.TryGetValue(v.Name, out var lines)) continue;
+                using var pipe = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecodePipelineGpu(acc);
+                async Task<string> FrameHash(int planes)
+                {
+                    var fb = await pipe.FrameBuffer.CopyToHostAsync();
+                    uint h = 2166136261u;
+                    for (int p = 0; p < planes; p++)
+                    {
+                        var (at, stride, w, ht) = pipe.Plane(p);
+                        for (int y = 0; y < ht; y++)
+                            for (int x = 0; x < w; x++) { h ^= (uint)fb[at + y * stride + x]; h *= 16777619u; }
+                    }
+                    return h.ToString("x8");
+                }
+                async Task<string> OutputMd5(SpawnDev.Codecs.Video.Av1.Av1SequenceHeader sh)
+                {
+                    var fb = await pipe.OutputFrame.CopyToHostAsync();
+                    var bytes = new List<byte>();
+                    for (int p = 0; p < 3; p++)
+                    {
+                        var (at, stride, w, ht) = pipe.Plane(p < sh.NumPlanes ? p : 1);
+                        if (p >= sh.NumPlanes) { var (_, _, w0, h0) = pipe.Plane(0); w = (w0 + 1) >> 1; ht = (h0 + 1) >> 1; }
+                        for (int y = 0; y < ht; y++)
+                            for (int x = 0; x < w; x++)
+                            {
+                                int val = p < sh.NumPlanes ? fb[at + y * stride + x] : 1 << (sh.BitDepth - 1);
+                                bytes.Add((byte)val);
+                                if (sh.BitDepth > 8) bytes.Add((byte)(val >> 8));
+                            }
+                    }
+                    return Convert.ToHexString(System.Security.Cryptography.MD5.HashData(bytes.ToArray())).ToLowerInvariant();
+                }
+                var parser = new Av1ObuParser();
+                int n = 0, outIdx = 0;
+                bool broken = false;
+                try
+                {
+                    foreach (var tu in v.TemporalUnits)
+                    {
+                        var tuFrames = parser.ParseTemporalUnit(tu).ToList();
+                        int lastShown = tuFrames.FindLastIndex(x => x.Header.ShowFrame || x.Header.ShowExistingFrame);
+                        for (int fi = 0; fi < tuFrames.Count; fi++)
+                        {
+                            var f = tuFrames[fi];
+                            var sh = parser.Sequence!;
+                            if (f.Header.ShowExistingFrame)
+                            {
+                                if (f.Header.FrameType == Av1FrameType.Key) pipe.ShowExistingKeyFrame(f.Header.FrameToShowMapIdx);
+                                if (fi == lastShown) existingSkipped++;   // its output: the slot's picture (next)
+                            }
+                            else
+                            {
+                                if (f.Header.AllowIntrabc) { intrabc++; broken = true; }
+                                if (!broken && n < lines.Count)
+                                {
+                                    var w = lines[n];
+                                    string stage = "rec";
+                                    int err = await pipe.ParseFrameAsync(tu, f, sh, parser.References);
+                                    if (err == 0) err = await pipe.ReconstructAsync();
+                                    bool ok = err == 0 && w.TryGetValue("rec", out var wr) && await FrameHash(sh.NumPlanes) == wr;
+                                    if (ok && w.TryGetValue("lf", out var wl)) { stage = "lf"; await pipe.DeblockAsync(); ok = await FrameHash(sh.NumPlanes) == wl; }
+                                    if (ok && w.TryGetValue("cdef", out var wc)) { stage = "cdef"; await pipe.CdefAsync(); ok = await FrameHash(sh.NumPlanes) == wc; }
+                                    if (ok && f.Header.UseSuperres && w.TryGetValue("sr", out var ws)) { stage = "sr"; await pipe.SuperresAsync(); ok = await FrameHash(sh.NumPlanes) == ws; }
+                                    if (ok && w.TryGetValue("lr", out var wlr)) { stage = "lr"; await pipe.LoopRestorationAsync(); ok = await FrameHash(sh.NumPlanes) == wlr; }
+                                    string kind = f.Header.FrameIsIntra ? "intra" : "inter";
+                                    if (err == (int)SpawnDev.Codecs.Video.Av1.Decoder.Av1DecodeError.Unsupported) { unsupported++; broken = true; }
+                                    else if (err != 0) { failures.Add($"{v.Name} frame {n + 1} ({kind}): error {err}"); broken = true; }
+                                    else if (!ok)
+                                    {
+                                        failures.Add($"{v.Name} frame {n + 1} ({kind}): {stage} differs");
+                                        broken = true;
+                                        string? dumpDir = Environment.GetEnvironmentVariable("AV1_REC_DUMP_DIR");
+                                        if (stage == "rec" && !string.IsNullOrEmpty(dumpDir))
+                                        {
+                                            var fb = await pipe.FrameBuffer.CopyToHostAsync();
+                                            using var fs = new FileStream(Path.Combine(dumpDir, $"{v.Name}.f{n + 1}.rec"), FileMode.Create);
+                                            for (int p = 0; p < sh.NumPlanes; p++)
+                                            {
+                                                var (at, stride, pw, ph) = pipe.Plane(p);
+                                                for (int y = 0; y < ph; y++)
+                                                    for (int x = 0; x < pw; x++) fs.Write(BitConverter.GetBytes(fb[at + y * stride + x]));
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        if (f.Header.FrameIsIntra) intraOk++; else interOk++;
+                                        if (f.Header.ShowFrame && fi == lastShown && outIdx < v.Frames.Length)
+                                        {
+                                            await pipe.FilmGrainAsync(f.Header.FilmGrain, sh);
+                                            if (await OutputMd5(sh) != v.Frames[outIdx].Md5)
+                                                failures.Add($"{v.Name} output {outIdx + 1}: MD5 differs");
+                                            outputs++;
+                                        }
+                                    }
+                                    if (!broken) pipe.EndFrame();
+                                }
+                                n++;
+                            }
+                            Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
+                            if (failures.Count > 40) goto done;
+                        }
+                        if (lastShown >= 0) outIdx++;
+                    }
+                }
+                catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
+            }
+        done:
+            Console.WriteLine($"AV1 reconstruction, all frames: intra {intraOk}, inter {interOk} equal through every stage; {outputs} output MD5s; " +
+                $"{unsupported} vectors stopped at a tool not yet decoded, {intrabc} intrabc, {existingSkipped} show-existing outputs not compared");
+            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>av1hdr_dump.c's inter-frame "mii=" hash over the mode-info grid (fields by block kind).</summary>
     private static string Av1InterMiHash(int[] mi, int miRows, int miCols, System.Text.StringBuilder? dump = null)
     {

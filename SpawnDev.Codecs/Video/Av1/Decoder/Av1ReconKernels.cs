@@ -168,7 +168,11 @@ internal static class Av1ReconKernels
                 fim = -1;
                 pal = mi[here + Av1Mi.PaletteSize] >> 8;
             }
-            if (pal != 0)
+            if (mi[here + Av1Mi.RefFrame] > 0)
+            {
+                // an inter block: InterPredKernel has predicted it; only the residual is added here
+            }
+            else if (pal != 0)
             {
                 // palette: dst = palette[color map]
                 int mapStride = miCols * 4;

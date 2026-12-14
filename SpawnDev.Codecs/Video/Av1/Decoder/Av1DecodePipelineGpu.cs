@@ -36,6 +36,13 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _itx;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _recon;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _deblock;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _interPred;
+    // the reference pool: decoded frames (after every loop filter) that reference slots point at; one entry a frame
+    private MemoryBuffer1D<int, Stride1D.Dense>? _pool, _diffMask;
+    private const int PoolEntries = 9;   // 8 slots + the frame being decoded
+    private long _poolEntryInts;
+    private readonly int[] _slotEntry = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    private readonly int[][] _entryLayout = new int[PoolEntries][];   // planeAt[3], stride[3], w[3], h[3]
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>? _cdef;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _lr;
     private MemoryBuffer1D<int, Stride1D.Dense>? _lrSrc, _srSrc, _debUp;
@@ -54,7 +61,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private int _miRows, _miCols, _ssx, _ssy, _numPlanes;
     private MemoryBuffer1D<int, Stride1D.Dense>? _itxScratch, _reconScratch, _fb;
     private int _tiles, _maxSbRows, _txRecords, _bitDepth;
-    private readonly int[] _planeAt = new int[3], _planeStride = new int[3], _planeW = new int[3], _planeH = new int[3];
+    private readonly int[] _planeAt = new int[3], _planeStride = new int[3], _planeW = new int[3], _planeH = new int[3], _refW = new int[3];
+    private bool _frameIsIntra;
 
     public Av1DecodePipelineGpu(Accelerator accelerator) { _acc = accelerator; }
 
@@ -72,6 +80,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         _itxScratch ??= _acc.Allocate1D<int>((long)Av1ReconKernels.ItxThreads * Av1Itx.ScratchInts);
         _recon ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ReconKernels.ReconSbRowKernel));
+        _interPred ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1InterPred.InterPredKernel));
         _deblock ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, int, int>(Av1Deblock.DeblockKernel));
         _cdef ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
@@ -173,11 +183,25 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             int sx = p > 0 ? sh.SubsamplingX : 0, sy = p > 0 ? sh.SubsamplingY : 0;
             _planeAt[p] = checked((int)fbAt); _planeStride[p] = fbW >> sx;
             _planeW[p] = (fh.FrameWidth + sx) >> sx; _planeH[p] = (fh.FrameHeight + sy) >> sy;
+            _refW[p] = (fh.UpscaledWidth + sx) >> sx;
             m[Av1FrameMeta.PlaneAt + p] = _planeAt[p]; m[Av1FrameMeta.PlaneStride + p] = _planeStride[p];
             if (p < sh.NumPlanes) fbAt += (long)(fbW >> sx) * (fbH >> sy);
         }
         Ensure(_acc, ref _fb, fbAt);
         _fbInts = fbAt;
+        // a pool entry holds the sequence's largest frame in this layout
+        {
+            int mw = (((sh.MaxFrameWidth + 7) & ~7) + 127) & ~127, mh = (((sh.MaxFrameHeight + 7) & ~7) + 127) & ~127;
+            long entry = 0;
+            for (int p = 0; p < sh.NumPlanes; p++)
+                entry += (long)(mw >> (p > 0 ? sh.SubsamplingX : 0)) * (mh >> (p > 0 ? sh.SubsamplingY : 0));
+            entry = Math.Max(entry, fbAt);
+            if (entry > _poolEntryInts)
+            {
+                _pool?.Dispose(); _pool = null; _poolEntryInts = entry;
+                Array.Fill(_slotEntry, -1);
+            }
+        }
         _cdefRan = false; _superresRan = false; _grainRan = false;
         _useSuperres = fh.UseSuperres;
         m[Av1FrameMeta.UpscaledWidth] = fh.UpscaledWidth;
@@ -193,6 +217,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         _doCdef = !fh.CodedLossless && (fh.CdefBits != 0 || fh.CdefYPriStrength[0] != 0 || fh.CdefYSecStrength[0] != 0
             || fh.CdefUvPriStrength[0] != 0 || fh.CdefUvSecStrength[0] != 0);
         _bitDepth = sh.BitDepth;
+        _frameIsIntra = fh.FrameIsIntra;
         _segRows = miRows; _segCols = miCols;
         int maxCells = (2 * ((sh.MaxFrameWidth + 7) >> 3)) * (2 * ((sh.MaxFrameHeight + 7) >> 3));
         if (maxCells > _slotSegStride) { _slotSeg?.Dispose(); _slotSeg = null; _slotSegStride = maxCells; Array.Clear(_slotSegRows); Array.Clear(_slotSegCols); }
@@ -229,8 +254,26 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             for (int k = 0; k < 6; k++) m[Av1FrameMeta.GmParams + rf * 6 + k] = fh.GmParams[rf, k];
             if (rf > 0 && !fh.FrameIsIntra && refs != null)
             {
-                var slot = refs.Slots[fh.RefFrameIdx[rf - 1]];
-                m[Av1FrameMeta.RefScaled + rf] = slot.UpscaledWidth != fh.FrameWidth || slot.FrameHeight != fh.FrameHeight ? 1 : 0;
+                // av1_setup_scale_factors_for_frame(ref crop size, this frame's size): header metadata
+                int si = fh.RefFrameIdx[rf - 1];
+                var slot = refs.Slots[si];
+                int ow = slot.UpscaledWidth, oh = slot.FrameHeight, tw = fh.FrameWidth, th = fh.FrameHeight;
+                if (!(2 * tw >= ow && 2 * th >= oh && tw <= 16 * ow && th <= 16 * oh))
+                    throw new InvalidDataException("AV1: a reference frame has invalid dimensions");
+                int xfp = (int)((((long)ow << 14) + tw / 2) / tw), yfp = (int)((((long)oh << 14) + th / 2) / th);
+                m[Av1FrameMeta.RefScaleX + rf] = xfp; m[Av1FrameMeta.RefScaleY + rf] = yfp;
+                m[Av1FrameMeta.RefStepX + rf] = (xfp + 8) >> 4; m[Av1FrameMeta.RefStepY + rf] = (yfp + 8) >> 4;   // ROUND_POWER_OF_TWO(fp, 4)
+                m[Av1FrameMeta.RefScaled + rf] = xfp != 1 << 14 || yfp != 1 << 14 ? 1 : 0;   // av1_is_scaled
+                int e = _slotEntry[si];
+                if (e >= 0)
+                    for (int p = 0; p < 3; p++)
+                    {
+                        var lay = _entryLayout[e];
+                        m[Av1FrameMeta.RefPlaneAt + rf * 3 + p] = checked((int)(e * _poolEntryInts)) + lay[p];
+                        m[Av1FrameMeta.RefPlaneStride + rf * 3 + p] = lay[3 + p];
+                        m[Av1FrameMeta.RefPlaneW + rf * 3 + p] = lay[6 + p];
+                        m[Av1FrameMeta.RefPlaneH + rf * 3 + p] = lay[9 + p];
+                    }
             }
         }
         m[Av1FrameMeta.AllowHp] = fh.AllowHighPrecisionMv ? 1 : 0; m[Av1FrameMeta.ForceIntegerMv] = fh.ForceIntegerMv ? 1 : 0;
@@ -346,6 +389,19 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     public void EndFrame()
     {
         SaveFrameContext();
+        // the frame (after every loop filter) into a free pool entry, which the refreshed slots then reference (one
+        // device-side copy; slots refreshed together share the entry)
+        if (_refreshFlags != 0)
+        {
+            var pool = Ensure(_acc, ref _pool, PoolEntries * _poolEntryInts);
+            int e = 0;
+            while (Array.IndexOf(_slotEntry, e) >= 0) e++;
+            pool.View.SubView(e * _poolEntryInts, _fbInts).CopyFrom(_fb!.View.SubView(0, _fbInts));
+            _entryLayout[e] = new[] { _planeAt[0], _planeAt[1], _planeAt[2], _planeStride[0], _planeStride[1], _planeStride[2],
+                _refW[0], _refW[1], _refW[2], _planeH[0], _planeH[1], _planeH[2] };
+            for (int s = 0; s < 8; s++)
+                if ((_refreshFlags >> s & 1) != 0) _slotEntry[s] = e;
+        }
         if (_mvsInts > _slotMvsStride) { _slotMvs?.Dispose(); _slotMvs = null; _slotMvsStride = Math.Max(_mvsInts, _slotSegStride / 2 + 64); Array.Clear(_slotMvRows); Array.Clear(_slotMvCols); }
         var mvs = Ensure(_acc, ref _slotMvs, 8L * _slotMvsStride);
         for (int s = 0; s < 8; s++)
@@ -427,6 +483,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             if (_slotMvs != null)
                 _slotMvs.View.SubView((long)s * _slotMvsStride, _slotMvsStride).CopyFrom(_slotMvs.View.SubView((long)slot * _slotMvsStride, _slotMvsStride));
             _slotMvRows[s] = _slotMvRows[slot]; _slotMvCols[s] = _slotMvCols[slot];
+            _slotEntry[s] = _slotEntry[slot];
         }
     }
 
@@ -532,6 +589,17 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     /// </summary>
     public async Task<int> ReconstructAsync()
     {
+        if (!_frameIsIntra)
+        {
+            // inter prediction of every inter block (luma first: chroma DIFFWTD blending reads the luma masks)
+            var pool = Ensure(_acc, ref _pool, PoolEntries * _poolEntryInts);
+            var mask = Ensure(_acc, ref _diffMask, _fbInts);
+            for (int p = 0; p < _numPlanes; p++)
+            {
+                int n = ((_miCols * 4) >> (p > 0 ? _ssx : 0)) * ((_miRows * 4) >> (p > 0 ? _ssy : 0));
+                _interPred!(n, _fb!.View, pool.View, _st!.View, _mi!.View, _tab!.View, mask.View, p);
+            }
+        }
         _itx!(Av1ReconKernels.ItxThreads, _txr!.View, _coef!.View, _tab!.View, _itxScratch!.View, _txRecords, _bitDepth);
         var pacer = new LaunchPacer(_acc);
         for (int row = 0; row < _maxSbRows; row++)
@@ -607,7 +675,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     public void Dispose()
     {
         _frameCtx?.Dispose(); _slotCtx?.Dispose();
-        _itxScratch?.Dispose(); _reconScratch?.Dispose(); _fb?.Dispose(); _fbSrc?.Dispose(); _cdefScratch?.Dispose(); _lrSrc?.Dispose(); _srSrc?.Dispose(); _debUp?.Dispose(); _slotMvs?.Dispose(); _slotSeg?.Dispose(); _grain?.Dispose(); _grainOut?.Dispose();
+        _itxScratch?.Dispose(); _reconScratch?.Dispose(); _fb?.Dispose(); _fbSrc?.Dispose(); _cdefScratch?.Dispose(); _lrSrc?.Dispose(); _srSrc?.Dispose(); _debUp?.Dispose(); _pool?.Dispose(); _diffMask?.Dispose(); _slotMvs?.Dispose(); _slotSeg?.Dispose(); _grain?.Dispose(); _grainOut?.Dispose();
         _tab?.Dispose(); _defaults?.Dispose(); _data?.Dispose(); _ctx?.Dispose();
         _st?.Dispose(); _mi?.Dispose(); _coef?.Dispose(); _txr?.Dispose();
     }

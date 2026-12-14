@@ -85,6 +85,13 @@ internal static class Av1Tables
     public const int HasTrVertAt = 288213;
     public const int HasBlAt = 288359;
     public const int HasBlVertAt = 288809;
+    public const int InterpFilter8 = 288955;
+    public const int InterpFilter4 = 289467;
+    public const int WedgeMaskBuf = 289979;
+    public const int WedgeMaskOffset = 421051;
+    public const int SmoothInterintraMask = 421755;
+    public const int ObmcMask = 511867;
+    public const int WarpedFilter = 511994;
     /// <summary>Entries of the packed data.</summary>
-    public const int Total = 288955;
+    public const int Total = 513538;
 }

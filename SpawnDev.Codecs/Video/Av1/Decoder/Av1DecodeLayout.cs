@@ -85,7 +85,16 @@ internal static class Av1FrameMeta
     public const int SeqEnableRefFrameMvs = 469;
     public const int RefFrameSide = 470;     // 8: av1_calculate_ref_frame_side
     public const int MvsAt = 478;            // this frame's motion vectors per 8x8 (av1_copy_frame_mvs): mv, ref_frame
-    public const int Size = 480;
+    // inter prediction: each reference frame's planes in the reference pool, [rf * 3 + plane], and its scale factors
+    public const int RefPlaneAt = 480;       // 24: first sample in the pool
+    public const int RefPlaneStride = 504;   // 24
+    public const int RefPlaneW = 528;        // 24: crop width (the reference's upscaled width), subsampled
+    public const int RefPlaneH = 552;        // 24: crop height, subsampled
+    public const int RefScaleX = 576;        // 8: x_scale_fp (REF_NO_SCALE 1 << 14 = unscaled)
+    public const int RefScaleY = 584;        // 8
+    public const int RefStepX = 592;         // 8: x_step_q4 (1/1024 sample)
+    public const int RefStepY = 600;         // 8
+    public const int Size = 608;
 }
 
 /// <summary>Errors the kernels store in <see cref="Av1FrameMeta.Error"/>.</summary>

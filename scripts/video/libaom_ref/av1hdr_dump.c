@@ -44,6 +44,24 @@ static void on_stage(int stage, const AV1_COMMON *cm, const YV12_BUFFER_CONFIG *
   }
   stage_hash[stage] = h;
   stage_seen[stage] = 1;
+  /* AV1_REC_DUMP=<file>: the reconstruction (stage 0) of every frame appended as int32 samples, plane by plane, crop
+   * size (diagnosis: the C# test writes ours with AV1_REC_DUMP_DIR) */
+  if (stage == 0 && getenv("AV1_REC_DUMP")) {
+    FILE *rf = fopen(getenv("AV1_REC_DUMP"), "ab");
+    if (rf) {
+      for (int p = 0; p < planes; p++) {
+        const int w = p ? b->uv_crop_width : b->y_crop_width, ht = p ? b->uv_crop_height : b->y_crop_height;
+        const int stride = p ? b->uv_stride : b->y_stride;
+        const uint8_t *base = p == 0 ? b->y_buffer : (p == 1 ? b->u_buffer : b->v_buffer);
+        for (int y = 0; y < ht; y++)
+          for (int x = 0; x < w; x++) {
+            int v = (b->flags & YV12_FLAG_HIGHBITDEPTH) ? CONVERT_TO_SHORTPTR(base)[y * stride + x] : base[y * stride + x];
+            fwrite(&v, 4, 1, rf);
+          }
+      }
+      fclose(rf);
+    }
+  }
 }
 
 static void on_frame(void *decoder, void *ctx) {

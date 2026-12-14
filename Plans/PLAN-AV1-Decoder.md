@@ -99,6 +99,14 @@ Speed follows correctness: per-tile entropy threads, wavefront recon, then the s
   size / coeffs branches; intra frames write SegMapAt); (3) host fills the inter frame meta (order hints, sign bias, GM params,
   skip mode refs, reference mode, interp filter, seq enables, RefScaled, seg map + tpl buffers per slot); (4) test: mii= vs
   libaom on inter frames (needs every prior frame decoded in order: slots).
+- Progress 12-14 (evening): 4b + 4c DONE (f09c647a, 46fdde25, 5b344b67, bb4107ac). Av1Parse_AllFrames_ModeInfoMatchesLibaom:
+  every frame of every vector parsed in decode order (contexts, segmentation maps, MV fields per slot; show-existing key
+  frames) gives libaom's mode info: 277 intra + 310 of 310 inter frames (289 with temporal MVs); 2 intrabc frames wait for
+  4d. 4c: per-frame MV field saved (CopyFrameMvs), av1_setup_motion_field's choice of projections on the host from slot
+  metadata, ProjectMotionFieldKernel onto the tpl field (libaom mi_stride layout). Bugs found by a new symbol trace
+  (av1hdr_dump AV1_SYM_TRACE via stage_hooks.patch's od_ec_trace_fp, against Av1SymbolGpu.Trace = true, a compile-time
+  switch; compare with _runs-style script: first differing CDF read, named by its context offset): interp filter context
+  offsets swapped, MV scan use_step_16 threshold, tx size context with inter neighbours.
 - 4e Filters on inter frames (deblock skip / var-tx / ref + mode deltas; CDEF / LR as is), then every output MD5 of every
   8-bit and 10-bit vector, then the public Av1DecoderGpu API (phase 6).
 
