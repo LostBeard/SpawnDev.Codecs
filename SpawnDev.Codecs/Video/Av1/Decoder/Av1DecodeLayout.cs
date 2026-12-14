@@ -1,0 +1,119 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions (libaom: BSD-2-Clause +
+// AV1 Patent License 1.0).
+//
+// Device-side layouts of the AV1 decoder (Plans/PLAN-AV1-Decoder.md, phase 2): the frame meta int block the host fills from
+// Av1FrameHeader once per frame, the per-4x4 mode-info grid the parse kernel writes and every later kernel reads, the per-tile
+// parse state, and the transform-block records the reconstruction pass walks in decode order. A kernel and the host cannot
+// disagree about a slot because both use these names.
+
+namespace SpawnDev.Codecs.Video.Av1.Decoder;
+
+/// <summary>Slots of the frame meta int block (one per frame).</summary>
+internal static class Av1FrameMeta
+{
+    public const int MiCols = 0, MiRows = 1, MiStride = 2;
+    public const int Sb128 = 3;              // 1: 128x128 superblocks
+    public const int MibSizeLog2 = 4;        // 4 (64x64) or 5 (128x128)
+    public const int NumPlanes = 5, SsX = 6, SsY = 7, BitDepth = 8;
+    public const int TxMode = 9;             // 0 ONLY_4X4, 1 LARGEST, 2 SELECT
+    public const int ReducedTxSet = 10;
+    public const int AllowScreenContentTools = 11;
+    public const int AllowIntrabc = 12;
+    public const int EnableFilterIntra = 13;
+    public const int UpdateCdf = 14;         // !disable_cdf_update
+    public const int CodedLossless = 15;
+    public const int FrameIsIntra = 16;
+    public const int BaseQIdx = 17;
+    public const int DeltaQYDc = 18, DeltaQUDc = 19, DeltaQUAc = 20, DeltaQVDc = 21, DeltaQVAc = 22;
+    public const int UsingQmatrix = 23, QmY = 24, QmU = 25, QmV = 26;
+    public const int SegEnabled = 27, SegUpdateMap = 28, SegTemporalUpdate = 29, SegIdPreSkip = 30, LastActiveSegId = 31;
+    public const int SegFeatureMask = 32;    // 8: bit j = feature j enabled for segment i
+    public const int SegFeatureData = 40;    // 64: [segment * 8 + feature]
+    public const int Lossless = 104;         // 8: LosslessArray[segment]
+    public const int SegQIndex = 112;        // 8: get_qindex(1, segment) (ignoring delta q)
+    public const int CdefBits = 120;
+    public const int DeltaQPresent = 121, DeltaQRes = 122;   // DeltaQRes as 1 << delta_q_res
+    public const int DeltaLfPresent = 123, DeltaLfRes = 124, DeltaLfMulti = 125;
+    public const int LrType = 126;           // 3: 0 NONE, 1 WIENER, 2 SGRPROJ, 3 SWITCHABLE
+    public const int LrUnitSize = 129;       // 3: in pixels of that plane
+    public const int LrUnitCols = 132;       // 3: restoration units across the (upscaled) plane
+    public const int LrUnitRows = 135;       // 3
+    public const int UseSuperres = 138, SuperresDenom = 139;
+    public const int QCtx = 140;             // coefficient CDF q context of the frame
+    public const int TileCols = 141, TileRows = 142, TileColsLog2 = 143, TileRowsLog2 = 144;
+    public const int MiColStarts = 145;      // 65
+    public const int MiRowStarts = 210;      // 65
+    public const int ContextUpdateTileId = 275;
+    public const int Error = 276;            // first error any tile hit (Av1DecodeError)
+    // Regions of the state buffer (int offsets), set by the host for the frame's size.
+    public const int PalettePoolAt = 277;    // 24 ints (8 Y, 8 U, 8 V colors) per 8x8 position: ((mi_row >> 1) * ((MiCols + 1) >> 1) + (mi_col >> 1))
+    public const int ColorMapAt = 278;       // 2 planes (Y, then the UV map), MiCols * 4 x MiRows * 4 ints each (pixel footprint)
+    public const int LrUnitsAt = 279;        // 3: per plane, Av1LrUnit records (LrUnitCols x LrUnitRows)
+    public const int TileStateAt = 282;      // Av1TileState.Stride ints per tile
+    public const int AboveAt = 283;          // above contexts (Av1Above), per tile column range by mi col
+    public const int LeftAt = 284;           // left contexts (Av1Left), Av1Left.Stride per tile
+    public const int Size = 288;
+}
+
+/// <summary>Errors the kernels store in <see cref="Av1FrameMeta.Error"/>.</summary>
+internal static class Av1DecodeError
+{
+    public const int None = 0;
+    public const int TileTruncated = 1;      // the symbol decoder needed bytes past its tile
+    public const int BadPartition = 2;       // a partition invalid for the block size / subsampling
+    public const int BadSegmentId = 3;
+    public const int StackOverflow = 4;      // partition recursion deeper than the explicit stack
+    public const int Unsupported = 5;        // a tool this build does not decode yet (inter, intrabc ...)
+}
+
+/// <summary>Per-4x4 mode-info cell (int fields; every 4x4 unit of a block holds the block's values).</summary>
+internal static class Av1Mi
+{
+    public const int Stride = 20;
+    public const int BSize = 0;              // BLOCK_SIZE (+1, so 0 = not yet decoded)
+    public const int YMode = 1;
+    public const int UvMode = 2;
+    public const int Segment = 3;
+    public const int Skip = 4;               // skip_txfm
+    public const int TxSize = 5;
+    public const int AngleDelta = 6;         // y + 3 | (uv + 3) << 4
+    public const int Cfl = 7;                // cfl_alpha_idx | joint sign << 8
+    public const int PaletteSize = 8;        // y | uv << 8
+    public const int FilterIntra = 9;        // use | mode << 1
+    public const int RefFrame = 10;          // ref_frame[0] (+1: 0 INTRA)
+    public const int CdefStrength = 11;      // per 64x64: stored in that unit's first cell, -1 = not coded
+    public const int QIndex = 12;            // current_qindex
+    public const int DeltaLf = 13;           // delta_lf_from_base, or the 4 multi deltas packed as 4 x 8-bit two's complement
+    public const int TxSkip = 14;            // luma all-zero flag of this 4x4's transform block (tx_skip)
+    public const int TxType = 15;            // luma tx type of the transform block covering this 4x4 (tx_type_map)
+    public const int Origin = 16;            // the block's top-left: mi_row << 16 | mi_col
+}
+
+/// <summary>Per-tile parse state (int buffer, <see cref="Stride"/> per tile).</summary>
+internal static class Av1TileState
+{
+    public const int Decoder = 0;            // Av1RangeDecoderGpuState.StateInts
+    public const int MiRowStart = 8, MiRowEnd = 9, MiColStart = 10, MiColEnd = 11;
+    public const int SbRow = 12, SbCol = 13; // the next superblock to parse
+    public const int Done = 14;
+    public const int TxCount = 15;           // transform blocks recorded so far
+    public const int CurrentQIndex = 16;     // xd->current_base_qindex
+    public const int DeltaLfFromBase = 17;
+    public const int DeltaLfMulti = 18;      // 4
+    public const int LrRefs = 22;            // 3 planes x 8: Wiener v0..2, h0..2, sgrproj xqd0, xqd1 (the reference filters)
+    public const int DataOffset = 46, DataLength = 47;   // the tile's bytes in the data buffer (host)
+    public const int CoefBase = 48;          // the tile's region of the coefficient buffer (host)
+    public const int CoefCount = 49;         // coefficient ints used so far
+    public const int TxBase = 50;            // the tile's first transform record (host)
+    public const int Stride = 56;
+}
+
+/// <summary>A transform block in decode order (int records, <see cref="Stride"/> each), for reconstruction.</summary>
+internal static class Av1TxRec
+{
+    public const int Stride = 4;
+    public const int PlaneRowCol = 0;        // plane | (row4 << 2) | (col4 << 17): position in 4x4 units of that plane
+    public const int SizeType = 1;           // tx size | tx type << 8 | (eob > 0) << 16
+    public const int Mi = 2;                 // the block's mode-info cell (mi_row * stride + mi_col of its top-left)
+    public const int Eob = 3;
+}

@@ -11,6 +11,8 @@
 using SpawnDev.Codecs.Container.Ivf;
 using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Video.Av1.Decoder;
+using ILGPU.Runtime;
+using SpawnDev.ILGPU;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
@@ -221,7 +223,7 @@ public abstract partial class CodecsTestBase
                 if (tab < 0) continue;
                 string file = l[..tab];
                 if (!want.TryGetValue(file, out var list)) want[file] = list = new List<string>();
-                list.Add(l[(tab + 1)..]);
+                list.Add(System.Text.RegularExpressions.Regex.Replace(l[(tab + 1)..], @" ?mi=[0-9a-f]{8}", ""));   // the mode-info hash: the parse test
             }
         }
         var failures = new List<string>();
@@ -260,5 +262,99 @@ public abstract partial class CodecsTestBase
         Console.WriteLine($"AV1 headers: {compared} decoded frames compared with libaom");
         True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(60)));
         True(compared > 580, $"only {compared} frames compared");
+    }
+
+    /// <summary>The mode-info grid hash of av1hdr_dump.c's "mi=" (FNV-1a over every 4x4 cell's parse fields).</summary>
+    private static string Av1MiHash(int[] mi, int miRows, int miCols)
+    {
+        uint h = 2166136261u;
+        for (int r = 0; r < miRows; r++)
+            for (int c = 0; c < miCols; c++)
+            {
+                int b = (r * miCols + c) * Av1Mi.Stride;
+                int ang = mi[b + Av1Mi.AngleDelta];
+                int uv = mi[b + Av1Mi.UvMode];
+                int fi = mi[b + Av1Mi.FilterIntra];
+                int pal = mi[b + Av1Mi.PaletteSize];
+                Span<int> v = stackalloc int[14];
+                v[0] = mi[b + Av1Mi.BSize] - 1; v[1] = mi[b + Av1Mi.YMode]; v[2] = uv; v[3] = mi[b + Av1Mi.Skip];
+                v[4] = mi[b + Av1Mi.TxSize]; v[5] = mi[b + Av1Mi.Segment];
+                v[6] = (ang & 15) - 3; v[7] = (ang >> 4) - 3;
+                v[8] = uv == 13 ? mi[b + Av1Mi.Cfl] : 0;
+                v[9] = pal & 0xFF; v[10] = pal >> 8;
+                v[11] = fi & 1; v[12] = (fi & 1) != 0 ? fi >> 1 : 0; v[13] = 0;
+                for (int i = 0; i < 14; i++) { h ^= (uint)v[i]; h *= 16777619u; }
+            }
+        return h.ToString("x8");
+    }
+
+    /// <summary>
+    /// Phase 2 (parse): every intra frame's tiles parse on the accelerator to libaom's mode-info grid (block sizes, modes,
+    /// skip, transform sizes, segments, angle deltas, CfL, palette sizes, filter intra), checked by the grid hash of
+    /// libaom_headers.tsv.gz.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1Parse_IntraFrames_ModeInfoMatchesLibaom()
+    {
+        var want = new Dictionary<string, List<string>>();
+        using (var gz = new System.IO.Compression.GZipStream(new MemoryStream(ReadEmbedded(Av1VectorPrefix + "libaom_headers.tsv.gz")), System.IO.Compression.CompressionMode.Decompress))
+        using (var rd = new StreamReader(gz))
+        {
+            string? l;
+            while ((l = rd.ReadLine()) != null)
+            {
+                int tab = l.IndexOf('\t');
+                if (tab < 0) continue;
+                if (!want.TryGetValue(l[..tab], out var list)) want[l[..tab]] = list = new List<string>();
+                var mm = System.Text.RegularExpressions.Regex.Match(l, @"mi=([0-9a-f]{8})");
+                list.Add(mm.Success ? mm.Groups[1].Value : "");
+            }
+        }
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var pipe = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecodePipelineGpu(acc);
+            var failures = new List<string>();
+            int compared = 0, intrabc = 0;
+            foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
+            {
+                if (!want.TryGetValue(v.Name, out var lines)) continue;
+                var parser = new Av1ObuParser();
+                int n = 0;
+                try
+                {
+                    foreach (var tu in v.TemporalUnits)
+                        foreach (var f in parser.ParseTemporalUnit(tu))
+                        {
+                            if (!f.Header.ShowExistingFrame)
+                            {
+                                if (f.Header.FrameIsIntra && f.Header.AllowIntrabc) intrabc++;   // intra block copy: phase 4
+                                else if (f.Header.FrameIsIntra && n < lines.Count && lines[n].Length > 0)
+                                {
+                                    int err = await pipe.ParseFrameAsync(tu, f, parser.Sequence!);
+                                    if (err != 0) failures.Add($"{v.Name} frame {n + 1}: parse error {err}");
+                                    else
+                                    {
+                                        var grid = await pipe.ModeInfo.SubView(0, (long)f.Header.MiRows * f.Header.MiCols * Av1Mi.Stride).CopyToHostAsync();
+                                        string got = Av1MiHash(grid, f.Header.MiRows, f.Header.MiCols);
+                                        if (got != lines[n]) failures.Add($"{v.Name} frame {n + 1}: mode info differs ({f.Header.FrameWidth}x{f.Header.FrameHeight}, {f.Header.TileCols}x{f.Header.TileRows} tiles)");
+                                    }
+                                    compared++;
+                                }
+                                n++;
+                            }
+                            Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
+                            if (failures.Count > 40) goto done;
+                        }
+                }
+                catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
+            }
+        done:
+            Console.WriteLine($"AV1 intra parse: {compared} frames compared with libaom ({intrabc} intrabc frames not yet decoded)");
+            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            True(compared > 250, $"only {compared} intra frames compared");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
     }
 }

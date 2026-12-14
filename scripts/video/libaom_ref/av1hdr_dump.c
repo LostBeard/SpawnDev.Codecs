@@ -132,6 +132,27 @@ static void on_frame(void *decoder, void *ctx) {
     put("gcrm", g->cr_mult); put("gcrlm", g->cr_luma_mult); put("gcro", g->cr_offset);
     put("goverlap", g->overlap_flag); put("gclip", g->clip_to_restricted_range);
   }
+  /* mode-info grid hash (intra frames: what the phase-2 parse kernel produces): FNV-1a over every 4x4 cell, row-major, of
+   * bsize, mode, uv_mode, skip_txfm, tx_size, segment_id, angle_delta[0..1], cfl (alpha idx | signs << 8, only for CFL),
+   * palette_size[0..1], use_filter_intra, filter_intra_mode (only when used). Same as the C# Av1MiHash. */
+  if (frame_is_intra_only(cm)) {
+    unsigned int h = 2166136261u;
+    const CommonModeInfoParams *mp = &cm->mi_params;
+    for (int r = 0; r < mp->mi_rows; r++)
+      for (int c = 0; c < mp->mi_cols; c++) {
+        const MB_MODE_INFO *m = mp->mi_grid_base[r * mp->mi_stride + c];
+        int v[14];
+        v[0] = m->bsize; v[1] = m->mode; v[2] = m->uv_mode; v[3] = m->skip_txfm; v[4] = m->tx_size; v[5] = m->segment_id;
+        v[6] = m->angle_delta[0]; v[7] = m->angle_delta[1];
+        v[8] = m->uv_mode == UV_CFL_PRED ? (m->cfl_alpha_idx | (m->cfl_alpha_signs << 8)) : 0;
+        v[9] = m->palette_mode_info.palette_size[0]; v[10] = m->palette_mode_info.palette_size[1];
+        v[11] = m->filter_intra_mode_info.use_filter_intra;
+        v[12] = m->filter_intra_mode_info.use_filter_intra ? m->filter_intra_mode_info.filter_intra_mode : 0;
+        v[13] = 0;
+        for (int i = 0; i < 14; i++) { h ^= (unsigned int)v[i]; h *= 16777619u; }
+      }
+    pos += snprintf(line + pos, sizeof(line) - pos, "mi=%08x ", h);
+  }
   if (pos > 0) line[pos - 1] = 0;
   printf("%s\n", line);
 }
