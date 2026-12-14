@@ -63,6 +63,29 @@ Speed follows correctness: per-tile entropy threads, wavefront recon, then the s
   canonical line) + make_headers_tsv.py -> TestData/Av1Conformance/libaom_headers.tsv.gz + test
   Av1FrameHeader_EveryDecodedFrame_MatchesLibaom (C# side Av1HeaderLine). Needs the tool built + the TSV generated.
 - Default entropy context: Av1DefaultContext.bin (libaom FRAME_CONTEXT, 4 q contexts) + Av1ContextLayout.g.cs (838fcd84).
+- 2026-12-14: phase 2 done (4a12cc13, 98594b76, c8898f49): GPU intra parse (Av1ParseKernels: one thread per tile, one
+  superblock row per launch) == libaom mode info on 279 intra frames; inverse transforms (Av1Itx1d.g.cs generated from
+  av1_inv_txfm1d.c + Av1InverseTransforms.cs, no int64) == libaom on 3492 blocks (itx_dump.c).
+- 2026-12-14: phase 3 done (641957eb): intra prediction, reconstruction, deblock, CDEF, LR, superres, film grain.
+  Oracles: stage_hooks.patch (libaom: av1_ref_stage_hook after recon / deblock / CDEF / superres / LR) -> av1hdr_dump
+  rec= lf= cdef= sr= lr= out=; 277 intra frames equal at every stage, 275 output pictures MD5-exact (film grain incl.),
+  CUDA / OpenCL / Velocity / CPU. Not yet: intrabc (2 frames), superres on an actual frame (no intra vector uses it).
+
+## Phase 4 plan (inter frames), in order, each gated against libaom before the next
+
+- 4a Frame state on the device: the 8 reference slots (pixels, saved entropy contexts, segmentation map, per-8x8 motion
+  field for mfmv, order hints / frame dims), frame-end CDF update (context_update_tile_id's adapted context, counters reset)
+  and loading the primary_ref_frame's context; show_existing_frame output. Gate: key / intra-only frames that use a
+  primary ref, and decode order across whole vectors (refresh bookkeeping) through the header oracle.
+- 4b Inter mode info parse (decodemv.c read_inter_frame_mode_info + mvref_common.c ref MV stack: spatial + temporal,
+  global MV candidates, skip mode, compound refs, read_mv, interp filters / dual filter, motion modes OBMC / warped (with
+  warp sample selection), inter-intra, compound type, var-tx read_tx_size_vartx, inter tx sets, segment id prediction).
+  Gate: av1hdr_dump's mi= hash extended with the inter fields (ref frames, MVs, modes) on every frame.
+- 4c Motion field projection (av1_setup_motion_field) for use_ref_frame_mvs. Gate: 4b's hash on mfmv vectors.
+- 4d Inter prediction (reconinter.c / convolve.c: 8-tap regular / smooth / sharp, scaled references, compound average /
+  distance / wedge / difference-weighted, inter-intra, OBMC, warped local + global, intrabc). Gate: rec= on every frame.
+- 4e Filters on inter frames (deblock skip / var-tx / ref + mode deltas; CDEF / LR as is), then every output MD5 of every
+  8-bit and 10-bit vector, then the public Av1DecoderGpu API (phase 6).
 
 ## Phase 2 design (intra frames on the GPU)
 
