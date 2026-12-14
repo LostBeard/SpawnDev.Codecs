@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Build libaom's decoder (BSD-2-Clause) as plain C, the reference for our AV1 decoder (Plans/PLAN-AV1-Decoder.md):
+# aomdec (--md5 / --rawvideo per frame) and the inspect example (CONFIG_INSPECTION: per-frame mode info as JSON).
+# Generic C target (no SIMD), single thread, no encoder.
+#   bash build_libaom_ref.sh <libaom source dir (tag v3.15.3)> <build dir>
+# Needs CMake and Perl on PATH and Visual Studio (2026 = generator "Visual Studio 18 2026").
+# Heavy on CPU for a few minutes: check the board first (board_preflight.py).
+set -euo pipefail
+SRC="$1"; BUILD="$2"
+GEN="${LIBAOM_REF_GENERATOR:-Visual Studio 18 2026}"
+cmake -S "$SRC" -B "$BUILD" -G "$GEN" -A x64 \
+  -DAOM_TARGET_CPU=generic -DCONFIG_AV1_ENCODER=0 -DCONFIG_MULTITHREAD=0 -DCONFIG_INSPECTION=1 \
+  -DENABLE_TESTS=0 -DENABLE_DOCS=0 -DENABLE_TOOLS=0 -DENABLE_EXAMPLES=1
+cmake --build "$BUILD" --config Release --target aomdec inspect -- /m:2 /p:Priority=BelowNormal
+ls -la "$BUILD/Release/"aomdec.exe "$BUILD/Release/"inspect.exe
+
+# cdf_dump: libaom's default FRAME_CONTEXT (4 q contexts) + field layout, compiled against the build above.
+VCVARS="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -property installationPath)/VC/Auxiliary/Build/vcvars64.bat"
+HERE="$(cd "$(dirname "$0")" && pwd -W)"
+SRCW="$(cd "$SRC" && pwd -W)"; BUILDW="$(cd "$BUILD" && pwd -W)"
+cmd //c "\"$VCVARS\" >nul && cl /nologo /O2 /I\"$SRCW\" /I\"$BUILDW\" \"$HERE/cdf_dump.c\" /Fe\"$BUILDW/Release/cdf_dump.exe\" /Fo\"$BUILDW/\" \"$BUILDW/Release/aom.lib\""
+ls -la "$BUILD/Release/cdf_dump.exe"

@@ -143,6 +143,31 @@ public sealed record Av1SequenceHeader
 
     /// <summary>film_grain_params_present flag.</summary>
     public bool FilmGrainParamsPresent { get; init; }
+
+    /// <summary>timing_info_present_flag.</summary>
+    public bool TimingInfoPresent { get; init; }
+    /// <summary>equal_picture_interval (timing info).</summary>
+    public bool EqualPictureInterval { get; init; }
+    /// <summary>decoder_model_info_present_flag.</summary>
+    public bool DecoderModelInfoPresent { get; init; }
+    /// <summary>buffer_removal_time_length_minus_1 (decoder model info).</summary>
+    public int BufferRemovalTimeLengthMinus1 { get; init; }
+    /// <summary>frame_presentation_time_length_minus_1 (decoder model info).</summary>
+    public int FramePresentationTimeLengthMinus1 { get; init; }
+    /// <summary>operating_point_idc of each operating point (one entry, 0, for a reduced still picture header).</summary>
+    public int[] OperatingPointIdc { get; init; } = { 0 };
+    /// <summary>decoder_model_present_for_this_op of each operating point.</summary>
+    public bool[] DecoderModelPresentForOp { get; init; } = { false };
+    /// <summary>frame_width_bits_minus_1.</summary>
+    public int FrameWidthBitsMinus1 { get; init; }
+    /// <summary>frame_height_bits_minus_1.</summary>
+    public int FrameHeightBitsMinus1 { get; init; }
+    /// <summary>delta_frame_id_length_minus_2.</summary>
+    public int DeltaFrameIdLengthMinus2 { get; init; }
+    /// <summary>1 for a monochrome stream, else 3.</summary>
+    public int NumPlanes => Monochrome ? 1 : 3;
+    /// <summary>OrderHintBits (0 without order hints).</summary>
+    public int OrderHintBits => EnableOrderHint ? OrderHintBitsMinus1 + 1 : 0;
 }
 
 /// <summary>AV1 sequence header parser.</summary>
@@ -169,6 +194,10 @@ public static class Av1SequenceHeaderParser
         bool initialDisplayDelayPresent = false;
 
         int seqLevelIdx0 = 0, seqTier0 = 0;
+        bool equalPicInterval = false;
+        int bufferDelayLengthMinus1 = 0, bufferRemovalTimeLengthMinus1 = 0, framePresentationTimeLengthMinus1 = 0;
+        int[] opIdc = { 0 };
+        bool[] opModel = { false };
         if (reducedStill)
         {
             // OP count = 1; operating_point_idc = 0; per spec, just one
@@ -182,25 +211,40 @@ public static class Av1SequenceHeaderParser
             {
                 br.ReadBits(32); // num_units_in_display_tick
                 br.ReadBits(32); // time_scale
-                bool equalPicInterval = br.ReadFlag();
+                equalPicInterval = br.ReadFlag();
                 if (equalPicInterval) ReadUvlc(ref br); // num_ticks_per_picture_minus_1
                 decoderModelInfoPresent = br.ReadFlag();
-                if (decoderModelInfoPresent) ReadDecoderModelInfo(ref br);
+                if (decoderModelInfoPresent)
+                {
+                    bufferDelayLengthMinus1 = (int)br.ReadBits(5);
+                    br.ReadBits(32);                                      // num_units_in_decoding_tick
+                    bufferRemovalTimeLengthMinus1 = (int)br.ReadBits(5);
+                    framePresentationTimeLengthMinus1 = (int)br.ReadBits(5);
+                }
             }
 
             initialDisplayDelayPresent = br.ReadFlag();
             int opCntMinus1 = (int)br.ReadBits(5);
+            opIdc = new int[opCntMinus1 + 1];
+            opModel = new bool[opCntMinus1 + 1];
             for (int i = 0; i <= opCntMinus1; i++)
             {
-                br.ReadBits(12); // operating_point_idc[i]
+                opIdc[i] = (int)br.ReadBits(12);
                 int level = (int)br.ReadBits(5);
                 if (i == 0) seqLevelIdx0 = level;
                 int tier = level > 7 ? (int)br.ReadBits(1) : 0; // seq_tier[i]
                 if (i == 0) seqTier0 = tier;
                 if (decoderModelInfoPresent)
                 {
-                    bool present = br.ReadFlag();
-                    if (present) br.ReadBits(20); // operating_parameters_info[i]
+                    opModel[i] = br.ReadFlag();
+                    if (opModel[i])
+                    {
+                        // operating_parameters_info: decoder_buffer_delay, encoder_buffer_delay (n bits each), low_delay_mode_flag
+                        int n = bufferDelayLengthMinus1 + 1;
+                        br.ReadBits(n);
+                        br.ReadBits(n);
+                        br.ReadBits(1);
+                    }
                 }
                 if (initialDisplayDelayPresent)
                 {
@@ -306,6 +350,14 @@ public static class Av1SequenceHeaderParser
             subX = 1;
             subY = 1;
         }
+        else if (colorPrimaries == 1 && transferChars == 13 && matrixCoefs == 0)
+        {
+            // sRGB (BT.709 primaries, sRGB transfer, identity matrix): full range 4:4:4, no colour range bit
+            colorRangeFull = true;
+            subX = 0;
+            subY = 0;
+            separateUvDeltas = br.ReadFlag();
+        }
         else
         {
             colorRangeFull = br.ReadFlag();
@@ -371,6 +423,16 @@ public static class Av1SequenceHeaderParser
             ChromaSamplePosition = chromaSamplePosition,
             SeparateUvDeltas = separateUvDeltas,
             FilmGrainParamsPresent = filmGrainParamsPresent,
+            TimingInfoPresent = timingInfoPresent,
+            EqualPictureInterval = equalPicInterval,
+            DecoderModelInfoPresent = decoderModelInfoPresent,
+            BufferRemovalTimeLengthMinus1 = bufferRemovalTimeLengthMinus1,
+            FramePresentationTimeLengthMinus1 = framePresentationTimeLengthMinus1,
+            OperatingPointIdc = opIdc,
+            DecoderModelPresentForOp = opModel,
+            FrameWidthBitsMinus1 = frameWidthBitsMinus1,
+            FrameHeightBitsMinus1 = frameHeightBitsMinus1,
+            DeltaFrameIdLengthMinus2 = deltaFrameIdLengthMinus2,
         };
     }
 
@@ -384,13 +446,6 @@ public static class Av1SequenceHeaderParser
         return val + (1u << leading) - 1;
     }
 
-    private static void ReadDecoderModelInfo(ref Av1BitReader br)
-    {
-        br.ReadBits(5); // buffer_delay_length_minus_1
-        br.ReadBits(32); // num_units_in_decoding_tick
-        br.ReadBits(5);  // buffer_removal_time_length_minus_1
-        br.ReadBits(5);  // frame_presentation_time_length_minus_1
-    }
 }
 
 /// <summary>
