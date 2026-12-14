@@ -276,7 +276,7 @@ internal static partial class Av1ParseKernels
                         for (int bc = col >> psx; bc < unitW; bc += stepc)
                             DecodeTxBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
                                 miRow, miCol, here, plane, pRow, pCol, br, bc, tx, pb, pbw, pbh, skip, lossless, reduced,
-                                yMode, uvMode, filterIntra, segQ, st[fm + Av1FrameMeta.SegQIndex + segment], bitDepth, toRight, toBottom);
+                                yMode, uvMode, filterIntra, segQ, st[fm + Av1FrameMeta.SegQIndex + segment], bitDepth, toRight, toBottom, false);
                 }
     }
 
@@ -388,7 +388,7 @@ internal static partial class Av1ParseKernels
         ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr, ArrayView<int> loc,
         int ts, int aboveRow, int aw, int left, int miRow, int miCol, int here, int plane, int pRow, int pCol, int br, int bc,
         int tx, int planeBsize, int pbw, int pbh, int skip, bool lossless, int reduced, int yMode, int uvMode, int filterIntra,
-        int segQ, int frameSegQ, int bitDepth, int toRight, int toBottom)
+        int segQ, int frameSegQ, int bitDepth, int toRight, int toBottom, bool inter)
     {
         int ssx = plane > 0 ? st[fm + Av1FrameMeta.SsX] : 0, ssy = plane > 0 ? st[fm + Av1FrameMeta.SsY] : 0;
         int txType = 0;
@@ -401,12 +401,12 @@ internal static partial class Av1ParseKernels
             int txbCtx = TxbCtx(tab, st, aAt, lAt, planeBsize, tx, plane);
             // the transform type: luma reads it (after all_zero, inside read_coeffs_txb), chroma derives it
             int sqrUp = T(tab, Av1Tables.TxsizeSqrUpMap, tx);
-            int setType = ExtTxSetType(tab, tx, reduced);
+            int setType = ExtTxSetType(tab, tx, reduced, inter);
             if (plane == 0)
             {
                 // all_zero comes first: peek it through ReadCoeffsTxb's own read by passing a pending type of -1
                 txType = ReadLumaTxTypeAndCoeffs(ref r, d, ctx, cx, upd, tab, st, fm, coef, coefAt, loc, tx, txbCtx, lossless,
-                    reduced, setType, yMode, filterIntra, segQ, frameSegQ, bitDepth, out eob, out int cul);
+                    reduced, setType, yMode, filterIntra, segQ, frameSegQ, bitDepth, out eob, out int cul, inter);
                 SetEntropyContexts(st, aAt, lAt, tab, tx, cul, toRight, toBottom, pbw, pbh, bc, br);
             }
             else
@@ -414,7 +414,9 @@ internal static partial class Av1ParseKernels
                 if (lossless || sqrUp > 3) txType = 0;
                 else
                 {
-                    txType = T(tab, Av1Tables.UvModeToTxType, uvMode);
+                    // intra: from the uv mode; inter: the luma transform type at the co-located 4x4 (av1_get_tx_type)
+                    txType = inter ? mi[MiAt(st, fm, miRow + (br << ssy), miCol + (bc << ssx)) + Av1Mi.TxType]
+                        : T(tab, Av1Tables.UvModeToTxType, uvMode);
                     if (T(tab, Av1Tables.ExtTxUsed, setType * 16 + txType) == 0) txType = 0;
                 }
                 int dqDc = DcQ(tab, segQ, plane == 1 ? st[fm + Av1FrameMeta.DeltaQUDc] : st[fm + Av1FrameMeta.DeltaQVDc], bitDepth);
@@ -465,14 +467,14 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>av1_get_ext_tx_set_type (intra).</summary>
-    private static int ExtTxSetType(ArrayView<int> tab, int tx, int reduced)
+    private static int ExtTxSetType(ArrayView<int> tab, int tx, int reduced, bool inter)
     {
         int sqrUp = T(tab, Av1Tables.TxsizeSqrUpMap, tx);
         if (sqrUp > 3) return 0;                 // EXT_TX_SET_DCTONLY
-        if (sqrUp == 3) return 0;                // intra: DCT only at 32x32
-        if (reduced != 0) return 2;              // EXT_TX_SET_DTT4_IDTX
+        if (sqrUp == 3) return inter ? 1 : 0;    // 32x32: inter EXT_TX_SET_DCT_IDTX, intra DCT only
+        if (reduced != 0) return inter ? 1 : 2;  // EXT_TX_SET_DCT_IDTX / EXT_TX_SET_DTT4_IDTX
         int sqr = T(tab, Av1Tables.TxsizeSqrMap, tx);
-        return T(tab, Av1Tables.ExtTxSetLookup, 0 * 2 + (sqr == 2 ? 1 : 0));
+        return T(tab, Av1Tables.ExtTxSetLookup, (inter ? 1 : 0) * 2 + (sqr == 2 ? 1 : 0));
     }
 
     /// <summary>
@@ -482,7 +484,7 @@ internal static partial class Av1ParseKernels
     private static int ReadLumaTxTypeAndCoeffs(
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
         ArrayView<int> st, int fm, ArrayView<int> coef, int coefAt, ArrayView<int> loc, int tx, int txbCtx, bool lossless,
-        int reduced, int setType, int yMode, int filterIntra, int segQ, int frameSegQ, int bitDepth, out int eob, out int cul)
+        int reduced, int setType, int yMode, int filterIntra, int segQ, int frameSegQ, int bitDepth, out int eob, out int cul, bool inter)
     {
         eob = 0;
         cul = 0;
@@ -499,10 +501,16 @@ internal static partial class Av1ParseKernels
             int numTypes = T(tab, Av1Tables.NumExtTxSet, setType);
             if (numTypes > 1)
             {
-                int eset = T(tab, Av1Tables.ExtTxSetIndex, 0 * 6 + setType);
+                int eset = T(tab, Av1Tables.ExtTxSetIndex, (inter ? 1 : 0) * 6 + setType);
                 int sqr = T(tab, Av1Tables.TxsizeSqrMap, tx);
-                int mode = (filterIntra & 1) != 0 ? T(tab, Av1Tables.FimodeToIntradir, filterIntra >> 1) : yMode;
-                int sym = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.IntraExtTxCdf + ((eset * 4 + sqr) * 13 + mode) * 17, numTypes, upd);
+                int sym;
+                if (inter)
+                    sym = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.InterExtTxCdf + (eset * 4 + sqr) * 17, numTypes, upd);
+                else
+                {
+                    int mode = (filterIntra & 1) != 0 ? T(tab, Av1Tables.FimodeToIntradir, filterIntra >> 1) : yMode;
+                    sym = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.IntraExtTxCdf + ((eset * 4 + sqr) * 13 + mode) * 17, numTypes, upd);
+                }
                 txType = T(tab, Av1Tables.ExtTxInv, setType * 16 + sym);
             }
         }

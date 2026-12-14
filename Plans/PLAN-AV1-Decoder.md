@@ -90,6 +90,15 @@ Speed follows correctness: per-tile entropy threads, wavefront recon, then the s
   (read_inter_frame_mode_info: segment pred / skip mode / is_inter / intra-in-inter / read_ref_frames + pred_common.c
   contexts / modes + drl / read_mv / inter-intra / motion mode (av1_findSamples count) / compound type / interp filter /
   var-tx + inter tx types + inter coefficient order), host fills the inter meta, seg map + tpl buffers per slot.
+- Progress 12-14 (later): Av1ParseKernels.Inter.cs has ReadInterSegmentId (+ seg maps), ReadSkipMode, ReadIsInter,
+  ReadInterBlock (refs, modes, drl, MVs, inter-intra, motion mode, compound, interp), ReadInterTxSize (var-tx + inter_tx_size
+  + txfm ctx); DecodeTxBlock / ReadLumaTxTypeAndCoeffs / ExtTxSetType take `inter`. REMAINING for 4b: (1) DecodeInterCoeffs
+  (decode_reconstruct_tx walk with an explicit stack, LTxWalk scratch reserved; chroma at max uv tx; calls DecodeTxBlock
+  inter=true); (2) wire into DecodeBlock (inter frame: segment preskip/post via ReadInterSegmentId, skip mode, is_inter, intra
+  blocks with y_mode_cdf[size_group], inter blocks via ReadInterBlock, mi writes of the inter fields + InterTxSize, inter tx
+  size / coeffs branches; intra frames write SegMapAt); (3) host fills the inter frame meta (order hints, sign bias, GM params,
+  skip mode refs, reference mode, interp filter, seq enables, RefScaled, seg map + tpl buffers per slot); (4) test: mii= vs
+  libaom on inter frames (needs every prior frame decoded in order: slots).
 - 4e Filters on inter frames (deblock skip / var-tx / ref + mode deltas; CDEF / LR as is), then every output MD5 of every
   8-bit and 10-bit vector, then the public Av1DecoderGpu API (phase 6).
 

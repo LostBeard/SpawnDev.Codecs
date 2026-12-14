@@ -40,8 +40,11 @@ internal static partial class Av1ParseKernels
     private const int StackDepth = 8, StackInts = 6;   // miRow, miCol, bsize, partition, step, hbs
 
     // Local scratch layout (ints): levels | palette cache (16) | cached colors (16) | color order (16) | partition cdf (2) | stack
+    // | MV stack (Av1MvRef) | reference counts (8) | transform walk stack
     private const int LCache = LevelsSize, LCached = LCache + 16, LOrder = LCached + 16, LPcdf = LOrder + 16, LStack = LPcdf + 4;
-    public const int LocalInts = LStack + StackDepth * StackInts;
+    private const int LMvRef = LStack + StackDepth * StackInts, LCnt = LMvRef + Av1MvRef.Ints, LTxWalk = LCnt + 8;
+    private const int TxWalkDepth = 6, TxWalkInts = 6;
+    public const int LocalInts = LTxWalk + TxWalkDepth * TxWalkInts;
 
     /// <summary>
     /// Parse superblock row <paramref name="sbRow"/> of every tile (thread = tile). <paramref name="st"/> holds the frame meta at 0
