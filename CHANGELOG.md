@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.16 (unreleased)
+## 1.1.16 (2026-12-14)
 
 - **`Vp8DecoderGpu`: VP8 inter frames.** The VP8 stream decoder, every libvpx feature: inter prediction from the last,
   golden and alt-ref frames with their sign biases, the near / nearest vector search, NEAREST / NEAR / ZERO / NEW / SPLIT
