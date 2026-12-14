@@ -23,5 +23,8 @@ printf '@call "%s" >nul\r\ncl /nologo /O2 /I"%s" /I"%s" "%s/cdf_dump.c" /Fe"%s/R
   "$(cygpath -w "$VCVARS")" "$SRCW" "$BUILDW" "$HERE" "$BUILDW" "$BUILDW" "$BUILDW" > "$BAT"
 printf 'cl /nologo /O2 /I"%s" /I"%s" "%s/av1hdr_dump.c" /Fe"%s/Release/av1hdr_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
   "$SRCW" "$BUILDW" "$HERE" "$BUILDW" "$BUILDW" "$BUILDW" >> "$BAT"
+printf 'cl /nologo /O2 /I"%s" /I"%s" "%s/av1tables_dump.c" /Fe"%s/Release/av1tables_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
+  "$SRCW" "$BUILDW" "$HERE" "$BUILDW" "$BUILDW" "$BUILDW" >> "$BAT"
 cmd //c "$(cygpath -w "$BAT")"
-ls -la "$BUILD/Release/cdf_dump.exe" "$BUILD/Release/av1hdr_dump.exe"
+ls -la "$BUILD/Release/cdf_dump.exe" "$BUILD/Release/av1hdr_dump.exe" "$BUILD/Release/av1tables_dump.exe"
+# Tables for the decoder:  "$BUILD/Release/av1tables_dump.exe" > <repo>/SpawnDev.Codecs/Video/Av1/Decoder/Av1Tables.g.cs
