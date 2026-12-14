@@ -230,6 +230,10 @@ public static class Av1RangeDecoderGpu
         }
     }
 
+    /// <summary>od_ec_dec_normalize: the shared tail of every symbol decode (used by the AV1 decoder's int-context reads).</summary>
+    internal static void NormalizeState(ref Av1RangeDecoderGpuState state, ArrayView<byte> buf, uint dif, uint rng)
+        => Normalize(ref state, buf, dif, rng);
+
     private static void Normalize(
         ref Av1RangeDecoderGpuState state,
         ArrayView<byte> buf,

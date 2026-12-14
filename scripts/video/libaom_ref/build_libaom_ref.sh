@@ -19,11 +19,11 @@ VCVARS="$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
 HERE="$(cd "$(dirname "$0")" && pwd -W)"
 SRCW="$(cd "$SRC" && pwd -W)"; BUILDW="$(cd "$BUILD" && pwd -W)"
 BAT="$BUILD/cdf_dump_build.bat"
-printf '@call "%s" >nul\r\ncl /nologo /O2 /I"%s" /I"%s" "%s/cdf_dump.c" /Fe"%s/Release/cdf_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
+printf '@call "%s" >nul\r\ncl /nologo /O2 /MD /I"%s" /I"%s" "%s/cdf_dump.c" /Fe"%s/Release/cdf_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
   "$(cygpath -w "$VCVARS")" "$SRCW" "$BUILDW" "$HERE" "$BUILDW" "$BUILDW" "$BUILDW" > "$BAT"
-printf 'cl /nologo /O2 /I"%s" /I"%s" "%s/av1hdr_dump.c" /Fe"%s/Release/av1hdr_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
+printf 'cl /nologo /O2 /MD /I"%s" /I"%s" "%s/av1hdr_dump.c" /Fe"%s/Release/av1hdr_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
   "$SRCW" "$BUILDW" "$HERE" "$BUILDW" "$BUILDW" "$BUILDW" >> "$BAT"
-printf 'cl /nologo /O2 /I"%s" /I"%s" "%s/av1tables_dump.c" /Fe"%s/Release/av1tables_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
+printf 'cl /nologo /O2 /MD /I"%s" /I"%s" "%s/av1tables_dump.c" /Fe"%s/Release/av1tables_dump.exe" /Fo"%s/" "%s/Release/aom.lib"\r\n' \
   "$SRCW" "$BUILDW" "$HERE" "$BUILDW" "$BUILDW" "$BUILDW" >> "$BAT"
 cmd //c "$(cygpath -w "$BAT")"
 ls -la "$BUILD/Release/cdf_dump.exe" "$BUILD/Release/av1hdr_dump.exe" "$BUILD/Release/av1tables_dump.exe"

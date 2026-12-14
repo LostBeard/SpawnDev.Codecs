@@ -59,6 +59,87 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// One frame header in scripts/video/libaom_ref/av1hdr_dump.c's canonical form (libaom's storage converted the same way:
+    /// tile starts in superblocks, delta q / lf resolution as 1 &lt;&lt; res, CDEF strengths pri * 4 + coded sec, film grain
+    /// scaling / AR shifts with their offsets added and AR coefficients minus 128; inter-only fields only on inter frames).
+    /// </summary>
+    private static string Av1HeaderLine(Av1FrameHeader fh, SpawnDev.Codecs.Video.Av1.Av1SequenceHeader sh)
+    {
+        var sb = new System.Text.StringBuilder();
+        void P(string k, int v) => sb.Append(k).Append('=').Append(v).Append(' ');
+        void B(string k, bool v) => P(k, v ? 1 : 0);
+        void A(string k, IEnumerable<int> v) => sb.Append(k).Append('=').Append(string.Join(",", v)).Append(' ');
+        bool inter = !fh.FrameIsIntra;
+        int sbShift = sh.Use128x128Superblock ? 5 : 4;
+        P("type", (int)fh.FrameType); B("show", fh.ShowFrame); B("showable", fh.ShowableFrame); B("er", fh.ErrorResilientMode);
+        B("nocdf", fh.DisableCdfUpdate); B("sct", fh.AllowScreenContentTools);
+        if (inter) B("intmv", fh.ForceIntegerMv);
+        P("oh", fh.OrderHint); P("pri", fh.PrimaryRefFrame); P("refresh", fh.RefreshFrameFlags);
+        if (inter) A("refidx", fh.RefFrameIdx);
+        P("w", fh.FrameWidth); P("h", fh.FrameHeight); P("uw", fh.UpscaledWidth); P("rw", fh.RenderWidth); P("rh", fh.RenderHeight);
+        if (fh.UseSuperres) P("denom", fh.SuperresDenom);
+        P("mic", fh.MiCols); P("mir", fh.MiRows);
+        B("ibc", fh.AllowIntrabc);
+        if (inter) { B("hpmv", fh.AllowHighPrecisionMv); B("refmvs", fh.UseRefFrameMvs); B("mmsw", fh.IsMotionModeSwitchable); P("interp", fh.InterpolationFilter); }
+        B("noend", fh.DisableFrameEndUpdateCdf);
+        P("tc", fh.TileCols); P("tr", fh.TileRows); P("tcl", fh.TileColsLog2); P("trl", fh.TileRowsLog2);
+        A("tcs", fh.MiColStarts.Select((m, i) => i == fh.TileCols ? (fh.MiCols + (1 << sbShift) - 1) >> sbShift : m >> sbShift));
+        A("trs", fh.MiRowStarts.Select((m, i) => i == fh.TileRows ? (fh.MiRows + (1 << sbShift) - 1) >> sbShift : m >> sbShift));
+        P("ctxid", fh.ContextUpdateTileId);
+        P("qidx", fh.BaseQIdx); P("dqydc", fh.DeltaQYDc); P("dqudc", fh.DeltaQUDc); P("dquac", fh.DeltaQUAc);
+        P("dqvdc", fh.DeltaQVDc); P("dqvac", fh.DeltaQVAc); B("qm", fh.UsingQmatrix);
+        if (fh.UsingQmatrix) { P("qmy", fh.QmY); P("qmu", fh.QmU); P("qmv", fh.QmV); }
+        B("seg", fh.SegmentationEnabled);
+        if (fh.SegmentationEnabled)
+        {
+            B("segmap", fh.SegmentationUpdateMap); B("segtmp", fh.SegmentationTemporalUpdate); B("segdata", fh.SegmentationUpdateData);
+            A("segmask", Enumerable.Range(0, 8).Select(i => Enumerable.Range(0, 8).Sum(j => fh.FeatureEnabled[i, j] ? 1 << j : 0)));
+            A("segval", Enumerable.Range(0, 64).Select(k => fh.FeatureData[k / 8, k % 8]));
+            B("segpre", fh.SegIdPreSkip); P("seglast", fh.LastActiveSegId);
+        }
+        B("dq", fh.DeltaQPresent); P("dqres", fh.DeltaQPresent ? 1 << fh.DeltaQRes : 1);
+        B("dlf", fh.DeltaLfPresent); P("dlfres", fh.DeltaLfPresent ? 1 << fh.DeltaLfRes : 1); B("dlfmulti", fh.DeltaLfMulti);
+        B("lossless", fh.CodedLossless); B("alllossless", fh.AllLossless);
+        A("lf", fh.LoopFilterLevel.Take(fh.LoopFilterLevel[0] != 0 || fh.LoopFilterLevel[1] != 0 ? 4 : 2)); P("sharp", fh.LoopFilterSharpness); B("lfd", fh.LoopFilterDeltaEnabled);
+        A("lfref", fh.LoopFilterRefDeltas); A("lfmode", fh.LoopFilterModeDeltas);
+        int Cdef(int pri, int sec) => pri * 4 + (sec == 4 ? 3 : sec);
+        if (sh.EnableCdef && !fh.CodedLossless && !fh.AllowIntrabc) P("cdefdamp", fh.CdefDamping);
+        P("cdefbits", fh.CdefBits);
+        A("cdefy", Enumerable.Range(0, 1 << fh.CdefBits).Select(i => Cdef(fh.CdefYPriStrength[i], fh.CdefYSecStrength[i])));
+        A("cdefuv", Enumerable.Range(0, 1 << fh.CdefBits).Select(i => Cdef(fh.CdefUvPriStrength[i], fh.CdefUvSecStrength[i])));
+        A("lr", fh.FrameRestorationType);
+        A("lrsize", Enumerable.Range(0, 3).Select(p => fh.FrameRestorationType[p] != 0 ? fh.LoopRestorationSize[p] : 0));
+        P("txmode", fh.TxMode); B("refsel", fh.ReferenceSelect); B("skipmode", fh.SkipModePresent);
+        if (fh.SkipModePresent) { P("skip0", fh.SkipModeFrame[0]); P("skip1", fh.SkipModeFrame[1]); }
+        B("warp", fh.AllowWarpedMotion); B("rtx", fh.ReducedTxSet);
+        if (inter)
+            for (int r = 1; r <= 7; r++)
+                A("gm" + r, new[] { fh.GmType[r] }.Concat(Enumerable.Range(0, 6).Select(i => fh.GmParams[r, i])));
+        var g = fh.FilmGrain;
+        B("grain", g.ApplyGrain);
+        if (g.ApplyGrain)
+        {
+            P("gseed", g.GrainSeed); B("gupd", g.UpdateGrain); P("gny", g.NumYPoints);
+            A("gy", Enumerable.Range(0, g.NumYPoints).SelectMany(i => new[] { g.PointYValue[i], g.PointYScaling[i] }));
+            B("gcfl", g.ChromaScalingFromLuma); P("gncb", g.NumCbPoints);
+            A("gcb", Enumerable.Range(0, g.NumCbPoints).SelectMany(i => new[] { g.PointCbValue[i], g.PointCbScaling[i] }));
+            P("gncr", g.NumCrPoints);
+            A("gcr", Enumerable.Range(0, g.NumCrPoints).SelectMany(i => new[] { g.PointCrValue[i], g.PointCrScaling[i] }));
+            P("gshift", g.GrainScalingMinus8 + 8); P("glag", g.ArCoeffLag);
+            int nl = 2 * g.ArCoeffLag * (g.ArCoeffLag + 1);
+            int nc = g.NumYPoints != 0 ? nl + 1 : nl;
+            A("gary", g.ArCoeffsYPlus128.Take(g.NumYPoints != 0 ? nl : 0).Select(v => v - 128));
+            A("garcb", g.ArCoeffsCbPlus128.Take(g.ChromaScalingFromLuma || g.NumCbPoints != 0 ? nc : 0).Select(v => v - 128));
+            A("garcr", g.ArCoeffsCrPlus128.Take(g.ChromaScalingFromLuma || g.NumCrPoints != 0 ? nc : 0).Select(v => v - 128));
+            P("garshift", g.ArCoeffShiftMinus6 + 6); P("gscale", g.GrainScaleShift);
+            P("gcbm", g.CbMult); P("gcblm", g.CbLumaMult); P("gcbo", g.CbOffset);
+            P("gcrm", g.CrMult); P("gcrlm", g.CrLumaMult); P("gcro", g.CrOffset);
+            B("goverlap", g.OverlapFlag); B("gclip", g.ClipToRestrictedRange);
+        }
+        return sb.ToString().TrimEnd();
+    }
+
+    /// <summary>
     /// Phase 1: every frame header of every libaom vector parses, every tile group is consumed by its tiles, and each temporal
     /// unit's output frame has libaom's size; the output count is libaom's.
     /// </summary>
@@ -118,5 +199,66 @@ public abstract partial class CodecsTestBase
         }
         Console.WriteLine($"AV1 front end: {vectors.Count} files, {frames} frames ({inter} inter, {intraOnly} intra-only, {showExisting} show-existing, {superres} superres, {grain} film grain, {multiTile} multi-tile), {tiles} tiles, {outputs} outputs");
         True(failures.Count == 0, $"{failures.Count} failure(s):\n" + string.Join("\n", failures.Take(60)));
+    }
+
+    /// <summary>
+    /// Phase 1 oracle: every decoded frame's header equals libaom's, field by field (TestData/Av1Conformance/
+    /// libaom_headers.tsv.gz from scripts/video/libaom_ref/av1hdr_dump.c, libaom v3.15.3 through its inspection callback).
+    /// Show-existing frames are not decoded frames (libaom's callback skips them), so they are not compared.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Av1FrameHeader_EveryDecodedFrame_MatchesLibaom()
+    {
+        await Task.Yield();
+        var want = new Dictionary<string, List<string>>();
+        using (var gz = new System.IO.Compression.GZipStream(new MemoryStream(ReadEmbedded(Av1VectorPrefix + "libaom_headers.tsv.gz")), System.IO.Compression.CompressionMode.Decompress))
+        using (var rd = new StreamReader(gz))
+        {
+            string? l;
+            while ((l = rd.ReadLine()) != null)
+            {
+                int tab = l.IndexOf('\t');
+                if (tab < 0) continue;
+                string file = l[..tab];
+                if (!want.TryGetValue(file, out var list)) want[file] = list = new List<string>();
+                list.Add(l[(tab + 1)..]);
+            }
+        }
+        var failures = new List<string>();
+        int compared = 0;
+        foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
+        {
+            if (!want.TryGetValue(v.Name, out var lines)) { failures.Add($"{v.Name}: no libaom reference"); continue; }
+            var parser = new Av1ObuParser();
+            int n = 0;
+            try
+            {
+                foreach (var tu in v.TemporalUnits)
+                    foreach (var f in parser.ParseTemporalUnit(tu))
+                    {
+                        if (!f.Header.ShowExistingFrame)
+                        {
+                            string got = Av1HeaderLine(f.Header, parser.Sequence!);
+                            if (n >= lines.Count) failures.Add($"{v.Name}: more decoded frames than libaom's {lines.Count}");
+                            else if (got != lines[n])
+                            {
+                                var a = got.Split(' '); var b = lines[n].Split(' ');
+                                string diff = string.Join(" ", a.Zip(b).Where(p => p.First != p.Second).Take(4).Select(p => $"[{p.First} vs libaom {p.Second}]"));
+                                if (a.Length != b.Length && diff.Length == 0) diff = $"{a.Length} fields vs libaom {b.Length}";
+                                failures.Add($"{v.Name} frame {n + 1}: {diff}");
+                            }
+                            n++;
+                            compared++;
+                        }
+                        Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
+                    }
+            }
+            catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
+            if (n != lines.Count) failures.Add($"{v.Name}: {n} decoded frames, libaom {lines.Count}");
+            if (failures.Count > 60) break;
+        }
+        Console.WriteLine($"AV1 headers: {compared} decoded frames compared with libaom");
+        True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(60)));
+        True(compared > 580, $"only {compared} frames compared");
     }
 }

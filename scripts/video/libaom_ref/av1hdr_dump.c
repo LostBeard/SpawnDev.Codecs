@@ -39,7 +39,7 @@ static void on_frame(void *decoder, void *ctx) {
   put("er", f->error_resilient_mode);
   put("nocdf", f->disable_cdf_update);
   put("sct", f->allow_screen_content_tools);
-  put("intmv", f->cur_frame_force_integer_mv);
+  if (!frame_is_intra_only(cm)) put("intmv", f->cur_frame_force_integer_mv);
   put("oh", cm->current_frame.order_hint);
   put("pri", f->primary_ref_frame);
   put("refresh", cm->current_frame.refresh_frame_flags);
@@ -49,7 +49,8 @@ static void on_frame(void *decoder, void *ctx) {
     puta("refidx", tmp, 7);
   }
   put("w", cm->width); put("h", cm->height); put("uw", cm->superres_upscaled_width);
-  put("rw", cm->render_width); put("rh", cm->render_height); put("denom", cm->superres_scale_denominator);
+  put("rw", cm->render_width); put("rh", cm->render_height);
+  if (cm->superres_scale_denominator > SCALE_NUMERATOR) put("denom", cm->superres_scale_denominator);
   put("mic", cm->mi_params.mi_cols); put("mir", cm->mi_params.mi_rows);
   put("ibc", f->allow_intrabc);
   if (inter) {
@@ -77,14 +78,16 @@ static void on_frame(void *decoder, void *ctx) {
   put("dlf", cm->delta_q_info.delta_lf_present_flag); put("dlfres", cm->delta_q_info.delta_lf_res);
   put("dlfmulti", cm->delta_q_info.delta_lf_multi);
   put("lossless", f->coded_lossless); put("alllossless", f->all_lossless);
+  /* the chroma levels are only coded (and only used) when a luma level is non-zero; libaom keeps stale ones otherwise */
   tmp[0] = lf->filter_level[0]; tmp[1] = lf->filter_level[1]; tmp[2] = lf->filter_level_u; tmp[3] = lf->filter_level_v;
-  puta("lf", tmp, 4);
+  puta("lf", tmp, (tmp[0] || tmp[1]) ? 4 : 2);
   put("sharp", lf->sharpness_level); put("lfd", lf->mode_ref_delta_enabled);
   for (int i = 0; i < 8; i++) tmp[i] = lf->ref_deltas[i];
   puta("lfref", tmp, 8);
   tmp[0] = lf->mode_deltas[0]; tmp[1] = lf->mode_deltas[1];
   puta("lfmode", tmp, 2);
-  put("cdefdamp", cdef->cdef_damping); put("cdefbits", cdef->cdef_bits);
+  if (cm->seq_params->enable_cdef && !f->coded_lossless && !f->allow_intrabc) put("cdefdamp", cdef->cdef_damping);
+  put("cdefbits", cdef->cdef_bits);
   puta("cdefy", cdef->cdef_strengths, 1 << cdef->cdef_bits);
   puta("cdefuv", cdef->cdef_uv_strengths, 1 << cdef->cdef_bits);
   for (int p = 0; p < 3; p++) tmp[p] = cm->rst_info[p].frame_restoration_type;
@@ -150,9 +153,19 @@ int main(int argc, char **argv) {
     unsigned int size = fh[0] | (fh[1] << 8) | (fh[2] << 16) | ((unsigned)fh[3] << 24);
     unsigned char *buf = malloc(size ? size : 1);
     if (fread(buf, 1, size, fp) != size) { free(buf); break; }
-    if (aom_codec_decode(&codec, buf, size, NULL)) { fprintf(stderr, "decode failed: %s\n", aom_codec_error_detail(&codec)); free(buf); return 1; }
-    aom_codec_iter_t it = NULL;
-    while (aom_codec_get_frame(&codec, &it)) {}
+    /* libaom calls the inspection callback only on its one-frame-at-a-time inspection path (decoder_inspect, taken when
+     * user_priv is an Av1DecodeReturn): decode the temporal unit frame by frame, as examples/inspect.c does. */
+    const unsigned char *p = buf, *end = buf + size;
+    while (p < end) {
+      Av1DecodeReturn adr;
+      if (aom_codec_decode(&codec, p, (unsigned int)(end - p), &adr)) {
+        fprintf(stderr, "decode failed: %s\n", aom_codec_error_detail(&codec)); free(buf); return 1;
+      }
+      if (adr.buf <= p) break;
+      p = adr.buf;
+      aom_codec_iter_t it = NULL;
+      while (aom_codec_get_frame(&codec, &it)) {}
+    }
     free(buf);
   }
   aom_codec_destroy(&codec);

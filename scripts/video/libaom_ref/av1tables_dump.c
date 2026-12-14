@@ -88,7 +88,7 @@ int main(void) {
   E8(TxTypeToClass, tx_type_to_class, TX_TYPES);
   U8(ClipMax3, clip_max3, 256);
   I32(NzMapCtxOffset1d, nz_map_ctx_offset_1d, 32);
-  I8(TxbCtxDcSignContexts, kTxbCtxDcSignContexts, 4 * MAX_TX_SIZE_UNIT + 1);
+  I8(TxbCtxDcSignContexts, kTxbCtxDcSignContexts, 4 * 16 + 1);   /* MAX_TX_SIZE_UNIT is #undef'd after txb_common.h uses it */
   U8(TxbCtxSkipContexts, kTxbCtxSkipContexts, 25);
   E8(InterintraToIntraMode, interintra_to_intra_mode, INTERINTRA_MODES);
   I8(FilterIntraTaps, av1_filter_intra_taps, FILTER_INTRA_MODES * 8 * 8);
