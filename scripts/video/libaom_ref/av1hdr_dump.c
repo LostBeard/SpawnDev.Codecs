@@ -25,6 +25,7 @@ static void puta(const char *k, const int *v, int n) {
  * plane, row-major, plane after plane (as int: 8-bit and high-bitdepth alike). Printed as rec= (reconstruction, before any
  * in-loop filter), lf= (deblocked), cdef=, sr= (superres upscaled), lr= (loop restored), out= (the decoded frame); a stage
  * libaom skips is not printed. Same as the C# Av1PlaneHash. */
+extern FILE *od_ec_trace_fp;   /* stage_hooks.patch, aom_dsp/entdec.c: AV1_SYM_TRACE=<file> traces every symbol */
 extern void (*av1_ref_stage_hook)(int stage, const AV1_COMMON *cm, const YV12_BUFFER_CONFIG *buf);
 static unsigned int stage_hash[6];
 static int stage_seen[6];
@@ -234,6 +235,13 @@ static void on_frame(void *decoder, void *ctx) {
     pos += snprintf(line + pos, sizeof(line) - pos, "mii=%08x ", h);
     if (getenv("AV1_MI_DUMP")) fprintf(stderr, "end mii=%08x\n", h);
   }
+  /* AV1_FC_DUMP=<file>: the frame's saved entropy context (cm->fc after the frame, counters reset) appended per decoded
+   * frame (diagnosis: the C# test writes ours with AV1_FC_DUMP_DIR) */
+  if (getenv("AV1_FC_DUMP")) {
+    FILE *fc = fopen(getenv("AV1_FC_DUMP"), "ab");
+    if (fc) { fwrite(cm->fc, 1, sizeof(*cm->fc), fc); fclose(fc); }
+  }
+  if (od_ec_trace_fp) fprintf(od_ec_trace_fp, "end frame\n");
   static const char *const stage_name[6] = { "rec", "lf", "cdef", "sr", "lr", "out" };
   for (int i = 0; i < 6; i++)
     if (stage_seen[i]) pos += snprintf(line + pos, sizeof(line) - pos, "%s=%08x ", stage_name[i], stage_hash[i]);
@@ -254,6 +262,7 @@ int main(int argc, char **argv) {
   if (aom_codec_dec_init(&codec, aom_codec_av1_dx(), NULL, 0)) { fprintf(stderr, "init failed\n"); return 1; }
   aom_inspect_init ii = { on_frame, NULL };
   av1_ref_stage_hook = on_stage;
+  if (getenv("AV1_SYM_TRACE")) od_ec_trace_fp = fopen(getenv("AV1_SYM_TRACE"), "w");
   aom_codec_control(&codec, AV1_SET_INSPECTION_CALLBACK, &ii);
   unsigned char fh[12];
   while (fread(fh, 1, 12, fp) == 12) {

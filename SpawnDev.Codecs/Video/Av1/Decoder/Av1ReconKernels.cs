@@ -39,6 +39,47 @@ internal static class Av1ReconKernels
         }
     }
 
+    /// <summary>
+    /// One pass of motion_field_projection (av1_setup_motion_field; one thread: later blocks overwrite earlier ones in
+    /// libaom's raster order): the start frame's MVs (slotMvs at srcAt, per 8x8: mv, ref_frame) projected onto this frame's
+    /// field at TplAt. p (at pAt in st): start_to_current offset, dir, ref_offset[1..7].
+    /// </summary>
+    public static void ProjectMotionFieldKernel(Index1D i, ArrayView<int> st, ArrayView<int> tab, ArrayView<int> slotMvs, int srcAt, int pAt)
+    {
+        if (i != 0) return;
+        int miRows = st[Av1FrameMeta.MiRows], miCols = st[Av1FrameMeta.MiCols];
+        int startToCur = st[pAt], dir = st[pAt + 1];
+        if (dir == 2) startToCur = -startToCur;
+        int mvsRows = (miRows + 1) >> 1, mvsCols = (miCols + 1) >> 1;
+        int tplStride = Av1MvRef.TplStride(st);
+        int tpl = st[Av1FrameMeta.TplAt];
+        int absStart = startToCur < 0 ? -startToCur : startToCur;
+        for (int br = 0; br < mvsRows; ++br)
+            for (int bc = 0; bc < mvsCols; ++bc)
+            {
+                int at = srcAt + (br * mvsCols + bc) * 2;
+                int refFrame = slotMvs[at + 1];
+                if (refFrame <= 0) continue;
+                int fwd = slotMvs[at];
+                int off = st[pAt + 1 + refFrame];
+                int absOff = off < 0 ? -off : off;
+                if (!(absOff <= 31 && off > 0 && absStart <= 31)) continue;
+                int mv = Av1MvRef.Projection(tab, fwd, startToCur, off);
+                // get_block_position
+                int r = Av1Mv.Row(mv), c = Av1Mv.Col(mv);
+                int rowOffset = r >= 0 ? r >> 6 : -((-r) >> 6);
+                int colOffset = c >= 0 ? c >> 6 : -((-c) >> 6);
+                int row = (dir >> 1) == 1 ? br - rowOffset : br + rowOffset;
+                int col = (dir >> 1) == 1 ? bc - colOffset : bc + colOffset;
+                if (row < 0 || row >= (miRows >> 1) || col < 0 || col >= (miCols >> 1)) continue;
+                int baseRow = (br >> 3) << 3, baseCol = (bc >> 3) << 3;
+                if (row < baseRow || row >= baseRow + 8 || col < baseCol - 8 || col >= baseCol + 8 + 8) continue;
+                int t = tpl + (row * tplStride + col) * 2;
+                st[t] = fwd;
+                st[t + 1] = off;
+            }
+    }
+
     /// <summary>Fills n ints of a buffer with a value (device-side initialisation).</summary>
     public static void FillKernel(Index1D i, ArrayView<int> buf, int at, int n, int value)
     {

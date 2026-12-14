@@ -82,6 +82,9 @@ internal static class Av1FrameMeta
     public const int PrevSegMapAt = 459;     // the primary reference's segmentation map (-1: none), MiRows x MiCols
     public const int SegMapAt = 460;         // this frame's segmentation map
     public const int RefScaled = 461;        // 8: the reference is scaled (av1_is_scaled)
+    public const int SeqEnableRefFrameMvs = 469;
+    public const int RefFrameSide = 470;     // 8: av1_calculate_ref_frame_side
+    public const int MvsAt = 478;            // this frame's motion vectors per 8x8 (av1_copy_frame_mvs): mv, ref_frame
     public const int Size = 480;
 }
 

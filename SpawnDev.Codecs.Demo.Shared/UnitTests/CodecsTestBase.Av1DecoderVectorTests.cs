@@ -637,7 +637,7 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>av1hdr_dump.c's inter-frame "mii=" hash over the mode-info grid (fields by block kind).</summary>
-    private static string Av1InterMiHash(int[] mi, int miRows, int miCols)
+    private static string Av1InterMiHash(int[] mi, int miRows, int miCols, System.Text.StringBuilder? dump = null)
     {
         uint h = 2166136261u;
         Span<int> v = stackalloc int[24];
@@ -673,6 +673,12 @@ public abstract partial class CodecsTestBase
                     }
                 }
                 for (int i = 0; i < n; i++) { h ^= (uint)v[i]; h *= 16777619u; }
+                if (dump != null)
+                {
+                    dump.Append(r).Append(' ').Append(c);
+                    for (int i = 0; i < n; i++) dump.Append(' ').Append(v[i]);
+                    dump.Append('\n');
+                }
             }
         return h.ToString("x8");
     }
@@ -741,6 +747,14 @@ public abstract partial class CodecsTestBase
                                             interCompared++;
                                             if (ok) interOk++;
                                         }
+                                        string? dumpDir = Environment.GetEnvironmentVariable("AV1_MI_DUMP_DIR");
+                                        if (!ok && !intra && !string.IsNullOrEmpty(dumpDir))
+                                        {
+                                            // diagnosis: the cells in av1hdr_dump.c's AV1_MI_DUMP format (inter: the mii= fields)
+                                            var sb = new System.Text.StringBuilder();
+                                            Av1InterMiHash(grid, f.Header.MiRows, f.Header.MiCols, sb);
+                                            File.WriteAllText(Path.Combine(dumpDir, $"{v.Name}.f{n + 1}.txt"), sb.ToString());
+                                        }
                                         if (!ok)
                                         {
                                             if (!intra && f.Header.UseRefFrameMvs) { refMvMismatch++; }
@@ -749,6 +763,26 @@ public abstract partial class CodecsTestBase
                                         }
                                         if (!intra && f.Header.UseRefFrameMvs) refMvFrames++;
                                         pipe.EndFrame();
+                                        string? symDir = Environment.GetEnvironmentVariable("AV1_SYM_TRACE_DIR");
+                                        if (SpawnDev.Codecs.Video.Av1.Decoder.Av1SymbolGpu.Trace && !string.IsNullOrEmpty(symDir)
+                                            && v.Name == Environment.GetEnvironmentVariable("AV1_SYM_TRACE_VECTOR"))
+                                        {
+                                            // diagnosis: the frame's CDF reads ("symbol nsyms rng icdf0", av1hdr_dump.c's AV1_SYM_TRACE lines)
+                                            var tr = await pipe.SymbolTrace.CopyToHostAsync();
+                                            var sbt = new System.Text.StringBuilder();
+                                            int cnt = Math.Min(tr[0], SpawnDev.Codecs.Video.Av1.Decoder.Av1SymbolGpu.TraceEntries);
+                                            for (int k = 0; k < cnt; k++)
+                                                sbt.Append(tr[1 + k * 4]).Append(' ').Append(tr[2 + k * 4]).Append(' ').Append((uint)tr[3 + k * 4]).Append(' ').Append(tr[4 + k * 4]).Append('\n');
+                                            File.WriteAllText(Path.Combine(symDir, $"{v.Name}.f{n + 1}.sym"), sbt.ToString());
+                                        }
+                                        string? fcDir = Environment.GetEnvironmentVariable("AV1_FC_DUMP_DIR");
+                                        if (!string.IsNullOrEmpty(fcDir))
+                                        {
+                                            // diagnosis: our saved context, in the order of av1hdr_dump.c's AV1_FC_DUMP file
+                                            var fcx = await pipe.FrameContext.SubView(0, SpawnDev.Codecs.Video.Av1.Decoder.Av1ContextLayout.Size).CopyToHostAsync();
+                                            using var fs = new FileStream(Path.Combine(fcDir, v.Name + ".fc"), FileMode.Append);
+                                            foreach (int e in fcx) { fs.WriteByte((byte)e); fs.WriteByte((byte)(e >> 8)); }
+                                        }
                                     }
                                 }
                                 n++;

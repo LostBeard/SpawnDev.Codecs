@@ -1,3 +1,42 @@
+diff --git a/aom_dsp/entdec.c b/aom_dsp/entdec.c
+index 5a29cfa..9eaa4d2 100644
+--- a/aom_dsp/entdec.c
++++ b/aom_dsp/entdec.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <assert.h>
++#include <stdio.h>
+ #include "aom_dsp/entdec.h"
+ #include "aom_dsp/prob.h"
+ 
+@@ -155,6 +156,10 @@ void od_ec_dec_init(od_ec_dec *dec, const unsigned char *buf,
+ /*Decode a single binary value.
+   f: The probability that the bit is one, scaled by 32768.
+   Return: The value decoded (0 or 1).*/
++/* SpawnDev reference hook: when set, every decoded symbol is written as "symbol nsyms rng icdf0" (nsyms 0 = a bool of
++   probability f, icdf0 = f) before the read's normalization. */
++FILE *od_ec_trace_fp = NULL;
++
+ int od_ec_decode_bool_q15(od_ec_dec *dec, unsigned f) {
+   od_ec_window dif;
+   od_ec_window vw;
+@@ -178,6 +183,7 @@ int od_ec_decode_bool_q15(od_ec_dec *dec, unsigned f) {
+     dif -= vw;
+     ret = 0;
+   }
++  if (od_ec_trace_fp) fprintf(od_ec_trace_fp, "%d 0 %u %u\n", ret, r, f);
+   return od_ec_dec_normalize(dec, dif, r_new, ret);
+ }
+ 
+@@ -217,6 +223,7 @@ int od_ec_decode_cdf_q15(od_ec_dec *dec, const uint16_t *icdf, int nsyms) {
+   } while (c < v);
+   assert(v < u);
+   assert(u <= r);
++  if (od_ec_trace_fp) fprintf(od_ec_trace_fp, "%d %d %u %u\n", ret, nsyms, dec->rng, icdf[0]);
+   r = u - v;
+   dif -= (od_ec_window)v << (OD_EC_WINDOW_SIZE - 16);
+   return od_ec_dec_normalize(dec, dif, r, ret);
 diff --git a/av1/decoder/decodeframe.c b/av1/decoder/decodeframe.c
 index b6ee3ac..3cb5fe9 100644
 --- a/av1/decoder/decodeframe.c

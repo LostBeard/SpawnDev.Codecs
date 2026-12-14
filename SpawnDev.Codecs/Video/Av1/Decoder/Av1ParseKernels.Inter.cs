@@ -229,7 +229,7 @@ internal static partial class Av1ParseKernels
     /// <summary>av1_get_pred_context_switchable_interp.</summary>
     private static int InterpCtx(ArrayView<int> mi, int a, int l, int rf0, int rf1, int dir)
     {
-        int ctx = (rf1 > 0 ? 8 : 0) + (dir & 1) * 4;   // INTER_FILTER_COMP_OFFSET 8, INTER_FILTER_DIR_OFFSET 4
+        int ctx = (rf1 > 0 ? 4 : 0) + (dir & 1) * 8;   // INTER_FILTER_COMP_OFFSET 4, INTER_FILTER_DIR_OFFSET 8 (libaom filter.h)
         int leftType = 3, aboveType = 3;               // SWITCHABLE_FILTERS
         if (l >= 0 && (mi[l + Av1Mi.RefFrame] == rf0 || mi[l + Av1Mi.RefFrame1] == rf0))
             leftType = (mi[l + Av1Mi.InterpFilter] >> ((dir & 1) * 16)) & 0xFFFF;
@@ -899,5 +899,38 @@ internal static partial class Av1ParseKernels
         for (int i = 0; i < n; i++)
             if (st[fm + Av1FrameMeta.MiColStarts + i] == colStart) return st[fm + Av1FrameMeta.MiColStarts + i + 1];
         return st[fm + Av1FrameMeta.MiCols];
+    }
+
+    /// <summary>
+    /// av1_copy_frame_mvs (inter frames) / intra_copy_frame_mvs (intra frames): the block's motion vector per 8x8 of this
+    /// frame's MV field, for later frames' motion field projection.
+    /// </summary>
+    private static void CopyFrameMvs(ArrayView<int> st, int fm, int miRow, int miCol, int xMis, int yMis,
+        bool intraFrame, int rf0, int rf1, int mv0, int mv1)
+    {
+        if (st[fm + Av1FrameMeta.SeqEnableRefFrameMvs] == 0) return;
+        int stride = (st[fm + Av1FrameMeta.MiCols] + 1) >> 1;
+        int at = st[fm + Av1FrameMeta.MvsAt] + ((miRow >> 1) * stride + (miCol >> 1)) * 2;
+        int xm = (xMis + 1) >> 1, ym = (yMis + 1) >> 1;
+        int refFrame = -1, mv = 0;
+        if (!intraFrame)
+            for (int idx = 0; idx < 2; ++idx)
+            {
+                int rf = idx == 0 ? rf0 : rf1;
+                if (rf <= 0) continue;
+                if (st[fm + Av1FrameMeta.RefFrameSide + rf] != 0) continue;
+                int m = idx == 0 ? mv0 : mv1;
+                int r = Av1Mv.Row(m), c = Av1Mv.Col(m);
+                const int Limit = (1 << 12) - 1;   // REFMVS_LIMIT
+                if ((r < 0 ? -r : r) > Limit || (c < 0 ? -c : c) > Limit) continue;
+                refFrame = rf;
+                mv = m;
+            }
+        for (int h = 0; h < ym; h++)
+            for (int w = 0; w < xm; w++)
+            {
+                st[at + (h * stride + w) * 2] = intraFrame ? 0 : mv;
+                st[at + (h * stride + w) * 2 + 1] = refFrame;
+            }
     }
 }

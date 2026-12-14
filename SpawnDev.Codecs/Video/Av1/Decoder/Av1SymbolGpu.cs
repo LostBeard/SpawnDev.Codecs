@@ -19,6 +19,14 @@ internal static class Av1SymbolGpu
     private const int ProbShift = 6;
     private const int MinProb = 4;
 
+    /// <summary>
+    /// Diagnosis switch (constant false: compiled out): every CDF read is written to the context buffer after 64 tile
+    /// contexts as (symbol, nsyms, range before, icdf[0] before), for av1hdr_dump.c's AV1_SYM_TRACE (single-tile frames).
+    /// </summary>
+    internal const bool Trace = false;
+    /// <summary>Trace region: count, then 4 ints a read.</summary>
+    internal const int TraceBase = 64 * Av1ContextLayout.Size, TraceEntries = 1 << 21, TraceInts = 1 + 4 * TraceEntries;
+
     /// <summary>Decode one symbol of <paramref name="nsyms"/> with the CDF at ctx[at..]; adapt it when <paramref name="update"/> != 0.</summary>
     public static int ReadSymbol(ref Av1RangeDecoderGpuState s, ArrayView<byte> buf, ArrayView<int> ctx, int at, int nsyms, int update)
     {
@@ -39,6 +47,7 @@ internal static class Av1SymbolGpu
         } while (c < v);
         r = u - v;
         dif -= v << (WindowSize - 16);
+        if (Trace && ctx.Length > TraceBase) TraceRead(ctx, ret, nsyms, s.Rng, ctx[at]);   // before the update
         Av1RangeDecoderGpu.NormalizeState(ref s, buf, dif, r);
 
         if (update != 0)
@@ -55,6 +64,16 @@ internal static class Av1SymbolGpu
             if (count < 32) ctx[at + nsyms] = count + 1;
         }
         return ret;
+    }
+
+    /// <summary>Records a read in the trace (<see cref="Trace"/>); reads from a local CDF call it with the context buffer.</summary>
+    public static void TraceRead(ArrayView<int> ctx, int ret, int nsyms, uint rng, int icdf0)
+    {
+        int k = ctx[TraceBase];
+        if (k >= TraceEntries) return;
+        int e = TraceBase + 1 + k * 4;
+        ctx[e] = ret; ctx[e + 1] = nsyms; ctx[e + 2] = (int)rng; ctx[e + 3] = icdf0;
+        ctx[TraceBase] = k + 1;
     }
 
     /// <summary>A 2-symbol adaptive read.</summary>

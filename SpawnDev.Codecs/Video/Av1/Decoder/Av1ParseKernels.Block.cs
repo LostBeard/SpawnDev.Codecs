@@ -210,6 +210,9 @@ internal static partial class Av1ParseKernels
                 mi[c + Av1Mi.Partition] = partition;
             }
 
+        // the frame's MV field (av1_read_mode_info: av1_copy_frame_mvs / intra_copy_frame_mvs)
+        CopyFrameMvs(st, fm, miRow, miCol, xMis, yMis, !interFrame, rf0, rf1, mv0, mv1);
+
         // palette color maps (av1_visit_palette)
         if ((pal & 0xFF) != 0)
             ParseColorMap(ref r, d, ctx, cx, upd, tab, st, fm, miRow, miCol, bsize, 0, pal & 0xFF, toRight, toBottom, loc);

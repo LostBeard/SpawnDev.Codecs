@@ -313,6 +313,9 @@ internal static class Av1MvRef
         return !(row + rowOffset < 0 || row + rowOffset >= 16 || col + colOffset < 0 || col + colOffset >= 16);
     }
 
+    /// <summary>Row stride (8x8 units) of the projected motion field: libaom's mi_stride (mi_cols aligned to 32) >> 1.</summary>
+    public static int TplStride(ArrayView<int> st) => ((st[Av1FrameMeta.MiCols] + 31) & ~31) >> 1;
+
     /// <summary>av1_get_mv_projection.</summary>
     public static int Projection(ArrayView<int> tab, int mv, int num, int den)
     {
@@ -334,7 +337,7 @@ internal static class Av1MvRef
         int row = (b.MiRow & 1) != 0 ? blkRow : blkRow + 1;
         int col = (b.MiCol & 1) != 0 ? blkCol : blkCol + 1;
         if (!Inside(ref b, row, col)) return false;
-        int tpl = st[Av1FrameMeta.TplAt] + (((b.MiRow + row) >> 1) * (st[Av1FrameMeta.MiStride] >> 1) + ((b.MiCol + col) >> 1)) * 2;
+        int tpl = st[Av1FrameMeta.TplAt] + (((b.MiRow + row) >> 1) * TplStride(st) + ((b.MiCol + col) >> 1)) * 2;
         int mfmv = st[tpl];
         if (mfmv == Av1Mv.Invalid) return false;
         int refOffset = st[tpl + 1];

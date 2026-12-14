@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build libaom's decoder (BSD-2-Clause) as plain C, the reference for our AV1 decoder (Plans/PLAN-AV1-Decoder.md):
 # aomdec (--md5 / --rawvideo per frame) and the inspect example (CONFIG_INSPECTION: per-frame mode info as JSON), with
-# stage_hooks.patch applied (av1_ref_stage_hook: per-stage pixel oracles in av1hdr_dump; decoding unchanged).
+# stage_hooks.patch applied (av1_ref_stage_hook: per-stage pixel oracles in av1hdr_dump; od_ec_trace_fp: the symbol
+# trace of AV1_SYM_TRACE; decoding unchanged).
 # Generic C target (no SIMD), single thread, no encoder.
 #   bash build_libaom_ref.sh <libaom source dir (tag v3.15.3)> <build dir>
 # Needs CMake and Perl on PATH and Visual Studio (2026 = generator "Visual Studio 18 2026").

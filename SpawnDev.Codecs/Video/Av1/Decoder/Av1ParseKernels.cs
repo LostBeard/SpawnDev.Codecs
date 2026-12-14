@@ -287,7 +287,9 @@ internal static partial class Av1ParseKernels
         }
         loc[LPcdf] = sum;        // AOM_ICDF(32768 - sum)
         loc[LPcdf + 1] = 0;      // AOM_ICDF(CDF_PROB_TOP)
+        uint rngBefore = r.Rng;
         int bit = Av1SymbolGpu.ReadSymbol(ref r, d, loc, LPcdf, 2, 0);
+        if (Av1SymbolGpu.Trace) Av1SymbolGpu.TraceRead(ctx, bit, 2, rngBefore, loc[LPcdf]);
         if (bit != 0) return PartSplit;
         return !hasRows ? PartHorz : PartVert;
     }

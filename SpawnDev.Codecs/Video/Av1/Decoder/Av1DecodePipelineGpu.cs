@@ -22,6 +22,10 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _ctx, _st, _mi, _coef, _txr, _frameCtx, _slotCtx;
     private Action<Index1D, ArrayView<int>, ArrayView<int>>? _resetCounters;
     private Action<Index1D, ArrayView<int>, int, int, int>? _fill;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _project;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _slotMvs;
+    private int _slotMvsStride, _mvsAt, _mvsInts;
+    private readonly int[] _slotMvRows = new int[8], _slotMvCols = new int[8];
     private MemoryBuffer1D<int, Stride1D.Dense>? _slotSeg;
     private readonly int[] _slotSegRows = new int[8], _slotSegCols = new int[8];
     private int _segMapAt, _segCells, _segRows, _segCols;
@@ -79,6 +83,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             ArrayView<int>, ArrayView<int>, int>(Av1FilmGrain.ApplyKernel));
         _superres ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, int>(Av1Superres.UpscaleKernel));
+        _project ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, int, int>(Av1ReconKernels.ProjectMotionFieldKernel));
         _fill ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int>(Av1ReconKernels.FillKernel));
         _resetCounters ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>,
             ArrayView<int>>(Av1ReconKernels.ResetCdfCountersKernel));
@@ -250,8 +256,18 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         }
         m[Av1FrameMeta.PrevSegMapAt] = prevSegAt;
         // the projected motion field (av1_setup_motion_field, phase 4c): per 8x8 mfmv0 + offset; INVALID_MV until then
-        int tplCount = ((miRows + 1) >> 1) * (miCols >> 1);
+        int tplCount = ((miRows + 32) >> 1) * (((miCols + 31) & ~31) >> 1);   // (mi_rows + MAX_MIB_SIZE) >> 1 rows of mi_stride >> 1
         m[Av1FrameMeta.TplAt] = at; int tplAt = at; at += tplCount * 2;
+        // this frame's MV field (av1_copy_frame_mvs) and av1_calculate_ref_frame_side
+        m[Av1FrameMeta.SeqEnableRefFrameMvs] = sh.EnableRefFrameMvs ? 1 : 0;
+        _mvsInts = ((miRows + 1) >> 1) * ((miCols + 1) >> 1) * 2;
+        m[Av1FrameMeta.MvsAt] = at; _mvsAt = at; at += _mvsInts;
+        for (int rf = 1; rf < 8; rf++)
+        {
+            int rel = RelDist(sh, fh.OrderHints[rf], fh.OrderHint);
+            m[Av1FrameMeta.RefFrameSide + rf] = !sh.EnableOrderHint ? 0 : (rel > 0 ? 1 : (fh.OrderHints[rf] == fh.OrderHint ? -1 : 0));
+        }
+        int projAt = at; at += 5 * 9;   // projection pass parameters, 9 a pass (one region a pass: host copies do not wait for kernels)
         m[Av1FrameMeta.TileStateAt] = at; int tileStateAt = at; at += tiles * Av1TileState.Stride;
         m[Av1FrameMeta.AboveAt] = at; at += fh.TileRows * Av1Above.RowStride(miCols);
         m[Av1FrameMeta.LeftAt] = at; at += tiles * Av1Left.Stride;
@@ -281,6 +297,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         stB.View.SubView(0, Av1FrameMeta.Size).CopyFromCPU(m);
         stB.View.SubView(tileStateAt, tileState.Length).CopyFromCPU(tileState);
         _fill!(tplCount * 2, stB.View, tplAt, tplCount * 2, Av1Mv.Invalid);
+        if (fh.UseRefFrameMvs && refs != null) SetupMotionField(fh, sh, refs, stB, projAt, miRows, miCols);
         if (prevSegAt >= 0)
             stB.View.SubView(prevSegAt, cells).CopyFrom(_slotSeg!.View.SubView((long)fh.RefFrameIdx[fh.PrimaryRefFrame] * _slotSegStride, cells));
         var miB = Ensure(_acc, ref _mi, (long)miRows * miCols * Av1Mi.Stride);
@@ -293,7 +310,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
 
         // ---- every tile starts from the frame's context: primary_ref_frame NONE = the default for the q context, else the
         // context saved with that reference (libaom: *cm->fc = get_primary_ref_frame_buf(cm)->frame_context) ----
-        var ctxB = Ensure(_acc, ref _ctx, (long)tiles * Av1ContextLayout.Size);
+        var ctxB = Ensure(_acc, ref _ctx, Av1SymbolGpu.Trace ? Av1SymbolGpu.TraceBase + Av1SymbolGpu.TraceInts : (long)tiles * Av1ContextLayout.Size);
+        if (Av1SymbolGpu.Trace) ctxB.View.SubView(Av1SymbolGpu.TraceBase, 1).MemSetToZero();
         var frameCtx = Ensure(_acc, ref _frameCtx, Av1ContextLayout.Size);
         var slotCtx = Ensure(_acc, ref _slotCtx, 8L * Av1ContextLayout.Size);
         var initial = fh.PrimaryRefFrame == Av1FrameHeader.PrimaryRefNone
@@ -328,6 +346,14 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     public void EndFrame()
     {
         SaveFrameContext();
+        if (_mvsInts > _slotMvsStride) { _slotMvs?.Dispose(); _slotMvs = null; _slotMvsStride = Math.Max(_mvsInts, _slotSegStride / 2 + 64); Array.Clear(_slotMvRows); Array.Clear(_slotMvCols); }
+        var mvs = Ensure(_acc, ref _slotMvs, 8L * _slotMvsStride);
+        for (int s = 0; s < 8; s++)
+            if ((_refreshFlags >> s & 1) != 0)
+            {
+                mvs.View.SubView((long)s * _slotMvsStride, _mvsInts).CopyFrom(_st!.View.SubView(_mvsAt, _mvsInts));
+                _slotMvRows[s] = _segRows; _slotMvCols[s] = _segCols;
+            }
         var seg = Ensure(_acc, ref _slotSeg, 8L * _slotSegStride);
         for (int s = 0; s < 8; s++)
             if ((_refreshFlags >> s & 1) != 0)
@@ -335,6 +361,56 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
                 seg.View.SubView((long)s * _slotSegStride, _segCells).CopyFrom(_st!.View.SubView(_segMapAt, _segCells));
                 _slotSegRows[s] = _segRows; _slotSegCols[s] = _segCols;
             }
+    }
+
+    private static int RelDist(Av1SequenceHeader sh, int a, int b)
+    {
+        if (!sh.EnableOrderHint) return 0;
+        int bits = sh.OrderHintBits;
+        int diff = a - b, m = 1 << (bits - 1);
+        return (diff & (m - 1)) - (diff & m);
+    }
+
+    /// <summary>
+    /// av1_setup_motion_field's choice of projections (order hints and frame types of the reference slots: metadata), each
+    /// a ProjectMotionFieldKernel pass over that reference's saved MV field.
+    /// </summary>
+    private void SetupMotionField(Av1FrameHeader fh, Av1SequenceHeader sh, Av1ReferenceState refs,
+        MemoryBuffer1D<int, Stride1D.Dense> stB, int projAt, int miRows, int miCols)
+    {
+        if (!sh.EnableOrderHint || _slotMvs == null) return;
+        int cur = fh.OrderHint;
+        int RefHint(int rf) => fh.OrderHints[rf];
+        int pass = 0;
+        bool Project(int rf, int dir)
+        {
+            int slot = fh.RefFrameIdx[rf - 1];
+            var buf = refs.Slots[slot];
+            if (!buf.Valid) return false;
+            if (buf.FrameType == Av1FrameType.Key || buf.FrameType == Av1FrameType.IntraOnly) return false;
+            if (buf.MiRows != miRows || buf.MiCols != miCols || _slotMvRows[slot] != miRows || _slotMvCols[slot] != miCols) return false;
+            // start_to_current, dir, ref_offset[LAST .. ALTREF] (header metadata of the start frame's slot)
+            var q = new int[9];
+            q[0] = RelDist(sh, buf.OrderHint, cur); q[1] = dir;
+            for (int r = 1; r <= 7; r++) q[1 + r] = RelDist(sh, buf.OrderHint, buf.SavedOrderHints[r]);
+            int at = projAt + pass * 9;
+            stB.View.SubView(at, 9).CopyFromCPU(q);
+            _project!(1, stB.View, _tab!.View, _slotMvs!.View, slot * _slotMvsStride, at);
+            pass++;
+            return true;
+        }
+        int refStamp = 2;   // MFMV_STACK_SIZE - 1
+        if (refs.Slots[fh.RefFrameIdx[0]].Valid)
+        {
+            int altOfLast = refs.Slots[fh.RefFrameIdx[0]].SavedOrderHints[7];
+            bool isLastOverlay = altOfLast == RefHint(4);
+            if (!isLastOverlay) Project(1, 2);
+            --refStamp;
+        }
+        if (RelDist(sh, RefHint(5), cur) > 0 && Project(5, 0)) --refStamp;
+        if (RelDist(sh, RefHint(6), cur) > 0 && Project(6, 0)) --refStamp;
+        if (RelDist(sh, RefHint(7), cur) > 0 && refStamp >= 0 && Project(7, 0)) --refStamp;
+        if (refStamp >= 0) Project(2, 2);
     }
 
     /// <summary>show_existing_frame of a key frame: every slot takes that slot's state (libaom refresh of all frames).</summary>
@@ -348,6 +424,9 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             ctx.View.SubView((long)s * Av1ContextLayout.Size, Av1ContextLayout.Size).CopyFrom(ctx.View.SubView((long)slot * Av1ContextLayout.Size, Av1ContextLayout.Size));
             seg.View.SubView((long)s * _slotSegStride, _slotSegStride).CopyFrom(seg.View.SubView((long)slot * _slotSegStride, _slotSegStride));
             _slotSegRows[s] = _slotSegRows[slot]; _slotSegCols[s] = _slotSegCols[slot];
+            if (_slotMvs != null)
+                _slotMvs.View.SubView((long)s * _slotMvsStride, _slotMvsStride).CopyFrom(_slotMvs.View.SubView((long)slot * _slotMvsStride, _slotMvsStride));
+            _slotMvRows[s] = _slotMvRows[slot]; _slotMvCols[s] = _slotMvCols[slot];
         }
     }
 
@@ -363,6 +442,12 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             if ((_refreshFlags >> s & 1) != 0)
                 _slotCtx!.View.SubView((long)s * Av1ContextLayout.Size, Av1ContextLayout.Size).CopyFrom(_frameCtx!.View.SubView(0, Av1ContextLayout.Size));
     }
+
+    /// <summary>The symbol trace of the last parse (<see cref="Av1SymbolGpu.Trace"/>).</summary>
+    internal ArrayView1D<int, Stride1D.Dense> SymbolTrace => _ctx!.View.SubView(Av1SymbolGpu.TraceBase, Av1SymbolGpu.TraceInts);
+
+    /// <summary>The entropy context saved by the last <see cref="EndFrame"/> (libaom FRAME_CONTEXT layout, one CDF entry an int).</summary>
+    public ArrayView1D<int, Stride1D.Dense> FrameContext => _frameCtx!.View;
 
     /// <summary>The reconstructed frame (planes at <see cref="Plane"/>).</summary>
     public ArrayView1D<int, Stride1D.Dense> FrameBuffer => _fb!.View;
@@ -522,7 +607,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     public void Dispose()
     {
         _frameCtx?.Dispose(); _slotCtx?.Dispose();
-        _itxScratch?.Dispose(); _reconScratch?.Dispose(); _fb?.Dispose(); _fbSrc?.Dispose(); _cdefScratch?.Dispose(); _lrSrc?.Dispose(); _srSrc?.Dispose(); _debUp?.Dispose(); _grain?.Dispose(); _grainOut?.Dispose();
+        _itxScratch?.Dispose(); _reconScratch?.Dispose(); _fb?.Dispose(); _fbSrc?.Dispose(); _cdefScratch?.Dispose(); _lrSrc?.Dispose(); _srSrc?.Dispose(); _debUp?.Dispose(); _slotMvs?.Dispose(); _slotSeg?.Dispose(); _grain?.Dispose(); _grainOut?.Dispose();
         _tab?.Dispose(); _defaults?.Dispose(); _data?.Dispose(); _ctx?.Dispose();
         _st?.Dispose(); _mi?.Dispose(); _coef?.Dispose(); _txr?.Dispose();
     }
