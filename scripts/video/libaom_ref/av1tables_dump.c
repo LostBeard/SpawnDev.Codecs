@@ -10,6 +10,7 @@
 #include "av1/common/common_data.h"
 #include "av1/common/quant_common.h"
 #include "av1/common/reconintra.h"
+#include "av1/common/reconinter.h"
 #include "av1/common/scan.h"
 #include "av1/common/txb_common.h"
 #include "av1/common/entropymode.h"
@@ -182,6 +183,9 @@ int main(int argc, char **argv) {
       if (u[i] == 0) data[n++] = i;
     data[base] = n - base - 1;
   }
+  /* wedge: av1_wedge_params_lookup[bsize].wedge_types */
+  begin("WedgeTypes");
+  for (int b = 0; b < BLOCK_SIZES_ALL; b++) data[n++] = av1_wedge_params_lookup[b].wedge_types;
   /* motion vector projection: div_mult[32] (mvref_common.c) */
   I32(DivMult, div_mult, 32);
   /* film grain: gaussian_sequence[2048] */

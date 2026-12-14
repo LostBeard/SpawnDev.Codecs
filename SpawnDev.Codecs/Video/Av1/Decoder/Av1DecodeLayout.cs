@@ -74,7 +74,15 @@ internal static class Av1FrameMeta
     public const int GmParams = 395;         // 8 x 6: wmmat
     public const int AllowHp = 443, ForceIntegerMv = 444, AllowRefFrameMvs = 445;
     public const int TplAt = 446;            // the projected motion field (av1_setup_motion_field): per 8x8, mfmv0 + ref offset
-    public const int Size = 448;
+    public const int SkipModeFlag = 448, SkipModeRef0 = 449, SkipModeRef1 = 450;
+    public const int ReferenceMode = 451;    // 0 SINGLE_REFERENCE, 2 REFERENCE_MODE_SELECT
+    public const int InterpFilterFrame = 452; // the frame's interpolation filter (4 SWITCHABLE)
+    public const int EnableDualFilter = 453, EnableInterintra = 454, EnableMaskedCompound = 455, EnableDistWtd = 456;
+    public const int SwitchableMotionMode = 457, AllowWarpedMotion = 458;
+    public const int PrevSegMapAt = 459;     // the primary reference's segmentation map (-1: none), MiRows x MiCols
+    public const int SegMapAt = 460;         // this frame's segmentation map
+    public const int RefScaled = 461;        // 8: the reference is scaled (av1_is_scaled)
+    public const int Size = 480;
 }
 
 /// <summary>Errors the kernels store in <see cref="Av1FrameMeta.Error"/>.</summary>

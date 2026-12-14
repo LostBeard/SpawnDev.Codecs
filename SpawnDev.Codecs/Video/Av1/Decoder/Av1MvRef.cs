@@ -274,6 +274,9 @@ internal static class Av1MvRef
         AddCandidate(st, mi, tab, m, rf0, rf1, s, sAt, ref refmvCount, ref match, ref newmv, ref b, 2 * 2);
     }
 
+    /// <summary>has_top_right for av1_findSamples (same function).</summary>
+    public static bool HasTopRightPublic(ArrayView<int> st, ref Block b, int bs) => HasTopRight(st, ref b, bs);
+
     /// <summary>has_top_right of mvref_common.c (the MV scan's, not the intra predictor's).</summary>
     private static bool HasTopRight(ArrayView<int> st, ref Block b, int bs)
     {
