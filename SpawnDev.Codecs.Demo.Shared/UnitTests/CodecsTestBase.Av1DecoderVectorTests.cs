@@ -265,7 +265,7 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>The mode-info grid hash of av1hdr_dump.c's "mi=" (FNV-1a over every 4x4 cell's parse fields).</summary>
-    private static string Av1MiHash(int[] mi, int miRows, int miCols)
+    private static string Av1MiHash(int[] mi, int miRows, int miCols, System.Text.StringBuilder? dump = null)
     {
         uint h = 2166136261u;
         for (int r = 0; r < miRows; r++)
@@ -284,6 +284,12 @@ public abstract partial class CodecsTestBase
                 v[9] = pal & 0xFF; v[10] = pal >> 8;
                 v[11] = fi & 1; v[12] = (fi & 1) != 0 ? fi >> 1 : 0; v[13] = 0;
                 for (int i = 0; i < 14; i++) { h ^= (uint)v[i]; h *= 16777619u; }
+                if (dump != null)
+                {
+                    dump.Append(r).Append(' ').Append(c);
+                    for (int i = 0; i < 13; i++) dump.Append(' ').Append(v[i]);
+                    dump.Append('\n');
+                }
             }
         return h.ToString("x8");
     }
@@ -338,6 +344,14 @@ public abstract partial class CodecsTestBase
                                     {
                                         var grid = await pipe.ModeInfo.SubView(0, (long)f.Header.MiRows * f.Header.MiCols * Av1Mi.Stride).CopyToHostAsync();
                                         string got = Av1MiHash(grid, f.Header.MiRows, f.Header.MiCols);
+                                        string? dumpDir = Environment.GetEnvironmentVariable("AV1_MI_DUMP_DIR");
+                                        if (got != lines[n] && !string.IsNullOrEmpty(dumpDir))
+                                        {
+                                            // diagnosis: the cells in av1hdr_dump.c's AV1_MI_DUMP format (row col bsize mode uv skip tx seg ay auv cfl paly paluv fi fimode)
+                                            var sb = new System.Text.StringBuilder();
+                                            Av1MiHash(grid, f.Header.MiRows, f.Header.MiCols, sb);
+                                            File.WriteAllText(Path.Combine(dumpDir, $"{v.Name}.f{n + 1}.txt"), sb.ToString());
+                                        }
                                         if (got != lines[n]) failures.Add($"{v.Name} frame {n + 1}: mode info differs ({f.Header.FrameWidth}x{f.Header.FrameHeight}, {f.Header.TileCols}x{f.Header.TileRows} tiles)");
                                     }
                                     compared++;

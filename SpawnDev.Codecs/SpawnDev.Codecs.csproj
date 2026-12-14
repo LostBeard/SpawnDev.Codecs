@@ -35,7 +35,7 @@
 	<ItemGroup>
 		<EmbeddedResource Include="Images\WebP\Lossless\Data\ucrt_fastslog2_exceptions.bin" LogicalName="SpawnDev.Codecs.Vp8lCrtExceptions" />
 		<EmbeddedResource Include="Video\Av1\Decoder\Av1DefaultContext.bin" LogicalName="SpawnDev.Codecs.Av1DefaultContext" />
-		<EmbeddedResource Include="Video\Av1\Decoder\Av1Tables.bin.gz" LogicalName="SpawnDev.Codecs.Av1Tables" />
+		<EmbeddedResource Include="Video\Av1\Decoder\Av1Tables.bin.gz" LogicalName="SpawnDev.Codecs.Av1Tables" WithCulture="false" /><!-- ".bin" would read as a culture -->
 		<None Include="..\LICENSE.txt" Pack="true" PackagePath="\" />
 		<None Include="Assets\icon-128.png" Pack="true" PackagePath="\" />
 		<!-- Third-party notices travel with the package (BSD-3-Clause clause 2: binary redistributions reproduce the notice). -->

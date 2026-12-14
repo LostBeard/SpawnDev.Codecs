@@ -133,7 +133,7 @@ static void on_frame(void *decoder, void *ctx) {
     put("goverlap", g->overlap_flag); put("gclip", g->clip_to_restricted_range);
   }
   /* mode-info grid hash (intra frames: what the phase-2 parse kernel produces): FNV-1a over every 4x4 cell, row-major, of
-   * bsize, mode, uv_mode, skip_txfm, tx_size, segment_id, angle_delta[0..1], cfl (alpha idx | signs << 8, only for CFL),
+   * bsize, mode, uv_mode, skip_txfm, tx_size, segment_id, angle_delta[0..1] (uv: directional uv modes only), cfl (alpha idx | signs << 8, only for CFL),
    * palette_size[0..1], use_filter_intra, filter_intra_mode (only when used). Same as the C# Av1MiHash. */
   if (frame_is_intra_only(cm)) {
     unsigned int h = 2166136261u;
@@ -143,15 +143,25 @@ static void on_frame(void *decoder, void *ctx) {
         const MB_MODE_INFO *m = mp->mi_grid_base[r * mp->mi_stride + c];
         int v[14];
         v[0] = m->bsize; v[1] = m->mode; v[2] = m->uv_mode; v[3] = m->skip_txfm; v[4] = m->tx_size; v[5] = m->segment_id;
-        v[6] = m->angle_delta[0]; v[7] = m->angle_delta[1];
+        v[6] = m->angle_delta[0];
+        /* libaom leaves angle_delta[1] stale (the previous frame's) where it is not read: blocks that are no chroma reference
+         * (uv_mode is UV_DC_PRED there) and non-directional uv modes; only a directional uv mode's delta is coded */
+        v[7] = (m->uv_mode >= UV_V_PRED && m->uv_mode <= UV_D67_PRED) ? m->angle_delta[1] : 0;
         v[8] = m->uv_mode == UV_CFL_PRED ? (m->cfl_alpha_idx | (m->cfl_alpha_signs << 8)) : 0;
         v[9] = m->palette_mode_info.palette_size[0]; v[10] = m->palette_mode_info.palette_size[1];
         v[11] = m->filter_intra_mode_info.use_filter_intra;
         v[12] = m->filter_intra_mode_info.use_filter_intra ? m->filter_intra_mode_info.filter_intra_mode : 0;
         v[13] = 0;
         for (int i = 0; i < 14; i++) { h ^= (unsigned int)v[i]; h *= 16777619u; }
+        /* AV1_MI_DUMP=1: every cell to stderr (diagnosis; the C# test writes the same with AV1_MI_DUMP_DIR) */
+        if (getenv("AV1_MI_DUMP")) {
+          fprintf(stderr, "%d %d", r, c);
+          for (int i = 0; i < 13; i++) fprintf(stderr, " %d", v[i]);
+          fprintf(stderr, "\n");
+        }
       }
     pos += snprintf(line + pos, sizeof(line) - pos, "mi=%08x ", h);
+    if (getenv("AV1_MI_DUMP")) fprintf(stderr, "end mi=%08x\n", h);
   }
   if (pos > 0) line[pos - 1] = 0;
   printf("%s\n", line);
