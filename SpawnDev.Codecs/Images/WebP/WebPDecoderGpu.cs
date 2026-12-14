@@ -21,7 +21,8 @@
 // are compiled on the first lossy image. DecodeAlphaAsync still exposes the alpha plane on its own.
 //
 // DecodeAsync of an animated file returns its first frame (the canvas as it looks while frame 0 is shown);
-// ReadFramesAsync / DecodeFrameAsync give every frame.
+// ReadFramesAsync / DecodeFrameAsync give every frame; DecodeFramesAsync walks the animation once and hands each wanted
+// frame's canvas to a callback (O(n) for n frames instead of DecodeFrameAsync's O(k) per frame k).
 
 using System.Runtime.Versioning;
 using ILGPU;
@@ -449,39 +450,135 @@ public sealed class WebPDecoderGpu : IDisposable
     private async Task CompositeFramesAsync(
         ArrayView1D<byte, Stride1D.Dense> file, Layout l, int lastFrame, ArrayView1D<byte, Stride1D.Dense> canvas)
     {
-        int cw = l.Width, ch = l.Height;
         bool prevWasKey = false;
         for (int k = 0; k <= lastFrame; k++)
+            prevWasKey = await CompositeFrameAsync(file, l, k, prevWasKey, canvas);
+    }
+
+    /// <summary>
+    /// Advance <paramref name="canvas"/> (which holds the canvas as frame k-1 left it) to the canvas while frame k is shown:
+    /// dispose frame k-1, decode frame k, blend or copy it in. Returns whether frame k is a key frame (libwebp's
+    /// IsKeyFrame needs it for frame k+1). The work is left dispatched.
+    /// </summary>
+    private async Task<bool> CompositeFrameAsync(
+        ArrayView1D<byte, Stride1D.Dense> file, Layout l, int k, bool prevWasKey, ArrayView1D<byte, Stride1D.Dense> canvas)
+    {
+        int cw = l.Width, ch = l.Height;
+        int fx = l.FrameField(k, WebPMeta.FrX), fy = l.FrameField(k, WebPMeta.FrY);
+        int fw = l.FrameField(k, WebPMeta.FrW), fh = l.FrameField(k, WebPMeta.FrH);
+        int flags = l.FrameField(k, WebPMeta.FrFlags);
+        bool isKey = IsKeyFrame(l, k, prevWasKey);
+
+        int px = 0, py = 0, pw = 0, ph = 0;
+        bool prevBg = false;
+        if (k > 0)
         {
-            int fx = l.FrameField(k, WebPMeta.FrX), fy = l.FrameField(k, WebPMeta.FrY);
-            int fw = l.FrameField(k, WebPMeta.FrW), fh = l.FrameField(k, WebPMeta.FrH);
-            int flags = l.FrameField(k, WebPMeta.FrFlags);
-            bool isKey = IsKeyFrame(l, k, prevWasKey);
-
-            int px = 0, py = 0, pw = 0, ph = 0;
-            bool prevBg = false;
-            if (k > 0)
-            {
-                px = l.FrameField(k - 1, WebPMeta.FrX); py = l.FrameField(k - 1, WebPMeta.FrY);
-                pw = l.FrameField(k - 1, WebPMeta.FrW); ph = l.FrameField(k - 1, WebPMeta.FrH);
-                prevBg = (l.FrameField(k - 1, WebPMeta.FrFlags) & 1) != 0;
-            }
-
-            // Canvas state before this frame: the previous canvas with the previous frame disposed. A key frame starts from nothing.
-            if (isKey) _kernels.ClearAll(canvas, cw * ch);
-            else if (prevBg) _kernels.ClearRect(canvas, cw, px, py, pw, ph);
-
-            int kind = l.FrameField(k, WebPMeta.FrKind);
-            if (kind == 1)
-                await DecodeVp8lAsync(file, l.FrameField(k, WebPMeta.FrOffset), l.FrameField(k, WebPMeta.FrLength), fw, fh, _frameRgba.View);
-            else
-                await DecodeLossyAsync(file, l, k, l.FrameField(k, WebPMeta.FrOffset), l.FrameField(k, WebPMeta.FrLength),
-                    fw, fh, kind == 3, _frameRgba.View);
-
-            bool blend = !isKey && (flags & 2) == 0;
-            _kernels.Composite(canvas, _frameRgba.View, cw, fx, fy, fw, fh, blend ? 1 : 0, prevBg ? 1 : 0, px, py, pw, ph);
-            prevWasKey = isKey;
+            px = l.FrameField(k - 1, WebPMeta.FrX); py = l.FrameField(k - 1, WebPMeta.FrY);
+            pw = l.FrameField(k - 1, WebPMeta.FrW); ph = l.FrameField(k - 1, WebPMeta.FrH);
+            prevBg = (l.FrameField(k - 1, WebPMeta.FrFlags) & 1) != 0;
         }
+
+        // Canvas state before this frame: the previous canvas with the previous frame disposed. A key frame starts from nothing.
+        if (isKey) _kernels.ClearAll(canvas, cw * ch);
+        else if (prevBg) _kernels.ClearRect(canvas, cw, px, py, pw, ph);
+
+        int kind = l.FrameField(k, WebPMeta.FrKind);
+        if (kind == 1)
+            await DecodeVp8lAsync(file, l.FrameField(k, WebPMeta.FrOffset), l.FrameField(k, WebPMeta.FrLength), fw, fh, _frameRgba.View);
+        else
+            await DecodeLossyAsync(file, l, k, l.FrameField(k, WebPMeta.FrOffset), l.FrameField(k, WebPMeta.FrLength),
+                fw, fh, kind == 3, _frameRgba.View);
+
+        bool blend = !isKey && (flags & 2) == 0;
+        _kernels.Composite(canvas, _frameRgba.View, cw, fx, fy, fw, fh, blend ? 1 : 0, prevBg ? 1 : 0, px, py, pw, ph);
+        return isKey;
+    }
+
+    // ------------------------------------------------------------------
+    // Sequential decode: every frame in one pass
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Decode every frame of a (possibly animated) WebP that is on the accelerator in ONE pass through the animation, the way a
+    /// player does: the canvas is composited once, frame after frame, into <paramref name="canvas"/>, and after each frame
+    /// <paramref name="want"/> accepts, the work is synchronized and <paramref name="onFrame"/> is awaited while
+    /// <paramref name="canvas"/> holds the FULL CANVAS as it looks while that frame is displayed. Each canvas is byte-identical
+    /// with <see cref="DecodeFrameAsync(ArrayView1D{byte, Stride1D.Dense}, int, int, ArrayView1D{byte, Stride1D.Dense}, PixelFormat)"/>
+    /// of the same frame, which re-decodes frames 0..k on every call: reading m frames of an n-frame animation costs n frame
+    /// decodes here instead of up to m x n. A still image has one frame.
+    /// </summary>
+    /// <param name="file">The WebP file bytes (may be longer than <paramref name="fileLength"/>).</param>
+    /// <param name="fileLength">Number of valid bytes in <paramref name="file"/>.</param>
+    /// <param name="canvas">The working canvas and the output: at least <see cref="ImageInfo.GetPixelBufferSize"/> bytes of RGBA8.</param>
+    /// <param name="onFrame">
+    /// Called for each wanted frame, in order, with that frame's rectangle / duration / disposal / blend. Read the canvas
+    /// (copy it, queue kernels on it) but do not write it: the next frame is composited on top of it. Do not call this decoder
+    /// from the callback.
+    /// </param>
+    /// <param name="want">
+    /// Which frame indexes reach <paramref name="onFrame"/> (null: every frame); a pure predicate, it may be asked more than
+    /// once per index. Unwanted frames before the last wanted one are still decoded (compositing needs them) but cost no
+    /// synchronization; frames after the last wanted one are not decoded.
+    /// </param>
+    /// <param name="cancellationToken">Checked before each frame.</param>
+    /// <returns>The facts about the image.</returns>
+    /// <exception cref="ImageDecodeException">The file is corrupt, truncated or uses an unsupported feature.</exception>
+    public async Task<ImageInfo> DecodeFramesAsync(
+        ArrayView1D<byte, Stride1D.Dense> file, int fileLength, ArrayView1D<byte, Stride1D.Dense> canvas,
+        Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(onFrame);
+        var layout = await ScanAsync(file, fileLength);
+        return await DecodeFramesCoreAsync(file, layout, canvas, onFrame, want, cancellationToken);
+    }
+
+    private async Task<ImageInfo> DecodeFramesCoreAsync(
+        ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> canvas,
+        Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want, CancellationToken cancellationToken)
+    {
+        var info = layout.ToInfo();
+        long outBytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
+        if (canvas.Length < outBytes)
+            throw new ArgumentException($"canvas must hold {outBytes} bytes for {info.Width}x{info.Height} Rgba8.", nameof(canvas));
+        var frames = ToFrameInfos(layout);
+
+        if (!layout.Animated)
+        {
+            if (want is not null && !want(0)) return info;
+            cancellationToken.ThrowIfCancellationRequested();
+            await DecodeFrameCoreAsync(file, layout, 0, canvas);   // synchronizes
+            await onFrame(frames[0]);
+            return info;
+        }
+
+        int count = layout.FrameCount;
+        // Check every frame before dispatching anything, and size the buffers once for the largest frame.
+        for (int k = 0; k < count; k++)
+            if (layout.FrameField(k, WebPMeta.FrKind) is < 1 or > 3) throw Error(WebPError.NoImageData);
+        EnsureAnimationBuffers(layout, count - 1);
+
+        // The last frame anyone wants: nothing after it is decoded.
+        int last = count - 1;
+        if (want is not null)
+        {
+            last = -1;
+            for (int k = count - 1; k >= 0; k--)
+                if (want(k)) { last = k; break; }
+        }
+
+        bool prevWasKey = false;
+        for (int k = 0; k <= last; k++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            prevWasKey = await CompositeFrameAsync(file, layout, k, prevWasKey, canvas);
+            if (want is null || want(k))
+            {
+                await _accelerator.SynchronizeAsync();
+                await onFrame(frames[k]);
+            }
+        }
+        await _accelerator.SynchronizeAsync();
+        return info;
     }
 
     /// <summary>
@@ -722,6 +819,29 @@ public sealed class WebPDecoderGpu : IDisposable
     }
 
     /// <summary>
+    /// Decode the frames of a managed WebP file in one pass (see
+    /// <see cref="DecodeFramesAsync(ArrayView1D{byte, Stride1D.Dense}, int, ArrayView1D{byte, Stride1D.Dense}, Func{ImageFrameInfo, Task}, Func{int, bool}?, CancellationToken)"/>):
+    /// each wanted frame's full canvas comes to <paramref name="onFrame"/> as a managed array (a terminal CPU sink; one
+    /// readback per wanted frame). In a browser prefer the <see cref="TypedArray"/> overload.
+    /// </summary>
+    public async Task<ImageInfo> DecodeFramesAsync(
+        ReadOnlyMemory<byte> file, Func<ImageFrameInfo, DecodedImage, Task> onFrame,
+        Func<int, bool>? want = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(onFrame);
+        StageManaged(file);
+        var layout = await ScanAsync(_stageIn.View, file.Length);
+        var info = layout.ToInfo();
+        long bytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
+        _stageOut.Ensure(bytes);
+        return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>
+        {
+            var pixels = await DeviceTransfer.DownloadAsync(_stageOut.View, bytes);
+            await onFrame(frame, new DecodedImage(info, pixels, PixelFormat.Rgba8));
+        }, want, cancellationToken);
+    }
+
+    /// <summary>
     /// Decode the alpha plane (ALPH chunk) of a managed lossy WebP file; see
     /// <see cref="DecodeAlphaAsync(ArrayView1D{byte, Stride1D.Dense}, int, ArrayView1D{byte, Stride1D.Dense}, int)"/>.
     /// Returns the plane as a managed array (a terminal CPU sink; in a browser prefer the <see cref="TypedArray"/> overload).
@@ -751,6 +871,7 @@ public sealed class WebPDecoderGpu : IDisposable
     // TypedArray overloads (browser: bulk bytes stay in JS)
     // ------------------------------------------------------------------
 
+    [SupportedOSPlatform("browser")]
     private int StageTyped(TypedArray file)
     {
         ArgumentNullException.ThrowIfNull(file);
@@ -824,6 +945,30 @@ public sealed class WebPDecoderGpu : IDisposable
         var info = await DecodeToStageAsync(length, frameIndex, format);
         var pixels = await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, info.GetPixelBufferSize(PixelFormat.Rgba8));
         return new DecodedImageJS(info, pixels, PixelFormat.Rgba8);
+    }
+
+    /// <summary>
+    /// Decode the frames of a WebP held in a JS typed array in one pass (browser accelerators only; see
+    /// <see cref="DecodeFramesAsync(ArrayView1D{byte, Stride1D.Dense}, int, ArrayView1D{byte, Stride1D.Dense}, Func{ImageFrameInfo, Task}, Func{int, bool}?, CancellationToken)"/>).
+    /// Each wanted frame's full canvas comes to <paramref name="onFrame"/> as a JS <see cref="Uint8Array"/>; none of it enters
+    /// the .NET heap. The callback owns (disposes) each <see cref="DecodedImageJS"/>.
+    /// </summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<ImageInfo> DecodeFramesAsync(
+        TypedArray file, Func<ImageFrameInfo, DecodedImageJS, Task> onFrame,
+        Func<int, bool>? want = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(onFrame);
+        int length = StageTyped(file);
+        var layout = await ScanAsync(_stageIn.View, length);
+        var info = layout.ToInfo();
+        long bytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
+        _stageOut.Ensure(bytes);
+        return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>
+        {
+            var pixels = await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, bytes);
+            await onFrame(frame, new DecodedImageJS(info, pixels, PixelFormat.Rgba8));
+        }, want, cancellationToken);
     }
 
     /// <summary>Release kernel resources and buffers.</summary>

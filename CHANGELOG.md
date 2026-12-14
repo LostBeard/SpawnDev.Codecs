@@ -1,5 +1,17 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.16 (unreleased)
+
+- **`WebPDecoderGpu.DecodeFramesAsync`: every frame of an animation in one pass.** `DecodeFrameAsync(file, k)` decodes and
+  composites frames 0..k on every call, so reading m frames of an n-frame animation cost up to m x n frame decodes (SpawnGen's
+  clip checks, every 8th frame of a 257-frame 1344x960 clip: ~4,200). `DecodeFramesAsync` composites the canvas once, frame after
+  frame, on the accelerator, and awaits a callback with the full canvas after each frame a `want` predicate accepts (all by
+  default); frames after the last wanted one are not decoded, and a `CancellationToken` is checked before each frame. Three
+  overloads: `ArrayView1D` (the canvas is a caller-owned device view, nothing crosses to the host), managed (a `DecodedImage`
+  per wanted frame) and `TypedArray` (a `DecodedImageJS` per wanted frame; none of it enters the .NET heap). Each canvas is
+  byte-identical with `DecodeFrameAsync` of that frame (tested against libwebp's `WebPAnimDecoder` canvases on every lossless,
+  lossy and mixed animation fixture, with all, odd, last-only, frame-1-only and no frames wanted).
+
 ## 1.1.15 (2026-12-12)
 
 - **The WebP encoders' heaviest WebGPU shaders ship precompiled in the DLL.** 21 kernels (the lossy encoder's stages, setup,
