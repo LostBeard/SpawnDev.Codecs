@@ -26,11 +26,12 @@ internal static partial class Av1ParseKernels
         ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr, ArrayView<int> loc,
         int ts, int aboveRow, int aw, int left, int miRow, int miCol, int bsize, int tileRow0, int tileCol0, int partition)
     {
-        if (st[fm + Av1FrameMeta.FrameIsIntra] == 0 || st[fm + Av1FrameMeta.AllowIntrabc] != 0)
+        if (st[fm + Av1FrameMeta.AllowIntrabc] != 0)
         {
-            SetError(st, fm, Av1DecodeError.Unsupported);   // inter frames and intrabc: phase 4
+            SetError(st, fm, Av1DecodeError.Unsupported);   // intrabc: phase 4d
             return;
         }
+        bool interFrame = st[fm + Av1FrameMeta.FrameIsIntra] == 0;
         int miRows = st[fm + Av1FrameMeta.MiRows], miCols = st[fm + Av1FrameMeta.MiCols];
         int numPlanes = st[fm + Av1FrameMeta.NumPlanes];
         int ssx = st[fm + Av1FrameMeta.SsX], ssy = st[fm + Av1FrameMeta.SsY];
@@ -50,15 +51,21 @@ internal static partial class Av1ParseKernels
         bool segEnabled = st[fm + Av1FrameMeta.SegEnabled] != 0;
         int segment = 0;
         bool preSkip = st[fm + Av1FrameMeta.SegIdPreSkip] != 0;
-        if (segEnabled && preSkip) segment = ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, 0);
+        int skipMode = 0, segPredicted = 0;
+        if (interFrame) segment = ReadInterSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, xMis, yMis, up, leftAv, aboveMi, leftMi, true, 0, ref segPredicted);
+        else if (segEnabled && preSkip) segment = ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, 0);
+        if (interFrame) skipMode = ReadSkipMode(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, segment, bsize);
         int skip;
-        if (segEnabled && ((st[fm + Av1FrameMeta.SegFeatureMask + segment] >> 6) & 1) != 0) skip = 1;   // SEG_LVL_SKIP
+        if (skipMode != 0) skip = 1;
+        else if (segEnabled && ((st[fm + Av1FrameMeta.SegFeatureMask + segment] >> 6) & 1) != 0) skip = 1;   // SEG_LVL_SKIP
         else
         {
             int sctx = (aboveMi >= 0 ? mi[aboveMi + Av1Mi.Skip] : 0) + (leftMi >= 0 ? mi[leftMi + Av1Mi.Skip] : 0);
             skip = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SkipTxfmCdfs + sctx * 3, upd);
         }
-        if (segEnabled && !preSkip) segment = ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, skip);
+        if (interFrame) { if (!preSkip) segment = ReadInterSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, xMis, yMis, up, leftAv, aboveMi, leftMi, false, skip, ref segPredicted); }
+        else if (segEnabled && !preSkip) segment = ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, skip);
+        if (!interFrame && segEnabled) SetSegMap(st, fm, miRow, miCol, xMis, yMis, segment);   // read_intra_segment_id's set_segment_id
 
         // read_cdef: one strength per 64x64 (per 128x128 superblock: four), coded at its first non-skip block
         if (st[fm + Av1FrameMeta.CodedLossless] == 0 && st[fm + Av1FrameMeta.AllowIntrabc] == 0 && skip == 0)
@@ -106,17 +113,30 @@ internal static partial class Av1ParseKernels
             else deltaLfPacked = st[ts + Av1TileState.DeltaLfFromBase];
         }
 
-        // y mode (get_y_mode_cdf: above / left modes, DC outside the tile)
+        // read_is_inter_block, and an inter block's mode info (read_inter_block_mode_info)
+        bool isInterBlock = interFrame && (skipMode != 0 || ReadIsInter(ref r, d, ctx, cx, upd, st, fm, mi, aboveMi, leftMi, segment));
+        int rf0 = 0, rf1 = -1, interMode = 0, mv0 = 0, mv1 = 0, interp = 0, motionMode = 0, compType = 0, compIdx = 1, interIntra = 0;
+        if (isInterBlock)
+        {
+            ReadInterBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, loc, aboveMi, leftMi, miRow, miCol, bsize, partition, segment,
+                skipMode != 0, up, leftAv, tileRow0, tileCol0, TileRowEnd(st, fm, tileRow0), TileColEnd(st, fm, tileCol0),
+                out rf0, out rf1, out interMode, out mv0, out mv1, out interp, out motionMode, out compType, out compIdx, out interIntra);
+        }
+
+        // y mode (get_y_mode_cdf: above / left modes, DC outside the tile; inter frames: y_mode_cdf[size group])
         int aMode = aboveMi >= 0 ? mi[aboveMi + Av1Mi.YMode] : DcPred;
         int lMode = leftMi >= 0 ? mi[leftMi + Av1Mi.YMode] : DcPred;
         int actx = T(tab, Av1Tables.IntraModeContext, aMode), lctx = T(tab, Av1Tables.IntraModeContext, lMode);
-        int yMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.KfYCdf + (actx * 5 + lctx) * 14, 13, upd);
+        int yMode;
+        if (isInterBlock) yMode = interMode;
+        else if (interFrame) yMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.YModeCdf + T(tab, Av1Tables.SizeGroupLookup, bsize) * 14, 13, upd);
+        else yMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.KfYCdf + (actx * 5 + lctx) * 14, 13, upd);
         bool angleOk = bsize >= Block8x8;
         int angleY = 0, angleUv = 0;
         if (angleOk && yMode >= VPred && yMode <= D67Pred)
             angleY = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.AngleDeltaCdf + (yMode - VPred) * 8, 7, upd) - 3;
         int uvMode = 0, cfl = 0;
-        if (numPlanes > 1 && chromaRef)
+        if (!isInterBlock && numPlanes > 1 && chromaRef)
         {
             bool cflAllowed = CflAllowed(tab, st, fm, bsize, segment, ssx, ssy);
             int cflIdx = cflAllowed ? 1 : 0;
@@ -145,7 +165,7 @@ internal static partial class Av1ParseKernels
 
         // palette (av1_allow_palette)
         int pal = 0;
-        if (st[fm + Av1FrameMeta.AllowScreenContentTools] != 0 && bsize >= Block8x8
+        if (!isInterBlock && st[fm + Av1FrameMeta.AllowScreenContentTools] != 0 && bsize >= Block8x8
             && T(tab, Av1Tables.BlockSizeWide, bsize) <= 64 && T(tab, Av1Tables.BlockSizeHigh, bsize) <= 64)
             pal = ReadPaletteModeInfo(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, miRow, miCol, bsize, yMode, uvMode, chromaRef,
                 loc.SubView(LCache, 16), loc.SubView(LCached, 16));
@@ -173,11 +193,17 @@ internal static partial class Av1ParseKernels
                 mi[c + Av1Mi.Cfl] = cfl;
                 mi[c + Av1Mi.PaletteSize] = pal;
                 mi[c + Av1Mi.FilterIntra] = filterIntra;
-                mi[c + Av1Mi.RefFrame] = 0;        // INTRA_FRAME
-                mi[c + Av1Mi.RefFrame1] = -1;      // NONE_FRAME
-                mi[c + Av1Mi.Mv0] = 0;
-                mi[c + Av1Mi.Mv1] = 0;
-                mi[c + Av1Mi.SkipMode] = 0;
+                mi[c + Av1Mi.RefFrame] = rf0;      // INTRA_FRAME 0 for intra blocks
+                mi[c + Av1Mi.RefFrame1] = rf1;     // NONE_FRAME -1, INTRA_FRAME 0 (inter-intra), or a second reference
+                mi[c + Av1Mi.Mv0] = mv0;
+                mi[c + Av1Mi.Mv1] = mv1;
+                mi[c + Av1Mi.SkipMode] = skipMode;
+                mi[c + Av1Mi.InterpFilter] = interp;
+                mi[c + Av1Mi.MotionMode] = motionMode;
+                mi[c + Av1Mi.CompType] = compType;
+                mi[c + Av1Mi.CompIdx] = compIdx;
+                mi[c + Av1Mi.InterIntra] = interIntra;
+                mi[c + Av1Mi.SegPredicted] = segPredicted;
                 mi[c + Av1Mi.QIndex] = qIndex;
                 mi[c + Av1Mi.DeltaLf] = deltaLfPacked;
                 mi[c + Av1Mi.Origin] = (miRow << 16) | miCol;
@@ -190,9 +216,17 @@ internal static partial class Av1ParseKernels
         if (chromaRef && (pal >> 8) != 0)
             ParseColorMap(ref r, d, ctx, cx, upd, tab, st, fm, miRow, miCol, bsize, 1, pal >> 8, toRight, toBottom, loc);
 
-        // read_tx_size (intra: TX_MODE_SELECT reads a depth)
         bool lossless = st[fm + Av1FrameMeta.Lossless + segment] != 0;
         int txSize;
+        if (isInterBlock)
+        {
+            txSize = ReadInterTxSize(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveRow, aw, left, miRow, miCol, bsize, skip, lossless, toRight, toBottom);
+            for (int y = 0; y < yMis; y++)
+                for (int x = 0; x < xMis; x++) mi[MiAt(st, fm, miRow + y, miCol + x) + Av1Mi.TxSize] = txSize;
+        }
+        else
+        {
+        // read_tx_size (intra: TX_MODE_SELECT reads a depth)
         int maxRect = T(tab, Av1Tables.MaxTxsizeRectLookup, bsize);
         if (lossless) txSize = 0;
         else if (bsize > Block4x4)
@@ -224,6 +258,8 @@ internal static partial class Av1ParseKernels
         for (int y = 0; y < yMis; y++)
             for (int x = 0; x < xMis; x++) mi[MiAt(st, fm, miRow + y, miCol + x) + Av1Mi.TxSize] = txSize;
 
+        }
+
         // dequantizers of this block (parse_decode_block with delta q: av1_get_qindex on the current qindex)
         int segQ = qIndex;
         if (segEnabled && (st[fm + Av1FrameMeta.SegFeatureMask + segment] & 1) != 0)
@@ -248,6 +284,15 @@ internal static partial class Av1ParseKernels
             }
         }
 
+        if (isInterBlock)
+        {
+            // decode_token_recon_block, inter: the var-tx walk (a skipped inter block has no transform blocks)
+            if (skip == 0)
+                DecodeInterCoeffs(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, here,
+                    bsize, chromaRef, lossless, st[fm + Av1FrameMeta.ReducedTxSet], segQ, st[fm + Av1FrameMeta.SegQIndex + segment],
+                    st[fm + Av1FrameMeta.BitDepth], toRight, toBottom);
+            return;
+        }
         // decode_token_recon_block (intra): 64x64 units, planes, transform blocks in raster order
         int bitDepth = st[fm + Av1FrameMeta.BitDepth];
         int maxBlocksWide = (T(tab, Av1Tables.BlockSizeWide, bsize) + (toRight < 0 ? toRight >> 3 : 0)) >> 2;

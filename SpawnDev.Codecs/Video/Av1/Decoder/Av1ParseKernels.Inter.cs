@@ -804,4 +804,100 @@ internal static partial class Av1ParseKernels
         return txSize;
     }
 
+
+    /// <summary>
+    /// decode_token_recon_block's inter branch (not skipped): 64x64 units, planes, and in each the transform blocks of
+    /// decode_reconstruct_tx (luma down its var-tx tree to inter_tx_size, chroma at its largest size), each read by
+    /// DecodeTxBlock in libaom's order. The recursion is an explicit stack (LTxWalk: tx, row, col, rowEnd, colEnd, next).
+    /// </summary>
+    private static void DecodeInterCoeffs(
+        ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
+        ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr, ArrayView<int> loc,
+        int ts, int aboveRow, int aw, int left, int miRow, int miCol, int here, int bsize, bool chromaRef, bool lossless,
+        int reduced, int segQ, int frameSegQ, int bitDepth, int toRight, int toBottom)
+    {
+        int numPlanes = st[fm + Av1FrameMeta.NumPlanes];
+        int ssxC = st[fm + Av1FrameMeta.SsX], ssyC = st[fm + Av1FrameMeta.SsY];
+        int maxBW = (T(tab, Av1Tables.BlockSizeWide, bsize) + (toRight < 0 ? toRight >> 3 : 0)) >> 2;
+        int maxBH = (T(tab, Av1Tables.BlockSizeHigh, bsize) + (toBottom < 0 ? toBottom >> 3 : 0)) >> 2;
+        int muW = maxBW < 16 ? maxBW : 16, muH = maxBH < 16 ? maxBH : 16;
+        for (int row = 0; row < maxBH; row += muH)
+            for (int col = 0; col < maxBW; col += muW)
+                for (int plane = 0; plane < numPlanes; ++plane)
+                {
+                    if (plane != 0 && !chromaRef) break;
+                    int psx = plane > 0 ? ssxC : 0, psy = plane > 0 ? ssyC : 0;
+                    int pbs = PlaneBsize(tab, bsize, plane, ssxC, ssyC);
+                    int maxRect = T(tab, Av1Tables.MaxTxsizeRectLookup, pbs);
+                    int maxTx = lossless ? 0 : (plane == 0 ? maxRect : AdjustedTxSize(maxRect));
+                    int stepH = T(tab, Av1Tables.TxSizeHighUnit, maxTx), stepW = T(tab, Av1Tables.TxSizeWideUnit, maxTx);
+                    int rowsEnd = muH + row < maxBH ? muH + row : maxBH, colsEnd = muW + col < maxBW ? muW + col : maxBW;
+                    int unitH = (rowsEnd + (1 << psy) - 1) >> psy, unitW = (colsEnd + (1 << psx) - 1) >> psx;
+                    int pRow = plane > 0 ? (miRow >> psy) : miRow, pCol = plane > 0 ? (miCol >> psx) : miCol;
+                    int pbw = (T(tab, Av1Tables.BlockSizeWide, pbs) + (toRight < 0 ? toRight >> (3 + psx) : 0)) >> 2;
+                    int pbh = (T(tab, Av1Tables.BlockSizeHigh, pbs) + (toBottom < 0 ? toBottom >> (3 + psy) : 0)) >> 2;
+                    for (int br = row >> psy; br < unitH; br += stepH)
+                        for (int bc = col >> psx; bc < unitW; bc += stepW)
+                        {
+                            int sp = 0;
+                            int f = LTxWalk;
+                            loc[f] = maxTx; loc[f + 1] = br; loc[f + 2] = bc; loc[f + 5] = -1;
+                            while (sp >= 0)
+                            {
+                                f = LTxWalk + sp * TxWalkInts;
+                                int tx = loc[f], r0 = loc[f + 1], c0 = loc[f + 2];
+                                if (loc[f + 5] < 0)
+                                {
+                                    if (r0 >= pbh || c0 >= pbw) { sp--; continue; }
+                                    int planeTx = plane != 0 ? maxTx : mi[MiAt(st, fm, miRow + r0, miCol + c0) + Av1Mi.InterTxSize];
+                                    if (tx == planeTx || plane != 0)
+                                    {
+                                        DecodeTxBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
+                                            miRow, miCol, here, plane, pRow, pCol, r0, c0, tx, pbs, pbw, pbh, 0, lossless, reduced,
+                                            0, 0, 0, segQ, frameSegQ, bitDepth, toRight, toBottom, true);
+                                        if (st[fm + Av1FrameMeta.Error] != 0) return;
+                                        sp--;
+                                        continue;
+                                    }
+                                    int subTx = T(tab, Av1Tables.SubTxSizeMap, tx);
+                                    int re = T(tab, Av1Tables.TxSizeHighUnit, tx), ce = T(tab, Av1Tables.TxSizeWideUnit, tx);
+                                    loc[f + 3] = re < pbh - r0 ? re : pbh - r0;
+                                    loc[f + 4] = ce < pbw - c0 ? ce : pbw - c0;
+                                    loc[f + 5] = 0;
+                                }
+                                {
+                                    int subTx = T(tab, Av1Tables.SubTxSizeMap, tx);
+                                    int sh = T(tab, Av1Tables.TxSizeHighUnit, subTx), sw = T(tab, Av1Tables.TxSizeWideUnit, subTx);
+                                    int nCols = (loc[f + 4] + sw - 1) / sw;
+                                    int idx = loc[f + 5];
+                                    int rr = (idx / nCols) * sh, cc = (idx % nCols) * sw;
+                                    if (rr >= loc[f + 3]) { sp--; continue; }
+                                    loc[f + 5] = idx + 1;
+                                    if (sp + 1 >= TxWalkDepth) { SetError(st, fm, Av1DecodeError.StackOverflow); return; }
+                                    int ch = LTxWalk + (sp + 1) * TxWalkInts;
+                                    loc[ch] = subTx; loc[ch + 1] = r0 + rr; loc[ch + 2] = c0 + cc; loc[ch + 5] = -1;
+                                    sp++;
+                                }
+                            }
+                        }
+                }
+    }
+
+    /// <summary>The end (mi row) of the tile row starting at <paramref name="rowStart"/>.</summary>
+    private static int TileRowEnd(ArrayView<int> st, int fm, int rowStart)
+    {
+        int n = st[fm + Av1FrameMeta.TileRows];
+        for (int i = 0; i < n; i++)
+            if (st[fm + Av1FrameMeta.MiRowStarts + i] == rowStart) return st[fm + Av1FrameMeta.MiRowStarts + i + 1];
+        return st[fm + Av1FrameMeta.MiRows];
+    }
+
+    /// <summary>The end (mi col) of the tile column starting at <paramref name="colStart"/>.</summary>
+    private static int TileColEnd(ArrayView<int> st, int fm, int colStart)
+    {
+        int n = st[fm + Av1FrameMeta.TileCols];
+        for (int i = 0; i < n; i++)
+            if (st[fm + Av1FrameMeta.MiColStarts + i] == colStart) return st[fm + Av1FrameMeta.MiColStarts + i + 1];
+        return st[fm + Av1FrameMeta.MiCols];
+    }
 }
