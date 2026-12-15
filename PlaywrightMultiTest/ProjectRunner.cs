@@ -217,6 +217,16 @@ namespace PlaywrightMultiTest
 
                     var indexPath = Path.Combine(testableProject.ProjectDetails.WwwRoot, "index.html");
 
+                    // A Blazor publish never deletes the fingerprinted assets of earlier publishes (each SpawnDev.Codecs.<hash>.wasm
+                    // is ~19 MB, the Demo.Shared one ~118 MB) nor their compressed copies in obj: 2026-12-15 they had grown to 62 GB
+                    // and filled D:. Start every publish from an empty folder, and drop compressed copies older than two days
+                    // (an asset that did not change keeps its recent copy; an old one is rebuilt if it is still needed).
+                    if (System.IO.Directory.Exists(project.PublishPath)) System.IO.Directory.Delete(project.PublishPath, recursive: true);
+                    var compressed = Path.Combine(project.Directory, "obj", "Release", project.TargetFramework ?? "net10.0", "compressed");
+                    if (System.IO.Directory.Exists(compressed))
+                        foreach (var file in new DirectoryInfo(compressed).EnumerateFiles("*", SearchOption.AllDirectories))
+                            if (file.LastWriteTimeUtc < DateTime.UtcNow.AddDays(-2)) file.Delete();
+
                     // build a publish version of the app for testing
                     LogStatus($"Publishing {project.Name}...");
                     var pubResult = await RunDotnetAsync($"publish \"{project.CsprojPath}\" -c Release", project.Directory).ConfigureAwait(false);

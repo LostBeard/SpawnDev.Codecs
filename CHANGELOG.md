@@ -2,6 +2,13 @@
 
 ## 1.1.18 (unreleased)
 
+- **`VideoLoaderGpu` builds its kernels once, not once per load.** ILGPU's kernel caches hold kernels weakly, so each load's
+  decoders, once disposed, let a collection drop every kernel and the next load built them again: on CUDA 4.5 - 8 s a load,
+  in a browser minutes. The loader now keeps one warmed decoder of each kind for its lifetime (it is `IDisposable`):
+  measured, loads after the first 1 - 4 s on Chrome WebGPU (RTX 4070; 24 frames 512x384, kernels 67 - 97 ms) and 0.7 - 3 s on
+  CUDA. `WarmUpAsync()` builds everything a load can use ahead of time (Chrome WebGPU, cold: 110 s); `LoadedVideo.Timings`
+  (`LoadTimings`) says where a load's time went (kernel builds, each frame, audio, demux).
+
 - **`VideoLoaderGpu`: ComfyUI's LoadVideo for AV1 (and VP9) in WebM, MP4 and IVF.** The container and codec are read from
   the bytes; frames come out as ComfyUI's IMAGE (float RGB), bit-exact on every float of ComfyUI's own output for SVT-AV1
   MP4s (untagged: BT.601) and ComfyUI SaveVideo files (BT.709, 8 and 10-bit, WebM and MP4), with ComfyUI's frame rate and

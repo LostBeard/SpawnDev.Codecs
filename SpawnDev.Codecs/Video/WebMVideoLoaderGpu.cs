@@ -26,6 +26,29 @@ namespace SpawnDev.Codecs.Video;
 /// <param name="Samples">Interleaved samples (<c>frames * Channels</c>).</param>
 public sealed record LoadedAudio(int SampleRate, int Channels, float[] Samples);
 
+/// <summary>
+/// Where a load's time went (wall clock, milliseconds; VideoLoaderGpu's AV1 and IVF paths). Kernel builds happen on an
+/// accelerator's first use of a decoder (in a browser: every fresh page); each frame's time is its decode, the YUV -> RGB
+/// conversion and the frame's read back (the read back waits for the accelerator, so the times are complete).
+/// </summary>
+/// <param name="VideoKernelsMs">Building the video decoder's and the converter's kernels.</param>
+/// <param name="FrameMs">Per decoded frame: decode + convert + read back.</param>
+/// <param name="AudioKernelsMs">Building the audio decoder's kernels (0 without decoded audio).</param>
+/// <param name="AudioMs">Decoding the audio after its kernels are built.</param>
+/// <param name="DemuxMs">Reading the container.</param>
+/// <param name="TotalMs">The whole load.</param>
+public sealed record LoadTimings(double VideoKernelsMs, IReadOnlyList<double> FrameMs, double AudioKernelsMs, double AudioMs, double DemuxMs, double TotalMs)
+{
+    /// <summary>One line: kernels, frames (count, sum, first, median), audio, demux, total.</summary>
+    public override string ToString()
+    {
+        var sorted = FrameMs.OrderBy(x => x).ToList();
+        double median = sorted.Count > 0 ? sorted[sorted.Count / 2] : 0;
+        return $"video kernels {VideoKernelsMs:F0} ms, {FrameMs.Count} frames {FrameMs.Sum():F0} ms (first {(FrameMs.Count > 0 ? FrameMs[0] : 0):F0}, " +
+            $"median {median:F1}), audio kernels {AudioKernelsMs:F0} ms, audio {AudioMs:F0} ms, demux {DemuxMs:F0} ms, total {TotalMs:F0} ms";
+    }
+}
+
 /// <summary>A loaded video.</summary>
 /// <param name="Width">Picture width.</param>
 /// <param name="Height">Picture height.</param>
@@ -49,6 +72,9 @@ public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadO
     /// bitstream carries none) the Matroska Colour element's, else 2.
     /// </summary>
     public int TransferCharacteristics { get; init; } = 2;
+
+    /// <summary>Where the load's time went (VideoLoaderGpu's AV1 and IVF paths; null on the VP9 WebM path).</summary>
+    public LoadTimings? Timings { get; init; }
 }
 
 /// <summary>One packet of an undecoded audio track.</summary>

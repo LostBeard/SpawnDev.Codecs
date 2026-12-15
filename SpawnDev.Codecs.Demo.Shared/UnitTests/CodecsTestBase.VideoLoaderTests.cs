@@ -32,13 +32,18 @@ public abstract partial class CodecsTestBase
                 ("comfy_av1_mp4_aac", ReadEmbedded(LoadVideoAv1Prefix + "comfy_av1_mp4_aac.mp4")),
                 ("comfy_av1_mp4_10bit", ReadEmbedded(LoadVideoAv1Prefix + "comfy_av1_mp4_10bit.mp4")),
             };
-            var loader = new VideoLoaderGpu(acc);
+            using var loader = new VideoLoaderGpu(acc);
+            var warm = System.Diagnostics.Stopwatch.StartNew();
+            await loader.WarmUpAsync();
+            Console.WriteLine($"[report] {acc.AcceleratorType}: WarmUpAsync {warm.Elapsed.TotalMilliseconds:F0} ms");
             var failures = new List<string>();
             int frames = 0;
             foreach (var (name, file) in files)
             {
                 string[] want = Md5Lines(ReadEmbedded(LoadVideoAv1Prefix + name + ".loadvideo-f32.md5"));
                 var v = await loader.LoadAsync(file);
+                Console.WriteLine($"[report] {acc.AcceleratorType} {name}: {v.Timings}");
+                if (v.Timings is not { } tm || tm.FrameMs.Count != v.Frames.Count) failures.Add($"{name}: no timings for every frame");
                 if (v.Frames.Count != want.Length) failures.Add($"{name}: {v.Frames.Count} frames, ComfyUI {want.Length}");
                 if (v.FrameRate != 24) failures.Add($"{name}: {v.FrameRate} fps, ComfyUI 24");
                 // ComfyUI's bit_depth / color_space inputs (ffprobe: yuv420p10le; color_transfer iec61966-2-1 = 13 on ComfyUI's files, unknown on SVT's)

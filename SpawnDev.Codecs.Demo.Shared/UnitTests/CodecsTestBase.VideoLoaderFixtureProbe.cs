@@ -30,7 +30,7 @@ public abstract partial class CodecsTestBase
                 ("comfy_av1_mp4_aac", File.ReadAllBytes(Path.Combine(dir, "comfy_av1_mp4_aac.mp4"))),
                 ("comfy_av1_mp4_10bit", File.ReadAllBytes(Path.Combine(dir, "comfy_av1_mp4_10bit.mp4"))),
             };
-            var loader = new VideoLoaderGpu(acc);
+            using var loader = new VideoLoaderGpu(acc);
             foreach (var (name, file) in files)
             {
                 LoadedVideo v;

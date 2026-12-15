@@ -23,16 +23,52 @@ using SpawnDev.ILGPU;
 namespace SpawnDev.Codecs.Video;
 
 /// <summary>Loads video files the way ComfyUI's LoadVideo does: WebM / Matroska, MP4 or IVF with VP9 or AV1.</summary>
-public sealed class VideoLoaderGpu
+public sealed class VideoLoaderGpu : IDisposable
 {
     private readonly Accelerator _acc;
     private readonly Yuv420ToRgb16Gpu _rgb;
+    // Kernel holders. ILGPU's kernel caches hold kernels WEAKLY: once a load's decoder is disposed, a collection drops its
+    // kernels and the next load builds them again (measured on CUDA: 4.5 - 8 s a load after a 24 s warm-up; minutes in a
+    // browser). One warmed instance of each decoder lives as long as the loader, so each load's own decoder (a fresh
+    // stream state) finds every kernel in the cache.
+    private Av1DecoderGpu? _holdAv1;
+    private Vp9DecoderGpu? _holdVp9;
+    private OpusDecoderGpu? _holdOpus;
 
-    /// <summary>A loader on <paramref name="accelerator"/>. Compiles nothing until the first load.</summary>
+    /// <summary>
+    /// A loader on <paramref name="accelerator"/>. Compiles nothing until the first load (or <see cref="WarmUpAsync"/>); keep
+    /// it for the accelerator's lifetime: it holds the kernels it built, so later loads build none. Dispose to release them.
+    /// </summary>
     public VideoLoaderGpu(Accelerator accelerator)
     {
         _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
         _rgb = new Yuv420ToRgb16Gpu(accelerator);
+    }
+
+    /// <summary>
+    /// Builds every kernel a load can use (the AV1 and VP9 decoders, the YUV -> RGB converter, the Opus decoder) without
+    /// loading anything, so a later <see cref="LoadAsync"/> spends its time decoding: call it ahead of time (in a browser,
+    /// while the page is idle). The accelerator keeps the built kernels; <see cref="LoadedVideo.Timings"/> shows what a load
+    /// still spent on them.
+    /// </summary>
+    public async Task WarmUpAsync()
+    {
+        await _rgb.EnsureKernelsAsync();
+        await HoldAv1Async();
+        await HoldVp9Async();
+        await HoldOpusAsync();
+    }
+
+    private async Task HoldAv1Async() { if (_holdAv1 == null) { var d = new Av1DecoderGpu(_acc); await d.WarmUpAsync(); _holdAv1 = d; } }
+    private async Task HoldVp9Async() { if (_holdVp9 == null) { var d = new Vp9DecoderGpu(_acc); await d.WarmUpAsync(); _holdVp9 = d; } }
+    private async Task HoldOpusAsync() { if (_holdOpus == null) { var d = new OpusDecoderGpu(_acc, 48000, 2); await d.WarmUpAsync(); _holdOpus = d; } }
+
+    /// <summary>Releases the decoders that keep the kernels built.</summary>
+    public void Dispose()
+    {
+        _holdAv1?.Dispose(); _holdAv1 = null;
+        _holdVp9?.Dispose(); _holdVp9 = null;
+        _holdOpus?.Dispose(); _holdOpus = null;
     }
 
     private enum Kind { Matroska, Mp4, Ivf }
@@ -49,6 +85,24 @@ public sealed class VideoLoaderGpu
     public async Task<LoadedVideo> LoadAsync(byte[] file)
     {
         ArgumentNullException.ThrowIfNull(file);
+        var total = System.Diagnostics.Stopwatch.StartNew();
+        var t = new TimingSink();
+        var v = await LoadCoreAsync(file, t);
+        return v.Timings == null && t.Used ? v with { Timings = t.Finish(total.Elapsed.TotalMilliseconds) } : v;
+    }
+
+    /// <summary>Stage times of one load (host stopwatches; the frame read backs make them complete).</summary>
+    private sealed class TimingSink
+    {
+        public bool Used;
+        public double VideoKernels, AudioKernels, Audio, Demux;
+        public readonly List<double> Frames = new();
+        public LoadTimings Finish(double total) => new(VideoKernels, Frames, AudioKernels, Audio, Demux, total);
+    }
+
+    private async Task<LoadedVideo> LoadCoreAsync(byte[] file, TimingSink t)
+    {
+        var demux = System.Diagnostics.Stopwatch.StartNew();
         switch (Sniff(file))
         {
             case Kind.Matroska:
@@ -56,14 +110,22 @@ public sealed class VideoLoaderGpu
                 var mkv = new MatroskaContainer(new MemoryStream(file, writable: false));
                 var tracks = mkv.Tracks.ToList();
                 var video = tracks.FirstOrDefault(t => t.IsVideo) ?? throw new InvalidDataException("No video track.");
-                if (video.CodecId == "V_VP9") return await new WebMVideoLoaderGpu(_acc).LoadAsync(file);
+                if (video.CodecId == "V_VP9")
+                {
+                    await HoldVp9Async();
+                    if (tracks.Any(tr => tr.IsAudio)) await HoldOpusAsync();
+                    return await new WebMVideoLoaderGpu(_acc).LoadAsync(file);
+                }
+                t.Used = true;
                 if (video.CodecId != "V_AV1") throw new NotSupportedException($"Video codec {video.CodecId}: VP9 and AV1 load.");
                 var frames = mkv.Frames.ToList();
                 double fps = video.DefaultDurationNs is > 0 and var dd
                     ? WebMVideoLoaderGpu.RateFromDuration(dd)
                     : MeanRate(frames.Where(f => f.TrackNumber == video.TrackNumber).Select(f => (long)f.Timestamp).ToList(),
                         1e9 / mkv.SegmentInfo.TimestampScaleNs);
-                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(Av1Packets.ReadFile(file));
+                var packets = Av1Packets.ReadFile(file).ToList();
+                t.Demux = demux.Elapsed.TotalMilliseconds;
+                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(packets, t);
                 LoadedAudio? sound = null;
                 var audio = tracks.FirstOrDefault(t => t.IsAudio);
                 if (audio != null)
@@ -73,26 +135,29 @@ public sealed class VideoLoaderGpu
                     long discardEnd = 0;
                     foreach (var b in blocks)
                         if (b.DiscardPaddingNs is > 0 and var ns) discardEnd = (ns * 48000 + 500_000_000) / 1_000_000_000;
-                    sound = await DecodeOpusAsync(audio.CodecPrivate, blocks.Select(b => b.Data), discardEnd);
+                    sound = await DecodeOpusAsync(audio.CodecPrivate, blocks.Select(b => b.Data), discardEnd, t);
                 }
                 return new LoadedVideo(w, h, fps, pictures, sound) { BitDepth = bits, TransferCharacteristics = transfer };
             }
             case Kind.Mp4:
             {
+                t.Used = true;
                 var tracks = Mp4Demuxer.Read(file);
                 var video = tracks.FirstOrDefault(t => t.Handler == "vide") ?? throw new InvalidDataException("No video track.");
                 if (video.SampleEntry != "av01") throw new NotSupportedException($"MP4 video '{video.SampleEntry}': AV1 loads from MP4.");
                 // the average frame rate: frames over the track's duration
                 long total = video.Samples.Sum(s => s.Duration);
                 double fps = total > 0 ? video.Samples.Count * (double)video.Timescale / total : 0;
-                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(Av1Packets.ReadFile(file));
+                var packets = Av1Packets.ReadFile(file).ToList();
+                t.Demux = demux.Elapsed.TotalMilliseconds;
+                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(packets, t);
                 LoadedAudio? sound = null;
                 UndecodedAudio? undecoded = null;
                 var audio = tracks.FirstOrDefault(t => t.Handler == "soun");
                 if (audio != null)
                 {
                     if (audio.SampleEntry == "Opus" && audio.SampleEntryBoxes.TryGetValue("dOps", out var dOps))
-                        sound = await DecodeOpusAsync(OpusHeadFromDOps(dOps), audio.Samples.Select(s => s.Data), 0);
+                        sound = await DecodeOpusAsync(OpusHeadFromDOps(dOps), audio.Samples.Select(s => s.Data), 0, t);
                     else
                     {
                         // not a Codecs codec (ComfyUI writes AAC into MP4): handed over undecoded, with the encoder delay
@@ -107,15 +172,20 @@ public sealed class VideoLoaderGpu
             }
             default:
             {
+                t.Used = true;
                 var header = IvfReader.ParseHeader(file);
                 double fps = header.TimeScale > 0 ? header.FrameRate / (double)header.TimeScale : 0;
                 if (header.FourCc == "VP90")
                 {
-                    var (vw, vh, vpics) = await DecodeVp9Async(Vp9Packets.ReadFile(file));
+                    var vpackets = Vp9Packets.ReadFile(file).ToList();
+                    t.Demux = demux.Elapsed.TotalMilliseconds;
+                    var (vw, vh, vpics) = await DecodeVp9Async(vpackets, t);
                     return new LoadedVideo(vw, vh, fps, vpics, null);
                 }
                 if (header.FourCc != "AV01") throw new NotSupportedException($"IVF FourCC {header.FourCc}: VP9 and AV1 load.");
-                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(Av1Packets.ReadFile(file));
+                var packets = Av1Packets.ReadFile(file).ToList();
+                t.Demux = demux.Elapsed.TotalMilliseconds;
+                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(packets, t);
                 return new LoadedVideo(w, h, fps, pictures, null) { BitDepth = bits, TransferCharacteristics = transfer };
             }
         }
@@ -168,12 +238,17 @@ public sealed class VideoLoaderGpu
     }
 
     /// <summary>Every AV1 picture of <paramref name="packets"/> as RGB floats (8-bit 4:2:0).</summary>
-    private async Task<(int Width, int Height, List<float[]> Frames, int BitDepth, int Transfer)> DecodeAv1Async(IEnumerable<byte[]> packets)
+    private async Task<(int Width, int Height, List<float[]> Frames, int BitDepth, int Transfer)> DecodeAv1Async(IEnumerable<byte[]> packets, TimingSink t)
     {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         await _rgb.EnsureKernelsAsync();
+        await HoldAv1Async();
         var pictures = new List<float[]>();
         int width = 0, height = 0, bitDepth = 8, transfer = 2;
         using var dec = new Av1DecoderGpu(_acc);
+        await dec.WarmUpAsync();
+        t.VideoKernels = sw.Elapsed.TotalMilliseconds;
+        sw.Restart();
         MemoryBuffer1D<byte, Stride1D.Dense>? planes = null;
         MemoryBuffer1D<float, Stride1D.Dense>? rgb = null;
         try
@@ -202,6 +277,8 @@ public sealed class VideoLoaderGpu
                 if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
                 _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View, matrix, f.BitDepth);
                 pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
+                t.Frames.Add(sw.Elapsed.TotalMilliseconds);   // since the previous frame: includes packets that show nothing
+                sw.Restart();
             }
         }
         finally { planes?.Dispose(); rgb?.Dispose(); }
@@ -209,12 +286,17 @@ public sealed class VideoLoaderGpu
     }
 
     /// <summary>Every VP9 picture of <paramref name="packets"/> as RGB floats (8-bit 4:2:0), as WebMVideoLoaderGpu.</summary>
-    private async Task<(int Width, int Height, List<float[]> Frames)> DecodeVp9Async(IEnumerable<byte[]> packets)
+    private async Task<(int Width, int Height, List<float[]> Frames)> DecodeVp9Async(IEnumerable<byte[]> packets, TimingSink t)
     {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         await _rgb.EnsureKernelsAsync();
+        await HoldVp9Async();
         var pictures = new List<float[]>();
         int width = 0, height = 0;
         using var dec = new Vp9DecoderGpu(_acc);
+        await dec.WarmUpAsync();
+        t.VideoKernels = sw.Elapsed.TotalMilliseconds;
+        sw.Restart();
         MemoryBuffer1D<byte, Stride1D.Dense>? planes = null;
         MemoryBuffer1D<float, Stride1D.Dense>? rgb = null;
         try
@@ -231,6 +313,8 @@ public sealed class VideoLoaderGpu
                 if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
                 _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View);
                 pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
+                t.Frames.Add(sw.Elapsed.TotalMilliseconds);
+                sw.Restart();
             }
         }
         finally { planes?.Dispose(); rgb?.Dispose(); }
@@ -238,16 +322,22 @@ public sealed class VideoLoaderGpu
     }
 
     /// <summary>An Opus track: decoded at 48 kHz, the pre-skip and <paramref name="discardEnd"/> trailing samples trimmed.</summary>
-    private async Task<LoadedAudio> DecodeOpusAsync(byte[]? head, IEnumerable<byte[]> packets, long discardEnd)
+    private async Task<LoadedAudio> DecodeOpusAsync(byte[]? head, IEnumerable<byte[]> packets, long discardEnd, TimingSink t)
     {
         if (head == null || head.Length < 19 || System.Text.Encoding.ASCII.GetString(head, 0, 8) != "OpusHead")
             throw new InvalidDataException("Opus track without an OpusHead.");
         int channels = head[9];
         int preSkip = head[10] | head[11] << 8;
         if (head[18] != 0 || channels < 1 || channels > 2) throw new NotSupportedException("Opus with more than 2 channels (mapping family > 0).");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await HoldOpusAsync();
         using var dec = new OpusDecoderGpu(_acc, 48000, channels);
+        await dec.WarmUpAsync();
+        t.AudioKernels = sw.Elapsed.TotalMilliseconds;
+        sw.Restart();
         var pcm = new List<float>();
         foreach (var p in packets) pcm.AddRange(await dec.DecodePacketAsync(p));
+        t.Audio = sw.Elapsed.TotalMilliseconds;
         long total = pcm.Count / channels;
         long keep = Math.Max(0, total - preSkip - discardEnd);
         return new LoadedAudio(48000, channels, pcm.GetRange(preSkip * channels, (int)keep * channels).ToArray());
