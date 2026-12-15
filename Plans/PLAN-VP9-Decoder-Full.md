@@ -71,4 +71,28 @@ vector passes.
 - [ ] S8 performance pass (frames / s vs libvpx single-thread and FFmpeg, logged in _TestStats).
 - [ ] S9 public API + README + CHANGELOG; replace `Vp9KeyframeDecoderGpu`'s internals (it rejects sizes that are not
       multiples of 64) with this decoder.
-- [ ] Then profiles 1..3 (4:4:4, 10 / 12-bit), and the encoder plan (inter frames, crf).
+- [ ] Then profiles 1..3 (4:4:4, 10 / 12-bit), and the encoder plan (inter frames, crf). Plan below (2026-12-15).
+
+## Profiles 1..3 (2026-12-15)
+Done = every picture of libvpx's 11 profile 1..3 vectors (TestData/Vp9ConformanceProfiles, SHA-1-checked) has libvpx's
+MD5 through the public API (`Vp9DecoderGpu_Profiles1To3_MatchLibvpx`) on every backend, profile 0 unchanged (bit-exact,
+no slower).
+- [x] P0 vectors + SOURCES.md + test; the 10 / 12-bit dequantizer tables and vp9_cat6_prob_high12 generated from libvpx
+      (scripts/video/make_vp9_highbd_tables.py -> Vp9HighBitDepthTables.g.cs); `Vp9Dequantizer.DcQuant / AcQuant` by
+      bit depth, the header reader uses them.
+- [ ] P1 profile 1 (8-bit 4:2:2 / 4:4:0 / 4:4:4): run the test, then fix what assumes 4:2:0: uv_txsize_lookup by
+      subsampling, the chroma block sizes (ss_size_lookup), the loop filter's non-420 path (libvpx
+      vp9_filter_block_plane_non420 for 4:2:2 / 4:4:0 chroma; 4:4:4 chroma takes the ss00 path), the output packing.
+- [ ] P2 samples above 8 bits: the frame pool stays one byte buffer; at 10 / 12 bits a sample is two bytes (little
+      endian), every pool access through Get / Put helpers that branch on the frame's bit depth (uniform), so profile 0
+      keeps its code and bandwidth and no binding is added (WebGPU: 10). Output: 16-bit little-endian planes
+      (`Vp9PictureFormat.BitDepth`, `PlanarBytes` doubles), as libvpx hashes them.
+- [ ] P3 tokens: cat6 with 16 / 18 extra bits from vp9_cat6_prob_high12 (+2 at 10 bits), `val * dqv` in 64 bits, the
+      coefficient stored as int (libvpx's high-bit-depth tran_low_t), not truncated to int16.
+- [ ] P4 inverse transforms: libvpx's high-bit-depth half of vpx_dsp/inv_txfm.c (vpx_highbd_idct* / iadst* / iwht*,
+      tran_high_t int64, HIGHBD_WRAPLOW, highbd_clip_pixel_add with bd); kernels specialised by a struct type parameter so
+      profile 0's shader keeps only its 8-bit code (check `dump-wgsl` sizes before and after).
+- [ ] P5 intra prediction: the edge base values (1 << (bd - 1)) -/+ 1 and libvpx's vpx_highbd_*_predictor differences.
+- [ ] P6 inter prediction: vpx_highbd_convolve* (clip to bd), scaled references at high bit depth.
+- [ ] P7 loop filter: vpx_highbd_lpf_* (thresholds << (bd - 8), signed range by bd).
+- [ ] P8 every backend, CHANGELOG / README / Docs (video.md limits), Lore's NV1080 sweep.

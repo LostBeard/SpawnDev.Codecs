@@ -17,9 +17,8 @@
 // libvpx reference: vp9/common/vp9_quant_common.c (dc_qlookup,
 // ac_qlookup) and vp9_dequantize.c (dequantize_b_q1).
 //
-// This slice covers Profile 0 (8-bit) only. 10 / 12-bit profile
-// dequant tables follow the same shape (just different values)
-// and land alongside the high-bit-depth pipeline in a future slice.
+// The 10 / 12-bit tables (profiles 2 and 3) are generated from libvpx
+// (Decoder/Vp9HighBitDepthTables.g.cs, scripts/video/make_vp9_highbd_tables.py).
 
 namespace SpawnDev.Codecs.Video.Vp9;
 
@@ -100,6 +99,35 @@ public static class Vp9Dequantizer
         if (idx < 0) idx = 0;
         else if (idx > 255) idx = 255;
         return AcQLookup8[idx];
+    }
+
+    /// <summary>
+    /// libvpx <c>vp9_dc_quant</c> at a bit depth: 8 (<see cref="DcQLookup8"/>), 10 or 12 (profiles 2 and 3, libvpx's
+    /// dc_qlookup_10 / dc_qlookup_12), the index <paramref name="qIndex"/> + <paramref name="delta"/> clamped to [0, 255].
+    /// </summary>
+    public static short DcQuant(int qIndex, int delta, int bitDepth)
+    {
+        int idx = Math.Clamp(qIndex + delta, 0, 255);
+        return bitDepth switch
+        {
+            8 => DcQLookup8[idx],
+            10 => Decoder.Vp9HighBitDepthTables.DcQlookup10[idx],
+            12 => Decoder.Vp9HighBitDepthTables.DcQlookup12[idx],
+            _ => throw new ArgumentOutOfRangeException(nameof(bitDepth), bitDepth, "VP9 bit depths are 8, 10 and 12."),
+        };
+    }
+
+    /// <summary>libvpx <c>vp9_ac_quant</c> at a bit depth (8, 10 or 12), see <see cref="DcQuant(int, int, int)"/>.</summary>
+    public static short AcQuant(int qIndex, int delta, int bitDepth)
+    {
+        int idx = Math.Clamp(qIndex + delta, 0, 255);
+        return bitDepth switch
+        {
+            8 => AcQLookup8[idx],
+            10 => Decoder.Vp9HighBitDepthTables.AcQlookup10[idx],
+            12 => Decoder.Vp9HighBitDepthTables.AcQlookup12[idx],
+            _ => throw new ArgumentOutOfRangeException(nameof(bitDepth), bitDepth, "VP9 bit depths are 8, 10 and 12."),
+        };
     }
 
     /// <summary>

@@ -341,10 +341,10 @@ public sealed class Vp9HeaderReader
             int q = baseQ;
             if (_segEnabled && (_segMask[s] & 1) != 0)
                 q = Math.Clamp(_segAbs ? _segData[s, 0] : baseQ + _segData[s, 0], 0, MaxQ);
-            dequant[s, 0] = Vp9Dequantizer.DcQuant(q, yDc);
-            dequant[s, 1] = Vp9Dequantizer.AcQuant(q, 0);
-            dequant[s, 2] = Vp9Dequantizer.DcQuant(q, uvDc);
-            dequant[s, 3] = Vp9Dequantizer.AcQuant(q, uvAc);
+            dequant[s, 0] = Vp9Dequantizer.DcQuant(q, yDc, _bitDepth);
+            dequant[s, 1] = Vp9Dequantizer.AcQuant(q, 0, _bitDepth);
+            dequant[s, 2] = Vp9Dequantizer.DcQuant(q, uvDc, _bitDepth);
+            dequant[s, 3] = Vp9Dequantizer.AcQuant(q, uvAc, _bitDepth);
         }
         // setup_tile_info
         int sb64Cols = (_miCols + 7) >> 3;
