@@ -338,7 +338,7 @@ internal static partial class Av1ParseKernels
             int type = st[fm + Av1FrameMeta.LrType + p];
             // RESTORE_NONE planes code nothing: an empty unit range, not 'continue' (the WGSL structurizer duplicates
             // the loop body at each early exit)
-            int size = st[fm + Av1FrameMeta.LrUnitSize + p];
+            int size = type != 0 ? st[fm + Av1FrameMeta.LrUnitSize + p] : 1;   // RESTORE_NONE: no unit size (and no division by 0)
             int hu = st[fm + Av1FrameMeta.LrUnitCols + p], vu = st[fm + Av1FrameMeta.LrUnitRows + p];
             int ssx = p > 0 ? st[fm + Av1FrameMeta.SsX] : 0, ssy = p > 0 ? st[fm + Av1FrameMeta.SsY] : 0;
             int miSizeX = 4 >> ssx, miSizeY = 4 >> ssy;
