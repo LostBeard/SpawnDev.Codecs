@@ -29,6 +29,7 @@ internal static class Av1SymbolGpu
     internal const int TraceBase = 64 * Av1ContextLayout.Size, TraceEntries = 1 << 21, TraceInts = 1 + 5 * TraceEntries;
 
     /// <summary>Decode one symbol of <paramref name="nsyms"/> with the CDF at ctx[at..]; adapt it when <paramref name="update"/> != 0.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     public static int ReadSymbol(ref Av1RangeDecoderGpuState s, ArrayView<byte> buf, ArrayView<int> ctx, int at, int nsyms, int update)
     {
         uint dif = s.Dif;

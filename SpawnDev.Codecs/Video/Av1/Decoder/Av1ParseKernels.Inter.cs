@@ -222,8 +222,14 @@ internal static partial class Av1ParseKernels
     {
         int joint = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.NmvcJointsCdf, 4, upd);
         int dr = 0, dc = 0;
-        if (joint == 2 || joint == 3) dr = ReadMvComponent(ref r, d, ctx, cx, upd, 0, precision > 0, precision > 1);   // MV_JOINT_HZVNZ / HNZVNZ
-        if (joint == 1 || joint == 3) dc = ReadMvComponent(ref r, d, ctx, cx, upd, 1, precision > 0, precision > 1);   // MV_JOINT_HNZVZ / HNZVNZ
+        // row (MV_JOINT_HZVNZ / HNZVNZ), then column (HNZVZ / HNZVNZ), through one ReadMvComponent call site
+        for (int comp = 0; comp < 2; comp++)
+        {
+            bool coded = comp == 0 ? (joint == 2 || joint == 3) : (joint == 1 || joint == 3);
+            if (!coded) continue;
+            int v = ReadMvComponent(ref r, d, ctx, cx, upd, comp, precision > 0, precision > 1);
+            if (comp == 0) dr = v; else dc = v;
+        }
         return Av1Mv.Make(Av1Mv.Row(refMv) + dr, Av1Mv.Col(refMv) + dc);
     }
 
@@ -454,12 +460,14 @@ internal static partial class Av1ParseKernels
     private static void ReadInterBlock(ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd,
         ArrayView<int> tab, ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> loc, int aboveMi, int leftMi,
         int miRow, int miCol, int bsize, int partition, int segment, bool skipMode, bool up, bool leftAv,
-        int tileRowStart, int tileColStart, int tileRowEnd, int tileColEnd,
+        int tileRowStart, int tileColStart, int tileRowEnd, int tileColEnd, bool intrabc,
         out int rf0, out int rf1, out int mode, out int mv0, out int mv1, out int interp, out int motionMode,
         out int compType, out int compIdx, out int interIntra)
     {
+        interp = 0; motionMode = 0; compType = 0; compIdx = 1; interIntra = 0;
         int w4 = T(tab, Av1Tables.MiSizeWide, bsize), h4 = T(tab, Av1Tables.MiSizeHigh, bsize);
-        int refs = ReadRefFrames(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, segment, bsize, skipMode, loc, LCnt);
+        // intrabc (read_intrabc_info) shares this one call site of the MV stack search: references INTRA_FRAME / NONE
+        int refs = intrabc ? 0 : ReadRefFrames(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, segment, bsize, skipMode, loc, LCnt);
         rf0 = refs & 0xFF;
         rf1 = (refs >> 8) - 1;
         bool isCompound = rf1 > 0;
@@ -473,6 +481,19 @@ internal static partial class Av1ParseKernels
         int s = LMvRef;
         int count = Av1MvRef.Find(st, mi, tab, ref blk, refType, loc, s, out int modeCtx);
         bool allowHp = st[fm + Av1FrameMeta.AllowHp] != 0, forceInt = st[fm + Av1FrameMeta.ForceIntegerMv] != 0;
+        // assign_mv's inputs; every coded MV is read by ONE ReadMv call site (shader compilers inline every call)
+        int refMv0 = 0, refMv1 = 0, precision = 0, mvCx = cx;
+        bool read0 = false, read1 = false;
+        mv0 = 0; mv1 = 0;
+        if (intrabc)
+        {
+            // read_intrabc_info: DC_PRED, BILINEAR, the DV from the reference DV (no sub-pel, the ndvc contexts)
+            mode = 0; interp = 3 | (3 << 16); motionMode = 0; compType = 0; compIdx = 1; interIntra = 0;
+            refMv0 = IntrabcDvRef(st, fm, loc, miRow, tileRowStart);
+            read0 = true;
+            mvCx = cx + (Av1ContextLayout.NdvcJointsCdf - Av1ContextLayout.NmvcJointsCdf);
+            goto AssignMv;
+        }
         int refMvIdx = 0;
         if (skipMode) mode = NearestNearestMv;
         else if (SegFeature(st, fm, segment, SegLvlSkip) || SegFeature(st, fm, segment, SegLvlGlobalMv)) mode = GlobalMvMode;
@@ -528,7 +549,7 @@ internal static partial class Av1ParseKernels
         }
         else if (refMvIdx > 0 && mode == NearMv)
             near0 = loc[s + Av1MvRef.SThis + 1 + refMvIdx];
-        int refMv0 = nearest0, refMv1 = nearest1;
+        refMv0 = nearest0; refMv1 = nearest1;
         if (isCompound)
         {
             int ri = refMvIdx;
@@ -537,24 +558,27 @@ internal static partial class Av1ParseKernels
             if (mode == NewNewMv || mode == NearestNewMv || mode == NearNewMv) refMv1 = loc[s + Av1MvRef.SComp + ri];   // compound_ref1_mode == NEWMV
         }
         else if (mode == NewMvMode && count > 1) refMv0 = loc[s + Av1MvRef.SThis + refMvIdx];
-        // assign_mv
-        int precision = forceInt ? 0 : (allowHp ? 2 : 1);
-        mv0 = 0; mv1 = 0;
-        if (mode == NewMvMode) mv0 = ReadMv(ref r, d, ctx, cx, upd, refMv0, precision);
-        else if (mode == NearestMv) mv0 = nearest0;
-        else if (mode == NearMv) mv0 = near0;
-        else if (mode == GlobalMvMode) mv0 = Av1MvRef.GlobalMotionMv(st, tab, rf0, bsize, miRow, miCol);
-        else if (mode == NewNewMv) { mv0 = ReadMv(ref r, d, ctx, cx, upd, refMv0, precision); mv1 = ReadMv(ref r, d, ctx, cx, upd, refMv1, precision); }
-        else if (mode == NearestNearestMv) { mv0 = nearest0; mv1 = nearest1; }
-        else if (mode == NearNearMv) { mv0 = near0; mv1 = near1; }
-        else if (mode == NewNearestMv) { mv0 = ReadMv(ref r, d, ctx, cx, upd, refMv0, precision); mv1 = nearest1; }
-        else if (mode == NearestNewMv) { mv0 = nearest0; mv1 = ReadMv(ref r, d, ctx, cx, upd, refMv1, precision); }
-        else if (mode == NearNewMv) { mv0 = near0; mv1 = ReadMv(ref r, d, ctx, cx, upd, refMv1, precision); }
-        else if (mode == NewNearMv) { mv0 = ReadMv(ref r, d, ctx, cx, upd, refMv0, precision); mv1 = near1; }
-        else
+        // assign_mv: the MVs the mode takes from the stack / global motion; the NEWMV halves are read below
+        precision = forceInt ? 0 : (allowHp ? 2 : 1);
+        read0 = mode == NewMvMode || mode == NewNewMv || mode == NewNearestMv || mode == NewNearMv;
+        read1 = mode == NewNewMv || mode == NearestNewMv || mode == NearNewMv;
+        if (mode == NearestMv || mode == NearestNearestMv || mode == NearestNewMv) mv0 = nearest0;
+        else if (mode == NearMv || mode == NearNearMv || mode == NearNewMv) mv0 = near0;
+        else if (mode == GlobalMvMode || mode == GlobalGlobalMv) mv0 = Av1MvRef.GlobalMotionMv(st, tab, rf0, bsize, miRow, miCol);
+        if (mode == NearestNearestMv || mode == NewNearestMv) mv1 = nearest1;
+        else if (mode == NearNearMv || mode == NewNearMv) mv1 = near1;
+        else if (mode == GlobalGlobalMv) mv1 = Av1MvRef.GlobalMotionMv(st, tab, rf1, bsize, miRow, miCol);
+    AssignMv:
+        for (int k = 0; k < 2; k++)
         {
-            mv0 = Av1MvRef.GlobalMotionMv(st, tab, rf0, bsize, miRow, miCol);
-            mv1 = Av1MvRef.GlobalMotionMv(st, tab, rf1, bsize, miRow, miCol);
+            if (!(k == 0 ? read0 : read1)) continue;
+            int v = ReadMv(ref r, d, ctx, mvCx, upd, k == 0 ? refMv0 : refMv1, precision);
+            if (k == 0) mv0 = v; else mv1 = v;
+        }
+        if (intrabc)
+        {
+            mv0 = Av1Mv.Make((Av1Mv.Row(mv0) >> 3) * 8, (Av1Mv.Col(mv0) >> 3) * 8);   // DV: whole pixels
+            return;
         }
         // inter-intra
         interIntra = 0;
@@ -835,8 +859,11 @@ internal static partial class Av1ParseKernels
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
         ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr, ArrayView<int> loc,
         int ts, int aboveRow, int aw, int left, int miRow, int miCol, int here, int bsize, bool chromaRef, bool lossless,
-        int reduced, int segQ, int frameSegQ, int bitDepth, int toRight, int toBottom)
+        int reduced, int segQ, int frameSegQ, int bitDepth, int toRight, int toBottom,
+        bool inter, int txSizeIntra, int skip, int yMode, int uvMode, int filterIntra)
     {
+        // intra blocks walk the same way with one fixed transform size a plane (no split): decode_token_recon_block's intra
+        // loop is this one, and one DecodeTxBlock call site keeps the shader small (compilers inline every call)
         int numPlanes = st[fm + Av1FrameMeta.NumPlanes];
         int ssxC = st[fm + Av1FrameMeta.SsX], ssyC = st[fm + Av1FrameMeta.SsY];
         int maxBW = (T(tab, Av1Tables.BlockSizeWide, bsize) + (toRight < 0 ? toRight >> 3 : 0)) >> 2;
@@ -850,7 +877,7 @@ internal static partial class Av1ParseKernels
                     int psx = plane > 0 ? ssxC : 0, psy = plane > 0 ? ssyC : 0;
                     int pbs = PlaneBsize(tab, bsize, plane, ssxC, ssyC);
                     int maxRect = T(tab, Av1Tables.MaxTxsizeRectLookup, pbs);
-                    int maxTx = lossless ? 0 : (plane == 0 ? maxRect : AdjustedTxSize(maxRect));
+                    int maxTx = lossless ? 0 : (plane == 0 ? (inter ? maxRect : txSizeIntra) : AdjustedTxSize(maxRect));
                     int stepH = T(tab, Av1Tables.TxSizeHighUnit, maxTx), stepW = T(tab, Av1Tables.TxSizeWideUnit, maxTx);
                     int rowsEnd = muH + row < maxBH ? muH + row : maxBH, colsEnd = muW + col < maxBW ? muW + col : maxBW;
                     int unitH = (rowsEnd + (1 << psy) - 1) >> psy, unitW = (colsEnd + (1 << psx) - 1) >> psx;
@@ -870,12 +897,12 @@ internal static partial class Av1ParseKernels
                                 if (loc[f + 5] < 0)
                                 {
                                     if (r0 >= pbh || c0 >= pbw) { sp--; continue; }
-                                    int planeTx = plane != 0 ? maxTx : mi[MiAt(st, fm, miRow + r0, miCol + c0) + Av1Mi.InterTxSize];
+                                    int planeTx = plane != 0 || !inter ? maxTx : mi[MiAt(st, fm, miRow + r0, miCol + c0) + Av1Mi.InterTxSize];
                                     if (tx == planeTx || plane != 0)
                                     {
                                         DecodeTxBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
-                                            miRow, miCol, here, plane, pRow, pCol, r0, c0, tx, pbs, pbw, pbh, 0, lossless, reduced,
-                                            0, 0, 0, segQ, frameSegQ, bitDepth, toRight, toBottom, true);
+                                            miRow, miCol, here, plane, pRow, pCol, r0, c0, tx, pbs, pbw, pbh, skip, lossless, reduced,
+                                            yMode, uvMode, filterIntra, segQ, frameSegQ, bitDepth, toRight, toBottom, inter);
                                         if (st[fm + Av1FrameMeta.Error] != 0) return;
                                         sp--;
                                         continue;
@@ -905,22 +932,11 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>
-    /// read_intrabc_info after use_intrabc: the block's DV (1/8 pel, whole pixels): the reference DV from the INTRA_FRAME
-    /// MV stack (nearest, else near, else av1_find_ref_dv), whole-pixel, plus the coded difference (ndvc, no sub-pel).
+    /// read_intrabc_info's reference DV (1/8 pel, whole pixels): from the INTRA_FRAME MV stack at LMvRef (nearest, else
+    /// near, after av1_find_best_ref_mvs' lower_mv_precision with allow_hp 0), else av1_find_ref_dv.
     /// </summary>
-    private static int ReadIntrabcDv(ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd,
-        ArrayView<int> tab, ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> loc, int miRow, int miCol, int bsize,
-        int partition, bool up, bool leftAv, int tileRowStart, int tileColStart, int tileRowEnd, int tileColEnd)
+    private static int IntrabcDvRef(ArrayView<int> st, int fm, ArrayView<int> loc, int miRow, int tileRowStart)
     {
-        var blk = new Av1MvRef.Block
-        {
-            MiRow = miRow, MiCol = miCol, W4 = T(tab, Av1Tables.MiSizeWide, bsize), H4 = T(tab, Av1Tables.MiSizeHigh, bsize),
-            Bsize = bsize, Partition = partition,
-            TileRowStart = tileRowStart, TileRowEnd = tileRowEnd, TileColStart = tileColStart, TileColEnd = tileColEnd,
-            Up = up, Left = leftAv,
-        };
-        Av1MvRef.Find(st, mi, tab, ref blk, 0, loc, LMvRef, out _);
-        // av1_find_best_ref_mvs(allow_hp 0): lower_mv_precision of each list entry
         int nearest = Av1Mv.Lower(loc[LMvRef + Av1MvRef.SCompList], false, false);
         int near = Av1Mv.Lower(loc[LMvRef + Av1MvRef.SCompList + 1], false, false);
         int dvRef = nearest == 0 ? near : nearest;
@@ -930,9 +946,7 @@ internal static partial class Av1ParseKernels
             int mib = 1 << st[fm + Av1FrameMeta.MibSizeLog2];
             dvRef = miRow - mib < tileRowStart ? Av1Mv.Make(0, (-4 * mib - 256) * 8) : Av1Mv.Make(-4 * mib * 8, 0);
         }
-        dvRef = Av1Mv.Make((Av1Mv.Row(dvRef) >> 3) * 8, (Av1Mv.Col(dvRef) >> 3) * 8);
-        int dv = ReadMv(ref r, d, ctx, cx + (Av1ContextLayout.NdvcJointsCdf - Av1ContextLayout.NmvcJointsCdf), upd, dvRef, 0);
-        return Av1Mv.Make((Av1Mv.Row(dv) >> 3) * 8, (Av1Mv.Col(dv) >> 3) * 8);
+        return Av1Mv.Make((Av1Mv.Row(dvRef) >> 3) * 8, (Av1Mv.Col(dvRef) >> 3) * 8);
     }
 
     /// <summary>The end (mi row) of the tile row starting at <paramref name="rowStart"/>.</summary>

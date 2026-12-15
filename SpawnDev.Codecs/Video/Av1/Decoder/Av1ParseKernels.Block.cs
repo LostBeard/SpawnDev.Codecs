@@ -112,22 +112,14 @@ internal static partial class Av1ParseKernels
         bool isInterBlock = interFrame && (skipMode != 0 || ReadIsInter(ref r, d, ctx, cx, upd, st, fm, mi, aboveMi, leftMi, segment));
         int rf0 = 0, rf1 = -1, interMode = 0, mv0 = 0, mv1 = 0, interp = 0, motionMode = 0, compType = 0, compIdx = 1, interIntra = 0;
         // intra frames with allow_intrabc: read_intrabc_info (a block copied from the frame itself, bilinear for chroma)
-        bool useIntrabc = false;
-        if (!interFrame && st[fm + Av1FrameMeta.AllowIntrabc] != 0)
-        {
-            useIntrabc = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.IntrabcCdf, upd) != 0;
-            if (useIntrabc)
-            {
-                mv0 = ReadIntrabcDv(ref r, d, ctx, cx, upd, tab, st, fm, mi, loc, miRow, miCol, bsize, partition, up, leftAv,
-                    tileRow0, tileCol0, TileRowEnd(st, fm, tileRow0), TileColEnd(st, fm, tileCol0));
-                interp = 3 | (3 << 16);   // BILINEAR
-            }
-        }
+        bool useIntrabc = !interFrame && st[fm + Av1FrameMeta.AllowIntrabc] != 0
+            && Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.IntrabcCdf, upd) != 0;
         bool interTx = isInterBlock || useIntrabc;   // transform size / type and coefficients as an inter block
-        if (isInterBlock)
+        if (interTx)
         {
+            // one call site (shader compilers inline every call): inter mode info, or the intrabc DV
             ReadInterBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, loc, aboveMi, leftMi, miRow, miCol, bsize, partition, segment,
-                skipMode != 0, up, leftAv, tileRow0, tileCol0, TileRowEnd(st, fm, tileRow0), TileColEnd(st, fm, tileCol0),
+                skipMode != 0, up, leftAv, tileRow0, tileCol0, TileRowEnd(st, fm, tileRow0), TileColEnd(st, fm, tileCol0), useIntrabc,
                 out rf0, out rf1, out interMode, out mv0, out mv1, out interp, out motionMode, out compType, out compIdx, out interIntra);
         }
 
@@ -319,43 +311,13 @@ internal static partial class Av1ParseKernels
                     txr[rec + Av1TxRec.Eob] = -1;
                 }
             }
-            // decode_token_recon_block, inter: the var-tx walk (a skipped inter block has no transform blocks)
-            if (skip == 0)
-                DecodeInterCoeffs(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, here,
-                    bsize, chromaRef, lossless, st[fm + Av1FrameMeta.ReducedTxSet], segQ, st[fm + Av1FrameMeta.SegQIndex + segment],
-                    st[fm + Av1FrameMeta.BitDepth], toRight, toBottom);
-            return;
+            // a skipped inter block has no transform blocks
+            if (skip != 0) return;
         }
-        // decode_token_recon_block (intra): 64x64 units, planes, transform blocks in raster order
-        int bitDepth = st[fm + Av1FrameMeta.BitDepth];
-        int maxBlocksWide = (T(tab, Av1Tables.BlockSizeWide, bsize) + (toRight < 0 ? toRight >> 3 : 0)) >> 2;
-        int maxBlocksHigh = (T(tab, Av1Tables.BlockSizeHigh, bsize) + (toBottom < 0 ? toBottom >> 3 : 0)) >> 2;
-        int muW = maxBlocksWide < 16 ? maxBlocksWide : 16, muH = maxBlocksHigh < 16 ? maxBlocksHigh : 16;
-        int reduced = st[fm + Av1FrameMeta.ReducedTxSet];
-        for (int row = 0; row < maxBlocksHigh; row += muH)
-            for (int col = 0; col < maxBlocksWide; col += muW)
-                for (int plane = 0; plane < numPlanes; ++plane)
-                {
-                    if (plane != 0 && !chromaRef) break;
-                    int psx = plane > 0 ? ssx : 0, psy = plane > 0 ? ssy : 0;
-                    int pb = PlaneBsize(tab, bsize, plane, ssx, ssy);
-                    int tx = lossless ? 0 : (plane == 0 ? txSize : MaxUvTxSize(tab, bsize, ssx, ssy));
-                    int stepr = T(tab, Av1Tables.TxSizeHighUnit, tx), stepc = T(tab, Av1Tables.TxSizeWideUnit, tx);
-                    int rowsEnd = muH + row < maxBlocksHigh ? muH + row : maxBlocksHigh;
-                    int colsEnd = muW + col < maxBlocksWide ? muW + col : maxBlocksWide;
-                    int unitH = (rowsEnd + (1 << psy) - 1) >> psy;   // ROUND_POWER_OF_TWO
-                    int unitW = (colsEnd + (1 << psx) - 1) >> psx;
-                    // the plane's 4x4 position of the block (chroma: the 4:2:0 reference block's)
-                    int pRow = plane > 0 ? (miRow >> psy) : miRow;
-                    int pCol = plane > 0 ? (miCol >> psx) : miCol;
-                    int pbw = (T(tab, Av1Tables.BlockSizeWide, pb) + (toRight < 0 ? toRight >> (3 + psx) : 0)) >> 2;   // max_block_wide(plane_bsize)
-                    int pbh = (T(tab, Av1Tables.BlockSizeHigh, pb) + (toBottom < 0 ? toBottom >> (3 + psy) : 0)) >> 2;
-                    for (int br = row >> psy; br < unitH; br += stepr)
-                        for (int bc = col >> psx; bc < unitW; bc += stepc)
-                            DecodeTxBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
-                                miRow, miCol, here, plane, pRow, pCol, br, bc, tx, pb, pbw, pbh, skip, lossless, reduced,
-                                yMode, uvMode, filterIntra, segQ, st[fm + Av1FrameMeta.SegQIndex + segment], bitDepth, toRight, toBottom, false);
-                }
+        // decode_token_recon_block: 64x64 units, planes, transform blocks (inter: the var-tx walk; intra: one size a plane)
+        DecodeInterCoeffs(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, here,
+            bsize, chromaRef, lossless, st[fm + Av1FrameMeta.ReducedTxSet], segQ, st[fm + Av1FrameMeta.SegQIndex + segment],
+            st[fm + Av1FrameMeta.BitDepth], toRight, toBottom, interTx, txSize, interTx ? 0 : skip, yMode, uvMode, filterIntra);
     }
 
     private static int UvToY(int uvMode) => uvMode == UvCflPred ? DcPred : uvMode;   // get_uv_mode: UV modes 0..12 equal the Y ones

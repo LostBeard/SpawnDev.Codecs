@@ -136,6 +136,25 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>decode_partition with an explicit stack (parse + record; the reconstruction pass decodes).</summary>
+    /// <summary>
+    /// Block i of a (non-split) partition: its offset (mi) in the parent block and its size (decode_partition's order:
+    /// HORZ_A two quarters then the bottom half, HORZ_B the top half then two quarters, VERT_A / VERT_B likewise by column,
+    /// HORZ_4 / VERT_4 four quarter strips).
+    /// </summary>
+    private static void PartitionBlock(int partition, int i, int hbs, int quarter, int subsize, int bsize2,
+        out int dr, out int dc, out int bs)
+    {
+        dr = 0; dc = 0; bs = subsize;
+        if (partition == PartHorz) { dr = i * hbs; }
+        else if (partition == PartVert) { dc = i * hbs; }
+        else if (partition == PartHorzA) { if (i < 2) { bs = bsize2; dc = i * hbs; } else dr = hbs; }
+        else if (partition == PartHorzB) { if (i > 0) { bs = bsize2; dr = hbs; dc = (i - 1) * hbs; } }
+        else if (partition == PartVertA) { if (i < 2) { bs = bsize2; dr = i * hbs; } else dc = hbs; }
+        else if (partition == PartVertB) { if (i > 0) { bs = bsize2; dc = hbs; dr = (i - 1) * hbs; } }
+        else if (partition == PartHorz4) { dr = i * quarter; }
+        else if (partition == PartVert4) { dc = i * quarter; }
+    }
+
     private static void DecodePartition(
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
         ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr, ArrayView<int> loc,
@@ -179,58 +198,19 @@ internal static partial class Av1ParseKernels
                 }
                 int bsize2 = Subsize(tab, bsize, PartSplit);
                 int quarter = bw >> 2;
-                if (partition == PartNone) DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, subsize, rowStart, colStart, partition);
-                else if (partition == PartHorz)
+                // the partition's blocks through ONE DecodeBlock call site: shader compilers inline every call, so each
+                // extra call site would instantiate the whole block parse again (19 sites made the WebGPU shader 2 M lines)
+                int count = partition == PartNone ? 1 : (partition <= PartVert ? 2 : (partition <= PartVertB ? 3 : 4));
+                for (int i = 0; i < count; ++i)
                 {
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, subsize, rowStart, colStart, partition);
-                    if (hasRows) DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + hbs, miCol, subsize, rowStart, colStart, partition);
-                }
-                else if (partition == PartVert)
-                {
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, subsize, rowStart, colStart, partition);
-                    if (hasCols) DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol + hbs, subsize, rowStart, colStart, partition);
-                }
-                else if (partition == PartHorzA)
-                {
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, bsize2, rowStart, colStart, partition);
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol + hbs, bsize2, rowStart, colStart, partition);
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + hbs, miCol, subsize, rowStart, colStart, partition);
-                }
-                else if (partition == PartHorzB)
-                {
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, subsize, rowStart, colStart, partition);
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + hbs, miCol, bsize2, rowStart, colStart, partition);
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + hbs, miCol + hbs, bsize2, rowStart, colStart, partition);
-                }
-                else if (partition == PartVertA)
-                {
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, bsize2, rowStart, colStart, partition);
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + hbs, miCol, bsize2, rowStart, colStart, partition);
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol + hbs, subsize, rowStart, colStart, partition);
-                }
-                else if (partition == PartVertB)
-                {
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol, subsize, rowStart, colStart, partition);
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, miCol + hbs, bsize2, rowStart, colStart, partition);
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + hbs, miCol + hbs, bsize2, rowStart, colStart, partition);
-                }
-                else if (partition == PartHorz4)
-                {
-                    for (int i = 0; i < 4; ++i)
-                    {
-                        int rr = miRow + i * quarter;
-                        if (i > 0 && rr >= miRows) break;
-                        DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, rr, miCol, subsize, rowStart, colStart, partition);
-                    }
-                }
-                else
-                {
-                    for (int i = 0; i < 4; ++i)
-                    {
-                        int cc = miCol + i * quarter;
-                        if (i > 0 && cc >= miCols) break;
-                        DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow, cc, subsize, rowStart, colStart, partition);
-                    }
+                    PartitionBlock(partition, i, hbs, quarter, subsize, bsize2, out int dr, out int dc, out int bs);
+                    if (partition == PartHorz && i == 1 && !hasRows) break;
+                    if (partition == PartVert && i == 1 && !hasCols) break;
+                    if (partition == PartHorz4 && i > 0 && miRow + dr >= miRows) break;
+                    if (partition == PartVert4 && i > 0 && miCol + dc >= miCols) break;
+                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + dr, miCol + dc, bs,
+                        rowStart, colStart, partition);
+                    if (st[fm + Av1FrameMeta.Error] != 0) return;
                 }
                 if (st[fm + Av1FrameMeta.Error] != 0) return;
                 UpdateExtPartitionContext(tab, st, aboveRow, aw, left, miRow, miCol, subsize, bsize, partition);
