@@ -59,6 +59,23 @@ public static class Av1SymbolStreamGpu
     }
 
     /// <summary>
+    /// <see cref="Cdf(ArrayView{int}, long, ref int, int, ArrayView{ushort}, long, int)"/> with the inverse CDF in an int
+    /// view: the decoder's context layout (Decoder.Av1ContextLayout, libaom's inverse CDFs as ints), so an encoder can
+    /// code every syntax element the decoder reads, with the decoder's own default CDFs.
+    /// </summary>
+    public static void Cdf(
+        ArrayView<int> sym, long slotBase, ref int n,
+        int s, ArrayView<int> icdf, long icdfBase, int nsyms)
+    {
+        int fl = s > 0 ? icdf[icdfBase + (s - 1)] : Av1RangeEncoderGpu.CdfProbTop;
+        int fh = icdf[icdfBase + s];
+        n++;
+        sym[slotBase + n] = (fl >> Av1RangeEncoderGpu.EcProbShift)
+            | ((fh >> Av1RangeEncoderGpu.EcProbShift) << 10)
+            | ((nsyms - 1 - s) << 20);
+    }
+
+    /// <summary>
     /// Append <paramref name="count"/> raw bits of <paramref name="value"/> (most significant first, what
     /// <see cref="Av1RangeEncoderGpu.EncodeBits"/> takes), in runs of at most <see cref="MaxRunBits"/>.
     /// </summary>
