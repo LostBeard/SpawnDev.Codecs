@@ -3,8 +3,8 @@
 //
 // AV1 decoder on the accelerator: 8-bit and 10-bit, 4:2:0 / 4:2:2 / 4:4:4 / monochrome, intra and inter frames with every
 // inter tool (compound, scaled references, OBMC, warped motion, inter-intra, masks), all loop filters, superres and
-// film grain. Every frame of libaom's conformance vectors decodes to libaom v3.15.3's output bit for bit
-// (Plans/PLAN-AV1-Decoder.md, CodecsTestBase.Av1DecoderVectorTests.cs). Not yet: intra block copy (screen content).
+// film grain, screen content (palette, intra block copy). Every frame of libaom's conformance vectors decodes to libaom
+// v3.15.3's output bit for bit (Plans/PLAN-AV1-Decoder.md, CodecsTestBase.Av1DecoderVectorTests.cs).
 //
 // Host = coordinator: OBU and frame headers (metadata) on the host; the entropy decode, reconstruction, prediction, loop
 // filters and film grain are kernels; pictures stay on the accelerator until the caller takes them (one readback per
@@ -100,7 +100,6 @@ public sealed class Av1DecoderGpu : IDisposable
 
     /// <summary>Decode one packet (a temporal unit: an IVF frame, WebM block or MP4 sample). Returns its picture, or null
     /// when the packet shows nothing.</summary>
-    /// <exception cref="NotSupportedException">The stream uses intra block copy (screen content), not decoded yet.</exception>
     public async Task<Av1VideoFrame?> DecodePacketAsync(ReadOnlyMemory<byte> packet)
     {
         var format = await DecodeCoreAsync(packet);
@@ -155,8 +154,6 @@ public sealed class Av1DecoderGpu : IDisposable
             }
             else
             {
-                if (h.AllowIntrabc)
-                    throw new NotSupportedException("AV1 intra block copy (screen content tools) is not decoded yet.");
                 int err = await _pipe.ParseFrameAsync(tu, f, sh, _parser.References);
                 if (err == 0) err = await _pipe.ReconstructAsync();
                 if (err != 0) throw new InvalidDataException($"AV1: the frame did not decode (error {err}).");

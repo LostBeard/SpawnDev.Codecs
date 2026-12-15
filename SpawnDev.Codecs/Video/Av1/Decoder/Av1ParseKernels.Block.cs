@@ -26,11 +26,6 @@ internal static partial class Av1ParseKernels
         ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr, ArrayView<int> loc,
         int ts, int aboveRow, int aw, int left, int miRow, int miCol, int bsize, int tileRow0, int tileCol0, int partition)
     {
-        if (st[fm + Av1FrameMeta.AllowIntrabc] != 0)
-        {
-            SetError(st, fm, Av1DecodeError.Unsupported);   // intrabc: phase 4d
-            return;
-        }
         bool interFrame = st[fm + Av1FrameMeta.FrameIsIntra] == 0;
         int miRows = st[fm + Av1FrameMeta.MiRows], miCols = st[fm + Av1FrameMeta.MiCols];
         int numPlanes = st[fm + Av1FrameMeta.NumPlanes];
@@ -116,6 +111,19 @@ internal static partial class Av1ParseKernels
         // read_is_inter_block, and an inter block's mode info (read_inter_block_mode_info)
         bool isInterBlock = interFrame && (skipMode != 0 || ReadIsInter(ref r, d, ctx, cx, upd, st, fm, mi, aboveMi, leftMi, segment));
         int rf0 = 0, rf1 = -1, interMode = 0, mv0 = 0, mv1 = 0, interp = 0, motionMode = 0, compType = 0, compIdx = 1, interIntra = 0;
+        // intra frames with allow_intrabc: read_intrabc_info (a block copied from the frame itself, bilinear for chroma)
+        bool useIntrabc = false;
+        if (!interFrame && st[fm + Av1FrameMeta.AllowIntrabc] != 0)
+        {
+            useIntrabc = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.IntrabcCdf, upd) != 0;
+            if (useIntrabc)
+            {
+                mv0 = ReadIntrabcDv(ref r, d, ctx, cx, upd, tab, st, fm, mi, loc, miRow, miCol, bsize, partition, up, leftAv,
+                    tileRow0, tileCol0, TileRowEnd(st, fm, tileRow0), TileColEnd(st, fm, tileCol0));
+                interp = 3 | (3 << 16);   // BILINEAR
+            }
+        }
+        bool interTx = isInterBlock || useIntrabc;   // transform size / type and coefficients as an inter block
         if (isInterBlock)
         {
             ReadInterBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, loc, aboveMi, leftMi, miRow, miCol, bsize, partition, segment,
@@ -129,6 +137,7 @@ internal static partial class Av1ParseKernels
         int actx = T(tab, Av1Tables.IntraModeContext, aMode), lctx = T(tab, Av1Tables.IntraModeContext, lMode);
         int yMode;
         if (isInterBlock) yMode = interMode;
+        else if (useIntrabc) yMode = DcPred;
         else if (interFrame) yMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.YModeCdf + T(tab, Av1Tables.SizeGroupLookup, bsize) * 14, 13, upd);
         else yMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.KfYCdf + (actx * 5 + lctx) * 14, 13, upd);
         bool angleOk = bsize >= Block8x8;
@@ -136,7 +145,7 @@ internal static partial class Av1ParseKernels
         if (angleOk && yMode >= VPred && yMode <= D67Pred)
             angleY = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.AngleDeltaCdf + (yMode - VPred) * 8, 7, upd) - 3;
         int uvMode = 0, cfl = 0;
-        if (!isInterBlock && numPlanes > 1 && chromaRef)
+        if (!interTx && numPlanes > 1 && chromaRef)
         {
             bool cflAllowed = CflAllowed(tab, st, fm, bsize, segment, ssx, ssy);
             int cflIdx = cflAllowed ? 1 : 0;
@@ -165,14 +174,14 @@ internal static partial class Av1ParseKernels
 
         // palette (av1_allow_palette)
         int pal = 0;
-        if (!isInterBlock && st[fm + Av1FrameMeta.AllowScreenContentTools] != 0 && bsize >= Block8x8
+        if (!interTx && st[fm + Av1FrameMeta.AllowScreenContentTools] != 0 && bsize >= Block8x8
             && T(tab, Av1Tables.BlockSizeWide, bsize) <= 64 && T(tab, Av1Tables.BlockSizeHigh, bsize) <= 64)
             pal = ReadPaletteModeInfo(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, miRow, miCol, bsize, yMode, uvMode, chromaRef,
                 loc.SubView(LCache, 16), loc.SubView(LCached, 16));
 
         // filter intra (av1_filter_intra_allowed)
         int filterIntra = 0;
-        if (st[fm + Av1FrameMeta.EnableFilterIntra] != 0 && yMode == DcPred && (pal & 0xFF) == 0
+        if (!useIntrabc && st[fm + Av1FrameMeta.EnableFilterIntra] != 0 && yMode == DcPred && (pal & 0xFF) == 0
             && T(tab, Av1Tables.BlockSizeWide, bsize) <= 32 && T(tab, Av1Tables.BlockSizeHigh, bsize) <= 32)
         {
             if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.FilterIntraCdfs + bsize * 3, upd) != 0)
@@ -204,6 +213,7 @@ internal static partial class Av1ParseKernels
                 mi[c + Av1Mi.CompIdx] = compIdx;
                 mi[c + Av1Mi.InterIntra] = interIntra;
                 mi[c + Av1Mi.SegPredicted] = segPredicted;
+                mi[c + Av1Mi.IntraBc] = useIntrabc ? 1 : 0;
                 mi[c + Av1Mi.QIndex] = qIndex;
                 mi[c + Av1Mi.DeltaLf] = deltaLfPacked;
                 mi[c + Av1Mi.Origin] = (miRow << 16) | miCol;
@@ -221,7 +231,7 @@ internal static partial class Av1ParseKernels
 
         bool lossless = st[fm + Av1FrameMeta.Lossless + segment] != 0;
         int txSize;
-        if (isInterBlock)
+        if (interTx)
         {
             txSize = ReadInterTxSize(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveRow, aw, left, miRow, miCol, bsize, skip, lossless, toRight, toBottom);
             for (int y = 0; y < yMis; y++)
@@ -290,11 +300,11 @@ internal static partial class Av1ParseKernels
             }
         }
 
-        if (isInterBlock)
+        if (interTx)
         {
-            // inter-intra (dec_build_inter_predictor: each plane's intra part blended before any residual): a record per
-            // plane ahead of the block's transform blocks, replayed by the reconstruction in decode order
-            if (rf1 == 0)
+            // inter-intra (dec_build_inter_predictor: each plane's intra part blended before any residual) and intrabc (the
+            // copy from the frame itself): a record per plane ahead of the block's transform blocks, replayed in decode order
+            if ((isInterBlock && rf1 == 0) || useIntrabc)
             {
                 int ssxI = st[fm + Av1FrameMeta.SsX], ssyI = st[fm + Av1FrameMeta.SsY];
                 for (int plane = 0; plane < (chromaRef ? st[fm + Av1FrameMeta.NumPlanes] : 1); plane++)

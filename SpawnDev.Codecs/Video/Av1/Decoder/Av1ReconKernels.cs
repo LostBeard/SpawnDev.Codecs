@@ -123,6 +123,65 @@ internal static class Av1ReconKernels
     /// records of that row in decode order (from its cursor), each predicted (av1_predict_intra_block_facade: palette, CfL,
     /// filter intra, directional, DC / smooth / Paeth) and its residual added (highbd_clip_pixel_add).
     /// </summary>
+    /// <summary>
+    /// Intrabc (build_inter_predictors_8x8_and_bigger with the intrabc filter, decode order): the plane block copied from
+    /// the frame's reconstruction at the block's DV (whole luma pixels; chroma may be half-pel: libaom's 2-tap
+    /// av1_convolve_*_sr_intrabc). A 4-wide / 4-high chroma reference block predicts its group's chroma.
+    /// </summary>
+    private static void IntrabcPredict(ArrayView<int> fb, ArrayView<int> st, ArrayView<int> mi, ArrayView<int> tab, int here,
+        int plane, int ssx, int ssy, int dst, int stride, int bMiRow, int bMiCol, int bsize, int miRows, int miCols, int bd)
+    {
+        int bw4 = tab[Av1Tables.MiSizeWide + bsize], bh4 = tab[Av1Tables.MiSizeHigh + bsize];
+        int bwPx = bw4 * 4, bhPx = bh4 * 4;
+        int rowStart = (bhPx == 4 && ssy != 0) ? -1 : 0, colStart = (bwPx == 4 && ssx != 0) ? -1 : 0;
+        int preX = (bMiCol * 4 + 4 * colStart) >> ssx, preY = (bMiRow * 4 + 4 * rowStart) >> ssy;
+        int pbw = bwPx >> ssx, pbh = bhPx >> ssy;
+        pbw = pbw < 4 ? 4 : pbw;
+        pbh = pbh < 4 ? 4 : pbh;
+        int mv = mi[here + Av1Mi.Mv0];
+        // clamp_mv_to_umv_border_sb
+        int toLeft = -(bMiCol * 32), toRight = (miCols - bw4 - bMiCol) * 32, toTop = -(bMiRow * 32), toBottom = (miRows - bh4 - bMiRow) * 32;
+        int spelLeft = (4 + pbw) << 4, spelRight = spelLeft - 16, spelTop = (4 + pbh) << 4, spelBottom = spelTop - 16;
+        int mvr = (short)(Av1Mv.Row(mv) * (1 << (1 - ssy))), mvc = (short)(Av1Mv.Col(mv) * (1 << (1 - ssx)));
+        int colMin = toLeft * (1 << (1 - ssx)) - spelLeft, colMax = toRight * (1 << (1 - ssx)) + spelRight;
+        int rowMin = toTop * (1 << (1 - ssy)) - spelTop, rowMax = toBottom * (1 << (1 - ssy)) + spelBottom;
+        mvc = mvc < colMin ? colMin : (mvc > colMax ? colMax : mvc);
+        mvr = mvr < rowMin ? rowMin : (mvr > rowMax ? rowMax : mvr);
+        bool needX = (mvc & 15) != 0, needY = (mvr & 15) != 0;
+        int planeAt = st[Av1FrameMeta.PlaneAt + plane];
+        int src = planeAt + (((preY << 4) + mvr) >> 4) * stride + (((preX << 4) + mvc) >> 4);
+        // the block starts at (preX, preY), the record's dst at the chroma reference's own position
+        int dst0 = planeAt + preY * stride + preX;
+        int r0 = 3, r1 = 2 * 7 - 3;   // get_conv_params_no_round, single
+        int range = bd + 7 - r0 + 2;
+        if (range > 16) { r0 += range - 16; r1 -= range - 16; }
+        int offsetBits = bd + 14 - r0;
+        int max = (1 << bd) - 1;
+        for (int y = 0; y < pbh; y++)
+            for (int x = 0; x < pbw; x++)
+            {
+                int s0 = src + y * stride + x;
+                int v;
+                if (!needX && !needY) v = fb[s0];
+                else if (needX && !needY)
+                {
+                    int res = (64 * (fb[s0] + fb[s0 + 1]) + ((1 << r0) >> 1)) >> r0;
+                    v = (res + ((1 << (7 - r0)) >> 1)) >> (7 - r0);
+                }
+                else if (!needX) v = (fb[s0] + fb[s0 + stride] + 1) >> 1;
+                else
+                {
+                    int im0 = ((1 << (bd + 6)) + 64 * (fb[s0] + fb[s0 + 1]) + ((1 << r0) >> 1)) >> r0;
+                    int im1 = ((1 << (bd + 6)) + 64 * (fb[s0 + stride] + fb[s0 + stride + 1]) + ((1 << r0) >> 1)) >> r0;
+                    int sum = (1 << offsetBits) + 64 * ((short)im0 + (short)im1);
+                    int res = ((sum + ((1 << r1) >> 1)) >> r1) - ((1 << (offsetBits - r1)) + (1 << (offsetBits - r1 - 1)));
+                    int bits = 14 - r0 - r1;
+                    v = (res + ((1 << bits) >> 1)) >> bits;
+                }
+                fb[dst0 + y * stride + x] = v < 0 ? 0 : (v > max ? max : v);
+            }
+    }
+
     /// <summary>Scratch a tile: the intra predictor's, then an inter-intra block's inter prediction (32x32).</summary>
     public const int ReconScratchInts = Av1IntraPred.ScratchInts + 32 * 32;
 
@@ -192,6 +251,11 @@ internal static class Av1ReconKernels
                 fim = -1;
                 pal = mi[here + Av1Mi.PaletteSize] >> 8;
             }
+            if ((sizeType & Av1TxRec.BlockPred) != 0 && mi[here + Av1Mi.IntraBc] != 0)
+            {
+                IntrabcPredict(fb, st, mi, tab, here, plane, ssx, ssy, dst, stride, bMiRow, bMiCol, bsize, miRows, miCols, bd);
+                continue;
+            }
             if ((sizeType & Av1TxRec.BlockPred) != 0)
             {
                 // inter-intra (av1_build_interintra_predictor): the plane's intra prediction (interintra_to_intra_mode,
@@ -251,9 +315,9 @@ internal static class Av1ReconKernels
                     }
                 continue;
             }
-            if (mi[here + Av1Mi.RefFrame] > 0)
+            if (mi[here + Av1Mi.RefFrame] > 0 || mi[here + Av1Mi.IntraBc] != 0)
             {
-                // an inter block: InterPredKernel has predicted it; only the residual is added here
+                // an inter block (InterPredKernel predicted it) or an intrabc block (its record predicted it): the residual only
             }
             else if (pal != 0)
             {

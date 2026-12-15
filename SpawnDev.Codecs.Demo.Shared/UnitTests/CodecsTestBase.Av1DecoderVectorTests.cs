@@ -268,6 +268,7 @@ public abstract partial class CodecsTestBase
     private static string Av1MiHash(int[] mi, int miRows, int miCols, System.Text.StringBuilder? dump = null)
     {
         uint h = 2166136261u;
+        Span<int> v = stackalloc int[14];   // once: a stackalloc in the loop would grow the stack per cell
         for (int r = 0; r < miRows; r++)
             for (int c = 0; c < miCols; c++)
             {
@@ -276,7 +277,6 @@ public abstract partial class CodecsTestBase
                 int uv = mi[b + Av1Mi.UvMode];
                 int fi = mi[b + Av1Mi.FilterIntra];
                 int pal = mi[b + Av1Mi.PaletteSize];
-                Span<int> v = stackalloc int[14];
                 v[0] = mi[b + Av1Mi.BSize] - 1; v[1] = mi[b + Av1Mi.YMode]; v[2] = uv; v[3] = mi[b + Av1Mi.Skip];
                 v[4] = mi[b + Av1Mi.TxSize]; v[5] = mi[b + Av1Mi.Segment];
                 v[6] = (ang & 15) - 3; v[7] = (ang >> 4) - 3;
@@ -288,7 +288,8 @@ public abstract partial class CodecsTestBase
                 {
                     dump.Append(r).Append(' ').Append(c);
                     for (int i = 0; i < 13; i++) dump.Append(' ').Append(v[i]);
-                    dump.Append('\n');
+                    int ibc = mi[b + Av1Mi.IntraBc];
+                    dump.Append(" ibc ").Append(ibc).Append(' ').Append(ibc != 0 ? mi[b + Av1Mi.Mv0] : 0).Append('\n');   // not hashed
                 }
             }
         return h.ToString("x8");
@@ -335,8 +336,8 @@ public abstract partial class CodecsTestBase
                         {
                             if (!f.Header.ShowExistingFrame)
                             {
-                                if (f.Header.FrameIsIntra && f.Header.AllowIntrabc) intrabc++;   // intra block copy: phase 4
-                                else if (f.Header.FrameIsIntra && n < lines.Count && lines[n].Length > 0)
+                                if (f.Header.FrameIsIntra && f.Header.AllowIntrabc) intrabc++;   // intra block copy frames (compared too)
+                                if (f.Header.FrameIsIntra && n < lines.Count && lines[n].Length > 0)
                                 {
                                     int err = await pipe.ParseFrameAsync(tu, f, parser.Sequence!);
                                     if (err != 0) failures.Add($"{v.Name} frame {n + 1}: parse error {err}");
@@ -365,7 +366,7 @@ public abstract partial class CodecsTestBase
                 catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
             }
         done:
-            Console.WriteLine($"AV1 intra parse: {compared} frames compared with libaom ({intrabc} intrabc frames not yet decoded)");
+            Console.WriteLine($"AV1 intra parse: {compared} frames compared with libaom ({intrabc} of them intrabc)");
             True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
             True(compared > 250, $"only {compared} intra frames compared");
         }
@@ -556,8 +557,8 @@ public abstract partial class CodecsTestBase
                             var f = tuFrames[fi];
                             if (!f.Header.ShowExistingFrame)
                             {
-                                if (f.Header.FrameIsIntra && f.Header.AllowIntrabc) intrabc++;
-                                else if (f.Header.FrameIsIntra && n < lines.Count && lines[n].Length > 0)
+                                if (f.Header.FrameIsIntra && f.Header.AllowIntrabc) intrabc++;   // intra block copy frames (compared too)
+                                if (f.Header.FrameIsIntra && n < lines.Count && lines[n].Length > 0)
                                 {
                                     bool allOk = false;
                                     int err = await pipe.ParseFrameAsync(tu, f, parser.Sequence!);
@@ -629,7 +630,7 @@ public abstract partial class CodecsTestBase
                 catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
             }
         done:
-            Console.WriteLine($"AV1 intra reconstruction: {compared} frames compared with libaom, {deblocked} deblocked, {cdefed} CDEF, {restored} restored, {superres} superres, {outputs} output MD5s ({intrabc} intrabc frames not yet decoded)");
+            Console.WriteLine($"AV1 intra reconstruction: {compared} frames compared with libaom, {deblocked} deblocked, {cdefed} CDEF, {restored} restored, {superres} superres, {outputs} output MD5s ({intrabc} of them intrabc)");
             True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
             True(compared > 250, $"only {compared} intra frames compared");
         }
@@ -723,7 +724,7 @@ public abstract partial class CodecsTestBase
                             }
                             else
                             {
-                                if (f.Header.AllowIntrabc) { intrabc++; broken = true; }
+                                if (f.Header.AllowIntrabc) intrabc++;   // intra block copy frames (compared too)
                                 if (!broken && n < lines.Count)
                                 {
                                     var w = lines[n];
@@ -755,7 +756,8 @@ public abstract partial class CodecsTestBase
                                             }
                                             var grid = await pipe.ModeInfo.SubView(0, (long)f.Header.MiRows * f.Header.MiCols * Av1Mi.Stride).CopyToHostAsync();
                                             var sbm = new System.Text.StringBuilder();
-                                            Av1InterMiHash(grid, f.Header.MiRows, f.Header.MiCols, sbm);
+                                            if (f.Header.FrameIsIntra) Av1MiHash(grid, f.Header.MiRows, f.Header.MiCols, sbm);
+                                            else Av1InterMiHash(grid, f.Header.MiRows, f.Header.MiCols, sbm);
                                             File.WriteAllText(Path.Combine(dumpDir, $"{v.Name}.f{n + 1}.mi.txt"), sbm.ToString());
                                         }
                                     }
@@ -801,8 +803,8 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// The public decoder: every conformance vector (IVF and Matroska files, read by Av1Packets) decoded with
     /// Av1DecoderGpu.DecodeFileAsync gives each output picture the vector's MD5 (aomdec --rawvideo: tight planar, 16-bit
-    /// little endian above 8 bits, grey chroma for monochrome), show-existing frames and film grain included. Vectors
-    /// using intra block copy (not decoded yet) are counted, not failed.
+    /// little endian above 8 bits, grey chroma for monochrome), show-existing frames, film grain and intra block copy
+    /// included.
     /// </summary>
     [TestMethod(Timeout = 3600000, Category = "NotOnWebGL")]
     public async Task Av1Decoder_ConformanceVectors_MatchOutputMd5()
@@ -812,7 +814,7 @@ public abstract partial class CodecsTestBase
         try
         {
             var failures = new List<string>();
-            int vectors = 0, pictures = 0, intrabcVectors = 0;
+            int vectors = 0, pictures = 0;
             foreach (var v in Av1Vectors())
             {
                 using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
@@ -831,14 +833,47 @@ public abstract partial class CodecsTestBase
                     }
                     if (i < v.Frames.Length && !failures.Any(f => f.StartsWith(v.Name))) failures.Add($"{v.Name}: {i} pictures, want {v.Frames.Length}");
                 }
-                catch (NotSupportedException) { intrabcVectors++; }
                 catch (Exception ex) { failures.Add($"{v.Name} picture {i + 1}: {ex.GetType().Name}: {ex.Message}"); }
                 vectors++;
                 if (failures.Count > 40) break;
             }
-            Console.WriteLine($"Av1DecoderGpu: {vectors} vectors, {pictures} pictures equal to the vectors' MD5s ({intrabcVectors} vectors use intra block copy, not decoded yet)");
+            Console.WriteLine($"Av1DecoderGpu: {vectors} vectors, {pictures} pictures equal to the vectors' MD5s");
             True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
             True(pictures > 500, $"only {pictures} pictures compared");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// SVT-AV1 MP4 clips as ComfyUI's SaveVideo writes AV1 (TestData/Av1Conformance/svt: CRF 24 and lossless, plain
+    /// ffmpeg MP4): Av1DecoderGpu.DecodeFileAsync gives every picture libaom aomdec's MD5 for the same bitstream.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task Av1Decoder_SvtAv1Mp4Clips_MatchLibaomMd5()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            int pictures = 0;
+            foreach (string clip in new[] { "cartoon_512x384_16f_crf24", "cartoon_512x384_16f_lossless" })
+            {
+                var want = System.Text.Encoding.ASCII.GetString(ReadEmbedded(Av1VectorPrefix + "svt." + clip + ".md5")).Split('\n')
+                    .Select(l => l.Trim()).Where(l => l.Length > 0).Select(l => l.Split(' ')[0]).ToArray();
+                using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
+                int i = 0;
+                await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(Av1VectorPrefix + "svt." + clip + ".mp4")))
+                {
+                    string got = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(pic.Planes)).ToLowerInvariant();
+                    if (i >= want.Length || got != want[i]) failures.Add($"{clip} picture {i + 1}: MD5 differs");
+                    i++;
+                    pictures++;
+                }
+                if (i != want.Length) failures.Add($"{clip}: {i} pictures, want {want.Length}");
+            }
+            Console.WriteLine($"Av1DecoderGpu, SVT-AV1 MP4 clips: {pictures} pictures equal to aomdec's");
+            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -936,7 +971,7 @@ public abstract partial class CodecsTestBase
                             }
                             else
                             {
-                                if (f.Header.AllowIntrabc) { intrabc++; broken = true; }
+                                if (f.Header.AllowIntrabc) intrabc++;   // intra block copy frames (compared too)
                                 if (!broken && n < lines.Count)
                                 {
                                     int err = await pipe.ParseFrameAsync(tu, f, parser.Sequence!, parser.References);

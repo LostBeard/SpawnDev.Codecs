@@ -142,6 +142,7 @@ internal static class Av1Mi
     public const int InterIntra = 26;        // interintra_mode | use_wedge << 4 | wedge_index << 5
     public const int SegPredicted = 27;      // seg_id_predicted
     public const int InterTxSize = 28;       // inter_tx_size: the (var-tx) transform size covering this 4x4
+    public const int IntraBc = 29;           // use_intrabc (an intra-frame block copied from the frame itself; Mv0 = its DV)
 }
 
 /// <summary>Per-tile parse state (int buffer, <see cref="Stride"/> per tile).</summary>

@@ -20,7 +20,8 @@ internal static partial class Av1ParseKernels
     // reference frames
     private const int LastFrame = 1, Last2Frame = 2, Last3Frame = 3, GoldenFrame = 4, BwdrefFrame = 5, Altref2Frame = 6, AltrefFrame = 7;
 
-    private static bool IsInter(ArrayView<int> mi, int m) => mi[m + Av1Mi.RefFrame] > 0;
+    /// <summary>is_inter_block: an inter block, or an intrabc block.</summary>
+    private static bool IsInter(ArrayView<int> mi, int m) => mi[m + Av1Mi.RefFrame] > 0 || mi[m + Av1Mi.IntraBc] != 0;
     private static bool HasSecondRef(ArrayView<int> mi, int m) => mi[m + Av1Mi.RefFrame1] > 0;
     private static bool IsBackward(int rf) => rf >= BwdrefFrame && rf <= AltrefFrame;
 
@@ -901,6 +902,37 @@ internal static partial class Av1ParseKernels
                             }
                         }
                 }
+    }
+
+    /// <summary>
+    /// read_intrabc_info after use_intrabc: the block's DV (1/8 pel, whole pixels): the reference DV from the INTRA_FRAME
+    /// MV stack (nearest, else near, else av1_find_ref_dv), whole-pixel, plus the coded difference (ndvc, no sub-pel).
+    /// </summary>
+    private static int ReadIntrabcDv(ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd,
+        ArrayView<int> tab, ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> loc, int miRow, int miCol, int bsize,
+        int partition, bool up, bool leftAv, int tileRowStart, int tileColStart, int tileRowEnd, int tileColEnd)
+    {
+        var blk = new Av1MvRef.Block
+        {
+            MiRow = miRow, MiCol = miCol, W4 = T(tab, Av1Tables.MiSizeWide, bsize), H4 = T(tab, Av1Tables.MiSizeHigh, bsize),
+            Bsize = bsize, Partition = partition,
+            TileRowStart = tileRowStart, TileRowEnd = tileRowEnd, TileColStart = tileColStart, TileColEnd = tileColEnd,
+            Up = up, Left = leftAv,
+        };
+        Av1MvRef.Find(st, mi, tab, ref blk, 0, loc, LMvRef, out _);
+        // av1_find_best_ref_mvs(allow_hp 0): lower_mv_precision of each list entry
+        int nearest = Av1Mv.Lower(loc[LMvRef + Av1MvRef.SCompList], false, false);
+        int near = Av1Mv.Lower(loc[LMvRef + Av1MvRef.SCompList + 1], false, false);
+        int dvRef = nearest == 0 ? near : nearest;
+        if (dvRef == 0)
+        {
+            // av1_find_ref_dv: one superblock up, or (first superblock row of the tile) one superblock and 256 pixels left
+            int mib = 1 << st[fm + Av1FrameMeta.MibSizeLog2];
+            dvRef = miRow - mib < tileRowStart ? Av1Mv.Make(0, (-4 * mib - 256) * 8) : Av1Mv.Make(-4 * mib * 8, 0);
+        }
+        dvRef = Av1Mv.Make((Av1Mv.Row(dvRef) >> 3) * 8, (Av1Mv.Col(dvRef) >> 3) * 8);
+        int dv = ReadMv(ref r, d, ctx, cx + (Av1ContextLayout.NdvcJointsCdf - Av1ContextLayout.NmvcJointsCdf), upd, dvRef, 0);
+        return Av1Mv.Make((Av1Mv.Row(dv) >> 3) * 8, (Av1Mv.Col(dv) >> 3) * 8);
     }
 
     /// <summary>The end (mi row) of the tile row starting at <paramref name="rowStart"/>.</summary>

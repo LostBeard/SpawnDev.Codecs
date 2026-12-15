@@ -152,7 +152,7 @@ internal static class Av1MvRef
         ArrayView<int> s, int sAt, ref int refmvCount, ref int match, ref int newmv, ref Block b, int weight)
     {
         int c0 = mi[m + Av1Mi.RefFrame], c1 = mi[m + Av1Mi.RefFrame1];
-        if (c0 <= 0) return;   // !is_inter_block
+        if (c0 <= 0 && mi[m + Av1Mi.IntraBc] == 0) return;   // !is_inter_block (an intrabc block is one, ref INTRA_FRAME)
         if (rf1 <= 0)
         {
             for (int r = 0; r < 2; ++r)

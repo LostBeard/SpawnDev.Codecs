@@ -89,6 +89,8 @@
 		<EmbeddedResource Include="TestData\Vp8Conformance\*" Exclude="TestData\Vp8Conformance\SOURCES.md" />
 		<!-- AV1 decoder: libaom's AV1 test vectors + per-frame MD5s (TestData/Av1Conformance/SOURCES.md) -->
 		<EmbeddedResource Include="TestData\Av1Conformance\*" Exclude="TestData\Av1Conformance\SOURCES.md" />
+		<!-- SVT-AV1 MP4 clips as ComfyUI's SaveVideo writes AV1 (svt/README.md) + aomdec's per-picture MD5s -->
+		<EmbeddedResource Include="TestData\Av1Conformance\svt\*.mp4;TestData\Av1Conformance\svt\*.md5" />
 		<EmbeddedResource Include="TestData\Vp9ComfyUI\*" />
 		<EmbeddedResource Include="TestData\Vp9Synthetic\*" />
 		<EmbeddedResource Include="TestData\Vp9Dsp\*" Exclude="TestData\Vp9Dsp\README.md" />

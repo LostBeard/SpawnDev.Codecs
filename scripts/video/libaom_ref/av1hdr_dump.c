@@ -200,7 +200,7 @@ static void on_frame(void *decoder, void *ctx) {
         if (getenv("AV1_MI_DUMP")) {
           fprintf(stderr, "%d %d", r, c);
           for (int i = 0; i < 13; i++) fprintf(stderr, " %d", v[i]);
-          fprintf(stderr, "\n");
+          fprintf(stderr, " ibc %d %d\n", m->use_intrabc, m->use_intrabc ? (int)m->mv[0].as_int : 0);   /* not hashed */
         }
       }
     pos += snprintf(line + pos, sizeof(line) - pos, "mi=%08x ", h);
