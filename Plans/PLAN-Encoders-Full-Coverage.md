@@ -29,3 +29,24 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
 5. **VP9 profiles 1..3 encoding** (4:4:4, 10 / 12-bit: the decoder's IVp9Bits split shows the way).
 
 Each step gets its own section with checkboxes when it starts.
+
+## Step 1: AV1 inter frames (started 2026-12-15)
+The keyframe encoder (Av1FrameSequentialEncodeKernel: one thread per tile, 16x16 blocks, DC_PRED, TX_MODE_LARGEST,
+reduced_tx_set, disable_cdf_update = 1, default CDFs) stays the template. The decoder (Av1ParseKernels, Av1MvRef,
+Av1InterPred) already computes every context and prediction an inter frame needs: the encoder keeps a mode-info grid in
+the DECODER's layout (Av1Mi) as it codes, and calls the decoder's own helpers for contexts (skip, is_inter, reference
+counts, Av1MvRef.Find's mode context and stack) and for prediction, so encoder and decoder cannot disagree.
+Frame header choices for the first milestones: error_resilient_mode = 1 (primary_ref_frame NONE: default CDFs, no
+ref-frame MVs, no warped motion), disable_cdf_update = 1, refresh_frame_flags = 0x01, every ref_frame_idx = slot 0,
+allow_high_precision_mv = 0, interpolation_filter EIGHTTAP not switchable, is_motion_mode_switchable = 0,
+reference_select = 0, every global motion type IDENTITY.
+- [ ] M1 an inter frame of 16x16 GLOBALMV skip blocks (the previous frame copied): the inter header writer, is_inter /
+      single_ref (LAST) / inter mode (newmv flag 1, zeromv flag 0) symbols with the decoder's contexts, the mi grid.
+      Done = Av1DecoderGpu and aomdec decode key + inter frames to the same pictures (the inter frame == the key frame).
+- [ ] M2 NEWMV with full-pel motion from a motion search (Vp9MotionSearchKernels' pyramid), drl, MV coding
+      (joint / class / bits; no fractional bits while allow_high_precision_mv = 0 and force_integer_mv... full-pel MVs
+      code fr = 3, hp = 1), inter prediction = the decoder's Av1InterPred on the encoder's reconstruction.
+- [ ] M3 the residual: forward transform + quantization of (source - prediction), inter tx size (TX_MODE_LARGEST),
+      the inter coefficient path and tx type set, reconstruction = prediction + inverse transform (shared kernels).
+- [ ] M4 sub-pel MVs (EIGHTTAP), NEARESTMV / NEARMV, intra blocks in inter frames, a key frame interval; the
+      VideoFileEncoderGpu AV1 path writes inter frames.
