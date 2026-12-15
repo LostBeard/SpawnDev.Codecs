@@ -82,6 +82,8 @@ internal static class Av1InterPred
         int offsetBits = bd + 2 * FilterBits - r0;
         int roundOffset = (1 << (offsetBits - r1)) + (1 << (offsetBits - r1 - 1));
         int xfp = st[Av1FrameMeta.RefScaleX + rf], yfp = st[Av1FrameMeta.RefScaleY + rf];
+        // the 8x8 window's centre sample (x0, y0) and the filter phases (1/16 pel)
+        int x0, y0, phX, phY;
         if (xfp != RefNoScale || yfp != RefNoScale)
         {
             // dec_calc_subpel_params, scaled: positions from the unclamped MV, clamped to the reference's margins
@@ -94,82 +96,43 @@ internal static class Av1InterPred
             posY = posY < top ? top : (posY > bottom ? bottom : posY);
             posX = posX < left ? left : (posX > right ? right : posX);
             int xs = st[Av1FrameMeta.RefStepX + rf], ys = st[Av1FrameMeta.RefStepY + rf];
-            int x0 = posX >> ScaleSubpelBits, y0 = posY >> ScaleSubpelBits;
             int xqn = (posX & ScaleSubpelMask) + dx * xs, yqn = (posY & ScaleSubpelMask) + dy * ys;
-            int sx = x0 + (xqn >> ScaleSubpelBits), fxi = (xqn & ScaleSubpelMask) >> ScaleExtraBits;
-            int fyi = (yqn & ScaleSubpelMask) >> ScaleExtraBits;
-            int rowBase = y0 + (yqn >> ScaleSubpelBits) - 3;
-            int sum = 1 << offsetBits;
-            for (int k = 0; k < 8; k++)
-            {
-                int row = rowBase + k;
-                int sh = 1 << (bd + FilterBits - 1);
-                for (int j = 0; j < 8; j++) sh += Tap(tab, fx, bw, fxi, j) * Ref(pool, at, stride, w, h, sx - 3 + j, row);
-                sum += Tap(tab, fy, bh, fyi, k) * (short)Round(sh, r0);
-            }
-            int res = Round(sum, r1);
-            if (compound) return res & 0xFFFF;
-            return Clip(Round(res - roundOffset, 2 * FilterBits - r0 - r1), bd);
-        }
-        // clamp_mv_to_umv_border_sb
-        int spelLeft = (InterpExtend + bw) << 4, spelRight = spelLeft - 16;
-        int spelTop = (InterpExtend + bh) << 4, spelBottom = spelTop - 16;
-        int mvr = (short)(Av1Mv.Row(mv) * (1 << (1 - ssy))), mvc = (short)(Av1Mv.Col(mv) * (1 << (1 - ssx)));
-        int colMin = toLeft * (1 << (1 - ssx)) - spelLeft, colMax = toRight * (1 << (1 - ssx)) + spelRight;
-        int rowMin = toTop * (1 << (1 - ssy)) - spelTop, rowMax = toBottom * (1 << (1 - ssy)) + spelBottom;
-        mvc = mvc < colMin ? colMin : (mvc > colMax ? colMax : mvc);
-        mvr = mvr < rowMin ? rowMin : (mvr > rowMax ? rowMax : mvr);
-        int spx = mvc & 15, spy = mvr & 15;
-        int x0u = ((pixCol << 4) + mvc) >> 4, y0u = ((pixRow << 4) + mvr) >> 4;
-        int px = x0u + dx, py = y0u + dy;
-        bool needX = spx != 0, needY = spy != 0;
-        if (!compound)
-        {
-            // convolve_2d_facade_single
-            if (!needX && !needY) return Ref(pool, at, stride, w, h, px, py);
-            if (needX && !needY)
-            {
-                int res = 0;
-                for (int k = 0; k < 8; k++) res += Tap(tab, fx, bw, spx, k) * Ref(pool, at, stride, w, h, px - 3 + k, py);
-                return Clip(Round(Round(res, r0), FilterBits - r0), bd);
-            }
-            if (!needX)
-            {
-                int res = 0;
-                for (int k = 0; k < 8; k++) res += Tap(tab, fy, bh, spy, k) * Ref(pool, at, stride, w, h, px, py - 3 + k);
-                return Clip(Round(res, FilterBits), bd);
-            }
+            x0 = (posX >> ScaleSubpelBits) + (xqn >> ScaleSubpelBits);
+            y0 = (posY >> ScaleSubpelBits) + (yqn >> ScaleSubpelBits);
+            phX = (xqn & ScaleSubpelMask) >> ScaleExtraBits;
+            phY = (yqn & ScaleSubpelMask) >> ScaleExtraBits;
         }
         else
         {
-            // convolve_2d_facade_compound (CONV_BUF_TYPE is uint16)
-            if (!needX && !needY) return ((Ref(pool, at, stride, w, h, px, py) << (2 * FilterBits - r0 - r1)) + roundOffset) & 0xFFFF;
-            if (needX && !needY)
-            {
-                int res = 0;
-                for (int k = 0; k < 8; k++) res += Tap(tab, fx, bw, spx, k) * Ref(pool, at, stride, w, h, px - 3 + k, py);
-                return ((1 << (FilterBits - r1)) * Round(res, r0) + roundOffset) & 0xFFFF;
-            }
-            if (!needX)
-            {
-                int res = 0;
-                for (int k = 0; k < 8; k++) res += Tap(tab, fy, bh, spy, k) * Ref(pool, at, stride, w, h, px, py - 3 + k);
-                res *= 1 << (FilterBits - r0);
-                return (Round(res, r1) + roundOffset) & 0xFFFF;
-            }
+            // clamp_mv_to_umv_border_sb
+            int spelLeft = (InterpExtend + bw) << 4, spelRight = spelLeft - 16;
+            int spelTop = (InterpExtend + bh) << 4, spelBottom = spelTop - 16;
+            int mvr = (short)(Av1Mv.Row(mv) * (1 << (1 - ssy))), mvc = (short)(Av1Mv.Col(mv) * (1 << (1 - ssx)));
+            int colMin = toLeft * (1 << (1 - ssx)) - spelLeft, colMax = toRight * (1 << (1 - ssx)) + spelRight;
+            int rowMin = toTop * (1 << (1 - ssy)) - spelTop, rowMax = toBottom * (1 << (1 - ssy)) + spelBottom;
+            mvc = mvc < colMin ? colMin : (mvc > colMax ? colMax : mvc);
+            mvr = mvr < rowMin ? rowMin : (mvr > rowMax ? rowMax : mvr);
+            phX = mvc & 15; phY = mvr & 15;
+            x0 = (((pixCol << 4) + mvc) >> 4) + dx;
+            y0 = (((pixRow << 4) + mvr) >> 4) + dy;
         }
-        // 2-D: horizontal into the int16 intermediate, then vertical
-        int sumv = 1 << offsetBits;
-        for (int k = 0; k < 8; k++)
+        // The 2-D convolution (horizontal into the int16 intermediate, then vertical) with libaom's rounding. libaom's
+        // copy / x-only / y-only facades are this filter at phase 0 (the identity kernel, one tap of 128): with the
+        // rounding offsets the results are the same integers, so a phase-0 direction runs its one tap only. One routine,
+        // runtime loop bounds (no unrolling, no early exits: shader compilers inline every call site).
+        int jLo = phX != 0 ? 0 : 3, jHi = phX != 0 ? 8 : 4;
+        int kLo = phY != 0 ? 0 : 3, kHi = phY != 0 ? 8 : 4;
+        int sum = 1 << offsetBits;
+        for (int k = kLo; k < kHi; k++)
         {
-            int row = py - 3 + k;
+            int row = y0 - 3 + k;
             int sh = 1 << (bd + FilterBits - 1);
-            for (int j = 0; j < 8; j++) sh += Tap(tab, fx, bw, spx, j) * Ref(pool, at, stride, w, h, px - 3 + j, row);
-            sumv += Tap(tab, fy, bh, spy, k) * (short)Round(sh, r0);
+            for (int j = jLo; j < jHi; j++)
+                sh += (phX != 0 ? Tap(tab, fx, bw, phX, j) : 1 << FilterBits) * Ref(pool, at, stride, w, h, x0 - 3 + j, row);
+            sum += (phY != 0 ? Tap(tab, fy, bh, phY, k) : 1 << FilterBits) * (short)Round(sh, r0);
         }
-        int rv = Round(sumv, r1);
-        if (compound) return rv & 0xFFFF;
-        return Clip(Round(rv - roundOffset, 2 * FilterBits - r0 - r1), bd);
+        int res = Round(sum, r1);
+        return compound ? res & 0xFFFF : Clip(Round(res - roundOffset, 2 * FilterBits - r0 - r1), bd);
     }
 
     /// <summary>

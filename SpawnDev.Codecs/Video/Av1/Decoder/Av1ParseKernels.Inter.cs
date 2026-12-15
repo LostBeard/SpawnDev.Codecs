@@ -128,57 +128,59 @@ internal static partial class Av1ParseKernels
         AddOne(cnt, cntAt, mi, l);
         int c1 = cnt[cntAt + 1], c2 = cnt[cntAt + 2], c3 = cnt[cntAt + 3], c4 = cnt[cntAt + 4];
         int c5 = cnt[cntAt + 5], c6 = cnt[cntAt + 6], c7 = cnt[cntAt + 7];
-        bool compound = false;
         int bw = T(tab, Av1Tables.BlockSizeWide, bsize), bh = T(tab, Av1Tables.BlockSizeHigh, bsize);
-        if ((bw < bh ? bw : bh) >= 8 && st[fm + Av1FrameMeta.ReferenceMode] == 2)   // REFERENCE_MODE_SELECT
-            compound = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.CompInterCdf + ReferenceModeCtx(mi, a, l) * 3, upd) != 0;
-        if (compound)
+        bool compAllowed = (bw < bh ? bw : bh) >= 8 && st[fm + Av1FrameMeta.ReferenceMode] == 2;   // REFERENCE_MODE_SELECT
+        // The decision tree of read_ref_frames walked node by node through ONE ReadBool call site (shader compilers inline
+        // every call): 0 comp_inter; 1 comp_ref_type; 2..4 uni_comp_ref p0..p2; 5..7 comp_ref p0..p2; 8, 9 comp_bwdref p0,
+        // p1; 10..15 single_ref p1, p2, p6, p3, p5, p4.
+        int node = compAllowed ? 0 : 10;
+        int rf0 = 0, rf1 = -1;
+        while (node >= 0)
         {
-            int typeCtx = CompRefTypeCtx(mi, a, l);
-            int bidir = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.CompRefTypeCdf + typeCtx * 3, upd);
-            if (bidir == 0)
+            int cdf;
+            if (node == 0) cdf = Av1ContextLayout.CompInterCdf + ReferenceModeCtx(mi, a, l) * 3;
+            else if (node == 1) cdf = Av1ContextLayout.CompRefTypeCdf + CompRefTypeCtx(mi, a, l) * 3;
+            else
             {
-                // UNIDIR_COMP_REFERENCE: uni_comp_ref_cdf[ctx][p][3]
-                int ctx0 = CountCtx(c1 + c2 + c3 + c4, c5 + c6 + c7);
-                if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.UniCompRefCdf + (ctx0 * 3 + 0) * 3, upd) != 0)
-                    return BwdrefFrame | ((AltrefFrame + 1) << 8);
-                int ctx1 = CountCtx(c2, c3 + c4);
-                if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.UniCompRefCdf + (ctx1 * 3 + 1) * 3, upd) != 0)
-                {
-                    int ctx2 = CountCtx(c3, c4);
-                    bool gld = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.UniCompRefCdf + (ctx2 * 3 + 2) * 3, upd) != 0;
-                    return LastFrame | ((gld ? GoldenFrame : Last3Frame) + 1) << 8;
-                }
-                return LastFrame | ((Last2Frame + 1) << 8);
+                // the context from two neighbour reference counts (av1_get_pred_context_* = CountCtx)
+                int ca, cb, table, mul, pos;
+                if (node == 2) { ca = c1 + c2 + c3 + c4; cb = c5 + c6 + c7; table = Av1ContextLayout.UniCompRefCdf; mul = 3; pos = 0; }
+                else if (node == 3) { ca = c2; cb = c3 + c4; table = Av1ContextLayout.UniCompRefCdf; mul = 3; pos = 1; }
+                else if (node == 4) { ca = c3; cb = c4; table = Av1ContextLayout.UniCompRefCdf; mul = 3; pos = 2; }
+                else if (node == 5) { ca = c1 + c2; cb = c3 + c4; table = Av1ContextLayout.CompRefCdf; mul = 3; pos = 0; }
+                else if (node == 6) { ca = c1; cb = c2; table = Av1ContextLayout.CompRefCdf; mul = 3; pos = 1; }
+                else if (node == 7) { ca = c3; cb = c4; table = Av1ContextLayout.CompRefCdf; mul = 3; pos = 2; }
+                else if (node == 8) { ca = c5 + c6; cb = c7; table = Av1ContextLayout.CompBwdrefCdf; mul = 2; pos = 0; }
+                else if (node == 9) { ca = c5; cb = c6; table = Av1ContextLayout.CompBwdrefCdf; mul = 2; pos = 1; }
+                else if (node == 10) { ca = c1 + c2 + c3 + c4; cb = c5 + c6 + c7; table = Av1ContextLayout.SingleRefCdf; mul = 6; pos = 0; }
+                else if (node == 11) { ca = c5 + c6; cb = c7; table = Av1ContextLayout.SingleRefCdf; mul = 6; pos = 1; }
+                else if (node == 12) { ca = c5; cb = c6; table = Av1ContextLayout.SingleRefCdf; mul = 6; pos = 5; }
+                else if (node == 13) { ca = c1 + c2; cb = c3 + c4; table = Av1ContextLayout.SingleRefCdf; mul = 6; pos = 2; }
+                else if (node == 14) { ca = c3; cb = c4; table = Av1ContextLayout.SingleRefCdf; mul = 6; pos = 4; }
+                else { ca = c1; cb = c2; table = Av1ContextLayout.SingleRefCdf; mul = 6; pos = 3; }
+                cdf = table + (CountCtx(ca, cb) * mul + pos) * 3;
             }
-            // BIDIR: comp_ref_cdf[ctx][p][3], comp_bwdref_cdf[ctx][p][3]
-            int fwd;
-            if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.CompRefCdf + (CountCtx(c1 + c2, c3 + c4) * 3 + 0) * 3, upd) == 0)
-                fwd = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.CompRefCdf + (CountCtx(c1, c2) * 3 + 1) * 3, upd) != 0 ? Last2Frame : LastFrame;
-            else
-                fwd = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.CompRefCdf + (CountCtx(c3, c4) * 3 + 2) * 3, upd) != 0 ? GoldenFrame : Last3Frame;
-            int bwd;
-            if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.CompBwdrefCdf + (CountCtx(c5 + c6, c7) * 2 + 0) * 3, upd) == 0)
-                bwd = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.CompBwdrefCdf + (CountCtx(c5, c6) * 2 + 1) * 3, upd) != 0 ? Altref2Frame : BwdrefFrame;
-            else bwd = AltrefFrame;
-            return fwd | ((bwd + 1) << 8);
+            int bit = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + cdf, upd);
+            int next = -1;
+            if (node == 0) next = bit != 0 ? 1 : 10;
+            else if (node == 1) next = bit != 0 ? 5 : 2;                                   // BIDIR / UNIDIR
+            else if (node == 2) { if (bit != 0) { rf0 = BwdrefFrame; rf1 = AltrefFrame; } else next = 3; }
+            else if (node == 3) { if (bit == 0) { rf0 = LastFrame; rf1 = Last2Frame; } else next = 4; }
+            else if (node == 4) { rf0 = LastFrame; rf1 = bit != 0 ? GoldenFrame : Last3Frame; }
+            else if (node == 5) next = bit != 0 ? 7 : 6;
+            else if (node == 6) { rf0 = bit != 0 ? Last2Frame : LastFrame; next = 8; }
+            else if (node == 7) { rf0 = bit != 0 ? GoldenFrame : Last3Frame; next = 8; }
+            else if (node == 8) { if (bit != 0) rf1 = AltrefFrame; else next = 9; }
+            else if (node == 9) rf1 = bit != 0 ? Altref2Frame : BwdrefFrame;
+            else if (node == 10) next = bit != 0 ? 11 : 13;
+            else if (node == 11) { if (bit != 0) rf0 = AltrefFrame; else next = 12; }
+            else if (node == 12) rf0 = bit != 0 ? Altref2Frame : BwdrefFrame;
+            else if (node == 13) next = bit != 0 ? 14 : 15;
+            else if (node == 14) rf0 = bit != 0 ? GoldenFrame : Last3Frame;
+            else rf0 = bit != 0 ? Last2Frame : LastFrame;
+            node = next;
         }
-        // SINGLE_REFERENCE: single_ref_cdf[ctx][p][3]
-        int rf;
-        if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SingleRefCdf + (CountCtx(c1 + c2 + c3 + c4, c5 + c6 + c7) * 6 + 0) * 3, upd) != 0)
-        {
-            if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SingleRefCdf + (CountCtx(c5 + c6, c7) * 6 + 1) * 3, upd) == 0)
-                rf = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SingleRefCdf + (CountCtx(c5, c6) * 6 + 5) * 3, upd) != 0 ? Altref2Frame : BwdrefFrame;
-            else rf = AltrefFrame;
-        }
-        else
-        {
-            if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SingleRefCdf + (CountCtx(c1 + c2, c3 + c4) * 6 + 2) * 3, upd) != 0)
-                rf = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SingleRefCdf + (CountCtx(c3, c4) * 6 + 4) * 3, upd) != 0 ? GoldenFrame : Last3Frame;
-            else
-                rf = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SingleRefCdf + (CountCtx(c1, c2) * 6 + 3) * 3, upd) != 0 ? Last2Frame : LastFrame;
-        }
-        return rf | (0 << 8);
+        return rf0 | ((rf1 + 1) << 8);
     }
 
     /// <summary>read_mv_component of nmvc component comp (0 row, 1 col).</summary>
@@ -205,9 +207,8 @@ internal static partial class Av1ParseKernels
         int fr, hp;
         if (useSubpel)
         {
-            fr = class0
-                ? Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.NmvcC0Class0FpCdf + b + dd * 5, 4, upd)
-                : Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.NmvcC0FpCdf + b, 4, upd);
+            // one read site each (shader compilers inline every call): the class0 or the general table
+            fr = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + b + (class0 ? Av1ContextLayout.NmvcC0Class0FpCdf + dd * 5 : Av1ContextLayout.NmvcC0FpCdf), 4, upd);
             hp = useHp
                 ? Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + (class0 ? Av1ContextLayout.NmvcC0Class0HpCdf : Av1ContextLayout.NmvcC0HpCdf) + b, upd)
                 : 1;
@@ -223,10 +224,10 @@ internal static partial class Av1ParseKernels
         int joint = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.NmvcJointsCdf, 4, upd);
         int dr = 0, dc = 0;
         // row (MV_JOINT_HZVNZ / HNZVNZ), then column (HNZVZ / HNZVNZ), through one ReadMvComponent call site
-        for (int comp = 0; comp < 2; comp++)
+        // runtime bounds (ILGPU fully unrolls small constant loops) and no 'continue'
+        bool rowCoded = joint == 2 || joint == 3, colCoded = joint == 1 || joint == 3;
+        for (int comp = rowCoded ? 0 : 1; comp < (colCoded ? 2 : 1); comp++)
         {
-            bool coded = comp == 0 ? (joint == 2 || joint == 3) : (joint == 1 || joint == 3);
-            if (!coded) continue;
             int v = ReadMvComponent(ref r, d, ctx, cx, upd, comp, precision > 0, precision > 1);
             if (comp == 0) dr = v; else dc = v;
         }
@@ -390,42 +391,52 @@ internal static partial class Av1ParseKernels
         return seg;
     }
 
-    /// <summary>read_inter_segment_id (writes this frame's map); segPredicted = seg_id_predicted.</summary>
-    private static int ReadInterSegmentId(ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd,
+    /// <summary>
+    /// read_intra_segment_id / read_inter_segment_id (the inter form writes this frame's map; the intra map is set by the
+    /// caller); preskip = the read before the skip flag; segPredicted = seg_id_predicted. One ReadIntraSegmentId and one
+    /// PredictedSegmentId site, no early returns (shader compilers inline every call; the WGSL structurizer duplicates the
+    /// code after each early exit).
+    /// </summary>
+    private static int ReadSegmentId(ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd,
         ArrayView<int> st, int fm, ArrayView<int> mi, int miRow, int miCol, int xMis, int yMis, bool up, bool leftAv,
-        int aboveMi, int leftMi, bool preskip, int skip, ref int segPredicted)
+        int aboveMi, int leftMi, bool interFrame, bool preskip, int skip, ref int segPredicted)
     {
-        if (st[fm + Av1FrameMeta.SegEnabled] == 0) return 0;
-        if (st[fm + Av1FrameMeta.SegUpdateMap] == 0)
+        int segment = 0;
+        if (st[fm + Av1FrameMeta.SegEnabled] != 0)
         {
-            // copy_segment_id: the previous map's cells (zero without one), and the predicted id
-            int prev = st[fm + Av1FrameMeta.PrevSegMapAt], at = st[fm + Av1FrameMeta.SegMapAt], miCols = st[fm + Av1FrameMeta.MiCols];
-            for (int y = 0; y < yMis; y++)
-                for (int x = 0; x < xMis; x++)
-                    st[at + (miRow + y) * miCols + miCol + x] = prev < 0 ? 0 : st[prev + (miRow + y) * miCols + miCol + x];
-            return PredictedSegmentId(st, fm, miRow, miCol, xMis, yMis);
+            bool update = !interFrame || st[fm + Av1FrameMeta.SegUpdateMap] != 0;
+            bool temporal = interFrame && st[fm + Av1FrameMeta.SegTemporalUpdate] != 0;
+            // the inter preskip read codes nothing without segment_id_pre_skip (the id comes after skip); intra reads are
+            // only called at the coded position
+            bool active = !interFrame || !update || !preskip || st[fm + Av1FrameMeta.SegIdPreSkip] != 0;
+            if (active)
+            {
+                bool predicted = !update;
+                int skipArg = 0;
+                if (!update)
+                {
+                    // copy_segment_id: the previous map's cells (zero without one), and the predicted id
+                    int prev = st[fm + Av1FrameMeta.PrevSegMapAt], at = st[fm + Av1FrameMeta.SegMapAt], miCols = st[fm + Av1FrameMeta.MiCols];
+                    for (int y = 0; y < yMis; y++)
+                        for (int x = 0; x < xMis; x++)
+                            st[at + (miRow + y) * miCols + miCol + x] = prev < 0 ? 0 : st[prev + (miRow + y) * miCols + miCol + x];
+                }
+                else if (!preskip && skip != 0)
+                {
+                    if (temporal) segPredicted = 0;
+                    skipArg = 1;   // the spatial prediction
+                }
+                else if (temporal)
+                {
+                    int pctx = (aboveMi >= 0 ? mi[aboveMi + Av1Mi.SegPredicted] : 0) + (leftMi >= 0 ? mi[leftMi + Av1Mi.SegPredicted] : 0);
+                    segPredicted = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SegPredCdf + pctx * 3, upd);
+                    predicted = segPredicted != 0;
+                }
+                segment = predicted ? PredictedSegmentId(st, fm, miRow, miCol, xMis, yMis)
+                    : ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, interFrame ? skipArg : skip);
+                if (interFrame && update) SetSegMap(st, fm, miRow, miCol, xMis, yMis, segment);
+            }
         }
-        int segment;
-        if (preskip)
-        {
-            if (st[fm + Av1FrameMeta.SegIdPreSkip] == 0) return 0;
-        }
-        else if (skip != 0)
-        {
-            if (st[fm + Av1FrameMeta.SegTemporalUpdate] != 0) segPredicted = 0;
-            segment = ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, 1);   // the spatial prediction
-            SetSegMap(st, fm, miRow, miCol, xMis, yMis, segment);
-            return segment;
-        }
-        if (st[fm + Av1FrameMeta.SegTemporalUpdate] != 0)
-        {
-            int pctx = (aboveMi >= 0 ? mi[aboveMi + Av1Mi.SegPredicted] : 0) + (leftMi >= 0 ? mi[leftMi + Av1Mi.SegPredicted] : 0);
-            segPredicted = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SegPredCdf + pctx * 3, upd);
-            segment = segPredicted != 0 ? PredictedSegmentId(st, fm, miRow, miCol, xMis, yMis)
-                : ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, 0);
-        }
-        else segment = ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, 0);
-        SetSegMap(st, fm, miRow, miCol, xMis, yMis, segment);
         return segment;
     }
 
@@ -500,36 +511,35 @@ internal static partial class Av1ParseKernels
         else
         {
             int mctx = Av1MvRef.ModeContextAnalyzer(modeCtx, rf1);
-            if (isCompound)
-                mode = NearestNearestMv + Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.InterCompoundModeCdf + mctx * 9, 8, upd);
-            else
+            // read_inter_compound_mode (one 8-symbol read) / read_inter_mode (newmv, zeromv, refmv flags) through ONE read
+            // site; loops have runtime trip counts and no 'break' (ILGPU fully unrolls small constant loops, and the WGSL
+            // structurizer duplicates loop bodies at early exits; shader compilers inline every call)
+            mode = -1;
+            for (int node = 0; mode < 0; node++)
             {
-                // read_inter_mode
-                if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.NewmvCdf + (mctx & 7) * 3, upd) == 0) mode = NewMvMode;
-                else if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.ZeromvCdf + ((mctx >> 3) & 1) * 3, upd) == 0) mode = GlobalMvMode;
-                else mode = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.RefmvCdf + ((mctx >> 4) & 15) * 3, upd) == 0 ? NearestMv : NearMv;
+                int cdf = isCompound ? Av1ContextLayout.InterCompoundModeCdf + mctx * 9
+                    : node == 0 ? Av1ContextLayout.NewmvCdf + (mctx & 7) * 3
+                    : node == 1 ? Av1ContextLayout.ZeromvCdf + ((mctx >> 3) & 1) * 3
+                    : Av1ContextLayout.RefmvCdf + ((mctx >> 4) & 15) * 3;
+                int sym = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + cdf, isCompound ? 8 : 2, upd);
+                if (isCompound) mode = NearestNearestMv + sym;
+                else if (node == 0) { if (sym == 0) mode = NewMvMode; }
+                else if (node == 1) { if (sym == 0) mode = GlobalMvMode; }
+                else mode = sym == 0 ? NearestMv : NearMv;
             }
-            // read_drl_idx
-            if (mode == NewMvMode || mode == NewNewMv)
-            {
-                for (int idx = 0; idx < 2; ++idx)
-                    if (count > idx + 1)
-                    {
-                        int drl = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, s, idx) * 3, upd);
-                        refMvIdx = idx + drl;
-                        if (drl == 0) break;
-                    }
-            }
-            else if (mode == NearMv || mode == NearNearMv || mode == NearNewMv || mode == NewNearMv)   // have_nearmv_in_inter_mode
-            {
-                for (int idx = 1; idx < 3; ++idx)
-                    if (count > idx + 1)
-                    {
-                        int drl = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, s, idx) * 3, upd);
-                        refMvIdx = idx + drl - 1;
-                        if (drl == 0) break;
-                    }
-            }
+            // read_drl_idx: NEWMV modes from index 0, have_nearmv_in_inter_mode from index 1
+            bool newDrl = mode == NewMvMode || mode == NewNewMv;
+            bool nearDrl = mode == NearMv || mode == NearNearMv || mode == NearNewMv || mode == NewNearMv;
+            int drlStart = newDrl ? 0 : 1;
+            int drlEnd = newDrl || nearDrl ? drlStart + 2 : drlStart;
+            bool drlMore = true;
+            for (int idx = drlStart; idx < drlEnd; ++idx)
+                if (drlMore && count > idx + 1)
+                {
+                    int drl = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, s, idx) * 3, upd);
+                    refMvIdx = idx + drl - drlStart;
+                    drlMore = drl != 0;
+                }
         }
         // nearest / near / ref MVs
         int nearest0 = 0, nearest1 = 0, near0 = 0, near1 = 0;
@@ -569,9 +579,9 @@ internal static partial class Av1ParseKernels
         else if (mode == NearNearMv || mode == NewNearMv) mv1 = near1;
         else if (mode == GlobalGlobalMv) mv1 = Av1MvRef.GlobalMotionMv(st, tab, rf1, bsize, miRow, miCol);
     AssignMv:
-        for (int k = 0; k < 2; k++)
+        // runtime bounds (no unrolling) and no 'continue'
+        for (int k = read0 ? 0 : 1; k < (read1 ? 2 : 1); k++)
         {
-            if (!(k == 0 ? read0 : read1)) continue;
             int v = ReadMv(ref r, d, ctx, mvCx, upd, k == 0 ? refMv0 : refMv1, precision);
             if (k == 0) mv0 = v; else mv1 = v;
         }
@@ -620,8 +630,9 @@ internal static partial class Av1ParseKernels
                     allowed = (numProjRef >= 1 && st[fm + Av1FrameMeta.AllowWarpedMotion] != 0 && !forceInt
                                && st[fm + Av1FrameMeta.RefScaled + rf0] == 0) ? 2 : 1;
             }
-            if (allowed == 1) motionMode = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.ObmcCdf + bsize * 3, upd);
-            else if (allowed == 2) motionMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.MotionModeCdf + bsize * 4, 3, upd);
+            if (allowed != 0)   // use_obmc flag or the 3-symbol motion_mode, one read site
+                motionMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx,
+                    cx + (allowed == 1 ? Av1ContextLayout.ObmcCdf + bsize * 3 : Av1ContextLayout.MotionModeCdf + bsize * 4), allowed + 1, upd);
         }
         if (motionMode == 2)
         {
@@ -679,13 +690,14 @@ internal static partial class Av1ParseKernels
         else
         {
             int f0 = 0, f1 = 0;
-            for (int dir = 0; dir < 2; ++dir)
+            bool dual = st[fm + Av1FrameMeta.EnableDualFilter] != 0;
+            for (int dir = 0; dir < (dual ? 2 : 1); ++dir)   // runtime bound: no unrolling, no 'break'
             {
                 int ictx = InterpCtx(mi, aboveMi, leftMi, rf0, rf1, dir);
                 int f = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.SwitchableInterpCdf + ictx * 4, 3, upd);
                 if (dir == 0) f0 = f; else f1 = f;
-                if (st[fm + Av1FrameMeta.EnableDualFilter] == 0) { f1 = f0; break; }
             }
+            if (!dual) f1 = f0;
             interp = f0 | (f1 << 16);   // y_filter = ref0_filter[0], x_filter = ref0_filter[1]
         }
     }
@@ -871,9 +883,10 @@ internal static partial class Av1ParseKernels
         int muW = maxBW < 16 ? maxBW : 16, muH = maxBH < 16 ? maxBH : 16;
         for (int row = 0; row < maxBH; row += muH)
             for (int col = 0; col < maxBW; col += muW)
-                for (int plane = 0; plane < numPlanes; ++plane)
+                // no 'break' / 'continue' / 'return' in these loops: the WGSL structurizer duplicates loop bodies (and so the
+                // whole coefficient reader) at each early exit; an error ends the walks through the loop conditions
+                for (int plane = 0; plane < (chromaRef ? numPlanes : 1) && st[fm + Av1FrameMeta.Error] == 0; ++plane)
                 {
-                    if (plane != 0 && !chromaRef) break;
                     int psx = plane > 0 ? ssxC : 0, psy = plane > 0 ? ssyC : 0;
                     int pbs = PlaneBsize(tab, bsize, plane, ssxC, ssyC);
                     int maxRect = T(tab, Av1Tables.MaxTxsizeRectLookup, pbs);
@@ -887,45 +900,62 @@ internal static partial class Av1ParseKernels
                     for (int br = row >> psy; br < unitH; br += stepH)
                         for (int bc = col >> psx; bc < unitW; bc += stepW)
                         {
-                            int sp = 0;
+                            int sp = st[fm + Av1FrameMeta.Error] == 0 ? 0 : -1;   // an error ends the walks
                             int f = LTxWalk;
                             loc[f] = maxTx; loc[f + 1] = br; loc[f + 2] = bc; loc[f + 5] = -1;
                             while (sp >= 0)
                             {
                                 f = LTxWalk + sp * TxWalkInts;
                                 int tx = loc[f], r0 = loc[f + 1], c0 = loc[f + 2];
+                                int next = sp - 1;   // by default the node is done
+                                bool expand = false;
                                 if (loc[f + 5] < 0)
                                 {
-                                    if (r0 >= pbh || c0 >= pbw) { sp--; continue; }
-                                    int planeTx = plane != 0 || !inter ? maxTx : mi[MiAt(st, fm, miRow + r0, miCol + c0) + Av1Mi.InterTxSize];
-                                    if (tx == planeTx || plane != 0)
+                                    if (r0 < pbh && c0 < pbw)
                                     {
-                                        DecodeTxBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
-                                            miRow, miCol, here, plane, pRow, pCol, r0, c0, tx, pbs, pbw, pbh, skip, lossless, reduced,
-                                            yMode, uvMode, filterIntra, segQ, frameSegQ, bitDepth, toRight, toBottom, inter);
-                                        if (st[fm + Av1FrameMeta.Error] != 0) return;
-                                        sp--;
-                                        continue;
+                                        int planeTx = plane != 0 || !inter ? maxTx : mi[MiAt(st, fm, miRow + r0, miCol + c0) + Av1Mi.InterTxSize];
+                                        if (tx == planeTx || plane != 0)
+                                        {
+                                            DecodeTxBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
+                                                miRow, miCol, here, plane, pRow, pCol, r0, c0, tx, pbs, pbw, pbh, skip, lossless, reduced,
+                                                yMode, uvMode, filterIntra, segQ, frameSegQ, bitDepth, toRight, toBottom, inter);
+                                            if (st[fm + Av1FrameMeta.Error] != 0) next = -1;
+                                        }
+                                        else
+                                        {
+                                            int re = T(tab, Av1Tables.TxSizeHighUnit, tx), ce = T(tab, Av1Tables.TxSizeWideUnit, tx);
+                                            loc[f + 3] = re < pbh - r0 ? re : pbh - r0;
+                                            loc[f + 4] = ce < pbw - c0 ? ce : pbw - c0;
+                                            loc[f + 5] = 0;
+                                            expand = true;
+                                        }
                                     }
-                                    int subTx = T(tab, Av1Tables.SubTxSizeMap, tx);
-                                    int re = T(tab, Av1Tables.TxSizeHighUnit, tx), ce = T(tab, Av1Tables.TxSizeWideUnit, tx);
-                                    loc[f + 3] = re < pbh - r0 ? re : pbh - r0;
-                                    loc[f + 4] = ce < pbw - c0 ? ce : pbw - c0;
-                                    loc[f + 5] = 0;
                                 }
+                                else expand = true;
+                                if (expand)
                                 {
                                     int subTx = T(tab, Av1Tables.SubTxSizeMap, tx);
                                     int sh = T(tab, Av1Tables.TxSizeHighUnit, subTx), sw = T(tab, Av1Tables.TxSizeWideUnit, subTx);
                                     int nCols = (loc[f + 4] + sw - 1) / sw;
                                     int idx = loc[f + 5];
                                     int rr = (idx / nCols) * sh, cc = (idx % nCols) * sw;
-                                    if (rr >= loc[f + 3]) { sp--; continue; }
-                                    loc[f + 5] = idx + 1;
-                                    if (sp + 1 >= TxWalkDepth) { SetError(st, fm, Av1DecodeError.StackOverflow); return; }
-                                    int ch = LTxWalk + (sp + 1) * TxWalkInts;
-                                    loc[ch] = subTx; loc[ch + 1] = r0 + rr; loc[ch + 2] = c0 + cc; loc[ch + 5] = -1;
-                                    sp++;
+                                    if (rr < loc[f + 3])
+                                    {
+                                        loc[f + 5] = idx + 1;
+                                        if (sp + 1 >= TxWalkDepth)
+                                        {
+                                            SetError(st, fm, Av1DecodeError.StackOverflow);
+                                            next = -1;
+                                        }
+                                        else
+                                        {
+                                            int ch = LTxWalk + (sp + 1) * TxWalkInts;
+                                            loc[ch] = subTx; loc[ch + 1] = r0 + rr; loc[ch + 2] = c0 + cc; loc[ch + 5] = -1;
+                                            next = sp + 1;
+                                        }
+                                    }
                                 }
+                                sp = next;
                             }
                         }
                 }

@@ -111,7 +111,8 @@ internal static partial class Av1ParseKernels
 
         int sbSize = st[fm + Av1FrameMeta.Sb128] != 0 ? Block128x128 : Block64x64;
         int miRows = st[fm + Av1FrameMeta.MiRows];
-        for (int miCol = colStart; miCol < colEnd; miCol += mib)
+        // no 'break' / 'continue' / 'return' inside loops: the WGSL structurizer duplicates the loop body for each early exit
+        for (int miCol = colStart; miCol < colEnd && st[fm + Av1FrameMeta.Error] == 0; miCol += mib)
         {
             // CDEF strengths of this superblock's 64x64 units: not coded yet (read_cdef's cdef_transmitted)
             for (int y = 0; y < mib; y += 16)
@@ -120,7 +121,6 @@ internal static partial class Av1ParseKernels
                         mi[MiAt(st, fm, miRow + y, miCol + x) + Av1Mi.CdefStrength] = -1;
             DecodePartition(ref r, data, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
                 miRow, miCol, sbSize, rowStart, colStart, rowEnd, colEnd);
-            if (st[fm + Av1FrameMeta.Error] != 0) break;
         }
         Av1RangeDecoderGpu.Save(st, ts + Av1TileState.Decoder, ref r);
     }
@@ -164,57 +164,76 @@ internal static partial class Av1ParseKernels
         int sp = 0;
         int f = LStack;
         loc[f + 0] = sbRow0; loc[f + 1] = sbCol0; loc[f + 2] = sbSize; loc[f + 3] = 0; loc[f + 4] = 0; loc[f + 5] = 0;
+        // the partition walk: one exit per iteration (the next stack position), no 'continue' / 'return' / 'break' inside the
+        // loop (the WGSL structurizer duplicated the loop body for each early exit); an error ends the walk (sp = -1)
         while (sp >= 0)
         {
             f = LStack + sp * StackInts;
             int miRow = loc[f + 0], miCol = loc[f + 1], bsize = loc[f + 2], step = loc[f + 4];
             int bw = T(tab, Av1Tables.MiSizeWide, bsize);
             int hbs = bw >> 1;
+            int next = sp - 1;   // by default the node is done
+            int updSubsize = -1, updPartition = 0;   // update_ext_partition_context when the node completes (one site)
             if (step == 0)
             {
-                if (miRow >= miRows || miCol >= miCols) { sp--; continue; }
-                bool hasRows = miRow + hbs < miRows;
-                bool hasCols = miCol + hbs < miCols;
-                if (bsize == sbSize) ReadSbLr(ref r, d, ctx, cx, upd, tab, st, fm, ts, miRow, miCol, bsize);
-                int partition;
-                if (bsize < Block8x8) partition = PartNone;
-                else partition = ReadPartition(ref r, d, ctx, cx, upd, tab, st, aboveRow, aw, left, miRow, miCol, hasRows, hasCols, bsize, loc);
-                int subsize = Subsize(tab, bsize, partition);
-                int ssx = st[fm + Av1FrameMeta.SsX], ssy = st[fm + Av1FrameMeta.SsY];
-                if (subsize > 21 || T(tab, Av1Tables.SsSizeLookup, subsize * 4 + ssx * 2 + ssy) > 21)
+                if (miRow < miRows && miCol < miCols)
                 {
-                    SetError(st, fm, Av1DecodeError.BadPartition);
-                    return;
+                    bool hasRows = miRow + hbs < miRows;
+                    bool hasCols = miCol + hbs < miCols;
+                    if (bsize == sbSize) ReadSbLr(ref r, d, ctx, cx, upd, tab, st, fm, ts, miRow, miCol, bsize);
+                    int partition;
+                    if (bsize < Block8x8) partition = PartNone;
+                    else partition = ReadPartition(ref r, d, ctx, cx, upd, tab, st, aboveRow, aw, left, miRow, miCol, hasRows, hasCols, bsize, loc);
+                    int subsize = Subsize(tab, bsize, partition);
+                    int ssx = st[fm + Av1FrameMeta.SsX], ssy = st[fm + Av1FrameMeta.SsY];
+                    if (subsize > 21 || T(tab, Av1Tables.SsSizeLookup, subsize * 4 + ssx * 2 + ssy) > 21)
+                    {
+                        SetError(st, fm, Av1DecodeError.BadPartition);
+                        next = -1;
+                    }
+                    else if (partition == PartSplit)
+                    {
+                        loc[f + 3] = partition;
+                        loc[f + 4] = 1;
+                        if (sp + 1 >= StackDepth)
+                        {
+                            SetError(st, fm, Av1DecodeError.StackOverflow);
+                            next = -1;
+                        }
+                        else
+                        {
+                            int c = LStack + (sp + 1) * StackInts;
+                            loc[c + 0] = miRow; loc[c + 1] = miCol; loc[c + 2] = subsize; loc[c + 4] = 0;
+                            next = sp + 1;
+                        }
+                    }
+                    else
+                    {
+                        loc[f + 3] = partition;
+                        int bsize2 = Subsize(tab, bsize, PartSplit);
+                        int quarter = bw >> 2;
+                        // the partition's blocks through ONE DecodeBlock call site: shader compilers inline every call, so each
+                        // extra call site would instantiate the whole block parse again (19 sites made the WebGPU shader 2 M lines)
+                        int count = partition == PartNone ? 1 : (partition <= PartVert ? 2 : (partition <= PartVertB ? 3 : 4));
+                        bool go = true;
+                        for (int i = 0; i < count; ++i)
+                        {
+                            PartitionBlock(partition, i, hbs, quarter, subsize, bsize2, out int dr, out int dc, out int bs);
+                            if (partition == PartHorz && i == 1 && !hasRows) go = false;
+                            if (partition == PartVert && i == 1 && !hasCols) go = false;
+                            if (partition == PartHorz4 && i > 0 && miRow + dr >= miRows) go = false;
+                            if (partition == PartVert4 && i > 0 && miCol + dc >= miCols) go = false;
+                            if (go)
+                            {
+                                DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + dr, miCol + dc, bs,
+                                    rowStart, colStart, partition);
+                                if (st[fm + Av1FrameMeta.Error] != 0) go = false;
+                            }
+                        }
+                        if (st[fm + Av1FrameMeta.Error] != 0) next = -1;
+                        else { updSubsize = subsize; updPartition = partition; }
+                    }
                 }
-                loc[f + 3] = partition;
-                if (partition == PartSplit)
-                {
-                    loc[f + 4] = 1;
-                    if (sp + 1 >= StackDepth) { SetError(st, fm, Av1DecodeError.StackOverflow); return; }
-                    int c = LStack + (sp + 1) * StackInts;
-                    loc[c + 0] = miRow; loc[c + 1] = miCol; loc[c + 2] = subsize; loc[c + 4] = 0;
-                    sp++;
-                    continue;
-                }
-                int bsize2 = Subsize(tab, bsize, PartSplit);
-                int quarter = bw >> 2;
-                // the partition's blocks through ONE DecodeBlock call site: shader compilers inline every call, so each
-                // extra call site would instantiate the whole block parse again (19 sites made the WebGPU shader 2 M lines)
-                int count = partition == PartNone ? 1 : (partition <= PartVert ? 2 : (partition <= PartVertB ? 3 : 4));
-                for (int i = 0; i < count; ++i)
-                {
-                    PartitionBlock(partition, i, hbs, quarter, subsize, bsize2, out int dr, out int dc, out int bs);
-                    if (partition == PartHorz && i == 1 && !hasRows) break;
-                    if (partition == PartVert && i == 1 && !hasCols) break;
-                    if (partition == PartHorz4 && i > 0 && miRow + dr >= miRows) break;
-                    if (partition == PartVert4 && i > 0 && miCol + dc >= miCols) break;
-                    DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + dr, miCol + dc, bs,
-                        rowStart, colStart, partition);
-                    if (st[fm + Av1FrameMeta.Error] != 0) return;
-                }
-                if (st[fm + Av1FrameMeta.Error] != 0) return;
-                UpdateExtPartitionContext(tab, st, aboveRow, aw, left, miRow, miCol, subsize, bsize, partition);
-                sp--;
             }
             else
             {
@@ -227,12 +246,12 @@ internal static partial class Av1ParseKernels
                     loc[c + 0] = miRow + ((step >> 1) != 0 ? hbs : 0);
                     loc[c + 1] = miCol + ((step & 1) != 0 ? hbs : 0);
                     loc[c + 2] = subsize; loc[c + 4] = 0;
-                    sp++;
-                    continue;
+                    next = sp + 1;
                 }
-                UpdateExtPartitionContext(tab, st, aboveRow, aw, left, miRow, miCol, subsize, bsize, PartSplit);
-                sp--;
+                else { updSubsize = subsize; updPartition = PartSplit; }
             }
+            if (updSubsize >= 0) UpdateExtPartitionContext(tab, st, aboveRow, aw, left, miRow, miCol, updSubsize, bsize, updPartition);
+            sp = next;
         }
     }
 
@@ -287,31 +306,21 @@ internal static partial class Av1ParseKernels
 
     private static void UpdateExtPartitionContext(ArrayView<int> tab, ArrayView<int> st, int aboveRow, int aw, int left, int miRow, int miCol, int subsize, int bsize, int partition)
     {
-        if (bsize < Block8x8) return;
         int hbs = T(tab, Av1Tables.MiSizeWide, bsize) / 2;
         int bsize2 = Subsize(tab, bsize, PartSplit);
-        if (partition == PartSplit && bsize != Block8x8) return;
-        if (partition == PartSplit || partition == PartNone || partition == PartHorz || partition == PartVert || partition == PartHorz4 || partition == PartVert4)
-            UpdatePartitionContext(tab, st, aboveRow, aw, left, miRow, miCol, subsize, bsize);
-        else if (partition == PartHorzA)
+        bool simple = partition == PartSplit || partition == PartNone || partition == PartHorz || partition == PartVert
+            || partition == PartHorz4 || partition == PartVert4;
+        // the one or two update_partition_context calls through ONE site (shader compilers inline every call); the
+        // HORZ_A / HORZ_B / VERT_A / VERT_B halves: (bsize2 | subsize) first or second, offset down or right by hbs
+        int count = bsize < Block8x8 || (partition == PartSplit && bsize != Block8x8) ? 0 : (simple ? 1 : 2);
+        bool aFirst = partition == PartHorzA || partition == PartVertA;   // the bsize2 half first
+        bool horz = partition == PartHorzA || partition == PartHorzB;
+        for (int k = 0; k < count; k++)
         {
-            UpdatePartitionContext(tab, st, aboveRow, aw, left, miRow, miCol, bsize2, subsize);
-            UpdatePartitionContext(tab, st, aboveRow, aw, left, miRow + hbs, miCol, subsize, subsize);
-        }
-        else if (partition == PartHorzB)
-        {
-            UpdatePartitionContext(tab, st, aboveRow, aw, left, miRow, miCol, subsize, subsize);
-            UpdatePartitionContext(tab, st, aboveRow, aw, left, miRow + hbs, miCol, bsize2, subsize);
-        }
-        else if (partition == PartVertA)
-        {
-            UpdatePartitionContext(tab, st, aboveRow, aw, left, miRow, miCol, bsize2, subsize);
-            UpdatePartitionContext(tab, st, aboveRow, aw, left, miRow, miCol + hbs, subsize, subsize);
-        }
-        else
-        {
-            UpdatePartitionContext(tab, st, aboveRow, aw, left, miRow, miCol, subsize, subsize);
-            UpdatePartitionContext(tab, st, aboveRow, aw, left, miRow, miCol + hbs, bsize2, subsize);
+            int rr = miRow + (k == 1 && horz ? hbs : 0), cc = miCol + (k == 1 && !horz ? hbs : 0);
+            int s1 = simple ? subsize : ((k == 0) == aFirst ? bsize2 : subsize);
+            int s2 = simple ? bsize : subsize;
+            UpdatePartitionContext(tab, st, aboveRow, aw, left, rr, cc, s1, s2);
         }
     }
 
@@ -327,7 +336,8 @@ internal static partial class Av1ParseKernels
         for (int p = 0; p < numPlanes; p++)
         {
             int type = st[fm + Av1FrameMeta.LrType + p];
-            if (type == 0) continue;
+            // RESTORE_NONE planes code nothing: an empty unit range, not 'continue' (the WGSL structurizer duplicates
+            // the loop body at each early exit)
             int size = st[fm + Av1FrameMeta.LrUnitSize + p];
             int hu = st[fm + Av1FrameMeta.LrUnitCols + p], vu = st[fm + Av1FrameMeta.LrUnitRows + p];
             int ssx = p > 0 ? st[fm + Av1FrameMeta.SsX] : 0, ssy = p > 0 ? st[fm + Av1FrameMeta.SsY] : 0;
@@ -338,6 +348,7 @@ internal static partial class Av1ParseKernels
             int c1 = (mi1Col * numX + denX - 1) / denX, r1 = (mi1Row * miSizeY + size - 1) / size;
             c1 = c1 < hu ? c1 : hu;
             r1 = r1 < vu ? r1 : vu;
+            if (type == 0) r1 = r0;
             for (int rr = r0; rr < r1; rr++)
                 for (int cc = c0; cc < c1; cc++)
                 {

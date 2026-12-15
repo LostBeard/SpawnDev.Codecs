@@ -177,37 +177,53 @@ internal static class Av1Itx
         bool lrFlip = htx == 2, udFlip = vtx == 2;
         int tRow = htx == 2 ? TAdst : htx, tCol = vtx == 2 ? TAdst : vtx;
         int tin = sAt, tout = sAt + 64;
-        // rows (rows past 32 of a 64-high transform: all-zero input, zero output, left as they are)
+        // rows (rows past 32 of a 64-high transform: all-zero input, zero output, left as they are), then columns: one loop
+        // and ONE Txfm1d call site (shader compilers inline every call; the 1-D transforms are long straight-line code)
         int rows = h > 32 ? 32 : h;
         int cols = w > 32 ? 32 : w;   // input columns past 32 are zero
-        for (int r = 0; r < rows; r++)
-        {
-            bool any = false;
-            for (int k = 0; k < w; k++)
-            {
-                int x = k < cols ? c[at + k * h + r] : 0;
-                if (rect) x = MulRound12(x, NewInvSqrt2);
-                x = Clamp(x, bd + 8);
-                s[tin + k] = x;
-                any |= x != 0;
-            }
-            if (!any) continue;   // zero in, zero out: the row's positions are already zero
-            Txfm1d(s, tin, tout, w, tRow, rangeRow);
-            for (int k = 0; k < w; k++)
-            {
-                int v = s[tout + k];
-                if (rowShift > 0) v = RoundShift(v, rowShift);
-                c[at + (lrFlip ? w - 1 - k : k) * h + r] = v;
-            }
-        }
-        // columns
         int colClamp = bd + 6 > 16 ? bd + 6 : 16;
-        for (int k = 0; k < w; k++)
+        for (int li = 0; li < rows + w; li++)
         {
-            int col = at + k * h;
-            for (int r = 0; r < h; r++) s[tin + r] = Clamp(c[col + r], colClamp);
-            Txfm1d(s, tin, tout, h, tCol, rangeCol);
-            for (int r = 0; r < h; r++) c[col + r] = RoundShift(s[tout + (udFlip ? h - 1 - r : r)], 4);
+            bool rowPass = li < rows;
+            bool run = true;   // no 'continue': it made the WGSL structurizer duplicate the whole loop body
+            int n, type, range;
+            if (rowPass)
+            {
+                int r = li;
+                bool any = false;
+                for (int k = 0; k < w; k++)
+                {
+                    int x = k < cols ? c[at + k * h + r] : 0;
+                    if (rect) x = MulRound12(x, NewInvSqrt2);
+                    x = Clamp(x, bd + 8);
+                    s[tin + k] = x;
+                    any |= x != 0;
+                }
+                run = any;   // zero in, zero out: the row's positions are already zero
+                n = w; type = tRow; range = rangeRow;
+            }
+            else
+            {
+                int col = at + (li - rows) * h;
+                for (int r = 0; r < h; r++) s[tin + r] = Clamp(c[col + r], colClamp);
+                n = h; type = tCol; range = rangeCol;
+            }
+            if (run) Txfm1d(s, tin, tout, n, type, range);
+            if (rowPass && run)
+            {
+                int r = li;
+                for (int k = 0; k < w; k++)
+                {
+                    int v = s[tout + k];
+                    if (rowShift > 0) v = RoundShift(v, rowShift);
+                    c[at + (lrFlip ? w - 1 - k : k) * h + r] = v;
+                }
+            }
+            else if (!rowPass)   // (an all-zero row writes nothing)
+            {
+                int col = at + (li - rows) * h;
+                for (int r = 0; r < h; r++) c[col + r] = RoundShift(s[tout + (udFlip ? h - 1 - r : r)], 4);
+            }
         }
     }
 

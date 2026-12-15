@@ -384,13 +384,14 @@ internal static class Av1IntraPred
             else { needAbove = false; needLeft = true; needAboveLeft = true; }
         }
         if (useFilterIntra) { needLeft = true; needAbove = true; needAboveLeft = true; }
-        if ((!needAbove && nLeft == 0) || (!needLeft && nTop == 0))
+        // an if / else chain, no early return: the WGSL structurizer duplicated the rest of the body for each early exit
+        bool fillOnly = (!needAbove && nLeft == 0) || (!needLeft && nTop == 0);
+        if (fillOnly)
         {
             int val = needLeft ? (nTop > 0 ? fb[aboveRef] : bse + 1) : (nLeft > 0 ? fb[leftRef] : bse - 1);
             FillBlock(fb, at, stride, txw, txh, val);
-            return;
         }
-        if (needLeft)
+        if (!fillOnly && needLeft)
         {
             int needed = txh + (nBottomLeft >= 0 ? txw : 0);
             int i = 0;
@@ -403,7 +404,7 @@ internal static class Av1IntraPred
             }
             else if (nTop > 0) Fill(s, left, needed, fb[aboveRef]);
         }
-        if (needAbove)
+        if (!fillOnly && needAbove)
         {
             int needed = txw + (nTopRight >= 0 ? txh : 0);
             if (nTop > 0)
@@ -416,7 +417,7 @@ internal static class Av1IntraPred
             }
             else if (nLeft > 0) Fill(s, above, needed, fb[leftRef]);
         }
-        if (needAboveLeft)
+        if (!fillOnly && needAboveLeft)
         {
             int v;
             if (nTop > 0 && nLeft > 0) v = fb[aboveRef - 1];
@@ -426,13 +427,10 @@ internal static class Av1IntraPred
             s[above - 1] = v;
             s[left - 1] = v;
         }
-        if (useFilterIntra)
-        {
-            FilterIntra(fb, at, stride, tab, s, sAt, txw, txh, filterIntraMode, bd, above, left);
-            return;
-        }
+        if (!fillOnly && useFilterIntra) FilterIntra(fb, at, stride, tab, s, sAt, txw, txh, filterIntraMode, bd, above, left);
+        bool directional = !fillOnly && !useFilterIntra;
         int upAbove = 0, upLeft = 0;
-        if (!disableEdgeFilter)
+        if (directional && !disableEdgeFilter)
         {
             bool needRight = pAngle < 90, needBottom = pAngle > 180;
             if (pAngle != 90 && pAngle != 180)
@@ -462,7 +460,7 @@ internal static class Av1IntraPred
             upLeft = UseUpsample(txh, txw, pAngle - 180, edgeType) ? 1 : 0;
             if (needLeft && upLeft != 0) UpsampleEdge(s, left, txh + (needBottom ? txw : 0), bd, sAt + SUps);
         }
-        DrPredict(fb, at, stride, tab, s, above, left, txw, txh, upAbove, upLeft, pAngle);
+        if (directional) DrPredict(fb, at, stride, tab, s, above, left, txw, txh, upAbove, upLeft, pAngle);
     }
 
     /// <summary>highbd_dr_predictor: zones 1 / 2 / 3, V and H.</summary>

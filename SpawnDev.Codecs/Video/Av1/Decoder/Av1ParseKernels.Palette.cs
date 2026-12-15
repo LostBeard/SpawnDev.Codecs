@@ -30,7 +30,6 @@ internal static partial class Av1ParseKernels
         int sizeShift = plane != 0 ? 8 : 0;
         int aboveN = aboveMi >= 0 ? (mi[aboveMi + Av1Mi.PaletteSize] >> sizeShift) & 0xFF : 0;
         int leftN = leftMi >= 0 ? (mi[leftMi + Av1Mi.PaletteSize] >> sizeShift) & 0xFF : 0;
-        if (aboveN == 0 && leftN == 0) return 0;
         int aboveAt = 0, leftAt = 0;
         if (aboveN > 0) { int o = mi[aboveMi + Av1Mi.Origin]; aboveAt = PaletteAt(st, fm, o >> 16, o & 0xFFFF) + plane * 8; }
         if (leftN > 0) { int o = mi[leftMi + Av1Mi.Origin]; leftAt = PaletteAt(st, fm, o >> 16, o & 0xFFFF) + plane * 8; }
@@ -150,25 +149,23 @@ internal static partial class Av1ParseKernels
         int bsizeCtx = T(tab, Av1Tables.NumPelsLog2Lookup, bsize) - T(tab, Av1Tables.NumPelsLog2Lookup, 3);   // BLOCK_8X8 = 3
         int at = PaletteAt(st, fm, miRow, miCol);
         int ySize = 0, uvSize = 0;
-        if (yMode == 0)
+        // Y (plane 0, DC_PRED luma) then UV (plane 1, UV_DC_PRED at a chroma reference) through ONE site per read and
+        // routine (shader compilers inline every call); runtime bounds keep ILGPU from unrolling the loop
+        bool uvCoded = numPlanes > 1 && uvMode == 0 && chromaRef;
+        for (int plane = yMode == 0 ? 0 : 1; plane < (uvCoded ? 2 : 1); plane++)
         {
-            int modeCtx = (aboveMi >= 0 && (mi[aboveMi + Av1Mi.PaletteSize] & 0xFF) > 0 ? 1 : 0)
-                        + (leftMi >= 0 && (mi[leftMi + Av1Mi.PaletteSize] & 0xFF) > 0 ? 1 : 0);
-            if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.PaletteYModeCdf + (bsizeCtx * 3 + modeCtx) * 3, upd) != 0)
+            int modeCdf = plane == 0
+                ? Av1ContextLayout.PaletteYModeCdf + (bsizeCtx * 3
+                    + (aboveMi >= 0 && (mi[aboveMi + Av1Mi.PaletteSize] & 0xFF) > 0 ? 1 : 0)
+                    + (leftMi >= 0 && (mi[leftMi + Av1Mi.PaletteSize] & 0xFF) > 0 ? 1 : 0)) * 3
+                : Av1ContextLayout.PaletteUvModeCdf + (ySize > 0 ? 1 : 0) * 3;
+            if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + modeCdf, upd) != 0)
             {
-                ySize = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.PaletteYSizeCdf + bsizeCtx * 8, 7, upd) + 2;
-                int nCache = PaletteCache(st, fm, mi, aboveMi, leftMi, miRow, 0, loc, cacheAt);
-                ReadPaletteColors(ref r, d, st, at, 0, ySize, bitDepth, loc, cacheAt, nCache, cachedAt);
-            }
-        }
-        if (numPlanes > 1 && uvMode == 0 && chromaRef)
-        {
-            int uvCtx = ySize > 0 ? 1 : 0;
-            if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.PaletteUvModeCdf + uvCtx * 3, upd) != 0)
-            {
-                uvSize = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.PaletteUvSizeCdf + bsizeCtx * 8, 7, upd) + 2;
-                int nCache = PaletteCache(st, fm, mi, aboveMi, leftMi, miRow, 1, loc, cacheAt);
-                ReadPaletteColors(ref r, d, st, at, 1, uvSize, bitDepth, loc, cacheAt, nCache, cachedAt);
+                int sizeCdf = (plane == 0 ? Av1ContextLayout.PaletteYSizeCdf : Av1ContextLayout.PaletteUvSizeCdf) + bsizeCtx * 8;
+                int size = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + sizeCdf, 7, upd) + 2;
+                int nCache = PaletteCache(st, fm, mi, aboveMi, leftMi, miRow, plane, loc, cacheAt);
+                ReadPaletteColors(ref r, d, st, at, plane, size, bitDepth, loc, cacheAt, nCache, cachedAt);
+                if (plane == 0) ySize = size; else uvSize = size;
             }
         }
         return ySize | (uvSize << 8);

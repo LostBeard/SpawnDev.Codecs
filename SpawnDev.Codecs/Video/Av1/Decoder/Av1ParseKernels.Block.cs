@@ -47,19 +47,27 @@ internal static partial class Av1ParseKernels
         int segment = 0;
         bool preSkip = st[fm + Av1FrameMeta.SegIdPreSkip] != 0;
         int skipMode = 0, segPredicted = 0;
-        if (interFrame) segment = ReadInterSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, xMis, yMis, up, leftAv, aboveMi, leftMi, true, 0, ref segPredicted);
-        else if (segEnabled && preSkip) segment = ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, 0);
-        if (interFrame) skipMode = ReadSkipMode(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, segment, bsize);
-        int skip;
-        if (skipMode != 0) skip = 1;
-        else if (segEnabled && ((st[fm + Av1FrameMeta.SegFeatureMask + segment] >> 6) & 1) != 0) skip = 1;   // SEG_LVL_SKIP
-        else
+        // the segment id before (preskip) and after the skip flag through ONE read site (shader compilers inline every
+        // call): pass 0 = the preskip read, then skip_mode / skip, pass 1 = the read after skip
+        int skip = 0;
+        for (int pass = 0; pass < (preSkip ? 1 : 2); pass++)   // runtime bound: ILGPU fully unrolls small constant loops
         {
-            int sctx = (aboveMi >= 0 ? mi[aboveMi + Av1Mi.Skip] : 0) + (leftMi >= 0 ? mi[leftMi + Av1Mi.Skip] : 0);
-            skip = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SkipTxfmCdfs + sctx * 3, upd);
+            bool read = pass == 0 ? (interFrame || (segEnabled && preSkip)) : (!preSkip && (interFrame || segEnabled));
+            if (read)
+                segment = ReadSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, xMis, yMis, up, leftAv, aboveMi, leftMi,
+                    interFrame, pass == 0, skip, ref segPredicted);
+            if (pass == 0)
+            {
+                if (interFrame) skipMode = ReadSkipMode(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, segment, bsize);
+                if (skipMode != 0) skip = 1;
+                else if (segEnabled && ((st[fm + Av1FrameMeta.SegFeatureMask + segment] >> 6) & 1) != 0) skip = 1;   // SEG_LVL_SKIP
+                else
+                {
+                    int sctx = (aboveMi >= 0 ? mi[aboveMi + Av1Mi.Skip] : 0) + (leftMi >= 0 ? mi[leftMi + Av1Mi.Skip] : 0);
+                    skip = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.SkipTxfmCdfs + sctx * 3, upd);
+                }
+            }
         }
-        if (interFrame) { if (!preSkip) segment = ReadInterSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, xMis, yMis, up, leftAv, aboveMi, leftMi, false, skip, ref segPredicted); }
-        else if (segEnabled && !preSkip) segment = ReadIntraSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, up, leftAv, skip);
         if (!interFrame && segEnabled) SetSegMap(st, fm, miRow, miCol, xMis, yMis, segment);   // read_intra_segment_id's set_segment_id
 
         // read_cdef: one strength per 64x64 (per 128x128 superblock: four), coded at its first non-skip block
@@ -78,28 +86,28 @@ internal static partial class Av1ParseKernels
             int sbSize = st[fm + Av1FrameMeta.Sb128] != 0 ? Block128x128 : Block64x64;
             if ((bsize != sbSize || skip == 0) && first)
             {
-                int reducedDq = ReadDeltaValue(ref r, d, ctx, cx + Av1ContextLayout.DeltaQCdf, upd);
-                qIndex += reducedDq * st[fm + Av1FrameMeta.DeltaQRes];
-                qIndex = qIndex < 1 ? 1 : (qIndex > 255 ? 255 : qIndex);
-                st[ts + Av1TileState.CurrentQIndex] = qIndex;
-                if (st[fm + Av1FrameMeta.DeltaLfPresent] != 0)
+                // delta_qindex, then the loop filter deltas (delta_lf_multi: one per filter, else one from the base),
+                // through ONE read site (shader compilers inline every call)
+                bool lfPresent = st[fm + Av1FrameMeta.DeltaLfPresent] != 0;
+                bool lfMulti = st[fm + Av1FrameMeta.DeltaLfMulti] != 0;
+                int res = st[fm + Av1FrameMeta.DeltaLfRes];
+                int count = 1 + (lfPresent ? (lfMulti ? (numPlanes > 1 ? 4 : 2) : 1) : 0);
+                for (int i = 0; i < count; i++)
                 {
-                    int res = st[fm + Av1FrameMeta.DeltaLfRes];
-                    if (st[fm + Av1FrameMeta.DeltaLfMulti] != 0)
+                    int cdf = i == 0 ? Av1ContextLayout.DeltaQCdf
+                        : (lfMulti ? Av1ContextLayout.DeltaLfMultiCdf + (i - 1) * 5 : Av1ContextLayout.DeltaLfCdf);
+                    int dv = ReadDeltaValue(ref r, d, ctx, cx + cdf, upd);
+                    if (i == 0)
                     {
-                        int count = numPlanes > 1 ? 4 : 2;
-                        for (int id = 0; id < count; id++)
-                        {
-                            int v = st[ts + Av1TileState.DeltaLfMulti + id] + ReadDeltaValue(ref r, d, ctx, cx + Av1ContextLayout.DeltaLfMultiCdf + id * 5, upd) * res;
-                            v = v < -63 ? -63 : (v > 63 ? 63 : v);
-                            st[ts + Av1TileState.DeltaLfMulti + id] = v;
-                        }
+                        qIndex += dv * st[fm + Av1FrameMeta.DeltaQRes];
+                        qIndex = qIndex < 1 ? 1 : (qIndex > 255 ? 255 : qIndex);
+                        st[ts + Av1TileState.CurrentQIndex] = qIndex;
                     }
                     else
                     {
-                        int v = st[ts + Av1TileState.DeltaLfFromBase] + ReadDeltaValue(ref r, d, ctx, cx + Av1ContextLayout.DeltaLfCdf, upd) * res;
-                        v = v < -63 ? -63 : (v > 63 ? 63 : v);
-                        st[ts + Av1TileState.DeltaLfFromBase] = v;
+                        int at = ts + (lfMulti ? Av1TileState.DeltaLfMulti + (i - 1) : Av1TileState.DeltaLfFromBase);
+                        int v = st[at] + dv * res;
+                        st[at] = v < -63 ? -63 : (v > 63 ? 63 : v);
                     }
                 }
             }
@@ -130,8 +138,10 @@ internal static partial class Av1ParseKernels
         int yMode;
         if (isInterBlock) yMode = interMode;
         else if (useIntrabc) yMode = DcPred;
-        else if (interFrame) yMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.YModeCdf + T(tab, Av1Tables.SizeGroupLookup, bsize) * 14, 13, upd);
-        else yMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.KfYCdf + (actx * 5 + lctx) * 14, 13, upd);
+        else
+            yMode = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + (interFrame
+                ? Av1ContextLayout.YModeCdf + T(tab, Av1Tables.SizeGroupLookup, bsize) * 14
+                : Av1ContextLayout.KfYCdf + (actx * 5 + lctx) * 14), 13, upd);
         bool angleOk = bsize >= Block8x8;
         int angleY = 0, angleUv = 0;
         if (angleOk && yMode >= VPred && yMode <= D67Pred)
@@ -147,15 +157,11 @@ internal static partial class Av1ParseKernels
                 int joint = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.CflSignCdf, 8, upd);
                 int signU = (joint + 1) / 3, signV = (joint + 1) % 3;   // CFL_SIGN_U / CFL_SIGN_V
                 int idx = 0;
-                if (signU != 0)
+                // U then V through one read site: CFL_CONTEXT_U = (sign_u - 1) * 3 + sign_v, CFL_CONTEXT_V = (sign_v - 1) * 3 + sign_u
+                for (int uv = signU != 0 ? 0 : 1; uv < (signV != 0 ? 2 : 1); uv++)   // runtime bounds: no unrolling
                 {
-                    int ctxU = (signU - 1) * 3 + signV;                 // CFL_CONTEXT_U
-                    idx = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.CflAlphaCdf + ctxU * 17, 16, upd) << 4;
-                }
-                if (signV != 0)
-                {
-                    int ctxV = (signV - 1) * 3 + signU;                 // CFL_CONTEXT_V
-                    idx += Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.CflAlphaCdf + ctxV * 17, 16, upd);
+                    int sgn = uv == 0 ? signU : signV, other = uv == 0 ? signV : signU;
+                    idx += Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.CflAlphaCdf + ((sgn - 1) * 3 + other) * 17, 16, upd) << (uv == 0 ? 4 : 0);
                 }
                 cfl = idx | (joint << 8);
             }
@@ -216,10 +222,12 @@ internal static partial class Av1ParseKernels
         CopyFrameMvs(st, fm, miRow, miCol, xMis, yMis, !interFrame, rf0, rf1, mv0, mv1);
 
         // palette color maps (av1_visit_palette)
-        if ((pal & 0xFF) != 0)
-            ParseColorMap(ref r, d, ctx, cx, upd, tab, st, fm, miRow, miCol, bsize, 0, pal & 0xFF, toRight, toBottom, loc);
-        if (chromaRef && (pal >> 8) != 0)
-            ParseColorMap(ref r, d, ctx, cx, upd, tab, st, fm, miRow, miCol, bsize, 1, pal >> 8, toRight, toBottom, loc);
+        // Y then UV through one call site (runtime bound: ILGPU fully unrolls small constant loops)
+        for (int pl = 0; pl < (chromaRef && (pal >> 8) != 0 ? 2 : 1); pl++)
+        {
+            int palN = pl == 0 ? pal & 0xFF : (chromaRef ? pal >> 8 : 0);
+            if (palN != 0) ParseColorMap(ref r, d, ctx, cx, upd, tab, st, fm, miRow, miCol, bsize, pl, palN, toRight, toBottom, loc);
+        }
 
         bool lossless = st[fm + Av1FrameMeta.Lossless + segment] != 0;
         int txSize;
@@ -382,11 +390,14 @@ internal static partial class Av1ParseKernels
         if (u < 0) pred = l < 0 ? 0 : l;
         else if (l < 0) pred = u;
         else pred = ul == u ? u : l;
-        if (skip != 0) return pred;
-        int coded = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.SegSpatialPredSegCdf + cdfNum * 9, 8, upd);
-        int max = st[fm + Av1FrameMeta.LastActiveSegId] + 1;
-        int seg = NegDeinterleave(coded, pred, max);
-        if (seg < 0 || seg >= max) { SetError(st, fm, Av1DecodeError.BadSegmentId); seg = 0; }
+        int seg = pred;
+        if (skip == 0)
+        {
+            int coded = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.SegSpatialPredSegCdf + cdfNum * 9, 8, upd);
+            int max = st[fm + Av1FrameMeta.LastActiveSegId] + 1;
+            seg = NegDeinterleave(coded, pred, max);
+            if (seg < 0 || seg >= max) { SetError(st, fm, Av1DecodeError.BadSegmentId); seg = 0; }
+        }
         return seg;
     }
 
@@ -439,31 +450,34 @@ internal static partial class Av1ParseKernels
             int aAt = aboveRow + (Av1Above.EntropyY + plane) * aw + pCol + bc;
             int lAt = left + Av1Left.EntropyY + plane * 32 + ((pRow + br) & (plane > 0 ? (31 >> ssy) : 31));
             int txbCtx = TxbCtx(tab, st, aAt, lAt, planeBsize, tx, plane);
-            // the transform type: luma reads it (after all_zero, inside read_coeffs_txb), chroma derives it
+            // read_coeffs_txb for both plane types through ONE all_zero read and ONE coefficient reader (shader compilers
+            // inline every call): luma reads its transform type after all_zero (av1_read_tx_type), chroma derives it
             int sqrUp = T(tab, Av1Tables.TxsizeSqrUpMap, tx);
             int setType = ExtTxSetType(tab, tx, reduced, inter);
-            if (plane == 0)
+            if (plane > 0 && !lossless && sqrUp <= 3)
             {
-                // all_zero comes first: peek it through ReadCoeffsTxb's own read by passing a pending type of -1
-                txType = ReadLumaTxTypeAndCoeffs(ref r, d, ctx, cx, upd, tab, st, fm, coef, coefAt, loc, tx, txbCtx, lossless,
-                    reduced, setType, yMode, filterIntra, segQ, frameSegQ, bitDepth, out eob, out int cul, inter);
-                SetEntropyContexts(st, aAt, lAt, tab, tx, cul, toRight, toBottom, pbw, pbh, bc, br);
+                // intra: from the uv mode; inter: the luma transform type at the co-located 4x4 (av1_get_tx_type)
+                txType = inter ? mi[MiAt(st, fm, miRow + (br << ssy), miCol + (bc << ssx)) + Av1Mi.TxType]
+                    : T(tab, Av1Tables.UvModeToTxType, uvMode);
+                if (T(tab, Av1Tables.ExtTxUsed, setType * 16 + txType) == 0) txType = 0;
             }
-            else
+            int txsCtx = (T(tab, Av1Tables.TxsizeSqrMap, tx) + sqrUp + 1) >> 1;
+            int allZero = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.TxbSkipCdf + (txsCtx * 13 + (txbCtx & 0xFF)) * 3, upd);
+            int cul = 0;
+            if (allZero == 0)
             {
-                if (lossless || sqrUp > 3) txType = 0;
-                else
+                if (plane == 0)
                 {
-                    // intra: from the uv mode; inter: the luma transform type at the co-located 4x4 (av1_get_tx_type)
-                    txType = inter ? mi[MiAt(st, fm, miRow + (br << ssy), miCol + (bc << ssx)) + Av1Mi.TxType]
-                        : T(tab, Av1Tables.UvModeToTxType, uvMode);
-                    if (T(tab, Av1Tables.ExtTxUsed, setType * 16 + txType) == 0) txType = 0;
+                    txType = ReadLumaTxType(ref r, d, ctx, cx, upd, tab, tx, setType, yMode, filterIntra, frameSegQ, inter);
+                    if (lossless || sqrUp > 3) txType = 0;   // av1_get_tx_type
                 }
-                int dqDc = DcQ(tab, segQ, plane == 1 ? st[fm + Av1FrameMeta.DeltaQUDc] : st[fm + Av1FrameMeta.DeltaQVDc], bitDepth);
-                int dqAc = AcQ(tab, segQ, plane == 1 ? st[fm + Av1FrameMeta.DeltaQUAc] : st[fm + Av1FrameMeta.DeltaQVAc], bitDepth);
-                int cul = ReadCoeffsTxb(ref r, d, ctx, cx, upd, tab, coef, coefAt, loc, tx, plane, txbCtx, txType, dqDc, dqAc, bitDepth, out eob);
-                SetEntropyContexts(st, aAt, lAt, tab, tx, cul, toRight, toBottom, pbw, pbh, bc, br);
+                int dqDc = DcQ(tab, segQ, plane == 0 ? st[fm + Av1FrameMeta.DeltaQYDc]
+                    : (plane == 1 ? st[fm + Av1FrameMeta.DeltaQUDc] : st[fm + Av1FrameMeta.DeltaQVDc]), bitDepth);
+                int dqAc = AcQ(tab, segQ, plane == 0 ? 0
+                    : (plane == 1 ? st[fm + Av1FrameMeta.DeltaQUAc] : st[fm + Av1FrameMeta.DeltaQVAc]), bitDepth);
+                cul = ReadCoeffsTxbAfterSkip(ref r, d, ctx, cx, upd, tab, coef, coefAt, loc, tx, plane, txbCtx, txType, dqDc, dqAc, bitDepth, out eob);
             }
+            SetEntropyContexts(st, aAt, lAt, tab, tx, cul, toRight, toBottom, pbw, pbh, bc, br);
             if (eob > 0)
                 st[ts + Av1TileState.CoefCount] += T(tab, Av1Tables.TxSizeWide, tx) * T(tab, Av1Tables.TxSizeHigh, tx);
         }
@@ -476,10 +490,12 @@ internal static partial class Av1ParseKernels
                 for (int x = 0; x < wU; x++)
                 {
                     int rr = miRow + br + y, cc = miCol + bc + x;
-                    if (rr >= miRows || cc >= miCols) continue;
-                    int c = MiAt(st, fm, rr, cc);
-                    mi[c + Av1Mi.TxType] = txType;
-                    mi[c + Av1Mi.TxSkip] = eob == 0 ? 1 : 0;
+                    if (rr < miRows && cc < miCols)
+                    {
+                        int c = MiAt(st, fm, rr, cc);
+                        mi[c + Av1Mi.TxType] = txType;
+                        mi[c + Av1Mi.TxSkip] = eob == 0 ? 1 : 0;
+                    }
                 }
         }
         // the record the reconstruction replays
@@ -517,47 +533,24 @@ internal static partial class Av1ParseKernels
         return T(tab, Av1Tables.ExtTxSetLookup, (inter ? 1 : 0) * 2 + (sqr == 2 ? 1 : 0));
     }
 
-    /// <summary>
-    /// A luma transform block: all_zero, then (when coded) av1_read_tx_type and the coefficients with that type's scan.
-    /// Returns the transform type (DCT_DCT for an all-zero block or where none is coded).
-    /// </summary>
-    private static int ReadLumaTxTypeAndCoeffs(
+    /// <summary>av1_read_tx_type for a coded luma transform block (DCT_DCT where none is coded).</summary>
+    private static int ReadLumaTxType(
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
-        ArrayView<int> st, int fm, ArrayView<int> coef, int coefAt, ArrayView<int> loc, int tx, int txbCtx, bool lossless,
-        int reduced, int setType, int yMode, int filterIntra, int segQ, int frameSegQ, int bitDepth, out int eob, out int cul, bool inter)
+        int tx, int setType, int yMode, int filterIntra, int frameSegQ, bool inter)
     {
-        eob = 0;
-        cul = 0;
-        int txsCtx = (T(tab, Av1Tables.TxsizeSqrMap, tx) + T(tab, Av1Tables.TxsizeSqrUpMap, tx) + 1) >> 1;
-        // read_coeffs_txb's all_zero, then av1_read_tx_type, then the rest (libaom's order)
-        int skipCtx = txbCtx & 0xFF;
-        int allZeroAt = cx + Av1ContextLayout.TxbSkipCdf + (txsCtx * 13 + skipCtx) * 3;
-        int allZero = Av1SymbolGpu.ReadBool(ref r, d, ctx, allZeroAt, upd);
-        if (allZero != 0) return 0;
         int txType = 0;
-        int sqrUp = T(tab, Av1Tables.TxsizeSqrUpMap, tx);
-        if (frameSegQ != 0)   // av1_read_tx_type: xd->qindex[segment] (the frame's, not the delta-q one)
+        int numTypes = T(tab, Av1Tables.NumExtTxSet, setType);
+        if (frameSegQ != 0 && numTypes > 1)   // xd->qindex[segment] (the frame's, not the delta-q one)
         {
-            int numTypes = T(tab, Av1Tables.NumExtTxSet, setType);
-            if (numTypes > 1)
-            {
-                int eset = T(tab, Av1Tables.ExtTxSetIndex, (inter ? 1 : 0) * 6 + setType);
-                int sqr = T(tab, Av1Tables.TxsizeSqrMap, tx);
-                int sym;
-                if (inter)
-                    sym = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.InterExtTxCdf + (eset * 4 + sqr) * 17, numTypes, upd);
-                else
-                {
-                    int mode = (filterIntra & 1) != 0 ? T(tab, Av1Tables.FimodeToIntradir, filterIntra >> 1) : yMode;
-                    sym = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.IntraExtTxCdf + ((eset * 4 + sqr) * 13 + mode) * 17, numTypes, upd);
-                }
-                txType = T(tab, Av1Tables.ExtTxInv, setType * 16 + sym);
-            }
+            int eset = T(tab, Av1Tables.ExtTxSetIndex, (inter ? 1 : 0) * 6 + setType);
+            int sqr = T(tab, Av1Tables.TxsizeSqrMap, tx);
+            // one read site: the inter or the intra (by mode) table
+            int mode = (filterIntra & 1) != 0 ? T(tab, Av1Tables.FimodeToIntradir, filterIntra >> 1) : yMode;
+            int cdfAt = inter ? Av1ContextLayout.InterExtTxCdf + (eset * 4 + sqr) * 17
+                              : Av1ContextLayout.IntraExtTxCdf + ((eset * 4 + sqr) * 13 + mode) * 17;
+            int sym = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + cdfAt, numTypes, upd);
+            txType = T(tab, Av1Tables.ExtTxInv, setType * 16 + sym);
         }
-        if (lossless || sqrUp > 3) txType = 0;   // av1_get_tx_type
-        int dqDc = DcQ(tab, segQ, st[fm + Av1FrameMeta.DeltaQYDc], bitDepth);
-        int dqAc = AcQ(tab, segQ, 0, bitDepth);
-        cul = ReadCoeffsTxbAfterSkip(ref r, d, ctx, cx, upd, tab, coef, coefAt, loc, tx, 0, txbCtx, txType, dqDc, dqAc, bitDepth, out eob);
         return txType;
     }
 

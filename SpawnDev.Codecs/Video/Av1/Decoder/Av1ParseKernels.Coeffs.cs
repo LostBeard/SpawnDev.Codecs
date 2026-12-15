@@ -178,28 +178,6 @@ internal static partial class Av1ParseKernels
         return x - 1;
     }
 
-    /// <summary>
-    /// read_coeffs_txb: one transform block. <paramref name="cx"/> = the tile's context base. Returns cul_level (with the DC
-    /// sign bits); the eob in <paramref name="eobOut"/>, the transform type (read here for luma) in <paramref name="txTypeOut"/>.
-    /// </summary>
-    public static int ReadCoeffsTxb(
-        ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
-        ArrayView<int> coef, int coefAt, ArrayView<int> lv,
-        int tx, int plane, int txbCtx, int txType, int dqDc, int dqAc, int bitDepth, out int eobOut)
-    {
-        eobOut = 0;
-        int txsCtx = (T(tab, Av1Tables.TxsizeSqrMap, tx) + T(tab, Av1Tables.TxsizeSqrUpMap, tx) + 1) >> 1;
-        int planeType = plane > 0 ? 1 : 0;
-        int adj = AdjustedTxSize(tx);
-        int bhl = T(tab, Av1Tables.TxSizeHighLog2, adj);
-        int width = T(tab, Av1Tables.TxSizeWide, adj);
-        int height = T(tab, Av1Tables.TxSizeHigh, adj);
-        int skipCtx = txbCtx & 0xFF;
-        int allZero = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.TxbSkipCdf + (txsCtx * 13 + skipCtx) * 3, upd);
-        if (allZero != 0) return 0;
-        return ReadCoeffsTxbAfterSkip(ref r, d, ctx, cx, upd, tab, coef, coefAt, lv, tx, plane, txbCtx, txType, dqDc, dqAc, bitDepth, out eobOut);
-    }
-
     /// <summary>read_coeffs_txb after a coded (not all-zero) all_zero flag: eob, levels, signs, dequantization.</summary>
     public static int ReadCoeffsTxbAfterSkip(
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
@@ -225,13 +203,13 @@ internal static partial class Av1ParseKernels
         int eobMultiCtx = txClass == TxClass2d ? 0 : 1;
         int eobPt;
         int pt = planeType * 2 + eobMultiCtx;
-        if (eobMultiSize == 0) eobPt = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.EobFlagCdf16 + pt * 6, 5, upd) + 1;
-        else if (eobMultiSize == 1) eobPt = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.EobFlagCdf32 + pt * 7, 6, upd) + 1;
-        else if (eobMultiSize == 2) eobPt = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.EobFlagCdf64 + pt * 8, 7, upd) + 1;
-        else if (eobMultiSize == 3) eobPt = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.EobFlagCdf128 + pt * 9, 8, upd) + 1;
-        else if (eobMultiSize == 4) eobPt = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.EobFlagCdf256 + pt * 10, 9, upd) + 1;
-        else if (eobMultiSize == 5) eobPt = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.EobFlagCdf512 + pt * 11, 10, upd) + 1;
-        else eobPt = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.EobFlagCdf1024 + pt * 12, 11, upd) + 1;
+        // eob_flag_cdf16 .. 1024: 5 .. 11 symbols, one read site (shader compilers inline every call)
+        int eobBase = eobMultiSize == 0 ? Av1ContextLayout.EobFlagCdf16 : eobMultiSize == 1 ? Av1ContextLayout.EobFlagCdf32
+            : eobMultiSize == 2 ? Av1ContextLayout.EobFlagCdf64 : eobMultiSize == 3 ? Av1ContextLayout.EobFlagCdf128
+            : eobMultiSize == 4 ? Av1ContextLayout.EobFlagCdf256 : eobMultiSize == 5 ? Av1ContextLayout.EobFlagCdf512
+            : Av1ContextLayout.EobFlagCdf1024;
+        int eobSyms = eobMultiSize + 5;
+        eobPt = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + eobBase + pt * (eobSyms + 1), eobSyms, upd) + 1;
 
         int eobOffsetBits = T(tab, Av1Tables.EobOffsetBits, eobPt);
         int eobExtra = 0;
@@ -250,42 +228,30 @@ internal static partial class Av1ParseKernels
         int levelsLen = (height + TxPadHor) * (width + TxPadVer) + TxPadEnd;
         for (int i = 0; i < levelsLen; i++) lv[i] = 0;
 
-        // the last non-zero coefficient (scan index eob - 1)
-        {
-            int c = eob - 1;
-            int pos = tab[scanAt + c];
-            int coeffCtx = c == 0 ? 0 : (c <= (width << bhl) / 8 ? 1 : (c <= (width << bhl) / 4 ? 2 : 3));
-            int level = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.CoeffBaseEobCdf + ((txsCtx * 2 + planeType) * 4 + coeffCtx) * 4, 3, upd) + 1;
-            if (level > NumBaseLevels)
-            {
-                int brCtx = BrCtxEob(pos, bhl, txClass);
-                int brAt = cx + Av1ContextLayout.CoeffBrCdf + (((txsCtx < 3 ? txsCtx : 3) * 2 + planeType) * 21 + brCtx) * 5;
-                for (int idx = 0; idx < CoeffBaseRange; idx += BrCdfSize - 1)
-                {
-                    int k = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, brAt, BrCdfSize, upd);
-                    level += k;
-                    if (k < BrCdfSize - 1) break;
-                }
-            }
-            lv[PaddedIdx(pos, bhl)] = level;
-        }
-        if (eob > 1)
+        // the levels, last coefficient (scan index eob - 1: coeff_base_eob) first, through one base read site and one br
+        // loop (shader compilers inline every call; no 'break': the WGSL structurizer duplicates loop bodies at early exits)
         {
             int baseAt = cx + Av1ContextLayout.CoeffBaseCdf + (txsCtx * 2 + planeType) * 42 * 5;
             int brBase = cx + Av1ContextLayout.CoeffBrCdf + ((txsCtx < 3 ? txsCtx : 3) * 2 + planeType) * 21 * 5;
-            for (int c = eob - 2; c >= 0; --c)
+            int eobAt = cx + Av1ContextLayout.CoeffBaseEobCdf + (txsCtx * 2 + planeType) * 4 * 4;
+            for (int c = eob - 1; c >= 0; --c)
             {
+                bool last = c == eob - 1;
                 int pos = tab[scanAt + c];
-                int coeffCtx = LowerLevelsCtx(lv, pos, bhl, tx, txClass, tab);
-                int level = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, baseAt + coeffCtx * 5, 4, upd);
+                int coeffCtx = last
+                    ? (c == 0 ? 0 : (c <= (width << bhl) / 8 ? 1 : (c <= (width << bhl) / 4 ? 2 : 3)))
+                    : LowerLevelsCtx(lv, pos, bhl, tx, txClass, tab);
+                int level = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, last ? eobAt + coeffCtx * 4 : baseAt + coeffCtx * 5, last ? 3 : 4, upd)
+                    + (last ? 1 : 0);
                 if (level > NumBaseLevels)
                 {
-                    int brAt = brBase + BrCtx(lv, pos, bhl, txClass) * 5;
-                    for (int idx = 0; idx < CoeffBaseRange; idx += BrCdfSize - 1)
+                    int brAt = brBase + (last ? BrCtxEob(pos, bhl, txClass) : BrCtx(lv, pos, bhl, txClass)) * 5;
+                    bool more = true;
+                    for (int idx = 0; idx < CoeffBaseRange && more; idx += BrCdfSize - 1)
                     {
                         int k = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, brAt, BrCdfSize, upd);
                         level += k;
-                        if (k < BrCdfSize - 1) break;
+                        more = k == BrCdfSize - 1;
                     }
                 }
                 lv[PaddedIdx(pos, bhl)] = level;
@@ -301,21 +267,23 @@ internal static partial class Av1ParseKernels
         {
             int pos = tab[scanAt + c];
             int level = lv[PaddedIdx(pos, bhl)];
-            if (level == 0) continue;
-            int sign;
-            if (c == 0) sign = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.DcSignCdf + (planeType * 3 + dcSignCtx) * 3, upd);
-            else sign = Av1RangeDecoderGpu.DecodeBoolQ15(ref r, d, 16384u);
-            if (level >= MaxBaseBrRange) level += ReadGolomb(ref r, d);
-            if (c == 0) dcVal = sign != 0 ? -level : level;
-            level &= 0xFFFFF;
-            culLevel += level;
-            int dqv = pos == 0 ? dqDc : dqAc;   // get_dqv without a quantizer matrix (pos: libaom passes scan[c])
-            long prod = (long)level * dqv;
-            int dq = (int)(prod & 0xFFFFFF);
-            dq >>= shift;
-            if (sign != 0) dq = -dq;
-            int col = pos >> bhl;
-            coef[coefAt + col * realH + (pos - (col << bhl))] = dq < minValue ? minValue : (dq > maxValue ? maxValue : dq);
+            if (level != 0)   // no 'continue': the WGSL structurizer duplicates the loop body at early exits
+            {
+                int sign;
+                if (c == 0) sign = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.DcSignCdf + (planeType * 3 + dcSignCtx) * 3, upd);
+                else sign = Av1RangeDecoderGpu.DecodeBoolQ15(ref r, d, 16384u);
+                if (level >= MaxBaseBrRange) level += ReadGolomb(ref r, d);
+                if (c == 0) dcVal = sign != 0 ? -level : level;
+                level &= 0xFFFFF;
+                culLevel += level;
+                int dqv = pos == 0 ? dqDc : dqAc;   // get_dqv without a quantizer matrix (pos: libaom passes scan[c])
+                long prod = (long)level * dqv;
+                int dq = (int)(prod & 0xFFFFFF);
+                dq >>= shift;
+                if (sign != 0) dq = -dq;
+                int col = pos >> bhl;
+                coef[coefAt + col * realH + (pos - (col << bhl))] = dq < minValue ? minValue : (dq > maxValue ? maxValue : dq);
+            }
         }
         culLevel = culLevel < CoeffContextMask ? culLevel : CoeffContextMask;
         if (dcVal < 0) culLevel |= 1 << CoeffContextBits;

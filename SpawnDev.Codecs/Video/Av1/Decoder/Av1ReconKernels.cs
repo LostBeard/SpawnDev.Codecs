@@ -25,17 +25,17 @@ internal static class Av1ReconKernels
         int sAt = thread * Av1Itx.ScratchInts;
         for (int k = thread; k < count; k += ItxThreads)
         {
+            // an if / else chain, no 'continue' (the WGSL structurizer duplicates the loop body at each early exit)
             int st = txr[k * Av1TxRec.Stride + Av1TxRec.SizeType];
-            if ((st & Av1TxRec.Valid) == 0 || (st & Av1TxRec.NonZero) == 0) continue;
             int at = txr[k * Av1TxRec.Stride + Av1TxRec.Eob];
             int tx = st & 31, type = (st >> 8) & 15;
-            if ((st & Av1TxRec.Lossless) != 0)
+            if ((st & Av1TxRec.Valid) == 0 || (st & Av1TxRec.NonZero) == 0) { }
+            else if ((st & Av1TxRec.Lossless) != 0) Av1Itx.Iwht4x4(coef, at);
+            else
             {
-                Av1Itx.Iwht4x4(coef, at);
-                continue;
+                int w = tab[Av1Tables.TxSizeWide + tx], h = tab[Av1Tables.TxSizeHigh + tx];
+                Av1Itx.Inverse2d(coef, at, tx, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], bd, scratch, sAt);
             }
-            int w = tab[Av1Tables.TxSizeWide + tx], h = tab[Av1Tables.TxSizeHigh + tx];
-            Av1Itx.Inverse2d(coef, at, tx, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], bd, scratch, sAt);
         }
     }
 
@@ -251,39 +251,66 @@ internal static class Av1ReconKernels
                 fim = -1;
                 pal = mi[here + Av1Mi.PaletteSize] >> 8;
             }
-            if ((sizeType & Av1TxRec.BlockPred) != 0 && mi[here + Av1Mi.IntraBc] != 0)
-            {
+            // the block's prediction: intrabc, inter-intra (the intra part over InterPredKernel's inter prediction), none
+            // (inter / intrabc blocks were predicted already: the residual only), palette, or intra. Inter-intra and intra
+            // share ONE Av1IntraPred.Predict call site (shader compilers inline every call; an if / else chain, no
+            // 'continue': the WGSL structurizer duplicated the loop body for each early exit)
+            bool intrabcRec = (sizeType & Av1TxRec.BlockPred) != 0 && mi[here + Av1Mi.IntraBc] != 0;
+            bool interIntra = !intrabcRec && (sizeType & Av1TxRec.BlockPred) != 0;
+            bool predicted = !intrabcRec && !interIntra && (mi[here + Av1Mi.RefFrame] > 0 || mi[here + Av1Mi.IntraBc] != 0);
+            bool palette = !intrabcRec && !interIntra && !predicted && pal != 0;
+            bool intra = !intrabcRec && !interIntra && !predicted && !palette;
+            // inter-intra (av1_build_interintra_predictor): interintra_to_intra_mode at the block's largest transform size
+            int ii = mi[here + Av1Mi.InterIntra];
+            int iiMode = ii & 15;
+            int pbs = plane == 0 ? bsize : tab[Av1Tables.SsSizeLookup + bsize * 4 + ssx * 2 + ssy];
+            int pw = tab[Av1Tables.BlockSizeWide + pbs], ph = tab[Av1Tables.BlockSizeHigh + pbs];
+            int saveAt = sAt + Av1IntraPred.ScratchInts;
+            if (intrabcRec)
                 IntrabcPredict(fb, st, mi, tab, here, plane, ssx, ssy, dst, stride, bMiRow, bMiCol, bsize, miRows, miCols, bd);
-                continue;
-            }
-            if ((sizeType & Av1TxRec.BlockPred) != 0)
+            else if (interIntra)
             {
-                // inter-intra (av1_build_interintra_predictor): the plane's intra prediction (interintra_to_intra_mode,
-                // the block's largest transform size) blended over InterPredKernel's inter prediction
-                int ii = mi[here + Av1Mi.InterIntra];
-                int iiMode = ii & 15;
-                int imode = iiMode == 3 ? 9 : iiMode;   // II_DC, II_V, II_H, II_SMOOTH -> DC, V, H, SMOOTH
-                int pbs = plane == 0 ? bsize : tab[Av1Tables.SsSizeLookup + bsize * 4 + ssx * 2 + ssy];
-                int pw = tab[Av1Tables.BlockSizeWide + pbs], ph = tab[Av1Tables.BlockSizeHigh + pbs];
-                int ptx = tab[Av1Tables.MaxTxsizeRectLookup + pbs];
-                int saveAt = sAt + Av1IntraPred.ScratchInts;
                 for (int r = 0; r < ph; r++)
                     for (int c = 0; c < pw; c++) scratch[saveAt + r * pw + c] = fb[dst + r * stride + c];
-                int edgeTypeI = 0;
+            }
+            else if (palette)
+            {
+                // palette: dst = palette[color map]
+                int mapStride = miCols * 4;
+                int mapAt = st[Av1FrameMeta.ColorMapAt] + (plane != 0 ? mapStride * miRows * 4 : 0)
+                    + ((bMiRow * 4) >> ssy) * mapStride + ((bMiCol * 4) >> ssx);
+                int colors = Av1ParseKernels.PaletteAt(st, 0, bMiRow, bMiCol) + plane * 8;
+                int x0 = colOff * 4, y0 = rowOff * 4;
+                for (int r = 0; r < txh; r++)
+                    for (int c = 0; c < txw; c++)
+                        fb[dst + r * stride + c] = st[colors + st[mapAt + (r + y0) * mapStride + c + x0]];
+            }
+            if (interIntra || intra)
+            {
+                // get_intra_edge_filter_type: a smooth neighbour (above / left, chroma: of the chroma reference)
+                int edgeType = 0;
                 if (plane == 0)
                 {
-                    if (upAv && IsSmooth(mi[MiAt(st, bMiRow - 1, bMiCol) + Av1Mi.YMode])) edgeTypeI = 1;
-                    if (leftAv && IsSmooth(mi[MiAt(st, bMiRow, bMiCol - 1) + Av1Mi.YMode])) edgeTypeI = 1;
+                    if (upAv && IsSmooth(mi[MiAt(st, bMiRow - 1, bMiCol) + Av1Mi.YMode])) edgeType = 1;
+                    if (leftAv && IsSmooth(mi[MiAt(st, bMiRow, bMiCol - 1) + Av1Mi.YMode])) edgeType = 1;
                 }
                 else
                 {
                     int baseRow = bMiRow - (bMiRow & ssyC), baseCol = bMiCol - (bMiCol & ssxC);
-                    if (chromaUp && IsSmooth(mi[MiAt(st, baseRow - 1, baseCol + ssxC) + Av1Mi.UvMode])) edgeTypeI = 1;
-                    if (chromaLeft && IsSmooth(mi[MiAt(st, baseRow + ssyC, baseCol - 1) + Av1Mi.UvMode])) edgeTypeI = 1;
+                    if (chromaUp && IsSmooth(mi[MiAt(st, baseRow - 1, baseCol + ssxC) + Av1Mi.UvMode])) edgeType = 1;
+                    if (chromaLeft && IsSmooth(mi[MiAt(st, baseRow + ssyC, baseCol - 1) + Av1Mi.UvMode])) edgeType = 1;
                 }
-                Av1IntraPred.Predict(fb, dst, stride, tab, scratch, sAt, ptx, imode, 0, -1, plane, ssx, ssy, bd,
-                    wpx, hpx, 0, 0, mbRight, mbBottom, ssy != 0 ? chromaUp : upAv, ssx != 0 ? chromaLeft : leftAv, bMiRow, bMiCol, bsize,
-                    mi[here + Av1Mi.Partition], sbSize, colEnd, rowEnd, edgeFilter, edgeTypeI);
+                bool haveTopBlk = ssy != 0 ? chromaUp : upAv;
+                bool haveLeftBlk = ssx != 0 ? chromaLeft : leftAv;
+                int pTx = interIntra ? tab[Av1Tables.MaxTxsizeRectLookup + pbs] : tx;
+                int pMode = interIntra ? (iiMode == 3 ? 9 : iiMode) : mode;   // II_DC, II_V, II_H, II_SMOOTH -> DC, V, H, SMOOTH
+                Av1IntraPred.Predict(fb, dst, stride, tab, scratch, sAt, pTx, pMode, interIntra ? 0 : angleDelta,
+                    interIntra ? -1 : fim, plane, ssx, ssy, bd, wpx, hpx, interIntra ? 0 : colOff, interIntra ? 0 : rowOff,
+                    mbRight, mbBottom, haveTopBlk, haveLeftBlk, bMiRow, bMiCol, bsize,
+                    mi[here + Av1Mi.Partition], sbSize, colEnd, rowEnd, edgeFilter, edgeType);
+            }
+            if (interIntra)
+            {
                 bool useWedge = ((ii >> 4) & 1) != 0;
                 int mAt, mStride;
                 bool subw = false, subh = false;
@@ -313,44 +340,9 @@ internal static class Av1ReconKernels
                         // aom_blend_a64_mask(dst, intra, inter): ROUND_POWER_OF_TWO(m * intra + (64 - m) * inter, 6)
                         fb[dst + r * stride + c] = (m * fb[dst + r * stride + c] + (64 - m) * scratch[saveAt + r * pw + c] + 32) >> 6;
                     }
-                continue;
             }
-            if (mi[here + Av1Mi.RefFrame] > 0 || mi[here + Av1Mi.IntraBc] != 0)
+            if (intra)
             {
-                // an inter block (InterPredKernel predicted it) or an intrabc block (its record predicted it): the residual only
-            }
-            else if (pal != 0)
-            {
-                // palette: dst = palette[color map]
-                int mapStride = miCols * 4;
-                int mapAt = st[Av1FrameMeta.ColorMapAt] + (plane != 0 ? mapStride * miRows * 4 : 0)
-                    + ((bMiRow * 4) >> ssy) * mapStride + ((bMiCol * 4) >> ssx);
-                int colors = Av1ParseKernels.PaletteAt(st, 0, bMiRow, bMiCol) + plane * 8;
-                int x0 = colOff * 4, y0 = rowOff * 4;
-                for (int r = 0; r < txh; r++)
-                    for (int c = 0; c < txw; c++)
-                        fb[dst + r * stride + c] = st[colors + st[mapAt + (r + y0) * mapStride + c + x0]];
-            }
-            else
-            {
-                // get_intra_edge_filter_type: a smooth neighbour (above / left, chroma: of the chroma reference)
-                int edgeType = 0;
-                if (plane == 0)
-                {
-                    if (upAv && IsSmooth(mi[MiAt(st, bMiRow - 1, bMiCol) + Av1Mi.YMode])) edgeType = 1;
-                    if (leftAv && IsSmooth(mi[MiAt(st, bMiRow, bMiCol - 1) + Av1Mi.YMode])) edgeType = 1;
-                }
-                else
-                {
-                    int baseRow = bMiRow - (bMiRow & ssyC), baseCol = bMiCol - (bMiCol & ssxC);
-                    if (chromaUp && IsSmooth(mi[MiAt(st, baseRow - 1, baseCol + ssxC) + Av1Mi.UvMode])) edgeType = 1;
-                    if (chromaLeft && IsSmooth(mi[MiAt(st, baseRow + ssyC, baseCol - 1) + Av1Mi.UvMode])) edgeType = 1;
-                }
-                bool haveTopBlk = ssy != 0 ? chromaUp : upAv;
-                bool haveLeftBlk = ssx != 0 ? chromaLeft : leftAv;
-                Av1IntraPred.Predict(fb, dst, stride, tab, scratch, sAt, tx, mode, angleDelta, fim, plane, ssx, ssy, bd,
-                    wpx, hpx, colOff, rowOff, mbRight, mbBottom, haveTopBlk, haveLeftBlk, bMiRow, bMiCol, bsize,
-                    mi[here + Av1Mi.Partition], sbSize, colEnd, rowEnd, edgeFilter, edgeType);
                 if (plane != 0 && uvMode == 13)
                 {
                     // CfL over the DC prediction: the luma the decoder stored (cfl_store_tx) is the reconstructed luma of
