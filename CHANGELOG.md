@@ -9,7 +9,10 @@
   average / distance / wedge / difference-weighted, OBMC, local and global warped motion, inter-intra), intra block copy,
   the inverse transforms, the loop filter, CDEF, loop restoration, superres and film grain; 8 and 10-bit, 4:2:0 / 4:2:2 /
   4:4:4 / monochrome. Every picture of libaom's 242 AV1 conformance vectors (611 pictures) and of SVT-AV1 MP4 files as
-  ComfyUI's SaveVideo writes them (CRF 24 and lossless) equals libaom v3.15.3's output, on CUDA, OpenCL and Velocity.
+  ComfyUI's SaveVideo writes them (CRF 24 and lossless) equals libaom v3.15.3's output, on CUDA, OpenCL, Velocity and
+  WebGPU. The kernels are written for small shaders (one call site per heavy routine, loops with one exit): the first
+  WebGPU decode builds its pipelines in about a minute in Chrome (RTX 4070; the parse kernel is most of it), later
+  decodes reuse them.
   `DecodeFileAsync` (IVF, WebM / Matroska, MP4 plain or fragmented), `DecodePacketAsync` (managed / `ArrayView1D` /
   `TypedArray`), `Av1Packets` (demux). Supersedes `Av1KeyframeDecoderGpu`.
 
