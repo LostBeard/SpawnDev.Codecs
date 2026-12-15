@@ -721,7 +721,16 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         if (_lrType[0] == 0 && _lrType[1] == 0 && _lrType[2] == 0) return;
         var src = Ensure(_acc, ref _lrSrc, _fbInts);
         src.View.SubView(0, _fbInts).CopyFrom(_fb!.View.SubView(0, _fbInts));
-        var deb = _cdefRan ? (_superresRan ? _debUp!.View : _fbSrc!.View) : src.View;
+        // without CDEF the boundary lines are the frame itself: a second copy (CDEF's unused source buffer), as WebGPU binds
+        // no buffer to two read_write slots of one kernel
+        ArrayView<int> deb;
+        if (_cdefRan) deb = _superresRan ? _debUp!.View : _fbSrc!.View;
+        else
+        {
+            var debCopy = Ensure(_acc, ref _fbSrc, _fbInts);
+            debCopy.View.SubView(0, _fbInts).CopyFrom(_fb!.View.SubView(0, _fbInts));
+            deb = debCopy.View;
+        }
         for (int p = 0; p < _numPlanes; p++)
         {
             if (_lrType[p] == 0) continue;
