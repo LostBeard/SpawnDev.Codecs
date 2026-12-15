@@ -526,7 +526,7 @@ public abstract partial class CodecsTestBase
                             if (sh.BitDepth > 8) bytes.Add((byte)(v >> 8));
                         }
                 }
-                return Convert.ToHexString(System.Security.Cryptography.MD5.HashData(bytes.ToArray())).ToLowerInvariant();
+                return Md5Hex(bytes.ToArray());
             }
             async Task<string> FrameHash(int planes)
             {
@@ -701,7 +701,7 @@ public abstract partial class CodecsTestBase
                                 if (sh.BitDepth > 8) bytes.Add((byte)(val >> 8));
                             }
                     }
-                    return Convert.ToHexString(System.Security.Cryptography.MD5.HashData(bytes.ToArray())).ToLowerInvariant();
+                    return Md5Hex(bytes.ToArray());
                 }
                 var parser = new Av1ObuParser();
                 int n = 0, outIdx = 0;
@@ -825,7 +825,7 @@ public abstract partial class CodecsTestBase
                     {
                         if (i >= v.Frames.Length) { failures.Add($"{v.Name}: more pictures than the MD5 list ({v.Frames.Length})"); break; }
                         var (md5, w, h) = v.Frames[i];
-                        string got = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(pic.Planes)).ToLowerInvariant();
+                        string got = Md5Hex(pic.Planes);
                         if (pic.Format.Width != w || pic.Format.Height != h) failures.Add($"{v.Name} picture {i + 1}: {pic.Format.Width}x{pic.Format.Height}, want {w}x{h}");
                         else if (got != md5) failures.Add($"{v.Name} picture {i + 1}: MD5 differs");
                         i++;
@@ -865,7 +865,7 @@ public abstract partial class CodecsTestBase
                 int i = 0;
                 await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(Av1VectorPrefix + "svt." + clip + ".mp4")))
                 {
-                    string got = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(pic.Planes)).ToLowerInvariant();
+                    string got = Md5Hex(pic.Planes);
                     if (i >= want.Length || got != want[i]) failures.Add($"{clip} picture {i + 1}: MD5 differs");
                     i++;
                     pictures++;

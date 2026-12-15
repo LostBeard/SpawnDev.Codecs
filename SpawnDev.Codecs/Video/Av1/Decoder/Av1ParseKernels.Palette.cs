@@ -21,10 +21,10 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>
-    /// av1_get_palette_cache into <paramref name="cache"/> (local, 16). <paramref name="aboveMi"/> / <paramref name="leftMi"/>:
+    /// av1_get_palette_cache into loc[<paramref name="cacheAt"/> ..] (local, 16). <paramref name="aboveMi"/> / <paramref name="leftMi"/>:
     /// the neighbouring cells' mode-info offsets or -1; the above one is not used across a 64x64 row boundary.
     /// </summary>
-    private static int PaletteCache(ArrayView<int> st, int fm, ArrayView<int> mi, int aboveMi, int leftMi, int miRow, int plane, ArrayView<int> cache)
+    private static int PaletteCache(ArrayView<int> st, int fm, ArrayView<int> mi, int aboveMi, int leftMi, int miRow, int plane, ArrayView<int> loc, int cacheAt)
     {
         if ((miRow & 15) == 0) aboveMi = -1;   // row % (1 << MIN_SB_SIZE_LOG2) in 4x4 units of a 64x64
         int sizeShift = plane != 0 ? 8 : 0;
@@ -40,18 +40,18 @@ internal static partial class Av1ParseKernels
             int va = st[aboveAt], vl = st[leftAt];
             if (vl < va)
             {
-                if (n == 0 || cache[n - 1] != vl) cache[n++] = vl;
+                if (n == 0 || loc[cacheAt + n - 1] != vl) loc[cacheAt + n++] = vl;
                 ++leftAt; --leftN;
             }
             else
             {
-                if (n == 0 || cache[n - 1] != va) cache[n++] = va;
+                if (n == 0 || loc[cacheAt + n - 1] != va) loc[cacheAt + n++] = va;
                 ++aboveAt; --aboveN;
                 if (vl == va) { ++leftAt; --leftN; }
             }
         }
-        while (aboveN-- > 0) { int v = st[aboveAt++]; if (n == 0 || cache[n - 1] != v) cache[n++] = v; }
-        while (leftN-- > 0) { int v = st[leftAt++]; if (n == 0 || cache[n - 1] != v) cache[n++] = v; }
+        while (aboveN-- > 0) { int v = st[aboveAt++]; if (n == 0 || loc[cacheAt + n - 1] != v) loc[cacheAt + n++] = v; }
+        while (leftN-- > 0) { int v = st[leftAt++]; if (n == 0 || loc[cacheAt + n - 1] != v) loc[cacheAt + n++] = v; }
         return n;
     }
 
@@ -65,11 +65,11 @@ internal static partial class Av1ParseKernels
 
     /// <summary>read_palette_colors_y / _uv (plane 0 / 1): colors into the pool at <paramref name="at"/> (+8 U, +16 V).</summary>
     private static void ReadPaletteColors(ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> st, int at, int plane, int n,
-        int bitDepth, ArrayView<int> cache, int nCache, ArrayView<int> cached)
+        int bitDepth, ArrayView<int> loc, int cacheAt, int nCache, int cachedAt)
     {
         int idx = 0;
         for (int i = 0; i < nCache && idx < n; ++i)
-            if (Av1RangeDecoderGpu.DecodeBoolQ15(ref r, d, 16384u) != 0) cached[idx++] = cache[i];
+            if (Av1RangeDecoderGpu.DecodeBoolQ15(ref r, d, 16384u) != 0) loc[cachedAt + idx++] = loc[cacheAt + i];
         int c = at + (plane != 0 ? 8 : 0);
         if (idx < n)
         {
@@ -94,21 +94,21 @@ internal static partial class Av1ParseKernels
                 }
             }
             // merge_colors: the sorted cached colors with the sorted transmitted ones (st[c + nCached ..]); the transmitted
-            // ones are moved to a scratch first (cached[8 ..]) so the merge can write in place.
+            // ones are moved to a scratch first (loc[cachedAt + 8 ..]) so the merge can write in place.
             if (nCached > 0)
             {
-                for (int i = nCached; i < n; i++) cached[8 + i] = st[c + i];
+                for (int i = nCached; i < n; i++) loc[cachedAt + 8 + i] = st[c + i];
                 int ci = 0, ti = nCached;
                 for (int i = 0; i < n; ++i)
                 {
-                    if (ci < nCached && (ti >= n || cached[ci] <= cached[8 + ti])) st[c + i] = cached[ci++];
-                    else st[c + i] = cached[8 + ti++];
+                    if (ci < nCached && (ti >= n || loc[cachedAt + ci] <= loc[cachedAt + 8 + ti])) st[c + i] = loc[cachedAt + ci++];
+                    else st[c + i] = loc[cachedAt + 8 + ti++];
                 }
             }
         }
         else
         {
-            for (int i = 0; i < n; i++) st[c + i] = cached[i];
+            for (int i = 0; i < n; i++) st[c + i] = loc[cachedAt + i];
         }
         if (plane != 0)
         {
@@ -143,7 +143,7 @@ internal static partial class Av1ParseKernels
     public static int ReadPaletteModeInfo(
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
         ArrayView<int> st, int fm, ArrayView<int> mi, int aboveMi, int leftMi, int miRow, int miCol, int bsize,
-        int yMode, int uvMode, bool chromaRef, ArrayView<int> cache, ArrayView<int> cached)
+        int yMode, int uvMode, bool chromaRef, ArrayView<int> loc, int cacheAt, int cachedAt)
     {
         int numPlanes = st[fm + Av1FrameMeta.NumPlanes];
         int bitDepth = st[fm + Av1FrameMeta.BitDepth];
@@ -157,8 +157,8 @@ internal static partial class Av1ParseKernels
             if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.PaletteYModeCdf + (bsizeCtx * 3 + modeCtx) * 3, upd) != 0)
             {
                 ySize = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.PaletteYSizeCdf + bsizeCtx * 8, 7, upd) + 2;
-                int nCache = PaletteCache(st, fm, mi, aboveMi, leftMi, miRow, 0, cache);
-                ReadPaletteColors(ref r, d, st, at, 0, ySize, bitDepth, cache, nCache, cached);
+                int nCache = PaletteCache(st, fm, mi, aboveMi, leftMi, miRow, 0, loc, cacheAt);
+                ReadPaletteColors(ref r, d, st, at, 0, ySize, bitDepth, loc, cacheAt, nCache, cachedAt);
             }
         }
         if (numPlanes > 1 && uvMode == 0 && chromaRef)
@@ -167,8 +167,8 @@ internal static partial class Av1ParseKernels
             if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.PaletteUvModeCdf + uvCtx * 3, upd) != 0)
             {
                 uvSize = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.PaletteUvSizeCdf + bsizeCtx * 8, 7, upd) + 2;
-                int nCache = PaletteCache(st, fm, mi, aboveMi, leftMi, miRow, 1, cache);
-                ReadPaletteColors(ref r, d, st, at, 1, uvSize, bitDepth, cache, nCache, cached);
+                int nCache = PaletteCache(st, fm, mi, aboveMi, leftMi, miRow, 1, loc, cacheAt);
+                ReadPaletteColors(ref r, d, st, at, 1, uvSize, bitDepth, loc, cacheAt, nCache, cachedAt);
             }
         }
         return ySize | (uvSize << 8);

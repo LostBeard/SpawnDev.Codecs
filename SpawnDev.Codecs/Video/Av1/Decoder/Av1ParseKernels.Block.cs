@@ -177,7 +177,7 @@ internal static partial class Av1ParseKernels
         if (!interTx && st[fm + Av1FrameMeta.AllowScreenContentTools] != 0 && bsize >= Block8x8
             && T(tab, Av1Tables.BlockSizeWide, bsize) <= 64 && T(tab, Av1Tables.BlockSizeHigh, bsize) <= 64)
             pal = ReadPaletteModeInfo(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, miRow, miCol, bsize, yMode, uvMode, chromaRef,
-                loc.SubView(LCache, 16), loc.SubView(LCached, 16));
+                loc, LCache, LCached);   // one view and offsets: WGSL rejects aliased pointer arguments
 
         // filter intra (av1_filter_intra_allowed)
         int filterIntra = 0;

@@ -263,6 +263,13 @@ internal static class Av1InterPred
         return pred;
     }
 
+    /// <summary>A mask sample: the wedge table or the DIFFWTD mask buffer.</summary>
+    private static int MaskAt(bool wedge, ArrayView<int> tab, ArrayView<int> mask, int i)
+    {
+        if (wedge) return tab[i];
+        return mask[i];
+    }
+
     /// <summary>max_neighbor_obmc[log2 of the block's 4x4 width / height].</summary>
     private static int MaxNeighborObmc(int log2) => log2 == 0 ? 0 : (log2 == 1 ? 1 : (log2 == 2 ? 2 : (log2 == 3 ? 3 : 4)));
 
@@ -480,12 +487,13 @@ internal static class Av1InterPred
                     ? Av1Tables.WedgeMaskBuf + tab[Av1Tables.WedgeMaskOffset + (bs * 2 + ((ct >> 8) & 1)) * 16 + ((ct >> 4) & 15)]
                     : st[Av1FrameMeta.PlaneAt] + (bRow * 4) * st[Av1FrameMeta.PlaneStride] + bCol * 4;
                 int mStride = wedge ? bwPx : st[Av1FrameMeta.PlaneStride];
-                ArrayView<int> src = wedge ? tab : mask;
-                int a = src[mAt + my * mStride + mx];
+                // each buffer read behind its own branch (WebGPU binds no view chosen at run time)
+                int a = MaskAt(wedge, tab, mask, mAt + my * mStride + mx);
                 if (ssx != 0 && ssy != 0)
-                    m = Round(a + src[mAt + (my + 1) * mStride + mx] + src[mAt + my * mStride + mx + 1] + src[mAt + (my + 1) * mStride + mx + 1], 2);
-                else if (ssx != 0) m = Round(a + src[mAt + my * mStride + mx + 1], 1);
-                else if (ssy != 0) m = Round(a + src[mAt + (my + 1) * mStride + mx], 1);
+                    m = Round(a + MaskAt(wedge, tab, mask, mAt + (my + 1) * mStride + mx) + MaskAt(wedge, tab, mask, mAt + my * mStride + mx + 1)
+                        + MaskAt(wedge, tab, mask, mAt + (my + 1) * mStride + mx + 1), 2);
+                else if (ssx != 0) m = Round(a + MaskAt(wedge, tab, mask, mAt + my * mStride + mx + 1), 1);
+                else if (ssy != 0) m = Round(a + MaskAt(wedge, tab, mask, mAt + (my + 1) * mStride + mx), 1);
                 else m = a;
             }
             int res = ((m * p0 + (64 - m) * p1) >> 6) - roundOffset;
