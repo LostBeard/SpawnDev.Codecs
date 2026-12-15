@@ -19,6 +19,7 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
     public async Task OggOpusEncoder_Speech24k_FirstUseAndWarmTimes()
     {
+        RequireBenchmarks();   // a measurement, not a check: CODECS_BENCH=1 runs it
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try
@@ -57,6 +58,7 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
     public async Task WebPLossyEncoderGpu_Methods046_FirstUseAndWarmTimes()
     {
+        RequireBenchmarks();   // a measurement, not a check: CODECS_BENCH=1 runs it
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try
@@ -131,6 +133,7 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
     public async Task PngEncoderGpu_768_FirstUseAndWarmTimes()
     {
+        RequireBenchmarks();   // a measurement, not a check: CODECS_BENCH=1 runs it
         // Lore (SpawnGen Save Image, Chrome WebGPU, RTX 2060): two 768 x 768 pictures took 15.6 s first use and 8.1 s warm
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -189,6 +192,7 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
     public async Task WebPLossyEncoderGpu_WarmFrame_LaunchCost()
     {
+        RequireBenchmarks();   // a measurement, not a check: CODECS_BENCH=1 runs it
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try

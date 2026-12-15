@@ -80,6 +80,7 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 300000, Category = "NotOnWebGL")]
     public async Task Probe_LevelCostLoopShapes()
     {
+        RequireBenchmarks();   // a measurement, not a check: CODECS_BENCH=1 runs it
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         try
         {

@@ -18,6 +18,16 @@ namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 public abstract partial class CodecsTestBase : IDisposable
 {
     /// <summary>
+    /// Timing probes and first-use measurements run only on request: CODECS_BENCH=1 (desktop), PMT_PAGE_ENV=CODECS_BENCH=1
+    /// (browser). They measure; the release sweep verifies, and they cost it ~17 min in the browser lanes alone (2026-12-15).
+    /// </summary>
+    protected static void RequireBenchmarks()
+    {
+        if (Environment.GetEnvironmentVariable("CODECS_BENCH") != "1")
+            throw new UnsupportedTestException("a measurement, not a check: CODECS_BENCH=1 runs it");
+    }
+
+    /// <summary>
     /// Create an <see cref="Accelerator"/> for ILGPU kernel tests on this runner's
     /// native backend. Default implementation creates the ILGPU CPU backend
     /// (IR interpreter; works in every runtime including Blazor WASM). Concrete

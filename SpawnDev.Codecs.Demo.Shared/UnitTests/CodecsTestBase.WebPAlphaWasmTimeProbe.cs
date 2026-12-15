@@ -15,6 +15,7 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
     public async Task Probe_WebPAlphaExact_StageTimes()
     {
+        RequireBenchmarks();   // a measurement, not a check: CODECS_BENCH=1 runs it
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try
