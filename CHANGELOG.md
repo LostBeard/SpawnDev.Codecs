@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.17 (unreleased)
+## 1.1.17 (2026-12-15)
 
 - **`Av1DecoderGpu`: the AV1 decoder, every AV1 tool, on the accelerator.** The whole decoding process runs in kernels:
   the symbol decoder and every mode-info, motion-vector and coefficient read (reference MV stacks with temporal MVs and
@@ -9,14 +9,15 @@
   average / distance / wedge / difference-weighted, OBMC, local and global warped motion, inter-intra), intra block copy,
   the inverse transforms, the loop filter, CDEF, loop restoration, superres and film grain; 8 and 10-bit, 4:2:0 / 4:2:2 /
   4:4:4 / monochrome. Every picture of libaom's 242 AV1 conformance vectors (611 pictures) and of SVT-AV1 MP4 files as
-  ComfyUI's SaveVideo writes them (CRF 24 and lossless) equals libaom v3.15.3's output, on CUDA, OpenCL, Velocity and
-  WebGPU. The kernels are written for small shaders (one call site per heavy routine, loops with one exit): the first
+  ComfyUI's SaveVideo writes them (CRF 24 and lossless) equals libaom v3.15.3's output, on CUDA, OpenCL, Velocity, the
+  CPU accelerator, WebGPU and Wasm. The kernels are written for small shaders (one call site per heavy routine, loops with one exit): the first
   WebGPU decode builds its pipelines in about a minute in Chrome (RTX 4070; the parse kernel is most of it), later
   decodes reuse them.
   `DecodeFileAsync` (IVF, WebM / Matroska, MP4 plain or fragmented), `DecodePacketAsync` (managed / `ArrayView1D` /
   `TypedArray`), `Av1Packets` (demux). Supersedes `Av1KeyframeDecoderGpu`.
 - **`Vp9DecoderGpu`: VP9 profiles 1, 2 and 3.** 4:2:2, 4:4:0 and 4:4:4 at 8 bits, and 10 and 12-bit streams in every
-  chroma format: every picture of libvpx's 11 profile 1..3 conformance vectors equals libvpx v1.17.0's (CUDA). Above 8
+  chroma format: every picture of libvpx's 11 profile 1..3 conformance vectors equals libvpx v1.17.0's (CUDA, OpenCL, Velocity, the
+  CPU accelerator, WebGPU, Wasm). Above 8
   bits the frame buffers hold 16-bit samples and the pictures come out as 16-bit little-endian planes
   (`Vp9PictureFormat.BitDepth`, `BytesPerSample`; `PlanarBytes` counts bytes); libvpx's high-bit-depth inverse transforms
   are generated from its source, its 10 / 12-bit quantizer tables too (`Vp9Dequantizer.DcQuant / AcQuant` take a bit
