@@ -1,5 +1,7 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.18 (unreleased)
+
 ## 1.1.17 (2026-12-15)
 
 - **`Av1DecoderGpu`: the AV1 decoder, every AV1 tool, on the accelerator.** The whole decoding process runs in kernels:
