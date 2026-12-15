@@ -63,7 +63,7 @@ public sealed class VideoLoaderGpu
                     ? WebMVideoLoaderGpu.RateFromDuration(dd)
                     : MeanRate(frames.Where(f => f.TrackNumber == video.TrackNumber).Select(f => (long)f.Timestamp).ToList(),
                         1e9 / mkv.SegmentInfo.TimestampScaleNs);
-                var (w, h, pictures) = await DecodeAv1Async(Av1Packets.ReadFile(file));
+                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(Av1Packets.ReadFile(file));
                 LoadedAudio? sound = null;
                 var audio = tracks.FirstOrDefault(t => t.IsAudio);
                 if (audio != null)
@@ -75,7 +75,7 @@ public sealed class VideoLoaderGpu
                         if (b.DiscardPaddingNs is > 0 and var ns) discardEnd = (ns * 48000 + 500_000_000) / 1_000_000_000;
                     sound = await DecodeOpusAsync(audio.CodecPrivate, blocks.Select(b => b.Data), discardEnd);
                 }
-                return new LoadedVideo(w, h, fps, pictures, sound);
+                return new LoadedVideo(w, h, fps, pictures, sound) { BitDepth = bits, TransferCharacteristics = transfer };
             }
             case Kind.Mp4:
             {
@@ -85,7 +85,7 @@ public sealed class VideoLoaderGpu
                 // the average frame rate: frames over the track's duration
                 long total = video.Samples.Sum(s => s.Duration);
                 double fps = total > 0 ? video.Samples.Count * (double)video.Timescale / total : 0;
-                var (w, h, pictures) = await DecodeAv1Async(Av1Packets.ReadFile(file));
+                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(Av1Packets.ReadFile(file));
                 LoadedAudio? sound = null;
                 UndecodedAudio? undecoded = null;
                 var audio = tracks.FirstOrDefault(t => t.Handler == "soun");
@@ -103,7 +103,7 @@ public sealed class VideoLoaderGpu
                             audio.Samples.Select(s => new UndecodedAudioPacket(s.Data, s.DecodeTime - priming, s.Duration)).ToList());
                     }
                 }
-                return new LoadedVideo(w, h, fps, pictures, sound) { UndecodedAudio = undecoded };
+                return new LoadedVideo(w, h, fps, pictures, sound) { UndecodedAudio = undecoded, BitDepth = bits, TransferCharacteristics = transfer };
             }
             default:
             {
@@ -115,8 +115,8 @@ public sealed class VideoLoaderGpu
                     return new LoadedVideo(vw, vh, fps, vpics, null);
                 }
                 if (header.FourCc != "AV01") throw new NotSupportedException($"IVF FourCC {header.FourCc}: VP9 and AV1 load.");
-                var (w, h, pictures) = await DecodeAv1Async(Av1Packets.ReadFile(file));
-                return new LoadedVideo(w, h, fps, pictures, null);
+                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(Av1Packets.ReadFile(file));
+                return new LoadedVideo(w, h, fps, pictures, null) { BitDepth = bits, TransferCharacteristics = transfer };
             }
         }
     }
@@ -168,11 +168,11 @@ public sealed class VideoLoaderGpu
     }
 
     /// <summary>Every AV1 picture of <paramref name="packets"/> as RGB floats (8-bit 4:2:0).</summary>
-    private async Task<(int Width, int Height, List<float[]> Frames)> DecodeAv1Async(IEnumerable<byte[]> packets)
+    private async Task<(int Width, int Height, List<float[]> Frames, int BitDepth, int Transfer)> DecodeAv1Async(IEnumerable<byte[]> packets)
     {
         await _rgb.EnsureKernelsAsync();
         var pictures = new List<float[]>();
-        int width = 0, height = 0;
+        int width = 0, height = 0, bitDepth = 8, transfer = 2;
         using var dec = new Av1DecoderGpu(_acc);
         MemoryBuffer1D<byte, Stride1D.Dense>? planes = null;
         MemoryBuffer1D<float, Stride1D.Dense>? rgb = null;
@@ -197,7 +197,7 @@ public sealed class VideoLoaderGpu
                     2 or 5 or 6 => Yuv420Matrix.Bt601,
                     _ => throw new NotSupportedException($"AV1 matrix_coefficients {f.MatrixCoefficients}: BT.601 and BT.709 load so far."),
                 };
-                width = f.Width; height = f.Height;
+                width = f.Width; height = f.Height; bitDepth = f.BitDepth; transfer = f.TransferCharacteristics;
                 long values = (long)f.Width * f.Height * 3;
                 if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
                 _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View, matrix, f.BitDepth);
@@ -205,7 +205,7 @@ public sealed class VideoLoaderGpu
             }
         }
         finally { planes?.Dispose(); rgb?.Dispose(); }
-        return (width, height, pictures);
+        return (width, height, pictures, bitDepth, transfer);
     }
 
     /// <summary>Every VP9 picture of <paramref name="packets"/> as RGB floats (8-bit 4:2:0), as WebMVideoLoaderGpu.</summary>

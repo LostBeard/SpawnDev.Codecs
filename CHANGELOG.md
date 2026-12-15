@@ -8,7 +8,8 @@
   the Opus audio. AAC (ComfyUI's MP4 audio) comes back undecoded with its configuration, encoder delay and packets
   (`LoadedVideo.UndecodedAudio`) for SpawnDev.MultiMedia. `Yuv420ToRgb16Gpu` takes the matrix (`Yuv420Matrix`: BT.601,
   BT.709) and 10-bit samples; `Av1PictureFormat` carries `MatrixCoefficients` and `FullRange`; `Mp4Demuxer` reads every
-  MP4 track's samples with their times. Fixtures by Lore with ComfyUI's own classes (TestData/LoadVideoAv1).
+  MP4 track's samples with their times. `LoadedVideo.BitDepth` and `TransferCharacteristics` (the stream's code: 13 sRGB on
+  ComfyUI's files) feed ComfyUI's bit_depth / color_space. Fixtures by Lore with ComfyUI's own classes (TestData/LoadVideoAv1).
 
 ## 1.1.17 (2026-12-15)
 

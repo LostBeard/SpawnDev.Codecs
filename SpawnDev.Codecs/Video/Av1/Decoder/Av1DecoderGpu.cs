@@ -28,8 +28,9 @@ namespace SpawnDev.Codecs.Video.Av1.Decoder;
 /// <param name="Monochrome">No chroma in the stream (the output's chroma planes are neutral grey).</param>
 /// <param name="MatrixCoefficients">The sequence header's matrix_coefficients (ISO 23091-4: 1 BT.709, 2 unspecified, 5 / 6 BT.601, 9 BT.2020 ...).</param>
 /// <param name="FullRange">color_range: full-range samples (0..255) rather than studio range (16..235).</param>
+/// <param name="TransferCharacteristics">The sequence header's transfer_characteristics (ISO 23091-4: 1 BT.709, 2 unspecified, 13 sRGB, 16 PQ, 18 HLG ...).</param>
 public readonly record struct Av1PictureFormat(int Width, int Height, int SubsamplingX, int SubsamplingY, int BitDepth, bool Monochrome,
-    int MatrixCoefficients = 2, bool FullRange = false)
+    int MatrixCoefficients = 2, bool FullRange = false, int TransferCharacteristics = 2)
 {
     /// <summary>Chroma plane width ((Width + SubsamplingX) &gt;&gt; SubsamplingX).</summary>
     public int ChromaWidth => (Width + SubsamplingX) >> SubsamplingX;
@@ -183,7 +184,7 @@ public sealed class Av1DecoderGpu : IDisposable
     {
         var (_, _, w, h) = _pipe.Plane(0);
         var format = new Av1PictureFormat(w, h, sh.SubsamplingX, sh.SubsamplingY, sh.BitDepth, sh.NumPlanes == 1,
-            sh.MatrixCoefficients, sh.ColorRangeFull);
+            sh.MatrixCoefficients, sh.ColorRangeFull, sh.TransferCharacteristics);
         if (_out == null || _out.Length < format.PlanarBytes)
         {
             _out?.Dispose();

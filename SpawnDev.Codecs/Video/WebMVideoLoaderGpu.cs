@@ -39,6 +39,16 @@ public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadO
     /// what a decoder needs; <see cref="Audio"/> is null then.
     /// </summary>
     public UndecodedAudio? UndecodedAudio { get; init; }
+
+    /// <summary>Bits per sample of the decoded video (8, or 10): ComfyUI's GetVideoComponents bit_depth.</summary>
+    public int BitDepth { get; init; } = 8;
+
+    /// <summary>
+    /// The stream's transfer_characteristics (ISO 23091-4 / H.273: 1 BT.709, 2 unspecified, 13 sRGB, 16 PQ, 18 HLG ...): what
+    /// ComfyUI's GetVideoComponents maps to its color_space ("sRGB" when unspecified). From the AV1 sequence header; 2 for VP9
+    /// (its bitstream carries none).
+    /// </summary>
+    public int TransferCharacteristics { get; init; } = 2;
 }
 
 /// <summary>One packet of an undecoded audio track.</summary>

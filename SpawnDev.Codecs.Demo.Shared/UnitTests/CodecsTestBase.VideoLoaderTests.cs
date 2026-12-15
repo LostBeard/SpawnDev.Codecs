@@ -3,7 +3,7 @@
 // VideoLoaderGpu against ComfyUI's LoadVideo -> GetVideoComponents (TestData/LoadVideoAv1/SOURCES.md): every frame's float32
 // bytes have ComfyUI's MD5 (untagged SVT AV1 MP4s: swscale's default BT.601; ComfyUI-written BT.709 AV1 at 8 and 10 bits, in
 // WebM and MP4), the frame rate is ComfyUI's, the Opus audio is within ffmpeg's own Opus decoder's distance of ComfyUI's
-// waveform, and the AAC track of the MP4 comes back undecoded with its configuration and encoder delay.
+// waveform, BitDepth and TransferCharacteristics are ffprobe's, and the AAC track of the MP4 comes back undecoded with its configuration and encoder delay.
 
 using System.IO.Compression;
 using System.Runtime.InteropServices;
@@ -41,6 +41,10 @@ public abstract partial class CodecsTestBase
                 var v = await loader.LoadAsync(file);
                 if (v.Frames.Count != want.Length) failures.Add($"{name}: {v.Frames.Count} frames, ComfyUI {want.Length}");
                 if (v.FrameRate != 24) failures.Add($"{name}: {v.FrameRate} fps, ComfyUI 24");
+                // ComfyUI's bit_depth / color_space inputs (ffprobe: yuv420p10le; color_transfer iec61966-2-1 = 13 on ComfyUI's files, unknown on SVT's)
+                int wantBits = name.EndsWith("10bit") ? 10 : 8, wantTransfer = name.StartsWith("comfy") ? 13 : 2;
+                if (v.BitDepth != wantBits || v.TransferCharacteristics != wantTransfer)
+                    failures.Add($"{name}: {v.BitDepth}-bit, transfer {v.TransferCharacteristics}; ffprobe {wantBits}-bit, transfer {wantTransfer}");
                 for (int f = 0; f < Math.Min(v.Frames.Count, want.Length); f++, frames++)
                     if (Md5Hex(MemoryMarshal.AsBytes(v.Frames[f].AsSpan()).ToArray()) != want[f]) failures.Add($"{name} frame {f}: differs from ComfyUI");
                 if (name == "comfy_av1_webm_opus")
