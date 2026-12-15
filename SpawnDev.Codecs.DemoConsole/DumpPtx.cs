@@ -30,8 +30,13 @@ internal static class DumpPtx
             return 2;
         }
         var type = typeof(BcnEncoderGpu).Assembly.GetType(args[1], throwOnError: true)!;
-        var method = type.GetMethod(args[2], BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
+        // a generic VP9 reconstruction kernel: "Name" = its 8-bit instantiation, "Name#hbd" = the high-bit-depth one
+        bool hbd = args[2].EndsWith("#hbd");
+        string name = hbd ? args[2][..^4] : args[2];
+        var method = type.GetMethod(name, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)
             ?? throw new ArgumentException($"{args[1]}.{args[2]} not found");
+        if (method.IsGenericMethodDefinition)
+            method = method.MakeGenericMethod(hbd ? typeof(SpawnDev.Codecs.Video.Vp9.Decoder.Vp9Bits16) : typeof(SpawnDev.Codecs.Video.Vp9.Decoder.Vp9Bits8));
         if (args[0] == "dump-wgsl")
         {
             // DUMP_F64=ieee: the F64 emulation of kernels loaded under F64EmulationScope.Use(Ieee) (the VP8L encoder's)

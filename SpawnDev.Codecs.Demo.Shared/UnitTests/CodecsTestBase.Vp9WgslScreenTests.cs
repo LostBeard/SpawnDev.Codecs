@@ -54,6 +54,11 @@ public abstract partial class CodecsTestBase
         (typeof(Vp9ReconKernels), "IntraWaveKernel", 776724),
         (typeof(Vp9LoopFilterKernels), "FrameInitKernel", 34001),
         (typeof(Vp9LoopFilterKernels), "WavefrontKernel", 593986),
+        // profiles 2 / 3 (2026-12-15): the high-bit-depth instantiations (IVp9Bits = Vp9Bits16), loaded by the first frame above 8 bits
+        (typeof(Vp9ReconKernels), "IntraWaveKernel#hbd", 859575),
+        (typeof(Vp9ReconKernels), "InterResidualKernel#hbd", 491360),
+        (typeof(Vp9ReconKernels), "InterPredictKernel#hbd", 342061),
+        (typeof(Vp9LoopFilterKernels), "WavefrontKernel#hbd", 914503),
         (typeof(Vp9LoopFilterKernels), "MaskKernel", 207478),   // 2026-11-15: the masks moved out of WavefrontKernel (754k -> 561k); 11-16: + the horizontal-edge plan (161k -> 195k, Wavefront 561k -> 548k)
         (typeof(Vp9AdaptKernels), "SumCountsKernel", 3499),
         (typeof(Vp9AdaptKernels), "AdaptKernel", 344954),
@@ -84,8 +89,11 @@ public abstract partial class CodecsTestBase
         var failures = new List<string>();
         foreach (var (owner, kernel, budget) in kernels)
         {
-            var method = owner.GetMethod(kernel, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+            // generic VP9 reconstruction kernels: "Name" = the 8-bit (profile 0 / 1) instantiation, "Name#hbd" = profiles 2 / 3
+            bool hbd = kernel.EndsWith("#hbd");
+            var method = owner.GetMethod(hbd ? kernel[..^4] : kernel, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
                 ?? throw new InvalidOperationException($"{owner.Name}.{kernel} not found");
+            if (method.IsGenericMethodDefinition) method = method.MakeGenericMethod(hbd ? typeof(Vp9Bits16) : typeof(Vp9Bits8));
             long chars, lines;
             try
             {

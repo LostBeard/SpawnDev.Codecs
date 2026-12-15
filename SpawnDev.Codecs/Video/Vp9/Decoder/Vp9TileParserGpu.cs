@@ -157,6 +157,7 @@ public sealed class Vp9TileParserGpu : IDisposable
         a[Vp9PArg.DqV] = _dqV;
         a[Vp9PArg.SsX] = h.SubsamplingX;
         a[Vp9PArg.SsY] = h.SubsamplingY;
+        a[Vp9PArg.BitDepth] = h.BitDepth;
         // get_tile_buffers
         int at = h.UncompressedHeaderBytes + h.FirstPartitionSize, end = frameBytes.Length;
         for (int r = 0; r < tileRows; r++)

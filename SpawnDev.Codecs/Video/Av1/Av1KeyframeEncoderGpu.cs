@@ -67,7 +67,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, global::ILGPU.Stride1D.Dense> _outLen;
 
     // Recon readback (diagnostic entry points): crops the coded-size recon planes to the picture, on the accelerator.
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long>? _packRecon;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _packRecon;
     private readonly StageBuffer<byte> _stageRecon;
 
     // Per-resolution cached buffers - reallocated only when the picture size or the tile grid changes.
@@ -590,10 +590,10 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
         int total = width * height + 2 * cw * ch;
         _stageRecon.Ensure(total);
         _packRecon ??= await KernelLoadBatch.RunAsync(_accelerator, () => _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>,
-            int, int, int, int, int, int, long, long, long>(Vp9.Decoder.Vp9OutputKernels.PackPlanesKernel));
+            int, int, int, int, int, int, long, long, long, int>(Vp9.Decoder.Vp9OutputKernels.PackPlanesKernel));
         long uOff = (long)reconW * reconH;
         _packRecon(total, _dRecon.View, _stageRecon.View, width, height, cw, ch, reconW, reconW >> 1,
-            0L, uOff, uOff + (long)(reconW >> 1) * (reconH >> 1));
+            0L, uOff, uOff + (long)(reconW >> 1) * (reconH >> 1), 0);
         return await DeviceTransfer.DownloadAsync(_stageRecon.View, total);
     }
 

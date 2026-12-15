@@ -570,6 +570,52 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// VP9 profiles 1..3 (TestData/Vp9ConformanceProfiles: 8-bit 4:2:2 / 4:4:0 / 4:4:4, 10 and 12-bit 4:2:0 / 4:2:2 /
+    /// 4:4:0 / 4:4:4): every picture of <see cref="Vp9DecoderGpu.DecodeFileAsync"/> has libvpx's MD5 (above 8 bits the
+    /// planes hold 16-bit little-endian samples, as libvpx hashes them).
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public async Task Vp9DecoderGpu_Profiles1To3_MatchLibvpx()
+    {
+        const string prefix = "SpawnDev.Codecs.Demo.Shared.TestData.Vp9ConformanceProfiles.";
+        var asm = typeof(CodecsTestBase).Assembly;
+        string? only = OperatingSystem.IsBrowser() ? null : Environment.GetEnvironmentVariable("VP9_FILE_FILTER");
+        var names = asm.GetManifestResourceNames().Where(r => r.StartsWith(prefix) && r.EndsWith(".webm"))
+            .Where(r => only == null || r.Contains(only)).Order(StringComparer.Ordinal).ToList();
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            int pictures = 0;
+            foreach (string res in names)
+            {
+                string name = res[prefix.Length..];
+                string[] md5 = Md5Lines(ReadEmbedded(res + ".md5"));
+                int n = 0;
+                try
+                {
+                    using var dec = new Vp9DecoderGpu(acc);
+                    await foreach (var frame in dec.DecodeFileAsync(ReadEmbedded(res)))
+                    {
+                        if (n >= md5.Length) { failures.Add($"{name}: more pictures than libvpx"); break; }
+                        if (frame.Planes.LongLength != frame.Format.PlanarBytes) failures.Add($"{name} picture {n + 1}: {frame.Planes.Length} bytes");
+                        else if (Md5Hex(frame.Planes) != md5[n]) failures.Add($"{name} picture {n + 1}: MD5 differs ({frame.Format})");
+                        n++;
+                        pictures++;
+                    }
+                    if (n != md5.Length) failures.Add($"{name}: {n} pictures, libvpx {md5.Length}");
+                }
+                catch (Exception e) { failures.Add($"{name} picture {n + 1}: {e.GetType().Name}: {e.Message}"); }
+            }
+            Console.WriteLine($"{acc.AcceleratorType}: {pictures} pictures == libvpx");
+            True(only != null || names.Count == 11, $"{names.Count} profile 1..3 vectors embedded, expected 11");
+            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// WebM alpha (ComfyUI SaveWEBM with RGBA input: AlphaMode 1, a second VP9 stream in BlockAdditional): the alpha planes
     /// <see cref="Vp9DecoderGpu.DecodeFileAsync"/> returns equal libvpx's (FFmpeg's libvpx-vp9 decoder, yuva420p A plane,
     /// comfyui_vp9_rgba_512x320_crf32.webm.alpha.md5), and the colour pictures still equal the .md5.

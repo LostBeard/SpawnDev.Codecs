@@ -229,7 +229,7 @@ internal static class Vp9MotionSearchKernels
             if (valid)
             {
                 mi[b + Vp9Mi.Mv0] = cand;
-                Vp9InterPred.PredictBlockPlane(0, 0, miRow, miCol, miRows, miCols, mi, b, pool, plane, plane, tmp, tmpAt, 16,
+                Vp9InterPred.PredictBlockPlane<Vp9Bits8>(0, 0, miRow, miCol, miRows, miCols, mi, b, pool, plane, plane, tmp, tmpAt, 16,
                     scratch, index * Vp9InterPred.ScratchInts);
                 int sad = 0;
                 for (int r = 0; r < bh; r++)

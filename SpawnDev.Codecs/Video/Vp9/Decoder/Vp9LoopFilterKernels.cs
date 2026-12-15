@@ -16,7 +16,9 @@ internal static class Vp9LArg
     public const int MiRows = 0, MiCols = 1, SsX = 2, SsY = 3, GridOffset = 4, Y = 5, U = 6, V = 7, YStride = 8, UvStride = 9;
     /// <summary>Diagnostics only (vp9-lf-bench): bit 0 skips the vertical-edge pass, bit 1 the horizontal one. 0 when decoding.</summary>
     public const int SkipPasses = 10;
-    public const int Count = 11;
+    /// <summary>8, 10 or 12 (vpx_highbd_lpf_* above 8: 16-bit samples, thresholds and signed range scaled).</summary>
+    public const int BitDepth = 11;
+    public const int Count = 12;
 }
 
 internal static class Vp9LoopFilterKernels
@@ -44,7 +46,8 @@ internal static class Vp9LoopFilterKernels
     /// wavefront step <paramref name="k"/> (= 2 * row + col), with the masks <see cref="MaskKernel"/> stored. Launch rows
     /// 0 .. min(sbRows - 1, k / 2); groups whose column falls outside the frame filter nothing.
     /// </summary>
-    public static void WavefrontKernel(ArrayView<byte> pool, ArrayView<int> a, ArrayView<uint> masks, ArrayView<int> lf, int k)
+    public static void WavefrontKernel<TB>(ArrayView<byte> pool, ArrayView<int> a, ArrayView<uint> masks, ArrayView<int> lf, int k)
+        where TB : struct, IVp9Bits
     {
         int r = Grid.IdxX, c = k - 2 * r;
         int miRows = a[Vp9LArg.MiRows], miCols = a[Vp9LArg.MiCols];
@@ -57,7 +60,7 @@ internal static class Vp9LoopFilterKernels
         int uvRow = ((miRow * 8) >> ssY) * uvStride + ((miCol * 8) >> ssX);
         // inactive groups read no masks (the index would be outside this frame's)
         int maskAt = active ? (r * sbCols + c) * Vp9Lpf.SuperblockWords : 0;
-        Vp9Lpf.FilterSuperblockGroup(masks, maskAt, active, pool, yAt, yStride, a[Vp9LArg.U] + uvRow, a[Vp9LArg.V] + uvRow, uvStride,
-            ssX, ssY, miRows, miRow, miCol, lf, 0, a[Vp9LArg.SkipPasses]);
+        Vp9Lpf.FilterSuperblockGroup<TB>(masks, maskAt, active, pool, yAt, yStride, a[Vp9LArg.U] + uvRow, a[Vp9LArg.V] + uvRow, uvStride,
+            ssX, ssY, miRows, miRow, miCol, lf, 0, a[Vp9LArg.SkipPasses], a[Vp9LArg.BitDepth]);
     }
 }

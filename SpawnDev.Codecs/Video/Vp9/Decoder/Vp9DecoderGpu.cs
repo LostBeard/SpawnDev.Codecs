@@ -1,9 +1,10 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions.
 //
-// VP9 decoder on the accelerator (profile 0: 8-bit 4:2:0, every libvpx profile-0 feature: inter frames, compound and
-// scaled references, tiles, segmentation, lossless, hidden / show-existing frames, superframes). Every frame of
-// libvpx's 303 profile-0 conformance vectors decodes to libvpx v1.17.0's output bit for bit
-// (Plans/PLAN-VP9-Decoder-Full.md, CodecsTestBase.Vp9DecoderVectorTests.cs).
+// VP9 decoder on the accelerator (every libvpx feature: inter frames, compound and scaled references, tiles,
+// segmentation, lossless, hidden / show-existing frames, superframes). Profile 0 (8-bit 4:2:0): every frame of libvpx's
+// 303 profile-0 conformance vectors decodes to libvpx v1.17.0's output bit for bit. Profiles 1..3 (4:2:2 / 4:4:0 /
+// 4:4:4, 10 and 12-bit: the sample format is a kernel type argument, IVp9Bits) are checked against libvpx's 11 vectors
+// of those profiles (Plans/PLAN-VP9-Decoder-Full.md, CodecsTestBase.Vp9DecoderVectorTests.cs).
 //
 // Host = coordinator: container packets, frame headers, superframe index and tile sizes (metadata) on the host; the
 // compressed header, tile parse, reconstruction, loop filter and backward adaptation are kernels; pictures stay on the
@@ -19,7 +20,8 @@ using SpawnDev.SpawnJS.JSObjects;
 namespace SpawnDev.Codecs.Video.Vp9.Decoder;
 
 /// <summary>
-/// A decoded VP9 picture as JS <see cref="Uint8Array"/>s (browser): tight planar Y, U, V in <see cref="Planes"/>, and the
+/// A decoded VP9 picture as JS <see cref="Uint8Array"/>s (browser): tight planar Y, U, V in <see cref="Planes"/> (16-bit
+/// little-endian samples above 8 bits, <see cref="Vp9PictureFormat.BitDepth"/>), and the
 /// WebM alpha plane (Width x Height) in <see cref="Alpha"/> when there is one. The caller disposes it; the pictures never
 /// entered the .NET heap.
 /// </summary>
@@ -51,18 +53,22 @@ public sealed class Vp9VideoFrameJS : IDisposable
 /// <param name="Height">Luma height.</param>
 /// <param name="SubsamplingX">1 for 4:2:0 / 4:2:2.</param>
 /// <param name="SubsamplingY">1 for 4:2:0.</param>
-public readonly record struct Vp9PictureFormat(int Width, int Height, int SubsamplingX, int SubsamplingY)
+/// <param name="BitDepth">8 (profiles 0 and 1), 10 or 12 (profiles 2 and 3: 16-bit little-endian samples).</param>
+public readonly record struct Vp9PictureFormat(int Width, int Height, int SubsamplingX, int SubsamplingY, int BitDepth = 8)
 {
+    /// <summary>Bytes per sample: 1 at 8 bits, 2 at 10 and 12 bits (little endian).</summary>
+    public int BytesPerSample => BitDepth > 8 ? 2 : 1;
     /// <summary>Chroma plane width ((Width + SubsamplingX) &gt;&gt; SubsamplingX).</summary>
     public int ChromaWidth => (Width + SubsamplingX) >> SubsamplingX;
     /// <summary>Chroma plane height.</summary>
     public int ChromaHeight => (Height + SubsamplingY) >> SubsamplingY;
     /// <summary>Bytes of the tight planar picture: Y (Width x Height), then U, then V (ChromaWidth x ChromaHeight each).</summary>
-    public long PlanarBytes => (long)Width * Height + 2L * ChromaWidth * ChromaHeight;
+    public long PlanarBytes => ((long)Width * Height + 2L * ChromaWidth * ChromaHeight) * BytesPerSample;
 }
 
 /// <summary>
-/// A decoded VP9 picture: tight planar 8-bit Y, U, V (I420 for 4:2:0) in <see cref="Planes"/>; <see cref="Alpha"/> =
+/// A decoded VP9 picture: tight planar Y, U, V (I420 for 8-bit 4:2:0; 16-bit little-endian samples at 10 and 12 bits,
+/// <see cref="Vp9PictureFormat.BitDepth"/>) in <see cref="Planes"/>; <see cref="Alpha"/> =
 /// Width x Height alpha bytes when the file carries a WebM alpha stream, else null.
 /// </summary>
 public sealed record Vp9VideoFrame(Vp9PictureFormat Format, byte[] Planes, byte[]? Alpha = null);
@@ -76,7 +82,7 @@ public sealed class Vp9DecoderGpu : IDisposable
     internal Vp9DecodePipeline Pipeline => _pipe;
     private Vp9DecodePipeline? _alphaPipe;   // the WebM alpha stream (a second VP9 stream)
     private MemoryBuffer1D<byte, Stride1D.Dense>? _packet;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long>? _pack;   // loaded by the first decode
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _pack;   // loaded by the first decode
 
     /// <summary>A decoder on <paramref name="accelerator"/>. Compiles no kernels: they load (awaited) with the first packet.</summary>
     public Vp9DecoderGpu(Accelerator accelerator)
@@ -99,7 +105,7 @@ public sealed class Vp9DecoderGpu : IDisposable
     }
 
     private async Task EnsurePackAsync()
-        => _pack ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long>(
+        => _pack ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>(
             Vp9OutputKernels.PackPlanesKernel));
 
     /// <summary>Decode the packets of a WebM / Matroska (first V_VP9 track) or IVF file; one picture per shown packet.</summary>
@@ -213,7 +219,7 @@ public sealed class Vp9DecoderGpu : IDisposable
     private static Vp9PictureFormat Format(Vp9DecodePipeline pipe, int buffer)
     {
         var l = pipe.Frames.Layout(buffer);
-        return new Vp9PictureFormat(l.Width, l.Height, l.SsX, l.SsY);
+        return new Vp9PictureFormat(l.Width, l.Height, l.SsX, l.SsY, l.BitDepth);
     }
 
     private void Pack(Vp9DecodePipeline pipe, int buffer, ArrayView<byte> dst)
@@ -222,7 +228,7 @@ public sealed class Vp9DecoderGpu : IDisposable
         long b = pipe.Frames.Offset(buffer);
         var f = Format(pipe, buffer);
         _pack!(checked((int)f.PlanarBytes), pipe.Frames.Pool, dst, l.Width, l.Height, f.ChromaWidth, f.ChromaHeight, l.YStride, l.UvStride,
-            b, b + l.UOffset, b + l.VOffset);
+            b, b + l.UOffset, b + l.VOffset, l.SampleShift);
     }
 
     /// <inheritdoc/>

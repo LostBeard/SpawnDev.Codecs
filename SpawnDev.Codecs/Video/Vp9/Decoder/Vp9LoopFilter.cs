@@ -187,7 +187,12 @@ public static class Vp9Lpf
 
     private static int Abs(int v) => v < 0 ? -v : v;
 
-    private static int SignedCharClamp(int t) => t < -128 ? -128 : t > 127 ? 127 : t;
+    /// <summary>signed_char_clamp / signed_char_clamp_high: [-128, 127] scaled by 1 &lt;&lt; (bd - 8).</summary>
+    private static int SignedCharClamp(int t, int bd)
+    {
+        int lo = -128 << (bd - 8), hi = (128 << (bd - 8)) - 1;
+        return t < lo ? lo : t > hi ? hi : t;
+    }
 
     /// <summary>filter_mask: -1 (filter) or 0.</summary>
     private static int FilterMask(int limit, int blimit, int p3, int p2, int p1, int p0, int q0, int q1, int q2, int q3)
@@ -197,30 +202,31 @@ public static class Vp9Lpf
         return off ? 0 : -1;
     }
 
-    /// <summary>flat_mask4 with thresh 1: true when flat.</summary>
-    private static bool FlatMask4(int p3, int p2, int p1, int p0, int q0, int q1, int q2, int q3) =>
-        !(Abs(p1 - p0) > 1 || Abs(q1 - q0) > 1 || Abs(p2 - p0) > 1 || Abs(q2 - q0) > 1 || Abs(p3 - p0) > 1 || Abs(q3 - q0) > 1);
+    /// <summary>flat_mask4 with thresh 1 (highbd: 1 &lt;&lt; (bd - 8), as t): true when flat.</summary>
+    private static bool FlatMask4(int t, int p3, int p2, int p1, int p0, int q0, int q1, int q2, int q3) =>
+        !(Abs(p1 - p0) > t || Abs(q1 - q0) > t || Abs(p2 - p0) > t || Abs(q2 - q0) > t || Abs(p3 - p0) > t || Abs(q3 - q0) > t);
 
     /// <summary>hev_mask: -1 (high edge variance) or 0.</summary>
     private static int HevMask(int thresh, int p1, int p0, int q0, int q1) =>
         Abs(p1 - p0) > thresh || Abs(q1 - q0) > thresh ? -1 : 0;
 
     /// <summary>filter4 on the pixels at s[at - 2 * step] .. s[at + step].</summary>
-    private static void Filter4(ArrayView<byte> s, int at, int step, int mask, int thresh)
+    private static void Filter4<TB>(ArrayView<byte> s, int at, int step, int mask, int thresh, int bd) where TB : struct, IVp9Bits
     {
-        int p1 = s[at - 2 * step], p0 = s[at - step], q0 = s[at], q1 = s[at + step];
-        // (int8_t)(x ^ 0x80) == x - 128 for a byte x
-        int ps1 = p1 - 128, ps0 = p0 - 128, qs0 = q0 - 128, qs1 = q1 - 128;
-        int hev = HevMask(thresh, p1, p0, q0, q1);
-        int filter = SignedCharClamp(ps1 - qs1) & hev;
-        filter = SignedCharClamp(filter + 3 * (qs0 - ps0)) & mask;
-        int filter1 = SignedCharClamp(filter + 4) >> 3;
-        int filter2 = SignedCharClamp(filter + 3) >> 3;
-        s[at] = (byte)(SignedCharClamp(qs0 - filter1) + 128);
-        s[at - step] = (byte)(SignedCharClamp(ps0 + filter2) + 128);
+        // 8 bits: (int8_t)(x ^ 0x80) == x - 128; above: highbd_filter4, x - (0x80 << shift), thresh << shift
+        int shift = bd - 8, off = 0x80 << shift;
+        int p1 = default(TB).Get(s, at - 2 * step), p0 = default(TB).Get(s, at - step), q0 = default(TB).Get(s, at), q1 = default(TB).Get(s, at + step);
+        int ps1 = p1 - off, ps0 = p0 - off, qs0 = q0 - off, qs1 = q1 - off;
+        int hev = HevMask(thresh << shift, p1, p0, q0, q1);
+        int filter = SignedCharClamp(ps1 - qs1, bd) & hev;
+        filter = SignedCharClamp(filter + 3 * (qs0 - ps0), bd) & mask;
+        int filter1 = SignedCharClamp(filter + 4, bd) >> 3;
+        int filter2 = SignedCharClamp(filter + 3, bd) >> 3;
+        default(TB).Set(s, at, SignedCharClamp(qs0 - filter1, bd) + off);
+        default(TB).Set(s, at - step, SignedCharClamp(ps0 + filter2, bd) + off);
         filter = ((filter1 + 1) >> 1) & ~hev;
-        s[at + step] = (byte)(SignedCharClamp(qs1 - filter) + 128);
-        s[at - 2 * step] = (byte)(SignedCharClamp(ps1 + filter) + 128);
+        default(TB).Set(s, at + step, SignedCharClamp(qs1 - filter, bd) + off);
+        default(TB).Set(s, at - 2 * step, SignedCharClamp(ps1 + filter, bd) + off);
     }
 
     /// <summary>
@@ -232,71 +238,75 @@ public static class Vp9Lpf
     /// is another copy).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static void LpfAt(ArrayView<byte> s, int kind, int at, int step, int blimit, int limit, int thresh)
+    private static void LpfAt<TB>(ArrayView<byte> s, int kind, int at, int step, int blimit, int limit, int thresh, int bd) where TB : struct, IVp9Bits
     {
-        int p3 = s[at - 4 * step], p2 = s[at - 3 * step], p1 = s[at - 2 * step], p0 = s[at - step];
-        int q0 = s[at], q1 = s[at + step], q2 = s[at + 2 * step], q3 = s[at + 3 * step];
+        int shift = bd - 8;
+        limit <<= shift;    // highbd_filter_mask: limit16 / blimit16; the flat masks' thresh 1 << shift
+        blimit <<= shift;
+        int flatT = 1 << shift;
+        int p3 = default(TB).Get(s, at - 4 * step), p2 = default(TB).Get(s, at - 3 * step), p1 = default(TB).Get(s, at - 2 * step), p0 = default(TB).Get(s, at - step);
+        int q0 = default(TB).Get(s, at), q1 = default(TB).Get(s, at + step), q2 = default(TB).Get(s, at + 2 * step), q3 = default(TB).Get(s, at + 3 * step);
         int mask = FilterMask(limit, blimit, p3, p2, p1, p0, q0, q1, q2, q3);
         // flat (filter8's test) only for the 8 and 16 filters: the 4 filter never computes it
         bool flat = false;
-        if (kind >= 8) flat = FlatMask4(p3, p2, p1, p0, q0, q1, q2, q3);
+        if (kind >= 8) flat = FlatMask4(flatT, p3, p2, p1, p0, q0, q1, q2, q3);
         bool flat2 = false;
         int p7 = 0, p6 = 0, p5 = 0, p4 = 0, q4 = 0, q5 = 0, q6 = 0, q7 = 0;
         if (kind == 16)
         {
             // flat_mask5(1, s[-8], s[-7], s[-6], s[-5], p0, q0, s[4], s[5], s[6], s[7]): every one of p4..p7 and q4..q7
             // within 1 of p0 / q0 (flat_mask4 on p7, p6, p5 / q5, q6, q7, then p4 and q4)
-            p7 = s[at - 8 * step]; p6 = s[at - 7 * step]; p5 = s[at - 6 * step]; p4 = s[at - 5 * step];
-            q4 = s[at + 4 * step]; q5 = s[at + 5 * step]; q6 = s[at + 6 * step]; q7 = s[at + 7 * step];
-            flat2 = FlatMask4(p7, p6, p5, p0, q0, q5, q6, q7) & (Abs(p4 - p0) <= 1) & (Abs(q4 - q0) <= 1);
+            p7 = default(TB).Get(s, at - 8 * step); p6 = default(TB).Get(s, at - 7 * step); p5 = default(TB).Get(s, at - 6 * step); p4 = default(TB).Get(s, at - 5 * step);
+            q4 = default(TB).Get(s, at + 4 * step); q5 = default(TB).Get(s, at + 5 * step); q6 = default(TB).Get(s, at + 6 * step); q7 = default(TB).Get(s, at + 7 * step);
+            flat2 = FlatMask4(flatT, p7, p6, p5, p0, q0, q5, q6, q7) & (Abs(p4 - p0) <= flatT) & (Abs(q4 - q0) <= flatT);
         }
         if (flat2 & flat & mask != 0)
         {
             // the 15-tap filter (filter16)
-            s[at - 7 * step] = (byte)((p7 * 7 + p6 * 2 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + 8) >> 4);
-            s[at - 6 * step] = (byte)((p7 * 6 + p6 + p5 * 2 + p4 + p3 + p2 + p1 + p0 + q0 + q1 + 8) >> 4);
-            s[at - 5 * step] = (byte)((p7 * 5 + p6 + p5 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4);
-            s[at - 4 * step] = (byte)((p7 * 4 + p6 + p5 + p4 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + q2 + q3 + 8) >> 4);
-            s[at - 3 * step] = (byte)((p7 * 3 + p6 + p5 + p4 + p3 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 + 8) >> 4);
-            s[at - 2 * step] = (byte)((p7 * 2 + p6 + p5 + p4 + p3 + p2 + p1 * 2 + p0 + q0 + q1 + q2 + q3 + q4 + q5 + 8) >> 4);
-            s[at - step] = (byte)((p7 + p6 + p5 + p4 + p3 + p2 + p1 + p0 * 2 + q0 + q1 + q2 + q3 + q4 + q5 + q6 + 8) >> 4);
-            s[at] = (byte)((p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0 * 2 + q1 + q2 + q3 + q4 + q5 + q6 + q7 + 8) >> 4);
-            s[at + step] = (byte)((p5 + p4 + p3 + p2 + p1 + p0 + q0 + q1 * 2 + q2 + q3 + q4 + q5 + q6 + q7 * 2 + 8) >> 4);
-            s[at + 2 * step] = (byte)((p4 + p3 + p2 + p1 + p0 + q0 + q1 + q2 * 2 + q3 + q4 + q5 + q6 + q7 * 3 + 8) >> 4);
-            s[at + 3 * step] = (byte)((p3 + p2 + p1 + p0 + q0 + q1 + q2 + q3 * 2 + q4 + q5 + q6 + q7 * 4 + 8) >> 4);
-            s[at + 4 * step] = (byte)((p2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 + q6 + q7 * 5 + 8) >> 4);
-            s[at + 5 * step] = (byte)((p1 + p0 + q0 + q1 + q2 + q3 + q4 + q5 * 2 + q6 + q7 * 6 + 8) >> 4);
-            s[at + 6 * step] = (byte)((p0 + q0 + q1 + q2 + q3 + q4 + q5 + q6 * 2 + q7 * 7 + 8) >> 4);
+            default(TB).Set(s, at - 7 * step, (p7 * 7 + p6 * 2 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + 8) >> 4);
+            default(TB).Set(s, at - 6 * step, (p7 * 6 + p6 + p5 * 2 + p4 + p3 + p2 + p1 + p0 + q0 + q1 + 8) >> 4);
+            default(TB).Set(s, at - 5 * step, (p7 * 5 + p6 + p5 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4);
+            default(TB).Set(s, at - 4 * step, (p7 * 4 + p6 + p5 + p4 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + q2 + q3 + 8) >> 4);
+            default(TB).Set(s, at - 3 * step, (p7 * 3 + p6 + p5 + p4 + p3 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 + 8) >> 4);
+            default(TB).Set(s, at - 2 * step, (p7 * 2 + p6 + p5 + p4 + p3 + p2 + p1 * 2 + p0 + q0 + q1 + q2 + q3 + q4 + q5 + 8) >> 4);
+            default(TB).Set(s, at - step, (p7 + p6 + p5 + p4 + p3 + p2 + p1 + p0 * 2 + q0 + q1 + q2 + q3 + q4 + q5 + q6 + 8) >> 4);
+            default(TB).Set(s, at, (p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0 * 2 + q1 + q2 + q3 + q4 + q5 + q6 + q7 + 8) >> 4);
+            default(TB).Set(s, at + step, (p5 + p4 + p3 + p2 + p1 + p0 + q0 + q1 * 2 + q2 + q3 + q4 + q5 + q6 + q7 * 2 + 8) >> 4);
+            default(TB).Set(s, at + 2 * step, (p4 + p3 + p2 + p1 + p0 + q0 + q1 + q2 * 2 + q3 + q4 + q5 + q6 + q7 * 3 + 8) >> 4);
+            default(TB).Set(s, at + 3 * step, (p3 + p2 + p1 + p0 + q0 + q1 + q2 + q3 * 2 + q4 + q5 + q6 + q7 * 4 + 8) >> 4);
+            default(TB).Set(s, at + 4 * step, (p2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 * 2 + q5 + q6 + q7 * 5 + 8) >> 4);
+            default(TB).Set(s, at + 5 * step, (p1 + p0 + q0 + q1 + q2 + q3 + q4 + q5 * 2 + q6 + q7 * 6 + 8) >> 4);
+            default(TB).Set(s, at + 6 * step, (p0 + q0 + q1 + q2 + q3 + q4 + q5 + q6 * 2 + q7 * 7 + 8) >> 4);
         }
         else if (flat & mask != 0)
         {
             // the 7-tap filter (filter8)
-            s[at - 3 * step] = (byte)((p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
-            s[at - 2 * step] = (byte)((p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
-            s[at - step] = (byte)((p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
-            s[at] = (byte)((p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
-            s[at + step] = (byte)((p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3 + 4) >> 3);
-            s[at + 2 * step] = (byte)((p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3 + 4) >> 3);
+            default(TB).Set(s, at - 3 * step, (p3 + p3 + p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3);
+            default(TB).Set(s, at - 2 * step, (p3 + p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3);
+            default(TB).Set(s, at - step, (p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3);
+            default(TB).Set(s, at, (p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3);
+            default(TB).Set(s, at + step, (p1 + p0 + q0 + 2 * q1 + q2 + q3 + q3 + 4) >> 3);
+            default(TB).Set(s, at + 2 * step, (p0 + q0 + q1 + 2 * q2 + q3 + q3 + q3 + 4) >> 3);
         }
         else
         {
-            Filter4(s, at, step, mask, thresh);
+            Filter4<TB>(s, at, step, mask, thresh, bd);
         }
     }
 
-    private static void Lpf4At(ArrayView<byte> s, int at, int step, int blimit, int limit, int thresh) =>
-        LpfAt(s, 4, at, step, blimit, limit, thresh);
+    private static void Lpf4At<TB>(ArrayView<byte> s, int at, int step, int blimit, int limit, int thresh, int bd) where TB : struct, IVp9Bits =>
+        LpfAt<TB>(s, 4, at, step, blimit, limit, thresh, bd);
 
-    private static void Lpf8At(ArrayView<byte> s, int at, int step, int blimit, int limit, int thresh) =>
-        LpfAt(s, 8, at, step, blimit, limit, thresh);
+    private static void Lpf8At<TB>(ArrayView<byte> s, int at, int step, int blimit, int limit, int thresh, int bd) where TB : struct, IVp9Bits =>
+        LpfAt<TB>(s, 8, at, step, blimit, limit, thresh, bd);
 
-    private static void Lpf16At(ArrayView<byte> s, int at, int step, int blimit, int limit, int thresh) =>
-        LpfAt(s, 16, at, step, blimit, limit, thresh);
+    private static void Lpf16At<TB>(ArrayView<byte> s, int at, int step, int blimit, int limit, int thresh, int bd) where TB : struct, IVp9Bits =>
+        LpfAt<TB>(s, 16, at, step, blimit, limit, thresh, bd);
 
     /// <summary>vpx_lpf_horizontal_4: the horizontal edge above row <paramref name="at"/>, 8 pixels wide.</summary>
     public static void Horizontal4(ArrayView<byte> s, int at, int pitch, int blimit, int limit, int thresh)
     {
-        for (int i = 0; i < 8; i++) Lpf4At(s, at + i, pitch, blimit, limit, thresh);
+        for (int i = 0; i < 8; i++) Lpf4At<Vp9Bits8>(s, at + i, pitch, blimit, limit, thresh, 8);
     }
 
     public static void Horizontal4Dual(ArrayView<byte> s, int at, int pitch, int blimit0, int limit0, int thresh0,
@@ -309,7 +319,7 @@ public static class Vp9Lpf
     /// <summary>vpx_lpf_vertical_4: the vertical edge left of column <paramref name="at"/>, 8 rows high.</summary>
     public static void Vertical4(ArrayView<byte> s, int at, int pitch, int blimit, int limit, int thresh)
     {
-        for (int i = 0; i < 8; i++) Lpf4At(s, at + i * pitch, 1, blimit, limit, thresh);
+        for (int i = 0; i < 8; i++) Lpf4At<Vp9Bits8>(s, at + i * pitch, 1, blimit, limit, thresh, 8);
     }
 
     public static void Vertical4Dual(ArrayView<byte> s, int at, int pitch, int blimit0, int limit0, int thresh0,
@@ -321,7 +331,7 @@ public static class Vp9Lpf
 
     public static void Horizontal8(ArrayView<byte> s, int at, int pitch, int blimit, int limit, int thresh)
     {
-        for (int i = 0; i < 8; i++) Lpf8At(s, at + i, pitch, blimit, limit, thresh);
+        for (int i = 0; i < 8; i++) Lpf8At<Vp9Bits8>(s, at + i, pitch, blimit, limit, thresh, 8);
     }
 
     public static void Horizontal8Dual(ArrayView<byte> s, int at, int pitch, int blimit0, int limit0, int thresh0,
@@ -333,7 +343,7 @@ public static class Vp9Lpf
 
     public static void Vertical8(ArrayView<byte> s, int at, int pitch, int blimit, int limit, int thresh)
     {
-        for (int i = 0; i < 8; i++) Lpf8At(s, at + i * pitch, 1, blimit, limit, thresh);
+        for (int i = 0; i < 8; i++) Lpf8At<Vp9Bits8>(s, at + i * pitch, 1, blimit, limit, thresh, 8);
     }
 
     public static void Vertical8Dual(ArrayView<byte> s, int at, int pitch, int blimit0, int limit0, int thresh0,
@@ -346,25 +356,25 @@ public static class Vp9Lpf
     /// <summary>vpx_lpf_horizontal_16 (mb_lpf_horizontal_edge_w, count 1): 8 pixels wide.</summary>
     public static void Horizontal16(ArrayView<byte> s, int at, int pitch, int blimit, int limit, int thresh)
     {
-        for (int i = 0; i < 8; i++) Lpf16At(s, at + i, pitch, blimit, limit, thresh);
+        for (int i = 0; i < 8; i++) Lpf16At<Vp9Bits8>(s, at + i, pitch, blimit, limit, thresh, 8);
     }
 
     /// <summary>vpx_lpf_horizontal_16_dual (count 2): 16 pixels wide, one set of limits.</summary>
     public static void Horizontal16Dual(ArrayView<byte> s, int at, int pitch, int blimit, int limit, int thresh)
     {
-        for (int i = 0; i < 16; i++) Lpf16At(s, at + i, pitch, blimit, limit, thresh);
+        for (int i = 0; i < 16; i++) Lpf16At<Vp9Bits8>(s, at + i, pitch, blimit, limit, thresh, 8);
     }
 
     /// <summary>vpx_lpf_vertical_16 (mb_lpf_vertical_edge_w, count 8): 8 rows high.</summary>
     public static void Vertical16(ArrayView<byte> s, int at, int pitch, int blimit, int limit, int thresh)
     {
-        for (int i = 0; i < 8; i++) Lpf16At(s, at + i * pitch, 1, blimit, limit, thresh);
+        for (int i = 0; i < 8; i++) Lpf16At<Vp9Bits8>(s, at + i * pitch, 1, blimit, limit, thresh, 8);
     }
 
     /// <summary>vpx_lpf_vertical_16_dual (count 16): 16 rows high, one set of limits.</summary>
     public static void Vertical16Dual(ArrayView<byte> s, int at, int pitch, int blimit, int limit, int thresh)
     {
-        for (int i = 0; i < 16; i++) Lpf16At(s, at + i * pitch, 1, blimit, limit, thresh);
+        for (int i = 0; i < 16; i++) Lpf16At<Vp9Bits8>(s, at + i * pitch, 1, blimit, limit, thresh, 8);
     }
 
     // ---------------------------------------------------------------- lookup tables (vp9_common_data.c, vp9_loopfilter.c)
@@ -643,8 +653,8 @@ public static class Vp9Lpf
     /// it, at filter level <paramref name="level"/>. Each filter-selectively function calls this once (in a loop over
     /// libvpx's calls in order), so a pass has one copy of the filter instead of one per call in libvpx's code.
     /// </summary>
-    private static void LaneEdge(ArrayView<byte> p, int kind, int s, int along, int across, int n, int i, ArrayView<int> lf,
-        int thr, int level)
+    private static void LaneEdge<TB>(ArrayView<byte> p, int kind, int s, int along, int across, int n, int i, ArrayView<int> lf,
+        int thr, int level, int bd) where TB : struct, IVp9Bits
     {
         if ((uint)i < (uint)n)
         {
@@ -652,9 +662,9 @@ public static class Vp9Lpf
             int bl = Mblim(lf, thr, level), li = Lim(lf, thr, level), th = Hev(lf, thr, level);
             // one call site per filter size, each with its size a constant: inlined, each folds to its own filter (one
             // body for all three, with the size a run-time value, made CUDA's loop filter 12% slower)
-            if (kind == 16) LpfAt(p, 16, at, across, bl, li, th);
-            else if (kind == 8) LpfAt(p, 8, at, across, bl, li, th);
-            else LpfAt(p, 4, at, across, bl, li, th);
+            if (kind == 16) LpfAt<TB>(p, 16, at, across, bl, li, th, bd);
+            else if (kind == 8) LpfAt<TB>(p, 8, at, across, bl, li, th, bd);
+            else LpfAt<TB>(p, 4, at, across, bl, li, th, bd);
         }
     }
 
@@ -668,8 +678,8 @@ public static class Vp9Lpf
     /// filter_selectively_vert_row2 (two rows of 8x8 blocks from pixel row s; lfl0 / lfl1 are the two rows' levels) for
     /// the lane's pixel row <paramref name="row"/> (0..15) of them.
     /// </summary>
-    private static void FilterSelectivelyVertRow2Lane(int subsamplingFactor, ArrayView<byte> p, int s, int pitch, int row,
-        uint mask16x16, uint mask8x8, uint mask4x4, uint mask4x4Int, ArrayView<int> lf, int thr, ulong lfl0, ulong lfl1)
+    private static void FilterSelectivelyVertRow2Lane<TB>(int subsamplingFactor, ArrayView<byte> p, int s, int pitch, int row,
+        uint mask16x16, uint mask8x8, uint mask4x4, uint mask4x4Int, ArrayView<int> lf, int thr, ulong lfl0, ulong lfl1, int bd) where TB : struct, IVp9Bits
     {
         uint dualMaskCutoff = subsamplingFactor != 0 ? 0xffu : 0xffffu;
         int lflForward = subsamplingFactor != 0 ? 4 : 8;
@@ -699,7 +709,7 @@ public static class Vp9Lpf
                     int rows = both & (g == 0) ? 16 : 8;
                     int kind = g == 0 ? 16 : g == 1 ? 8 : 4;
                     int start = (second ? s + 8 * pitch : s) + (g == 3 ? 4 : 0);
-                    LaneEdge(p, kind, start, pitch, 1, rows, second ? i1 : i0, lf, thr, second ? l1 : l0);
+                    LaneEdge<TB>(p, kind, start, pitch, 1, rows, second ? i1 : i0, lf, thr, second ? l1 : l0, bd);
                 }
             }
             s += 8;
@@ -761,8 +771,8 @@ public static class Vp9Lpf
     /// filter_selectively_vert (the non420 path: one row of 8x8 blocks from pixel row s) for the lane's pixel row
     /// <paramref name="row"/> (0..7) of it.
     /// </summary>
-    private static void FilterSelectivelyVertLane(ArrayView<byte> p, int s, int pitch, int row, uint mask16x16, uint mask8x8,
-        uint mask4x4, uint mask4x4Int, ArrayView<int> lf, int thr, ulong lfl)
+    private static void FilterSelectivelyVertLane<TB>(ArrayView<byte> p, int s, int pitch, int row, uint mask16x16, uint mask8x8,
+        uint mask4x4, uint mask4x4Int, ArrayView<int> lf, int thr, ulong lfl, int bd) where TB : struct, IVp9Bits
     {
         int k = 0;
         for (uint mask = mask16x16 | mask8x8 | mask4x4 | mask4x4Int; mask != 0; mask >>= 1)
@@ -774,7 +784,7 @@ public static class Vp9Lpf
             {
                 bool inner = j == 1;
                 bool on = inner ? (mask4x4Int & 1) != 0 : kind != 0;
-                if (on) LaneEdge(p, inner ? 4 : kind, s + (inner ? 4 : 0), pitch, 1, 8, row, lf, thr, l);
+                if (on) LaneEdge<TB>(p, inner ? 4 : kind, s + (inner ? 4 : 0), pitch, 1, 8, row, lf, thr, l, bd);
             }
             s += 8;
             k++;
@@ -951,8 +961,8 @@ public static class Vp9Lpf
     // One filter-selectively call site per plane layout: luma and 4:4:4 chroma (vp9_filter_block_plane_ss00) and 4:2:0
     // chroma (_ss11) share filter_selectively_vert_row2, 4:2:2 / 4:4:0 chroma (_non420) uses filter_selectively_vert.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static void SuperblockRowsLane(int lane, ArrayView<byte> p, int yAt, int yStride, int uAt, int vAt, int uvStride,
-        int ssX, int ssY, int miRows, int miRow, int miCol, Vp9LfMask m, Vp9LfNon420Mask n, ArrayView<int> lf, int lfOffset)
+    public static void SuperblockRowsLane<TB>(int lane, ArrayView<byte> p, int yAt, int yStride, int uAt, int vAt, int uvStride,
+        int ssX, int ssY, int miRows, int miRow, int miCol, Vp9LfMask m, Vp9LfNon420Mask n, ArrayView<int> lf, int lfOffset, int bd) where TB : struct, IVp9Bits
     {
         int thr = lfOffset + Vp9LfTable.Thr;
         int rows = 64 >> ssY;
@@ -971,9 +981,9 @@ public static class Vp9Lpf
                 int j = y >> 3, r = j << ssY;
                 uint borderMask = miCol == 0 ? ~1u : ~0u;
                 if ((r < 8) & (miRow + r < miRows))
-                    FilterSelectivelyVertLane(p, at + 8 * j * stride, stride, y & 7, GetByte(n.Vert16, r) & borderMask,
+                    FilterSelectivelyVertLane<TB>(p, at + 8 * j * stride, stride, y & 7, GetByte(n.Vert16, r) & borderMask,
                         GetByte(n.Vert8, r) & borderMask, GetByte(n.Vert4, r) & borderMask, GetByte(n.Int4, r), lf, thr,
-                        Vp9LfNon420Mask.Lfl(ref n, r));
+                        Vp9LfNon420Mask.Lfl(ref n, r), bd);
             }
             else
             {
@@ -987,12 +997,12 @@ public static class Vp9Lpf
                 {
                     int sh = 8 * r, shUv = 2 * r;
                     ulong lfl0 = Vp9LfMask.Lfl(ref m, r), lfl1 = Vp9LfMask.Lfl(ref m, r + (uv ? 2 : 1));
-                    FilterSelectivelyVertRow2Lane(layout, p, at + (uv ? 4 * r : 8 * r) * stride, stride, y & 15,
+                    FilterSelectivelyVertRow2Lane<TB>(layout, p, at + (uv ? 4 * r : 8 * r) * stride, stride, y & 15,
                         uv ? (m.LeftUv2 >> shUv) & 0xffff : (uint)(m.LeftY2 >> sh),
                         uv ? (m.LeftUv1 >> shUv) & 0xffff : (uint)(m.LeftY1 >> sh),
                         uv ? (m.LeftUv0 >> shUv) & 0xffff : (uint)(m.LeftY0 >> sh),
                         uv ? (m.Int4x4Uv >> shUv) & 0xffff : (uint)(m.Int4x4Y >> sh), lf, thr,
-                        uv ? UvLflRow(lfl0) : lfl0, uv ? UvLflRow(lfl1) : lfl1);
+                        uv ? UvLflRow(lfl0) : lfl0, uv ? UvLflRow(lfl1) : lfl1, bd);
                 }
             }
         }
@@ -1075,8 +1085,8 @@ public static class Vp9Lpf
     /// row: 1.9x the vertical pass's work on Velocity.)
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static void SuperblockColumnsLane(int lane, ArrayView<byte> p, int yAt, int yStride, int uAt, int vAt, int uvStride,
-        int ssX, int ssY, int miRows, int miRow, ArrayView<uint> plan, int planAt, ArrayView<int> lf, int lfOffset)
+    public static void SuperblockColumnsLane<TB>(int lane, ArrayView<byte> p, int yAt, int yStride, int uAt, int vAt, int uvStride,
+        int ssX, int ssY, int miRows, int miRow, ArrayView<uint> plan, int planAt, ArrayView<int> lf, int lfOffset, int bd) where TB : struct, IVp9Bits
     {
         int thr = lfOffset + Vp9LfTable.Thr;
         int cols = 64 >> ssX;
@@ -1098,9 +1108,9 @@ public static class Vp9Lpf
                 int rowAt = blockAt + ((8 * r) >> rowShift) * stride;
                 uint code = e & 3;
                 if (code != 0)
-                    LaneEdge(p, code == 3 ? 16 : code == 2 ? 8 : 4, rowAt, 1, stride, 8, i, lf, thr, (int)((e >> 8) & 0xff));
+                    LaneEdge<TB>(p, code == 3 ? 16 : code == 2 ? 8 : 4, rowAt, 1, stride, 8, i, lf, thr, (int)((e >> 8) & 0xff), bd);
                 if ((e & 4) != 0)
-                    LaneEdge(p, 4, rowAt + 4 * stride, 1, stride, 8, i, lf, thr, (int)((e >> 16) & 0xff));
+                    LaneEdge<TB>(p, 4, rowAt + 4 * stride, 1, stride, 8, i, lf, thr, (int)((e >> 16) & 0xff), bd);
             }
         }
     }
@@ -1141,9 +1151,9 @@ public static class Vp9Lpf
     /// filter time was that wait, a dotnet-trace sample of vp9-lf-bench showed.)
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void FilterSuperblockGroup(ArrayView<uint> masks, int maskAt, bool active, ArrayView<byte> p, int yAt,
+    public static void FilterSuperblockGroup<TB>(ArrayView<uint> masks, int maskAt, bool active, ArrayView<byte> p, int yAt,
         int yStride, int uAt, int vAt, int uvStride, int ssX, int ssY, int miRows, int miRow, int miCol, ArrayView<int> lf,
-        int lfOffset, int skipPasses = 0)
+        int lfOffset, int skipPasses = 0, int bd = 8) where TB : struct, IVp9Bits
     {
         int lane = Group.IdxX;
         bool on = active && lf[lfOffset + Vp9LfTable.FrameLevel] != 0;
@@ -1153,9 +1163,9 @@ public static class Vp9Lpf
         if (on) LoadMasks(masks, maskAt, ref m, ref n);
         // skipPasses (diagnostics, vp9-lf-bench; 0 when decoding): bit 0 skips the vertical pass, bit 1 the horizontal one
         if (on & ((skipPasses & 1) == 0))
-            SuperblockRowsLane(lane, p, yAt, yStride, uAt, vAt, uvStride, ssX, ssY, miRows, miRow, miCol, m, n, lf, lfOffset);
+            SuperblockRowsLane<TB>(lane, p, yAt, yStride, uAt, vAt, uvStride, ssX, ssY, miRows, miRow, miCol, m, n, lf, lfOffset, bd);
         Group.Barrier();
         if (on & ((skipPasses & 2) == 0))
-            SuperblockColumnsLane(lane, p, yAt, yStride, uAt, vAt, uvStride, ssX, ssY, miRows, miRow, masks, maskAt + GroupSharedWords, lf, lfOffset);
+            SuperblockColumnsLane<TB>(lane, p, yAt, yStride, uAt, vAt, uvStride, ssX, ssY, miRows, miRow, masks, maskAt + GroupSharedWords, lf, lfOffset, bd);
     }
 }

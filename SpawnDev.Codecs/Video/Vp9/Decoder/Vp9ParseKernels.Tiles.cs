@@ -35,6 +35,7 @@ internal static partial class Vp9ParseKernels
         int eobBase = cnt >= 0 ? cnt + Vp9Cnt.EobBranch + ((tx * 2 + type) * 2 + refType) * 6 * 6 : -1;
         int dqShift = tx == 3 ? 1 : 0;
         int dqv = dqDc;
+        int bd = a[Vp9PArg.BitDepth];   // profiles 2 / 3: cat6 has 16 / 18 extra bits, coefficients are not int16
         int c = 0, coefCtx = c0Ctx, band = 0;
         int pk = t[scanPk];   // packed entry of c (invariant: pk = entry c, pkNext = entry c + 1)
         while (c < maxEob)
@@ -75,13 +76,19 @@ internal static partial class Vp9ParseKernels
                 int token = ReadSym(ref r, d, t, ctx, a, Vp9PScan.CoefConTree, SrcTab, Vp9T.Pareto8Full + (p2 - 1) * 8);
                 int info = t[Vp9PScan.TokenInfo + token];
                 cache = info & 7;
-                val = ((info >> 3) & 127) + ReadCoeff(ref r, d, t, info >> 14, (info >> 10) & 15);
+                // CATEGORY6 above 8 bits: vp9_cat6_prob_high12 (+2 at 10 bits), 18 / 16 extra bits (libvpx decode_coefs)
+                bool cat6Hbd = token == 10 && bd > 8;
+                int probs = cat6Hbd ? Vp9PScan.Cat6High12 + (bd == 10 ? 2 : 0) : info >> 14;
+                int bits = cat6Hbd ? (bd == 12 ? 18 : 16) : (info >> 10) & 15;
+                val = ((info >> 3) & 127) + ReadCoeff(ref r, d, t, probs, bits);
             }
             else if (cnt >= 0) counts[cntBase + (band * 6 + coefCtx) * 4 + 1]++;
             loc[Tc + pos] = cache;
-            int v = (val * dqv) >> dqShift;
+            // 8 bits: libvpx's 8-bit build (int32 product, int16 tran_low_t); above: its high-bit-depth build (the product
+            // in 64 bits, val may use 18 bits; tran_low_t int32)
+            int v = bd > 8 ? (int)(((long)val * dqv) >> dqShift) : (val * dqv) >> dqShift;
             int signed = Read(ref r, d, 128) != 0 ? -v : v;
-            dq[dqAt + pos] = (short)signed;
+            dq[dqAt + pos] = bd > 8 ? signed : (short)signed;
             ++c;
             pk = pkNext;
             coefCtx = (1 + loc[Tc + ((pk >> 10) & 1023)] + loc[Tc + (pk >> 20)]) >> 1;   // get_coef_context

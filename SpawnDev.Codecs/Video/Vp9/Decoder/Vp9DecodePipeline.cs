@@ -26,9 +26,15 @@ internal sealed class Vp9DecodePipeline : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _interPredict = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _interResidual = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _reconIntra = null!;
+    // profiles 2 / 3: the same kernels with libvpx's high-bit-depth transforms, loaded by the first frame above 8 bits
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>? _interResidualHbd;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _reconIntraHbd;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>? _interPredictHbd;
+    private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int>? _lfWaveHbd;
+    private Task? _hbdLoad;
     private int _prevBuffer = -1;
     private Task? _kernelsLoad;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long>? _packDiag;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _packDiag;
 
     public Vp9DecodePipeline(Accelerator accelerator)
     {
@@ -55,16 +61,33 @@ internal sealed class Vp9DecodePipeline : IDisposable
         await _contexts.LoadKernelsAsync();
         await _parser.LoadKernelsAsync();
         _interPredict = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
-            Vp9ReconKernels.InterPredictKernel);
+            Vp9ReconKernels.InterPredictKernel<Vp9Bits8>);
         _interResidual = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel);
+            ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits8>);
         _reconIntra = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int>(Vp9ReconKernels.IntraWaveKernel);
+            ArrayView<int>, ArrayView<int>, int>(Vp9ReconKernels.IntraWaveKernel<Vp9Bits8>);
         _lfInit = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp9LoopFilterKernels.FrameInitKernel);
         _lfWave = await _acc.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int>(
-            Vp9LoopFilterKernels.WavefrontKernel);
+            Vp9LoopFilterKernels.WavefrontKernel<Vp9Bits8>);
         _lfMask = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>>(
             Vp9LoopFilterKernels.MaskKernel);
+    }
+
+    private Task EnsureHighBitDepthKernelsAsync()
+    {
+        if (_hbdLoad == null || _hbdLoad.IsFaulted || _hbdLoad.IsCanceled)
+            _hbdLoad = KernelLoadBatch.RunAsync(_acc, async () =>
+            {
+                _interResidualHbd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                    ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits16>);
+                _reconIntraHbd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                    ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp9ReconKernels.IntraWaveKernel<Vp9Bits16>);
+                _interPredictHbd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                    ArrayView<int>>(Vp9ReconKernels.InterPredictKernel<Vp9Bits16>);
+                _lfWaveHbd = await _acc.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int>(
+                    Vp9LoopFilterKernels.WavefrontKernel<Vp9Bits16>);
+            });
+        return _hbdLoad;
     }
 
     /// <summary>libvpx vp9_loop_filter_frame (after the tiles): filter level table, then the superblock wavefront.</summary>
@@ -91,6 +114,7 @@ internal sealed class Vp9DecodePipeline : IDisposable
         a[Vp9LArg.MiCols] = h.MiCols;
         a[Vp9LArg.SsX] = h.SubsamplingX;
         a[Vp9LArg.SsY] = h.SubsamplingY;
+        a[Vp9LArg.BitDepth] = h.BitDepth;
         a[Vp9LArg.GridOffset] = _parser.GridOffset;
         a[Vp9LArg.Y] = checked((int)b);
         a[Vp9LArg.U] = checked((int)(b + l.UOffset));
@@ -110,7 +134,7 @@ internal sealed class Vp9DecodePipeline : IDisposable
         {
             int rMax = Math.Min(sbRows - 1, k / 2);
             // one thread group per superblock row of the step
-            _lfWave(new KernelConfig(rMax + 1, Vp9Lpf.GroupLanes), _frames.Pool, _lfArgs.View, masks, _lfTable.View, k + stepBias);
+            (h.BitDepth > 8 ? _lfWaveHbd! : _lfWave)(new KernelConfig(rMax + 1, Vp9Lpf.GroupLanes), _frames.Pool, _lfArgs.View, masks, _lfTable.View, k + stepBias);
         }
     }
 
@@ -154,7 +178,8 @@ internal sealed class Vp9DecodePipeline : IDisposable
             _reader.FinishFrame();
             return h;
         }
-        _frames.Ensure(h.NewBuffer, h.Width, h.Height, h.SubsamplingX, h.SubsamplingY);
+        _frames.Ensure(h.NewBuffer, h.Width, h.Height, h.SubsamplingX, h.SubsamplingY, h.BitDepth);
+        if (h.BitDepth > 8) await EnsureHighBitDepthKernelsAsync();
         var timer = StageTimes != null ? System.Diagnostics.Stopwatch.StartNew() : null;
         _contexts.BeginFrame(h);
         _contexts.ReadCompressedHeader(frameView, frameOffset, h);
@@ -203,6 +228,7 @@ internal sealed class Vp9DecodePipeline : IDisposable
         a[Vp9RArg.Lossless] = h.Lossless ? 1 : 0;
         a[Vp9RArg.SsX] = h.SubsamplingX;
         a[Vp9RArg.SsY] = h.SubsamplingY;
+        a[Vp9RArg.BitDepth] = h.BitDepth;
         a[Vp9RArg.SbCols] = (h.MiCols + 7) >> 3;
         a[Vp9RArg.GridOffset] = _parser.GridOffset;
         a[Vp9RArg.DqStride] = _parser.DqStride;
@@ -240,15 +266,17 @@ internal sealed class Vp9DecodePipeline : IDisposable
             }
         _reconArgs.View.CopyFromCPU(a);   // frame metadata scalars
         // inter prediction of every inter pixel, then the inter residual per transform block (after all prediction),
-        // then the intra blocks on the superblock wavefront row + col
+        // then the intra blocks on the superblock wavefront row + col (the high-bit-depth transforms above 8 bits)
+        var interResidual = h.BitDepth > 8 ? _interResidualHbd! : _interResidual;
+        var reconIntra = h.BitDepth > 8 ? _reconIntraHbd! : _reconIntra;
         if (!h.IsIntraOnlyFrame)
         {
-            _interPredict(predUnits, _frames.Pool, _reconArgs.View, _parser.ModeInfo, _scratch.View);
-            _interResidual(residUnits, _frames.Pool, _reconArgs.View, _tables.View, _parser.ModeInfo, _parser.Superblocks,
+            (h.BitDepth > 8 ? _interPredictHbd! : _interPredict)(predUnits, _frames.Pool, _reconArgs.View, _parser.ModeInfo, _scratch.View);
+            interResidual(residUnits, _frames.Pool, _reconArgs.View, _tables.View, _parser.ModeInfo, _parser.Superblocks,
                 _parser.Coefficients, _scratch.View);
         }
         for (int k = 0; k < sbRows + sbCols - 1; k++)
-            _reconIntra(Math.Min(sbRows - 1, k) + 1, _frames.Pool, _reconArgs.View, _tables.View, _parser.ModeInfo, _parser.Superblocks,
+            reconIntra(Math.Min(sbRows - 1, k) + 1, _frames.Pool, _reconArgs.View, _tables.View, _parser.ModeInfo, _parser.Superblocks,
                 _parser.Coefficients, _scratch.View, k);
     }
 
@@ -268,11 +296,11 @@ internal sealed class Vp9DecodePipeline : IDisposable
         var l = _frames.Layout(buffer);
         long b = _frames.Offset(buffer);
         int uvW = l.UvCropWidth, uvH = l.UvCropHeight;
-        long total = (long)l.Width * l.Height + 2L * uvW * uvH;
+        long total = ((long)l.Width * l.Height + 2L * uvW * uvH) << l.SampleShift;
         var dst = _acc.Allocate1D<byte>(total);
-        var pack = _packDiag ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long>(
+        var pack = _packDiag ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>(
             Vp9OutputKernels.PackPlanesKernel);
-        pack((int)total, _frames.Pool, dst.View, l.Width, l.Height, uvW, uvH, l.YStride, l.UvStride, b, b + l.UOffset, b + l.VOffset);
+        pack((int)total, _frames.Pool, dst.View, l.Width, l.Height, uvW, uvH, l.YStride, l.UvStride, b, b + l.UOffset, b + l.VOffset, l.SampleShift);
         return dst;
     }
 

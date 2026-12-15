@@ -26,7 +26,7 @@ internal static class Vp9PArg
         AllowHp = 7, UsePrevMvs = 8, Lossless = 9, SegEnabled = 10, SegUpdateMap = 11, SegTemporal = 12,
         SegTree = 13, SegPred = 20, SegMask = 23, SegData = 31, SignBias = 63, Dequant = 67, SbCols = 99,
         GridOffset = 101, LastSegOffset = 102, CurSegOffset = 103, CurMvOffset = 104, PrevMvOffset = 105,
-        DqStride = 109, DqU = 110, DqV = 111, StatusOffset = 112, SsX = 113, SsY = 114,
+        DqStride = 109, DqU = 110, DqV = 111, StatusOffset = 112, SsX = 113, SsY = 114, BitDepth = 115,
         TileBuf = 128;
     public const int Count = TileBuf + 2 * 4 * 64;
 }
@@ -92,8 +92,10 @@ internal static class Vp9PScan
     /// <see cref="Tables"/>, bits 14 and up).
     /// </summary>
     public const int TokenInfo = CoefConTree + 16;
+    /// <summary>vp9_cat6_prob_high12 (18 probabilities; 12-bit cat6 reads all, 10-bit the last 16).</summary>
+    public const int Cat6High12 = TokenInfo + 11;
     /// <summary>All of <see cref="Tables"/>.</summary>
-    public const int TotalInts = TokenInfo + 11;
+    public const int TotalInts = Cat6High12 + 18;
 
     /// <summary><see cref="Vp9T.Packed"/> followed by the packed scans and the small trees (built once from libvpx's constant tables).</summary>
     public static readonly int[] Tables = Build();
@@ -113,6 +115,7 @@ internal static class Vp9PScan
         int[] minVal = { 0, 0, 2, 3, 4, 5, 7, 11, 19, 35, 67 };
         int[] bits = { 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 14 };
         int[] probs = { 0, 0, 0, 0, 0, Vp9T.Cat1Prob, Vp9T.Cat2Prob, Vp9T.Cat3Prob, Vp9T.Cat4Prob, Vp9T.Cat5Prob, Vp9T.Cat6Prob };
+        for (int k = 0; k < 18; k++) all[Cat6High12 + k] = Vp9HighBitDepthTables.Cat6ProbHigh12[k];
         for (int tok = 2; tok <= 10; tok++)
             all[TokenInfo + tok] = t[Vp9T.PtEnergyClass + tok] | (minVal[tok] << 3) | (bits[tok] << 10) | (probs[tok] << 14);
         for (int tx = 0; tx < 4; tx++)

@@ -41,8 +41,8 @@ and reads back the finished file or picture. The same library and the same kerne
   method 0-6, quality, `-exact` and `-near_lossless` (1,039 files; ALPH payloads with every alpha option: 1,016), and
   JPEG encode matches libjpeg-turbo file for file; WebP and JPEG decode match libwebp and libjpeg-turbo pixel for pixel.
 - **Video:** VP8, VP9 and AV1 encoders and decoders. The VP9 encoder writes inter frames (motion search, parallel entropy
-  coding, tiles) and the VP9 decoder is a full profile-0 decoder that matches libvpx bit for bit on its 303 conformance
-  vectors; the VP8 decoder (`Vp8DecoderGpu`, key and inter frames) matches libvpx bit for bit on its 62 VP8 conformance
+  coding, tiles) and the VP9 decoder decodes every profile (0..3: 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4, 8 / 10 / 12-bit) and
+  matches libvpx bit for bit on its 303 profile-0 and 11 profile 1..3 conformance vectors; the VP8 decoder (`Vp8DecoderGpu`, key and inter frames) matches libvpx bit for bit on its 62 VP8 conformance
   vectors; the AV1 decoder (`Av1DecoderGpu`, every AV1 tool, 8 / 10-bit, IVF / WebM / MP4) matches libaom bit for bit on
   its 242 conformance vectors; the VP8 and AV1 encoders are keyframe-only. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
   `WebMVideoLoaderGpu` loads a VP9 WebM back as RGB frames.
@@ -183,7 +183,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **PSD** (layered, write) | `PsdEncoderGpu`: PSD version 1, RGB 8-bit, RLE; layers (position, opacity, 26 blend modes, visibility, Unicode names), merged image with or without alpha | n/a |
 | **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, GIF and BMP on the device and dispatches |
 | **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames) | `Vp8DecoderGpu` (key and inter frames, bit-exact with libvpx on its 62 conformance vectors); `Vp8FullKeyframeDecoderGpu` (one key frame) |
-| **VP9** | `Vp9EncoderGpu` (key frames, then inter frames with motion search; parallel entropy coding; fixed quantizer) and `Vp9KeyframeEncoderGpu` (keyframes, batches) | `Vp9DecoderGpu` (profile 0, every libvpx profile-0 feature, WebM alpha); `Vp9KeyframeDecoderGpu` is obsolete |
+| **VP9** | `Vp9EncoderGpu` (key frames, then inter frames with motion search; parallel entropy coding; fixed quantizer) and `Vp9KeyframeEncoderGpu` (keyframes, batches) | `Vp9DecoderGpu` (profiles 0..3, every libvpx feature, WebM alpha); `Vp9KeyframeDecoderGpu` is obsolete |
 | **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device) | `Av1DecoderGpu` (every AV1 tool: intra, inter with compound / scaled / OBMC / warped / inter-intra, intra block copy, palette, all loop filters, superres, film grain; 8 and 10-bit; IVF, WebM and MP4; bit-exact with libaom on its 242 conformance vectors); `Av1KeyframeDecoderGpu` is obsolete |
 | **Vorbis** | `VorbisAudioEncoderGpu` (first version: mono, fixed block size) | `VorbisAudioDecoderGpu` (any channel count, block switching, libvorbis parity) |
 | **FLAC** | `FlacEncoderGpu` (levels 0..8: fixed and LPC prediction, Rice coding, stereo decorrelation, MD5; any rate, 1..8 channels, 4..24 bits) | `FlacDecoderGpu` (any conforming stream, 4..32 bits, MD5 check) |

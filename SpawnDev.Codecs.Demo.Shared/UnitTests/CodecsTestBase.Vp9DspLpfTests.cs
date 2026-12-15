@@ -228,7 +228,7 @@ public abstract partial class CodecsTestBase
         Group.Barrier();
         // the superblock's top-left pixel sits 8 rows / columns into each window
         int pitchY = meta[k + 11], pitchUv = meta[k + 12];
-        Vp9Lpf.FilterSuperblockGroup(shared, 0, true, pix, meta[k + 8] + 8 * pitchY + 8, pitchY, meta[k + 9] + 8 * pitchUv + 8,
+        Vp9Lpf.FilterSuperblockGroup<Vp9Bits8>(shared, 0, true, pix, meta[k + 8] + 8 * pitchY + 8, pitchY, meta[k + 9] + 8 * pitchUv + 8,
             meta[k + 10] + 8 * pitchUv + 8, pitchUv, ssX, ssY, miRows, miRow, miCol, lf, lfOffset);
     }
 

@@ -71,6 +71,8 @@ internal struct Vp9InterRefPlane
     public int XStepQ4;
     /// <summary>The reference's <see cref="Vp9ScaleFactors.YStepQ4"/>.</summary>
     public int YStepQ4;
+    /// <summary>8, 10 or 12 (the frame's and its references'): above 8 a pool sample is two bytes (Vp9Px).</summary>
+    public int BitDepth;
 }
 
 /// <summary>A VP9 filter kernel (libvpx InterpKernel): 8 taps summing to 128.</summary>
@@ -292,17 +294,18 @@ internal static class Vp9InterPred
 
     // ---------------------------------------------------------------- vpx_convolve.c
 
-    /// <summary>clip_pixel(ROUND_POWER_OF_TWO(sum, FILTER_BITS)).</summary>
-    private static int RoundClip(int sum)
+    /// <summary>clip_pixel(ROUND_POWER_OF_TWO(sum, FILTER_BITS)) / clip_pixel_highbd(..., bd).</summary>
+    private static int RoundClip(int sum, int bd)
     {
         int v = (sum + (1 << (FilterBits - 1))) >> FilterBits;
-        return v < 0 ? 0 : v > 255 ? 255 : v;
+        int max = (1 << bd) - 1;
+        return v < 0 ? 0 : v > max ? max : v;
     }
 
     /// <summary>Stores a predicted pixel: the plain convolves write it, the _avg ones write ROUND_POWER_OF_TWO(dst + v, 1).</summary>
-    private static void Store(ArrayView<byte> dst, int at, int v, bool avg)
+    private static void Store<TB>(ArrayView<byte> dst, int at, int v, bool avg, int bd) where TB : struct, IVp9Bits
     {
-        dst[at] = (byte)(avg ? (dst[at] + v + 1) >> 1 : v);
+        default(TB).Set(dst, at, avg ? (default(TB).Get(dst, at) + v + 1) >> 1 : v);
     }
 
     /// <summary>Reference pixel (x, y) of a plane. With <paramref name="edge"/> the coordinate is clamped to the crop
@@ -311,45 +314,45 @@ internal static class Vp9InterPred
     /// rectangle: libvpx's own test (x0 &gt;= 0, x1 &lt;= frame_width - 1 on the padded window, x1 computed from the
     /// 1/16-pel position x0_16 &gt;= 16 * x0 + subpel_x, so the last tap read, x0 + ((subpel_x + (w - 1) * xs) &gt;&gt; 4) + 4,
     /// is at most x1 - 1).</summary>
-    private static int Fetch(ArrayView<byte> src, in Vp9InterRefPlane p, int x, int y, bool edge)
+    private static int Fetch<TB>(ArrayView<byte> src, in Vp9InterRefPlane p, int x, int y, bool edge) where TB : struct, IVp9Bits
     {
         if (edge)
         {
             x = x < 0 ? 0 : x > p.CropWidth - 1 ? p.CropWidth - 1 : x;
             y = y < 0 ? 0 : y > p.CropHeight - 1 ? p.CropHeight - 1 : y;
         }
-        return src[p.Offset + y * p.Stride + x];
+        return default(TB).Get(src, p.Offset + y * p.Stride + x);
     }
 
     /// <summary>The 8-tap dot product of row <paramref name="y"/> from column <paramref name="x"/> (the first tap).</summary>
-    private static int DotRow(ArrayView<byte> src, in Vp9InterRefPlane p, int x, int y, bool edge, in Vp9Kernel8 k) =>
-        Fetch(src, p, x, y, edge) * k.T0 + Fetch(src, p, x + 1, y, edge) * k.T1 + Fetch(src, p, x + 2, y, edge) * k.T2 +
-        Fetch(src, p, x + 3, y, edge) * k.T3 + Fetch(src, p, x + 4, y, edge) * k.T4 + Fetch(src, p, x + 5, y, edge) * k.T5 +
-        Fetch(src, p, x + 6, y, edge) * k.T6 + Fetch(src, p, x + 7, y, edge) * k.T7;
+    private static int DotRow<TB>(ArrayView<byte> src, in Vp9InterRefPlane p, int x, int y, bool edge, in Vp9Kernel8 k) where TB : struct, IVp9Bits =>
+        Fetch<TB>(src, p, x, y, edge) * k.T0 + Fetch<TB>(src, p, x + 1, y, edge) * k.T1 + Fetch<TB>(src, p, x + 2, y, edge) * k.T2 +
+        Fetch<TB>(src, p, x + 3, y, edge) * k.T3 + Fetch<TB>(src, p, x + 4, y, edge) * k.T4 + Fetch<TB>(src, p, x + 5, y, edge) * k.T5 +
+        Fetch<TB>(src, p, x + 6, y, edge) * k.T6 + Fetch<TB>(src, p, x + 7, y, edge) * k.T7;
 
     /// <summary>The 8-tap dot product of column <paramref name="x"/> from row <paramref name="y"/> (the first tap).</summary>
-    private static int DotCol(ArrayView<byte> src, in Vp9InterRefPlane p, int x, int y, bool edge, in Vp9Kernel8 k) =>
-        Fetch(src, p, x, y, edge) * k.T0 + Fetch(src, p, x, y + 1, edge) * k.T1 + Fetch(src, p, x, y + 2, edge) * k.T2 +
-        Fetch(src, p, x, y + 3, edge) * k.T3 + Fetch(src, p, x, y + 4, edge) * k.T4 + Fetch(src, p, x, y + 5, edge) * k.T5 +
-        Fetch(src, p, x, y + 6, edge) * k.T6 + Fetch(src, p, x, y + 7, edge) * k.T7;
+    private static int DotCol<TB>(ArrayView<byte> src, in Vp9InterRefPlane p, int x, int y, bool edge, in Vp9Kernel8 k) where TB : struct, IVp9Bits =>
+        Fetch<TB>(src, p, x, y, edge) * k.T0 + Fetch<TB>(src, p, x, y + 1, edge) * k.T1 + Fetch<TB>(src, p, x, y + 2, edge) * k.T2 +
+        Fetch<TB>(src, p, x, y + 3, edge) * k.T3 + Fetch<TB>(src, p, x, y + 4, edge) * k.T4 + Fetch<TB>(src, p, x, y + 5, edge) * k.T5 +
+        Fetch<TB>(src, p, x, y + 6, edge) * k.T6 + Fetch<TB>(src, p, x, y + 7, edge) * k.T7;
 
     // The four convolves of vpx_convolve.c, each called from one place (PredictOne). One merged body with the choice
     // inside the pixel loops made Velocity's reconstruction 1.8x slower (divergent per-pixel branches on SIMD lanes);
     // four bodies with one call site each cost about as much WGSL.
 
     /// <summary>vpx_convolve_copy_c / vpx_convolve_avg_c: the w x h block at (x0, y0).</summary>
-    private static void ConvolveCopy(ArrayView<byte> src, in Vp9InterRefPlane p, int x0, int y0, bool edge,
-        ArrayView<byte> dst, int dstAt, int dstStride, int w, int h, bool avg)
+    private static void ConvolveCopy<TB>(ArrayView<byte> src, in Vp9InterRefPlane p, int x0, int y0, bool edge,
+        ArrayView<byte> dst, int dstAt, int dstStride, int w, int h, bool avg) where TB : struct, IVp9Bits
     {
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
-                Store(dst, dstAt + y * dstStride + x, Fetch(src, p, x0 + x, y0 + y, edge), avg);
+                Store<TB>(dst, dstAt + y * dstStride + x, Fetch<TB>(src, p, x0 + x, y0 + y, edge), avg, p.BitDepth);
     }
 
     /// <summary>convolve_horiz / convolve_avg_horiz (vpx_convolve8_horiz, _avg_horiz, vpx_scaled_horiz, _avg_horiz):
     /// rows y0.., output x filtered at 1/16-pel position x0_q4 + x * x_step_q4 (src -= SUBPEL_TAPS / 2 - 1).</summary>
-    private static void ConvolveHoriz(ArrayView<byte> src, in Vp9InterRefPlane p, int x0, int y0, bool edge, int filter,
-        int x0Q4, int xStepQ4, ArrayView<byte> dst, int dstAt, int dstStride, int w, int h, bool avg)
+    private static void ConvolveHoriz<TB>(ArrayView<byte> src, in Vp9InterRefPlane p, int x0, int y0, bool edge, int filter,
+        int x0Q4, int xStepQ4, ArrayView<byte> dst, int dstAt, int dstStride, int w, int h, bool avg) where TB : struct, IVp9Bits
     {
         for (int y = 0; y < h; y++)
         {
@@ -357,8 +360,8 @@ internal static class Vp9InterPred
             for (int x = 0; x < w; x++)
             {
                 var k = Kernel(filter, xQ4 & SubpelMask);
-                int sum = DotRow(src, p, x0 - (SubpelTaps / 2 - 1) + (xQ4 >> SubpelBits), y0 + y, edge, k);
-                Store(dst, dstAt + y * dstStride + x, RoundClip(sum), avg);
+                int sum = DotRow<TB>(src, p, x0 - (SubpelTaps / 2 - 1) + (xQ4 >> SubpelBits), y0 + y, edge, k);
+                Store<TB>(dst, dstAt + y * dstStride + x, RoundClip(sum, p.BitDepth), avg, p.BitDepth);
                 xQ4 += xStepQ4;
             }
         }
@@ -366,8 +369,8 @@ internal static class Vp9InterPred
 
     /// <summary>convolve_vert / convolve_avg_vert (vpx_convolve8_vert, _avg_vert, vpx_scaled_vert, _avg_vert): columns
     /// x0.., output y filtered at 1/16-pel position y0_q4 + y * y_step_q4 (src -= src_stride * (SUBPEL_TAPS / 2 - 1)).</summary>
-    private static void ConvolveVert(ArrayView<byte> src, in Vp9InterRefPlane p, int x0, int y0, bool edge, int filter,
-        int y0Q4, int yStepQ4, ArrayView<byte> dst, int dstAt, int dstStride, int w, int h, bool avg)
+    private static void ConvolveVert<TB>(ArrayView<byte> src, in Vp9InterRefPlane p, int x0, int y0, bool edge, int filter,
+        int y0Q4, int yStepQ4, ArrayView<byte> dst, int dstAt, int dstStride, int w, int h, bool avg) where TB : struct, IVp9Bits
     {
         for (int x = 0; x < w; x++)
         {
@@ -375,8 +378,8 @@ internal static class Vp9InterPred
             for (int y = 0; y < h; y++)
             {
                 var k = Kernel(filter, yQ4 & SubpelMask);
-                int sum = DotCol(src, p, x0 + x, y0 - (SubpelTaps / 2 - 1) + (yQ4 >> SubpelBits), edge, k);
-                Store(dst, dstAt + y * dstStride + x, RoundClip(sum), avg);
+                int sum = DotCol<TB>(src, p, x0 + x, y0 - (SubpelTaps / 2 - 1) + (yQ4 >> SubpelBits), edge, k);
+                Store<TB>(dst, dstAt + y * dstStride + x, RoundClip(sum, p.BitDepth), avg, p.BitDepth);
                 yQ4 += yStepQ4;
             }
         }
@@ -385,9 +388,9 @@ internal static class Vp9InterPred
     /// <summary>vpx_convolve8_c / vpx_convolve8_avg_c (also vpx_scaled_2d / _avg_2d): horizontal pass over
     /// intermediate_height = (((h - 1) * y_step_q4 + y0_q4) &gt;&gt; SUBPEL_BITS) + SUBPEL_TAPS rows from y0 - 3 into byte
     /// values, then the vertical pass over them; done column by column (see the file header).</summary>
-    private static void Convolve2D(ArrayView<byte> src, in Vp9InterRefPlane p, int x0, int y0, bool edge, int filter,
+    private static void Convolve2D<TB>(ArrayView<byte> src, in Vp9InterRefPlane p, int x0, int y0, bool edge, int filter,
         int x0Q4, int xStepQ4, int y0Q4, int yStepQ4, ArrayView<byte> dst, int dstAt, int dstStride, int w, int h, bool avg,
-        ArrayView<int> temp, int tempAt)
+        ArrayView<int> temp, int tempAt) where TB : struct, IVp9Bits
     {
         int intermediateHeight = (((h - 1) * yStepQ4 + y0Q4) >> SubpelBits) + SubpelTaps;
         int xQ4 = x0Q4;
@@ -396,7 +399,7 @@ internal static class Vp9InterPred
             var kx = Kernel(filter, xQ4 & SubpelMask);
             int col = x0 - (SubpelTaps / 2 - 1) + (xQ4 >> SubpelBits);
             for (int r = 0; r < intermediateHeight; r++)
-                temp[tempAt + r] = RoundClip(DotRow(src, p, col, y0 - (SubpelTaps / 2 - 1) + r, edge, kx));
+                temp[tempAt + r] = RoundClip(DotRow<TB>(src, p, col, y0 - (SubpelTaps / 2 - 1) + r, edge, kx), p.BitDepth);
             int yQ4 = y0Q4;
             for (int y = 0; y < h; y++)
             {
@@ -404,7 +407,7 @@ internal static class Vp9InterPred
                 int t = tempAt + (yQ4 >> SubpelBits);
                 int sum = temp[t] * ky.T0 + temp[t + 1] * ky.T1 + temp[t + 2] * ky.T2 + temp[t + 3] * ky.T3 +
                           temp[t + 4] * ky.T4 + temp[t + 5] * ky.T5 + temp[t + 6] * ky.T6 + temp[t + 7] * ky.T7;
-                Store(dst, dstAt + y * dstStride + x, RoundClip(sum), avg);
+                Store<TB>(dst, dstAt + y * dstStride + x, RoundClip(sum, p.BitDepth), avg, p.BitDepth);
                 yQ4 += yStepQ4;
             }
             xQ4 += xStepQ4;
@@ -482,13 +485,13 @@ internal static class Vp9InterPred
     // A real function on Wasm (and on the WebGPU / WebGL backends once ILGPU emits view-taking helpers as functions),
     // not inlined at every call site: keeps the kernels small enough for the browsers' shader and Wasm compilers.
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static void PredictBlockPlane(int ssX, int ssY, int miRow, int miCol, int miRows, int miCols,
+    public static void PredictBlockPlane<TB>(int ssX, int ssY, int miRow, int miCol, int miRows, int miCols,
         ArrayView<int> mi, int miAt,
         ArrayView<byte> refs, Vp9InterRefPlane ref0Plane, Vp9InterRefPlane ref1Plane,
-        ArrayView<byte> dst, int dstAt, int dstStride, ArrayView<int> scratch, int scratchAt)
+        ArrayView<byte> dst, int dstAt, int dstStride, ArrayView<int> scratch, int scratchAt) where TB : struct, IVp9Bits
     {
         // the whole block: every block lies inside its 64 x 64 superblock
-        PredictBlockPlaneRegion(ssX, ssY, miRow, miCol, miRows, miCols, mi, miAt, refs, ref0Plane, ref1Plane,
+        PredictBlockPlaneRegion<TB>(ssX, ssY, miRow, miCol, miRows, miCols, mi, miAt, refs, ref0Plane, ref1Plane,
             dst, dstAt, dstStride, 0, 0, 64, 64, scratch, scratchAt);
     }
 
@@ -508,10 +511,10 @@ internal static class Vp9InterPred
     /// <param name="scratch">At least <see cref="ScratchInts"/> ints at <paramref name="scratchAt"/>, or
     /// <see cref="RegionScratchInts"/> when <paramref name="rh"/> &lt;= 4.</param>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    public static void PredictBlockPlaneRegion(int ssX, int ssY, int miRow, int miCol, int miRows, int miCols,
+    public static void PredictBlockPlaneRegion<TB>(int ssX, int ssY, int miRow, int miCol, int miRows, int miCols,
         ArrayView<int> mi, int miAt,
         ArrayView<byte> refs, Vp9InterRefPlane ref0Plane, Vp9InterRefPlane ref1Plane,
-        ArrayView<byte> dst, int dstAt, int dstStride, int rx, int ry, int rw, int rh, ArrayView<int> scratch, int scratchAt)
+        ArrayView<byte> dst, int dstAt, int dstStride, int rx, int ry, int rw, int rh, ArrayView<int> scratch, int scratchAt) where TB : struct, IVp9Bits
     {
         int bsize = mi[miAt + Vp9Mi.SbType];
         int filter = mi[miAt + Vp9Mi.Interp];
@@ -522,7 +525,7 @@ internal static class Vp9InterPred
         int toLeft = -((miCol * 8) * 8), toRight = ((miCols - bw - miCol) * 8) * 8;
         // one PredictRef call site: the first reference, then the second (compound) one averaged in
         for (int refIdx = 0; refIdx < (compound ? 2 : 1); refIdx++)
-            PredictRef(ssX, ssY, miRow, miCol, bsize, bw, bh, toLeft, toRight, toTop, toBottom, filter, mi, miAt, refIdx,
+            PredictRef<TB>(ssX, ssY, miRow, miCol, bsize, bw, bh, toLeft, toRight, toTop, toBottom, filter, mi, miAt, refIdx,
                 refs, refIdx == 0 ? ref0Plane : ref1Plane, dst, dstAt, dstStride, rx, ry, rw, rh, scratch, scratchAt);
     }
 
@@ -530,10 +533,10 @@ internal static class Vp9InterPred
     /// pixels of the region (rx, ry, rw, rh) of the plane block. libvpx's dec_build_inter_predictors calls: one per 4x4
     /// below BLOCK_8X8 (each with its own MV, average_split_mvs in raster order), else one for the whole block; a grid of
     /// calls either way, with one call site.</summary>
-    private static void PredictRef(int ssX, int ssY, int miRow, int miCol, int bsize, int bw, int bh,
+    private static void PredictRef<TB>(int ssX, int ssY, int miRow, int miCol, int bsize, int bw, int bh,
         int toLeft, int toRight, int toTop, int toBottom, int filter, ArrayView<int> mi, int miAt, int refIdx,
         ArrayView<byte> src, Vp9InterRefPlane p, ArrayView<byte> dst, int dstAt, int dstStride,
-        int rx, int ry, int rw, int rh, ArrayView<int> scratch, int scratchAt)
+        int rx, int ry, int rw, int rh, ArrayView<int> scratch, int scratchAt) where TB : struct, IVp9Bits
     {
         int n4w = (bw << 1) >> ssX, n4h = (bh << 1) >> ssY;   // set_plane_n4
         int n4wX4 = 4 * n4w, n4hX4 = 4 * n4h;
@@ -554,7 +557,7 @@ internal static class Vp9InterPred
                 if ((cx0 < cx1) & (cy0 < cy1))
                 {
                     int mv = split ? AverageSplitMv(mi, bmiAt, ssX, ssY, y * n4w + x) : mi[miAt + Vp9Mi.Mv0 + refIdx];
-                    PredictOne(src, p, ssX, ssY, n4wX4, n4hX4, ux, uy, uw, uh, cx0 - ux, cy0 - uy, cx1 - cx0, cy1 - cy0,
+                    PredictOne<TB>(src, p, ssX, ssY, n4wX4, n4hX4, ux, uy, uw, uh, cx0 - ux, cy0 - uy, cx1 - cx0, cy1 - cy0,
                         miX, miY, toLeft, toRight, toTop, toBottom, filter, MvRow(mv), MvCol(mv), avg, dst, dstAt, dstStride,
                         scratch, scratchAt);
                 }
@@ -564,9 +567,9 @@ internal static class Vp9InterPred
     /// <summary>dec_build_inter_predictors(plane, bw, bh, x, y, w, h, mi_x, mi_y, kernel, sf, mv, is_scaled, ref): the
     /// w x h block at (x, y) inside the bw x bh plane block, MV (mvRow, mvCol) in 1/8 luma pel. Only the part
     /// (rx, ry, rw, rh) of the call's w x h output (relative to (x, y), non-empty, inside it) is produced.</summary>
-    private static void PredictOne(ArrayView<byte> src, in Vp9InterRefPlane p, int ssX, int ssY, int bw, int bh,
+    private static void PredictOne<TB>(ArrayView<byte> src, in Vp9InterRefPlane p, int ssX, int ssY, int bw, int bh,
         int x, int y, int w, int h, int rx, int ry, int rw, int rh, int miX, int miY, int toLeft, int toRight, int toTop, int toBottom,
-        int filter, int mvRow, int mvCol, bool avg, ArrayView<byte> dst, int dstAt, int dstStride, ArrayView<int> scratch, int scratchAt)
+        int filter, int mvRow, int mvCol, bool avg, ArrayView<byte> dst, int dstAt, int dstStride, ArrayView<int> scratch, int scratchAt) where TB : struct, IVp9Bits
     {
         int x0, y0, x0_16, y0_16, smvRow, smvCol, xs, ys;
         if (IsScaled(p.XScaleFp, p.YScaleFp))
@@ -623,7 +626,7 @@ internal static class Vp9InterPred
         // a multiple of 16). Starting at column rx instead, with origin ox = x0 + (qx >> 4) and phase qx & 15 where
         // qx = subpel_x + rx * xs, gives every column of the part the same q & 15 and the same x0 + (q >> 4), so the
         // same taps over the same source pixels (and in the 2-D convolve the same intermediate rows, each
-        // RoundClip(DotRow(column, row)) of the same column and row). Likewise for rows. The convolve variant, the
+        // RoundClip(DotRow<TB>(column, row)) of the same column and row). Likewise for rows. The convolve variant, the
         // window test (edge) and the scaled setup above stay those of the whole call, as libvpx computes them.
         int qx = subpelX + rx * xs, qy = subpelY + ry * ys;
         int ox = x0 + (qx >> SubpelBits), oy = y0 + (qy >> SubpelBits);
@@ -645,9 +648,9 @@ internal static class Vp9InterPred
         else if (!scaleX & !fx) hf = false;
         else if (!scaleY & !fy) vf = false;
         // one call site per convolve, the choice made once (not inside the pixel loops)
-        if (hf & vf) Convolve2D(src, p, ox, oy, edge, filter, qx, xs, qy, ys, dst, at, dstStride, rw, rh, avg, scratch, scratchAt);
-        else if (hf) ConvolveHoriz(src, p, ox, oy, edge, filter, qx, xs, dst, at, dstStride, rw, rh, avg);
-        else if (vf) ConvolveVert(src, p, ox, oy, edge, filter, qy, ys, dst, at, dstStride, rw, rh, avg);
-        else ConvolveCopy(src, p, ox, oy, edge, dst, at, dstStride, rw, rh, avg);
+        if (hf & vf) Convolve2D<TB>(src, p, ox, oy, edge, filter, qx, xs, qy, ys, dst, at, dstStride, rw, rh, avg, scratch, scratchAt);
+        else if (hf) ConvolveHoriz<TB>(src, p, ox, oy, edge, filter, qx, xs, dst, at, dstStride, rw, rh, avg);
+        else if (vf) ConvolveVert<TB>(src, p, ox, oy, edge, filter, qy, ys, dst, at, dstStride, rw, rh, avg);
+        else ConvolveCopy<TB>(src, p, ox, oy, edge, dst, at, dstStride, rw, rh, avg);
     }
 }

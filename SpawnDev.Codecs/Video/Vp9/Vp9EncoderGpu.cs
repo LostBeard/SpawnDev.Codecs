@@ -83,7 +83,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         ArrayView<int>, int> _refine = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>> _compressed = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int> _uncompressed = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long>? _pack;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _pack;
     private Task? _kernelsLoad;
 
     /// <summary>The frame buffer (0 or 1) holding the last encoded frame's reconstruction; -1 before the first frame.</summary>
@@ -200,11 +200,11 @@ public sealed class Vp9EncoderGpu : IDisposable
         _setup = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
             Vp9InterEncodeKernels.SetupKernel);
         _predict = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
-            Vp9ReconKernels.InterPredictKernel);
+            Vp9ReconKernels.InterPredictKernel<Vp9Bits8>);
         _forward = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<short>, ArrayView<ushort>>(Vp9InterEncodeKernels.ForwardKernel);
         _residual = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel);
+            ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits8>);
         _entropy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp9InterEntropy.StepKernel);
         _downsample = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(
@@ -381,6 +381,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9RArg.MiRows] = miRows;
         a[Vp9RArg.SsX] = 1;
         a[Vp9RArg.SsY] = 1;
+        a[Vp9RArg.BitDepth] = 8;   // the decoder's recon kernels (profile 0)
         a[Vp9RArg.SbCols] = sbCols;
         a[Vp9RArg.GridOffset] = miCols * miRows * Vp9Mi.Stride;
         a[Vp9RArg.DqStride] = _dqStride;
@@ -642,9 +643,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         int uvW = l.UvCropWidth, uvH = l.UvCropHeight;
         long total = (long)l.Width * l.Height + 2L * uvW * uvH;
         using var dst = _acc.Allocate1D<byte>(total);
-        var pack = _pack ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long>(
+        var pack = _pack ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>(
             Vp9OutputKernels.PackPlanesKernel);
-        pack((int)total, _frames.Pool, dst.View, l.Width, l.Height, uvW, uvH, l.YStride, l.UvStride, b, b + l.UOffset, b + l.VOffset);
+        pack((int)total, _frames.Pool, dst.View, l.Width, l.Height, uvW, uvH, l.YStride, l.UvStride, b, b + l.UOffset, b + l.VOffset, 0);
         return await dst.View.CopyToHostAsync();
     }
 

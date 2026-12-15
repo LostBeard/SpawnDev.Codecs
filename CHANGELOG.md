@@ -15,6 +15,13 @@
   decodes reuse them.
   `DecodeFileAsync` (IVF, WebM / Matroska, MP4 plain or fragmented), `DecodePacketAsync` (managed / `ArrayView1D` /
   `TypedArray`), `Av1Packets` (demux). Supersedes `Av1KeyframeDecoderGpu`.
+- **`Vp9DecoderGpu`: VP9 profiles 1, 2 and 3.** 4:2:2, 4:4:0 and 4:4:4 at 8 bits, and 10 and 12-bit streams in every
+  chroma format: every picture of libvpx's 11 profile 1..3 conformance vectors equals libvpx v1.17.0's (CUDA). Above 8
+  bits the frame buffers hold 16-bit samples and the pictures come out as 16-bit little-endian planes
+  (`Vp9PictureFormat.BitDepth`, `BytesPerSample`; `PlanarBytes` counts bytes); libvpx's high-bit-depth inverse transforms
+  are generated from its source, its 10 / 12-bit quantizer tables too (`Vp9Dequantizer.DcQuant / AcQuant` take a bit
+  depth). The sample format is a kernel type argument (`IVp9Bits`: `Vp9Bits8`, `Vp9Bits16`), so profile 0's kernels
+  are unchanged and the high-bit-depth ones load with the first such frame.
 
 ## 1.1.16 (2026-12-14)
 
