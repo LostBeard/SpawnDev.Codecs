@@ -45,8 +45,8 @@ public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadO
 
     /// <summary>
     /// The stream's transfer_characteristics (ISO 23091-4 / H.273: 1 BT.709, 2 unspecified, 13 sRGB, 16 PQ, 18 HLG ...): what
-    /// ComfyUI's GetVideoComponents maps to its color_space ("sRGB" when unspecified). From the AV1 sequence header; 2 for VP9
-    /// (its bitstream carries none).
+    /// ComfyUI's GetVideoComponents maps to its color_space ("sRGB" when unspecified). From the AV1 sequence header; for VP9 (whose
+    /// bitstream carries none) the Matroska Colour element's, else 2.
     /// </summary>
     public int TransferCharacteristics { get; init; } = 2;
 }
@@ -132,7 +132,11 @@ public sealed class WebMVideoLoaderGpu
 
         LoadedAudio? sound = null;
         if (audio != null) sound = await DecodeAudioAsync(audio, frames.Where(f => f.TrackNumber == audio.TrackNumber).ToList());
-        return new LoadedVideo(width, height, fps, pictures, sound);
+        // VP9 carries no transfer characteristics: ffmpeg (ComfyUI's color_space) takes the container's Colour tag
+        return new LoadedVideo(width, height, fps, pictures, sound)
+        {
+            TransferCharacteristics = video.ColourTransferCharacteristics is { } tc and <= 255 ? (int)tc : 2,
+        };
     }
 
     /// <summary>

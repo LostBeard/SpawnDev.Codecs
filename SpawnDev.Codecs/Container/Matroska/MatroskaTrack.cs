@@ -51,6 +51,18 @@ public sealed record MatroskaTrack
     /// <summary>Video/AlphaMode (1 = the BlockAdditional of each block carries an alpha picture), or null.</summary>
     public ulong? AlphaMode { get; init; }
 
+    /// <summary>Video/Colour/MatrixCoefficients (ISO 23091-4 / H.273), or null.</summary>
+    public ulong? ColourMatrixCoefficients { get; init; }
+
+    /// <summary>Video/Colour/TransferCharacteristics (H.273: 1 BT.709, 13 sRGB, 16 PQ, 18 HLG ...), or null.</summary>
+    public ulong? ColourTransferCharacteristics { get; init; }
+
+    /// <summary>Video/Colour/Primaries (H.273), or null.</summary>
+    public ulong? ColourPrimaries { get; init; }
+
+    /// <summary>Video/Colour/Range (1 broadcast / studio, 2 full), or null.</summary>
+    public ulong? ColourRange { get; init; }
+
     /// <summary>Audio/SamplingFrequency in Hz, or null.</summary>
     public double? SamplingFrequency { get; init; }
 

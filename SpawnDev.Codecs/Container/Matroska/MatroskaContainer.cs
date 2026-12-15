@@ -102,6 +102,7 @@ public sealed class MatroskaContainer
                 var codecPrivate = entry.First<BinaryElement>("CodecPrivate");
                 var video = entry.First<MasterElement>("Video");
                 var audio = entry.First<MasterElement>("Audio");
+                var colour = video?.First<MasterElement>("Colour");
                 yield return new MatroskaTrack
                 {
                     TrackNumber = trackNumber.Value,
@@ -114,6 +115,10 @@ public sealed class MatroskaContainer
                     PixelWidth = video?.First<UintElement>("PixelWidth")?.Data,
                     PixelHeight = video?.First<UintElement>("PixelHeight")?.Data,
                     AlphaMode = video?.First<UintElement>("AlphaMode")?.Data,
+                    ColourMatrixCoefficients = colour?.First<UintElement>("MatrixCoefficients")?.Data,
+                    ColourTransferCharacteristics = colour?.First<UintElement>("TransferCharacteristics")?.Data,
+                    ColourPrimaries = colour?.First<UintElement>("Primaries")?.Data,
+                    ColourRange = colour?.First<UintElement>("Range")?.Data,
                     SamplingFrequency = audio?.First<FloatElement>("SamplingFrequency")?.Data,
                     Channels = audio?.First<UintElement>("Channels")?.Data,
                     BitDepth = audio?.First<UintElement>("BitDepth")?.Data,
