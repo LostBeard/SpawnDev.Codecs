@@ -2,6 +2,14 @@
 
 ## 1.1.18 (unreleased)
 
+- **`VideoLoaderGpu`: ComfyUI's LoadVideo for AV1 (and VP9) in WebM, MP4 and IVF.** The container and codec are read from
+  the bytes; frames come out as ComfyUI's IMAGE (float RGB), bit-exact on every float of ComfyUI's own output for SVT-AV1
+  MP4s (untagged: BT.601) and ComfyUI SaveVideo files (BT.709, 8 and 10-bit, WebM and MP4), with ComfyUI's frame rate and
+  the Opus audio. AAC (ComfyUI's MP4 audio) comes back undecoded with its configuration, encoder delay and packets
+  (`LoadedVideo.UndecodedAudio`) for SpawnDev.MultiMedia. `Yuv420ToRgb16Gpu` takes the matrix (`Yuv420Matrix`: BT.601,
+  BT.709) and 10-bit samples; `Av1PictureFormat` carries `MatrixCoefficients` and `FullRange`; `Mp4Demuxer` reads every
+  MP4 track's samples with their times. Fixtures by Lore with ComfyUI's own classes (TestData/LoadVideoAv1).
+
 ## 1.1.17 (2026-12-15)
 
 - **`Av1DecoderGpu`: the AV1 decoder, every AV1 tool, on the accelerator.** The whole decoding process runs in kernels:

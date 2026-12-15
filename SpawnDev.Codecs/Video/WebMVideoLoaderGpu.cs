@@ -32,7 +32,31 @@ public sealed record LoadedAudio(int SampleRate, int Channels, float[] Samples);
 /// <param name="FrameRate">Frames per second.</param>
 /// <param name="Frames">One float32 array per frame, <c>Height * Width * 3</c> (R, G, B in [0, 1]).</param>
 /// <param name="Audio">The first audio track, or null.</param>
-public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadOnlyList<float[]> Frames, LoadedAudio? Audio);
+public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadOnlyList<float[]> Frames, LoadedAudio? Audio)
+{
+    /// <summary>
+    /// The first audio track when its codec does not decode here (AAC in MP4: SpawnDev.MultiMedia's decoder takes it), with
+    /// what a decoder needs; <see cref="Audio"/> is null then.
+    /// </summary>
+    public UndecodedAudio? UndecodedAudio { get; init; }
+}
+
+/// <summary>One packet of an undecoded audio track.</summary>
+/// <param name="Data">The stored bytes.</param>
+/// <param name="Pts">Presentation time in <see cref="UndecodedAudio.Timescale"/> units: negative for the encoder priming.</param>
+/// <param name="Duration">Duration in the same units.</param>
+public sealed record UndecodedAudioPacket(byte[] Data, long Pts, long Duration);
+
+/// <summary>An audio track left for another decoder.</summary>
+/// <param name="Codec">The codec: the MP4 sample entry ("mp4a" = AAC) or the Matroska CodecID ("A_AAC", ...).</param>
+/// <param name="Config">The decoder configuration: the AAC AudioSpecificConfig (from esds), or the Matroska CodecPrivate.</param>
+/// <param name="SampleRate">Samples per second (the sample entry's rate).</param>
+/// <param name="Channels">Channel count.</param>
+/// <param name="Timescale">Units per second of the packet times.</param>
+/// <param name="PrimingSamples">Samples to drop from the start (the edit list's media time: the encoder delay), in Timescale units.</param>
+/// <param name="Packets">The packets in decode order.</param>
+public sealed record UndecodedAudio(string Codec, byte[]? Config, int SampleRate, int Channels, long Timescale, long PrimingSamples,
+    IReadOnlyList<UndecodedAudioPacket> Packets);
 
 /// <summary>Loads WebM files the way ComfyUI's LoadVideo does (VP9 video, Opus audio).</summary>
 public sealed class WebMVideoLoaderGpu

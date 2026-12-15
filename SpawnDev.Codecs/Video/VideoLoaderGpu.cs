@@ -1,0 +1,255 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// One call from a video file to what ComfyUI's LoadVideo -> GetVideoComponents gives (RGB float frames, frame rate,
+// audio), for the containers and codecs ComfyUI writes: WebM / Matroska (VP9, AV1), MP4 (AV1; plain or fragmented) and
+// IVF (VP9, AV1). The container and codec are sniffed from the bytes. WebM with VP9 is WebMVideoLoaderGpu's path
+// (bit-exact with ComfyUI); AV1 uses the same YUV -> RGB conversion (Yuv420ToRgb16Gpu: 16-bit RGB, bilinear chroma) with
+// the stream's matrix (BT.709 when tagged, else swscale's default BT.601) at 8 or 10 bits: every float equal to ComfyUI's
+// LoadVideo on Lore's fixtures (untagged SVT clips, ComfyUI-written BT.709 8 and 10-bit). Other layouts throw until
+// ComfyUI's output for them is measured. Audio that does not decode here (AAC in MP4) comes back undecoded for
+// SpawnDev.MultiMedia (LoadedVideo.UndecodedAudio).
+
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.Codecs.Audio.Opus;
+using SpawnDev.Codecs.Container.Ivf;
+using SpawnDev.Codecs.Container.Matroska;
+using SpawnDev.Codecs.Container.Mp4;
+using SpawnDev.Codecs.Images.Yuv;
+using SpawnDev.Codecs.Video.Av1.Decoder;
+using SpawnDev.Codecs.Video.Vp9.Decoder;
+using SpawnDev.ILGPU;
+
+namespace SpawnDev.Codecs.Video;
+
+/// <summary>Loads video files the way ComfyUI's LoadVideo does: WebM / Matroska, MP4 or IVF with VP9 or AV1.</summary>
+public sealed class VideoLoaderGpu
+{
+    private readonly Accelerator _acc;
+    private readonly Yuv420ToRgb16Gpu _rgb;
+
+    /// <summary>A loader on <paramref name="accelerator"/>. Compiles nothing until the first load.</summary>
+    public VideoLoaderGpu(Accelerator accelerator)
+    {
+        _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
+        _rgb = new Yuv420ToRgb16Gpu(accelerator);
+    }
+
+    private enum Kind { Matroska, Mp4, Ivf }
+
+    private static Kind Sniff(byte[] file)
+    {
+        if (file.Length >= 4 && file[0] == 0x1A && file[1] == 0x45 && file[2] == 0xDF && file[3] == 0xA3) return Kind.Matroska;
+        if (file.Length >= 8 && file[4] == (byte)'f' && file[5] == (byte)'t' && file[6] == (byte)'y' && file[7] == (byte)'p') return Kind.Mp4;
+        if (file.Length >= 4 && file[0] == (byte)'D' && file[1] == (byte)'K' && file[2] == (byte)'I' && file[3] == (byte)'F') return Kind.Ivf;
+        throw new NotSupportedException("Unknown container: not WebM / Matroska, MP4 or IVF.");
+    }
+
+    /// <summary>Decode <paramref name="file"/>: frames as H x W x 3 floats in [0, 1], the frame rate, the first audio track.</summary>
+    public async Task<LoadedVideo> LoadAsync(byte[] file)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        switch (Sniff(file))
+        {
+            case Kind.Matroska:
+            {
+                var mkv = new MatroskaContainer(new MemoryStream(file, writable: false));
+                var tracks = mkv.Tracks.ToList();
+                var video = tracks.FirstOrDefault(t => t.IsVideo) ?? throw new InvalidDataException("No video track.");
+                if (video.CodecId == "V_VP9") return await new WebMVideoLoaderGpu(_acc).LoadAsync(file);
+                if (video.CodecId != "V_AV1") throw new NotSupportedException($"Video codec {video.CodecId}: VP9 and AV1 load.");
+                var frames = mkv.Frames.ToList();
+                double fps = video.DefaultDurationNs is > 0 and var dd
+                    ? WebMVideoLoaderGpu.RateFromDuration(dd)
+                    : MeanRate(frames.Where(f => f.TrackNumber == video.TrackNumber).Select(f => (long)f.Timestamp).ToList(),
+                        1e9 / mkv.SegmentInfo.TimestampScaleNs);
+                var (w, h, pictures) = await DecodeAv1Async(Av1Packets.ReadFile(file));
+                LoadedAudio? sound = null;
+                var audio = tracks.FirstOrDefault(t => t.IsAudio);
+                if (audio != null)
+                {
+                    if (audio.CodecId != "A_OPUS") throw new NotSupportedException($"Audio codec {audio.CodecId}: only Opus so far.");
+                    var blocks = frames.Where(f => f.TrackNumber == audio.TrackNumber).ToList();
+                    long discardEnd = 0;
+                    foreach (var b in blocks)
+                        if (b.DiscardPaddingNs is > 0 and var ns) discardEnd = (ns * 48000 + 500_000_000) / 1_000_000_000;
+                    sound = await DecodeOpusAsync(audio.CodecPrivate, blocks.Select(b => b.Data), discardEnd);
+                }
+                return new LoadedVideo(w, h, fps, pictures, sound);
+            }
+            case Kind.Mp4:
+            {
+                var tracks = Mp4Demuxer.Read(file);
+                var video = tracks.FirstOrDefault(t => t.Handler == "vide") ?? throw new InvalidDataException("No video track.");
+                if (video.SampleEntry != "av01") throw new NotSupportedException($"MP4 video '{video.SampleEntry}': AV1 loads from MP4.");
+                // the average frame rate: frames over the track's duration
+                long total = video.Samples.Sum(s => s.Duration);
+                double fps = total > 0 ? video.Samples.Count * (double)video.Timescale / total : 0;
+                var (w, h, pictures) = await DecodeAv1Async(Av1Packets.ReadFile(file));
+                LoadedAudio? sound = null;
+                UndecodedAudio? undecoded = null;
+                var audio = tracks.FirstOrDefault(t => t.Handler == "soun");
+                if (audio != null)
+                {
+                    if (audio.SampleEntry == "Opus" && audio.SampleEntryBoxes.TryGetValue("dOps", out var dOps))
+                        sound = await DecodeOpusAsync(OpusHeadFromDOps(dOps), audio.Samples.Select(s => s.Data), 0);
+                    else
+                    {
+                        // not a Codecs codec (ComfyUI writes AAC into MP4): handed over undecoded, with the encoder delay
+                        // (the first non-empty edit's media time) and each packet's presentation time
+                        long priming = audio.Edits.FirstOrDefault(e => e.MediaTime >= 0).MediaTime;
+                        byte[]? config = audio.SampleEntryBoxes.TryGetValue("esds", out var esds) ? AudioSpecificConfig(esds) : null;
+                        undecoded = new UndecodedAudio(audio.SampleEntry, config, audio.SampleRate, audio.Channels, audio.Timescale, priming,
+                            audio.Samples.Select(s => new UndecodedAudioPacket(s.Data, s.DecodeTime - priming, s.Duration)).ToList());
+                    }
+                }
+                return new LoadedVideo(w, h, fps, pictures, sound) { UndecodedAudio = undecoded };
+            }
+            default:
+            {
+                var header = IvfReader.ParseHeader(file);
+                double fps = header.TimeScale > 0 ? header.FrameRate / (double)header.TimeScale : 0;
+                if (header.FourCc == "VP90")
+                {
+                    var (vw, vh, vpics) = await DecodeVp9Async(Vp9Packets.ReadFile(file));
+                    return new LoadedVideo(vw, vh, fps, vpics, null);
+                }
+                if (header.FourCc != "AV01") throw new NotSupportedException($"IVF FourCC {header.FourCc}: VP9 and AV1 load.");
+                var (w, h, pictures) = await DecodeAv1Async(Av1Packets.ReadFile(file));
+                return new LoadedVideo(w, h, fps, pictures, null);
+            }
+        }
+    }
+
+    private static double MeanRate(List<long> ticks, double ticksPerSecond)
+        => ticks.Count > 1 && ticks[^1] > ticks[0] ? (ticks.Count - 1) * ticksPerSecond / (ticks[^1] - ticks[0]) : 0;
+
+    /// <summary>
+    /// The DecoderSpecificInfo (the AAC AudioSpecificConfig) of an esds box: ES_Descriptor (tag 3) / DecoderConfigDescriptor
+    /// (tag 4) / DecoderSpecificInfo (tag 5), ISO 14496-1 descriptors with expandable sizes. Null when there is none.
+    /// </summary>
+    internal static byte[]? AudioSpecificConfig(byte[] esds)
+    {
+        int p = 4;   // version / flags
+        static int Size(byte[] d, ref int p)
+        {
+            int size = 0;
+            for (int i = 0; i < 4 && p < d.Length; i++) { int b = d[p++]; size = size << 7 | (b & 0x7F); if ((b & 0x80) == 0) break; }
+            return size;
+        }
+        if (p >= esds.Length || esds[p++] != 3) return null;
+        Size(esds, ref p);
+        int flags = esds[p + 2];
+        p += 3;                                   // ES_ID, flags
+        if ((flags & 0x80) != 0) p += 2;          // dependsOn_ES_ID
+        if ((flags & 0x40) != 0) p += 1 + esds[p];   // URL
+        if ((flags & 0x20) != 0) p += 2;          // OCR_ES_Id
+        if (p >= esds.Length || esds[p++] != 4) return null;
+        Size(esds, ref p);
+        p += 13;                                  // objectTypeIndication, streamType, bufferSize, max / avg bitrate
+        if (p >= esds.Length || esds[p++] != 5) return null;
+        int len = Size(esds, ref p);
+        return p + len <= esds.Length ? esds.AsSpan(p, len).ToArray() : null;
+    }
+
+    /// <summary>The 19-byte OpusHead (RFC 7845) an MP4 'dOps' box stands for (its fields are big endian, OpusHead's little).</summary>
+    private static byte[] OpusHeadFromDOps(byte[] dOps)
+    {
+        if (dOps.Length < 11 || dOps[0] != 0) throw new InvalidDataException("MP4: unsupported dOps.");
+        var head = new byte[19];
+        System.Text.Encoding.ASCII.GetBytes("OpusHead").CopyTo(head, 0);
+        head[8] = 1;
+        head[9] = dOps[1];                                   // channels
+        head[10] = dOps[3]; head[11] = dOps[2];              // pre-skip
+        head[12] = dOps[7]; head[13] = dOps[6]; head[14] = dOps[5]; head[15] = dOps[4];   // input sample rate
+        head[16] = dOps[9]; head[17] = dOps[8];              // output gain
+        head[18] = dOps[10];                                 // channel mapping family
+        return head;
+    }
+
+    /// <summary>Every AV1 picture of <paramref name="packets"/> as RGB floats (8-bit 4:2:0).</summary>
+    private async Task<(int Width, int Height, List<float[]> Frames)> DecodeAv1Async(IEnumerable<byte[]> packets)
+    {
+        await _rgb.EnsureKernelsAsync();
+        var pictures = new List<float[]>();
+        int width = 0, height = 0;
+        using var dec = new Av1DecoderGpu(_acc);
+        MemoryBuffer1D<byte, Stride1D.Dense>? planes = null;
+        MemoryBuffer1D<float, Stride1D.Dense>? rgb = null;
+        try
+        {
+            foreach (byte[] packet in packets)
+            {
+                // the largest picture a frame header can describe is known only after parsing it: size the buffer for
+                // 4096 x 2304 4:2:0 8-bit first and grow when a picture needs more (the decoder says how much)
+                // 4096 x 2304 4:2:0 at 16-bit samples; a larger picture fails in the decoder with a clear message
+                planes ??= _acc.Allocate1D<byte>(4096L * 2304 * 3);
+                var format = await dec.DecodePacketAsync(packet, planes.View);
+                if (format is not { } f) continue;
+                if ((f.BitDepth != 8 && f.BitDepth != 10) || f.SubsamplingX != 1 || f.SubsamplingY != 1 || f.Monochrome || f.FullRange)
+                    throw new NotSupportedException($"AV1 {f.BitDepth}-bit {(f.Monochrome ? "monochrome" : $"subsampling {f.SubsamplingX}/{f.SubsamplingY}")}" +
+                        $"{(f.FullRange ? " full range" : "")}: 8 and 10-bit 4:2:0 studio range load (ComfyUI's conversion of the others is not measured yet).");
+                // the matrix swscale uses: the stream's tag, else its default BT.601 (matched with ComfyUI: untagged SVT clips,
+                // BT.709-tagged ComfyUI files)
+                Yuv420Matrix matrix = f.MatrixCoefficients switch
+                {
+                    1 => Yuv420Matrix.Bt709,
+                    2 or 5 or 6 => Yuv420Matrix.Bt601,
+                    _ => throw new NotSupportedException($"AV1 matrix_coefficients {f.MatrixCoefficients}: BT.601 and BT.709 load so far."),
+                };
+                width = f.Width; height = f.Height;
+                long values = (long)f.Width * f.Height * 3;
+                if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
+                _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View, matrix, f.BitDepth);
+                pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
+            }
+        }
+        finally { planes?.Dispose(); rgb?.Dispose(); }
+        return (width, height, pictures);
+    }
+
+    /// <summary>Every VP9 picture of <paramref name="packets"/> as RGB floats (8-bit 4:2:0), as WebMVideoLoaderGpu.</summary>
+    private async Task<(int Width, int Height, List<float[]> Frames)> DecodeVp9Async(IEnumerable<byte[]> packets)
+    {
+        await _rgb.EnsureKernelsAsync();
+        var pictures = new List<float[]>();
+        int width = 0, height = 0;
+        using var dec = new Vp9DecoderGpu(_acc);
+        MemoryBuffer1D<byte, Stride1D.Dense>? planes = null;
+        MemoryBuffer1D<float, Stride1D.Dense>? rgb = null;
+        try
+        {
+            foreach (byte[] packet in packets)
+            {
+                planes ??= _acc.Allocate1D<byte>(4096L * 2304 * 3 / 2);
+                var format = await dec.DecodePacketAsync(packet, planes.View);
+                if (format is not { } f) continue;
+                if (f.BitDepth != 8 || f.SubsamplingX != 1 || f.SubsamplingY != 1)
+                    throw new NotSupportedException("Only 8-bit 4:2:0 VP9 loads so far.");
+                width = f.Width; height = f.Height;
+                long values = (long)f.Width * f.Height * 3;
+                if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
+                _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View);
+                pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
+            }
+        }
+        finally { planes?.Dispose(); rgb?.Dispose(); }
+        return (width, height, pictures);
+    }
+
+    /// <summary>An Opus track: decoded at 48 kHz, the pre-skip and <paramref name="discardEnd"/> trailing samples trimmed.</summary>
+    private async Task<LoadedAudio> DecodeOpusAsync(byte[]? head, IEnumerable<byte[]> packets, long discardEnd)
+    {
+        if (head == null || head.Length < 19 || System.Text.Encoding.ASCII.GetString(head, 0, 8) != "OpusHead")
+            throw new InvalidDataException("Opus track without an OpusHead.");
+        int channels = head[9];
+        int preSkip = head[10] | head[11] << 8;
+        if (head[18] != 0 || channels < 1 || channels > 2) throw new NotSupportedException("Opus with more than 2 channels (mapping family > 0).");
+        using var dec = new OpusDecoderGpu(_acc, 48000, channels);
+        var pcm = new List<float>();
+        foreach (var p in packets) pcm.AddRange(await dec.DecodePacketAsync(p));
+        long total = pcm.Count / channels;
+        long keep = Math.Max(0, total - preSkip - discardEnd);
+        return new LoadedAudio(48000, channels, pcm.GetRange(preSkip * channels, (int)keep * channels).ToArray());
+    }
+}

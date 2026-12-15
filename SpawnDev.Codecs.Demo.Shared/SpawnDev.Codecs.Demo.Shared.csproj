@@ -89,6 +89,8 @@
 		<EmbeddedResource Include="TestData\Vp9ConformanceProfiles\*" Exclude="TestData\Vp9ConformanceProfiles\SOURCES.md" />
 		<!-- the serial tokenizer walk's length + MD5 per case (WebPLosslessEncoderGpu_ParallelTokenizer_MatchesSerialWalk) -->
 		<EmbeddedResource Include="TestData\WebPTokenizeGolden.txt" />
+		<!-- VideoLoaderGpu AV1: ComfyUI-written files + LoadVideo references (TestData/LoadVideoAv1/SOURCES.md) -->
+		<EmbeddedResource Include="TestData\LoadVideoAv1\*" Exclude="TestData\LoadVideoAv1\SOURCES.md" />
 		<!-- VP8 decoder: libvpx's VP8 conformance vectors + per-frame MD5s (TestData/Vp8Conformance/SOURCES.md) -->
 		<EmbeddedResource Include="TestData\Vp8Conformance\*" Exclude="TestData\Vp8Conformance\SOURCES.md" />
 		<!-- AV1 decoder: libaom's AV1 test vectors + per-frame MD5s (TestData/Av1Conformance/SOURCES.md) -->
