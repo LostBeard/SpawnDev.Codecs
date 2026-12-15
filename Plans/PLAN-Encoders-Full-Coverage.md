@@ -44,8 +44,8 @@ reference_select = 0, every global motion type IDENTITY.
       single_ref (LAST) / inter mode (newmv flag 1, zeromv flag 0) symbols with the decoder's contexts, the mi grid.
       Done = Av1DecoderGpu and aomdec decode key + inter frames to the same pictures (the inter frame == the key frame).
 - [ ] M2 NEWMV with full-pel motion from a motion search (Vp9MotionSearchKernels' pyramid), drl, MV coding
-      (joint / class / bits; no fractional bits while allow_high_precision_mv = 0 and force_integer_mv... full-pel MVs
-      code fr = 3, hp = 1), inter prediction = the decoder's Av1InterPred on the encoder's reconstruction.
+      (joint / class / bits, and the fraction symbols with whatever value a whole-pel difference gives: read_mv_component
+      is the spec to invert), inter prediction = the decoder's Av1InterPred on the encoder's reconstruction.
 - [ ] M3 the residual: forward transform + quantization of (source - prediction), inter tx size (TX_MODE_LARGEST),
       the inter coefficient path and tx type set, reconstruction = prediction + inverse transform (shared kernels).
 - [ ] M4 sub-pel MVs (EIGHTTAP), NEARESTMV / NEARMV, intra blocks in inter frames, a key frame interval; the
