@@ -1,0 +1,210 @@
+enc_flat_32x24 q0 exact True	42	9e5f85020baca47d99222b147ef72a78
+enc_flat_32x24 q0 exact False	42	9e5f85020baca47d99222b147ef72a78
+enc_flat_32x24 q30 exact True	42	9e5f85020baca47d99222b147ef72a78
+enc_flat_32x24 q30 exact False	42	9e5f85020baca47d99222b147ef72a78
+enc_flat_32x24 q60 exact True	42	9e5f85020baca47d99222b147ef72a78
+enc_flat_32x24 q60 exact False	42	9e5f85020baca47d99222b147ef72a78
+enc_flat_32x24 q80 exact True	42	9e5f85020baca47d99222b147ef72a78
+enc_flat_32x24 q80 exact False	42	9e5f85020baca47d99222b147ef72a78
+enc_flat_32x24 q95 exact True	42	9e5f85020baca47d99222b147ef72a78
+enc_flat_32x24 q95 exact False	42	9e5f85020baca47d99222b147ef72a78
+enc_two_color_70x45 q0 exact True	500	324e737ec13683592402a0e4730a8054
+enc_two_color_70x45 q0 exact False	500	324e737ec13683592402a0e4730a8054
+enc_two_color_70x45 q30 exact True	500	324e737ec13683592402a0e4730a8054
+enc_two_color_70x45 q30 exact False	500	324e737ec13683592402a0e4730a8054
+enc_two_color_70x45 q60 exact True	500	324e737ec13683592402a0e4730a8054
+enc_two_color_70x45 q60 exact False	500	324e737ec13683592402a0e4730a8054
+enc_two_color_70x45 q80 exact True	500	324e737ec13683592402a0e4730a8054
+enc_two_color_70x45 q80 exact False	500	324e737ec13683592402a0e4730a8054
+enc_two_color_70x45 q95 exact True	500	324e737ec13683592402a0e4730a8054
+enc_two_color_70x45 q95 exact False	500	324e737ec13683592402a0e4730a8054
+enc_pal4_64x40 q0 exact True	750	71832d2550a981bcdae725c4ccccd286
+enc_pal4_64x40 q0 exact False	750	71832d2550a981bcdae725c4ccccd286
+enc_pal4_64x40 q30 exact True	750	71832d2550a981bcdae725c4ccccd286
+enc_pal4_64x40 q30 exact False	750	71832d2550a981bcdae725c4ccccd286
+enc_pal4_64x40 q60 exact True	750	71832d2550a981bcdae725c4ccccd286
+enc_pal4_64x40 q60 exact False	750	71832d2550a981bcdae725c4ccccd286
+enc_pal4_64x40 q80 exact True	750	71832d2550a981bcdae725c4ccccd286
+enc_pal4_64x40 q80 exact False	750	71832d2550a981bcdae725c4ccccd286
+enc_pal4_64x40 q95 exact True	750	71832d2550a981bcdae725c4ccccd286
+enc_pal4_64x40 q95 exact False	750	71832d2550a981bcdae725c4ccccd286
+enc_pal16_61x33 q0 exact True	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal16_61x33 q0 exact False	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal16_61x33 q30 exact True	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal16_61x33 q30 exact False	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal16_61x33 q60 exact True	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal16_61x33 q60 exact False	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal16_61x33 q80 exact True	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal16_61x33 q80 exact False	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal16_61x33 q95 exact True	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal16_61x33 q95 exact False	1178	ed94d45daf5e0e2ed3067e8a191ff183
+enc_pal256_90x70 q0 exact True	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal256_90x70 q0 exact False	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal256_90x70 q30 exact True	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal256_90x70 q30 exact False	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal256_90x70 q60 exact True	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal256_90x70 q60 exact False	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal256_90x70 q80 exact True	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal256_90x70 q80 exact False	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal256_90x70 q95 exact True	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal256_90x70 q95 exact False	7072	59818dc42d9eb9023675bde77610bf2d
+enc_pal12_alpha_50x40 q0 exact True	1582	935217213ed346c88a245b87f2835c36
+enc_pal12_alpha_50x40 q0 exact False	1344	556c74206ea38b71d6a387a17bfedbb7
+enc_pal12_alpha_50x40 q30 exact True	1576	d8524edd29a8c1d50221f6fae334f780
+enc_pal12_alpha_50x40 q30 exact False	1318	7b93a6172688ff128276e5cde88ac3ae
+enc_pal12_alpha_50x40 q60 exact True	1576	636949d8c301d51e00c21be5de013f72
+enc_pal12_alpha_50x40 q60 exact False	1304	f51a46360043df1b32a57109f721f754
+enc_pal12_alpha_50x40 q80 exact True	1576	636949d8c301d51e00c21be5de013f72
+enc_pal12_alpha_50x40 q80 exact False	1302	9b1aceeb8a68a06303bbba85fc47b25d
+enc_pal12_alpha_50x40 q95 exact True	1576	636949d8c301d51e00c21be5de013f72
+enc_pal12_alpha_50x40 q95 exact False	1302	b20be9babb0d0ad671a60f8616260cb7
+enc_photo_80x60 q0 exact True	7608	873ae88931a0ea5fffe14dd5651dd737
+enc_photo_80x60 q0 exact False	7608	873ae88931a0ea5fffe14dd5651dd737
+enc_photo_80x60 q30 exact True	7608	873ae88931a0ea5fffe14dd5651dd737
+enc_photo_80x60 q30 exact False	7608	873ae88931a0ea5fffe14dd5651dd737
+enc_photo_80x60 q60 exact True	6978	547786bc449f40bc23fe6bb876ad072b
+enc_photo_80x60 q60 exact False	6978	547786bc449f40bc23fe6bb876ad072b
+enc_photo_80x60 q80 exact True	6856	457b1d3c0ba1af5ae351304f23730159
+enc_photo_80x60 q80 exact False	6856	457b1d3c0ba1af5ae351304f23730159
+enc_photo_80x60 q95 exact True	6856	457b1d3c0ba1af5ae351304f23730159
+enc_photo_80x60 q95 exact False	6856	457b1d3c0ba1af5ae351304f23730159
+enc_noise_64x48 q0 exact True	9388	325fb9bb59b1a5670e4dd634d99766d6
+enc_noise_64x48 q0 exact False	9388	325fb9bb59b1a5670e4dd634d99766d6
+enc_noise_64x48 q30 exact True	9388	325fb9bb59b1a5670e4dd634d99766d6
+enc_noise_64x48 q30 exact False	9388	325fb9bb59b1a5670e4dd634d99766d6
+enc_noise_64x48 q60 exact True	9358	fff785ef99b49322ad2daa13c4e71132
+enc_noise_64x48 q60 exact False	9358	fff785ef99b49322ad2daa13c4e71132
+enc_noise_64x48 q80 exact True	9354	593651ba0fba84f317a3ec345fd0540c
+enc_noise_64x48 q80 exact False	9354	593651ba0fba84f317a3ec345fd0540c
+enc_noise_64x48 q95 exact True	9354	593651ba0fba84f317a3ec345fd0540c
+enc_noise_64x48 q95 exact False	9354	593651ba0fba84f317a3ec345fd0540c
+enc_grad_h_128x32 q0 exact True	236	f793deab8fa00acdde82aacd990e7d66
+enc_grad_h_128x32 q0 exact False	236	f793deab8fa00acdde82aacd990e7d66
+enc_grad_h_128x32 q30 exact True	44	2096abca6c57a5836863a702168bc3a0
+enc_grad_h_128x32 q30 exact False	44	2096abca6c57a5836863a702168bc3a0
+enc_grad_h_128x32 q60 exact True	44	2096abca6c57a5836863a702168bc3a0
+enc_grad_h_128x32 q60 exact False	44	2096abca6c57a5836863a702168bc3a0
+enc_grad_h_128x32 q80 exact True	44	2096abca6c57a5836863a702168bc3a0
+enc_grad_h_128x32 q80 exact False	44	2096abca6c57a5836863a702168bc3a0
+enc_grad_h_128x32 q95 exact True	44	2096abca6c57a5836863a702168bc3a0
+enc_grad_h_128x32 q95 exact False	44	2096abca6c57a5836863a702168bc3a0
+enc_mosaic_96x72 q0 exact True	6802	8f3de798350c38361f0c3c876ca7c975
+enc_mosaic_96x72 q0 exact False	6802	8f3de798350c38361f0c3c876ca7c975
+enc_mosaic_96x72 q30 exact True	6510	d459cf143eea944d69173746737783a6
+enc_mosaic_96x72 q30 exact False	6510	d459cf143eea944d69173746737783a6
+enc_mosaic_96x72 q60 exact True	6360	fa4334e2392747dc36470f64d4bcc364
+enc_mosaic_96x72 q60 exact False	6360	fa4334e2392747dc36470f64d4bcc364
+enc_mosaic_96x72 q80 exact True	6896	806122d6fa6902afe125fd50d5330071
+enc_mosaic_96x72 q80 exact False	6896	806122d6fa6902afe125fd50d5330071
+enc_mosaic_96x72 q95 exact True	6862	c3a517f0351a89d6e5795b5635f87ac8
+enc_mosaic_96x72 q95 exact False	6862	c3a517f0351a89d6e5795b5635f87ac8
+enc_alpha_64x40 q0 exact True	7114	f646d2068c058a4c52163e04b26acce0
+enc_alpha_64x40 q0 exact False	6784	1571e688c74547abd796cad5189c277d
+enc_alpha_64x40 q30 exact True	7114	f646d2068c058a4c52163e04b26acce0
+enc_alpha_64x40 q30 exact False	6788	423768eff1beb34a70e778bb14e01891
+enc_alpha_64x40 q60 exact True	6778	bbab7f3e5d4ea7919dec4c6760e89372
+enc_alpha_64x40 q60 exact False	6432	f8e6522431aad882b655daf000038a8f
+enc_alpha_64x40 q80 exact True	6766	fc88dc35e3ec50b408d563ebbf27d71d
+enc_alpha_64x40 q80 exact False	6216	4514b21415460af5885d7aa33cb81957
+enc_alpha_64x40 q95 exact True	6766	fc88dc35e3ec50b408d563ebbf27d71d
+enc_alpha_64x40 q95 exact False	6228	e0f1e178069551f0bba31771a6106e28
+enc_correlated_72x56 q0 exact True	7706	29060b05d5fc425ef569b547da2fb882
+enc_correlated_72x56 q0 exact False	7706	29060b05d5fc425ef569b547da2fb882
+enc_correlated_72x56 q30 exact True	7706	29060b05d5fc425ef569b547da2fb882
+enc_correlated_72x56 q30 exact False	7706	29060b05d5fc425ef569b547da2fb882
+enc_correlated_72x56 q60 exact True	6400	79b3ec3a882c6e6fa11e48ce52fca23c
+enc_correlated_72x56 q60 exact False	6400	79b3ec3a882c6e6fa11e48ce52fca23c
+enc_correlated_72x56 q80 exact True	6236	7df84ebc34a8bff05fbd66687882d715
+enc_correlated_72x56 q80 exact False	6236	7df84ebc34a8bff05fbd66687882d715
+enc_correlated_72x56 q95 exact True	6236	7df84ebc34a8bff05fbd66687882d715
+enc_correlated_72x56 q95 exact False	6236	7df84ebc34a8bff05fbd66687882d715
+enc_cache_heavy_80x60 q0 exact True	14296	7d3e19c7b105597cee69c563ea384b91
+enc_cache_heavy_80x60 q0 exact False	14296	7d3e19c7b105597cee69c563ea384b91
+enc_cache_heavy_80x60 q30 exact True	14278	e9ecb09caeb2ad643a4b96a97ecab1bd
+enc_cache_heavy_80x60 q30 exact False	14278	e9ecb09caeb2ad643a4b96a97ecab1bd
+enc_cache_heavy_80x60 q60 exact True	7090	8c59dca10afe07b1db5f994b6e16729e
+enc_cache_heavy_80x60 q60 exact False	7090	8c59dca10afe07b1db5f994b6e16729e
+enc_cache_heavy_80x60 q80 exact True	6402	f3545c2d755c1e1724effdc156920ea2
+enc_cache_heavy_80x60 q80 exact False	6402	f3545c2d755c1e1724effdc156920ea2
+enc_cache_heavy_80x60 q95 exact True	6090	a2e268153a1e5f16a8dbadb2612a859a
+enc_cache_heavy_80x60 q95 exact False	6090	a2e268153a1e5f16a8dbadb2612a859a
+enc_one_pixel_1x1 q0 exact True	38	796312b2f81fb7030ac8e801d8cd354f
+enc_one_pixel_1x1 q0 exact False	38	796312b2f81fb7030ac8e801d8cd354f
+enc_one_pixel_1x1 q30 exact True	38	796312b2f81fb7030ac8e801d8cd354f
+enc_one_pixel_1x1 q30 exact False	38	796312b2f81fb7030ac8e801d8cd354f
+enc_one_pixel_1x1 q60 exact True	38	796312b2f81fb7030ac8e801d8cd354f
+enc_one_pixel_1x1 q60 exact False	38	796312b2f81fb7030ac8e801d8cd354f
+enc_one_pixel_1x1 q80 exact True	38	796312b2f81fb7030ac8e801d8cd354f
+enc_one_pixel_1x1 q80 exact False	38	796312b2f81fb7030ac8e801d8cd354f
+enc_one_pixel_1x1 q95 exact True	38	796312b2f81fb7030ac8e801d8cd354f
+enc_one_pixel_1x1 q95 exact False	38	796312b2f81fb7030ac8e801d8cd354f
+enc_tall_1x37 q0 exact True	194	4470041d05413e6f1f0511a221a92727
+enc_tall_1x37 q0 exact False	194	4470041d05413e6f1f0511a221a92727
+enc_tall_1x37 q30 exact True	194	4470041d05413e6f1f0511a221a92727
+enc_tall_1x37 q30 exact False	194	4470041d05413e6f1f0511a221a92727
+enc_tall_1x37 q60 exact True	194	4470041d05413e6f1f0511a221a92727
+enc_tall_1x37 q60 exact False	194	4470041d05413e6f1f0511a221a92727
+enc_tall_1x37 q80 exact True	194	4470041d05413e6f1f0511a221a92727
+enc_tall_1x37 q80 exact False	194	4470041d05413e6f1f0511a221a92727
+enc_tall_1x37 q95 exact True	194	4470041d05413e6f1f0511a221a92727
+enc_tall_1x37 q95 exact False	194	4470041d05413e6f1f0511a221a92727
+enc_wide_41x1 q0 exact True	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_wide_41x1 q0 exact False	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_wide_41x1 q30 exact True	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_wide_41x1 q30 exact False	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_wide_41x1 q60 exact True	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_wide_41x1 q60 exact False	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_wide_41x1 q80 exact True	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_wide_41x1 q80 exact False	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_wide_41x1 q95 exact True	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_wide_41x1 q95 exact False	202	9f4cd2482d929c6ae9d546681b53f07d
+enc_odd_13x7 q0 exact True	400	901cf0fdab09001feefadf55e7ce11ff
+enc_odd_13x7 q0 exact False	400	901cf0fdab09001feefadf55e7ce11ff
+enc_odd_13x7 q30 exact True	400	901cf0fdab09001feefadf55e7ce11ff
+enc_odd_13x7 q30 exact False	400	901cf0fdab09001feefadf55e7ce11ff
+enc_odd_13x7 q60 exact True	400	901cf0fdab09001feefadf55e7ce11ff
+enc_odd_13x7 q60 exact False	400	901cf0fdab09001feefadf55e7ce11ff
+enc_odd_13x7 q80 exact True	400	901cf0fdab09001feefadf55e7ce11ff
+enc_odd_13x7 q80 exact False	400	901cf0fdab09001feefadf55e7ce11ff
+enc_odd_13x7 q95 exact True	400	901cf0fdab09001feefadf55e7ce11ff
+enc_odd_13x7 q95 exact False	400	901cf0fdab09001feefadf55e7ce11ff
+enc_large_320x240 q0 exact True	3936	2609e383d2ba95cffa8282bbe37a93cf
+enc_large_320x240 q0 exact False	3936	2609e383d2ba95cffa8282bbe37a93cf
+enc_large_320x240 q30 exact True	3934	d1c471b1b7efd498548bec619ac1b72a
+enc_large_320x240 q30 exact False	3934	d1c471b1b7efd498548bec619ac1b72a
+enc_large_320x240 q60 exact True	3754	1939c464605c1d93f22141d24fbde450
+enc_large_320x240 q60 exact False	3754	1939c464605c1d93f22141d24fbde450
+enc_large_320x240 q80 exact True	3440	b441b503b405c8a59c1f8074db2daadf
+enc_large_320x240 q80 exact False	3440	b441b503b405c8a59c1f8074db2daadf
+enc_large_320x240 q95 exact True	3334	3aa486c4f030ced438d61fae667a7440
+enc_large_320x240 q95 exact False	3334	3aa486c4f030ced438d61fae667a7440
+enc_meta_groups_128x128 q0 exact True	28978	d396468d1c9d62994534a4db4dd3e5ac
+enc_meta_groups_128x128 q0 exact False	28978	d396468d1c9d62994534a4db4dd3e5ac
+enc_meta_groups_128x128 q30 exact True	28610	af5500fd04ac5bd30cec1099c3d885c5
+enc_meta_groups_128x128 q30 exact False	28610	af5500fd04ac5bd30cec1099c3d885c5
+enc_meta_groups_128x128 q60 exact True	21260	cb87114cbd49116cedb65b08ac2fca1d
+enc_meta_groups_128x128 q60 exact False	21260	cb87114cbd49116cedb65b08ac2fca1d
+enc_meta_groups_128x128 q80 exact True	25054	e812474a7ee645a83b3db7e419b8d7f0
+enc_meta_groups_128x128 q80 exact False	25054	e812474a7ee645a83b3db7e419b8d7f0
+enc_meta_groups_128x128 q95 exact True	24882	d76b0cc7b98c5daf16b28a1008ca66a8
+enc_meta_groups_128x128 q95 exact False	24882	d76b0cc7b98c5daf16b28a1008ca66a8
+flat 300x200 q80 exact True	44	027312fae4bd60abd104c9218f32a32a
+flat 300x200 q80 exact False	44	027312fae4bd60abd104c9218f32a32a
+flat 300x200 q95 exact True	44	027312fae4bd60abd104c9218f32a32a
+flat 300x200 q95 exact False	44	027312fae4bd60abd104c9218f32a32a
+noise 257x129 q30 exact True	99592	4e343d71ac3e96ff93f25a568d41ff8b
+noise 257x129 q30 exact False	99592	4e343d71ac3e96ff93f25a568d41ff8b
+noise 257x129 q80 exact True	99538	48ef48b0b96e4648b2f51177f5ccc3a7
+noise 257x129 q80 exact False	99538	48ef48b0b96e4648b2f51177f5ccc3a7
+period 7 640x48 q30 exact True	72	20401faf89ffa7d6941c68762ba95ef5
+period 7 640x48 q30 exact False	72	20401faf89ffa7d6941c68762ba95ef5
+period 7 640x48 q80 exact True	72	20401faf89ffa7d6941c68762ba95ef5
+period 7 640x48 q80 exact False	72	20401faf89ffa7d6941c68762ba95ef5
+period 7 640x48 q95 exact True	72	20401faf89ffa7d6941c68762ba95ef5
+period 7 640x48 q95 exact False	72	20401faf89ffa7d6941c68762ba95ef5
+gradient + transparency 512x352 q60 exact True	6452	7a634d59c95329d51252fb0c1a996ccf
+gradient + transparency 512x352 q60 exact False	24716	026aa2c180e81d3f5acf3461757054f9
+gradient + transparency 512x352 q80 exact True	6202	b2a87fee1395b55c95a8ef658e1c95c7
+gradient + transparency 512x352 q80 exact False	13616	c0e9a9b5689563c680e7f1a58d0175c6
+texture 1920x1080 q80 exact True	2272620	c3aa3be0b3b2a0032a95406df5354686
+texture 1920x1080 q80 exact False	2272620	c3aa3be0b3b2a0032a95406df5354686

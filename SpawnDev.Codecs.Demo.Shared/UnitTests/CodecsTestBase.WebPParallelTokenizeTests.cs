@@ -77,6 +77,21 @@ public abstract partial class CodecsTestBase
         }
     }
 
+    /// <summary>TestData/WebPTokenizeGolden.txt: case tag -> the serial walk's length and MD5 (tab separated).</summary>
+    private static Dictionary<string, (int Length, string Md5)> WebPTokenizeGolden()
+    {
+        var map = new Dictionary<string, (int, string)>();
+        string text = System.Text.Encoding.UTF8.GetString(ReadEmbedded("SpawnDev.Codecs.Demo.Shared.TestData.WebPTokenizeGolden.txt"));
+        foreach (string raw in text.Split('\n'))
+        {
+            string line = raw.TrimEnd('\r');
+            if (line.Length == 0) continue;
+            string[] f = line.Split('\t');
+            map[f[0]] = (int.Parse(f[1]), f[2]);
+        }
+        return map;
+    }
+
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task WebPLosslessEncoderGpu_ParallelTokenizer_MatchesSerialWalk()
     {
@@ -94,21 +109,33 @@ public abstract partial class CodecsTestBase
             cases.Add(("period 7 640x48", WebPTokenizeStressPicture(2, 640, 48), 640, 48, new[] { 30, 80, 95 }));
             cases.Add(("gradient + transparency 512x352", WebPTokenizeStressPicture(3, 512, 352), 512, 352, new[] { 60, 80 }));
             if (!OperatingSystem.IsBrowser()) cases.Add(("texture 1920x1080", WebPTokenizeStressPicture(4, 1920, 1080), 1920, 1080, new[] { 80 }));
+            // The reference is the deliberately serial walk (WebPEncodeKernels.SerialTokenize), and its bytes for these fixed
+            // inputs never change: recomputing it cost ~290 s on every lane. Its length and MD5 per case are stored
+            // (TestData/WebPTokenizeGolden.txt); only the parallel path runs. WEBP_TOKENIZE_GOLDEN_WRITE=<file> (desktop) runs
+            // the serial walk and writes the table instead (regenerate it when the encoder's output changes on purpose).
+            string? write = OperatingSystem.IsBrowser() ? null : Environment.GetEnvironmentVariable("WEBP_TOKENIZE_GOLDEN_WRITE");
+            var golden = WebPTokenizeGolden();
+            var lines = new List<string>();
             foreach (var (name, rgba, w, h, qs) in cases)
                 foreach (int q in qs)
                     foreach (bool exact in new[] { true, false })
                     {
                         var o = new WebPEncodeOptions { Quality = q, Exact = exact };
-                        WebPEncodeKernels.SerialTokenize = true;
-                        byte[] serial = await enc.EncodeAsync(rgba, w, h, o);
-                        WebPEncodeKernels.SerialTokenize = false;
-                        byte[] parallel = await enc.EncodeAsync(rgba, w, h, o);
                         string tag = $"{name} q{q} exact {exact}";
-                        if (serial.Length != parallel.Length) { failures.Add($"{tag}: parallel {parallel.Length} B, serial {serial.Length} B"); continue; }
-                        int first = -1;
-                        for (int i = 0; i < serial.Length && first < 0; i++) if (serial[i] != parallel[i]) first = i;
-                        if (first >= 0) failures.Add($"{tag}: byte {first} of {serial.Length} differs");
+                        if (write != null)
+                        {
+                            WebPEncodeKernels.SerialTokenize = true;
+                            byte[] serial = await enc.EncodeAsync(rgba, w, h, o);
+                            WebPEncodeKernels.SerialTokenize = false;
+                            lines.Add($"{tag}\t{serial.Length}\t{Md5Hex(serial)}");
+                            golden[tag] = (serial.Length, Md5Hex(serial));
+                        }
+                        byte[] parallel = await enc.EncodeAsync(rgba, w, h, o);
+                        if (!golden.TryGetValue(tag, out var want)) { failures.Add($"{tag}: no golden entry (regenerate with WEBP_TOKENIZE_GOLDEN_WRITE)"); continue; }
+                        if (parallel.Length != want.Length) failures.Add($"{tag}: parallel {parallel.Length} B, serial {want.Length} B");
+                        else if (Md5Hex(parallel) != want.Md5) failures.Add($"{tag}: parallel bytes differ from the serial walk's");
                     }
+            if (write != null) File.WriteAllLines(write, lines);
             True(failures.Count == 0, $"{failures.Count} cases differ:\n" + string.Join("\n", failures.Take(20)));
         }
         finally
