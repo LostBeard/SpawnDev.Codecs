@@ -1,5 +1,18 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.17 (unreleased)
+
+- **`Av1DecoderGpu`: the AV1 decoder, every AV1 tool, on the accelerator.** The whole decoding process runs in kernels:
+  the symbol decoder and every mode-info, motion-vector and coefficient read (reference MV stacks with temporal MVs and
+  motion-field projection, skip mode, compound references, segmentation with prediction, var-tx), intra prediction (all
+  modes, CfL, palette, filter intra, edge filters), inter prediction (8-tap / 4-tap filters, scaled references, compound
+  average / distance / wedge / difference-weighted, OBMC, local and global warped motion, inter-intra), intra block copy,
+  the inverse transforms, the loop filter, CDEF, loop restoration, superres and film grain; 8 and 10-bit, 4:2:0 / 4:2:2 /
+  4:4:4 / monochrome. Every picture of libaom's 242 AV1 conformance vectors (611 pictures) and of SVT-AV1 MP4 files as
+  ComfyUI's SaveVideo writes them (CRF 24 and lossless) equals libaom v3.15.3's output, on CUDA, OpenCL and Velocity.
+  `DecodeFileAsync` (IVF, WebM / Matroska, MP4 plain or fragmented), `DecodePacketAsync` (managed / `ArrayView1D` /
+  `TypedArray`), `Av1Packets` (demux). Supersedes `Av1KeyframeDecoderGpu`.
+
 ## 1.1.16 (2026-12-14)
 
 - **`Vp8DecoderGpu`: VP8 inter frames.** The VP8 stream decoder, every libvpx feature: inter prediction from the last,

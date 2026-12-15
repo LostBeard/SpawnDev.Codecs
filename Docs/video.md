@@ -1,9 +1,9 @@
 # Video codecs
 
 Namespaces `SpawnDev.Codecs.Video.Vp8`, `.Vp9`, `.Av1`. Patent-clean through the AOMedia patent pledge. Inter frames
-are decoded by `Vp8DecoderGpu` and `Vp9DecoderGpu` and encoded by `Vp9EncoderGpu`; the other VP8 and AV1 classes handle
-key frames (intra frames) only. Planes are 8-bit YUV 4:2:0, tightly packed unless a stride argument says
-otherwise.
+are decoded by `Vp8DecoderGpu`, `Vp9DecoderGpu` and `Av1DecoderGpu` and encoded by `Vp9EncoderGpu`; the other VP8 and AV1
+classes handle key frames (intra frames) only. Planes are YUV, tightly packed unless a stride argument says otherwise
+(8-bit 4:2:0 except where a decoder's format says more).
 
 ## VP8
 
@@ -40,7 +40,8 @@ On the device: `EncodeKeyFrameAsync(ArrayView1D y, ..., ArrayView1D output)` ret
 | Class | What it does |
 |-------|--------------|
 | `Av1KeyframeEncoderGpu` | Keyframes only: temporal delimiter, sequence header and frame OBU (OBU framing and leb128 sizes written on the device), DC prediction, 16x16 blocks, forward transforms, quantization, the Daala range coder. Any picture size (edge superblocks coded with 8x8 leaves). 8-bit 4:2:0; no loop filter, CDEF or restoration. Tiles are coded in parallel, and the transforms of a tile in a wavefront: `TileSizeSuperblocks` (default 1 = one 64x64 superblock per tile, the fastest) and `MaxTiles` (default 256, what the hardware decoders measured take). The sequence header signals the AV1 level and tier the stream really conforms to (`Av1Level`, AV1 spec Annex A.3: picture size, frame rate from `SetFrameRate` (default 30), tile grid and the coded bytes decide; `seq_level_idx` 31 when it fits no level). `LevelLimit` keeps the tile grid inside a level: a slower encode, and a stream every decoder of that level must decode. Frames stored as one sequence take one sequence header: `Av1Isobmff.UnifySequenceHeaders`. libdav1d decodes the output. |
-| `Av1KeyframeDecoderGpu` | `DecodeSingleTileAsync(byte[] tileBytes, int width, int height, int baseQIndex = 32)` for single-tile key frames (raw tile bytes, not an OBU stream). Width and height must be multiples of 64. Managed overload only so far. No inter-frame decode. |
+| `Av1DecoderGpu` | `new Av1DecoderGpu(Accelerator accelerator)`; `WarmUpAsync()`; `DecodeFileAsync(byte[] file)` (IVF, WebM / Matroska, MP4 plain or fragmented; one `Av1VideoFrame` per shown temporal unit); `DecodePacketAsync(ReadOnlyMemory<byte> temporalUnit)` returns `Av1VideoFrame?` (tight planar Y, U, V in `Planes`, aomdec `--rawvideo` layout: 16-bit little endian above 8 bits, grey chroma for monochrome); `DecodePacketAsync(packet, ArrayView1D<byte, Stride1D.Dense> dst)` writes the picture on the accelerator (no readback) and returns its `Av1PictureFormat`; in the browser `DecodePacketAsync(TypedArray)` returns an `Av1VideoFrameJS` (`Uint8Array`). The whole AV1 decoding process runs in kernels: every intra and inter tool (compound, scaled references, OBMC, warped motion, inter-intra, wedge / difference masks), intra block copy, palette, the loop filter, CDEF, loop restoration, superres and film grain; 8 and 10-bit, 4:2:0 / 4:2:2 / 4:4:4 / monochrome. Bit-exact with libaom v3.15.3: all 242 libaom conformance vectors (611 pictures) and SVT-AV1 MP4 files as ComfyUI's SaveVideo writes them (CRF 24 and lossless). One picture per temporal unit, as aomdec. `Av1Packets.ReadFile` reads the packets of a file. |
+| `Av1KeyframeDecoderGpu` | Superseded by `Av1DecoderGpu`. `DecodeSingleTileAsync(byte[] tileBytes, int width, int height, int baseQIndex = 32)` for single-tile key frames (raw tile bytes, not an OBU stream). Width and height must be multiples of 64. Managed overload only so far. No inter-frame decode. |
 
 ## Files: encode, load, mux
 
@@ -69,11 +70,12 @@ readback per batch instead of one per frame. The output of a batch is identical 
   scene-cut key frames, high-precision MVs, golden / altref, tuning of the motion search's cost settings, and the
   browser's own VP9 decoder in the browser lanes. The Wasm and OpenCL lanes were not run for the inter-frame encoder.
   Lossless is not implemented. Pictures wider than `Vp9InterEntropy.MaxMiCols * 8` pixels throw `NotSupportedException`.
-- Decoders: `Av1KeyframeDecoderGpu` decodes multiples of 64 pixels, key frames only; VP9 decode is profile 0 only
+- Decoders: `Av1DecoderGpu` has no known limit inside AV1 Main and High profile (12-bit Professional streams have no
+  conformance vectors here yet); `Av1KeyframeDecoderGpu` (superseded) decodes multiples of 64 pixels, key frames only; VP9 decode is profile 0 only
   (profiles 1..3, 4:4:4 and 10 / 12-bit, are not done); `Vp9DecoderGpu` is bit-exact with libvpx on the CPU accelerator, Velocity, CUDA,
   OpenCL and WebGPU (WebGL leaves the VP9 decoder tests out; on Wasm `Vp9Decode_EveryFrame` exceeds its 1 h test limit),
   and its performance work continues (Plans/PLAN-VP9-Decoder-GPU-Speed.md).
-- Loading: `WebMVideoLoaderGpu` loads VP9 WebM only (AV1 inter-frame decode is open). Its audio differs from ComfyUI's
+- Loading: `WebMVideoLoaderGpu` loads VP9 WebM only (AV1 files: `Av1DecoderGpu`, YUV out; no RGB loader for them yet). Its audio differs from ComfyUI's
   by max |diff| 3.3e-4 (about -70 dB) in the CHANGELOG measurement.
 - In the browser (WebGPU), the full WebGPU test lane with the VP9 decoder tests passes (1344 passed, 0 failed on 2026-11-16 with
   SpawnDev.ILGPU 5.4.34; on 11-11 it took 50 min and Chrome's GPU process peaked at 2.27 GB); WebGL still leaves the VP9 decoder tests out. On WebGPU the AV1 batch encode

@@ -43,7 +43,8 @@ and reads back the finished file or picture. The same library and the same kerne
 - **Video:** VP8, VP9 and AV1 encoders and decoders. The VP9 encoder writes inter frames (motion search, parallel entropy
   coding, tiles) and the VP9 decoder is a full profile-0 decoder that matches libvpx bit for bit on its 303 conformance
   vectors; the VP8 decoder (`Vp8DecoderGpu`, key and inter frames) matches libvpx bit for bit on its 62 VP8 conformance
-  vectors; the VP8 encoder and the AV1 coders are keyframe-only. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
+  vectors; the AV1 decoder (`Av1DecoderGpu`, every AV1 tool, 8 / 10-bit, IVF / WebM / MP4) matches libaom bit for bit on
+  its 242 conformance vectors; the VP8 and AV1 encoders are keyframe-only. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
   `WebMVideoLoaderGpu` loads a VP9 WebM back as RGB frames.
 - **Audio:** an Opus decoder (SILK, CELT, hybrid, loss concealment) and a CELT-only Opus encoder that are byte-identical
   with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
@@ -183,7 +184,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, GIF and BMP on the device and dispatches |
 | **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames) | `Vp8DecoderGpu` (key and inter frames, bit-exact with libvpx on its 62 conformance vectors); `Vp8FullKeyframeDecoderGpu` (one key frame) |
 | **VP9** | `Vp9EncoderGpu` (key frames, then inter frames with motion search; parallel entropy coding; fixed quantizer) and `Vp9KeyframeEncoderGpu` (keyframes, batches) | `Vp9DecoderGpu` (profile 0, every libvpx profile-0 feature, WebM alpha); `Vp9KeyframeDecoderGpu` is obsolete |
-| **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device) | `Av1KeyframeDecoderGpu` (single tile) |
+| **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device) | `Av1DecoderGpu` (every AV1 tool: intra, inter with compound / scaled / OBMC / warped / inter-intra, intra block copy, palette, all loop filters, superres, film grain; 8 and 10-bit; IVF, WebM and MP4; bit-exact with libaom on its 242 conformance vectors); `Av1KeyframeDecoderGpu` is obsolete |
 | **Vorbis** | `VorbisAudioEncoderGpu` (first version: mono, fixed block size) | `VorbisAudioDecoderGpu` (any channel count, block switching, libvorbis parity) |
 | **FLAC** | `FlacEncoderGpu` (levels 0..8: fixed and LPC prediction, Rice coding, stereo decorrelation, MD5; any rate, 1..8 channels, 4..24 bits) | `FlacDecoderGpu` (any conforming stream, 4..32 bits, MD5 check) |
 | **MP3** | `Mp3EncoderGpu` (MPEG-1 / 2 / 2.5 Layer III, CBR or VBR, short blocks, bit reservoir, mid / side, Info frame; written from ISO 11172-3 / 13818-3) | `Mp3DecoderGpu` (MPEG-1 / 2 / 2.5 Layer III, free format, intensity and mid / side stereo, gapless; bit-exact with minimp3) |
@@ -193,9 +194,8 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP9 or AV1 video and Opus audio) | `WebMVideoLoaderGpu` (VP9 WebM to RGB frames, frame rate and Opus audio) |
 | **Containers** | Ogg (`OggOpusWriter`), IVF, `WebMWriter` (WebM and MKV), `Mp4Writer` (AV1 or VP9 video, Opus audio) | Ogg, IVF, Matroska / WebM, an MP4 box reader |
 
-RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 encoder and the AV1 coders are
-keyframe-only; the VP9 encoder and the VP8 and VP9 decoders do inter frames. Limits that remain (for example `Av1KeyframeDecoderGpu` at 64-pixel
-multiples) are listed per codec in [Docs/video.md](Docs/video.md) and [Docs/status.md](Docs/status.md).
+RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 and AV1 encoders are
+keyframe-only; the VP9 encoder and the VP8, VP9 and AV1 decoders do inter frames. Limits that remain are listed per codec in [Docs/video.md](Docs/video.md) and [Docs/status.md](Docs/status.md).
 
 ## Backends
 
@@ -320,9 +320,9 @@ what you build with it help.
 - [**ILGPU**](https://github.com/m4rs-mt/ILGPU) by Marcel Koester and contributors, the compiler that makes C# GPU kernels possible.
 - [**SpawnDev.ILGPU**](https://github.com/LostBeard/SpawnDev.ILGPU), which adds the WebGPU, WebGL and Wasm backends and the Velocity CPU backend.
 - [**SpawnDev.SpawnJS**](https://github.com/LostBeard/SpawnDev.SpawnJS), typed C# access to the browser's APIs.
-- **Ported from** (permissive licences, attribution in [NOTICE.md](NOTICE.md)): libwebp, libvpx (the VP9 decoder), libopus
-  and Concentus, minimp3 and PDMP3 (MP3 tables), etcpak and bc7enc (BCn).
-- **Checked against** (run as black-box oracles, no code taken): libjpeg-turbo, libwebp, libvpx, libaom / dav1d,
+- **Ported from** (permissive licences, attribution in [NOTICE.md](NOTICE.md)): libwebp, libvpx (the VP9 decoder), libaom
+  (the AV1 decoder), libopus and Concentus, minimp3 and PDMP3 (MP3 tables), etcpak and bc7enc (BCn).
+- **Checked against** (run as black-box oracles): libjpeg-turbo, libwebp, libvpx, libaom / dav1d,
   libvorbis, libopus, libFLAC, ffmpeg and Pillow. The code that had been ported from FFmpeg (LGPL) was removed on
   2026-11-08; the Ogg Opus writer and encoder, the WebM writer and the FLAC encoder were rewritten clean-room from the
   specifications, and the MP3 encoder is written from ISO 11172-3 / 13818-3 with no LAME code.
