@@ -9,6 +9,9 @@
   12 frames of a panning picture with a scene cut, 352x288, q 60: 41 KB, with key frames only 113 KB, at nearly the same luma
   error (0.90 / 0.87). ffmpeg (dav1d) and the hardware decoders tried (NVDEC, D3D11VA, D3D12VA on an RTX 4070) give the same
   pictures as `Av1DecoderGpu`.
+- **Fixed: Opus speech (SILK and hybrid frames) did not decode with WebGPU on Macs** ("requires 11 storage buffer bindings but this
+  device only supports 10"). Three SILK kernels bound 11 and 12 storage buffers; every embedded shader now binds 10 at most, and a
+  test reads that from the shaders' text.
 - Requires SpawnDev.ILGPU 5.4.79.
 
 ## 1.1.19 (unreleased)

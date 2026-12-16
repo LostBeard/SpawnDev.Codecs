@@ -92,7 +92,8 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     internal const int WIndices = 40;            // + channel * SilkDecodedIndicesLayout.TotalSlots
     internal const int WLbrrIndices = WIndices + 2 * SilkDecodedIndicesLayout.TotalSlots;
     internal const int WLbrrPrev = WLbrrIndices + SilkDecodedIndicesLayout.TotalSlots; // prevLag[2], prevVoiced[2]
-    internal const int WorkInts = WLbrrPrev + 4;
+    internal const int WPulseScratch = WLbrrPrev + 4;  // sumPulses, nLshifts (SilkPulsesInputs.Scratch)
+    internal const int WorkInts = WPulseScratch + 2 * SilkPulsesDecoderGpu.MaxNbShellBlocks;
 
     // ---- mix shorts: mid / side with the 2-sample prefix, stereo history, resampled output ----
     internal const int MixChannelStride = SilkConstants.MAX_FRAME_LENGTH + 2;
@@ -134,7 +135,6 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _ltpGainOffsets;
     private readonly MemoryBuffer1D<short, Stride1D.Dense> _ecIxScratch;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _pulsesBytes;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _pulsesInts;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _paramsBytes;
     private readonly MemoryBuffer1D<short, Stride1D.Dense> _paramsShorts;
     private readonly MemoryBuffer1D<sbyte, Stride1D.Dense> _paramsSBytes;
@@ -153,7 +153,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
 
     // Per (fsKHz, nbSubfr) table sets.
     private readonly Dictionary<(int, int), (SilkIndicesInputs Indices, SilkParametersInputs Params, int ContourCbSize)> _variants = new();
-    private readonly SilkPulsesInputs _pulsesInputs;
+    private readonly SilkPulsesTableOffsets _pulsesTables;
     private readonly SilkChannelParamsState[] _chanParams = new SilkChannelParamsState[2];
     private readonly SilkDecodeCoreInputs[] _chanCore = new SilkDecodeCoreInputs[2];
     private readonly SilkPlcChannel[] _chanPlc = new SilkPlcChannel[2];
@@ -177,17 +177,17 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     /// never sees a partial set).</summary>
     private sealed class Kernels
     {
-        public Action<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry, SilkLbrrTableOffsets> Header = null!;
-        public Action<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkFrameGeometry, SilkStereoTableOffsets> Stereo = null!;
+        public Action<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, ArrayView<byte>, ArrayView<short>, SilkHeaderParams> Header = null!;
+        public Action<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkStereoParams> Stereo = null!;
         public Action<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkFrameGeometry> Indices = null!;
-        public Action<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry> Pulses = null!;
+        public Action<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkHeaderParams> Pulses = null!;
         public Action<Index1D, ArrayView<int>, SilkParametersInputs, SilkParametersState, ArrayView<int>, ArrayView<short>, SilkFrameGeometry> Params = null!;
         public Action<Index1D, SilkDecodeCoreInputs, ArrayView<int>, SilkFrameGeometry> Core = null!;
         public Action<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry> FinalizeFrame = null!;
         public Action<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry> Conceal = null!;
         public Action<Index1D, SilkResetTargets, ArrayView<int>, SilkFrameGeometry> LostPrep = null!;
-        public Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkFrameGeometry, SilkOutputParams> Output = null!;
-        public Action<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkFrameGeometry, SilkOutputParams> Transition = null!;
+        public Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkOutputParams> Output = null!;
+        public Action<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkOutputParams> Transition = null!;
 
         /// <summary>Awaited loads: each compile yields to the browser's event loop first.</summary>
         public static async Task<Kernels> LoadAsync(Accelerator a)
@@ -195,34 +195,34 @@ public sealed class SilkPacketDecoderGpu : IDisposable
             var k = new Kernels();
             await KernelLoadBatch.TogetherAsync(a,
                 // the longest build first
-                async () => k.Output = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkFrameGeometry, SilkOutputParams>(OutputKernel),
-                async () => k.Header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry, SilkLbrrTableOffsets>(HeaderKernel),
-                async () => k.Stereo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkFrameGeometry, SilkStereoTableOffsets>(StereoKernel),
+                async () => k.Output = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkOutputParams>(OutputKernel),
+                async () => k.Header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, ArrayView<byte>, ArrayView<short>, SilkHeaderParams>(HeaderKernel),
+                async () => k.Stereo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkStereoParams>(StereoKernel),
                 async () => k.Indices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkFrameGeometry>(IndicesKernel),
-                async () => k.Pulses = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry>(PulsesKernel),
+                async () => k.Pulses = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkHeaderParams>(PulsesKernel),
                 async () => k.Params = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, SilkParametersInputs, SilkParametersState, ArrayView<int>, ArrayView<short>, SilkFrameGeometry>(ParamsKernel),
                 async () => k.Core = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkDecodeCoreInputs, ArrayView<int>, SilkFrameGeometry>(CoreKernel),
                 async () => k.FinalizeFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(FinalizeKernel),
                 async () => k.Conceal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(ConcealKernel),
                 async () => k.LostPrep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkResetTargets, ArrayView<int>, SilkFrameGeometry>(LostPrepKernel),
-                async () => k.Transition = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkFrameGeometry, SilkOutputParams>(TransitionKernel));
+                async () => k.Transition = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkOutputParams>(TransitionKernel));
             return k;
         }
 
         /// <summary>Synchronous loads (the synchronous entry points, when nothing has loaded the kernels yet).</summary>
         public static Kernels Load(Accelerator a) => new()
         {
-            Header = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry, SilkLbrrTableOffsets>(HeaderKernel),
-            Stereo = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkFrameGeometry, SilkStereoTableOffsets>(StereoKernel),
+            Header = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, ArrayView<byte>, ArrayView<short>, SilkHeaderParams>(HeaderKernel),
+            Stereo = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkStereoParams>(StereoKernel),
             Indices = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkFrameGeometry>(IndicesKernel),
-            Pulses = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry>(PulsesKernel),
+            Pulses = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkHeaderParams>(PulsesKernel),
             Params = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, SilkParametersInputs, SilkParametersState, ArrayView<int>, ArrayView<short>, SilkFrameGeometry>(ParamsKernel),
             Core = a.LoadAutoGroupedStreamKernel<Index1D, SilkDecodeCoreInputs, ArrayView<int>, SilkFrameGeometry>(CoreKernel),
             FinalizeFrame = a.LoadAutoGroupedStreamKernel<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(FinalizeKernel),
             Conceal = a.LoadAutoGroupedStreamKernel<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(ConcealKernel),
             LostPrep = a.LoadAutoGroupedStreamKernel<Index1D, SilkResetTargets, ArrayView<int>, SilkFrameGeometry>(LostPrepKernel),
-            Output = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkFrameGeometry, SilkOutputParams>(OutputKernel),
-            Transition = a.LoadAutoGroupedStreamKernel<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkFrameGeometry, SilkOutputParams>(TransitionKernel),
+            Output = a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkOutputParams>(OutputKernel),
+            Transition = a.LoadAutoGroupedStreamKernel<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkOutputParams>(TransitionKernel),
         };
     }
 
@@ -268,11 +268,8 @@ public sealed class SilkPacketDecoderGpu : IDisposable
 
         // ---- pulses tables ----
         var pb = new PackedDeviceBuffer<byte>();
-        var pi = new PackedDeviceBuffer<int>();
-        _pulsesInputs = SilkPulsesInputs.AddStandard(pb, pi);
+        _pulsesTables = new SilkPulsesTableOffsets(SilkPulsesInputs.AddStandard(pb, new PackedDeviceBuffer<int>()), WPulseScratch);
         _pulsesBytes = pb.Upload(accelerator);
-        _pulsesInts = pi.Upload(accelerator);
-        _pulsesInputs.Bind(_pulsesBytes.View, _pulsesInts.View);
 
         // ---- parameter tables (all variants) + per-channel parameter state ----
         var qb = new PackedDeviceBuffer<byte>();
@@ -499,11 +496,13 @@ public sealed class SilkPacketDecoderGpu : IDisposable
             Left = _resL, Right = _resR,
             PcmOutBase = pcmOutBase,
         };
+        outParams.Geometry = g;
         if (flags != 0)
-            k.Transition(1, ResetTargets, _mix.View, _work.View, _resShorts.View, _resInts.View, g, outParams);
+            k.Transition(1, ResetTargets, _mix.View, _work.View, _resShorts.View, _resInts.View, outParams);
 
         var lbrr = new SilkLbrrTableOffsets { Lbrr2At = _lbrr2At, Lbrr3At = _lbrr3At, JointAt = _jointAt, Uniform3At = _uniform3At, Uniform5At = _uniform5At, MidOnlyAt = _midOnlyAt };
-        k.Header(1, packet, _ec.View, _work.View, indicesInputs, _pulsesInputs, _pulses.View, g, lbrr);
+        var header = new SilkHeaderParams { Geometry = g, Tables = lbrr, Pulses = _pulsesTables };
+        k.Header(1, packet, _ec.View, _work.View, indicesInputs, _pulsesBytes.View, _pulses.View, header);
 
         var stereoOffsets = new SilkStereoTableOffsets { JointAt = _jointAt, Uniform3At = _uniform3At, Uniform5At = _uniform5At, MidOnlyAt = _midOnlyAt, QuantAt = _stereoQuantAt };
         for (int f = 0; f < frameCount; f++)
@@ -511,17 +510,19 @@ public sealed class SilkPacketDecoderGpu : IDisposable
             g.Frame = f;
             g.StereoToMonoFirst = stereoToMono && f == 0 ? 1 : 0;
             if (streamChannels == 2)
-                k.Stereo(1, packet, _ec.View, _work.View, _indicesBytes.View, _shortTables.View, ResetTargets, g, stereoOffsets);
+                k.Stereo(1, packet, _ec.View, _work.View, _indicesBytes.View, _shortTables.View, ResetTargets, new SilkStereoParams { Geometry = g, Tables = stereoOffsets });
             for (int c = 0; c < streamChannels; c++)
             {
                 g.Channel = c;
                 k.Indices(1, packet, _ec.View, _work.View, indicesInputs, g);
-                k.Pulses(1, packet, _ec.View, _work.View, _pulsesInputs, _pulses.View, g);
+                header.Geometry = g;
+                k.Pulses(1, packet, _ec.View, _work.View, _pulsesBytes.View, _pulses.View, header);
                 k.Params(1, _work.View, paramsInputs, _chanParams[c].Params, _paramsIntOut.View, _paramsShortOut.View, g);
                 k.Core(1, _chanCore[c], _work.View, g);
                 k.FinalizeFrame(1, FrameViews, _work.View, _mix.View, _chanPlc[c], g);
             }
-            k.Output(1, _mix.View, _work.View, _resInts.View, _resShorts.View, _shortTables.View, pcmOut, g, outParams);
+            outParams.Geometry = g;
+            k.Output(1, _mix.View, _work.View, _resInts.View, _resShorts.View, _shortTables.View, pcmOut, outParams);
         }
     }
 
@@ -569,7 +570,8 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         if (flags != 0)
         {
             g.TransitionFlags = flags;
-            k.Transition(1, ResetTargets, _mix.View, _work.View, _resShorts.View, _resInts.View, g, outParams);
+            outParams.Geometry = g;
+            k.Transition(1, ResetTargets, _mix.View, _work.View, _resShorts.View, _resInts.View, outParams);
         }
         k.LostPrep(1, ResetTargets, _work.View, g);
         for (int c = 0; c < streamChannels; c++)
@@ -577,7 +579,8 @@ public sealed class SilkPacketDecoderGpu : IDisposable
             g.Channel = c;
             k.Conceal(1, FrameViews, _work.View, _mix.View, _chanPlc[c], g);
         }
-        k.Output(1, _mix.View, _work.View, _resInts.View, _resShorts.View, _shortTables.View, pcmOut, g, outParams);
+        outParams.Geometry = g;
+        k.Output(1, _mix.View, _work.View, _resInts.View, _resShorts.View, _shortTables.View, pcmOut, outParams);
     }
 
     /// <summary>
@@ -603,7 +606,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
-        foreach (var b in new MemoryBuffer[] { _indicesBytes, _ltpGainOffsets, _ecIxScratch, _pulsesBytes, _pulsesInts, _paramsBytes,
+        foreach (var b in new MemoryBuffer[] { _indicesBytes, _ltpGainOffsets, _ecIxScratch, _pulsesBytes, _paramsBytes,
                      _paramsShorts, _paramsSBytes, _paramsInts, _coreShorts, _coreInts, _paramsIntOut, _paramsShortOut, _pulses,
                      _work, _mix, _ec, _resInts, _resShorts, _shortTables })
             b.Dispose();
@@ -616,8 +619,11 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     // VAD / LBRR flags (RFC 6716 4.2.3) and the LBRR frames read and thrown away (silk_Decode FLAG_DECODE_NORMAL).
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void HeaderKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
-        SilkIndicesInputs indices, SilkPulsesInputs pulsesIn, ArrayView<short> pulses, SilkFrameGeometry g, SilkLbrrTableOffsets t)
+        SilkIndicesInputs indices, ArrayView<byte> pulseTables, ArrayView<short> pulses, SilkHeaderParams p)
     {
+        var g = p.Geometry;
+        var t = p.Tables;
+        var pulsesIn = p.Pulses.Inputs(pulseTables, work);
         uint storage = (uint)g.PacketLength;
         var ec = OpusRangeDecoderGpu.Init(packet, g.PacketStart, storage);
         for (int k = 0; k < 12; k++) work[WVad + k] = 0;
@@ -680,8 +686,10 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     // memory when it is coded again after mid-only frames.
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void StereoKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
-        ArrayView<byte> icdf, ArrayView<short> shortTables, SilkResetTargets r, SilkFrameGeometry g, SilkStereoTableOffsets t)
+        ArrayView<byte> icdf, ArrayView<short> shortTables, SilkResetTargets r, SilkStereoParams p)
     {
+        var g = p.Geometry;
+        var t = p.Tables;
         uint storage = (uint)g.PacketLength;
         var ec = ecBuf[0];
         int n = OpusRangeDecoderGpu.DecodeIcdf(ref ec, packet, g.PacketStart, storage, icdf, t.JointAt, 8);
@@ -768,8 +776,10 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     // silk_decode_pulses.
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void PulsesKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
-        SilkPulsesInputs pulsesIn, ArrayView<short> pulses, SilkFrameGeometry g)
+        ArrayView<byte> pulseTables, ArrayView<short> pulses, SilkHeaderParams p)
     {
+        var g = p.Geometry;
+        var pulsesIn = p.Pulses.Inputs(pulseTables, work);
         int c = g.Channel;
         if (work[Chan(c, CSkipped)] != 0) return;
         int ix = WIndices + c * SilkDecodedIndicesLayout.TotalSlots;
@@ -901,8 +911,9 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     // MS->LR (stereo) or the mono buffering, the resamplers, int16 PCM out (silk_Decode's tail).
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void OutputKernel(Index1D _, ArrayView<short> mix, ArrayView<int> work, ArrayView<int> resInts, ArrayView<short> resShorts,
-        ArrayView<short> tables, ArrayView<short> pcmOut, SilkFrameGeometry g, SilkOutputParams p)
+        ArrayView<short> tables, ArrayView<short> pcmOut, SilkOutputParams p)
     {
+        var g = p.Geometry;
         int len = g.FrameLength;
         int mid = 0, side = MixChannelStride;
         if (g.ApiChannels == 2 && g.StreamChannels == 2)
@@ -973,8 +984,9 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     // Stream transitions: channel resets, resampler resets, stereo start (silk_Decode before the frame header).
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void TransitionKernel(Index1D _, SilkResetTargets r, ArrayView<short> mix, ArrayView<int> work,
-        ArrayView<short> resShorts, ArrayView<int> resInts, SilkFrameGeometry g, SilkOutputParams p)
+        ArrayView<short> resShorts, ArrayView<int> resInts, SilkOutputParams p)
     {
+        var g = p.Geometry;
         int f = g.TransitionFlags;
         if ((f & TransitionResetStereo) != 0)
         {
@@ -1076,9 +1088,34 @@ public struct SilkResetTargets
     public SilkPlcChannel SidePlc;
 }
 
-/// <summary>The two output resamplers and where the PCM goes.</summary>
+// A kernel's parameter structs take a storage binding each on WebGPU, and many devices (every Apple GPU) allow 10 bindings a
+// shader: the structs below carry the frame's geometry with the rest, one binding instead of two.
+
+/// <summary>What the header and pulse kernels read besides buffers.</summary>
+public struct SilkHeaderParams
+{
+    /// <summary>The frame.</summary>
+    public SilkFrameGeometry Geometry;
+    /// <summary>Icdf offsets in the indices byte table.</summary>
+    public SilkLbrrTableOffsets Tables;
+    /// <summary>Offsets in the pulse byte table and of the pulse scratch.</summary>
+    public SilkPulsesTableOffsets Pulses;
+}
+
+/// <summary>What the stereo kernel reads besides buffers.</summary>
+public struct SilkStereoParams
+{
+    /// <summary>The frame.</summary>
+    public SilkFrameGeometry Geometry;
+    /// <summary>Table offsets.</summary>
+    public SilkStereoTableOffsets Tables;
+}
+
+/// <summary>The frame, the two output resamplers and where the PCM goes.</summary>
 public struct SilkOutputParams
 {
+    /// <summary>The frame.</summary>
+    public SilkFrameGeometry Geometry;
     /// <summary>Left (or mono) resampler.</summary>
     public SilkResamplerGpuConfig Left;
     /// <summary>Right resampler.</summary>

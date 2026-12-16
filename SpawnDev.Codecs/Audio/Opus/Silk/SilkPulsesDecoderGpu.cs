@@ -71,6 +71,45 @@ public struct SilkPulsesInputs
 }
 
 /// <summary>
+/// <see cref="SilkPulsesInputs"/> without its views: for kernels that pass the byte tables as a plain view and keep the scratch in
+/// an int buffer they already have, which saves the scratch its storage binding.
+/// </summary>
+public struct SilkPulsesTableOffsets
+{
+    /// <summary>silk_rate_levels_iCDF offset.</summary>
+    public int RateLevelsIcdfAt;
+    /// <summary>silk_pulses_per_block_iCDF offset.</summary>
+    public int PulsesPerBlockIcdfAt;
+    /// <summary>silk_lsb_iCDF offset.</summary>
+    public int LsbIcdfAt;
+    /// <summary>silk_sign_iCDF offset.</summary>
+    public int SignIcdfAt;
+    /// <summary>The shell code tables.</summary>
+    public SilkShellCoderTableOffsets ShellTables;
+    /// <summary>First of the 2 * MaxNbShellBlocks scratch ints.</summary>
+    public int ScratchAt;
+
+    /// <summary>The table offsets of <paramref name="inputs"/>, the scratch at <paramref name="scratchAt"/>.</summary>
+    public SilkPulsesTableOffsets(SilkPulsesInputs inputs, int scratchAt)
+    {
+        RateLevelsIcdfAt = inputs.RateLevelsIcdfAt;
+        PulsesPerBlockIcdfAt = inputs.PulsesPerBlockIcdfAt;
+        LsbIcdfAt = inputs.LsbIcdfAt;
+        SignIcdfAt = inputs.SignIcdfAt;
+        ShellTables = inputs.ShellTables;
+        ScratchAt = scratchAt;
+    }
+
+    /// <summary>In a kernel: the decoder's inputs on these views.</summary>
+    public readonly SilkPulsesInputs Inputs(ArrayView<byte> bytes, ArrayView<int> scratch) => new SilkPulsesInputs
+    {
+        Bytes = bytes, RateLevelsIcdfAt = RateLevelsIcdfAt, PulsesPerBlockIcdfAt = PulsesPerBlockIcdfAt,
+        LsbIcdfAt = LsbIcdfAt, SignIcdfAt = SignIcdfAt, ShellTables = ShellTables,
+        Scratch = scratch, SumPulsesScratchAt = ScratchAt, NLshiftsScratchAt = ScratchAt + SilkPulsesDecoderGpu.MaxNbShellBlocks,
+    };
+}
+
+/// <summary>
 /// GPU-callable orchestrator for the SILK pulse (excitation) decode.
 /// Mirror of `SilkPulsesDecoder.Decode`.
 /// </summary>
