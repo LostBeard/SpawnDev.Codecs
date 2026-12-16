@@ -148,6 +148,12 @@ namespace PlaywrightMultiTest
         // Status file for diagnosing startup hangs
         private static readonly string StatusFile = Path.Combine(
             AppContext.BaseDirectory, "..", "..", "..", "init_status.log");
+        /// <summary>A line for the status file only: which test runs, for a run that stops answering (passing tests print nothing).</summary>
+        internal static void LogTest(string msg)
+        {
+            try { File.AppendAllText(StatusFile, $"[{DateTime.Now:HH:mm:ss.fff}] {msg}\n"); } catch { }
+        }
+
         private static void LogStatus(string msg)
         {
             var tid = Environment.CurrentManagedThreadId;

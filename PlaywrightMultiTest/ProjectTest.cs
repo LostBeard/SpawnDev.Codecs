@@ -93,6 +93,8 @@ public class ProjectTest
     private sealed class PageRuntime
     {
         public string? DeadReason;
+        /// <summary>Why the page had to be reloaded when the reload got no answer: the browser is gone.</summary>
+        public string? Gone;
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IPage, PageRuntime> PageRuntimes = new();
@@ -147,10 +149,14 @@ public class ProjectTest
             var rowSelector = $"tr.{TestClassName}";
 
             // make sure we are on the test page this test is on, with a live runtime
+            if (runtime.Gone != null) throw new Exception($"Not run: the browser did not answer a reload ({runtime.Gone})");
             if (page.Url != TestPageUrl || runtime.DeadReason != null)
             {
+                var why = runtime.DeadReason;
                 runtime.DeadReason = null;
-                await page.GotoAsync(TestPageUrl);
+                // A reload that gets no answer either: the browser is gone (a remote session that ended), so fail what is left at once.
+                try { await page.GotoAsync(TestPageUrl).WaitAsync(TimeSpan.FromSeconds(330)); }
+                catch (TimeoutException) { runtime.Gone = why ?? "first load"; throw; }
 
                 // wait for test to load (5min - codec test pages enumerate
                 // hundreds of test rows; bootstrap can exceed 30s under V8

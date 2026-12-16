@@ -6,7 +6,7 @@ namespace PlaywrightMultiTest
 {
     [Parallelizable(ParallelScope.Self)]
     [TestFixture]
-    public class Tests : PageTest
+    public class Tests   // not a PageTest: that starts a local headless browser and opens a page in it for every test, which nothing uses
     {
         public static IEnumerable<TestCaseData> TestCases => ProjectRunner.Instance.TestCases;
 
@@ -20,6 +20,7 @@ namespace PlaywrightMultiTest
         public async Task RunTest(ProjectTest test)
         {
             var sw = Stopwatch.StartNew();
+            ProjectRunner.LogTest($"RUN  {test.Name}");
             try
             {
                 if (test.Project is TestableBlazorWasm blazorProj)
@@ -54,6 +55,7 @@ namespace PlaywrightMultiTest
                 TestResultsWriter.RecordResult(test.Name, "Fail", ex.Message, sw.Elapsed.TotalMilliseconds, test.Reports);
                 throw;
             }
+            finally { ProjectRunner.LogTest($"DONE {test.Name} {sw.Elapsed.TotalSeconds:F1} s"); }
         }
 
         [OneTimeTearDown]
