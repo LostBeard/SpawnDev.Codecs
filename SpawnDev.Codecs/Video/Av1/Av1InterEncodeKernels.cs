@@ -1,11 +1,15 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions (libaom: BSD-2-Clause +
 // AV1 Patent License 1.0).
 //
-// AV1 inter frame encoding, milestone M1 (Plans/PLAN-Encoders-Full-Coverage.md, step 1): every block is inter, reference
-// LAST_FRAME, mode GLOBALMV (identity global motion: a zero vector) and skipped, so the frame repeats its reference.
+// AV1 inter frame encoding, milestone M2 (Plans/PLAN-Encoders-Full-Coverage.md, step 1): every block is inter, reference
+// LAST_FRAME and skipped: GLOBALMV (identity global motion: a zero vector) where its motion vector is zero, else NEWMV. No
+// residual yet, so the frame is its motion-compensated reference.
 //
-// Two passes:
-//   1. Mode info (one thread per 4x4 cell): the frame's mode-info grid, in the DECODER's layout (Av1Mi).
+// Passes:
+//   0. Motion vectors, one per 16x16 position: the VP9 encoder's full-pel pyramid search (Vp9MotionSearchKernels; the units
+//      and the packing are the same).
+//   1. Mode info (one thread per 4x4 cell): the frame's mode-info grid, in the DECODER's layout (Av1Mi). The frame's
+//      prediction is then the decoder's own kernel on it (Av1InterPred.InterPredKernel), so both reconstruct the same.
 //   2. Symbols (one thread per 16x16 slot, like the key frame's symbol pass): each block's syntax. Its contexts come from
 //      the decoder's own helpers on the finished grid (Av1ParseKernels.IntraInterCtx / AddOne / CountCtx, Av1MvRef.Find),
 //      so the encoder and the decoder cannot disagree. The contexts look only at blocks earlier in decode order, whose
@@ -28,7 +32,7 @@ internal static class Av1InterEncodeKernels
     public const int LocInts = Av1MvRef.Ints + 8;
 
     private const int LastFrame = 1, NoneFrame = -1;
-    private const int GlobalMvMode = 15;
+    private const int GlobalMvMode = 15, NewMvMode = 16;
     private const int Block8x8 = 3, Block16x16 = 6;
     private const int PartitionNone = 0;
 
@@ -41,6 +45,27 @@ internal static class Av1InterEncodeKernels
         c[MetaAt + Av1FrameMeta.MiRows] = p.FrameMiRows;
         c[MetaAt + Av1FrameMeta.MiStride] = p.FrameMiCols;
         c[MetaAt + Av1FrameMeta.MibSizeLog2] = 4;        // 64x64 superblocks
+        // what the prediction reads: 8-bit 4:2:0, the planes as the key frame encoder's reconstruction has them (the same layout
+        // for the frame and its one reference, unscaled, which is read inside the picture: samples past it repeat its edge)
+        c[MetaAt + Av1FrameMeta.NumPlanes] = 3;
+        c[MetaAt + Av1FrameMeta.SsX] = 1; c[MetaAt + Av1FrameMeta.SsY] = 1;
+        c[MetaAt + Av1FrameMeta.BitDepth] = 8;
+        for (int plane = 0; plane < 3; plane++)
+        {
+            int at = plane == 0 ? 0 : plane == 1 ? p.ReconUOff : p.ReconVOff, stride = plane == 0 ? p.ReconWidth : p.ReconWidth >> 1;
+            c[MetaAt + Av1FrameMeta.PlaneAt + plane] = at; c[MetaAt + Av1FrameMeta.PlaneStride + plane] = stride;
+            for (int rf = 1; rf < 8; rf++)
+            {
+                c[MetaAt + Av1FrameMeta.RefPlaneAt + rf * 3 + plane] = at; c[MetaAt + Av1FrameMeta.RefPlaneStride + rf * 3 + plane] = stride;
+                c[MetaAt + Av1FrameMeta.RefPlaneW + rf * 3 + plane] = plane == 0 ? p.Width : p.ChromaWidth;
+                c[MetaAt + Av1FrameMeta.RefPlaneH + rf * 3 + plane] = plane == 0 ? p.Height : p.ChromaHeight;
+            }
+        }
+        for (int rf = 0; rf < 8; rf++)
+        {
+            c[MetaAt + Av1FrameMeta.RefScaleX + rf] = 1 << 14; c[MetaAt + Av1FrameMeta.RefScaleY + rf] = 1 << 14;
+            c[MetaAt + Av1FrameMeta.RefStepX + rf] = 1024; c[MetaAt + Av1FrameMeta.RefStepY + rf] = 1024;
+        }
         // zero = what the inter header signals: no order hints, no ref-frame MVs, IDENTITY global motion, no high precision,
         // no integer MVs, no reference sign bias
         int row = Av1DefaultContext.QContext(p.BaseQIndex) * Av1ContextLayout.Size;
@@ -54,8 +79,36 @@ internal static class Av1InterEncodeKernels
     private static bool Whole16(Av1FrameSeqEncodeParams p, int miRow16, int miCol16)
         => (miRow16 + 2 < p.FrameMiRows) & (miCol16 + 2 < p.FrameMiCols);
 
-    /// <summary>Mode info pass: thread = one mode-info cell (row * FrameMiCols + col).</summary>
-    public static void ModeInfoKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p)
+    /// <summary>16x16 positions across the picture: the motion vectors' stride.</summary>
+    public static int Cols16(Av1FrameSeqEncodeParams p) => (p.FrameMiCols + 3) >> 2;
+
+    /// <summary>One thread per sample: a plane set of bytes (the key frame encoder's reconstruction) as the int samples the prediction reads.</summary>
+    public static void ToSamplesKernel(Index1D i, ArrayView<byte> src, ArrayView<int> dst) => dst[i] = src[i];
+
+    /// <summary>One thread per pixel of the picture's luma: the reference's, tightly packed (the motion search reads bytes).</summary>
+    public static void LumaKernel(Index1D i, ArrayView<int> samples, ArrayView<byte> luma, int width, int stride)
+    {
+        int y = i / width;
+        luma[i] = (byte)samples[y * stride + (i - y * width)];
+    }
+
+    /// <summary>One thread per output byte: the picture's planes (Y, U, V, cropped, tightly packed) of a frame's samples.</summary>
+    public static void PackKernel(Index1D i, ArrayView<int> samples, ArrayView<byte> dst, Av1FrameSeqEncodeParams p)
+    {
+        int yLen = p.Width * p.Height, uvLen = p.ChromaWidth * p.ChromaHeight;
+        int k = i, at = 0, w = p.Width, stride = p.ReconWidth;
+        if (i >= yLen)
+        {
+            w = p.ChromaWidth; stride = p.ReconWidth >> 1;
+            k = i - yLen; at = p.ReconUOff;
+            if (k >= uvLen) { k -= uvLen; at = p.ReconVOff; }
+        }
+        int y = k / w;
+        dst[i] = (byte)samples[at + y * stride + (k - y * w)];
+    }
+
+    /// <summary>Mode info pass: thread = one mode-info cell (row * FrameMiCols + col); <paramref name="mvs"/> has a vector per 16x16 position.</summary>
+    public static void ModeInfoKernel(Index1D i, ArrayView<int> mi, ArrayView<int> mvs, Av1FrameSeqEncodeParams p)
     {
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols;
         bool whole = Whole16(p, row & ~3, col & ~3);
@@ -63,7 +116,9 @@ internal static class Av1InterEncodeKernels
         int m = i * Av1Mi.Stride;
         for (int k = 0; k < Av1Mi.Stride; k++) mi[m + k] = 0;
         mi[m + Av1Mi.BSize] = (whole ? Block16x16 : Block8x8) + 1;
-        mi[m + Av1Mi.YMode] = GlobalMvMode;
+        int mv = mvs[(row >> 2) * Cols16(p) + (col >> 2)];
+        mi[m + Av1Mi.YMode] = mv == 0 ? GlobalMvMode : NewMvMode;
+        mi[m + Av1Mi.Mv0] = mv;
         mi[m + Av1Mi.Skip] = 1;
         mi[m + Av1Mi.TxSize] = whole ? 2 : 1;            // TX_16X16 / TX_8X8 (TX_MODE_LARGEST)
         mi[m + Av1Mi.InterTxSize] = whole ? 2 : 1;
@@ -140,8 +195,8 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// inter_frame_mode_info of a skipped GLOBALMV block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv,
-    /// zero_mv. Nothing else is coded: no segmentation, CDEF or delta q; TX_MODE_LARGEST; the frame's filter, SIMPLE motion.
+    /// inter_frame_mode_info of a skipped GLOBALMV or NEWMV block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv,
+    /// then zero_mv (GLOBALMV) or drl_mode and the vector (NEWMV). Nothing else is coded: no segmentation, CDEF or delta q; TX_MODE_LARGEST; the frame's filter, SIMPLE motion.
     /// </summary>
     private static void SymbolizeInterBlock(
         ArrayView<int> sym, long slotBase, ref int n,
@@ -169,7 +224,7 @@ internal static class Av1InterEncodeKernels
         SingleRef(sym, slotBase, ref n, constants, Av1ParseKernels.CountCtx(last12, last34), 2);
         SingleRef(sym, slotBase, ref n, constants, Av1ParseKernels.CountCtx(loc[cnt + 1], loc[cnt + 2]), 3);
 
-        // new_mv = 1 (not NEWMV), zero_mv = 0 (GLOBALMV), in the mode context of the MV stack search
+        // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
         var blk = new Av1MvRef.Block
         {
             MiRow = miRow, MiCol = miCol, W4 = size4, H4 = size4, Bsize = bsize, Partition = PartitionNone,
@@ -177,10 +232,49 @@ internal static class Av1InterEncodeKernels
             TileColStart = p.TileMiColStart, TileColEnd = p.TileMiColEnd,
             Up = up, Left = left,
         };
-        Av1MvRef.Find(st, mi, tab, ref blk, Av1MvRef.RefFrameType(LastFrame, NoneFrame), loc, 0, out int modeCtx);
+        int count = Av1MvRef.Find(st, mi, tab, ref blk, Av1MvRef.RefFrameType(LastFrame, NoneFrame), loc, 0, out int modeCtx);
         int ctx = Av1MvRef.ModeContextAnalyzer(modeCtx, NoneFrame);
-        Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, 1);
-        Bool(sym, slotBase, ref n, constants, Av1ContextLayout.ZeromvCdf + ((ctx >> 3) & 1) * 3, 0);
+        int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+        bool newMv = mi[own + Av1Mi.YMode] == NewMvMode;
+        Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, newMv ? 0 : 1);
+        if (newMv)
+        {
+            // the reference vector: the stack's first entry (drl_mode 0 when there is a choice), else mv_ref_list[0]
+            if (count > 1) Bool(sym, slotBase, ref n, constants, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, 0) * 3, 0);
+            int refMv = count > 1 ? loc[Av1MvRef.SThis] : Av1Mv.Lower(loc[Av1MvRef.SCompList], false, false);
+            int mv = mi[own + Av1Mi.Mv0];
+            SymbolizeMv(sym, slotBase, ref n, constants, Av1Mv.Row(mv) - Av1Mv.Row(refMv), Av1Mv.Col(mv) - Av1Mv.Col(refMv));
+        }
+        else Bool(sym, slotBase, ref n, constants, Av1ContextLayout.ZeromvCdf + ((ctx >> 3) & 1) * 3, 0);
+    }
+
+    /// <summary>
+    /// read_mv inverted: the joint, then per nonzero component (row, then column) the sign, class, integer bits and the
+    /// quarter-pel fraction. Differences are even (1/8 pel units without high precision), so the high precision bit, which is
+    /// not coded, is the 1 the decoder assumes.
+    /// </summary>
+    private static void SymbolizeMv(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, int diffRow, int diffCol)
+    {
+        int joint = (diffCol != 0 ? 1 : 0) | (diffRow != 0 ? 2 : 0);
+        Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcJointsCdf, joint, 4);
+        for (int comp = joint >= 2 ? 0 : 1; comp < ((joint & 1) != 0 ? 2 : 1); comp++)
+        {
+            int b = comp == 0 ? 0 : Av1ContextLayout.NmvcC1ClassesCdf - Av1ContextLayout.NmvcC0ClassesCdf;
+            int v = comp == 0 ? diffRow : diffCol;
+            int offset = (v < 0 ? -v : v) - 1;
+            // class 0: offsets 0 .. 15; class c: 2 << (c + 2) .. (2 << (c + 3)) - 1
+            int mvClass = offset < 16 ? 0 : 28 - System.Numerics.BitOperations.LeadingZeroCount((uint)offset);
+            int d = offset - (mvClass == 0 ? 0 : 2 << (mvClass + 2));
+            int integer = d >> 3, fraction = (d >> 1) & 3;
+            Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcC0SignCdf + b, v < 0 ? 1 : 0);
+            Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcC0ClassesCdf + b, mvClass, 11);
+            if (mvClass == 0) Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcC0Class0Cdf + b, integer);
+            else
+                for (int i = 0; i < mvClass; i++)
+                    Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcC0BitsCdf + b + i * 3, (integer >> i) & 1);
+            Symbol(sym, slotBase, ref n, constants,
+                b + (mvClass == 0 ? Av1ContextLayout.NmvcC0Class0FpCdf + integer * 5 : Av1ContextLayout.NmvcC0FpCdf), fraction, 4);
+        }
     }
 
     /// <summary>single_ref_p(pos + 1), value 0.</summary>
@@ -189,5 +283,9 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>A two-valued symbol with the default CDF at <paramref name="cdf"/> of the context layout.</summary>
     private static void Bool(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, int cdf, int value)
-        => Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, value, constants, CtxAt + cdf, 2);
+        => Symbol(sym, slotBase, ref n, constants, cdf, value, 2);
+
+    /// <summary>A symbol of <paramref name="nsyms"/> with the default CDF at <paramref name="cdf"/> of the context layout.</summary>
+    private static void Symbol(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, int cdf, int value, int nsyms)
+        => Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, value, constants, CtxAt + cdf, nsyms);
 }

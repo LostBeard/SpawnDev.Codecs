@@ -46,10 +46,14 @@ reference_select = 0, every global motion type IDENTITY.
       DONE 2026-12-15 (Av1InterEncodeKernels, Av1InterFrameEncoderGpu; internal): 12 sizes / quantizers from 1x1 to 832x480,
       key + 3 inter frames each: our decoder on CUDA and Velocity, and ffmpeg 8.1 (instead of aomdec), decode every picture
       to the key frame's reconstruction. The whole mode-info grid is written first, then each 16x16 slot is coded in
-      parallel with contexts from the decoder's helpers. Browser lanes, OpenCL and CPU: not run yet.
-- [ ] M2 NEWMV with full-pel motion from a motion search (Vp9MotionSearchKernels' pyramid), drl, MV coding
+      parallel with contexts from the decoder's helpers.
+- [x] M2 NEWMV with full-pel motion from a motion search (Vp9MotionSearchKernels' pyramid), drl, MV coding
       (joint / class / bits, and the fraction symbols with whatever value a whole-pel difference gives: read_mv_component
       is the spec to invert), inter prediction = the decoder's Av1InterPred on the encoder's reconstruction.
+      DONE 2026-12-16: the VP9 encoder's pyramid search runs unchanged (same units, packing and 16x16 grid); the reconstruction
+      is the decoder's InterPredKernel on the encoder's mode info, frame meta and reference. A picture panning by (5, -3)
+      pixels (half-pixel chroma), 12 sizes / quantizers, key + 4 frames: our decoder on CUDA, OpenCL, Velocity, CPU, WebGPU
+      and Wasm, and ffmpeg 8.1, give the encoder's reconstruction; 1557 of 1560 blocks of 832x480 get the pan's vector.
 - [ ] M3 the residual: forward transform + quantization of (source - prediction), inter tx size (TX_MODE_LARGEST),
       the inter coefficient path and tx type set, reconstruction = prediction + inverse transform (shared kernels).
 - [ ] M4 sub-pel MVs (EIGHTTAP), NEARESTMV / NEARMV, intra blocks in inter frames, a key frame interval; the

@@ -576,6 +576,10 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
         return (tile, y, u, v);
     }
 
+    /// <summary>The last frame's reconstruction (coded-size planes, <see cref="BuildParams"/>'s Recon layout), on the accelerator.</summary>
+    internal ArrayView1D<byte, global::ILGPU.Stride1D.Dense> ReconView =>
+        (_dRecon ?? throw new InvalidOperationException("No frame has been encoded.")).View.SubView(0, ReconLength(_cachedWidth, _cachedHeight));
+
     /// <summary>
     /// The reconstruction of the last single-frame encode, cropped to the picture: one tight I420 buffer (Y
     /// <c>width * height</c>, then Cb, then Cr at <c>ChromaWidth * ChromaHeight</c> each) - what a decoder shows for
