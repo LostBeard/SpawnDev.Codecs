@@ -51,6 +51,7 @@ internal static partial class Av1ParseKernels
     /// Parse superblock row <paramref name="sbRow"/> of every tile (thread = tile). <paramref name="st"/> holds the frame meta at 0
     /// and the regions it names; <paramref name="ctx"/> one entropy context per tile.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ParseSbRowKernel(
         Index1D tile, ArrayView<byte> data, ArrayView<int> ctx, ArrayView<int> tab, ArrayView<int> st, ArrayView<int> mi,
         ArrayView<int> coef, ArrayView<int> txr, int sbRow)

@@ -221,6 +221,7 @@ public sealed class Yuv420ToRgb16Gpu
         return (int)(((long)vw0 * top + (long)vw1 * bottom) >> 14);
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void Float16Kernel(Index1D index, ArrayView<byte> planes,
         ArrayView<float> rgb, int width, int height, int incX, int incY, int rv, int gu, int gv, int bu)
     {
@@ -232,6 +233,7 @@ public sealed class Yuv420ToRgb16Gpu
         rgb[o + 2] = b * Scale;
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void FloatKernel(Index1D index, ArrayView<byte> planes,
         ArrayView<float> rgb, int width, int height, int incX, int incY, int rv, int gu, int gv, int bu)
     {
@@ -243,6 +245,7 @@ public sealed class Yuv420ToRgb16Gpu
         rgb[o + 2] = b * Scale;
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void IntKernel(Index1D index, ArrayView<byte> planes,
         ArrayView<int> rgb, int width, int height, int incX, int incY, int rv, int gu, int gv, int bu)
     {

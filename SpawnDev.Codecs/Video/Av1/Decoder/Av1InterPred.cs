@@ -344,6 +344,7 @@ internal static class Av1InterPred
     /// reference block) written to the frame buffer. mask: the luma DIFFWTD masks (frame-sized, luma plane layout),
     /// written by the luma pass and read by the chroma passes.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void InterPredKernel(Index1D i, ArrayView<int> fb, ArrayView<int> pool, ArrayView<int> st, ArrayView<int> mi,
         ArrayView<int> tab, ArrayView<int> mask, int plane)
     {

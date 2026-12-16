@@ -57,6 +57,7 @@ internal static class Av1Cdef
     /// CDEF of one 8x8 block (thread over the frame's 8x8 blocks, MiCols / 2 x MiRows / 2): skipped when its 64x64 unit has
     /// no strength (-1, every block skipped) or all of its 4x4s are skip_txfm.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CdefKernel(Index1D index, ArrayView<int> fb, ArrayView<int> src, ArrayView<int> st, ArrayView<int> mi, ArrayView<int> scratch)
     {
         int miRows = st[Av1FrameMeta.MiRows], miCols = st[Av1FrameMeta.MiCols];

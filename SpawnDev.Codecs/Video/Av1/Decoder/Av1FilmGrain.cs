@@ -53,6 +53,7 @@ internal static class Av1FilmGrain
     private static int Clamp(int v, int lo, int hi) => v < lo ? lo : (v > hi ? hi : v);
 
     /// <summary>The grain templates, scaling tables and block offsets (one thread).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SetupKernel(Index1D index, ArrayView<int> g, ArrayView<int> tab)
     {
         if (index != 0) return;
@@ -210,6 +211,7 @@ internal static class Av1FilmGrain
     }
 
     /// <summary>The output sample of plane <paramref name="plane"/> at index (x + y * plane width): grain added (or copied).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ApplyKernel(Index1D index, ArrayView<int> outFb, ArrayView<int> fb, ArrayView<int> g, ArrayView<int> st, int plane)
     {
         int ssx = plane > 0 ? g[Av1Grain.SsX] : 0, ssy = plane > 0 ? g[Av1Grain.SsY] : 0;

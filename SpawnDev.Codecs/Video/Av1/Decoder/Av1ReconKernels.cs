@@ -19,6 +19,7 @@ internal static class Av1ReconKernels
     /// Inverse transform of every coded transform block (grid-stride over <paramref name="count"/> records): the residual,
     /// in place of the coefficients (Av1TxRec: SizeType valid + nonzero; lossless: the 4x4 Walsh-Hadamard).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void InverseTransformKernel(
         Index1D thread, ArrayView<int> txr, ArrayView<int> coef, ArrayView<int> tab, ArrayView<int> scratch, int count, int bd)
     {
@@ -44,6 +45,7 @@ internal static class Av1ReconKernels
     /// libaom's raster order): the start frame's MVs (slotMvs at srcAt, per 8x8: mv, ref_frame) projected onto this frame's
     /// field at TplAt. p (at pAt in st): start_to_current offset, dir, ref_offset[1..7].
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ProjectMotionFieldKernel(Index1D i, ArrayView<int> st, ArrayView<int> tab, ArrayView<int> slotMvs, int srcAt, int pAt)
     {
         if (i != 0) return;
@@ -84,6 +86,7 @@ internal static class Av1ReconKernels
     /// Output packing, one thread per output byte: the cropped planes (int samples) into a tight buffer, Y then U then V,
     /// bps bytes a sample (little endian); uAt &lt; 0 = monochrome: grey chroma.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void PackOutputKernel(Index1D i, ArrayView<int> src, ArrayView<byte> dst, int w, int h, int cw, int ch,
         int yAt, int uAt, int vAt, int yStride, int uvStride, int bps, int grey)
     {
@@ -102,12 +105,14 @@ internal static class Av1ReconKernels
     }
 
     /// <summary>Fills n ints of a buffer with a value (device-side initialisation).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FillKernel(Index1D i, ArrayView<int> buf, int at, int n, int value)
     {
         if (i < n) buf[at + i] = value;
     }
 
     /// <summary>av1_reset_cdf_symbol_counters over a context: thread k zeroes the k-th counter entry (Av1Tables.CdfCounters).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ResetCdfCountersKernel(Index1D k, ArrayView<int> ctx, ArrayView<int> tab)
     {
         if (k >= tab[Av1Tables.CdfCounters]) return;
@@ -185,6 +190,7 @@ internal static class Av1ReconKernels
     /// <summary>Scratch a tile: the intra predictor's, then an inter-intra block's inter prediction (32x32).</summary>
     public const int ReconScratchInts = Av1IntraPred.ScratchInts + 32 * 32;
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ReconSbRowKernel(
         Index1D tile, ArrayView<int> fb, ArrayView<int> st, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr,
         ArrayView<int> tab, ArrayView<int> scratch, int sbRow)

@@ -15,6 +15,7 @@ internal static class Av1Superres
     private const int RsScaleSubpelBits = 14, RsScaleSubpelMask = (1 << 14) - 1, RsScaleExtraBits = 8, RsScaleExtraOff = 1 << 7;
 
     /// <summary>The upscaled sample of plane <paramref name="plane"/> at index (x + y * upscaled width).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void UpscaleKernel(Index1D index, ArrayView<int> dst, ArrayView<int> src, ArrayView<int> st, ArrayView<int> tab, int plane)
     {
         int ssx = plane > 0 ? st[Av1FrameMeta.SsX] : 0, ssy = plane > 0 ? st[Av1FrameMeta.SsY] : 0;

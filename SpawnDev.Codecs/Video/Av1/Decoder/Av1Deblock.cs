@@ -75,6 +75,7 @@ internal static class Av1Deblock
     /// One pass (<paramref name="dir"/> 0 vertical edges, 1 horizontal) of plane <paramref name="plane"/>: thread = a 4x4
     /// position of the plane (set_lpf_parameters, then the chosen filter over the 4 lines across the edge).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void DeblockKernel(Index1D index, ArrayView<int> fb, ArrayView<int> st, ArrayView<int> mi, ArrayView<int> tab, int plane, int dir)
     {
         int ssx = plane > 0 ? st[Av1FrameMeta.SsX] : 0, ssy = plane > 0 ? st[Av1FrameMeta.SsY] : 0;

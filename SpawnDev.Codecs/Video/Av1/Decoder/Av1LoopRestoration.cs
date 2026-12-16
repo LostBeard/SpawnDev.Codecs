@@ -21,6 +21,7 @@ internal static class Av1LoopRestoration
     /// The restored sample of plane <paramref name="plane"/> at thread index (x + y * width); units of type NONE and
     /// planes without restoration are left as they are.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void LrKernel(Index1D index, ArrayView<int> fb, ArrayView<int> src, ArrayView<int> deb, ArrayView<int> st,
         ArrayView<int> tab, int plane)
     {
