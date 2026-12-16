@@ -33,7 +33,17 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private int _slotSegStride;   // mode-info cells of a slot's map: the sequence's largest frame
     private bool _refreshContext;
     private int _contextUpdateTile, _refreshFlags;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _parse, _parseKey, _parseInter;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _parseKey, _parseInter;
+    private Task<Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>>? _parseFull;   // the build: a frame that needs it joins a warm-up that is building it
+    /// <summary>The parser with every tool (<see cref="Av1AllTools"/>), built once: by the first frame that needs it or a warm-up that asks for it.</summary>
+    internal Task<Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>> EnsureFullParserAsync()
+    {
+        if (_parseFull == null || _parseFull.IsFaulted || _parseFull.IsCanceled)
+            _parseFull = KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseSbRowKernel));
+        return _parseFull;
+    }
+
     /// <summary>Frames parsed with the full parser (the tests' probe).</summary>
     internal int FramesWithAllTools { get; private set; }
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _itx;
@@ -393,10 +403,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         Ensure(_acc, ref _reconScratch, (long)tiles * Av1ReconKernels.ReconScratchInts);
         // the parser for the frame's tools; the one with every tool is built when a stream first needs it
         bool allTools = Av1ParseKernels.NeedsAllTools(m);
-        if (allTools)
-            _parse ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseSbRowKernel));
-        var parse = allTools ? _parse! : fh.FrameIsIntra ? _parseKey! : _parseInter!;
+        var parse = allTools ? await EnsureFullParserAsync() : fh.FrameIsIntra ? _parseKey! : _parseInter!;
         if (allTools) FramesWithAllTools++;
         var pacer = new LaunchPacer(_acc);
         for (int row = 0; row < maxSbRows; row++)

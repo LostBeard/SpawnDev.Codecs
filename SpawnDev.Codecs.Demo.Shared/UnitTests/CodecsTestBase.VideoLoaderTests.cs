@@ -56,8 +56,8 @@ public abstract partial class CodecsTestBase
             Console.WriteLine($"[report] {acc.AcceleratorType}: warm-up AV1 decoder {av1Ms:F0} ms ({av1Shaders}), " +
                 $"VP9 decoder {vp9Ms:F0} ms ({vp9Shaders}), Opus decoder {opusMs:F0} ms ({Shaders(ref hits, ref misses)})");
             var warm = System.Diagnostics.Stopwatch.StartNew();
-            await loader.WarmUpAsync();
-            Console.WriteLine($"[report] {acc.AcceleratorType}: WarmUpAsync {warm.Elapsed.TotalMilliseconds:F0} ms");
+            await loader.WarmUpAsync(everyTool: true);
+            Console.WriteLine($"[report] {acc.AcceleratorType}: WarmUpAsync with every tool {warm.Elapsed.TotalMilliseconds:F0} ms");
             var failures = new List<string>();
             int frames = 0;
             foreach (var (name, file) in files)

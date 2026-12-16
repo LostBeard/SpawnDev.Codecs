@@ -82,14 +82,26 @@ public sealed class Av1DecoderGpu : IDisposable
     }
 
     /// <summary>
-    /// Compile and load every kernel a decode uses, so the first packet does not wait for them. On browser backends the
-    /// first compile of the shaders can take tens of seconds; call this early. The loads are awaited one kernel at a time
-    /// and yield to the browser's event loop before each compile, so the page keeps painting meanwhile.
+    /// Compile and load the kernels common streams use (not the parser for rare tools: <see cref="WarmUpAsync(bool)"/>), so the
+    /// first packet does not wait for them. On browser backends the first compile of the shaders can take tens of seconds; call
+    /// this early. The loads start together (WebGPU builds the pipelines in parallel) and yield to the browser's event loop
+    /// before each compile, so the page keeps painting meanwhile.
     /// </summary>
     public async Task WarmUpAsync()
     {
         using var kernelLoads = KernelLoadBatch.Scope(_acc);
         await _pipe.EnsureKernelsAsync();
+    }
+
+    /// <summary>
+    /// <see cref="WarmUpAsync()"/>, and with <paramref name="everyTool"/> also the parser with every AV1 tool. Common streams do not
+    /// need it (segmentation, loop filter deltas, screen content tools, filter intra, masked or distance-weighted compound and
+    /// dual filters do); it is otherwise built when a stream first uses one of them, in a browser for tens of seconds.
+    /// </summary>
+    public async Task WarmUpAsync(bool everyTool)
+    {
+        await WarmUpAsync();
+        if (everyTool) await _pipe.EnsureFullParserAsync();
     }
 
     /// <summary>Decode the packets of an IVF, WebM / Matroska (first V_AV1 track) or MP4 (first av01 track) file; one picture per shown packet.</summary>

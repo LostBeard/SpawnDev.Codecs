@@ -58,8 +58,22 @@ public sealed class VideoLoaderGpu : IDisposable
     /// </summary>
     public async Task WarmUpAsync()
     {
-        // started together: the browser builds the decoders' pipelines in parallel
-        await Task.WhenAll(_rgb.EnsureKernelsAsync(), HoldAv1Async(), HoldVp9Async(), HoldOpusAsync());
+        // One decoder after another, the likeliest first (each builds its pipelines in parallel): built all at once they slow each
+        // other down, and a load that came right after waited for kernels it does not use (Chrome: AV1 25 s alone, 32 s beside the
+        // others). A load never waits for this order: it starts what it needs itself.
+        await Task.WhenAll(_rgb.EnsureKernelsAsync(), HoldAv1Async());
+        await HoldOpusAsync();
+        await HoldVp9Async();
+    }
+
+    /// <summary>
+    /// <see cref="WarmUpAsync()"/>, then with <paramref name="everyTool"/> also the AV1 parser with every tool, last: streams with
+    /// rare tools (screen recordings, for example) otherwise build it on their first load, in a browser for tens of seconds.
+    /// </summary>
+    public async Task WarmUpAsync(bool everyTool)
+    {
+        await WarmUpAsync();
+        if (everyTool && _holdAv1 is { } held) await (await held).WarmUpAsync(everyTool: true);
     }
 
     private Task HoldAv1Async() => Hold(ref _holdAv1, () => new Av1DecoderGpu(_acc), d => d.WarmUpAsync());
@@ -145,12 +159,13 @@ public sealed class VideoLoaderGpu : IDisposable
                 var video = tracks.FirstOrDefault(t => t.IsVideo) ?? throw new InvalidDataException("No video track.");
                 if (video.CodecId == "V_VP9")
                 {
-                    await HoldVp9Async();
-                    if (tracks.Any(tr => tr.IsAudio)) await HoldOpusAsync();
+                    await Task.WhenAll(HoldVp9Async(), tracks.Any(tr => tr.IsAudio) ? HoldOpusAsync() : Task.CompletedTask);
                     return await new WebMVideoLoaderGpu(_acc).LoadAsync(file);
                 }
                 t.Used = true;
                 if (video.CodecId != "V_AV1") throw new NotSupportedException($"Video codec {video.CodecId}: VP9 and AV1 load.");
+                // everything THIS load needs builds together: the Opus kernels beside the video's, not after the last frame
+                if (tracks.FirstOrDefault(tr => tr.IsAudio)?.CodecId == "A_OPUS") _ = HoldOpusAsync();
                 var frames = mkv.Frames.ToList();
                 double fps = video.DefaultDurationNs is > 0 and var dd
                     ? WebMVideoLoaderGpu.RateFromDuration(dd)
@@ -178,6 +193,7 @@ public sealed class VideoLoaderGpu : IDisposable
                 var tracks = Mp4Demuxer.Read(file);
                 var video = tracks.FirstOrDefault(t => t.Handler == "vide") ?? throw new InvalidDataException("No video track.");
                 if (video.SampleEntry != "av01") throw new NotSupportedException($"MP4 video '{video.SampleEntry}': AV1 loads from MP4.");
+                if (tracks.FirstOrDefault(tr => tr.Handler == "soun")?.SampleEntry == "Opus") _ = HoldOpusAsync();   // beside the video's kernels
                 // the average frame rate: frames over the track's duration
                 long total = video.Samples.Sum(s => s.Duration);
                 double fps = total > 0 ? video.Samples.Count * (double)video.Timescale / total : 0;

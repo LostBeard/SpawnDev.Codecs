@@ -7,7 +7,10 @@
   (segmentation, loop filter deltas, palette / intrabc, filter intra, masked or distance-weighted compound, dual filters: none
   in ComfyUI's and SVT-AV1's files here) get smaller parsers; the one with every tool is built when a stream first needs it.
   Chrome, RTX 4070: 7.6 s and 17.7 s, the full parser was about 31 s. Cold page, RTX 4070: the AV1 decoder 25 s (51 s before
-  this change), and a video load started together with the warm-up 34 s in all (1.1.18: the warm-up alone 110 s).
+  this change), and a video load started together with the warm-up 34 s in all (1.1.18: the warm-up alone 110 s). SpawnGen on an
+  RTX 2060, cold, Queue to the first frames: 104 s (1.1.18: 211 s).
+- **`VideoLoaderGpu.WarmUpAsync` goes decoder by decoder, AV1 first**, so a load that comes right after it does not wait beside
+  kernels it does not use. `WarmUpAsync(everyTool: true)` (also on `Av1DecoderGpu`) adds the full AV1 parser, last.
 - **FIX: `VideoLoaderGpu` built a decoder's kernels twice when a load started during `WarmUpAsync`** (SpawnGen, Chrome on an
   RTX 2060: 84 s of Opus kernels again). Loads and warm-ups now share the running build.
 - **The FLAC encoder and decoder start their kernel loads together** (29 loads that were awaited in turn), like the video
