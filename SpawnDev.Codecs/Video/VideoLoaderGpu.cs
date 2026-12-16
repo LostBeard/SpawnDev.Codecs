@@ -31,9 +31,14 @@ public sealed class VideoLoaderGpu : IDisposable
     // kernels and the next load builds them again (measured on CUDA: 4.5 - 8 s a load after a 24 s warm-up; minutes in a
     // browser). One warmed instance of each decoder lives as long as the loader, so each load's own decoder (a fresh
     // stream state) finds every kernel in the cache.
-    private Av1DecoderGpu? _holdAv1;
-    private Vp9DecoderGpu? _holdVp9;
-    private OpusDecoderGpu? _holdOpus;
+    // Held as the BUILD, not the finished decoder: a load that comes while a warm-up is still building joins it (Lore,
+    // 2026-12-16: a WebM load during a warm-up built the Opus kernels a second time, 84 s in Chrome on an RTX 2060).
+    private Task<Av1DecoderGpu>? _holdAv1;
+    private Task<Vp9DecoderGpu>? _holdVp9;
+    private Task<OpusDecoderGpu>? _holdOpus;
+
+    /// <summary>Decoders this loader has started to build to hold their kernels (the tests' probe: one of each kind).</summary>
+    internal int HeldBuilds { get; private set; }
 
     /// <summary>
     /// A loader on <paramref name="accelerator"/>. Compiles nothing until the first load (or <see cref="WarmUpAsync"/>); keep
@@ -48,7 +53,7 @@ public sealed class VideoLoaderGpu : IDisposable
     /// <summary>
     /// Builds every kernel a load can use (the AV1 and VP9 decoders, the YUV -> RGB converter, the Opus decoder) without
     /// loading anything, so a later <see cref="LoadAsync"/> spends its time decoding: call it ahead of time (in a browser,
-    /// while the page is idle). The accelerator keeps the built kernels; <see cref="LoadedVideo.Timings"/> shows what a load
+    /// while the page is idle). A load that starts meanwhile waits for the kernels it needs and builds none twice. The accelerator keeps the built kernels; <see cref="LoadedVideo.Timings"/> shows what a load
     /// still spent on them.
     /// </summary>
     public async Task WarmUpAsync()
@@ -57,16 +62,46 @@ public sealed class VideoLoaderGpu : IDisposable
         await Task.WhenAll(_rgb.EnsureKernelsAsync(), HoldAv1Async(), HoldVp9Async(), HoldOpusAsync());
     }
 
-    private async Task HoldAv1Async() { if (_holdAv1 == null) { var d = new Av1DecoderGpu(_acc); await d.WarmUpAsync(); _holdAv1 = d; } }
-    private async Task HoldVp9Async() { if (_holdVp9 == null) { var d = new Vp9DecoderGpu(_acc); await d.WarmUpAsync(); _holdVp9 = d; } }
-    private async Task HoldOpusAsync() { if (_holdOpus == null) { var d = new OpusDecoderGpu(_acc, 48000, 2); await d.WarmUpAsync(); _holdOpus = d; } }
+    private Task HoldAv1Async() => Hold(ref _holdAv1, () => new Av1DecoderGpu(_acc), d => d.WarmUpAsync());
+    private Task HoldVp9Async() => Hold(ref _holdVp9, () => new Vp9DecoderGpu(_acc), d => d.WarmUpAsync());
+    private Task HoldOpusAsync() => Hold(ref _holdOpus, () => new OpusDecoderGpu(_acc, 48000, 2), d => d.WarmUpAsync());
+
+    /// <summary>The held decoder's build: the running or finished one, or a new one when there is none or the last one failed.</summary>
+    private Task Hold<T>(ref Task<T>? held, Func<T> create, Func<T, Task> warmUp) where T : class, IDisposable
+    {
+        if (held == null || held.IsFaulted || held.IsCanceled)
+        {
+            HeldBuilds++;
+            held = BuildAsync(create, warmUp);
+        }
+        return held;
+    }
+
+    private static async Task<T> BuildAsync<T>(Func<T> create, Func<T, Task> warmUp) where T : class, IDisposable
+    {
+        var decoder = create();
+        try { await warmUp(decoder); }
+        catch { decoder.Dispose(); throw; }
+        return decoder;
+    }
+
+    /// <summary>Disposes a held decoder, after its build when that is still running (a failed build disposed its own).</summary>
+    private static async Task ReleaseAsync<T>(Task<T>? held) where T : class, IDisposable
+    {
+        if (held == null) return;
+        T decoder;
+        try { decoder = await held; }
+        catch { return; }
+        decoder.Dispose();
+    }
 
     /// <summary>Releases the decoders that keep the kernels built.</summary>
     public void Dispose()
     {
-        _holdAv1?.Dispose(); _holdAv1 = null;
-        _holdVp9?.Dispose(); _holdVp9 = null;
-        _holdOpus?.Dispose(); _holdOpus = null;
+        // finished builds are released before this returns, a running one when it ends
+        _ = ReleaseAsync(_holdAv1); _holdAv1 = null;
+        _ = ReleaseAsync(_holdVp9); _holdVp9 = null;
+        _ = ReleaseAsync(_holdOpus); _holdOpus = null;
     }
 
     private enum Kind { Matroska, Mp4, Ivf }

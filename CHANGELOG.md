@@ -2,8 +2,13 @@
 
 ## 1.1.19 (unreleased)
 
-- **The Opus decoder's WebGPU shaders ship precompiled** (23 kernels, like the WebP encoders' since 1.1.15), so a browser's first
-  visit does not generate them.
+- **FIX: `VideoLoaderGpu` built a decoder's kernels twice when a load started during `WarmUpAsync`** (SpawnGen, Chrome on an
+  RTX 2060: 84 s of Opus kernels again). Loads and warm-ups now share the running build.
+- **The FLAC encoder and decoder start their kernel loads together** (29 loads that were awaited in turn), like the video
+  decoders below.
+- **The AV1 decoder's, the Opus decoder's and the YUV -> RGB converter's WebGPU shaders ship precompiled** (40 kernels, like the
+  WebP encoders' since 1.1.15), so a browser's first visit does not generate them. The package grows by about 2.5 MB.
+- Requires SpawnDev.ILGPU 5.4.78.
 - **Decoder warm-up in the browser: pipelines build in parallel.** Each awaited kernel load ends when the browser has built its
   pipeline, so the AV1, VP9 and Opus decoders, which awaited their loads in turn, built them one after another. They now start
   all loads together, and `VideoLoaderGpu.WarmUpAsync` warms its decoders side by side. Measured cold in Chrome (RTX 4070):

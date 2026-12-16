@@ -109,4 +109,31 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>
+    /// A load that starts while WarmUpAsync is still building joins that build: one decoder of each kind is built, and the load
+    /// is right. (In a browser the warm-up is still running when the load starts; on desktop it completes as it is called.)
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task VideoLoaderGpu_LoadDuringWarmUp_JoinsItsBuilds()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var loader = new VideoLoaderGpu(acc);
+            var warmUp = loader.WarmUpAsync();
+            bool running = !warmUp.IsCompleted;
+            var load = loader.LoadAsync(ReadEmbedded(LoadVideoAv1Prefix + "comfy_av1_webm_opus.webm"));
+            await Task.WhenAll(warmUp, load);
+            var v = await load;
+            Console.WriteLine($"[report] {acc.AcceleratorType}: load started while the warm-up was {(running ? "running" : "done")}, {loader.HeldBuilds} builds, {v.Timings}");
+            True(loader.HeldBuilds == 3, $"{loader.HeldBuilds} decoder builds, expected 3 (AV1, VP9, Opus)");
+            True(v.Frames.Count == 24 && v.Audio != null, $"{v.Frames.Count} frames, audio {(v.Audio == null ? "missing" : "present")}");
+            string[] want = Md5Lines(ReadEmbedded(LoadVideoAv1Prefix + "comfy_av1_webm_opus.loadvideo-f32.md5"));
+            for (int f = 0; f < want.Length; f++)
+                True(Md5Hex(MemoryMarshal.AsBytes(v.Frames[f].AsSpan()).ToArray()) == want[f], $"frame {f} differs from ComfyUI");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }
