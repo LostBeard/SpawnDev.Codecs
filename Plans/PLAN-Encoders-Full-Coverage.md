@@ -66,4 +66,7 @@ reference_select = 0, every global motion type IDENTITY.
       neighbour's vector). Each block's mode comes from the decoder's MV stack in one parallel pass: the stack's vectors do not
       depend on modes. A smooth picture panning by (2.25, -1.5) pixels, 352x288 at q60: 395 of 396 blocks exact, 3 frames
       8.8 KB, 20.4 KB with whole pixels, at a lower error; 6 backends and ffmpeg 8.1 agree.
-- [ ] M4b intra blocks in inter frames, a key frame interval; the VideoFileEncoderGpu AV1 path writes inter frames.
+- [x] M4b a key frame interval; the VideoFileEncoderGpu AV1 path writes inter frames.
+      DONE 2026-12-16: a key frame every KeyFrameInterval frames and where an inter frame would be larger than the last key
+      frame; the file's level covers its longest inter frame.
+- [ ] M4c intra blocks in inter frames (new content is all residual so far).

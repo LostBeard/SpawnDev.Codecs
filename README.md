@@ -44,7 +44,7 @@ and reads back the finished file or picture. The same library and the same kerne
   coding, tiles) and the VP9 decoder decodes every profile (0..3: 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4, 8 / 10 / 12-bit) and
   matches libvpx bit for bit on its 303 profile-0 and 11 profile 1..3 conformance vectors; the VP8 decoder (`Vp8DecoderGpu`, key and inter frames) matches libvpx bit for bit on its 62 VP8 conformance
   vectors; the AV1 decoder (`Av1DecoderGpu`, every AV1 tool, 8 / 10-bit, IVF / WebM / MP4) matches libaom bit for bit on
-  its 242 conformance vectors; the VP8 and AV1 encoders are keyframe-only. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
+  its 242 conformance vectors; the AV1 encoder writes inter frames in files, the VP8 encoder is keyframe-only. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
   `WebMVideoLoaderGpu` loads a VP9 WebM back as RGB frames; `VideoLoaderGpu` loads VP9 and AV1 from WebM, MP4 and IVF,
   bit-exact with ComfyUI's LoadVideo (BT.601 / BT.709, 8 and 10-bit).
 - **Audio:** an Opus decoder (SILK, CELT, hybrid, loss concealment) and a CELT-only Opus encoder that are byte-identical
@@ -195,8 +195,8 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP9 or AV1 video and Opus audio) | `VideoLoaderGpu` (VP9 / AV1 in WebM, MP4 or IVF to RGB frames, frame rate and Opus audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (VP9 WebM) |
 | **Containers** | Ogg (`OggOpusWriter`), IVF, `WebMWriter` (WebM and MKV), `Mp4Writer` (AV1 or VP9 video, Opus audio) | Ogg, IVF, Matroska / WebM, an MP4 box reader |
 
-RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 and AV1 encoders are
-keyframe-only; the VP9 encoder and the VP8, VP9 and AV1 decoders do inter frames. Limits that remain are listed per codec in [Docs/video.md](Docs/video.md) and [Docs/status.md](Docs/status.md).
+RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 encoder is
+keyframe-only; the VP9 encoder, AV1 files (`VideoFileEncoderGpu`) and the VP8, VP9 and AV1 decoders do inter frames. Limits that remain are listed per codec in [Docs/video.md](Docs/video.md) and [Docs/status.md](Docs/status.md).
 
 ## Backends
 

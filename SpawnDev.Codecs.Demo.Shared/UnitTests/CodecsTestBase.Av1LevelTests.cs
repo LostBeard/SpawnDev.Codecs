@@ -681,7 +681,8 @@ public abstract partial class CodecsTestBase
                 frames.Add(f);
             }
             using var enc = new VideoFileEncoderGpu(acc);
-            var options = new VideoFileEncodeOptions { Codec = VideoCodec.Av1, QIndex = 20 };
+            // every frame a key frame: each signals the level of its own size
+            var options = new VideoFileEncodeOptions { Codec = VideoCodec.Av1, QIndex = 20, KeyFrameInterval = 1 };
             var mp4 = await enc.EncodeAsync(frames, w, h, fps, 1, null, options);
             var samples = Mp4Samples(mp4, out var av1c);
             Equal(3, samples.Count);

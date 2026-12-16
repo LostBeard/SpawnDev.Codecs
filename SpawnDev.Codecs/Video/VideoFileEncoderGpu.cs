@@ -19,8 +19,9 @@
 // parts).
 //
 // VP9 (Vp9EncoderGpu): a key frame every VideoFileEncodeOptions.KeyFrameInterval frames, the frames between predicted
-// from the frame before (motion search); the containers mark only the key frames as sync samples. AV1: every frame
-// is a key frame (Av1KeyframeEncoderGpu), so its files are larger than inter-coded ones.
+// from the frame before (motion search); the containers mark only the key frames as sync samples. AV1 does the same
+// (Av1KeyframeEncoderGpu, Av1InterFrameEncoderGpu), with a key frame also where an inter frame would be larger than the last
+// key frame (a scene cut).
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -53,7 +54,7 @@ public sealed record VideoFileEncodeOptions
 {
     /// <summary>The file format.</summary>
     public VideoContainer Container { get; init; } = VideoContainer.Mp4;
-    /// <summary>The video codec: VP9 (key frames + inter frames) or AV1 (key frames only so far), any picture size.
+    /// <summary>The video codec: VP9 or AV1 (both: key frames + inter frames), any picture size.
     /// VP8 is not offered here.</summary>
     public VideoCodec Codec { get; init; } = VideoCodec.Vp9;
     /// <summary>Base quantizer index (1..255; lower is better quality, bigger file). Null: 30 for VP9, 32 for AV1.</summary>
@@ -61,9 +62,9 @@ public sealed record VideoFileEncodeOptions
     /// <summary>Opus bitrate in bits per second. Null: 64000 mono, 96000 stereo.</summary>
     public int? AudioBitrate { get; init; }
     /// <summary>
-    /// VP9: a key frame at least every this many frames; the frames between are predicted from the frame before them
-    /// (much smaller files for moving pictures that change little from frame to frame). Null: 128. 1: every frame a
-    /// key frame. AV1 writes key frames only so far.
+    /// A key frame at least every this many frames; the frames between are predicted from the frame before them (much smaller
+    /// files for moving pictures that change little from frame to frame). Null: 128. 1: every frame a key frame. AV1 also
+    /// codes a key frame where the picture changes so much that an inter frame would be larger than the last key frame.
     /// </summary>
     public int? KeyFrameInterval { get; init; }
     /// <summary>
@@ -99,6 +100,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private readonly WebPRgbaToYuvGpu _toYuv;
     private Vp9EncoderGpu? _vp9;
     private Av1KeyframeEncoderGpu? _av1;
+    private Av1InterFrameEncoderGpu? _av1Inter;
     private Action<Index1D, ArrayView<float>, ArrayView<byte>, int>? _toRgba;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>? _copy;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>? _gather;
@@ -326,7 +328,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int keyInterval = options.KeyFrameInterval ?? 128;
         if (keyInterval < 1) throw new ArgumentOutOfRangeException(nameof(options), "KeyFrameInterval must be at least 1.");
 
-        // video packets (AV1: every frame a key frame; VP9: key frames keyInterval apart, inter frames between)
+        // video packets (key frames keyInterval apart, inter frames between)
         var packets = await EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, av1, q, keyInterval,
             options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets);
         // audio packets
@@ -355,6 +357,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             _av1 ??= new Av1KeyframeEncoderGpu(_acc);
             _av1.SetFrameRate(fpsNum, fpsDen);
             _av1.LevelLimit = av1LevelLimit;
+            if (keyInterval > 1 && frameCount > 1) _av1Inter ??= new Av1InterFrameEncoderGpu(_acc);
         }
         else
         {
@@ -375,6 +378,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         using var output = _acc.Allocate1D<byte>(max);
         var packets = new List<Packet>(frameCount);
         var sequenceHeaders = new List<byte[]>(av1 ? frameCount : 0);
+        // AV1: frames since the last key frame, that key frame's bytes, the longest inter frame
+        int sinceKey = 0, keyBytes = 0, longestInter = 0;
         long used = 0;
         await EnsurePayloadsAsync(Math.Min((long)frameCount * max / 8, 64L << 20), 0);
         for (int k = 0; k < frameCount; k++)
@@ -383,7 +388,21 @@ public sealed class VideoFileEncoderGpu : IDisposable
             _toYuv.Convert(rgba.View, width, height, y.View, u.View, v.View, alpha.View);
             int n;
             bool key = true;
-            if (av1) n = await _av1!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, output.View, q);
+            if (av1)
+            {
+                var tiles = _av1!.GetTileLayout(width, height);
+                key = k == 0 || sinceKey >= keyInterval;
+                n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View);
+                if (!key && n > keyBytes) key = true;   // a scene cut: the prediction is worth nothing
+                if (key)
+                {
+                    n = keyBytes = await _av1.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, output.View, q);
+                    if (keyInterval > 1 && k + 1 < frameCount) _av1Inter!.SetReference(_av1.ReconView, width, height, q, tiles);
+                    sinceKey = 0;
+                }
+                else longestInter = Math.Max(longestInter, n);
+                sinceKey++;
+            }
             else
             {
                 var encoded = await _vp9!.EncodeFrameAsync(y.View, u.View, v.View, width, height, output.View, q);
@@ -417,6 +436,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // one file = one sequence = one sequence header: each frame signalled the level a stream of frames of ITS
             // size conforms to; the file takes the highest of them (the level of its largest frame)
             var units = hostPackets ? packets.Select(p => p.Prefix).ToList() : sequenceHeaders;
+            // inter frames carry no sequence header: the one the longest of them would need takes part in the choice
+            if (longestInter > 0)
+                units.Add(Av1Isobmff.ToSample(Av1KeyframeFraming.SelectLevelCandidate(
+                    Av1KeyframeFraming.BuildLevelCandidates(width, height, _av1!.GetTileLayout(width, height), fpsNum, fpsDen), longestInter).Prefix));
             Av1Isobmff.UnifySequenceHeaders(units);
             for (int k = 0; k < packets.Count; k++) packets[k] = packets[k] with { Prefix = units[k] };
         }
@@ -582,6 +605,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     {
         _vp9?.Dispose();
         _av1?.Dispose();
+        _av1Inter?.Dispose();
         _toYuv.Dispose();
         _payloads?.Dispose();
         _payloads = null;

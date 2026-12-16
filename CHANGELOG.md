@@ -1,5 +1,16 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.20 (unreleased)
+
+- **AV1 files with inter frames: `VideoFileEncoderGpu` with `VideoCodec.Av1` codes a key frame every `KeyFrameInterval` frames
+  (default 128) and predicts the frames between**, as it does for VP9: quarter-pixel motion per 16x16 block (found on a pyramid,
+  refined on the decoder's own prediction), the neighbours' vectors, and the residual. A picture that changes so much that an
+  inter frame would be larger than the last key frame gets a key frame. `KeyFrameInterval = 1` writes key frames only, as before.
+  12 frames of a panning picture with a scene cut, 352x288, q 60: 41 KB, with key frames only 113 KB, at nearly the same luma
+  error (0.90 / 0.87). ffmpeg (dav1d) and the hardware decoders tried (NVDEC, D3D11VA, D3D12VA on an RTX 4070) give the same
+  pictures as `Av1DecoderGpu`.
+- Requires SpawnDev.ILGPU 5.4.79.
+
 ## 1.1.19 (unreleased)
 
 - **The AV1 decoder's parser is three kernels instead of one, and a browser builds the two common ones in parallel.** The

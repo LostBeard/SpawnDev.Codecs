@@ -124,24 +124,50 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// The temporal unit of an inter frame: a whole-pixel motion vector per 16x16 block, found on the luma, and the residual. The
-    /// planes are 8-bit 4:2:0, tightly packed. The frame's reconstruction becomes the next frame's reference.
+    /// The temporal unit (Temporal Delimiter + Frame OBU) of an inter frame: a quarter-pixel motion vector per 16x16 block, found on
+    /// the luma, and the residual. The planes are 8-bit 4:2:0, tightly packed. The frame's reconstruction becomes the next
+    /// frame's reference.
     /// </summary>
     public async Task<byte[]> EncodeFrameAsync(
         ReadOnlyMemory<byte> y, ReadOnlyMemory<byte> u, ReadOnlyMemory<byte> v, int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
         Prepare(width, height, baseQIndex, tiles);
-        if (!_hasReference) throw new InvalidOperationException("No reference: call SetReference with the key frame's reconstruction first.");
         int yLen = width * height, uvLen = _p.ChromaWidth * _p.ChromaHeight;
         if (y.Length < yLen || u.Length < uvLen || v.Length < uvLen) throw new ArgumentException("A plane is too short.");
         DeviceTransfer.Upload(_source!.View.SubView(_p.YPlaneOff, yLen), y.Span.Slice(0, yLen));
         DeviceTransfer.Upload(_source.View.SubView(_p.UPlaneOff, uvLen), u.Span.Slice(0, uvLen));
         DeviceTransfer.Upload(_source.View.SubView(_p.VPlaneOff, uvLen), v.Span.Slice(0, uvLen));
+        int length = await EncodeSourceAsync(baseQIndex, tiles, _out!.View);
+        return await _out.View.SubView(0, length).CopyToHostAsync();
+    }
 
+    /// <summary>
+    /// The same for planes on the accelerator, into <paramref name="output"/> (at least
+    /// <see cref="Av1KeyframeEncoderGpu.GetMaxEncodedSize"/> bytes) on the accelerator; returns the temporal unit's length.
+    /// </summary>
+    public async Task<int> EncodeFrameAsync(
+        ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v,
+        int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output)
+    {
+        Prepare(width, height, baseQIndex, tiles);
+        int yLen = width * height, uvLen = _p.ChromaWidth * _p.ChromaHeight;
+        if (y.Length < yLen || u.Length < uvLen || v.Length < uvLen) throw new ArgumentException("A plane is too short.");
+        if (output.Length < Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        _source!.View.SubView(_p.YPlaneOff, yLen).CopyFrom(y.SubView(0, yLen));
+        _source.View.SubView(_p.UPlaneOff, uvLen).CopyFrom(u.SubView(0, uvLen));
+        _source.View.SubView(_p.VPlaneOff, uvLen).CopyFrom(v.SubView(0, uvLen));
+        return await EncodeSourceAsync(baseQIndex, tiles, output);
+    }
+
+    /// <summary>Encodes the planes in <c>_source</c> into <paramref name="output"/>; returns the temporal unit's length.</summary>
+    private async Task<int> EncodeSourceAsync(int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output)
+    {
+        if (!_hasReference) throw new InvalidOperationException("No reference: call SetReference with the key frame's reconstruction first.");
+        int width = _p.Width, height = _p.Height;
         // motion search: the pyramid (source, then reference, in each level's buffer), then coarse to fine
         _luma(new Index1D(width * height), _reference!.View, _referenceLuma!.View, width, _p.ReconWidth);
         int half = _halfW * _halfH, quarter = _quarterW * _quarterH;
-        _downsample(new Index1D(half), _source.View, _half!.View, 0, width, width, height, 0, _halfW);
+        _downsample(new Index1D(half), _source!.View, _half!.View, 0, width, width, height, 0, _halfW);
         _downsample(new Index1D(half), _referenceLuma.View, _half.View, 0, width, width, height, half, _halfW);
         // the quarter level reads the half level's buffer and writes its own
         _downsample(new Index1D(quarter), _half.View, _quarter!.View, 0, _halfW, _halfW, _halfH, 0, _quarterW);
@@ -171,9 +197,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi.View, _coefs!.View, _p, _coefStride);
 
-        byte[] unit = await EncodeSymbolsAsync(width, height, tiles);
+        int length = await EncodeSymbolsAsync(width, height, tiles, output);
         (_reference, _frame) = (_frame, _reference);
-        return unit;
+        return length;
     }
 
     /// <summary>The last frame's reconstruction: Y, U, V planes cropped to the picture, tightly packed (diagnostics).</summary>
@@ -199,7 +225,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         Prepare(width, height, baseQIndex, tiles);
         _mvs!.View.MemSetToZero();
         await DecideModesAsync();   // every block skipped
-        return await EncodeSymbolsAsync(width, height, tiles);
+        int length = await EncodeSymbolsAsync(width, height, tiles, _out!.View);
+        return await _out.View.SubView(0, length).CopyToHostAsync();
     }
 
     /// <summary>The mode-info grid of the vectors in <c>_mvs</c>, every block skipped so far, with each block's mode.</summary>
@@ -217,7 +244,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The temporal unit of the frame whose mode info is in <c>_mi</c> and whose coefficients are in <c>_coefs</c>.</summary>
-    private async Task<byte[]> EncodeSymbolsAsync(int width, int height, Av1TileLayout tiles)
+    private async Task<int> EncodeSymbolsAsync(int width, int height, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output)
     {
         _tile!.View.MemSetToZero();
         _tileLen!.View.MemSetToZero();
@@ -244,10 +271,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
 
         int cap = Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height);
-        _obu.Run(_blob!.View, _tile.View, _tileLen.View, _tileOff!.View, _out!.View, _outLen.View, _blobBOffset, _blobBLen, tileCount, _tileStride, cap);
+        _obu.Run(_blob!.View, _tile.View, _tileLen.View, _tileOff!.View, output, _outLen.View, _blobBOffset, _blobBLen, tileCount, _tileStride, cap);
         await _acc.SynchronizeAsync();
-        int length = (await _outLen.CopyToHostAsync())[0];
-        return await _out.View.SubView(0, length).CopyToHostAsync();
+        return (await _outLen.CopyToHostAsync())[0];
     }
 
     private void Prepare(int width, int height, int baseQIndex, Av1TileLayout tiles)
