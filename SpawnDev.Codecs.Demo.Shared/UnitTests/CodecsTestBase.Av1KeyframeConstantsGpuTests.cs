@@ -232,9 +232,18 @@ public abstract partial class CodecsTestBase
             Equal((ushort)0, ushortBuf[Av1KeyframeConstantsGpu.PartitionSplitOrVertCdfOffset + pc * 3 + 1], $"split_or_vert CDF terminator, context {pc}");
         }
 
+        // inter_ext_tx CDFs of the two-symbol set for TX_8X8 and TX_16X16 (inter frames): a probability, the terminator, the counter.
+        for (int size = 0; size < 2; size++)
+        {
+            int at = Av1KeyframeConstantsGpu.InterExtTxCdfOffset + size * 3;
+            True(ushortBuf[at] > 0 && ushortBuf[at] < 32768, $"inter_ext_tx CDF {size}: {ushortBuf[at]} must be inside (0, 32768)");
+            Equal((ushort)0, ushortBuf[at + 1], $"inter_ext_tx CDF {size} terminator");
+            Equal((ushort)0, ushortBuf[at + 2], $"inter_ext_tx CDF {size} counter");
+        }
+
         // Smoke: total buffer sizes still match the offset-chain math.
         Equal(
-            Av1KeyframeConstantsGpu.PartitionSplitOrVertCdfOffset + Av1KeyframeConstantsGpu.PartitionEdgeCdfLength,
+            Av1KeyframeConstantsGpu.InterExtTxCdfOffset + 2 * 3,
             Av1KeyframeConstantsGpu.UshortConstsTotalEntries,
             "ushort total math");
         Equal(

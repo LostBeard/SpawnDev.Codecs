@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.19 (unreleased)
+## 1.1.19 (2026-12-16)
 
 - **The AV1 decoder's parser is three kernels instead of one, and a browser builds the two common ones in parallel.** The
   graphics driver's build time grows faster than a shader's control flow, so key frames and inter frames that use no rare tool
