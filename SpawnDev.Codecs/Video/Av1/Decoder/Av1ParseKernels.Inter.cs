@@ -193,7 +193,7 @@ internal static partial class Av1ParseKernels
         int mag, dd;
         if (class0)
         {
-            dd = Av1SymbolGpu.ReadSymbol(ref r, d, ctx, cx + Av1ContextLayout.NmvcC0Class0Cdf + b, 2, upd);
+            dd = Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.NmvcC0Class0Cdf + b, upd);
             mag = 0;
         }
         else

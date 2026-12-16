@@ -29,42 +29,36 @@ internal static class Av1SymbolGpu
     internal const int TraceBase = 64 * Av1ContextLayout.Size, TraceEntries = 1 << 21, TraceInts = 1 + 5 * TraceEntries;
 
     /// <summary>Decode one symbol of <paramref name="nsyms"/> with the CDF at ctx[at..]; adapt it when <paramref name="update"/> != 0.</summary>
+    /// <remarks>
+    /// libaom searches the CDF, then adapts it, in two loops over the same entries. One pass does both: entry i adapts up
+    /// exactly when i &lt; symbol, which is when the search has not stopped at entry i. Shader compilers inline every read of the
+    /// parser, so each loop here is one at every call site (Chrome built the parse kernel's pipeline in 51 s with three).
+    /// </remarks>
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     public static int ReadSymbol(ref Av1RangeDecoderGpuState s, ArrayView<byte> buf, ArrayView<int> ctx, int at, int nsyms, int update)
     {
-        uint dif = s.Dif;
-        uint r = s.Rng;
-        int n = nsyms - 1;
+        uint dif = s.Dif, r = s.Rng;
         uint c = dif >> (WindowSize - 16);
-        uint v = r;
-        uint u;
-        int ret = -1;
-        do
+        int n = nsyms - 1;
+        int count = ctx[at + nsyms], rate = 4 + (count >> 4) + (nsyms > 3 ? 1 : 0);
+        int icdf0 = Trace ? ctx[at] : 0;
+        uint u = r, v = 0;       // the symbol's range is [v, u); the last symbol's lower end is 0 (its inverse CDF entry is 0)
+        int ret = 0;
+        bool searching = true;
+        for (int i = 0; i < n && (searching || update != 0); i++)
         {
-            u = v;
-            ret++;
-            uint icdf = (uint)ctx[at + ret];
-            v = ((r >> 8) * (icdf >> ProbShift)) >> (7 - ProbShift);
-            v += (uint)(MinProb * (n - ret));
-        } while (c < v);
-        r = u - v;
-        dif -= v << (WindowSize - 16);
-        if (Trace && ctx.Length > TraceBase) TraceRead(ctx, ret, nsyms, s.Rng, ctx[at], at % Av1ContextLayout.Size);   // before the update
-        Av1RangeDecoderGpu.NormalizeState(ref s, buf, dif, r);
-
-        if (update != 0)
-        {
-            int count = ctx[at + nsyms];
-            int rate = 4 + (count >> 4) + (nsyms > 3 ? 1 : 0);
-            for (int i = 0; i < nsyms - 1; i++)
+            int p = ctx[at + i];
+            if (searching)
             {
-                int p = ctx[at + i];
-                if (i < ret) p += (32768 - p) >> rate;
-                else p -= p >> rate;
-                ctx[at + i] = p;
+                uint vi = (((r >> 8) * ((uint)p >> ProbShift)) >> (7 - ProbShift)) + (uint)(MinProb * (n - i));
+                if (c < vi) { u = vi; ret = i + 1; }
+                else { v = vi; searching = false; }
             }
-            if (count < 32) ctx[at + nsyms] = count + 1;
+            if (update != 0) ctx[at + i] = searching ? p + ((32768 - p) >> rate) : p - (p >> rate);
         }
+        if (update != 0 && count < 32) ctx[at + nsyms] = count + 1;
+        if (Trace && ctx.Length > TraceBase) TraceRead(ctx, ret, nsyms, r, icdf0, at % Av1ContextLayout.Size);
+        Av1RangeDecoderGpu.NormalizeState(ref s, buf, dif - (v << (WindowSize - 16)), u - v);
         return ret;
     }
 
@@ -78,9 +72,25 @@ internal static class Av1SymbolGpu
         ctx[TraceBase] = k + 1;
     }
 
-    /// <summary>A 2-symbol adaptive read.</summary>
+    /// <summary>A 2-symbol adaptive read: <see cref="ReadSymbol"/> with its one CDF entry written out (no loop).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
     public static int ReadBool(ref Av1RangeDecoderGpuState s, ArrayView<byte> buf, ArrayView<int> ctx, int at, int update)
-        => ReadSymbol(ref s, buf, ctx, at, 2, update);
+    {
+        uint dif = s.Dif, r = s.Rng;
+        int p = ctx[at];
+        uint v = (((r >> 8) * ((uint)p >> ProbShift)) >> (7 - ProbShift)) + MinProb;
+        bool one = (dif >> (WindowSize - 16)) < v;
+        if (Trace && ctx.Length > TraceBase) TraceRead(ctx, one ? 1 : 0, 2, r, p, at % Av1ContextLayout.Size);
+        if (update != 0)
+        {
+            int count = ctx[at + 2], rate = 4 + (count >> 4);
+            ctx[at] = one ? p + ((32768 - p) >> rate) : p - (p >> rate);
+            if (count < 32) ctx[at + 2] = count + 1;
+        }
+        // symbol 0: the range [v, r); symbol 1: [0, v)
+        Av1RangeDecoderGpu.NormalizeState(ref s, buf, one ? dif : dif - (v << (WindowSize - 16)), one ? v : r - v);
+        return one ? 1 : 0;
+    }
 
     /// <summary>aom_read_literal: <paramref name="bits"/> equiprobable bits, MSB first.</summary>
     public static int ReadLiteral(ref Av1RangeDecoderGpuState s, ArrayView<byte> buf, int bits)

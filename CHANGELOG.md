@@ -6,6 +6,10 @@
   pipeline, so the AV1, VP9 and Opus decoders, which awaited their loads in turn, built them one after another. They now start
   all loads together, and `VideoLoaderGpu.WarmUpAsync` warms its decoders side by side. Measured cold in Chrome (RTX 4070):
   VP9 21 - 22 s -> 11 s, Opus 21 - 22 s -> 9 s; AV1 54 - 57 s -> 51 s (its tile parser's one pipeline takes that long).
+- **AV1 decoder: the tile parser's shader builds faster in the browser.** Every symbol read is inlined at each of its 51 call
+  sites by the shader compiler, with three loops each; the byte refill is now straight code, the CDF search and update are one
+  pass, and two-valued reads have no loop (366 -> 210 loops). Its pipeline alone, Chrome, RTX 4070, two runs: 42.6 / 41.6 s ->
+  34.7 / 30.5 s. Decoded output unchanged.
 
 ## 1.1.18 (unreleased)
 

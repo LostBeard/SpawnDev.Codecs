@@ -217,11 +217,22 @@ public static class Av1RangeDecoderGpu
 
     private static void Refill(ref Av1RangeDecoderGpuState state, ArrayView<byte> buf)
     {
+        // libaom's byte loop (shift s, s - 8, ... while it is not negative and bytes remain) without a loop: Cnt is -15 .. -1
+        // here (Init, or a normalization by at most 15 bits), so s is 9 .. 23 and the window takes 2 or 3 bytes. A shader
+        // compiler inlines every symbol read of the AV1 parser, and nested loops cost it far more than straight code.
         int s = OdEcWindowSize - 9 - (state.Cnt + 15);
-        for (; s >= 0 && state.Bptr < state.BufEnd; s -= 8, state.Bptr++)
+        int take = (s >> 3) + 1;
+        int left = state.BufEnd - state.Bptr;
+        if (take > left) take = left;
+        uint dif = state.Dif;
+        if (take > 0) dif ^= ((uint)buf[state.Bptr]) << s;
+        if (take > 1) dif ^= ((uint)buf[state.Bptr + 1]) << (s - 8);
+        if (take > 2) dif ^= ((uint)buf[state.Bptr + 2]) << (s - 16);
+        if (take > 0)
         {
-            state.Dif ^= ((uint)buf[state.Bptr]) << s;
-            state.Cnt += 8;
+            state.Dif = dif;
+            state.Bptr += take;
+            state.Cnt += 8 * take;
         }
         if (state.Bptr >= state.BufEnd)
         {
