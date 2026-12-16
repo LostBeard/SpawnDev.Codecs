@@ -5,9 +5,10 @@
 // pictures, each byte for byte the key frame's reconstruction: in Av1DecoderGpu on every backend, and in ffmpeg (an independent
 // decoder) on desktop. The sizes cover pictures smaller than a block, 8x8 blocks at the edges and many tiles (832x480).
 //
-// Milestone M2: whole-pixel motion without a residual. A picture that pans by an odd number of pixels (so the 4:2:0 chroma
-// moves by half pixels, through the interpolation filter) is coded as a key frame and frames of NEWMV blocks. Both decoders
-// must give the encoder's own reconstruction of every frame, and the search must find the pan.
+// Milestones M2 and M3: whole-pixel motion and the residual. A picture that pans by an odd number of pixels (so the 4:2:0 chroma
+// moves by half pixels, through the interpolation filter) is coded as a key frame and motion frames. Both decoders must give
+// the encoder's own reconstruction of every frame, the search must find the pan, and the pictures must be as near to their
+// sources as the key frame is to its own.
 
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
@@ -123,7 +124,7 @@ public abstract partial class CodecsTestBase
     private static async Task<(List<byte[]> Units, List<byte[]> Recons, List<(int Pan, int All)> Motion)> EncodeAv1PanAsync(
         Av1KeyframeEncoderGpu key, Av1InterFrameEncoderGpu inter, int w, int h, int q, int seed)
     {
-        var (_, u, v) = Av1EdgeTestPicture(w, h, seed);
+        var (_, u, v) = Av1EdgeTestPicture(w, h, seed);   // chroma that does not move: all of its change is residual
         var tiles = key.GetTileLayout(w, h);
         var units = new List<byte[]> { await key.EncodeKeyFrameAsync(Av1PanLuma(w, h, seed, 0), u, v, w, h, q) };
         var recons = new List<byte[]> { await key.ReadReconAsync() };
@@ -132,7 +133,7 @@ public abstract partial class CodecsTestBase
         int pan = Av1Mv.Make(Av1PanY * 8, Av1PanX * 8);
         for (int f = 1; f <= Av1PanFrames; f++)
         {
-            units.Add(await inter.EncodeFrameAsync(Av1PanLuma(w, h, seed, f), w, h, q, tiles));
+            units.Add(await inter.EncodeFrameAsync(Av1PanLuma(w, h, seed, f), u, v, w, h, q, tiles));
             recons.Add(await inter.ReadReconAsync());
             int[] mvs = await inter.ReadMotionAsync();
             motion.Add((mvs.Count(m => m == pan), mvs.Length));
@@ -179,6 +180,12 @@ public abstract partial class CodecsTestBase
                     if (diff > 0 || f.Planes.Length != recons[i].Length) failures.Add($"{w}x{h} q{q} frame {i}: {diff} of {recons[i].Length} samples differ from the encoder's reconstruction");
                     pictures++;
                 }
+                double keyError = LumaMae(recons[0], Av1PanLuma(w, h, seed, 0), w, h);
+                for (int i = 1; i < recons.Count; i++)
+                {
+                    double error = LumaMae(recons[i], Av1PanLuma(w, h, seed, i), w, h);
+                    if (error > keyError * 1.25 + 0.5) failures.Add($"{w}x{h} q{q} frame {i}: luma error {error:F2} to its source, the key frame's is {keyError:F2}");
+                }
                 if (w < 800) continue;
                 // a large picture: the search finds the pan (not at the borders the new content comes in from), and the moved
                 // reference is a better picture of the source than the reference where it was
@@ -186,7 +193,7 @@ public abstract partial class CodecsTestBase
                     if (motion[i].Pan < motion[i].All * 8 / 10) failures.Add($"{w}x{h} frame {i + 1}: {motion[i].Pan} of {motion[i].All} blocks have the pan's vector");
                 byte[] source = Av1PanLuma(w, h, seed, 1);
                 double moved = LumaMae(recons[1], source, w, h), still = LumaMae(recons[0], source, w, h);
-                Console.WriteLine($"[report] {acc.AcceleratorType}: {w}x{h} q{q}: key {units[0].Length} B, motion frames {string.Join(" / ", units.Skip(1).Select(x => x.Length))} B, " +
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {w}x{h} q{q}: key {units[0].Length} B (luma MAE {keyError:F2}), motion frames {string.Join(" / ", units.Skip(1).Select(x => x.Length))} B, " +
                     $"pan vector in {string.Join(" / ", motion.Select(m => $"{m.Pan} of {m.All}"))} blocks, luma MAE to the source {moved:F2} (reference unmoved {still:F2})");
                 if (moved > still / 2) failures.Add($"{w}x{h}: motion compensation leaves a luma error of {moved:F2}, the unmoved reference {still:F2}");
             }

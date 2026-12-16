@@ -286,8 +286,14 @@ public static class Av1KeyframeConstantsGpu
     /// </summary>
     public const int PartitionSplitOrVertCdfOffset = PartitionSplitOrHorzCdfOffset + PartitionEdgeCdfLength;
 
+    /// <summary>
+    /// inter_ext_tx CDFs of the set DCT_IDTX (reduced_tx_set; libaom inter_ext_tx_cdf[3]) for TX_8X8, then TX_16X16: 2 symbols,
+    /// 3 entries each, from the decoder's default context.
+    /// </summary>
+    public const int InterExtTxCdfOffset = PartitionSplitOrVertCdfOffset + PartitionEdgeCdfLength;
+
     /// <summary>Total ushort buffer entries.</summary>
-    public const int UshortConstsTotalEntries = PartitionSplitOrVertCdfOffset + PartitionEdgeCdfLength;
+    public const int UshortConstsTotalEntries = InterExtTxCdfOffset + 6;
 
     /// <summary>
     /// Build the byte constants buffer for upload. Caller materialises
@@ -345,6 +351,11 @@ public static class Av1KeyframeConstantsGpu
     public static ushort[] BuildUshortConstsBuffer()
     {
         var buf = new ushort[UshortConstsTotalEntries];
+
+        // set index 3, square size 1 (8x8) and 2 (16x16); the same in every q context
+        for (int size = 1; size <= 2; size++)
+            for (int i = 0; i < 3; i++)
+                buf[InterExtTxCdfOffset + (size - 1) * 3 + i] = Decoder.Av1DefaultContext.All[Decoder.Av1ContextLayout.InterExtTxCdf + (3 * 4 + size) * 17 + i];
 
         // Scan tables. Av1ScanTables.Scan[ts][tt] is short[]; cast to ushort.
         var scan8 = Av1ScanTables.Scan[1][0]; // Tx8x8 + DCT_DCT

@@ -256,7 +256,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     public const int CoefsPerSlot = 384;
 
     /// <summary>Coefficients of one 8x8 leaf inside a slot (Y 64 + U 16 + V 16).</summary>
-    private const int CoefsPerLeaf8 = 96;
+    internal const int CoefsPerLeaf8 = 96;
 
     /// <summary>
     /// Ints of a 16x16 slot in the coefficient buffer: its coefficients, then the entropy contexts of its transform
@@ -266,7 +266,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     public const int SlotInts = CoefsPerSlot + 12;
 
     /// <summary>Bytes of the levels scratch one symbol thread needs (libaom's padded levels buffer of a 16x16 block and slack).</summary>
-    private const int LevelsLength = 1384;
+    internal const int LevelsLength = 1384;
 
     // A transform lane's working area. Bytes: above edge (33), left edge (33), predict (256).
     private const int XfEdgeAbove = 0;
@@ -274,8 +274,8 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     private const int XfPredict = 72;
     private const int XfByteLength = XfPredict + 256;
     // Ints: forward transform output / quantized coefs, dequant, inverse transform output and scratch (3n + n + 16).
-    private const int XfIntLength = 1040;
-    private const int XfShortLength = 256;
+    internal const int XfIntLength = 1040;
+    internal const int XfShortLength = 256;
 
     // A tile's range coder between launches, in its scratchInt slot.
     private const int StStarted = 0;
@@ -1004,7 +1004,6 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         // txSizeIdx: 2 = TX_16X16, 1 = TX_8X8, 0 = TX_4X4 (chroma of an edge 8x8 block). srcW x srcH is the source
         // plane; the block may extend past it at the picture's right / bottom edge (the coded size is rounded up to
         // 8), where the last source column / row is repeated.
-        int n = txW * txH;
 
         // Build edge buffers from the recon plane.
         // Neighbours are available only inside the tile (AV1 availability): nothing above the tile's first row,
@@ -1024,13 +1023,34 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             xfByte, p.EdgeLeftOff,
             txW, txH, haveAbove, haveLeft);
 
+        CodeResidual(srcBuf, srcPlaneOff, srcStride, srcW, srcH,
+            reconBuf, reconPlaneOff + yPx * reconStride + xPx, reconStride,
+            coefs, coefBase, ctxIndex, qDc, qAc, xfByte, p.PredictOff, xfInt, xfShort, xPx, yPx, txW, txH, txSizeIdx);
+    }
+
+    /// <summary>
+    /// One predicted transform block (the prediction at <paramref name="xfByte"/>[<paramref name="predictOff"/> ..], txW wide):
+    /// residual, forward transform, quantization (coefficients, raster order, to <paramref name="coefs"/> at
+    /// <paramref name="coefBase"/>; the block's entropy context to <paramref name="ctxIndex"/>), and the reconstruction a decoder
+    /// makes from them, to <paramref name="reconBuf"/> at <paramref name="reconBase"/>. Shared by key frames (after the DC
+    /// prediction) and inter frames (after the motion compensation). txW / txH / txSizeIdx are CONSTANTS at every call site.
+    /// </summary>
+    internal static void CodeResidual(
+        ArrayView<byte> srcBuf, int srcPlaneOff, int srcStride, int srcW, int srcH,
+        ArrayView<byte> reconBuf, int reconBase, int reconStride,
+        ArrayView<int> coefs, int coefBase, int ctxIndex,
+        int qDc, int qAc,
+        ArrayView<byte> xfByte, int predictOff, ArrayView<int> xfInt, ArrayView<short> xfShort,
+        int xPx, int yPx, int txW, int txH, int txSizeIdx)
+    {
+        int n = txW * txH;
         // Compute residual = src - predict into xfShort[0..+n).
         for (int r = 0; r < txH; r++)
         {
             int sy = yPx + r;
             if (sy >= srcH) sy = srcH - 1;
             int sRow = srcPlaneOff + sy * srcStride;
-            int pOff = p.PredictOff + r * txW;
+            int pOff = predictOff + r * txW;
             for (int c = 0; c < txW; c++)
             {
                 int sx = xPx + c;
@@ -1073,8 +1093,8 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
 
         // Reconstruct: dequant + inverse 2D transform + add to predict + clip.
         ReconstructBlock(xfInt, txSizeIdx, txW, txH, n, qDc, qAc,
-            xfByte, p.PredictOff,
-            reconBuf, reconPlaneOff + yPx * reconStride + xPx, reconStride,
+            xfByte, predictOff,
+            reconBuf, reconBase, reconStride,
             any != 0 ? 1 : 0);
     }
 
@@ -1287,7 +1307,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     // Symbol pass: the coefficients of one transform block
     // ===========================================================================
 
-    private static void SymbolizePlane(
+    internal static void SymbolizePlane(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<byte> constsByte, ArrayView<ushort> constsUshort,
         ArrayView<int> coefs, int coefBase,
@@ -1295,7 +1315,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         int miRow, int miCol, int plane,
         int txSizeIdx,
         int txWMi, int txHMi,
-        Av1FrameSeqEncodeParams p)
+        Av1FrameSeqEncodeParams p, bool inter = false)
     {
         // txSizeIdx is a CONSTANT at every call site (see SymbolizeLeaf): 2 = TX_16X16, 1 = TX_8X8, 0 = TX_4X4
         // (chroma of an edge 8x8 block). The quantized coefficients are the transform pass's, raster order.
@@ -1313,7 +1333,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             coefs, coefBase,
             levels, p.LevelsOff,
             txSizeIdx, plane, qctx: GetQctx(p.BaseQIndex),
-            txbSkipCtx, dcSignCtx, qindex: p.BaseQIndex);
+            txbSkipCtx, dcSignCtx, qindex: p.BaseQIndex, inter);
     }
 
     // ===========================================================================
@@ -1519,7 +1539,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// contains mi (<paramref name="miRow"/>, <paramref name="miCol"/>) of the tile: the transform pass stored it
     /// after the coefficients of the leaf's 16x16 slot.
     /// </summary>
-    private static int BlockContextAt(
+    internal static int BlockContextAt(
         ArrayView<int> coefs, Av1FrameSeqEncodeParams p, int sbCols, int plane, int miRow, int miCol)
     {
         int row = (miRow - p.TileMiRowStart) >> 2;

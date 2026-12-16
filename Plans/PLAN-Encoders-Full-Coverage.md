@@ -54,7 +54,11 @@ reference_select = 0, every global motion type IDENTITY.
       is the decoder's InterPredKernel on the encoder's mode info, frame meta and reference. A picture panning by (5, -3)
       pixels (half-pixel chroma), 12 sizes / quantizers, key + 4 frames: our decoder on CUDA, OpenCL, Velocity, CPU, WebGPU
       and Wasm, and ffmpeg 8.1, give the encoder's reconstruction; 1557 of 1560 blocks of 832x480 get the pan's vector.
-- [ ] M3 the residual: forward transform + quantization of (source - prediction), inter tx size (TX_MODE_LARGEST),
+- [x] M3 the residual: forward transform + quantization of (source - prediction), inter tx size (TX_MODE_LARGEST),
       the inter coefficient path and tx type set, reconstruction = prediction + inverse transform (shared kernels).
+      DONE 2026-12-16: CodeResidual (transform, quantizer, reconstruction) is shared with the key frame encoder; every 16x16
+      position codes its residual in parallel, then the skip flags, then the symbols. The panning picture, 12 sizes /
+      quantizers: every frame is as near to its source as the key frame (832x480 q200: luma MAE 8.95, key frame 9.04) at
+      21 - 23 KB a frame (key frame 37.6 KB); our decoder on 6 backends and ffmpeg 8.1 give the encoder's reconstruction.
 - [ ] M4 sub-pel MVs (EIGHTTAP), NEARESTMV / NEARMV, intra blocks in inter frames, a key frame interval; the
       VideoFileEncoderGpu AV1 path writes inter frames.

@@ -290,7 +290,7 @@ public static class Av1CoefEncoderGpu
         ArrayView<int> coefsRaster, long coefBase,
         ArrayView<byte> levelsBuf, long levelsBase,
         int txSize, int plane, int qctx,
-        int txbSkipCtx, int dcSignCtx, int qindex)
+        int txbSkipCtx, int dcSignCtx, int qindex, bool inter = false)
     {
         int planeType = plane == 0 ? 0 : 1;
         // Tx4x4 (libaom txs_ctx 0) has its own tables in the constants buffer; Tx8x8 / Tx16x16 share tables with a
@@ -335,7 +335,9 @@ public static class Av1CoefEncoderGpu
             long extTxCdfBase = txSize == 1
                 ? Av1KeyframeConstantsGpu.IntraExtTxCdfTx8DcOffset
                 : Av1KeyframeConstantsGpu.IntraExtTxCdfTx16DcOffset;
-            Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, 1, constsUshort, extTxCdfBase, 5);
+            // an inter block's reduced set is DCT_IDTX (2 symbols; DCT_DCT is symbol 1 of it too)
+            if (inter) extTxCdfBase = Av1KeyframeConstantsGpu.InterExtTxCdfOffset + (txSize - 1) * 3;
+            Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, 1, constsUshort, extTxCdfBase, inter ? 2 : 5);
         }
 
         // tx_class for DCT_DCT is 2D = 0.
