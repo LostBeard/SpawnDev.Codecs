@@ -194,7 +194,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         {
             var k = new Kernels();
             await KernelLoadBatch.TogetherAsync(a,
-                // the longest build first: the browser starts queued pipelines in order
+                // the longest build first
                 async () => k.Output = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkFrameGeometry, SilkOutputParams>(OutputKernel),
                 async () => k.Header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry, SilkLbrrTableOffsets>(HeaderKernel),
                 async () => k.Stereo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkFrameGeometry, SilkStereoTableOffsets>(StereoKernel),

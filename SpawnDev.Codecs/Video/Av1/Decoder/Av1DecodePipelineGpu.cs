@@ -93,7 +93,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     public async Task EnsureKernelsAsync()
     {
         await KernelLoadBatch.TogetherAsync(_acc,
-            // the longest builds first: the browser starts queued pipelines in order
+            // the longest builds first
             async () => _parseInter ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseInterSbRowKernel),
             async () => _parseKey ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,

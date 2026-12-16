@@ -81,9 +81,9 @@ public sealed class VideoLoaderGpu : IDisposable
     private Task HoldOpusAsync() => Hold(ref _holdOpus, () => new OpusDecoderGpu(_acc, 48000, 2), d => d.WarmUpAsync());
 
     /// <summary>
-    /// Starts everything an AV1 load needs (not awaited: the decode awaits each part): the video's kernels BEFORE the sound's. The
-    /// browser works through queued pipelines in order, so the AV1 parsers, the longest builds, must not wait behind the Opus
-    /// kernels (SpawnGen, RTX 2060: first frames of a WebM with Opus 112 s with the Opus kernels queued first, 97 s after AV1's).
+    /// Starts everything an AV1 load needs (not awaited: the decode awaits each part): the video's kernels, the longest builds,
+    /// before the sound's. Measured cold in SpawnGen (RTX 2060, alternating runs of one session, first frames): 81 s for an MP4 with
+    /// AAC and 108 s for a WebM with Opus, against 82 s and 111 s with every decoder of the warm-up queued at once.
     /// </summary>
     private void StartAv1Load(bool opus)
     {
