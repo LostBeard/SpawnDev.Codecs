@@ -424,7 +424,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>Superblock columns and rows of the largest tile of <paramref name="p"/> (clipped to the frame).</summary>
-    private static (int SbCols, int SbRows) LargestTileSb(Av1FrameSeqEncodeParams p)
+    internal static (int SbCols, int SbRows) LargestTileSb(Av1FrameSeqEncodeParams p)
     {
         int tileSbCols = p.TileWidthSb, tileSbRows = p.TileHeightSb;
         int frameSbCols = (p.FrameMiCols + 15) >> 4, frameSbRows = (p.FrameMiRows + 15) >> 4;
@@ -604,7 +604,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// A thread's own copy of the parameters for tile <paramref name="t"/> of a frame (raster order): the tile's
     /// rectangle in mi.
     /// </summary>
-    private static Av1FrameSeqEncodeParams TileParams(Av1FrameSeqEncodeParams p, int t)
+    internal static Av1FrameSeqEncodeParams TileParams(Av1FrameSeqEncodeParams p, int t)
     {
         int tileRow = t / p.TileCols;
         int tileCol = t - tileRow * p.TileCols;
@@ -788,7 +788,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// lives in the tile's scratchInt slot between launches; the launch that codes the tile's last slot finishes
     /// the coder and writes tileLen.
     /// </summary>
-    private static void Av1RangeCodeTileKernel(
+    internal static void Av1RangeCodeTileKernel(
         Index1D idx,
         ArrayView<byte> tileBytes, ArrayView<long> tileLen,
         ArrayView<int> sym,
@@ -1165,7 +1165,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// only the lower half is outside, split_or_vert when only the right half is outside, nothing when both are
     /// (PARTITION_SPLIT is implied). <paramref name="halfMi"/> is half the block size in mi units.
     /// </summary>
-    private static void SymbolizeSplit(
+    internal static void SymbolizeSplit(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<ushort> constsUshort,
         Av1FrameSeqEncodeParams p,
@@ -1194,7 +1194,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>A partition CDF symbol.</summary>
-    private static void SymbolizePartition(
+    internal static void SymbolizePartition(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<ushort> constsUshort,
         Av1FrameSeqEncodeParams p,

@@ -184,10 +184,19 @@ public class ProjectTest
             // find the button within THIS specific row
             var runButton = row.GetByRole(AriaRole.Button, new() { Name = "Run" });
 
+            // One poll of the Run button. Playwright's own 30 s limit on the check throws while Chrome's GPU process is busy with
+            // a long shader compile (Data, 2026-12-15: a passed test was reported as not finished): that poll says "not yet",
+            // and the wait's own deadline still applies.
+            async Task<bool> RunEnabledAsync()
+            {
+                try { return await runButton.IsEnabledAsync(); }
+                catch (TimeoutException) { return false; }
+            }
+
             // wait for test button to be enabled
             await page.WaitForConditionAsync(async () =>
             {
-                return await runButton.IsEnabledAsync();
+                return await RunEnabledAsync();
             });
 
             // Self-test of the dead-runtime guard: PMT_SELFTEST_EXIT_RUNTIME=<test name> exits the page's .NET runtime
@@ -207,7 +216,7 @@ public class ProjectTest
             // wait for test to finish (button will become enabled again) or for the runtime to die
             await page.WaitForConditionAsync(async () =>
             {
-                return runtime.DeadReason != null || await runButton.IsEnabledAsync();
+                return runtime.DeadReason != null || await RunEnabledAsync();
             }, FinishWaitMs);
 
             // Stop capturing console

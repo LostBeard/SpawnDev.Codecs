@@ -246,7 +246,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
     private static int ReconLength(int width, int height) => Coded(width) * Coded(height) * 3 / 2;
 
     /// <summary>Output slot of one tile: <see cref="BytesPerLeaf"/> per 16x16 leaf slot of the largest tile, plus slack.</summary>
-    private static int TileCapacity(Av1TileLayout tiles) =>
+    internal static int TileCapacity(Av1TileLayout tiles) =>
         checked(tiles.TileWidthSb * tiles.TileHeightSb * 16 * BytesPerLeaf + 256);
 
     /// <summary>
@@ -262,7 +262,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
     }
 
     /// <summary>The walker's parameters for a frame size and tile grid, and the ints of a tile's range coder state.</summary>
-    private static Av1FrameSeqEncodeParams BuildParams(
+    internal static Av1FrameSeqEncodeParams BuildParams(
         int width, int height, int baseQIndex, Av1TileLayout tiles,
         out int scratchIntLen)
     {

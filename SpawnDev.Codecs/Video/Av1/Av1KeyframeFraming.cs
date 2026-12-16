@@ -65,6 +65,31 @@ internal static class Av1KeyframeFraming
         return blob;
     }
 
+    /// <summary>
+    /// The framing blob (layout: <see cref="BuildFramingBlob"/>) of an inter frame's temporal unit: the Temporal Delimiter,
+    /// then the Frame OBU with <see cref="BuildInterUncompressedHeader"/>. The level is the key frame's sequence header's, so
+    /// there is one candidate without a size limit.
+    /// </summary>
+    internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen)
+    {
+        // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
+        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height,
+            BuildLevelCandidates(width, height, tiles, 30, 1)[0].Signal));
+        byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
+        byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles);
+        int at = LevelTableHeaderBytes + LevelTableEntryBytes;
+        bOffset = at + prefix.Length;
+        bLen = header.Length;
+        var blob = new byte[bOffset + bLen];
+        WriteInt32(blob, 0, 1);
+        WriteInt32(blob, LevelTableHeaderBytes, int.MaxValue);
+        WriteInt32(blob, LevelTableHeaderBytes + 4, at);
+        WriteInt32(blob, LevelTableHeaderBytes + 8, prefix.Length);
+        Buffer.BlockCopy(prefix, 0, blob, at, prefix.Length);
+        Buffer.BlockCopy(header, 0, blob, bOffset, header.Length);
+        return blob;
+    }
+
     /// <summary>Bytes of the candidate count at the start of the framing blob.</summary>
     internal const int LevelTableHeaderBytes = 4;
     /// <summary>Bytes of one candidate's entry in the framing blob's level table (limit, prefix offset, prefix length).</summary>
@@ -252,6 +277,40 @@ internal static class Av1KeyframeFraming
         // disable_cdf_update=true -&gt; mightBwdAdapt=false -&gt; NO refresh_frame_context bit.
         // (libaom encoder gates this on `!disable_cdf_update`.)
 
+        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex);
+
+        // ---- reference_mode skipped: intra-only frame ----
+
+        // ---- skip_mode skipped: skip_mode_allowed = false on intra frames ----
+
+        // ---- warped_motion skipped: frame_might_allow_warped_motion = false on intra ----
+
+        // ---- reduced_tx_set ----
+        bw.WriteFlag(true); // reduced_tx_set_used = 1
+
+        // ---- film_grain skipped: SH.FilmGrainParamsPresent=false ----
+
+        // Per AV1 spec sec 5.3.4 + 5.3.5, the Frame OBU lays out as:
+        //   frame_header_obu (uncompressed_header)
+        //   byte_alignment()
+        //   tile_group_obu (tile_start_and_end_present_flag: one bit, 0, when the frame has more than one
+        //                   tile, absent for a single tile; then byte_alignment(); then, per tile, a
+        //                   TileSizeBytes-byte tile_size_minus_1 (not for the last tile) and the
+        //                   entropy-coded tile bytes). The tile group is written by the caller.
+        //
+        // byte_alignment() is zero-pad to byte boundary; it does NOT emit a
+        // trailing 1 bit (that's WriteTrailingBits, used by SH and standalone
+        // FrameHeader OBUs but NOT by combined Frame OBU).
+        bw.ByteAlign();
+        return bw.ToArray();
+    }
+
+    /// <summary>
+    /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder: no delta Q, segmentation, loop
+    /// filter, CDEF or restoration, TX_MODE_LARGEST.
+    /// </summary>
+    private static void EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int baseQIndex)
+    {
         // ---- Tile info (Av1CompleteFrameHeaderParser.ReadTileInfo) ----
         EmitTileInfo(bw, tiles);
 
@@ -286,30 +345,45 @@ internal static class Av1KeyframeFraming
 
         // ---- tx_mode: emit 0 (Largest), since !coded_lossless ----
         bw.WriteFlag(false); // tx_mode == TX_MODE_SELECT? No -&gt; LARGEST
+    }
 
-        // ---- reference_mode skipped: intra-only frame ----
+    /// <summary>
+    /// The uncompressed header of an inter frame (AV1 spec 5.9.2) for the sequence header of
+    /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, no screen content tools, so
+    /// force_integer_mv = 0): shown, error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as the frame's
+    /// disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01),
+    /// single reference, quarter-pel MVs, EIGHTTAP for every block, SIMPLE motion mode, identity global motion.
+    /// </summary>
+    internal static byte[] BuildInterUncompressedHeader(
+        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles)
+    {
+        var bw = new Av1BitWriter();
+        bw.WriteFlag(false);                            // show_existing_frame
+        bw.WriteBits((int)Av1FrameType.InterFrame, 2);  // frame_type
+        bw.WriteFlag(true);                             // show_frame
+        bw.WriteFlag(true);                             // error_resilient_mode
+        bw.WriteFlag(true);                             // disable_cdf_update
+        bw.WriteFlag(false);                            // frame_size_override_flag
+        // primary_ref_frame: NONE (error resilient), no bits; allow_high_precision_mv later
+        bw.WriteBits(0x01, 8);                          // refresh_frame_flags: slot 0
+        // error_resilient_mode && enable_order_hint: no ref_order_hint[]; frame_refs_short_signaling = 0 (no order hints)
+        for (int i = 0; i < 7; i++) bw.WriteBits(0, 3); // ref_frame_idx[LAST .. ALTREF] = slot 0
+        // error resilient: frame_size() (no override, no superres bits) and render_size()
+        bw.WriteFlag(false);                            // render_and_frame_size_different
+        bw.WriteFlag(false);                            // allow_high_precision_mv
+        bw.WriteFlag(false);                            // is_filter_switchable
+        bw.WriteBits(0, 2);                             // interpolation_filter = EIGHTTAP
+        bw.WriteFlag(false);                            // is_motion_mode_switchable
+        // error resilient: use_ref_frame_mvs = 0 (no bit); disable_cdf_update: no refresh_frame_context bit
 
-        // ---- skip_mode skipped: skip_mode_allowed = false on intra frames ----
+        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex);
 
-        // ---- warped_motion skipped: frame_might_allow_warped_motion = false on intra ----
-
-        // ---- reduced_tx_set ----
-        bw.WriteFlag(true); // reduced_tx_set_used = 1
-
-        // ---- film_grain skipped: SH.FilmGrainParamsPresent=false ----
-
-        // Per AV1 spec sec 5.3.4 + 5.3.5, the Frame OBU lays out as:
-        //   frame_header_obu (uncompressed_header)
-        //   byte_alignment()
-        //   tile_group_obu (tile_start_and_end_present_flag: one bit, 0, when the frame has more than one
-        //                   tile, absent for a single tile; then byte_alignment(); then, per tile, a
-        //                   TileSizeBytes-byte tile_size_minus_1 (not for the last tile) and the
-        //                   entropy-coded tile bytes). The tile group is written by the caller.
-        //
-        // byte_alignment() is zero-pad to byte boundary; it does NOT emit a
-        // trailing 1 bit (that's WriteTrailingBits, used by SH and standalone
-        // FrameHeader OBUs but NOT by combined Frame OBU).
-        bw.ByteAlign();
+        bw.WriteFlag(false);                            // reference_select (frame_reference_mode): single reference
+        // skip_mode: not allowed without reference_select; allow_warped_motion: no (error resilient)
+        bw.WriteFlag(true);                             // reduced_tx_set
+        for (int rf = 0; rf < 7; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
+        // film_grain_params_present = 0
+        bw.ByteAlign();                                 // byte_alignment() before the tile group (Frame OBU)
         return bw.ToArray();
     }
 

@@ -33,6 +33,28 @@ public abstract partial class CodecsTestBase
                 ("comfy_av1_mp4_10bit", ReadEmbedded(LoadVideoAv1Prefix + "comfy_av1_mp4_10bit.mp4")),
             };
             using var loader = new VideoLoaderGpu(acc);
+            // the warm-up by part (each part's instance stays alive, so the loader's own warm-up finds its kernels built)
+            static string Shaders(ref long hits, ref long misses)   // browser: precompiled / stored shaders used, shaders generated
+            {
+                long h = SpawnDev.ILGPU.ShaderArtifactCache.Hits, m = SpawnDev.ILGPU.ShaderArtifactCache.Misses;
+                string text = $"{h - hits} shader hits, {m - misses} misses";
+                hits = h; misses = m;
+                return text;
+            }
+            long hits = 0, misses = 0;
+            Shaders(ref hits, ref misses);
+            var part = System.Diagnostics.Stopwatch.StartNew();
+            using var av1Part = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
+            await av1Part.WarmUpAsync();
+            double av1Ms = part.Elapsed.TotalMilliseconds; string av1Shaders = Shaders(ref hits, ref misses); part.Restart();
+            using var vp9Part = new SpawnDev.Codecs.Video.Vp9.Decoder.Vp9DecoderGpu(acc);
+            await vp9Part.WarmUpAsync();
+            double vp9Ms = part.Elapsed.TotalMilliseconds; string vp9Shaders = Shaders(ref hits, ref misses); part.Restart();
+            using var opusPart = new SpawnDev.Codecs.Audio.Opus.OpusDecoderGpu(acc, 48000, 2);
+            await opusPart.WarmUpAsync();
+            double opusMs = part.Elapsed.TotalMilliseconds;
+            Console.WriteLine($"[report] {acc.AcceleratorType}: warm-up AV1 decoder {av1Ms:F0} ms ({av1Shaders}), " +
+                $"VP9 decoder {vp9Ms:F0} ms ({vp9Shaders}), Opus decoder {opusMs:F0} ms ({Shaders(ref hits, ref misses)})");
             var warm = System.Diagnostics.Stopwatch.StartNew();
             await loader.WarmUpAsync();
             Console.WriteLine($"[report] {acc.AcceleratorType}: WarmUpAsync {warm.Elapsed.TotalMilliseconds:F0} ms");

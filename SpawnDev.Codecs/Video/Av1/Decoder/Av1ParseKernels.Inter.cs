@@ -35,7 +35,7 @@ internal static partial class Av1ParseKernels
     private const int SegLvlRefFrame = 5, SegLvlSkip = 6, SegLvlGlobalMv = 7;
 
     /// <summary>av1_get_intra_inter_context.</summary>
-    private static int IntraInterCtx(ArrayView<int> mi, int a, int l)
+    internal static int IntraInterCtx(ArrayView<int> mi, int a, int l)
     {
         if (a >= 0 && l >= 0)
         {
@@ -103,9 +103,9 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>The three-way count comparison of the reference bit contexts.</summary>
-    private static int CountCtx(int x, int y) => x == y ? 1 : (x < y ? 0 : 2);
+    internal static int CountCtx(int x, int y) => x == y ? 1 : (x < y ? 0 : 2);
 
-    private static int AddOne(ArrayView<int> cnt, int at, ArrayView<int> mi, int m)
+    internal static int AddOne(ArrayView<int> cnt, int at, ArrayView<int> mi, int m)
     {
         if (m < 0 || !IsInter(mi, m)) return 0;
         cnt[at + mi[m + Av1Mi.RefFrame]]++;
