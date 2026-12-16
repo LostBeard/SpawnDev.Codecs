@@ -21,12 +21,16 @@ internal static partial class Av1ParseKernels
         => (miRow * st[fm + Av1FrameMeta.MiStride] + miCol) * Av1Mi.Stride;
 
     /// <summary>parse_decode_block for an intra frame.</summary>
-    private static void DecodeBlock(
+    private static void DecodeBlock<TTools>(
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
         ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr, ArrayView<int> loc,
         int ts, int aboveRow, int aw, int left, int miRow, int miCol, int bsize, int tileRow0, int tileCol0, int partition)
+        where TTools : struct, IAv1ParseTools
     {
-        bool interFrame = st[fm + Av1FrameMeta.FrameIsIntra] == 0;
+        // the kernel's tools (compile-time constants): an untaken branch is not in its shader
+        var tools = default(TTools);
+        bool rare = tools.Rare;
+        bool interFrame = tools.Inter && (!tools.Intra || st[fm + Av1FrameMeta.FrameIsIntra] == 0);
         int miRows = st[fm + Av1FrameMeta.MiRows], miCols = st[fm + Av1FrameMeta.MiCols];
         int numPlanes = st[fm + Av1FrameMeta.NumPlanes];
         int ssx = st[fm + Av1FrameMeta.SsX], ssy = st[fm + Av1FrameMeta.SsY];
@@ -43,22 +47,23 @@ internal static partial class Av1ParseKernels
         int mib = 1 << st[fm + Av1FrameMeta.MibSizeLog2];
 
         // ---- read_intra_frame_mode_info ----
-        bool segEnabled = st[fm + Av1FrameMeta.SegEnabled] != 0;
+        bool segEnabled = rare && st[fm + Av1FrameMeta.SegEnabled] != 0;
         int segment = 0;
-        bool preSkip = st[fm + Av1FrameMeta.SegIdPreSkip] != 0;
+        bool preSkip = rare && st[fm + Av1FrameMeta.SegIdPreSkip] != 0;
         int skipMode = 0, segPredicted = 0;
         // the segment id before (preskip) and after the skip flag through ONE read site (shader compilers inline every
         // call): pass 0 = the preskip read, then skip_mode / skip, pass 1 = the read after skip
         int skip = 0;
         for (int pass = 0; pass < (preSkip ? 1 : 2); pass++)   // runtime bound: ILGPU fully unrolls small constant loops
         {
-            bool read = pass == 0 ? (interFrame || (segEnabled && preSkip)) : (!preSkip && (interFrame || segEnabled));
+            // (an inter frame without segmentation reads nothing: segment 0)
+            bool read = segEnabled && (pass == 0 ? (interFrame || preSkip) : !preSkip);
             if (read)
                 segment = ReadSegmentId(ref r, d, ctx, cx, upd, st, fm, mi, miRow, miCol, xMis, yMis, up, leftAv, aboveMi, leftMi,
                     interFrame, pass == 0, skip, ref segPredicted);
             if (pass == 0)
             {
-                if (interFrame) skipMode = ReadSkipMode(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, segment, bsize);
+                if (interFrame) skipMode = ReadSkipMode<TTools>(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, segment, bsize);
                 if (skipMode != 0) skip = 1;
                 else if (segEnabled && ((st[fm + Av1FrameMeta.SegFeatureMask + segment] >> 6) & 1) != 0) skip = 1;   // SEG_LVL_SKIP
                 else
@@ -88,7 +93,7 @@ internal static partial class Av1ParseKernels
             {
                 // delta_qindex, then the loop filter deltas (delta_lf_multi: one per filter, else one from the base),
                 // through ONE read site (shader compilers inline every call)
-                bool lfPresent = st[fm + Av1FrameMeta.DeltaLfPresent] != 0;
+                bool lfPresent = rare && st[fm + Av1FrameMeta.DeltaLfPresent] != 0;
                 bool lfMulti = st[fm + Av1FrameMeta.DeltaLfMulti] != 0;
                 int res = st[fm + Av1FrameMeta.DeltaLfRes];
                 int count = 1 + (lfPresent ? (lfMulti ? (numPlanes > 1 ? 4 : 2) : 1) : 0);
@@ -117,16 +122,16 @@ internal static partial class Av1ParseKernels
         }
 
         // read_is_inter_block, and an inter block's mode info (read_inter_block_mode_info)
-        bool isInterBlock = interFrame && (skipMode != 0 || ReadIsInter(ref r, d, ctx, cx, upd, st, fm, mi, aboveMi, leftMi, segment));
+        bool isInterBlock = interFrame && (skipMode != 0 || ReadIsInter<TTools>(ref r, d, ctx, cx, upd, st, fm, mi, aboveMi, leftMi, segment));
         int rf0 = 0, rf1 = -1, interMode = 0, mv0 = 0, mv1 = 0, interp = 0, motionMode = 0, compType = 0, compIdx = 1, interIntra = 0;
         // intra frames with allow_intrabc: read_intrabc_info (a block copied from the frame itself, bilinear for chroma)
-        bool useIntrabc = !interFrame && st[fm + Av1FrameMeta.AllowIntrabc] != 0
+        bool useIntrabc = rare && !interFrame && st[fm + Av1FrameMeta.AllowIntrabc] != 0
             && Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.IntrabcCdf, upd) != 0;
         bool interTx = isInterBlock || useIntrabc;   // transform size / type and coefficients as an inter block
         if (interTx)
         {
             // one call site (shader compilers inline every call): inter mode info, or the intrabc DV
-            ReadInterBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, loc, aboveMi, leftMi, miRow, miCol, bsize, partition, segment,
+            ReadInterBlock<TTools>(ref r, d, ctx, cx, upd, tab, st, fm, mi, loc, aboveMi, leftMi, miRow, miCol, bsize, partition, segment,
                 skipMode != 0, up, leftAv, tileRow0, tileCol0, TileRowEnd(st, fm, tileRow0), TileColEnd(st, fm, tileCol0), useIntrabc,
                 out rf0, out rf1, out interMode, out mv0, out mv1, out interp, out motionMode, out compType, out compIdx, out interIntra);
         }
@@ -172,14 +177,14 @@ internal static partial class Av1ParseKernels
 
         // palette (av1_allow_palette)
         int pal = 0;
-        if (!interTx && st[fm + Av1FrameMeta.AllowScreenContentTools] != 0 && bsize >= Block8x8
+        if (rare && !interTx && st[fm + Av1FrameMeta.AllowScreenContentTools] != 0 && bsize >= Block8x8
             && T(tab, Av1Tables.BlockSizeWide, bsize) <= 64 && T(tab, Av1Tables.BlockSizeHigh, bsize) <= 64)
             pal = ReadPaletteModeInfo(ref r, d, ctx, cx, upd, tab, st, fm, mi, aboveMi, leftMi, miRow, miCol, bsize, yMode, uvMode, chromaRef,
                 loc, LCache, LCached);   // one view and offsets: WGSL rejects aliased pointer arguments
 
         // filter intra (av1_filter_intra_allowed)
         int filterIntra = 0;
-        if (!useIntrabc && st[fm + Av1FrameMeta.EnableFilterIntra] != 0 && yMode == DcPred && (pal & 0xFF) == 0
+        if (rare && !useIntrabc && st[fm + Av1FrameMeta.EnableFilterIntra] != 0 && yMode == DcPred && (pal & 0xFF) == 0
             && T(tab, Av1Tables.BlockSizeWide, bsize) <= 32 && T(tab, Av1Tables.BlockSizeHigh, bsize) <= 32)
         {
             if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.FilterIntraCdfs + bsize * 3, upd) != 0)
@@ -223,7 +228,7 @@ internal static partial class Av1ParseKernels
 
         // palette color maps (av1_visit_palette)
         // Y then UV through one call site (runtime bound: ILGPU fully unrolls small constant loops)
-        for (int pl = 0; pl < (chromaRef && (pal >> 8) != 0 ? 2 : 1); pl++)
+        if (rare) for (int pl = 0; pl < (chromaRef && (pal >> 8) != 0 ? 2 : 1); pl++)
         {
             int palN = pl == 0 ? pal & 0xFF : (chromaRef ? pal >> 8 : 0);
             if (palN != 0) ParseColorMap(ref r, d, ctx, cx, upd, tab, st, fm, miRow, miCol, bsize, pl, palN, toRight, toBottom, loc);

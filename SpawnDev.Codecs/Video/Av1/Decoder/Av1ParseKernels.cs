@@ -31,6 +31,30 @@ internal static class Av1Left
     public const int Stride = 160;
 }
 
+/// <summary>
+/// The tools a parse kernel contains, as compile-time constants. A browser's graphics driver needs time that grows faster than
+/// the shader's control flow (Chrome, RTX 4070: basic blocks^1.6; 28 s for a parser with every tool), so common frames get
+/// smaller parsers, built in parallel, and the full one is built only for a stream that needs it. "Rare" = what neither
+/// ComfyUI's nor SVT-AV1's files signal: segmentation, loop filter deltas, screen content (palette, intrabc), filter intra,
+/// masked and distance-weighted compound, dual filters.
+/// </summary>
+internal interface IAv1ParseTools
+{
+    /// <summary>Inter frames; intra frames; the rare tools.</summary>
+    bool Inter { get; }
+    /// <inheritdoc cref="Inter"/>
+    bool Intra { get; }
+    /// <inheritdoc cref="Inter"/>
+    bool Rare { get; }
+}
+
+/// <summary>Every frame and tool.</summary>
+internal readonly struct Av1AllTools : IAv1ParseTools { public bool Inter => true; public bool Intra => true; public bool Rare => true; }
+/// <summary>Intra frames without the rare tools.</summary>
+internal readonly struct Av1KeyTools : IAv1ParseTools { public bool Inter => false; public bool Intra => true; public bool Rare => false; }
+/// <summary>Inter frames without the rare tools.</summary>
+internal readonly struct Av1InterTools : IAv1ParseTools { public bool Inter => true; public bool Intra => false; public bool Rare => false; }
+
 internal static partial class Av1ParseKernels
 {
     // block sizes / partitions (libaom enums)
@@ -47,14 +71,42 @@ internal static partial class Av1ParseKernels
     private const int LWarpPts = LTxWalk + TxWalkDepth * TxWalkInts, LWarpInref = LWarpPts + 16;   // av1_findSamples: 8 x (x, y)
     public const int LocalInts = LWarpInref + 16;
 
-    /// <summary>
-    /// Parse superblock row <paramref name="sbRow"/> of every tile (thread = tile). <paramref name="st"/> holds the frame meta at 0
-    /// and the regions it names; <paramref name="ctx"/> one entropy context per tile.
-    /// </summary>
+    /// <summary>The parser with every tool: the frames <see cref="NeedsAllTools"/> names.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ParseSbRowKernel(
         Index1D tile, ArrayView<byte> data, ArrayView<int> ctx, ArrayView<int> tab, ArrayView<int> st, ArrayView<int> mi,
         ArrayView<int> coef, ArrayView<int> txr, int sbRow)
+        => ParseSbRow<Av1AllTools>(tile, data, ctx, tab, st, mi, coef, txr, sbRow);
+
+    /// <summary>The parser of intra frames without the rare tools.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void ParseKeySbRowKernel(
+        Index1D tile, ArrayView<byte> data, ArrayView<int> ctx, ArrayView<int> tab, ArrayView<int> st, ArrayView<int> mi,
+        ArrayView<int> coef, ArrayView<int> txr, int sbRow)
+        => ParseSbRow<Av1KeyTools>(tile, data, ctx, tab, st, mi, coef, txr, sbRow);
+
+    /// <summary>The parser of inter frames without the rare tools.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void ParseInterSbRowKernel(
+        Index1D tile, ArrayView<byte> data, ArrayView<int> ctx, ArrayView<int> tab, ArrayView<int> st, ArrayView<int> mi,
+        ArrayView<int> coef, ArrayView<int> txr, int sbRow)
+        => ParseSbRow<Av1InterTools>(tile, data, ctx, tab, st, mi, coef, txr, sbRow);
+
+    /// <summary>The frame uses a tool only the full parser (<see cref="Av1AllTools"/>) reads.</summary>
+    public static bool NeedsAllTools(int[] meta)
+        => meta[Av1FrameMeta.SegEnabled] != 0 || meta[Av1FrameMeta.DeltaLfPresent] != 0
+        || meta[Av1FrameMeta.AllowScreenContentTools] != 0 || meta[Av1FrameMeta.AllowIntrabc] != 0 || meta[Av1FrameMeta.EnableFilterIntra] != 0
+        || (meta[Av1FrameMeta.FrameIsIntra] == 0
+            && (meta[Av1FrameMeta.EnableMaskedCompound] != 0 || meta[Av1FrameMeta.EnableDistWtd] != 0 || meta[Av1FrameMeta.EnableDualFilter] != 0));
+
+    /// <summary>
+    /// Parse superblock row <paramref name="sbRow"/> of every tile (thread = tile). <paramref name="st"/> holds the frame meta at 0
+    /// and the regions it names; <paramref name="ctx"/> one entropy context per tile.
+    /// </summary>
+    private static void ParseSbRow<TTools>(
+        Index1D tile, ArrayView<byte> data, ArrayView<int> ctx, ArrayView<int> tab, ArrayView<int> st, ArrayView<int> mi,
+        ArrayView<int> coef, ArrayView<int> txr, int sbRow)
+        where TTools : struct, IAv1ParseTools
     {
         const int fm = 0;
         int t = tile;
@@ -120,7 +172,7 @@ internal static partial class Av1ParseKernels
                 for (int x = 0; x < mib; x += 16)
                     if (miRow + y < miRows && miCol + x < miCols)
                         mi[MiAt(st, fm, miRow + y, miCol + x) + Av1Mi.CdefStrength] = -1;
-            DecodePartition(ref r, data, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
+            DecodePartition<TTools>(ref r, data, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left,
                 miRow, miCol, sbSize, rowStart, colStart, rowEnd, colEnd);
         }
         Av1RangeDecoderGpu.Save(st, ts + Av1TileState.Decoder, ref r);
@@ -156,10 +208,11 @@ internal static partial class Av1ParseKernels
         else if (partition == PartVert4) { dc = i * quarter; }
     }
 
-    private static void DecodePartition(
+    private static void DecodePartition<TTools>(
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
         ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> coef, ArrayView<int> txr, ArrayView<int> loc,
         int ts, int aboveRow, int aw, int left, int sbRow0, int sbCol0, int sbSize, int rowStart, int colStart, int rowEnd, int colEnd)
+        where TTools : struct, IAv1ParseTools
     {
         int miRows = st[fm + Av1FrameMeta.MiRows], miCols = st[fm + Av1FrameMeta.MiCols];
         int sp = 0;
@@ -226,7 +279,7 @@ internal static partial class Av1ParseKernels
                             if (partition == PartVert4 && i > 0 && miCol + dc >= miCols) go = false;
                             if (go)
                             {
-                                DecodeBlock(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + dr, miCol + dc, bs,
+                                DecodeBlock<TTools>(ref r, d, ctx, cx, upd, tab, st, fm, mi, coef, txr, loc, ts, aboveRow, aw, left, miRow + dr, miCol + dc, bs,
                                     rowStart, colStart, partition);
                                 if (st[fm + Av1FrameMeta.Error] != 0) go = false;
                             }

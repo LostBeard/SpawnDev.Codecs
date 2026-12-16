@@ -33,7 +33,9 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     private int _slotSegStride;   // mode-info cells of a slot's map: the sequence's largest frame
     private bool _refreshContext;
     private int _contextUpdateTile, _refreshFlags;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _parse;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _parse, _parseKey, _parseInter;
+    /// <summary>Frames parsed with the full parser (the tests' probe).</summary>
+    internal int FramesWithAllTools { get; private set; }
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _itx;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _recon;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _deblock;
@@ -81,8 +83,10 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     public async Task EnsureKernelsAsync()
     {
         await KernelLoadBatch.TogetherAsync(_acc,
-            async () => _parse ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseSbRowKernel),
+            async () => _parseKey ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseKeySbRowKernel),
+            async () => _parseInter ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseInterSbRowKernel),
             async () => _itx ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, int, int>(Av1ReconKernels.InverseTransformKernel),
             async () => _recon ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
@@ -387,10 +391,17 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
 
         _tiles = tiles; _maxSbRows = maxSbRows; _txRecords = checked((int)txAt);
         Ensure(_acc, ref _reconScratch, (long)tiles * Av1ReconKernels.ReconScratchInts);
+        // the parser for the frame's tools; the one with every tool is built when a stream first needs it
+        bool allTools = Av1ParseKernels.NeedsAllTools(m);
+        if (allTools)
+            _parse ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseSbRowKernel));
+        var parse = allTools ? _parse! : fh.FrameIsIntra ? _parseKey! : _parseInter!;
+        if (allTools) FramesWithAllTools++;
         var pacer = new LaunchPacer(_acc);
         for (int row = 0; row < maxSbRows; row++)
         {
-            _parse!(tiles, dataB.View, ctxB.View, _tab!.View, stB.View, miB.View, _coef!.View, _txr!.View, row);
+            parse(tiles, dataB.View, ctxB.View, _tab!.View, stB.View, miB.View, _coef!.View, _txr!.View, row);
             await pacer.LaunchedAsync();
         }
         await _acc.SynchronizeAsync();

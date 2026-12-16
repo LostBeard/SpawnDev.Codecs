@@ -2,11 +2,17 @@
 
 ## 1.1.19 (unreleased)
 
+- **The AV1 decoder's parser is three kernels instead of one, and a browser builds the two common ones in parallel.** The
+  graphics driver's build time grows faster than a shader's control flow, so key frames and inter frames that use no rare tool
+  (segmentation, loop filter deltas, palette / intrabc, filter intra, masked or distance-weighted compound, dual filters: none
+  in ComfyUI's and SVT-AV1's files here) get smaller parsers; the one with every tool is built when a stream first needs it.
+  Chrome, RTX 4070: 7.6 s and 17.7 s, the full parser was about 31 s. Cold page, RTX 4070: the AV1 decoder 25 s (51 s before
+  this change), and a video load started together with the warm-up 34 s in all (1.1.18: the warm-up alone 110 s).
 - **FIX: `VideoLoaderGpu` built a decoder's kernels twice when a load started during `WarmUpAsync`** (SpawnGen, Chrome on an
   RTX 2060: 84 s of Opus kernels again). Loads and warm-ups now share the running build.
 - **The FLAC encoder and decoder start their kernel loads together** (29 loads that were awaited in turn), like the video
   decoders below.
-- **The AV1 decoder's, the Opus decoder's and the YUV -> RGB converter's WebGPU shaders ship precompiled** (40 kernels, like the
+- **The AV1 decoder's, the Opus decoder's and the YUV -> RGB converter's WebGPU shaders ship precompiled** (42 kernels, like the
   WebP encoders' since 1.1.15), so a browser's first visit does not generate them. The package grows by about 2.5 MB.
 - Requires SpawnDev.ILGPU 5.4.78.
 - **Decoder warm-up in the browser: pipelines build in parallel.** Each awaited kernel load ends when the browser has built its
@@ -16,7 +22,8 @@
 - **AV1 decoder: the tile parser's shader builds faster in the browser.** Every symbol read is inlined at each of its 51 call
   sites by the shader compiler, with three loops each; the byte refill is now straight code, the CDF search and update are one
   pass, and two-valued reads have no loop (366 -> 210 loops). Its pipeline alone, Chrome, RTX 4070, two runs: 42.6 / 41.6 s ->
-  34.7 / 30.5 s. Decoded output unchanged.
+  34.7 / 30.5 s. An inter block's motion vectors, compound type and filters now go through one read site each (another 10%).
+  Decoded output unchanged.
 
 ## 1.1.18 (2026-12-16)
 
