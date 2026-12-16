@@ -10,6 +10,13 @@ namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 
 internal static class FfmpegOracle
 {
+    /// <summary>ffmpeg can be started here (for a test that checks more than ffmpeg).</summary>
+    public static bool IsAvailable()
+    {
+        try { RequireAvailable(); return true; }
+        catch (UnsupportedTestException) { return false; }
+    }
+
     /// <summary>Skip (Unsupported) up front when ffmpeg cannot run here.</summary>
     public static void RequireAvailable()
     {

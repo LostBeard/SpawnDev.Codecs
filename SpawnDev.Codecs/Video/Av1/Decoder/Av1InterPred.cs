@@ -71,7 +71,7 @@ internal static class Av1InterPred
     /// the final sample (single) or the CONV_BUF value (compound). pix* = the block's top-left in the plane, bw / bh its
     /// size, mv in 1/8 luma pel, edges = mb_to_*_edge (1/8 pel).
     /// </summary>
-    private static int PredictTranslation(ArrayView<int> pool, ArrayView<int> st, ArrayView<int> tab, int rf, int plane,
+    internal static int PredictTranslation(ArrayView<int> pool, ArrayView<int> st, ArrayView<int> tab, int rf, int plane,
         int ssx, int ssy, int mv, int filters, int bw, int bh, int pixCol, int pixRow, int dx, int dy,
         int toLeft, int toRight, int toTop, int toBottom, bool compound, int bd)
     {

@@ -1,15 +1,19 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions (libaom: BSD-2-Clause +
 // AV1 Patent License 1.0).
 //
-// AV1 inter frame encoding, milestone M3 (Plans/PLAN-Encoders-Full-Coverage.md, step 1): every block is inter on LAST_FRAME:
-// GLOBALMV (identity global motion: a zero vector) where its motion vector is zero, else NEWMV, with a DCT_DCT residual of its
-// largest transforms, or skipped where nothing is left to code.
+// AV1 inter frame encoding, milestone M4 in progress (Plans/PLAN-Encoders-Full-Coverage.md, step 1): every block is inter on
+// LAST_FRAME with a quarter-pixel motion vector: NEARESTMV / NEARMV where a neighbour's vector from the decoder's MV stack is
+// its own, GLOBALMV (identity global motion) for a zero vector, else NEWMV; with a DCT_DCT residual of its largest transforms,
+// or skipped where nothing is left to code.
 //
 // Passes:
 //   0. Motion vectors, one per 16x16 position: the VP9 encoder's full-pel pyramid search (Vp9MotionSearchKernels; the units
-//      and the packing are the same).
+//      and the packing are the same), then refined at half and quarter pixels on the decoder's own prediction, and merged with
+//      the neighbours' vectors (RefineKernel).
 //   1. Mode info (one thread per 4x4 cell): the frame's mode-info grid, in the DECODER's layout (Av1Mi). The frame's
 //      prediction is then the decoder's own kernel on it (Av1InterPred.InterPredKernel), so both reconstruct the same.
+//      The block's mode comes from the MV stack, which depends on the neighbours' vectors but not on their modes, so every block
+//      decides at once (ModeKernel, then ApplyModesKernel writes the grid).
 //   2. Residual (one thread per 16x16 position; no block depends on another's reconstruction): source - prediction through the
 //      key frame encoder's transform, quantizer and reconstruction (Av1FrameSequentialEncodeKernel.CodeResidual).
 //   3. Skip (one thread per cell): the skip flag of every block without a coefficient.
@@ -36,7 +40,7 @@ internal static class Av1InterEncodeKernels
     public const int LocInts = Av1MvRef.Ints + 8;
 
     private const int LastFrame = 1, NoneFrame = -1;
-    private const int GlobalMvMode = 15, NewMvMode = 16;
+    private const int NearestMvMode = 13, NearMvMode = 14, GlobalMvMode = 15, NewMvMode = 16;
     private const int Block8x8 = 3, Block16x16 = 6;
     private const int PartitionNone = 0;
 
@@ -109,6 +113,83 @@ internal static class Av1InterEncodeKernels
         }
         int y = k / w;
         dst[i] = (byte)samples[at + y * stride + (k - y * w)];
+    }
+
+    /// <summary>
+    /// Refinement passes of <see cref="RefineKernel"/>: the 8 half-pel neighbours, the 8 quarter-pel neighbours, then
+    /// <see cref="RefineMerge"/> and the passes after it: zero and the vectors of the 4 positions at a distance of 4, 2, 1 and 1
+    /// positions. The search can settle on a false match in a repeating texture; a right vector nearby spreads over it this way.
+    /// </summary>
+    public const int RefineHalf = 0, RefineQuarter = 1, RefineMerge = 2, RefinePasses = 6;
+
+    /// <summary>
+    /// One thread per 16x16 position: of its vector in <paramref name="mvsIn"/> and this pass's candidates, the one with the least
+    /// cost: the luma difference between the source and the decoder's own prediction (Av1InterPred.PredictTranslation: EIGHTTAP,
+    /// its edge handling), plus <paramref name="newMvCost"/> for a vector that has to be coded. Every position reads the same snapshot.
+    /// </summary>
+    public static void RefineKernel(
+        Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<byte> src,
+        ArrayView<int> mvsIn, ArrayView<int> mvsOut, Av1FrameSeqEncodeParams p, int pass, int newMvCost)
+    {
+        int cols = Cols16(p), rows = (p.FrameMiRows + 3) >> 2;
+        int r16 = i / cols, c16 = i - r16 * cols;
+        int x = c16 * 16, y = r16 * 16;
+        int w = p.Width - x < 16 ? p.Width - x : 16, h = p.Height - y < 16 ? p.Height - y : 16;
+        int toLeft = -(c16 * 4 * 32), toRight = (p.FrameMiCols - 4 - c16 * 4) * 32;
+        int toTop = -(r16 * 4 * 32), toBottom = (p.FrameMiRows - 4 - r16 * 4) * 32;
+        int centre = mvsIn[i];
+        bool centreFree = centre == 0;   // costs no vector in the stream: zero, or (merge pass) a neighbour's
+        bool merge = pass >= RefineMerge;
+        int distance = pass == RefineMerge ? 4 : pass == RefineMerge + 1 ? 2 : 1;
+        if (merge)
+            for (int k = 0; k < 4; k++)
+            {
+                int nr = r16 + (k == 1 ? -1 : k == 3 ? 1 : 0), nc = c16 + (k == 0 ? -1 : k == 2 ? 1 : 0);
+                if (nr >= 0 & nc >= 0 & nr < rows & nc < cols)
+                    if (mvsIn[nr * cols + nc] == centre) centreFree = true;
+            }
+        int step = pass == RefineHalf ? 4 : 2;
+        int best = int.MaxValue, bestMv = centre;
+        int candidates = merge ? 6 : 9;   // a runtime bound: one prediction call site
+        for (int k = 0; k < candidates; k++)
+        {
+            int mv = centre;
+            bool valid = true, free = centreFree;
+            if (k > 0)
+            {
+                if (merge)
+                {
+                    free = distance == 1;   // a direct neighbour's vector is not coded again
+                    mv = 0;
+                    if (k > 1)
+                    {
+                        int nr = r16 + (k == 3 ? -distance : k == 5 ? distance : 0), nc = c16 + (k == 2 ? -distance : k == 4 ? distance : 0);
+                        valid = nr >= 0 & nc >= 0 & nr < rows & nc < cols;
+                        if (valid) mv = mvsIn[nr * cols + nc];
+                    }
+                    if (mv == centre) valid = false;   // scored as the centre
+                }
+                else
+                {
+                    int j = k - 1 + (k > 4 ? 1 : 0);   // the 3x3 neighbourhood without its centre
+                    mv = Av1Mv.Make(Av1Mv.Row(centre) + (j / 3 - 1) * step, Av1Mv.Col(centre) + (j % 3 - 1) * step);
+                    free = false;
+                }
+            }
+            if (valid)
+            {
+                int cost = free || mv == 0 ? 0 : newMvCost;
+                for (int dy = 0; dy < h && cost < best; dy++)
+                    for (int dx = 0; dx < w; dx++)
+                    {
+                        int d = src[p.YPlaneOff + (y + dy) * p.Width + x + dx] - Av1InterPred.PredictTranslation(reference, meta, tables, LastFrame, 0, 0, 0,
+                            mv, 0, 16, 16, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, 8);
+                        cost += d < 0 ? -d : d;
+                    }
+                if (cost < best) { best = cost; bestMv = mv; }
+            }
+        }
+        mvsOut[i] = bestMv;
     }
 
     /// <summary>Mode info pass: thread = one mode-info cell (row * FrameMiCols + col); <paramref name="mvs"/> has a vector per 16x16 position.</summary>
@@ -312,16 +393,14 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// inter_frame_mode_info of a GLOBALMV or NEWMV block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv,
-    /// then zero_mv (GLOBALMV) or drl_mode and the vector (NEWMV). Nothing else is coded: no segmentation, CDEF or delta q; TX_MODE_LARGEST; the frame's filter, SIMPLE motion.
+    /// inter_frame_mode_info of a block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv, then drl_mode and the vector
+    /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode. Nothing else is coded: no segmentation, CDEF or delta q; TX_MODE_LARGEST; the frame's filter, SIMPLE motion.
     /// </summary>
     private static void SymbolizeInterBlock(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> loc,
         int miRow, int miCol, int bsize, int size4, Av1FrameSeqEncodeParams p)
     {
-        var st = constants.SubView(MetaAt, Av1FrameMeta.Size);
-        var tab = constants.SubView(TabAt, constants.IntLength - TabAt);
         bool up = miRow > p.TileMiRowStart, left = miCol > p.TileMiColStart;
         int a = up ? ((miRow - 1) * p.FrameMiCols + miCol) * Av1Mi.Stride : -1;
         int l = left ? (miRow * p.FrameMiCols + miCol - 1) * Av1Mi.Stride : -1;
@@ -343,18 +422,11 @@ internal static class Av1InterEncodeKernels
         SingleRef(sym, slotBase, ref n, constants, Av1ParseKernels.CountCtx(loc[cnt + 1], loc[cnt + 2]), 3);
 
         // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
-        var blk = new Av1MvRef.Block
-        {
-            MiRow = miRow, MiCol = miCol, W4 = size4, H4 = size4, Bsize = bsize, Partition = PartitionNone,
-            TileRowStart = p.TileMiRowStart, TileRowEnd = p.TileMiRowEnd,
-            TileColStart = p.TileMiColStart, TileColEnd = p.TileMiColEnd,
-            Up = up, Left = left,
-        };
-        int count = Av1MvRef.Find(st, mi, tab, ref blk, Av1MvRef.RefFrameType(LastFrame, NoneFrame), loc, 0, out int modeCtx);
+        int count = FindStack(constants, mi, loc, miRow, miCol, bsize, size4, p, out int modeCtx);
         int ctx = Av1MvRef.ModeContextAnalyzer(modeCtx, NoneFrame);
-        bool newMv = mi[own + Av1Mi.YMode] == NewMvMode;
-        Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, newMv ? 0 : 1);
-        if (newMv)
+        int mode = mi[own + Av1Mi.YMode];
+        Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, mode == NewMvMode ? 0 : 1);
+        if (mode == NewMvMode)
         {
             // the reference vector: the stack's first entry (drl_mode 0 when there is a choice), else mv_ref_list[0]
             if (count > 1) Bool(sym, slotBase, ref n, constants, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, 0) * 3, 0);
@@ -362,7 +434,61 @@ internal static class Av1InterEncodeKernels
             int mv = mi[own + Av1Mi.Mv0];
             SymbolizeMv(sym, slotBase, ref n, constants, Av1Mv.Row(mv) - Av1Mv.Row(refMv), Av1Mv.Col(mv) - Av1Mv.Col(refMv));
         }
-        else Bool(sym, slotBase, ref n, constants, Av1ContextLayout.ZeromvCdf + ((ctx >> 3) & 1) * 3, 0);
+        else
+        {
+            Bool(sym, slotBase, ref n, constants, Av1ContextLayout.ZeromvCdf + ((ctx >> 3) & 1) * 3, mode == GlobalMvMode ? 0 : 1);
+            if (mode != GlobalMvMode)
+            {
+                Bool(sym, slotBase, ref n, constants, Av1ContextLayout.RefmvCdf + ((ctx >> 4) & 15) * 3, mode == NearestMvMode ? 0 : 1);
+                // NEARMV: drl_mode 0 (the list's second vector) when the stack has a third
+                if (mode == NearMvMode && count > 2)
+                    Bool(sym, slotBase, ref n, constants, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, 1) * 3, 0);
+            }
+        }
+    }
+
+    /// <summary>The decoder's MV stack search (Av1MvRef.Find) for a block of the encoder's grid: the stack and the two-entry list in <paramref name="loc"/>.</summary>
+    private static int FindStack(ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> loc, int miRow, int miCol, int bsize, int size4,
+        Av1FrameSeqEncodeParams tile, out int modeContext)
+    {
+        var blk = new Av1MvRef.Block
+        {
+            MiRow = miRow, MiCol = miCol, W4 = size4, H4 = size4, Bsize = bsize, Partition = PartitionNone,
+            TileRowStart = tile.TileMiRowStart, TileRowEnd = tile.TileMiRowEnd,
+            TileColStart = tile.TileMiColStart, TileColEnd = tile.TileMiColEnd,
+            Up = miRow > tile.TileMiRowStart, Left = miCol > tile.TileMiColStart,
+        };
+        return Av1MvRef.Find(constants.SubView(MetaAt, Av1FrameMeta.Size), mi, constants.SubView(TabAt, constants.IntLength - TabAt), ref blk,
+            Av1MvRef.RefFrameType(LastFrame, NoneFrame), loc, 0, out modeContext);
+    }
+
+    /// <summary>
+    /// Mode pass: thread = one 8x8 unit (raster, half the mode-info grid each way). The unit that starts a block writes the block's
+    /// mode to <paramref name="modes"/>: the cheapest that gives its vector. The grid's modes are still ModeInfoKernel's; the stack's
+    /// vectors do not depend on them.
+    /// </summary>
+    public static void ModeKernel(Index1D i, ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> modes, ArrayView<int> scratch,
+        Av1FrameSeqEncodeParams p, int start)
+    {
+        int unit = start + i, cols = p.FrameMiCols >> 1;
+        if (unit >= cols * (p.FrameMiRows >> 1)) return;
+        int miRow = unit / cols * 2, miCol = (unit - unit / cols * cols) * 2;
+        int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+        if (mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;   // inside a 16x16 block
+        SlotOf(p, miRow, miCol, 0, out var tile, out _);
+        var loc = scratch.SubView((long)(int)i * LocInts, LocInts);
+        bool whole = mi[own + Av1Mi.BSize] - 1 == Block16x16;
+        FindStack(constants, mi, loc, miRow, miCol, whole ? Block16x16 : Block8x8, whole ? 4 : 2, tile, out _);
+        int mv = mi[own + Av1Mi.Mv0];
+        int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], false, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], false, false);
+        modes[unit] = mv == nearest ? NearestMvMode : mv == 0 ? GlobalMvMode : mv == near ? NearMvMode : NewMvMode;
+    }
+
+    /// <summary>One thread per mode-info cell: its block's mode from <see cref="ModeKernel"/>.</summary>
+    public static void ApplyModesKernel(Index1D i, ArrayView<int> mi, ArrayView<int> modes, Av1FrameSeqEncodeParams p)
+    {
+        int m = i * Av1Mi.Stride, origin = mi[m + Av1Mi.Origin];
+        mi[m + Av1Mi.YMode] = modes[(origin >> 17) * (p.FrameMiCols >> 1) + ((origin & 0xFFFF) >> 1)];
     }
 
     /// <summary>

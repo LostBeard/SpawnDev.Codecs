@@ -60,5 +60,10 @@ reference_select = 0, every global motion type IDENTITY.
       position codes its residual in parallel, then the skip flags, then the symbols. The panning picture, 12 sizes /
       quantizers: every frame is as near to its source as the key frame (832x480 q200: luma MAE 8.95, key frame 9.04) at
       21 - 23 KB a frame (key frame 37.6 KB); our decoder on 6 backends and ffmpeg 8.1 give the encoder's reconstruction.
-- [ ] M4 sub-pel MVs (EIGHTTAP), NEARESTMV / NEARMV, intra blocks in inter frames, a key frame interval; the
-      VideoFileEncoderGpu AV1 path writes inter frames.
+- [x] M4a sub-pel MVs (EIGHTTAP, quarter pixels) and NEARESTMV / NEARMV.
+      DONE 2026-12-16: half, then quarter pixels, scored on the decoder's own prediction, then four merge passes with the
+      vectors of the positions 4, 2, 1 and 1 away (a search that settled on a false match in a repeating texture takes a right
+      neighbour's vector). Each block's mode comes from the decoder's MV stack in one parallel pass: the stack's vectors do not
+      depend on modes. A smooth picture panning by (2.25, -1.5) pixels, 352x288 at q60: 395 of 396 blocks exact, 3 frames
+      8.8 KB, 20.4 KB with whole pixels, at a lower error; 6 backends and ffmpeg 8.1 agree.
+- [ ] M4b intra blocks in inter frames, a key frame interval; the VideoFileEncoderGpu AV1 path writes inter frames.

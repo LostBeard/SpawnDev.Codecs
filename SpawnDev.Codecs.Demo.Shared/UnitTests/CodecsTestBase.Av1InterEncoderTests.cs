@@ -9,6 +9,9 @@
 // moves by half pixels, through the interpolation filter) is coded as a key frame and motion frames. Both decoders must give
 // the encoder's own reconstruction of every frame, the search must find the pan, and the pictures must be as near to their
 // sources as the key frame is to its own.
+//
+// Milestone M4, sub-pixel motion and neighbours' vectors: a smooth picture that pans by (2.25, -1.5) pixels a frame. The search
+// must find that quarter-pixel vector, and its frames must be smaller than with whole-pixel motion at the same quality.
 
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
@@ -120,7 +123,7 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>The panning picture as a key frame and <see cref="Av1PanFrames"/> motion frames: temporal units, the encoder's
-    /// reconstructions, and how many of the 16x16 positions got the pan's vector in each motion frame.</summary>
+    /// reconstructions, and how many of the 16x16 positions got the pan's vector (within a quarter pixel) in each motion frame.</summary>
     private static async Task<(List<byte[]> Units, List<byte[]> Recons, List<(int Pan, int All)> Motion)> EncodeAv1PanAsync(
         Av1KeyframeEncoderGpu key, Av1InterFrameEncoderGpu inter, int w, int h, int q, int seed)
     {
@@ -130,16 +133,22 @@ public abstract partial class CodecsTestBase
         var recons = new List<byte[]> { await key.ReadReconAsync() };
         var motion = new List<(int, int)>();
         inter.SetReference(key.ReconView, w, h, q, tiles);
-        int pan = Av1Mv.Make(Av1PanY * 8, Av1PanX * 8);
         for (int f = 1; f <= Av1PanFrames; f++)
         {
             units.Add(await inter.EncodeFrameAsync(Av1PanLuma(w, h, seed, f), u, v, w, h, q, tiles));
             recons.Add(await inter.ReadReconAsync());
             int[] mvs = await inter.ReadMotionAsync();
-            motion.Add((mvs.Count(m => m == pan), mvs.Length));
+            // within a quarter pixel: the reference is the coarsely quantized last frame, and a slightly shifted (smoothed) copy of
+            // it can be the better match
+            motion.Add((mvs.Count(m => Math.Abs(Av1Mv.Col(m) - Av1PanX * 8) <= 2 && Math.Abs(Av1Mv.Row(m) - Av1PanY * 8) <= 2), mvs.Length));
+            if (w >= 800) Console.WriteLine($"[report] pan (5, -3), {w}x{h} q{q}, frame {f}: {TopVectors(mvs)}");
         }
         return (units, recons, motion);
     }
+
+    /// <summary>The most frequent motion vectors, in pixels (x, y), with their counts.</summary>
+    private static string TopVectors(int[] mvs) => string.Join(", ", mvs.GroupBy(m => m).OrderByDescending(g => g.Count()).Take(6)
+        .Select(g => $"({Av1Mv.Col(g.Key) / 8.0}, {Av1Mv.Row(g.Key) / 8.0}) x {g.Count()}"));
 
     /// <summary>Mean absolute luma difference of two pictures.</summary>
     private static double LumaMae(byte[] a, byte[] b, int w, int h)
@@ -228,6 +237,78 @@ public abstract partial class CodecsTestBase
             }
             Console.WriteLine($"{acc.AcceleratorType}: ffmpeg decoded {pictures} pictures");
             True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(30)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>A plane of a smooth picture (no period shorter than 14 pixels) at a real-valued position: frame f shows it moved by (2.25, -1.5) pixels.</summary>
+    private static byte[] Av1SmoothPan(int w, int h, double scale, int f)
+    {
+        var y = new byte[w * h];
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++)
+            {
+                double px = c * scale + f * 2.25, py = r * scale - f * 1.5;
+                double v = 128 + 38 * Math.Sin(px * 0.31 + 0.7 * Math.Sin(py * 0.05)) + 30 * Math.Cos(py * 0.27 + 0.9 * Math.Sin(px * 0.043)) + 22 * Math.Sin(px * 0.13 + py * 0.17);
+                y[r * w + c] = (byte)Math.Clamp((int)Math.Round(v), 0, 255);
+            }
+        return y;
+    }
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_SubPixelPan_FindsTheVectorAndCodesLess()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var key = new Av1KeyframeEncoderGpu(acc);
+            using var inter = new Av1InterFrameEncoderGpu(acc);
+            const int w = 352, h = 288, q = 60, frames = 3;
+            int cw = (w + 1) / 2, ch = (h + 1) / 2, vector = Av1Mv.Make(-12, 18);   // 1/8 pixel: -1.5, 2.25
+            var tiles = key.GetTileLayout(w, h);
+            var sizes = new long[2];
+            var errors = new double[2];
+            var failures = new List<string>();
+            for (int mode = 0; mode < 2; mode++)
+            {
+                inter.SubPixelMotion = mode == 1;
+                byte[] chromaU(int f) => Av1SmoothPan(cw, ch, 2, f);
+                byte[] chromaV(int f) => Av1SmoothPan(cw, ch, 2, f + 40);
+                var units = new List<byte[]> { await key.EncodeKeyFrameAsync(Av1SmoothPan(w, h, 1, 0), chromaU(0), chromaV(0), w, h, q) };
+                var recons = new List<byte[]> { await key.ReadReconAsync() };
+                inter.SetReference(key.ReconView, w, h, q, tiles);
+                for (int f = 1; f <= frames; f++)
+                {
+                    byte[] y = Av1SmoothPan(w, h, 1, f);
+                    units.Add(await inter.EncodeFrameAsync(y, chromaU(f), chromaV(f), w, h, q, tiles));
+                    recons.Add(await inter.ReadReconAsync());
+                    sizes[mode] += units[^1].Length;
+                    errors[mode] += LumaMae(recons[^1], y, w, h) / frames;
+                    if (mode == 0) continue;
+                    int[] mvs = await inter.ReadMotionAsync();
+                    int found = mvs.Count(m => m == vector);
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: smooth pan (2.25, -1.5), frame {f}: {TopVectors(mvs)}");
+                    if (found < mvs.Length * 7 / 10) failures.Add($"frame {f}: {found} of {mvs.Length} blocks have the pan's vector");
+                }
+                using var dec = new Av1DecoderGpu(acc);
+                for (int i = 0; i < units.Count; i++)
+                {
+                    var f = await dec.DecodePacketAsync(units[i]);
+                    if (f == null || !f.Planes.AsSpan().SequenceEqual(recons[i])) failures.Add($"sub-pixel {mode == 1}, frame {i}: decodes to another picture than the encoder's reconstruction");
+                }
+                if (FfmpegOracle.IsAvailable())
+                {
+                    var decoded = FfmpegOracle.DecodeVideoI420(units.SelectMany(x => x).ToArray(), ".obu", w, h);
+                    if (decoded.Count != units.Count) failures.Add($"ffmpeg decoded {decoded.Count} of {units.Count} frames");
+                    for (int i = 0; i < decoded.Count; i++)
+                        if (!decoded[i].AsSpan().SequenceEqual(recons[i])) failures.Add($"sub-pixel {mode == 1}, frame {i}: ffmpeg differs from the encoder's reconstruction");
+                }
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {frames} frames of {w}x{h} q{q}: whole pixels {sizes[0]} B (luma MAE {errors[0]:F2}), quarter pixels {sizes[1]} B ({errors[1]:F2}), ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+            if (sizes[1] * 10 > sizes[0] * 8) failures.Add($"quarter-pixel motion codes {sizes[1]} bytes, whole-pixel {sizes[0]}");
+            if (errors[1] > errors[0] + 0.1) failures.Add($"quarter-pixel motion has a luma error of {errors[1]:F2}, whole-pixel {errors[0]:F2}");
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
