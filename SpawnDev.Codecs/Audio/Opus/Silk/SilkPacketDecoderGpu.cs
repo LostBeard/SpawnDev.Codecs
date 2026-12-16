@@ -194,6 +194,8 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         {
             var k = new Kernels();
             await KernelLoadBatch.TogetherAsync(a,
+                // the longest build first: the browser starts queued pipelines in order
+                async () => k.Output = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkFrameGeometry, SilkOutputParams>(OutputKernel),
                 async () => k.Header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry, SilkLbrrTableOffsets>(HeaderKernel),
                 async () => k.Stereo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkFrameGeometry, SilkStereoTableOffsets>(StereoKernel),
                 async () => k.Indices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkFrameGeometry>(IndicesKernel),
@@ -203,7 +205,6 @@ public sealed class SilkPacketDecoderGpu : IDisposable
                 async () => k.FinalizeFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(FinalizeKernel),
                 async () => k.Conceal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(ConcealKernel),
                 async () => k.LostPrep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkResetTargets, ArrayView<int>, SilkFrameGeometry>(LostPrepKernel),
-                async () => k.Output = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkFrameGeometry, SilkOutputParams>(OutputKernel),
                 async () => k.Transition = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkFrameGeometry, SilkOutputParams>(TransitionKernel));
             return k;
         }

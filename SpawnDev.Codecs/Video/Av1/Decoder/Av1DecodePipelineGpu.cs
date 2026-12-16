@@ -93,10 +93,11 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     public async Task EnsureKernelsAsync()
     {
         await KernelLoadBatch.TogetherAsync(_acc,
-            async () => _parseKey ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseKeySbRowKernel),
+            // the longest builds first: the browser starts queued pipelines in order
             async () => _parseInter ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseInterSbRowKernel),
+            async () => _parseKey ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseKeySbRowKernel),
             async () => _itx ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, int, int>(Av1ReconKernels.InverseTransformKernel),
             async () => _recon ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,

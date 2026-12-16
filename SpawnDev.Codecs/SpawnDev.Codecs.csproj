@@ -4,7 +4,7 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.19-local.3</Version>
+		<Version>1.1.19-local.4</Version>
 		<PackageReleaseNotes>1.1.18: VideoLoaderGpu loads AV1 and VP9 from WebM, MP4 and IVF as ComfyUI's LoadVideo does (bit-exact frames, 8 and 10-bit), and keeps its kernels built between loads. Requires SpawnDev.ILGPU 5.4.74. Full list: CHANGELOG.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<!-- WebGPU shaders of the [PrecompiledKernel] kernels generated at build time and embedded in this DLL (SpawnDev.ILGPU

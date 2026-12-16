@@ -80,6 +80,17 @@ public sealed class VideoLoaderGpu : IDisposable
     private Task HoldVp9Async() => Hold(ref _holdVp9, () => new Vp9DecoderGpu(_acc), d => d.WarmUpAsync());
     private Task HoldOpusAsync() => Hold(ref _holdOpus, () => new OpusDecoderGpu(_acc, 48000, 2), d => d.WarmUpAsync());
 
+    /// <summary>
+    /// Starts everything an AV1 load needs (not awaited: the decode awaits each part): the video's kernels BEFORE the sound's. The
+    /// browser works through queued pipelines in order, so the AV1 parsers, the longest builds, must not wait behind the Opus
+    /// kernels (SpawnGen, RTX 2060: first frames of a WebM with Opus 112 s with the Opus kernels queued first, 97 s after AV1's).
+    /// </summary>
+    private void StartAv1Load(bool opus)
+    {
+        _ = HoldAv1Async();
+        if (opus) _ = HoldOpusAsync();
+    }
+
     /// <summary>The held decoder's build: the running or finished one, or a new one when there is none or the last one failed.</summary>
     private Task Hold<T>(ref Task<T>? held, Func<T> create, Func<T, Task> warmUp) where T : class, IDisposable
     {
@@ -164,8 +175,7 @@ public sealed class VideoLoaderGpu : IDisposable
                 }
                 t.Used = true;
                 if (video.CodecId != "V_AV1") throw new NotSupportedException($"Video codec {video.CodecId}: VP9 and AV1 load.");
-                // everything THIS load needs builds together: the Opus kernels beside the video's, not after the last frame
-                if (tracks.FirstOrDefault(tr => tr.IsAudio)?.CodecId == "A_OPUS") _ = HoldOpusAsync();
+                StartAv1Load(opus: tracks.FirstOrDefault(tr => tr.IsAudio)?.CodecId == "A_OPUS");
                 var frames = mkv.Frames.ToList();
                 double fps = video.DefaultDurationNs is > 0 and var dd
                     ? WebMVideoLoaderGpu.RateFromDuration(dd)
@@ -193,7 +203,7 @@ public sealed class VideoLoaderGpu : IDisposable
                 var tracks = Mp4Demuxer.Read(file);
                 var video = tracks.FirstOrDefault(t => t.Handler == "vide") ?? throw new InvalidDataException("No video track.");
                 if (video.SampleEntry != "av01") throw new NotSupportedException($"MP4 video '{video.SampleEntry}': AV1 loads from MP4.");
-                if (tracks.FirstOrDefault(tr => tr.Handler == "soun")?.SampleEntry == "Opus") _ = HoldOpusAsync();   // beside the video's kernels
+                StartAv1Load(opus: tracks.FirstOrDefault(tr => tr.Handler == "soun")?.SampleEntry == "Opus");
                 // the average frame rate: frames over the track's duration
                 long total = video.Samples.Sum(s => s.Duration);
                 double fps = total > 0 ? video.Samples.Count * (double)video.Timescale / total : 0;
