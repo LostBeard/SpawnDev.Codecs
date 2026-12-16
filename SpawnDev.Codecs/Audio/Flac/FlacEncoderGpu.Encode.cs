@@ -106,24 +106,23 @@ public sealed partial class FlacEncoderGpu
         {
             // The window, autocorrelation and LPC analysis compute in double and must round as IEEE-754 binary64 to pick
             // the same coefficients (so the same file) on every backend. WebGPU / WebGL emulate f64: these three compile
-            // with ILGPU's bit-exact Ieee emulation (a scope for these loads only; native-f64 backends ignore it).
-            using (F64EmulationScope.Use(F64EmulationMode.Ieee))
-            {
-                Window = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>>(K.WindowKernel);
-                Autocorr = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<double>, int>(K.AutocorrKernel);
-                Lpc = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<double>, ArrayView<double>, ArrayView<int>>(K.LpcKernel);
-            }
-            Prep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(K.PrepKernel);
-            PartSum = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(K.PartSumKernel);
-            PredCost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, ArrayView<int>, int>(K.PredCostKernel);
-            Subframe = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, int>(K.SubframeKernel);
-            FrameSize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, int>(K.FrameSizeKernel);
-            Offsets = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<long>, int>(K.OffsetsKernel);
-            WriteFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int>(K.WriteFrameKernel);
-            Patch = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<uint>, ArrayView<byte>, int>(K.PatchStreamInfoKernel);
-            Copy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, long>(K.CopyBytesKernel);
-            Md5Blocks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long, long, int>(W.Md5BlocksKernel);
-            Md5Final = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long>(W.Md5FinalKernel);
+            // with ILGPU's bit-exact Ieee emulation. The loads run together, so each of the three opens the scope inside its
+            // own load (the scope follows the async flow; the others never see it; native-f64 backends ignore it).
+            await KernelLoadBatch.TogetherAsync(a,
+                async () => { using (F64EmulationScope.Use(F64EmulationMode.Ieee)) Window = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>>(K.WindowKernel); },
+                async () => { using (F64EmulationScope.Use(F64EmulationMode.Ieee)) Autocorr = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<double>, int>(K.AutocorrKernel); },
+                async () => { using (F64EmulationScope.Use(F64EmulationMode.Ieee)) Lpc = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<double>, ArrayView<double>, ArrayView<int>>(K.LpcKernel); },
+                async () => Prep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(K.PrepKernel),
+                async () => PartSum = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(K.PartSumKernel),
+                async () => PredCost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, ArrayView<int>, int>(K.PredCostKernel),
+                async () => Subframe = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, int>(K.SubframeKernel),
+                async () => FrameSize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, int>(K.FrameSizeKernel),
+                async () => Offsets = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<long>, int>(K.OffsetsKernel),
+                async () => WriteFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int>(K.WriteFrameKernel),
+                async () => Patch = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<uint>, ArrayView<byte>, int>(K.PatchStreamInfoKernel),
+                async () => Copy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, long>(K.CopyBytesKernel),
+                async () => Md5Blocks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long, long, int>(W.Md5BlocksKernel),
+                async () => Md5Final = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long>(W.Md5FinalKernel));
         }
 
         public void Dispose()

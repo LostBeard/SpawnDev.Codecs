@@ -57,14 +57,15 @@ public sealed class FlacFrameWriterGpuKernel : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _headerKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, int, ulong, int, int>(FlacFrameHeaderKernel);
-        _packKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<int>, ArrayView<byte>, FlacFrameShape, int, long>(FlacFramePackKernel);
-        _pieceKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, FlacFrameShape, int, int>(FlacFrameCrcPieceKernel);
-        _combineKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, FlacFrameShape, int, int, int>(FlacFrameCrcCombineKernel);
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _headerKernel = await a.LoadAutoGroupedStreamKernelAsync<
+            Index1D, ArrayView<byte>, int, ulong, int, int>(FlacFrameHeaderKernel),
+            async () => _packKernel = await a.LoadAutoGroupedStreamKernelAsync<
+            Index1D, ArrayView<int>, ArrayView<byte>, FlacFrameShape, int, long>(FlacFramePackKernel),
+            async () => _pieceKernel = await a.LoadAutoGroupedStreamKernelAsync<
+            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, FlacFrameShape, int, int>(FlacFrameCrcPieceKernel),
+            async () => _combineKernel = await a.LoadAutoGroupedStreamKernelAsync<
+            Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, FlacFrameShape, int, int, int>(FlacFrameCrcCombineKernel));
     }
 
     /// <summary>
