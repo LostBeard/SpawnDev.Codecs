@@ -10,15 +10,18 @@
 # -Batch runs the tests in ONE process (DemoConsole --batch) instead of one each: starting a process costs ~0.75 s per
 # test, ~90 min of a full desktop sweep (2026-11-16 measurement). A test that hangs past -TimeoutSec or crashes the
 # process is charged to that test (TIMEOUT / NO-RESULT) and the rest continue in a fresh process. Same output lines.
+# -Exe runs another copy of the console (the release sweep's). Keep it inside the repository: the oracle tests look for scripts/
+# above the exe's folder and SKIP when they do not find it.
 param(
     [Parameter(Mandatory)][string]$Pattern,          # regex over "ClassName.Method"
     [string]$Class = 'CpuCodecsTests',
     [int]$TimeoutSec = 600,
     [string]$OutDir = '',
-    [switch]$Batch
+    [switch]$Batch,
+    [string]$Exe = ''
 )
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
-$exe = Join-Path $root 'SpawnDev.Codecs.DemoConsole\bin\Release\net10.0\SpawnDev.Codecs.DemoConsole.exe'
+$exe = if ($Exe) { $Exe } else { Join-Path $root 'SpawnDev.Codecs.DemoConsole\bin\Release\net10.0\SpawnDev.Codecs.DemoConsole.exe' }
 if (-not (Test-Path $exe)) { throw "Not built: $exe (run scripts/dev/build-console.ps1)" }
 $list = @(& $exe | Where-Object { $_ -like "$Class.*" -and $_ -match $Pattern })
 $pass = 0; $fail = 0; $skip = 0
