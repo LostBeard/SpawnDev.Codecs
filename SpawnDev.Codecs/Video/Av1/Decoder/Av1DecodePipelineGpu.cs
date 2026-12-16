@@ -72,35 +72,42 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     /// <summary>The state buffer (frame meta at 0).</summary>
     public ArrayView1D<int, Stride1D.Dense> State => _st!.View;
 
+    /// <summary>
+    /// Loads the kernels that are not loaded yet, all started together: a load ends only when the browser has built its
+    /// pipeline (createComputePipelineAsync), so loads awaited one by one build the pipelines one after another, and started
+    /// together the browser builds them in parallel. The IL compiles still take turns (one thread); on desktop each load
+    /// completes as it is called.
+    /// </summary>
     public async Task EnsureKernelsAsync()
     {
-        _parse ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseSbRowKernel));
-        _itx ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int>(Av1ReconKernels.InverseTransformKernel));
-        _itxScratch ??= _acc.Allocate1D<int>((long)Av1ReconKernels.ItxThreads * Av1Itx.ScratchInts);
-        _recon ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ReconKernels.ReconSbRowKernel));
-        _interPred ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1InterPred.InterPredKernel));
-        _deblock ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int>(Av1Deblock.DeblockKernel));
-        _cdef ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>>(Av1Cdef.CdefKernel));
-        _lr ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1LoopRestoration.LrKernel));
-        _grainSetup ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Av1FilmGrain.SetupKernel));
-        _grainApply ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int>(Av1FilmGrain.ApplyKernel));
-        _superres ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int>(Av1Superres.UpscaleKernel));
-        _project ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, int, int>(Av1ReconKernels.ProjectMotionFieldKernel));
-        _pack ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>,
-            int, int, int, int, int, int, int, int, int, int, int>(Av1ReconKernels.PackOutputKernel));
-        _fill ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int>(Av1ReconKernels.FillKernel));
-        _resetCounters ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>,
+        await KernelLoadBatch.TogetherAsync(_acc,
+            async () => _parse ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ParseKernels.ParseSbRowKernel),
+            async () => _itx ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, int, int>(Av1ReconKernels.InverseTransformKernel),
+            async () => _recon ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1ReconKernels.ReconSbRowKernel),
+            async () => _interPred ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1InterPred.InterPredKernel),
+            async () => _deblock ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, int, int>(Av1Deblock.DeblockKernel),
+            async () => _cdef ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>>(Av1Cdef.CdefKernel),
+            async () => _lr ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1LoopRestoration.LrKernel),
+            async () => _grainSetup ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Av1FilmGrain.SetupKernel),
+            async () => _grainApply ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, int>(Av1FilmGrain.ApplyKernel),
+            async () => _superres ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, int>(Av1Superres.UpscaleKernel),
+            async () => _project ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, int, int>(Av1ReconKernels.ProjectMotionFieldKernel),
+            async () => _pack ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>,
+            int, int, int, int, int, int, int, int, int, int, int>(Av1ReconKernels.PackOutputKernel),
+            async () => _fill ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int>(Av1ReconKernels.FillKernel),
+            async () => _resetCounters ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>,
             ArrayView<int>>(Av1ReconKernels.ResetCdfCountersKernel));
+        _itxScratch ??= _acc.Allocate1D<int>((long)Av1ReconKernels.ItxThreads * Av1Itx.ScratchInts);
         if (_tab == null)
         {
             _tab = _acc.Allocate1D(Av1TableData.Data);

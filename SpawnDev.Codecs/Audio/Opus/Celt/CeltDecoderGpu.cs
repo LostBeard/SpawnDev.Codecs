@@ -98,20 +98,23 @@ public sealed class CeltDecoderGpu : IDisposable
         public Action<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>, ArrayView<short>, CeltFrameGeometry> Lost = null!;
 
         /// <summary>Awaited loads: each compile yields to the browser's event loop first.</summary>
-        public static async Task<Kernels> LoadAsync(Accelerator a) => new()
+        public static async Task<Kernels> LoadAsync(Accelerator a)
         {
-            Reset = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ResetKernel),
-            Header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>,
+            var k = new Kernels();
+            await KernelLoadBatch.TogetherAsync(a,
+                async () => k.Reset = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ResetKernel),
+                async () => k.Header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>,
                 ArrayView<OpusRangeDecoderGpuState>, ArrayView<byte>, CeltFrameGeometry>(HeaderKernel),
-            Bands = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>,
+                async () => k.Bands = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>,
                 ArrayView<OpusRangeDecoderGpuState>, ArrayView<byte>, ArrayView<uint>, CeltFrameGeometry>(BandsKernel),
-            Synthesis = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>,
+                async () => k.Synthesis = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>,
                 CeltFrameGeometry>(SynthesisKernel),
-            Post = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>,
+                async () => k.Post = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>,
                 ArrayView<OpusRangeDecoderGpuState>, ArrayView<short>, CeltFrameGeometry>(PostKernel),
-            Lost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>, ArrayView<short>,
-                CeltFrameGeometry>(LostKernel),
-        };
+                async () => k.Lost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, CeltModeGpu, ArrayView<int>, ArrayView<int>, ArrayView<short>,
+                CeltFrameGeometry>(LostKernel));
+            return k;
+        }
 
         /// <summary>Synchronous loads (the synchronous entry points, when nothing has loaded the kernels yet).</summary>
         public static Kernels Load(Accelerator a) => new()
@@ -274,6 +277,7 @@ public sealed class CeltDecoderGpu : IDisposable
     }
 
     // celt_decode_with_ec without data: celt_decode_lost, then the de-emphasis of out_syn.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void LostKernel(Index1D _, CeltModeGpu m, ArrayView<int> st, ArrayView<int> w, ArrayView<short> pcm, CeltFrameGeometry g)
     {
         CeltPlcGpu.DecodeLost(m, st, w, WXAt, g.CC, g.LM, g.Start, g.End, g.Downsample, WEtmpAt);
@@ -290,6 +294,7 @@ public sealed class CeltDecoderGpu : IDisposable
         return (uint)s[0];
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ResetKernel(Index1D i, ArrayView<int> st)
     {
         int v = 0;
@@ -299,6 +304,7 @@ public sealed class CeltDecoderGpu : IDisposable
     }
 
     // The header, the band energies and the bit allocation: celt_decode_with_ec up to unquant_fine_energy.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void HeaderKernel(Index1D _, CeltModeGpu m, ArrayView<int> st, ArrayView<int> w,
         ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<byte> pkt, CeltFrameGeometry g)
     {
@@ -434,6 +440,7 @@ public sealed class CeltDecoderGpu : IDisposable
     }
 
     // The band shapes, the anti-collapse bit, the last fine-energy bits and the anti-collapse.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void BandsKernel(Index1D _, CeltModeGpu m, ArrayView<int> st, ArrayView<int> w,
         ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<byte> pkt, ArrayView<uint> pvqU, CeltFrameGeometry g)
     {
@@ -465,6 +472,7 @@ public sealed class CeltDecoderGpu : IDisposable
     }
 
     // The decode_mem shift and celt_synthesis: denormalise_bands, the inverse MDCT of each block, the saturation.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void SynthesisKernel(Index1D _, CeltModeGpu m, ArrayView<int> st, ArrayView<int> w, CeltFrameGeometry g)
     {
         int CC = g.CC, LM = g.LM;
@@ -535,6 +543,7 @@ public sealed class CeltDecoderGpu : IDisposable
     }
 
     // The pitch post-filter, the inter-frame state update and the de-emphasis into int16 PCM.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void PostKernel(Index1D _, CeltModeGpu m, ArrayView<int> st, ArrayView<int> w,
         ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<short> pcm, CeltFrameGeometry g)
     {

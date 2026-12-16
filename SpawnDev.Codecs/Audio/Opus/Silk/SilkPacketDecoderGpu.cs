@@ -190,20 +190,23 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         public Action<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkFrameGeometry, SilkOutputParams> Transition = null!;
 
         /// <summary>Awaited loads: each compile yields to the browser's event loop first.</summary>
-        public static async Task<Kernels> LoadAsync(Accelerator a) => new()
+        public static async Task<Kernels> LoadAsync(Accelerator a)
         {
-            Header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry, SilkLbrrTableOffsets>(HeaderKernel),
-            Stereo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkFrameGeometry, SilkStereoTableOffsets>(StereoKernel),
-            Indices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkFrameGeometry>(IndicesKernel),
-            Pulses = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry>(PulsesKernel),
-            Params = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, SilkParametersInputs, SilkParametersState, ArrayView<int>, ArrayView<short>, SilkFrameGeometry>(ParamsKernel),
-            Core = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkDecodeCoreInputs, ArrayView<int>, SilkFrameGeometry>(CoreKernel),
-            FinalizeFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(FinalizeKernel),
-            Conceal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(ConcealKernel),
-            LostPrep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkResetTargets, ArrayView<int>, SilkFrameGeometry>(LostPrepKernel),
-            Output = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkFrameGeometry, SilkOutputParams>(OutputKernel),
-            Transition = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkFrameGeometry, SilkOutputParams>(TransitionKernel),
-        };
+            var k = new Kernels();
+            await KernelLoadBatch.TogetherAsync(a,
+                async () => k.Header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry, SilkLbrrTableOffsets>(HeaderKernel),
+                async () => k.Stereo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, ArrayView<byte>, ArrayView<short>, SilkResetTargets, SilkFrameGeometry, SilkStereoTableOffsets>(StereoKernel),
+                async () => k.Indices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkIndicesInputs, SilkFrameGeometry>(IndicesKernel),
+                async () => k.Pulses = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, SilkPulsesInputs, ArrayView<short>, SilkFrameGeometry>(PulsesKernel),
+                async () => k.Params = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, SilkParametersInputs, SilkParametersState, ArrayView<int>, ArrayView<short>, SilkFrameGeometry>(ParamsKernel),
+                async () => k.Core = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkDecodeCoreInputs, ArrayView<int>, SilkFrameGeometry>(CoreKernel),
+                async () => k.FinalizeFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(FinalizeKernel),
+                async () => k.Conceal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkFrameViews, ArrayView<int>, ArrayView<short>, SilkPlcChannel, SilkFrameGeometry>(ConcealKernel),
+                async () => k.LostPrep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkResetTargets, ArrayView<int>, SilkFrameGeometry>(LostPrepKernel),
+                async () => k.Output = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<short>, ArrayView<short>, SilkFrameGeometry, SilkOutputParams>(OutputKernel),
+                async () => k.Transition = await a.LoadAutoGroupedStreamKernelAsync<Index1D, SilkResetTargets, ArrayView<short>, ArrayView<int>, ArrayView<short>, ArrayView<int>, SilkFrameGeometry, SilkOutputParams>(TransitionKernel));
+            return k;
+        }
 
         /// <summary>Synchronous loads (the synchronous entry points, when nothing has loaded the kernels yet).</summary>
         public static Kernels Load(Accelerator a) => new()
@@ -610,6 +613,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     private static int Chan(int c, int field) => WChan + c * WChanStride + field;
 
     // VAD / LBRR flags (RFC 6716 4.2.3) and the LBRR frames read and thrown away (silk_Decode FLAG_DECODE_NORMAL).
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void HeaderKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
         SilkIndicesInputs indices, SilkPulsesInputs pulsesIn, ArrayView<short> pulses, SilkFrameGeometry g, SilkLbrrTableOffsets t)
     {
@@ -673,6 +677,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
 
     // silk_stereo_decode_pred + silk_stereo_decode_mid_only for SILK frame g.Frame; resets the side channel's prediction
     // memory when it is coded again after mid-only frames.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void StereoKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
         ArrayView<byte> icdf, ArrayView<short> shortTables, SilkResetTargets r, SilkFrameGeometry g, SilkStereoTableOffsets t)
     {
@@ -729,6 +734,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     }
 
     // silk_decode_indices for channel g.Channel of SILK frame g.Frame (skipped for a mid-only side).
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void IndicesKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
         SilkIndicesInputs indices, SilkFrameGeometry g)
     {
@@ -759,6 +765,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     }
 
     // silk_decode_pulses.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void PulsesKernel(Index1D _, ArrayView<byte> packet, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> work,
         SilkPulsesInputs pulsesIn, ArrayView<short> pulses, SilkFrameGeometry g)
     {
@@ -773,6 +780,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     }
 
     // silk_decode_parameters.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ParamsKernel(Index1D _, ArrayView<int> work, SilkParametersInputs inputs, SilkParametersState state,
         ArrayView<int> intOut, ArrayView<short> shortOut, SilkFrameGeometry g)
     {
@@ -789,6 +797,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     }
 
     // silk_decode_core.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void CoreKernel(Index1D _, SilkDecodeCoreInputs inputs, ArrayView<int> work, SilkFrameGeometry g)
     {
         int c = g.Channel;
@@ -812,6 +821,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
 
     // silk_decode_frame's tail for a decoded frame: outBuf slide, silk_PLC update, state, the frame into the mix buffer
     // (after the 2-sample prefix), silk_CNG, silk_PLC_glue_frames, lagPrev.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void FinalizeKernel(Index1D _, SilkFrameViews v, ArrayView<int> work, ArrayView<short> mix, SilkPlcChannel plc, SilkFrameGeometry g)
     {
         int c = g.Channel;
@@ -846,6 +856,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
 
     // silk_Decode before the frames of a LOST packet: the previous predictors, no mid-only flag (the side channel's
     // prediction memory resets after a mid-only frame), the side decodes only if the last frame coded it, LastGainIndex 10.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void LostPrepKernel(Index1D _, SilkResetTargets r, ArrayView<int> work, SilkFrameGeometry g)
     {
         work[WDecodeOnlyMiddle] = 0;
@@ -861,6 +872,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     }
 
     // silk_decode_frame for a lost frame: silk_PLC conceal, outBuf slide, silk_CNG, silk_PLC_glue_frames, lagPrev.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ConcealKernel(Index1D _, SilkFrameViews v, ArrayView<int> work, ArrayView<short> mix, SilkPlcChannel plc, SilkFrameGeometry g)
     {
         int c = g.Channel;
@@ -886,6 +898,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     }
 
     // MS->LR (stereo) or the mono buffering, the resamplers, int16 PCM out (silk_Decode's tail).
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void OutputKernel(Index1D _, ArrayView<short> mix, ArrayView<int> work, ArrayView<int> resInts, ArrayView<short> resShorts,
         ArrayView<short> tables, ArrayView<short> pcmOut, SilkFrameGeometry g, SilkOutputParams p)
     {
@@ -957,6 +970,7 @@ public sealed class SilkPacketDecoderGpu : IDisposable
     private static int RShiftRound(int a, int shift) => shift == 1 ? (a >> 1) + (a & 1) : ((a >> (shift - 1)) + 1) >> 1;
 
     // Stream transitions: channel resets, resampler resets, stereo start (silk_Decode before the frame header).
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void TransitionKernel(Index1D _, SilkResetTargets r, ArrayView<short> mix, ArrayView<int> work,
         ArrayView<short> resShorts, ArrayView<int> resInts, SilkFrameGeometry g, SilkOutputParams p)
     {

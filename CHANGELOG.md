@@ -1,5 +1,12 @@
 # SpawnDev.Codecs CHANGELOG
 
+## 1.1.19 (unreleased)
+
+- **Decoder warm-up in the browser: pipelines build in parallel.** Each awaited kernel load ends when the browser has built its
+  pipeline, so the AV1, VP9 and Opus decoders, which awaited their loads in turn, built them one after another. They now start
+  all loads together, and `VideoLoaderGpu.WarmUpAsync` warms its decoders side by side. Measured cold in Chrome (RTX 4070):
+  VP9 21 - 22 s -> 11 s, Opus 21 - 22 s -> 9 s; AV1 54 - 57 s -> 51 s (its tile parser's one pipeline takes that long).
+
 ## 1.1.18 (unreleased)
 
 - **`VideoLoaderGpu` builds its kernels once, not once per load.** ILGPU's kernel caches hold kernels weakly, so each load's

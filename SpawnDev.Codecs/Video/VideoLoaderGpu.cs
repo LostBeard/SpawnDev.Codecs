@@ -53,10 +53,8 @@ public sealed class VideoLoaderGpu : IDisposable
     /// </summary>
     public async Task WarmUpAsync()
     {
-        await _rgb.EnsureKernelsAsync();
-        await HoldAv1Async();
-        await HoldVp9Async();
-        await HoldOpusAsync();
+        // started together: the browser builds the decoders' pipelines in parallel
+        await Task.WhenAll(_rgb.EnsureKernelsAsync(), HoldAv1Async(), HoldVp9Async(), HoldOpusAsync());
     }
 
     private async Task HoldAv1Async() { if (_holdAv1 == null) { var d = new Av1DecoderGpu(_acc); await d.WarmUpAsync(); _holdAv1 = d; } }

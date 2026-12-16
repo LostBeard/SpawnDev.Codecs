@@ -72,6 +72,15 @@ internal static class KernelLoadBatch
         return await load().ConfigureAwait(true);
     }
 
+    /// <summary>
+    /// Starts every load at once and awaits them all, as one batch. On WebGPU an awaited kernel load ends only when the browser has
+    /// built its pipeline, so loads awaited in turn build the pipelines one after another; started together the browser builds them
+    /// in parallel, down to the slowest one (measured in Chrome, RTX 4070: the 23 Opus decoder pipelines 29 s in turn, 10.6 s
+    /// together). The IL compiles still take turns (one thread). On desktop each load completes as it is called.
+    /// </summary>
+    public static Task TogetherAsync(Accelerator accelerator, params Func<Task>[] loads)
+        => RunAsync(accelerator, () => Task.WhenAll(loads.Select(load => load()).ToArray()));
+
     /// <summary>Runs the synchronous <paramref name="load"/> as part of a batch (the synchronous entry points' loads).</summary>
     public static T Run<T>(Accelerator accelerator, Func<T> load)
     {

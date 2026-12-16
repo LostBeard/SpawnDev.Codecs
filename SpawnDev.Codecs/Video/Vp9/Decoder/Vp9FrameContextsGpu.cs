@@ -275,12 +275,13 @@ public sealed class Vp9FrameContextsGpu : IDisposable
     /// </summary>
     internal async Task LoadKernelsAsync()
     {
-        _copy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp9CompressedHeaderKernels.CopyContextKernel);
-        _compressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
-            Vp9CompressedHeaderKernels.CompressedHeaderKernel);
-        _sumCounts = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp9AdaptKernels.SumCountsKernel);
-        _adapt = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
-            Vp9AdaptKernels.AdaptKernel);
+        await KernelLoadBatch.TogetherAsync(_acc,
+            async () => _copy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp9CompressedHeaderKernels.CopyContextKernel),
+            async () => _compressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
+            Vp9CompressedHeaderKernels.CompressedHeaderKernel),
+            async () => _sumCounts = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp9AdaptKernels.SumCountsKernel),
+            async () => _adapt = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
+            Vp9AdaptKernels.AdaptKernel));
         for (int s = 0; s < Vp9Ctx.Slots; s++) _copy(Vp9Ctx.Bytes, _ctx.View, _defaults.View, s, -1);
     }
 

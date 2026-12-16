@@ -58,19 +58,20 @@ internal sealed class Vp9DecodePipeline : IDisposable
 
     private async Task LoadKernelsAsync()
     {
-        await _contexts.LoadKernelsAsync();
-        await _parser.LoadKernelsAsync();
-        _interPredict = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
-            Vp9ReconKernels.InterPredictKernel<Vp9Bits8>);
-        _interResidual = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits8>);
-        _reconIntra = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int>(Vp9ReconKernels.IntraWaveKernel<Vp9Bits8>);
-        _lfInit = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp9LoopFilterKernels.FrameInitKernel);
-        _lfWave = await _acc.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int>(
-            Vp9LoopFilterKernels.WavefrontKernel<Vp9Bits8>);
-        _lfMask = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>>(
-            Vp9LoopFilterKernels.MaskKernel);
+        await KernelLoadBatch.TogetherAsync(_acc,
+            _contexts.LoadKernelsAsync,
+            _parser.LoadKernelsAsync,
+            async () => _interPredict = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
+            Vp9ReconKernels.InterPredictKernel<Vp9Bits8>),
+            async () => _interResidual = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits8>),
+            async () => _reconIntra = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, int>(Vp9ReconKernels.IntraWaveKernel<Vp9Bits8>),
+            async () => _lfInit = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp9LoopFilterKernels.FrameInitKernel),
+            async () => _lfWave = await _acc.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int>(
+            Vp9LoopFilterKernels.WavefrontKernel<Vp9Bits8>),
+            async () => _lfMask = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>>(
+            Vp9LoopFilterKernels.MaskKernel));
     }
 
     private Task EnsureHighBitDepthKernelsAsync()

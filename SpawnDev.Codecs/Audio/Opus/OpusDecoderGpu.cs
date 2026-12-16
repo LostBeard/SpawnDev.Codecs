@@ -108,13 +108,14 @@ public sealed class OpusDecoderGpu : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _redundancyKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, int, int, int>(RedundancyKernel);
-        _fadeKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int, int, int, int, ArrayView<short>, int>(FadeKernel);
-        _addKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int>(AddKernel);
-        _copyKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int>(CopyKernel);
-        _toFloatKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<float>>(ToFloatKernel);
-        _rangeKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>>(RangeKernel);
-        await _silk.WarmUpAsync();
+        await KernelLoadBatch.TogetherAsync(a,
+            _silk.WarmUpAsync,
+            async () => _redundancyKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>, int, int, int>(RedundancyKernel),
+            async () => _fadeKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int, int, int, int, ArrayView<short>, int>(FadeKernel),
+            async () => _addKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int>(AddKernel),
+            async () => _copyKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int>(CopyKernel),
+            async () => _toFloatKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<float>>(ToFloatKernel),
+            async () => _rangeKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>>(RangeKernel));
     }
 
     /// <summary>
@@ -126,9 +127,8 @@ public sealed class OpusDecoderGpu : IDisposable
     /// </summary>
     public async Task WarmUpAsync()
     {
-        await EnsureKernelsAsync();
-        using var kernelLoads = KernelLoadBatch.Scope(_accelerator);   // one release for the whole warm-up (SILK, CELT)
-        await GetCeltAsync();
+        // one batch: one cache release for the whole warm-up (SILK, CELT)
+        await KernelLoadBatch.TogetherAsync(_accelerator, EnsureKernelsAsync, async () => await GetCeltAsync());
     }
 
     /// <summary>The CELT layer, created on the first CELT or hybrid frame (or by <see cref="WarmUpAsync"/>), its kernels
@@ -446,6 +446,7 @@ public sealed class OpusDecoderGpu : IDisposable
 
     // The redundancy flags after the SILK layer (on its range decoder, storage = the frame's len): info[0] redundancy,
     // [1] celt_to_silk, [2] redundancy_bytes, [3] the frame's new len.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void RedundancyKernel(Index1D _, ArrayView<byte> data, ArrayView<OpusRangeDecoderGpuState> ecBuf, ArrayView<int> info,
         int start, int len, int hybrid)
     {
@@ -485,6 +486,7 @@ public sealed class OpusDecoderGpu : IDisposable
     }
 
     // libopus smooth_fade, out = pcm[pcmAt]: the pcm side is in2 (pcmIsIn1 0) or in1 (1); the other input is other[otherAt].
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void FadeKernel(Index1D k, ArrayView<short> pcm, int pcmAt, ArrayView<short> other, int otherAt, int pcmIsIn1,
         int overlap, int channels, ArrayView<short> window, int inc)
     {
@@ -497,19 +499,23 @@ public sealed class OpusDecoderGpu : IDisposable
     }
 
     // pcm[i] = SAT16(ADD32(pcm[i], pcm_silk[i])).
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void AddKernel(Index1D i, ArrayView<short> pcm, int pcmAt, ArrayView<short> silk, int silkAt)
     {
         int v = pcm[pcmAt + i] + silk[silkAt + i];
         pcm[pcmAt + i] = (short)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void CopyKernel(Index1D i, ArrayView<short> dst, int dstAt, ArrayView<short> src, int srcAt)
         => dst[dstAt + i] = src[srcAt + i];
 
     // The fixed-point decoder's float API: int16 / 32768.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ToFloatKernel(Index1D i, ArrayView<short> pcm, ArrayView<float> output)
         => output[i] = pcm[i] * (1.0f / 32768.0f);
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void RangeKernel(Index1D _, ArrayView<OpusRangeDecoderGpuState> ec, ArrayView<int> info)
         => info[4] = (int)ec[0].Rng;
 
