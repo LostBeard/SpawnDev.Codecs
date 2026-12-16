@@ -2,6 +2,8 @@
 
 ## 1.1.19 (unreleased)
 
+- **The Opus decoder's WebGPU shaders ship precompiled** (23 kernels, like the WebP encoders' since 1.1.15), so a browser's first
+  visit does not generate them.
 - **Decoder warm-up in the browser: pipelines build in parallel.** Each awaited kernel load ends when the browser has built its
   pipeline, so the AV1, VP9 and Opus decoders, which awaited their loads in turn, built them one after another. They now start
   all loads together, and `VideoLoaderGpu.WarmUpAsync` warms its decoders side by side. Measured cold in Chrome (RTX 4070):
@@ -11,7 +13,7 @@
   pass, and two-valued reads have no loop (366 -> 210 loops). Its pipeline alone, Chrome, RTX 4070, two runs: 42.6 / 41.6 s ->
   34.7 / 30.5 s. Decoded output unchanged.
 
-## 1.1.18 (unreleased)
+## 1.1.18 (2026-12-16)
 
 - **`VideoLoaderGpu` builds its kernels once, not once per load.** ILGPU's kernel caches hold kernels weakly, so each load's
   decoders, once disposed, let a collection drop every kernel and the next load built them again: on CUDA 4.5 - 8 s a load,
