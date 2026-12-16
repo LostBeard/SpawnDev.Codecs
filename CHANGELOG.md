@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.18 (unreleased)
+## 1.1.18 (2026-12-16)
 
 - **`VideoLoaderGpu` builds its kernels once, not once per load.** ILGPU's kernel caches hold kernels weakly, so each load's
   decoders, once disposed, let a collection drop every kernel and the next load built them again: on CUDA 4.5 - 8 s a load,

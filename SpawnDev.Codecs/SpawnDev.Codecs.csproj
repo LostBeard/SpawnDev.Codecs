@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.18-local.4</Version>
-		<PackageReleaseNotes>1.1.15: the WebP encoders' heaviest WebGPU shaders ship precompiled in the DLL (a cold first WebP save in Chrome: about a third faster on slower PCs). Requires SpawnDev.ILGPU 5.4.74. Full list: CHANGELOG.</PackageReleaseNotes>
+		<Version>1.1.18</Version>
+		<PackageReleaseNotes>1.1.18: VideoLoaderGpu loads AV1 and VP9 from WebM, MP4 and IVF as ComfyUI's LoadVideo does (bit-exact frames, 8 and 10-bit), and keeps its kernels built between loads. Requires SpawnDev.ILGPU 5.4.74. Full list: CHANGELOG.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<!-- WebGPU shaders of the [PrecompiledKernel] kernels generated at build time and embedded in this DLL (SpawnDev.ILGPU
 		     registers them itself on the first lookup of a Codecs kernel: consumers do nothing); the three WebGPU device classes -->
