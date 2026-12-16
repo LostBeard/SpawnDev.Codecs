@@ -10,9 +10,13 @@
   error (0.90 / 0.87). ffmpeg (dav1d) and the hardware decoders tried (NVDEC, D3D11VA, D3D12VA on an RTX 4070) give the same
   pictures as `Av1DecoderGpu`.
 - **Fixed: Opus speech (SILK and hybrid frames) did not decode with WebGPU on Macs** ("requires 11 storage buffer bindings but this
-  device only supports 10"). Three SILK kernels bound 11 and 12 storage buffers; every embedded shader now binds 10 at most, and a
-  test reads that from the shaders' text.
-- Requires SpawnDev.ILGPU 5.4.79.
+  device only supports 10"). Three SILK kernels bound 11 and 12 storage buffers. `Vp8KeyframeEncoderGpu`'s batch encode had the same
+  defect (11). All 805 kernels of the library now bind 10 at most; `SpawnDev.Codecs.DemoConsole count-bindings` checks that.
+- **Macs use the precompiled shaders** (68 of 68 kernels on an Apple GPU in Chrome, none before), with SpawnDev.ILGPU 5.4.80. All
+  WebGPU tests ran on a Mac for the first time.
+- **The DLL is 29.3 MB instead of 44.6 MB** (compressed about 7.2 instead of 9 MB): each precompiled shader is in it once, not once
+  for devices with 16-bit floats and once for those without (SpawnDev.ILGPU 5.4.80 writes the same text for both).
+- Requires SpawnDev.ILGPU 5.4.80.
 
 ## 1.1.19 (2026-12-16)
 

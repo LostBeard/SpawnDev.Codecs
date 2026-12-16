@@ -357,8 +357,7 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
         using var dAllU = _accelerator.Allocate1D<byte>((long)frameCount * uvPlaneStride);
         using var dAllV = _accelerator.Allocate1D<byte>((long)frameCount * uvPlaneStride);
         using var dAllYR = _accelerator.Allocate1D<byte>((long)frameCount * yPlaneStride);
-        using var dAllUR = _accelerator.Allocate1D<byte>((long)frameCount * uvPlaneStride);
-        using var dAllVR = _accelerator.Allocate1D<byte>((long)frameCount * uvPlaneStride);
+        using var dAllUVR = _accelerator.Allocate1D<byte>(2L * frameCount * uvPlaneStride);
         using var dAllY4 = _accelerator.Allocate1D<short>((long)frameCount * y4Stride);
         using var dAllY2 = _accelerator.Allocate1D<short>((long)frameCount * y2Stride);
         using var dAllUC = _accelerator.Allocate1D<short>((long)frameCount * uvCoefStride);
@@ -404,7 +403,7 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
         // exceeds CUDA's 1024-per-block cap.
         bool singleDispatched = await _sequentialEncode.TryRunBatchSingleDispatchAsync(
             dAllY.View, dAllU.View, dAllV.View,
-            dAllYR.View, dAllUR.View, dAllVR.View,
+            dAllYR.View, dAllUVR.View,
             dAllY4.View, dAllY2.View, dAllUC.View, dAllVC.View,
             dAllDequant.View,
             mbCols, mbRows, frameCount,
@@ -415,7 +414,7 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
         {
             await _sequentialEncode.RunBatchAsync(
                 dAllY.View, dAllU.View, dAllV.View,
-                dAllYR.View, dAllUR.View, dAllVR.View,
+                dAllYR.View, dAllUVR.View,
                 dAllY4.View, dAllY2.View, dAllUC.View, dAllVC.View,
                 dAllDequant.View,
                 mbCols, mbRows, frameCount,

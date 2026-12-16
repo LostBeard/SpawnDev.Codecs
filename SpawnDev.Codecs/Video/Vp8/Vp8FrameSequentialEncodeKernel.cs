@@ -89,7 +89,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     private readonly Action<
         Index1D,
         ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-        ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+        ArrayView<byte>, ArrayView<byte>,
         ArrayView<short>, ArrayView<short>, ArrayView<short>, ArrayView<short>,
         ArrayView<int>,
         Vp8FrameSeqEncodeBatchParams> _batchKernel;
@@ -104,7 +104,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     private readonly Action<
         KernelConfig,
         ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-        ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+        ArrayView<byte>, ArrayView<byte>,
         ArrayView<short>, ArrayView<short>, ArrayView<short>, ArrayView<short>,
         ArrayView<int>,
         Vp8FrameSeqEncodeBatchParams, int, int> _singleDispatchBatchKernel;
@@ -125,13 +125,13 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
         _batchKernel = accelerator.LoadAutoGroupedStreamKernel<
             Index1D,
             ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+            ArrayView<byte>, ArrayView<byte>,
             ArrayView<short>, ArrayView<short>, ArrayView<short>, ArrayView<short>,
             ArrayView<int>,
             Vp8FrameSeqEncodeBatchParams>(Vp8EncodeWavefrontBatchKernel);
         _singleDispatchBatchKernel = accelerator.LoadStreamKernel<
             ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+            ArrayView<byte>, ArrayView<byte>,
             ArrayView<short>, ArrayView<short>, ArrayView<short>, ArrayView<short>,
             ArrayView<int>,
             Vp8FrameSeqEncodeBatchParams, int, int>(Vp8EncodeWavefrontGroupKernel);
@@ -176,14 +176,15 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>
-    /// Batch wave-front: encode N frames concurrently. Per diagonal d,
+    /// Batch wave-front: encode N frames concurrently. <paramref name="uvRecon"/> holds each frame's U, then its V plane (one buffer:
+    /// WebGPU on Macs allows a kernel 10 storage bindings). Per diagonal d,
     /// dispatch a single kernel of extent = numFrames * diagCount; each
     /// thread is one (frame, MB-on-diagonal) pair. All N frames execute
     /// their diagonal-d work in parallel on independent CUDA cores.
     /// </summary>
     public async Task RunBatchAsync(
         ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane,
-        ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon,
+        ArrayView<byte> yRecon, ArrayView<byte> uvRecon,
         ArrayView<short> y4Coefs, ArrayView<short> y2Coefs,
         ArrayView<short> uCoefs, ArrayView<short> vCoefs,
         ArrayView<int> dequant,
@@ -216,7 +217,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
             };
             _batchKernel(frameCount * diagCount,
                 yPlane, uPlane, vPlane,
-                yRecon, uRecon, vRecon,
+                yRecon, uvRecon,
                 y4Coefs, y2Coefs, uCoefs, vCoefs,
                 dequant, p);
             await pacer.LaunchedAsync();
@@ -269,7 +270,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     /// </summary>
     public async Task<bool> TryRunBatchSingleDispatchAsync(
         ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane,
-        ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon,
+        ArrayView<byte> yRecon, ArrayView<byte> uvRecon,
         ArrayView<short> y4Coefs, ArrayView<short> y2Coefs,
         ArrayView<short> uCoefs, ArrayView<short> vCoefs,
         ArrayView<int> dequant,
@@ -306,7 +307,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
             _singleDispatchBatchKernel(
                 new KernelConfig(frameCount, peakDiag),
                 yPlane, uPlane, vPlane,
-                yRecon, uRecon, vRecon,
+                yRecon, uvRecon,
                 y4Coefs, y2Coefs, uCoefs, vCoefs,
                 dequant, p, frameCount, dEnd);
             await pacer.LaunchedAsync();
@@ -328,7 +329,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     /// </summary>
     private static void Vp8EncodeWavefrontGroupKernel(
         ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane,
-        ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon,
+        ArrayView<byte> yRecon, ArrayView<byte> uvRecon,
         ArrayView<short> y4Coefs, ArrayView<short> y2Coefs,
         ArrayView<short> uCoefs, ArrayView<short> vCoefs,
         ArrayView<int> dequant,
@@ -346,8 +347,8 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
         var fU = uPlane.SubView((long)frameIdx * p.UvStride, p.UvStride);
         var fV = vPlane.SubView((long)frameIdx * p.UvStride, p.UvStride);
         var fYR = yRecon.SubView((long)frameIdx * p.YStride, p.YStride);
-        var fUR = uRecon.SubView((long)frameIdx * p.UvStride, p.UvStride);
-        var fVR = vRecon.SubView((long)frameIdx * p.UvStride, p.UvStride);
+        var fUR = uvRecon.SubView((long)frameIdx * 2 * p.UvStride, p.UvStride);
+        var fVR = uvRecon.SubView(((long)frameIdx * 2 + 1) * p.UvStride, p.UvStride);
         var fY4 = y4Coefs.SubView((long)frameIdx * p.Y4CoefStride, p.Y4CoefStride);
         var fY2 = y2Coefs.SubView((long)frameIdx * p.Y2CoefStride, p.Y2CoefStride);
         var fUC = uCoefs.SubView((long)frameIdx * p.UvCoefStride, p.UvCoefStride);
@@ -388,7 +389,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     private static void Vp8EncodeWavefrontBatchKernel(
         Index1D idx,
         ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane,
-        ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon,
+        ArrayView<byte> yRecon, ArrayView<byte> uvRecon,
         ArrayView<short> y4Coefs, ArrayView<short> y2Coefs,
         ArrayView<short> uCoefs, ArrayView<short> vCoefs,
         ArrayView<int> dequant,
@@ -408,8 +409,8 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
         var fU = uPlane.SubView((long)frameIdx * p.UvStride, p.UvStride);
         var fV = vPlane.SubView((long)frameIdx * p.UvStride, p.UvStride);
         var fYR = yRecon.SubView((long)frameIdx * p.YStride, p.YStride);
-        var fUR = uRecon.SubView((long)frameIdx * p.UvStride, p.UvStride);
-        var fVR = vRecon.SubView((long)frameIdx * p.UvStride, p.UvStride);
+        var fUR = uvRecon.SubView((long)frameIdx * 2 * p.UvStride, p.UvStride);
+        var fVR = uvRecon.SubView(((long)frameIdx * 2 + 1) * p.UvStride, p.UvStride);
         var fY4 = y4Coefs.SubView((long)frameIdx * p.Y4CoefStride, p.Y4CoefStride);
         var fY2 = y2Coefs.SubView((long)frameIdx * p.Y2CoefStride, p.Y2CoefStride);
         var fUC = uCoefs.SubView((long)frameIdx * p.UvCoefStride, p.UvCoefStride);
