@@ -257,8 +257,19 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    // One test did all of it and took 32 s of the 30 s limit on an RTX 2060 (the 1.1.20 sweep): the stills (105 payloads), and the
+    // payloads with alpha quality / filter / method options in two halves (76 each).
     [TestMethod(Category = "NotOnWebGL")]
-    public async Task Vp8lEncoderGpu_AlphPayloads_MatchLibwebp()
+    public Task Vp8lEncoderGpu_AlphPayloads_Stills_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 0, 1);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_AlphPayloads_OptionsPart1of2_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphOptionsPrefix, true, 6, 0, 2);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_AlphPayloads_OptionsPart2of2_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphOptionsPrefix, true, 6, 1, 2);
+
+    /// <summary>The sampled payloads (every <paramref name="gpuStep"/>th on a GPU) whose number in the sample is <paramref name="part"/> modulo <paramref name="parts"/>.</summary>
+    private async Task Vp8lAlphPayloadsAsync(string prefix, bool options, int gpuStep, int part, int parts)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, Vp8lEncoderKernels);
@@ -270,30 +281,28 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             int tested = 0;
             var planes = new Dictionary<string, byte[]>();
-            foreach (var (prefix, options, gpuStep) in new[] { (Vp8lAlphPrefix, false, 1), (Vp8lAlphOptionsPrefix, true, 6) })
+            var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(prefix + "manifest.tsv"))
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            int step = Vp8lSampleStep(acc, gpuStep);
+            for (int row = part * step; row < manifest.Length; row += parts * step)
             {
-                var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(prefix + "manifest.tsv"))
-                    .Split('\n', StringSplitOptions.RemoveEmptyEntries);
-                for (int row = 0; row < manifest.Length; row += Vp8lSampleStep(acc, gpuStep))
-                {
-                    var f = manifest[row].TrimEnd('\r').Split('\t');
-                    string name = f[0];
-                    int width = int.Parse(f[1]), height = int.Parse(f[2]), method = int.Parse(f[3]);
-                    if (Vp8lSkip(acc, method, width, height)) continue;
-                    int alphaQ = options ? int.Parse(f[4]) : 100, alphaFilter = options ? int.Parse(f[5]) : 1, alphaMethod = options ? int.Parse(f[6]) : 1;
-                    string key = prefix + name;
-                    if (!planes.TryGetValue(key, out var plane)) planes[key] = plane = Vp8lGunzip(ReadEmbedded(prefix + name + ".alpha8.gz"));
-                    string payloadName = options ? $"{name}_m{method}_q{alphaQ}_f{alphaFilter}_c{alphaMethod}" : $"{name}_m{method}";
-                    byte[] expected = ReadEmbedded(prefix + payloadName + ".alph");
-                    using var dPlane = acc.Allocate1D(plane.AsSpan(0, width * height).ToArray());
-                    using var dOut = acc.Allocate1D<byte>(width * height + 64);
-                    int len = await enc.EncodeAlphAsync(dPlane.View, width, height, method, alphaQ, alphaFilter, alphaMethod, dOut.View);
-                    var all = await dOut.CopyToHostAsync();
-                    string? diff = Vp8lFirstDifference(all.AsSpan(0, len).ToArray(), expected);
-                    if (diff != null) failures.Add($"{payloadName}: {diff}");
-                    tested++;
+                var f = manifest[row].TrimEnd('\r').Split('\t');
+                string name = f[0];
+                int width = int.Parse(f[1]), height = int.Parse(f[2]), method = int.Parse(f[3]);
+                if (Vp8lSkip(acc, method, width, height)) continue;
+                int alphaQ = options ? int.Parse(f[4]) : 100, alphaFilter = options ? int.Parse(f[5]) : 1, alphaMethod = options ? int.Parse(f[6]) : 1;
+                string key = prefix + name;
+                if (!planes.TryGetValue(key, out var plane)) planes[key] = plane = Vp8lGunzip(ReadEmbedded(prefix + name + ".alpha8.gz"));
+                string payloadName = options ? $"{name}_m{method}_q{alphaQ}_f{alphaFilter}_c{alphaMethod}" : $"{name}_m{method}";
+                byte[] expected = ReadEmbedded(prefix + payloadName + ".alph");
+                using var dPlane = acc.Allocate1D(plane.AsSpan(0, width * height).ToArray());
+                using var dOut = acc.Allocate1D<byte>(width * height + 64);
+                int len = await enc.EncodeAlphAsync(dPlane.View, width, height, method, alphaQ, alphaFilter, alphaMethod, dOut.View);
+                var all = await dOut.CopyToHostAsync();
+                string? diff = Vp8lFirstDifference(all.AsSpan(0, len).ToArray(), expected);
+                if (diff != null) failures.Add($"{payloadName}: {diff}");
+                tested++;
                 if (firstMs < 0) firstMs = sw.Elapsed.TotalMilliseconds;
-                }
             }
             if (tested == 0) throw new Exception("the sample selected no fixture on this lane");
             if (failures.Count > 0)

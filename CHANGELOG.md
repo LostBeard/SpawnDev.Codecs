@@ -2,6 +2,8 @@
 
 ## 1.1.21 (unreleased)
 
+- Requires SpawnDev.ILGPU 5.4.81 (the embedded shaders are the same as with 5.4.80).
+
 ## 1.1.20 (2026-12-16)
 
 - **AV1 files with inter frames: `VideoFileEncoderGpu` with `VideoCodec.Av1` codes a key frame every `KeyFrameInterval` frames
