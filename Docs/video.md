@@ -65,7 +65,7 @@ readback per batch instead of one per frame. The output of a batch is identical 
 
 - No rate control: every encoder takes one fixed quantizer (`baseQIndex` / `QIndex`).
 - Encoders: VP8 writes key frames only. AV1 writes inter frames through `VideoFileEncoderGpu` (one reference, 16x16 blocks, quarter-pixel
-  motion, DC intra blocks where the picture is new, no loop filter or CDEF yet; `Av1KeyframeEncoderGpu` alone codes key frames). VP9 key frames are DC
+  motion, DC intra blocks where the picture is new, the loop filter in inter frames, no CDEF yet; `Av1KeyframeEncoderGpu` alone codes key frames). VP9 key frames are DC
   prediction with 16x16 leaves only. VP8 encode is one token partition.
 - VP9 encoder, not done yet (Plans/PLAN-VP9-Encoder-Inter-Frames.md): large skipped partitions (32x32 / 64x64),
   a loop filter on the reconstruction, intra blocks in inter frames,

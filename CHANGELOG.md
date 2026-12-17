@@ -6,6 +6,10 @@
   where that is closer to the source than the best match in the last frame. A frame in which a 110x110 object appears in a panning
   picture, q 60: 5308 instead of 7089 bytes at 352x288, 14507 instead of 16314 at 834x470, at a slightly lower luma error. A frame
   that is new in more than half of its picture becomes a key frame at once.
+- **AV1 files: inter frames use the loop filter.** Per frame the encoder filters its reconstruction at four levels around libaom's
+  guess from the quantizer and keeps the level (or no filter) closest to the source, luma and chroma each. Against the same quality
+  through a finer quantizer, key frame included (354x290, 7 frames): 9% fewer bytes at q 60, 6% at q 140, 3% at q 220, 4% for a
+  still picture at q 140. Key frames are not filtered yet.
 - Requires SpawnDev.ILGPU 5.4.81 (the embedded shaders are the same as with 5.4.80).
 
 ## 1.1.20 (2026-12-16)

@@ -72,4 +72,8 @@ reference_select = 0, every global motion type IDENTITY.
 - [x] M4c intra blocks in inter frames.
       DONE 2026-12-17: per 16x16 position, DC of the source's neighbours against the refined vector's cost; the intra blocks are
       reconstructed after the inter blocks, diagonal by diagonal. More than half of the positions intra: a key frame.
-- [ ] M5 loop filter (the decoder's Av1Deblock on the reconstruction; levels from the quantizer), then CDEF.
+- [x] M5 loop filter in inter frames.
+      DONE 2026-12-17: the decoder's Av1Deblock on the reconstruction; levels by squared error among 0 and 1, 2, 4, 8 times
+      libaom's guess from the quantizer, luma and chroma each.
+- [ ] M5b the loop filter in key frames (Av1KeyframeEncoderGpu: needs the mode info grid; the CPU reference encoder stays unfiltered,
+      so an option there), then M6 CDEF.

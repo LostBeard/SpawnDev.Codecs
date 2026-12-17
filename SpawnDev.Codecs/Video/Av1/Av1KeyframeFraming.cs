@@ -70,13 +70,14 @@ internal static class Av1KeyframeFraming
     /// then the Frame OBU with <see cref="BuildInterUncompressedHeader"/>. The level is the key frame's sequence header's, so
     /// there is one candidate without a size limit.
     /// </summary>
-    internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen)
+    internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen,
+        int lumaFilterLevel = 0, int chromaFilterLevel = 0)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height,
             BuildLevelCandidates(width, height, tiles, 30, 1)[0].Signal));
         byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
-        byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles);
+        byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
         bLen = header.Length;
@@ -306,10 +307,11 @@ internal static class Av1KeyframeFraming
     }
 
     /// <summary>
-    /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder: no delta Q, segmentation, loop
-    /// filter, CDEF or restoration, TX_MODE_LARGEST.
+    /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder: no delta Q, segmentation, CDEF or
+    /// restoration, TX_MODE_LARGEST; the loop filter's levels (the luma one for both edge directions, the chroma one for U and V;
+    /// luma 0: no filtering at all), sharpness 0, no reference or mode deltas.
     /// </summary>
-    private static void EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int baseQIndex)
+    private static void EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int baseQIndex, int lumaFilterLevel = 0, int chromaFilterLevel = 0)
     {
         // ---- Tile info (Av1CompleteFrameHeaderParser.ReadTileInfo) ----
         EmitTileInfo(bw, tiles);
@@ -332,10 +334,13 @@ internal static class Av1KeyframeFraming
 
         // ---- Loop filter (skipped when allow_intrabc OR coded_lossless;
         //      neither applies here) ----
-        bw.WriteBits(0, 6); // filter_level[0] = 0 (LF disabled)
-        bw.WriteBits(0, 6); // filter_level[1] = 0
-        // numPlanes > 1 + filter_level[0] == 0 + filter_level[1] == 0
-        // -&gt; chroma filter_level NOT emitted.
+        bw.WriteBits(lumaFilterLevel, 6); // filter_level[0]: vertical edges (0 and 0: the filter is off)
+        bw.WriteBits(lumaFilterLevel, 6); // filter_level[1]: horizontal edges
+        if (lumaFilterLevel != 0)         // the chroma levels are coded only when a luma level is not 0
+        {
+            bw.WriteBits(chromaFilterLevel, 6); // filter_level_u
+            bw.WriteBits(chromaFilterLevel, 6); // filter_level_v
+        }
         bw.WriteBits(0, 3); // sharpness_level
         bw.WriteFlag(false); // mode_ref_delta_enabled
 
@@ -355,7 +360,7 @@ internal static class Av1KeyframeFraming
     /// single reference, quarter-pel MVs, EIGHTTAP for every block, SIMPLE motion mode, identity global motion.
     /// </summary>
     internal static byte[] BuildInterUncompressedHeader(
-        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles)
+        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0)
     {
         var bw = new Av1BitWriter();
         bw.WriteFlag(false);                            // show_existing_frame
@@ -376,7 +381,7 @@ internal static class Av1KeyframeFraming
         bw.WriteFlag(false);                            // is_motion_mode_switchable
         // error resilient: use_ref_frame_mvs = 0 (no bit); disable_cdf_update: no refresh_frame_context bit
 
-        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex);
+        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel);
 
         bw.WriteFlag(false);                            // reference_select (frame_reference_mode): single reference
         // skip_mode: not allowed without reference_select; allow_warped_motion: no (error resilient)

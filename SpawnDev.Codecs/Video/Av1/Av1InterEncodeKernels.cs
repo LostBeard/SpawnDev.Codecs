@@ -20,7 +20,9 @@
 //      another's reconstruction), then the intra blocks, which predict from what is above and to the left of them, diagonal by
 //      diagonal.
 //   3. Skip (one thread per cell): the skip flag of every block without a coefficient.
-//   4. Symbols (one thread per 16x16 slot, like the key frame's symbol pass): each block's syntax. Its contexts come from
+//   4. Loop filter: the decoder's kernel (Av1Deblock.DeblockKernel) over a copy of the frame at a few levels; the frame keeps the
+//      one closest to the source, luma and chroma each (none when none is closer), and the header signals it.
+//   5. Symbols (one thread per 16x16 slot, like the key frame's symbol pass): each block's syntax. Its contexts come from
 //      the decoder's own helpers on the finished grid (Av1ParseKernels.IntraInterCtx / AddOne / CountCtx, Av1MvRef.Find),
 //      so the encoder and the decoder cannot disagree. The contexts look only at blocks earlier in decode order, whose
 //      cells hold the same values the decoder sees, so the slots are independent.
@@ -64,6 +66,7 @@ internal static class Av1InterEncodeKernels
         c[MetaAt + Av1FrameMeta.NumPlanes] = 3;
         c[MetaAt + Av1FrameMeta.SsX] = 1; c[MetaAt + Av1FrameMeta.SsY] = 1;
         c[MetaAt + Av1FrameMeta.BitDepth] = 8;
+        c[MetaAt + Av1FrameMeta.FrameWidth] = p.Width; c[MetaAt + Av1FrameMeta.FrameHeight] = p.Height;   // the loop filter's bounds
         for (int plane = 0; plane < 3; plane++)
         {
             int at = plane == 0 ? 0 : plane == 1 ? p.ReconUOff : p.ReconVOff, stride = plane == 0 ? p.ReconWidth : p.ReconWidth >> 1;
@@ -234,6 +237,41 @@ internal static class Av1InterEncodeKernels
         if (cost >= limit) return;
         mvs[i] = IntraBlock;
         Atomic.Add(ref count[0], 1);
+    }
+
+    /// <summary>Threads 0 .. 3: the loop filter levels the deblocking kernel reads (Y vertical, Y horizontal, U, V edges).</summary>
+    public static void FilterLevelsKernel(Index1D i, ArrayView<int> meta, int luma, int chroma) => meta[Av1FrameMeta.LfLevel + i] = i < 2 ? luma : chroma;
+
+    /// <summary>
+    /// One thread per picture row (luma, then U, then V): the squared error of the frame's row against the source, to
+    /// <paramref name="rows"/>. At most 65536 pixels * 255 * 255 does not fit an int, so rows count in units of 16 (rounded down).
+    /// </summary>
+    public static void RowErrorKernel(Index1D i, ArrayView<int> frame, ArrayView<byte> src, ArrayView<int> rows, Av1FrameSeqEncodeParams p)
+    {
+        int y = i, plane = 0;
+        if (y >= p.Height) { y -= p.Height; plane = 1; }
+        if (plane == 1 && y >= p.ChromaHeight) { y -= p.ChromaHeight; plane = 2; }
+        int width = plane == 0 ? p.Width : p.ChromaWidth, stride = plane == 0 ? p.ReconWidth : p.ReconWidth >> 1;
+        int at = (plane == 0 ? 0 : plane == 1 ? p.ReconUOff : p.ReconVOff) + y * stride;
+        int srcAt = (plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff) + y * width;
+        int sum = 0, part = 0;
+        for (int x = 0; x < width; x++)
+        {
+            int d = frame[at + x] - src[srcAt + x];
+            part += d * d;
+            sum += part >> 4;
+            part &= 15;
+        }
+        rows[i] = sum;
+    }
+
+    /// <summary>Thread 0: the luma rows' sum, thread 1: the chroma rows', to <paramref name="sums"/>[slot * 2 + thread].</summary>
+    public static void ErrorSumKernel(Index1D i, ArrayView<int> rows, ArrayView<long> sums, int slot, int lumaRows)
+    {
+        int from = i == 0 ? 0 : lumaRows, to = i == 0 ? lumaRows : rows.IntLength;
+        long sum = 0;
+        for (int r = from; r < to; r++) sum += rows[r];
+        sums[slot * 2 + i] = sum;
     }
 
     /// <summary>Mode info pass: thread = one mode-info cell (row * FrameMiCols + col); <paramref name="mvs"/> has a vector per 16x16 position.</summary>
