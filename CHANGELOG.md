@@ -14,7 +14,11 @@
   stays the same (2 more header bytes), what a decoder shows is closer to the source: luma error 0.79 -> 0.74 at q 60, 1.96 -> 1.78 at
   q 140, 5.61 -> 4.89 at q 220 (354x290), and the six inter frames after it take fewer bytes at a lower error. The batch entry points do
   not filter yet.
-- Requires SpawnDev.ILGPU 5.4.82 (the embedded shaders are the same as with 5.4.80).
+- **Faster on Wasm with SpawnDev.ILGPU 5.4.83** (workers by measured cost, buffers that stay in place), measured in Chrome with its
+  two switches off / on: writing an AV1 file 2.05x, FLAC decode 2.1x and encode 1.5x, PNG encode 1.33x, WebP decode 1.3x, AV1 + Opus
+  load 1.19x, VP9 encode 1.16x and decode 1.12x; WebP lossy encode unchanged. Test `Probe_Wasm_WorkersByCost_AndBuffersInPlace`
+  (CODECS_WASM_AB=1).
+- Requires SpawnDev.ILGPU 5.4.83 (the embedded shaders are the same as with 5.4.80).
 
 ## 1.1.20 (2026-12-16)
 
