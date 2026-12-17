@@ -102,6 +102,9 @@ internal static class Av1InterEncodeKernels
     /// <summary>One thread per sample: a plane set of bytes (the key frame encoder's reconstruction) as the int samples the prediction reads.</summary>
     public static void ToSamplesKernel(Index1D i, ArrayView<byte> src, ArrayView<int> dst) => dst[i] = src[i];
 
+    /// <summary>One thread per sample: the way back, samples (0 .. 255) as bytes.</summary>
+    public static void ToBytesKernel(Index1D i, ArrayView<int> src, ArrayView<byte> dst) => dst[i] = (byte)src[i];
+
     /// <summary>One thread per pixel of the picture's luma: the reference's, tightly packed (the motion search reads bytes).</summary>
     public static void LumaKernel(Index1D i, ArrayView<int> samples, ArrayView<byte> luma, int width, int stride)
     {

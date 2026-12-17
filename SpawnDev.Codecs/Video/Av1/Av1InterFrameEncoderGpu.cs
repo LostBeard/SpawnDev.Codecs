@@ -33,10 +33,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         ArrayView<short>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int> _residual;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _intra;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _skip;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _deblock;
-    private readonly Action<Index1D, ArrayView<int>, int, int> _filterLevels;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum;
+    private readonly Av1LoopFilterGpu _filter;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         Av1FrameSeqEncodeParams, int, int> _refine;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _mode;
@@ -63,7 +60,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
     private readonly MemoryBuffer1D<short, Stride1D.Dense> _dcAcQuant;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
-    private readonly MemoryBuffer1D<long, Stride1D.Dense> _errors;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
     // per picture size, quantizer and tile grid
@@ -78,9 +74,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private MemoryBuffer1D<long, Stride1D.Dense>? _tileLen;
     // the reference (the last frame's reconstruction) and the frame being predicted, int samples; the two swap per frame
     private MemoryBuffer1D<int, Stride1D.Dense>? _reference, _frame;
-    // the loop filter's level search: the filtered copy, its rows' errors, and per candidate the luma and the chroma error
-    private MemoryBuffer1D<int, Stride1D.Dense>? _trial, _rowErrors;
-    private const int FilterCandidates = 5;
     private bool _hasReference;
     private MemoryBuffer1D<int, Stride1D.Dense>? _meta, _noMask, _mvs, _mvsNext, _costs, _searchArgs, _modes, _modeScratch;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _source, _referenceLuma, _half, _quarter;
@@ -123,10 +116,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.ModeKernel);
         _applyModes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel);
         _skip = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SkipKernel);
-        _deblock = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Av1Deblock.DeblockKernel);
-        _filterLevels = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Av1InterEncodeKernels.FilterLevelsKernel);
-        _rowError = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel);
-        _errorSum = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel);
+        _filter = new Av1LoopFilterGpu(accelerator);
         _symbolize = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int>(Av1InterEncodeKernels.SymbolizeKernel, out var symInfo);
         _symbolizeGroup = symInfo?.MinGroupSize ?? 1;
@@ -140,7 +130,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _dcAcQuant = accelerator.Allocate1D(dcAc);
         _outLen = accelerator.Allocate1D<int>(1);
         _intraCount = accelerator.Allocate1D<int>(1);
-        _errors = accelerator.Allocate1D<long>(FilterCandidates * 2);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
     }
 
@@ -251,53 +240,19 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             await pacer.LaunchedAsync();
         }
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi.View, _coefs!.View, _p, _coefStride);
-        await FilterAsync(baseQIndex);
+        await FilterAsync();
 
         int length = await EncodeSymbolsAsync(width, height, tiles, output);
         (_reference, _frame) = (_frame, _reference);
         return length;
     }
 
-    /// <summary>
-    /// The loop filter on the reconstruction in <c>_frame</c>, at the levels <see cref="LastFilterLevels"/> then has: of none and a few
-    /// levels around the one libaom takes from the quantizer, the luma and the chroma level whose result is closest to the source.
-    /// </summary>
-    private async Task FilterAsync(int baseQIndex)
+    /// <summary>The loop filter on the reconstruction in <c>_frame</c>, at the levels <see cref="LastFilterLevels"/> then has.</summary>
+    private async Task FilterAsync()
     {
-        if (LoopFilterLevel is int fixedLevel) LastFilterLevels = (fixedLevel, fixedLevel);
-        else
-        {
-            // libaom av1_pick_filter_level, LPF_PICK_FROM_Q, an 8-bit inter frame
-            int guess = Math.Clamp((int)((Av1DequantTables.AcLookup8[baseQIndex] * 6017L + 650707 + (1 << 17)) >> 18), 1, 63);
-            var levels = new[] { 0, guess, guess * 2, guess * 4, guess * 8 };
-            for (int k = 0; k < FilterCandidates; k++)
-            {
-                levels[k] = Math.Min(levels[k], 63);
-                _trial!.View.CopyFrom(_frame!.View);
-                if (k > 0) Deblock(_trial.View, levels[k], levels[k]);
-                _rowError(new Index1D(checked((int)_rowErrors!.Length)), _trial.View, _source!.View, _rowErrors.View, _p);
-                _errorSum(new Index1D(2), _rowErrors.View, _errors.View, k, _p.Height);
-            }
-            long[] errors = await _errors.CopyToHostAsync();
-            int luma = 0, chroma = 0;
-            for (int k = 1; k < FilterCandidates; k++)
-            {
-                if (errors[k * 2] < errors[luma * 2]) luma = k;
-                if (errors[k * 2 + 1] < errors[chroma * 2 + 1]) chroma = k;
-            }
-            LastFilterLevels = luma == 0 ? (0, 0) : (levels[luma], levels[chroma]);   // without a luma level the header has no chroma level
-        }
-        if (LastFilterLevels.Luma > 0) Deblock(_frame!.View, LastFilterLevels.Luma, LastFilterLevels.Chroma);
-    }
-
-    /// <summary>The decoder's deblocking passes over <paramref name="frame"/>: every plane's vertical edges, then its horizontal ones.</summary>
-    private void Deblock(ArrayView1D<int, Stride1D.Dense> frame, int luma, int chroma)
-    {
-        _filterLevels(new Index1D(4), _meta!.View, luma, chroma);
-        for (int plane = 0; plane < (chroma > 0 ? 3 : 1); plane++)
-            for (int dir = 0; dir < 2; dir++)
-                _deblock(new Index1D(plane == 0 ? _p.FrameMiCols * _p.FrameMiRows : ((_p.FrameMiCols + 1) >> 1) * ((_p.FrameMiRows + 1) >> 1)),
-                    frame, _meta.View, _mi!.View, _tables.View, plane, dir);
+        LastFilterLevels = LoopFilterLevel is int level ? (level, level)
+            : await _filter.PickAsync(_frame!.View, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame: false);
+        _filter.Apply(_frame!.View, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels.Luma, LastFilterLevels.Chroma);
     }
 
     /// <summary>The framing blob of a frame with the levels <see cref="LastFilterLevels"/>.</summary>
@@ -399,8 +354,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         long samples = (long)_p.ReconWidth * _p.ReconHeight * 3 / 2;
         _reference = _acc.Allocate1D<int>(samples);
         _frame = _acc.Allocate1D<int>(samples);
-        _trial = _acc.Allocate1D<int>(samples);
-        _rowErrors = _acc.Allocate1D<int>(height + 2 * _p.ChromaHeight);
         _noMask = _acc.Allocate1D<int>(1);        // the compound masks' buffer: no compound blocks here
         _mvs = _acc.Allocate1D<int>((long)Av1InterEncodeKernels.Cols16(_p) * ((_p.FrameMiRows + 3) >> 2));
         _mvsNext = _acc.Allocate1D<int>(_mvs.Length);
@@ -451,8 +404,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _constants?.Dispose(); _mi?.Dispose(); _scratchInt?.Dispose(); _tileOff?.Dispose();
         foreach (var framing in _blobs.Values) framing.Blob.Dispose();
         _blobs.Clear();
-        _trial?.Dispose(); _rowErrors?.Dispose();
-        _trial = _rowErrors = null;
         _tile?.Dispose(); _out?.Dispose(); _tileLen?.Dispose();
         _constants = _mi = _scratchInt = _tileOff = null;
         _tile = _out = null;
@@ -473,6 +424,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _dcAcQuant.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _errors.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _dcAcQuant.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _filter.Dispose(); _tables.Dispose();
     }
 }

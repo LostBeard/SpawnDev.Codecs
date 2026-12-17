@@ -59,9 +59,10 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<ushort, global::ILGPU.Stride1D.Dense> _dUshortConsts;
     private readonly MemoryBuffer1D<short, global::ILGPU.Stride1D.Dense> _dDcAcQuant;
     private readonly MemoryBuffer1D<byte, global::ILGPU.Stride1D.Dense> _blob;
-    // What the framing blob on the accelerator was built for (width, height, q, tile grid, frame rate), and where its
+    // What the framing blob on the accelerator was built for (width, height, q, tile grid, frame rate, loop filter levels), and where its
     // uncompressed header is.
-    private (int, int, int, int, int, int, int) _blobKey = (-1, 0, 0, 0, 0, 0, 0);
+    private (int, int, int, int, int, int, int, (int, int)) _blobKey = (-1, 0, 0, 0, 0, 0, 0, (0, 0));
+    private Av1KeyFrameFilterGpu? _filter;
     private int _blobBOffset;
     private int _blobBLen;
     private readonly MemoryBuffer1D<int, global::ILGPU.Stride1D.Dense> _outLen;
@@ -129,6 +130,17 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
         _stageLens = new StageBuffer<int>(accelerator);
         _stageRecon = new StageBuffer<byte>(accelerator);
     }
+
+    /// <summary>
+    /// The loop filter: the single-frame <c>EncodeKeyFrameAsync</c> overloads
+    /// try a few levels on the reconstruction and signal the ones closest to the source (or none). The coded
+    /// picture data stays the same; what a decoder shows gets closer to the source. The batch entry points do not filter yet.
+    /// Default: false.
+    /// </summary>
+    public bool LoopFilter { get; set; }
+
+    /// <summary>The loop filter levels (luma, chroma) of the last single frame (diagnostics).</summary>
+    internal (int Luma, int Chroma) LastFilterLevels { get; private set; }
 
     // ------------------------------------------------------------------
     // Tiles
@@ -341,7 +353,10 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
 
         var tiles = GetTileLayout(width, height);
         await RunTilesAsync(yPlane, uPlane, vPlane, width, height, baseQIndex, tiles);
-        Assemble(width, height, baseQIndex, tiles, _dTile!.View, _dTileLen!.View, _dTileOff!.View, output, _outLen.View, cap);
+        LastFilterLevels = LoopFilter
+            ? await (_filter ??= new Av1KeyFrameFilterGpu(_accelerator)).RunAsync(ReconView, _dSrc!.View, BuildParams(width, height, baseQIndex, tiles, out _))
+            : (0, 0);
+        Assemble(width, height, baseQIndex, tiles, _dTile!.View, _dTileLen!.View, _dTileOff!.View, output, _outLen.View, cap, LastFilterLevels);
         await _accelerator.SynchronizeAsync();
         return (await _outLen.CopyToHostAsync())[0];
     }
@@ -355,15 +370,16 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
         ArrayView1D<byte, global::ILGPU.Stride1D.Dense> tileBytes, ArrayView1D<long, global::ILGPU.Stride1D.Dense> tileLen,
         ArrayView1D<int, global::ILGPU.Stride1D.Dense> tileOff,
         ArrayView1D<byte, global::ILGPU.Stride1D.Dense> output, ArrayView1D<int, global::ILGPU.Stride1D.Dense> outLen,
-        int cap)
+        int cap, (int Luma, int Chroma) filterLevels = default)
     {
         // The blob depends only on these (uniform tile spacing: the two log2 values are the grid), so it is built and
         // uploaded when one of them changes, not per frame.
-        var key = (width, height, baseQIndex, tiles.TileColsLog2, tiles.TileRowsLog2, _frameRateNum, _frameRateDen);
+        var key = (width, height, baseQIndex, tiles.TileColsLog2, tiles.TileRowsLog2, _frameRateNum, _frameRateDen, filterLevels);
         if (key != _blobKey)
         {
             byte[] blob = Av1KeyframeFraming.BuildFramingBlob(
-                width, height, baseQIndex, tiles, _frameRateNum, _frameRateDen, out _blobBOffset, out _blobBLen);
+                width, height, baseQIndex, tiles, _frameRateNum, _frameRateDen, out _blobBOffset, out _blobBLen,
+                filterLevels.Luma, filterLevels.Chroma);
             if (blob.Length > BlobCapacity) throw new InvalidOperationException("AV1 framing blob exceeds its buffer (internal error).");
             DeviceTransfer.Upload(_blob.View, blob);
             _blobKey = key;
@@ -798,6 +814,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
     public void Dispose()
     {
         _frameKernel.Dispose();
+        _filter?.Dispose();
         _obu.Dispose();
         _dByteConsts.Dispose();
         _dUshortConsts.Dispose();

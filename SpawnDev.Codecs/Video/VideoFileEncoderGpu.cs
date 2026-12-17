@@ -354,7 +354,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (av1)
         {
             // the level each frame signals depends on the rate it is shown at and on the tile grid
-            _av1 ??= new Av1KeyframeEncoderGpu(_acc);
+            _av1 ??= new Av1KeyframeEncoderGpu(_acc) { LoopFilter = true };
             _av1.SetFrameRate(fpsNum, fpsDen);
             _av1.LevelLimit = av1LevelLimit;
             if (keyInterval > 1 && frameCount > 1) _av1Inter ??= new Av1InterFrameEncoderGpu(_acc);

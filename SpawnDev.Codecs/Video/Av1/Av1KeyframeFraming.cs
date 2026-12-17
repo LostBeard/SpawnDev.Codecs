@@ -38,13 +38,14 @@ internal static class Av1KeyframeFraming
     /// last candidate (maximum parameters) allows any length.
     /// </remarks>
     internal static byte[] BuildFramingBlob(
-        int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen)
+        int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen,
+        int lumaFilterLevel = 0, int chromaFilterLevel = 0)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen);
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal));
-        byte[] uncompressedHeader = BuildUncompressedHeader(sh, width, height, baseQIndex, tiles);
+        byte[] uncompressedHeader = BuildUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
         bOffset = tableLen + candidates.Sum(c => c.Prefix.Length);
@@ -245,7 +246,7 @@ internal static class Av1KeyframeFraming
 
     /// <summary>The uncompressed frame header for a frame coded with the tile grid <paramref name="tiles"/>.</summary>
     internal static byte[] BuildUncompressedHeader(
-        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles)
+        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0)
     {
         var bw = new Av1BitWriter();
 
@@ -278,7 +279,7 @@ internal static class Av1KeyframeFraming
         // disable_cdf_update=true -&gt; mightBwdAdapt=false -&gt; NO refresh_frame_context bit.
         // (libaom encoder gates this on `!disable_cdf_update`.)
 
-        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex);
+        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel);
 
         // ---- reference_mode skipped: intra-only frame ----
 

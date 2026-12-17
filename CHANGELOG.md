@@ -9,8 +9,12 @@
 - **AV1 files: inter frames use the loop filter.** Per frame the encoder filters its reconstruction at four levels around libaom's
   guess from the quantizer and keeps the level (or no filter) closest to the source, luma and chroma each. Against the same quality
   through a finer quantizer, key frame included (354x290, 7 frames): 9% fewer bytes at q 60, 6% at q 140, 3% at q 220, 4% for a
-  still picture at q 140. Key frames are not filtered yet.
-- Requires SpawnDev.ILGPU 5.4.81 (the embedded shaders are the same as with 5.4.80).
+  still picture at q 140.
+- **AV1 key frames: `Av1KeyframeEncoderGpu.LoopFilter`** (default false; `VideoFileEncoderGpu` turns it on). The coded picture data
+  stays the same (2 more header bytes), what a decoder shows is closer to the source: luma error 0.79 -> 0.74 at q 60, 1.96 -> 1.78 at
+  q 140, 5.61 -> 4.89 at q 220 (354x290), and the six inter frames after it take fewer bytes at a lower error. The batch entry points do
+  not filter yet.
+- Requires SpawnDev.ILGPU 5.4.82 (the embedded shaders are the same as with 5.4.80).
 
 ## 1.1.20 (2026-12-16)
 
