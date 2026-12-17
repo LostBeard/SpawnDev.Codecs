@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.20-local.1</Version>
-		<PackageReleaseNotes>1.1.19: faster first use in the browser: AV1, VP9, Opus and FLAC decoders build their shaders in parallel, the AV1 and Opus ones ship precompiled, and the common AV1 files need much smaller shaders. Requires SpawnDev.ILGPU 5.4.78. Full list: CHANGELOG.</PackageReleaseNotes>
+		<Version>1.1.21-local.1</Version>
+		<PackageReleaseNotes>1.1.20: AV1 files with inter frames (much smaller), Opus speech and VP8 batch encode fixed for WebGPU on Macs, precompiled shaders used on Macs too, DLL a third smaller. Requires SpawnDev.ILGPU 5.4.80. Full list: CHANGELOG.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<!-- WebGPU shaders of the [PrecompiledKernel] kernels generated at build time and embedded in this DLL (SpawnDev.ILGPU
 		     registers them itself on the first lookup of a Codecs kernel: consumers do nothing); the three WebGPU device classes -->
