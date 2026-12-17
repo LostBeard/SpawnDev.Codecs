@@ -202,21 +202,35 @@ public sealed class VideoLoaderGpu : IDisposable
                 t.Used = true;
                 var tracks = Mp4Demuxer.Read(file);
                 var video = tracks.FirstOrDefault(t => t.Handler == "vide") ?? throw new InvalidDataException("No video track.");
-                if (video.SampleEntry != "av01") throw new NotSupportedException($"MP4 video '{video.SampleEntry}': AV1 loads from MP4.");
-                StartAv1Load(opus: tracks.FirstOrDefault(tr => tr.Handler == "soun")?.SampleEntry == "Opus");
+                bool vp9 = video.SampleEntry == "vp09";
+                if (!vp9 && video.SampleEntry != "av01") throw new NotSupportedException($"MP4 video '{video.SampleEntry}': AV1 and VP9 load from MP4.");
+                bool opus = tracks.FirstOrDefault(tr => tr.Handler == "soun")?.SampleEntry == "Opus";
+                if (vp9) { _ = HoldVp9Async(); if (opus) _ = HoldOpusAsync(); }
+                else StartAv1Load(opus);
                 // the average frame rate: frames over the track's duration
                 long total = video.Samples.Sum(s => s.Duration);
                 double fps = total > 0 ? video.Samples.Count * (double)video.Timescale / total : 0;
-                var packets = Av1Packets.ReadFile(file).ToList();
-                t.Demux = demux.Elapsed.TotalMilliseconds;
-                var (w, h, pictures, bits, transfer) = await DecodeAv1Async(packets, t);
+                int w, h, bits = 8, transfer = 2;   // VP9: 8 bits, transfer unspecified (LoadedVideo's defaults)
+                List<float[]> pictures;
+                if (vp9)
+                {
+                    // a VP9 sample is one frame or a superframe, as an IVF frame (ISO/IEC 14496-12 + the VP9 codec ISO binding)
+                    t.Demux = demux.Elapsed.TotalMilliseconds;
+                    (w, h, pictures) = await DecodeVp9Async(video.Samples.Select(s => s.Data), t);
+                }
+                else
+                {
+                    var packets = Av1Packets.ReadFile(file).ToList();
+                    t.Demux = demux.Elapsed.TotalMilliseconds;
+                    (w, h, pictures, bits, transfer) = await DecodeAv1Async(packets, t);
+                }
                 LoadedAudio? sound = null;
                 UndecodedAudio? undecoded = null;
                 var audio = tracks.FirstOrDefault(t => t.Handler == "soun");
                 if (audio != null)
                 {
                     if (audio.SampleEntry == "Opus" && audio.SampleEntryBoxes.TryGetValue("dOps", out var dOps))
-                        sound = await DecodeOpusAsync(OpusHeadFromDOps(dOps), audio.Samples.Select(s => s.Data), 0, t);
+                        sound = await DecodeOpusAsync(OpusHeadFromDOps(dOps), audio.Samples.Select(s => s.Data), 0, t, Mp4OpusLength(audio, dOps));
                     else
                     {
                         // not a Codecs codec (ComfyUI writes AAC into MP4): handed over undecoded, with the encoder delay
@@ -248,6 +262,22 @@ public sealed class VideoLoaderGpu : IDisposable
                 return new LoadedVideo(w, h, fps, pictures, null) { BitDepth = bits, TransferCharacteristics = transfer };
             }
         }
+    }
+
+    /// <summary>
+    /// The samples (48 kHz) an MP4 Opus track plays: its sample table's durations past the pre-skip (a writer shortens the last
+    /// packet's duration to where the sound ends), and no more than its edit list's segment (Encapsulation of Opus in ISO Base Media File
+    /// Format, 4.4). -1: everything the packets decode to.
+    /// </summary>
+    internal static long Mp4OpusLength(Mp4Track audio, byte[] dOps)
+    {
+        if (dOps.Length < 4 || audio.Timescale == 0) return -1;
+        long preSkip = dOps[2] << 8 | dOps[3];   // dOps: Version, OutputChannelCount, PreSkip (big-endian)
+        long length = audio.Samples.Sum(s => s.Duration) * 48000 / audio.Timescale - preSkip;
+        var edit = audio.Edits.FirstOrDefault(e => e.MediaTime >= 0);
+        if (audio.Edits.Count > 0 && edit.SegmentDuration > 0 && audio.MovieTimescale > 0)
+            length = Math.Min(length, (edit.SegmentDuration * 48000 + audio.MovieTimescale / 2) / audio.MovieTimescale);
+        return Math.Max(0, length);
     }
 
     private static double MeanRate(List<long> ticks, double ticksPerSecond)
@@ -381,7 +411,7 @@ public sealed class VideoLoaderGpu : IDisposable
     }
 
     /// <summary>An Opus track: decoded at 48 kHz, the pre-skip and <paramref name="discardEnd"/> trailing samples trimmed.</summary>
-    private async Task<LoadedAudio> DecodeOpusAsync(byte[]? head, IEnumerable<byte[]> packets, long discardEnd, TimingSink t)
+    private async Task<LoadedAudio> DecodeOpusAsync(byte[]? head, IEnumerable<byte[]> packets, long discardEnd, TimingSink t, long length = -1)
     {
         if (head == null || head.Length < 19 || System.Text.Encoding.ASCII.GetString(head, 0, 8) != "OpusHead")
             throw new InvalidDataException("Opus track without an OpusHead.");
@@ -399,6 +429,7 @@ public sealed class VideoLoaderGpu : IDisposable
         t.Audio = sw.Elapsed.TotalMilliseconds;
         long total = pcm.Count / channels;
         long keep = Math.Max(0, total - preSkip - discardEnd);
+        if (length >= 0) keep = Math.Min(keep, length);
         return new LoadedAudio(48000, channels, pcm.GetRange(preSkip * channels, (int)keep * channels).ToArray());
     }
 }

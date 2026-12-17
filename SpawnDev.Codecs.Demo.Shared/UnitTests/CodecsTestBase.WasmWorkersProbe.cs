@@ -60,6 +60,20 @@ public abstract partial class CodecsTestBase
                 ("WebP lossy, 512x384, encode", async () => await webp.EncodeAsync(rgba, 512, 384)),
                 ("WebP lossy, 512x384, decode", async () => (await webpDecoder.DecodeAsync(webpFile)).Pixels),
             };
+            // CODECS_WASM_TRACE=<part of a name>: only that job, warm, then one pass with WasmBackend.VerboseLogging (a line per dispatch)
+            string? trace = Environment.GetEnvironmentVariable("CODECS_WASM_TRACE");
+            if (!string.IsNullOrEmpty(trace))
+            {
+                var job = work.First(x => x.Name.Contains(trace, StringComparison.OrdinalIgnoreCase));
+                for (int pass = 0; pass < 4; pass++) await job.Run();
+                await acc.SynchronizeAsync();
+                SpawnDev.ILGPU.Wasm.Backend.WasmBackend.VerboseLogging = true;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                try { await job.Run(); await acc.SynchronizeAsync(); }
+                finally { SpawnDev.ILGPU.Wasm.Backend.WasmBackend.VerboseLogging = false; }
+                Console.WriteLine($"[report] Wasm: traced {job.Name}: {sw.Elapsed.TotalMilliseconds:F0} ms with logging");
+                return;
+            }
             const int warm = 2, passes = 5;
             var failures = new List<string>();
             foreach (var (name, run) in work)

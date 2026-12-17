@@ -30,7 +30,11 @@ public readonly record struct Mp4Edit(long SegmentDuration, long MediaTime);
 /// <param name="Edits">The edit list (empty when there is none).</param>
 /// <param name="Samples">The samples in decode order.</param>
 public sealed record Mp4Track(uint TrackId, string Handler, string SampleEntry, IReadOnlyDictionary<string, byte[]> SampleEntryBoxes,
-    uint Timescale, int Width, int Height, int Channels, int SampleRate, IReadOnlyList<Mp4Edit> Edits, IReadOnlyList<Mp4Sample> Samples);
+    uint Timescale, int Width, int Height, int Channels, int SampleRate, IReadOnlyList<Mp4Edit> Edits, IReadOnlyList<Mp4Sample> Samples)
+{
+    /// <summary>The movie's timescale (mvhd), the unit of <see cref="Mp4Edit.SegmentDuration"/>; 0 when the file has no mvhd.</summary>
+    public uint MovieTimescale { get; init; }
+}
 
 /// <summary>Reads the tracks of an MP4 file.</summary>
 public static class Mp4Demuxer
@@ -83,6 +87,7 @@ public static class Mp4Demuxer
             foreach (var t in Boxes(d, mvex.Start, mvex.End))
                 if (t.Type == "trex") trex[U32(d, t.Start + 4)] = (U32(d, t.Start + 12), U32(d, t.Start + 16));
 
+        uint movieTimescale = Child(d, moov, "mvhd") is { } mvhd ? U32(d, mvhd.Start + (d[(int)mvhd.Start] == 1 ? 20 : 12)) : 0;
         var tracks = new List<Mp4Track>();
         foreach (var trak in Boxes(d, moov.Start, moov.End))
         {
@@ -143,7 +148,7 @@ public static class Mp4Demuxer
             if (stbl != null) ReadSampleTable(d, stbl.Value, samples);
             trex.TryGetValue(trackId, out var defaults);
             ReadFragments(d, top, trackId, defaults.Duration, defaults.Size, samples);
-            tracks.Add(new Mp4Track(trackId, handler, entryType, entryBoxes, timescale, width, height, channels, rate, edits, samples));
+            tracks.Add(new Mp4Track(trackId, handler, entryType, entryBoxes, timescale, width, height, channels, rate, edits, samples) { MovieTimescale = movieTimescale });
         }
         return tracks;
     }

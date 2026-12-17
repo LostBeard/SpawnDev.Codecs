@@ -14,6 +14,10 @@
   stays the same (2 more header bytes), what a decoder shows is closer to the source: luma error 0.79 -> 0.74 at q 60, 1.96 -> 1.78 at
   q 140, 5.61 -> 4.89 at q 220 (354x290), and the six inter frames after it take fewer bytes at a lower error. The batch entry points do
   not filter yet.
+- **`VideoLoaderGpu` loads VP9 from MP4** (it said "AV1 loads from MP4"). The same clip as MP4 and as WebM loads to the same pictures,
+  frame rate and sound on every backend.
+- **FIX: Opus sound from MP4 played up to 20 ms too long**: the loader decoded the last packet whole and ignored where the track
+  ends (the sample table's durations, the edit list). `Mp4Track.MovieTimescale` is new (the edit list's unit).
 - **Faster on Wasm with SpawnDev.ILGPU 5.4.83** (workers by measured cost, buffers that stay in place), measured in Chrome with its
   two switches off / on: writing an AV1 file 2.05x, FLAC decode 2.1x and encode 1.5x, PNG encode 1.33x, WebP decode 1.3x, AV1 + Opus
   load 1.19x, VP9 encode 1.16x and decode 1.12x; WebP lossy encode unchanged. Test `Probe_Wasm_WorkersByCost_AndBuffersInPlace`
