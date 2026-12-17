@@ -3,8 +3,8 @@
 // AV1 inter frame encoder, host side (pure coordinator): allocation, constant uploads, dispatch order, one read back of the
 // temporal unit. The work is in the VP9 encoder's motion search, Av1InterEncodeKernels (mode info, residual, symbols), the
 // decoder's inter prediction kernel and the key frame encoder's residual coding, range coder pass and OBU assembly. Milestone
-// M4 in progress (Plans/PLAN-Encoders-Full-Coverage.md): quarter-pixel motion, the neighbours' vectors and the residual.
-// Internal until it has intra blocks and a key frame interval.
+// M4 (Plans/PLAN-Encoders-Full-Coverage.md): quarter-pixel motion, the neighbours' vectors, the residual, intra blocks. Used by
+// VideoFileEncoderGpu, which places the key frames.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -30,22 +30,29 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int> _symbolize;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
-        ArrayView<short>, Av1FrameSeqEncodeParams, int, int> _residual;
+        ArrayView<short>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int> _residual;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _intra;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _skip;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         Av1FrameSeqEncodeParams, int, int> _refine;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _mode;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes;
 
     /// <summary>Tests only: false leaves the motion at whole pixels (what sub-pixel motion gains is measured against it).</summary>
     internal bool SubPixelMotion = true;
+
+    /// <summary>Tests only: false codes new picture content as inter blocks with a residual (what intra blocks gain is measured against it).</summary>
+    internal bool IntraBlocks = true;
+
+    /// <summary>The 16x16 positions the last frame coded as intra blocks (diagnostics).</summary>
+    internal int LastIntraPositions { get; private set; }
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
         Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int> _rangeCode;
     private readonly int _symbolizeGroup, _rangeCodeGroup;
     private readonly MemoryBuffer1D<ushort, Stride1D.Dense> _constsUshort;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
     private readonly MemoryBuffer1D<short, Stride1D.Dense> _dcAcQuant;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
     // per picture size, quantizer and tile grid
@@ -58,11 +65,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     // the reference (the last frame's reconstruction) and the frame being predicted, int samples; the two swap per frame
     private MemoryBuffer1D<int, Stride1D.Dense>? _reference, _frame;
     private bool _hasReference;
-    private MemoryBuffer1D<int, Stride1D.Dense>? _meta, _noMask, _mvs, _mvsNext, _searchArgs, _modes, _modeScratch;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _meta, _noMask, _mvs, _mvsNext, _costs, _searchArgs, _modes, _modeScratch;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _source, _referenceLuma, _half, _quarter;
     private int _halfW, _halfH, _quarterW, _quarterH;
     // the residual pass: coefficients and contexts per tile (the key frame transform pass's layout), and a wave's scratch
-    private const int ResidualWave = 4096;   // 16x16 positions a launch (about 5 KB of scratch each)
+    // 16x16 positions a launch (about 5 KB of scratch each); more than any diagonal has (65536 / 16)
+    private const int ResidualWave = 4096;
     private MemoryBuffer1D<int, Stride1D.Dense>? _coefs, _xfInt;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _xfByte;
     private MemoryBuffer1D<short, Stride1D.Dense>? _xfShort;
@@ -89,9 +97,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _luma = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, int, int>(Av1InterEncodeKernels.LumaKernel);
         _pack = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.PackKernel);
         _residual = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
-            ArrayView<byte>, ArrayView<int>, ArrayView<short>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.ResidualKernel);
+            ArrayView<byte>, ArrayView<int>, ArrayView<short>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1InterEncodeKernels.ResidualKernel);
+        _intra = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+            Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.IntraKernel);
         _refine = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.RefineKernel);
+            ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.RefineKernel);
         _mode = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
             Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.ModeKernel);
         _applyModes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel);
@@ -108,6 +118,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int i = 0; i < 256; i++) { dcAc[i] = Av1DequantTables.DcLookup8[i]; dcAc[256 + i] = Av1DequantTables.AcLookup8[i]; }
         _dcAcQuant = accelerator.Allocate1D(dcAc);
         _outLen = accelerator.Allocate1D<int>(1);
+        _intraCount = accelerator.Allocate1D<int>(1);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
     }
 
@@ -137,17 +148,19 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         DeviceTransfer.Upload(_source!.View.SubView(_p.YPlaneOff, yLen), y.Span.Slice(0, yLen));
         DeviceTransfer.Upload(_source.View.SubView(_p.UPlaneOff, uvLen), u.Span.Slice(0, uvLen));
         DeviceTransfer.Upload(_source.View.SubView(_p.VPlaneOff, uvLen), v.Span.Slice(0, uvLen));
-        int length = await EncodeSourceAsync(baseQIndex, tiles, _out!.View);
+        int length = await EncodeSourceAsync(baseQIndex, tiles, _out!.View, 100);
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
 
     /// <summary>
     /// The same for planes on the accelerator, into <paramref name="output"/> (at least
-    /// <see cref="Av1KeyframeEncoderGpu.GetMaxEncodedSize"/> bytes) on the accelerator; returns the temporal unit's length.
+    /// <see cref="Av1KeyframeEncoderGpu.GetMaxEncodedSize"/> bytes) on the accelerator; returns the temporal unit's length. 0, with
+    /// nothing encoded and the reference kept: more than <paramref name="maxIntraPercent"/> percent of the picture is new (a scene
+    /// cut), which the caller codes better as a key frame.
     /// </summary>
     public async Task<int> EncodeFrameAsync(
         ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v,
-        int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output)
+        int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int maxIntraPercent = 100)
     {
         Prepare(width, height, baseQIndex, tiles);
         int yLen = width * height, uvLen = _p.ChromaWidth * _p.ChromaHeight;
@@ -156,11 +169,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _source!.View.SubView(_p.YPlaneOff, yLen).CopyFrom(y.SubView(0, yLen));
         _source.View.SubView(_p.UPlaneOff, uvLen).CopyFrom(u.SubView(0, uvLen));
         _source.View.SubView(_p.VPlaneOff, uvLen).CopyFrom(v.SubView(0, uvLen));
-        return await EncodeSourceAsync(baseQIndex, tiles, output);
+        return await EncodeSourceAsync(baseQIndex, tiles, output, maxIntraPercent);
     }
 
-    /// <summary>Encodes the planes in <c>_source</c> into <paramref name="output"/>; returns the temporal unit's length.</summary>
-    private async Task<int> EncodeSourceAsync(int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output)
+    /// <summary>Encodes the planes in <c>_source</c> into <paramref name="output"/>; returns the temporal unit's length (0: see <c>maxIntraPercent</c> above).</summary>
+    private async Task<int> EncodeSourceAsync(int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int maxIntraPercent)
     {
         if (!_hasReference) throw new InvalidOperationException("No reference: call SetReference with the key frame's reconstruction first.");
         int width = _p.Width, height = _p.Height;
@@ -175,14 +188,25 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _fullPel(new Index1D(checked((int)_mvs!.Length)), _quarter.View, _half.View, _source.View, _referenceLuma.View, _searchArgs!.View, _mvs.View);
 
         // half pixels, quarter pixels, then the neighbours' vectors, each pass from the last one's result
+        int newMvCost = Av1DequantTables.AcLookup8[baseQIndex] * 3 / 2;   // as the VP9 encoder's cost of a coded vector
         for (int pass = SubPixelMotion ? Av1InterEncodeKernels.RefineHalf : Av1InterEncodeKernels.RefineMerge; pass < Av1InterEncodeKernels.RefinePasses; pass++)
         {
             _refine(new Index1D(checked((int)_mvs.Length)), _reference.View, _meta!.View, _tables.View, _source.View, _mvs.View, _mvsNext!.View,
-                _p, pass, Av1DequantTables.AcLookup8[baseQIndex] * 3 / 2);   // as the VP9 encoder's cost of a coded vector
+                _costs!.View, _p, pass, newMvCost);
             (_mvs, _mvsNext) = (_mvsNext, _mvs);
         }
 
-        // the decoder's own prediction of every block, then the residual on it: this frame's reconstruction
+        // where the picture is new: intra blocks
+        LastIntraPositions = 0;
+        if (IntraBlocks)
+        {
+            _intraCount.View.MemSetToZero();
+            _intra(new Index1D(checked((int)_mvs.Length)), _source.View, _mvs.View, _costs!.View, _intraCount.View, _p, newMvCost);
+            LastIntraPositions = (await _intraCount.CopyToHostAsync())[0];
+            if (100L * LastIntraPositions > (long)maxIntraPercent * _mvs.Length) return 0;
+        }
+
+        // the decoder's own prediction of every inter block, then the residual on it: this frame's reconstruction
         await DecideModesAsync();
         for (int plane = 0; plane < 3; plane++)
             _predict(new Index1D((_p.ReconWidth >> (plane > 0 ? 1 : 0)) * (_p.ReconHeight >> (plane > 0 ? 1 : 0))),
@@ -192,7 +216,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int at = 0; at < positions; at += wave)
         {
             _residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View, _dcAcQuant.View,
-                _xfByte.View, _xfInt!.View, _xfShort!.View, _p, at, _coefStride);
+                _xfByte.View, _xfInt!.View, _xfShort!.View, _mvs.View, _p, at, _coefStride, -1);
+            await pacer.LaunchedAsync();
+        }
+        // then the intra blocks: each predicts from the blocks above it and to its left
+        int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = positions / cols16;
+        for (int d = 0; LastIntraPositions > 0 && d < cols16 + rows16 - 1; d++)
+        {
+            int count = Math.Min(d, rows16 - 1) - Math.Max(0, d - (cols16 - 1)) + 1;
+            _residual(new Index1D(count), _source.View, _frame!.View, _coefs!.View, _dcAcQuant.View,
+                _xfByte.View, _xfInt!.View, _xfShort!.View, _mvs.View, _p, 0, _coefStride, d);
             await pacer.LaunchedAsync();
         }
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi.View, _coefs!.View, _p, _coefStride);
@@ -212,7 +245,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return await packed.View.CopyToHostAsync();
     }
 
-    /// <summary>The last frame's motion vectors, one per 16x16 position in raster order (diagnostics).</summary>
+    /// <summary>The last frame's motion vectors, one per 16x16 position in raster order (Av1InterEncodeKernels.IntraBlock: intra; diagnostics).</summary>
     public async Task<int[]> ReadMotionAsync() => await (_mvs ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
 
     /// <summary>
@@ -293,6 +326,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _noMask = _acc.Allocate1D<int>(1);        // the compound masks' buffer: no compound blocks here
         _mvs = _acc.Allocate1D<int>((long)Av1InterEncodeKernels.Cols16(_p) * ((_p.FrameMiRows + 3) >> 2));
         _mvsNext = _acc.Allocate1D<int>(_mvs.Length);
+        _costs = _acc.Allocate1D<int>(_mvs.Length);
         int units = _p.FrameMiCols * _p.FrameMiRows / 4;   // 8x8 units
         _modes = _acc.Allocate1D<int>(units);
         _modeScratch = _acc.Allocate1D<int>((long)Math.Min(units, 1 << 16) * Av1InterEncodeKernels.LocInts);
@@ -342,9 +376,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _blob = _tile = _out = null;
         _tileLen = null;
         _reference?.Dispose(); _frame?.Dispose(); _meta?.Dispose(); _noMask?.Dispose(); _mvs?.Dispose(); _searchArgs?.Dispose();
-        _mvsNext?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
+        _mvsNext?.Dispose(); _costs?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
         _source?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
-        _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _searchArgs = _modes = _modeScratch = null;
+        _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _searchArgs = _modes = _modeScratch = null;
         _coefs?.Dispose(); _xfInt?.Dispose(); _xfByte?.Dispose(); _xfShort?.Dispose();
         _coefs = _xfInt = null; _xfByte = null; _xfShort = null;
         _source = _referenceLuma = _half = _quarter = null;
@@ -357,6 +391,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _dcAcQuant.Dispose(); _outLen.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _dcAcQuant.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _tables.Dispose();
     }
 }

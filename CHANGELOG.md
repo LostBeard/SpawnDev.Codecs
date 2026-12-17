@@ -2,6 +2,10 @@
 
 ## 1.1.21 (unreleased)
 
+- **AV1 files: new picture content in an inter frame is coded as intra blocks** (DC prediction from the blocks above and to the left),
+  where that is closer to the source than the best match in the last frame. A frame in which a 110x110 object appears in a panning
+  picture, q 60: 5308 instead of 7089 bytes at 352x288, 14507 instead of 16314 at 834x470, at a slightly lower luma error. A frame
+  that is new in more than half of its picture becomes a key frame at once.
 - Requires SpawnDev.ILGPU 5.4.81 (the embedded shaders are the same as with 5.4.80).
 
 ## 1.1.20 (2026-12-16)

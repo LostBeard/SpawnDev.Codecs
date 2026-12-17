@@ -69,4 +69,7 @@ reference_select = 0, every global motion type IDENTITY.
 - [x] M4b a key frame interval; the VideoFileEncoderGpu AV1 path writes inter frames.
       DONE 2026-12-16: a key frame every KeyFrameInterval frames and where an inter frame would be larger than the last key
       frame; the file's level covers its longest inter frame.
-- [ ] M4c intra blocks in inter frames (new content is all residual so far).
+- [x] M4c intra blocks in inter frames.
+      DONE 2026-12-17: per 16x16 position, DC of the source's neighbours against the refined vector's cost; the intra blocks are
+      reconstructed after the inter blocks, diagonal by diagonal. More than half of the positions intra: a key frame.
+- [ ] M5 loop filter (the decoder's Av1Deblock on the reconstruction; levels from the quantizer), then CDEF.

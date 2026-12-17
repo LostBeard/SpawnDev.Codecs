@@ -1,21 +1,24 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions (libaom: BSD-2-Clause +
 // AV1 Patent License 1.0).
 //
-// AV1 inter frame encoding, milestone M4 in progress (Plans/PLAN-Encoders-Full-Coverage.md, step 1): every block is inter on
+// AV1 inter frame encoding, milestone M4 (Plans/PLAN-Encoders-Full-Coverage.md, step 1): a block is inter on
 // LAST_FRAME with a quarter-pixel motion vector: NEARESTMV / NEARMV where a neighbour's vector from the decoder's MV stack is
 // its own, GLOBALMV (identity global motion) for a zero vector, else NEWMV; with a DCT_DCT residual of its largest transforms,
-// or skipped where nothing is left to code.
+// or skipped where nothing is left to code; or intra (DC_PRED) where its neighbours predict it better than the last frame.
 //
 // Passes:
 //   0. Motion vectors, one per 16x16 position: the VP9 encoder's full-pel pyramid search (Vp9MotionSearchKernels; the units
 //      and the packing are the same), then refined at half and quarter pixels on the decoder's own prediction, and merged with
-//      the neighbours' vectors (RefineKernel).
+//      the neighbours' vectors (RefineKernel). Then the positions whose picture is new become intra (IntraKernel): the vector
+//      buffer holds IntraBlock for them.
 //   1. Mode info (one thread per 4x4 cell): the frame's mode-info grid, in the DECODER's layout (Av1Mi). The frame's
 //      prediction is then the decoder's own kernel on it (Av1InterPred.InterPredKernel), so both reconstruct the same.
 //      The block's mode comes from the MV stack, which depends on the neighbours' vectors but not on their modes, so every block
 //      decides at once (ModeKernel, then ApplyModesKernel writes the grid).
-//   2. Residual (one thread per 16x16 position; no block depends on another's reconstruction): source - prediction through the
-//      key frame encoder's transform, quantizer and reconstruction (Av1FrameSequentialEncodeKernel.CodeResidual).
+//   2. Residual (one thread per 16x16 position): source - prediction through the key frame encoder's transform, quantizer and
+//      reconstruction (Av1FrameSequentialEncodeKernel.CodeResidual). The inter blocks first, all at once (none depends on
+//      another's reconstruction), then the intra blocks, which predict from what is above and to the left of them, diagonal by
+//      diagonal.
 //   3. Skip (one thread per cell): the skip flag of every block without a coefficient.
 //   4. Symbols (one thread per 16x16 slot, like the key frame's symbol pass): each block's syntax. Its contexts come from
 //      the decoder's own helpers on the finished grid (Av1ParseKernels.IntraInterCtx / AddOne / CountCtx, Av1MvRef.Find),
@@ -42,7 +45,10 @@ internal static class Av1InterEncodeKernels
     private const int LastFrame = 1, NoneFrame = -1;
     private const int NearestMvMode = 13, NearMvMode = 14, GlobalMvMode = 15, NewMvMode = 16;
     private const int Block8x8 = 3, Block16x16 = 6;
-    private const int PartitionNone = 0;
+    private const int PartitionNone = 0, DcPred = 0;
+
+    /// <summary>In the vector buffer: this 16x16 position is intra.</summary>
+    public const int IntraBlock = int.MinValue;
 
     /// <summary>The constant buffer of a frame (host-built metadata and constant tables, no codec data).</summary>
     public static int[] BuildConstants(Av1FrameSeqEncodeParams p)
@@ -126,10 +132,11 @@ internal static class Av1InterEncodeKernels
     /// One thread per 16x16 position: of its vector in <paramref name="mvsIn"/> and this pass's candidates, the one with the least
     /// cost: the luma difference between the source and the decoder's own prediction (Av1InterPred.PredictTranslation: EIGHTTAP,
     /// its edge handling), plus <paramref name="newMvCost"/> for a vector that has to be coded. Every position reads the same snapshot.
+    /// <paramref name="costs"/> gets the cost of the vector kept.
     /// </summary>
     public static void RefineKernel(
         Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<byte> src,
-        ArrayView<int> mvsIn, ArrayView<int> mvsOut, Av1FrameSeqEncodeParams p, int pass, int newMvCost)
+        ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> costs, Av1FrameSeqEncodeParams p, int pass, int newMvCost)
     {
         int cols = Cols16(p), rows = (p.FrameMiRows + 3) >> 2;
         int r16 = i / cols, c16 = i - r16 * cols;
@@ -190,6 +197,43 @@ internal static class Av1InterEncodeKernels
             }
         }
         mvsOut[i] = bestMv;
+        costs[i] = best;
+    }
+
+    /// <summary>
+    /// One thread per 16x16 position, after the last refinement: where the DC of the source pixels above and to the left (the
+    /// prediction DC_PRED makes, up to the neighbours' coding error) is closer to the source than the best vector's prediction by more
+    /// than <paramref name="bias"/>, the position becomes <see cref="IntraBlock"/>. <paramref name="count"/>[0] counts them.
+    /// </summary>
+    public static void IntraKernel(Index1D i, ArrayView<byte> src, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> count,
+        Av1FrameSeqEncodeParams p, int bias)
+    {
+        int cols = Cols16(p), r16 = i / cols, c16 = i - r16 * cols;
+        int x = c16 * 16, y = r16 * 16;
+        int w = p.Width - x < 16 ? p.Width - x : 16, h = p.Height - y < 16 ? p.Height - y : 16;
+        int at = p.YPlaneOff + y * p.Width + x;
+        int sum = 0, n = 0;
+        if (r16 % (p.TileHeightSb * 4) != 0)   // inside the tile: nothing predicts across its edge
+        {
+            for (int k = 0; k < w; k++) sum += src[at - p.Width + k];
+            n += w;
+        }
+        if (c16 % (p.TileWidthSb * 4) != 0)
+        {
+            for (int k = 0; k < h; k++) sum += src[at - 1 + k * p.Width];
+            n += h;
+        }
+        int dc = n == 0 ? 128 : (sum + (n >> 1)) / n;
+        int cost = bias, limit = costs[i];
+        for (int dy = 0; dy < h && cost < limit; dy++)
+            for (int dx = 0; dx < w; dx++)
+            {
+                int d = src[at + dy * p.Width + dx] - dc;
+                cost += d < 0 ? -d : d;
+            }
+        if (cost >= limit) return;
+        mvs[i] = IntraBlock;
+        Atomic.Add(ref count[0], 1);
     }
 
     /// <summary>Mode info pass: thread = one mode-info cell (row * FrameMiCols + col); <paramref name="mvs"/> has a vector per 16x16 position.</summary>
@@ -202,12 +246,13 @@ internal static class Av1InterEncodeKernels
         for (int k = 0; k < Av1Mi.Stride; k++) mi[m + k] = 0;
         mi[m + Av1Mi.BSize] = (whole ? Block16x16 : Block8x8) + 1;
         int mv = mvs[(row >> 2) * Cols16(p) + (col >> 2)];
-        mi[m + Av1Mi.YMode] = mv == 0 ? GlobalMvMode : NewMvMode;
-        mi[m + Av1Mi.Mv0] = mv;
+        bool intra = mv == IntraBlock;
+        mi[m + Av1Mi.YMode] = intra ? DcPred : mv == 0 ? GlobalMvMode : NewMvMode;   // the chroma mode is 0: UV_DC_PRED
+        mi[m + Av1Mi.Mv0] = intra ? 0 : mv;
         mi[m + Av1Mi.Skip] = 1;
         mi[m + Av1Mi.TxSize] = whole ? 2 : 1;            // TX_16X16 / TX_8X8 (TX_MODE_LARGEST)
         mi[m + Av1Mi.InterTxSize] = whole ? 2 : 1;
-        mi[m + Av1Mi.RefFrame] = LastFrame;
+        mi[m + Av1Mi.RefFrame] = intra ? 0 : LastFrame;
         mi[m + Av1Mi.RefFrame1] = NoneFrame;
         mi[m + Av1Mi.QIndex] = p.BaseQIndex;
         mi[m + Av1Mi.CompIdx] = 1;
@@ -235,17 +280,28 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// Residual pass: thread = one 16x16 position (raster, from <paramref name="start"/>). <paramref name="frame"/> has the
     /// frame's prediction and gets its reconstruction; the coefficients and entropy contexts go to the position's slot of
-    /// <paramref name="coefs"/>, laid out as the key frame's transform pass leaves them.
+    /// <paramref name="coefs"/>, laid out as the key frame's transform pass leaves them. <paramref name="diagonal"/> -1: the inter
+    /// blocks, whose prediction is in the frame. Else the intra blocks on that anti-diagonal of positions (thread = its position from
+    /// the top), after the inter blocks and the diagonals before it.
     /// </summary>
     public static void ResidualKernel(
         Index1D i, ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs, ArrayView<short> dcAcQuant,
-        ArrayView<byte> xfByte, ArrayView<int> xfInt, ArrayView<short> xfShort,
-        Av1FrameSeqEncodeParams p, int start, int coefStride)
+        ArrayView<byte> xfByte, ArrayView<int> xfInt, ArrayView<short> xfShort, ArrayView<int> mvs,
+        Av1FrameSeqEncodeParams p, int start, int coefStride, int diagonal)
     {
         int cols = Cols16(p), pos = start + i;
+        bool intra = diagonal >= 0;
+        if (intra)
+        {
+            int top = diagonal - (cols - 1);
+            if (top < 0) top = 0;
+            int row = top + i;
+            pos = row * cols + diagonal - row;
+        }
         int miRow = pos / cols * 4, miCol = (pos - pos / cols * cols) * 4;
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
-        SlotOf(p, miRow, miCol, coefStride, out _, out int slotBase);
+        if ((mvs[pos] == IntraBlock) != intra) return;
+        SlotOf(p, miRow, miCol, coefStride, out var tile, out int slotBase);
         int qDc = dcAcQuant[p.BaseQIndex], qAc = dcAcQuant[256 + p.BaseQIndex];
         var bytes = xfByte.SubView((long)(int)i * PredictBytes, PredictBytes);
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
@@ -260,30 +316,49 @@ internal static class Av1InterEncodeKernels
                 int coefBase = slotBase + (whole ? 0 : k * Av1FrameSequentialEncodeKernel.CoefsPerLeaf8);
                 int ctxBase = slotBase + Av1FrameSequentialEncodeKernel.CoefsPerSlot + (whole ? 0 : k * 3);
                 // one call site per transform size, the size a constant (as the key frame's TransformLeaf)
-                if (whole) ResidualPlane(src, frame, coefs, coefBase, ctxBase, qDc, qAc, bytes, ints, shorts, r, c, 0, 16, 2, p);
+                if (whole) ResidualPlane(src, frame, coefs, coefBase, ctxBase, qDc, qAc, bytes, ints, shorts, r, c, 0, 16, 2, intra, tile);
                 int last8 = whole ? 2 : 0;
                 for (int plane = whole ? 1 : 0; plane <= last8; plane++)
                     ResidualPlane(src, frame, coefs, plane == 0 ? coefBase : coefBase + 256 + (plane - 1) * 64, ctxBase + plane,
-                        qDc, qAc, bytes, ints, shorts, r, c, plane, 8, 1, p);
+                        qDc, qAc, bytes, ints, shorts, r, c, plane, 8, 1, intra, tile);
                 for (int plane = whole ? 3 : 1; plane <= 2; plane++)
                     ResidualPlane(src, frame, coefs, coefBase + 64 + (plane - 1) * 16, ctxBase + plane,
-                        qDc, qAc, bytes, ints, shorts, r, c, plane, 4, 0, p);
+                        qDc, qAc, bytes, ints, shorts, r, c, plane, 4, 0, intra, tile);
             }
         }
     }
 
-    /// <summary>One transform block of an inter block: its prediction out of the frame, the shared residual coding, the reconstruction back.</summary>
+    /// <summary>
+    /// One transform block: its prediction (an inter block's out of the frame, an intra block's DC from the frame's pixels above and
+    /// to the left, inside the tile), the shared residual coding, the reconstruction back. <paramref name="p"/>: the block's tile.
+    /// </summary>
     private static void ResidualPlane(
         ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex, int qDc, int qAc,
         ArrayView<byte> xfByte, ArrayView<int> xfInt, ArrayView<short> xfShort,
-        int miRow, int miCol, int plane, int size, int txSizeIdx, Av1FrameSeqEncodeParams p)
+        int miRow, int miCol, int plane, int size, int txSizeIdx, bool intra, Av1FrameSeqEncodeParams p)
     {
         bool luma = plane == 0;
         int x = luma ? miCol * 4 : miCol * 2, y = luma ? miRow * 4 : miRow * 2;
         int stride = luma ? p.ReconWidth : p.ReconWidth >> 1;
         int at = (luma ? 0 : plane == 1 ? p.ReconUOff : p.ReconVOff) + y * stride + x;
+        int dc = 128;
+        if (intra)
+        {
+            int sum = 0, n = 0;
+            if (miRow > p.TileMiRowStart)
+            {
+                for (int k = 0; k < size; k++) sum += frame[at - stride + k];
+                n = size;
+            }
+            if (miCol > p.TileMiColStart)
+            {
+                for (int k = 0; k < size; k++) sum += frame[at - 1 + k * stride];
+                n += size;
+            }
+            if (n > 0) dc = (sum + (n >> 1)) / n;
+        }
         for (int r = 0; r < size; r++)
-            for (int c = 0; c < size; c++) xfByte[r * size + c] = (byte)frame[at + r * stride + c];
+            for (int c = 0; c < size; c++) xfByte[r * size + c] = (byte)(intra ? dc : frame[at + r * stride + c]);
         Av1FrameSequentialEncodeKernel.CodeResidual(
             src, luma ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff,
             luma ? p.Width : p.ChromaWidth, luma ? p.Width : p.ChromaWidth, luma ? p.Height : p.ChromaHeight,
@@ -369,7 +444,7 @@ internal static class Av1InterEncodeKernels
                 if (mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Skip] == 0)
                     SymbolizeCoefficients(sym, slotBase, ref n, constsByte, constsUshort, coefs,
                         slot * Av1FrameSequentialEncodeKernel.SlotInts + (whole ? 0 : k * Av1FrameSequentialEncodeKernel.CoefsPerLeaf8),
-                        levels, sbCols, miRow, miCol, whole, p);
+                        levels, sbCols, miRow, miCol, whole, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] > 0, p);
             }
         }
     }
@@ -377,23 +452,24 @@ internal static class Av1InterEncodeKernels
     /// <summary>The three planes' coefficients of a block that is not skipped (as the key frame's SymbolizeLeaf: a call site per transform size).</summary>
     private static void SymbolizeCoefficients(
         ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort,
-        ArrayView<int> coefs, int coefBase, ArrayView<byte> levels, int sbCols, int miRow, int miCol, bool whole, Av1FrameSeqEncodeParams p)
+        ArrayView<int> coefs, int coefBase, ArrayView<byte> levels, int sbCols, int miRow, int miCol, bool whole, bool inter, Av1FrameSeqEncodeParams p)
     {
         int size = whole ? 4 : 2;
         if (whole)
             Av1FrameSequentialEncodeKernel.SymbolizePlane(sym, slotBase, ref n, constsByte, constsUshort, coefs, coefBase, levels, sbCols,
-                miRow, miCol, 0, 2, size, size, p, inter: true);
+                miRow, miCol, 0, 2, size, size, p, inter);
         int last8 = whole ? 2 : 0;
         for (int plane = whole ? 1 : 0; plane <= last8; plane++)
             Av1FrameSequentialEncodeKernel.SymbolizePlane(sym, slotBase, ref n, constsByte, constsUshort, coefs,
-                plane == 0 ? coefBase : coefBase + 256 + (plane - 1) * 64, levels, sbCols, miRow, miCol, plane, 1, size, size, p, inter: true);
+                plane == 0 ? coefBase : coefBase + 256 + (plane - 1) * 64, levels, sbCols, miRow, miCol, plane, 1, size, size, p, inter);
         for (int plane = whole ? 3 : 1; plane <= 2; plane++)
             Av1FrameSequentialEncodeKernel.SymbolizePlane(sym, slotBase, ref n, constsByte, constsUshort, coefs,
-                coefBase + 64 + (plane - 1) * 16, levels, sbCols, miRow, miCol, plane, 0, size, size, p, inter: true);
+                coefBase + 64 + (plane - 1) * 16, levels, sbCols, miRow, miCol, plane, 0, size, size, p, inter);
     }
 
     /// <summary>
-    /// inter_frame_mode_info of a block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv, then drl_mode and the vector
+    /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode (DC_PRED; palette and filter intra are off). A
+    /// block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv, then drl_mode and the vector
     /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode. Nothing else is coded: no segmentation, CDEF or delta q; TX_MODE_LARGEST; the frame's filter, SIMPLE motion.
     /// </summary>
     private static void SymbolizeInterBlock(
@@ -408,7 +484,14 @@ internal static class Av1InterEncodeKernels
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         int skipCtx = (a >= 0 ? mi[a + Av1Mi.Skip] : 0) + (l >= 0 ? mi[l + Av1Mi.Skip] : 0);
         Bool(sym, slotBase, ref n, constants, Av1ContextLayout.SkipTxfmCdfs + skipCtx * 3, mi[own + Av1Mi.Skip]);
-        Bool(sym, slotBase, ref n, constants, Av1ContextLayout.IntraInterCdf + Av1ParseKernels.IntraInterCtx(mi, a, l) * 3, 1);
+        bool intra = mi[own + Av1Mi.RefFrame] == 0;
+        Bool(sym, slotBase, ref n, constants, Av1ContextLayout.IntraInterCdf + Av1ParseKernels.IntraInterCtx(mi, a, l) * 3, intra ? 0 : 1);
+        if (intra)
+        {
+            Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.YModeCdf + constants[TabAt + Av1Tables.SizeGroupLookup + bsize] * 14, DcPred, 13);
+            Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.UvModeCdf + (13 + DcPred) * 15, DcPred, 14);   // CFL is allowed up to 32x32
+            return;
+        }
 
         // single_ref_p1, p3, p4 = 0: LAST_FRAME (contexts: the neighbours' reference counts)
         int cnt = Av1MvRef.Ints;
@@ -475,6 +558,7 @@ internal static class Av1InterEncodeKernels
         int miRow = unit / cols * 2, miCol = (unit - unit / cols * cols) * 2;
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         if (mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;   // inside a 16x16 block
+        if (mi[own + Av1Mi.RefFrame] == 0) { modes[unit] = DcPred; return; }
         SlotOf(p, miRow, miCol, 0, out var tile, out _);
         var loc = scratch.SubView((long)(int)i * LocInts, LocInts);
         bool whole = mi[own + Av1Mi.BSize] - 1 == Block16x16;

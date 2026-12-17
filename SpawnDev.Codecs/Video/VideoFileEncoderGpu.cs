@@ -392,8 +392,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
             {
                 var tiles = _av1!.GetTileLayout(width, height);
                 key = k == 0 || sinceKey >= keyInterval;
-                n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View);
-                if (!key && n > keyBytes) key = true;   // a scene cut: the prediction is worth nothing
+                n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, maxIntraPercent: 50);
+                if (!key && (n == 0 || n > keyBytes)) key = true;   // a scene cut: the prediction is worth nothing
                 if (key)
                 {
                     n = keyBytes = await _av1.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, output.View, q);

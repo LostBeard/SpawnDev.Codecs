@@ -257,10 +257,13 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
-    // One test did all of it and took 32 s of the 30 s limit on an RTX 2060 (the 1.1.20 sweep): the stills (105 payloads), and the
-    // payloads with alpha quality / filter / method options in two halves (76 each).
+    // One test did all of it and took 32 s of the 30 s limit on an RTX 2060 (the 1.1.20 sweep): the stills (105 payloads) and the
+    // payloads with alpha quality / filter / method options (152), each in two halves; kernel builds come on top when one runs alone.
     [TestMethod(Category = "NotOnWebGL")]
-    public Task Vp8lEncoderGpu_AlphPayloads_Stills_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 0, 1);
+    public Task Vp8lEncoderGpu_AlphPayloads_StillsPart1of2_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 0, 2);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_AlphPayloads_StillsPart2of2_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 1, 2);
 
     [TestMethod(Category = "NotOnWebGL")]
     public Task Vp8lEncoderGpu_AlphPayloads_OptionsPart1of2_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphOptionsPrefix, true, 6, 0, 2);
