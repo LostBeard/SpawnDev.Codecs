@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.20 (unreleased)
+## 1.1.20 (2026-12-16)
 
 - **AV1 files with inter frames: `VideoFileEncoderGpu` with `VideoCodec.Av1` codes a key frame every `KeyFrameInterval` frames
   (default 128) and predicts the frames between**, as it does for VP9: quarter-pixel motion per 16x16 block (found on a pyramid,
