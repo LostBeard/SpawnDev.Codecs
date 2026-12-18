@@ -93,10 +93,15 @@ public abstract partial class CodecsTestBase
             var chooseSwitch = typeof(WasmAccelerator).GetProperty("ChooseBarrierWorkersByTime", open);
             var minSwitch = typeof(WasmAccelerator).GetProperty("BarrierMinThreadsPerWorker", open);
             bool barrierAb = Environment.GetEnvironmentVariable("CODECS_WASM_AB_MODE") == "barrier";
+            // CODECS_WASM_AB_MODE=resident: WasmAccelerator.KeepBuffersResident (5.4.87) off / on, everything else at the package's defaults
+            var residentSwitch = typeof(WasmAccelerator).GetProperty("KeepBuffersResident", open);
+            bool residentAb = Environment.GetEnvironmentVariable("CODECS_WASM_AB_MODE") == "resident";
+            if (residentAb && residentSwitch == null) throw new UnsupportedTestException("this SpawnDev.ILGPU has no WasmAccelerator.KeepBuffersResident");
             if (barrierAb && (chooseSwitch == null || minSwitch == null)) throw new UnsupportedTestException("this SpawnDev.ILGPU has no barrier worker switches");
             string[] settings = barrierAb ? new[] { "old rule", "timed", "one worker" } : new[] { "off", "on" };
             void Apply(int k)
             {
+                if (residentAb) { residentSwitch!.SetValue(null, k == 1); return; }
                 if (!barrierAb) { WasmAccelerator.SizeWorkersByCost = WasmAccelerator.KeepBuffersInPlace = k == 1; return; }
                 WasmAccelerator.SizeWorkersByCost = WasmAccelerator.KeepBuffersInPlace = true;
                 chooseSwitch!.SetValue(null, k == 1);
@@ -136,6 +141,8 @@ public abstract partial class CodecsTestBase
         {
             WasmAccelerator.SizeWorkersByCost = workers;
             WasmAccelerator.KeepBuffersInPlace = inPlace;
+            if (Environment.GetEnvironmentVariable("CODECS_WASM_AB_MODE") == "resident")
+                typeof(WasmAccelerator).GetProperty("KeepBuffersResident")?.SetValue(null, true);   // the package's default
             if (Environment.GetEnvironmentVariable("CODECS_WASM_AB_MODE") == "barrier")
             {
                 typeof(WasmAccelerator).GetProperty("BarrierMinThreadsPerWorker")?.SetValue(null, 1);
