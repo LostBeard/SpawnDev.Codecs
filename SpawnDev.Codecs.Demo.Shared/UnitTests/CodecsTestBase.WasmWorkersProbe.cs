@@ -81,12 +81,17 @@ public abstract partial class CodecsTestBase
                         string label = $"{job.Name}{(which == null ? "" : $", {(which == "size" ? "SizeWorkersByCost" : "KeepBuffersResident")} {(on ? "on" : "off")}")}";
                         for (int pass = 0; pass < 4; pass++) await job.Run();
                         await acc.SynchronizeAsync();
+                        // ResidencyDiagnostic (5.4.89 on: homes, hits, write-backs, evictions, pages, memory grows, pipelined), read by name
+                        var diagnostic = wasm.GetType().GetProperty("ResidencyDiagnostic");
+                        string Diag() => diagnostic?.GetValue(wasm)?.ToString() ?? "(no ResidencyDiagnostic)";
+                        Console.WriteLine($"[report] Wasm: {label}: before the timed pass: {Diag()}");
                         long before = WasmAccelerator.PipelinedDispatchCount;
                         var timed = System.Diagnostics.Stopwatch.StartNew();
                         await job.Run();
                         await acc.SynchronizeAsync();
                         timed.Stop();
                         long pipelined = WasmAccelerator.PipelinedDispatchCount - before;
+                        Console.WriteLine($"[report] Wasm: {label}: after it: {Diag()}");
                         Console.WriteLine($"[Wasm] TRACE START {label}");
                         SpawnDev.ILGPU.Wasm.Backend.WasmBackend.VerboseLogging = true;
                         var sw = System.Diagnostics.Stopwatch.StartNew();
