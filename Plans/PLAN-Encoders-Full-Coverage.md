@@ -96,5 +96,12 @@ reference_select = 0, every global motion type IDENTITY.
         2 * row + column, so above right is ready whenever the decoder reads it; below left never is, hence no D203. A striped
         object appearing in a panning picture: 352x288 q60 11074 -> 10141 B (luma MAE 0.850 -> 0.830), q140 6320 -> 5753 B; our
         decoder (CUDA, WebGPU) and ffmpeg 8.1 give the encoder's reconstruction; red-checked.
-  - [ ] M7b chroma modes (their tx types follow the mode: ADST forward transforms in CodeResidual), angle deltas, luma tx types.
+  - [x] M7b chroma modes and the transform types of the modes. DONE 2026-12-18: the uv mode is chosen on U and V together; an intra
+        block's luma type is the mode's default (av1 intra_mode_to_tx_type; coded with its symbol in the reduced set), chroma's what
+        the decoder derives from the uv mode. Types other than DCT_DCT go through one path: Av1ForwardTypedGpu (any DCT / ADST
+        pair, libaom's shifts), the shared quantizer, then the decoder's dequantization and Av1Itx.Inverse2d (its coefficient layout
+        is the transpose of the encoder's order: column * size + row). The mode choice measures pixels inside the picture only.
+        Striped object, 352x288: q60 9531 B (DC only 11074, M7a 10141) at luma MAE 0.840, q140 5378 B (6320). Our decoder (CUDA,
+        WebGPU) and ffmpeg 8.1 agree; every ADST pair inverts its forward within 1 (Av1TypedTransforms test).
+  - [ ] M7d angle deltas, a transform type search for luma.
   - [ ] M7c key frames: the same modes in Av1KeyframeEncoderGpu as an option (kf_y_mode with the above / left mode contexts).

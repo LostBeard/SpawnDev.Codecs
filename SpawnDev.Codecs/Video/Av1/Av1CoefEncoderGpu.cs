@@ -290,7 +290,7 @@ public static class Av1CoefEncoderGpu
         ArrayView<int> coefsRaster, long coefBase,
         ArrayView<byte> levelsBuf, long levelsBase,
         int txSize, int plane, int qctx,
-        int txbSkipCtx, int dcSignCtx, int qindex, bool inter = false, int yMode = 0)
+        int txbSkipCtx, int dcSignCtx, int qindex, bool inter = false, int yMode = 0, int txSym = 1)
     {
         int planeType = plane == 0 ? 0 : 1;
         // Tx4x4 (libaom txs_ctx 0) has its own tables in the constants buffer; Tx8x8 / Tx16x16 share tables with a
@@ -339,7 +339,8 @@ public static class Av1CoefEncoderGpu
             if (yMode != 0) extTxCdfBase = Av1KeyframeConstantsGpu.IntraExtTxCdfModesOffset + ((txSize - 1) * 13 + yMode) * 6;
             // an inter block's reduced set is DCT_IDTX (2 symbols; DCT_DCT is symbol 1 of it too)
             if (inter) extTxCdfBase = Av1KeyframeConstantsGpu.InterExtTxCdfOffset + (txSize - 1) * 3;
-            Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, 1, constsUshort, extTxCdfBase, inter ? 2 : 5);
+            // the transform type's symbol (DCT_DCT: 1 in both sets; an intra block's other types: the caller's)
+            Av1SymbolStreamGpu.Cdf(symbols, slotBase, ref n, inter ? 1 : txSym, constsUshort, extTxCdfBase, inter ? 2 : 5);
         }
 
         // tx_class for DCT_DCT is 2D = 0.
