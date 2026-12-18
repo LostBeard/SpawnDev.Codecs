@@ -292,8 +292,15 @@ public static class Av1KeyframeConstantsGpu
     /// </summary>
     public const int InterExtTxCdfOffset = PartitionSplitOrVertCdfOffset + PartitionEdgeCdfLength;
 
+    /// <summary>
+    /// intra_ext_tx CDFs of the set DTT4_IDTX (reduced_tx_set: ext_tx_set 2, 5 symbols, 6 entries) for every intra mode: TX_8X8
+    /// modes 0 .. 12, then TX_16X16 modes 0 .. 12 (row = ((square size - 1) * 13 + mode) * 6). DC_PRED's rows equal
+    /// <see cref="IntraExtTxCdfTx8DcOffset"/>'s and <see cref="IntraExtTxCdfTx16DcOffset"/>'s.
+    /// </summary>
+    public const int IntraExtTxCdfModesOffset = InterExtTxCdfOffset + 6;
+
     /// <summary>Total ushort buffer entries.</summary>
-    public const int UshortConstsTotalEntries = InterExtTxCdfOffset + 6;
+    public const int UshortConstsTotalEntries = IntraExtTxCdfModesOffset + 2 * 13 * 6;
 
     /// <summary>
     /// Build the byte constants buffer for upload. Caller materialises
@@ -386,6 +393,12 @@ public static class Av1KeyframeConstantsGpu
         // GetExtTxSetType with reducedTxSet=true: BOTH Tx8x8 and Tx16x16
         // map to ext_tx_set 2 (DTT4_IDTX) -> eset = ExtTxSetIndexIntra[2] = 2.
         // Tx8x8 squareTxSize = 1; Tx16x16 squareTxSize = 2.
+        for (int size = 1; size <= 2; size++)
+            for (int mode = 0; mode < 13; mode++)
+            {
+                var row = Av1DefaultTxfmCdfs.DefaultIntraExtTxCdf[2][size][mode];
+                for (int i = 0; i < 6 && i < row.Length; i++) buf[IntraExtTxCdfModesOffset + ((size - 1) * 13 + mode) * 6 + i] = row[i];
+            }
         var rowTx8 = Av1DefaultTxfmCdfs.DefaultIntraExtTxCdf[2][1][(int)Av1IntraMode.Dc];
         for (int i = 0; i < IntraExtTxCdfTx8DcLength && i < rowTx8.Length; i++)
             buf[IntraExtTxCdfTx8DcOffset + i] = rowTx8[i];

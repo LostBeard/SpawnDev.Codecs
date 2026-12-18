@@ -88,3 +88,13 @@ reference_select = 0, every global motion type IDENTITY.
       On in VideoFileEncoderGpu. 354x290, 6 inter frames: q220 7830 -> 7292 B at luma MAE 4.105 -> 3.893, q140 9458 -> 9292 B at
       1.559 -> 1.538; key frames +2 B (headers) at a lower error; our decoder (CUDA, Velocity, WebGPU) and ffmpeg 8.1 give the
       encoder's reconstruction, also at fixed strong strengths, with 30 or 4 tiles and a still picture (units all skipped).
+- [ ] M7 intra modes beyond DC.
+  - [x] M7a intra blocks of inter frames, luma. DONE 2026-12-18: the intra decision estimates DC, V, H, D45 and D135 on the source;
+        the residual pass then tries every mode but D203 on the decoder's own predictor (Av1IntraPred.Predict, one call site) and
+        keeps the least SAD plus a mode cost; angle delta 0; the luma tx_type is coded with the mode's intra_ext_tx row
+        (Av1KeyframeConstantsGpu.IntraExtTxCdfModesOffset; DC's row unchanged: key frames stay bit-exact). The intra waves are
+        2 * row + column, so above right is ready whenever the decoder reads it; below left never is, hence no D203. A striped
+        object appearing in a panning picture: 352x288 q60 11074 -> 10141 B (luma MAE 0.850 -> 0.830), q140 6320 -> 5753 B; our
+        decoder (CUDA, WebGPU) and ffmpeg 8.1 give the encoder's reconstruction; red-checked.
+  - [ ] M7b chroma modes (their tx types follow the mode: ADST forward transforms in CodeResidual), angle deltas, luma tx types.
+  - [ ] M7c key frames: the same modes in Av1KeyframeEncoderGpu as an option (kf_y_mode with the above / left mode contexts).

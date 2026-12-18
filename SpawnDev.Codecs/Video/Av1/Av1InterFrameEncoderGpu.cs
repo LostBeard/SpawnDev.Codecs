@@ -29,9 +29,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams> _pack;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int> _symbolize;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
-        ArrayView<short>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int> _residual;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _intra;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+        ArrayView<short>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _residual;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _intra;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _skip;
     private readonly Av1LoopFilterGpu _filter;
     private Av1CdefGpu? _cdef;
@@ -45,6 +45,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>Tests only: false codes new picture content as inter blocks with a residual (what intra blocks gain is measured against it).</summary>
     internal bool IntraBlocks = true;
+
+    /// <summary>Tests only: false predicts every intra block in DC (what the other intra modes gain is measured against it).</summary>
+    internal bool IntraModes = true;
 
     /// <summary>Tests only: the loop filter level of luma and chroma of every frame; null: the encoder picks them (0: no filter).</summary>
     internal int? LoopFilterLevel;
@@ -71,14 +74,13 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly int _symbolizeGroup, _rangeCodeGroup;
     private readonly MemoryBuffer1D<ushort, Stride1D.Dense> _constsUshort;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
-    private readonly MemoryBuffer1D<short, Stride1D.Dense> _dcAcQuant;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
     // per picture size, quantizer and tile grid
     private (int, int, int, int, int) _key = (-1, 0, 0, 0, 0);
     private Av1FrameSeqEncodeParams _p;
-    private int _tileStride, _scratchIntLen;
+    private int _tileStride, _scratchIntLen, _intraScratchAt;
     private Av1TileLayout _tiles;
     private MemoryBuffer1D<int, Stride1D.Dense>? _constants, _mi, _scratchInt, _tileOff;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _tile, _out;
@@ -119,10 +121,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _toSamples = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Av1InterEncodeKernels.ToSamplesKernel);
         _luma = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, int, int>(Av1InterEncodeKernels.LumaKernel);
         _pack = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.PackKernel);
-        _residual = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
-            ArrayView<byte>, ArrayView<int>, ArrayView<short>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1InterEncodeKernels.ResidualKernel);
+        _residual = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+            ArrayView<byte>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
+            Av1ResidualArgs>(Av1InterEncodeKernels.ResidualKernel);
         _intra = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.IntraKernel);
+            Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.IntraKernel);
         _refine = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
             ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.RefineKernel);
         _mode = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
@@ -138,9 +141,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _rangeCodeGroup = rangeInfo?.MinGroupSize ?? 1;
         _constsUshort = accelerator.Allocate1D(Av1KeyframeConstantsGpu.BuildUshortConstsBuffer());
         _constsByte = accelerator.Allocate1D(Av1KeyframeConstantsGpu.BuildByteConstsBuffer());
-        var dcAc = new short[512];   // the key frame encoder's table: DC, then AC steps of 8-bit content
-        for (int i = 0; i < 256; i++) { dcAc[i] = Av1DequantTables.DcLookup8[i]; dcAc[256 + i] = Av1DequantTables.AcLookup8[i]; }
-        _dcAcQuant = accelerator.Allocate1D(dcAc);
         _outLen = accelerator.Allocate1D<int>(1);
         _intraCount = accelerator.Allocate1D<int>(1);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
@@ -225,7 +225,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (IntraBlocks)
         {
             _intraCount.View.MemSetToZero();
-            _intra(new Index1D(checked((int)_mvs.Length)), _source.View, _mvs.View, _costs!.View, _intraCount.View, _p, newMvCost);
+            _intra(new Index1D(checked((int)_mvs.Length)), _source.View, _mvs.View, _costs!.View, _intraCount.View, _p, newMvCost, IntraModes ? 1 : 0);
             LastIntraPositions = (await _intraCount.CopyToHostAsync())[0];
             if (100L * LastIntraPositions > (long)maxIntraPercent * _mvs.Length) return 0;
         }
@@ -237,19 +237,22 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 _frame!.View, _reference.View, _meta!.View, _mi.View, _tables.View, _noMask!.View, plane);
         int positions = checked((int)_mvs.Length), wave = checked((int)(_xfByte!.Length / Av1InterEncodeKernels.PredictBytes));
         var pacer = new LaunchPacer(_acc);
+        // the quantizer's steps (8-bit tables, the frame's base_q_idx: a frame parameter, as the key frame encoder's)
+        int qDc = Av1DequantTables.DcLookup8[baseQIndex], qAc = Av1DequantTables.AcLookup8[baseQIndex];
         for (int at = 0; at < positions; at += wave)
         {
-            _residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View, _dcAcQuant.View,
-                _xfByte.View, _xfInt!.View, _xfShort!.View, _mvs.View, _p, at, _coefStride, -1);
+            _residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
+                _xfByte.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi.View,
+                new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc));
             await pacer.LaunchedAsync();
         }
-        // then the intra blocks: each predicts from the blocks above it and to its left
+        // then the intra blocks, wave by wave (2 * row + column): each predicts from the blocks above, to its left and above right
         int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = positions / cols16;
-        for (int d = 0; LastIntraPositions > 0 && d < cols16 + rows16 - 1; d++)
+        for (int d = 0; LastIntraPositions > 0 && d < 2 * (rows16 - 1) + cols16; d++)
         {
-            int count = Math.Min(d, rows16 - 1) - Math.Max(0, d - (cols16 - 1)) + 1;
-            _residual(new Index1D(count), _source.View, _frame!.View, _coefs!.View, _dcAcQuant.View,
-                _xfByte.View, _xfInt!.View, _xfShort!.View, _mvs.View, _p, 0, _coefStride, d);
+            _residual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source.View, _frame!.View, _coefs!.View,
+                _xfByte.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi.View,
+                new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt, IntraModes ? 1 : 0, qDc, qAc));
             await pacer.LaunchedAsync();
         }
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi.View, _coefs!.View, _p, _coefStride);
@@ -393,7 +396,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _coefs = _acc.Allocate1D<int>((long)tileCount * _coefStride);
         long wave = Math.Min(ResidualWave, _mvs.Length);
         _xfByte = _acc.Allocate1D<byte>(wave * Av1InterEncodeKernels.PredictBytes);
-        _xfInt = _acc.Allocate1D<int>(wave * Av1FrameSequentialEncodeKernel.XfIntLength);
+        // after the waves' transform scratch, the decoder intra predictor's scratch of each thread of an intra wave (at most a
+        // column of positions, or every other one of a row)
+        _intraScratchAt = checked((int)(wave * Av1FrameSequentialEncodeKernel.XfIntLength));
+        long intraThreads = Math.Min(_mvs.Length / Av1InterEncodeKernels.Cols16(_p), (Av1InterEncodeKernels.Cols16(_p) + 1) / 2);
+        _xfInt = _acc.Allocate1D<int>(_intraScratchAt + intraThreads * Av1IntraPred.ScratchInts);
         _xfShort = _acc.Allocate1D<short>(wave * Av1FrameSequentialEncodeKernel.XfShortLength);
         // the search's arguments (its mode-info units are 8x8 blocks)
         var a = new int[Vp9MArg.Count];
@@ -445,6 +452,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _dcAcQuant.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _filter.Dispose(); _cdef?.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _filter.Dispose(); _cdef?.Dispose(); _tables.Dispose();
     }
 }

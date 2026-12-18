@@ -1315,7 +1315,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         int miRow, int miCol, int plane,
         int txSizeIdx,
         int txWMi, int txHMi,
-        Av1FrameSeqEncodeParams p, bool inter = false)
+        Av1FrameSeqEncodeParams p, bool inter = false, int yMode = 0)
     {
         // txSizeIdx is a CONSTANT at every call site (see SymbolizeLeaf): 2 = TX_16X16, 1 = TX_8X8, 0 = TX_4X4
         // (chroma of an edge 8x8 block). The quantized coefficients are the transform pass's, raster order.
@@ -1333,7 +1333,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             coefs, coefBase,
             levels, p.LevelsOff,
             txSizeIdx, plane, qctx: GetQctx(p.BaseQIndex),
-            txbSkipCtx, dcSignCtx, qindex: p.BaseQIndex, inter);
+            txbSkipCtx, dcSignCtx, qindex: p.BaseQIndex, inter, yMode);
     }
 
     // ===========================================================================
