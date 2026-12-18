@@ -92,13 +92,142 @@ internal sealed class Av1LoopFilterGpu : IDisposable
 }
 
 /// <summary>
-/// The loop filter of a key frame: its reconstruction (bytes) as samples, a mode info grid of its blocks (all intra, not skipped, the
-/// largest transforms), <see cref="Av1LoopFilterGpu"/>, and the filtered samples back into the reconstruction.
+/// A frame's CDEF parameters as its header codes them with cdef_bits 0: one strength set for the whole frame. Secondary strengths
+/// are 0, 1, 2 or 4 (coded 3).
+/// </summary>
+internal readonly record struct Av1CdefChoice(int Damping, int YPri, int YSec, int UvPri, int UvSec)
+{
+    /// <summary>libaom's damping for a quantizer: 3 + base_qindex / 64.</summary>
+    public static int DampingFor(int baseQIndex) => 3 + (baseQIndex >> 6);
+
+    /// <summary>No filtering, at the damping of <paramref name="baseQIndex"/>.</summary>
+    public static Av1CdefChoice Off(int baseQIndex) => new(DampingFor(baseQIndex), 0, 0, 0, 0);
+}
+
+/// <summary>
+/// CDEF of the AV1 encoders, host side (pure coordinator): the decoder's kernel (Av1Cdef.CdefKernel) over a deblocked
+/// reconstruction, at the strengths whose result is closest to the source. Luma and chroma are chosen apart (the filter of one does
+/// not change the other: the direction comes from the unfiltered luma), in two stages: the primary strength without a secondary
+/// one, then the secondary strengths with the best primary. The errors are summed on the accelerator; the host reads them twice
+/// and picks.
+/// </summary>
+internal sealed class Av1CdefGpu : IDisposable
+{
+    private static readonly int[] Primaries = { 0, 1, 2, 3, 5, 7, 10, 15 };
+    private static readonly int[] Secondaries = { 1, 2, 4 };
+    private readonly Accelerator _acc;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _cdef;
+    private readonly Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int> _units;
+    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, int> _strengths;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum;
+    private readonly MemoryBuffer1D<long, Stride1D.Dense> _errors;   // per candidate the luma and the chroma error
+    private MemoryBuffer1D<int, Stride1D.Dense>? _trial, _src, _scratch, _rowErrors;
+
+    public Av1CdefGpu(Accelerator accelerator)
+    {
+        using var kernelLoads = KernelLoadBatch.Scope(accelerator);
+        _acc = accelerator;
+        _cdef = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Av1Cdef.CdefKernel);
+        _units = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.CdefUnitsKernel);
+        _strengths = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int>(Av1InterEncodeKernels.CdefStrengthsKernel);
+        _rowError = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel);
+        _errorSum = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel);
+        _errors = accelerator.Allocate1D<long>(Primaries.Length * 2);
+    }
+
+    private static int Blocks(Av1FrameSeqEncodeParams p) => ((p.FrameMiCols + 1) >> 1) * ((p.FrameMiRows + 1) >> 1);
+
+    /// <summary>
+    /// Marks each 64x64 unit of <paramref name="mi"/> with its strength index, as the decoder's parse leaves it. The skip flags must be
+    /// final; <paramref name="keyFrame"/>: every block is first marked not skipped (key frame blocks code skip = 0).
+    /// </summary>
+    public void MarkUnits(ArrayView1D<int, Stride1D.Dense> mi, Av1FrameSeqEncodeParams p, bool keyFrame)
+        => _units(new Index1D(((p.FrameMiCols + 15) >> 4) * ((p.FrameMiRows + 15) >> 4)), mi, p, keyFrame ? 1 : 0);
+
+    private void EnsureBuffers(long frameLength, Av1FrameSeqEncodeParams p)
+    {
+        int rows = p.Height + 2 * p.ChromaHeight;
+        if (_trial != null && _trial.Length == frameLength && _rowErrors!.Length == rows && _scratch!.Length == (long)Blocks(p) * 128) return;
+        _trial?.Dispose(); _src?.Dispose(); _rowErrors?.Dispose(); _scratch?.Dispose();
+        _trial = _acc.Allocate1D<int>(frameLength);
+        _src = _acc.Allocate1D<int>(frameLength);
+        _rowErrors = _acc.Allocate1D<int>(rows);
+        _scratch = _acc.Allocate1D<int>((long)Blocks(p) * 128);
+    }
+
+    /// <summary>
+    /// The strengths whose result is closest to <paramref name="source"/> (Y, U, V, tightly packed); <see cref="MarkUnits"/> first.
+    /// <paramref name="frame"/> (int samples in the layout of <paramref name="p"/>) is only read.
+    /// </summary>
+    public async Task<Av1CdefChoice> PickAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<byte, Stride1D.Dense> source,
+        ArrayView1D<int, Stride1D.Dense> mi, ArrayView1D<int, Stride1D.Dense> meta, Av1FrameSeqEncodeParams p)
+    {
+        EnsureBuffers(frame.Length, p);
+        int damping = Av1CdefChoice.DampingFor(p.BaseQIndex);
+        // stage 1: primary strengths alone (candidate 0: no filter)
+        for (int k = 0; k < Primaries.Length; k++)
+            Trial(frame, source, mi, meta, p, new Av1CdefChoice(damping, Primaries[k], 0, Primaries[k], 0), k);
+        long[] first = await _errors.CopyToHostAsync();
+        int yBest = 0, uvBest = 0;
+        for (int k = 1; k < Primaries.Length; k++)
+        {
+            if (first[k * 2] < first[yBest * 2]) yBest = k;
+            if (first[k * 2 + 1] < first[uvBest * 2 + 1]) uvBest = k;
+        }
+        int yPri = Primaries[yBest], uvPri = Primaries[uvBest];
+        // stage 2: the secondary strengths with those primaries
+        for (int k = 0; k < Secondaries.Length; k++)
+            Trial(frame, source, mi, meta, p, new Av1CdefChoice(damping, yPri, Secondaries[k], uvPri, Secondaries[k]), k);
+        long[] second = await _errors.CopyToHostAsync();
+        long yErr = first[yBest * 2], uvErr = first[uvBest * 2 + 1];
+        int ySec = 0, uvSec = 0;
+        for (int k = 0; k < Secondaries.Length; k++)
+        {
+            if (second[k * 2] < yErr) { yErr = second[k * 2]; ySec = Secondaries[k]; }
+            if (second[k * 2 + 1] < uvErr) { uvErr = second[k * 2 + 1]; uvSec = Secondaries[k]; }
+        }
+        return new Av1CdefChoice(damping, yPri, ySec, uvPri, uvSec);
+    }
+
+    /// <summary>One candidate's filtered frame (in the trial buffer) and its errors, to slot <paramref name="slot"/>.</summary>
+    private void Trial(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<byte, Stride1D.Dense> source, ArrayView1D<int, Stride1D.Dense> mi,
+        ArrayView1D<int, Stride1D.Dense> meta, Av1FrameSeqEncodeParams p, Av1CdefChoice c, int slot)
+    {
+        _trial!.View.CopyFrom(frame);
+        _strengths(new Index1D(1), meta, c.Damping, c.YPri, c.YSec, c.UvPri, c.UvSec);
+        _cdef(new Index1D(Blocks(p)), _trial.View, frame, meta, mi, _scratch!.View);
+        _rowError(new Index1D((int)_rowErrors!.Length), _trial.View, source, _rowErrors.View, p);
+        _errorSum(new Index1D(2), _rowErrors.View, _errors.View, slot, p.Height);
+    }
+
+    /// <summary>CDEF over <paramref name="frame"/> at <paramref name="c"/> (from a copy of it); <see cref="MarkUnits"/> first.</summary>
+    public void Apply(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> mi, ArrayView1D<int, Stride1D.Dense> meta,
+        Av1FrameSeqEncodeParams p, Av1CdefChoice c)
+    {
+        if (c.YPri == 0 && c.YSec == 0 && c.UvPri == 0 && c.UvSec == 0) return;
+        EnsureBuffers(frame.Length, p);
+        _src!.View.CopyFrom(frame);
+        _strengths(new Index1D(1), meta, c.Damping, c.YPri, c.YSec, c.UvPri, c.UvSec);
+        _cdef(new Index1D(Blocks(p)), frame, _src.View, meta, mi, _scratch!.View);
+    }
+
+    public void Dispose()
+    {
+        _trial?.Dispose(); _src?.Dispose(); _scratch?.Dispose(); _rowErrors?.Dispose(); _errors.Dispose();
+    }
+}
+
+/// <summary>
+/// The loop filter and CDEF of a key frame: its reconstruction (bytes) as samples, a mode info grid of its blocks (all intra, not
+/// skipped, the largest transforms), <see cref="Av1LoopFilterGpu"/>, <see cref="Av1CdefGpu"/>, and the filtered samples back into the
+/// reconstruction.
 /// </summary>
 internal sealed class Av1KeyFrameFilterGpu : IDisposable
 {
     private readonly Accelerator _acc;
     private readonly Av1LoopFilterGpu _filter;
+    private Av1CdefGpu? _cdef;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _toSamples;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>> _toBytes;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo;
@@ -117,8 +246,12 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
         _tables = accelerator.Allocate1D(Av1TableData.Data);
     }
 
-    /// <summary>Filters <paramref name="recon"/> in place; returns the levels its header must signal (0, 0: not filtered).</summary>
-    public async Task<(int Luma, int Chroma)> RunAsync(ArrayView1D<byte, Stride1D.Dense> recon, ArrayView1D<byte, Stride1D.Dense> source, Av1FrameSeqEncodeParams p)
+    /// <summary>
+    /// Filters <paramref name="recon"/> in place: the loop filter when <paramref name="deblock"/>, then CDEF when <paramref name="cdef"/>.
+    /// Returns what its header must signal: the loop filter levels (0, 0: not filtered) and CDEF's parameters (null: CDEF off).
+    /// </summary>
+    public async Task<((int Luma, int Chroma) Levels, Av1CdefChoice? Cdef)> RunAsync(ArrayView1D<byte, Stride1D.Dense> recon,
+        ArrayView1D<byte, Stride1D.Dense> source, Av1FrameSeqEncodeParams p, bool deblock, bool cdef)
     {
         if (_size != (p.Width, p.Height))
         {
@@ -134,11 +267,19 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
             _size = (p.Width, p.Height);
         }
         _toSamples(new Index1D(checked((int)recon.Length)), recon, _frame!.View);
-        var levels = await _filter.PickAsync(_frame.View, source, _mi!.View, _meta!.View, _tables.View, p, keyFrame: true);
-        if (levels.Luma == 0) return levels;
-        _filter.Apply(_frame.View, _mi.View, _meta.View, _tables.View, p, levels.Luma, levels.Chroma);
-        _toBytes(new Index1D(checked((int)recon.Length)), _frame.View, recon);
-        return levels;
+        (int Luma, int Chroma) levels = deblock ? await _filter.PickAsync(_frame.View, source, _mi!.View, _meta!.View, _tables.View, p, keyFrame: true) : (0, 0);
+        _filter.Apply(_frame.View, _mi!.View, _meta!.View, _tables.View, p, levels.Luma, levels.Chroma);
+        Av1CdefChoice? strengths = null;
+        if (cdef)
+        {
+            _cdef ??= new Av1CdefGpu(_acc);
+            _cdef.MarkUnits(_mi.View, p, keyFrame: true);
+            strengths = await _cdef.PickAsync(_frame.View, source, _mi.View, _meta.View, p);
+            _cdef.Apply(_frame.View, _mi.View, _meta.View, p, strengths.Value);
+        }
+        if (levels.Luma != 0 || strengths is { YPri: > 0 } or { YSec: > 0 } or { UvPri: > 0 } or { UvSec: > 0 })
+            _toBytes(new Index1D(checked((int)recon.Length)), _frame.View, recon);
+        return (levels, strengths);
     }
 
     private void DisposeFrameBuffers()
@@ -151,6 +292,6 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
     public void Dispose()
     {
         DisposeFrameBuffers();
-        _filter.Dispose(); _tables.Dispose();
+        _filter.Dispose(); _cdef?.Dispose(); _tables.Dispose();
     }
 }

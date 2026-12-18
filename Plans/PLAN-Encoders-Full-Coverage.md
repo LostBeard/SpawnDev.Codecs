@@ -79,3 +79,12 @@ reference_select = 0, every global motion type IDENTITY.
       DONE 2026-12-17: Av1KeyframeEncoderGpu.LoopFilter (an option, the CPU reference encoder stays unfiltered), on in
       VideoFileEncoderGpu; single frames only, not the batch entry points.
 - [ ] M6 CDEF (the decoder's kernel; strengths per frame by squared error), then Av1 intra modes beyond DC.
+      CDEF DONE 2026-12-18 (intra modes beyond DC still open): an option on both encoders (Av1KeyframeEncoderGpu.Cdef, Av1InterFrameEncoderGpu.Cdef; off: the bytes
+      of before). On: the sequence header's enable_cdef, and each frame header codes libaom's damping (3 + qindex / 64) and one
+      strength set (cdef_bits 0: no cdef_idx in the tiles). After the loop filter, each 64x64 unit gets the strength index the
+      decoder's parse would give it (0 if a block of it is not skipped, else -1; key frame blocks all code skip = 0), then
+      Av1CdefGpu runs the decoder's Av1Cdef.CdefKernel on trial copies: 8 primary strengths without a secondary one, then 3
+      secondary strengths on the best primary, luma and chroma picked apart from the same passes (2 reads a frame).
+      On in VideoFileEncoderGpu. 354x290, 6 inter frames: q220 7830 -> 7292 B at luma MAE 4.105 -> 3.893, q140 9458 -> 9292 B at
+      1.559 -> 1.538; key frames +2 B (headers) at a lower error; our decoder (CUDA, Velocity, WebGPU) and ffmpeg 8.1 give the
+      encoder's reconstruction, also at fixed strong strengths, with 30 or 4 tiles and a still picture (units all skipped).

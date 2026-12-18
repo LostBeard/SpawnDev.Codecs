@@ -39,13 +39,13 @@ internal static class Av1KeyframeFraming
     /// </remarks>
     internal static byte[] BuildFramingBlob(
         int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen,
-        int lumaFilterLevel = 0, int chromaFilterLevel = 0)
+        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
-        var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen);
-        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal));
-        byte[] uncompressedHeader = BuildUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel);
+        var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null);
+        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null));
+        byte[] uncompressedHeader = BuildUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
         bOffset = tableLen + candidates.Sum(c => c.Prefix.Length);
@@ -72,13 +72,13 @@ internal static class Av1KeyframeFraming
     /// there is one candidate without a size limit.
     /// </summary>
     internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen,
-        int lumaFilterLevel = 0, int chromaFilterLevel = 0)
+        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height,
-            BuildLevelCandidates(width, height, tiles, 30, 1)[0].Signal));
+            BuildLevelCandidates(width, height, tiles, 30, 1, cdef != null)[0].Signal, cdef != null));
         byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
-        byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel);
+        byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
         bLen = header.Length;
@@ -122,7 +122,7 @@ internal static class Av1KeyframeFraming
     /// frames per second, can signal (<see cref="Av1Level.Signals"/>: in order of preference, the last one maximum
     /// parameters), each with its prefix bytes and its frame size limit.
     /// </summary>
-    internal static List<LevelCandidate> BuildLevelCandidates(int width, int height, Av1TileLayout tiles, int frameRateNum, int frameRateDen)
+    internal static List<LevelCandidate> BuildLevelCandidates(int width, int height, Av1TileLayout tiles, int frameRateNum, int frameRateDen, bool cdef = false)
     {
         var stream = new Av1LevelStream
         {
@@ -133,7 +133,7 @@ internal static class Av1KeyframeFraming
         var list = new List<LevelCandidate>();
         foreach (var signal in Av1Level.Signals(stream))
         {
-            byte[] shPayload = Av1SequenceHeaderWriter.EmitPayload(BuildSequenceHeaderConfig(width, height, signal));
+            byte[] shPayload = Av1SequenceHeaderWriter.EmitPayload(BuildSequenceHeaderConfig(width, height, signal, cdef));
             byte[] shObu = Av1ObuWriter.EmitObu(Av1ObuType.SequenceHeader, shPayload, hasSizeField: true);
             var prefix = new byte[tdObu.Length + shObu.Length];
             Buffer.BlockCopy(tdObu, 0, prefix, 0, tdObu.Length);
@@ -155,7 +155,8 @@ internal static class Av1KeyframeFraming
     // Sequence header
     // ------------------------------------------------------------------
 
-    internal static Av1SequenceHeaderConfig BuildSequenceHeaderConfig(int width, int height, Av1LevelSignal level)
+    /// <summary>The sequence header of this encoder's streams; <paramref name="cdef"/>: enable_cdef (every frame header then codes CDEF's parameters).</summary>
+    internal static Av1SequenceHeaderConfig BuildSequenceHeaderConfig(int width, int height, Av1LevelSignal level, bool cdef = false)
     {
         return new Av1SequenceHeaderConfig
         {
@@ -180,7 +181,7 @@ internal static class Av1KeyframeFraming
             SeqChooseScreenContentTools = false,
             SeqForceScreenContentTools = 0,
             EnableSuperres = false,
-            EnableCdef = false,
+            EnableCdef = cdef,
             EnableRestoration = false,
             ColorDescriptionPresent = false,
             ChromaSamplePosition = 0,
@@ -246,7 +247,8 @@ internal static class Av1KeyframeFraming
 
     /// <summary>The uncompressed frame header for a frame coded with the tile grid <paramref name="tiles"/>.</summary>
     internal static byte[] BuildUncompressedHeader(
-        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0)
+        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
+        Av1CdefChoice? cdef = null)
     {
         var bw = new Av1BitWriter();
 
@@ -279,7 +281,7 @@ internal static class Av1KeyframeFraming
         // disable_cdf_update=true -&gt; mightBwdAdapt=false -&gt; NO refresh_frame_context bit.
         // (libaom encoder gates this on `!disable_cdf_update`.)
 
-        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel);
+        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef);
 
         // ---- reference_mode skipped: intra-only frame ----
 
@@ -308,11 +310,13 @@ internal static class Av1KeyframeFraming
     }
 
     /// <summary>
-    /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder: no delta Q, segmentation, CDEF or
+    /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder: no delta Q, segmentation or
     /// restoration, TX_MODE_LARGEST; the loop filter's levels (the luma one for both edge directions, the chroma one for U and V;
-    /// luma 0: no filtering at all), sharpness 0, no reference or mode deltas.
+    /// luma 0: no filtering at all), sharpness 0, no reference or mode deltas; CDEF's parameters when the sequence header enables it
+    /// (<paramref name="cdef"/> not null): its damping and one strength set (cdef_bits 0: the blocks code no cdef_idx).
     /// </summary>
-    private static void EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int baseQIndex, int lumaFilterLevel = 0, int chromaFilterLevel = 0)
+    private static void EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int baseQIndex, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
+        Av1CdefChoice? cdef = null)
     {
         // ---- Tile info (Av1CompleteFrameHeaderParser.ReadTileInfo) ----
         EmitTileInfo(bw, tiles);
@@ -345,7 +349,16 @@ internal static class Av1KeyframeFraming
         bw.WriteBits(0, 3); // sharpness_level
         bw.WriteFlag(false); // mode_ref_delta_enabled
 
-        // ---- CDEF skipped: SH.EnableCdef=false ----
+        // ---- CDEF (the quantizer is never 0, so the frame is never coded lossless) ----
+        if (cdef is Av1CdefChoice c)
+        {
+            bw.WriteBits(c.Damping - 3, 2);           // cdef_damping_minus_3
+            bw.WriteBits(0, 2);                       // cdef_bits
+            bw.WriteBits(c.YPri, 4);                  // cdef_y_pri_strength[0]
+            bw.WriteBits(c.YSec == 4 ? 3 : c.YSec, 2);   // cdef_y_sec_strength[0]: 3 codes 4
+            bw.WriteBits(c.UvPri, 4);                 // cdef_uv_pri_strength[0]
+            bw.WriteBits(c.UvSec == 4 ? 3 : c.UvSec, 2);
+        }
 
         // ---- LR skipped: SH.EnableRestoration=false ----
 
@@ -361,7 +374,8 @@ internal static class Av1KeyframeFraming
     /// single reference, quarter-pel MVs, EIGHTTAP for every block, SIMPLE motion mode, identity global motion.
     /// </summary>
     internal static byte[] BuildInterUncompressedHeader(
-        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0)
+        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
+        Av1CdefChoice? cdef = null)
     {
         var bw = new Av1BitWriter();
         bw.WriteFlag(false);                            // show_existing_frame
@@ -382,7 +396,7 @@ internal static class Av1KeyframeFraming
         bw.WriteFlag(false);                            // is_motion_mode_switchable
         // error resilient: use_ref_frame_mvs = 0 (no bit); disable_cdf_update: no refresh_frame_context bit
 
-        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel);
+        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef);
 
         bw.WriteFlag(false);                            // reference_select (frame_reference_mode): single reference
         // skip_mode: not allowed without reference_select; allow_warped_motion: no (error resilient)

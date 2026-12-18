@@ -277,6 +277,38 @@ internal static class Av1InterEncodeKernels
         sums[slot * 2 + i] = sum;
     }
 
+    /// <summary>
+    /// CDEF units: thread = one 64x64 unit (raster over the frame's units). The unit's strength index, where the decoder's CDEF
+    /// kernel reads it (the unit's first cell: this encoder's blocks never cross a unit), as read_cdef leaves it with cdef_bits 0:
+    /// 0 when a block of the unit is not skipped, else -1 (never coded: CDEF leaves the unit alone). <paramref name="coded"/> 1: every
+    /// block is first marked not skipped (key frames, whose blocks all code skip = 0).
+    /// </summary>
+    public static void CdefUnitsKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int coded)
+    {
+        int unitCols = (p.FrameMiCols + 15) >> 4;
+        int row0 = (i / unitCols) * 16, col0 = (i - (i / unitCols) * unitCols) * 16;
+        int rows = p.FrameMiRows - row0 < 16 ? p.FrameMiRows - row0 : 16, cols = p.FrameMiCols - col0 < 16 ? p.FrameMiCols - col0 : 16;
+        int strength = -1;
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < cols; c++)
+            {
+                int m = ((row0 + r) * p.FrameMiCols + col0 + c) * Av1Mi.Stride;
+                if (coded != 0) mi[m + Av1Mi.Skip] = 0;
+                if (mi[m + Av1Mi.Skip] == 0) strength = 0;
+            }
+        mi[(row0 * p.FrameMiCols + col0) * Av1Mi.Stride + Av1Mi.CdefStrength] = strength;
+    }
+
+    /// <summary>Thread 0: the frame's CDEF damping and its strengths at index 0 (secondary strengths as used: 4, not the coded 3).</summary>
+    public static void CdefStrengthsKernel(Index1D i, ArrayView<int> meta, int damping, int yPri, int ySec, int uvPri, int uvSec)
+    {
+        meta[Av1FrameMeta.CdefDamping] = damping;
+        meta[Av1FrameMeta.CdefYPri] = yPri;
+        meta[Av1FrameMeta.CdefYSec] = ySec;
+        meta[Av1FrameMeta.CdefUvPri] = uvPri;
+        meta[Av1FrameMeta.CdefUvSec] = uvSec;
+    }
+
     /// <summary>Mode info pass: thread = one mode-info cell (row * FrameMiCols + col); <paramref name="mvs"/> has a vector per 16x16 position.</summary>
     public static void ModeInfoKernel(Index1D i, ArrayView<int> mi, ArrayView<int> mvs, Av1FrameSeqEncodeParams p)
     {

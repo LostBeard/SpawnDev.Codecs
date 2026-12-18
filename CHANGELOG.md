@@ -14,6 +14,10 @@
   stays the same (2 more header bytes), what a decoder shows is closer to the source: luma error 0.79 -> 0.74 at q 60, 1.96 -> 1.78 at
   q 140, 5.61 -> 4.89 at q 220 (354x290), and the six inter frames after it take fewer bytes at a lower error. The batch entry points do
   not filter yet.
+- **AV1: CDEF** (the constrained directional enhancement filter, after the loop filter): `Av1KeyframeEncoderGpu.Cdef` (default false;
+  `VideoFileEncoderGpu` turns it on, key and inter frames). Per frame the encoder tries CDEF strengths on its reconstruction and keeps
+  the ones closest to the source, luma and chroma each. 354x290, six inter frames: 7292 instead of 7830 bytes at a lower luma error
+  (3.89 / 4.11) at q 220, 9292 instead of 9458 (1.54 / 1.56) at q 140; key frames 2 bytes more (headers) at a lower error.
 - **`VideoLoaderGpu` loads VP9 from MP4** (it said "AV1 loads from MP4"). The same clip as MP4 and as WebM loads to the same pictures,
   frame rate and sound on every backend.
 - **FIX: Opus sound from MP4 played up to 20 ms too long**: the loader decoded the last packet whole and ignored where the track

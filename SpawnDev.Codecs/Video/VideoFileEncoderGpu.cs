@@ -354,10 +354,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (av1)
         {
             // the level each frame signals depends on the rate it is shown at and on the tile grid
-            _av1 ??= new Av1KeyframeEncoderGpu(_acc) { LoopFilter = true };
+            _av1 ??= new Av1KeyframeEncoderGpu(_acc) { LoopFilter = true, Cdef = true };
             _av1.SetFrameRate(fpsNum, fpsDen);
             _av1.LevelLimit = av1LevelLimit;
-            if (keyInterval > 1 && frameCount > 1) _av1Inter ??= new Av1InterFrameEncoderGpu(_acc);
+            if (keyInterval > 1 && frameCount > 1) _av1Inter ??= new Av1InterFrameEncoderGpu(_acc) { Cdef = true };
         }
         else
         {
@@ -439,7 +439,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // inter frames carry no sequence header: the one the longest of them would need takes part in the choice
             if (longestInter > 0)
                 units.Add(Av1Isobmff.ToSample(Av1KeyframeFraming.SelectLevelCandidate(
-                    Av1KeyframeFraming.BuildLevelCandidates(width, height, _av1!.GetTileLayout(width, height), fpsNum, fpsDen), longestInter).Prefix));
+                    Av1KeyframeFraming.BuildLevelCandidates(width, height, _av1!.GetTileLayout(width, height), fpsNum, fpsDen, _av1.Cdef), longestInter).Prefix));
             Av1Isobmff.UnifySequenceHeaders(units);
             for (int k = 0; k < packets.Count; k++) packets[k] = packets[k] with { Prefix = units[k] };
         }

@@ -34,6 +34,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _intra;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _skip;
     private readonly Av1LoopFilterGpu _filter;
+    private Av1CdefGpu? _cdef;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         Av1FrameSeqEncodeParams, int, int> _refine;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _mode;
@@ -50,6 +51,18 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>The loop filter levels (luma, chroma) of the last frame (diagnostics).</summary>
     internal (int Luma, int Chroma) LastFilterLevels { get; private set; }
+
+    /// <summary>
+    /// CDEF after the loop filter, strengths by squared error. The stream's sequence header must enable CDEF too (the key frame
+    /// encoder's <see cref="Av1KeyframeEncoderGpu.Cdef"/>): every frame header then codes CDEF's parameters.
+    /// </summary>
+    internal bool Cdef { get; set; }
+
+    /// <summary>Tests only: the CDEF strengths of every frame; null: the encoder picks them.</summary>
+    internal Av1CdefChoice? CdefStrengths;
+
+    /// <summary>The CDEF parameters of the last frame (null: <see cref="Cdef"/> off; diagnostics).</summary>
+    internal Av1CdefChoice? LastCdef { get; private set; }
 
     /// <summary>The 16x16 positions the last frame coded as intra blocks (diagnostics).</summary>
     internal int LastIntraPositions { get; private set; }
@@ -69,8 +82,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Av1TileLayout _tiles;
     private MemoryBuffer1D<int, Stride1D.Dense>? _constants, _mi, _scratchInt, _tileOff;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _tile, _out;
-    // the framing of a frame by its loop filter levels, the only thing in the header that changes from frame to frame
-    private readonly Dictionary<(int Luma, int Chroma), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _blobs = new();
+    // the framing of a frame by its loop filter levels and CDEF parameters, the only things in the header that change from frame to frame
+    private readonly Dictionary<((int Luma, int Chroma), Av1CdefChoice?), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _blobs = new();
     private MemoryBuffer1D<long, Stride1D.Dense>? _tileLen;
     // the reference (the last frame's reconstruction) and the frame being predicted, int samples; the two swap per frame
     private MemoryBuffer1D<int, Stride1D.Dense>? _reference, _frame;
@@ -253,15 +266,22 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         LastFilterLevels = LoopFilterLevel is int level ? (level, level)
             : await _filter.PickAsync(_frame!.View, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame: false);
         _filter.Apply(_frame!.View, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels.Luma, LastFilterLevels.Chroma);
+        LastCdef = null;
+        if (!Cdef) return;
+        _cdef ??= new Av1CdefGpu(_acc);
+        _cdef.MarkUnits(_mi.View, _p, keyFrame: false);
+        LastCdef = CdefStrengths ?? await _cdef.PickAsync(_frame.View, _source!.View, _mi.View, _meta.View, _p);
+        _cdef.Apply(_frame.View, _mi.View, _meta.View, _p, LastCdef.Value);
     }
 
-    /// <summary>The framing blob of a frame with the levels <see cref="LastFilterLevels"/>.</summary>
+    /// <summary>The framing blob of a frame with the levels <see cref="LastFilterLevels"/> and CDEF's <see cref="LastCdef"/>.</summary>
     private (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen) Framing()
     {
-        if (_blobs.TryGetValue(LastFilterLevels, out var framing)) return framing;
+        var key = (LastFilterLevels, LastCdef);
+        if (_blobs.TryGetValue(key, out var framing)) return framing;
         byte[] blob = Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out int bOffset, out int bLen,
-            LastFilterLevels.Luma, LastFilterLevels.Chroma);
-        return _blobs[LastFilterLevels] = (_acc.Allocate1D(blob), bOffset, bLen);
+            LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef);
+        return _blobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
     }
 
     /// <summary>The last frame's reconstruction: Y, U, V planes cropped to the picture, tightly packed (diagnostics).</summary>
@@ -288,6 +308,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _mvs!.View.MemSetToZero();
         await DecideModesAsync();   // every block skipped
         LastFilterLevels = (0, 0);
+        LastCdef = Cdef ? Av1CdefChoice.Off(baseQIndex) : null;   // every block skipped: no unit is filtered
         int length = await EncodeSymbolsAsync(width, height, tiles, _out!.View);
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
@@ -424,6 +445,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _dcAcQuant.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _filter.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _dcAcQuant.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _filter.Dispose(); _cdef?.Dispose(); _tables.Dispose();
     }
 }
