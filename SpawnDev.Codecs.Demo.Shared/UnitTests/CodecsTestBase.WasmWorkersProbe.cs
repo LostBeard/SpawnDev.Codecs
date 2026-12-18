@@ -60,18 +60,30 @@ public abstract partial class CodecsTestBase
                 ("WebP lossy, 512x384, encode", async () => await webp.EncodeAsync(rgba, 512, 384)),
                 ("WebP lossy, 512x384, decode", async () => (await webpDecoder.DecodeAsync(webpFile)).Pixels),
             };
-            // CODECS_WASM_TRACE=<part of a name>: only that job, warm, then one pass with WasmBackend.VerboseLogging (a line per dispatch)
+            // CODECS_WASM_TRACE=<part of a name>[|<part>...]: only those jobs, each warm, then one pass with WasmBackend.VerboseLogging (a
+            // line per dispatch), with the package's defaults; CODECS_WASM_TRACE_SIZEOFF=1 adds a pass with SizeWorkersByCost off
             string? trace = Environment.GetEnvironmentVariable("CODECS_WASM_TRACE");
             if (!string.IsNullOrEmpty(trace))
             {
-                var job = work.First(x => x.Name.Contains(trace, StringComparison.OrdinalIgnoreCase));
-                for (int pass = 0; pass < 4; pass++) await job.Run();
-                await acc.SynchronizeAsync();
-                SpawnDev.ILGPU.Wasm.Backend.WasmBackend.VerboseLogging = true;
-                var sw = System.Diagnostics.Stopwatch.StartNew();
-                try { await job.Run(); await acc.SynchronizeAsync(); }
-                finally { SpawnDev.ILGPU.Wasm.Backend.WasmBackend.VerboseLogging = false; }
-                Console.WriteLine($"[report] Wasm: traced {job.Name}: {sw.Elapsed.TotalMilliseconds:F0} ms with logging");
+                bool sizeOff = Environment.GetEnvironmentVariable("CODECS_WASM_TRACE_SIZEOFF") == "1";
+                foreach (string part in trace.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    var job = work.First(x => x.Name.Contains(part, StringComparison.OrdinalIgnoreCase));
+                    for (int setting = 0; setting < (sizeOff ? 2 : 1); setting++)
+                    {
+                        WasmAccelerator.SizeWorkersByCost = setting == 0;
+                        for (int pass = 0; pass < 4; pass++) await job.Run();
+                        await acc.SynchronizeAsync();
+                        string label = $"{job.Name}, SizeWorkersByCost {(setting == 0 ? "on" : "off")}";
+                        Console.WriteLine($"[Wasm] TRACE START {label}");
+                        SpawnDev.ILGPU.Wasm.Backend.WasmBackend.VerboseLogging = true;
+                        var sw = System.Diagnostics.Stopwatch.StartNew();
+                        try { await job.Run(); await acc.SynchronizeAsync(); }
+                        finally { SpawnDev.ILGPU.Wasm.Backend.WasmBackend.VerboseLogging = false; }
+                        Console.WriteLine($"[Wasm] TRACE END {label}");
+                        Console.WriteLine($"[report] Wasm: traced {label}: {sw.Elapsed.TotalMilliseconds:F0} ms with logging");
+                    }
+                }
                 return;
             }
             // CODECS_WASM_AB_MODE=barrier: three settings of the barrier dispatches (newer packages; set by name, older ones lack them),
