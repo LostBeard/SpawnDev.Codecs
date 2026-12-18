@@ -22,7 +22,9 @@
   two switches off / on: writing an AV1 file 2.05x, FLAC decode 2.1x and encode 1.5x, PNG encode 1.33x, WebP decode 1.3x, AV1 + Opus
   load 1.19x, VP9 encode 1.16x and decode 1.12x; WebP lossy encode unchanged. Test `Probe_Wasm_WorkersByCost_AndBuffersInPlace`
   (CODECS_WASM_AB=1).
-- Requires SpawnDev.ILGPU 5.4.83 (the embedded shaders are the same as with 5.4.80).
+- SpawnDev.ILGPU 5.4.84 picks the worker count of small barrier dispatches on Wasm by timing: the WebP lossy encoder 2261 -> 1981 ms
+  (512x384, Chrome); the other jobs within a few ms.
+- Requires SpawnDev.ILGPU 5.4.84 (the embedded shaders are the same as with 5.4.80).
 
 ## 1.1.20 (2026-12-16)
 
