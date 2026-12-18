@@ -60,29 +60,43 @@ public abstract partial class CodecsTestBase
                 ("WebP lossy, 512x384, encode", async () => await webp.EncodeAsync(rgba, 512, 384)),
                 ("WebP lossy, 512x384, decode", async () => (await webpDecoder.DecodeAsync(webpFile)).Pixels),
             };
-            // CODECS_WASM_TRACE=<part of a name>[|<part>...]: only those jobs, each warm, then one pass with WasmBackend.VerboseLogging (a
-            // line per dispatch), with the package's defaults; CODECS_WASM_TRACE_SIZEOFF=1 adds a pass with SizeWorkersByCost off
+            // CODECS_WASM_TRACE=<part of a name>[|<part>...]: only those jobs, each warm, then per setting one timed pass (its pipelined
+            // dispatches counted) and one pass with WasmBackend.VerboseLogging (a line per serialized dispatch) between TRACE START / END.
+            // The setting: CODECS_WASM_TRACE_SWITCH=size (SizeWorkersByCost on / off) or resident (KeepBuffersResident on / off); without
+            // it the package's defaults only. (CODECS_WASM_TRACE_SIZEOFF=1 is the older name of size.)
             string? trace = Environment.GetEnvironmentVariable("CODECS_WASM_TRACE");
             if (!string.IsNullOrEmpty(trace))
             {
-                bool sizeOff = Environment.GetEnvironmentVariable("CODECS_WASM_TRACE_SIZEOFF") == "1";
+                string? which = Environment.GetEnvironmentVariable("CODECS_WASM_TRACE_SWITCH")
+                    ?? (Environment.GetEnvironmentVariable("CODECS_WASM_TRACE_SIZEOFF") == "1" ? "size" : null);
+                var resident = typeof(WasmAccelerator).GetProperty("KeepBuffersResident", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
                 foreach (string part in trace.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
                     var job = work.First(x => x.Name.Contains(part, StringComparison.OrdinalIgnoreCase));
-                    for (int setting = 0; setting < (sizeOff ? 2 : 1); setting++)
+                    for (int setting = 0; setting < (which == null ? 1 : 2); setting++)
                     {
-                        WasmAccelerator.SizeWorkersByCost = setting == 0;
+                        bool on = setting == 0;
+                        if (which == "size") WasmAccelerator.SizeWorkersByCost = on;
+                        if (which == "resident") resident?.SetValue(null, on);
+                        string label = $"{job.Name}{(which == null ? "" : $", {(which == "size" ? "SizeWorkersByCost" : "KeepBuffersResident")} {(on ? "on" : "off")}")}";
                         for (int pass = 0; pass < 4; pass++) await job.Run();
                         await acc.SynchronizeAsync();
-                        string label = $"{job.Name}, SizeWorkersByCost {(setting == 0 ? "on" : "off")}";
+                        long before = WasmAccelerator.PipelinedDispatchCount;
+                        var timed = System.Diagnostics.Stopwatch.StartNew();
+                        await job.Run();
+                        await acc.SynchronizeAsync();
+                        timed.Stop();
+                        long pipelined = WasmAccelerator.PipelinedDispatchCount - before;
                         Console.WriteLine($"[Wasm] TRACE START {label}");
                         SpawnDev.ILGPU.Wasm.Backend.WasmBackend.VerboseLogging = true;
                         var sw = System.Diagnostics.Stopwatch.StartNew();
                         try { await job.Run(); await acc.SynchronizeAsync(); }
                         finally { SpawnDev.ILGPU.Wasm.Backend.WasmBackend.VerboseLogging = false; }
                         Console.WriteLine($"[Wasm] TRACE END {label}");
-                        Console.WriteLine($"[report] Wasm: traced {label}: {sw.Elapsed.TotalMilliseconds:F0} ms with logging");
+                        Console.WriteLine($"[report] Wasm: traced {label}: {timed.Elapsed.TotalMilliseconds:F0} ms and {pipelined} pipelined dispatches without logging, {sw.Elapsed.TotalMilliseconds:F0} ms with");
                     }
+                    if (which == "resident") resident?.SetValue(null, true);
+                    if (which == "size") WasmAccelerator.SizeWorkersByCost = true;
                 }
                 return;
             }
