@@ -74,31 +74,49 @@ public abstract partial class CodecsTestBase
                 Console.WriteLine($"[report] Wasm: traced {job.Name}: {sw.Elapsed.TotalMilliseconds:F0} ms with logging");
                 return;
             }
+            // CODECS_WASM_AB_MODE=barrier: three settings of the barrier dispatches (newer packages; set by name, older ones lack them),
+            // both other switches on: the old rule (ChooseBarrierWorkersByTime false), the timed choice (true), always one worker
+            // (BarrierMinThreadsPerWorker 1 << 20, which overrides it)
+            const System.Reflection.BindingFlags open = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static;
+            var chooseSwitch = typeof(WasmAccelerator).GetProperty("ChooseBarrierWorkersByTime", open);
+            var minSwitch = typeof(WasmAccelerator).GetProperty("BarrierMinThreadsPerWorker", open);
+            bool barrierAb = Environment.GetEnvironmentVariable("CODECS_WASM_AB_MODE") == "barrier";
+            if (barrierAb && (chooseSwitch == null || minSwitch == null)) throw new UnsupportedTestException("this SpawnDev.ILGPU has no barrier worker switches");
+            string[] settings = barrierAb ? new[] { "old rule", "timed", "one worker" } : new[] { "off", "on" };
+            void Apply(int k)
+            {
+                if (!barrierAb) { WasmAccelerator.SizeWorkersByCost = WasmAccelerator.KeepBuffersInPlace = k == 1; return; }
+                WasmAccelerator.SizeWorkersByCost = WasmAccelerator.KeepBuffersInPlace = true;
+                chooseSwitch!.SetValue(null, k == 1);
+                minSwitch!.SetValue(null, k == 2 ? 1 << 20 : 1);
+            }
             const int warm = 2, passes = 5;
+            int n = settings.Length;
             var failures = new List<string>();
             foreach (var (name, run) in work)
             {
-                var ms = new[] { new List<double>(), new List<double>() };
-                var pipelined = new long[2];
+                var ms = Enumerable.Range(0, n).Select(_ => new List<double>()).ToArray();
+                var pipelined = new long[n];
                 string? hash = null;
-                for (int pass = 0; pass < (warm + passes) * 2; pass++)
+                for (int pass = 0; pass < (warm + passes) * n; pass++)
                 {
-                    int on = pass & 1;
+                    int k = pass % n;
                     await acc.SynchronizeAsync();
-                    WasmAccelerator.SizeWorkersByCost = WasmAccelerator.KeepBuffersInPlace = on == 1;
+                    Apply(k);
                     long before = WasmAccelerator.PipelinedDispatchCount;
                     var sw = System.Diagnostics.Stopwatch.StartNew();
                     byte[] result = await run();
                     sw.Stop();
-                    pipelined[on] = WasmAccelerator.PipelinedDispatchCount - before;
+                    pipelined[k] = WasmAccelerator.PipelinedDispatchCount - before;
                     string h = Md5Hex(result);
                     hash ??= h;
-                    if (h != hash) failures.Add($"{name}, pass {pass} ({(on == 1 ? "on" : "off")}): another result");
-                    if (pass >= warm * 2) ms[on].Add(sw.Elapsed.TotalMilliseconds);
+                    if (h != hash) failures.Add($"{name}, pass {pass} ({settings[k]}): another result");
+                    if (pass >= warm * n) ms[k].Add(sw.Elapsed.TotalMilliseconds);
                 }
                 double Median(int k) => ms[k].OrderBy(x => x).ElementAt(passes / 2);
-                Console.WriteLine($"[report] Wasm: {name}: off {Median(0):F0} ms ({ms[0].Min():F0} - {ms[0].Max():F0}), on {Median(1):F0} ms ({ms[1].Min():F0} - {ms[1].Max():F0}), " +
-                    $"{Median(0) / Median(1):F2}x; pipelined dispatches {pipelined[0]} / {pipelined[1]}");
+                Console.WriteLine($"[report] Wasm: {name}: " + string.Join(", ", Enumerable.Range(0, n).Select(k =>
+                    $"{settings[k]} {Median(k):F0} ms ({ms[k].Min():F0} - {ms[k].Max():F0})")) +
+                    $"; {settings[0]} / {settings[n - 1]} {Median(0) / Median(n - 1):F2}x; pipelined dispatches {string.Join(" / ", pipelined)}");
             }
             True(failures.Count == 0, string.Join("\n", failures.Take(10)));
         }
@@ -106,6 +124,11 @@ public abstract partial class CodecsTestBase
         {
             WasmAccelerator.SizeWorkersByCost = workers;
             WasmAccelerator.KeepBuffersInPlace = inPlace;
+            if (Environment.GetEnvironmentVariable("CODECS_WASM_AB_MODE") == "barrier")
+            {
+                typeof(WasmAccelerator).GetProperty("BarrierMinThreadsPerWorker")?.SetValue(null, 1);
+                typeof(WasmAccelerator).GetProperty("ChooseBarrierWorkersByTime")?.SetValue(null, true);   // the package's default
+            }
             ReleaseAccelerator(ctx, acc);
         }
     }
