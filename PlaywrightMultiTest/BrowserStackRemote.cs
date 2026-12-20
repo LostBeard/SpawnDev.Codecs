@@ -81,19 +81,21 @@ internal static class BrowserStackRemote
         psi.ArgumentList.Add("--local-identifier"); psi.ArgumentList.Add(localId);
         psi.ArgumentList.Add("--force-local");
         var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _local = new Process { StartInfo = psi, EnableRaisingEvents = true };
-        _local.OutputDataReceived += (_, e) =>
+        // The handlers read this local, never the static: Stop() nulls _local on another thread, and an Exited handler that read
+        // _local.ExitCode then threw a NullReferenceException in the test host after a clean run ("Test Run Aborted", exit 1).
+        var local = _local = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        local.OutputDataReceived += (_, e) =>
         {
             if (e.Data == null) return;
             if (e.Data.Contains("You can now access your local server", StringComparison.OrdinalIgnoreCase)) ready.TrySetResult(true);
             else if (e.Data.Contains("[ERROR]", StringComparison.OrdinalIgnoreCase) || e.Data.Contains("Error:", StringComparison.Ordinal))
                 ready.TrySetException(new InvalidOperationException("BrowserStack Local: " + e.Data.Replace(key, "***")));
         };
-        _local.Exited += (_, _) => ready.TrySetException(new InvalidOperationException($"BrowserStack Local exited (code {_local.ExitCode})"));
+        local.Exited += (_, _) => ready.TrySetException(new InvalidOperationException($"BrowserStack Local exited (code {local.ExitCode})"));
         log($"BrowserStack: starting Local ({localId})...");
-        _local.Start();
-        _local.BeginOutputReadLine();
-        _local.BeginErrorReadLine();
+        local.Start();
+        local.BeginOutputReadLine();
+        local.BeginErrorReadLine();
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(60)).ConfigureAwait(false);
         log("BrowserStack: Local tunnel up.");
     }
@@ -101,7 +103,7 @@ internal static class BrowserStackRemote
     /// <summary>Stops the tunnel this process started (only that one: by its own Process object).</summary>
     public static void Stop()
     {
-        try { if (_local is { HasExited: false }) _local.Kill(entireProcessTree: true); } catch { }
-        _local = null;
+        var local = Interlocked.Exchange(ref _local, null);
+        try { if (local is { HasExited: false }) local.Kill(entireProcessTree: true); } catch { }
     }
 }

@@ -23,6 +23,9 @@ public abstract partial class CodecsTestBase
         if (Environment.GetEnvironmentVariable("CODECS_WASM_AB") != "1") throw new UnsupportedTestException("CODECS_WASM_AB=1 runs it");
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         bool workers = WasmAccelerator.SizeWorkersByCost, inPlace = WasmAccelerator.KeepBuffersInPlace;
+        // KeepBuffersResident is read by name (older packages lack it); restored to what it was, not to a guessed default
+        var residentProperty = typeof(WasmAccelerator).GetProperty("KeepBuffersResident", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+        object? residentBefore = residentProperty?.GetValue(null);
         try
         {
             if (acc is not WasmAccelerator wasm) throw new UnsupportedTestException("about the Wasm backend");
@@ -100,7 +103,7 @@ public abstract partial class CodecsTestBase
                         Console.WriteLine($"[Wasm] TRACE END {label}");
                         Console.WriteLine($"[report] Wasm: traced {label}: {timed.Elapsed.TotalMilliseconds:F0} ms and {pipelined} pipelined dispatches without logging, {sw.Elapsed.TotalMilliseconds:F0} ms with");
                     }
-                    if (which == "resident") resident?.SetValue(null, true);
+                    if (which == "resident") resident?.SetValue(null, residentBefore);
                     if (which == "size") WasmAccelerator.SizeWorkersByCost = true;
                 }
                 return;
@@ -153,6 +156,8 @@ public abstract partial class CodecsTestBase
                 Console.WriteLine($"[report] Wasm: {name}: " + string.Join(", ", Enumerable.Range(0, n).Select(k =>
                     $"{settings[k]} {Median(k):F0} ms ({ms[k].Min():F0} - {ms[k].Max():F0})")) +
                     $"; {settings[0]} / {settings[n - 1]} {Median(0) / Median(n - 1):F2}x; pipelined dispatches {string.Join(" / ", pipelined)}");
+                // resident mode: the accelerator's ResidencyDiagnostic after each job's block (process-wide running counts: diff consecutive lines)
+                if (residentAb) Console.WriteLine($"[report] Wasm: {name}: ResidencyDiagnostic after the block: {wasm.GetType().GetProperty("ResidencyDiagnostic")?.GetValue(wasm) ?? "(none)"}");
             }
             True(failures.Count == 0, string.Join("\n", failures.Take(10)));
         }
@@ -160,8 +165,7 @@ public abstract partial class CodecsTestBase
         {
             WasmAccelerator.SizeWorkersByCost = workers;
             WasmAccelerator.KeepBuffersInPlace = inPlace;
-            if (Environment.GetEnvironmentVariable("CODECS_WASM_AB_MODE") == "resident")
-                typeof(WasmAccelerator).GetProperty("KeepBuffersResident")?.SetValue(null, true);   // the package's default
+            if (residentBefore != null) residentProperty!.SetValue(null, residentBefore);
             if (Environment.GetEnvironmentVariable("CODECS_WASM_AB_MODE") == "barrier")
             {
                 typeof(WasmAccelerator).GetProperty("BarrierMinThreadsPerWorker")?.SetValue(null, 1);
