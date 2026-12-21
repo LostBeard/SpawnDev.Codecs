@@ -143,7 +143,8 @@ prediction's SAD.
       difference to best (ReadMvComponent's inverse).
 - [~] V2 intra modes. V2a DONE 2026-12-21 (c459322b): intra macroblocks in INTER frames, 16x16 DC / V / H / TM + chroma by RD
       against the inter cost, diagonal by diagonal on the decoder's predictors; a new vertically striped object 352x288: 2539 B
-      vs 4296 inter-only. Open: V2b B_PRED (the ten 4x4 modes; diagonal content needs it), V2c key frames through this encoder
+      vs 4296 inter-only. V2b DONE 2026-12-21 (554ac72e): B_PRED, each sub-block the best of the ten modes, reconstructed in
+      order by the decoder's IdctAdd; a diagonal object 7986 vs 12258 B (16x16 only). Open: V2c key frames through this encoder
       (kf trees, B_PRED contexts), lambda sweep. Original note: 16x16 V / H / TM and B_PRED (the ten 4x4 modes, kf_bmode contexts on key frames, fixed vp8_bmode_prob in
       inter frames), chroma V / H / TM; key frames and intra macroblocks of inter frames; by RD.
 - [~] V3 loop filter. INTER FRAMES DONE 2026-12-21 (fb726d8b): 10 candidate levels on a copy with the decoder's filter, least
