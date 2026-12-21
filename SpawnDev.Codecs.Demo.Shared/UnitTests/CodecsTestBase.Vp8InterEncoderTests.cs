@@ -87,10 +87,11 @@ public abstract partial class CodecsTestBase
             using var key = new Vp8KeyframeEncoderGpu(acc);
             using var inter = new Vp8InterFrameEncoderGpu(acc);
             var failures = new List<string>();
-            foreach (var (w, h, q) in new[] { (352, 288, 40), (834, 470, 60), (17, 33, 20) })
+            foreach (var (w, h, q) in new[] { (352, 288, 40), (834, 470, 60), (352, 288, 100), (17, 33, 20) })
             {
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
                 const double dx = 2.25, dy = -1.5;
+                var levels = new List<int>();
                 byte[] Y(int t) => Vp8PanPlane(w, h, 1, dx, dy, t, 0);
                 byte[] U(int t) => Vp8PanPlane(cw, ch, 2, dx, dy, t, 1);
                 byte[] V(int t) => Vp8PanPlane(cw, ch, 2, dx, dy, t, 2);
@@ -103,6 +104,7 @@ public abstract partial class CodecsTestBase
                 for (int t = 1; t <= 3; t++)
                 {
                     frames.Add(await inter.EncodeFrameAsync(Y(t), U(t), V(t), w, h, q));
+                    levels.Add(inter.LastFilterLevel);
                     var recon = await inter.ReadReconAsync();
                     recons.Add(recon);
                     var yt = Y(t);
@@ -134,7 +136,10 @@ public abstract partial class CodecsTestBase
                 double keyError = 0;
                 if (pictures.Count > 0) { var y0 = Y(0); for (int k = 0; k < w * h; k++) keyError += Math.Abs(pictures[0][k] - y0[k]); keyError /= w * h; }
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame {frames[0].Length} B (luma MAE {keyError:F2}), inter frames " +
-                    $"{string.Join(" / ", frames.Skip(1).Select(f => f.Length))} B, worst luma MAE {error:F2}; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                    $"{string.Join(" / ", frames.Skip(1).Select(f => f.Length))} B, worst luma MAE {error:F2}, loop filter levels {string.Join(" / ", levels)}; " +
+                    $"ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                // a coarse quantizer blocks: the filter must be used there (and the decoders must agree with it, above)
+                if (q >= 100 && levels.All(l => l == 0)) failures.Add($"{name}: no frame chose a loop filter level");
                 if (w * h > 1000 && frames.Skip(1).Any(f => f.Length * 2 > frames[0].Length)) failures.Add($"{name}: an inter frame is more than half the key frame");
                 if (error > keyError * 1.5 + 0.5) failures.Add($"{name}: inter frames' luma error {error:F2}, the key frame's {keyError:F2}");
             }

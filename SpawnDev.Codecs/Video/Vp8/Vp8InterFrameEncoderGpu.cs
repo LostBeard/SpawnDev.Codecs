@@ -10,6 +10,9 @@
 //        on the decoder's prediction)
 //   V1c  the residual: the decoder's prediction, then the DCT / Walsh transform and quantizer of the key frame encoder
 //        (ResidualKernel), the tokens, and the reconstruction by the decoder's own inter pass (Vp8FullReconKernel)
+//   V3   the loop filter: each candidate level filters a copy of the reconstruction with the decoder's own filter
+//        (Vp8FullLoopFilterKernel), the one closest to the source (squared error, luma and chroma) is signalled and
+//        applied: the next frame predicts from the filtered picture, as the decoder's does
 //
 // Buffers: _frames holds two Vp8FrameLayout frames (the reference and the frame being made; they swap per frame), _source the
 // macroblock-aligned source in the same layout.
@@ -27,7 +30,12 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
 {
     private readonly Accelerator _acc;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<byte>,
-        ArrayView<int>, ArrayView<short>, ArrayView<byte>, int, int, int, int, int, int> _frame;
+        ArrayView<int>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int> _frame;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int> _loopFilter;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int> _rowSse;
+    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _pick;
+    /// <summary>The loop filter levels tried per frame (0: off).</summary>
+    private static readonly int[] FilterLevels = { 0, 4, 8, 12, 16, 20, 28, 36, 48, 63 };
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, int, int, int, int, int, int, int, int> _residual;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int, int, int> _recon;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _zeroMv;
@@ -38,11 +46,13 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _fullPel;
     private readonly PlanePadKernel _pad;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _tables;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _itab, _outLen;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _itab, _outLen, _levels;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _recs, _scratch, _out, _frames, _source, _stage, _half, _quarter;
     private int _p1At;
     private MemoryBuffer1D<int, Stride1D.Dense>? _mvs, _fullMvs, _meta, _searchArgs;
     private MemoryBuffer1D<short, Stride1D.Dense>? _coeffs;
+    private MemoryBuffer1D<byte, Stride1D.Dense>? _trial;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _lfMeta, _sums;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _ctxs;
     private int _metaQ = -1;   // the quantizer index whose dequantizers _meta holds
     private int _width, _height, _mbCols, _mbRows, _halfW, _halfH, _quarterW, _quarterH;
@@ -50,13 +60,22 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private int _refSlot;          // 0 or 1: which of the two frames in _frames is the reference
     private bool _hasReference;
 
+    /// <summary>The loop filter level the last <see cref="EncodeFrameAsync"/> chose (0: none).</summary>
+    public int LastFilterLevel { get; private set; }
+
     /// <summary>An encoder on <paramref name="accelerator"/>.</summary>
     public Vp8InterFrameEncoderGpu(Accelerator accelerator)
     {
         _acc = accelerator;
         using var kernelLoads = KernelLoadBatch.Scope(accelerator);
         _frame = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<byte>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, int, int, int, int, int, int>(Vp8InterEncodeKernels.FrameKernel);
+            ArrayView<byte>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.FrameKernel);
+        _loopFilter = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+            ArrayView<int>, int, int>(Vp8FullLoopFilterKernel.LoopFilterKernel);
+        _rowSse = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int>(
+            Vp8InterEncodeKernels.RowSseKernel);
+        _pick = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8InterEncodeKernels.PickLevelKernel);
+        _levels = accelerator.Allocate1D(FilterLevels);
         _residual = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>,
             int, int, int, int, int, int, int, int>(Vp8InterEncodeKernels.ResidualKernel);
         _recon = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>,
@@ -127,6 +146,8 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _mvs = _acc.Allocate1D<int>((long)mbs * Vp8MvRecord.Stride);
         _fullMvs = _acc.Allocate1D<int>(mbs);
         _coeffs = _acc.Allocate1D<short>((long)mbs * Vp8FullTokenKernel.CoeffsPerMb);
+        _trial = _acc.Allocate1D<byte>(_frameBytes);
+        _sums = _acc.Allocate1D<int>((long)FilterLevels.Length * SseRows);
         _ctxs = _acc.Allocate1D<byte>((long)_mbCols * 9 + 9);
         _p1At = (FirstPartitionCapacity(mbs) + 255) & ~255;
         _scratch = _acc.Allocate1D<byte>((long)_p1At + TokenCapacity(mbs));
@@ -143,6 +164,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         var meta = new int[Vp8FullMeta.Size];
         meta[Vp8FullMeta.MbCols] = _mbCols; meta[Vp8FullMeta.MbRows] = _mbRows;
         _meta = _acc.Allocate1D(meta);
+        _lfMeta = _acc.Allocate1D(meta);   // the trial filter's: inter frame, normal filter, sharpness 0, its level per candidate
         _metaQ = -1;
         _refSlot = 0;
         _hasReference = false;
@@ -158,6 +180,8 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         if (qIndex < 0 || qIndex > 127) throw new ArgumentOutOfRangeException(nameof(qIndex), "VP8 quantizer indices are 0 .. 127.");
         Prepare(width, height);
         _zeroMv(new Index1D(_mbCols * _mbRows), _recs!.View, _mvs!.View);
+        // no loop filter: the decoder must show the reference as it is (filtering it again would change it)
+        _meta!.View.SubView(Vp8FullMeta.FilterLevel, 1).CopyFromCPU(new[] { 0 });
         return await WriteFrameAsync(qIndex);
     }
 
@@ -207,12 +231,25 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             _frames.View, _recs.View, _mvs.View, _meta!.View, _itab.View, curAt, (int)refAt, (int)refAt, (int)refAt);
         _residual(new Index1D(_mbCols * _mbRows), _frames.View, src, _coeffs!.View, _recs.View, curAt, _mbCols, _mbRows,
             Vp8Quantizer.Y1Ac(qIndex), Vp8Quantizer.Y2Dc(qIndex), Vp8Quantizer.Y2Ac(qIndex), Vp8Quantizer.UvDc(qIndex), Vp8Quantizer.UvAc(qIndex));
-        byte[] packet = await WriteFrameAsync(qIndex);
         // the reconstruction: the decoder's own inter pass adds the dequantized residual to the prediction
         var cur = _frames.View.SubView(curAt, _frameBytes);
         long lumaBytes = Vp8FrameLayout.LumaSize(_mbCols, _mbRows), chromaBytes = Vp8FrameLayout.ChromaSize(_mbCols, _mbRows);
-        _recon(new Index1D(_mbCols * _mbRows), cur.SubView(0, lumaBytes), cur.SubView(Vp8FrameLayout.UOffset(_mbCols, _mbRows), chromaBytes),
-            cur.SubView(Vp8FrameLayout.VOffset(_mbCols, _mbRows), chromaBytes), _recs.View, _coeffs.View, _meta.View, 0, 0, 1);
+        long uAt = Vp8FrameLayout.UOffset(_mbCols, _mbRows), vAt = Vp8FrameLayout.VOffset(_mbCols, _mbRows);
+        _recon(new Index1D(_mbCols * _mbRows), cur.SubView(0, lumaBytes), cur.SubView(uAt, chromaBytes), cur.SubView(vAt, chromaBytes),
+            _recs.View, _coeffs.View, _meta.View, 0, 0, 1);
+        // the loop filter: every candidate level on a copy, the closest to the source chosen (into _meta), then applied
+        var trial = _trial!.View;
+        for (int c = 0; c < FilterLevels.Length; c++)
+        {
+            cur.CopyTo(trial);
+            _lfMeta!.View.SubView(Vp8FullMeta.FilterLevel, 1).CopyFromCPU(new[] { FilterLevels[c] });
+            Filter(trial, _lfMeta.View);
+            _rowSse(new Index1D(SseRows), trial, src, _sums!.View, 0, c * SseRows, _mbCols, _mbRows, _width, _height);
+        }
+        _pick(new Index1D(1), _sums!.View, _levels.View, _meta.View, FilterLevels.Length, SseRows);
+        Filter(cur, _meta.View);
+        byte[] packet = await WriteFrameAsync(qIndex);
+        LastFilterLevel = (await _meta.View.SubView(Vp8FullMeta.FilterLevel, 1).CopyToHostAsync())[0];
         _refSlot = curSlot;
         return packet;
     }
@@ -248,6 +285,25 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _searchArgs = _acc.Allocate1D(a);
     }
 
+    /// <summary>The rows RowSseKernel scores: the picture's luma rows, then its U and V rows.</summary>
+    private int SseRows => _height + 2 * ((_height + 1) >> 1);
+
+    /// <summary>The decoder's loop filter on the Vp8FrameLayout frame <paramref name="frame"/> at the level in <paramref name="meta"/> (0: nothing), diagonal by diagonal.</summary>
+    private void Filter(ArrayView1D<byte, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> meta)
+    {
+        long lumaBytes = Vp8FrameLayout.LumaSize(_mbCols, _mbRows), chromaBytes = Vp8FrameLayout.ChromaSize(_mbCols, _mbRows);
+        var y = frame.SubView(0, lumaBytes);
+        var u = frame.SubView(Vp8FrameLayout.UOffset(_mbCols, _mbRows), chromaBytes);
+        var v = frame.SubView(Vp8FrameLayout.VOffset(_mbCols, _mbRows), chromaBytes);
+        int diagonals = _mbCols + Vp8FullMeta.WaveRowWeight * (_mbRows - 1);
+        for (int d = 0; d < diagonals; d++)
+        {
+            Vp8FullKeyframeDecoderGpu.GetWaveRows(d, _mbCols, _mbRows, out int rowLo, out int count);
+            if (count <= 0) continue;   // a single-column picture has no macroblock on odd diagonals
+            _loopFilter(new Index1D(count), y, u, v, _recs!.View, meta, d, rowLo);
+        }
+    }
+
     /// <summary>The decoder's dequantizers of <paramref name="qIndex"/> (segment 0) in the meta block its reconstruction reads.</summary>
     private void EnsureDequantizers(int qIndex)
     {
@@ -259,15 +315,16 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         meta[d + 2] = Vp8Quantizer.Y2Dc(qIndex); meta[d + 3] = Vp8Quantizer.Y2Ac(qIndex);
         meta[d + 4] = Vp8Quantizer.UvDc(qIndex); meta[d + 5] = Vp8Quantizer.UvAc(qIndex);
         _meta!.View.CopyFromCPU(meta);
+        _lfMeta!.View.CopyFromCPU(meta);
         _metaQ = qIndex;
     }
 
     /// <summary>The frame of the records in _recs / _mvs, read back as the packet.</summary>
     private async Task<byte[]> WriteFrameAsync(int qIndex)
     {
-        // probabilities of the flags: is_inter_mb always 1, the reference LAST (mb_skip_coeff's: counted by the kernel)
+        // the flags' probabilities: in the kernel (is_inter_mb, LAST) or counted by it (mb_skip_coeff)
         _frame(new Index1D(1), _tables.View, _recs!.View, _mvs!.View, _scratch!.View, _out!.View, _outLen.View,
-            _coeffs!.View, _ctxs!.View, _mbCols, _mbRows, qIndex, 1, 255, _p1At);
+            _coeffs!.View, _ctxs!.View, _meta!.View, _mbCols, _mbRows, qIndex, _p1At);
         int length = (await _outLen.CopyToHostAsync())[0];
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
@@ -275,8 +332,8 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private void Release()
     {
         _recs?.Dispose(); _mvs?.Dispose(); _fullMvs?.Dispose(); _scratch?.Dispose(); _out?.Dispose();
-        _coeffs?.Dispose(); _ctxs?.Dispose();
-        _coeffs = null; _ctxs = null;
+        _coeffs?.Dispose(); _ctxs?.Dispose(); _trial?.Dispose(); _lfMeta?.Dispose(); _sums?.Dispose();
+        _coeffs = null; _ctxs = null; _trial = null; _lfMeta = null; _sums = null;
         _frames?.Dispose(); _source?.Dispose(); _stage?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _meta?.Dispose(); _searchArgs?.Dispose();
         _recs = _scratch = _out = _frames = _source = _stage = _half = _quarter = null;
         _mvs = _fullMvs = _meta = _searchArgs = null;
@@ -289,6 +346,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _pad.Dispose();
         _tables.Dispose();
         _itab.Dispose();
+        _levels.Dispose();
         _outLen.Dispose();
     }
 }

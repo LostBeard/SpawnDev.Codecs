@@ -6,7 +6,7 @@
 //
 // Frame (RFC 6386 sections 9, 19.2, 19.3; libvpx bitstream.c vp8_pack_bitstream, pack_inter_mode_mvs):
 //   frame tag      3 bytes: inter frame (bit 0 = 1), version 0, shown, first partition size
-//   partition 0    the header: no colour space / clamping (key frames only), segmentation off, loop filter level 0, one
+//   partition 0    the header: no colour space / clamping (key frames only), segmentation off, the loop filter level, one
 //                  token partition, the quantizer without deltas, golden / alt-ref neither refreshed nor copied, sign biases 0,
 //                  refresh_entropy_probs 1, refresh_last 1, no coefficient probability updates, mb_no_coeff_skip 1 and its
 //                  probability, prob_intra / prob_last / prob_gf, no luma / chroma mode or motion vector probability updates;
@@ -35,10 +35,13 @@ internal static class Vp8InterEncodeKernels
     /// </summary>
     public static void FrameKernel(
         Index1D i, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<byte> scratch,
-        ArrayView<byte> output, ArrayView<int> outLen, ArrayView<short> coeffs, ArrayView<byte> ctxs,
-        int mbCols, int mbRows, int qIndex, int probIntra, int probLast, int p1At)
+        ArrayView<byte> output, ArrayView<int> outLen, ArrayView<short> coeffs, ArrayView<byte> ctxs, ArrayView<int> meta,
+        int mbCols, int mbRows, int qIndex, int p1At)
     {
         if (i != 0) return;
+        // every macroblock is inter on LAST so far: is_inter_mb (prob_intra: the probability of intra) and the reference (prob_last:
+        // of LAST) are almost free
+        const int probIntra = 1, probLast = 255;
         var p0 = scratch.SubView(0, p1At);
         var p1 = scratch.SubView(p1At, scratch.Length - p1At);
         var blockConsts = tables.SubView(Vp8FullTables.Total, tables.Length - Vp8FullTables.Total);
@@ -48,10 +51,11 @@ internal static class Vp8InterEncodeKernels
         int probSkipFalse = (coded * 256 + mbs / 2) / mbs;
         probSkipFalse = probSkipFalse < 1 ? 1 : probSkipFalse > 255 ? 255 : probSkipFalse;
         var bw = Vp8BoolEncoderGpu.Init();
-        // segmentation off; loop filter: type 0, level 0, sharpness 0, no mode / ref deltas; one token partition
+        // segmentation off; loop filter: type 0 (normal), the level PickLevelKernel chose (meta), sharpness 0, no mode / ref
+        // deltas; one token partition
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 6);
+        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, meta[Vp8FullMeta.FilterLevel], 6);
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 3);
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 2);
@@ -327,6 +331,53 @@ internal static class Vp8InterEncodeKernels
                 out short o0, out short o1, out short o2, out short o3);
             coeffs[at + c] = o0; coeffs[at + 4 + c] = o1; coeffs[at + 8 + c] = o2; coeffs[at + 12 + c] = o3;
         }
+    }
+
+    /// <summary>
+    /// Thread = one row of the picture (luma rows, then U's, then V's, cropped to <paramref name="width"/> x <paramref name="height"/>):
+    /// its squared error between the Vp8FrameLayout frame at <paramref name="frameBase"/> in <paramref name="frames"/> and the source
+    /// (<paramref name="src"/>, the same layout), into <paramref name="sums"/>[<paramref name="sumAt"/> + row] (a row's sum fits an
+    /// int: 16383 x 255^2). Scores a loop filter level (V3).
+    /// </summary>
+    public static void RowSseKernel(Index1D index, ArrayView<byte> frames, ArrayView<byte> src, ArrayView<int> sums,
+        int frameBase, int sumAt, int mbCols, int mbRows, int width, int height)
+    {
+        int row = index;
+        int ch = (height + 1) >> 1, cw = (width + 1) >> 1;
+        int at, n;
+        if (row < height) { at = row * mbCols * 16; n = width; }
+        else
+        {
+            int k = row - height, plane = k < ch ? 0 : 1, r = plane == 0 ? k : k - ch;
+            at = (int)(plane == 0 ? Vp8FrameLayout.UOffset(mbCols, mbRows) : Vp8FrameLayout.VOffset(mbCols, mbRows)) + r * mbCols * 8;
+            n = cw;
+        }
+        int sse = 0;
+        for (int x = 0; x < n; x++)
+        {
+            int d = frames[frameBase + at + x] - src[at + x];
+            sse += d * d;
+        }
+        sums[sumAt + row] = sse;
+    }
+
+    /// <summary>
+    /// One thread: of <paramref name="candidates"/> loop filter levels (<paramref name="levels"/>), the one whose filtered frame has
+    /// the least squared error (each candidate's <paramref name="rows"/> row sums in <paramref name="sums"/>, added in 64 bits;
+    /// a tie keeps the lower level) into meta[FilterLevel]: the level the frame's header signals and its reconstruction gets.
+    /// </summary>
+    public static void PickLevelKernel(Index1D i, ArrayView<int> sums, ArrayView<int> levels, ArrayView<int> meta, int candidates, int rows)
+    {
+        if (i != 0) return;
+        long best = long.MaxValue;
+        int level = 0;
+        for (int c = 0; c < candidates; c++)
+        {
+            long total = 0;
+            for (int r = 0; r < rows; r++) total += sums[(long)c * rows + r];
+            if (total < best) { best = total; level = levels[c]; }
+        }
+        meta[Vp8FullMeta.FilterLevel] = level;
     }
 
     /// <summary>Thread = one macroblock: ZEROMV on LAST, skipped (no coefficients), its vectors 0.</summary>
