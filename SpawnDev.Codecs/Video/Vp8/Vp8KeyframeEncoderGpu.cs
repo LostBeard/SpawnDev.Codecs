@@ -83,6 +83,21 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
     // First-frame cost shifts to "first frame at this resolution"; steady-state
     // pays only kernel dispatch + plane upload + readback per frame.
     private int _cachedWidth = -1;
+
+    /// <summary>
+    /// The last single-frame encode's reconstruction, before cropping (no loop filter): the macroblock-aligned luma plane
+    /// (<see cref="ReconWorkWidth"/> x <see cref="ReconWorkHeight"/>) and the chroma planes (half each way). What a decoder holds
+    /// as its reference: Vp8InterFrameEncoderGpu.SetReference takes it.
+    /// </summary>
+    internal ArrayView1D<byte, Stride1D.Dense> ReconYView => _dYRecon!.View;
+    /// <summary>The reconstruction's U plane (see <see cref="ReconYView"/>).</summary>
+    internal ArrayView1D<byte, Stride1D.Dense> ReconUView => _dURecon!.View;
+    /// <summary>The reconstruction's V plane (see <see cref="ReconYView"/>).</summary>
+    internal ArrayView1D<byte, Stride1D.Dense> ReconVView => _dVRecon!.View;
+    /// <summary>The reconstruction's macroblock-aligned width.</summary>
+    internal int ReconWorkWidth => _cachedWidth;
+    /// <summary>The reconstruction's macroblock-aligned height.</summary>
+    internal int ReconWorkHeight => _cachedHeight;
     private int _cachedHeight = -1;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _dY;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _dU;

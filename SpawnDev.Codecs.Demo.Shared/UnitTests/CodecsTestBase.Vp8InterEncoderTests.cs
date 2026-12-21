@@ -62,4 +62,80 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+    /// <summary>A smooth textured picture panned by (dx, dy) * t pixels (fractional: sampled from a continuous function).</summary>
+    private static byte[] Vp8PanPlane(int w, int h, double scale, double dx, double dy, int t, int phase)
+    {
+        var p = new byte[w * h];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                double u = (x * scale - dx * t) * 0.11, v = (y * scale - dy * t) * 0.09;
+                double val = 128 + 60 * Math.Sin(u + phase) * Math.Cos(v * 0.7) + 35 * Math.Sin(u * 0.37 + v * 1.3);
+                p[y * w + x] = (byte)Math.Clamp((int)Math.Round(val), 0, 255);
+            }
+        return p;
+    }
+
+    [TestMethod(Timeout = 900000)]
+    public async Task Vp8InterFrameEncoder_PanningPicture_DecodesToTheEncodersReconstruction()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var key = new Vp8KeyframeEncoderGpu(acc);
+            using var inter = new Vp8InterFrameEncoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (w, h, q) in new[] { (352, 288, 40), (834, 470, 60), (17, 33, 20) })
+            {
+                int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                const double dx = 2.25, dy = -1.5;
+                byte[] Y(int t) => Vp8PanPlane(w, h, 1, dx, dy, t, 0);
+                byte[] U(int t) => Vp8PanPlane(cw, ch, 2, dx, dy, t, 1);
+                byte[] V(int t) => Vp8PanPlane(cw, ch, 2, dx, dy, t, 2);
+                string name = $"{w}x{h} q{q}";
+                var frames = new List<byte[]> { await key.EncodeKeyFrameAsync(Y(0), w, U(0), cw, V(0), w, h, q) };
+                inter.Prepare(w, h);
+                inter.SetReference(key);
+                var recons = new List<byte[]>();
+                double error = 0;
+                for (int t = 1; t <= 3; t++)
+                {
+                    frames.Add(await inter.EncodeFrameAsync(Y(t), U(t), V(t), w, h, q));
+                    var recon = await inter.ReadReconAsync();
+                    recons.Add(recon);
+                    var yt = Y(t);
+                    double e = 0;
+                    for (int k = 0; k < w * h; k++) e += Math.Abs(recon[k] - yt[k]);
+                    error = Math.Max(error, e / (w * h));
+                }
+                using var dec = new Vp8DecoderGpu(acc);
+                var pictures = new List<byte[]>();
+                foreach (var packet in frames)
+                {
+                    var picture = await dec.DecodePacketAsync(packet);
+                    if (picture == null) { failures.Add($"{name}: a frame did not decode to a picture"); break; }
+                    pictures.Add(picture.Planes);
+                }
+                for (int t = 1; t < pictures.Count; t++)
+                    if (!pictures[t].AsSpan().SequenceEqual(recons[t - 1])) failures.Add($"{name}, frame {t}: our decoder shows another picture than the encoder's reconstruction");
+                if (FfmpegOracle.IsAvailable())
+                {
+                    using var ms = new MemoryStream();
+                    var ivf = new IvfWriter(ms, "VP80", w, h);
+                    for (int f = 0; f < frames.Count; f++) ivf.WriteFrame(frames[f], f);
+                    ivf.Finish();
+                    var decoded = FfmpegOracle.DecodeVideoI420(ms.ToArray(), ".ivf", w, h);
+                    if (decoded.Count != frames.Count) failures.Add($"{name}: ffmpeg decoded {decoded.Count} of {frames.Count} frames");
+                    for (int f = 0; f < Math.Min(decoded.Count, pictures.Count); f++)
+                        if (!decoded[f].AsSpan().SequenceEqual(pictures[f])) failures.Add($"{name}, frame {f}: ffmpeg shows another picture than our decoder");
+                }
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame {frames[0].Length} B, inter frames {string.Join(" / ", frames.Skip(1).Select(f => f.Length))} B " +
+                    $"(no residual yet), worst luma MAE {error:F2}; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                if (w * h > 1000 && frames.Skip(1).Any(f => f.Length * 4 > frames[0].Length)) failures.Add($"{name}: an inter frame is more than a quarter of the key frame");
+            }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

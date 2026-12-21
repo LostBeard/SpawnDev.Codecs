@@ -13,6 +13,11 @@
 //                  then per macroblock in raster order: mb_skip_coeff, is_inter_mb, the reference (LAST), the mode (ZEROMV /
 //                  NEARESTMV / NEARMV / NEWMV with the vector relative to best_mv)
 //   partition 1    the DCT tokens (none yet: every macroblock is skipped)
+//
+// Motion (V1b): the VP9 encoder's pyramid search (Vp9MotionSearchKernels: its 16x16 leaves are VP8 macroblocks) gives a
+// full-pixel vector per macroblock; RefineKernel moves it by half, then quarter pixels, scoring each candidate on the
+// decoder's own prediction (Vp8FullInterKernel.Sample). Vectors stay inside the frame plus 16 pixels, so the decoder never
+// clamps them. FrameKernel codes each vector as ZEROMV, NEARESTMV or NEARMV where it is that vector, else NEWMV.
 
 using ILGPU;
 
@@ -125,8 +130,11 @@ internal static class Vp8InterEncodeKernels
         var near = Vp8NearMvs.Find(aRef, aMode, aMv, 0, lRef, lMode, lMv, 0, alRef, alMode, alMv, 0, 0,
             -((mbCol * 16) << 3), ((mbCols - 1 - mbCol) * 16) << 3, -((mbRow * 16) << 3), ((mbRows - 1 - mbRow) * 16) << 3);
 
+        // the mode the vector is cheapest as: ZEROMV, NEARESTMV / NEARMV when it is that vector, else NEWMV
+        int mv = mvs[mvb + Vp8MvRecord.Mb];
+        int mode = mv == 0 ? Vp8MbRecord.ZeroMv : mv == near.Nearest ? Vp8MbRecord.NearestMv : mv == near.Near ? Vp8MbRecord.NearMv : Vp8MbRecord.NewMv;
+        recs[rec + Vp8MbRecord.YMode] = (byte)mode;
         int mc = Vp8FullTables.ModeContexts;
-        int mode = recs[rec + Vp8MbRecord.YMode];
         Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode == Vp8MbRecord.ZeroMv ? 0 : 1, tables[mc + near.ZeroCtx * 4 + 0]);
         if (mode == Vp8MbRecord.ZeroMv) return;
         Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode == Vp8MbRecord.NearestMv ? 0 : 1, tables[mc + near.NearestCtx * 4 + 1]);
@@ -135,6 +143,67 @@ internal static class Vp8InterEncodeKernels
         if (mode == Vp8MbRecord.NearMv) return;
         Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, 0, tables[mc + near.SplitCtx * 4 + 3]);   // NEWMV (not SPLITMV)
         Vp8MvWriter.WriteMv(ref bw, p0, tables, Vp8FullTables.DefaultMv, mvs[mvb + Vp8MvRecord.Mb], near.Best);
+    }
+
+    /// <summary>
+    /// Thread = one macroblock: from the full-pixel search's vector (<paramref name="fullPel"/>, <see cref="Vp8MvRecord"/>
+    /// packing), the half-pixel then the quarter-pixel neighbours and zero, each scored as the sum of absolute differences between
+    /// the source luma (<paramref name="src"/>, the macroblock-aligned plane) and the decoder's prediction from the reference at
+    /// <paramref name="refBase"/> in <paramref name="frames"/>, plus <paramref name="lengthCost"/> per quarter pixel of the vector.
+    /// The vector stays inside the frame plus 16 pixels (libvpx's mv bounds: the decoder does not clamp it). Writes the macroblock's
+    /// record (inter, LAST, skipped) and its vectors.
+    /// </summary>
+    public static void RefineKernel(Index1D index, ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, ArrayView<int> fullPel,
+        ArrayView<byte> recs, ArrayView<int> mvs, int refBase, int mbCols, int mbRows, int lengthCost)
+    {
+        int mb = index;
+        int mbRow = mb / mbCols, mbCol = mb - mbRow * mbCols;
+        int w = mbCols * 16, h = mbRows * 16;
+        int lo = -((mbCol * 16) << 3) - 128, hi = (((mbCols - 1 - mbCol) * 16) << 3) + 128;
+        int top = -((mbRow * 16) << 3) - 128, bottom = (((mbRows - 1 - mbRow) * 16) << 3) + 128;
+        int start = fullPel[mb];
+        int row = Vp8MvRecord.Row(start), col = Vp8MvRecord.Col(start);
+        row = row < top ? top : row > bottom ? bottom : row;
+        col = col < lo ? lo : col > hi ? hi : col;
+        int bestRow = row, bestCol = col;
+        int best = Cost(frames, itab, src, refBase, w, h, mbRow, mbCol, row, col, lengthCost);
+        int zero = Cost(frames, itab, src, refBase, w, h, mbRow, mbCol, 0, 0, 0);
+        if (zero <= best) { best = zero; bestRow = 0; bestCol = 0; }
+        // half pixels (4 eighths), then quarter pixels (2) around the best so far
+        for (int step = 4; step >= 2; step -= 2)
+        {
+            int cRow = bestRow, cCol = bestCol;
+            for (int k = 0; k < 9; k++)
+            {
+                int r = cRow + (k / 3 - 1) * step, c = cCol + (k % 3 - 1) * step;
+                if ((k == 4) | (r < top) | (r > bottom) | (c < lo) | (c > hi)) continue;
+                int cost = Cost(frames, itab, src, refBase, w, h, mbRow, mbCol, r, c, lengthCost);
+                if (cost < best) { best = cost; bestRow = r; bestCol = c; }
+            }
+        }
+        long rec = (long)mb * Vp8MbRecord.Size;
+        for (int k = 0; k < Vp8MbRecord.Size; k++) recs[rec + k] = 0;
+        recs[rec + Vp8MbRecord.YMode] = Vp8MbRecord.NewMv;
+        recs[rec + Vp8MbRecord.RefFrame] = 1;
+        recs[rec + Vp8MbRecord.Skip] = 1;
+        int mv = Vp8MvRecord.Pack(bestRow, bestCol);
+        long mvb = (long)mb * Vp8MvRecord.Stride;
+        for (int k = 0; k < Vp8MvRecord.Stride; k++) mvs[mvb + k] = mv;
+    }
+
+    /// <summary>The sum of absolute luma differences of a macroblock predicted with (row, col), plus the vector's length cost.</summary>
+    private static int Cost(ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, int refBase, int w, int h,
+        int mbRow, int mbCol, int row, int col, int lengthCost)
+    {
+        int sad = 0;
+        for (int k = 0; k < 256; k++)
+        {
+            int x = mbCol * 16 + (k & 15), y = mbRow * 16 + (k >> 4);
+            int d = src[y * w + x] - Vp8FullInterKernel.Sample(frames, itab, refBase, w, h, x, y, row, col, 0);
+            sad += d < 0 ? -d : d;
+        }
+        int ar = row < 0 ? -row : row, ac = col < 0 ? -col : col;
+        return sad + lengthCost * ((ar + ac) >> 1);
     }
 
     /// <summary>Thread = one macroblock: ZEROMV on LAST, skipped (no coefficients), its vectors 0.</summary>
