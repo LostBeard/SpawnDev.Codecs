@@ -20,8 +20,8 @@
 //
 // VP9 (Vp9EncoderGpu): a key frame every VideoFileEncodeOptions.KeyFrameInterval frames, the frames between predicted
 // from the frame before (motion search); the containers mark only the key frames as sync samples. AV1 does the same
-// (Av1KeyframeEncoderGpu, Av1InterFrameEncoderGpu), with a key frame also where an inter frame would be larger than the last
-// key frame (a scene cut).
+// (Av1InterFrameEncoderGpu: key frames with every intra mode, inter frames), with a key frame also where an inter frame would be
+// larger than the last key frame (a scene cut).
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -99,7 +99,6 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private readonly Accelerator _acc;
     private readonly WebPRgbaToYuvGpu _toYuv;
     private Vp9EncoderGpu? _vp9;
-    private Av1KeyframeEncoderGpu? _av1;
     private Av1InterFrameEncoderGpu? _av1Inter;
     private Action<Index1D, ArrayView<float>, ArrayView<byte>, int>? _toRgba;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>? _copy;
@@ -351,13 +350,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int pixels = width * height;
         long chroma = WebPRgbaToYuvGpu.ChromaPlaneSize(width, height);
         int max = av1 ? Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height);
+        Av1TileLayout av1Tiles = default;
         if (av1)
         {
-            // the level each frame signals depends on the rate it is shown at and on the tile grid
-            _av1 ??= new Av1KeyframeEncoderGpu(_acc) { LoopFilter = true, Cdef = true };
-            _av1.SetFrameRate(fpsNum, fpsDen);
-            _av1.LevelLimit = av1LevelLimit;
-            if (keyInterval > 1 && frameCount > 1) _av1Inter ??= new Av1InterFrameEncoderGpu(_acc) { Cdef = true };
+            // the level each frame signals depends on the rate it is shown at and on the tile grid (Av1KeyframeEncoderGpu's defaults:
+            // one-superblock tiles, at most Av1TileLayout.HardwareDecoderMaxTiles). Key frames too come from the inter encoder: every
+            // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
+            av1Tiles = Av1Level.TileLayout(width, height, 1, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
+            _av1Inter ??= new Av1InterFrameEncoderGpu(_acc) { Cdef = true };
         }
         else
         {
@@ -390,14 +390,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
             bool key = true;
             if (av1)
             {
-                var tiles = _av1!.GetTileLayout(width, height);
+                var tiles = av1Tiles;
                 key = k == 0 || sinceKey >= keyInterval;
                 n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, maxIntraPercent: 50);
                 if (!key && (n == 0 || n > keyBytes)) key = true;   // a scene cut: the prediction is worth nothing
                 if (key)
                 {
-                    n = keyBytes = await _av1.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, output.View, q);
-                    if (keyInterval > 1 && k + 1 < frameCount) _av1Inter!.SetReference(_av1.ReconView, width, height, q, tiles);
+                    // its reconstruction becomes the next inter frame's reference
+                    n = keyBytes = await _av1Inter!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, fpsNum, fpsDen);
                     sinceKey = 0;
                 }
                 else longestInter = Math.Max(longestInter, n);
@@ -439,7 +439,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // inter frames carry no sequence header: the one the longest of them would need takes part in the choice
             if (longestInter > 0)
                 units.Add(Av1Isobmff.ToSample(Av1KeyframeFraming.SelectLevelCandidate(
-                    Av1KeyframeFraming.BuildLevelCandidates(width, height, _av1!.GetTileLayout(width, height), fpsNum, fpsDen, _av1.Cdef), longestInter).Prefix));
+                    Av1KeyframeFraming.BuildLevelCandidates(width, height, av1Tiles, fpsNum, fpsDen, true), longestInter).Prefix));
             Av1Isobmff.UnifySequenceHeaders(units);
             for (int k = 0; k < packets.Count; k++) packets[k] = packets[k] with { Prefix = units[k] };
         }
@@ -604,7 +604,6 @@ public sealed class VideoFileEncoderGpu : IDisposable
     public void Dispose()
     {
         _vp9?.Dispose();
-        _av1?.Dispose();
         _av1Inter?.Dispose();
         _toYuv.Dispose();
         _payloads?.Dispose();

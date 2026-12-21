@@ -2,6 +2,11 @@
 
 ## 1.1.21 (unreleased)
 
+- **AV1 files: key frames use every intra mode** (they come from the inter frame encoder now: V, H, the directional modes, smooth,
+  Paeth, each block's mode and luma transform type by rate-distortion; before: DC prediction only). On their own 14 - 17% fewer bytes
+  at a lower luma error (352x288 q 100: 13132 instead of 15279 bytes; 834x470: 54051 instead of 63664). A 12-frame 352x288 clip at
+  q 60: 38135 instead of 40120 bytes, key frames only 103423 instead of 113174, a key frame every 4 frames 51964 instead of 55566,
+  each at a lower error. Files no longer build the DC key frame encoder's kernels.
 - **AV1 files: new picture content in an inter frame is coded as intra blocks** (DC prediction from the blocks above and to the left),
   where that is closer to the source than the best match in the last frame. A frame in which a 110x110 object appears in a panning
   picture, q 60: 5308 instead of 7089 bytes at 352x288, 14507 instead of 16314 at 834x470, at a slightly lower luma error. A frame
