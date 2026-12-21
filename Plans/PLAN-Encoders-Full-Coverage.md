@@ -114,3 +114,27 @@ reference_select = 0, every global motion type IDENTITY.
         reconstructed in wave order). Key frames vs DC-only, filters on: 352x288 q100 12809 B / MAE 1.039 (15279 / 1.070), q60
         striped 19276 / 0.784 (23003 / 0.805), 834x470 q100 53333 / 1.069 (63664 / 1.109). CUDA + WebGPU same bytes, ffmpeg agrees.
   - [ ] M7e CFL (chroma from luma), filter intra, palette, smaller partitions / transform sizes (all intra tools still open).
+
+## Step 3: VP8 inter frames, intra modes, loop filter (designed 2026-12-20, during the 1.1.21 sweep)
+The AV1 recipe: a new internal `Vp8InterFrameEncoderGpu` that keeps a decoder-layout state and calls the DECODER's own kernels
+for everything a decoder recomputes, so the reconstruction is the decoder's by construction. Shared from the decoder
+(Vp8FullKernels): `Vp8MbRecord` / `Vp8MvRecord` (24-byte macroblock record, 17 vectors), `Vp8FrameLayout` (256-aligned planes),
+`Vp8FullInterKernel.InterPredictKernel` (per-pixel six-tap / bilinear prediction, the clamping rules), `Vp8FullReconKernel`
+(inter pass: residual of inter macroblocks; intra pass: wavefront d = c + 2r), `Vp8FullLoopFilterKernel` (wavefront, the level
+and delta rules), the near / nearest search of `Vp8FullModeKernel` (libvpx vp8_find_near_mvs: move it to a helper both call).
+Lesson from AV1 M7c: every choice (mode, vector, intra mode) by rate-distortion on the QUANTIZED transform, never by the
+prediction's SAD.
+- [ ] V1 inter frames, LAST reference, 16x16 modes. Motion search: the VP9 encoder's pyramid (16x16 grid = VP8 macroblocks),
+      then quarter pixels scored on the decoder's prediction. Modes ZEROMV / NEARESTMV / NEARMV / NEWMV (mode contexts from the
+      near-vector counts, vp8_mode_contexts). Residual: the key frame encoder's DCT / WHT (Y2) and quantizer; dequantized
+      coefficients handed to the decoder's recon kernel. Entropy: inter frame header (refresh_last 1, golden / alt-ref kept,
+      prob_intra / prob_last / prob_gf, no probability updates), per macroblock is_inter, ref frame, mode, the MV tree with the
+      default MV probabilities; tokens as on key frames. Checked: Vp8DecoderGpu + ffmpeg (libvpx) == the encoder's
+      reconstruction on every backend; a panning clip much smaller than key frames only.
+- [ ] V2 intra modes: 16x16 V / H / TM and B_PRED (the ten 4x4 modes, kf_bmode contexts on key frames, fixed vp8_bmode_prob in
+      inter frames), chroma V / H / TM; key frames and intra macroblocks of inter frames; by RD.
+- [ ] V3 loop filter: level by squared error among candidates (as AV1 M5), sharpness 0, libvpx's default ref / mode deltas;
+      the decoder's filter on the reconstruction (inter frames reference the FILTERED frame).
+- [ ] V4 SPLITMV (16x8 / 8x16 / 8x8 / 4x4), golden / alt-ref, coefficient probability updates (savings vs cost), segmentation,
+      several token partitions.
+- [ ] V5 `VideoFileEncoderGpu` Codec = Vp8 (WebM / IVF), key frame interval and scene cuts as AV1 / VP9.
