@@ -3,7 +3,8 @@
 // The VP8 inter frame encoder (Vp8InterFrameEncoderGpu, Plans/PLAN-Encoders-Full-Coverage.md Step 3). V1a: a frame that
 // repeats its reference (every macroblock ZEROMV on LAST, skipped). After a key frame of Vp8KeyframeEncoderGpu, two such
 // frames must decode, in our decoder and in ffmpeg (libvpx), to exactly the key frame's picture, at sizes with partial
-// macroblocks and a single pixel.
+// macroblocks and a single pixel. V1b / V1c: a panning picture (quarter pixels): our decoder and ffmpeg show the encoder's
+// reconstruction of every frame, the inter frames are much smaller than the key frame at about its error.
 
 using SpawnDev.Codecs.Container.Ivf;
 using SpawnDev.Codecs.Video.Vp8;
@@ -130,9 +131,12 @@ public abstract partial class CodecsTestBase
                     for (int f = 0; f < Math.Min(decoded.Count, pictures.Count); f++)
                         if (!decoded[f].AsSpan().SequenceEqual(pictures[f])) failures.Add($"{name}, frame {f}: ffmpeg shows another picture than our decoder");
                 }
-                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame {frames[0].Length} B, inter frames {string.Join(" / ", frames.Skip(1).Select(f => f.Length))} B " +
-                    $"(no residual yet), worst luma MAE {error:F2}; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
-                if (w * h > 1000 && frames.Skip(1).Any(f => f.Length * 4 > frames[0].Length)) failures.Add($"{name}: an inter frame is more than a quarter of the key frame");
+                double keyError = 0;
+                if (pictures.Count > 0) { var y0 = Y(0); for (int k = 0; k < w * h; k++) keyError += Math.Abs(pictures[0][k] - y0[k]); keyError /= w * h; }
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame {frames[0].Length} B (luma MAE {keyError:F2}), inter frames " +
+                    $"{string.Join(" / ", frames.Skip(1).Select(f => f.Length))} B, worst luma MAE {error:F2}; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                if (w * h > 1000 && frames.Skip(1).Any(f => f.Length * 2 > frames[0].Length)) failures.Add($"{name}: an inter frame is more than half the key frame");
+                if (error > keyError * 1.5 + 0.5) failures.Add($"{name}: inter frames' luma error {error:F2}, the key frame's {keyError:F2}");
             }
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
         }

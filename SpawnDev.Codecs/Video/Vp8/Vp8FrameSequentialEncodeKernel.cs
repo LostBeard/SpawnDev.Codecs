@@ -737,7 +737,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>VP8 forward DCT row pass. Bit-exact to Vp8ForwardTransform.ShortFdct4x4 row half.</summary>
-    private static void FdctRow(
+    internal static void FdctRow(
         short s0, short s1, short s2, short s3,
         out short t0, out short t1, out short t2, out short t3)
     {
@@ -752,7 +752,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>VP8 forward DCT column pass.</summary>
-    private static void FdctCol(
+    internal static void FdctCol(
         short s0, short s1, short s2, short s3,
         out short t0, out short t1, out short t2, out short t3)
     {
@@ -767,7 +767,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>Round-half-toward-zero division. Mirror of Vp8ForwardQuantizer.RoundedDivide.</summary>
-    private static short QuantS(int value, int divisor)
+    internal static short QuantS(int value, int divisor)
     {
         if (value >= 0)
             return (short)((value + divisor / 2) / divisor);
@@ -775,7 +775,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>Walsh transform on 16 Y2 DCs, then quantize, write to y2Coefs.</summary>
-    private static void WalshAndQuantizeY2(
+    internal static void WalshAndQuantizeY2(
         short i00, short i01, short i02, short i03,
         short i10, short i11, short i12, short i13,
         short i20, short i21, short i22, short i23,

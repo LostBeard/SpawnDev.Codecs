@@ -12,7 +12,7 @@
 //                  probability, prob_intra / prob_last / prob_gf, no luma / chroma mode or motion vector probability updates;
 //                  then per macroblock in raster order: mb_skip_coeff, is_inter_mb, the reference (LAST), the mode (ZEROMV /
 //                  NEARESTMV / NEARMV / NEWMV with the vector relative to best_mv)
-//   partition 1    the DCT tokens (none yet: every macroblock is skipped)
+//   partition 1    the DCT tokens of the macroblocks with coefficients (ResidualKernel), default probabilities
 //
 // Motion (V1b): the VP9 encoder's pyramid search (Vp9MotionSearchKernels: its 16x16 leaves are VP8 macroblocks) gives a
 // full-pixel vector per macroblock; RefineKernel moves it by half, then quarter pixels, scoring each candidate on the
@@ -27,16 +27,26 @@ namespace SpawnDev.Codecs.Video.Vp8;
 internal static class Vp8InterEncodeKernels
 {
     /// <summary>
-    /// One thread: the inter frame of the macroblocks in <paramref name="recs"/> / <paramref name="mvs"/> (the decoder's layout),
-    /// into <paramref name="output"/>; its length to <paramref name="outLen"/>[0]. <paramref name="p0"/> and <paramref name="p1"/>
-    /// are the two partitions' scratch. <paramref name="tables"/>: <see cref="Vp8FullTables"/>.
+    /// One thread: the inter frame of the macroblocks in <paramref name="recs"/> / <paramref name="mvs"/> (the decoder's layout) and
+    /// the levels in <paramref name="coeffs"/>, into <paramref name="output"/>; its length to <paramref name="outLen"/>[0].
+    /// <paramref name="scratch"/> holds the first partition at 0 and the token partition at <paramref name="p1At"/>; <paramref name="tables"/>:
+    /// <see cref="Vp8FullTables"/>, then the block coder's constants at <see cref="Vp8FullTables.Total"/>
+    /// (<see cref="Vp8CoefBlockEncoderGpu.BuildConstsBuffer"/>). Eight storage buffers: under the ten a Mac's WebGPU allows.
     /// </summary>
     public static void FrameKernel(
-        Index1D i, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<int> mvs,
-        ArrayView<byte> p0, ArrayView<byte> p1, ArrayView<byte> output, ArrayView<int> outLen,
-        int mbCols, int mbRows, int qIndex, int probSkipFalse, int probIntra, int probLast, int probGolden)
+        Index1D i, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<byte> scratch,
+        ArrayView<byte> output, ArrayView<int> outLen, ArrayView<short> coeffs, ArrayView<byte> ctxs,
+        int mbCols, int mbRows, int qIndex, int probIntra, int probLast, int p1At)
     {
         if (i != 0) return;
+        var p0 = scratch.SubView(0, p1At);
+        var p1 = scratch.SubView(p1At, scratch.Length - p1At);
+        var blockConsts = tables.SubView(Vp8FullTables.Total, tables.Length - Vp8FullTables.Total);
+        // prob_skip_false: how often a macroblock is NOT skipped (1 .. 255)
+        int mbs = mbCols * mbRows, coded = 0;
+        for (int k = 0; k < mbs; k++) coded += recs[(long)k * Vp8MbRecord.Size + Vp8MbRecord.Skip] == 0 ? 1 : 0;
+        int probSkipFalse = (coded * 256 + mbs / 2) / mbs;
+        probSkipFalse = probSkipFalse < 1 ? 1 : probSkipFalse > 255 ? 255 : probSkipFalse;
         var bw = Vp8BoolEncoderGpu.Init();
         // segmentation off; loop filter: type 0, level 0, sharpness 0, no mode / ref deltas; one token partition
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
@@ -65,7 +75,7 @@ internal static class Vp8InterEncodeKernels
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, probSkipFalse, 8);
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, probIntra, 8);
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, probLast, 8);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, probGolden, 8);
+        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 128, 8);   // prob_gf: no macroblock references golden or alt-ref yet
         // no intra_16x16 / intra_chroma probability updates, no motion vector probability updates
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
@@ -77,8 +87,18 @@ internal static class Vp8InterEncodeKernels
         Vp8BoolEncoderGpu.Stop(ref bw, p0);
         int first = (int)bw.OutLen;
 
-        // the token partition: every macroblock is skipped, so only the coder's flush
+        // the token partition: the coded macroblocks' blocks (Y2, 16 luma from position 1, 4 U, 4 V) in raster order, each with the
+        // above / left "has coefficients" contexts (ctxs: 9 a macroblock column, then the 9 left ones of the row), as the decoder's
+        // Vp8FullTokenKernel reads them; a skipped macroblock clears its contexts (Y2 too: every macroblock here has a Y2 block)
         var tw = Vp8BoolEncoderGpu.Init();
+        long leftAt = (long)mbCols * 9;
+        for (int k = 0; k < mbCols * 9 + 9; k++) ctxs[k] = 0;
+        for (int mbRow = 0; mbRow < mbRows; mbRow++)
+        {
+            for (int k = 0; k < 9; k++) ctxs[leftAt + k] = 0;
+            for (int mbCol = 0; mbCol < mbCols; mbCol++)
+                WriteTokens(ref tw, p1, tables, recs, coeffs, ctxs, blockConsts, mbRow * mbCols + mbCol, (long)mbCol * 9, leftAt);
+        }
         Vp8BoolEncoderGpu.Stop(ref tw, p1);
         int tokens = (int)tw.OutLen;
 
@@ -204,6 +224,109 @@ internal static class Vp8InterEncodeKernels
         }
         int ar = row < 0 ? -row : row, ac = col < 0 ? -col : col;
         return sad + lengthCost * ((ar + ac) >> 1);
+    }
+
+    /// <summary>One macroblock's tokens (Vp8CoefBlockEncoderGpu, the default probabilities), or its contexts cleared when it is skipped.</summary>
+    private static void WriteTokens(ref Vp8BoolEncoderGpuState tw, ArrayView<byte> p1, ArrayView<byte> tables, ArrayView<byte> recs,
+        ArrayView<short> coeffs, ArrayView<byte> ctxs, ArrayView<byte> blockConsts, int mb, long above, long left)
+    {
+        long cBase = (long)mb * Vp8FullTokenKernel.CoeffsPerMb;
+        if (recs[(long)mb * Vp8MbRecord.Size + Vp8MbRecord.Skip] != 0)
+        {
+            for (int k = 0; k < 9; k++) { ctxs[above + k] = 0; ctxs[left + k] = 0; }
+            return;
+        }
+        // block b: 0 = Y2 (type 1), 1 .. 16 luma (type 0, from position 1), 17 .. 24 U then V (type 2)
+        for (int b = 0; b < 25; b++)
+        {
+            int type, first, ai, li;
+            long at;
+            if (b == 0) { type = 1; first = 0; ai = 8; li = 8; at = cBase + 24 * 16; }
+            else if (b < 17) { int k = b - 1; type = 0; first = 1; ai = k & 3; li = k >> 2; at = cBase + k * 16; }
+            else
+            {
+                int j = b - 17, plane = j >> 2, jj = j & 3;
+                type = 2; first = 0; ai = 4 + plane * 2 + (jj & 1); li = 4 + plane * 2 + (jj >> 1); at = cBase + (16 + j) * 16;
+            }
+            int ctx = ctxs[above + ai] + ctxs[left + li];
+            int eob = Vp8CoefBlockEncoderGpu.Encode(ref tw, p1, tables.SubView(Vp8FullTables.DefaultCoef + type * 264, 264), blockConsts,
+                ctx, first, coeffs.SubView(at, 16));
+            byte flag = (byte)(eob > 0 ? 1 : 0);
+            ctxs[above + ai] = flag;
+            ctxs[left + li] = flag;
+        }
+    }
+
+    /// <summary>
+    /// Thread = one macroblock: the residual of the source (<paramref name="src"/>, a Vp8FrameLayout frame) to the prediction
+    /// in <paramref name="frames"/> at <paramref name="curBase"/>: sixteen 4x4 luma DCTs whose DCs go through the Walsh
+    /// transform (Y2), four U and four V DCTs, each quantized with the frame's factors (Vp8FrameSequentialEncodeKernel's
+    /// transforms and rounding: what the key frames use), stored raw in raster order as the decoder's token kernel stores them
+    /// (coeffs[mb * 400 + block * 16 + position], Y2 = block 24); the record's HasCoef / Skip.
+    /// </summary>
+    public static void ResidualKernel(Index1D index, ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, ArrayView<byte> recs,
+        int curBase, int mbCols, int mbRows, int y1Ac, int y2Dc, int y2Ac, int uvDc, int uvAc)
+    {
+        int mb = index;
+        int mbRow = mb / mbCols, mbCol = mb - mbRow * mbCols;
+        int w = mbCols * 16, cw = mbCols * 8;
+        long cBase = (long)mb * Vp8FullTokenKernel.CoeffsPerMb;
+        int uOff = (int)Vp8FrameLayout.UOffset(mbCols, mbRows), vOff = (int)Vp8FrameLayout.VOffset(mbCols, mbRows);
+        int any = 0;
+        for (int b = 0; b < 16; b++)
+        {
+            long at = cBase + b * 16;
+            Forward(frames, src, coeffs, at, curBase, 0, w, mbCol * 16 + (b & 3) * 4, mbRow * 16 + (b >> 2) * 4);
+            coeffs[cBase + 24 * 16 + b] = coeffs[at];   // the DC, to the Walsh transform
+            coeffs[at] = 0;
+            for (int k = 1; k < 16; k++)
+            {
+                short q = Vp8FrameSequentialEncodeKernel.QuantS(coeffs[at + k], y1Ac);
+                coeffs[at + k] = q;
+                any |= q;
+            }
+        }
+        long y2 = cBase + 24 * 16;
+        Vp8FrameSequentialEncodeKernel.WalshAndQuantizeY2(
+            coeffs[y2 + 0], coeffs[y2 + 1], coeffs[y2 + 2], coeffs[y2 + 3], coeffs[y2 + 4], coeffs[y2 + 5], coeffs[y2 + 6], coeffs[y2 + 7],
+            coeffs[y2 + 8], coeffs[y2 + 9], coeffs[y2 + 10], coeffs[y2 + 11], coeffs[y2 + 12], coeffs[y2 + 13], coeffs[y2 + 14], coeffs[y2 + 15],
+            coeffs, y2, y2Dc, y2Ac);
+        for (int k = 0; k < 16; k++) any |= coeffs[y2 + k];
+        for (int b = 0; b < 8; b++)
+        {
+            int k4 = b & 3, off = b < 4 ? uOff : vOff;
+            long at = cBase + (16 + b) * 16;
+            Forward(frames, src, coeffs, at, curBase + off, off, cw, mbCol * 8 + (k4 & 1) * 4, mbRow * 8 + (k4 >> 1) * 4);
+            for (int k = 0; k < 16; k++)
+            {
+                short q = Vp8FrameSequentialEncodeKernel.QuantS(coeffs[at + k], k == 0 ? uvDc : uvAc);
+                coeffs[at + k] = q;
+                any |= q;
+            }
+        }
+        long rec = (long)mb * Vp8MbRecord.Size;
+        recs[rec + Vp8MbRecord.HasCoef] = (byte)(any != 0 ? 1 : 0);
+        recs[rec + Vp8MbRecord.Skip] = (byte)(any != 0 ? 0 : 1);
+    }
+
+    /// <summary>The forward 4x4 DCT of the residual source - prediction at (x0, y0) of a plane (stride), into coeffs[at ..] raster.</summary>
+    private static void Forward(ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, long at, int predBase, int srcBase, int stride, int x0, int y0)
+    {
+        for (int r = 0; r < 4; r++)
+        {
+            int o = (y0 + r) * stride + x0;
+            Vp8FrameSequentialEncodeKernel.FdctRow(
+                (short)(src[srcBase + o] - frames[predBase + o]), (short)(src[srcBase + o + 1] - frames[predBase + o + 1]),
+                (short)(src[srcBase + o + 2] - frames[predBase + o + 2]), (short)(src[srcBase + o + 3] - frames[predBase + o + 3]),
+                out short t0, out short t1, out short t2, out short t3);
+            coeffs[at + r * 4] = t0; coeffs[at + r * 4 + 1] = t1; coeffs[at + r * 4 + 2] = t2; coeffs[at + r * 4 + 3] = t3;
+        }
+        for (int c = 0; c < 4; c++)
+        {
+            Vp8FrameSequentialEncodeKernel.FdctCol(coeffs[at + c], coeffs[at + 4 + c], coeffs[at + 8 + c], coeffs[at + 12 + c],
+                out short o0, out short o1, out short o2, out short o3);
+            coeffs[at + c] = o0; coeffs[at + 4 + c] = o1; coeffs[at + 8 + c] = o2; coeffs[at + 12 + c] = o3;
+        }
     }
 
     /// <summary>Thread = one macroblock: ZEROMV on LAST, skipped (no coefficients), its vectors 0.</summary>
