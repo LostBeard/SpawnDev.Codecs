@@ -241,9 +241,23 @@ public abstract partial class CodecsTestBase
             Equal((ushort)0, ushortBuf[at + 2], $"inter_ext_tx CDF {size} counter");
         }
 
-        // Smoke: total buffer sizes still match the offset-chain math.
+        // intra_ext_tx CDFs of every intra mode (set DTT4_IDTX, TX_8X8 then TX_16X16; the AV1 encoders' intra blocks code their
+        // luma tx_type with them): each row as libaom's default, and DC_PRED's rows equal to the DC-only regions.
+        for (int size = 1; size <= 2; size++)
+            for (int mode = 0; mode < 13; mode++)
+            {
+                var row = Av1DefaultTxfmCdfs.DefaultIntraExtTxCdf[2][size][mode];
+                int at = Av1KeyframeConstantsGpu.IntraExtTxCdfModesOffset + ((size - 1) * 13 + mode) * 6;
+                for (int i = 0; i < 6 && i < row.Length; i++) Equal(row[i], ushortBuf[at + i], $"intra_ext_tx CDF, size {size}, mode {mode}, entry {i}");
+                if (mode == 0)
+                    for (int i = 0; i < 6 && i < row.Length; i++)
+                        Equal(ushortBuf[at + i], ushortBuf[(size == 1 ? Av1KeyframeConstantsGpu.IntraExtTxCdfTx8DcOffset : Av1KeyframeConstantsGpu.IntraExtTxCdfTx16DcOffset) + i],
+                            $"intra_ext_tx CDF, size {size}: DC_PRED's row and the DC-only region, entry {i}");
+            }
+
+        // Smoke: total buffer sizes still match the offset-chain math (the last region: intra_ext_tx of 2 sizes x 13 modes x 6).
         Equal(
-            Av1KeyframeConstantsGpu.InterExtTxCdfOffset + 2 * 3,
+            Av1KeyframeConstantsGpu.IntraExtTxCdfModesOffset + 2 * 13 * 6,
             Av1KeyframeConstantsGpu.UshortConstsTotalEntries,
             "ushort total math");
         Equal(
