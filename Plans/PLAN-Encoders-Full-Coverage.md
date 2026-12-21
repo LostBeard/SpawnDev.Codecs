@@ -124,7 +124,8 @@ for everything a decoder recomputes, so the reconstruction is the decoder's by c
 and delta rules), the near / nearest search of `Vp8FullModeKernel` (libvpx vp8_find_near_mvs: move it to a helper both call).
 Lesson from AV1 M7c: every choice (mode, vector, intra mode) by rate-distortion on the QUANTIZED transform, never by the
 prediction's SAD.
-- [ ] V1 inter frames, LAST reference, 16x16 modes. Motion search: the VP9 encoder's pyramid (16x16 grid = VP8 macroblocks),
+- [ ] V1 inter frames, LAST reference, 16x16 modes. V1a DONE 2026-12-21 (03692115, 3ab26e25): Vp8NearMvs shared with the decoder,
+      Vp8MvWriter, repeat frames (ZEROMV + skip: our decoder and ffmpeg show the key frame). Next V1b motion search + modes, V1c residual. Motion search: the VP9 encoder's pyramid (16x16 grid = VP8 macroblocks),
       then quarter pixels scored on the decoder's prediction. Modes ZEROMV / NEARESTMV / NEARMV / NEWMV (mode contexts from the
       near-vector counts, vp8_mode_contexts). Residual: the key frame encoder's DCT / WHT (Y2) and quantizer; dequantized
       coefficients handed to the decoder's recon kernel. Entropy: inter frame header (refresh_last 1, golden / alt-ref kept,
