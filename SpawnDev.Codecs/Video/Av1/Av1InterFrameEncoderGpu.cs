@@ -28,7 +28,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, int, int> _luma;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams> _pack;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-        ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int> _symbolize;
+        ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int> _symbolize;
+    private readonly Action<Index1D, ArrayView<int>, int> _fill;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
         ArrayView<short>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _residual;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _intra;
@@ -48,6 +49,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>Tests only: false predicts every intra block in DC (what the other intra modes gain is measured against it).</summary>
     internal bool IntraModes = true;
+    /// <summary>
+    /// The intra decision's lambda as a divisor of the squared AC step (lambda = qAc^2 / IntraLambdaDivisor, the transform's units).
+    /// Measured on key frames against the DC-only Av1KeyframeEncoderGpu (Diag_Av1InterFrameEncoder_KeyFrameAblation, AV1_KF_LAMBDAS,
+    /// 2026-12-20, CUDA, filters on): 32 is fewer bytes AND less error than DC on both pictures (352x288 q100 smooth 13132 B / MAE
+    /// 1.060 vs 15279 / 1.070; q60 striped 19498 / 0.797 vs 23003 / 0.805); 16 had 2 % fewer bytes but more error than DC.
+    /// </summary>
+    internal int IntraLambdaDivisor = DefaultIntraLambdaDivisor;
+    internal const int DefaultIntraLambdaDivisor = 32;
+
+    private int IntraLambda(int qAc) => (int)Math.Min(int.MaxValue, (long)qAc * qAc / IntraLambdaDivisor);
 
     /// <summary>Tests only: the loop filter level of luma and chroma of every frame; null: the encoder picks them (0: no filter).</summary>
     internal int? LoopFilterLevel;
@@ -86,6 +97,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private MemoryBuffer1D<byte, Stride1D.Dense>? _tile, _out;
     // the framing of a frame by its loop filter levels and CDEF parameters, the only things in the header that change from frame to frame
     private readonly Dictionary<((int Luma, int Chroma), Av1CdefChoice?), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _blobs = new();
+    // a key frame's framing by its filters and frame rate (the level candidates)
+    private readonly Dictionary<((int Luma, int Chroma), Av1CdefChoice?, (int Num, int Den)), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _keyBlobs = new();
+    private (int Num, int Den) _frameRate = (30, 1);
     private MemoryBuffer1D<long, Stride1D.Dense>? _tileLen;
     // the reference (the last frame's reconstruction) and the frame being predicted, int samples; the two swap per frame
     private MemoryBuffer1D<int, Stride1D.Dense>? _reference, _frame;
@@ -134,7 +148,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _skip = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SkipKernel);
         _filter = new Av1LoopFilterGpu(accelerator);
         _symbolize = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int>(Av1InterEncodeKernels.SymbolizeKernel, out var symInfo);
+            ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeKernel, out var symInfo);
+        _fill = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Av1InterEncodeKernels.FillKernel);
         _symbolizeGroup = symInfo?.MinGroupSize ?? 1;
         _rangeCode = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
             Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int>(Av1FrameSequentialEncodeKernel.Av1RangeCodeTileKernel, out var rangeInfo);
@@ -243,18 +258,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         {
             _residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
                 _xfByte.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi.View,
-                new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc));
+                new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, 0));
             await pacer.LaunchedAsync();
         }
-        // then the intra blocks, wave by wave (2 * row + column): each predicts from the blocks above, to its left and above right
-        int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = positions / cols16;
-        for (int d = 0; LastIntraPositions > 0 && d < 2 * (rows16 - 1) + cols16; d++)
-        {
-            _residual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source.View, _frame!.View, _coefs!.View,
-                _xfByte.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi.View,
-                new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt, IntraModes ? 1 : 0, qDc, qAc));
-            await pacer.LaunchedAsync();
-        }
+        if (LastIntraPositions > 0) await ReconstructIntraAsync(pacer, qDc, qAc);
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi.View, _coefs!.View, _p, _coefStride);
         await FilterAsync();
 
@@ -263,11 +270,77 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return length;
     }
 
+    /// <summary>The intra blocks, wave by wave (2 * row + column): each predicts from the blocks above, to its left and above right.</summary>
+    private async Task ReconstructIntraAsync(LaunchPacer pacer, int qDc, int qAc)
+    {
+        int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = checked((int)_mvs!.Length) / cols16;
+        for (int d = 0; d < 2 * (rows16 - 1) + cols16; d++)
+        {
+            _residual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source!.View, _frame!.View, _coefs!.View,
+                _xfByte!.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
+                new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt, IntraModes ? 1 : 0, qDc, qAc, IntraLambda(qAc)));
+            await pacer.LaunchedAsync();
+        }
+    }
+
+    /// <summary>
+    /// A key frame's temporal unit (Temporal Delimiter, Sequence Header and Frame OBU; the level the frame fits at
+    /// <paramref name="frameRateNum"/> / <paramref name="frameRateDen"/> frames per second, as Av1KeyframeEncoderGpu signals it) of
+    /// planes on the accelerator, into <paramref name="output"/> (at least <see cref="Av1KeyframeEncoderGpu.GetMaxEncodedSize"/> bytes);
+    /// returns its length. Every block is intra and has every intra mode, with the loop filter and, with <see cref="Cdef"/>, CDEF. Its
+    /// reconstruction becomes the next inter frame's reference. The sequence header is the one this encoder's inter frames assume.
+    /// </summary>
+    public async Task<int> EncodeKeyFrameAsync(
+        ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v,
+        int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int frameRateNum = 30, int frameRateDen = 1)
+    {
+        Prepare(width, height, baseQIndex, tiles);
+        int yLen = width * height, uvLen = _p.ChromaWidth * _p.ChromaHeight;
+        if (y.Length < yLen || u.Length < uvLen || v.Length < uvLen) throw new ArgumentException("A plane is too short.");
+        if (output.Length < Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        _source!.View.SubView(_p.YPlaneOff, yLen).CopyFrom(y.SubView(0, yLen));
+        _source.View.SubView(_p.UPlaneOff, uvLen).CopyFrom(u.SubView(0, uvLen));
+        _source.View.SubView(_p.VPlaneOff, uvLen).CopyFrom(v.SubView(0, uvLen));
+        return await EncodeKeySourceAsync(tiles, output, frameRateNum, frameRateDen);
+    }
+
+    /// <summary><see cref="EncodeKeyFrameAsync(ArrayView1D{byte, Stride1D.Dense}, ArrayView1D{byte, Stride1D.Dense}, ArrayView1D{byte, Stride1D.Dense}, int, int, int, Av1TileLayout, ArrayView1D{byte, Stride1D.Dense}, int, int)"/> of host planes: the temporal unit.</summary>
+    public async Task<byte[]> EncodeKeyFrameAsync(
+        ReadOnlyMemory<byte> y, ReadOnlyMemory<byte> u, ReadOnlyMemory<byte> v, int width, int height, int baseQIndex, Av1TileLayout tiles,
+        int frameRateNum = 30, int frameRateDen = 1)
+    {
+        Prepare(width, height, baseQIndex, tiles);
+        int yLen = width * height, uvLen = _p.ChromaWidth * _p.ChromaHeight;
+        if (y.Length < yLen || u.Length < uvLen || v.Length < uvLen) throw new ArgumentException("A plane is too short.");
+        DeviceTransfer.Upload(_source!.View.SubView(_p.YPlaneOff, yLen), y.Span.Slice(0, yLen));
+        DeviceTransfer.Upload(_source.View.SubView(_p.UPlaneOff, uvLen), u.Span.Slice(0, uvLen));
+        DeviceTransfer.Upload(_source.View.SubView(_p.VPlaneOff, uvLen), v.Span.Slice(0, uvLen));
+        int length = await EncodeKeySourceAsync(tiles, _out!.View, frameRateNum, frameRateDen);
+        return await _out.View.SubView(0, length).CopyToHostAsync();
+    }
+
+    /// <summary>Encodes the planes in <c>_source</c> as a key frame into <paramref name="output"/>; returns the temporal unit's length.</summary>
+    private async Task<int> EncodeKeySourceAsync(Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int frameRateNum, int frameRateDen)
+    {
+        _frameRate = (frameRateNum, frameRateDen);
+        _fill(new Index1D(checked((int)_mvs!.Length)), _mvs.View, Av1InterEncodeKernels.IntraBlock);
+        LastIntraPositions = checked((int)_mvs.Length);
+        await DecideModesAsync();   // every block intra (DC so far) and skipped so far
+        var pacer = new LaunchPacer(_acc);
+        await ReconstructIntraAsync(pacer, Av1DequantTables.DcLookup8[_p.BaseQIndex], Av1DequantTables.AcLookup8[_p.BaseQIndex]);
+        _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _coefs!.View, _p, _coefStride);
+        await FilterAsync(keyFrame: true);
+        int length = await EncodeSymbolsAsync(_p.Width, _p.Height, tiles, output, keyFrame: true);
+        (_reference, _frame) = (_frame, _reference);
+        _hasReference = true;
+        return length;
+    }
+
     /// <summary>The loop filter on the reconstruction in <c>_frame</c>, at the levels <see cref="LastFilterLevels"/> then has.</summary>
-    private async Task FilterAsync()
+    private async Task FilterAsync(bool keyFrame = false)
     {
         LastFilterLevels = LoopFilterLevel is int level ? (level, level)
-            : await _filter.PickAsync(_frame!.View, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame: false);
+            : await _filter.PickAsync(_frame!.View, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame);
         _filter.Apply(_frame!.View, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels.Luma, LastFilterLevels.Chroma);
         LastCdef = null;
         if (!Cdef) return;
@@ -285,6 +358,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         byte[] blob = Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out int bOffset, out int bLen,
             LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef);
         return _blobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
+    }
+
+    /// <summary>The framing blob of a key frame (the level candidates, Sequence Header OBUs, its header) with <see cref="LastFilterLevels"/> and <see cref="LastCdef"/>.</summary>
+    private (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen) KeyFraming()
+    {
+        var key = (LastFilterLevels, LastCdef, _frameRate);
+        if (_keyBlobs.TryGetValue(key, out var framing)) return framing;
+        byte[] blob = Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den,
+            out int bOffset, out int bLen, LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef);
+        return _keyBlobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
     }
 
     /// <summary>The last frame's reconstruction: Y, U, V planes cropped to the picture, tightly packed (diagnostics).</summary>
@@ -331,7 +414,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The temporal unit of the frame whose mode info is in <c>_mi</c> and whose coefficients are in <c>_coefs</c>.</summary>
-    private async Task<int> EncodeSymbolsAsync(int width, int height, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output)
+    private async Task<int> EncodeSymbolsAsync(int width, int height, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, bool keyFrame = false)
     {
         _tile!.View.MemSetToZero();
         _tileLen!.View.MemSetToZero();
@@ -350,7 +433,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int w = 0; w < slots; w += wave)
         {
             strides.Placement = symPlacement;
-            _symbolize(new Index1D(checked((int)symPlacement.Extent)), _constsByte.View, _constsUshort.View, _constants!.View, _mi!.View, _coefs!.View, _sym!.View, _levels!.View, _p, strides, w);
+            _symbolize(new Index1D(checked((int)symPlacement.Extent)), _constsByte.View, _constsUshort.View, _constants!.View, _mi!.View, _coefs!.View, _sym!.View, _levels!.View, _p, strides, w,
+                keyFrame ? 1 : 0);
             await pacer.LaunchedAsync();
             strides.Placement = tilePlacement;
             _rangeCode(new Index1D(checked((int)tilePlacement.Extent)), _tile.View, _tileLen.View, _sym.View, _scratchInt.View, _p, strides, w);
@@ -358,7 +442,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
 
         int cap = Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height);
-        var (blob, bOffset, bLen) = Framing();
+        var (blob, bOffset, bLen) = keyFrame ? KeyFraming() : Framing();
         _obu.Run(blob.View, _tile.View, _tileLen.View, _tileOff!.View, output, _outLen.View, bOffset, bLen, tileCount, _tileStride, cap);
         await _acc.SynchronizeAsync();
         return (await _outLen.CopyToHostAsync())[0];
@@ -431,7 +515,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         _constants?.Dispose(); _mi?.Dispose(); _scratchInt?.Dispose(); _tileOff?.Dispose();
         foreach (var framing in _blobs.Values) framing.Blob.Dispose();
-        _blobs.Clear();
+        foreach (var framing in _keyBlobs.Values) framing.Blob.Dispose();
+        _blobs.Clear(); _keyBlobs.Clear();
         _tile?.Dispose(); _out?.Dispose(); _tileLen?.Dispose();
         _constants = _mi = _scratchInt = _tileOff = null;
         _tile = _out = null;
