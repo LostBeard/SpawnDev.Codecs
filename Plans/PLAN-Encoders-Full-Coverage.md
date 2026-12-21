@@ -154,4 +154,7 @@ prediction's SAD.
       the decoder's filter on the reconstruction (inter frames reference the FILTERED frame).
 - [ ] V4 SPLITMV (16x8 / 8x16 / 8x8 / 4x4), golden / alt-ref, coefficient probability updates (savings vs cost), segmentation,
       several token partitions.
-- [ ] V5 `VideoFileEncoderGpu` Codec = Vp8 (WebM / IVF), key frame interval and scene cuts as AV1 / VP9.
+- [x] V5 `VideoFileEncoderGpu` Codec = Vp8. DONE 2026-12-21 (ee14da19): WebM / Matroska (V_VP8) and MP4 (vp08), key frame interval
+      and scene cuts as AV1; the encoder takes accelerator views. 12 frames 352x288 q30: 67935 B vs 106760 key frames only (64 %: V4's
+      probability updates / SPLITMV / golden should bring it toward AV1's ~36 %). V2c DONE too (1418a7b7): key frames from this
+      encoder, every intra mode, -31 .. -44 % vs the DC-only key encoder at lower error.
