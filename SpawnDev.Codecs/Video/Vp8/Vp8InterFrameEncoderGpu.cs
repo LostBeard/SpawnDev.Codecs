@@ -13,6 +13,8 @@
 //   V2a  intra macroblocks in inter frames: after the inter macroblocks' reconstruction, wavefront diagonal by diagonal,
 //        each macroblock's four 16x16 and four chroma modes are scored (D + lambda R of the quantized residual) against its
 //        inter cost; the cheaper is kept (IntraKernel), the decoder's intra pass reconstructs the diagonal
+//   V2b  B_PRED: the sixteen 4x4 sub-blocks, each in the best of the ten modes, reconstructed in order on the frame (the
+//        decoder's BuildEdges / Predict4x4 / IdctAdd), against the best 16x16 mode
 //   V3   the loop filter: each candidate level filters a copy of the reconstruction with the decoder's own filter
 //        (Vp8FullLoopFilterKernel), the one closest to the source (squared error, luma and chroma) is signalled and
 //        applied: the next frame predicts from the filtered picture, as the decoder's does
@@ -70,8 +72,16 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// <summary>Intra macroblocks in inter frames (V2a; on by default).</summary>
     internal bool IntraMacroblocks = true;
 
+    /// <summary>B_PRED among the intra choices (V2b; on by default). Read when the quantizer's factors are uploaded: set it before a frame of a new quantizer.</summary>
+    internal bool BPredMacroblocks
+    {
+        get => _bPred;
+        set { if (_bPred != value) { _bPred = value; _metaQ = -1; } }
+    }
+    private bool _bPred = true;
+
     /// <summary>The intra decision's lambda as a divisor of the squared luma AC step (lambda = y1Ac^2 / IntraLambdaDivisor).</summary>
-    internal int IntraLambdaDivisor = 8;
+    internal int IntraLambdaDivisor = 16;
 
     /// <summary>The intra macroblocks the last <see cref="EncodeFrameAsync"/> coded.</summary>
     public int LastIntraMacroblocks { get; private set; }
@@ -164,7 +174,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _mvs = _acc.Allocate1D<int>((long)mbs * Vp8MvRecord.Stride);
         _fullMvs = _acc.Allocate1D<int>(mbs);
         // the frame's levels, then one macroblock of trial levels per thread of an intra diagonal (at most a row count of them)
-        _coeffs = _acc.Allocate1D<short>(((long)mbs + _mbRows + 1) * Vp8FullTokenKernel.CoeffsPerMb);
+        _coeffs = _acc.Allocate1D<short>((long)mbs * Vp8FullTokenKernel.CoeffsPerMb + (_mbRows + 1L) * Vp8InterEncodeKernels.IntraScratch);
         _costs = _acc.Allocate1D<long>(mbs);
         _q = _acc.Allocate1D<int>(Vp8InterEncodeKernels.QArg.Count);
         _trial = _acc.Allocate1D<byte>(_frameBytes);
@@ -357,6 +367,8 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         q[Vp8InterEncodeKernels.QArg.Y1Ac] = y1Ac; q[Vp8InterEncodeKernels.QArg.Y2Dc] = Vp8Quantizer.Y2Dc(qIndex);
         q[Vp8InterEncodeKernels.QArg.Y2Ac] = Vp8Quantizer.Y2Ac(qIndex); q[Vp8InterEncodeKernels.QArg.UvDc] = Vp8Quantizer.UvDc(qIndex);
         q[Vp8InterEncodeKernels.QArg.UvAc] = Vp8Quantizer.UvAc(qIndex);
+        q[Vp8InterEncodeKernels.QArg.Y1Dc] = Vp8Quantizer.Y1Dc(qIndex);
+        q[Vp8InterEncodeKernels.QArg.BPred] = BPredMacroblocks ? 1 : 0;
         q[Vp8InterEncodeKernels.QArg.Lambda] = Math.Max(1, y1Ac * y1Ac / IntraLambdaDivisor);
         _q!.View.CopyFromCPU(q);
         _metaQ = qIndex;

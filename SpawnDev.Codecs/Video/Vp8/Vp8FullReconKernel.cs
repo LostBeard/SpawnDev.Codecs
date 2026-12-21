@@ -31,11 +31,11 @@ internal static class Vp8FullReconKernel
     private const int CosPi8Sqrt2Minus1 = 20091;
 
     // scratch layout (int[64], thread private)
-    private const int ScDc = 0;        // 16 inverse-WHT outputs
-    private const int ScTmp = 16;      // 16 IDCT first-pass values
-    private const int ScEdge = 32;     // 32 = top-left X, 33..40 = above A..H
-    private const int ScLeft = 41;     // 41..44 = left I..L
-    private const int ScPred = 48;     // 16 predicted 4x4 pixels
+    internal const int ScDc = 0;        // 16 inverse-WHT outputs
+    internal const int ScTmp = 16;      // 16 IDCT first-pass values
+    internal const int ScEdge = 32;     // 32 = top-left X, 33..40 = above A..H
+    internal const int ScLeft = 41;     // 41..44 = left I..L
+    internal const int ScPred = 48;     // 16 predicted 4x4 pixels
 
     public static void ReconKernel(
         Index1D idx,
@@ -224,7 +224,7 @@ internal static class Vp8FullReconKernel
     // ------------------------------------------------------------------------------------------
     // 4x4 sub-block edges (B_PRED): top-left X, above A..H, left I..L, into the scratch.
     // ------------------------------------------------------------------------------------------
-    private static void BuildEdges(ArrayView<byte> plane, int stride, int mbCols, int r, int c, int sr, int sc, ArrayView<int> s)
+    internal static void BuildEdges(ArrayView<byte> plane, int stride, int mbCols, int r, int c, int sr, int sc, ArrayView<int> s)
     {
         int x = c * 16 + sc * 4;
         int y = r * 16 + sr * 4;
@@ -280,7 +280,7 @@ internal static class Vp8FullReconKernel
     private static int Avg2(int a, int b) => (a + b + 1) >> 1;
 
     // The ten 4x4 modes, RFC 6386 section 12.3 (libvpx vp8_intra4x4_predict). Output into s[ScPred..+15] (row-major).
-    private static void Predict4x4(ArrayView<int> s, int mode)
+    internal static void Predict4x4(ArrayView<int> s, int mode)
     {
         int X = s[ScEdge];
         int A = s[ScEdge + 1], B = s[ScEdge + 2], C = s[ScEdge + 3], D = s[ScEdge + 4];
@@ -441,7 +441,7 @@ internal static class Vp8FullReconKernel
     }
 
     /// <summary>4x4 inverse DCT of a block (dequantized here, DC given) added onto the plane with clamping.</summary>
-    private static void IdctAdd(ArrayView<short> coeffs, long cOff, int dc, int ac, ArrayView<int> s,
+    internal static void IdctAdd(ArrayView<short> coeffs, long cOff, int dc, int ac, ArrayView<int> s,
                                 ArrayView<byte> plane, int dstOff, int stride)
     {
         for (int i = 0; i < 4; i++)

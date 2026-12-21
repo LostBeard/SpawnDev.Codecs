@@ -148,6 +148,9 @@ internal static class Vp8InterEncodeKernels
                 if (y <= 2) Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, y - 1, tables[py + 2]);   // V 0, H 1
                 else Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, y - 3, tables[py + 3]);         // TM 0, B_PRED 1
             }
+            // B_PRED: the sixteen sub-block modes on vp8_bmode_tree with the fixed inter-frame vp8_bmode_prob
+            if (y == Vp8MbRecord.BPred)
+                for (int k = 0; k < 16; k++) WriteBMode(ref bw, p0, tables, Vp8FullTables.BMode, recs[rec + Vp8MbRecord.BModes + k]);
             Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, uv == 0 ? 0 : 1, tables[puv + 0]);
             if (uv != 0)
             {
@@ -262,23 +265,53 @@ internal static class Vp8InterEncodeKernels
         return sad + lengthCost * ((ar + ac) >> 1);
     }
 
+    /// <summary>
+    /// A sub-block mode on vp8_bmode_tree (0 DC, 1 TM, 2 VE, 3 HE, 4 LD, 5 RD, 6 VR, 7 VL, 8 HD, 9 HU) with the probabilities at
+    /// tables[pb ..]: the inverse of the decoder's Vp8FullModeKernel.ReadBMode.
+    /// </summary>
+    private static void WriteBMode(ref Vp8BoolEncoderGpuState bw, ArrayView<byte> p0, ArrayView<byte> tables, int pb, int mode)
+    {
+        Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode == 0 ? 0 : 1, tables[pb + 0]);
+        if (mode == 0) return;
+        Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode == 1 ? 0 : 1, tables[pb + 1]);
+        if (mode == 1) return;
+        Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode == 2 ? 0 : 1, tables[pb + 2]);
+        if (mode == 2) return;
+        bool right = (mode == 4) | (mode >= 7);   // LD, VL, HD, HU
+        Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, right ? 1 : 0, tables[pb + 3]);
+        if (!right)
+        {
+            Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode == 3 ? 0 : 1, tables[pb + 4]);
+            if (mode != 3) Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode - 5, tables[pb + 5]);   // RD 0, VR 1
+            return;
+        }
+        Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode == 4 ? 0 : 1, tables[pb + 6]);
+        if (mode == 4) return;
+        Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode == 7 ? 0 : 1, tables[pb + 7]);
+        if (mode != 7) Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, mode - 8, tables[pb + 8]);   // HD 0, HU 1
+    }
+
     /// <summary>One macroblock's tokens (Vp8CoefBlockEncoderGpu, the default probabilities), or its contexts cleared when it is skipped.</summary>
     private static void WriteTokens(ref Vp8BoolEncoderGpuState tw, ArrayView<byte> p1, ArrayView<byte> tables, ArrayView<byte> recs,
         ArrayView<short> coeffs, ArrayView<byte> ctxs, ArrayView<byte> blockConsts, int mb, long above, long left)
     {
         long cBase = (long)mb * Vp8FullTokenKernel.CoeffsPerMb;
+        // B_PRED (and SPLITMV) macroblocks have no Y2 block: their luma blocks carry their own DC (type 3 from position 0)
+        bool hasY2 = recs[(long)mb * Vp8MbRecord.Size + Vp8MbRecord.YMode] != Vp8MbRecord.BPred;
         if (recs[(long)mb * Vp8MbRecord.Size + Vp8MbRecord.Skip] != 0)
         {
-            for (int k = 0; k < 9; k++) { ctxs[above + k] = 0; ctxs[left + k] = 0; }
+            // a skipped macroblock clears its contexts; the Y2 one only when it has a Y2 block (as the decoder's token kernel)
+            for (int k = 0; k < 8; k++) { ctxs[above + k] = 0; ctxs[left + k] = 0; }
+            if (hasY2) { ctxs[above + 8] = 0; ctxs[left + 8] = 0; }
             return;
         }
-        // block b: 0 = Y2 (type 1), 1 .. 16 luma (type 0, from position 1), 17 .. 24 U then V (type 2)
-        for (int b = 0; b < 25; b++)
+        // block b: 0 = Y2 (type 1), 1 .. 16 luma (type 0 from position 1 after a Y2 block, else type 3 from 0), 17 .. 24 U then V (type 2)
+        for (int b = hasY2 ? 0 : 1; b < 25; b++)
         {
             int type, first, ai, li;
             long at;
             if (b == 0) { type = 1; first = 0; ai = 8; li = 8; at = cBase + 24 * 16; }
-            else if (b < 17) { int k = b - 1; type = 0; first = 1; ai = k & 3; li = k >> 2; at = cBase + k * 16; }
+            else if (b < 17) { int k = b - 1; type = hasY2 ? 0 : 3; first = hasY2 ? 1 : 0; ai = k & 3; li = k >> 2; at = cBase + k * 16; }
             else
             {
                 int j = b - 17, plane = j >> 2, jj = j & 3;
@@ -318,7 +351,7 @@ internal static class Vp8InterEncodeKernels
     /// <summary>The <c>q</c> buffer of the residual and intra kernels: the frame's quantizer factors and the decision's lambda.</summary>
     internal static class QArg
     {
-        public const int Y1Ac = 0, Y2Dc = 1, Y2Ac = 2, UvDc = 3, UvAc = 4, Lambda = 5, Count = 6;
+        public const int Y1Ac = 0, Y2Dc = 1, Y2Ac = 2, UvDc = 3, UvAc = 4, Lambda = 5, Y1Dc = 6, BPred = 7, Count = 8;
     }
 
     /// <summary>
@@ -335,9 +368,13 @@ internal static class Vp8InterEncodeKernels
     {
         int mbRow = rowLo + index, mbCol = diag - Vp8FullMeta.WaveRowWeight * mbRow;
         int mb = mbRow * mbCols + mbCol;
-        long scratch = ((long)mbCols * mbRows + index) * Vp8FullTokenKernel.CoeffsPerMb;
+        // the thread's scratch: 16x16 trial levels (400), B_PRED's chosen levels (256), the saved luma (256), a sub-block's trial (16)
+        long scratch = (long)mbCols * mbRows * Vp8FullTokenKernel.CoeffsPerMb + (long)(int)index * IntraScratch;
+        long bp = scratch + 400, saved = scratch + 656, trial = scratch + 912;
         long lambda = q[QArg.Lambda];
         int w = mbCols * 16;
+        long lumaBytes = Vp8FrameLayout.LumaSize(mbCols, mbRows), chromaBytes = Vp8FrameLayout.ChromaSize(mbCols, mbRows);
+        var yPlane = frames.SubView(curBase, lumaBytes);
         // luma: the best 16x16 mode; a mode costs about 2 bits on the inter-frame ymode tree, is_inter_mb = 0 a few more
         long bestY = long.MaxValue;
         int yMode = 0;
@@ -347,6 +384,36 @@ internal static class Vp8InterEncodeKernels
             long j = CodeLuma(frames, src, coeffs, scratch, curBase, mbCols, mbRow, mbCol, m, Dc(frames, curBase, w, mbRow, mbCol, 16), q, ref any) + 3 * lambda;
             if (j < bestY) { bestY = j; yMode = m; }
         }
+        // B_PRED: sixteen 4x4 sub-blocks in order, each in the best of the ten modes (the decoder's BuildEdges / Predict4x4 on
+        // the frame, which holds the sub-blocks before it reconstructed by the decoder's IdctAdd); the luma before it is saved
+        for (int k = 0; k < 256; k++) coeffs[saved + k] = yPlane[(mbRow * 16 + (k >> 4)) * w + mbCol * 16 + (k & 15)];
+        var s = LocalMemory.Allocate<int>(64);
+        int y1Dc = q[QArg.Y1Dc], y1Ac = q[QArg.Y1Ac];
+        long bModes = 0;
+        long bestB = 4 * lambda;   // B_PRED on the ymode tree
+        for (int i = 0; i < (q[QArg.BPred] != 0 ? 16 : 0); i++)
+        {
+            int sr = i >> 2, sc = i & 3, x = mbCol * 16 + sc * 4, y = mbRow * 16 + sr * 4;
+            Vp8FullReconKernel.BuildEdges(yPlane, w, mbCols, mbRow, mbCol, sr, sc, s);
+            long bestSub = long.MaxValue;
+            int bm = 0;
+            for (int m = 0; m < 10; m++)
+            {
+                Vp8FullReconKernel.Predict4x4(s, m);
+                long j = CodeSubBlock(src, s, coeffs, trial, x, y, w, y1Dc, y1Ac, lambda) + lambda * (m == 0 ? 1 : m == 1 ? 2 : m == 2 ? 3 : 5);
+                if (j < bestSub) { bestSub = j; bm = m; }
+            }
+            Vp8FullReconKernel.Predict4x4(s, bm);
+            long at = bp + i * 16;
+            CodeSubBlock(src, s, coeffs, at, x, y, w, y1Dc, y1Ac, lambda);
+            for (int k = 0; k < 16; k++) yPlane[(y + (k >> 2)) * w + x + (k & 3)] = (byte)s[Vp8FullReconKernel.ScPred + k];
+            Vp8FullReconKernel.IdctAdd(coeffs, at, (short)(coeffs[at] * y1Dc), y1Ac, s, yPlane, y * w + x, w);
+            bModes |= (long)bm << (4 * i);
+            bestB += bestSub;
+        }
+        bool bPred = (q[QArg.BPred] != 0) & (bestB < bestY);
+        if (bPred) bestY = bestB;
+
         long bestUv = long.MaxValue;
         int uvMode = 0;
         for (int m = 0; m < 4; m++)
@@ -355,29 +422,71 @@ internal static class Vp8InterEncodeKernels
             long j = CodeChroma(frames, src, coeffs, scratch, curBase, mbCols, mbRows, mbRow, mbCol, m, q, ref any) + 2 * lambda;
             if (j < bestUv) { bestUv = j; uvMode = m; }
         }
-        if (bestY + bestUv + 4 * lambda >= costs[mb]) return;   // inter stays
+        if (bestY + bestUv + 4 * lambda >= costs[mb])
+        {
+            // inter stays: put back its reconstruction, which the B_PRED trial wrote over
+            for (int k = 0; k < 256; k++) yPlane[(mbRow * 16 + (k >> 4)) * w + mbCol * 16 + (k & 15)] = (byte)coeffs[saved + k];
+            return;
+        }
 
         // intra: the decoder's predictions into the frame, the residual against them into the macroblock's coefficients
-        long lumaBytes = Vp8FrameLayout.LumaSize(mbCols, mbRows), chromaBytes = Vp8FrameLayout.ChromaSize(mbCols, mbRows);
         int uOff = (int)Vp8FrameLayout.UOffset(mbCols, mbRows), vOff = (int)Vp8FrameLayout.VOffset(mbCols, mbRows);
-        Vp8FullReconKernel.PredictBlock(frames.SubView(curBase, lumaBytes), w, mbRow, mbCol, 16, yMode);
-        Vp8FullReconKernel.PredictBlock(frames.SubView(curBase + uOff, chromaBytes), mbCols * 8, mbRow, mbCol, 8, uvMode);
-        Vp8FullReconKernel.PredictBlock(frames.SubView(curBase + vOff, chromaBytes), mbCols * 8, mbRow, mbCol, 8, uvMode);
         long cBase = (long)mb * Vp8FullTokenKernel.CoeffsPerMb;
         int coded = 0;
-        CodeLuma(frames, src, coeffs, cBase, curBase, mbCols, mbRow, mbCol, -1, 0, q, ref coded);
+        if (bPred)
+        {
+            // the sub-blocks' levels as chosen (each with its own DC, no Y2 block); the frame already holds their reconstruction
+            for (int k = 0; k < 256; k++) { short l = coeffs[bp + k]; coeffs[cBase + k] = l; coded |= l != 0 ? 1 : 0; }
+            for (int k = 0; k < 16; k++) coeffs[cBase + 24 * 16 + k] = 0;
+        }
+        else
+        {
+            Vp8FullReconKernel.PredictBlock(yPlane, w, mbRow, mbCol, 16, yMode);
+            CodeLuma(frames, src, coeffs, cBase, curBase, mbCols, mbRow, mbCol, -1, 0, q, ref coded);
+        }
+        Vp8FullReconKernel.PredictBlock(frames.SubView(curBase + uOff, chromaBytes), mbCols * 8, mbRow, mbCol, 8, uvMode);
+        Vp8FullReconKernel.PredictBlock(frames.SubView(curBase + vOff, chromaBytes), mbCols * 8, mbRow, mbCol, 8, uvMode);
         CodeChroma(frames, src, coeffs, cBase, curBase, mbCols, mbRows, mbRow, mbCol, -1, q, ref coded);
         long rec = (long)mb * Vp8MbRecord.Size;
         recs[rec + Vp8MbRecord.RefFrame] = 0;
-        recs[rec + Vp8MbRecord.YMode] = (byte)yMode;
+        recs[rec + Vp8MbRecord.YMode] = (byte)(bPred ? Vp8MbRecord.BPred : yMode);
         recs[rec + Vp8MbRecord.UvMode] = (byte)uvMode;
         recs[rec + Vp8MbRecord.HasCoef] = (byte)(coded != 0 ? 1 : 0);
         recs[rec + Vp8MbRecord.Skip] = (byte)(coded != 0 ? 0 : 1);
-        // the sub-block modes a 16x16 mode implies (libvpx: DC -> B_DC, V -> B_VE, H -> B_HE, TM -> B_TM), as the decoder keeps them
+        // B_PRED: the chosen sub-block modes; a 16x16 mode: the ones it implies (libvpx: DC -> B_DC, V -> B_VE, H -> B_HE, TM -> B_TM)
         int implied = yMode == 1 ? 2 : yMode == 2 ? 3 : yMode == 3 ? 1 : 0;
-        for (int k = 0; k < 16; k++) recs[rec + Vp8MbRecord.BModes + k] = (byte)implied;
+        for (int k = 0; k < 16; k++) recs[rec + Vp8MbRecord.BModes + k] = (byte)(bPred ? (int)((bModes >> (4 * k)) & 15) : implied);
         long mvb = (long)mb * Vp8MvRecord.Stride;
         for (int k = 0; k < Vp8MvRecord.Stride; k++) mvs[mvb + k] = 0;
+    }
+
+    /// <summary>Shorts of a thread's intra scratch past the frame's levels in the coefficient buffer.</summary>
+    internal const int IntraScratch = 1024;
+
+    /// <summary>
+    /// One 4x4 luma sub-block (B_PRED: its own DC, quantized with y1Dc) coded against the prediction in s[ScPred ..]: the levels
+    /// into coeffs[at .. at + 16), D + lambda R returned.
+    /// </summary>
+    private static long CodeSubBlock(ArrayView<byte> src, ArrayView<int> s, ArrayView<short> coeffs, long at, int x0, int y0, int w,
+        int y1Dc, int y1Ac, long lambda)
+    {
+        for (int r = 0; r < 4; r++)
+        {
+            int o = (y0 + r) * w + x0, p = Vp8FullReconKernel.ScPred + r * 4;
+            Vp8FrameSequentialEncodeKernel.FdctRow((short)(src[o] - s[p]), (short)(src[o + 1] - s[p + 1]), (short)(src[o + 2] - s[p + 2]),
+                (short)(src[o + 3] - s[p + 3]), out short t0, out short t1, out short t2, out short t3);
+            coeffs[at + r * 4] = t0; coeffs[at + r * 4 + 1] = t1; coeffs[at + r * 4 + 2] = t2; coeffs[at + r * 4 + 3] = t3;
+        }
+        for (int c = 0; c < 4; c++)
+        {
+            Vp8FrameSequentialEncodeKernel.FdctCol(coeffs[at + c], coeffs[at + 4 + c], coeffs[at + 8 + c], coeffs[at + 12 + c],
+                out short o0, out short o1, out short o2, out short o3);
+            coeffs[at + c] = o0; coeffs[at + 4 + c] = o1; coeffs[at + 8 + c] = o2; coeffs[at + 12 + c] = o3;
+        }
+        long j = 0;
+        int any = 0;
+        for (int k = 0; k < 16; k++) j += Quantize(coeffs, at + k, k == 0 ? y1Dc : y1Ac, lambda, ref any);
+        return j;
     }
 
     /// <summary>The 16x16 (n 16) or 8x8 (n 8) DC prediction of a macroblock's plane at <paramref name="planeBase"/> (stride), by the decoder's rule.</summary>
