@@ -3,10 +3,10 @@
 ## 1.1.21 (unreleased)
 
 - **AV1 files: key frames use every intra mode** (they come from the inter frame encoder now: V, H, the directional modes, smooth,
-  Paeth, each block's mode and luma transform type by rate-distortion; before: DC prediction only). On their own 14 - 17% fewer bytes
-  at a lower luma error (352x288 q 100: 13132 instead of 15279 bytes; 834x470: 54051 instead of 63664). A 12-frame 352x288 clip at
-  q 60: 38135 instead of 40120 bytes, key frames only 103423 instead of 113174, a key frame every 4 frames 51964 instead of 55566,
-  each at a lower error. Files no longer build the DC key frame encoder's kernels.
+  Paeth, the directional modes at every angle delta, each block's mode and luma transform type by rate-distortion; before: DC
+  prediction only). On their own 16 - 16.5% fewer bytes at a lower luma error (352x288 q 100: 12809 instead of 15279 bytes, MAE 1.039
+  instead of 1.070; 834x470: 53333 instead of 63664). A 12-frame 352x288 clip at q 60: 37559 instead of 40120 bytes, key frames only
+  100695 instead of 113174, each at a lower error. Files no longer build the DC key frame encoder's kernels.
 - **AV1 files: new picture content in an inter frame is coded as intra blocks** (DC prediction from the blocks above and to the left),
   where that is closer to the source than the best match in the last frame. A frame in which a 110x110 object appears in a panning
   picture, q 60: 5308 instead of 7089 bytes at 352x288, 14507 instead of 16314 at 834x470, at a slightly lower luma error. A frame
@@ -24,7 +24,7 @@
   the ones closest to the source, luma and chroma each. 354x290, six inter frames: 7292 instead of 7830 bytes at a lower luma error
   (3.89 / 4.11) at q 220, 9292 instead of 9458 (1.54 / 1.56) at q 140; key frames 2 bytes more (headers) at a lower error.
 - **AV1 files: intra blocks in inter frames use every intra mode** (V, H, the directional modes, smooth, Paeth; before: DC only), on
-  the decoder's own predictor, chroma its own mode. Each block's mode, and its luma transform type (its mode's, ADST where the mode
+  the decoder's own predictor, chroma its own mode, the directional ones at every angle delta (-9 to +9 degrees). Each block's mode, and its luma transform type (its mode's, ADST where the mode
   calls for it, or DCT), is the one whose quantized transform costs least in bits and error together (rate-distortion), not the
   prediction closest to the source, which picked modes that cost more and looked worse. A striped object appearing in a panning
   picture (352x288): 9304 instead of 11074 bytes at q 60, 5296 instead of 6320 at q 140, at a lower luma error.

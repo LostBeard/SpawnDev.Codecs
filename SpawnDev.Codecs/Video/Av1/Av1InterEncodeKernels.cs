@@ -515,13 +515,17 @@ internal static class Av1InterEncodeKernels
         int n = size * size;
         long lambda = lambdaArg;
         // every mode the wave order allows, then the best again (one predictor call site, one forward transform call site)
-        int tries = plane < 2 && modes != 0 ? IntraModes : 0;
+        // candidates: mode k / 7 with angle delta k % 7 - 3 (directional modes only; an angle past 180 degrees reads below left,
+        // which the wave order has not reconstructed: D203 and H_PRED with a positive delta are left out)
+        int tries = plane < 2 && modes != 0 ? IntraModes * 7 : 0;
         long best = long.MaxValue;
-        int mode = plane == 2 ? mi[cell + Av1Mi.UvMode] : DcPred, txType = 0;
+        int ang = mi[cell + Av1Mi.AngleDelta];
+        int mode = plane == 2 ? mi[cell + Av1Mi.UvMode] : DcPred, txType = 0, delta = plane == 2 ? (ang >> 4) - 3 : 0;
         for (int k = 0; k <= tries; k++)
         {
-            int m = k < tries ? k : mode;
-            if (k < tries && m == D203Pred) continue;
+            int m = k < tries ? k / 7 : mode, dl = k < tries ? k - k / 7 * 7 - 3 : delta;
+            bool directional = m >= VPred && m <= D67Pred;
+            if (k < tries && (m == D203Pred || (!directional && dl != 0) || (directional && tab[Av1Tables.ModeToAngleMap + m] + dl * 3 > 180))) continue;
             int planes = k < tries && plane == 1 ? 2 : 1;
             // luma: [0] the mode's default type, [1] DCT_DCT (only where the default is another); chroma: [0] the derived type, U + V
             int defType = plane == 0 ? tab[Av1Tables.YModeToTxType + m] : 0;
@@ -533,7 +537,7 @@ internal static class Av1InterEncodeKernels
                 int x = luma ? miCol * 4 : miCol * 2, y = luma ? miRow * 4 : miRow * 2;
                 int stride = luma ? p.ReconWidth : p.ReconWidth >> 1;
                 int at = (luma ? 0 : pl == 1 ? p.ReconUOff : p.ReconVOff) + y * stride + x;
-                PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m, pl, size, miRow, miCol, p, frameP);
+                PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m, directional ? dl * 3 : 0, pl, size, miRow, miCol, p, frameP);
                 if (k == tries) continue;
                 // the residual the block would code (pixels past the picture repeat its last column / row, as the residual pass's)
                 int srcW = luma ? frameP.Width : frameP.ChromaWidth, srcH = luma ? frameP.Height : frameP.ChromaHeight;
@@ -557,10 +561,10 @@ internal static class Av1InterEncodeKernels
                 }
             }
             if (k == tries) continue;
-            // a mode other than DC: about 2 bits more to code
-            long modeRate = m == DcPred ? 0 : 2 * lambda;
-            if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = m; txType = defType; }
-            if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; txType = 0; }
+            // a mode other than DC: about 2 bits more to code; an angle delta other than 0 about 1 more
+            long modeRate = (m == DcPred ? 0 : 2 * lambda) + (dl != 0 ? lambda : 0);
+            if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = m; delta = dl; txType = defType; }
+            if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; delta = dl; txType = 0; }
         }
         if (plane == 2) return;
         int cells = (size << (plane > 0 ? 1 : 0)) >> 2;
@@ -569,8 +573,9 @@ internal static class Av1InterEncodeKernels
                 if ((miRow + r < frameP.FrameMiRows) & (miCol + c < frameP.FrameMiCols))
                 {
                     int at = ((miRow + r) * frameP.FrameMiCols + miCol + c) * Av1Mi.Stride;
-                    if (plane == 0) { mi[at + Av1Mi.YMode] = mode; mi[at + Av1Mi.TxType] = txType; }
-                    else mi[at + Av1Mi.UvMode] = mode;
+                    // AngleDelta as the decoder keeps it: y + 3 | (uv + 3) << 4 (luma first: chroma's 0 until plane 1 sets it)
+                    if (plane == 0) { mi[at + Av1Mi.YMode] = mode; mi[at + Av1Mi.TxType] = txType; mi[at + Av1Mi.AngleDelta] = (delta + 3) | 3 << 4; }
+                    else { mi[at + Av1Mi.UvMode] = mode; mi[at + Av1Mi.AngleDelta] = (mi[at + Av1Mi.AngleDelta] & 15) | (delta + 3) << 4; }
                 }
     }
 
@@ -684,14 +689,15 @@ internal static class Av1InterEncodeKernels
     /// Av1IntraPred.Predict with the geometry the decoder has for this encoder's blocks (a 16x16 or 8x8 block, PARTITION_NONE, one
     /// transform block a plane, 64x64 superblocks, no intra edge filter). <paramref name="size"/> is the plane block's (and the
     /// transform's) size. The wave order (<see cref="IntraWaveFirstRow"/>) has every pixel the decoder may read from above, the left
-    /// and above right reconstructed; below left is never ready, so the caller leaves out D203, the one mode that needs it.
+    /// and above right reconstructed; below left is never ready, so the caller leaves out every angle past 180 degrees (D203, and
+    /// H_PRED with a positive angle delta). <paramref name="angleDelta"/> in degrees (angle_delta * 3).
     /// </summary>
     private static void PredictIntra(ArrayView<int> frame, int at, int stride, ArrayView<int> tab, ArrayView<int> scratch, int sAt,
-        int txSizeIdx, int mode, int plane, int size, int miRow, int miCol, Av1FrameSeqEncodeParams tile, Av1FrameSeqEncodeParams frameP)
+        int txSizeIdx, int mode, int angleDelta, int plane, int size, int miRow, int miCol, Av1FrameSeqEncodeParams tile, Av1FrameSeqEncodeParams frameP)
     {
         int ss = plane > 0 ? 1 : 0;
         int bw4 = (size << ss) >> 2;   // the block's width in luma 4x4 units
-        Av1IntraPred.Predict(frame, at, stride, tab, scratch, sAt, txSizeIdx, mode, 0, -1, plane, ss, ss, 8,
+        Av1IntraPred.Predict(frame, at, stride, tab, scratch, sAt, txSizeIdx, mode, angleDelta, -1, plane, ss, ss, 8,
             size, size, 0, 0, (frameP.FrameMiCols - bw4 - miCol) * 32, (frameP.FrameMiRows - bw4 - miRow) * 32,
             miRow > tile.TileMiRowStart, miCol > tile.TileMiColStart, miRow, miCol, bw4 == 4 ? Block16x16 : Block8x8, PartitionNone,
             Block64x64, tile.TileMiColEnd, tile.TileMiRowEnd, false, 0);
@@ -838,11 +844,12 @@ internal static class Av1InterEncodeKernels
             int lCtx = constants[TabAt + Av1Tables.IntraModeContext + (l >= 0 ? mi[l + Av1Mi.YMode] : DcPred)];
             Symbol(sym, slotBase, ref n, constants, keyFrame != 0 ? Av1ContextLayout.KfYCdf + (aCtx * 5 + lCtx) * 14
                 : Av1ContextLayout.YModeCdf + constants[TabAt + Av1Tables.SizeGroupLookup + bsize] * 14, yMode, 13);
-            // a directional mode's angle_delta_y (blocks of 8x8 and up): 0, symbol 3
-            if (yMode >= VPred && yMode <= D67Pred) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.AngleDeltaCdf + (yMode - VPred) * 8, 3, 7);
+            // a directional mode's angle_delta_y / _uv (blocks of 8x8 and up): delta + 3, as IntraPlane keeps them
+            int angles = mi[own + Av1Mi.AngleDelta];
+            if (yMode >= VPred && yMode <= D67Pred) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.AngleDeltaCdf + (yMode - VPred) * 8, angles & 15, 7);
             int uvMode = mi[own + Av1Mi.UvMode];
             Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.UvModeCdf + (13 + yMode) * 15, uvMode, 14);   // CFL is allowed up to 32x32
-            if (uvMode >= VPred && uvMode <= D67Pred) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.AngleDeltaCdf + (uvMode - VPred) * 8, 3, 7);
+            if (uvMode >= VPred && uvMode <= D67Pred) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.AngleDeltaCdf + (uvMode - VPred) * 8, angles >> 4, 7);
             return;
         }
 
