@@ -28,6 +28,8 @@ internal static class Vp8InterEncodeKernels
 {
     /// <summary>The meta block slot FrameKernel writes the frame's intra macroblock count to (no decoder kernel uses 79 .. 127).</summary>
     internal const int MetaIntraCount = 120;
+    /// <summary>Meta slots of the picture's width and height (a key frame's header carries them).</summary>
+    internal const int MetaWidth = 121, MetaHeight = 122;
 
     /// <summary>
     /// One thread: the inter frame of the macroblocks in <paramref name="recs"/> / <paramref name="mvs"/> (the decoder's layout) and
@@ -39,7 +41,7 @@ internal static class Vp8InterEncodeKernels
     public static void FrameKernel(
         Index1D i, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<byte> scratch,
         ArrayView<byte> output, ArrayView<int> outLen, ArrayView<short> coeffs, ArrayView<byte> ctxs, ArrayView<int> meta,
-        int mbCols, int mbRows, int qIndex, int p1At)
+        int mbCols, int mbRows, int qIndex, int p1At, int keyFrame)
     {
         if (i != 0) return;
         // every inter macroblock is on LAST so far: the reference (prob_last: the probability of LAST) is almost free
@@ -61,6 +63,8 @@ internal static class Vp8InterEncodeKernels
         int probIntra = (intra * 256 + mbs / 2) / mbs;
         probIntra = probIntra < 1 ? 1 : probIntra > 255 ? 255 : probIntra;
         var bw = Vp8BoolEncoderGpu.Init();
+        // a key frame: colour space 0, clamping 0 (decoders clamp)
+        if (keyFrame != 0) { Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1); Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1); }
         // segmentation off; loop filter: type 0 (normal), the level PickLevelKernel chose (meta), sharpness 0, no mode / ref
         // deltas; one token partition
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
@@ -72,32 +76,41 @@ internal static class Vp8InterEncodeKernels
         // quantizer: the base index, no y1 dc / y2 dc / y2 ac / uv dc / uv ac deltas
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, qIndex, 7);
         for (int k = 0; k < 5; k++) Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
-        // refresh_golden 0, refresh_alt 0, copy_to_golden 0, copy_to_alt 0, sign_bias_golden 0, sign_bias_alt 0
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 2);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 2);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
-        // refresh_entropy_probs 1, refresh_last 1
+        if (keyFrame == 0)
+        {
+            // refresh_golden 0, refresh_alt 0, copy_to_golden 0, copy_to_alt 0, sign_bias_golden 0, sign_bias_alt 0
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 2);
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 2);
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
+        }
+        // refresh_entropy_probs 1; refresh_last 1 (inter frames: a key frame refreshes every reference)
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 1, 1);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 1, 1);
+        if (keyFrame == 0) Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 1, 1);
         // no coefficient probability updates (4 x 8 x 3 x 11)
         for (int k = 0; k < 1056; k++) Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, 0, tables[Vp8FullTables.UpdateCoef + k]);
         // mb_no_coeff_skip 1 and prob_skip_false; prob_intra, prob_last, prob_gf
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 1, 1);
         Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, probSkipFalse, 8);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, probIntra, 8);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, probLast, 8);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 128, 8);   // prob_gf: no macroblock references golden or alt-ref yet
-        // no intra_16x16 / intra_chroma probability updates, no motion vector probability updates
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
-        Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
-        for (int k = 0; k < 2 * Vp8FullContext.MvComponent; k++) Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, 0, tables[Vp8FullTables.MvUpdate + k]);
+        if (keyFrame == 0)
+        {
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, probIntra, 8);
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, probLast, 8);
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 128, 8);   // prob_gf: no macroblock references golden or alt-ref yet
+            // no intra_16x16 / intra_chroma probability updates, no motion vector probability updates
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
+            Vp8BoolEncoderGpu.EncodeValue(ref bw, p0, 0, 1);
+            for (int k = 0; k < 2 * Vp8FullContext.MvComponent; k++) Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, 0, tables[Vp8FullTables.MvUpdate + k]);
+        }
 
         for (int mbRow = 0; mbRow < mbRows; mbRow++)
             for (int mbCol = 0; mbCol < mbCols; mbCol++)
-                WriteMacroblock(ref bw, p0, tables, recs, mvs, mbRow, mbCol, mbCols, mbRows, probSkipFalse, probIntra, probLast);
+            {
+                if (keyFrame != 0) WriteKeyMacroblock(ref bw, p0, tables, recs, mbRow, mbCol, mbCols, probSkipFalse);
+                else WriteMacroblock(ref bw, p0, tables, recs, mvs, mbRow, mbCol, mbCols, mbRows, probSkipFalse, probIntra, probLast);
+            }
         Vp8BoolEncoderGpu.Stop(ref bw, p0);
         int first = (int)bw.OutLen;
 
@@ -116,15 +129,69 @@ internal static class Vp8InterEncodeKernels
         Vp8BoolEncoderGpu.Stop(ref tw, p1);
         int tokens = (int)tw.OutLen;
 
-        // frame tag (little endian): bit 0 = 1 inter frame, bits 1..3 version 0, bit 4 shown, bits 5..23 the first partition's size
-        int tag = 1 | (1 << 4) | (first << 5);
+        // frame tag (little endian): bit 0 = 0 key / 1 inter frame, bits 1..3 version 0, bit 4 shown, bits 5..23 the first
+        // partition's size; a key frame then the start code 9D 01 2A and the width and height (14 bits each, scale 0)
+        int tag = (keyFrame != 0 ? 0 : 1) | (1 << 4) | (first << 5);
         output[0] = (byte)tag;
         output[1] = (byte)(tag >> 8);
         output[2] = (byte)(tag >> 16);
-        for (int k = 0; k < first; k++) output[3 + k] = p0[k];
-        for (int k = 0; k < tokens; k++) output[3 + first + k] = p1[k];
-        outLen[0] = 3 + first + tokens;
+        int head = 3;
+        if (keyFrame != 0)
+        {
+            int width = meta[MetaWidth], height = meta[MetaHeight];
+            output[3] = 0x9D; output[4] = 0x01; output[5] = 0x2A;
+            output[6] = (byte)width; output[7] = (byte)(width >> 8);
+            output[8] = (byte)height; output[9] = (byte)(height >> 8);
+            head = 10;
+        }
+        for (int k = 0; k < first; k++) output[head + k] = p0[k];
+        for (int k = 0; k < tokens; k++) output[head + first + k] = p1[k];
+        outLen[0] = head + first + tokens;
     }
+
+    /// <summary>
+    /// One key frame macroblock's mode info (vp8_kfwrite_ymode, write_bmode with the kf_bmode_prob[above][left] contexts, the
+    /// uv mode): mb_skip_coeff, the luma mode on kf_ymode_tree {-B_PRED, 2, 4, 6, -DC, -V, -H, -TM}, B_PRED's sixteen sub-block
+    /// modes each with the sub-block modes above and to its left as context (across the macroblock edge: the neighbour's bottom row
+    /// / right column, B_DC outside the frame; a 16x16 macroblock's are the modes it implies), the chroma mode on its tree: the
+    /// inverse of the decoder's Vp8FullModeKernel key frame branch.
+    /// </summary>
+    private static void WriteKeyMacroblock(ref Vp8BoolEncoderGpuState bw, ArrayView<byte> p0, ArrayView<byte> tables, ArrayView<byte> recs,
+        int mbRow, int mbCol, int mbCols, int probSkipFalse)
+    {
+        long rec = ((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size;
+        Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, recs[rec + Vp8MbRecord.Skip], probSkipFalse);
+        int y = recs[rec + Vp8MbRecord.YMode];
+        Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, y == Vp8MbRecord.BPred ? 0 : 1, tables[Vp8FullTables.KfY + 0]);
+        if (y != Vp8MbRecord.BPred)
+        {
+            Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, y <= 1 ? 0 : 1, tables[Vp8FullTables.KfY + 1]);
+            if (y <= 1) Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, y, tables[Vp8FullTables.KfY + 2]);       // DC 0, V 1
+            else Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, y - 2, tables[Vp8FullTables.KfY + 3]);          // H 0, TM 1
+        }
+        else
+        {
+            for (int i = 0; i < 16; i++)
+            {
+                int sr = i >> 2, sc = i & 3, above = 0, left = 0;
+                if (sr > 0) above = recs[rec + Vp8MbRecord.BModes + (sr - 1) * 4 + sc];
+                else if (mbRow > 0) above = recs[rec - (long)mbCols * Vp8MbRecord.Size + Vp8MbRecord.BModes + 12 + sc];
+                if (sc > 0) left = recs[rec + Vp8MbRecord.BModes + sr * 4 + sc - 1];
+                else if (mbCol > 0) left = recs[rec - Vp8MbRecord.Size + Vp8MbRecord.BModes + sr * 4 + 3];
+                WriteBMode(ref bw, p0, tables, Vp8FullTables.KfB + (above * 10 + left) * 9, recs[rec + Vp8MbRecord.BModes + i]);
+            }
+        }
+        int uv = recs[rec + Vp8MbRecord.UvMode];
+        Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, uv == 0 ? 0 : 1, tables[Vp8FullTables.KfUv + 0]);
+        if (uv != 0)
+        {
+            Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, uv == 1 ? 0 : 1, tables[Vp8FullTables.KfUv + 1]);
+            if (uv != 1) Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, uv - 2, tables[Vp8FullTables.KfUv + 2]);
+        }
+    }
+
+    /// <summary>Thread = one macroblock: its inter cost "infinite" (a key frame: every macroblock intra).</summary>
+    public static void AllIntraKernel(Index1D mb, ArrayView<long> costs) => costs[mb] = long.MaxValue;
 
     /// <summary>One inter macroblock's mode info (pack_inter_mode_mvs): mb_skip_coeff, is_inter_mb, LAST, its mode and vector.</summary>
     private static void WriteMacroblock(
