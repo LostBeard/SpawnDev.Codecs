@@ -278,94 +278,39 @@ internal static class Vp8FullModeKernel
                     alMv = mvs[mvb - ((long)mbCols + 1) * Vp8MvRecord.Stride + Vp8MvRecord.Mb];
                 }
 
-                // libvpx read_mb_modes_mv: near_mvs[0..3] (0 = the zero "intra" slot), cnt[0..3]
-                int nm1 = 0, nm2 = 0, nm3 = 0;
-                int cn0 = 0, cn1 = 0, cn2 = 0, cn3 = 0;
-                int ni = 0;
-                if (aRef != 0)
-                {
-                    if (aMv != 0)
-                    {
-                        ni = 1;
-                        nm1 = Bias(aMv, SignBias(meta, aRef), signHere);
-                    }
-                    if (ni == 0) cn0 += 2; else cn1 += 2;
-                }
-                if (lRef != 0)
-                {
-                    if (lMv != 0)
-                    {
-                        int t = Bias(lMv, SignBias(meta, lRef), signHere);
-                        int cur = ni == 0 ? 0 : nm1;
-                        if (t != cur) { ni++; if (ni == 1) nm1 = t; else nm2 = t; }
-                        if (ni == 0) cn0 += 2; else if (ni == 1) cn1 += 2; else cn2 += 2;
-                    }
-                    else
-                    {
-                        cn0 += 2;
-                    }
-                }
-                if (alRef != 0)
-                {
-                    if (alMv != 0)
-                    {
-                        int t = Bias(alMv, SignBias(meta, alRef), signHere);
-                        int cur = ni == 0 ? 0 : (ni == 1 ? nm1 : nm2);
-                        if (t != cur)
-                        {
-                            ni++;
-                            if (ni == 1) nm1 = t; else if (ni == 2) nm2 = t; else nm3 = t;
-                        }
-                        if (ni == 0) cn0 += 1; else if (ni == 1) cn1 += 1; else if (ni == 2) cn2 += 1; else cn3 += 1;
-                    }
-                    else
-                    {
-                        cn0 += 1;
-                    }
-                }
-
                 // Edges in eighth pixels (libvpx mb_to_*_edge).
                 int toLeft = -((mbCol * 16) << 3);
                 int toRight = ((mbCols - 1 - mbCol) * 16) << 3;
                 int toTop = -((mbRow * 16) << 3);
                 int toBottom = ((mbRows - 1 - mbRow) * 16) << 3;
+                // the near vectors and mode contexts (Vp8NearMvs: shared with the encoder, which writes these bits with them)
+                var near = Vp8NearMvs.Find(aRef, aMode, aMv, SignBias(meta, aRef), lRef, lMode, lMv, SignBias(meta, lRef),
+                    alRef, alMode, alMv, SignBias(meta, alRef), signHere, toLeft, toRight, toTop, toBottom);
 
                 int mc = Vp8FullTables.ModeContexts;
-                if (Vp8BdOps.Bool(ref bd, enc, tables[mc + cn0 * 4 + 0]) == 0)
+                if (Vp8BdOps.Bool(ref bd, enc, tables[mc + near.ZeroCtx * 4 + 0]) == 0)
                 {
                     yMode = Vp8MbRecord.ZeroMv;
                     mbMv = 0;
                 }
                 else
                 {
-                    // Three distinct vectors: the above-left one may merge with NEAREST.
-                    int curNm = ni == 0 ? 0 : (ni == 1 ? nm1 : (ni == 2 ? nm2 : nm3));
-                    if ((cn3 > 0) & (curNm == nm1)) cn1 += 1;
-                    if (cn2 > cn1)
-                    {
-                        int tc = cn1; cn1 = cn2; cn2 = tc;
-                        int tm = nm1; nm1 = nm2; nm2 = tm;
-                    }
-                    if (Vp8BdOps.Bool(ref bd, enc, tables[mc + cn1 * 4 + 1]) == 0)
+                    if (Vp8BdOps.Bool(ref bd, enc, tables[mc + near.NearestCtx * 4 + 1]) == 0)
                     {
                         yMode = Vp8MbRecord.NearestMv;
-                        mbMv = ClampMv2(nm1, toLeft, toRight, toTop, toBottom);
+                        mbMv = near.Nearest;
                     }
-                    else if (Vp8BdOps.Bool(ref bd, enc, tables[mc + cn2 * 4 + 2]) == 0)
+                    else if (Vp8BdOps.Bool(ref bd, enc, tables[mc + near.NearCtx * 4 + 2]) == 0)
                     {
                         yMode = Vp8MbRecord.NearMv;
-                        mbMv = ClampMv2(nm2, toLeft, toRight, toTop, toBottom);
+                        mbMv = near.Near;
                     }
                     else
                     {
-                        // best_mv = near_mvs[CNT_INTRA + (cnt[NEAREST] >= cnt[INTRA])], clamped
-                        int best = cn1 >= cn0 ? nm1 : 0;
-                        best = ClampMv2(best, toLeft, toRight, toTop, toBottom);
+                        int best = near.Best;
                         int bRow = Vp8MvRecord.Row(best), bCol = Vp8MvRecord.Col(best);
                         int lo = toLeft - 128, hi = toRight + 128, top = toTop - 128, bottom = toBottom + 128;
-                        cn3 = (aMode == Vp8MbRecord.SplitMv ? 2 : 0) + (lMode == Vp8MbRecord.SplitMv ? 2 : 0)
-                            + (alMode == Vp8MbRecord.SplitMv ? 1 : 0);
-                        if (Vp8BdOps.Bool(ref bd, enc, tables[mc + cn3 * 4 + 3]) != 0)
+                        if (Vp8BdOps.Bool(ref bd, enc, tables[mc + near.SplitCtx * 4 + 3]) != 0)
                         {
                             yMode = Vp8MbRecord.SplitMv;
                             // libvpx decode_split_mv: s = 3 (4x4) | 2 (8x8) | read(150) (0 16x8, 1 8x16), probs {110, 111, 150}
@@ -475,24 +420,6 @@ internal static class Vp8FullModeKernel
         return s;
     }
 
-    /// <summary>libvpx mv_bias: a neighbour vector toward a reference of the other sign bias is negated.</summary>
-    private static int Bias(int mv, int neighbourSign, int sign)
-    {
-        if (neighbourSign == sign) return mv;
-        return Vp8MvRecord.Pack(-Vp8MvRecord.Row(mv), -Vp8MvRecord.Col(mv));
-    }
-
-    /// <summary>libvpx vp8_clamp_mv2: inside the frame plus 16 pixels (LEFT_TOP_MARGIN / RIGHT_BOTTOM_MARGIN).</summary>
-    private static int ClampMv2(int mv, int toLeft, int toRight, int toTop, int toBottom)
-    {
-        int row = Vp8MvRecord.Row(mv), col = Vp8MvRecord.Col(mv);
-        if (col < toLeft - 128) col = toLeft - 128;
-        else if (col > toRight + 128) col = toRight + 128;
-        if (row < toTop - 128) row = toTop - 128;
-        else if (row > toBottom + 128) row = toBottom + 128;
-        return Vp8MvRecord.Pack(row, col);
-    }
-
     /// <summary>libvpx vp8_check_mv_bounds (bounds already widened by the margins).</summary>
     private static int OutOfBounds(int mv, int lo, int hi, int top, int bottom)
     {
@@ -504,7 +431,7 @@ internal static class Vp8FullModeKernel
     /// libvpx read_mvcomponent over the 19 probabilities at ctx[pb]: is_short, sign, 7 short-tree, 10 long-bit. Long values
     /// read bits 0..2, then 9..4, and bit 3 only when a higher bit is set (else it is implied 1).
     /// </summary>
-    private static int ReadMvComponent(ref Vp8Bd bd, ArrayView<byte> enc, ArrayView<byte> ctx, int pb)
+    internal static int ReadMvComponent(ref Vp8Bd bd, ArrayView<byte> enc, ArrayView<byte> ctx, int pb)
     {
         int x = 0;
         if (Vp8BdOps.Bool(ref bd, enc, ctx[pb + 0]) != 0)
