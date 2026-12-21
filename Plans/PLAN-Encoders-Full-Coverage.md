@@ -88,7 +88,7 @@ reference_select = 0, every global motion type IDENTITY.
       On in VideoFileEncoderGpu. 354x290, 6 inter frames: q220 7830 -> 7292 B at luma MAE 4.105 -> 3.893, q140 9458 -> 9292 B at
       1.559 -> 1.538; key frames +2 B (headers) at a lower error; our decoder (CUDA, Velocity, WebGPU) and ffmpeg 8.1 give the
       encoder's reconstruction, also at fixed strong strengths, with 30 or 4 tiles and a still picture (units all skipped).
-- [ ] M7 intra modes beyond DC.
+- [ ] M7 intra modes beyond DC (M7a - M7d done; M7e open).
   - [x] M7a intra blocks of inter frames, luma. DONE 2026-12-18: the intra decision estimates DC, V, H, D45 and D135 on the source;
         the residual pass then tries every mode but D203 on the decoder's own predictor (Av1IntraPred.Predict, one call site) and
         keeps the least SAD plus a mode cost; angle delta 0; the luma tx_type is coded with the mode's intra_ext_tx row
@@ -103,5 +103,14 @@ reference_select = 0, every global motion type IDENTITY.
         is the transpose of the encoder's order: column * size + row). The mode choice measures pixels inside the picture only.
         Striped object, 352x288: q60 9531 B (DC only 11074, M7a 10141) at luma MAE 0.840, q140 5378 B (6320). Our decoder (CUDA,
         WebGPU) and ffmpeg 8.1 agree; every ADST pair inverts its forward within 1 (Av1TypedTransforms test).
-  - [ ] M7d angle deltas, a transform type search for luma.
-  - [ ] M7c key frames: the same modes in Av1KeyframeEncoderGpu as an option (kf_y_mode with the above / left mode contexts).
+  - [x] M7c key frames with every mode. DONE 2026-12-20 (e3823c70, 7d42482a): from the INTER encoder
+        (Av1InterFrameEncoderGpu.EncodeKeyFrameAsync: kf_y_mode with the above / left contexts, no is_inter, key framing), which
+        VideoFileEncoderGpu now uses for AV1 key frames. First cut was WORSE than DC: the mode was chosen by the prediction's SAD,
+        which picks predictions that leave many coefficients near the step (ablation test Diag_Av1InterFrameEncoder_KeyFrameAblation:
+        DC-only reconstructs byte for byte as Av1KeyframeEncoderGpu). Now rate-distortion on the candidate's quantized transform
+        (J = D + lambda R, lambda = qAc^2 / 32 from a sweep), luma tries the mode's type and DCT_DCT (coded tx_type).
+  - [x] M7d angle deltas + the luma transform type search. DONE 2026-12-20 (4309098d; type search in e3823c70): every delta of
+        the directional modes, luma and chroma, in the same search; angles past 180 degrees left out (below left is not
+        reconstructed in wave order). Key frames vs DC-only, filters on: 352x288 q100 12809 B / MAE 1.039 (15279 / 1.070), q60
+        striped 19276 / 0.784 (23003 / 0.805), 834x470 q100 53333 / 1.069 (63664 / 1.109). CUDA + WebGPU same bytes, ffmpeg agrees.
+  - [ ] M7e CFL (chroma from luma), filter intra, palette, smaller partitions / transform sizes (all intra tools still open).
