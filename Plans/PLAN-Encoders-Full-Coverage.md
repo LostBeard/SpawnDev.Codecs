@@ -143,7 +143,10 @@ prediction's SAD.
       difference to best (ReadMvComponent's inverse).
 - [ ] V2 intra modes: 16x16 V / H / TM and B_PRED (the ten 4x4 modes, kf_bmode contexts on key frames, fixed vp8_bmode_prob in
       inter frames), chroma V / H / TM; key frames and intra macroblocks of inter frames; by RD.
-- [ ] V3 loop filter: level by squared error among candidates (as AV1 M5), sharpness 0, libvpx's default ref / mode deltas;
+- [~] V3 loop filter. INTER FRAMES DONE 2026-12-21 (fb726d8b): 10 candidate levels on a copy with the decoder's filter, least
+      squared error chosen on the GPU and signalled; levels 28 - 63 chosen on the pan, MAE 1.77 -> 1.69. Open: key frames (the key
+      encoder still signals 0), libvpx's ref / mode deltas, sharpness. Original note:
+      level by squared error among candidates (as AV1 M5), sharpness 0, libvpx's default ref / mode deltas;
       the decoder's filter on the reconstruction (inter frames reference the FILTERED frame).
 - [ ] V4 SPLITMV (16x8 / 8x16 / 8x8 / 4x4), golden / alt-ref, coefficient probability updates (savings vs cost), segmentation,
       several token partitions.
