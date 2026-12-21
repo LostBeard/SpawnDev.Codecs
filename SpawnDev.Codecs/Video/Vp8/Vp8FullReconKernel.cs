@@ -158,7 +158,7 @@ internal static class Vp8FullReconKernel
     // ------------------------------------------------------------------------------------------
     // 16x16 luma / 8x8 chroma prediction. mode: 0 DC, 1 V, 2 H, 3 TM.
     // ------------------------------------------------------------------------------------------
-    private static void PredictBlock(ArrayView<byte> plane, int stride, int r, int c, int n, int mode)
+    internal static void PredictBlock(ArrayView<byte> plane, int stride, int r, int c, int n, int mode)
     {
         int x0 = c * n;
         int y0 = r * n;

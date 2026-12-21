@@ -147,4 +147,72 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+    [TestMethod(Timeout = 900000)]
+    public async Task Vp8InterFrameEncoder_NewObject_IntraMacroblocksCodeLess()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var key = new Vp8KeyframeEncoderGpu(acc);
+            using var inter = new Vp8InterFrameEncoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (w, h, q) in new[] { (352, 288, 40), (834, 470, 70) })
+            {
+                int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                // frame 1: the background panned a little, and a 96 x 96 object of vertical stripes that frame 0 does not have: the
+                // reference cannot predict it, V_PRED can from the object's own row above (diagonal stripes need B_PRED: V2b)
+                byte[] Y(int t)
+                {
+                    var p = Vp8PanPlane(w, h, 1, 1.5, 0.75, t, 0);
+                    if (t > 0)
+                        for (int y = h / 3; y < Math.Min(h, h / 3 + 96); y++)
+                            for (int x = w / 3; x < Math.Min(w, w / 3 + 96); x++) p[y * w + x] = (byte)((x / 6 & 1) != 0 ? 230 : 25);
+                    return p;
+                }
+                byte[] U(int t) => Vp8PanPlane(cw, ch, 2, 1.5, 0.75, t, 1);
+                byte[] V(int t) => Vp8PanPlane(cw, ch, 2, 1.5, 0.75, t, 2);
+                string name = $"{w}x{h} q{q}";
+                var results = new List<(int Bytes, double Mae, int Intra)>();
+                foreach (bool intraOn in new[] { true, false })
+                {
+                    var frames = new List<byte[]> { await key.EncodeKeyFrameAsync(Y(0), w, U(0), cw, V(0), w, h, q) };
+                    inter.IntraMacroblocks = intraOn;
+                    inter.Prepare(w, h);
+                    inter.SetReference(key);
+                    frames.Add(await inter.EncodeFrameAsync(Y(1), U(1), V(1), w, h, q));
+                    int intra = inter.LastIntraMacroblocks;
+                    var recon = await inter.ReadReconAsync();
+                    var y1 = Y(1);
+                    double mae = 0;
+                    for (int k = 0; k < w * h; k++) mae += Math.Abs(recon[k] - y1[k]);
+                    mae /= w * h;
+                    results.Add((frames[1].Length, mae, intra));
+                    using var dec = new Vp8DecoderGpu(acc);
+                    await dec.DecodePacketAsync(frames[0]);
+                    var pic = await dec.DecodePacketAsync(frames[1]);
+                    if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recon)) failures.Add($"{name}, intra {(intraOn ? "on" : "off")}: our decoder shows another picture than the encoder's reconstruction");
+                    if (FfmpegOracle.IsAvailable())
+                    {
+                        using var ms = new MemoryStream();
+                        var ivf = new IvfWriter(ms, "VP80", w, h);
+                        for (int f = 0; f < frames.Count; f++) ivf.WriteFrame(frames[f], f);
+                        ivf.Finish();
+                        var decoded = FfmpegOracle.DecodeVideoI420(ms.ToArray(), ".ivf", w, h);
+                        if (decoded.Count != 2 || !decoded[1].AsSpan().SequenceEqual(recon)) failures.Add($"{name}, intra {(intraOn ? "on" : "off")}: ffmpeg differs from the encoder's reconstruction");
+                    }
+                }
+                inter.IntraMacroblocks = true;
+                var (on, off) = (results[0], results[1]);
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, a new vertically striped object: intra macroblocks {on.Intra} -> {on.Bytes} B (luma MAE {on.Mae:F2}), " +
+                    $"inter only {off.Bytes} B ({off.Mae:F2}); ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                if (on.Intra == 0) failures.Add($"{name}: no macroblock went intra");
+                bool notWorse = on.Bytes <= off.Bytes * 1.02 && on.Mae <= off.Mae + 0.05;
+                bool better = on.Bytes < off.Bytes * 0.97 || on.Mae < off.Mae - 0.05;
+                if (!notWorse || !better) failures.Add($"{name}: intra {on.Bytes} B at MAE {on.Mae:F2}, inter only {off.Bytes} B at {off.Mae:F2}");
+            }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

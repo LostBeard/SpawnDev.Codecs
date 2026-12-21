@@ -814,7 +814,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
         y2Coefs[y2Base + 15] = QuantS(o33, y2Ac);
     }
 
-    private static void WalshRow(
+    internal static void WalshRow(
         short s0, short s1, short s2, short s3,
         out short t0, out short t1, out short t2, out short t3)
     {
@@ -828,7 +828,7 @@ public sealed class Vp8FrameSequentialEncodeKernel : IDisposable
         t3 = (short)(a1 - d1);
     }
 
-    private static void WalshCol(
+    internal static void WalshCol(
         short s0, short s1, short s2, short s3,
         out short t0, out short t1, out short t2, out short t3)
     {
