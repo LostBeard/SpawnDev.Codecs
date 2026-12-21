@@ -235,10 +235,35 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// </summary>
     public async Task<byte[]> EncodeFrameAsync(ReadOnlyMemory<byte> y, ReadOnlyMemory<byte> u, ReadOnlyMemory<byte> v, int width, int height, int qIndex)
     {
+        CheckFrame(width, height, qIndex, inter: true);
+        int length = await EncodeInterAsync(UploadSource(y, u, v, width, height), qIndex, _out!.View);
+        return await _out.View.SubView(0, length).CopyToHostAsync();
+    }
+
+    /// <summary>
+    /// <see cref="EncodeFrameAsync(ReadOnlyMemory{byte}, ReadOnlyMemory{byte}, ReadOnlyMemory{byte}, int, int, int)"/> of planes on the
+    /// accelerator (tight I420: width x height luma, half-size chroma) into <paramref name="output"/> (at least
+    /// <see cref="GetMaxEncodedSize"/> bytes); returns the frame's length. No picture data crosses to the host.
+    /// </summary>
+    public async Task<int> EncodeFrameAsync(ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v,
+        int width, int height, int qIndex, ArrayView1D<byte, Stride1D.Dense> output)
+    {
+        CheckFrame(width, height, qIndex, inter: true);
+        if (output.Length < GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        return await EncodeInterAsync(PadSource(y, u, v, width, height), qIndex, output);
+    }
+
+    /// <summary>The checks of every entry point; prepares the buffers for the size.</summary>
+    private void CheckFrame(int width, int height, int qIndex, bool inter)
+    {
         if (qIndex < 0 || qIndex > 127) throw new ArgumentOutOfRangeException(nameof(qIndex), "VP8 quantizer indices are 0 .. 127.");
         Prepare(width, height);
-        if (!_hasReference) throw new InvalidOperationException("No reference: call SetReference with the key frame encoder, or EncodeKeyFrameAsync, first.");
-        var src = UploadSource(y, u, v, width, height);
+        if (inter && !_hasReference) throw new InvalidOperationException("No reference: call SetReference with the key frame encoder, or EncodeKeyFrameAsync, first.");
+    }
+
+    /// <summary>The inter frame of the padded source <paramref name="src"/> into <paramref name="output"/>; its length.</summary>
+    private async Task<int> EncodeInterAsync(ArrayView1D<byte, Stride1D.Dense> src, int qIndex, ArrayView1D<byte, Stride1D.Dense> output)
+    {
         int w = _mbCols * 16, h = _mbRows * 16;
 
         // motion search: the pyramid of source and reference luma (each level: source, then reference), coarse to fine
@@ -270,7 +295,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _recon(new Index1D(_mbCols * _mbRows), cur.SubView(0, lumaBytes), cur.SubView(uAt, chromaBytes), cur.SubView(vAt, chromaBytes),
             _recs.View, _coeffs.View, _meta.View, 0, 0, 1);
         if (IntraMacroblocks) IntraPasses(src, cur, curAt);
-        return await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: false);
+        return await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: false, output);
     }
 
     /// <summary>
@@ -281,9 +306,26 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// </summary>
     public async Task<byte[]> EncodeKeyFrameAsync(ReadOnlyMemory<byte> y, ReadOnlyMemory<byte> u, ReadOnlyMemory<byte> v, int width, int height, int qIndex)
     {
-        if (qIndex < 0 || qIndex > 127) throw new ArgumentOutOfRangeException(nameof(qIndex), "VP8 quantizer indices are 0 .. 127.");
-        Prepare(width, height);
-        var src = UploadSource(y, u, v, width, height);
+        CheckFrame(width, height, qIndex, inter: false);
+        int length = await EncodeKeyAsync(UploadSource(y, u, v, width, height), qIndex, _out!.View);
+        return await _out.View.SubView(0, length).CopyToHostAsync();
+    }
+
+    /// <summary>
+    /// <see cref="EncodeKeyFrameAsync(ReadOnlyMemory{byte}, ReadOnlyMemory{byte}, ReadOnlyMemory{byte}, int, int, int)"/> of planes on
+    /// the accelerator (tight I420) into <paramref name="output"/> (at least <see cref="GetMaxEncodedSize"/> bytes); returns its length.
+    /// </summary>
+    public async Task<int> EncodeKeyFrameAsync(ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v,
+        int width, int height, int qIndex, ArrayView1D<byte, Stride1D.Dense> output)
+    {
+        CheckFrame(width, height, qIndex, inter: false);
+        if (output.Length < GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        return await EncodeKeyAsync(PadSource(y, u, v, width, height), qIndex, output);
+    }
+
+    /// <summary>The key frame of the padded source <paramref name="src"/> into <paramref name="output"/>; its length.</summary>
+    private async Task<int> EncodeKeyAsync(ArrayView1D<byte, Stride1D.Dense> src, int qIndex, ArrayView1D<byte, Stride1D.Dense> output)
+    {
         EnsureDequantizers(qIndex);
         SetKeyFrame(true);
         int curSlot = 1 - _refSlot;
@@ -293,9 +335,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _mvs!.View.MemSetToZero();
         _allIntra(new Index1D(_mbCols * _mbRows), _costs!.View);
         IntraPasses(src, cur, curAt);
-        byte[] packet = await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: true);
+        int length = await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: true, output);
         _hasReference = true;
-        return packet;
+        return length;
     }
 
     /// <summary>The host planes uploaded once each (a terminal host source) and padded to the macroblock grid in _source.</summary>
@@ -308,11 +350,20 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         DeviceTransfer.Upload(stage.SubView(0, yLen), y.Span.Slice(0, yLen));
         DeviceTransfer.Upload(stage.SubView(yLen, cLen), u.Span.Slice(0, cLen));
         DeviceTransfer.Upload(stage.SubView(yLen + cLen, cLen), v.Span.Slice(0, cLen));
+        return PadSource(stage.SubView(0, yLen), stage.SubView(yLen, cLen), stage.SubView(yLen + cLen, cLen), width, height);
+    }
+
+    /// <summary>Tight I420 planes on the accelerator padded to the macroblock grid in _source (Vp8FrameLayout); returns it.</summary>
+    private ArrayView1D<byte, Stride1D.Dense> PadSource(ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v,
+        int width, int height)
+    {
+        int cw = (width + 1) >> 1, ch = (height + 1) >> 1;
+        if (y.Length < (long)width * height || u.Length < (long)cw * ch || v.Length < (long)cw * ch) throw new ArgumentException("A plane is too short.");
         int w = _mbCols * 16, h = _mbRows * 16;
         var src = _source!.View;
-        _pad.Run(stage, 0, width, width, height, src.SubView(0, (long)w * h), w, h);
-        _pad.Run(stage, yLen, cw, cw, ch, src.SubView(Vp8FrameLayout.UOffset(_mbCols, _mbRows), (long)w / 2 * (h / 2)), w / 2, h / 2);
-        _pad.Run(stage, yLen + cLen, cw, cw, ch, src.SubView(Vp8FrameLayout.VOffset(_mbCols, _mbRows), (long)w / 2 * (h / 2)), w / 2, h / 2);
+        _pad.Run(y, 0, width, width, height, src.SubView(0, (long)w * h), w, h);
+        _pad.Run(u, 0, cw, cw, ch, src.SubView(Vp8FrameLayout.UOffset(_mbCols, _mbRows), (long)w / 2 * (h / 2)), w / 2, h / 2);
+        _pad.Run(v, 0, cw, cw, ch, src.SubView(Vp8FrameLayout.VOffset(_mbCols, _mbRows), (long)w / 2 * (h / 2)), w / 2, h / 2);
         return src;
     }
 
@@ -336,7 +387,8 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The loop filter search and application, the bitstream, the frame's diagnostics; the frame becomes the reference.</summary>
-    private async Task<byte[]> FinishFrameAsync(ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<byte, Stride1D.Dense> cur, int curSlot, int qIndex, bool keyFrame)
+    private async Task<int> FinishFrameAsync(ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<byte, Stride1D.Dense> cur, int curSlot, int qIndex, bool keyFrame,
+        ArrayView1D<byte, Stride1D.Dense> output)
     {
         // every candidate level on a copy, the closest to the source chosen (into _meta), then applied
         var trial = _trial!.View;
@@ -349,7 +401,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         }
         _pick(new Index1D(1), _sums!.View, _levels.View, _meta!.View, FilterLevels.Length, SseRows);
         Filter(cur, _meta.View);
-        byte[] packet = await WriteFrameAsync(qIndex, keyFrame);
+        int packet = await WriteFrameIntoAsync(qIndex, keyFrame, output);
         var levelAndIntra = await _meta.View.CopyToHostAsync();
         LastFilterLevel = levelAndIntra[Vp8FullMeta.FilterLevel];
         LastIntraMacroblocks = levelAndIntra[Vp8InterEncodeKernels.MetaIntraCount];
@@ -445,11 +497,17 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// <summary>The frame of the records in _recs / _mvs, read back as the packet.</summary>
     private async Task<byte[]> WriteFrameAsync(int qIndex, bool keyFrame = false)
     {
-        // the flags' probabilities: in the kernel (is_inter_mb, LAST) or counted by it (mb_skip_coeff)
-        _frame(new Index1D(1), _tables.View, _recs!.View, _mvs!.View, _scratch!.View, _out!.View, _outLen.View,
-            _coeffs!.View, _ctxs!.View, _meta!.View, _mbCols, _mbRows, qIndex, _p1At, keyFrame ? 1 : 0);
-        int length = (await _outLen.CopyToHostAsync())[0];
+        int length = await WriteFrameIntoAsync(qIndex, keyFrame, _out!.View);
         return await _out.View.SubView(0, length).CopyToHostAsync();
+    }
+
+    /// <summary>The frame of the records in _recs / _mvs into <paramref name="output"/>; its length (the one scalar read back).</summary>
+    private async Task<int> WriteFrameIntoAsync(int qIndex, bool keyFrame, ArrayView1D<byte, Stride1D.Dense> output)
+    {
+        // the flags' probabilities: in the kernel (is_inter_mb, LAST) or counted by it (mb_skip_coeff)
+        _frame(new Index1D(1), _tables.View, _recs!.View, _mvs!.View, _scratch!.View, output, _outLen.View,
+            _coeffs!.View, _ctxs!.View, _meta!.View, _mbCols, _mbRows, qIndex, _p1At, keyFrame ? 1 : 0);
+        return (await _outLen.CopyToHostAsync())[0];
     }
 
     private void Release()

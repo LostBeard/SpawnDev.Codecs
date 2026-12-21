@@ -52,6 +52,8 @@ public sealed record Mp4Vp9Track
     public required int Timescale { get; init; }
     /// <summary>VP9 profile (0..3).</summary>
     public int Profile { get; init; }
+    /// <summary>The sample entry: "vp09", or "vp08" for a VP8 track (the same vpcC record: VP Codec ISO media file format binding).</summary>
+    public string SampleEntry { get; init; } = "vp09";
     /// <summary>Level times 10 (10 = 1.0, 21 = 2.1); null: from the picture size and frame rate, as ffmpeg does.</summary>
     public int? Level { get; init; }
     /// <summary>Bits per sample.</summary>
@@ -411,7 +413,7 @@ public sealed class Mp4Writer : IDisposable
             {
                 double fps = media == 0 ? 0 : (double)t.Sizes.Count * t.Timescale / media;
                 int level = p.Level ?? Vp9Level(p.Width, p.Height, fps);
-                Box(b, "vp09", e =>
+                Box(b, p.SampleEntry, e =>
                 {
                     Zero(e, 6); U16(e, 1); Zero(e, 16);
                     U16(e, (ushort)p.Width); U16(e, (ushort)p.Height);

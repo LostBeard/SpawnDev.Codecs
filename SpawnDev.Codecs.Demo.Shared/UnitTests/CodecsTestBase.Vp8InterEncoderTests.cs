@@ -289,21 +289,26 @@ public abstract partial class CodecsTestBase
             using var dcKey = new Vp8KeyframeEncoderGpu(acc);
             using var enc = new Vp8InterFrameEncoderGpu(acc);
             var failures = new List<string>();
-            foreach (var (w, h, q, striped) in new[] { (352, 288, 40, true), (352, 288, 60, false), (834, 470, 70, true), (17, 33, 20, true), (1, 1, 60, true) })
+            // kind 0 smooth, 1 diagonal stripes over the right half (B_PRED's ground), 2 a flat left half (DC) and vertical stripes on
+            // the right (V_PRED from the row above): every key frame luma mode gets used
+            foreach (var (w, h, q, kind) in new[] { (352, 288, 40, 1), (352, 288, 60, 0), (352, 288, 40, 2), (834, 470, 70, 1), (17, 33, 20, 1), (1, 1, 60, 1) })
             {
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
-                // a smooth picture, or one with diagonal stripes over half of it (B_PRED's ground)
+                bool striped = kind != 0;
                 byte[] Y(int t)
                 {
                     var p = Vp8PanPlane(w, h, 1, 1.5, 0.75, t, 0);
-                    if (striped)
-                        for (int y = 0; y < h; y++)
-                            for (int x = w / 2; x < w; x++) p[y * w + x] = (byte)((((x + 1) + y) / 5 & 1) != 0 ? 210 : 45);
+                    for (int y = 0; y < h; y++)
+                        for (int x = 0; x < w; x++)
+                        {
+                            if (kind == 1 && x >= w / 2) p[y * w + x] = (byte)((((x + 1) + y) / 5 & 1) != 0 ? 210 : 45);
+                            if (kind == 2) p[y * w + x] = x < w / 2 ? (byte)120 : (byte)((x / 4 & 1) != 0 ? 200 : 60);
+                        }
                     return p;
                 }
                 byte[] U(int t) => Vp8PanPlane(cw, ch, 2, 1.5, 0.75, t, 1);
                 byte[] V(int t) => Vp8PanPlane(cw, ch, 2, 1.5, 0.75, t, 2);
-                string name = $"{w}x{h} q{q} {(striped ? "striped" : "smooth")}";
+                string name = $"{w}x{h} q{q} {(kind == 0 ? "smooth" : kind == 1 ? "diagonal stripes" : "flat + vertical stripes")}";
                 var y0 = Y(0);
                 byte[] dcUnit = await dcKey.EncodeKeyFrameAsync(y0, w, U(0), cw, V(0), w, h, q);
                 using (var d0 = new Vp8DecoderGpu(acc))
@@ -340,6 +345,9 @@ public abstract partial class CodecsTestBase
                         $"({keyErr:F2}; {keyIntra} macroblocks, loop filter {keyLevel}); inter frames on it {frames[1].Length} / {frames[2].Length} B; " +
                         $"ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
                     if (w * h < 1000) continue;   // tiny pictures: only that every decoder agrees
+                    // kind 2 covers the DC / V key frame modes (decoders, red-check); its stripes sit on the 4x4 grid, so the DC-only
+                    // encoder codes it almost losslessly (MAE 0.01) and any rate saving costs error against that: no quality bound
+                    if (kind == 2) continue;
                     bool notWorse = frames[0].Length <= dcUnit.Length * 1.02 && keyErr <= dcErr + 0.05;
                     bool better = frames[0].Length < dcUnit.Length * 0.97 || keyErr < dcErr - 0.05;
                     if (!notWorse || (striped && !better))

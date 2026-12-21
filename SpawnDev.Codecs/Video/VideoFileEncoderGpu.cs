@@ -18,6 +18,7 @@
 // frames, or several views each of whole frames (a clip larger than one buffer can hold: ML hands long clips back in
 // parts).
 //
+// VP8 (Vp8InterFrameEncoderGpu): key and inter frames from one encoder, a key frame every KeyFrameInterval frames and at a scene cut.
 // VP9 (Vp9EncoderGpu): a key frame every VideoFileEncodeOptions.KeyFrameInterval frames, the frames between predicted
 // from the frame before (motion search); the containers mark only the key frames as sync samples. AV1 does the same
 // (Av1InterFrameEncoderGpu: key frames with every intra mode, inter frames), with a key frame also where an inter frame would be
@@ -31,6 +32,7 @@ using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.Codecs.Images.Yuv;
 using SpawnDev.Codecs.Video.Av1;
+using SpawnDev.Codecs.Video.Vp8;
 using SpawnDev.Codecs.Video.Vp9;
 using SpawnDev.ILGPU;
 using SpawnDev.SpawnJS.JSObjects;
@@ -54,10 +56,9 @@ public sealed record VideoFileEncodeOptions
 {
     /// <summary>The file format.</summary>
     public VideoContainer Container { get; init; } = VideoContainer.Mp4;
-    /// <summary>The video codec: VP9 or AV1 (both: key frames + inter frames), any picture size.
-    /// VP8 is not offered here.</summary>
+    /// <summary>The video codec: VP8, VP9 or AV1 (each: key frames + inter frames), any picture size.</summary>
     public VideoCodec Codec { get; init; } = VideoCodec.Vp9;
-    /// <summary>Base quantizer index (1..255; lower is better quality, bigger file). Null: 30 for VP9, 32 for AV1.</summary>
+    /// <summary>Base quantizer index (VP9 / AV1 1..255, VP8 0..127; lower is better quality, bigger file). Null: 30 for VP8 and VP9, 32 for AV1.</summary>
     public int? QIndex { get; init; }
     /// <summary>Opus bitrate in bits per second. Null: 64000 mono, 96000 stereo.</summary>
     public int? AudioBitrate { get; init; }
@@ -99,6 +100,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private readonly Accelerator _acc;
     private readonly WebPRgbaToYuvGpu _toYuv;
     private Vp9EncoderGpu? _vp9;
+    private Vp8InterFrameEncoderGpu? _vp8;
     private Av1InterFrameEncoderGpu? _av1Inter;
     private Action<Index1D, ArrayView<float>, ArrayView<byte>, int>? _toRgba;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>? _copy;
@@ -321,14 +323,16 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private async Task<DeviceFileLayout> LayoutAsync(int frameCount, bool staged, FrameSource frame,
         int width, int height, int fpsNum, int fpsDen, LoadedAudio? audio, VideoFileEncodeOptions options, bool hostPackets)
     {
-        if (options.Codec is not (VideoCodec.Vp9 or VideoCodec.Av1)) throw new NotSupportedException($"{options.Codec}: VP9 or AV1.");
-        bool av1 = options.Codec == VideoCodec.Av1;
+        var codec = options.Codec;
+        if (codec is not (VideoCodec.Vp8 or VideoCodec.Vp9 or VideoCodec.Av1)) throw new NotSupportedException($"{codec}: VP8, VP9 or AV1.");
+        bool av1 = codec == VideoCodec.Av1;
         int q = options.QIndex ?? (av1 ? 32 : 30);
+        if (codec == VideoCodec.Vp8 && (q < 0 || q > 127)) throw new ArgumentOutOfRangeException(nameof(options), "VP8 quantizer indices are 0 .. 127.");
         int keyInterval = options.KeyFrameInterval ?? 128;
         if (keyInterval < 1) throw new ArgumentOutOfRangeException(nameof(options), "KeyFrameInterval must be at least 1.");
 
         // video packets (key frames keyInterval apart, inter frames between)
-        var packets = await EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, av1, q, keyInterval,
+        var packets = await EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, codec, q, keyInterval,
             options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets);
         // audio packets
         OpusPacketStream? opus = null;
@@ -337,19 +341,21 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 new OggOpusEncodeOptions { Bitrate = options.AudioBitrate });
 
         var layout = new DeviceFileLayout();
-        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, av1, opus);
-        else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, av1, opus, options.Container == VideoContainer.Mkv ? "matroska" : "webm");
+        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, opus);
+        else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, codec, opus, options.Container == VideoContainer.Mkv ? "matroska" : "webm");
         return layout;
     }
 
     private async Task<List<Packet>> EncodeVideoAsync(int frameCount, bool staged, FrameSource frame, int width, int height,
-        int fpsNum, int fpsDen, bool av1, int q, int keyInterval, int av1LevelLimit, int channels, bool hostPackets)
+        int fpsNum, int fpsDen, VideoCodec codec, int q, int keyInterval, int av1LevelLimit, int channels, bool hostPackets)
     {
         await EnsureKernelsAsync();
         await _toYuv.EnsureKernelsAsync();
         int pixels = width * height;
         long chroma = WebPRgbaToYuvGpu.ChromaPlaneSize(width, height);
-        int max = av1 ? Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height);
+        bool av1 = codec == VideoCodec.Av1, vp8 = codec == VideoCodec.Vp8;
+        int max = av1 ? Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height)
+            : vp8 ? Vp8InterFrameEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height);
         Av1TileLayout av1Tiles = default;
         if (av1)
         {
@@ -362,10 +368,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
         else
         {
             // one file = one sequence: it starts with a key frame
-            _vp9 ??= new Vp9EncoderGpu(_acc);
-            _vp9.Reset();
-            _vp9.KeyFrameInterval = keyInterval;
-            Vp9Setup?.Invoke(_vp9);
+            if (vp8) _vp8 ??= new Vp8InterFrameEncoderGpu(_acc);
+            else _vp9 ??= new Vp9EncoderGpu(_acc);
+            if (!vp8)
+            {
+                _vp9!.Reset();
+                _vp9.KeyFrameInterval = keyInterval;
+                Vp9Setup?.Invoke(_vp9);
+            }
         }
         // separate buffers: WebGPU rejects two read_write bindings of one buffer that share a 4-byte word
         // one frame of floats to upload into: only for sources that are not on the accelerator
@@ -405,9 +415,26 @@ public sealed class VideoFileEncoderGpu : IDisposable
             }
             else
             {
-                var encoded = await _vp9!.EncodeFrameAsync(y.View, u.View, v.View, width, height, output.View, q);
-                n = encoded.Length;
-                key = encoded.IsKeyFrame;
+                if (vp8)
+                {
+                    // VP8 (Vp8InterFrameEncoderGpu): key frames every keyInterval frames and at a scene cut (an inter frame larger
+                    // than the last key frame), every intra mode, the loop filter; its frames reference the one before
+                    key = k == 0 || sinceKey >= keyInterval;
+                    n = key ? 0 : await _vp8!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
+                    if (!key && n > keyBytes) key = true;
+                    if (key)
+                    {
+                        n = keyBytes = await _vp8!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
+                        sinceKey = 0;
+                    }
+                    sinceKey++;
+                }
+                else
+                {
+                    var encoded = await _vp9!.EncodeFrameAsync(y.View, u.View, v.View, width, height, output.View, q);
+                    n = encoded.Length;
+                    key = encoded.IsKeyFrame;
+                }
             }
             if (hostPackets)
             {
@@ -552,13 +579,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// <summary>The first packet's whole sample, for the av1C record: AV1 packets carry the sequence header in their host prefix.</summary>
     private static byte[] Av1C(List<Packet> packets) => Av1Isobmff.BuildAv1C(packets[0].Prefix);
 
-    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, bool av1, OpusPacketStream? opus)
+    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, OpusPacketStream? opus)
     {
         using var w = new Mp4Writer(s, leaveOpen: true);
         int ts = Mp4Writer.VideoTimescale(fpsNum, fpsDen);
-        int video = av1
+        int video = codec == VideoCodec.Av1
             ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1C(packets), Width = width, Height = height, Timescale = ts })
-            : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts });
+            : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts, SampleEntry = codec == VideoCodec.Vp8 ? "vp08" : "vp09" });
         int audio = opus != null ? w.AddAudioTrack(new Mp4OpusTrack { OpusHead = opus.OpusHead }) : 0;
         for (int k = 0; k < packets.Count; k++)
         {
@@ -571,14 +598,15 @@ public sealed class VideoFileEncoderGpu : IDisposable
         w.Finish();
     }
 
-    private static void WriteWebM(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, bool av1, OpusPacketStream? opus,
+    private static void WriteWebM(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, OpusPacketStream? opus,
         string docType)
     {
         using var w = new WebMWriter(s, new WebMWriterOptions { DocType = docType }, leaveOpen: true);
         long frameNs = 1_000_000_000L * fpsDen / fpsNum;
         int video = w.AddVideoTrack(new WebMVideoTrack
         {
-            CodecId = av1 ? "V_AV1" : "V_VP9", CodecPrivate = av1 ? Av1C(packets) : null,
+            CodecId = codec == VideoCodec.Av1 ? "V_AV1" : codec == VideoCodec.Vp8 ? "V_VP8" : "V_VP9",
+            CodecPrivate = codec == VideoCodec.Av1 ? Av1C(packets) : null,
             Width = width, Height = height, DefaultDurationNs = frameNs,
         });
         int audio = opus != null ? w.AddAudioTrack(new WebMAudioTrack
@@ -604,6 +632,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     public void Dispose()
     {
         _vp9?.Dispose();
+        _vp8?.Dispose();
         _av1Inter?.Dispose();
         _toYuv.Dispose();
         _payloads?.Dispose();
