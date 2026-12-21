@@ -152,6 +152,14 @@ prediction's SAD.
       encoder still signals 0), libvpx's ref / mode deltas, sharpness. Original note:
       level by squared error among candidates (as AV1 M5), sharpness 0, libvpx's default ref / mode deltas;
       the decoder's filter on the reconstruction (inter frames reference the FILTERED frame).
+- [ ] V4a coefficient probability updates (design 2026-12-21, VP8 files are 64 % of key-only vs AV1's 36 %): make
+      Vp8CoefBlockEncoderGpu.Encode generic over a sink struct (Bool(bit, probs, index)): the encoding sink writes, a counting sink
+      tallies counts[index * 2 + bit], so one token walk serves both and they cannot drift. A stats kernel (one thread) walks every
+      coded macroblock's tokens with the decoder's contexts, picks per node newp = 256 * c0 / (c0 + c1) where the bits saved exceed
+      the update's cost (vp8_cost of the update flag at UpdateCoef + 8 bits), writes the frame's probabilities and flags into a
+      TAIL of the tables buffer (FrameKernel is at 10 storage buffers and 15 kernel arguments: no new binding). FrameKernel writes
+      the updates in the header and codes tokens with the frame's probabilities. refresh_entropy_probs = 1: the frame's
+      probabilities persist to the next frame (the encoder keeps them in the tail); a key frame starts from the defaults.
 - [ ] V4 SPLITMV (16x8 / 8x16 / 8x8 / 4x4), golden / alt-ref, coefficient probability updates (savings vs cost), segmentation,
       several token partitions.
 - [x] V5 `VideoFileEncoderGpu` Codec = Vp8. DONE 2026-12-21 (ee14da19): WebM / Matroska (V_VP8) and MP4 (vp08), key frame interval
