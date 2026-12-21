@@ -131,6 +131,12 @@ prediction's SAD.
       prob_intra / prob_last / prob_gf, no probability updates), per macroblock is_inter, ref frame, mode, the MV tree with the
       default MV probabilities; tokens as on key frames. Checked: Vp8DecoderGpu + ffmpeg (libvpx) == the encoder's
       reconstruction on every backend; a panning clip much smaller than key frames only.
+      V1 first cut (read 2026-12-21): Vp8FullModeKernel.ModeKernel lines ~255-370 compute near_mvs / cnt from the above, left and
+      above-left records BEFORE reading a bit (pure: recs + mvs + sign bias). Move that into a helper (struct: zero ctx cn0,
+      after the merge / swap nearest ctx cn1 and near ctx cn2, the clamped nearest / near vectors, best = clamp(cn1 >= cn0 ?
+      nearest : 0), split ctx) that the decoder and the encoder's mode kernel both call, so the two cannot disagree. The encoder
+      writes bool(ModeContexts[cn0*4+0]) ZERO, [cn1*4+1] NEAREST, [cn2*4+2] NEAR, [split*4+3] 0 = NEWMV, then the MV as a
+      difference to best (ReadMvComponent's inverse).
 - [ ] V2 intra modes: 16x16 V / H / TM and B_PRED (the ten 4x4 modes, kf_bmode contexts on key frames, fixed vp8_bmode_prob in
       inter frames), chroma V / H / TM; key frames and intra macroblocks of inter frames; by RD.
 - [ ] V3 loop filter: level by squared error among candidates (as AV1 M5), sharpness 0, libvpx's default ref / mode deltas;
