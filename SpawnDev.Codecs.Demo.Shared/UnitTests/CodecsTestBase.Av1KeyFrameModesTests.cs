@@ -63,7 +63,7 @@ public abstract partial class CodecsTestBase
                         if (!decoded[i].AsSpan().SequenceEqual(recons[i])) failures.Add($"{name}, frame {i}: ffmpeg differs from the encoder's reconstruction");
                 }
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame DC only {dcUnit.Length} B (luma MAE {dcError:F3}), every mode {units[0].Length} B ({keyError:F3}); " +
-                    $"inter frames on it {units[1].Length} / {units[2].Length} B; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                    $"inter frames on it {units[1].Length} / {units[2].Length} B; ffmpeg {FfmpegVerdict(failures, name)}");
                 if (w * h < 1000) continue;   // tiny pictures: only that every decoder agrees
                 bool notWorse = units[0].Length <= dcUnit.Length * 1.02 && keyError <= dcError + 0.02;
                 bool better = units[0].Length < dcUnit.Length * 0.97 || keyError < dcError - 0.05;

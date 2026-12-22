@@ -80,7 +80,7 @@ public abstract partial class CodecsTestBase
                     }
                 }
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {w}x{h} q{q}, {tiles.TileCount} tiles, an object appears: {appears[0]} B with inter blocks only, {appears[1]} B with intra blocks; " +
-                    $"{frames} frames {total[0]} / {total[1]} B, luma MAE {errors[0]:F2} / {errors[1]:F2}; intra positions per frame {string.Join(", ", intra.Skip(1))}; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                    $"{frames} frames {total[0]} / {total[1]} B, luma MAE {errors[0]:F2} / {errors[1]:F2}; intra positions per frame {string.Join(", ", intra.Skip(1))}; ffmpeg {FfmpegVerdict(failures, $"{w}x{h}")}");
                 if (intra[1] < 20) failures.Add($"{w}x{h}: {intra[1]} intra positions where the object appears, it covers about 40");
                 if (intra[2] > intra[1] / 2) failures.Add($"{w}x{h}: {intra[2]} intra positions once the object is in the last frame, {intra[1]} when it appeared");
                 if (appears[1] >= appears[0]) failures.Add($"{w}x{h}: the frame takes {appears[1]} bytes with intra blocks, {appears[0]} without");

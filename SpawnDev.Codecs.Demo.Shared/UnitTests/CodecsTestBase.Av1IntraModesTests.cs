@@ -84,7 +84,7 @@ public abstract partial class CodecsTestBase
                     }
                 }
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, a striped object appears ({intra[1]} intra positions): DC only {appears[0]} B (luma MAE {appearsError[0]:F3}), " +
-                    $"every mode {appears[1]} B ({appearsError[1]:F3}); ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                    $"every mode {appears[1]} B ({appearsError[1]:F3}); ffmpeg {FfmpegVerdict(failures, name)}");
                 if (intra[1] < 20) failures.Add($"{name}: {intra[1]} intra positions where the object appears, it covers about 64");
                 bool notWorse = appears[1] <= appears[0] * 1.02 && appearsError[1] <= appearsError[0] + 0.02;
                 bool better = appears[1] < appears[0] * 0.97 || appearsError[1] < appearsError[0] - 0.05;

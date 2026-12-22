@@ -84,7 +84,7 @@ public abstract partial class CodecsTestBase
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame {keyBytes[0]} / {keyBytes[1]} B, luma MAE {keyErrors[0]:F3} / {keyErrors[1]:F3}; " +
                     $"{frames} inter frames: no CDEF {bytes[0]} B (MAE {errors[0]:F3}), picked {bytes[1]} B ({errors[1]:F3}; Y pri/sec, UV pri/sec: {picked}), " +
                     $"strong {bytes[2]} B ({errors[2]:F3})" + (moves ? "" : $"; first / last frame {firstError:F3} / {lastError:F3}") +
-                    $"; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                    $"; ffmpeg {FfmpegVerdict(failures, name)}");
                 // only the headers differ on the key frame: enable_cdef and 18 bits of parameters
                 if (Math.Abs(keyBytes[1] - keyBytes[0]) > 3) failures.Add($"{name}: the key frame takes {keyBytes[1]} bytes with CDEF, {keyBytes[0]} without; only its headers differ");
                 if (keyErrors[1] > keyErrors[0] + 0.005) failures.Add($"{name}: the key frame's luma error is {keyErrors[1]:F3} with CDEF, {keyErrors[0]:F3} without");

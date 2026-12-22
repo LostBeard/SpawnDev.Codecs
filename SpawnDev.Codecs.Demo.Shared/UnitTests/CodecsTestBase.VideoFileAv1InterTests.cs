@@ -62,7 +62,7 @@ public abstract partial class CodecsTestBase
                 File.WriteAllBytes(Path.Combine(dump, "av1_inter.mp4"), inter.File);
             Console.WriteLine($"[report] {acc.AcceleratorType}: {frames} frames {w}x{h} q60: key frames only {keyOnly.File.Length} B (luma MAE {keyOnly.Error:F2}), " +
                 $"inter frames {inter.File.Length} B ({inter.Error:F2}), key frames at {string.Join(",", inter.Keys)}; WebM with interval 4 {webm.File.Length} B, " +
-                $"key frames at {string.Join(",", webm.Keys)}; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                $"key frames at {string.Join(",", webm.Keys)}; ffmpeg {FfmpegVerdict(failures, "")}");
             if (!keyOnly.Keys.SequenceEqual(Enumerable.Range(0, frames))) failures.Add($"key frames only: key frames at {string.Join(",", keyOnly.Keys)}");
             if (!inter.Keys.SequenceEqual(new[] { 0, cut })) failures.Add($"default: key frames at {string.Join(",", inter.Keys)}, expected 0,{cut}");
             if (!webm.Keys.SequenceEqual(new[] { 0, 4, cut, 10 })) failures.Add($"interval 4: key frames at {string.Join(",", webm.Keys)}, expected 0,4,{cut},10");

@@ -100,7 +100,7 @@ public abstract partial class CodecsTestBase
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: with the filter {total} B in all (MAE {errors[1]:F2}); the same quality without it: {equalBytes} B, just above q{equalQ}");
                 if (total > equalBytes) failures.Add($"{name}: {total} bytes with the filter, a finer quantizer reaches its quality in {equalBytes}");
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, {frames} frames: no filter {bytes[0]} B (luma MAE {errors[0]:F2}), picked levels {bytes[1]} B ({errors[1]:F2}; luma/chroma {picked})" +
-                    (moves ? $", level 40 {bytes[2]} B ({errors[2]:F2})" : $", error of the first / last frame {firstError:F2} / {lastError:F2}") + $"; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                    (moves ? $", level 40 {bytes[2]} B ({errors[2]:F2})" : $", error of the first / last frame {firstError:F2} / {lastError:F2}") + $"; ffmpeg {FfmpegVerdict(failures, name)}");
                 if (errors[1] > errors[0] + 0.02) failures.Add($"{name}: luma error {errors[1]:F2} with the filter, {errors[0]:F2} without");
                 if (moves && q >= 140 && errors[1] >= errors[0]) failures.Add($"{name}: the filter does not help ({errors[1]:F3} / {errors[0]:F3})");
                 if (!moves && lastError > firstError + 0.05) failures.Add($"{name}: the still picture drifts away from its source, {firstError:F2} -> {lastError:F2}");
@@ -173,7 +173,7 @@ public abstract partial class CodecsTestBase
                     }
                 }
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame {keyBytes[0]} / {keyBytes[1]} B, luma MAE {keyError[0]:F2} without, {keyError[1]:F2} with the filter (levels {levels.Luma}/{levels.Chroma}); " +
-                    $"with {frames} inter frames {total[0]} / {total[1]} B, MAE {error[0]:F2} / {error[1]:F2}; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                    $"with {frames} inter frames {total[0]} / {total[1]} B, MAE {error[0]:F2} / {error[1]:F2}; ffmpeg {FfmpegVerdict(failures, name)}");
                 if (Math.Abs(keyBytes[1] - keyBytes[0]) > 2) failures.Add($"{name}: the key frame takes {keyBytes[1]} bytes with the filter, {keyBytes[0]} without; only its header differs");
                 if (keyError[1] > keyError[0] || (q >= 140 && keyError[1] >= keyError[0])) failures.Add($"{name}: the key frame's luma error is {keyError[1]:F3} with the filter, {keyError[0]:F3} without");
                 if (total[1] > total[0] * 1.01 && error[1] > error[0] - 0.01) failures.Add($"{name}: {total[1]} bytes at MAE {error[1]:F2} on the filtered key frame, {total[0]} at {error[0]:F2} on the unfiltered one");

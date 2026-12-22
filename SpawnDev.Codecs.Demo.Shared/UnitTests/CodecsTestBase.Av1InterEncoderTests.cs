@@ -305,7 +305,7 @@ public abstract partial class CodecsTestBase
                         if (!decoded[i].AsSpan().SequenceEqual(recons[i])) failures.Add($"sub-pixel {mode == 1}, frame {i}: ffmpeg differs from the encoder's reconstruction");
                 }
             }
-            Console.WriteLine($"[report] {acc.AcceleratorType}: {frames} frames of {w}x{h} q{q}: whole pixels {sizes[0]} B (luma MAE {errors[0]:F2}), quarter pixels {sizes[1]} B ({errors[1]:F2}), ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {frames} frames of {w}x{h} q{q}: whole pixels {sizes[0]} B (luma MAE {errors[0]:F2}), quarter pixels {sizes[1]} B ({errors[1]:F2}), ffmpeg {FfmpegVerdict(failures, "")}");
             if (sizes[1] * 10 > sizes[0] * 8) failures.Add($"quarter-pixel motion codes {sizes[1]} bytes, whole-pixel {sizes[0]}");
             if (errors[1] > errors[0] + 0.1) failures.Add($"quarter-pixel motion has a luma error of {errors[1]:F2}, whole-pixel {errors[0]:F2}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
