@@ -34,7 +34,7 @@ namespace PlaywrightMultiTest
         /// isFallbackAdapter=true). Fail loudly with --disable-software-rasterizer rather than
         /// silently measuring CPU-rasterizer time. Matches SpawnDev.ILGPU / SpawnDev.ILGPU.ML.
         /// </summary>
-        private static string[] BuildChromiumArgs()
+        private static string[] BuildChromiumArgs(string certSpkiSha256Base64)
         {
             var args = new System.Collections.Generic.List<string>
             {
@@ -49,7 +49,11 @@ namespace PlaywrightMultiTest
                 // Fake camera + microphone, no permission prompt. Playwright .NET ignores a PLAYWRIGHT_ARGS env var,
                 // so these must be launch args (matches SpawnDev.ILGPU.ML).
                 "--use-fake-ui-for-media-stream",
-                "--use-fake-device-for-media-stream"
+                "--use-fake-device-for-media-stream",
+                // Trust exactly the test server's certificate, by its public key, so the browser lanes do not depend on the machine
+                // trusting it (GATEGAMER does not: ERR_CERT_AUTHORITY_INVALID, no browser test ran, 2026-12-22; as SpawnDev.RTC's
+                // runner). Chrome honours this only with a user data dir, which the persistent profile is.
+                $"--ignore-certificate-errors-spki-list={certSpkiSha256Base64}"
             };
             // PMT_WEBGPU_ADAPTER=swiftshader runs WebGPU on Chrome's CPU adapter on purpose: a kernel that never ends then
             // spins CPU cores in the test browser's GPU process instead of hanging the real GPU (no watchdog reset, the desktop
@@ -329,7 +333,7 @@ namespace PlaywrightMultiTest
                                     string s => s,
                                     null => "chrome",
                                 },
-                                Args = BuildChromiumArgs()
+                                Args = BuildChromiumArgs(testableProject.Server.CertSpkiSha256Base64)
                             }).ConfigureAwait(false);
                         testableProject.Browser = testableProject.BrowserContext.Browser;
                         }
