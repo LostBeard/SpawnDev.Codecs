@@ -36,15 +36,26 @@ using SpawnDev.ILGPU;
 
 namespace SpawnDev.Codecs.Video.Vp8;
 
-/// <summary>Per-frame slot strides for the batch entropy kernel.</summary>
+/// <summary>
+/// Where the coefficient levels of a batch of frames lie in one buffer of shorts: every frame's Y blocks, then every frame's Y2 blocks,
+/// then U, then V, each region starting on a 256-byte boundary (WebGPU binds the regions apart in the sequential encoder's kernel).
+/// </summary>
+public static class Vp8LevelLayout
+{
+    private static long Align(long shorts) => (shorts + 127) & ~127L;
+    /// <summary>First short of the Y2 blocks (16 a macroblock); the Y blocks (256 a macroblock) start at 0.</summary>
+    public static long Y2At(int mbCount, int frameCount) => Align(256L * mbCount * frameCount);
+    /// <summary>First short of the U blocks (64 a macroblock).</summary>
+    public static long UAt(int mbCount, int frameCount) => Y2At(mbCount, frameCount) + Align(16L * mbCount * frameCount);
+    /// <summary>First short of the V blocks (64 a macroblock).</summary>
+    public static long VAt(int mbCount, int frameCount) => UAt(mbCount, frameCount) + Align(64L * mbCount * frameCount);
+    /// <summary>Shorts of the whole buffer.</summary>
+    public static long Length(int mbCount, int frameCount) => VAt(mbCount, frameCount) + Align(64L * mbCount * frameCount);
+}
+
+/// <summary>Per-frame slot strides for the batch entropy kernel. The levels' place follows from the frame and batch size (<see cref="Vp8LevelLayout"/>).</summary>
 public struct Vp8FrameEntropyBatchStrides
 {
-    /// <summary>Y4 coefs per frame (mbCount * 256).</summary>
-    public int Y4Stride;
-    /// <summary>Y2 coefs per frame (mbCount * 16).</summary>
-    public int Y2Stride;
-    /// <summary>UV coefs per frame (mbCount * 64).</summary>
-    public int UvStride;
     /// <summary>partition0Out bytes per frame.</summary>
     public int P0Stride;
     /// <summary>tokenP0Out bytes per frame.</summary>
@@ -100,11 +111,11 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
     // call sites + 52K locals per kernel module pre-collapse).
     private readonly Action<
         Index1D,
-        ArrayView<short>, ArrayView<short>, ArrayView<short>, ArrayView<short>,
+        ArrayView<short>,
         ArrayView<byte>, ArrayView<byte>,
         ArrayView<byte>, ArrayView<byte>, ArrayView<long>,
         ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-        Vp8FrameEntropyBatchStrides, int> _batchKernel;
+        Vp8FrameEntropyBatchStrides, long, long, long, int> _batchKernel;
 
     /// <summary>Compile.</summary>
     public Vp8FrameEntropyKernel(Accelerator accelerator)
@@ -115,11 +126,11 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
         _state = new StageBuffer<int>(accelerator);
         _batchKernel = accelerator.LoadAutoGroupedStreamKernel<
             Index1D,
-            ArrayView<short>, ArrayView<short>, ArrayView<short>, ArrayView<short>,
+            ArrayView<short>,
             ArrayView<byte>, ArrayView<byte>,
             ArrayView<byte>, ArrayView<byte>, ArrayView<long>,
             ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            Vp8FrameEntropyBatchStrides, int>(Vp8EntropyStepKernel);
+            Vp8FrameEntropyBatchStrides, long, long, long, int>(Vp8EntropyStepKernel);
     }
 
     /// <summary>
@@ -141,10 +152,7 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
     /// Encode one frame's per-MB entropy (bounded launches of <see cref="MbsPerLaunch"/> macroblocks, paced with
     /// <see cref="LaunchPacer"/>). The work is queued, not awaited to completion.
     /// </summary>
-    /// <param name="y4Coefs">mbCount * 16 * 16 shorts.</param>
-    /// <param name="y2Coefs">mbCount * 16 shorts.</param>
-    /// <param name="uCoefs">mbCount * 4 * 16 shorts.</param>
-    /// <param name="vCoefs">mbCount * 4 * 16 shorts.</param>
+    /// <param name="levels">The frame's quantized coefficients as <see cref="Vp8LevelLayout"/> places one frame's.</param>
     /// <param name="coefProbsByType">4 block types * 264 bytes (Y_no_DC=0, Y2=1, UV=2, Y_with_DC=3).</param>
     /// <param name="constsExtended">62-byte buffer per <see cref="BuildExtendedConstsBuffer"/>.</param>
     /// <param name="partition0Out">Per-MB modes output bool stream (worst-case sized).</param>
@@ -155,10 +163,7 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
     /// <param name="mbCols">Macroblock columns.</param>
     /// <param name="mbRows">Macroblock rows.</param>
     public async Task RunAsync(
-        ArrayView<short> y4Coefs,
-        ArrayView<short> y2Coefs,
-        ArrayView<short> uCoefs,
-        ArrayView<short> vCoefs,
+        ArrayView<short> levels,
         ArrayView<byte> coefProbsByType,
         ArrayView<byte> constsExtended,
         ArrayView<byte> partition0Out,
@@ -179,9 +184,6 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
         // strides; SubView(0, fullLength) is a pointer-arithmetic no-op.
         var strides = new Vp8FrameEntropyBatchStrides
         {
-            Y4Stride = checked((int)y4Coefs.Length),
-            Y2Stride = checked((int)y2Coefs.Length),
-            UvStride = checked((int)uCoefs.Length),
             P0Stride = checked((int)partition0Out.Length),
             TpStride = checked((int)tokenP0Out.Length),
             AboveStride = checked((int)aboveCtx.Length),
@@ -189,7 +191,7 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
             MbRows = mbRows,
         };
         await RunStepsAsync(1,
-            y4Coefs, y2Coefs, uCoefs, vCoefs,
+            levels,
             coefProbsByType, constsExtended,
             partition0Out, tokenP0Out, outLens,
             aboveCtx, initialP0State, strides);
@@ -198,13 +200,12 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
     /// <summary>
     /// Batch entropy: encode <paramref name="frameCount"/> frames in parallel
     /// (extent = frameCount, one thread per frame, each launch codes <see cref="MbsPerLaunch"/>
-    /// macroblocks of every frame). Each per-frame buffer is laid out as N concatenated slots, sliced via
-    /// SubView in the kernel using the per-frame strides supplied in <paramref name="strides"/>.
+    /// macroblocks of every frame). <paramref name="levels"/> is laid out by <see cref="Vp8LevelLayout"/>; each
+    /// other per-frame buffer is laid out as N concatenated slots, sliced via SubView in the kernel using the per-frame strides supplied in <paramref name="strides"/>.
     /// outLens is layered as 2 longs per frame: [F*2+0]=p0Len, [F*2+1]=tpLen.
     /// </summary>
     public async Task RunBatchAsync(
-        ArrayView<short> y4Coefs, ArrayView<short> y2Coefs,
-        ArrayView<short> uCoefs, ArrayView<short> vCoefs,
+        ArrayView<short> levels,
         ArrayView<byte> coefProbsByType, ArrayView<byte> constsExtended,
         ArrayView<byte> partition0Out, ArrayView<byte> tokenP0Out,
         ArrayView<long> outLens,
@@ -213,7 +214,7 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
     {
         if (frameCount <= 0) throw new ArgumentOutOfRangeException(nameof(frameCount));
         await RunStepsAsync(frameCount,
-            y4Coefs, y2Coefs, uCoefs, vCoefs,
+            levels,
             coefProbsByType, constsExtended,
             partition0Out, tokenP0Out, outLens,
             aboveCtx, initialP0State, strides);
@@ -221,27 +222,28 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
 
     private async Task RunStepsAsync(
         int frameCount,
-        ArrayView<short> y4Coefs, ArrayView<short> y2Coefs,
-        ArrayView<short> uCoefs, ArrayView<short> vCoefs,
+        ArrayView<short> levels,
         ArrayView<byte> coefProbsByType, ArrayView<byte> constsExtended,
         ArrayView<byte> partition0Out, ArrayView<byte> tokenP0Out,
         ArrayView<long> outLens,
         ArrayView<byte> aboveCtx, ArrayView<int> initialP0State,
         Vp8FrameEntropyBatchStrides strides)
     {
+        int mbCount = strides.MbCols * strides.MbRows;
+        if (levels.Length < Vp8LevelLayout.Length(mbCount, frameCount)) throw new ArgumentException("levels is shorter than Vp8LevelLayout.Length.", nameof(levels));
+        long y2At = Vp8LevelLayout.Y2At(mbCount, frameCount), uAt = Vp8LevelLayout.UAt(mbCount, frameCount), vAt = Vp8LevelLayout.VAt(mbCount, frameCount);
         long stateLen = (long)frameCount * StateInts;
         var state = (await _state.EnsureDrainedAsync(stateLen)).SubView(0, stateLen);
         state.MemSetToZero();
-        int mbCount = strides.MbCols * strides.MbRows;
         int steps = (mbCount + MbsPerLaunch - 1) / MbsPerLaunch;
         var pacer = new LaunchPacer(_accelerator);
         for (int s = 0; s < steps; s++)
         {
             _batchKernel(frameCount,
-                y4Coefs, y2Coefs, uCoefs, vCoefs,
+                levels,
                 coefProbsByType, constsExtended,
                 partition0Out, tokenP0Out, outLens,
-                aboveCtx, initialP0State, state, strides, MbsPerLaunch);
+                aboveCtx, initialP0State, state, strides, y2At, uAt, vAt, MbsPerLaunch);
             await pacer.LaunchedAsync();
         }
     }
@@ -253,10 +255,7 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
     /// </summary>
     private static void Vp8EntropyStepKernel(
         Index1D idx,
-        ArrayView<short> y4Coefs,
-        ArrayView<short> y2Coefs,
-        ArrayView<short> uCoefs,
-        ArrayView<short> vCoefs,
+        ArrayView<short> levels,
         ArrayView<byte> coefProbsByType,
         ArrayView<byte> constsExtended,
         ArrayView<byte> partition0Out,
@@ -266,13 +265,11 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
         ArrayView<int> initialP0State,
         ArrayView<int> stepState,
         Vp8FrameEntropyBatchStrides s,
+        long y2At, long uAt, long vAt,
         int mbsPerLaunch)
     {
         int f = idx.X;
-        var fy4 = y4Coefs.SubView((long)f * s.Y4Stride, s.Y4Stride);
-        var fy2 = y2Coefs.SubView((long)f * s.Y2Stride, s.Y2Stride);
-        var fu = uCoefs.SubView((long)f * s.UvStride, s.UvStride);
-        var fv = vCoefs.SubView((long)f * s.UvStride, s.UvStride);
+        long mbsBefore = (long)f * (s.MbCols * s.MbRows);   // the macroblocks of the batch's frames before this one
         var fp0 = partition0Out.SubView((long)f * s.P0Stride, s.P0Stride);
         var ftp = tokenP0Out.SubView((long)f * s.TpStride, s.TpStride);
         var fOutLens = outLens.SubView((long)f * 2, 2);
@@ -280,7 +277,7 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
         var fInitState = initialP0State.SubView((long)f * 5, 5);
         var fStep = stepState.SubView((long)f * StateInts, StateInts);
         EncodeFrameStep(
-            fy4, fy2, fu, fv,
+            levels, mbsBefore * 256, y2At + mbsBefore * 16, uAt + mbsBefore * 64, vAt + mbsBefore * 64,
             coefProbsByType, constsExtended,
             fp0, ftp, fOutLens,
             fAbove, fInitState, fStep,
@@ -288,14 +285,11 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
     }
 
     /// <summary>
-    /// Static body of one step. Takes already-frame-scoped views (callers SubView for batch).
+    /// Static body of one step. Takes already-frame-scoped views (callers SubView for batch) and where the frame's blocks start in <paramref name="levels"/>.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void EncodeFrameStep(
-        ArrayView<short> y4Coefs,
-        ArrayView<short> y2Coefs,
-        ArrayView<short> uCoefs,
-        ArrayView<short> vCoefs,
+        ArrayView<short> levels, long y4At, long y2At, long uAt, long vAt,
         ArrayView<byte> coefProbsByType,
         ArrayView<byte> constsExtended,
         ArrayView<byte> partition0Out,
@@ -340,10 +334,10 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
         byte kfYProb2 = constsExtended[58];
         byte kfUvProb0 = constsExtended[59];
 
-        // One block's 16 coefficients, copied from its plane so that the block coder below has ONE call site (inlined
-        // once). Calling it per block type (Y2, 16 x Y, 4 x U, 4 x V) inlined it 25 times: a 181k-line WGSL function
-        // whose module step ran Chrome's GPU process past 6 GB.
-        var block = LocalMemory.Allocate<short>(16);
+        // The planes' levels are in ONE buffer so that the block coder below has one call site (inlined once) and reads them in
+        // place. Calling it per block type (Y2, 16 x Y, 4 x U, 4 x V) inlined it 25 times: a 181k-line WGSL function whose module
+        // step ran Chrome's GPU process past 6 GB. Copying each block from its plane's buffer into a private short[16] gave wrong
+        // tokens on an RX 590's OpenCL (CPU, CUDA, WebGPU and Wasm were right).
 
         int mbCount = mbCols * mbRows;
         int mbIdx = st[StNextMb];
@@ -375,42 +369,36 @@ public sealed class Vp8FrameEntropyKernel : IDisposable
             //    Context cells: above 0..3 = Y columns, 4..5 = U columns, 6..7 = V columns, 8 = Y2; left the same by rows.
             for (int b = 0; b < 25; b++)
             {
-                int kind, aboveIdx, leftIdx, firstCoef, probType;
+                int aboveIdx, leftIdx, firstCoef, probType;
                 long src;
                 if (b == 0)
                 {
-                    kind = 0; aboveIdx = 8; leftIdx = 8; firstCoef = 0; probType = 1;
-                    src = (long)mbIdx * 16;
+                    aboveIdx = 8; leftIdx = 8; firstCoef = 0; probType = 1;
+                    src = y2At + (long)mbIdx * 16;
                 }
                 else if (b < 17)
                 {
                     int k = b - 1;
-                    kind = 1; aboveIdx = k & 3; leftIdx = k >> 2; firstCoef = 1; probType = 0;
-                    src = (long)mbIdx * 256 + (long)k * 16;
+                    aboveIdx = k & 3; leftIdx = k >> 2; firstCoef = 1; probType = 0;
+                    src = y4At + (long)mbIdx * 256 + k * 16;
                 }
                 else if (b < 21)
                 {
                     int k = b - 17;
-                    kind = 2; aboveIdx = 4 + (k & 1); leftIdx = 4 + (k >> 1); firstCoef = 0; probType = 2;
-                    src = (long)mbIdx * 64 + (long)k * 16;
+                    aboveIdx = 4 + (k & 1); leftIdx = 4 + (k >> 1); firstCoef = 0; probType = 2;
+                    src = uAt + (long)mbIdx * 64 + k * 16;
                 }
                 else
                 {
                     int k = b - 21;
-                    kind = 3; aboveIdx = 6 + (k & 1); leftIdx = 6 + (k >> 1); firstCoef = 0; probType = 2;
-                    src = (long)mbIdx * 64 + (long)k * 16;
+                    aboveIdx = 6 + (k & 1); leftIdx = 6 + (k >> 1); firstCoef = 0; probType = 2;
+                    src = vAt + (long)mbIdx * 64 + k * 16;
                 }
-
-                // One small loop per source plane (a loop is never if-converted, so no plane is read out of range).
-                if (kind == 0) { for (int i = 0; i < 16; i++) block[i] = y2Coefs[src + i]; }
-                else if (kind == 1) { for (int i = 0; i < 16; i++) block[i] = y4Coefs[src + i]; }
-                else if (kind == 2) { for (int i = 0; i < 16; i++) block[i] = uCoefs[src + i]; }
-                else { for (int i = 0; i < 16; i++) block[i] = vCoefs[src + i]; }
 
                 int ctx = aboveCtx[aboveBase + aboveIdx] + st[StLeft + leftIdx];
                 int eob = Vp8CoefBlockEncoderGpu.Encode(
                     ref tpState, tokenP0Out, coefProbsByType.SubView((long)probType * probsPerType, probsPerType),
-                    constsExtended, ctx, firstCoef, block);
+                    constsExtended, ctx, firstCoef, levels.SubView(src, 16));
                 int hasCoef = eob > 0 ? 1 : 0;
                 aboveCtx[aboveBase + aboveIdx] = (byte)hasCoef;
                 st[StLeft + leftIdx] = hasCoef;

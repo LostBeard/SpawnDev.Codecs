@@ -2,6 +2,13 @@
 
 ## 1.1.21 (unreleased)
 
+- **FIXED: VP8 key frames were wrong on an AMD Radeon RX 590 with OpenCL** (`Vp8KeyframeEncoderGpu`; measured on 1.1.20's code, which
+  is in every release since 1.0.0): the coefficient tokens were not those of the picture, so the frame decoded to garbage and was far
+  too large (834x470 at q 100: 852647 instead of 41027 bytes). CPU, CUDA, WebGPU and Wasm were right. The entropy kernel copied each
+  block into a private array before coding it; it now reads the coefficients in place, from one buffer that holds all four planes, and
+  binds 9 storage buffers instead of 12. Why the copy went wrong on that card is not known yet.
+  API: `Vp8FrameEntropyKernel.RunAsync` / `RunBatchAsync` take one `levels` view laid out by the new `Vp8LevelLayout` instead of four
+  coefficient views, and `Vp8FrameEntropyBatchStrides` lost `Y4Stride`, `Y2Stride` and `UvStride`.
 - **AV1 files: key frames use every intra mode** (they come from the inter frame encoder now: V, H, the directional modes, smooth,
   Paeth, the directional modes at every angle delta, each block's mode and luma transform type by rate-distortion; before: DC
   prediction only). On their own 16 - 16.5% fewer bytes at a lower luma error (352x288 q 100: 12809 instead of 15279 bytes, MAE 1.039

@@ -105,10 +105,7 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
     private MemoryBuffer1D<byte, Stride1D.Dense>? _dYRecon;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _dURecon;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _dVRecon;
-    private MemoryBuffer1D<short, Stride1D.Dense>? _dY4Coefs;
-    private MemoryBuffer1D<short, Stride1D.Dense>? _dY2Coefs;
-    private MemoryBuffer1D<short, Stride1D.Dense>? _dUCoefs;
-    private MemoryBuffer1D<short, Stride1D.Dense>? _dVCoefs;
+    private MemoryBuffer1D<short, Stride1D.Dense>? _dLevels;   // the quantized coefficients (Vp8LevelLayout)
     private MemoryBuffer1D<int, Stride1D.Dense>? _dDequant;
     private MemoryBuffer1D<int, Stride1D.Dense>? _dInitialP0State;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _dP0;
@@ -269,14 +266,15 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
         await _sequentialEncode.RunAsync(
             _dY!.View, _dU!.View, _dV!.View,
             _dYRecon!.View, _dURecon!.View, _dVRecon!.View,
-            _dY4Coefs!.View, _dY2Coefs!.View, _dUCoefs!.View, _dVCoefs!.View,
+            _dLevels!.View.SubView(0, 256L * mbCount), _dLevels.View.SubView(Vp8LevelLayout.Y2At(mbCount, 1), 16L * mbCount),
+            _dLevels.View.SubView(Vp8LevelLayout.UAt(mbCount, 1), 64L * mbCount), _dLevels.View.SubView(Vp8LevelLayout.VAt(mbCount, 1), 64L * mbCount),
             _dDequant!.View,
             mbCols, mbRows);
 
         // 3. Entropy: continues partition0 from setup state, writes
         // per-MB modes + coefs.
         await _entropy.RunAsync(
-            _dY4Coefs!.View, _dY2Coefs!.View, _dUCoefs!.View, _dVCoefs!.View,
+            _dLevels.View,
             _coefProbsByType.View, _constsExtended.View,
             _dP0!.View, _dTp!.View, _dPartLens!.View,
             _dAbove!.View, _dInitialP0State!.View,
@@ -373,10 +371,11 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
         using var dAllV = _accelerator.Allocate1D<byte>((long)frameCount * uvPlaneStride);
         using var dAllYR = _accelerator.Allocate1D<byte>((long)frameCount * yPlaneStride);
         using var dAllUVR = _accelerator.Allocate1D<byte>(2L * frameCount * uvPlaneStride);
-        using var dAllY4 = _accelerator.Allocate1D<short>((long)frameCount * y4Stride);
-        using var dAllY2 = _accelerator.Allocate1D<short>((long)frameCount * y2Stride);
-        using var dAllUC = _accelerator.Allocate1D<short>((long)frameCount * uvCoefStride);
-        using var dAllVC = _accelerator.Allocate1D<short>((long)frameCount * uvCoefStride);
+        using var dAllLevels = _accelerator.Allocate1D<short>(Vp8LevelLayout.Length(mbCount, frameCount));
+        var allY4 = dAllLevels.View.SubView(0, (long)frameCount * y4Stride);
+        var allY2 = dAllLevels.View.SubView(Vp8LevelLayout.Y2At(mbCount, frameCount), (long)frameCount * y2Stride);
+        var allUC = dAllLevels.View.SubView(Vp8LevelLayout.UAt(mbCount, frameCount), (long)frameCount * uvCoefStride);
+        var allVC = dAllLevels.View.SubView(Vp8LevelLayout.VAt(mbCount, frameCount), (long)frameCount * uvCoefStride);
         using var dAllDequant = _accelerator.Allocate1D<int>((long)frameCount * dequantStride);
         using var dAllP0 = _accelerator.Allocate1D<byte>((long)frameCount * _p0Stride);
         using var dAllTp = _accelerator.Allocate1D<byte>((long)frameCount * _tp0Stride);
@@ -419,7 +418,7 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
         bool singleDispatched = await _sequentialEncode.TryRunBatchSingleDispatchAsync(
             dAllY.View, dAllU.View, dAllV.View,
             dAllYR.View, dAllUVR.View,
-            dAllY4.View, dAllY2.View, dAllUC.View, dAllVC.View,
+            allY4, allY2, allUC, allVC,
             dAllDequant.View,
             mbCols, mbRows, frameCount,
             yPlaneStride, uvPlaneStride,
@@ -430,7 +429,7 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
             await _sequentialEncode.RunBatchAsync(
                 dAllY.View, dAllU.View, dAllV.View,
                 dAllYR.View, dAllUVR.View,
-                dAllY4.View, dAllY2.View, dAllUC.View, dAllVC.View,
+                allY4, allY2, allUC, allVC,
                 dAllDequant.View,
                 mbCols, mbRows, frameCount,
                 yPlaneStride, uvPlaneStride,
@@ -442,9 +441,6 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
         // walks concurrently on independent CUDA cores.
         var batchStrides = new Vp8FrameEntropyBatchStrides
         {
-            Y4Stride = y4Stride,
-            Y2Stride = y2Stride,
-            UvStride = uvCoefStride,
             P0Stride = _p0Stride,
             TpStride = _tp0Stride,
             AboveStride = aboveStride,
@@ -452,7 +448,7 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
             MbRows = mbRows,
         };
         await _entropy.RunBatchAsync(
-            dAllY4.View, dAllY2.View, dAllUC.View, dAllVC.View,
+            dAllLevels.View,
             _coefProbsByType.View, _constsExtended.View,
             dAllP0.View, dAllTp.View, dAllOutLens.View,
             dAllAbove.View, dAllInitState.View,
@@ -681,10 +677,7 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
         _dYRecon = _accelerator.Allocate1D<byte>(width * height);
         _dURecon = _accelerator.Allocate1D<byte>(uvWidth * uvHeight);
         _dVRecon = _accelerator.Allocate1D<byte>(uvWidth * uvHeight);
-        _dY4Coefs = _accelerator.Allocate1D<short>(mbCount * 256);
-        _dY2Coefs = _accelerator.Allocate1D<short>(mbCount * 16);
-        _dUCoefs = _accelerator.Allocate1D<short>(mbCount * 64);
-        _dVCoefs = _accelerator.Allocate1D<short>(mbCount * 64);
+        _dLevels = _accelerator.Allocate1D<short>(Vp8LevelLayout.Length(mbCount, 1));
         _dDequant = _accelerator.Allocate1D<int>(6);
         _dInitialP0State = _accelerator.Allocate1D<int>(5);
         _p0Stride = P0Capacity(mbCount);
@@ -704,10 +697,7 @@ public sealed class Vp8KeyframeEncoderGpu : IDisposable
         _dYRecon?.Dispose(); _dYRecon = null;
         _dURecon?.Dispose(); _dURecon = null;
         _dVRecon?.Dispose(); _dVRecon = null;
-        _dY4Coefs?.Dispose(); _dY4Coefs = null;
-        _dY2Coefs?.Dispose(); _dY2Coefs = null;
-        _dUCoefs?.Dispose(); _dUCoefs = null;
-        _dVCoefs?.Dispose(); _dVCoefs = null;
+        _dLevels?.Dispose(); _dLevels = null;
         _dDequant?.Dispose(); _dDequant = null;
         _dInitialP0State?.Dispose(); _dInitialP0State = null;
         _dP0?.Dispose(); _dP0 = null;
