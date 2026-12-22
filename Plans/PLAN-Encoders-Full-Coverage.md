@@ -113,7 +113,11 @@ reference_select = 0, every global motion type IDENTITY.
         the directional modes, luma and chroma, in the same search; angles past 180 degrees left out (below left is not
         reconstructed in wave order). Key frames vs DC-only, filters on: 352x288 q100 12809 B / MAE 1.039 (15279 / 1.070), q60
         striped 19276 / 0.784 (23003 / 0.805), 834x470 q100 53333 / 1.069 (63664 / 1.109). CUDA + WebGPU same bytes, ffmpeg agrees.
-  - [ ] M7e CFL (chroma from luma), filter intra, palette, smaller partitions / transform sizes (all intra tools still open).
+  - [x] M7e-1 CFL (chroma from luma). DONE 2026-12-22 (Anakin): the least-squares alpha and its two neighbours per plane, priced
+        on their quantized transforms (3 transforms a plane; the full search would take 33, the difference is not measured).
+        352x288 q60 off -> on: texture 45201 -> 30136 B, chroma MAE 1.767 -> 0.654; smooth 16180 -> 15242 B. Same lines on CUDA,
+        WebGPU and Wasm; ffmpeg agrees (CUDA, Velocity). OpenCL still to run.
+  - [ ] M7e-2 filter intra, palette, smaller partitions / transform sizes (all intra tools still open).
 
 ## Step 3: VP8 inter frames, intra modes, loop filter (designed 2026-12-20, during the 1.1.21 sweep)
 The AV1 recipe: a new internal `Vp8InterFrameEncoderGpu` that keeps a decoder-layout state and calls the DECODER's own kernels

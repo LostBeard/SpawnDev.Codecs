@@ -51,7 +51,7 @@ public struct Av1ResidualArgs
     public int Diagonal;
     /// <summary>Where the intra threads' prediction scratch starts in the transform ints.</summary>
     public int ScratchStart;
-    /// <summary>1: every intra mode; 0: DC only.</summary>
+    /// <summary>0: DC only; <see cref="Av1InterEncodeKernels.EveryMode"/>, with <see cref="Av1InterEncodeKernels.WithCfl"/>: chroma from luma too.</summary>
     public int Modes;
     /// <summary>The quantizer's DC and AC steps (8-bit, the frame's base_q_idx).</summary>
     public int QDc, QAc;
@@ -499,12 +499,15 @@ internal static class Av1InterEncodeKernels
     /// (plane 1, U and V together) every mode with the type the decoder derives from it. Luma's mode and type go to the block's cells
     /// of <paramref name="mi"/> (YMode, TxType), chroma's mode to UvMode; plane 2 is predicted in the uv mode. <paramref name="p"/>: the
     /// block's tile, <paramref name="frameP"/>: the frame's parameters; <paramref name="ints"/> / <paramref name="shorts"/>: the
-    /// thread's transform lane, free until the block's residual.
+    /// thread's transform lane, free until the block's residual. With <see cref="WithCfl"/> chroma also tries UV_CFL_PRED: the DC
+    /// prediction plus the block's reconstructed luma (complete: plane 0 is coded before plane 1) times an alpha per plane.
     /// </summary>
     /// <remarks>
-    /// The cost (<see cref="RdCost"/>) is that of the candidate's quantized transform, not of its prediction: the sum of absolute
+    /// CFL's alphas: the one of the least squared error in closed form (alpha / 8 is the slope of the residual on the luma), and
+    /// the ones next to it, each priced like every other candidate: 3 transforms a plane where all 33 alphas would take 33.
+    /// <para>The cost (<see cref="RdCost"/>) is that of the candidate's quantized transform, not of its prediction: the sum of absolute
     /// differences of the prediction chose modes that leave many coefficients near the quantizer step, and key frames came out 22 %
-    /// larger at 50 % more error than DC alone (352x288 q100, 2026-12-20 ablation, Diag_Av1InterFrameEncoder_KeyFrameAblation).
+    /// larger at 50 % more error than DC alone (352x288 q100, 2026-12-20 ablation, Diag_Av1InterFrameEncoder_KeyFrameAblation).</para>
     /// </remarks>
     private static void IntraPlane(ArrayView<byte> src, ArrayView<int> frame, int qDc, int qAc, int lambdaArg, int miRow, int miCol, int plane, int size,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, ArrayView<int> mi, int modes, Av1FrameSeqEncodeParams frameP,
@@ -518,15 +521,23 @@ internal static class Av1InterEncodeKernels
         // candidates: mode k / 7 with angle delta k % 7 - 3 (directional modes only; an angle past 180 degrees reads below left,
         // which the wave order has not reconstructed: D203 and H_PRED with a positive delta are left out)
         int tries = plane < 2 && modes != 0 ? IntraModes * 7 : 0;
+        // chroma from luma: one more candidate after the modes (plane 1, for U and V), and its alphas so far
+        bool tryCfl = plane == 1 & (modes & WithCfl) != 0;
+        int last = tries + (tryCfl ? 1 : 0);
+        int cflU = 0, cflV = 0, lumaAvg = 0;
         long best = long.MaxValue;
         int ang = mi[cell + Av1Mi.AngleDelta];
         int mode = plane == 2 ? mi[cell + Av1Mi.UvMode] : DcPred, txType = 0, delta = plane == 2 ? (ang >> 4) - 3 : 0;
-        for (int k = 0; k <= tries; k++)
+        // the luma both chroma planes predict from (one call site): the block's own, whole inside the frame
+        if (tryCfl | (plane == 2 & mode == UvCflPred))
+            lumaAvg = Av1IntraPred.CflLuma(frame, scratch, sAt, miRow * 4 * p.ReconWidth + miCol * 4, p.ReconWidth, 2 * size, 2 * size, size, size, 1, 1);
+        for (int k = 0; k <= last; k++)
         {
-            int m = k < tries ? k / 7 : mode, dl = k < tries ? k - k / 7 * 7 - 3 : delta;
+            bool cfl = tryCfl & k == tries;   // the CFL candidate
+            int m = k < tries ? k / 7 : cfl ? DcPred : mode, dl = k < tries ? k - k / 7 * 7 - 3 : cfl ? 0 : delta;
             bool directional = m >= VPred && m <= D67Pred;
             if (k < tries && (m == D203Pred || (!directional && dl != 0) || (directional && tab[Av1Tables.ModeToAngleMap + m] + dl * 3 > 180))) continue;
-            int planes = k < tries && plane == 1 ? 2 : 1;
+            int planes = k < last && plane == 1 ? 2 : 1;
             // luma: [0] the mode's default type, [1] DCT_DCT (only where the default is another); chroma: [0] the derived type, U + V
             int defType = plane == 0 ? tab[Av1Tables.YModeToTxType + m] : 0;
             long cost0 = 0, cost1 = long.MaxValue;
@@ -537,36 +548,92 @@ internal static class Av1InterEncodeKernels
                 int x = luma ? miCol * 4 : miCol * 2, y = luma ? miRow * 4 : miRow * 2;
                 int stride = luma ? p.ReconWidth : p.ReconWidth >> 1;
                 int at = (luma ? 0 : pl == 1 ? p.ReconUOff : p.ReconVOff) + y * stride + x;
-                PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m, directional ? dl * 3 : 0, pl, size, miRow, miCol, p, frameP);
-                if (k == tries) continue;
+                PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m == UvCflPred ? DcPred : m, directional ? dl * 3 : 0, pl, size, miRow, miCol, p, frameP);
+                if (k == last)
+                {
+                    // the choice, and CFL's second step over its DC prediction
+                    if (m == UvCflPred)
+                        Av1IntraPred.CflApply(frame, at, stride, scratch, sAt, lumaAvg, size, size,
+                            plane == 1 ? cflU : Av1IntraPred.CflAlpha(mi[cell + Av1Mi.Cfl], 2), 8);
+                    continue;
+                }
                 // the residual the block would code (pixels past the picture repeat its last column / row, as the residual pass's)
                 int srcW = luma ? frameP.Width : frameP.ChromaWidth, srcH = luma ? frameP.Height : frameP.ChromaHeight;
                 int srcAt = luma ? frameP.YPlaneOff : pl == 1 ? frameP.UPlaneOff : frameP.VPlaneOff;
+                // CFL: the residual's products with the luma, whose quotient is the best alpha: 64 * sum(residual * ac) / sum(ac^2)
+                // (ints: the luma's differences to its average are within 1020 on average, so 64 * |num| < 2^30 and den < 2^27.
+                // That holds for chroma blocks up to 8x8, all this encoder has: a larger one needs longs or a scaled-down luma here)
+                int num = 0, den = 0;
                 for (int r = 0; r < size; r++)
                 {
                     int sy = y + r < srcH ? y + r : srcH - 1;
                     for (int c = 0; c < size; c++)
                     {
                         int sx = x + c < srcW ? x + c : srcW - 1;
-                        shorts[r * size + c] = (short)(src[srcAt + sy * srcW + sx] - frame[at + r * stride + c]);
+                        int v = src[srcAt + sy * srcW + sx] - frame[at + r * stride + c];
+                        shorts[r * size + c] = (short)v;
+                        int ac = cfl ? Av1IntraPred.CflQ3(scratch, sAt, r, c) - lumaAvg : 0;
+                        num += v * ac;
+                        den += ac * ac;
                     }
                 }
-                int ty = luma ? defType : tab[Av1Tables.UvModeToTxType + m];
-                for (int t = 0; t < (luma && ty != 0 ? 2 : 1); t++)
+                int alpha = 0;
+                if (den != 0)
                 {
-                    int tt = t == 0 ? ty : 0;
+                    int abs = (64 * (num < 0 ? -num : num) + den / 2) / den;   // rounded to the nearest
+                    abs = abs > 16 ? 16 : abs;
+                    alpha = num < 0 ? -abs : abs;
+                }
+                int ty = luma ? defType : tab[Av1Tables.UvModeToTxType + m];
+                int trials = cfl ? 3 : luma && ty != 0 ? 2 : 1;
+                long bestAlpha = long.MaxValue;
+                for (int t = 0; t < trials; t++)
+                {
+                    int al = alpha - 1 + t;
+                    al = al < -16 ? -16 : al > 16 ? 16 : al;
+                    if (cfl)
+                        for (int r = 0; r < size; r++)
+                        {
+                            int sy = y + r < srcH ? y + r : srcH - 1;
+                            for (int c = 0; c < size; c++)
+                            {
+                                int sx = x + c < srcW ? x + c : srcW - 1;
+                                shorts[r * size + c] = (short)(src[srcAt + sy * srcW + sx]
+                                    - Av1IntraPred.CflPixel(frame[at + r * stride + c], Av1IntraPred.CflQ3(scratch, sAt, r, c) - lumaAvg, al, 8));
+                            }
+                        }
+                    int tt = t == 0 | cfl ? ty : 0;
                     Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, size, tt == 1 || tt == 3, tt == 2 || tt == 3);
                     long j = RdCost(ints, n, qDc, qAc, lambda);
-                    if (t == 0) cost0 += j; else cost1 = j;
+                    if (cfl)
+                    {
+                        // an alpha's index: 1 to 9 bits, about one more for each step (default_cfl_alpha_cdf)
+                        int mag = al < 0 ? -al : al;
+                        j += lambda * (mag > 9 ? 9 : mag);
+                        if (j < bestAlpha)
+                        {
+                            bestAlpha = j;
+                            if (sub == 0) cflU = al; else cflV = al;
+                        }
+                    }
+                    else if (t == 0) cost0 += j;
+                    else cost1 = j;
                 }
+                if (cfl) cost0 += bestAlpha;
             }
-            if (k == tries) continue;
-            // a mode other than DC: about 2 bits more to code; an angle delta other than 0 about 1 more
-            long modeRate = (m == DcPred ? 0 : 2 * lambda) + (dl != 0 ? lambda : 0);
-            if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = m; delta = dl; txType = defType; }
+            if (k == last) continue;
+            // a mode other than DC: about 2 bits more to code; an angle delta other than 0 about 1 more; CFL's joint sign about 2 more
+            long modeRate = (m == DcPred & !cfl ? 0 : 2 * lambda) + (dl != 0 ? lambda : 0) + (cfl ? 2 * lambda : 0);
+            // both alphas 0 is DC_PRED, and has no joint sign
+            if (cfl & cflU == 0 & cflV == 0) continue;
+            if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = cfl ? UvCflPred : m; delta = dl; txType = defType; }
             if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; delta = dl; txType = 0; }
         }
         if (plane == 2) return;
+        // as the decoder keeps them (read_cfl_alphas): idx U << 4 | idx V, the joint sign << 8; signs 0 zero, 1 negative, 2 positive
+        int signU = cflU == 0 ? 0 : cflU < 0 ? 1 : 2, signV = cflV == 0 ? 0 : cflV < 0 ? 1 : 2;
+        int idxU = cflU == 0 ? 0 : (cflU < 0 ? -cflU : cflU) - 1, idxV = cflV == 0 ? 0 : (cflV < 0 ? -cflV : cflV) - 1;
+        int cflInfo = mode == UvCflPred ? idxU << 4 | idxV | (signU * 3 + signV - 1) << 8 : 0;
         int cells = (size << (plane > 0 ? 1 : 0)) >> 2;
         for (int r = 0; r < cells; r++)
             for (int c = 0; c < cells; c++)
@@ -575,7 +642,7 @@ internal static class Av1InterEncodeKernels
                     int at = ((miRow + r) * frameP.FrameMiCols + miCol + c) * Av1Mi.Stride;
                     // AngleDelta as the decoder keeps it: y + 3 | (uv + 3) << 4 (luma first: chroma's 0 until plane 1 sets it)
                     if (plane == 0) { mi[at + Av1Mi.YMode] = mode; mi[at + Av1Mi.TxType] = txType; mi[at + Av1Mi.AngleDelta] = (delta + 3) | 3 << 4; }
-                    else { mi[at + Av1Mi.UvMode] = mode; mi[at + Av1Mi.AngleDelta] = (mi[at + Av1Mi.AngleDelta] & 15) | (delta + 3) << 4; }
+                    else { mi[at + Av1Mi.UvMode] = mode; mi[at + Av1Mi.Cfl] = cflInfo; mi[at + Av1Mi.AngleDelta] = (mi[at + Av1Mi.AngleDelta] & 15) | (delta + 3) << 4; }
                 }
     }
 
@@ -682,7 +749,10 @@ internal static class Av1InterEncodeKernels
             for (int c = 0; c < size; c++) frame[at + r * stride + c] = xfByte[r * size + c];
     }
 
-    private const int IntraModes = 13, D203Pred = 7;
+    private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13;
+
+    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, and chroma from luma.</summary>
+    public const int EveryMode = 1, WithCfl = 2;
 
     /// <summary>
     /// An intra transform block's prediction into <paramref name="frame"/> at <paramref name="at"/>: the decoder's
@@ -817,7 +887,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode (DC_PRED; palette and filter intra are off). A
+    /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode with their angles or CFL's alphas (palette and filter intra are off). A
     /// block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv, then drl_mode and the vector
     /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode. Nothing else is coded: no segmentation, CDEF or delta q; TX_MODE_LARGEST; the frame's filter, SIMPLE motion.
     /// </summary>
@@ -849,6 +919,18 @@ internal static class Av1InterEncodeKernels
             if (yMode >= VPred && yMode <= D67Pred) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.AngleDeltaCdf + (yMode - VPred) * 8, angles & 15, 7);
             int uvMode = mi[own + Av1Mi.UvMode];
             Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.UvModeCdf + (13 + yMode) * 15, uvMode, 14);   // CFL is allowed up to 32x32
+            if (uvMode == UvCflPred)
+            {
+                // read_cfl_alphas inverted: the joint sign, then U's and V's index, each in the context of both signs
+                int cfl = mi[own + Av1Mi.Cfl], joint = cfl >> 8;
+                Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.CflSignCdf, joint, 8);
+                int signU = (joint + 1) / 3, signV = (joint + 1) % 3;
+                for (int uv = signU != 0 ? 0 : 1; uv < (signV != 0 ? 2 : 1); uv++)
+                {
+                    int sgn = uv == 0 ? signU : signV, other = uv == 0 ? signV : signU;
+                    Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.CflAlphaCdf + ((sgn - 1) * 3 + other) * 17, uv == 0 ? (cfl & 255) >> 4 : cfl & 15, 16);
+                }
+            }
             if (uvMode >= VPred && uvMode <= D67Pred) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.AngleDeltaCdf + (uvMode - VPred) * 8, angles >> 4, 7);
             return;
         }

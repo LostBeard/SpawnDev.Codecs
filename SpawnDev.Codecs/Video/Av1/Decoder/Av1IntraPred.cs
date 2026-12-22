@@ -589,6 +589,44 @@ internal static class Av1IntraPred
     public static void Cfl(ArrayView<int> fb, int at, int stride, ArrayView<int> s, int sAt, int lumaAt, int lumaStride,
         int lumaW, int lumaH, int txw, int txh, int ssx, int ssy, int cfl, int plane, int bd)
     {
+        int avg = CflLuma(fb, s, sAt, lumaAt, lumaStride, lumaW, lumaH, txw, txh, ssx, ssy);
+        CflApply(fb, at, stride, s, sAt, avg, txw, txh, CflAlpha(cfl, plane), bd);
+    }
+
+    /// <summary>The plane's scaling factor (-16 .. 16, in eighths) of a block's <paramref name="cfl"/> = idx | joint sign &lt;&lt; 8.</summary>
+    public static int CflAlpha(int cfl, int plane)
+    {
+        int idx = cfl & 255, joint = cfl >> 8;
+        int sign = plane == 1 ? (joint + 1) / 3 : (joint + 1) % 3;   // CFL_SIGN_ZERO 0, NEG 1, POS 2
+        int abs = plane == 1 ? idx >> 4 : idx & 15;
+        return sign == 0 ? 0 : sign == 2 ? abs + 1 : -abs - 1;
+    }
+
+    /// <summary>The block's subsampled luma in Q3 at row <paramref name="j"/>, column <paramref name="i"/> after <see cref="CflLuma"/> (its average not removed).</summary>
+    public static int CflQ3(ArrayView<int> s, int sAt, int j, int i) => s[sAt + SCfl + j * 32 + i];
+
+    /// <summary>A pixel's prediction: the DC prediction <paramref name="dc"/> plus the luma's difference to its average (Q3) times alpha.</summary>
+    public static int CflPixel(int dc, int ac, int alpha, int bd)
+    {
+        int scaled = alpha * ac;
+        return ClipPixel((scaled < 0 ? -((-scaled + 32) >> 6) : (scaled + 32) >> 6) + dc, bd);
+    }
+
+    /// <summary>The second half of <see cref="Cfl"/>: the luma <see cref="CflLuma"/> left in the scratch, scaled, over the DC prediction in fb.</summary>
+    public static void CflApply(ArrayView<int> fb, int at, int stride, ArrayView<int> s, int sAt, int avg, int txw, int txh, int alpha, int bd)
+    {
+        for (int j = 0; j < txh; j++)
+            for (int i = 0; i < txw; i++)
+                fb[at + j * stride + i] = CflPixel(fb[at + j * stride + i], CflQ3(s, sAt, j, i) - avg, alpha, bd);
+    }
+
+    /// <summary>
+    /// The first half of <see cref="Cfl"/>, the same for both chroma planes: the block's luma subsampled to Q3 and padded to the
+    /// transform size in the scratch (<see cref="CflQ3"/>); returns its average. <see cref="Predict"/> leaves that part of the scratch alone.
+    /// </summary>
+    public static int CflLuma(ArrayView<int> fb, ArrayView<int> s, int sAt, int lumaAt, int lumaStride,
+        int lumaW, int lumaH, int txw, int txh, int ssx, int ssy)
+    {
         int q = sAt + SCfl;   // [32][32]
         int bw = lumaW >> ssx, bh = lumaH >> ssy;
         for (int j = 0; j < bh; j++)
@@ -619,22 +657,6 @@ internal static class Av1IntraPred
         for (int n = txw * txh; n > 1; n >>= 1) log2++;
         int sum = (txw * txh) >> 1;
         for (int j = 0; j < txh; j++) for (int i = 0; i < txw; i++) sum += s[q + j * 32 + i];
-        int avg = sum >> log2;
-        int idx = cfl & 255, joint = cfl >> 8;
-        int sign = plane == 1 ? (joint + 1) / 3 : (joint + 1) % 3;   // CFL_SIGN_ZERO 0, NEG 1, POS 2
-        int alpha = 0;
-        if (sign != 0)
-        {
-            int abs = plane == 1 ? idx >> 4 : idx & 15;
-            alpha = sign == 2 ? abs + 1 : -abs - 1;
-        }
-        for (int j = 0; j < txh; j++)
-            for (int i = 0; i < txw; i++)
-            {
-                int ac = s[q + j * 32 + i] - avg;
-                int scaled = alpha * ac;
-                int v = scaled < 0 ? -((-scaled + 32) >> 6) : (scaled + 32) >> 6;
-                fb[at + j * stride + i] = ClipPixel(v + fb[at + j * stride + i], bd);
-            }
+        return sum >> log2;
     }
 }

@@ -49,6 +49,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>Tests only: false predicts every intra block in DC (what the other intra modes gain is measured against it).</summary>
     internal bool IntraModes = true;
+
+    /// <summary>Tests only: false leaves chroma from luma out of the intra modes (what it gains is measured against it).</summary>
+    internal bool ChromaFromLuma = true;
+
     /// <summary>
     /// The intra decision's lambda as a divisor of the squared AC step (lambda = qAc^2 / IntraLambdaDivisor, the transform's units).
     /// Measured on key frames against the DC-only Av1KeyframeEncoderGpu (Diag_Av1InterFrameEncoder_KeyFrameAblation, AV1_KF_LAMBDAS,
@@ -278,7 +282,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         {
             _residual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source!.View, _frame!.View, _coefs!.View,
                 _xfByte!.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
-                new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt, IntraModes ? 1 : 0, qDc, qAc, IntraLambda(qAc)));
+                new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
+                    !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0), qDc, qAc, IntraLambda(qAc)));
             await pacer.LaunchedAsync();
         }
     }
@@ -378,6 +383,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         using var packed = _acc.Allocate1D<byte>(length);
         _pack(new Index1D(length), _reference!.View, packed.View, _p);
         return await packed.View.CopyToHostAsync();
+    }
+
+    /// <summary>The 4x4 cells of the last frame whose chroma is predicted from luma (UV_CFL_PRED; diagnostics).</summary>
+    internal async Task<int> CountCflCellsAsync()
+    {
+        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        int n = 0;
+        for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
+            if (mi[m + Av1Mi.RefFrame] == 0 && mi[m + Av1Mi.UvMode] == 13) n++;
+        return n;
     }
 
     /// <summary>The last frame's motion vectors, one per 16x16 position in raster order (Av1InterEncodeKernels.IntraBlock: intra; diagnostics).</summary>

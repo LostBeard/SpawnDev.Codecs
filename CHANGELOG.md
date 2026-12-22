@@ -9,6 +9,10 @@
   binds 9 storage buffers instead of 12. Why the copy went wrong on that card is not known yet.
   API: `Vp8FrameEntropyKernel.RunAsync` / `RunBatchAsync` take one `levels` view laid out by the new `Vp8LevelLayout` instead of four
   coefficient views, and `Vp8FrameEntropyBatchStrides` lost `Y4Stride`, `Y2Stride` and `UvStride`.
+- **AV1 files: chroma from luma.** Intra blocks, in key frames and for new content in inter frames, can predict their colour from
+  their own brightness (UV_CFL_PRED), where that codes better. 352x288 at q 60, off / on: a texture whose colour follows its
+  brightness 45201 / 30136 bytes at a chroma error of 1.767 / 0.654; a smooth picture 16180 / 15242 bytes at 1.149 / 1.025; an inter
+  frame with a new textured object 10340 / 8785 bytes at 1.211 / 1.057. The luma error stays the same.
 - **AV1 files: key frames use every intra mode** (they come from the inter frame encoder now: V, H, the directional modes, smooth,
   Paeth, the directional modes at every angle delta, each block's mode and luma transform type by rate-distortion; before: DC
   prediction only). On their own 16 - 16.5% fewer bytes at a lower luma error (352x288 q 100: 12809 instead of 15279 bytes, MAE 1.039
