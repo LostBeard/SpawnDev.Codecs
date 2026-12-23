@@ -97,6 +97,10 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
     private MemoryBuffer1D<ushort, Stride1D.Dense>? _window;
     private int _segCap, _accCap, _accAllocated, _windowSymbols, _blockBytes;
 
+    /// <summary>WebGPU: builds the kernels' pipelines now, side by side (<see cref="KernelLoadBatch.BuildPipelinesAsync"/>).</summary>
+    internal Task BuildPipelinesAsync() => KernelLoadBatch.BuildPipelinesAsync(_acc, ScanSumsKernel, ScanGroupsKernel, ScanWriteKernel, SpecKernel,
+        GroupSpecKernel, WaveWalkKernel, ChunkStartKernel, ContributeKernel, CarryKernel, BlockStatusKernel, BlockWalkKernel, ApplyKernel);
+
     /// <summary>Compile the kernels.</summary>
     public Vp8BoolEncoderParallelGpu(Accelerator accelerator, int windowSymbols = 1 << 22, int blockBytes = DefaultBlockBytes)
     {
@@ -322,6 +326,7 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
         spec[t] = (shifts << 8) | r;
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void GroupSpecKernel(Index1D t, ArrayView<int> spec, ArrayView<int> state, ArrayView<int> groupSpec, int baseIdx)
     {
         int group = t >> 7;
@@ -368,6 +373,7 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
         state[SP] = p;
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ChunkStartKernel(Index1D g, ArrayView<int> spec, ArrayView<int> state, ArrayView<int> groupStart, ArrayView<int> chunkStart, int baseIdx)
     {
         int n = state[STotal] + StopSymbols;
@@ -468,6 +474,7 @@ public sealed class Vp8BoolEncoderParallelGpu : IDisposable
         }
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ApplyKernel(Index1D b, ArrayView<int> digits, ArrayView<int> state, ArrayView<int> blocks,
         ArrayView<byte> output, ArrayView<long> outLen, int vp9, int blockBytes)
     {

@@ -69,6 +69,7 @@ internal static class Vp9InterSymbols
     /// The mode choice of the serial pass (read_inter_block_mode_info, written): of the modes that give the leaf's MV
     /// without coding it, the most probable; else NEWMV.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ModeKernel(Index1D i, ArrayView<int> mi, ArrayView<int> a, ArrayView<int> ctx, ArrayView<int> t,
         ArrayView<int> maps, ArrayView<int> nearestBuf, int diag)
     {
@@ -199,6 +200,7 @@ internal static class Vp9InterSymbols
     /// Thread = 16x16 leaf slot (sb * 16 + q). Count mode: the slot's symbol count into slotCounts, and the frame's
     /// symbol counts (when the frame adapts). Write mode: the slot's symbols that fall in the coder's window.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SymbolsKernel(Index1D slot, ArrayView<short> levels, ArrayView<int> mi, ArrayView<int> a, ArrayView<int> ctx,
         ArrayView<int> t, ArrayView<byte> byteConsts, ArrayView<ushort> ushortConsts, ArrayView<int> counts, ArrayView<int> nearestBuf,
         ArrayView<int> slotCounts, ArrayView<int> offsets, ArrayView<ushort> window, Vp9InterSymbolParams sp)

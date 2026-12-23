@@ -47,18 +47,19 @@ public struct Vp9AssembleBatchStrides
 public sealed class Vp9FrameAssembleKernel : IDisposable
 {
     private readonly Accelerator _accelerator;
-    private readonly Action<
+    // the one-tile and the batch form are loaded when first used; an encoded picture takes the tiles' one
+    private Action<
         Index1D,
         ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
         ArrayView<long>,
-        ArrayView<long>, ArrayView<long>, ArrayView<long>> _kernel;
+        ArrayView<long>, ArrayView<long>, ArrayView<long>>? _kernel;
 
-    private readonly Action<
+    private Action<
         Index2D,
         ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
         ArrayView<long>,
         ArrayView<long>, ArrayView<long>, ArrayView<long>,
-        Vp9AssembleBatchStrides> _batchKernel;
+        Vp9AssembleBatchStrides>? _batchKernel;
 
     private readonly Action<
         Index1D,
@@ -67,23 +68,15 @@ public sealed class Vp9FrameAssembleKernel : IDisposable
         ArrayView<long>, ArrayView<long>, ArrayView<long>,
         int, int> _tilesKernel;
 
+    /// <summary>WebGPU: builds the pipeline a single frame uses now (<see cref="KernelLoadBatch.BuildPipelinesAsync"/>).</summary>
+    internal Task BuildPipelinesAsync() => KernelLoadBatch.BuildPipelinesAsync(_accelerator, Vp9AssembleTilesKernel);
+
     /// <summary>Compile.</summary>
     public Vp9FrameAssembleKernel(Accelerator accelerator)
     {
         using var kernelLoads = KernelLoadBatch.Scope(accelerator);
         ArgumentNullException.ThrowIfNull(accelerator);
         _accelerator = accelerator;
-        _kernel = accelerator.LoadAutoGroupedStreamKernel<
-            Index1D,
-            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<long>,
-            ArrayView<long>, ArrayView<long>, ArrayView<long>>(Vp9AssembleKernel);
-        _batchKernel = accelerator.LoadAutoGroupedStreamKernel<
-            Index2D,
-            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<long>,
-            ArrayView<long>, ArrayView<long>, ArrayView<long>,
-            Vp9AssembleBatchStrides>(Vp9AssembleBatchKernel);
         _tilesKernel = accelerator.LoadAutoGroupedStreamKernel<
             Index1D,
             ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
@@ -101,7 +94,13 @@ public sealed class Vp9FrameAssembleKernel : IDisposable
     {
         if (frameCount <= 0) throw new ArgumentOutOfRangeException(nameof(frameCount));
         long maxBytes = Math.Min(strides.OutStride, (long)strides.UhStride + strides.ChStride + strides.TileStride);
-        _batchKernel(new Index2D(checked((int)maxBytes), frameCount),
+        var kernel = KernelLoadBatch.OnFirstUse(_accelerator, ref _batchKernel, static a => a.LoadAutoGroupedStreamKernel<
+            Index2D,
+            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+            ArrayView<long>,
+            ArrayView<long>, ArrayView<long>, ArrayView<long>,
+            Vp9AssembleBatchStrides>(Vp9AssembleBatchKernel));
+        kernel(new Index2D(checked((int)maxBytes), frameCount),
             uncompressedHeader, compressedHeader, tileBytes, outBuf, outLen,
             uhLen, chLen, tileLen, strides);
     }
@@ -148,7 +147,12 @@ public sealed class Vp9FrameAssembleKernel : IDisposable
         // writes the length even for an empty frame.
         long maxBytes = Math.Min(outBuf.Length, uncompressedHeader.Length + compressedHeader.Length + tileBytes.Length);
         if (maxBytes < 1) maxBytes = 1;
-        _kernel(checked((int)maxBytes), uncompressedHeader, compressedHeader, tileBytes, outBuf, outLen,
+        var kernel = KernelLoadBatch.OnFirstUse(_accelerator, ref _kernel, static a => a.LoadAutoGroupedStreamKernel<
+            Index1D,
+            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+            ArrayView<long>,
+            ArrayView<long>, ArrayView<long>, ArrayView<long>>(Vp9AssembleKernel));
+        kernel(checked((int)maxBytes), uncompressedHeader, compressedHeader, tileBytes, outBuf, outLen,
                 uncompressedLenView, compressedLenView, tileLenView);
     }
 
@@ -259,6 +263,7 @@ public sealed class Vp9FrameAssembleKernel : IDisposable
             uncompressedLenView, compressedLenView, tileLens, numTiles, tileStride);
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void Vp9AssembleTilesKernel(
         Index1D index,
         ArrayView<byte> uncompressedHeader, ArrayView<byte> compressedHeader, ArrayView<byte> tileSlots,

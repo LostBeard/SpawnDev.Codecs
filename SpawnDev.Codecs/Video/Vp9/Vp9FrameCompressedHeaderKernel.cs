@@ -44,7 +44,10 @@ public sealed class Vp9FrameCompressedHeaderKernel : IDisposable
 {
     private readonly Accelerator _accelerator;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<long>> _kernel;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<long>, int> _batchKernel;
+    private Action<Index1D, ArrayView<byte>, ArrayView<long>, int>? _batchKernel;   // loaded by the first batch
+
+    /// <summary>WebGPU: builds the pipeline a single frame uses now (<see cref="KernelLoadBatch.BuildPipelinesAsync"/>).</summary>
+    internal Task BuildPipelinesAsync() => KernelLoadBatch.BuildPipelinesAsync(_accelerator, Vp9FrameCompressedHeaderEmitKernel);
 
     /// <summary>Compile.</summary>
     public Vp9FrameCompressedHeaderKernel(Accelerator accelerator)
@@ -54,8 +57,6 @@ public sealed class Vp9FrameCompressedHeaderKernel : IDisposable
         _accelerator = accelerator;
         _kernel = accelerator.LoadAutoGroupedStreamKernel<
             Index1D, ArrayView<byte>, ArrayView<long>>(Vp9FrameCompressedHeaderEmitKernel);
-        _batchKernel = accelerator.LoadAutoGroupedStreamKernel<
-            Index1D, ArrayView<byte>, ArrayView<long>, int>(Vp9FrameCompressedHeaderEmitBatchKernel);
     }
 
     /// <summary>
@@ -79,7 +80,8 @@ public sealed class Vp9FrameCompressedHeaderKernel : IDisposable
         int frameCount, int outBufStride)
     {
         if (frameCount <= 0) throw new ArgumentOutOfRangeException(nameof(frameCount));
-        _batchKernel(frameCount, outBuf, outLen, outBufStride);
+        KernelLoadBatch.OnFirstUse(_accelerator, ref _batchKernel, static a => a.LoadAutoGroupedStreamKernel<
+            Index1D, ArrayView<byte>, ArrayView<long>, int>(Vp9FrameCompressedHeaderEmitBatchKernel))(frameCount, outBuf, outLen, outBufStride);
     }
 
     private static void Vp9FrameCompressedHeaderEmitBatchKernel(
@@ -92,6 +94,7 @@ public sealed class Vp9FrameCompressedHeaderKernel : IDisposable
         EmitBody(fOut, fOutLen);
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void Vp9FrameCompressedHeaderEmitKernel(
         Index1D _,
         ArrayView<byte> outBuf,

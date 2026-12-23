@@ -64,6 +64,7 @@ internal static class Vp9InterEncodeKernels
     /// per leaf, 1/8 pixel, even components), its grid entries and its block table entry. The table slots are fixed
     /// (the z-order index, <see cref="LeafSlot"/>), not packed in parse order: only the inter kernels read them here.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SetupKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> mvs)
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
@@ -113,6 +114,7 @@ internal static class Vp9InterEncodeKernels
     /// <see cref="Vp9ReconKernels.InterResidualKernel"/>, and the leaf's skip flag (no coefficient at all).
     /// One call site per transform size (Chrome's D3D compiler inlines every call).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ForwardKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> mi,
         ArrayView<int> sbBuf, ArrayView<int> dq, ArrayView<short> levels, ArrayView<ushort> scans)
     {

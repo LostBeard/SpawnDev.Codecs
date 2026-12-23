@@ -519,8 +519,17 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
                 ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CommitKernel),
             async () => _intraBlocks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
                 ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.IntraBlockKernel),
-            async () => _bPredSearch = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
-                ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.BPredKernel),
+            async () =>
+            {
+                // explicitly grouped: loaded for the group size it is launched with, or its first launch would build another pipeline
+                var group = new KernelSpecialization(_bPredLanes, null);
+                await Task.Yield();
+                _bPredSearch = a.LoadStreamKernel<ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+                    ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.BPredKernel, group);
+                if (a is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web)
+                    await web.PrecompileAsync(new Action<ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+                    ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.BPredKernel), group);
+            },
             async () => _intraPrice = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
                 ArrayView<byte>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.IntraPriceKernel),
             async () => _intraCommit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>,

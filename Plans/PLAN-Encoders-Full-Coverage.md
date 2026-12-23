@@ -214,14 +214,20 @@ prediction's SAD.
       neighbours' final levels, so no partition waits for another). By default 1 under 640x480, 4 from there, 8 from 1280x720.
       Tests of V4a-V4e (2026-12-22): the 9 Vp8InterFrameEncoder tests, the vector writer and the file encoder give the same 32 result
       lines on CUDA, WebGPU, Wasm (RTX 4070), OpenCL and Velocity (RX 590's PC), and ffmpeg agrees; six deliberate breaks were all caught.
-- [ ] After V4: the options in VideoFileEncodeOptions (segments, partitions): DONE 2026-12-23, test VideoFileEncoder_Vp8_SegmentsAndTokenPartitions; a hidden alt-ref; probability updates for modes and vectors: DONE 2026-12-23 (ModesKernel's decisions name an adaptive
+- [x] After V4: the options in VideoFileEncodeOptions (segments, partitions): DONE 2026-12-23, test VideoFileEncoder_Vp8_SegmentsAndTokenPartitions; probability updates for modes and vectors: DONE 2026-12-23 (ModesKernel's decisions name an adaptive
       probability's slot, CountModesKernel counts them, ModeProbsKernel updates, FirstPartitionKernel looks them up), test
       Vp8InterFrameEncoder_ModeAndVectorProbabilities_CodeLess: 0.8 - 1.5 % fewer bytes in inter frames whose tiles all get a new vector, at the same error.
       Loop filter settings (simple, sharpness, reference / mode deltas), quantizer deltas, versions 1-3: DONE 2026-12-23 (header bits and meta values:
       the trials and the reconstruction use the decoder's own filter; the bilinear filter is a second table of six taps, so decoder and encoder have one
       code path for both), test Vp8InterFrameEncoder_FilterAndQuantizerSettings_DecodeToTheEncodersReconstruction.
-      Results the same on CUDA, OpenCL, WebGPU and Wasm (RTX 4070). Still missing for every option of the syntax: sign bias, refresh / copy choices beyond
-      golden's, refresh_entropy_probs 0, SPLITMV on golden / alt-ref, a hidden alt-ref, scaling bits and colour space in the key frame header.
+      The last options of the syntax: DONE 2026-12-23 (`Vp8FrameOptions`, `Vp8KeyFrameHeader`): sign biases, every refresh and copy of golden and alt-ref, a frame that does
+      not become LAST, refresh_entropy_probs 0, hidden frames, SPLITMV on golden / alt-ref, scaling bits and colour space of a key frame; tests
+      Vp8InterFrameEncoder_ReferenceChoices_DecodeToTheEncodersReconstruction (18 frames, each with its own choice), _KeyFrameHints_ChangeOnlyTheHeader. Files:
+      `Vp8AltRefInterval` codes a later picture ahead as a hidden frame (WebM, MKV), test VideoFileEncoder_Vp8_HiddenAltRefFrames: 4 to 9 % MORE bytes on a 26-frame clip at
+      almost the same error, so off by default (libvpx filters several pictures into its hidden frame; not done here). The encoder can write every
+      bitstream option of VP8 now. `Vp8FrameOptions` and `Vp8KeyFrameHeader` are internal: open is which of them a caller gets (key frame hints as file options), then the
+      yardstick below and V4a's open point.
+      Results the same on CUDA, OpenCL, WebGPU and Wasm (RTX 4070): 262 encoder and file tests, 2026-12-23.
 - [ ] Rate-distortion yardstick: Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (CODECS_BENCH=1): BD-rate against libvpx on two natural
       clips, per tool. Not measured yet; the lambda sweep on real content follows from it.
 - [x] V5 `VideoFileEncoderGpu` Codec = Vp8. DONE 2026-12-21 (ee14da19): WebM / Matroska (V_VP8) and MP4 (vp08), key frame interval

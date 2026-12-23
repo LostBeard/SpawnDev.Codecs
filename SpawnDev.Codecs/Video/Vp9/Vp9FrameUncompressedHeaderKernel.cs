@@ -38,7 +38,10 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
 {
     private readonly Accelerator _accelerator;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int> _kernel;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int> _batchKernel;
+    private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int>? _batchKernel;   // loaded by the first batch
+
+    /// <summary>WebGPU: builds the pipeline a single frame uses now (<see cref="KernelLoadBatch.BuildPipelinesAsync"/>).</summary>
+    internal Task BuildPipelinesAsync() => KernelLoadBatch.BuildPipelinesAsync(_accelerator, Vp9FrameUncompressedHeaderEmitKernel);
 
     /// <summary>Compile.</summary>
     public Vp9FrameUncompressedHeaderKernel(Accelerator accelerator)
@@ -48,8 +51,6 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
         _accelerator = accelerator;
         _kernel = accelerator.LoadAutoGroupedStreamKernel<
             Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int>(Vp9FrameUncompressedHeaderEmitKernel);
-        _batchKernel = accelerator.LoadAutoGroupedStreamKernel<
-            Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int>(Vp9FrameUncompressedHeaderEmitBatchKernel);
     }
 
     /// <summary>Batch: extent=N, each thread emits one frame's uncompressed header.</summary>
@@ -60,7 +61,9 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
         int frameCount, int outBufStride, int tileLog2 = 0)
     {
         if (frameCount <= 0) throw new ArgumentOutOfRangeException(nameof(frameCount));
-        _batchKernel(frameCount, outBuf, outLen, firstPartitionSizeView,
+        var kernel = KernelLoadBatch.OnFirstUse(_accelerator, ref _batchKernel, static a => a.LoadAutoGroupedStreamKernel<
+            Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int>(Vp9FrameUncompressedHeaderEmitBatchKernel));
+        kernel(frameCount, outBuf, outLen, firstPartitionSizeView,
             width, height, baseQIndex, outBufStride, tileLog2);
     }
 
@@ -116,6 +119,7 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
         await _accelerator.SynchronizeAsync();
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void Vp9FrameUncompressedHeaderEmitKernel(
         Index1D _,
         ArrayView<byte> outBuf,

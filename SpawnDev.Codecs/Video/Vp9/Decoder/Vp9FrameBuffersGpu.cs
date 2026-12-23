@@ -108,6 +108,7 @@ internal static class Vp9OutputKernels
     /// One thread per output byte; <paramref name="src"/> offsets are absolute in the pool, in samples; shift = log2
     /// bytes per sample.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void PackPlanesKernel(Index1D i, ArrayView<byte> src, ArrayView<byte> dst, int w, int h, int uvW, int uvH,
         int yStride, int uvStride, long yOffset, long uOffset, long vOffset, int shift)
     {

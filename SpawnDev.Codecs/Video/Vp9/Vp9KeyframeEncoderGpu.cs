@@ -75,8 +75,9 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
     private readonly Vp9FrameCompressedHeaderKernel _compressedHeaderKernel;
     private readonly Vp9FrameSequentialEncodeKernel _sequentialKernel;
     private readonly Vp9FrameEntropyKernel _entropyKernel;
-    private readonly Vp9KeyframeSymbolsKernel _symbolsKernel;
-    private readonly Vp8BoolEncoderParallelGpu _boolCoder;
+    // the parallel entropy coder, made when first used: the CPU accelerators code serially (SerialEntropy)
+    private Vp9KeyframeSymbolsKernel? _symbolsKernel;
+    private Vp8BoolEncoderParallelGpu? _boolCoder;
     private readonly Vp9FrameUncompressedHeaderKernel _uncompressedHeaderKernel;
     private readonly Vp9FrameAssembleKernel _assembleKernel;
 
@@ -154,8 +155,6 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         _compressedHeaderKernel = new Vp9FrameCompressedHeaderKernel(accelerator);
         _sequentialKernel = new Vp9FrameSequentialEncodeKernel(accelerator);
         _entropyKernel = new Vp9FrameEntropyKernel(accelerator);
-        _symbolsKernel = new Vp9KeyframeSymbolsKernel(accelerator);
-        _boolCoder = new Vp8BoolEncoderParallelGpu(accelerator);
         SerialEntropy = !Vp8BoolEncoderParallelGpu.PaysOn(accelerator);
         _uncompressedHeaderKernel = new Vp9FrameUncompressedHeaderKernel(accelerator);
         _assembleKernel = new Vp9FrameAssembleKernel(accelerator);
@@ -444,6 +443,30 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         return stride;
     }
 
+    private (Vp9KeyframeSymbolsKernel Symbols, Vp8BoolEncoderParallelGpu Coder) ParallelEntropy()
+        => (_symbolsKernel ??= new Vp9KeyframeSymbolsKernel(_accelerator), _boolCoder ??= new Vp8BoolEncoderParallelGpu(_accelerator));
+
+    /// <summary>
+    /// WebGPU: builds the pipelines a single frame uses now, side by side; the constructor's loads leave each one to its first launch. Other backends:
+    /// nothing to do.
+    /// </summary>
+    internal Task BuildPipelinesAsync()
+    {
+        if (_accelerator.AcceleratorType != AcceleratorType.WebGPU) return Task.CompletedTask;
+        var builds = new List<Task>
+        {
+            _dequantKernel.BuildPipelinesAsync(), _compressedHeaderKernel.BuildPipelinesAsync(), _sequentialKernel.BuildPipelinesAsync(),
+            _uncompressedHeaderKernel.BuildPipelinesAsync(), _assembleKernel.BuildPipelinesAsync(),
+        };
+        if (!SerialEntropy)
+        {
+            var (symbols, coder) = ParallelEntropy();
+            builds.Add(symbols.BuildPipelinesAsync());
+            builds.Add(coder.BuildPipelinesAsync());
+        }
+        return Task.WhenAll(builds);
+    }
+
     /// <summary>
     /// The tiles: each tile's 16x16 leaf slots' symbols in parallel (counted, then written window by window), coded by
     /// the parallel bool coder into the tile's slot of <c>_dTile</c> / its entry of <c>_dTileLen</c>, tile after tile.
@@ -452,31 +475,32 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
     private async Task EncodeTilesParallelAsync(int mbCols, int mbRows, int frameMiCols, int frameMiRows, Vp9TileGrid grid, int tileStride)
     {
         var y = _dYCoefs!.View; var u = _dUCoefs!.View; var v = _dVCoefs!.View;
+        var (symbols, coder) = ParallelEntropy();
         var pacer = new LaunchPacer(_accelerator);
         // the coder's buffers for the largest tile, before any tile is queued (growing one later frees a buffer
         // queued work of an earlier tile still uses)
         int maxSlots = 0;
         for (int t = 0; t < grid.Count; t++) maxSlots = Math.Max(maxSlots, Vp9KeyframeSymbolsKernel.SlotCount(grid, t));
-        _boolCoder.Prepare(maxSlots, tileStride);
+        coder.Prepare(maxSlots, tileStride);
         for (int t = 0; t < grid.Count; t++)
         {
             int slots = Vp9KeyframeSymbolsKernel.SlotCount(grid, t);
-            _boolCoder.Prepare(slots, tileStride);
-            _symbolsKernel.Count(y, u, v, _dByteConsts.View, _dUshortConsts.View, _dSlotCounts!.View, _boolCoder.Offsets, _boolCoder.Window,
+            coder.Prepare(slots, tileStride);
+            symbols.Count(y, u, v, _dByteConsts.View, _dUshortConsts.View, _dSlotCounts!.View, coder.Offsets, coder.Window,
                 mbCols, mbRows, frameMiCols, frameMiRows, grid, t);
-            _boolCoder.Begin(_dSlotCounts.View, slots, tileStride);
+            coder.Begin(_dSlotCounts.View, slots, tileStride);
             await TraceLaunchAsync(_accelerator, "entropy: count + offsets");
             // enough windows for the most symbols the tile can have; the windows past its end exit at once
-            int waves = _boolCoder.WaveCount((long)slots * Vp9KeyframeSymbolsKernel.MaxSymbolsPerSlot);
+            int waves = coder.WaveCount((long)slots * Vp9KeyframeSymbolsKernel.MaxSymbolsPerSlot);
             for (int w = 0; w < waves; w++)
             {
-                _symbolsKernel.Write(y, u, v, _dByteConsts.View, _dUshortConsts.View, _dSlotCounts.View, _boolCoder.Offsets,
-                    _boolCoder.Window, _boolCoder.WindowSymbols, w, mbCols, mbRows, frameMiCols, frameMiRows, grid, t);
-                _boolCoder.CodeWave(w);
+                symbols.Write(y, u, v, _dByteConsts.View, _dUshortConsts.View, _dSlotCounts.View, coder.Offsets,
+                    coder.Window, coder.WindowSymbols, w, mbCols, mbRows, frameMiCols, frameMiRows, grid, t);
+                coder.CodeWave(w);
                 await pacer.LaunchedAsync();
                 await TraceLaunchAsync(_accelerator, "entropy: symbols + range pass, wave");
             }
-            _boolCoder.Finish(_dTile!.View.SubView((long)t * tileStride, tileStride), _dTileLen!.View.SubView(t, 1), vp9: true);
+            coder.Finish(_dTile!.View.SubView((long)t * tileStride, tileStride), _dTileLen!.View.SubView(t, 1), vp9: true);
             await TraceLaunchAsync(_accelerator, "entropy: carries + bytes");
         }
     }
@@ -935,7 +959,7 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         _compressedHeaderKernel.Dispose();
         _sequentialKernel.Dispose();
         _entropyKernel.Dispose();
-        _boolCoder.Dispose();
+        _boolCoder?.Dispose();
         _uncompressedHeaderKernel.Dispose();
         _assembleKernel.Dispose();
 

@@ -26,10 +26,18 @@
   own quantizer and loop filter level: a region of interest with one map for the clip or one for each frame, or adaptive quantization),
   `Vp8Filter` (the simple filter, sharpness, and the level deltas by reference and by mode), `Vp8QuantizerDeltas` (the luma DC, second
   order and chroma quantizers against the frame's) and `Vp8Version` (stream versions 0 to 3: bilinear motion compensation, the simple
-  filter, whole-pixel chroma vectors). `Vp8InterFrameEncoderGpu` has the same settings as properties.
+  filter, whole-pixel chroma vectors).
   Each frame also updates the probabilities of its intra modes and motion vectors where that costs fewer bits: five inter frames of a
   picture whose tiles all get a new vector each frame, off / on: 40419 / 40096 bytes (352x288, q 30), 17313 / 17067 (q 80), 91557 / 90228
   (834x470, q 60), at the same luma error.
+- **The first file in a browser starts sooner: a codec's kernels are loaded together**, so the browser builds their pipelines side by
+  side instead of one after another, and more of the WebGPU shaders are made at build time instead of in the browser. First two-frame
+  352x288 file with an empty shader cache, Chrome on an RTX 4070, before / after (one run each): VP8 16.9 / 6.5 s, VP9 29.3 / 7.2 s,
+  AV1 67.6 / 31.9 s. The library grows by those shaders: 5.7 to 6.4 MB as a Brotli download.
+- **VP8 files: hidden alt-ref frames.** `VideoFileEncodeOptions.Vp8AltRefInterval` codes a later picture ahead of its turn as a frame
+  that is not shown, which the frames before it predict from; WebM and Matroska only (MP4 has no place for a frame without a duration).
+  Off by default: on a 26-frame 352x288 clip it costs 4 to 9 % more bytes at almost the same luma error.
+  Macroblocks with several vectors can now also be predicted from golden and alt-ref.
 - **AV1 files: chroma from luma.** Intra blocks, in key frames and for new content in inter frames, can predict their colour from
   their own brightness (UV_CFL_PRED), where that codes better. 352x288 at q 60, off / on: a texture whose colour follows its
   brightness 45201 / 30136 bytes at a chroma error of 1.767 / 0.654; a smooth picture 16180 / 15242 bytes at 1.149 / 1.025; an inter

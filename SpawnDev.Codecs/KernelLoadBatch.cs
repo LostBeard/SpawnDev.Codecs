@@ -46,6 +46,27 @@ internal static class KernelLoadBatch
     private static readonly ConditionalWeakTable<Context, Batch> Batches = new();
 
     /// <summary>
+    /// <paramref name="kernel"/>, loaded by <paramref name="load"/> the first time it is asked for: for a kernel only some callers need, so that the
+    /// others do not wait for it (in a browser a large one takes seconds to generate and to build).
+    /// </summary>
+    internal static T OnFirstUse<T>(Accelerator accelerator, ref T? kernel, Func<Accelerator, T> load) where T : class
+    {
+        if (kernel == null)
+        {
+            using var loads = Scope(accelerator);
+            kernel = load(accelerator);
+        }
+        return kernel;
+    }
+
+    /// <summary>
+    /// WebGPU: builds the pipelines of kernels that are already loaded (with <c>LoadAutoGroupedStreamKernel</c>), side by side. A kernel loaded in a
+    /// constructor has no pipeline yet: the browser would build each one when it is first launched, one after another. Other backends: nothing to do.
+    /// </summary>
+    internal static Task BuildPipelinesAsync(Accelerator accelerator, params Delegate[] kernels)
+        => accelerator is SpawnDev.ILGPU.WebGPU.WebGPUAccelerator web ? Task.WhenAll(Array.ConvertAll(kernels, web.PrecompileAutoGroupedAsync)) : Task.CompletedTask;
+
+    /// <summary>
     /// Tests only: false keeps the batches but skips the release, so one test can measure what the release saves (heap)
     /// and costs (load time) on the same codec. Always true outside that test.
     /// </summary>

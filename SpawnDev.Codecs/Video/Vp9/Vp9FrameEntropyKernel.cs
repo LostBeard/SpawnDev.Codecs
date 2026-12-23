@@ -146,13 +146,14 @@ public sealed class Vp9FrameEntropyKernel : IDisposable
     // length). Fix at the codegen level (helper extraction so the inlined
     // body becomes a fn-def call) is Geordi's lane - tracked via DevComms
     // tuvok-to-geordi-codecs-wasm-monolithic-inlining-2026-05-06.md.
-    private readonly Action<
+    // Loaded when first run: the GPUs code a frame with the parallel coder (Vp8BoolEncoderParallelGpu) and need it for batches only.
+    private Action<
         Index1D,
         ArrayView<short>, ArrayView<short>, ArrayView<short>,
         ArrayView<byte>, ArrayView<long>,
         ArrayView<byte>, ArrayView<ushort>,
         ArrayView<byte>, ArrayView<int>,
-        Vp9FrameEntropyBatchStrides, int> _batchKernel;
+        Vp9FrameEntropyBatchStrides, int>? _batchKernel;
 
     /// <summary>Compile.</summary>
     public Vp9FrameEntropyKernel(Accelerator accelerator)
@@ -162,13 +163,6 @@ public sealed class Vp9FrameEntropyKernel : IDisposable
         _accelerator = accelerator;
         _ctx = new StageBuffer<byte>(accelerator);
         _state = new StageBuffer<int>(accelerator);
-        _batchKernel = accelerator.LoadAutoGroupedStreamKernel<
-            Index1D,
-            ArrayView<short>, ArrayView<short>, ArrayView<short>,
-            ArrayView<byte>, ArrayView<long>,
-            ArrayView<byte>, ArrayView<ushort>,
-            ArrayView<byte>, ArrayView<int>,
-            Vp9FrameEntropyBatchStrides, int>(Vp9EntropyStepKernel);
     }
 
     /// <summary>
@@ -307,10 +301,17 @@ public sealed class Vp9FrameEntropyKernel : IDisposable
         }
         int slots = strides.TileSbCols * strides.TileSbRows * 16;
         int steps = (slots + LeavesPerLaunch - 1) / LeavesPerLaunch;
+        var kernel = KernelLoadBatch.OnFirstUse(_accelerator, ref _batchKernel, static a => a.LoadAutoGroupedStreamKernel<
+            Index1D,
+            ArrayView<short>, ArrayView<short>, ArrayView<short>,
+            ArrayView<byte>, ArrayView<long>,
+            ArrayView<byte>, ArrayView<ushort>,
+            ArrayView<byte>, ArrayView<int>,
+            Vp9FrameEntropyBatchStrides, int>(Vp9EntropyStepKernel));
         var pacer = new LaunchPacer(_accelerator);
         for (int s = 0; s < steps; s++)
         {
-            _batchKernel(frameCount,
+            kernel(frameCount,
                 yCoefs, uCoefs, vCoefs,
                 outBuf, outLen,
                 byteConsts, ushortConsts,
@@ -321,6 +322,7 @@ public sealed class Vp9FrameEntropyKernel : IDisposable
     }
 
     /// <summary>One bounded step of the entropy walk: thread = one frame, the next leaf slots of its walk.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void Vp9EntropyStepKernel(
         Index1D idx,
         ArrayView<short> yCoefs, ArrayView<short> uCoefs, ArrayView<short> vCoefs,

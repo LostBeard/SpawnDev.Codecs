@@ -130,6 +130,7 @@ internal static class Vp9CompressedHeaderKernels
         return s.ToArray();
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CompressedHeaderKernel(Index1D index, ArrayView<byte> frame, ArrayView<int> ctx, ArrayView<int> invMap,
         ArrayView<int> args, ArrayView<int> results, ArrayView<int> segs)
     {

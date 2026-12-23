@@ -27,10 +27,13 @@ public sealed class Vp9DequantizerComputeKernel : IDisposable
         ArrayView<short>, ArrayView<short>, ArrayView<int>,
         int, int, int, int, int> _kernel;
 
-    private readonly Action<
+    private Action<
         Index1D,
         ArrayView<short>, ArrayView<short>, ArrayView<int>,
-        int, int, int, int, int, int> _batchKernel;
+        int, int, int, int, int, int>? _batchKernel;   // loaded by the first batch
+
+    /// <summary>WebGPU: builds the pipeline a single frame uses now (<see cref="KernelLoadBatch.BuildPipelinesAsync"/>).</summary>
+    internal Task BuildPipelinesAsync() => KernelLoadBatch.BuildPipelinesAsync(_accelerator, Vp9DequantizerComputeComputeKernel);
 
     /// <summary>Compile.</summary>
     public Vp9DequantizerComputeKernel(Accelerator accelerator)
@@ -42,10 +45,6 @@ public sealed class Vp9DequantizerComputeKernel : IDisposable
             Index1D,
             ArrayView<short>, ArrayView<short>, ArrayView<int>,
             int, int, int, int, int>(Vp9DequantizerComputeComputeKernel);
-        _batchKernel = accelerator.LoadAutoGroupedStreamKernel<
-            Index1D,
-            ArrayView<short>, ArrayView<short>, ArrayView<int>,
-            int, int, int, int, int, int>(Vp9DequantizerComputeComputeBatchKernel);
     }
 
     /// <summary>Batch dequantizer: extent=N, each thread fills one frame's slot.</summary>
@@ -56,7 +55,11 @@ public sealed class Vp9DequantizerComputeKernel : IDisposable
         int frameCount, int dequantStride)
     {
         if (frameCount <= 0) throw new ArgumentOutOfRangeException(nameof(frameCount));
-        _batchKernel(frameCount, dcQLookup, acQLookup, dequantOut,
+        var kernel = KernelLoadBatch.OnFirstUse(_accelerator, ref _batchKernel, static a => a.LoadAutoGroupedStreamKernel<
+            Index1D,
+            ArrayView<short>, ArrayView<short>, ArrayView<int>,
+            int, int, int, int, int, int>(Vp9DequantizerComputeComputeBatchKernel));
+        kernel(frameCount, dcQLookup, acQLookup, dequantOut,
             baseQIndex, yDcDelta, yAcDelta, uvDcDelta, uvAcDelta, dequantStride);
     }
 

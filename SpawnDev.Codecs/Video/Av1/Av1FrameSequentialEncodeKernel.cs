@@ -788,6 +788,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// lives in the tile's scratchInt slot between launches; the launch that codes the tile's last slot finishes
     /// the coder and writes tileLen.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     internal static void Av1RangeCodeTileKernel(
         Index1D idx,
         ArrayView<byte> tileBytes, ArrayView<long> tileLen,

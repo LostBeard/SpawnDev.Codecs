@@ -197,7 +197,6 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     private async Task LoadKernelsAsync()
     {
-        _boolCoder ??= new Vp8BoolEncoderParallelGpu(_acc);
         // started together: the browser builds their pipelines side by side
         await KernelLoadBatch.TogetherAsync(_acc,
             async () => _setup = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
@@ -208,8 +207,6 @@ public sealed class Vp9EncoderGpu : IDisposable
                 ArrayView<int>, ArrayView<short>, ArrayView<ushort>>(Vp9InterEncodeKernels.ForwardKernel),
             async () => _residual = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits8>),
-            async () => _entropy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp9InterEntropy.StepKernel),
             async () => _downsample = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(
                 Vp9MotionSearchKernels.DownsampleKernel),
             async () => _fullPel = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
@@ -217,14 +214,28 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => _refine = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp9MotionSearchKernels.RefineKernel),
             async () => _compressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>>(Vp9InterHeaderKernels.CompressedHeaderKernel),
+            LoadEntropyAsync,
+            _key.BuildPipelinesAsync,
+            async () => _uncompressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int>(
+                Vp9InterHeaderKernels.UncompressedHeaderKernel),
+            _contexts.LoadKernelsAsync);
+    }
+
+    /// <summary>The kernels of the entropy coder this accelerator uses (<see cref="SerialEntropy"/>), unless they are loaded.</summary>
+    private Task LoadEntropyAsync()
+    {
+        if (SerialEntropy)
+            return _entropy != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(_acc,
+                async () => _entropy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp9InterEntropy.StepKernel));
+        if (_boolCoder != null) return Task.CompletedTask;
+        _boolCoder = new Vp8BoolEncoderParallelGpu(_acc);   // its kernels are the key frame encoder's: the pipelines are built there
+        return KernelLoadBatch.TogetherAsync(_acc,
             async () => _modes = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, int>(Vp9InterSymbols.ModeKernel),
             async () => _symbols = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<ushort>,
-                Vp9InterSymbolParams>(Vp9InterSymbols.SymbolsKernel),
-            async () => _uncompressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int>(
-                Vp9InterHeaderKernels.UncompressedHeaderKernel),
-            _contexts.LoadKernelsAsync);
+                Vp9InterSymbolParams>(Vp9InterSymbols.SymbolsKernel));
     }
 
     /// <summary>
@@ -500,6 +511,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.PrevMvOffset] = (1 - _mapCur) * _miCount * Vp9PLayout.MvStride;
         e[Vp9EArg.TileLog2Cols] = grid.Log2Cols;
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
+        await LoadEntropyAsync();   // loaded already, unless SerialEntropy changed since
         var pacer = new LaunchPacer(_acc);
         if (SerialEntropy)
         {

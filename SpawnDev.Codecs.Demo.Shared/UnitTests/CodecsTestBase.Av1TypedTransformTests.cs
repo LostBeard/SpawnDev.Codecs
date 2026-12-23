@@ -37,7 +37,7 @@ public abstract partial class CodecsTestBase
         if (size == 4) Av1Inverse2dTransformGpu.Inverse4x4DctDct(dq, b * 256, outs, o + 512, outs, o + 1024);
         else if (size == 8) Av1Inverse2dTransformGpu.Inverse8x8DctDct(dq, b * 256, outs, o + 512, outs, o + 1024);
         else Av1Inverse2dTransformGpu.Inverse16x16DctDct(dq, b * 256, outs, o + 512, outs, o + 1024);
-        Av1Itx.Inverse2d(outs, o + 768, size == 16 ? 2 : size == 8 ? 1 : 0, size, size, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], 8, outs, o + 1600);
+        Av1Itx.Inverse2d(outs, o + 768, size == 16 ? 2 : size == 8 ? 1 : 0, size, size, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], 8, outs, o + 1600, 16);
     }
 
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]

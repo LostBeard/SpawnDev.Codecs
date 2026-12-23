@@ -394,6 +394,7 @@ internal static class Vp9InterEntropy
     /// <paramref name="tileOrigin"/> = first superblock column | first superblock row &lt;&lt; 16, <paramref name="tileSize"/>
     /// = superblock columns | rows &lt;&lt; 16; the slots are the tile's superblocks in raster order, 16 each.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void StepKernel(Index1D index, ArrayView<byte> outBuf, ArrayView<long> outLen, ArrayView<short> levels, ArrayView<int> mi,
         ArrayView<int> a, ArrayView<int> ctx, ArrayView<int> t, ArrayView<byte> byteConsts, ArrayView<ushort> ushortConsts, ArrayView<int> st,
         ArrayView<int> maps, int leaves, int tileOrigin, int tileSize)

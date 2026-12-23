@@ -87,6 +87,7 @@ internal static class Vp9AdaptKernels
     }
 
     /// <summary>One thread: libvpx's backward adaptation of the current context (slot 4) from the loaded one and the summed counts.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void AdaptKernel(Index1D index, ArrayView<int> ctx, ArrayView<int> c, ArrayView<int> t, ArrayView<int> args,
         ArrayView<int> results, ArrayView<int> totals)
     {

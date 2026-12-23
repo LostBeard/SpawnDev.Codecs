@@ -35,7 +35,7 @@ internal static class Av1ReconKernels
             else
             {
                 int w = tab[Av1Tables.TxSizeWide + tx], h = tab[Av1Tables.TxSizeHigh + tx];
-                Av1Itx.Inverse2d(coef, at, tx, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], bd, scratch, sAt);
+                Av1Itx.Inverse2d(coef, at, tx, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], bd, scratch, sAt, 64);
             }
         }
     }

@@ -27,6 +27,7 @@ internal static class Vp9InterHeaderKernels
     internal const int NoUpdateBools = 3 + 21 + 4 + 10 + 36 + 48 + 3 + 2 * 22 + 2 * 9;
 
     /// <summary>One thread: the compressed header (every probability stays at its default); its length to <paramref name="outLen"/>[0].</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CompressedHeaderKernel(Index1D index, ArrayView<byte> outBuf, ArrayView<long> outLen)
     {
         var state = Vp8BoolEncoderGpu.Init();
@@ -46,6 +47,7 @@ internal static class Vp9InterHeaderKernels
     /// header's length (on the accelerator, from <see cref="CompressedHeaderKernel"/>). Its length to
     /// <paramref name="outLen"/>[0].
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void UncompressedHeaderKernel(Index1D index, ArrayView<byte> outBuf, ArrayView<long> outLen, ArrayView<long> firstPartitionSize,
         int width, int baseQIndex, int errorResilient, int tileLog2)
     {

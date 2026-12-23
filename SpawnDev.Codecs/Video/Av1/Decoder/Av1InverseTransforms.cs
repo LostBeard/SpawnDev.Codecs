@@ -124,16 +124,23 @@ internal static class Av1Itx
     // TXFM_TYPE of libaom (av1_txfm_type_ls[size idx][1-D type]): 1-D type DCT 0, ADST 1, FLIPADST 2, IDTX 3
     private const int TDct = 0, TAdst = 1, TIdtx = 3;
 
-    /// <summary>One 1-D inverse transform of length n (4 .. 64), type t (DCT / ADST / IDTX), s[i..] -> s[o..].</summary>
-    private static void Txfm1d(ArrayView<int> s, int i, int o, int n, int t, int range)
+    /// <summary>
+    /// One 1-D inverse transform of length n (4 .. 64), type t (DCT / ADST / IDTX), s[i..] -> s[o..]. <paramref name="longest"/>: the longest
+    /// one the kernel can meet, a CONSTANT at the call site, so that a kernel with small blocks does not contain the 32- and 64-point ones.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Txfm1d(ArrayView<int> s, int i, int o, int n, int t, int range, int longest)
     {
         if (t == TDct)
         {
             if (n == 4) Av1Itx1d.Idct4(s, i, o, range);
             else if (n == 8) Av1Itx1d.Idct8(s, i, o, range);
             else if (n == 16) Av1Itx1d.Idct16(s, i, o, range);
-            else if (n == 32) Av1Itx1d.Idct32(s, i, o, range);
-            else Av1Itx1d.Idct64(s, i, o, range);
+            else if (longest > 16)
+            {
+                if (n == 32) Av1Itx1d.Idct32(s, i, o, range);
+                else Av1Itx1d.Idct64(s, i, o, range);
+            }
         }
         else if (t == TAdst)
         {
@@ -166,9 +173,11 @@ internal static class Av1Itx
     /// The residual of one transform block, in place (see the file header): <paramref name="vtx"/> / <paramref name="htx"/>
     /// = libaom vtx_tab / htx_tab of the tx type (1-D DCT 0, ADST 1, FLIPADST 2, IDTX 3), <paramref name="w"/> x
     /// <paramref name="h"/> the transform's size, <paramref name="tx"/> its TX_SIZE, <paramref name="s"/> this thread's
-    /// scratch at <paramref name="sAt"/> (ScratchInts).
+    /// scratch at <paramref name="sAt"/> (ScratchInts). <paramref name="longest"/>: the longest side the kernel can meet, a CONSTANT at every
+    /// call site (16: the kernel does not contain the 32- and 64-point transforms, most of this code).
     /// </summary>
-    public static void Inverse2d(ArrayView<int> c, int at, int tx, int w, int h, int vtx, int htx, int bd, ArrayView<int> s, int sAt)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Inverse2d(ArrayView<int> c, int at, int tx, int w, int h, int vtx, int htx, int bd, ArrayView<int> s, int sAt, int longest)
     {
         int rangeRow = bd == 8 ? 16 : (bd == 10 ? 18 : 20);
         int rangeCol = bd == 12 ? 18 : 16;
@@ -208,7 +217,7 @@ internal static class Av1Itx
                 for (int r = 0; r < h; r++) s[tin + r] = Clamp(c[col + r], colClamp);
                 n = h; type = tCol; range = rangeCol;
             }
-            if (run) Txfm1d(s, tin, tout, n, type, range);
+            if (run) Txfm1d(s, tin, tout, n, type, range, longest);
             if (rowPass && run)
             {
                 int r = li;

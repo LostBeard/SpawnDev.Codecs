@@ -90,6 +90,7 @@ internal static class Vp9MotionSearchKernels
     /// <paramref name="half"/> hold the source's plane then the reference's, tightly packed; the full size planes are
     /// in <paramref name="src"/> and <paramref name="pool"/>). Writes the MV (1/8 pixel) to <paramref name="mvs"/>.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FullPelKernel(Index1D index, ArrayView<byte> quarter, ArrayView<byte> half, ArrayView<byte> src, ArrayView<byte> pool,
         ArrayView<int> a, ArrayView<int> mvs)
     {
@@ -160,6 +161,7 @@ internal static class Vp9MotionSearchKernels
     /// leaves to the left, above, right and below (from <paramref name="mvsIn"/>: every leaf reads the same snapshot).
     /// One prediction call site, in the candidate loop.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
         ArrayView<int> mi, ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> scratch, int mode)
     {

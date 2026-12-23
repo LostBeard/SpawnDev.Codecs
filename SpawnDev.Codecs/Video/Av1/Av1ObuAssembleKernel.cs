@@ -118,6 +118,7 @@ public sealed class Av1ObuAssembleKernel : IDisposable
     /// prefix's offset in the blob to <c>tileOffsets[tileCount + 1]</c>, the prefix's length to
     /// <c>tileOffsets[tileCount + 2]</c>.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void Av1TileOffsetsKernel(
         Index1D _, ArrayView<long> tileLen, ArrayView<int> tileOffsets, ArrayView<byte> blob, int tileCount, int bLen)
     {
@@ -142,6 +143,7 @@ public sealed class Av1ObuAssembleKernel : IDisposable
         tileOffsets[tileCount + 2] = BlobInt32(blob, entry + 8);
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void Av1ObuAssembleByteKernel(
         Index1D idx, ArrayView<byte> blob, ArrayView<byte> tiles, ArrayView<long> tileLen, ArrayView<int> tileOffsets,
         ArrayView<byte> output, ArrayView<int> outLen, int bOffset, int bLen, int tileCount, int tileStride)

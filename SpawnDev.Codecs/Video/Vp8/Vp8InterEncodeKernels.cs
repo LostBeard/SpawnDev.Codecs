@@ -85,6 +85,7 @@ internal static class Vp8InterEncodeKernels
     /// (<see cref="Vp8DecisionList"/>). <paramref name="tables"/>: <see cref="Vp8FullTables"/> and the frame's coefficient probabilities
     /// (<see cref="ProbsAt"/>).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void HeaderKernel(Index1D i, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<int> meta, ArrayView<short> list,
         int mbCols, int mbRows, int qIndex, int keyFrame, int log2Parts)
     {
@@ -231,6 +232,7 @@ internal static class Vp8InterEncodeKernels
     /// Thread = one macroblock: the decisions of its mode info (its segment where the frame sends the map, the modes, the vectors) into its
     /// region of <paramref name="list"/> (<see cref="Vp8DecisionList"/>). Every neighbour is final, so no macroblock waits for another.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ModesKernel(Index1D index, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<int> meta, ArrayView<short> list,
         int mbCols, int mbRows, int keyFrame)
     {
@@ -267,6 +269,7 @@ internal static class Vp8InterEncodeKernels
     /// probabilities, a flag and all three chroma ones, a flag for each of the 38 vector probabilities and its upper seven bits.
     /// <paramref name="update"/> 0: none.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ModeProbsKernel(Index1D i, ArrayView<byte> tables, ArrayView<int> counts, ArrayView<int> cost, ArrayView<short> list, int update)
     {
         if (i != 0) return;
@@ -335,6 +338,7 @@ internal static class Vp8InterEncodeKernels
     /// from <paramref name="tables"/>.
     /// <paramref name="finish"/> != 0, the last launch: ends the partition, its length to outLen[0].
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FirstPartitionKernel(Index1D i, ArrayView<byte> tables, ArrayView<short> list, ArrayView<byte> scratch, ArrayView<int> outLen,
         int macroblocks, int p1At, int first, int regions, int finish)
     {
@@ -410,6 +414,7 @@ internal static class Vp8InterEncodeKernels
     /// raster order, each with the above / left "has coefficients" contexts a decoder has there (Vp8FullTokenKernel): they come from the
     /// neighbours' levels (<see cref="NeighbourContexts"/>), all final by now, so no partition waits for the row above in another one.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void TokenKernel(Index1D index, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<short> coeffs, ArrayView<byte> scratch,
         ArrayView<int> outLen, int mbCols, int mbRows, int log2Parts, int p1At, int partBytes, int first, int macroblocks, int finish)
     {
@@ -482,6 +487,7 @@ internal static class Vp8InterEncodeKernels
     /// ctx * 11 + node) * 2 + bit. The contexts come from the levels of the macroblocks above and to the left
     /// (<see cref="NeighbourContexts"/>), so every macroblock counts at once; the sums do not depend on the order.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CountTokensKernel(Index1D index, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<short> coeffs, ArrayView<int> counts, int mbCols)
     {
         int mb = index;
@@ -508,6 +514,7 @@ internal static class Vp8InterEncodeKernels
     /// only the decisions' token price does (<see cref="EstAt"/>). <paramref name="cost"/>: the cost of a bool in 1/256 bits by
     /// probability (256 ints, vp8_prob_cost).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ChooseProbsKernel(Index1D index, ArrayView<byte> tables, ArrayView<int> counts, ArrayView<int> cost, int reset, int estimate)
     {
         int k = index, c0 = counts[2 * k], c1 = counts[2 * k + 1], n = c0 + c1;
@@ -592,6 +599,7 @@ internal static class Vp8InterEncodeKernels
     }
 
     /// <summary>Thread = one macroblock: its inter cost "infinite" (a key frame: every macroblock intra).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void AllIntraKernel(Index1D mb, ArrayView<long> costs) => costs[mb] = long.MaxValue;
 
     /// <summary>
@@ -759,6 +767,7 @@ internal static class Vp8InterEncodeKernels
     /// LAST: writes the macroblock's record (inter, LAST, skipped), its vectors and the score; 1 golden, 2 alt-ref: the vector and its
     /// score only (<see cref="ReferenceAt"/>), candidates of the inter choice (<see cref="Candidate"/>).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RefineKernel(Index1D index, ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, ArrayView<int> fullPel,
         ArrayView<byte> recs, ArrayView<int> mvs, int refBase, int mbCols, int mbRows, int lengthCost, int reference, int taps)
     {
@@ -868,6 +877,7 @@ internal static class Vp8InterEncodeKernels
     /// the macroblock's costs (CandidateKernel settles them and PriceKernel compares them exactly). All on the macroblock's best reference
     /// (<see cref="SplitReference"/>): LAST at <paramref name="lastBase"/>, golden, alt-ref (-1: not searched).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SplitSearchKernel(Index1D index, ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, ArrayView<int> mvs,
         int lastBase, int goldenBase, int altBase, int mbCols, int mbRows, int sadPerBit, int subBlocks, int taps)
     {
@@ -1147,6 +1157,7 @@ internal static class Vp8InterEncodeKernels
     /// into <paramref name="costs"/>[mb] (PriceKernel adds its bits, which depend on the neighbours' final choices, and compares it
     /// with the other vectors'). <paramref name="q"/>: the quantizers of the record's segment (<see cref="QArg"/>).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ResidualKernel(Index1D index, ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, ArrayView<byte> recs,
         ArrayView<long> costs, ArrayView<int> q, int curBase, int mbCols, int mbRows)
     {
@@ -1213,6 +1224,7 @@ internal static class Vp8InterEncodeKernels
     /// bitstream's own. Thread = slot * 3 + 0: every candidate of the macroblock but the SPLITMV ones, + 1 and + 2: those
     /// (<see cref="SettleSplit"/>; q[Split]).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CandidateKernel(Index1D index, ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, ArrayView<byte> recs,
         ArrayView<int> mvs, ArrayView<int> cands, ArrayView<int> q, ArrayView<byte> tables, ArrayView<int> cost, ArrayView<int> itab,
         int mbCols, int mbRows, int diag, int rowLo)
@@ -1301,6 +1313,7 @@ internal static class Vp8InterEncodeKernels
     /// residual transformed and quantized into the candidate's levels as <see cref="CodeLuma"/> / <see cref="CodeChroma"/> do, a luma
     /// block's DC left to PriceKernel's Walsh transform (SPLITMV: quantized here). Candidate 0 is coded already.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CodeCandidateKernel(Index1D index, ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, ArrayView<byte> recs,
         ArrayView<int> cands, ArrayView<int> q, ArrayView<int> itab, int mbCols, int mbRows, int diag, int rowLo)
     {
@@ -1352,6 +1365,7 @@ internal static class Vp8InterEncodeKernels
     /// price with the contexts the bitstream will give them (<see cref="TokenRate"/>), its D + lambda R into <paramref name="costs"/>
     /// at <see cref="Candidate.Price"/> (one not tried: "infinite").
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void PriceKernel(Index1D index, ArrayView<short> coeffs, ArrayView<byte> recs, ArrayView<long> costs, ArrayView<int> cands, ArrayView<int> q,
         ArrayView<byte> tables, ArrayView<int> cost, int mbCols, int mbRows, int diag, int rowLo)
     {
@@ -1392,6 +1406,7 @@ internal static class Vp8InterEncodeKernels
     /// the macroblock is coded with: its levels, its prediction into the frame at q[CurBase], and (the Y2 thread) its record, vectors
     /// and price (costs[mb], for IntraCommitKernel). The decoder's recon pass (interPass 2) adds the residual once the intra decision is made.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CommitKernel(Index1D index, ArrayView<byte> frames, ArrayView<short> coeffs, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<long> costs,
         ArrayView<int> cands, ArrayView<int> q, ArrayView<int> itab, int mbCols, int mbRows, int diag, int rowLo)
     {
@@ -1479,6 +1494,7 @@ internal static class Vp8InterEncodeKernels
     /// 4x4 block: the block predicted in a 16x16 luma or 8x8 chroma mode from the reconstructed neighbours by the decoder's rules (<see cref="Pred"/>),
     /// its residual transformed and quantized into the mode's levels, a luma block's DC left to IntraPriceKernel's Walsh transform.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraBlockKernel(Index1D index, ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, ArrayView<byte> recs,
         ArrayView<int> cands, ArrayView<int> q, int curBase, int mbCols, int mbRows, int diag, int rowLo)
     {
@@ -1500,6 +1516,7 @@ internal static class Vp8InterEncodeKernels
     /// the ones to its left, above and above right, so the ones of equal column + 2 row, two at most, are searched at once: ten steps of two
     /// passes, a try for each sub-block and mode, then the best one's reconstruction. Each choice is priced with the bitstream's contexts.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 32)]
     public static void BPredKernel(ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, ArrayView<byte> recs, ArrayView<long> costs,
         ArrayView<int> cands, ArrayView<int> q, ArrayView<byte> tables, ArrayView<int> cost, int curBase, int mbCols, int mbRows, int diag, int rowLo)
     {
@@ -1586,6 +1603,7 @@ internal static class Vp8InterEncodeKernels
     /// The intra choice, third launch: thread = slot * 8 + mode (+ 4: chroma): the mode's D + lambda R and the tokens' part of it, with the
     /// contexts the bitstream will give them (<see cref="TokenRate"/>: the neighbours above and to the left are final here), a luma mode's Y2 block first.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraPriceKernel(Index1D index, ArrayView<short> coeffs, ArrayView<byte> recs, ArrayView<long> costs, ArrayView<int> cands, ArrayView<int> q,
         ArrayView<byte> tables, ArrayView<int> cost, int mbCols, int mbRows, int diag, int rowLo)
     {
@@ -1618,6 +1636,7 @@ internal static class Vp8InterEncodeKernels
     /// inter cost (costs[mb]; a key frame: "infinite"). Where intra is cheaper the macroblock becomes intra: the modes' levels, and (the Y2 thread) its
     /// record (LAST -> intra, the modes, the vectors 0); the decoder's intra pass then predicts and reconstructs it.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraCommitKernel(Index1D index, ArrayView<short> coeffs, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<long> costs,
         ArrayView<int> cands, ArrayView<int> q, int mbCols, int mbRows, int diag, int rowLo)
     {
@@ -2032,6 +2051,7 @@ internal static class Vp8InterEncodeKernels
     /// the least squared error (each candidate's <paramref name="rows"/> row sums in <paramref name="sums"/>, added in 64 bits;
     /// a tie keeps the lower level) into meta[FilterLevel]: the level the frame's header signals and its reconstruction gets.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void PickLevelKernel(Index1D i, ArrayView<int> sums, ArrayView<int> levels, ArrayView<int> meta, int candidates, int rows)
     {
         if (i != 0) return;
@@ -2054,6 +2074,7 @@ internal static class Vp8InterEncodeKernels
     /// Thread = one macroblock: its activity into <paramref name="activity"/>: log2 of the source luma's squared deviation from the macroblock's mean
     /// (plus 1), in 1/16 octaves (linear between the powers of two).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ActivityKernel(Index1D index, ArrayView<byte> src, ArrayView<int> activity, int mbCols)
     {
         int mb = index;
@@ -2073,6 +2094,7 @@ internal static class Vp8InterEncodeKernels
     }
 
     /// <summary>One thread: the frame's mean activity into activity[<paramref name="mbs"/>].</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void MeanActivityKernel(Index1D i, ArrayView<int> activity, int mbs)
     {
         if (i != 0) return;
@@ -2092,6 +2114,7 @@ internal static class Vp8InterEncodeKernels
     }
 
     /// <summary>Thread = one macroblock: ZEROMV on LAST, skipped (no coefficients), its vectors 0.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ZeroMvKernel(Index1D mb, ArrayView<byte> recs, ArrayView<int> mvs)
     {
         long rec = (long)(int)mb * Vp8MbRecord.Size;

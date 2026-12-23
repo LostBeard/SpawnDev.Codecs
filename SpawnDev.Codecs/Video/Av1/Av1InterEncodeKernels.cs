@@ -172,6 +172,7 @@ internal static class Av1InterEncodeKernels
     /// its edge handling), plus <paramref name="newMvCost"/> for a vector that has to be coded. Every position reads the same snapshot.
     /// <paramref name="costs"/> gets the cost of the vector kept.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RefineKernel(
         Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<byte> src,
         ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> costs, Av1FrameSeqEncodeParams p, int pass, int newMvCost)
@@ -246,6 +247,7 @@ internal static class Av1InterEncodeKernels
     /// corner and the left), an estimate of what the residual pass's choice among every mode reaches. <paramref name="count"/>[0]
     /// counts the intra positions.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraKernel(Index1D i, ArrayView<byte> src, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> count,
         Av1FrameSeqEncodeParams p, int bias, int modes)
     {
@@ -372,6 +374,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>Mode info pass: thread = one mode-info cell (row * FrameMiCols + col); <paramref name="mvs"/> has a vector per 16x16 position.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ModeInfoKernel(Index1D i, ArrayView<int> mi, ArrayView<int> mvs, Av1FrameSeqEncodeParams p)
     {
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols;
@@ -437,6 +440,7 @@ internal static class Av1InterEncodeKernels
     /// <paramref name="xfInt"/> at <paramref name="scratchStart"/> + thread * Av1IntraPred.ScratchInts; <paramref name="tab"/>: the
     /// decoder's tables.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ResidualKernel(
         Index1D i, ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs,
         ArrayView<byte> xfByte, ArrayView<int> xfInt, ArrayView<short> xfShort, ArrayView<int> tab, ArrayView<int> mi,
@@ -716,7 +720,7 @@ internal static class Av1InterEncodeKernels
         }
         coefs[ctxIndex] = Av1CoefEncoderGpu.ContextOf(ints, 0, n);
         if (any != 0)
-            Av1Itx.Inverse2d(ints, n, size == 16 ? 2 : size == 8 ? 1 : 0, size, size, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], 8, scratch, sAt);
+            Av1Itx.Inverse2d(ints, n, size == 16 ? 2 : size == 8 ? 1 : 0, size, size, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], 8, scratch, sAt, 16);
         // the residual is column-major (col * size + row)
         for (int r = 0; r < size; r++)
             for (int c = 0; c < size; c++)
@@ -789,6 +793,7 @@ internal static class Av1InterEncodeKernels
     /// Symbol pass: working thread t = (tile g = t / WaveSlots, slot waveStart + t % WaveSlots), entries into the thread's
     /// symbol slot (Av1SymbolStreamGpu), as the key frame's Av1SymbolizeKernel does.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SymbolizeKernel(
         Index1D idx,
         ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants,
@@ -992,6 +997,7 @@ internal static class Av1InterEncodeKernels
     /// mode to <paramref name="modes"/>: the cheapest that gives its vector. The grid's modes are still ModeInfoKernel's; the stack's
     /// vectors do not depend on them.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ModeKernel(Index1D i, ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> modes, ArrayView<int> scratch,
         Av1FrameSeqEncodeParams p, int start)
     {

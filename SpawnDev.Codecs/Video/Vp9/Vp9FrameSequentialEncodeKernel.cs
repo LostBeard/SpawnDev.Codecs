@@ -117,15 +117,18 @@ public sealed class Vp9FrameSequentialEncodeKernel : IDisposable
     /// Single-dispatch wave-front: gridSize=numFrames blocks, each block
     /// has peakDiag threads, processes one full frame's wave-front using
     /// Group.Barrier between diagonals. Eliminates per-diagonal launch
-    /// overhead.
+    /// overhead. Only batches of frames use it: loaded by the first one.
     /// </summary>
-    private readonly Action<
+    private Action<
         KernelConfig,
         ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
         ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
         ArrayView<short>, ArrayView<short>, ArrayView<short>,
         ArrayView<int>,
-        Vp9FrameSeqEncodeBatchParams, int, int> _singleDispatchBatchKernel;
+        Vp9FrameSeqEncodeBatchParams, int, int>? _singleDispatchBatchKernel;
+
+    /// <summary>WebGPU: builds the pipeline a single frame uses now (<see cref="KernelLoadBatch.BuildPipelinesAsync"/>).</summary>
+    internal Task BuildPipelinesAsync() => KernelLoadBatch.BuildPipelinesAsync(_accelerator, Vp9EncodeWavefrontBatchKernel);
 
     /// <summary>Compile.</summary>
     public Vp9FrameSequentialEncodeKernel(Accelerator accelerator)
@@ -141,12 +144,6 @@ public sealed class Vp9FrameSequentialEncodeKernel : IDisposable
             ArrayView<int>,
             Vp9FrameSeqEncodeBatchParams>(Vp9EncodeWavefrontBatchKernel, out var batchInfo);
         _batchGroupSize = batchInfo?.MinGroupSize ?? 1;
-        _singleDispatchBatchKernel = accelerator.LoadStreamKernel<
-            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<short>, ArrayView<short>, ArrayView<short>,
-            ArrayView<int>,
-            Vp9FrameSeqEncodeBatchParams, int, int>(Vp9EncodeWavefrontGroupKernel);
     }
 
     /// <summary>
@@ -284,13 +281,19 @@ public sealed class Vp9FrameSequentialEncodeKernel : IDisposable
             FrameMiRows = frameMiRows,
             FrameMiCols = frameMiCols,
         };
+        var kernel = KernelLoadBatch.OnFirstUse(_accelerator, ref _singleDispatchBatchKernel, static a => a.LoadStreamKernel<
+            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+            ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+            ArrayView<short>, ArrayView<short>, ArrayView<short>,
+            ArrayView<int>,
+            Vp9FrameSeqEncodeBatchParams, int, int>(Vp9EncodeWavefrontGroupKernel));
         // diagonals [dStart, dEnd) per launch (dStart rides in DiagAndRMin).
         var pacer = new LaunchPacer(_accelerator);
         for (int dStart = 0; dStart < totalDiagonals; dStart += DiagonalsPerLaunch)
         {
             int dEnd = Math.Min(dStart + DiagonalsPerLaunch, totalDiagonals);
             p.DiagAndRMin = dStart;
-            _singleDispatchBatchKernel(
+            kernel(
                 new KernelConfig(frameCount, peakDiag),
                 yPlane, uPlane, vPlane,
                 yRecon, uRecon, vRecon,
@@ -405,6 +408,7 @@ public sealed class Vp9FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>Batch wave-front kernel: thread = (frame, mb-on-diag).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void Vp9EncodeWavefrontBatchKernel(
         Index1D idx,
         ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane,

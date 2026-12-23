@@ -55,14 +55,19 @@ public sealed class Vp9KeyframeSymbolsKernel
     /// </summary>
     public const int MaxSymbolsPerSlot = 7 + 3 + 6 + 22 * 384 + 1;
 
+    private readonly Accelerator _acc;
     private readonly Action<Index1D, ArrayView<short>, ArrayView<short>, ArrayView<short>, ArrayView<byte>, ArrayView<ushort>,
         ArrayView<int>, ArrayView<int>, ArrayView<ushort>, Vp9KeySymbolParams> _kernel;
+
+    /// <summary>WebGPU: builds the pipeline a single frame uses now (<see cref="KernelLoadBatch.BuildPipelinesAsync"/>).</summary>
+    internal Task BuildPipelinesAsync() => KernelLoadBatch.BuildPipelinesAsync(_acc, SymbolsKernel);
 
     /// <summary>Compile.</summary>
     public Vp9KeyframeSymbolsKernel(Accelerator accelerator)
     {
         using var kernelLoads = KernelLoadBatch.Scope(accelerator);
         ArgumentNullException.ThrowIfNull(accelerator);
+        _acc = accelerator;
         _kernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<short>, ArrayView<short>,
             ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<ushort>, Vp9KeySymbolParams>(SymbolsKernel);
     }
@@ -111,6 +116,7 @@ public sealed class Vp9KeyframeSymbolsKernel
         _kernel(SlotCount(grid, tile), yCoefs, uCoefs, vCoefs, byteConsts, ushortConsts, counts, offsets, window, p);
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void SymbolsKernel(Index1D slot,
         ArrayView<short> yCoefs, ArrayView<short> uCoefs, ArrayView<short> vCoefs,
         ArrayView<byte> byteConsts, ArrayView<ushort> ushortConsts,
