@@ -278,9 +278,9 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     internal const int XfShortLength = 256;
 
     // A tile's range coder between launches, in its scratchInt slot.
-    private const int StStarted = 0;
-    private const int StDone = 1;
-    private const int StEnc = 2;   // Av1RangeEncoderGpu.StateInts
+    internal const int StStarted = 0;
+    internal const int StDone = 1;
+    internal const int StEnc = 2;   // Av1RangeEncoderGpu.StateInts
 
     /// <summary>Minimum scratchInt length per tile (the range coder's state between launches).</summary>
     public const int MinScratchIntLength = StEnc + Av1RangeEncoderGpu.StateInts;
@@ -1184,33 +1184,40 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// The partition syntax of a block the walker splits (libaom write_partition / AV1 spec 5.11.4): the full
     /// partition symbol when the block's lower and right halves both start inside the picture, split_or_horz when
     /// only the lower half is outside, split_or_vert when only the right half is outside, nothing when both are
-    /// (PARTITION_SPLIT is implied). <paramref name="halfMi"/> is half the block size in mi units.
+    /// (PARTITION_SPLIT is implied). <paramref name="halfMi"/> is half the block size in mi units;
+    /// <paramref name="named"/>: entries that name their CDF (Av1SymbolStreamGpu.Named).
     /// </summary>
     internal static void SymbolizeSplit(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<ushort> constsUshort,
         Av1FrameSeqEncodeParams p,
-        int miRow, int miCol, int bsize, int halfMi)
+        int miRow, int miCol, int bsize, int halfMi, bool named = false)
     {
         bool hasRows = miRow + halfMi < p.FrameMiRows;
         bool hasCols = miCol + halfMi < p.FrameMiCols;
         if (hasRows & hasCols)
         {
-            SymbolizePartition(sym, slotBase, ref n, constsUshort, p, miRow, miCol, bsize, PartitionSplit);
+            SymbolizePartition(sym, slotBase, ref n, constsUshort, p, miRow, miCol, bsize, PartitionSplit, named);
         }
         else if (hasCols)
         {
             // bottom edge: SPLIT (1) or HORZ (0)
             int ctx = GetPartitionContext(p, miRow, miCol, bsize);
-            Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, 1, constsUshort,
-                Av1KeyframeConstantsGpu.PartitionSplitOrHorzCdfOffset + ctx * 3, 2);
+            if (named)
+                Av1SymbolStreamGpu.Named(sym, slotBase, ref n, 1, Decoder.Av1ContextLayout.PartitionCdf + ctx * 11, 2, Av1SymbolStreamGpu.Edge.SplitOrHorizontal);
+            else
+                Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, 1, constsUshort,
+                    Av1KeyframeConstantsGpu.PartitionSplitOrHorzCdfOffset + ctx * 3, 2);
         }
         else if (hasRows)
         {
             // right edge: SPLIT (1) or VERT (0)
             int ctx = GetPartitionContext(p, miRow, miCol, bsize);
-            Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, 1, constsUshort,
-                Av1KeyframeConstantsGpu.PartitionSplitOrVertCdfOffset + ctx * 3, 2);
+            if (named)
+                Av1SymbolStreamGpu.Named(sym, slotBase, ref n, 1, Decoder.Av1ContextLayout.PartitionCdf + ctx * 11, 2, Av1SymbolStreamGpu.Edge.SplitOrVertical);
+            else
+                Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, 1, constsUshort,
+                    Av1KeyframeConstantsGpu.PartitionSplitOrVertCdfOffset + ctx * 3, 2);
         }
     }
 
@@ -1219,12 +1226,13 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<ushort> constsUshort,
         Av1FrameSeqEncodeParams p,
-        int miRow, int miCol, int bsize, int partition)
+        int miRow, int miCol, int bsize, int partition, bool named = false)
     {
         int ctx = GetPartitionContext(p, miRow, miCol, bsize);
         int nsyms = PartitionCdfNsyms(bsize);
         long cdfBase = Av1KeyframeConstantsGpu.PartitionCdfOffset + ctx * 11;
-        Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, partition, constsUshort, cdfBase, nsyms);
+        if (named) Av1SymbolStreamGpu.Named(sym, slotBase, ref n, partition, Decoder.Av1ContextLayout.PartitionCdf + ctx * 11, nsyms);
+        else Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, partition, constsUshort, cdfBase, nsyms);
     }
 
     // ===========================================================================
@@ -1316,7 +1324,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         int miRow, int miCol, int plane,
         int txSizeIdx,
         int txWMi, int txHMi,
-        Av1FrameSeqEncodeParams p, bool inter = false, int yMode = 0, int txSym = 1)
+        Av1FrameSeqEncodeParams p, bool inter = false, int yMode = 0, int txSym = 1, bool named = false)
     {
         // txSizeIdx is a CONSTANT at every call site (see SymbolizeLeaf): 2 = TX_16X16, 1 = TX_8X8, 0 = TX_4X4
         // (chroma of an edge 8x8 block). The quantized coefficients are the transform pass's, raster order.
@@ -1334,7 +1342,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             coefs, coefBase,
             levels, p.LevelsOff,
             txSizeIdx, plane, qctx: GetQctx(p.BaseQIndex),
-            txbSkipCtx, dcSignCtx, qindex: p.BaseQIndex, inter, yMode, txSym);
+            txbSkipCtx, dcSignCtx, qindex: p.BaseQIndex, inter, yMode, txSym, named);
     }
 
     // ===========================================================================

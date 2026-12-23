@@ -853,6 +853,55 @@ internal static class Av1InterEncodeKernels
         sym[slotBase] = n;
     }
 
+    /// <summary>
+    /// Range coder pass, as the key frame encoder's Av1RangeCodeTileKernel (working thread = tile, the slots of one wave), with the tile's CDFs in
+    /// <paramref name="ctx"/> (Decoder.Av1ContextLayout); <paramref name="update"/> 1: they adapt from symbol to symbol.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void RangeCodeKernel(Index1D idx, ArrayView<byte> tileBytes, ArrayView<long> tileLen, ArrayView<int> sym, ArrayView<int> scratchInt, ArrayView<int> ctx,
+        Av1FrameSeqEncodeParams p, Av1FrameBatchStrides s, int waveStart, int update)
+    {
+        int g = SerialThreadPlacement.WorkingThread(s.Placement, idx.X);
+        if (g < 0) return;
+        var state = scratchInt.SubView((long)g * s.ScratchIntStride, s.ScratchIntStride);
+        if (state[Av1FrameSequentialEncodeKernel.StDone] != 0) return;
+        var output = tileBytes.SubView((long)g * s.TileStride, s.TileStride);
+        var tp = Av1FrameSequentialEncodeKernel.TileParams(p, g);
+        var re = Av1RangeEncoderGpu.Init();
+        if (state[Av1FrameSequentialEncodeKernel.StStarted] != 0) re = Av1RangeEncoderGpu.Load(state, Av1FrameSequentialEncodeKernel.StEnc);
+        state[Av1FrameSequentialEncodeKernel.StStarted] = 1;
+        int slots = ((tp.TileMiRowEnd - tp.TileMiRowStart + 15) >> 4) * SbCols(tp) * 16;
+        int end = waveStart + s.WaveSlots < slots ? waveStart + s.WaveSlots : slots;
+        long symBase = (long)g * s.WaveSlots * Av1SymbolStreamGpu.SlotInts;
+        for (int slot = waveStart; slot < end; slot++)
+        {
+            long slotBase = symBase + (long)(slot - waveStart) * Av1SymbolStreamGpu.SlotInts;
+            int n = sym[slotBase];
+            // eight entries loaded together (why: Av1FrameSequentialEncodeKernel.RangeCodeStep); a slot has room for seven more than its entries
+            for (int i = 1; i <= n; i += 8)
+            {
+                int e0 = sym[slotBase + i], e1 = sym[slotBase + i + 1], e2 = sym[slotBase + i + 2], e3 = sym[slotBase + i + 3];
+                int e4 = sym[slotBase + i + 4], e5 = sym[slotBase + i + 5], e6 = sym[slotBase + i + 6], e7 = sym[slotBase + i + 7];
+                int count = n - i + 1 < 8 ? n - i + 1 : 8;
+                for (int k = 0; k < count; k++)
+                {
+                    int entry = k < 4 ? (k < 2 ? (k == 0 ? e0 : e1) : (k == 2 ? e2 : e3)) : (k < 6 ? (k == 4 ? e4 : e5) : (k == 6 ? e6 : e7));
+                    Av1SymbolStreamGpu.Encode(ref re, output, entry, ctx, g * Av1ContextLayout.Size, update);
+                }
+            }
+        }
+        if (end >= slots)
+        {
+            Av1RangeEncoderGpu.Done(ref re, output);
+            tileLen[g] = re.OutLen;
+            state[Av1FrameSequentialEncodeKernel.StDone] = 1;
+        }
+        Av1RangeEncoderGpu.Save(state, Av1FrameSequentialEncodeKernel.StEnc, ref re);
+    }
+
+    /// <summary>Every tile's CDFs (one after another in <paramref name="ctx"/>) from the ones at <paramref name="at"/> of <paramref name="from"/>.</summary>
+    public static void StartContextsKernel(Index1D i, ArrayView<int> ctx, ArrayView<int> from, int at) => ctx[i] = from[at + i % Av1ContextLayout.Size];
+
     /// <summary>The slot's partition syntax (the key frame's: the same block sizes), then its one or up to four blocks.</summary>
     private static void SymbolizeSlot(
         ArrayView<int> sym, long slotBase, ref int n,
@@ -870,18 +919,18 @@ internal static class Av1InterEncodeKernels
         if (q == 0)
         {
             SymbolizeRestoration(sym, slotBase, ref n, constants, sbMiRow, sbMiCol);
-            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, sbMiRow, sbMiCol, 12, 8);
+            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, sbMiRow, sbMiCol, 12, 8, named: true);
         }
         if (!((miRow32 < p.FrameMiRows) & (miCol32 < p.FrameMiCols))) return;
         if (q16 == 0)
-            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow32, miCol32, 9, 4);
+            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow32, miCol32, 9, 4, named: true);
         if (!((miRow16 < p.FrameMiRows) & (miCol16 < p.FrameMiCols))) return;
 
         bool whole = Whole16(p, miRow16, miCol16);
         if (whole)
-            Av1FrameSequentialEncodeKernel.SymbolizePartition(sym, slotBase, ref n, constsUshort, p, miRow16, miCol16, Block16x16, PartitionNone);
+            Av1FrameSequentialEncodeKernel.SymbolizePartition(sym, slotBase, ref n, constsUshort, p, miRow16, miCol16, Block16x16, PartitionNone, named: true);
         else
-            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow16, miCol16, Block16x16, 2);
+            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow16, miCol16, Block16x16, 2, named: true);
 
         int blocks = whole ? 1 : 4;
         for (int k = 0; k < blocks; k++)
@@ -890,7 +939,7 @@ internal static class Av1InterEncodeKernels
             if ((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))
             {
                 if (!whole)
-                    Av1FrameSequentialEncodeKernel.SymbolizePartition(sym, slotBase, ref n, constsUshort, p, miRow, miCol, Block8x8, PartitionNone);
+                    Av1FrameSequentialEncodeKernel.SymbolizePartition(sym, slotBase, ref n, constsUshort, p, miRow, miCol, Block8x8, PartitionNone, named: true);
                 SymbolizeInterBlock(sym, slotBase, ref n, constants, mi, loc, miRow, miCol, whole ? Block16x16 : Block8x8, whole ? 4 : 2, p, keyFrame);
                 if (mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Skip] == 0)
                     SymbolizeCoefficients(sym, slotBase, ref n, constsByte, constsUshort, coefs,
@@ -918,7 +967,7 @@ internal static class Av1InterEncodeKernels
             {
                 int type = constants[unit + Av1LrUnit.Type], against = unit + Av1RestorationEncodeKernels.ReferenceShift(constants);
                 int cdf = frameType == 3 ? Av1ContextLayout.SwitchableRestoreCdf : frameType == 1 ? Av1ContextLayout.WienerRestoreCdf : Av1ContextLayout.SgrprojRestoreCdf;
-                Symbol(sym, slotBase, ref n, constants, cdf, frameType == 3 ? type : type != 0 ? 1 : 0, frameType == 3 ? 3 : 2);
+                Symbol(sym, slotBase, ref n, cdf, frameType == 3 ? type : type != 0 ? 1 : 0, frameType == 3 ? 3 : 2);
                 int r0 = 1, r1 = 1;
                 if (type == 2)
                 {
@@ -1014,15 +1063,15 @@ internal static class Av1InterEncodeKernels
         }
         if (whole)
             Av1FrameSequentialEncodeKernel.SymbolizePlane(sym, slotBase, ref n, constsByte, constsUshort, coefs, coefBase, levels, sbCols,
-                miRow, miCol, 0, 2, size, size, p, inter, yMode, txSym);
+                miRow, miCol, 0, 2, size, size, p, inter, yMode, txSym, named: true);
         int last8 = whole ? 2 : 0;
         for (int plane = whole ? 1 : 0; plane <= last8; plane++)
             Av1FrameSequentialEncodeKernel.SymbolizePlane(sym, slotBase, ref n, constsByte, constsUshort, coefs,
                 plane == 0 ? coefBase : coefBase + 256 + (plane - 1) * 64, levels, sbCols, miRow, miCol, plane, 1, size, size, p, inter,
-                plane == 0 ? yMode : 0, txSym);
+                plane == 0 ? yMode : 0, txSym, named: true);
         for (int plane = whole ? 3 : 1; plane <= 2; plane++)
             Av1FrameSequentialEncodeKernel.SymbolizePlane(sym, slotBase, ref n, constsByte, constsUshort, coefs,
-                coefBase + 64 + (plane - 1) * 16, levels, sbCols, miRow, miCol, plane, 0, size, size, p, inter);
+                coefBase + 64 + (plane - 1) * 16, levels, sbCols, miRow, miCol, plane, 0, size, size, p, inter, named: true);
     }
 
     /// <summary>
@@ -1041,42 +1090,42 @@ internal static class Av1InterEncodeKernels
 
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         int skipCtx = (a >= 0 ? mi[a + Av1Mi.Skip] : 0) + (l >= 0 ? mi[l + Av1Mi.Skip] : 0);
-        Bool(sym, slotBase, ref n, constants, Av1ContextLayout.SkipTxfmCdfs + skipCtx * 3, mi[own + Av1Mi.Skip]);
+        Bool(sym, slotBase, ref n, Av1ContextLayout.SkipTxfmCdfs + skipCtx * 3, mi[own + Av1Mi.Skip]);
         bool intra = mi[own + Av1Mi.RefFrame] == 0;
         // a key frame (intra_frame_mode_info) codes no is_inter, and its y mode with the above / left modes' contexts (DC outside the tile)
         if (keyFrame == 0)
-            Bool(sym, slotBase, ref n, constants, Av1ContextLayout.IntraInterCdf + Av1ParseKernels.IntraInterCtx(mi, a, l) * 3, intra ? 0 : 1);
+            Bool(sym, slotBase, ref n, Av1ContextLayout.IntraInterCdf + Av1ParseKernels.IntraInterCtx(mi, a, l) * 3, intra ? 0 : 1);
         if (intra)
         {
             int yMode = mi[own + Av1Mi.YMode];
             int aCtx = constants[TabAt + Av1Tables.IntraModeContext + (a >= 0 ? mi[a + Av1Mi.YMode] : DcPred)];
             int lCtx = constants[TabAt + Av1Tables.IntraModeContext + (l >= 0 ? mi[l + Av1Mi.YMode] : DcPred)];
-            Symbol(sym, slotBase, ref n, constants, keyFrame != 0 ? Av1ContextLayout.KfYCdf + (aCtx * 5 + lCtx) * 14
+            Symbol(sym, slotBase, ref n, keyFrame != 0 ? Av1ContextLayout.KfYCdf + (aCtx * 5 + lCtx) * 14
                 : Av1ContextLayout.YModeCdf + constants[TabAt + Av1Tables.SizeGroupLookup + bsize] * 14, yMode, 13);
             // a directional mode's angle_delta_y / _uv (blocks of 8x8 and up): delta + 3, as IntraPlane keeps them
             int angles = mi[own + Av1Mi.AngleDelta];
-            if (yMode >= VPred && yMode <= D67Pred) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.AngleDeltaCdf + (yMode - VPred) * 8, angles & 15, 7);
+            if (yMode >= VPred && yMode <= D67Pred) Symbol(sym, slotBase, ref n, Av1ContextLayout.AngleDeltaCdf + (yMode - VPred) * 8, angles & 15, 7);
             int uvMode = mi[own + Av1Mi.UvMode];
-            Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.UvModeCdf + (13 + yMode) * 15, uvMode, 14);   // CFL is allowed up to 32x32
+            Symbol(sym, slotBase, ref n, Av1ContextLayout.UvModeCdf + (13 + yMode) * 15, uvMode, 14);   // CFL is allowed up to 32x32
             if (uvMode == UvCflPred)
             {
                 // read_cfl_alphas inverted: the joint sign, then U's and V's index, each in the context of both signs
                 int cfl = mi[own + Av1Mi.Cfl], joint = cfl >> 8;
-                Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.CflSignCdf, joint, 8);
+                Symbol(sym, slotBase, ref n, Av1ContextLayout.CflSignCdf, joint, 8);
                 int signU = (joint + 1) / 3, signV = (joint + 1) % 3;
                 for (int uv = signU != 0 ? 0 : 1; uv < (signV != 0 ? 2 : 1); uv++)
                 {
                     int sgn = uv == 0 ? signU : signV, other = uv == 0 ? signV : signU;
-                    Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.CflAlphaCdf + ((sgn - 1) * 3 + other) * 17, uv == 0 ? (cfl & 255) >> 4 : cfl & 15, 16);
+                    Symbol(sym, slotBase, ref n, Av1ContextLayout.CflAlphaCdf + ((sgn - 1) * 3 + other) * 17, uv == 0 ? (cfl & 255) >> 4 : cfl & 15, 16);
                 }
             }
-            if (uvMode >= VPred && uvMode <= D67Pred) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.AngleDeltaCdf + (uvMode - VPred) * 8, angles >> 4, 7);
+            if (uvMode >= VPred && uvMode <= D67Pred) Symbol(sym, slotBase, ref n, Av1ContextLayout.AngleDeltaCdf + (uvMode - VPred) * 8, angles >> 4, 7);
             // read_filter_intra_mode_info: allowed for DC_PRED up to 32x32
             if (yMode == DcPred && constants[MetaAt + Av1FrameMeta.EnableFilterIntra] != 0)
             {
                 int filter = mi[own + Av1Mi.FilterIntra];
-                Bool(sym, slotBase, ref n, constants, Av1ContextLayout.FilterIntraCdfs + bsize * 3, filter & 1);
-                if ((filter & 1) != 0) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.FilterIntraModeCdf, filter >> 1, FilterIntraModes);
+                Bool(sym, slotBase, ref n, Av1ContextLayout.FilterIntraCdfs + bsize * 3, filter & 1);
+                if ((filter & 1) != 0) Symbol(sym, slotBase, ref n, Av1ContextLayout.FilterIntraModeCdf, filter >> 1, FilterIntraModes);
             }
             return;
         }
@@ -1088,32 +1137,32 @@ internal static class Av1InterEncodeKernels
         Av1ParseKernels.AddOne(loc, cnt, mi, l);
         int last12 = loc[cnt + 1] + loc[cnt + 2], last34 = loc[cnt + 3] + loc[cnt + 4];
         int backward = loc[cnt + 5] + loc[cnt + 6] + loc[cnt + 7];
-        SingleRef(sym, slotBase, ref n, constants, Av1ParseKernels.CountCtx(last12 + last34, backward), 0);
-        SingleRef(sym, slotBase, ref n, constants, Av1ParseKernels.CountCtx(last12, last34), 2);
-        SingleRef(sym, slotBase, ref n, constants, Av1ParseKernels.CountCtx(loc[cnt + 1], loc[cnt + 2]), 3);
+        SingleRef(sym, slotBase, ref n, Av1ParseKernels.CountCtx(last12 + last34, backward), 0);
+        SingleRef(sym, slotBase, ref n, Av1ParseKernels.CountCtx(last12, last34), 2);
+        SingleRef(sym, slotBase, ref n, Av1ParseKernels.CountCtx(loc[cnt + 1], loc[cnt + 2]), 3);
 
         // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, size4, p, out int modeCtx);
         int ctx = Av1MvRef.ModeContextAnalyzer(modeCtx, NoneFrame);
         int mode = mi[own + Av1Mi.YMode];
-        Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, mode == NewMvMode ? 0 : 1);
+        Bool(sym, slotBase, ref n, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, mode == NewMvMode ? 0 : 1);
         if (mode == NewMvMode)
         {
             // the reference vector: the stack's first entry (drl_mode 0 when there is a choice), else mv_ref_list[0]
-            if (count > 1) Bool(sym, slotBase, ref n, constants, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, 0) * 3, 0);
+            if (count > 1) Bool(sym, slotBase, ref n, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, 0) * 3, 0);
             int refMv = count > 1 ? loc[Av1MvRef.SThis] : Av1Mv.Lower(loc[Av1MvRef.SCompList], false, false);
             int mv = mi[own + Av1Mi.Mv0];
-            SymbolizeMv(sym, slotBase, ref n, constants, Av1Mv.Row(mv) - Av1Mv.Row(refMv), Av1Mv.Col(mv) - Av1Mv.Col(refMv));
+            SymbolizeMv(sym, slotBase, ref n, Av1Mv.Row(mv) - Av1Mv.Row(refMv), Av1Mv.Col(mv) - Av1Mv.Col(refMv));
         }
         else
         {
-            Bool(sym, slotBase, ref n, constants, Av1ContextLayout.ZeromvCdf + ((ctx >> 3) & 1) * 3, mode == GlobalMvMode ? 0 : 1);
+            Bool(sym, slotBase, ref n, Av1ContextLayout.ZeromvCdf + ((ctx >> 3) & 1) * 3, mode == GlobalMvMode ? 0 : 1);
             if (mode != GlobalMvMode)
             {
-                Bool(sym, slotBase, ref n, constants, Av1ContextLayout.RefmvCdf + ((ctx >> 4) & 15) * 3, mode == NearestMvMode ? 0 : 1);
+                Bool(sym, slotBase, ref n, Av1ContextLayout.RefmvCdf + ((ctx >> 4) & 15) * 3, mode == NearestMvMode ? 0 : 1);
                 // NEARMV: drl_mode 0 (the list's second vector) when the stack has a third
                 if (mode == NearMvMode && count > 2)
-                    Bool(sym, slotBase, ref n, constants, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, 1) * 3, 0);
+                    Bool(sym, slotBase, ref n, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, 1) * 3, 0);
             }
         }
     }
@@ -1169,10 +1218,10 @@ internal static class Av1InterEncodeKernels
     /// quarter-pel fraction. Differences are even (1/8 pel units without high precision), so the high precision bit, which is
     /// not coded, is the 1 the decoder assumes.
     /// </summary>
-    private static void SymbolizeMv(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, int diffRow, int diffCol)
+    private static void SymbolizeMv(ArrayView<int> sym, long slotBase, ref int n, int diffRow, int diffCol)
     {
         int joint = (diffCol != 0 ? 1 : 0) | (diffRow != 0 ? 2 : 0);
-        Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcJointsCdf, joint, 4);
+        Symbol(sym, slotBase, ref n, Av1ContextLayout.NmvcJointsCdf, joint, 4);
         for (int comp = joint >= 2 ? 0 : 1; comp < ((joint & 1) != 0 ? 2 : 1); comp++)
         {
             int b = comp == 0 ? 0 : Av1ContextLayout.NmvcC1ClassesCdf - Av1ContextLayout.NmvcC0ClassesCdf;
@@ -1182,26 +1231,26 @@ internal static class Av1InterEncodeKernels
             int mvClass = offset < 16 ? 0 : 28 - System.Numerics.BitOperations.LeadingZeroCount((uint)offset);
             int d = offset - (mvClass == 0 ? 0 : 2 << (mvClass + 2));
             int integer = d >> 3, fraction = (d >> 1) & 3;
-            Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcC0SignCdf + b, v < 0 ? 1 : 0);
-            Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcC0ClassesCdf + b, mvClass, 11);
-            if (mvClass == 0) Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcC0Class0Cdf + b, integer);
+            Bool(sym, slotBase, ref n, Av1ContextLayout.NmvcC0SignCdf + b, v < 0 ? 1 : 0);
+            Symbol(sym, slotBase, ref n, Av1ContextLayout.NmvcC0ClassesCdf + b, mvClass, 11);
+            if (mvClass == 0) Bool(sym, slotBase, ref n, Av1ContextLayout.NmvcC0Class0Cdf + b, integer);
             else
                 for (int i = 0; i < mvClass; i++)
-                    Bool(sym, slotBase, ref n, constants, Av1ContextLayout.NmvcC0BitsCdf + b + i * 3, (integer >> i) & 1);
+                    Bool(sym, slotBase, ref n, Av1ContextLayout.NmvcC0BitsCdf + b + i * 3, (integer >> i) & 1);
             Symbol(sym, slotBase, ref n, constants,
                 b + (mvClass == 0 ? Av1ContextLayout.NmvcC0Class0FpCdf + integer * 5 : Av1ContextLayout.NmvcC0FpCdf), fraction, 4);
         }
     }
 
     /// <summary>single_ref_p(pos + 1), value 0.</summary>
-    private static void SingleRef(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, int ctx, int pos)
-        => Bool(sym, slotBase, ref n, constants, Av1ContextLayout.SingleRefCdf + (ctx * 6 + pos) * 3, 0);
+    private static void SingleRef(ArrayView<int> sym, long slotBase, ref int n, int ctx, int pos)
+        => Bool(sym, slotBase, ref n, Av1ContextLayout.SingleRefCdf + (ctx * 6 + pos) * 3, 0);
 
-    /// <summary>A two-valued symbol with the default CDF at <paramref name="cdf"/> of the context layout.</summary>
-    private static void Bool(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, int cdf, int value)
-        => Symbol(sym, slotBase, ref n, constants, cdf, value, 2);
+    /// <summary>A two-valued symbol with the CDF at <paramref name="cdf"/> of the context layout.</summary>
+    private static void Bool(ArrayView<int> sym, long slotBase, ref int n, int cdf, int value)
+        => Symbol(sym, slotBase, ref n, cdf, value, 2);
 
-    /// <summary>A symbol of <paramref name="nsyms"/> with the default CDF at <paramref name="cdf"/> of the context layout.</summary>
-    private static void Symbol(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, int cdf, int value, int nsyms)
-        => Av1SymbolStreamGpu.Cdf(sym, slotBase, ref n, value, constants, CtxAt + cdf, nsyms);
+    /// <summary>A symbol of <paramref name="nsyms"/> with the CDF at <paramref name="cdf"/> of the context layout.</summary>
+    private static void Symbol(ArrayView<int> sym, long slotBase, ref int n, int cdf, int value, int nsyms)
+        => Av1SymbolStreamGpu.Named(sym, slotBase, ref n, value, cdf, nsyms);
 }

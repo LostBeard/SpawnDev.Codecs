@@ -1,10 +1,10 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Filter intra, the intra edge filter and loop restoration in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md, M7e), each off and on. Filter intra: rings,
+// Filter intra, the intra edge filter, loop restoration and adapting probabilities in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md), each off and on. Filter intra: rings,
 // whose edges bend inside a block, so no straight direction predicts them. The edge filter: stripes in many directions with noise on them, which
 // the directional modes otherwise carry into the block. The whole picture is like that on the first key frame; on the inter frame an object like
 // that appears on a panning background, so intra blocks of inter frames use the tool as well. Loop restoration: squares of both kinds, in colour too;
-// it is there to lower the error, so it may cost a few bytes but not one bit of quality. Every decoder must get the encoder's
+// it is there to lower the error, so it may cost a few bytes but not one bit of quality. Adapting probabilities: the same pictures in fewer bytes. Every decoder must get the encoder's
 // reconstruction, the tool must really be used, and at the same quantizer the frames must not cost more than without it.
 
 using ILGPU.Runtime;
@@ -53,6 +53,13 @@ public abstract partial class CodecsTestBase
         => Av1IntraToolAsync("loop restoration", RestorationPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, Restoration = on },
             enc => enc.CountRestorationUnitsAsync(), new[] { "luma Wiener", "luma self-guided", "chroma Wiener", "chroma self-guided" }, countsTheTool: true,
             chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreBytes: 1.02, moreError: 1.0);
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_AdaptProbabilities_CodesFewerBytes()
+        => Av1IntraToolAsync("adapting probabilities", RestorationPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = on },
+            enc => Task.FromResult(new[] { enc.LastProbabilities == Av1Probabilities.Adapted ? 1 : 0, enc.LastProbabilities == Av1Probabilities.Continued ? 1 : 0 }),
+            new[] { "from the defaults", "from the reference's" }, countsTheTool: true,
+            chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreBytes: 0.98, moreError: 1.0);
 
     /// <summary>
     /// Encodes three frames of <paramref name="picture"/> with a tool off and on (<paramref name="make"/>). <paramref name="count"/>: the last frame's 4x4

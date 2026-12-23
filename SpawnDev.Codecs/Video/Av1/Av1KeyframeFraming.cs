@@ -32,6 +32,17 @@ internal enum Av1SequenceTools
     Restoration = 4,
 }
 
+/// <summary>The probabilities a frame is coded with.</summary>
+internal enum Av1Probabilities
+{
+    /// <summary>libaom's defaults from the first symbol to the last (disable_cdf_update).</summary>
+    Fixed,
+    /// <summary>The defaults, adapted from symbol to symbol; the first tile's last ones are kept with the frame.</summary>
+    Adapted,
+    /// <summary>The ones kept with the frame's reference (primary_ref_frame), adapted from there. Inter frames only.</summary>
+    Continued,
+}
+
 /// <summary>AV1 keyframe framing bytes (TD + SH OBUs, uncompressed header) for the v1 keyframe bitstream.</summary>
 internal static class Av1KeyframeFraming
 {
@@ -54,13 +65,13 @@ internal static class Av1KeyframeFraming
     internal static byte[] BuildFramingBlob(
         int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen,
         int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
-        Av1RestorationChoice restoration = default)
+        Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null, tools);
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null, tools));
-        byte[] uncompressedHeader = BuildUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration);
+        byte[] uncompressedHeader = BuildUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
         bOffset = tableLen + candidates.Sum(c => c.Prefix.Length);
@@ -88,13 +99,13 @@ internal static class Av1KeyframeFraming
     /// </summary>
     internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen,
         int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
-        Av1RestorationChoice restoration = default)
+        Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height,
             BuildLevelCandidates(width, height, tiles, 30, 1, cdef != null, tools)[0].Signal, cdef != null, tools));
         byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
-        byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration);
+        byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
         bLen = header.Length;
@@ -265,7 +276,7 @@ internal static class Av1KeyframeFraming
     /// <summary>The uncompressed frame header for a frame coded with the tile grid <paramref name="tiles"/>.</summary>
     internal static byte[] BuildUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
-        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default)
+        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed)
     {
         var bw = new Av1BitWriter();
 
@@ -281,7 +292,8 @@ internal static class Av1KeyframeFraming
         // also keeps the CDFs frozen at the defaults. Without this flag, even
         // a 2-block frame produces a stream the decoder rejects (it expects
         // adapted CDFs that we never wrote).
-        bw.WriteFlag(true); // disable_cdf_update
+        // The inter frame encoder's key frames adapt them (Av1Probabilities.Adapted), as the decoder does.
+        bw.WriteFlag(probabilities == Av1Probabilities.Fixed); // disable_cdf_update
         // SH chose force=0 (no SELECT), so allow_screen_content_tools NOT emitted.
         // SH SCC=0 means force_integer_mv not emitted.
         // FrameIdNumbersPresent=false: no current_frame_id.
@@ -297,6 +309,7 @@ internal static class Av1KeyframeFraming
         // allowSccTools=0 -&gt; no allow_intrabc emission.
         // disable_cdf_update=true -&gt; mightBwdAdapt=false -&gt; NO refresh_frame_context bit.
         // (libaom encoder gates this on `!disable_cdf_update`.)
+        if (probabilities != Av1Probabilities.Fixed) bw.WriteFlag(false);   // disable_frame_end_update_cdf: the frame's references keep its CDFs
 
         EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null);
 
@@ -398,22 +411,24 @@ internal static class Av1KeyframeFraming
     /// <summary>
     /// The uncompressed header of an inter frame (AV1 spec 5.9.2) for the sequence header of
     /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, no screen content tools, so
-    /// force_integer_mv = 0): shown, error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as the frame's
-    /// disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01),
+    /// force_integer_mv = 0): shown, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
+    /// the frame's disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01),
     /// single reference, quarter-pel MVs, EIGHTTAP for every block, SIMPLE motion mode, identity global motion.
     /// </summary>
     internal static byte[] BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
-        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default)
+        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed)
     {
         var bw = new Av1BitWriter();
         bw.WriteFlag(false);                            // show_existing_frame
         bw.WriteBits((int)Av1FrameType.InterFrame, 2);  // frame_type
         bw.WriteFlag(true);                             // show_frame
-        bw.WriteFlag(true);                             // error_resilient_mode
-        bw.WriteFlag(true);                             // disable_cdf_update
+        bool isFixed = probabilities == Av1Probabilities.Fixed;
+        bw.WriteFlag(isFixed);                          // error_resilient_mode
+        bw.WriteFlag(isFixed);                          // disable_cdf_update
         bw.WriteFlag(false);                            // frame_size_override_flag
-        // primary_ref_frame: NONE (error resilient), no bits; allow_high_precision_mv later
+        // primary_ref_frame: NONE when error resilient, no bits; else LAST_FRAME's place in ref_frame_idx, or 7: NONE
+        if (!isFixed) bw.WriteBits(probabilities == Av1Probabilities.Continued ? 0 : 7, 3);
         bw.WriteBits(0x01, 8);                          // refresh_frame_flags: slot 0
         // error_resilient_mode && enable_order_hint: no ref_order_hint[]; frame_refs_short_signaling = 0 (no order hints)
         for (int i = 0; i < 7; i++) bw.WriteBits(0, 3); // ref_frame_idx[LAST .. ALTREF] = slot 0
@@ -423,7 +438,8 @@ internal static class Av1KeyframeFraming
         bw.WriteFlag(false);                            // is_filter_switchable
         bw.WriteBits(0, 2);                             // interpolation_filter = EIGHTTAP
         bw.WriteFlag(false);                            // is_motion_mode_switchable
-        // error resilient: use_ref_frame_mvs = 0 (no bit); disable_cdf_update: no refresh_frame_context bit
+        // no order hints: use_ref_frame_mvs = 0 (no bit)
+        if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf
 
         EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null);
 
