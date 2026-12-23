@@ -42,6 +42,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         Av1FrameSeqEncodeParams, int, int, int> _refine = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _unitMotion = null!;
+    private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int> _merge = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _split = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _mode = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes = null!;
@@ -63,6 +64,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// that moves); intra blocks, key frames' too, each with its own modes, where that costs less. Off until its gain is measured.
     /// </summary>
     internal bool SmallBlocks;
+
+    /// <summary>
+    /// Inter frames: four blocks of one vector without coefficients become one, up to 64x64: the same prediction in fewer bits. (The loop filter then has
+    /// no edges inside it.) Off until its gain is measured.
+    /// </summary>
+    internal bool LargeBlocks;
 
     /// <summary>With <see cref="SmallBlocks"/>: how much closer, in quantizer steps (the AC step) of luma difference, four blocks have to be than one.</summary>
     internal double SplitSteps = 2;
@@ -219,6 +226,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => { if (Restoration) _restoration ??= await Av1RestorationGpu.CreateAsync(a); },
             async () => _modeInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel),
             async () => _unitMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.UnitMotionKernel),
+            async () => _merge = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.MergeKernel),
             async () => _split = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SplitKernel),
             async () => _downsample = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(Vp9MotionSearchKernels.DownsampleKernel),
             async () => _fullPel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
@@ -363,10 +371,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
 
         // the decoder's own prediction of every inter block, then the residual on it: this frame's reconstruction
-        await DecideModesAsync();
+        PlaceBlocks();
         for (int plane = 0; plane < 3; plane++)
             _predict(new Index1D((_p.ReconWidth >> (plane > 0 ? 1 : 0)) * (_p.ReconHeight >> (plane > 0 ? 1 : 0))),
-                _frame!.View, _reference.View, _meta!.View, _mi.View, _tables.View, _noMask!.View, plane);
+                _frame!.View, _reference.View, _meta!.View, _mi!.View, _tables.View, _noMask!.View, plane);
         int positions = checked((int)_mvs.Length), wave = checked((int)(_xfByte!.Length / Av1InterEncodeKernels.PredictBytes));
         var pacer = new LaunchPacer(_acc);
         // the quantizer's steps (8-bit tables, the frame's base_q_idx: a frame parameter, as the key frame encoder's)
@@ -380,6 +388,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
         if (LastIntraPositions > 0) await ReconstructIntraAsync(pacer, qDc, qAc);
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi.View, _coefs!.View, _p, _coefStride);
+        await DecideModesAsync();   // before the filter, which knows the blocks' sizes
         await FilterAsync();
 
         int length = await EncodeSymbolsAsync(width, height, tiles, output);
@@ -461,7 +470,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _undo = null;
         _fill(new Index1D(checked((int)_mvs!.Length)), _mvs.View, Av1InterEncodeKernels.IntraBlock);
         LastIntraPositions = checked((int)_mvs.Length);
-        await DecideModesAsync();   // every block intra (DC so far) and skipped so far
+        PlaceBlocks();   // every block intra (DC so far) and skipped so far
         var pacer = new LaunchPacer(_acc);
         await ReconstructIntraAsync(pacer, Av1DequantTables.DcLookup8[_p.BaseQIndex], Av1DequantTables.AcLookup8[_p.BaseQIndex]);
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _coefs!.View, _p, _coefStride);
@@ -534,6 +543,17 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int n = 0;
         for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
             if (mi[m + Av1Mi.RefFrame] == 0 && mi[m + Av1Mi.UvMode] == 13) n++;
+        return n;
+    }
+
+    /// <summary>The blocks of the last frame by size: 8x8, 16x16, 32x32, 64x64 (diagnostics).</summary>
+    internal async Task<int[]> CountBlocksAsync()
+    {
+        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        var n = new int[4];
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+            if (mi[cell * Av1Mi.Stride + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
+                n[(mi[cell * Av1Mi.Stride + Av1Mi.BSize] - 1) / 3 - 1]++;
         return n;
     }
 
@@ -618,7 +638,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         Prepare(width, height, baseQIndex, tiles);
         await EnsureKernelsAsync();
         _mvs!.View.MemSetToZero();
-        await DecideModesAsync();   // every block skipped
+        PlaceBlocks();   // every block skipped
+        await DecideModesAsync();
         LastFilterLevels = (0, 0);
         LastCdef = Cdef ? Av1CdefChoice.Off(baseQIndex) : null;   // every block skipped: no unit is filtered
         LastRestoration = default;
@@ -627,18 +648,29 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
 
-    /// <summary>The mode-info grid of the vectors in <c>_mvs</c>, every block skipped so far, with each block's mode.</summary>
+    /// <summary>The mode-info grid of the vectors in <c>_mvs</c>, every block skipped so far.</summary>
+    private void PlaceBlocks() => _modeInfo(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _mvs!.View, _mvs8!.View, _p);
+
+    /// <summary>
+    /// The inter blocks' modes, each the cheapest that gives its vector, once the frame is coded: before it, blocks of one vector without coefficients
+    /// become larger ones (<see cref="LargeBlocks"/>), whose neighbours are others.
+    /// </summary>
     private async Task DecideModesAsync()
     {
         int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, wave = checked((int)(_modeScratch!.Length / Av1InterEncodeKernels.LocInts));
-        _modeInfo(new Index1D(cells), _mi!.View, _mvs!.View, _mvs8!.View, _p);
+        if (LargeBlocks)
+            for (int log2 = 1; log2 <= 3; log2++)
+            {
+                int positions = _p.FrameMiCols / (2 << log2) * (_p.FrameMiRows / (2 << log2));
+                if (positions > 0) _merge(new Index1D(positions), _mi!.View, _p, log2);
+            }
         var pacer = new LaunchPacer(_acc);
         for (int at = 0; at < units; at += wave)
         {
-            _mode(new Index1D(Math.Min(wave, units - at)), _constants!.View, _mi.View, _modes!.View, _modeScratch.View, _p, at);
+            _mode(new Index1D(Math.Min(wave, units - at)), _constants!.View, _mi!.View, _modes!.View, _modeScratch.View, _p, at);
             await pacer.LaunchedAsync();
         }
-        _applyModes(new Index1D(cells), _mi.View, _modes!.View, _p);
+        _applyModes(new Index1D(cells), _mi!.View, _modes!.View, _p);
     }
 
     /// <summary>The temporal unit of the frame whose mode info is in <c>_mi</c> and whose coefficients are in <c>_coefs</c>.</summary>

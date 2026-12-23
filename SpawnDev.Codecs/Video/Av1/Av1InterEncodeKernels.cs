@@ -140,6 +140,12 @@ internal static class Av1InterEncodeKernels
     private static bool IsWhole(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow16, int miCol16)
         => mi[(miRow16 * p.FrameMiCols + miCol16) * Av1Mi.Stride + Av1Mi.BSize] - 1 == Block16x16;
 
+    /// <summary>The size of the block at a mode info cell (<paramref name="cell"/>: its index times the stride), a square one of 8 &lt;&lt; this pixels.</summary>
+    private static int BlockLog2(ArrayView<int> mi, int cell) => (mi[cell + Av1Mi.BSize] - 1) / 3 - 1;
+
+    /// <summary>BLOCK_8X8, 16X16, 32X32, 64X64 for <paramref name="log2"/> 0 to 3; the transform as large as the block is <paramref name="log2"/> + 1.</summary>
+    private static int SquareBlock(int log2) => 3 * (log2 + 1);
+
     /// <summary>
     /// The partition context of a block of 8 &lt;&lt; <paramref name="log2"/> pixels (partition_plane_context): whether the blocks above and to the left, in
     /// the tile, are smaller than it, from their sizes in the mode info.
@@ -996,6 +1002,35 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
+    /// Merge pass, after the skip pass, for <paramref name="log2"/> 1, 2, 3: thread = one position of a 16x16, 32x32, 64x64 block that lies inside the picture
+    /// (raster; the picture's width in such blocks, rounded down, a row). Its four quarters become that block where each is one block, all four are predicted
+    /// with the same vector and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void MergeKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int log2)
+    {
+        int size4 = 2 << log2, half = size4 >> 1, cols = p.FrameMiCols / size4;
+        int miRow = i / cols * size4, miCol = (i - i / cols * cols) * size4;
+        int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+        bool same = true;
+        for (int k = 0; k < 4; k++)
+        {
+            int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
+            same &= mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0];
+        }
+        if (!same) return;
+        for (int r = 0; r < size4; r++)
+            for (int c = 0; c < size4; c++)
+            {
+                int m = ((miRow + r) * p.FrameMiCols + miCol + c) * Av1Mi.Stride;
+                mi[m + Av1Mi.BSize] = SquareBlock(log2) + 1;
+                mi[m + Av1Mi.TxSize] = log2 + 1;
+                mi[m + Av1Mi.InterTxSize] = log2 + 1;
+                mi[m + Av1Mi.Origin] = (miRow << 16) | miCol;
+            }
+    }
+
+    /// <summary>
     /// Symbol pass: working thread t = (tile g = t / WaveSlots, slot waveStart + t % WaveSlots), entries into the thread's
     /// symbol slot (Av1SymbolStreamGpu), as the key frame's Av1SymbolizeKernel does.
     /// </summary>
@@ -1074,7 +1109,7 @@ internal static class Av1InterEncodeKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void StartContextsKernel(Index1D i, ArrayView<int> ctx, ArrayView<int> from, int at) => ctx[i] = from[at + i % Av1ContextLayout.Size];
 
-    /// <summary>The slot's partition syntax (the key frame's: the same block sizes), then its one or up to four blocks.</summary>
+    /// <summary>The slot's partition syntax, then its one or up to four blocks; a block larger than 16x16 is all in the slot it starts in.</summary>
     private static void SymbolizeSlot(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
@@ -1088,40 +1123,46 @@ internal static class Av1InterEncodeKernels
         int miRow32 = sbMiRow + (q32 >> 1) * 8, miCol32 = sbMiCol + (q32 & 1) * 8;
         int miRow16 = miRow32 + (q16 >> 1) * 4, miCol16 = miCol32 + (q16 & 1) * 4;
 
+        if (!((miRow16 < p.FrameMiRows) & (miCol16 < p.FrameMiCols))) return;
+        // the block that covers the slot's position; one larger than 16x16 is coded in the slot it starts in
+        int m16 = (miRow16 * p.FrameMiCols + miCol16) * Av1Mi.Stride;
+        int log2 = BlockLog2(mi, m16);
         if (q == 0)
         {
             SymbolizeRestoration(sym, slotBase, ref n, constants, sbMiRow, sbMiCol);
-            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, sbMiRow, sbMiCol, 12, 8, PartitionContext(constants, mi, p, sbMiRow, sbMiCol, 3), named: true);
+            Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, sbMiRow, sbMiCol, 3, log2);
         }
-        if (!((miRow32 < p.FrameMiRows) & (miCol32 < p.FrameMiCols))) return;
-        if (q16 == 0)
-            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow32, miCol32, 9, 4, PartitionContext(constants, mi, p, miRow32, miCol32, 2), named: true);
-        if (!((miRow16 < p.FrameMiRows) & (miCol16 < p.FrameMiCols))) return;
+        if (q16 == 0 & log2 < 3) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow32, miCol32, 2, log2);
+        if (log2 < 2) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow16, miCol16, 1, log2);
+        else if (mi[m16 + Av1Mi.Origin] != ((miRow16 << 16) | miCol16)) return;
 
-        bool whole = IsWhole(mi, p, miRow16, miCol16);
-        int ctx16 = PartitionContext(constants, mi, p, miRow16, miCol16, 1);
-        if (whole)
-            Av1FrameSequentialEncodeKernel.SymbolizePartition(sym, slotBase, ref n, constsUshort, Block16x16, PartitionNone, ctx16, named: true);
-        else
-            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow16, miCol16, Block16x16, 2, ctx16, named: true);
-
+        bool whole = log2 > 0;
         int blocks = whole ? 1 : 4;
         for (int k = 0; k < blocks; k++)
         {
             int miRow = miRow16 + (k >> 1) * 2, miCol = miCol16 + (k & 1) * 2;
             if ((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))
             {
-                if (!whole)
-                    Av1FrameSequentialEncodeKernel.SymbolizePartition(sym, slotBase, ref n, constsUshort, Block8x8, PartitionNone, PartitionContext(constants, mi, p, miRow, miCol, 0), named: true);
-                SymbolizeInterBlock(sym, slotBase, ref n, constants, mi, loc, miRow, miCol, whole ? Block16x16 : Block8x8, whole ? 4 : 2, p, keyFrame);
-                if (mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Skip] == 0)
+                int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+                if (!whole) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow, miCol, 0, 0);
+                SymbolizeInterBlock(sym, slotBase, ref n, constants, mi, loc, miRow, miCol, SquareBlock(log2), 2 << log2, p, keyFrame);
+                if (mi[own + Av1Mi.Skip] == 0)   // never a block larger than 16x16
                     SymbolizeCoefficients(sym, slotBase, ref n, constsByte, constsUshort, coefs,
                         slot * Av1FrameSequentialEncodeKernel.SlotInts + (whole ? 0 : k * Av1FrameSequentialEncodeKernel.CoefsPerLeaf8),
-                        levels, sbCols, miRow, miCol, whole, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] > 0, p,
-                        mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.YMode], mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.FilterIntra],
-                        mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType], constants);
+                        levels, sbCols, miRow, miCol, whole, mi[own + Av1Mi.RefFrame] > 0, p, mi[own + Av1Mi.YMode], mi[own + Av1Mi.FilterIntra], mi[own + Av1Mi.TxType], constants);
             }
         }
+    }
+
+    /// <summary>The partition syntax of a square of 8 &lt;&lt; <paramref name="log2"/> pixels: one block when the block that starts there (<paramref name="blockLog2"/>) is that large, else split.</summary>
+    private static void Partition(ArrayView<int> sym, long slotBase, ref int n, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
+        Av1FrameSeqEncodeParams p, int miRow, int miCol, int log2, int blockLog2)
+    {
+        int ctx = PartitionContext(constants, mi, p, miRow, miCol, log2);
+        if (blockLog2 == log2)
+            Av1FrameSequentialEncodeKernel.SymbolizePartition(sym, slotBase, ref n, constsUshort, SquareBlock(log2), PartitionNone, ctx, named: true);
+        else
+            Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow, miCol, SquareBlock(log2), 1 << log2, ctx, named: true);
     }
 
     /// <summary>
@@ -1368,12 +1409,12 @@ internal static class Av1InterEncodeKernels
         if (unit >= cols * (p.FrameMiRows >> 1)) return;
         int miRow = unit / cols * 2, miCol = (unit - unit / cols * cols) * 2;
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
-        if (mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;   // inside a 16x16 block
-        if (mi[own + Av1Mi.RefFrame] == 0) { modes[unit] = DcPred; return; }
+        if (mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;   // inside a block
+        if (mi[own + Av1Mi.RefFrame] == 0) { modes[unit] = mi[own + Av1Mi.YMode]; return; }   // the intra pass's choice
         SlotOf(p, miRow, miCol, 0, out var tile, out _);
         var loc = scratch.SubView((long)(int)i * LocInts, LocInts);
-        bool whole = mi[own + Av1Mi.BSize] - 1 == Block16x16;
-        FindStack(constants, mi, loc, miRow, miCol, whole ? Block16x16 : Block8x8, whole ? 4 : 2, tile, out _);
+        int log2 = BlockLog2(mi, own);
+        FindStack(constants, mi, loc, miRow, miCol, SquareBlock(log2), 2 << log2, tile, out _);
         int mv = mi[own + Av1Mi.Mv0];
         int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], false, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], false, false);
         modes[unit] = mv == nearest ? NearestMvMode : mv == 0 ? GlobalMvMode : mv == near ? NearMvMode : NewMvMode;

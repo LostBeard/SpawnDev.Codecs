@@ -1,6 +1,8 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Block sizes in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md, M7e-3).
+// Block sizes in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md, M7e-3), each option off and on: 16x16 positions as four 8x8 blocks, with motion
+// vectors or intra modes of their own; blocks of one vector without coefficients as one block of up to 64x64. Every decoder must get the encoder's
+// reconstruction, every size must occur, and at the same quantizer the frames must take fewer bytes at no more error.
 
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Video.Av1;
@@ -10,19 +12,20 @@ using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
 namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 
-// AV1 frames whose 16x16 positions can be four 8x8 blocks, with motion vectors or intra modes of their own.
 public abstract partial class CodecsTestBase
 {
-    /// <summary>Squares of 21 pixels with a texture of their own, moving by (-3, 2) pixels a frame over a background that moves by (2.25, -1.5).</summary>
-    private static byte[] Av1MovingSquares(int w, int h, double scale, int f)
+    /// <summary>
+    /// Squares of 21 pixels with a texture of their own, one every <paramref name="every"/> pixels, moving by (-3, 2) pixels a frame over a background that
+    /// is a smooth picture: panning by (2.25, -1.5), or still.
+    /// </summary>
+    private static byte[] Av1MovingSquares(int w, int h, double scale, int f, int every, bool still)
     {
-        byte[] plane = Av1SmoothPan(w, h, scale, f);
-        int size = (int)(21 / scale), every = (int)(56 / scale);
+        byte[] plane = Av1SmoothPan(w, h, scale, still ? 0 : f);
+        double size = 21 / scale, step = every / scale;
         for (int r = 0; r < h; r++)
             for (int c = 0; c < w; c++)
             {
-                double x = c + 3 * f / scale + 1000 * every, y = r - 2 * f / scale + 1000 * every;
-                double inX = x % every, inY = y % every;
+                double inX = (c + 3 * f / scale + 1000 * step) % step, inY = (r - 2 * f / scale + 1000 * step) % step;
                 if (inX < size && inY < size)
                     plane[r * w + c] = (byte)Math.Clamp(128 + 60 * Math.Sin(inX * scale * 0.9) + 50 * Math.Cos(inY * scale * 0.7 + inX * scale * 0.4), 0, 255);
             }
@@ -30,7 +33,23 @@ public abstract partial class CodecsTestBase
     }
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public async Task Av1InterFrameEncoder_SmallBlocks_CodeLess()
+    public Task Av1InterFrameEncoder_SmallBlocks_CodeLess()
+        => Av1BlockSizesAsync("8x8 blocks", every: 56, still: false, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = on },
+            enc => enc.CountPositionsAsync(), new[] { "inter positions whole", "inter split", "intra whole", "intra split" }, new[] { 1, 3 }, keyBytes: 0.98, interBytes: 0.98);
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_LargeBlocks_CodeLess()
+        => Av1BlockSizesAsync("32x32 and 64x64 blocks", every: 200, still: true,
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, LargeBlocks = on },
+            enc => enc.CountBlocksAsync(), new[] { "8x8", "16x16", "32x32", "64x64" }, new[] { 2, 3 }, keyBytes: 1, interBytes: 0.95);
+
+    /// <summary>
+    /// Encodes a key frame, three inter frames and a repeated one with an option off and on. <paramref name="count"/>: the last frame's blocks by
+    /// <paramref name="kinds"/>, all of which must occur with it, and those of <paramref name="optional"/> not without it. <paramref name="keyBytes"/>,
+    /// <paramref name="interBytes"/>: the most the frames may take of what they take without it.
+    /// </summary>
+    private async Task Av1BlockSizesAsync(string option, int every, bool still, Func<Accelerator, bool, Av1InterFrameEncoderGpu> make,
+        Func<Av1InterFrameEncoderGpu, Task<int[]>> count, string[] kinds, int[] optional, double keyBytes, double interBytes)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -45,52 +64,56 @@ public abstract partial class CodecsTestBase
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
                 var tiles = key.GetTileLayout(w, h);
                 string name = $"{w}x{h} q{q}, {tiles.TileCount} tiles";
-                // [option, key frame / inter frames]
-                var bytes = new int[2, 2];
+                // [option, key frame / inter frames / repeated frame]
+                var bytes = new int[2, 3];
                 var error = new double[2, 2];
-                var positions = new int[4];   // with the option: inter, whole and split; intra, whole and split
+                var found = new int[kinds.Length];
                 for (int on = 0; on < 2; on++)
                 {
-                    using var enc = new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = on != 0 };
+                    using var enc = make(acc, on != 0);
                     using var dec = new Av1DecoderGpu(acc);
                     var units = new List<byte[]>();
                     var recons = new List<byte[]>();
                     for (int f = 0; f < frames; f++)
                     {
-                        byte[] y = Av1MovingSquares(w, h, 1, f), u = Av1MovingSquares(cw, ch, 2, f), v = Av1SmoothPan(cw, ch, 2, f + 40);
+                        byte[] y = Av1MovingSquares(w, h, 1, f, every, still), u = Av1MovingSquares(cw, ch, 2, f, every, still), v = Av1SmoothPan(cw, ch, 2, still ? 40 : f + 40);
                         units.Add(f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles));
                         recons.Add(await enc.ReadReconAsync());
                         int kind = f == 0 ? 0 : 1;
                         bytes[on, kind] += units[f].Length;
                         error[on, kind] += LumaMae(recons[f], y, w, h) / (f == 0 ? 1 : frames - 1);
-                        int[] n = await enc.CountPositionsAsync();
-                        if (on == 0 && n[1] + n[3] != 0) failures.Add($"{name}, frame {f}: {n[1]} inter and {n[3]} intra positions are split with the option off");
-                        if (on != 0) for (int k = 0; k < 4; k++) positions[k] += n[k];
+                        int[] n = await count(enc);
+                        if (on == 0) foreach (int k in optional) if (n[k] != 0) failures.Add($"{name}, frame {f}: {n[k]} {kinds[k]} with the option off");
+                        if (on != 0) for (int k = 0; k < kinds.Length; k++) found[k] += n[k];
                     }
-                    for (int f = 0; f < frames; f++)
+                    units.Add(await enc.EncodeRepeatFrameAsync(w, h, q, tiles));
+                    recons.Add(recons[^1]);
+                    bytes[on, 2] = units[^1].Length;
+                    for (int f = 0; f < units.Count; f++)
                     {
                         var decoded = await dec.DecodePacketAsync(units[f]);
                         if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f]))
-                            failures.Add($"{name}, small blocks {on != 0}, frame {f}: decodes to another picture than the encoder's reconstruction");
+                            failures.Add($"{name}, {option} {on != 0}, frame {f}: decodes to another picture than the encoder's reconstruction");
                     }
                     if (FfmpegOracle.IsAvailable())
                     {
                         var decoded = FfmpegOracle.DecodeVideoI420(units.SelectMany(x => x).ToArray(), ".obu", w, h);
-                        if (decoded.Count != frames) failures.Add($"{name}, small blocks {on != 0}: ffmpeg decodes {decoded.Count} of {frames} frames");
+                        if (decoded.Count != units.Count) failures.Add($"{name}, {option} {on != 0}: ffmpeg decodes {decoded.Count} of {units.Count} frames");
                         for (int f = 0; f < decoded.Count; f++)
-                            if (!decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}, small blocks {on != 0}, frame {f}: ffmpeg differs from the encoder's reconstruction");
+                            if (!decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}, {option} {on != 0}, frame {f}: ffmpeg differs from the encoder's reconstruction");
                     }
                 }
-                Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {name}, key frame / {frames - 1} inter frames: 16x16 only {bytes[0, 0]} / {bytes[0, 1]} B, luma MAE {error[0, 0]:F3} / {error[0, 1]:F3}; "
-                    + $"8x8 too {bytes[1, 0]} / {bytes[1, 1]} B, {error[1, 0]:F3} / {error[1, 1]:F3}; inter positions {positions[0]} whole, {positions[1]} split, "
-                    + $"intra {positions[2]} whole, {positions[3]} split, ffmpeg {FfmpegOracle.IsAvailable()}");
+                Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {name}, {option}, key frame / {frames - 1} inter frames / repeated frame: "
+                    + $"off {bytes[0, 0]} / {bytes[0, 1]} / {bytes[0, 2]} B, luma MAE {error[0, 0]:F3} / {error[0, 1]:F3}; "
+                    + $"on {bytes[1, 0]} / {bytes[1, 1]} / {bytes[1, 2]} B, {error[1, 0]:F3} / {error[1, 1]:F3}; "
+                    + string.Join(", ", kinds.Select((k, i) => $"{k} {found[i]}")) + $"; ffmpeg {FfmpegOracle.IsAvailable()}");
                 if (w < 100) continue;
-                if (positions.Contains(0)) failures.Add($"{name}: the test needs positions of all four kinds ({string.Join(", ", positions)})");
+                for (int k = 0; k < kinds.Length; k++) if (found[k] == 0) failures.Add($"{name}: no {kinds[k]}, the test needs some");
                 foreach (int kind in new[] { 0, 1 })
                 {
                     string frame = kind == 0 ? "key frame" : "inter frames";
-                    if (bytes[1, kind] > bytes[0, kind] * 0.98) failures.Add($"{name}, {frame}: {bytes[1, kind]} bytes with small blocks, {bytes[0, kind]} without");
-                    if (error[1, kind] > error[0, kind] * 1.02) failures.Add($"{name}, {frame}: a luma error of {error[1, kind]:F3} with small blocks, {error[0, kind]:F3} without");
+                    if (bytes[1, kind] > bytes[0, kind] * (kind == 0 ? keyBytes : interBytes)) failures.Add($"{name}, {frame}: {bytes[1, kind]} bytes with {option}, {bytes[0, kind]} without");
+                    if (error[1, kind] > error[0, kind] * 1.02) failures.Add($"{name}, {frame}: a luma error of {error[1, kind]:F3} with {option}, {error[0, kind]:F3} without");
                 }
             }
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
