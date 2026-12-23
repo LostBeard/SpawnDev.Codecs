@@ -225,13 +225,17 @@ internal static class Vp9CompressedHeaderKernels
             int v = ReadLiteral(ref r, buf, 7);
             delp = (v < 65 ? v : (v << 1) - 65 + ReadBit(ref r, buf)) + 64;
         }
-        // inv_remap_prob(delp, p)
-        int vv = invMap[delp];
-        int m = ctx[at] - 1;
+        ctx[at] = InvRemapProb(invMap[delp], ctx[at]);
+    }
+
+    /// <summary>inv_remap_prob: the probability that the change <paramref name="mapped"/> (an entry of inv_map_table) makes of <paramref name="prob"/>.</summary>
+    internal static int InvRemapProb(int mapped, int prob)
+    {
+        int m = prob - 1;
         int p;
-        if ((m << 1) <= 255) p = 1 + InvRecenterNonneg(vv, m);
-        else p = 255 - InvRecenterNonneg(vv, 255 - 1 - m);
-        ctx[at] = p;
+        if ((m << 1) <= 255) p = 1 + InvRecenterNonneg(mapped, m);
+        else p = 255 - InvRecenterNonneg(mapped, 255 - 1 - m);
+        return p;
     }
 
     private static int InvRecenterNonneg(int v, int m)

@@ -285,11 +285,11 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// Backward adaptation (Vp9EncoderGpu.BackwardAdaptation, the default) against error resilient frames (every
     /// frame coded with the default probabilities) on a clip long enough for the probabilities to settle: a moving,
-    /// noisy picture, 12 frames. Both streams decode to the encoder's reconstruction on every frame (a wrong count or
+    /// noisy picture, 12 frames; once with the encoder's choices off, once with all of them. Both streams decode to the encoder's reconstruction on every frame (a wrong count or
     /// probability anywhere desynchronizes the decoder within a frame); the inter frames' first byte says which
-    /// kind they are (error_resilient_mode is its lowest bit); the two reconstructions are the same pictures (the
-    /// entropy coding does not change them, only the MV candidates can change which mode codes an MV); and the
-    /// adapting stream is smaller.
+    /// kind they are (error_resilient_mode is its lowest bit); without choices, which use the frame's prices, the two
+    /// reconstructions are the same pictures (the entropy coding does not change them, only the MV candidates can change
+    /// which mode codes an MV); and the adapting stream is smaller.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task Vp9EncoderGpu_BackwardAdaptation_SmallerAndDecodes()
@@ -301,7 +301,7 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             var report = new List<string>();
             const int frames = 12, q = 40;
-            foreach (var (w, h) in new[] { (192, 128), (70, 50) })
+            foreach (var (w, h, tools) in new[] { (192, 128, false), (70, 50, false), (192, 128, true), (70, 50, true) })
             {
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
                 var bytesPer = new int[2];
@@ -309,6 +309,11 @@ public abstract partial class CodecsTestBase
                 for (int pass = 0; pass < 2; pass++)
                 {
                     using var enc = new Vp9EncoderGpu(acc) { BackwardAdaptation = pass == 0 };
+                    if (!tools)
+                    {
+                        enc.TransformSizes = enc.SmallBlocks = enc.LargeBlocks = enc.ForwardUpdates = false;
+                        enc.InterLambdaDivisor = 0;
+                    }
                     using var dec = new Vp9DecoderGpu(acc);
                     for (int n = 0; n < frames; n++)
                     {
@@ -335,8 +340,7 @@ public abstract partial class CodecsTestBase
                             break;
                         }
                         // The decoder's own state against the encoder's, after every frame: the four saved contexts
-                        // (the fifth slot is the frame's working copy: after a key frame a decoder has adapted it and,
-                        // refresh_frame_context being 0, thrown it away) and, for inter frames, every symbol count. A
+                        // (the fifth slot is the frame's working copy, which a decoder may adapt and throw away) and, for inter frames, every symbol count. A
                         // count nobody's probabilities depend on yet (the corner block's implied SPLIT) shows only here.
                         var encCtx = await enc.ReadContextsAsync();
                         var decCtx = await dec.Pipeline.Contexts.ReadContextsAsync();
@@ -364,13 +368,14 @@ public abstract partial class CodecsTestBase
                         if (errorResilient != (pass == 1)) failures.Add($"{w}x{h} pass {pass} frame {n}: error_resilient_mode = {errorResilient}");
                     }
                 }
-                report.Add($"{w}x{h} q{q}: inter bytes adapting {bytesPer[0]}, error resilient {bytesPer[1]} ({100.0 * bytesPer[0] / Math.Max(bytesPer[1], 1):F1}%)");
+                report.Add($"{w}x{h} q{q}{(tools ? ", every choice" : "")}: inter bytes adapting {bytesPer[0]}, error resilient {bytesPer[1]} ({100.0 * bytesPer[0] / Math.Max(bytesPer[1], 1):F1}%)");
                 int same = 0;
                 for (int n = 0; n < Math.Min(recons[0].Count, recons[1].Count); n++) if (recons[0][n].AsSpan().SequenceEqual(recons[1][n])) same++;
                 report.Add($"{same}/{frames} reconstructions identical");
-                if (same != frames) failures.Add($"{w}x{h}: only {same} of {frames} reconstructions are the same with and without adaptation");
-                if (bytesPer[0] * 100 > bytesPer[1] * AdaptationMaxPercent)
-                    failures.Add($"{w}x{h}: adapting {bytesPer[0]} B, error resilient {bytesPer[1]} B: expected at most {AdaptationMaxPercent}%");
+                if (!tools && same != frames) failures.Add($"{w}x{h}: only {same} of {frames} reconstructions are the same with and without adaptation");
+                int most = tools ? 100 : AdaptationMaxPercent;   // with every choice, error resilient frames have the changes in their headers
+                if (bytesPer[0] * 100 > bytesPer[1] * most)
+                    failures.Add($"{w}x{h}{(tools ? ", every choice" : "")}: adapting {bytesPer[0]} B, error resilient {bytesPer[1]} B: expected at most {most}%");
             }
             Console.WriteLine($"{acc.AcceleratorType}: " + string.Join(" | ", report));
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));

@@ -138,8 +138,9 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   - [ ] c. 32x32 and 64x64 intra blocks with TX_32X32 on key frames.
   - [ ] d. below 8x8: 4x4, 4x8, 8x4, intra and inter. Rectangular blocks above 8x8.
   - [ ] e. then the walker and the old key frame path go.
-- [ ] **S5, probabilities**: forward updates in the compressed header from the frame's counts; key frames adapt and save theirs
-  (refresh_frame_context = 1), so the first inter frame starts from them.
+- [~] **S5, probabilities** (`ForwardUpdates`, `Vp9ProbabilityUpdate`): forward updates in the compressed header from the frame's counts (all tiles are counted before the
+  header is written); key frames adapt and save theirs (refresh_frame_context = 1), so the first inter frame starts from them. Open: the choices' prices are those
+  from before the update.
 - [ ] **S6, inter**: intra blocks in inter frames, scene cuts, high-precision vectors, switchable filters, golden and altref, compound prediction, scaled
   references.
 - [ ] **S7, the frame's options**: segmentation, reference / mode deltas of the loop filter, lossless, hidden and repeated frames, intra-only frames, profiles 1 to 3.

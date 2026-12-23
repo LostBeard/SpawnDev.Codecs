@@ -45,6 +45,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     private readonly Vp9FrameAssembleKernel _assemble;
     private readonly Vp9FrameBuffersGpu _frames;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables, _args, _entropyArgs, _state;
+    /// <summary>The compressed header: its segments, each probability's counts, the changes chosen (<see cref="Vp9ProbabilityUpdate"/>).</summary>
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _headerSegments, _probNodes, _probChoices;
     /// <summary>The decoder's own frame contexts (four saved + the current one), its compressed header reader and its
     /// backward adaptation: the probabilities the encoder codes with are by construction the decoder's.</summary>
     private readonly Vp9FrameContextsGpu _contexts;
@@ -88,7 +90,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _fullPel = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         ArrayView<int>, int> _refine = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<long>, int, int> _compressed = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _chooseProbs = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _compressed = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int> _uncompressed = null!;
     /// <summary>Loaded with the first inter frame that may join its blocks (<see cref="LargeBlocks"/>).</summary>
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
@@ -206,6 +209,12 @@ public sealed class Vp9EncoderGpu : IDisposable
     internal bool BackwardAdaptation { get; set; } = true;
 
     /// <summary>
+    /// Every frame's header changes the probabilities for which that saves bits (the default; <see cref="Vp9ProbabilityUpdate"/>), key frames with
+    /// <see cref="IntraModes"/> too. <see cref="WalkerEntropy"/> needs it off: the walker counts while it codes.
+    /// </summary>
+    internal bool ForwardUpdates { get; set; } = true;
+
+    /// <summary>
     /// Code every tile's symbols with one thread (inter frames: the same symbol pass, then a serial bool coder; key frames: <see cref="Vp9FrameEntropyKernel"/>)
     /// instead of the parallel bool coder. The same bytes and the same symbol counts. Default: serial on the CPU accelerators
     /// (<see cref="Vp8BoolEncoderParallelGpu.PaysOn"/>); tests set it to run either path.
@@ -253,7 +262,10 @@ public sealed class Vp9EncoderGpu : IDisposable
         _args = _acc.Allocate1D<int>(Vp9MArg.Count);
         _entropyArgs = _acc.Allocate1D<int>(Vp9EArg.Count);
         _state = _acc.Allocate1D<int>(Vp9InterEntropy.StateInts);
-        _compressedHeader = _acc.Allocate1D<byte>(128);
+        _compressedHeader = _acc.Allocate1D<byte>(5120);   // 2039 probabilities, at most 17 bits each when they change
+        _headerSegments = _acc.Allocate1D(Vp9CompressedHeaderKernels.BuildSegments());
+        _probNodes = _acc.Allocate1D(Vp9ProbabilityUpdate.BuildNodes());
+        _probChoices = _acc.Allocate1D<int>(2 * Vp9Ctx.Bytes);
         _uncompressedHeader = _acc.Allocate1D<byte>(32);
         _compressedLen = _acc.Allocate1D<long>(1);
         _uncompressedLen = _acc.Allocate1D<long>(1);
@@ -295,7 +307,10 @@ public sealed class Vp9EncoderGpu : IDisposable
                 ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel),
             async () => _refine = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp9MotionSearchKernels.RefineKernel),
-            async () => _compressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, int, int>(Vp9InterHeaderKernels.CompressedHeaderKernel),
+            async () => _chooseProbs = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
+                Vp9ProbabilityUpdate.ChooseKernel),
+            async () => _compressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
+                Vp9ProbabilityUpdate.CompressedHeaderKernel),
             LoadEntropyAsync,
             LoadFilterAsync,
             IntraModes ? _key.BuildHeaderPipelinesAsync : _key.BuildPipelinesAsync,
@@ -527,6 +542,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (WalkerEntropy && (TransformSizes || SmallBlocks || LargeBlocks))
             throw new InvalidOperationException("WalkerEntropy codes one block and transform size per position: TransformSizes, SmallBlocks and LargeBlocks must be off.");
+        if (WalkerEntropy && ForwardUpdates) throw new InvalidOperationException("WalkerEntropy counts the symbols while it codes them: ForwardUpdates must be off.");
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
         int sbCols = (miCols + 7) >> 3, sbRows = (miRows + 7) >> 3;
         var src = _src!.View;
@@ -646,14 +662,11 @@ public sealed class Vp9EncoderGpu : IDisposable
             _mvsSet = true;
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: pyramid + full-pel search");
         }
-        // The frame's probabilities: the saved context (or the defaults), then whatever the compressed header changes,
-        // read back by the decoder's own reader (it also leaves the tx mode the adaptation needs).
-        bool adapt = BackwardAdaptation && !key;
+        // The frame's probabilities: the saved context (or the defaults) for every choice's prices; the entropy pass changes them (WriteCompressedHeader)
+        bool adapt = BackwardAdaptation;
         var info = FrameInfo(key, adapt);
         _contexts.BeginFrame(info);
-        _compressed(1, _compressedHeader.View, _compressedLen.View, key ? 1 : 0, TransformSizes ? 1 : 0);
-        _contexts.ReadCompressedHeader(_compressedHeader.View, 0, info);
-        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "frame context + compressed header");
+        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "frame context");
         ArrayView<int> frameContext = _contexts.Contexts.SubView((long)Vp9Ctx.Current * Vp9Ctx.Bytes, Vp9Ctx.Bytes);
 
         void Setup(int phase) => _setup(leaves, _args.View, _mi!.View, _sb!.View, _mvs!.View, _mvs8!.View, _leafCosts!.View, phase);
@@ -724,10 +737,10 @@ public sealed class Vp9EncoderGpu : IDisposable
         var e = _entropyArgsHost;
         if (!key) _mapCur ^= 1;
         e[Vp9PArg.IntraOnly] = key ? 1 : 0;
-        e[Vp9PArg.CountsOn] = adapt ? 1 : 0;
+        e[Vp9PArg.CountsOn] = adapt || ForwardUpdates ? 1 : 0;
         // vp9_decode_frame: the previous frame's MVs are candidates when it was an inter frame of the same size, shown,
         // and this frame is not error resilient (every frame here is shown, a new size starts with a key frame)
-        e[Vp9PArg.UsePrevMvs] = adapt && _lastFrameType == 1 ? 1 : 0;
+        e[Vp9PArg.UsePrevMvs] = !key && adapt && _lastFrameType == 1 ? 1 : 0;
         e[Vp9PArg.CurMvOffset] = _mapCur * _miCount * Vp9PLayout.MvStride;
         e[Vp9PArg.PrevMvOffset] = (1 - _mapCur) * _miCount * Vp9PLayout.MvStride;
         e[Vp9EArg.TileLog2Cols] = grid.Log2Cols;
@@ -735,8 +748,18 @@ public sealed class Vp9EncoderGpu : IDisposable
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
         await LoadEntropyAsync();   // loaded already, unless SerialEntropy or WalkerEntropy changed since
         var pacer = new LaunchPacer(_acc);
+        // The compressed header, with the changes that save bits by the symbols counted so far, and the frame's context as it leaves it, read by the decoder's
+        // own reader (which also keeps the tx mode the adaptation needs)
+        void WriteCompressedHeader()
+        {
+            if (ForwardUpdates) _chooseProbs(Vp9Ctx.Bytes, _state.View, _contexts.Contexts, _tables.View, _probNodes.View, _probChoices.View);
+            else _probChoices.View.MemSetToZero();
+            _compressed(1, _compressedHeader.View, _compressedLen.View, _headerSegments.View, _probChoices.View, _tables.View, key ? 1 : 0, TransformSizes ? 1 : 0);
+            _contexts.ReadCompressedHeader(_compressedHeader.View, 0, info);
+        }
         if (WalkerEntropy && !key)
         {
+            WriteCompressedHeader();   // changes nothing
             for (int tile = 0; tile < grid.Count; tile++)
             {
                 var (c0, c1, r0, r1) = grid.Tile(tile);
@@ -769,15 +792,15 @@ public sealed class Vp9EncoderGpu : IDisposable
                 await pacer.LaunchedAsync();
             }
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: modes (diagonals)");
-            await EncodeTilesAsync(grid, tileStride, frameContext, pacer);
+            await EncodeTilesAsync(grid, tileStride, frameContext, pacer, WriteCompressedHeader);
         }
-        // libvpx's backward adaptation from the frame's counts, then the save (both do nothing for an error resilient frame, and for a key
-        // frame: its header has refresh_frame_context = 0, so the next frame starts from the defaults)
-        if (!key) _contexts.Adapt(info, _state.View.SubView(Vp9InterEntropy.Counts, Vp9Cnt.Size), 1);
+        // libvpx's backward adaptation from the frame's counts, then the save: what the next frame starts from (neither when frames are error resilient; a key
+        // frame's header then has refresh_frame_context = 0)
+        if (adapt) _contexts.Adapt(info, _state.View.SubView(Vp9InterEntropy.Counts, Vp9Cnt.Size), 1);
         _contexts.EndFrame(info);
         _lastFrameType = key ? 0 : 1;
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "adaptation + save");
-        if (key) _key.UncompressedHeader.Run(_uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, height, baseQIndex, grid.HeaderArg, filterField);
+        if (key) _key.UncompressedHeader.Run(_uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, height, baseQIndex, grid.HeaderArg, filterField, adapt ? 1 : 0);
         else _uncompressed(1, _uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, baseQIndex, adapt ? 0 : 1, grid.HeaderArg, filterField);
         _assemble.RunTiles(_uncompressedHeader.View, _compressedHeader.View, _tile.View, tileStride, _tileLen.View, grid.Count,
             output, _frameLen.View, _uncompressedLen.View, _compressedLen.View);
@@ -788,10 +811,11 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// The frame's tiles from its mode info, block table, eobs and levels (<see cref="Vp9BlockSymbols.SymbolsKernel"/>): per tile every block's symbols, counted
-    /// (with the frame's symbol counts), then written window by window and coded by the tile's own coder into its slot of <c>_tile</c>.
+    /// The frame's tiles from its mode info, block table, eobs and levels (<see cref="Vp9BlockSymbols.SymbolsKernel"/>): every tile's symbols counted (with the
+    /// frame's symbol counts), then <paramref name="counted"/>, which may change <paramref name="frameContext"/>, then per tile the symbols written window by window
+    /// and coded by the tile's own coder into its slot of <c>_tile</c>.
     /// </summary>
-    private async Task EncodeTilesAsync(Vp9TileGrid grid, int tileStride, ArrayView<int> frameContext, LaunchPacer pacer)
+    private async Task EncodeTilesAsync(Vp9TileGrid grid, int tileStride, ArrayView<int> frameContext, LaunchPacer pacer, Action counted)
     {
         bool serial = SerialEntropy;
         var coder = serial ? _serialCoder! : _boolCoder!;
@@ -804,26 +828,45 @@ public sealed class Vp9EncoderGpu : IDisposable
             maxSlots = Math.Max(maxSlots, (c1 - c0) * (r1 - r0) * Vp9BlockSymbols.SlotsPerSuperblock);
         }
         coder.Prepare(maxSlots, tileStride);
+        // a tile's part of _slotCounts: whole superblocks, 256 bytes each (WebGPU binds a part of a buffer from such a boundary on)
+        ArrayView<int> TileSlots(int tile, out int slots, out Vp9BlockSymbolParams tileParams)
+        {
+            int first = 0;
+            for (int before = 0; before < tile; before++)
+            {
+                var (b0, b1, a0, a1) = grid.Tile(before);
+                first += (b1 - b0) * (a1 - a0) * Vp9BlockSymbols.SlotsPerSuperblock;
+            }
+            var (c0, c1, r0, r1) = grid.Tile(tile);
+            slots = (c1 - c0) * (r1 - r0) * Vp9BlockSymbols.SlotsPerSuperblock;
+            tileParams = new Vp9BlockSymbolParams { SbColStart = c0, SbRowStart = r0, TileSbCols = c1 - c0 };
+            return _slotCounts!.View.SubView(first, slots);
+        }
+        void Symbols(ArrayView<int> slotCounts, int slots, Vp9BlockSymbolParams p) => _symbols!(slots, _levels!.View, _mi!.View, _sb!.View, _entropyArgs.View, frameContext,
+            _tables.View, _state.View, _nearest!.View, slotCounts, coder.Offsets, coder.Window, p);
         for (int tile = 0; tile < grid.Count; tile++)
         {
-            var (c0, c1, r0, r1) = grid.Tile(tile);
-            int superblocks = (c1 - c0) * (r1 - r0), slots = superblocks * Vp9BlockSymbols.SlotsPerSuperblock;
+            var slotCounts = TileSlots(tile, out int slots, out var sp);
+            Symbols(slotCounts, slots, sp);   // offsets and window are not used here
+            await pacer.LaunchedAsync();
+        }
+        counted();
+        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "symbols: count, probabilities + compressed header");
+        for (int tile = 0; tile < grid.Count; tile++)
+        {
+            var slotCounts = TileSlots(tile, out int slots, out var sp);
+            int superblocks = slots / Vp9BlockSymbols.SlotsPerSuperblock;
             var tileOut = _tile!.View.SubView((long)tile * tileStride, tileStride);
             var lengthOut = _tileLen.View.SubView(tile, 1);
-            var sp = new Vp9BlockSymbolParams { SbColStart = c0, SbRowStart = r0, TileSbCols = c1 - c0 };
-            void Symbols(Vp9BlockSymbolParams p) => _symbols!(slots, _levels!.View, _mi!.View, _sb!.View, _entropyArgs.View, frameContext, _tables.View,
-                _state.View, _nearest!.View, _slotCounts!.View, coder.Offsets, coder.Window, p);
             coder.Prepare(slots, tileStride);
-            Symbols(sp);   // offsets and window are not used here
-            coder.Begin(_slotCounts!.View, slots, tileStride);
-            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "symbols: count + offsets");
+            coder.Begin(slotCounts, slots, tileStride);
             // the parallel coder: enough windows for the most symbols the tile can have, those past its end exit at once
             int total = serial ? await coder.SymbolCountAsync() : 0;
             int waves = serial ? (total + coder.WindowSymbols - 1) / coder.WindowSymbols
                 : coder.WaveCount((long)superblocks * Vp9BlockSymbols.MaxSymbolsPerSuperblock + 1);
             for (int w = 0; w < waves; w++)
             {
-                Symbols(sp with { Write = 1, WindowBase = checked(w * coder.WindowSymbols), WindowSymbols = coder.WindowSymbols });
+                Symbols(slotCounts, slots, sp with { Write = 1, WindowBase = checked(w * coder.WindowSymbols), WindowSymbols = coder.WindowSymbols });
                 if (serial) await coder.CodeWaveSeriallyAsync(w, total, tileOut, lengthOut, vp9: true, pacer);
                 else
                 {
@@ -848,7 +891,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         ShowFrame = true,
         ErrorResilient = !key && !adapt,
         FrameParallel = !key && !adapt,
-        RefreshFrameContext = !key && adapt,
+        RefreshFrameContext = adapt,
         FrameContextIdx = 0,
         // key frames and error resilient frames reset every saved context (vp9_setup_past_independence)
         ContextReset = key || !adapt ? Vp9ContextReset.All : Vp9ContextReset.None,
@@ -962,7 +1005,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _assemble.Dispose();
         _frames.Dispose();
         _tables.Dispose(); _contexts.Dispose(); _args.Dispose(); _entropyArgs.Dispose(); _state.Dispose(); _maps?.Dispose();
-        _compressedHeader.Dispose(); _uncompressedHeader.Dispose();
+        _compressedHeader.Dispose(); _headerSegments.Dispose(); _probNodes.Dispose(); _probChoices.Dispose(); _uncompressedHeader.Dispose();
         _compressedLen.Dispose(); _uncompressedLen.Dispose(); _tileLen.Dispose(); _frameLen.Dispose();
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
         _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();

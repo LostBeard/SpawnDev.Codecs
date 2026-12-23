@@ -37,7 +37,7 @@ namespace SpawnDev.Codecs.Video.Vp9;
 public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
 {
     private readonly Accelerator _accelerator;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int> _kernel;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int, int> _kernel;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int>? _batchKernel;   // loaded by the first batch
 
     /// <summary>WebGPU: builds the pipeline a single frame uses now (<see cref="KernelLoadBatch.BuildPipelinesAsync"/>).</summary>
@@ -50,7 +50,7 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
         ArgumentNullException.ThrowIfNull(accelerator);
         _accelerator = accelerator;
         _kernel = accelerator.LoadAutoGroupedStreamKernel<
-            Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int>(Vp9FrameUncompressedHeaderEmitKernel);
+            Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int, int>(Vp9FrameUncompressedHeaderEmitKernel);
     }
 
     /// <summary>Batch: extent=N, each thread emits one frame's uncompressed header.</summary>
@@ -77,7 +77,7 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
         var fOut = outBuf.SubView((long)f * outBufStride, outBufStride);
         var fOutLen = outLen.SubView(f, 1);
         var fFps = firstPartitionSizeView.SubView(f, 1);
-        EmitBody(fOut, fOutLen, fFps, width, height, baseQIndex, tileLog2, 0);
+        EmitBody(fOut, fOutLen, fFps, width, height, baseQIndex, tileLog2, 0, 0);
     }
 
     /// <summary>
@@ -86,20 +86,21 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
     /// compressed header length is in <paramref name="firstPartitionSizeView"/>[0]
     /// (the same buffer the compressed-header kernel wrote it to), so the host
     /// does not need to sync + read it back to launch this kernel.
-    /// <paramref name="loopFilter"/>: the loop filter's level (0: off) + 64 * its sharpness.
+    /// <paramref name="loopFilter"/>: the loop filter's level (0: off) + 64 * its sharpness. <paramref name="refreshContext"/> 1: the next frames start from the
+    /// probabilities this one leaves (refresh_frame_context).
     /// </summary>
     public void Run(
         ArrayView<byte> outBuf,
         ArrayView<long> outLen,
         ArrayView<long> firstPartitionSizeView,
         int width, int height,
-        int baseQIndex, int tileLog2 = 0, int loopFilter = 0)
+        int baseQIndex, int tileLog2 = 0, int loopFilter = 0, int refreshContext = 0)
     {
         if (outLen.Length < 1) throw new ArgumentException("outLen must hold 1 entry.", nameof(outLen));
         if (firstPartitionSizeView.Length < 1) throw new ArgumentException("firstPartitionSizeView must hold 1 entry.", nameof(firstPartitionSizeView));
         if (outBuf.Length < 32)
             throw new ArgumentException("outBuf must hold at least 32 bytes for the v1 keyframe header.", nameof(outBuf));
-        _kernel(1, outBuf, outLen, firstPartitionSizeView, width, height, baseQIndex, tileLog2, loopFilter);
+        _kernel(1, outBuf, outLen, firstPartitionSizeView, width, height, baseQIndex, tileLog2, loopFilter, refreshContext);
     }
 
     /// <summary>
@@ -127,9 +128,9 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
         ArrayView<long> outLenOut,
         ArrayView<long> firstPartitionSizeView,
         int width, int height,
-        int baseQIndex, int tileLog2, int loopFilter)
+        int baseQIndex, int tileLog2, int loopFilter, int refreshContext)
     {
-        EmitBody(outBuf, outLenOut, firstPartitionSizeView, width, height, baseQIndex, tileLog2, loopFilter);
+        EmitBody(outBuf, outLenOut, firstPartitionSizeView, width, height, baseQIndex, tileLog2, loopFilter, refreshContext);
     }
 
     private static void EmitBody(
@@ -137,7 +138,7 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
         ArrayView<long> outLenOut,
         ArrayView<long> firstPartitionSizeView,
         int width, int height,
-        int baseQIndex, int tileLog2, int loopFilter)
+        int baseQIndex, int tileLog2, int loopFilter, int refreshContext)
     {
         int firstPartitionSize = (int)firstPartitionSizeView[0];
         var bw = Vp9BitWriterGpu.Init();
@@ -177,9 +178,9 @@ public sealed class Vp9FrameUncompressedHeaderKernel : IDisposable
         // render_and_frame_size_different = 0
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 1);
 
-        // refresh_frame_context = 0, frame_parallel_decoding_mode = 0,
+        // refresh_frame_context, frame_parallel_decoding_mode = 0,
         // frame_context_idx f(2) = 0
-        Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 1);
+        Vp9BitWriterGpu.WriteBits(ref bw, outBuf, (uint)refreshContext, 1);
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 1);
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 2);
 

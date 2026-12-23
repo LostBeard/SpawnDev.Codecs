@@ -24,7 +24,9 @@ internal static class Vp9EncT
     public const int ClassTok = ValueCost + MaxMagnitude + 1;
     /// <summary>16384 cos(m pi / 64), m = 0 .. 127 (<see cref="Vp9LargeBlockKernels"/>).</summary>
     public const int Cosine = ClassTok + 22;
-    public const int TotalInts = Cosine + 128;
+    /// <summary>libvpx inv_map_table: what the index of a probability's change stands for (<see cref="Vp9ProbabilityUpdate"/>).</summary>
+    public const int InvMap = Cosine + 128;
+    public const int TotalInts = InvMap + 254;
 
     /// <summary>The whole table (built once).</summary>
     public static readonly int[] Tables = Build();
@@ -35,6 +37,7 @@ internal static class Vp9EncT
         Array.Copy(Vp9PScan.Tables, all, Vp9PScan.TotalInts);
         Vp9EArg.BuildTokens(all, Vp9T.IntraModeTree, ModeTok);
         Vp9EArg.BuildTokens(all, Vp9T.MvClassTree, ClassTok);
+        for (int k = 0; k < 254; k++) all[InvMap + k] = Vp9DecoderTables.InvMapTable[k];
         for (int m = 0; m < 128; m++) all[Cosine + m] = (int)Math.Round(16384 * Math.Cos(m * Math.PI / 64));
         for (int p = 0; p <= 256; p++) all[BitCost + p] = (int)Math.Round(-512 * Math.Log2(Math.Max(1, p) / 256.0));
         int Bit(int bit, int prob) => all[BitCost + (bit != 0 ? 256 - prob : prob)];

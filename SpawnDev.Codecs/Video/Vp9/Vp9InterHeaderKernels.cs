@@ -1,8 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions.
 //
-// VP9 encoder, the compressed header of every frame and the uncompressed header of inter frames (Plans/PLAN-VP9-Encoder-Inter-Frames.md), written as the decoder
-// reads them (Decoder/Vp9HeaderReader.ReadFrame, Vp9CompressedHeaderKernels: libvpx v1.17.0 vp9_decodeframe.c
-// read_uncompressed_header / read_compressed_header).
+// VP9 encoder, the uncompressed header of inter frames (Plans/PLAN-VP9-Encoder-Inter-Frames.md), written as the decoder reads it
+// (Decoder/Vp9HeaderReader.ReadFrame: libvpx v1.17.0 vp9_decodeframe.c read_uncompressed_header). The compressed header: Vp9ProbabilityUpdate.
 //
 // The frames this encoder writes: non-key, shown, error_resilient_mode = 1 (so: every probability at libvpx's
 // defaults, no backward adaptation, no previous-frame MV candidates), every reference slot refreshed, the three
@@ -17,39 +16,8 @@ namespace SpawnDev.Codecs.Video.Vp9;
 internal static class Vp9InterHeaderKernels
 {
     /// <summary>
-    /// The compressed header's "no update" bools after the coefficient gates, each at probability 252 (libvpx
-    /// DIFF_UPDATE_PROB / MV_UPDATE_PROB): skip 3, inter mode 21, intra / inter 4, single reference 10, y mode 36,
-    /// partition 48, MV joints 3, then per MV component sign 1 + classes 10 + class0 1 + bits 10, then per component
-    /// class0_fp 6 + fp 3. (No switchable filter probabilities: the filter is fixed. No reference mode bits and no
-    /// compound probabilities: without sign bias compound prediction is not allowed. No hp probabilities: high precision
-    /// is off.)
-    /// </summary>
-    internal const int NoUpdateBools = 3 + 21 + 4 + 10 + 36 + 48 + 3 + 2 * 22 + 2 * 9;
-
-    /// <summary>
-    /// One thread: the compressed header (every probability stays what it is); its length to <paramref name="outLen"/>[0]. <paramref name="key"/> 1: a key frame
-    /// (nothing after the skip probabilities); <paramref name="txSelect"/> 1: TX_MODE_SELECT, else ALLOW_32X32.
-    /// </summary>
-    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void CompressedHeaderKernel(Index1D index, ArrayView<byte> outBuf, ArrayView<long> outLen, int key, int txSelect)
-    {
-        var state = Vp8BoolEncoderGpu.Init();
-        Vp8BoolEncoderGpu.EncodeBool(ref state, outBuf, 0, 128);   // marker bit
-        // read_tx_mode: the literal 3 (ALLOW_32X32), then one more bit: TX_MODE_SELECT or not; with it "no update" for the 12 transform size probabilities.
-        // read_coef_probs: one "no update" bit per transform size up to 32x32. Then the skip probabilities and, not on key frames, all the others
-        int sizes = txSelect != 0 ? 12 : 0, rest = key != 0 ? 3 : NoUpdateBools;
-        for (int i = 0; i < 3 + sizes + 4 + rest; i++)
-        {
-            bool mode = i < 3, coefs = i >= 3 + sizes & i < 3 + sizes + 4;
-            Vp8BoolEncoderGpu.EncodeBool(ref state, outBuf, mode & (i < 2 | txSelect != 0) ? 1 : 0, mode | coefs ? 128 : 252);
-        }
-        Vp8BoolEncoderGpu.StopVp9(ref state, outBuf);
-        outLen[0] = state.OutLen;
-    }
-
-    /// <summary>
     /// One thread: the uncompressed header of an inter frame; <paramref name="firstPartitionSize"/>[0] = the compressed
-    /// header's length (on the accelerator, from <see cref="CompressedHeaderKernel"/>). Its length to
+    /// header's length (on the accelerator, from <see cref="Vp9ProbabilityUpdate.CompressedHeaderKernel"/>). Its length to
     /// <paramref name="outLen"/>[0]. <paramref name="loopFilter"/>: the level (0: off) + 64 * the sharpness.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]

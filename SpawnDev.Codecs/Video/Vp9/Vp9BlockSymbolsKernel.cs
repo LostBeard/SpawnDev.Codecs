@@ -548,6 +548,7 @@ internal static class Vp9BlockSymbols
                     Vp8BoolSymbolSink.Put(ref sink, window, magnitude > 1 ? 1 : 0, pivot);
                     // the token under the pivot (its path in vp9_coef_con_tree), then its extra bits, then the sign
                     int token = magnitude > 1 ? TokenOf(magnitude) : 0;
+                    if (token != 0) Count(counts, cnt, Vp9InterEntropy.TokenCounts - Vp9InterEntropy.Counts + (model * 36 + cell) * 9 + token - 2);
                     int info = t[Vp9PScan.TokenInfo + token];
                     int extraBits = magnitude > 1 ? (info >> 10) & 15 : 0;
                     int length = magnitude > 1 ? (token == 2 ? 2 : token <= 6 ? 3 : 4) : 0;

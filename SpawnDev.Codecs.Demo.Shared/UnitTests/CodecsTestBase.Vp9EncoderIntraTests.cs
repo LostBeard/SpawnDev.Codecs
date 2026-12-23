@@ -240,6 +240,11 @@ public abstract partial class CodecsTestBase
     public Task Vp9EncoderGpu_LargeBlocks_DecoderAgreesAndCostsLess() =>
         Vp9BlockChoiceTestAsync("32x32 and 64x64 blocks", Vp9ChangingLightFrame, e => e.LargeBlocks = false, new[] { 9, 12 }, keyFrames: false, limit: 0.99);
 
+    /// <summary>The header changes a probability only where that saves bits, so no frame may get larger. (What a decoder makes of the changes: also the adaptation test.)</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_ForwardUpdates_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("probabilities in the headers", Vp9MovingShapesFrame, e => e.ForwardUpdates = false, Array.Empty<int>(), keyFrames: true, limit: 1);
+
     /// <summary>
     /// Clips coded with a choice of the encoder and without it (<paramref name="without"/>): a decoder shows the encoder's reconstruction, both bool coders write the same
     /// bytes, blocks of every one of <paramref name="sizes"/> are used, and the choice makes the frames cost less, by the encoder's own measure.

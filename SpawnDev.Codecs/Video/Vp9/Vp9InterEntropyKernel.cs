@@ -92,7 +92,11 @@ internal static class Vp9InterEntropy
     /// <summary>The frame's symbol counts (the decoder's FRAME_COUNTS layout, <see cref="Vp9Cnt"/>, one tile column):
     /// kept in the state buffer, so the kernel binds no more buffers than before.</summary>
     public const int Counts = LeftPart + 8;
-    public const int StateInts = Counts + Vp9Cnt.Size;
+    /// <summary>The encoder's own counts: of every coefficient context (transform size, plane, inter, band, context) the tokens TWO .. CATEGORY6, 9 each.</summary>
+    public const int TokenCounts = Counts + Vp9Cnt.Size;
+    /// <summary>Coefficient contexts.</summary>
+    public const int TokenCells = 4 * 2 * 2 * 6 * 6;
+    public const int StateInts = TokenCounts + TokenCells * 9;
 
     private const int QueueLength = 80;
 
