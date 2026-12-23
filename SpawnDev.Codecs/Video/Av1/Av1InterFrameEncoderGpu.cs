@@ -66,6 +66,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     internal bool SmallBlocks;
 
     /// <summary>
+    /// The quantizer's dead zone (<see cref="Av1ForwardQuantizerGpu.DeadZone"/>) of inter and of intra blocks. Round to nearest until measured; the VP9
+    /// encoder's inter frames have 100 and 48, which took a third off their bytes at the same luma PSNR.
+    /// </summary>
+    internal int InterDeadZone = Av1ForwardQuantizerGpu.RoundToNearest, IntraDeadZone = Av1ForwardQuantizerGpu.RoundToNearest;
+
+    /// <summary>
     /// Inter blocks leave a transform block's coefficients out where they lower the error by less than their bits are worth, the AC step squared over this
     /// a bit (transform units; libaom's own is about a tenth of it). 0: every coefficient that does not round to zero is coded. 0 until measured.
     /// </summary>
@@ -391,7 +397,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         {
             _residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
                 _xfByte.View, _xfInt!.View, _xfShort!.View, _mi.View,
-                new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, DropLambdaDivisor == 0 ? 0 : Math.Max(1, qAc * qAc / DropLambdaDivisor)));
+                new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, DropLambdaDivisor == 0 ? 0 : Math.Max(1, qAc * qAc / DropLambdaDivisor), InterDeadZone));
             await pacer.LaunchedAsync();
         }
         if (LastIntraPositions > 0) await ReconstructIntraAsync(pacer, qDc, qAc);
@@ -428,7 +434,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
-                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0), qDc, qAc, IntraLambda(qAc), SmallBlocks ? IntraSplitBits : 0));
+                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0), qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0));
             await pacer.LaunchedAsync();
         }
     }

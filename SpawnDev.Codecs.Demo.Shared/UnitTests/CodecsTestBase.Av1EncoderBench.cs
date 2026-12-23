@@ -7,7 +7,8 @@
 // AV1_BENCH_CLIP: a video instead of the two clips (anything ffmpeg reads); AV1_BENCH_FRAMES: how many frames of it (default 12); AV1_BENCH_CONFIGS: only
 // configurations whose name contains one of these (separated by commas; "everything" always runs); AV1_BENCH_LAMBDAS, AV1_BENCH_SPLITS,
 // AV1_BENCH_SPLITBITS, AV1_BENCH_DROPS: values of IntraLambdaDivisor, SplitSteps, IntraSplitBits (these two with 8x8 blocks), DropLambdaDivisor (with 8x8 and
-// large blocks) to add, each a configuration; AV1_BENCH_TILE: superblocks a tile is wide and high (default: the encoder's, 1).
+// large blocks) to add, each a configuration; AV1_BENCH_DEADZONES, AV1_BENCH_INTRADEADZONES: dead zones in 1/128 of a step to add,
+// such as 100/48, of inter and of intra blocks (with 8x8 and large blocks); AV1_BENCH_TILE: superblocks a tile is wide and high (default: the encoder's, 1).
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -53,6 +54,18 @@ public abstract partial class CodecsTestBase
                 double steps = double.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add((FormattableString.Invariant($"8x8 blocks, split steps {steps}"), () => { var e = Blocks(true, false); e.SplitSteps = steps; return e; }));
             }
+            foreach (bool intra in new[] { false, true })
+                foreach (var part in (Environment.GetEnvironmentVariable(intra ? "AV1_BENCH_INTRADEADZONES" : "AV1_BENCH_DEADZONES") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int[] z = part.Split('/').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
+                    int zone = Av1ForwardQuantizerGpu.DeadZone(z[0], z[1]);
+                    configs.Add(($"8x8 and large blocks, {(intra ? "intra" : "inter")} dead zone {part}", () =>
+                    {
+                        var e = Blocks(true, true);
+                        if (intra) e.IntraDeadZone = zone; else e.InterDeadZone = zone;
+                        return e;
+                    }));
+                }
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_DROPS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
                 int divisor = int.Parse(part, CultureInfo.InvariantCulture);

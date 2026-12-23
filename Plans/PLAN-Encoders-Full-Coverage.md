@@ -141,7 +141,8 @@ reference_select = 0, every global motion type IDENTITY.
            Moving clips hardly merged: a still background keeps a few +-1 coefficients. So `DropLambdaDivisor`: an inter transform block
            without coefficients where they lower the error by less than their bits are worth. On Velocity, a still background with moving squares, 0 -> 16:
            352x288 q60 7494 -> 4457 B (luma MAE 0.758 -> 0.751), q140 3582 -> 2733 (1.643 -> 1.696), 834x470 q100 21360 -> 14761 (1.053 -> 1.084); large
-           blocks then another -2 to -3 %. The bench on real video decides the divisor.
+           blocks then another -2 to -3 %. The bench on real video decides the divisor. Also written, not built: a dead zone in the quantizer
+           (`InterDeadZone`, `IntraDeadZone`; round to nearest so far), which took a third off VP9's inter frames.
         d. rectangular blocks; 4x4 transforms and blocks below 8x8.
   - [ ] M7e-4 palette.
   - [ ] M7f tiles cost bytes: files have tiles of one superblock (30 at 352x288), for the symbol coder's speed. Each has a size field and probabilities of its

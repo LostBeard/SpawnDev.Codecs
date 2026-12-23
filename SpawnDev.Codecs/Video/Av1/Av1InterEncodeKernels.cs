@@ -62,12 +62,14 @@ public struct Av1ResidualArgs
     public int Lambda;
     /// <summary>IntraResidualKernel: the bits four 8x8 blocks take more than one 16x16 block, before their modes and coefficients; 0: a position stays what it is.</summary>
     public int SplitBits;
+    /// <summary>The quantizer's dead zone (<see cref="Av1ForwardQuantizerGpu.DeadZone"/>).</summary>
+    public int DeadZone;
 
     /// <summary>The arguments of one launch.</summary>
-    public Av1ResidualArgs(Av1FrameSeqEncodeParams p, int start, int coefStride, int diagonal, int scratchStart, int modes, int qDc, int qAc, int lambda, int splitBits = 0)
+    public Av1ResidualArgs(Av1FrameSeqEncodeParams p, int start, int coefStride, int diagonal, int scratchStart, int modes, int qDc, int qAc, int lambda, int deadZone, int splitBits = 0)
     {
         P = p; Start = start; CoefStride = coefStride; Diagonal = diagonal; ScratchStart = scratchStart; Modes = modes; QDc = qDc; QAc = qAc;
-        Lambda = lambda; SplitBits = splitBits;
+        Lambda = lambda; DeadZone = deadZone; SplitBits = splitBits;
     }
 }
 
@@ -544,9 +546,9 @@ internal static class Av1InterEncodeKernels
                     int size = PlaneSize(whole, plane), at = PlaneCoefs(slotBase, whole, k, plane), ctx = PlaneContext(slotBase, whole, k, plane);
                     if (args.Lambda > 0) KeepPrediction(frame, bytes, r, c, plane, size, tile);
                     // one call site per transform size, the size a constant (as the key frame's TransformLeaf)
-                    if (size == 16) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 16, 2, tile);
-                    else if (size == 8) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 8, 1, tile);
-                    else ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 4, 0, tile);
+                    if (size == 16) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 16, 2, tile, args.DeadZone);
+                    else if (size == 8) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 8, 1, tile, args.DeadZone);
+                    else ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 4, 0, tile, args.DeadZone);
                     if (args.Lambda > 0 && coefs[ctx] != 0) DropResidual(src, frame, coefs, at, ctx, args.Lambda, bytes, r, c, plane, size, tile);
                 }
         }
@@ -599,11 +601,11 @@ internal static class Av1InterEncodeKernels
                     for (int plane = 0; plane < 3; plane++)
                     {
                         int size = PlaneSize(whole, plane), cell = (r * p.FrameMiCols + c) * Av1Mi.Stride;
-                        cost += IntraPlane(src, frame, args.QDc, args.QAc, args.Lambda, r, c, plane, size, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts);
+                        cost += IntraPlane(src, frame, args.QDc, args.QAc, args.Lambda, r, c, plane, size, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts, args.DeadZone);
                         // the transform type: luma's is IntraPlane's choice, which the block codes; chroma's what the decoder derives from the uv mode
                         int type = plane == 0 ? mi[cell + Av1Mi.TxType] : tab[Av1Tables.UvModeToTxType + mi[cell + Av1Mi.UvMode]];
                         TypedResidual(src, frame, coefs, PlaneCoefs(slotBase, whole, k, plane), PlaneContext(slotBase, whole, k, plane), args.QDc, args.QAc, ints, shorts,
-                            r, c, plane, size, type, tile, xfInt, sAt, tab);
+                            r, c, plane, size, type, tile, xfInt, sAt, tab, args.DeadZone);
                     }
             }
             if (pass == 0) wholeCost = cost;
@@ -699,7 +701,7 @@ internal static class Av1InterEncodeKernels
     /// </remarks>
     private static long IntraPlane(ArrayView<byte> src, ArrayView<int> frame, int qDc, int qAc, int lambdaArg, int miRow, int miCol, int plane, int size,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, ArrayView<int> mi, int modes, Av1FrameSeqEncodeParams frameP,
-        ArrayView<int> ints, ArrayView<short> shorts)
+        ArrayView<int> ints, ArrayView<short> shorts, int deadZone)
     {
         int txSizeIdx = size == 16 ? 2 : size == 8 ? 1 : 0;
         int cell = (miRow * frameP.FrameMiCols + miCol) * Av1Mi.Stride;
@@ -797,7 +799,7 @@ internal static class Av1InterEncodeKernels
                         }
                     int tt = t == 0 | cfl ? ty : 0;
                     Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, size, tt == 1 || tt == 3, tt == 2 || tt == 3);
-                    long j = RdCost(ints, n, qDc, qAc, lambda);
+                    long j = RdCost(ints, n, qDc, qAc, lambda, deadZone);
                     if (cfl)
                     {
                         // an alpha's index: 1 to 9 bits, about one more for each step (default_cfl_alpha_cdf)
@@ -849,17 +851,17 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>
     /// The rate-distortion cost of a candidate's forward transform (<paramref name="c"/>[0 .. <paramref name="n"/>), the transform's
-    /// units: 8x orthonormal at every square size): D + <paramref name="lambda"/> R with D the shared quantizer's squared error (its
-    /// rounding: |c| + q / 2 over q) and R about 4 + 2 log2 |level| bits per non-zero level.
+    /// units: 8x orthonormal at every square size): D + <paramref name="lambda"/> R with D the quantizer's squared error (with
+    /// its dead zone) and R about 4 + 2 log2 |level| bits per non-zero level.
     /// </summary>
-    private static long RdCost(ArrayView<int> c, int n, int qDc, int qAc, long lambda)
+    private static long RdCost(ArrayView<int> c, int n, int qDc, int qAc, long lambda, int deadZone)
     {
         long d = 0;
         int r = 0;
         for (int i = 0; i < n; i++)
         {
             int q = i == 0 ? qDc : qAc, v = c[i] < 0 ? -c[i] : c[i];
-            int level = (v + q / 2) / q;
+            int level = Av1ForwardQuantizerGpu.LevelOf(v, q, deadZone);
             long e = v - (long)level * q;
             d += e * e;
             if (level != 0)
@@ -880,7 +882,7 @@ internal static class Av1InterEncodeKernels
     /// </summary>
     private static void TypedResidual(ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex,
         int qDc, int qAc, ArrayView<int> ints, ArrayView<short> shorts, int miRow, int miCol, int plane, int size, int type,
-        Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab)
+        Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, int deadZone)
     {
         bool luma = plane == 0;
         int x = luma ? miCol * 4 : miCol * 2, y = luma ? miRow * 4 : miRow * 2;
@@ -900,7 +902,7 @@ internal static class Av1InterEncodeKernels
         }
         // ADST_DCT (1): vertical ADST; DCT_ADST (2): horizontal; ADST_ADST (3): both
         Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, size, type == 1 || type == 3, type == 2 || type == 3);
-        Av1ForwardQuantizerGpu.QuantizeBlock(ints, 0, n, qDc, qAc);
+        Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, n, qDc, qAc, deadZone);
         int any = 0;
         for (int i = 0; i < n; i++)
         {
@@ -934,7 +936,7 @@ internal static class Av1InterEncodeKernels
     private static void ResidualPlane(
         ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex, int qDc, int qAc,
         ArrayView<byte> xfByte, ArrayView<int> xfInt, ArrayView<short> xfShort,
-        int miRow, int miCol, int plane, int size, int txSizeIdx, Av1FrameSeqEncodeParams p)
+        int miRow, int miCol, int plane, int size, int txSizeIdx, Av1FrameSeqEncodeParams p, int deadZone)
     {
         bool luma = plane == 0;
         int x = luma ? miCol * 4 : miCol * 2, y = luma ? miRow * 4 : miRow * 2;
@@ -945,7 +947,7 @@ internal static class Av1InterEncodeKernels
         Av1FrameSequentialEncodeKernel.CodeResidual(
             src, luma ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff,
             luma ? p.Width : p.ChromaWidth, luma ? p.Width : p.ChromaWidth, luma ? p.Height : p.ChromaHeight,
-            xfByte, 0, size, coefs, coefBase, ctxIndex, qDc, qAc, xfByte, 0, xfInt, xfShort, x, y, size, size, txSizeIdx);
+            xfByte, 0, size, coefs, coefBase, ctxIndex, qDc, qAc, xfByte, 0, xfInt, xfShort, x, y, size, size, txSizeIdx, deadZone);
         for (int r = 0; r < size; r++)
             for (int c = 0; c < size; c++) frame[at + r * stride + c] = xfByte[r * size + c];
     }

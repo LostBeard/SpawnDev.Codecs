@@ -1043,6 +1043,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// <paramref name="coefBase"/>; the block's entropy context to <paramref name="ctxIndex"/>), and the reconstruction a decoder
     /// makes from them, to <paramref name="reconBuf"/> at <paramref name="reconBase"/>. Shared by key frames (after the DC
     /// prediction) and inter frames (after the motion compensation). txW / txH / txSizeIdx are CONSTANTS at every call site.
+    /// <paramref name="deadZone"/>: the quantizer's (Av1ForwardQuantizerGpu.DeadZone); 0, a constant, rounds to nearest.
     /// </summary>
     internal static void CodeResidual(
         ArrayView<byte> srcBuf, int srcPlaneOff, int srcStride, int srcW, int srcH,
@@ -1050,7 +1051,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         ArrayView<int> coefs, int coefBase, int ctxIndex,
         int qDc, int qAc,
         ArrayView<byte> xfByte, int predictOff, ArrayView<int> xfInt, ArrayView<short> xfShort,
-        int xPx, int yPx, int txW, int txH, int txSizeIdx)
+        int xPx, int yPx, int txW, int txH, int txSizeIdx, int deadZone = 0)
     {
         int n = txW * txH;
         // Compute residual = src - predict into xfShort[0..+n).
@@ -1089,7 +1090,8 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         }
 
         // Quantize in place, then hand the block to the entropy pass. A block with a nonzero coefficient has eob > 0.
-        Av1ForwardQuantizerGpu.QuantizeBlock(xfInt, 0, n, qDc, qAc);
+        if (deadZone == 0) Av1ForwardQuantizerGpu.QuantizeBlock(xfInt, 0, n, qDc, qAc);
+        else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(xfInt, 0, n, qDc, qAc, deadZone);
         int any = 0;
         for (int i = 0; i < n; i++)
         {
