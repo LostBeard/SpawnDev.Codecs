@@ -308,7 +308,7 @@ public abstract partial class CodecsTestBase
                 var shown = await dec.DecodePacketAsync(bytes);
                 if (shown == null || !shown.Planes.AsSpan().SequenceEqual(recon)) failures.Add($"frame {n}: decoder != encoder reconstruction");
             }
-            await ThrowsAsync<ArgumentOutOfRangeException>(() => { enc.ColorSpace = Vp9ColorSpace.Srgb; return Task.CompletedTask; }, "sRGB with 4:2:0 planes");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => { enc.ColorSpace = Vp9ColorSpace.Reserved; return Task.CompletedTask; }, "the reserved colour space");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => { enc.RenderSize = (0, 10); return Task.CompletedTask; }, "a render width of 0");
             Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 colours and render size: {string.Join(" ", packets.Select(p => p.Length))} B");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));

@@ -34,7 +34,7 @@ public readonly record struct Vp9EncodedFrame(int Length, bool IsKeyFrame);
 
 /// <summary>
 /// VP9 encoder for a sequence of frames: a key frame, then inter frames predicted from the previous frame and two older ones, with a key
-/// frame every <see cref="KeyFrameInterval"/> frames. Fixed quantizer. Profile 0, 4:2:0, 8 bits.
+/// frame every <see cref="KeyFrameInterval"/> frames. Fixed quantizer. 8 bits a sample; 4:2:0 (profile 0), or 4:2:2, 4:4:0 and 4:4:4 (profile 1, <see cref="Chroma"/>).
 /// </summary>
 /// <remarks>Not thread-safe: one in-flight encode per instance; the frames of one stream go to one instance, in order.</remarks>
 public sealed class Vp9EncoderGpu : IDisposable
@@ -62,6 +62,7 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     // per picture size
     private int _width = -1, _height = -1;
+    private ChromaSampling _allocatedChroma;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _src, _tile, _half, _quarter, _leafPred;
     private MemoryBuffer1D<int, Stride1D.Dense>? _mi, _sb, _dq, _scratch, _mvs, _mvsB;
     /// <summary><see cref="SmallBlocks"/>: a vector per 8x8 unit, and what each 16x16 position costs as one block and as four.</summary>
@@ -334,15 +335,31 @@ public sealed class Vp9EncoderGpu : IDisposable
     public bool FrameParallel { get; set; }
 
     /// <summary>
-    /// The colour space key frames name (BT.601 by default) of the YUV planes given: the encoder converts nothing. sRGB is not possible with 4:2:0 planes.
+    /// The colour space key frames name (BT.601 by default) of the YUV planes given: the encoder converts nothing. <see cref="Vp9ColorSpace.Srgb"/>: the planes are green, blue and
+    /// red at full range, 4:4:4 (<see cref="Chroma"/>).
     /// </summary>
     public Vp9ColorSpace ColorSpace
     {
         get => _colorSpace;
-        set => _colorSpace = value is >= Vp9ColorSpace.Unknown and <= Vp9ColorSpace.Bt2020 ? value
-            : throw new ArgumentOutOfRangeException(nameof(value), "The colour space of 4:2:0 planes is one of Unknown .. Bt2020.");
+        set => _colorSpace = value is >= Vp9ColorSpace.Unknown and <= Vp9ColorSpace.Bt2020 or Vp9ColorSpace.Srgb ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), "The colour space is one of Unknown .. Bt2020, or Srgb.");
     }
     private Vp9ColorSpace _colorSpace = Vp9ColorSpace.Bt601;
+
+    /// <summary>
+    /// How many samples the U and V planes have (4:2:0 by default). The others are profile 1 streams, which browsers play but few hardware decoders do. A change starts a new
+    /// sequence with a key frame.
+    /// </summary>
+    public ChromaSampling Chroma
+    {
+        get => _chroma;
+        set => _chroma = value is >= ChromaSampling.Yuv420 and <= ChromaSampling.Yuv444 ? value : throw new ArgumentOutOfRangeException(nameof(value));
+    }
+    private ChromaSampling _chroma;
+    private int SsX => _chroma.SubsamplingX();
+    private int SsY => _chroma.SubsamplingY();
+    /// <summary>The bitstream's profile: 0 for 4:2:0, 1 for the others.</summary>
+    private int Profile => _chroma == ChromaSampling.Yuv420 ? 0 : 1;
 
     /// <summary>The planes use all values from 0 to 255 (key frames say so), not the studio range of 16 to 235 and 240, the default.</summary>
     public bool FullRange { get; set; }
@@ -431,7 +448,10 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     /// <summary>The output bytes one encoded frame of a <paramref name="width"/> x <paramref name="height"/> picture can need.</summary>
-    public static int GetMaxEncodedSize(int width, int height) => Vp9KeyframeEncoderGpu.GetMaxEncodedSize(width, height);
+    public static int GetMaxEncodedSize(int width, int height) => GetMaxEncodedSize(width, height, ChromaSampling.Yuv420);
+
+    /// <summary>As <see cref="GetMaxEncodedSize(int, int)"/>, for planes with <paramref name="chroma"/> samples.</summary>
+    public static int GetMaxEncodedSize(int width, int height, ChromaSampling chroma) => Vp9KeyframeEncoderGpu.MaxEncodedSize(width, height, chroma.MacroblockSamples());
 
     /// <summary>The next frame starts a new sequence (a key frame).</summary>
     public void Reset() { _refs = References.None; _undo = null; }
@@ -613,17 +633,19 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// </summary>
     private void EnsureBuffers(int width, int height)
     {
-        if (width == _width && height == _height) return;
+        if (width == _width && height == _height && _chroma == _allocatedChroma) return;
         if (((width + 7) >> 3) > Vp9InterEntropy.MaxMiCols)
             throw new NotSupportedException($"VP9 encode: pictures wider than {Vp9InterEntropy.MaxMiCols * 8} pixels are not supported.");
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
         _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _activity?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
         _width = width;
         _height = height;
+        _allocatedChroma = _chroma;
+        int ssX = SsX, ssY = SsY, chromaCoefs = 4096 >> (ssX + ssY);
         _refs = References.None;
         _heldSegments = (null, -1);
-        var layout = Vp9PlaneLayout.For(width, height, 1, 1);
-        for (int i = 0; i < FrameBuffers; i++) _frames.Ensure(i, width, height, 1, 1);
+        var layout = Vp9PlaneLayout.For(width, height, ssX, ssY);
+        for (int i = 0; i < FrameBuffers; i++) _frames.Ensure(i, width, height, ssX, ssY);
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
         int sbCols = (miCols + 7) >> 3, sbRows = (miRows + 7) >> 3, sbCount = sbCols * sbRows;
         int miCount = miCols * miRows;
@@ -632,7 +654,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _maps = _acc.Allocate1D<int>(2L * miCount * Vp9PLayout.MvStride);
         _maps.MemSetToZero();
         _mapCur = 0;
-        _dqStride = 4096 + 2 * 1024;   // per superblock: 4096 luma, 1024 per chroma plane (4:2:0)
+        _dqStride = 4096 + 2 * chromaCoefs;   // per superblock: 4096 luma, 1024 per chroma plane with 4:2:0
         _src = _acc.Allocate1D<byte>(layout.Bytes);
         int leafCount = _leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
         _mi = _acc.Allocate1D<int>((long)miCount * (Vp9Mi.Stride + 1) + 2L * leafCount);   // the records, the grid, two segment maps (SegmentMapAt)
@@ -643,7 +665,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         // the 8x8 units' vector search: per unit; the large blocks: per 32x32 area; the large intra blocks: per thread
         long predUnits = PredUnits(sbCols, sbRows);
         long intraThreads = Math.Min((miCols + 1) >> 1, (miRows + 1) >> 1);
-        long largeIntraInts = Math.Max(DiagonalUnits(miCols, miRows, 2) * (long)Vp9LargeIntraKernels.ThreadInts(2), DiagonalUnits(miCols, miRows, 3) * (long)Vp9LargeIntraKernels.ThreadInts(3));
+        long largeIntraInts = Math.Max(DiagonalUnits(miCols, miRows, 2) * (long)Vp9LargeIntraKernels.ThreadInts(2, ssX, ssY), DiagonalUnits(miCols, miRows, 3) * (long)Vp9LargeIntraKernels.ThreadInts(3, ssX, ssY));
         _scratch = _acc.Allocate1D<int>(Math.Max(Math.Max(predUnits * Vp9InterPred.RegionScratchInts, ((long)sbCount * _dqStride >> 2) * 5),
             Math.Max(Math.Max(intraThreads * Vp9IntraEncodeKernels.ThreadInts, largeIntraInts), Math.Max((long)miCount * Vp9InterPred.ScratchInts, (long)LargeUnits(miCols, miRows, 2) * Vp9LargeBlockKernels.ThreadInts))));
         // _tile: one slot per tile, allocated per frame for its grid (EncodeBlocksAsync)
@@ -676,9 +698,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.GridOffset] = miCount * Vp9Mi.Stride;
         e[Vp9PArg.DqStride] = _dqStride;
         e[Vp9PArg.DqU] = 4096;
-        e[Vp9PArg.DqV] = 4096 + 1024;
-        e[Vp9PArg.SsX] = 1;
-        e[Vp9PArg.SsY] = 1;
+        e[Vp9PArg.DqV] = 4096 + chromaCoefs;
+        e[Vp9PArg.SsX] = ssX;
+        e[Vp9PArg.SsY] = ssY;
         Vp9EArg.BuildTokens(e, Vp9T.MvClassTree, Vp9EArg.ClassTok);
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
     }
@@ -689,13 +711,13 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>Areas of 8 &lt;&lt; <paramref name="log2"/> pixels a picture has, those at its edges included.</summary>
     private static int LargeUnits(int miCols, int miRows, int log2) => (((miCols - 1) >> log2) + 1) * (((miRows - 1) >> log2) + 1);
 
-    private static int PredUnits(int sbCols, int sbRows) => sbCols * 16 * (sbRows * 16) + 2 * ((sbCols * 16) >> 1) * ((sbRows * 16) >> 1);
+    private int PredUnits(int sbCols, int sbRows) => sbCols * 16 * (sbRows * 16) + 2 * ((sbCols * 16) >> SsX) * ((sbRows * 16) >> SsY);
 
     /// <summary>
-    /// Encode the next frame of the sequence from tightly packed 4:2:0 planes that are already on the accelerator:
+    /// Encode the next frame of the sequence from tightly packed planes (4:2:0, or as <see cref="Chroma"/> says) that are already on the accelerator:
     /// a key frame when it is the first, when <paramref name="forceKeyFrame"/> is set, when the size changed or after
     /// <see cref="KeyFrameInterval"/> frames; else an inter frame predicted from the previous frame. The frame is
-    /// assembled straight into <paramref name="output"/> (at least <see cref="GetMaxEncodedSize"/> bytes); only its
+    /// assembled straight into <paramref name="output"/> (at least <see cref="GetMaxEncodedSize(int, int, ChromaSampling)"/> bytes); only its
     /// length crosses to the host. <paramref name="baseQIndex"/>: the frame's quantizer, 1 (finest) .. 255, or 0: a lossless frame, whose
     /// decoded planes are the given ones, every byte.
     /// </summary>
@@ -706,16 +728,17 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         if (baseQIndex is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex must be in [0, 255].");
-        int uvWidth = (width + 1) / 2, uvHeight = (height + 1) / 2;
+        int uvWidth = (width + SsX) >> SsX, uvHeight = (height + SsY) >> SsY, most = GetMaxEncodedSize(width, height, _chroma);
+        if (ColorSpace == Vp9ColorSpace.Srgb && _chroma != ChromaSampling.Yuv444) throw new InvalidOperationException("sRGB planes (green, blue, red) are 4:4:4: Chroma must be Yuv444.");
         if (yPlane.Length < (long)width * height) throw new ArgumentException("yPlane too short.", nameof(yPlane));
         if (uPlane.Length < (long)uvWidth * uvHeight) throw new ArgumentException("uPlane too short.", nameof(uPlane));
         if (vPlane.Length < (long)uvWidth * uvHeight) throw new ArgumentException("vPlane too short.", nameof(vPlane));
-        if (output.Length < GetMaxEncodedSize(width, height))
-            throw new ArgumentException($"output must be at least GetMaxEncodedSize({width}, {height}) = {GetMaxEncodedSize(width, height)} bytes.", nameof(output));
+        if (output.Length < most)
+            throw new ArgumentException($"output must be at least GetMaxEncodedSize({width}, {height}, {_chroma}) = {most} bytes.", nameof(output));
 
         await EnsureKernelsAsync();
         EnsureBuffers(width, height);
-        var layout = Vp9PlaneLayout.For(width, height, 1, 1);
+        var layout = Vp9PlaneLayout.For(width, height, SsX, SsY);
         long yBytes = (long)layout.YStride * layout.YRows, uvBytes = (long)layout.UvStride * layout.UvRows;
         var options = Frame;
         bool hidden = options is { Show: false };
@@ -731,7 +754,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         LastIntraPositions = 0;
         // the plain key frames have none of these
         bool plain = !IntraModes && baseQIndex > 0 && Filter is not { HasDeltas: true } && QuantizerDeltas == default && !FrameParallel && ColorSpace == Vp9ColorSpace.Bt601 && !FullRange && RenderSize == null
-            && Segments == null;
+            && Segments == null && _chroma == ChromaSampling.Yuv420;
         if (key && !plain)
         {
             length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, intra: true, stored: 0, options: null);
@@ -806,8 +829,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (_refs.Last < 0) throw new InvalidOperationException("No frame has been encoded: there is nothing to show again.");
         int slot = reference switch { Vp9Reference.Golden => _refs.GoldenSlot, Vp9Reference.AltRef => _refs.AltRefSlot, _ => _refs.LastSlot };
-        // frame_marker (2 bits), profile 0 (2), show_existing_frame, frame_to_show_map_idx (3)
-        DeviceTransfer.Upload(output, new[] { (byte)(0b1000_1000 | slot) });
+        // frame_marker (2 bits), the profile's low bit and its high one, show_existing_frame, frame_to_show_map_idx (3)
+        DeviceTransfer.Upload(output, new[] { (byte)(0b1000_1000 | Profile << 5 | slot) });
         _refs = reference switch
         {
             Vp9Reference.Golden => _refs with { Last = _refs.Golden, LastSlot = _refs.GoldenSlot, Golden = _refs.Last, GoldenSlot = _refs.LastSlot },
@@ -847,6 +870,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         // Quantizer 0: the Walsh-Hadamard transform with exact levels, 4x4 only, no loop filter. The frames' choices then compare bits alone.
         bool lossless = baseQIndex == 0, txSelect = TransformSizes && !lossless;
         if (WalkerEntropy && lossless) throw new InvalidOperationException("WalkerEntropy knows one transform size per block size: no lossless frames (quantizer 0).");
+        if (WalkerEntropy && _chroma != ChromaSampling.Yuv420) throw new InvalidOperationException("WalkerEntropy knows 4:2:0 planes only.");
         if (WalkerEntropy && Segments != null) throw new InvalidOperationException("WalkerEntropy knows no segments: Segments must be null.");
         if (WalkerEntropy && ForwardUpdates) throw new InvalidOperationException("WalkerEntropy counts the symbols while it codes them: ForwardUpdates must be off.");
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
@@ -855,7 +879,7 @@ public sealed class Vp9EncoderGpu : IDisposable
 
         // the tile grid (key and inter frames share it) and one output slot per tile
         var grid = Vp9TileGrid.For(width, height, TileColumnsLog2, TileRowsLog2);
-        int tileStride = Vp9KeyframeEncoderGpu.TileSlotStride(grid);
+        int tileStride = Vp9KeyframeEncoderGpu.TileSlotStride(grid, _chroma.MacroblockSamples());
         if (_tile == null || _tile.Length < (long)tileStride * grid.Count)
         {
             _tile?.Dispose();   // every earlier encode ended with a wait: nothing pending reads it
@@ -878,14 +902,14 @@ public sealed class Vp9EncoderGpu : IDisposable
         var a = new int[Vp9MArg.Count];
         a[Vp9RArg.MiCols] = miCols;
         a[Vp9RArg.MiRows] = miRows;
-        a[Vp9RArg.SsX] = 1;
-        a[Vp9RArg.SsY] = 1;
-        a[Vp9RArg.BitDepth] = 8;   // the decoder's recon kernels (profile 0)
+        a[Vp9RArg.SsX] = layout.SsX;
+        a[Vp9RArg.SsY] = layout.SsY;
+        a[Vp9RArg.BitDepth] = 8;   // the decoder's recon kernels
         a[Vp9RArg.SbCols] = sbCols;
         a[Vp9RArg.GridOffset] = miCols * miRows * Vp9Mi.Stride;
         a[Vp9RArg.DqStride] = _dqStride;
         a[Vp9RArg.DqU] = 4096;
-        a[Vp9RArg.DqV] = 4096 + 1024;
+        a[Vp9RArg.DqV] = 4096 + (4096 >> (layout.SsX + layout.SsY));
         a[Vp9RArg.Log2TileCols] = grid.Log2Cols;
         a[Vp9RArg.Lossless] = lossless ? 1 : 0;
         long curBase = _frames.Offset(cur);
@@ -983,7 +1007,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             _mvs!.MemSetToZero();
             _mvsSet = false;
         }
-        int residUnits = miCols * 2 * (miRows * 2) + 2 * ((miCols * 2) >> 1) * ((miRows * 2) >> 1);
+        int residUnits = miCols * 2 * (miRows * 2) + 2 * ((miCols * 2) >> layout.SsX) * ((miRows * 2) >> layout.SsY);
         var pool = _frames.Pool;
         // the frames other than the one before that this one can predict from, as GOLDEN 2 and ALTREF 3
         var older = new List<int>();
@@ -1247,7 +1271,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (LoopFilter && !lossless) await FilterAsync(cur, layout, baseQIndex, key: info.FrameType == 0, segmentation);
         var header = info with
         {
-            BitDepth = 8, ColorSpace = (int)ColorSpace, ColorRange = FullRange ? 1 : 0, SubsamplingX = 1, SubsamplingY = 1,   // profile 0
+            Profile = Profile, BitDepth = 8, ColorSpace = (int)ColorSpace, ColorRange = FullRange ? 1 : 0, SubsamplingX = layout.SsX, SubsamplingY = layout.SsY,
             Width = width, Height = height, RenderWidth = RenderSize?.Width ?? width, RenderHeight = RenderSize?.Height ?? height, RefSizes = new[] { (width, height), (width, height), (width, height) },
             RefreshFrameFlags = stored, LoopFilter = FilterInfo(LastFilterLevel), Segmentation = segmentation,
             BaseQIndex = baseQIndex, YDcDeltaQ = deltas.YDc, UvDcDeltaQ = deltas.UvDc, UvAcDeltaQ = deltas.UvAc,
@@ -1374,7 +1398,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// Encode the next frame from managed, tightly packed 4:2:0 planes; returns the frame's bytes (a terminal CPU
+    /// Encode the next frame from managed, tightly packed planes (4:2:0, or as <see cref="Chroma"/> says); returns the frame's bytes (a terminal CPU
     /// sink: desktop and small inputs).
     /// </summary>
     public async Task<(byte[] Bytes, bool IsKeyFrame)> EncodeFrameAsync(
@@ -1383,11 +1407,11 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
-        int uvWidth = (width + 1) / 2, uvHeight = (height + 1) / 2;
+        int uvWidth = (width + SsX) >> SsX, uvHeight = (height + SsY) >> SsY;
         DeviceTransfer.UploadPlane(_stageY, yPlane, width, width, height, nameof(yPlane));
         DeviceTransfer.UploadPlane(_stageU, uPlane, uvWidth, uvWidth, uvHeight, nameof(uPlane));
         DeviceTransfer.UploadPlane(_stageV, vPlane, uvWidth, uvWidth, uvHeight, nameof(vPlane));
-        _stageOut.Ensure(GetMaxEncodedSize(width, height));
+        _stageOut.Ensure(GetMaxEncodedSize(width, height, _chroma));
         var frame = await EncodeFrameAsync(_stageY.View, _stageU.View, _stageV.View, width, height, _stageOut.View, baseQIndex, forceKeyFrame);
         return (await DeviceTransfer.DownloadAsync(_stageOut.View, frame.Length), frame.IsKeyFrame);
     }

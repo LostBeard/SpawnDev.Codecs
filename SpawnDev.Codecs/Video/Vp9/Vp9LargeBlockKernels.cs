@@ -92,18 +92,23 @@ internal static class Vp9LargeBlockKernels
             if (select) cost = (lambda * Vp9EncodeCost.TxSize(t, ctx, 3, 1, blockTx)) >> 9;
             for (int plane = 0; plane < (all ? 3 : 1); plane++)
             {
-                int s = plane == 0 ? 0 : 1, tx = blockTx;
-                if (plane != 0) tx = t[Vp9T.UvTxsizeLookup + ((bsize * 4 + blockTx) * 2 + 1) * 2 + 1];
-                int n = 4 << tx, count = n * n, across = (side * 8 >> s) / n;
+                int chroma = plane == 0 ? 0 : 1, sx = 0, sy = 0, tx = blockTx;
+                if (plane != 0)
+                {
+                    sx = a[Vp9RArg.SsX];
+                    sy = a[Vp9RArg.SsY];
+                    tx = t[Vp9T.UvTxsizeLookup + ((bsize * 4 + blockTx) * 2 + sx) * 2 + sy];
+                }
+                int n = 4 << tx, count = n * n, across = (side * 8 >> sx) / n, blocks = across * ((side * 8 >> sy) / n);
                 int dcQ = a[own + (plane == 0 ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (plane == 0 ? Vp9IArg.YAc : Vp9IArg.UvAc)];
                 int stride = a[Vp9RArg.Cur + plane * 4 + 1];
-                for (int k = 0; k < across * across & cost < best; k++)
+                for (int k = 0; k < blocks & cost < best; k++)
                 {
                     int down = k / across, right = k - down * across;
-                    int x = (miCol * 8 >> s) + right * n, y = (miRow * 8 >> s) + down * n, at = y * stride + x;
+                    int x = (miCol * 8 >> sx) + right * n, y = (miRow * 8 >> sy) + down * n, at = y * stride + x;
                     int predAt = a[Vp9RArg.Cur + plane * 4] + at, srcAt = a[Vp9IArg.SrcY + plane] + at;
                     // no residual past the picture's edge (Vp9InterEncodeKernels.ForwardKernel)
-                    int insideW = ((a[Vp9MArg.Width] + s) >> s) - x, insideH = ((a[Vp9MArg.Height] + s) >> s) - y;
+                    int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - x, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - y;
                     for (int r = 0; r < n; r++)
                         for (int c = 0; c < n; c++)
                             work[areaAt + r * n + c] = r < insideH & c < insideW ? src[srcAt + r * stride + c] - pool[predAt + r * stride + c] : 0;
@@ -112,7 +117,7 @@ internal static class Vp9LargeBlockKernels
                     int aboveSet = 1, leftSet = 0;   // outside the block: one of the two, as its middle case
                     if (down > 0) aboveSet = work[eobAt + k - across] > 0 ? 1 : 0;
                     if (right > 0) leftSet = work[eobAt + k - 1] > 0 ? 1 : 0;
-                    cost += Vp9EncodeCost.Levels(work.SubView(areaAt, 1024), ctx, t, tx, Vp9PScan.Offset(tx, 0), tx * 4 + s * 2 + 1, aboveSet + leftSet, dcQ, acQ,
+                    cost += Vp9EncodeCost.Levels(work.SubView(areaAt, 1024), ctx, t, tx, Vp9PScan.Offset(tx, 0), tx * 4 + chroma * 2 + 1, aboveSet + leftSet, dcQ, acQ,
                         zbin, round, lambda, lossless, out int eob, out long nothing);
                     work[eobAt + k] = eob;
                     if (all)

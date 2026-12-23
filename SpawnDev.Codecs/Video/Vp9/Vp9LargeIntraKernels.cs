@@ -17,10 +17,10 @@ internal static class Vp9LargeIntraKernels
 {
     // A thread's scratch: the decoder's transform and edge scratch; a transform block's dequantized coefficients; its residual, then coefficients, with the second
     // area of the 32x32 transform; the eobs of luma's or both chroma planes' transform blocks; the quarters' reconstruction.
-    private const int DqAt = Vp9RArg.Scratch, WorkAt = DqAt + 1024, EobAt = WorkAt + 2048, KeptAt = EobAt + 256;
+    private const int DqAt = Vp9RArg.Scratch, WorkAt = DqAt + 1024, EobAt = WorkAt + 2048, KeptAt = EobAt + 512;   // the eobs of luma, or of U and V: 256 a plane at most (4x4 transforms, 4:4:4)
 
-    /// <summary>Scratch ints of one thread for blocks of 8 &lt;&lt; <paramref name="log2"/> pixels.</summary>
-    public static int ThreadInts(int log2) => KeptAt + (96 << (2 * log2));
+    /// <summary>Scratch ints of one thread for blocks of 8 &lt;&lt; <paramref name="log2"/> pixels: at the end the three planes of a block.</summary>
+    public static int ThreadInts(int log2, int ssX, int ssY) => KeptAt + ((64 + (128 >> (ssX + ssY))) << (2 * log2));
 
     /// <summary>The luma and chroma intra modes (PREDICTION_MODE 0 .. 9).</summary>
     private const int Modes = 10;
@@ -81,7 +81,7 @@ internal static class Vp9LargeIntraKernels
         var residual = LocalMemory.Allocate<short>(256);
         var coefs = LocalMemory.Allocate<int>(256 + 256 + 32);
 
-        int scratchAt = i * ThreadInts(log2), workAt = scratchAt + WorkAt, dqAt = scratchAt + DqAt, eobAt = scratchAt + EobAt;
+        int scratchAt = i * ThreadInts(log2, a[Vp9RArg.SsX], a[Vp9RArg.SsY]), workAt = scratchAt + WorkAt, dqAt = scratchAt + DqAt, eobAt = scratchAt + EobAt;
         Pixels(pool, a, scratch, scratchAt + KeptAt, miRow, miCol, side, keep: true);
         bool lossless = a[Vp9RArg.Lossless] != 0;   // then every transform is 4x4
         int maxTx = lossless ? 0 : 3, sizes = a[Vp9IArg.TxSelect] != 0 ? 2 : 1, txCtx = Vp9ParseContexts.TxSizeContext(mi, above, left, maxTx);
@@ -108,7 +108,13 @@ internal static class Vp9LargeIntraKernels
                 mi[b + Vp9Mi.Skip] = any == 0 ? 1 : 0;
                 e = tb + Vp9PLayout.SbBlocks + mi[b + Vp9Mi.TableSlot] * Vp9PLayout.BlkStride;
             }
-            int s = luma ? 0 : 1, bx4 = (miCol * 2) >> s, by4 = (miRow * 2) >> s;
+            int chroma = luma ? 0 : 1, sx = 0, sy = 0;
+            if (!luma)
+            {
+                sx = a[Vp9RArg.SsX];
+                sy = a[Vp9RArg.SsY];
+            }
+            int bx4 = (miCol * 2) >> sx, by4 = (miRow * 2) >> sy;
             int dcQ = a[own + (luma ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (luma ? Vp9IArg.YAc : Vp9IArg.UvAc)];
             int modeProbs = luma ? lumaProbs : Vp9T.KfUvModeProb + lumaMode * 9;
             int kept = luma ? lumaMode : uvMode, rounds = write ? 1 : luma ? Modes * sizes : Modes;
@@ -120,8 +126,8 @@ internal static class Vp9LargeIntraKernels
                 int size = m / Modes, mode = write ? kept : m - size * Modes, tx = blockTx;
                 if (luma & !write) tx = maxTx - size;
                 int tried = tx;
-                if (!luma) tx = t[Vp9T.UvTxsizeLookup + ((bsize * 4 + blockTx) * 2 + 1) * 2 + 1];
-                int n = 4 << tx, count = n * n, across = (side * 8 >> s) / n, blocks = across * across, jobs = luma ? blocks : 2 * blocks;
+                if (!luma) tx = t[Vp9T.UvTxsizeLookup + ((bsize * 4 + blockTx) * 2 + sx) * 2 + sy];
+                int n = 4 << tx, count = n * n, across = (side * 8 >> sx) / n, blocks = across * ((side * 8 >> sy) / n), jobs = luma ? blocks : 2 * blocks;
                 int type = 0, some = 0;
                 if (luma & tx < 3 & !lossless) type = t[Vp9T.IntraModeToTxTypeLookup + mode];
                 long cost = 0;
@@ -138,10 +144,10 @@ internal static class Vp9LargeIntraKernels
                     int down = k / across, right = k - down * across, x4 = right << tx, y4 = down << tx;
                     int stride = a[Vp9RArg.Cur + plane * 4 + 1], at = (by4 + y4) * 4 * stride + (bx4 + x4) * 4;
                     int dstAt = a[Vp9RArg.Cur + plane * 4] + at, srcAt = a[Vp9IArg.SrcY + plane] + at;
-                    Vp9IntraPred.Predict<Vp9Bits8>(log2 + 1 - s, tx, mode, x4, y4, miRow != 0, miCol > tileMiCol, toLeft, toTop, toRight, toBottom, s, s,
+                    Vp9IntraPred.Predict<Vp9Bits8>(log2 + 1 - sx, tx, mode, x4, y4, miRow != 0, miCol > tileMiCol, toLeft, toTop, toRight, toBottom, sx, sy,
                         a[Vp9RArg.Cur + plane * 4 + 2], a[Vp9RArg.Cur + plane * 4 + 3], pool, dstAt, stride, scratch, scratchAt, 8);
                     // no residual past the picture's edge: no decoder shows it
-                    int insideW = ((a[Vp9MArg.Width] + s) >> s) - (bx4 + x4) * 4, insideH = ((a[Vp9MArg.Height] + s) >> s) - (by4 + y4) * 4;
+                    int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - (bx4 + x4) * 4, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - (by4 + y4) * 4;
                     for (int r = 0; r < n; r++)
                         for (int c = 0; c < n; c++)
                         {
@@ -163,8 +169,8 @@ internal static class Vp9LargeIntraKernels
                     if (right == 0) outside |= 2;
                     else if (scratch[eobAt + job - 1] > 0) leftSet = 1;
                     int start = aboveSet + leftSet
-                        + Vp9BlockSymbols.CoefContext(mi, sbBuf, t, plane, tx, bx4 + x4, by4 + y4, s, s, miCols, miRows, sbCols, grid, tileMiCol, outside);
-                    cost += Vp9EncodeCost.Levels(scratch.SubView(workAt, 1024), ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + s * 2, start, dcQ, acQ, zbin, round, lambda,
+                        + Vp9BlockSymbols.CoefContext(mi, sbBuf, t, plane, tx, bx4 + x4, by4 + y4, sx, sy, miCols, miRows, sbCols, grid, tileMiCol, outside);
+                    cost += Vp9EncodeCost.Levels(scratch.SubView(workAt, 1024), ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + chroma * 2, start, dcQ, acQ, zbin, round, lambda,
                         lossless, out int eob, out long nothing);
                     scratch[eobAt + job] = eob;
                     some |= eob;
@@ -229,15 +235,21 @@ internal static class Vp9LargeIntraKernels
     {
         for (int plane = 0; plane < 3; plane++)
         {
-            int s = plane == 0 ? 0 : 1, n = side * 8 >> s, stride = a[Vp9RArg.Cur + plane * 4 + 1];
-            int origin = a[Vp9RArg.Cur + plane * 4] + (miRow * 8 >> s) * stride + (miCol * 8 >> s);
-            for (int j = 0; j < n * n; j++)
+            int sx = 0, sy = 0;
+            if (plane != 0)
             {
-                int pixel = origin + j / n * stride + j % n;
+                sx = a[Vp9RArg.SsX];
+                sy = a[Vp9RArg.SsY];
+            }
+            int wide = side * 8 >> sx, high = side * 8 >> sy, stride = a[Vp9RArg.Cur + plane * 4 + 1];
+            int origin = a[Vp9RArg.Cur + plane * 4] + (miRow * 8 >> sy) * stride + (miCol * 8 >> sx);
+            for (int j = 0; j < wide * high; j++)
+            {
+                int pixel = origin + j / wide * stride + j % wide;
                 if (keep) scratch[at + j] = pool[pixel];
                 else pool[pixel] = (byte)scratch[at + j];
             }
-            at += n * n;
+            at += wide * high;
         }
     }
 }

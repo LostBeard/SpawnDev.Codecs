@@ -130,13 +130,14 @@ internal static class Vp9InterEncodeKernels
         sbBuf[e + Vp9PLayout.BlkRec] = rec;
         sbBuf[e + Vp9PLayout.BlkBwl] = log2W + 1;   // log2 of the width in 4x4 units: 16 pixels 2, 8 pixels 1
         sbBuf[e + Vp9PLayout.BlkBhl] = log2H + 1;
-        // an 8x8 unit's coefficients: 64 luma, 16 per chroma plane; its eobs: down to 4x4 transforms
+        // an 8x8 unit's coefficients: 64 luma, and of each chroma plane as many as it has samples (4:2:0: 16); its eobs: down to 4x4 transforms
+        int sampling = a[Vp9RArg.SsX] + a[Vp9RArg.SsY];
         sbBuf[e + Vp9PLayout.BlkDqY] = dqSb + slot * 64;
-        sbBuf[e + Vp9PLayout.BlkDqU] = dqSb + a[Vp9RArg.DqU] + slot * 16;
-        sbBuf[e + Vp9PLayout.BlkDqV] = dqSb + a[Vp9RArg.DqV] + slot * 16;
+        sbBuf[e + Vp9PLayout.BlkDqU] = dqSb + a[Vp9RArg.DqU] + slot * (64 >> sampling);
+        sbBuf[e + Vp9PLayout.BlkDqV] = dqSb + a[Vp9RArg.DqV] + slot * (64 >> sampling);
         sbBuf[e + Vp9PLayout.BlkEobY] = slot * 4;
-        sbBuf[e + Vp9PLayout.BlkEobU] = slot;
-        sbBuf[e + Vp9PLayout.BlkEobV] = slot;
+        sbBuf[e + Vp9PLayout.BlkEobU] = slot * (4 >> sampling);
+        sbBuf[e + Vp9PLayout.BlkEobV] = slot * (4 >> sampling);
     }
 
     /// <summary>A leaf as one block with its vector.</summary>
@@ -228,7 +229,7 @@ internal static class Vp9InterEncodeKernels
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], grid = a[Vp9RArg.GridOffset];
         int leaf = index, cols16 = (miCols + 1) >> 1, r16 = leaf / cols16, c16 = leaf - r16 * cols16;
-        int kept = tried == 0 ? (int)Vp9Interp.EightTap : filters[leaf];
+        int kept = tried == 0 ? (int)Vp9Interp.EightTap : filters[leaf], fraction = (a[Vp9RArg.SsX] | a[Vp9RArg.SsY]) != 0 ? 15 : 7;
         if (tried != 0)
         {
             long cost = costs[leaf * 2 + 1];
@@ -246,8 +247,8 @@ internal static class Vp9InterEncodeKernels
             if (miRow < miRows & miCol < miCols) starts = mi[grid + rec] == rec;
             if (starts)
             {
-                // in 1/8 luma pixels: chroma has half as many, so 16 is its whole pixel
-                int mv = mi[b + Vp9Mi.Mv0], part = (Vp9ParseKernels.MvRow(mv) | Vp9ParseKernels.MvCol(mv)) & 15;
+                // in 1/8 luma pixels: where chroma has half as many, 16 is its whole pixel
+                int mv = mi[b + Vp9Mi.Mv0], part = (Vp9ParseKernels.MvRow(mv) | Vp9ParseKernels.MvCol(mv)) & fraction;
                 mi[b + Vp9Mi.Interp] = part == 0 ? (int)Vp9Interp.EightTap : next != 0 ? next : kept;
             }
         }
@@ -306,11 +307,16 @@ internal static class Vp9InterEncodeKernels
                     if (select) cost = (lambda * Vp9EncodeCost.TxSize(t, ctx, maxTx, 1, blockTx)) >> 9;
                     for (int plane = 0; plane < (keep ? 3 : 1); plane++)
                     {
-                        int s = plane == 0 ? 0 : 1;
-                        int tx = Vp9BlockSymbols.PlaneTx(mi, t, b, plane, s, s), n = 4 << tx, count = n * n;
-                        int bx4 = (miCol * 2) >> s, by4 = (miRow * 2) >> s;
-                        int across = Vp9BlockSymbols.TxAcross(t, bsize, tx, s, bx4, (miCols * 2) >> s);
-                        int blocks = across * (((high4 >> s) + (1 << tx) - 1) >> tx);   // a block ends inside the picture's 8 pixel grid
+                        int chroma = plane == 0 ? 0 : 1, sx = 0, sy = 0;
+                        if (plane != 0)
+                        {
+                            sx = a[Vp9RArg.SsX];
+                            sy = a[Vp9RArg.SsY];
+                        }
+                        int tx = Vp9BlockSymbols.PlaneTx(mi, t, b, plane, sx, sy), n = 4 << tx, count = n * n;
+                        int bx4 = (miCol * 2) >> sx, by4 = (miRow * 2) >> sy;
+                        int across = Vp9BlockSymbols.TxAcross(t, bsize, tx, sx, bx4, (miCols * 2) >> sx);
+                        int blocks = across * (((high4 >> sy) + (1 << tx) - 1) >> tx);   // a block ends inside the picture's 8 pixel grid
                         int dcQ = a[own + (plane == 0 ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (plane == 0 ? Vp9IArg.YAc : Vp9IArg.UvAc)];
                         int stride = a[Vp9RArg.Cur + plane * 4 + 1], eobs = tb + Vp9PLayout.SbEobY + plane * 256 + sbBuf[e + Vp9PLayout.BlkEobY + plane];
                         for (int k = 0; k < blocks & cost < best; k++)
@@ -322,7 +328,7 @@ internal static class Vp9InterEncodeKernels
                             // residual: no decoder shows them and none predicts from them (inter prediction repeats the cropped
                             // picture's edge), so whatever is cheapest is right. The zero padded source against the prediction was
                             // a full-height step there, coded again in every frame.
-                            int insideW = ((a[Vp9MArg.Width] + s) >> s) - x, insideH = ((a[Vp9MArg.Height] + s) >> s) - y;
+                            int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - x, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - y;
                             for (int r = 0; r < n; r++)
                                 for (int c = 0; c < n; c++)
                                     residual[r * n + c] = r < insideH & c < insideW ? (short)(src[srcAt + r * stride + c] - pool[predAt + r * stride + c]) : (short)0;
@@ -331,7 +337,7 @@ internal static class Vp9InterEncodeKernels
                             int above = 1, left = 0;
                             if (down > 0) above = sbBuf[eobs + k - across] > 0 ? 1 : 0;
                             if (right > 0) left = sbBuf[eobs + k - 1] > 0 ? 1 : 0;
-                            cost += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, 0), tx * 4 + s * 2 + 1, above + left, dcQ, acQ, zbin, round, lambda,
+                            cost += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, 0), tx * 4 + chroma * 2 + 1, above + left, dcQ, acQ, zbin, round, lambda,
                                 lossless, out int eob, out long nothing);
                             sbBuf[eobs + k] = eob;
                             if (keep)

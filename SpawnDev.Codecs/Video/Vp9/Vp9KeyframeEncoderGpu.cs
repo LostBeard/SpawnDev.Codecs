@@ -199,10 +199,11 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         workHeight = (height + 63) & ~63;
     }
 
-    private static long WorstCaseTile(int mbCount) => mbCount * 1024L + 256L;
+    // 1024 bytes for the 384 samples of a 4:2:0 macroblock
+    private static long WorstCaseTile(int mbCount, int macroblockSamples = 384) => mbCount * 1024L * macroblockSamples / 384 + 256L;
 
-    /// <summary>The slot stride for the tiles of <paramref name="grid"/>: the largest tile's worst case.</summary>
-    internal static int TileSlotStride(Vp9TileGrid grid)
+    /// <summary>The slot stride for the tiles of <paramref name="grid"/>: the largest tile's worst case. <paramref name="macroblockSamples"/>: 384 with 4:2:0 planes.</summary>
+    internal static int TileSlotStride(Vp9TileGrid grid, int macroblockSamples = 384)
     {
         int largest = 0;
         for (int t = 0; t < grid.Count; t++)
@@ -210,7 +211,7 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
             var (c0, c1, r0, r1) = grid.Tile(t);
             largest = Math.Max(largest, (c1 - c0) * (r1 - r0) * 16);   // 16 macroblocks per superblock
         }
-        return checked((int)WorstCaseTile(largest));
+        return checked((int)WorstCaseTile(largest, macroblockSamples));
     }
 
     /// <summary>
@@ -218,14 +219,17 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
     /// <paramref name="width"/> x <paramref name="height"/> picture. The ArrayView1D overloads
     /// require an output view at least this long (and the batch overload strides its slots by it).
     /// </summary>
-    public static int GetMaxEncodedSize(int width, int height)
+    public static int GetMaxEncodedSize(int width, int height) => MaxEncodedSize(width, height, 384);
+
+    /// <summary>As <see cref="GetMaxEncodedSize"/>, for macroblocks of so many samples (4:2:0: 384).</summary>
+    internal static int MaxEncodedSize(int width, int height, int macroblockSamples)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         WorkingDims(width, height, out int workWidth, out int workHeight);
         int mbCount = (workWidth >> 4) * (workHeight >> 4);
         // every tile's worst case (each has its own 256-byte margin) and size prefix, the headers
-        return checked((int)(WorstCaseTile(mbCount) + (256L + 4L) * MaxTiles + 128L));
+        return checked((int)(WorstCaseTile(mbCount, macroblockSamples) + (256L + 4L) * MaxTiles + 128L));
     }
 
     private static void ValidateArgs(int width, int height, int baseQIndex)

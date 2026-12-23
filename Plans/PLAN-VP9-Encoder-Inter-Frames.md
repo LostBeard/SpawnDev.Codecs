@@ -167,7 +167,10 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   is in the encoder's arguments (`Vp9IArg.Segments`), so quantizers and lambdas are the block's own everywhere. Map: not sent where decoders have it, else with or without temporal
   prediction, whichever is shorter (`Vp9SegmentKernels.CodingKernel`, `Vp9Segments.Coding`). Tests `Vp9EncoderGpu_Segments_DecodersShowWhatTheEncoderKeeps`,
   `Vp9EncoderGpu_SegmentsWithFrameOptions_DecodersShowWhatTheEncoderKeeps`. The motion search weighs vectors by the frame's quantizer, not the segment's.
-  Open: profiles 1 to 3 (the header writer knows them).
+  Profile 1 (`Vp9EncoderGpu.Chroma`: 4:2:2, 4:4:0, 4:4:4; `ColorSpace` Srgb = G, B, R planes; written, not built yet): the kernels take the chroma planes' subsampling from the decoder's
+  arguments (`Vp9RArg.SsX`, `SsY`), transform sizes from `uv_txsize_lookup`; a chroma plane has 4096 >> (SsX + SsY) coefficients a superblock. Plain key frames
+  (`Vp9KeyframeEncoderGpu`) stay 4:2:0. Test `Vp9EncoderGpu_ChromaFormats_DecodersShowWhatTheEncoderKeeps`.
+  Open: profiles 2 and 3 (10 and 12 bits); chroma formats and bit depths in files (`VideoFileEncoderGpu` converts to 4:2:0 only; the containers' codec strings).
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 

@@ -77,7 +77,12 @@ internal static class FfmpegOracle
     /// I420 array per frame (Y, then U, then V, chroma (w+1)/2 x (h+1)/2). Every frame is kept (no frame dropping or
     /// duplication); any ffmpeg error output, a non-zero exit or a partial frame throws.</summary>
     [UnsupportedOSPlatform("browser")]
-    public static List<byte[]> DecodeVideoI420(byte[] file, string ext, int width, int height)
+    public static List<byte[]> DecodeVideoI420(byte[] file, string ext, int width, int height) =>
+        DecodeVideo(file, ext, "yuv420p", width * height + 2 * ((width + 1) / 2) * ((height + 1) / 2));
+
+    /// <summary>FFmpeg's own decode of a video file, one <paramref name="pixelFormat"/> buffer of <paramref name="frameBytes"/> bytes a picture: no conversion when it is the stream's.</summary>
+    [UnsupportedOSPlatform("browser")]
+    public static List<byte[]> DecodeVideo(byte[] file, string ext, string pixelFormat, int frameBytes)
     {
         RequireAvailable();
         string work = Path.Combine(Path.GetTempPath(), "spawndev-ffv-" + Guid.NewGuid().ToString("N"));
@@ -90,7 +95,7 @@ internal static class FfmpegOracle
             {
                 RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
             };
-            foreach (var arg in new[] { "-hide_banner", "-v", "error", "-i", input, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-y", output })
+            foreach (var arg in new[] { "-hide_banner", "-v", "error", "-i", input, "-f", "rawvideo", "-pix_fmt", pixelFormat, "-fps_mode", "passthrough", "-y", output })
                 psi.ArgumentList.Add(arg);
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("could not start ffmpeg");
             string stderr = proc.StandardError.ReadToEnd();
@@ -98,9 +103,8 @@ internal static class FfmpegOracle
             if (!proc.WaitForExit(120_000)) { proc.Kill(true); throw new Exception("ffmpeg timed out"); }
             if (proc.ExitCode != 0 || stderr.Trim().Length > 0) throw new Exception($"ffmpeg reported: {stderr.Trim()} (exit {proc.ExitCode})");
             var raw = File.ReadAllBytes(output);
-            int frameBytes = width * height + 2 * ((width + 1) / 2) * ((height + 1) / 2);
             if (raw.Length % frameBytes != 0)
-                throw new Exception($"ffmpeg wrote {raw.Length} bytes, not a whole number of {width}x{height} I420 frames ({frameBytes} bytes each)");
+                throw new Exception($"ffmpeg wrote {raw.Length} bytes, not a whole number of {pixelFormat} pictures ({frameBytes} bytes each)");
             var frames = new List<byte[]>(raw.Length / frameBytes);
             for (int at = 0; at < raw.Length; at += frameBytes)
                 frames.Add(raw.AsSpan(at, frameBytes).ToArray());

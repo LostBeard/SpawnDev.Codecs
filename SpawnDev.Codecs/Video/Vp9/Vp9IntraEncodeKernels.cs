@@ -67,8 +67,14 @@ internal static class Vp9IntraEncodeKernels
         for (int group = 0; group < 2 & cost < inter & wanted < 0; group++)   // luma, then U and V with one mode; most positions of a still picture cost less than the syntax alone
         {
             bool luma = group == 0;
-            int s = group, tx = lossless ? 0 : maxTx - group, n = 4 << tx;
-            int across = (wide * 8 >> s) / n, blocks = across * ((high * 8 >> s) / n), jobs = luma ? blocks : 2 * blocks;
+            int sx = 0, sy = 0, tx = lossless ? 0 : maxTx;
+            if (!luma)
+            {
+                sx = a[Vp9RArg.SsX];
+                sy = a[Vp9RArg.SsY];
+                tx = t[Vp9T.UvTxsizeLookup + ((bsize * 4 + tx) * 2 + sx) * 2 + sy];
+            }
+            int n = 4 << tx, across = (wide * 8 >> sx) / n, blocks = across * ((high * 8 >> sy) / n), jobs = luma ? blocks : 2 * blocks;
             int dcQ = a[own + (luma ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (luma ? Vp9IArg.YAc : Vp9IArg.UvAc)];
             int modeProbs = luma ? Vp9Ctx.YMode + t[Vp9T.SizeGroupLookup + bsize] * 9 : Vp9Ctx.UvMode + lumaMode * 9;
             long best = long.MaxValue;
@@ -79,11 +85,11 @@ internal static class Vp9IntraEncodeKernels
                 for (int job = 0; job < jobs & tried < best; job++)
                 {
                     int plane = luma ? 0 : job < blocks ? 1 : 2, k = job < blocks ? job : job - blocks;
-                    int down = k / across, x = (miCol * 8 >> s) + (k - down * across) * n, y = (miRow * 8 >> s) + down * n;
+                    int down = k / across, x = (miCol * 8 >> sx) + (k - down * across) * n, y = (miRow * 8 >> sy) + down * n;
                     int stride = a[Vp9RArg.Cur + plane * 4 + 1], at = a[Vp9IArg.SrcY + plane] + y * stride + x;
                     // the picture's part of the block: at least a pixel each way, as the block starts inside the 8 pixel grid
-                    int insideW = ((a[Vp9MArg.Width] + s) >> s) - x, insideH = ((a[Vp9MArg.Height] + s) >> s) - y;
-                    bool up = y > 0, before = x > (tileMiCol * 8 >> s);
+                    int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - x, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - y;
+                    bool up = y > 0, before = x > (tileMiCol * 8 >> sx);
                     int corner = 127, sum = 0, edge = (up ? n : 0) + (before ? n : 0), dc = 128;
                     if (up) corner = 129;
                     if (up & before) corner = src[at - stride - 1];
