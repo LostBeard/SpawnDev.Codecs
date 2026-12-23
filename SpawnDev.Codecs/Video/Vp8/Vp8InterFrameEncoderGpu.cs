@@ -75,6 +75,49 @@ public sealed class Vp8Segments
     }
 }
 
+/// <summary>
+/// How a VP8 stream's loop filter works (RFC 6386 sections 9.3, 9.6, 15). The level is not here: the encoder takes the one closest to the source for each
+/// frame, by trying it with these settings.
+/// </summary>
+public sealed class Vp8FilterOptions
+{
+    /// <summary>The simple filter: luma only, two pixels at each edge; faster to decode. False, the default: the normal filter.</summary>
+    public bool Simple { get; init; }
+
+    /// <summary>0 (the default) .. 7: the higher, the less an edge between textured blocks is filtered.</summary>
+    public int Sharpness { get; init; }
+
+    /// <summary>What is added to a macroblock's level by its reference: intra, last, golden, alt-ref (-63 .. 63). Null: nothing.</summary>
+    public int[]? ReferenceDeltas { get; init; }
+
+    /// <summary>What is added by its mode: intra with sixteen 4x4 modes, zero vector, another vector, split (-63 .. 63). Null: nothing.</summary>
+    public int[]? ModeDeltas { get; init; }
+
+    internal bool HasDeltas => (ReferenceDeltas ?? ModeDeltas) != null;
+
+    internal void Check()
+    {
+        if (Sharpness is < 0 or > 7) throw new ArgumentOutOfRangeException(nameof(Sharpness), "The VP8 loop filter's sharpness is 0 .. 7.");
+        foreach (var deltas in new[] { ReferenceDeltas, ModeDeltas })
+            if (deltas != null && (deltas.Length != 4 || deltas.Any(d => d is < -63 or > 63)))
+                throw new ArgumentException("The VP8 loop filter has four reference and four mode deltas, each -63 .. 63.");
+    }
+}
+
+/// <summary>
+/// What is added to a VP8 frame's quantizer index for each kind of coefficient (-15 .. 15; RFC 6386 section 9.6); luma AC has the index itself. "Y2" is the
+/// block of a macroblock's sixteen luma DCs.
+/// </summary>
+public readonly record struct Vp8QuantizerDeltas(int Y1Dc = 0, int Y2Dc = 0, int Y2Ac = 0, int UvDc = 0, int UvAc = 0)
+{
+    internal int[] ToArray() => new[] { Y1Dc, Y2Dc, Y2Ac, UvDc, UvAc };
+
+    internal void Check()
+    {
+        if (ToArray().Any(d => d is < -15 or > 15)) throw new ArgumentOutOfRangeException(nameof(Vp8QuantizerDeltas), "VP8 quantizer deltas are -15 .. 15.");
+    }
+}
+
 /// <summary>VP8 inter frames on the accelerator (see the file header). Internal while the encoder grows (V1 .. V5).</summary>
 internal sealed class Vp8InterFrameEncoderGpu : IDisposable
 {
@@ -198,6 +241,23 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, int> _activityKernel;
     private readonly Action<Index1D, ArrayView<int>, int> _meanActivity;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, int> _activityMap;
+
+    /// <summary>The loop filter's settings (null, the default: the normal filter, sharpness 0, no deltas); a new object applies from the next frame on.</summary>
+    internal Vp8FilterOptions? Filter
+    {
+        get => _filter;
+        set { value?.Check(); _filter = value; _metaQ = -1; _filterRestart = true; }
+    }
+    private Vp8FilterOptions? _filter;
+    private bool _filterRestart = true;   // the next frame sends the filter deltas: the decoder does not hold them
+
+    /// <summary>What is added to the quantizer index by kind of coefficient.</summary>
+    internal Vp8QuantizerDeltas QuantizerDeltas
+    {
+        get => _quantizerDeltas;
+        set { value.Check(); _quantizerDeltas = value; _metaQ = -1; }
+    }
+    private Vp8QuantizerDeltas _quantizerDeltas;
 
     /// <summary>Whether the last frame sent a segment map (false: no segments, or the decoder keeps the one it has).</summary>
     public bool LastSegmentMapSent { get; private set; }
@@ -373,7 +433,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         if (_frames == null || workW != _mbCols * 16 || workH != _mbRows * 16)
             throw new InvalidOperationException("Call SetReference after Prepare: encode the inter frames at the key frame's size (EncodeFrameAsync prepares).");
         SetAllReferences(_refSlot);
-        _segmentRestart = true;   // another encoder's key frame: the decoder has no segments of ours
+        _segmentRestart = _filterRestart = true;   // another encoder's key frame: the decoder has no segments and filter deltas of ours
         long refAt = _refSlot * _frameBytes;
         var f = _frames.View;
         _pad.Run(key.ReconYView, 0, workW, workW, workH, f.SubView(refAt, (long)workW * workH), workW, workH);
@@ -455,7 +515,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         var meta = new int[Vp8FullMeta.Size];
         meta[Vp8FullMeta.MbCols] = _mbCols; meta[Vp8FullMeta.MbRows] = _mbRows;
         _meta = _acc.Allocate1D(meta);
-        _lfMeta = _acc.Allocate1D(meta);   // the trial filter's: inter frame, normal filter, sharpness 0, its level per candidate
+        _lfMeta = _acc.Allocate1D(meta);   // the trial filter's: as the frame's, its level per candidate
         _metaQ = -1;
         SetAllReferences(0);
         _hasReference = false;
@@ -475,8 +535,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         // no segments either: the next frame that has them sends them again
         SetSegmentHeader(enabled: false);
         _segmentRestart = true;
+        _meta!.View.SubView(Vp8InterEncodeKernels.MetaFilterRestart, 1).CopyFromCPU(new[] { 0 });
         // no loop filter: the decoder must show the reference as it is (filtering it again would change it)
-        _meta!.View.SubView(Vp8FullMeta.FilterLevel, 1).CopyFromCPU(new[] { 0 });
+        _meta.View.SubView(Vp8FullMeta.FilterLevel, 1).CopyFromCPU(new[] { 0 });
         return await WriteFrameAsync(qIndex);
     }
 
@@ -784,13 +845,18 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         return packet;
     }
 
-    /// <summary>The frame type: the loop filter's thresholds (both meta blocks) and the intra decision's lambda depend on it.</summary>
+    /// <summary>
+    /// The frame type: the loop filter's thresholds (both meta blocks) and the intra decision's lambda depend on it; and whether the frame sends the filter's
+    /// deltas: a key frame puts the decoder's back to 0.
+    /// </summary>
     private void SetKeyFrame(bool key)
     {
         var v = new[] { key ? 1 : 0 };
         _meta!.View.SubView(Vp8FullMeta.KeyFrame, 1).CopyFromCPU(v);
         _lfMeta!.View.SubView(Vp8FullMeta.KeyFrame, 1).CopyFromCPU(v);
         _q!.View.SubView(Vp8InterEncodeKernels.QArg.KeyFrame, 1).CopyFromCPU(v);
+        _meta.View.SubView(Vp8InterEncodeKernels.MetaFilterRestart, 1).CopyFromCPU(new[] { key || _filterRestart ? 1 : 0 });
+        _filterRestart = false;
         var lambda = new int[4];
         for (int s = 0; s < 4; s++) lambda[s] = Math.Max(1, _y1Ac[s] * _y1Ac[s] / (key ? KeyLambdaDivisor : IntraLambdaDivisor));
         _q!.View.SubView(Vp8InterEncodeKernels.QArg.Lambda, 4).CopyFromCPU(lambda);
@@ -859,18 +925,28 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         meta[Vp8FullMeta.MbCols] = _mbCols; meta[Vp8FullMeta.MbRows] = _mbRows;
         meta[Vp8InterEncodeKernels.MetaWidth] = _width; meta[Vp8InterEncodeKernels.MetaHeight] = _height;
         meta[Vp8FullMeta.SegAbs] = _segments is { Absolute: true } ? 1 : 0;
+        meta[Vp8FullMeta.FilterType] = _filter is { Simple: true } ? 1 : 0;
+        meta[Vp8FullMeta.Sharpness] = _filter?.Sharpness ?? 0;
+        meta[Vp8FullMeta.LfDeltaEnabled] = _filter is { HasDeltas: true } ? 1 : 0;
+        for (int k = 0; k < 4; k++)
+        {
+            meta[Vp8FullMeta.RefLfDelta + k] = _filter?.ReferenceDeltas?[k] ?? 0;
+            meta[Vp8FullMeta.ModeLfDelta + k] = _filter?.ModeDeltas?[k] ?? 0;
+        }
+        var deltas = _quantizerDeltas;
+        deltas.ToArray().CopyTo(meta, Vp8InterEncodeKernels.MetaQuantizerDeltas);
         for (int s = 0; s < 4; s++)
         {
             int index = _segments?.QuantizerIndex(s, qIndex) ?? qIndex;
             meta[Vp8FullMeta.SegQ + s] = _segments?.Quantizer[s] ?? 0;
             meta[Vp8FullMeta.SegLf + s] = _segments?.FilterLevel[s] ?? 0;
             int d = Vp8FullMeta.Dequant + s * 6;
-            q[Vp8InterEncodeKernels.QArg.Y1Dc + s] = meta[d + 0] = Vp8Quantizer.Y1Dc(index);
+            q[Vp8InterEncodeKernels.QArg.Y1Dc + s] = meta[d + 0] = Vp8Quantizer.Y1Dc(index, deltas.Y1Dc);
             q[Vp8InterEncodeKernels.QArg.Y1Ac + s] = meta[d + 1] = Vp8Quantizer.Y1Ac(index);
-            q[Vp8InterEncodeKernels.QArg.Y2Dc + s] = meta[d + 2] = Vp8Quantizer.Y2Dc(index);
-            q[Vp8InterEncodeKernels.QArg.Y2Ac + s] = meta[d + 3] = Vp8Quantizer.Y2Ac(index);
-            q[Vp8InterEncodeKernels.QArg.UvDc + s] = meta[d + 4] = Vp8Quantizer.UvDc(index);
-            q[Vp8InterEncodeKernels.QArg.UvAc + s] = meta[d + 5] = Vp8Quantizer.UvAc(index);
+            q[Vp8InterEncodeKernels.QArg.Y2Dc + s] = meta[d + 2] = Vp8Quantizer.Y2Dc(index, deltas.Y2Dc);
+            q[Vp8InterEncodeKernels.QArg.Y2Ac + s] = meta[d + 3] = Vp8Quantizer.Y2Ac(index, deltas.Y2Ac);
+            q[Vp8InterEncodeKernels.QArg.UvDc + s] = meta[d + 4] = Vp8Quantizer.UvDc(index, deltas.UvDc);
+            q[Vp8InterEncodeKernels.QArg.UvAc + s] = meta[d + 5] = Vp8Quantizer.UvAc(index, deltas.UvAc);
             q[Vp8InterEncodeKernels.QArg.SadPerBit + s] = SadPerBit(index);
             _y1Ac[s] = Vp8Quantizer.Y1Ac(index);   // SetKeyFrame makes the lambdas of them, per frame type
         }

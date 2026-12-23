@@ -218,6 +218,10 @@ prediction's SAD.
       not run yet; a hidden alt-ref; probability updates for modes and vectors: written 2026-12-23 (ModesKernel's decisions name an adaptive
       probability's slot, CountModesKernel counts them, ModeProbsKernel updates, FirstPartitionKernel looks them up), test
       Vp8InterFrameEncoder_ModeAndVectorProbabilities_CodeLess not run yet.
+      Loop filter settings (simple, sharpness, reference / mode deltas) and quantizer deltas: written 2026-12-23 (header bits and meta values: the
+      trials and the reconstruction use the decoder's own filter), test Vp8InterFrameEncoder_FilterAndQuantizerSettings_DecodeToTheEncodersReconstruction
+      not run yet. Still missing for every option of the syntax: versions 1-3 (bilinear and full-pixel prediction), sign bias, refresh / copy choices beyond
+      golden's, refresh_entropy_probs 0, SPLITMV on golden / alt-ref, a hidden alt-ref, scaling bits and colour space in the key frame header.
 - [ ] Rate-distortion yardstick: Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (CODECS_BENCH=1): BD-rate against libvpx on two natural
       clips, per tool. Not measured yet; the lambda sweep on real content follows from it.
 - [x] V5 `VideoFileEncoderGpu` Codec = Vp8. DONE 2026-12-21 (ee14da19): WebM / Matroska (V_VP8) and MP4 (vp08), key frame interval

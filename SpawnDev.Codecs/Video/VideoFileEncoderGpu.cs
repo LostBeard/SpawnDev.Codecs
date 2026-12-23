@@ -86,6 +86,10 @@ public sealed record VideoFileEncodeOptions
     /// <see cref="Vp8.Vp8Segments.AdaptiveQuantization"/>. Null: every macroblock takes <see cref="QIndex"/>.
     /// </summary>
     public Vp8Segments? Vp8Segments { get; init; }
+    /// <summary>VP8: the loop filter's type, sharpness and deltas (its level the encoder chooses for each frame). Null: the normal filter, sharpness 0, no deltas.</summary>
+    public Vp8FilterOptions? Vp8Filter { get; init; }
+    /// <summary>VP8: what is added to <see cref="QIndex"/> for each kind of coefficient, such as a finer chroma quantizer. The default: nothing.</summary>
+    public Vp8QuantizerDeltas Vp8QuantizerDeltas { get; init; }
     /// <summary>
     /// Floats per pixel of the input frames: 3 (R, G, B: ComfyUI's IMAGE), 4 (R, G, B, A: alpha is not coded) or 1
     /// (grey: R = G = B). A frame is <c>height * width * FrameChannels</c> floats.
@@ -345,7 +349,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
 
         // video packets (key frames keyInterval apart, inter frames between)
         var packets = await EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, codec, q, keyInterval,
-            options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets, options.Vp8TokenPartitions ?? 0, options.Vp8Segments);
+            options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets, options);
         // audio packets
         OpusPacketStream? opus = null;
         if (audio != null && audio.Samples.Length > 0)
@@ -365,6 +369,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
     {
         if (options.Vp8TokenPartitions is not (null or 1 or 2 or 4 or 8)) throw new ArgumentOutOfRangeException(nameof(options), "VP8 frames have 1, 2, 4 or 8 token partitions.");
         options.Vp8Segments?.Check();
+        options.Vp8Filter?.Check();
+        options.Vp8QuantizerDeltas.Check();
         long mbs = Vp8Macroblocks(width, height);
         if (options.Vp8Segments?.Map is { } map && map.Length != mbs && map.Length != mbs * frameCount)
             throw new ArgumentException($"The segment map has {map.Length} bytes; a {width}x{height} picture has {mbs} macroblocks: one map, or one for each of the {frameCount} frames.", nameof(options));
@@ -372,7 +378,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
 
     private async Task<List<Packet>> EncodeVideoAsync(int frameCount, bool staged, FrameSource frame, int width, int height,
         int fpsNum, int fpsDen, VideoCodec codec, int q, int keyInterval, int av1LevelLimit, int channels, bool hostPackets,
-        int vp8TokenPartitions, Vp8Segments? vp8Segments)
+        VideoFileEncodeOptions vp8Options)
     {
         await EnsureKernelsAsync();
         await _toYuv.EnsureKernelsAsync();
@@ -396,8 +402,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
             if (vp8)
             {
                 _vp8 ??= new Vp8InterFrameEncoderGpu(_acc);
-                _vp8.TokenPartitions = vp8TokenPartitions;
-                _vp8.Segments = vp8Segments;
+                _vp8.TokenPartitions = vp8Options.Vp8TokenPartitions ?? 0;
+                _vp8.Segments = vp8Options.Vp8Segments;
+                _vp8.Filter = vp8Options.Vp8Filter;
+                _vp8.QuantizerDeltas = vp8Options.Vp8QuantizerDeltas;
                 _vp8.SegmentMapStart = 0;
             }
             else _vp9 ??= new Vp9EncoderGpu(_acc);
@@ -422,7 +430,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // AV1: frames since the last key frame, that key frame's bytes, the longest inter frame
         int sinceKey = 0, keyBytes = 0, longestInter = 0;
         // VP8: from one frame's segment map to the next (0: one map for all)
-        int mbs = Vp8Macroblocks(width, height), mapStep = vp8Segments?.Map is { } map && map.Length > mbs ? mbs : 0;
+        int mbs = Vp8Macroblocks(width, height), mapStep = vp8Options.Vp8Segments?.Map is { } map && map.Length > mbs ? mbs : 0;
         long used = 0;
         await EnsurePayloadsAsync(Math.Min((long)frameCount * max / 8, 64L << 20), 0);
         for (int k = 0; k < frameCount; k++)

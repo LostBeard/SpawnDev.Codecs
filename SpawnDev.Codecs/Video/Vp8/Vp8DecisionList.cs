@@ -15,7 +15,7 @@ namespace SpawnDev.Codecs.Video.Vp8;
 /// </summary>
 internal static class Vp8DecisionList
 {
-    /// <summary>The header's region: at most 10,036 decisions (1056 coefficient updates of a flag and 8 bits, 38 vector updates of a flag and 7, about 230 others).</summary>
+    /// <summary>The header's region: at most 10,125 decisions (1056 coefficient updates of a flag and 8 bits, 38 vector updates of a flag and 7, 317 others).</summary>
     public const int HeaderStride = 10240;
     /// <summary>
     /// A macroblock's region: at most 445 decisions (SPLITMV in sixteen partitions: 3 sub_mv_ref bits and two vector components of 12

@@ -7,7 +7,7 @@
 // Frame (RFC 6386 sections 9, 19.2, 19.3; libvpx bitstream.c vp8_pack_bitstream, pack_inter_mode_mvs):
 //   frame tag      3 bytes: inter frame (bit 0 = 1), version 0, shown, first partition size
 //   partition 0    the header: colour space / clamping (key frames only), the segments' data and map probabilities where they are
-//                  sent, the loop filter level, the number of token partitions, the quantizer without deltas, golden refreshed by this
+//                  sent, the loop filter's settings, the number of token partitions, the quantizer and its deltas, golden refreshed by this
 //                  frame and copied to alt-ref or neither, sign biases 0, refresh_entropy_probs 1, refresh_last 1, the coefficient
 //                  probability updates (ChooseProbsKernel), mb_no_coeff_skip 1 and its probability, prob_intra / prob_last / prob_gf, the
 //                  luma / chroma mode and motion vector probability updates (ModeProbsKernel); then per macroblock in raster order:
@@ -28,7 +28,7 @@ namespace SpawnDev.Codecs.Video.Vp8;
 /// <summary>Kernels of <see cref="Vp8InterFrameEncoderGpu"/> (see the file header).</summary>
 internal static class Vp8InterEncodeKernels
 {
-    /// <summary>The meta block slot HeaderKernel writes the frame's intra macroblock count to (no decoder kernel uses 79 .. 127).</summary>
+    /// <summary>The meta block slot HeaderKernel writes the frame's intra macroblock count to (no decoder kernel uses 79 .. 127; the encoder 107 .. 127).</summary>
     internal const int MetaIntraCount = 120;
     /// <summary>The meta slot of its SPLITMV macroblock count.</summary>
     internal const int MetaSplitCount = 123;
@@ -44,6 +44,10 @@ internal static class Vp8InterEncodeKernels
     /// prob_last, prob_gf, the segment map tree's three.
     /// </summary>
     internal const int MetaProbs = 112;
+    /// <summary>The meta slot (set by the host) of a frame that sends the loop filter's deltas, where it has some.</summary>
+    internal const int MetaFilterRestart = 119;
+    /// <summary>The meta slots of the five quantizer deltas in the header's order: Y1 DC, Y2 DC, Y2 AC, chroma DC, chroma AC.</summary>
+    internal const int MetaQuantizerDeltas = 107;
     /// <summary>Meta slots of the picture's width and height (a key frame's header carries them).</summary>
     internal const int MetaWidth = 121, MetaHeight = 122;
 
@@ -146,15 +150,34 @@ internal static class Vp8InterEncodeKernels
                 WriteTreeProbability(list, ref pos, prob3);
             }
         }
-        // loop filter: type 0 (normal), the level PickLevelKernel chose (meta), sharpness 0, no mode / ref deltas; log2 of the token partitions
-        Vp8DecisionList.PutValue(list, ref pos, 0, 1);
+        // loop filter: the type, the level PickLevelKernel chose (meta), the sharpness; whether reference and mode deltas apply, whether they are sent: each
+        // (four, then four) a flag, 6 bits and a sign. A key frame sends those that are not 0, another frame all: the decoder may hold others
+        Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.FilterType], 1);
         Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.FilterLevel], 6);
-        Vp8DecisionList.PutValue(list, ref pos, 0, 3);
-        Vp8DecisionList.PutValue(list, ref pos, 0, 1);
+        Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.Sharpness], 3);
+        int filterDeltas = meta[Vp8FullMeta.LfDeltaEnabled];
+        Vp8DecisionList.PutValue(list, ref pos, filterDeltas, 1);
+        if (filterDeltas != 0)
+        {
+            int send = meta[MetaFilterRestart];
+            Vp8DecisionList.PutValue(list, ref pos, send, 1);
+            if (send != 0)
+                for (int k = 0; k < 8; k++)
+                {
+                    int delta = meta[Vp8FullMeta.RefLfDelta + k], present = (delta != 0) | (keyFrame == 0) ? 1 : 0;   // the mode deltas follow the reference deltas
+                    Vp8DecisionList.PutValue(list, ref pos, present, 1);
+                    if (present != 0)
+                    {
+                        Vp8DecisionList.PutValue(list, ref pos, delta < 0 ? -delta : delta, 6);
+                        Vp8DecisionList.PutValue(list, ref pos, delta < 0 ? 1 : 0, 1);
+                    }
+                }
+        }
+        // log2 of the token partitions
         Vp8DecisionList.PutValue(list, ref pos, log2Parts, 2);
-        // quantizer: the base index, no y1 dc / y2 dc / y2 ac / uv dc / uv ac deltas
+        // quantizer: the base index, then the y1 dc / y2 dc / y2 ac / uv dc / uv ac deltas
         Vp8DecisionList.PutValue(list, ref pos, qIndex, 7);
-        for (int k = 0; k < 5; k++) Vp8DecisionList.PutValue(list, ref pos, 0, 1);
+        for (int k = 0; k < 5; k++) WriteOptionalSigned(list, ref pos, meta[MetaQuantizerDeltas + k], 4);
         if (keyFrame == 0)
         {
             // refresh_golden, refresh_alt 0, copy_to_golden 0 (coded when golden is not refreshed), copy_to_alt (2: the golden frame before

@@ -469,6 +469,112 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// The loop filter's settings (simple filter, sharpness, reference and mode deltas) and the quantizer deltas: each alone and all together, on a key frame,
+    /// inter frames and a repeated frame, with other deltas in the middle of the stream (which an inter frame then sends) and none at its end. Our decoder and
+    /// ffmpeg show the encoder's reconstruction, each setting changes the pictures, a finer chroma quantizer gives a smaller chroma error.
+    /// </summary>
+    [TestMethod(Timeout = 900000)]
+    public async Task Vp8InterFrameEncoder_FilterAndQuantizerSettings_DecodeToTheEncodersReconstruction()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var inter = new Vp8InterFrameEncoderGpu(acc);
+            var failures = new List<string>();
+            const int w = 175, h = 143, q = 70, cw = (w + 1) / 2, ch = (h + 1) / 2, Frames = 8, Change = 3, Repeat = 4, None = 6;
+            // a panning picture with fine detail and an object that moves against it: zero, other and split vectors, intra macroblocks
+            byte[] Plane(int pw, int ph, double scale, int t, int phase)
+            {
+                var p = Vp8PanPlane(pw, ph, scale, 1.25, 0.5, t, phase);
+                for (int y = 0; y < ph; y++)
+                    for (int x = 0; x < pw; x++)
+                    {
+                        double sx = x * scale, sy = y * scale, ox = sx - 40 - 5 * t, oy = sy - 30 - 3 * t;
+                        double fine = 14 * Math.Sin((sx - 1.25 * t) * 1.7 + sy * 0.6 + phase);
+                        bool still = sy > 110, moving = (ox >= 0) & (ox < 37) & (oy >= 0) & (oy < 29);
+                        double v = still ? 90 + 40 * Math.Sin(sx * 0.4 + phase) : moving ? 128 + 70 * Math.Sin(ox * 0.7 + phase) * Math.Cos(oy * 0.5) : p[y * pw + x] + fine;
+                        p[y * pw + x] = (byte)Math.Clamp((int)Math.Round(v), 0, 255);
+                    }
+                return p;
+            }
+            var clip = Enumerable.Range(0, Frames).Select(t => (Y: Plane(w, h, 1, t, 0), U: Plane(cw, ch, 2, t, 1), V: Plane(cw, ch, 2, t, 2))).ToList();
+            // libvpx's own deltas
+            int[] references = { 2, 0, -2, -2 }, modes = { 4, -2, 2, 4 };
+            var cases = new (string Name, Vp8FilterOptions? Filter, Vp8FilterOptions? Then, Vp8QuantizerDeltas Quantizer)[]
+            {
+                ("default", null, null, default),
+                ("simple filter", new() { Simple = true }, new() { Simple = true }, default),
+                ("sharpness 4", new() { Sharpness = 4 }, new() { Sharpness = 4 }, default),
+                ("sharpness 7", new() { Sharpness = 7 }, new() { Sharpness = 7 }, default),
+                ("deltas", new() { ReferenceDeltas = references, ModeDeltas = modes }, new() { ReferenceDeltas = new[] { -9, 0, 5, 20 }, ModeDeltas = new[] { 0, 12, -12, 0 } }, default),
+                ("finer chroma", null, null, new(UvDc: -15, UvAc: -15)),
+                ("other quantizers", null, null, new(Y1Dc: -7, Y2Dc: 5, Y2Ac: -11, UvDc: 3, UvAc: 15)),
+                ("everything", new() { Sharpness = 2, ModeDeltas = modes }, new() { Simple = true, Sharpness = 5, ReferenceDeltas = references }, new(15, -15, 9, -4, -8)),
+            };
+            var report = new List<string>();
+            List<byte[]>? plain = null;
+            double plainChroma = 0;
+            foreach (var (name, filter, then, quantizer) in cases)
+            {
+                inter.Filter = filter;
+                inter.QuantizerDeltas = quantizer;
+                var frames = new List<byte[]>();
+                var recons = new List<byte[]>();
+                var levels = new List<int>();
+                using var dec = new Vp8DecoderGpu(acc);
+                double luma = 0, chroma = 0;
+                for (int t = 0; t < Frames; t++)
+                {
+                    var (y, u, v) = clip[t];
+                    if (t == Change && !ReferenceEquals(filter, then)) inter.Filter = then;
+                    if (t == None) inter.Filter = null;
+                    frames.Add(t == 0 ? await inter.EncodeKeyFrameAsync(y, u, v, w, h, q)
+                        : t == Repeat ? await inter.EncodeRepeatFrameAsync(w, h, q)
+                        : await inter.EncodeFrameAsync(y, u, v, w, h, q));
+                    recons.Add(await inter.ReadReconAsync());
+                    if (t != Repeat) levels.Add(inter.LastFilterLevel);
+                    var pic = await DecodeOrFailAsync(dec, frames[t], failures, name);
+                    if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recons[t])) failures.Add($"{name}: our decoder shows another frame {t} than the encoder's reconstruction");
+                    if (t == Repeat) continue;
+                    for (int k = 0; k < w * h; k++) luma += Math.Abs(recons[t][k] - y[k]) / (double)(w * h * (Frames - 1));
+                    for (int k = 0; k < cw * ch; k++)
+                        chroma += (Math.Abs(recons[t][w * h + k] - u[k]) + Math.Abs(recons[t][w * h + cw * ch + k] - v[k])) / (double)(2 * cw * ch * (Frames - 1));
+                }
+                if (FfmpegOracle.IsAvailable())
+                {
+                    using var ms = new MemoryStream();
+                    var ivf = new IvfWriter(ms, "VP80", w, h);
+                    for (int f = 0; f < frames.Count; f++) ivf.WriteFrame(frames[f], f);
+                    ivf.Finish();
+                    var decoded = FfmpegOracle.DecodeVideoI420(ms.ToArray(), ".ivf", w, h);
+                    for (int f = 0; f < frames.Count; f++)
+                        if (decoded.Count != frames.Count || !decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}: ffmpeg differs from the encoder's reconstruction at frame {f}");
+                }
+                report.Add($"{name} {frames.Sum(f => f.Length)} B (error {luma:F2} / {chroma:F2}, levels {string.Join(",", levels)})");
+                if (levels.Take(None - 1).All(l => l == 0)) failures.Add($"{name}: no frame is filtered, so the filter's settings are not tested");
+                if (plain == null) { plain = recons; plainChroma = chroma; continue; }
+                if (recons[1].AsSpan().SequenceEqual(plain[1])) failures.Add($"{name}: frame 1 is the default's");
+                if (name == "finer chroma" && !(chroma < plainChroma * 0.95)) failures.Add($"{name}: a chroma error of {chroma:F2}, {plainChroma:F2} without");
+            }
+            inter.Filter = null;
+            inter.QuantizerDeltas = default;
+            foreach (var bad in new Vp8FilterOptions[] { new() { Sharpness = 8 }, new() { ReferenceDeltas = new[] { 0, 0, 0 } }, new() { ModeDeltas = new[] { 0, 64, 0, 0 } } })
+            {
+                bool threw = false;
+                try { inter.Filter = bad; } catch (ArgumentException) { threw = true; }
+                if (!threw) failures.Add("a filter setting out of range was accepted");
+            }
+            bool refused = false;
+            try { inter.QuantizerDeltas = new(UvAc: -16); } catch (ArgumentException) { refused = true; }
+            if (!refused) failures.Add("a quantizer delta of -16 was accepted");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP8 filter and quantizer settings, {Frames} frames {w}x{h} q{q}: {string.Join("; ", report)}; ffmpeg {FfmpegVerdict(failures, "")}");
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// V4c golden and alt-ref: two pictures that take turns (a cut and back, as in a dialogue). The key frame shows A, frames 1 .. 3 B,
     /// then A and B alternate. With a golden refresh every third frame, golden is B's frame 3 and alt-ref the key frame's A when A
     /// returns: the returning picture is predicted from the reference that holds it, not coded again. Our decoder and ffmpeg must show
