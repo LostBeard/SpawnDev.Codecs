@@ -9,7 +9,8 @@
 // AV1_BENCH_SPLITBITS, AV1_BENCH_DROPS: values of IntraLambdaDivisor, SplitSteps, IntraSplitBits (these two with 8x8 blocks), DropLambdaDivisor (with 8x8 and
 // large blocks) to add, each a configuration; AV1_BENCH_PRICEDLAMBDAS: IntraLambdaDivisor with the intra modes at their real prices and 8x8 blocks (compare
 // "with 8x8 blocks"); AV1_BENCH_DEADZONES, AV1_BENCH_INTRADEADZONES: dead zones in 1/128 of a step to add,
-// such as 100/48, of inter and of intra blocks (with 8x8 and large blocks); AV1_BENCH_TILE: superblocks a tile is wide and high (default: the encoder's, 1).
+// such as 100/48, of inter and of intra blocks (with 8x8 and large blocks); AV1_BENCH_FILES: what files have, with this inter dead zone and
+// DropLambdaDivisor, such as 100/48/16 (64/64/0 rounds to nearest and drops nothing); AV1_BENCH_TILE: superblocks a tile is wide and high (default: the encoder's, 1).
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -79,6 +80,17 @@ public abstract partial class CodecsTestBase
             {
                 int divisor = int.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add(($"8x8 and large blocks, drop divisor {divisor}", () => { var e = Blocks(true, true); e.DropLambdaDivisor = divisor; return e; }));
+            }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_FILES") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int[] z = part.Split('/').Select(s => int.Parse(s, CultureInfo.InvariantCulture)).ToArray();
+                configs.Add(($"files, dead zone {z[0]}/{z[1]}, drop divisor {z[2]}", () =>
+                {
+                    var e = VideoFileEncoderGpu.NewAv1Encoder(acc);
+                    e.InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(z[0], z[1]);
+                    e.DropLambdaDivisor = z[2];
+                    return e;
+                }));
             }
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SPLITBITS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
