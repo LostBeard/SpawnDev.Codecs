@@ -172,6 +172,7 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
         return LinearToGamma(t, weighted ? divided : plain);
     }
 
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ConvertKernel(
         Index1D index, ArrayView<byte> rgba, ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane,
         ArrayView<byte> alpha, ArrayView<int> t, int width, int height, int cw)
@@ -217,6 +218,7 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
     /// One thread per 8x8 block (the right / bottom ones clipped to the picture): (visible luma sum &lt;&lt; 8) | visible
     /// count, and bit 7 set when the block is a WHOLE 8x8 block of a whole 8-row strip with no visible pixel (flattened).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void BlockStatsKernel(Index1D index, ArrayView<byte> alpha, ArrayView<byte> yPlane, ArrayView<int> stats, int width, int height)
     {
         int bw = (width + 7) >> 3;
@@ -244,6 +246,7 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
     }
 
     /// <summary>One thread per block: for a flattened block, the block index its run of flattened blocks starts at; else -1.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void RunStartKernel(Index1D index, ArrayView<int> stats, ArrayView<int> runs, int width, int height)
     {
         int bw = (width + 7) >> 3;
@@ -266,6 +269,7 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
     /// One thread per luma pixel: SmoothenBlock (a hidden pixel of a PARTLY transparent block takes the integer mean of the
     /// block's visible luma) and the flattening (a pixel of a flattened block takes the top-left luma of its run's first block).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void CleanupLumaKernel(Index1D index, ArrayView<byte> alpha, ArrayView<byte> yPlane, ArrayView<int> stats, ArrayView<int> runs,
         int width, int height)
     {
@@ -288,6 +292,7 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
     }
 
     /// <summary>One thread per chroma sample: inside a flattened block, the U / V at its run's first block (x / 2, y / 2 of its top-left).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void CleanupChromaKernel(Index1D index, ArrayView<byte> uPlane, ArrayView<byte> vPlane, ArrayView<int> runs, int width, int height)
     {
         int cw = (width + 1) >> 1;
