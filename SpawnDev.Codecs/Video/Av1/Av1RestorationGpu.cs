@@ -29,6 +29,7 @@ internal sealed class Av1RestorationGpu : IDisposable
     /// The self-guided parameter sets tried, of sixteen: strong to weak with both radii, then two of the small radius and one of the large one alone.
     /// </summary>
     internal static readonly int[] ParameterSets = { 0, 3, 6, 9, 11, 13, 14 };
+    private static readonly int[] EveryParameterSet = Enumerable.Range(0, 16).ToArray();
 
     /// <summary>Fits of the Wiener filter: vertical, horizontal, and both once more, each with the other one fixed.</summary>
     private const int WienerPasses = 4;
@@ -103,12 +104,14 @@ internal sealed class Av1RestorationGpu : IDisposable
 
     /// <summary>
     /// Restores <paramref name="frame"/> (deblocked: <see cref="KeepDeblocked"/>, then CDEF's) towards <paramref name="source"/> (Y, U, V, tightly packed)
-    /// and leaves its units' filters in <paramref name="constants"/> (Av1RestorationEncodeKernels.AddUnits).
+    /// and leaves its units' filters in <paramref name="constants"/> (Av1RestorationEncodeKernels.AddUnits, for the same <paramref name="unitSize"/>).
+    /// <paramref name="everySet"/>: the self-guided filter tries all sixteen parameter sets, not <see cref="ParameterSets"/>.
     /// </summary>
     public async Task<Av1RestorationChoice> RunAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<byte, Stride1D.Dense> source,
-        ArrayView1D<int, Stride1D.Dense> constants, ArrayView1D<int, Stride1D.Dense> tables, Av1FrameSeqEncodeParams p, int qAc)
+        ArrayView1D<int, Stride1D.Dense> constants, ArrayView1D<int, Stride1D.Dense> tables, Av1FrameSeqEncodeParams p, int qAc, int unitSize, bool everySet)
     {
-        var (unitSize, units, rows) = Av1RestorationEncodeKernels.Counts(p);
+        var (units, rows) = Av1RestorationEncodeKernels.Counts(p, unitSize);
+        int[] sets = everySet ? EveryParameterSet : ParameterSets;
         var deb = (_deblocked ?? throw new InvalidOperationException("KeepDeblocked first.")).View;
         var src = Ensure(_acc, ref _src, frame.Length).View;
         var trial = Ensure(_acc, ref _trial, frame.Length).View;
@@ -125,11 +128,11 @@ internal sealed class Av1RestorationGpu : IDisposable
             _wienerSolve(new Index1D(units), constants, tables, cand, sums, pass);
             await _pacer.LaunchedAsync();
         }
-        for (int k = 0; k < ParameterSets.Length; k++)
+        for (int k = 0; k < sets.Length; k++)
         {
-            _guidedRow(new Index1D(rows), src, deb, source, constants, tables, sums, p, ParameterSets[k]);
+            _guidedRow(new Index1D(rows), src, deb, source, constants, tables, sums, p, sets[k]);
             await _pacer.LaunchedAsync();
-            _guidedSolve(new Index1D(units), constants, tables, cand, sums, best, ParameterSets[k], k == 0 ? 1 : 0);
+            _guidedSolve(new Index1D(units), constants, tables, cand, sums, best, sets[k], k == 0 ? 1 : 0);
             await _pacer.LaunchedAsync();
         }
         await ErrorsAsync(src, source, constants, sums, errors, p, rows, units, 0);

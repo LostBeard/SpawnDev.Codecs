@@ -55,6 +55,19 @@ public abstract partial class CodecsTestBase
             enc => enc.CountRestorationUnitsAsync(), new[] { "luma Wiener", "luma self-guided", "chroma Wiener", "chroma self-guided" }, countsTheTool: true,
             chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreBytes: 1.02, moreError: 1.0);
 
+    /// <summary>The smallest units and all parameter sets against no restoration. Its lines and those of the test above tell what they add to the defaults.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_LoopRestoration_SmallUnitsAndEverySet()
+        => Av1IntraToolAsync("loop restoration, units of 64, every parameter set", RestorationPicture,
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, Restoration = on, RestorationUnitSize = 64, EveryRestorationSet = on },
+            async enc =>
+            {
+                int[] sets = await enc.CountRestorationSetsAsync();
+                int usual = Av1RestorationGpu.ParameterSets.Sum(s => sets[s]);
+                return new[] { usual, sets.Sum() - usual, (await enc.CountRestorationUnitsAsync()).Where((_, i) => i % 2 == 0).Sum() };
+            },
+            new[] { "self-guided with a usual set", "with another set", "Wiener" }, countsTheTool: true, chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreBytes: 1.04, moreError: 1.0);
+
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_AdaptProbabilities_CodesFewerBytes()
         => Av1IntraToolAsync("adapting probabilities", RestorationPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = on },

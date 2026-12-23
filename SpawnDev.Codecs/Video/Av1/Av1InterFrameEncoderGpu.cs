@@ -142,6 +142,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>Loop restoration after CDEF: a Wiener or self-guided filter per unit of the frame, by squared error and bits. For a stream as <see cref="FilterIntra"/>.</summary>
     internal bool Restoration { get; init; }
 
+    /// <summary>With <see cref="Restoration"/>: a luma unit's width and height, 64, 128 or 256 pixels. 0: 128, 256 above 640x480, until measured.</summary>
+    internal int RestorationUnitSize { get; init; }
+
+    /// <summary>With <see cref="Restoration"/>: the self-guided filter tries all sixteen parameter sets instead of seven. Off until its gain is measured.</summary>
+    internal bool EveryRestorationSet;
+
     /// <summary>
     /// Probabilities that adapt: every tile's follow its symbols, and an inter frame starts from where its reference's first tile ended. Off: every frame
     /// has the default ones and is coded on its own (error resilient).
@@ -603,7 +609,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             await _cdef.ApplyAsync(_frame.View, _mi.View, _meta.View, _p, LastCdef.Value);
         }
         if (Restoration)
-            LastRestoration = await _restoration!.RunAsync(_frame.View, _source!.View, _constants!.View, _tables.View, _p, Av1DequantTables.AcLookup8[_p.BaseQIndex]);
+            LastRestoration = await _restoration!.RunAsync(_frame.View, _source!.View, _constants!.View, _tables.View, _p, Av1DequantTables.AcLookup8[_p.BaseQIndex],
+                Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize), EveryRestorationSet);
     }
 
     /// <summary>
@@ -741,6 +748,21 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             {
                 int type = c[c[Av1FrameMeta.LrUnitsAt + plane] + u * Av1LrUnit.Stride + Av1LrUnit.Type];
                 if (type != 0) n[(plane == 0 ? 0 : 2) + type - 1]++;
+            }
+        return n;
+    }
+
+    /// <summary>The last frame's restoration units by the self-guided parameter set they have (diagnostics).</summary>
+    internal async Task<int[]> CountRestorationSetsAsync()
+    {
+        var n = new int[16];
+        if (!LastRestoration.Any) return n;
+        int[] c = await _constants!.View.CopyToHostAsync();
+        for (int plane = 0; plane < 3; plane++)
+            for (int u = 0; u < c[Av1FrameMeta.LrUnitCols + plane] * c[Av1FrameMeta.LrUnitRows + plane]; u++)
+            {
+                int unit = c[Av1FrameMeta.LrUnitsAt + plane] + u * Av1LrUnit.Stride;
+                if (c[unit + Av1LrUnit.Type] == 2) n[c[unit + Av1LrUnit.Ep]]++;
             }
         return n;
     }
@@ -970,7 +992,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int tileCount = tiles.TileCount;
         int[] constants = Av1InterEncodeKernels.BuildConstants(_p);
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
-        if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p);
+        if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p, Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize));
         _constants = _acc.Allocate1D(constants);
         _meta = _acc.Allocate1D(constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
         long samples = (long)_p.ReconWidth * _p.ReconHeight * 3 / 2;

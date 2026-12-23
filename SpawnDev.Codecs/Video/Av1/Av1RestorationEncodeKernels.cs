@@ -24,17 +24,17 @@ internal static class Av1RestorationEncodeKernels
 
     /// <summary>
     /// The frame's constants with its restoration units behind them: per plane the units' records, then as many records of what each unit
-    /// is coded against. Luma units are 128 pixels wide and high, 256 above 640x480, chroma units half that (the same area).
+    /// is coded against. Luma units are <paramref name="unitSize"/> pixels wide and high (<see cref="UnitSize"/>), chroma units half that (the same area).
     /// </summary>
-    public static int[] AddUnits(int[] constants, Av1FrameSeqEncodeParams p)
+    public static int[] AddUnits(int[] constants, Av1FrameSeqEncodeParams p, int unitSize)
     {
         const int meta = Av1InterEncodeKernels.MetaAt;
-        int size = UnitSize(p), at = constants.Length, units = 0;
+        int at = constants.Length, units = 0;
         constants[meta + Av1FrameMeta.UpscaledWidth] = p.Width;
         for (int plane = 0; plane < 3; plane++)
         {
-            int s = plane == 0 ? size : size / 2;
-            var (cols, rows) = Grid(p, plane);
+            int s = plane == 0 ? unitSize : unitSize / 2;
+            var (cols, rows) = Grid(p, plane, unitSize);
             constants[meta + Av1FrameMeta.LrUnitSize + plane] = s;
             constants[meta + Av1FrameMeta.LrUnitCols + plane] = cols;
             constants[meta + Av1FrameMeta.LrUnitRows + plane] = rows;
@@ -46,26 +46,30 @@ internal static class Av1RestorationEncodeKernels
         return all;
     }
 
-    private static int UnitSize(Av1FrameSeqEncodeParams p) => (long)p.Width * p.Height > 640 * 480 ? 256 : 128;
+    /// <summary>A luma unit's width and height: <paramref name="wanted"/> (64, 128 or 256), or for 0 one by the picture: 128, 256 above 640x480.</summary>
+    public static int UnitSize(Av1FrameSeqEncodeParams p, int wanted)
+        => wanted is 64 or 128 or 256 ? wanted
+            : wanted == 0 ? ((long)p.Width * p.Height > 640 * 480 ? 256 : 128)
+            : throw new ArgumentOutOfRangeException(nameof(wanted), wanted, "A restoration unit is 64, 128 or 256 pixels wide.");
 
     /// <summary>A plane's units across and down (av1_lr_count_units: the last one takes a rest of less than half a unit).</summary>
-    private static (int Cols, int Rows) Grid(Av1FrameSeqEncodeParams p, int plane)
+    private static (int Cols, int Rows) Grid(Av1FrameSeqEncodeParams p, int plane, int unitSize)
     {
-        int s = plane == 0 ? UnitSize(p) : UnitSize(p) / 2, w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
+        int s = plane == 0 ? unitSize : unitSize / 2, w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
         return (Math.Max((w + s / 2) / s, 1), Math.Max((h + s / 2) / s, 1));
     }
 
-    /// <summary>A luma unit's width, and the units and row threads of all planes.</summary>
-    public static (int UnitSize, int Units, int Rows) Counts(Av1FrameSeqEncodeParams p)
+    /// <summary>The units and row threads of all planes with luma units of <paramref name="unitSize"/>.</summary>
+    public static (int Units, int Rows) Counts(Av1FrameSeqEncodeParams p, int unitSize)
     {
         int units = 0, threads = 0;
         for (int plane = 0; plane < 3; plane++)
         {
-            var (cols, rows) = Grid(p, plane);
+            var (cols, rows) = Grid(p, plane, unitSize);
             units += cols * rows;
             threads += cols * (plane == 0 ? p.Height : p.ChromaHeight);
         }
-        return (UnitSize(p), units, threads);
+        return (units, threads);
     }
 
     /// <summary>Units of the planes before <paramref name="plane"/> (3: of all).</summary>

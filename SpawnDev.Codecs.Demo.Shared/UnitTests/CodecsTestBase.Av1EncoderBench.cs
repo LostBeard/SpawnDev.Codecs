@@ -32,13 +32,16 @@ public abstract partial class CodecsTestBase
             int count = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_FRAMES") ?? "12", CultureInfo.InvariantCulture);
             var only = (Environment.GetEnvironmentVariable("AV1_BENCH_CONFIGS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
             // the tools: probabilities, restoration, filter intra, edge filter, CDEF
-            Av1InterFrameEncoderGpu Make(bool adapt = true, bool restore = true, bool filterIntra = true, bool edge = true, bool cdef = true)
-                => new(acc) { AdaptProbabilities = adapt, Restoration = restore, FilterIntra = filterIntra, IntraEdgeFilter = edge, Cdef = cdef };
+            Av1InterFrameEncoderGpu Make(bool adapt = true, bool restore = true, bool filterIntra = true, bool edge = true, bool cdef = true, int unit = 0)
+                => new(acc) { AdaptProbabilities = adapt, Restoration = restore, RestorationUnitSize = unit, FilterIntra = filterIntra, IntraEdgeFilter = edge, Cdef = cdef };
             var configs = new List<(string Name, Func<Av1InterFrameEncoderGpu> Make)>
             {
                 ("everything", () => Make()),
                 ("fixed probabilities", () => Make(adapt: false)),
                 ("no restoration", () => Make(restore: false)),
+                ("restoration units of 64", () => Make(unit: 64)),
+                ("restoration units of 128", () => Make(unit: 128)),
+                ("every restoration set", () => { var e = Make(); e.EveryRestorationSet = true; return e; }),
                 ("no filter intra", () => Make(filterIntra: false)),
                 ("no edge filter", () => Make(edge: false)),
                 ("no CDEF", () => Make(cdef: false)),

@@ -414,8 +414,8 @@ internal static class Av1KeyframeFraming
                 bw.WriteBits(type == 0 ? 0 : type == 3 ? 1 : type + 1, 2);   // lr_type: 0 none, 1 switchable, 2 Wiener, 3 self-guided
             if (r.Any)
             {
-                bw.WriteFlag(true);                   // lr_unit_shift: larger than 64
-                bw.WriteFlag(r.UnitSize == 256);      // lr_unit_extra_shift: 256 (else 128)
+                bw.WriteFlag(r.UnitSize > 64);        // lr_unit_shift: larger than 64
+                if (r.UnitSize > 64) bw.WriteFlag(r.UnitSize == 256);   // lr_unit_extra_shift: 256 (else 128)
                 if ((r.U | r.V) != 0) bw.WriteFlag(true);   // lr_uv_shift: chroma units of half the size
             }
         }

@@ -163,7 +163,8 @@ reference_select = 0, every global motion type IDENTITY.
       Self-guided: seven of the sixteen parameter sets, both weights by least squares. Each unit's two filters are really applied with
       the decoder's LrKernel; none / Wiener / self-guided by error + lambda * bits. The units' records and what each is coded against
       (the last unit with that filter in the tile) lie behind the frame's constants, the superblocks code them in parallel.
-      Open: the 64 pixel units, the other nine sets, the bits by the real CDFs.
+      Units of 64 pixels (`RestorationUnitSize`) and all sixteen sets (`EveryRestorationSet`): written 2026-12-23, not built; the bench has both.
+      Open: the bits by the real CDFs.
 - [~] M9 adapting probabilities. WRITTEN 2026-12-23 (75e0e759), to be measured: disable_cdf_update = 0. The symbol pass stays parallel: its
       entries name the CDF (offset in Av1ContextLayout, symbol, size) and the tile's range coder, serial anyway, looks it up and
       adapts it as Av1SymbolGpu.ReadSymbol does. Splits at the picture's edge gather their two-symbol CDF from the adapted partition
