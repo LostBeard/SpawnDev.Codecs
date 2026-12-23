@@ -19,27 +19,27 @@ namespace SpawnDev.Codecs.Video.Av1;
 internal sealed class Av1InterFrameEncoderGpu : IDisposable
 {
     private readonly Accelerator _acc;
-    private readonly Av1ObuAssembleKernel _obu;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int> _downsample;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _fullPel;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _predict;
+    private Av1ObuAssembleKernel _obu = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int> _downsample = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _fullPel = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _predict = null!;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _toSamples;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, int, int> _luma;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams> _pack;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-        ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int> _symbolize;
-    private readonly Action<Index1D, ArrayView<int>, int> _fill;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
-        ArrayView<short>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _residual;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _intra;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _skip;
-    private readonly Av1LoopFilterGpu _filter;
+    private Action<Index1D, ArrayView<int>, ArrayView<byte>, int, int> _luma = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams> _pack = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+        ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int> _symbolize = null!;
+    private Action<Index1D, ArrayView<int>, int> _fill = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+        ArrayView<short>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _residual = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _intra = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _skip = null!;
+    private Av1LoopFilterGpu? _filter;
     private Av1CdefGpu? _cdef;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-        Av1FrameSeqEncodeParams, int, int> _refine;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _mode;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+        Av1FrameSeqEncodeParams, int, int> _refine = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _mode = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes = null!;
 
     /// <summary>Tests only: false leaves the motion at whole pixels (what sub-pixel motion gains is measured against it).</summary>
     internal bool SubPixelMotion = true;
@@ -84,9 +84,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>The 16x16 positions the last frame coded as intra blocks (diagnostics).</summary>
     internal int LastIntraPositions { get; private set; }
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
-        Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int> _rangeCode;
-    private readonly int _symbolizeGroup, _rangeCodeGroup;
+    private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+        Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int> _rangeCode = null!;
+    private int _symbolizeGroup, _rangeCodeGroup;
     private readonly MemoryBuffer1D<ushort, Stride1D.Dense> _constsUshort;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
@@ -122,47 +122,78 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _sym;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _levels;
 
-    /// <summary>An encoder on <paramref name="accelerator"/>.</summary>
+    /// <summary>An encoder on <paramref name="accelerator"/>. Its kernels load with the first frame, or in <see cref="WarmUpAsync"/>.</summary>
     public Av1InterFrameEncoderGpu(Accelerator accelerator)
     {
         ArgumentNullException.ThrowIfNull(accelerator);
         using var kernelLoads = KernelLoadBatch.Scope(accelerator);
         _acc = accelerator;
-        _obu = new Av1ObuAssembleKernel(accelerator);
-        _modeInfo = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel);
-        _downsample = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(
-            Vp9MotionSearchKernels.DownsampleKernel);
-        _fullPel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<int>, ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel);
-        _predict = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int>(Av1InterPred.InterPredKernel);
         _toSamples = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Av1InterEncodeKernels.ToSamplesKernel);
-        _luma = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, int, int>(Av1InterEncodeKernels.LumaKernel);
-        _pack = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.PackKernel);
-        _residual = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            ArrayView<byte>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
-            Av1ResidualArgs>(Av1InterEncodeKernels.ResidualKernel);
-        _intra = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.IntraKernel);
-        _refine = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.RefineKernel);
-        _mode = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.ModeKernel);
-        _applyModes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel);
-        _skip = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SkipKernel);
-        _filter = new Av1LoopFilterGpu(accelerator);
-        _symbolize = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeKernel, out var symInfo);
-        _fill = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Av1InterEncodeKernels.FillKernel);
-        _symbolizeGroup = symInfo?.MinGroupSize ?? 1;
-        _rangeCode = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
-            Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int>(Av1FrameSequentialEncodeKernel.Av1RangeCodeTileKernel, out var rangeInfo);
-        _rangeCodeGroup = rangeInfo?.MinGroupSize ?? 1;
         _constsUshort = accelerator.Allocate1D(Av1KeyframeConstantsGpu.BuildUshortConstsBuffer());
         _constsByte = accelerator.Allocate1D(Av1KeyframeConstantsGpu.BuildByteConstsBuffer());
         _outLen = accelerator.Allocate1D<int>(1);
         _intraCount = accelerator.Allocate1D<int>(1);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
+    }
+
+    private Task? _kernelsLoad;
+
+    /// <summary>Loads the kernels ahead of the first frame (nothing to do once they are loaded); those of <see cref="Cdef"/> if it is on.</summary>
+    public Task WarmUpAsync() => EnsureKernelsAsync();
+
+    /// <summary>
+    /// Loads the kernels once, started together: the browser builds their pipelines side by side. (Not here: what
+    /// <see cref="SetReference"/> launches, loaded by the constructor.)
+    /// </summary>
+    private Task EnsureKernelsAsync()
+    {
+        if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = LoadKernelsAsync();
+        return _kernelsLoad;
+    }
+
+    private Task LoadKernelsAsync()
+    {
+        var a = _acc;
+        return KernelLoadBatch.TogetherAsync(a,
+            async () => _obu = await Av1ObuAssembleKernel.CreateAsync(a),
+            async () => _filter ??= await Av1LoopFilterGpu.CreateAsync(a),
+            async () => { if (Cdef) _cdef ??= await Av1CdefGpu.CreateAsync(a); },
+            async () => _modeInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel),
+            async () => _downsample = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(Vp9MotionSearchKernels.DownsampleKernel),
+            async () => _fullPel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+                ArrayView<int>, ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel),
+            async () => _predict = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, int>(Av1InterPred.InterPredKernel),
+            async () => _luma = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, int, int>(Av1InterEncodeKernels.LumaKernel),
+            async () => _pack = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.PackKernel),
+            async () => _residual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                ArrayView<byte>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
+                Av1ResidualArgs>(Av1InterEncodeKernels.ResidualKernel),
+            async () => _intra = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.IntraKernel),
+            async () => _refine = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
+                ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.RefineKernel),
+            async () => _mode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.ModeKernel),
+            async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel),
+            async () => _skip = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SkipKernel),
+            async () =>
+            {
+                _symbolize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeKernel);
+                a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeKernel, out var info);   // the same kernel again, from the accelerator's cache: for its group size
+                _symbolizeGroup = info?.MinGroupSize ?? 1;
+            },
+            async () => _fill = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Av1InterEncodeKernels.FillKernel),
+            async () =>
+            {
+                _rangeCode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int>(Av1FrameSequentialEncodeKernel.Av1RangeCodeTileKernel);
+                a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int>(Av1FrameSequentialEncodeKernel.Av1RangeCodeTileKernel, out var info);   // the same kernel again, from the accelerator's cache: for its group size
+                _rangeCodeGroup = info?.MinGroupSize ?? 1;
+            });
     }
 
     /// <summary>
@@ -186,6 +217,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         ReadOnlyMemory<byte> y, ReadOnlyMemory<byte> u, ReadOnlyMemory<byte> v, int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
         Prepare(width, height, baseQIndex, tiles);
+        await EnsureKernelsAsync();
         int yLen = width * height, uvLen = _p.ChromaWidth * _p.ChromaHeight;
         if (y.Length < yLen || u.Length < uvLen || v.Length < uvLen) throw new ArgumentException("A plane is too short.");
         DeviceTransfer.Upload(_source!.View.SubView(_p.YPlaneOff, yLen), y.Span.Slice(0, yLen));
@@ -206,6 +238,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int maxIntraPercent = 100)
     {
         Prepare(width, height, baseQIndex, tiles);
+        await EnsureKernelsAsync();
         int yLen = width * height, uvLen = _p.ChromaWidth * _p.ChromaHeight;
         if (y.Length < yLen || u.Length < uvLen || v.Length < uvLen) throw new ArgumentException("A plane is too short.");
         if (output.Length < Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
@@ -300,6 +333,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int frameRateNum = 30, int frameRateDen = 1)
     {
         Prepare(width, height, baseQIndex, tiles);
+        await EnsureKernelsAsync();
         int yLen = width * height, uvLen = _p.ChromaWidth * _p.ChromaHeight;
         if (y.Length < yLen || u.Length < uvLen || v.Length < uvLen) throw new ArgumentException("A plane is too short.");
         if (output.Length < Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
@@ -315,6 +349,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int frameRateNum = 30, int frameRateDen = 1)
     {
         Prepare(width, height, baseQIndex, tiles);
+        await EnsureKernelsAsync();
         int yLen = width * height, uvLen = _p.ChromaWidth * _p.ChromaHeight;
         if (y.Length < yLen || u.Length < uvLen || v.Length < uvLen) throw new ArgumentException("A plane is too short.");
         DeviceTransfer.Upload(_source!.View.SubView(_p.YPlaneOff, yLen), y.Span.Slice(0, yLen));
@@ -345,11 +380,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private async Task FilterAsync(bool keyFrame = false)
     {
         LastFilterLevels = LoopFilterLevel is int level ? (level, level)
-            : await _filter.PickAsync(_frame!.View, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame);
-        await _filter.ApplyAsync(_frame!.View, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels.Luma, LastFilterLevels.Chroma);
+            : await _filter!.PickAsync(_frame!.View, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame);
+        await _filter!.ApplyAsync(_frame!.View, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels.Luma, LastFilterLevels.Chroma);
         LastCdef = null;
         if (!Cdef) return;
-        _cdef ??= new Av1CdefGpu(_acc);
+        _cdef ??= await Av1CdefGpu.CreateAsync(_acc);
         _cdef.MarkUnits(_mi.View, _p, keyFrame: false);
         LastCdef = CdefStrengths ?? await _cdef.PickAsync(_frame.View, _source!.View, _mi.View, _meta.View, _p);
         await _cdef.ApplyAsync(_frame.View, _mi.View, _meta.View, _p, LastCdef.Value);
@@ -379,6 +414,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     public async Task<byte[]> ReadReconAsync()
     {
         if (!_hasReference) throw new InvalidOperationException("No frame has been encoded.");
+        await EnsureKernelsAsync();   // SetReference alone loads none
         int length = _p.Width * _p.Height + 2 * _p.ChromaWidth * _p.ChromaHeight;
         using var packed = _acc.Allocate1D<byte>(length);
         _pack(new Index1D(length), _reference!.View, packed.View, _p);
@@ -406,6 +442,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     public async Task<byte[]> EncodeRepeatFrameAsync(int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
         Prepare(width, height, baseQIndex, tiles);
+        await EnsureKernelsAsync();
         _mvs!.View.MemSetToZero();
         await DecideModesAsync();   // every block skipped
         LastFilterLevels = (0, 0);
@@ -552,6 +589,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _filter.Dispose(); _cdef?.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _tables.Dispose();
     }
 }

@@ -365,7 +365,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
         var tiles = GetTileLayout(width, height);
         await RunTilesAsync(yPlane, uPlane, vPlane, width, height, baseQIndex, tiles);
         (LastFilterLevels, LastCdef) = LoopFilter || Cdef
-            ? await (_filter ??= new Av1KeyFrameFilterGpu(_accelerator)).RunAsync(ReconView, _dSrc!.View, BuildParams(width, height, baseQIndex, tiles, out _),
+            ? await (_filter ??= await Av1KeyFrameFilterGpu.CreateAsync(_accelerator)).RunAsync(ReconView, _dSrc!.View, BuildParams(width, height, baseQIndex, tiles, out _),
                 LoopFilter, Cdef)
             : ((0, 0), null);
         Assemble(width, height, baseQIndex, tiles, _dTile!.View, _dTileLen!.View, _dTileOff!.View, output, _outLen.View, cap, LastFilterLevels, LastCdef);

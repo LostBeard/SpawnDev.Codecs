@@ -41,9 +41,9 @@ public sealed class Av1ObuAssembleKernel : IDisposable
     /// <summary>Elements of a frame's tile offsets scratch: one per tile, the tile group's length, and the chosen prefix's offset and length.</summary>
     public static int OffsetsLength(int tileCount) => tileCount + 3;
 
-    private readonly Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int, int> _offsets;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
-        int, int, int, int> _bytes;
+    private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int, int> _offsets = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+        int, int, int, int> _bytes = null!;
 
     /// <summary>Compile the kernels.</summary>
     public Av1ObuAssembleKernel(Accelerator accelerator)
@@ -54,6 +54,20 @@ public sealed class Av1ObuAssembleKernel : IDisposable
         _bytes = accelerator.LoadAutoGroupedStreamKernel<
             Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
             int, int, int, int>(Av1ObuAssembleByteKernel);
+    }
+
+    private Av1ObuAssembleKernel() { }
+
+    /// <summary>The same with awaited loads, started together: the browser builds the pipelines side by side.</summary>
+    internal static async Task<Av1ObuAssembleKernel> CreateAsync(Accelerator accelerator)
+    {
+        var obu = new Av1ObuAssembleKernel();
+        await KernelLoadBatch.TogetherAsync(accelerator,
+            async () => obu._offsets = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int, int>(Av1TileOffsetsKernel),
+            async () => obu._bytes = await accelerator.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+                int, int, int, int>(Av1ObuAssembleByteKernel));
+        return obu;
     }
 
     /// <summary>

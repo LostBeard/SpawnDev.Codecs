@@ -122,52 +122,52 @@ public readonly record struct Vp8QuantizerDeltas(int Y1Dc = 0, int Y2Dc = 0, int
 internal sealed class Vp8InterFrameEncoderGpu : IDisposable
 {
     private readonly Accelerator _acc;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<short>, int, int, int, int, int> _header;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int, int, int> _modes;
-    private readonly Action<Index1D, ArrayView<short>, ArrayView<int>> _countModes;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int> _modeProbs;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _firstPartition;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int> _frameHead;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int> _copyBytes;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int, int> _tokens;
-    private readonly Action<Index1D, ArrayView<long>> _allIntra;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int> _loopFilter;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int> _rowSse;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _pick;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<short>, int, int, int, int, int> _header = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int, int, int> _modes = null!;
+    private Action<Index1D, ArrayView<short>, ArrayView<int>> _countModes = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int> _modeProbs = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _firstPartition = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int> _frameHead = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int> _copyBytes = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int, int> _tokens = null!;
+    private Action<Index1D, ArrayView<long>> _allIntra = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int> _loopFilter = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int> _rowSse = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _pick = null!;
     /// <summary>The loop filter levels tried per frame (0: off).</summary>
     private static readonly int[] FilterLevels = { 0, 4, 8, 12, 16, 20, 28, 36, 48, 63 };
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>,
-        int, int, int> _residual;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-        ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int, int> _candidates;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-        int, int, int, int> _codeCandidates;
-    private readonly Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
-        int, int, int, int> _price;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-        int, int, int, int> _commit;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int> _splitSearch;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-        int, int, int, int, int> _intraBlocks;
-    private readonly Action<KernelConfig, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
-        ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _bPredSearch;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>,
+        int, int, int> _residual = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+        ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int, int> _candidates = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+        int, int, int, int> _codeCandidates = null!;
+    private Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+        int, int, int, int> _price = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+        int, int, int, int> _commit = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int> _splitSearch = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+        int, int, int, int, int> _intraBlocks = null!;
+    private Action<KernelConfig, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+        ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _bPredSearch = null!;
     private readonly int _bPredLanes;
-    private readonly Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
-        int, int, int, int> _intraPrice;
-    private readonly Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
-        int, int, int, int> _intraCommit;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int, int, int> _recon;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _zeroMv;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
-        int, int, int, int, int, int> _refine;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int> _predict;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int> _downsample;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _fullPel;
+    private Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+        int, int, int, int> _intraPrice = null!;
+    private Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+        int, int, int, int> _intraCommit = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int, int, int> _recon = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>> _zeroMv = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+        int, int, int, int, int, int> _refine = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int> _predict = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int> _downsample = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _fullPel = null!;
     private readonly PlanePadKernel _pad;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _tables;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _itab, _outLen, _levels, _cost, _counts;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int> _countTokens;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int> _chooseProbs;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int> _countTokens = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int> _chooseProbs = null!;
     private readonly Action<Index1D, ArrayView<byte>> _resetProbsKernel;
     // the next frame's coefficient probabilities start from the defaults (after SetReference: the key frame reset the decoder's)
     private bool _resetProbs = true;
@@ -237,10 +237,10 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private bool _segmentRestart = true;   // the next frame sends the segments' data and map: the decoder does not hold them
     private MemoryBuffer1D<byte, Stride1D.Dense>? _segmentMap;
     private MemoryBuffer1D<int, Stride1D.Dense>? _activity;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, int> _segment;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, int> _activityKernel;
-    private readonly Action<Index1D, ArrayView<int>, int> _meanActivity;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, int> _activityMap;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int> _segment = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, int> _activityKernel = null!;
+    private Action<Index1D, ArrayView<int>, int> _meanActivity = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<byte>, int> _activityMap = null!;
 
     /// <summary>The loop filter's settings (null, the default: the normal filter, sharpness 0, no deltas); a new object applies from the next frame on.</summary>
     internal Vp8FilterOptions? Filter
@@ -330,69 +330,16 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// <summary>The loop filter level the last inter frame chose (0: none).</summary>
     public int LastFilterLevel { get; private set; }
 
-    /// <summary>An encoder on <paramref name="accelerator"/>.</summary>
+    /// <summary>An encoder on <paramref name="accelerator"/>. Its kernels load with the first frame, or in <see cref="WarmUpAsync"/>.</summary>
     public Vp8InterFrameEncoderGpu(Accelerator accelerator)
     {
         _acc = accelerator;
         using var kernelLoads = KernelLoadBatch.Scope(accelerator);
-        _header = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<short>, int, int, int, int, int>(
-            Vp8InterEncodeKernels.HeaderKernel);
-        _modes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
-            int, int, int>(Vp8InterEncodeKernels.ModesKernel);
-        _countModes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<int>>(Vp8InterEncodeKernels.CountModesKernel);
-        _modeProbs = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int>(Vp8InterEncodeKernels.ModeProbsKernel);
-        _firstPartition = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(
-            Vp8InterEncodeKernels.FirstPartitionKernel);
-        _frameHead = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(Vp8InterEncodeKernels.FrameHeadKernel);
-        _copyBytes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>(Vp8InterEncodeKernels.CopyBytesKernel);
-        _tokens = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
-            int, int, int, int, int, int, int, int>(Vp8InterEncodeKernels.TokenKernel);
-        _allIntra = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>>(Vp8InterEncodeKernels.AllIntraKernel);
-        _loopFilter = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<int>, int, int>(Vp8FullLoopFilterKernel.LoopFilterKernel);
-        _rowSse = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int>(
-            Vp8InterEncodeKernels.RowSseKernel);
-        _pick = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8InterEncodeKernels.PickLevelKernel);
         _levels = accelerator.Allocate1D(FilterLevels);
-        _segment = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, int>(Vp8InterEncodeKernels.SegmentKernel);
-        _activityKernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, int>(Vp8InterEncodeKernels.ActivityKernel);
-        _meanActivity = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8InterEncodeKernels.MeanActivityKernel);
-        _activityMap = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, int>(Vp8InterEncodeKernels.ActivityMapKernel);
-        _residual = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>,
-            ArrayView<long>, ArrayView<int>, int, int, int>(Vp8InterEncodeKernels.ResidualKernel);
-        _splitSearch = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int>(
-            Vp8InterEncodeKernels.SplitSearchKernel);
-        _candidates = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CandidateKernel);
-        _codeCandidates = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CodeCandidateKernel);
-        _price = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
-            ArrayView<byte>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.PriceKernel);
-        _commit = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CommitKernel);
-        _intraBlocks = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
-            ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.IntraBlockKernel);
-        _bPredSearch = accelerator.LoadStreamKernel<ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
-            ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.BPredKernel);
         // a power of two that holds a step's tries, side by side on a GPU. The CPU backends run whole groups on their threads: there one lane does
         // every try without waiting for others (Wasm with 32 lanes: 1.2 to 1.5 times the encoder's time before the split)
         _bPredLanes = accelerator.AcceleratorType is AcceleratorType.Wasm or AcceleratorType.CPU or AcceleratorType.Velocity ? 1 : 32;
         while (_bPredLanes > accelerator.MaxNumThreadsPerGroup) _bPredLanes >>= 1;
-        _intraPrice = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
-            ArrayView<byte>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.IntraPriceKernel);
-        _intraCommit = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>,
-            ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.IntraCommitKernel);
-        _recon = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>,
-            ArrayView<int>, int, int, int>(Vp8FullReconKernel.ReconKernel);
-        _zeroMv = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8InterEncodeKernels.ZeroMvKernel);
-        _refine = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<int>, int, int, int, int, int, int>(Vp8InterEncodeKernels.RefineKernel);
-        _predict = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            int, int, int, int>(Vp8FullInterKernel.InterPredictKernel);
-        _downsample = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(
-            Vp9MotionSearchKernels.DownsampleKernel);
-        _fullPel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<int>, ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel);
         _pad = new PlanePadKernel(accelerator);
         // the decoder's tables, the block coder's constants, the frame's coefficient probabilities (the defaults to start) and their
         // update flags (Vp8InterEncodeKernels.ProbsAt / FlagsAt): one buffer, the kernels' binding counts stay
@@ -409,13 +356,80 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         for (int p = 1; p < 256; p++) cost[p] = (int)Math.Round(-Math.Log2(p / 256.0) * 256);
         _cost = accelerator.Allocate1D(cost);
         _counts = accelerator.Allocate1D<int>(Vp8InterEncodeKernels.CountsTotal);
-        _countTokens = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int>(
-            Vp8InterEncodeKernels.CountTokensKernel);
-        _chooseProbs = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(
-            Vp8InterEncodeKernels.ChooseProbsKernel);
         _resetProbsKernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>>(Vp8InterEncodeKernels.ResetProbsKernel);
         _itab = accelerator.Allocate1D(Vp8FullIntTables.Build());
         _outLen = accelerator.Allocate1D<int>(Vp8InterEncodeKernels.OutLenInts);
+    }
+
+    private Task? _kernelsLoad;
+
+    /// <summary>Loads the kernels ahead of the first frame (nothing to do once they are loaded).</summary>
+    public Task WarmUpAsync() => EnsureKernelsAsync();
+
+    /// <summary>
+    /// Loads the kernels once, started together: the browser builds their pipelines side by side. (Not here: what
+    /// <see cref="SetReference"/> launches, loaded by the constructor.)
+    /// </summary>
+    private Task EnsureKernelsAsync()
+    {
+        if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = LoadKernelsAsync();
+        return _kernelsLoad;
+    }
+
+    private Task LoadKernelsAsync()
+    {
+        var a = _acc;
+        return KernelLoadBatch.TogetherAsync(a,
+            async () => _header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<short>, int, int, int, int, int>(Vp8InterEncodeKernels.HeaderKernel),
+            async () => _modes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
+                int, int, int>(Vp8InterEncodeKernels.ModesKernel),
+            async () => _countModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>>(Vp8InterEncodeKernels.CountModesKernel),
+            async () => _modeProbs = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int>(Vp8InterEncodeKernels.ModeProbsKernel),
+            async () => _firstPartition = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.FirstPartitionKernel),
+            async () => _frameHead = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(Vp8InterEncodeKernels.FrameHeadKernel),
+            async () => _copyBytes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>(Vp8InterEncodeKernels.CopyBytesKernel),
+            async () => _tokens = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
+                int, int, int, int, int, int, int, int>(Vp8InterEncodeKernels.TokenKernel),
+            async () => _allIntra = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>>(Vp8InterEncodeKernels.AllIntraKernel),
+            async () => _loopFilter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+                ArrayView<int>, int, int>(Vp8FullLoopFilterKernel.LoopFilterKernel),
+            async () => _rowSse = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int>(Vp8InterEncodeKernels.RowSseKernel),
+            async () => _pick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8InterEncodeKernels.PickLevelKernel),
+            async () => _segment = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int>(Vp8InterEncodeKernels.SegmentKernel),
+            async () => _activityKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int>(Vp8InterEncodeKernels.ActivityKernel),
+            async () => _meanActivity = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Vp8InterEncodeKernels.MeanActivityKernel),
+            async () => _activityMap = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, int>(Vp8InterEncodeKernels.ActivityMapKernel),
+            async () => _residual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>,
+                ArrayView<long>, ArrayView<int>, int, int, int>(Vp8InterEncodeKernels.ResidualKernel),
+            async () => _splitSearch = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int>(Vp8InterEncodeKernels.SplitSearchKernel),
+            async () => _candidates = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CandidateKernel),
+            async () => _codeCandidates = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CodeCandidateKernel),
+            async () => _price = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+                ArrayView<byte>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.PriceKernel),
+            async () => _commit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>,
+                ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CommitKernel),
+            async () => _intraBlocks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
+                ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.IntraBlockKernel),
+            async () => _bPredSearch = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+                ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.BPredKernel),
+            async () => _intraPrice = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+                ArrayView<byte>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.IntraPriceKernel),
+            async () => _intraCommit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>,
+                ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.IntraCommitKernel),
+            async () => _recon = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>,
+                ArrayView<int>, int, int, int>(Vp8FullReconKernel.ReconKernel),
+            async () => _zeroMv = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8InterEncodeKernels.ZeroMvKernel),
+            async () => _refine = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>,
+                ArrayView<int>, int, int, int, int, int, int>(Vp8InterEncodeKernels.RefineKernel),
+            async () => _predict = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                int, int, int, int>(Vp8FullInterKernel.InterPredictKernel),
+            async () => _downsample = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(Vp9MotionSearchKernels.DownsampleKernel),
+            async () => _fullPel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+                ArrayView<int>, ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel),
+            async () => _countTokens = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int>(Vp8InterEncodeKernels.CountTokensKernel),
+            async () => _chooseProbs = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(Vp8InterEncodeKernels.ChooseProbsKernel));
     }
 
     /// <summary>
@@ -545,6 +559,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     {
         if (qIndex < 0 || qIndex > 127) throw new ArgumentOutOfRangeException(nameof(qIndex), "VP8 quantizer indices are 0 .. 127.");
         Prepare(width, height);
+        await EnsureKernelsAsync();
         _zeroMv(new Index1D(_mbCols * _mbRows), _recs!.View, _mvs!.View);
         SetGoldenRefresh(false);
         // no segments either: the next frame that has them sends them again
@@ -564,6 +579,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     public async Task<byte[]> EncodeFrameAsync(ReadOnlyMemory<byte> y, ReadOnlyMemory<byte> u, ReadOnlyMemory<byte> v, int width, int height, int qIndex)
     {
         CheckFrame(width, height, qIndex, inter: true);
+        await EnsureKernelsAsync();
         int length = await EncodeInterAsync(UploadSource(y, u, v, width, height), qIndex, _out!.View);
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
@@ -578,6 +594,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     {
         CheckFrame(width, height, qIndex, inter: true);
         if (output.Length < GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        await EnsureKernelsAsync();
         return await EncodeInterAsync(PadSource(y, u, v, width, height), qIndex, output);
     }
 
@@ -707,6 +724,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     public async Task<byte[]> EncodeKeyFrameAsync(ReadOnlyMemory<byte> y, ReadOnlyMemory<byte> u, ReadOnlyMemory<byte> v, int width, int height, int qIndex)
     {
         CheckFrame(width, height, qIndex, inter: false);
+        await EnsureKernelsAsync();
         int length = await EncodeKeyAsync(UploadSource(y, u, v, width, height), qIndex, _out!.View);
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
@@ -720,6 +738,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     {
         CheckFrame(width, height, qIndex, inter: false);
         if (output.Length < GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        await EnsureKernelsAsync();
         return await EncodeKeyAsync(PadSource(y, u, v, width, height), qIndex, output);
     }
 

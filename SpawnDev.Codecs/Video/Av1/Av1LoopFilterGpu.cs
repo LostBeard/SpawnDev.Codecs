@@ -17,24 +17,35 @@ internal sealed class Av1LoopFilterGpu : IDisposable
 {
     private const int Candidates = 5;
     private readonly Accelerator _acc;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _deblock;
-    private readonly Action<Index1D, ArrayView<int>, int, int> _filterLevels;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _deblock = null!;
+    private Action<Index1D, ArrayView<int>, int, int> _filterLevels = null!;
     private readonly LaunchPacer _pacer;   // every candidate is seven launches over the whole picture
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum;
+    private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum = null!;
     private readonly MemoryBuffer1D<long, Stride1D.Dense> _errors;   // per candidate the luma and the chroma error
     private MemoryBuffer1D<int, Stride1D.Dense>? _trial, _rowErrors;
 
-    public Av1LoopFilterGpu(Accelerator accelerator)
+    private Av1LoopFilterGpu(Accelerator accelerator)
     {
-        using var kernelLoads = KernelLoadBatch.Scope(accelerator);
         _acc = accelerator;
         _pacer = new LaunchPacer(accelerator);
-        _deblock = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Av1Deblock.DeblockKernel);
-        _filterLevels = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Av1InterEncodeKernels.FilterLevelsKernel);
-        _rowError = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel);
-        _errorSum = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel);
         _errors = accelerator.Allocate1D<long>(Candidates * 2);
+    }
+
+    /// <summary>One with its kernels loaded (started together: the browser builds their pipelines side by side).</summary>
+    public static async Task<Av1LoopFilterGpu> CreateAsync(Accelerator accelerator)
+    {
+        var filter = new Av1LoopFilterGpu(accelerator);
+        try
+        {
+            await KernelLoadBatch.TogetherAsync(accelerator,
+                async () => filter._deblock = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Av1Deblock.DeblockKernel),
+                async () => filter._filterLevels = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Av1InterEncodeKernels.FilterLevelsKernel),
+                async () => filter._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel),
+                async () => filter._errorSum = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel));
+            return filter;
+        }
+        catch { filter.Dispose(); throw; }
     }
 
     /// <summary>
@@ -123,26 +134,37 @@ internal sealed class Av1CdefGpu : IDisposable
     private static readonly int[] Primaries = { 0, 1, 2, 3, 5, 7, 10, 15 };
     private static readonly int[] Secondaries = { 1, 2, 4 };
     private readonly Accelerator _acc;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _cdef;
-    private readonly Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int> _units;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _cdef = null!;
+    private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int> _units = null!;
     private readonly LaunchPacer _pacer;   // every candidate is a few launches over the whole picture
-    private readonly Action<Index1D, ArrayView<int>, int, int, int, int, int> _strengths;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum;
+    private Action<Index1D, ArrayView<int>, int, int, int, int, int> _strengths = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum = null!;
     private readonly MemoryBuffer1D<long, Stride1D.Dense> _errors;   // per candidate the luma and the chroma error
     private MemoryBuffer1D<int, Stride1D.Dense>? _trial, _src, _scratch, _rowErrors;
 
-    public Av1CdefGpu(Accelerator accelerator)
+    private Av1CdefGpu(Accelerator accelerator)
     {
-        using var kernelLoads = KernelLoadBatch.Scope(accelerator);
         _acc = accelerator;
         _pacer = new LaunchPacer(accelerator);
-        _cdef = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Av1Cdef.CdefKernel);
-        _units = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.CdefUnitsKernel);
-        _strengths = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int, int, int, int>(Av1InterEncodeKernels.CdefStrengthsKernel);
-        _rowError = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel);
-        _errorSum = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel);
         _errors = accelerator.Allocate1D<long>(Primaries.Length * 2);
+    }
+
+    /// <summary>One with its kernels loaded (started together: the browser builds their pipelines side by side).</summary>
+    public static async Task<Av1CdefGpu> CreateAsync(Accelerator accelerator)
+    {
+        var cdef = new Av1CdefGpu(accelerator);
+        try
+        {
+            await KernelLoadBatch.TogetherAsync(accelerator,
+                async () => cdef._cdef = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Av1Cdef.CdefKernel),
+                async () => cdef._units = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.CdefUnitsKernel),
+                async () => cdef._strengths = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, int, int>(Av1InterEncodeKernels.CdefStrengthsKernel),
+                async () => cdef._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel),
+                async () => cdef._errorSum = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel));
+            return cdef;
+        }
+        catch { cdef.Dispose(); throw; }
     }
 
     private static int Blocks(Av1FrameSeqEncodeParams p) => ((p.FrameMiCols + 1) >> 1) * ((p.FrameMiRows + 1) >> 1);
@@ -239,24 +261,35 @@ internal sealed class Av1CdefGpu : IDisposable
 internal sealed class Av1KeyFrameFilterGpu : IDisposable
 {
     private readonly Accelerator _acc;
-    private readonly Av1LoopFilterGpu _filter;
+    private Av1LoopFilterGpu _filter = null!;
     private Av1CdefGpu? _cdef;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _toSamples;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>> _toBytes;
-    private readonly Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>> _toSamples = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<byte>> _toBytes = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo = null!;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;
     private (int, int) _size;
     private MemoryBuffer1D<int, Stride1D.Dense>? _frame, _mi, _meta;
 
-    public Av1KeyFrameFilterGpu(Accelerator accelerator)
+    private Av1KeyFrameFilterGpu(Accelerator accelerator)
     {
-        using var kernelLoads = KernelLoadBatch.Scope(accelerator);
         _acc = accelerator;
-        _filter = new Av1LoopFilterGpu(accelerator);
-        _toSamples = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Av1InterEncodeKernels.ToSamplesKernel);
-        _toBytes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>>(Av1InterEncodeKernels.ToBytesKernel);
-        _modeInfo = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
+    }
+
+    /// <summary>One with its kernels loaded (started together: the browser builds their pipelines side by side).</summary>
+    public static async Task<Av1KeyFrameFilterGpu> CreateAsync(Accelerator accelerator)
+    {
+        var filter = new Av1KeyFrameFilterGpu(accelerator);
+        try
+        {
+            await KernelLoadBatch.TogetherAsync(accelerator,
+                async () => filter._filter = await Av1LoopFilterGpu.CreateAsync(accelerator),
+                async () => filter._toSamples = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(Av1InterEncodeKernels.ToSamplesKernel),
+                async () => filter._toBytes = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>>(Av1InterEncodeKernels.ToBytesKernel),
+                async () => filter._modeInfo = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel));
+            return filter;
+        }
+        catch { filter.Dispose(); throw; }
     }
 
     /// <summary>
@@ -285,7 +318,7 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
         Av1CdefChoice? strengths = null;
         if (cdef)
         {
-            _cdef ??= new Av1CdefGpu(_acc);
+            _cdef ??= await Av1CdefGpu.CreateAsync(_acc);
             _cdef.MarkUnits(_mi.View, p, keyFrame: true);
             strengths = await _cdef.PickAsync(_frame.View, source, _mi.View, _meta.View, p);
             await _cdef.ApplyAsync(_frame.View, _mi.View, _meta.View, p, strengths.Value);
@@ -305,6 +338,6 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
     public void Dispose()
     {
         DisposeFrameBuffers();
-        _filter.Dispose(); _cdef?.Dispose(); _tables.Dispose();
+        _filter?.Dispose(); _cdef?.Dispose(); _tables.Dispose();
     }
 }
