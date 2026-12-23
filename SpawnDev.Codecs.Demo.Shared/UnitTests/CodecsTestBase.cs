@@ -119,6 +119,7 @@ public abstract partial class CodecsTestBase : IDisposable
     /// </remarks>
     protected async ValueTask<(Context, Accelerator)> AcquireAcceleratorOrSkipAsync()
     {
+        if (LaunchSurveyMs > 0) LaunchPacer.LaunchTimes = new();
         if (_sharedAccelerator != null)
         {
             try
@@ -147,9 +148,23 @@ public abstract partial class CodecsTestBase : IDisposable
     private Context? _sharedContext;
     private Accelerator? _sharedAccelerator;
 
+    /// <summary>
+    /// CODECS_LAUNCH_SURVEY=100 (desktop): waits after every launch a <see cref="LaunchPacer"/> sees and prints a "[slow launch]" line for each
+    /// launch loop with a launch of 100 ms or more, or 400 ms in a row. Windows resets a GPU after ~2 s in one submission, so on a slow card this
+    /// names the loops whose launches are too long.
+    /// </summary>
+    private static readonly double LaunchSurveyMs = !OperatingSystem.IsBrowser()
+        && double.TryParse(Environment.GetEnvironmentVariable("CODECS_LAUNCH_SURVEY"), System.Globalization.CultureInfo.InvariantCulture, out double ms) ? ms : 0;
+
     /// <summary>End of a test's use of the shared accelerator: it stays alive for the next test (see <see cref="AcquireAcceleratorOrSkipAsync"/>).</summary>
     protected void ReleaseAccelerator(Context ctx, Accelerator acc)
     {
+        if (LaunchSurveyMs > 0 && LaunchPacer.LaunchTimes is { } times)
+        {
+            LaunchPacer.LaunchTimes = null;
+            foreach (var o in LaunchPacer.Summarize(times).Where(o => o.Longest >= LaunchSurveyMs || o.LongestBatch >= 4 * LaunchSurveyMs))
+                Console.WriteLine($"[report] [slow launch] {acc.AcceleratorType}: {o.Owner}: longest {o.Longest:F0} ms, longest {LaunchPacer.FlushEvery} in a row {o.LongestBatch:F0} ms, {o.Launches} launches");
+        }
         if (!ReferenceEquals(acc, _sharedAccelerator))
         {
             acc.Dispose();

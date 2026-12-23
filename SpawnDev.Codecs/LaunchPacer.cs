@@ -27,6 +27,12 @@ public sealed class LaunchPacer
     /// <summary>Tests only (measurements): launches reported to every pacer since the last reset.</summary>
     internal static long TotalLaunches;
 
+    /// <summary>
+    /// Tests only (measurements): while set, every pacer waits after each launch and adds the method that launched it and the milliseconds the
+    /// GPU still needed for it, so a launch that a slow GPU cannot finish within the OS watchdog's limit shows by itself.
+    /// </summary>
+    internal static List<(string Owner, double Ms)>? LaunchTimes;
+
     private readonly Accelerator _accelerator;
     private readonly int _flushEvery, _waitEvery;
     private int _count;
@@ -53,8 +59,37 @@ public sealed class LaunchPacer
     {
         _count++;
         Interlocked.Increment(ref TotalLaunches);
+        if (LaunchTimes is { } times) return TimedAsync(times);
         if (_count % (WaitEveryOverride ?? _waitEvery) == 0) return new ValueTask(_accelerator.SynchronizeAsync());
         if (_count % (FlushEveryOverride ?? _flushEvery) == 0) _accelerator.Flush();
         return default;
     }
+
+    private async ValueTask TimedAsync(List<(string Owner, double Ms)> times)
+    {
+        // the first frame outside this class; an async method's frame is its state machine's MoveNext: Type+<Method>d__n
+        var caller = new System.Diagnostics.StackTrace().GetFrames().Select(f => f.GetMethod())
+            .FirstOrDefault(m => m?.DeclaringType is { } t && t != typeof(LaunchPacer) && t.DeclaringType != typeof(LaunchPacer) && t.Namespace?.StartsWith("SpawnDev.Codecs") == true);
+        string owner = caller == null ? "?" : $"{caller.DeclaringType!.FullName!["SpawnDev.Codecs.".Length..]}.{caller.Name}".Replace(".MoveNext", "");
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        await _accelerator.SynchronizeAsync();
+        times.Add((owner, clock.Elapsed.TotalMilliseconds));
+    }
+
+    /// <summary>
+    /// The launches of <paramref name="times"/> by their owner: how many, the longest, and the longest <see cref="FlushEvery"/> in a row
+    /// (what one submission can hold).
+    /// </summary>
+    internal static IEnumerable<(string Owner, int Launches, double Longest, double LongestBatch)> Summarize(List<(string Owner, double Ms)> times)
+        => times.GroupBy(t => t.Owner).Select(g =>
+        {
+            var ms = g.Select(t => t.Ms).ToArray();
+            double sum = 0, batch = 0;
+            for (int i = 0; i < ms.Length; i++)
+            {
+                sum += ms[i] - (i >= FlushEvery ? ms[i - FlushEvery] : 0);
+                batch = Math.Max(batch, sum);
+            }
+            return (g.Key, ms.Length, ms.Max(), batch);
+        });
 }
