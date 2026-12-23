@@ -822,7 +822,7 @@ internal static class Av1InterEncodeKernels
                         typePrice = Av1SymbolPrice.Of(tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength), Av1SymbolStreamGpu.NamedEntry(symbol,
                             Av1ContextLayout.IntraExtTxCdf + ((2 * 4 + txSizeIdx) * 13 + (fi >= 0 ? tab[Av1Tables.FimodeToIntradir + fi] : m)) * 17, 5));
                     }
-                    long j = RdCost(ints, n, qDc, qAc, lambda, deadZone, typePrice);
+                    long j = RdCost(ints, n, qDc, qAc, lambda, deadZone, priced, typePrice);
                     if (cfl)
                     {
                         // an alpha's index: 1 to 9 bits, about one more for each step (default_cfl_alpha_cdf)
@@ -933,12 +933,15 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// The rate-distortion cost of a candidate's forward transform (<paramref name="c"/>[0 .. <paramref name="n"/>), the transform's
     /// units: 8x orthonormal at every square size): D + <paramref name="lambda"/> R with D the quantizer's squared error (with
-    /// its dead zone) and R about 4 + 2 log2 |level| bits per non-zero level, and <paramref name="once"/> (512 a bit) if there is one.
+    /// its dead zone) and R about 4 + 2 log2 |level| bits per non-zero level. <paramref name="priced"/>: R instead by the block's size, from how many levels it
+    /// has, their log2 and the diagonal of the last, fitted to what the default probabilities make of square luma blocks (three pictures, q 50 to 225, 2026-12-23:
+    /// the choice between one block and four then loses 0.5 to 0.7 % of D + lambda R against exact prices, instead of 3), and
+    /// <paramref name="once"/> (512 a bit) if there is a level.
     /// </summary>
-    internal static long RdCost(ArrayView<int> c, int n, int qDc, int qAc, long lambda, int deadZone, int once = 0)
+    internal static long RdCost(ArrayView<int> c, int n, int qDc, int qAc, long lambda, int deadZone, bool priced = false, int once = 0)
     {
         long d = 0;
-        int r = 0;
+        int levels = 0, logs = 0, diagonals = 0, log2 = n == 16 ? 2 : n == 64 ? 3 : 4, mask = (1 << log2) - 1;
         for (int i = 0; i < n; i++)
         {
             int q = i == 0 ? qDc : qAc, v = c[i] < 0 ? -c[i] : c[i];
@@ -947,11 +950,20 @@ internal static class Av1InterEncodeKernels
             d += e * e;
             if (level != 0)
             {
-                r += 4;
-                for (int t = level; t > 1; t >>= 1) r += 2;
+                levels++;
+                for (int t = level; t > 1; t >>= 1) logs++;
+                int diagonal = (i >> log2) + (i & mask) + 1;
+                if (diagonal > diagonals) diagonals = diagonal;
             }
         }
-        return d + lambda * r + (r > 0 ? lambda * once >> 9 : 0);
+        if (!priced) return d + lambda * (4 * levels + 2 * logs);
+        // 512 a bit: 4x4, 8x8, 16x16
+        int price;
+        if (levels == 0) price = log2 == 2 ? 1311 : log2 == 3 ? 2685 : 3578;
+        else if (log2 == 2) price = once - 7 + 937 * levels + 823 * logs + 1300 * diagonals;
+        else if (log2 == 3) price = once - 631 + 1378 * levels + 751 * logs + 1170 * diagonals;
+        else price = once - 1212 + 1766 * levels + 499 * logs + 1012 * diagonals;
+        return d + (lambda * price >> 9);
     }
 
     /// <summary>

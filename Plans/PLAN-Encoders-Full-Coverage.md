@@ -158,7 +158,10 @@ reference_select = 0, every global motion type IDENTITY.
         rectangular and larger blocks; copying from the same frame (intrabc), the other screen content tool.
   - [ ] Real prices for the intra modes (`IntraPrices`), written 2026-12-23, not built: every mode but DC counted as 2 bits, an angle as 1. By the default
         probabilities a key frame's mode costs 0.7 to 8.9 bits (its neighbours decide), an angle 1.1 to 4.5, chroma's vertical mode after luma's 1.1. Off until measured.
-        Open: coefficients are still 4 + 2 log2 bits a level, without zeros; the split into 8x8 blocks a flat 12 bits; the lambda was fitted to the old counts.
+        Coefficients too: 4 + 2 log2 bits a level is off by 36 bits a block (standard deviation) against the default probabilities; five numbers a block size
+        (empty block, base, level, log2, last diagonal) by 10. Offline on three pictures (open loop, luma), the choice of 16x16 or four 8x8 loses 0.7 % of
+        D + lambda R instead of 2.8 %, 8x8 or four 4x4 0.5 % instead of 3.4 %; modes alone gain only 0.1 to 0.4 %. The lambda that fits real bits is q^2 / 11, not / 32.
+        Open: chroma has luma's numbers; adapted probabilities; the split is a flat 12 bits (3 to 12 made no difference offline).
   - [ ] M7f tiles cost bytes: files have tiles of one superblock (30 at 352x288), for the symbol coder's speed. Each has a size field and probabilities of its
         own that start over. Since 2026-12-23 (right on Velocity: 2 B less a tile, a repeated 352x288 frame 197 -> 88 B) the field has the bytes the largest tile needs instead of 4 (Av1ObuAssembleKernel), and the
         frame keeps the largest tile's probabilities instead of the first's (context_update_tile_id, as libaom). A repeated 352x288 frame takes

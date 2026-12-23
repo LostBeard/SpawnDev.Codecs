@@ -216,7 +216,7 @@ internal static class Av1PaletteKernels
                     for (int k = 0; k < pixels; k++)
                         residual[k] = (short)(Source(src, p, plane + sub, x + k % size, y + k / size) - io[CentersAt + sub * 8 + io[PixelsAt + k]]);
                     Av1ForwardTypedGpu.Forward2d(residual, io, 0, pixels, 2 * pixels, size, false, false);
-                    cost += Av1InterEncodeKernels.RdCost(io, pixels, args.QDc, args.QAc, args.Lambda, args.DeadZone);
+                    cost += Av1InterEncodeKernels.RdCost(io, pixels, args.QDc, args.QAc, args.Lambda, args.DeadZone, true);
                 }
                 if (cost < best)
                 {

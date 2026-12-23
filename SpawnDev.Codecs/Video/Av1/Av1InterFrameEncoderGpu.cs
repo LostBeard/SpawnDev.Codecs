@@ -113,11 +113,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// Measured on key frames against the DC-only Av1KeyframeEncoderGpu (Diag_Av1InterFrameEncoder_KeyFrameAblation, AV1_KF_LAMBDAS,
     /// 2026-12-20, CUDA, filters on): 32 is fewer bytes AND less error than DC on both pictures (352x288 q100 smooth 13132 B / MAE
     /// 1.060 vs 15279 / 1.070; q60 striped 19498 / 0.797 vs 23003 / 0.805); 16 had 2 % fewer bytes but more error than DC.
+    /// That fits the flat bits of a level; by real prices (<see cref="IntraPrices"/>) the slope of the error over the bits is about qAc^2 / 11 (three pictures,
+    /// single blocks, 2026-12-23). 0: the one that fits.
     /// </summary>
-    internal int IntraLambdaDivisor = DefaultIntraLambdaDivisor;
-    internal const int DefaultIntraLambdaDivisor = 32;
+    internal int IntraLambdaDivisor;
+    internal const int DefaultIntraLambdaDivisor = 32, PricedIntraLambdaDivisor = 11;
 
-    private int IntraLambda(int qAc) => (int)Math.Min(int.MaxValue, (long)qAc * qAc / IntraLambdaDivisor);
+    private int IntraLambda(int qAc) => (int)Math.Min(int.MaxValue, (long)qAc * qAc
+        / (IntraLambdaDivisor > 0 ? IntraLambdaDivisor : PricesIntra ? PricedIntraLambdaDivisor : DefaultIntraLambdaDivisor));
+
+    private bool PricesIntra => IntraPrices | (Palette & IntraModes);
 
     /// <summary>Tests only: the loop filter level of luma and chroma of every frame; null: the encoder picks them (0: no filter).</summary>
     internal int? LoopFilterLevel;
@@ -151,7 +156,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// The intra modes, their angles, filters and transform types at their real prices, from the probabilities the frame starts with, instead of about 2 bits for
-    /// every mode but DC. Palettes always have it. Off until its gain is measured.
+    /// every mode but DC, and coefficients by the block's size and its last one (<see cref="Av1InterEncodeKernels.RdCost"/>). Palettes always have it. Off until its
+    /// gain is measured.
     /// </summary>
     internal bool IntraPrices { get; init; }
 
@@ -551,7 +557,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private async Task ReconstructIntraAsync(LaunchPacer pacer, int qDc, int qAc, bool keyFrame = false)
     {
         int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = checked((int)_mvs!.Length) / cols16;
-        bool palettes = Palette & IntraModes, prices = IntraPrices | palettes;
+        bool palettes = Palette & IntraModes, prices = PricesIntra;
         if (prices) _intraTables.View.SubView(Av1TableData.Data.Length, _prices!.Length).CopyFrom(_prices.View);
         if (palettes)
         {
@@ -623,7 +629,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _fill(new Index1D(checked((int)_mvs!.Length)), _mvs.View, Av1InterEncodeKernels.IntraBlock);
         LastIntraPositions = checked((int)_mvs.Length);
         PlaceBlocks();   // every block intra (DC so far) and skipped so far
-        if (Palette | IntraPrices) StartPrices(keyFrame: true);
+        if (PricesIntra) StartPrices(keyFrame: true);
         var pacer = new LaunchPacer(_acc);
         await ReconstructIntraAsync(pacer, Av1DequantTables.DcLookup8[_p.BaseQIndex], Av1DequantTables.AcLookup8[_p.BaseQIndex], keyFrame: true);
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _coefs!.View, _p, _coefStride);
