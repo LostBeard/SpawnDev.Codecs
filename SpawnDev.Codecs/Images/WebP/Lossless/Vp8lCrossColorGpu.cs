@@ -21,10 +21,11 @@ internal static class Vp8lCrossColorGpu
     public const int StateInts = 8 + 3 * 256 + 4 * MaxGroup + 8;
     private const int STile = 0, SPrevX = 1, SRed = 8, SBlue = 8 + 256, SHisto = 8 + 512;
 
-    /// <summary>The group kernel's largest group: its per-thread partials (retval lo / hi, sum_x, sum_xy: a MaxGroup slice
-    /// each) and broadcasts.</summary>
+    /// <summary>The group kernel's largest group. Its threads add up a candidate's sums in the five ints from SPart on (the logs' sum in three parts, sum_x,
+    /// sum_xy); thread 0's broadcasts are from SCast on.</summary>
     public const int MaxGroup = 256;
     private const int SPart = 8 + 3 * 256, SCast = SPart + 4 * MaxGroup;
+    private const int PartBits = 22, PartMask = (1 << PartBits) - 1;   // MaxGroup parts of 22 bits fit an int
     private const int CGx = 0, CRb = 1, CBlue = 2, CDone = 3, CG2r = 4, CG2b = 5, CR2b = 6;
 
     private static int S8(int v) => ((v & 0xff) ^ 0x80) - 0x80;
@@ -159,6 +160,7 @@ internal static class Vp8lCrossColorGpu
                     st[SCast + CBlue] = blueState ? 1 : 0;
                 }
                 for (int i = t; i < 256; i += g) st[SHisto + i] = 0;
+                for (int i = t; i < 5; i += g) st[SPart + i] = 0;
                 Group.Barrier();
                 int cgx = st[SCast + CGx], crb = st[SCast + CRb];
                 bool blue = st[SCast + CBlue] != 0;
@@ -201,22 +203,19 @@ internal static class Vp8lCrossColorGpu
                         }
                         if (use) retval += Vp8lEntropyGpu.FastSLog2(tables, v);
                     }
-                    st[SPart + t] = (int)(uint)retval;
-                    st[SPart + MaxGroup + t] = (int)(uint)(retval >> 32);
-                    st[SPart + 2 * MaxGroup + t] = (int)sumX;
-                    st[SPart + 3 * MaxGroup + t] = (int)sumXY;
+                    // integer sums, so the order does not matter: added in place, not by one thread from everybody's (the others waited for its
+                    // 1024 reads, most of a candidate's time on a GPU)
+                    Atomic.Add(ref st[SPart], (int)(uint)(retval & PartMask));
+                    Atomic.Add(ref st[SPart + 1], (int)(uint)((retval >> PartBits) & PartMask));
+                    Atomic.Add(ref st[SPart + 2], (int)(uint)(retval >> (2 * PartBits)));
+                    Atomic.Add(ref st[SPart + 3], (int)sumX);
+                    Atomic.Add(ref st[SPart + 4], (int)sumXY);
                 }
                 Group.Barrier();
                 if (t == 0)
                 {
-                    ulong retval = 0;
-                    uint sumX = 0, sumXY = 0;
-                    for (int k = 0; k < g; k++)
-                    {
-                        retval += (ulong)(uint)st[SPart + k] | ((ulong)(uint)st[SPart + MaxGroup + k] << 32);
-                        sumX += (uint)st[SPart + 2 * MaxGroup + k];
-                        sumXY += (uint)st[SPart + 3 * MaxGroup + k];
-                    }
+                    ulong retval = (uint)st[SPart] + ((ulong)(uint)st[SPart + 1] << PartBits) + ((ulong)(uint)st[SPart + 2] << (2 * PartBits));
+                    uint sumX = (uint)st[SPart + 3], sumXY = (uint)st[SPart + 4];
                     ulong sums = 0;
                     for (int k = 0; k < 2; k++) sums += Vp8lEntropyGpu.FastSLog2(tables, k == 0 ? sumX : sumXY);
                     // PredictionCostCrossColor + the bonuses (as CrossColorCost)
