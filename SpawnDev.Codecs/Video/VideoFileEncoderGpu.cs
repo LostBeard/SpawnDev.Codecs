@@ -426,6 +426,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
         InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(100, 48),
     };
 
+    /// <summary>
+    /// The side of an AV1 file's tiles, in 64x64 superblocks. Prediction, contexts and probabilities start over at a tile's edge, and one thread codes a tile's
+    /// symbols: larger is smaller files and slower coding. Two real clips of 320x240 and 352x288, against libaom's bytes at the same luma PSNR: 1 +68.3 and +37.6 %,
+    /// 2 +62.6 and +29.4 %, 4 +59.6 and +24.4 %, one tile +58.1 and +22.8 %.
+    /// </summary>
+    internal const int Av1TileSuperblocks = 4;
+
     /// <summary>The AC quantizer step of each quantizer index.</summary>
     private static int[] QuantizerSteps(VideoCodec codec) => codec switch
     {
@@ -480,10 +487,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
         Av1TileLayout av1Tiles = default;
         if (av1)
         {
-            // the level each frame signals depends on the rate it is shown at and on the tile grid (Av1KeyframeEncoderGpu's defaults:
-            // one-superblock tiles, at most Av1TileLayout.HardwareDecoderMaxTiles). Key frames too come from the inter encoder: every
+            // the level each frame signals depends on the rate it is shown at and on the tile grid (at most
+            // Av1TileLayout.HardwareDecoderMaxTiles tiles). Key frames too come from the inter encoder: every
             // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
-            av1Tiles = Av1Level.TileLayout(width, height, 1, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
+            av1Tiles = Av1Level.TileLayout(width, height, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
             _av1Inter ??= NewAv1Encoder(_acc);
         }
         else

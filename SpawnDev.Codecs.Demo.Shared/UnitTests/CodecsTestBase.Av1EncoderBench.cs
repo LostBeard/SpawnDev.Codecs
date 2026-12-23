@@ -10,7 +10,8 @@
 // large blocks) to add, each a configuration; AV1_BENCH_PRICEDLAMBDAS: IntraLambdaDivisor with the intra modes at their real prices and 8x8 blocks (compare
 // "with 8x8 blocks"); AV1_BENCH_DEADZONES, AV1_BENCH_INTRADEADZONES: dead zones in 1/128 of a step to add,
 // such as 100/48, of inter and of intra blocks (with 8x8 and large blocks); AV1_BENCH_FILES: what files have, with this inter dead zone and
-// DropLambdaDivisor, such as 100/48/16 (64/64/0 rounds to nearest and drops nothing); AV1_BENCH_TILE: superblocks a tile is wide and high (default: the encoder's, 1).
+// DropLambdaDivisor, such as 100/48/16 (64/64/0 rounds to nearest and drops nothing); AV1_BENCH_TILE: superblocks a tile is wide and high (default: what files have; the runs of 2026-12-23 had 1 where
+// they name no other).
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -112,7 +113,7 @@ public abstract partial class CodecsTestBase
             }
             using var layouts = new Av1KeyframeEncoderGpu(acc)   // its tile layout only
             {
-                TileSizeSuperblocks = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_TILE") ?? "1", CultureInfo.InvariantCulture),
+                TileSizeSuperblocks = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_TILE") ?? $"{VideoFileEncoderGpu.Av1TileSuperblocks}", CultureInfo.InvariantCulture),
             };
             foreach (var (name, w, h, clip) in Vp8BenchClips(count, "AV1_BENCH_CLIP"))
             {

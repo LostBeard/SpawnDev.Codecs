@@ -169,10 +169,15 @@ reference_select = 0, every global motion type IDENTITY.
         (empty block, base, level, log2, last diagonal) by 10. Offline on three pictures (open loop, luma), the choice of 16x16 or four 8x8 loses 0.7 % of
         D + lambda R instead of 2.8 %, 8x8 or four 4x4 0.5 % instead of 3.4 %; modes alone gain only 0.1 to 0.4 %. The lambda that fits a single block's real bits is q^2 / 11; for a clip / 32 stays best (measured), since later frames inherit a block's error.
         Open: chroma has luma's numbers; adapted probabilities; the split is a flat 12 bits (3 to 12 made no difference offline).
-  - [ ] M7f tiles cost bytes: files have tiles of one superblock (30 at 352x288), for the symbol coder's speed. Each has a size field and probabilities of its
+  - [~] M7f tiles cost bytes: files had tiles of one superblock (30 at 352x288), for the symbol coder's speed. Each has a size field and probabilities of its
         own that start over. Since 2026-12-23 (right on Velocity: 2 B less a tile, a repeated 352x288 frame 197 -> 88 B) the field has the bytes the largest tile needs instead of 4 (Av1ObuAssembleKernel), and the
         frame keeps the largest tile's probabilities instead of the first's (context_update_tile_id, as libaom). A repeated 352x288 frame takes
-        197 B, 116 of them sizes. Measure tiles of 2, 4 superblocks and one tile (AV1_BENCH_TILE), bytes against time, then choose the default.
+        197 B, 116 of them sizes. MEASURED (Velocity, "with 8x8 blocks", clips 015 / 1410, against libaom): side 1 +68.3 / +37.6, 2 +62.6 / +29.4, 4 +59.6 / +24.4,
+        one tile +58.1 / +22.8. Files take 4 (`VideoFileEncoderGpu.Av1TileSuperblocks`): most of the gain, and by the range coder's 0.1 ms per 16x16 position (RTX 4070, key
+        frame, fixed probabilities) about 26 ms a tile of a key frame. Open: time a frame on CUDA and WebGPU at 1 / 4 / one tile, the longest launch (64 positions at most).
+        Speed later, if one tile is wanted: the adaptation can leave the tile's one thread. A CDF's values depend only on the symbols coded with it, so per wave the symbols
+        are sorted by CDF (counts per position and CDF, prefix sums, scatter), a thread per CDF adapts along its own symbols and leaves each its two values, and the
+        tile's thread runs the range coder alone, as with fixed probabilities. The longest CDF's symbols then bound the adaptation, not the tile's.
   - [~] M7g the vector stack's other entries (right on Velocity 2026-12-23; 7 B of 4859 on a clip of few vectors, the third entry never taken): NEWMV against one of three, NEARMV one of three (ref_mv_idx, drl_mode), and the mode by
         what its symbols cost with the frame's starting probabilities, not by a fixed order (`EveryPredictor`, on; the bench can turn it off).
 - [~] M8 loop restoration. WRITTEN 2026-12-23 (c4299806), to be measured: Av1RestorationGpu + Av1RestorationEncodeKernels. Units of 128
