@@ -2,9 +2,10 @@
 //
 // Opus with any number of channels (RFC 7845 section 5.1.1; libopus 1.5.2 opus_multistream_decode): a packet holds one Opus packet for each of several streams, all but the
 // last in the self-delimited framing of RFC 6716 appendix B. The first streams are coupled (stereo), the others mono, and a mapping says which decoded channel each channel of
-// the output is. Every stream has a decoder of its own (OpusDecoderGpu); one small launch a stream puts its samples where the mapping wants them.
+// the output is. Every stream has a decoder of its own (OpusDecoderGpu); one small launch a stream puts its samples where the mapping wants them. Ambisonics can have a matrix in
+// place of the mapping (RFC 8486 section 3.2; libopus opus_projection_decode): then the launch adds the stream's share to every output channel.
 //
-// Upstream: libopus src/opus_multistream_decoder.c, src/opus_multistream.c (validate_layout). BSD 3-Clause, NOTICE.md.
+// Upstream: libopus src/opus_multistream_decoder.c, src/opus_multistream.c (validate_layout), src/opus_projection_decoder.c, src/mapping_matrix.c. BSD 3-Clause, NOTICE.md.
 
 using System.Runtime.Versioning;
 using ILGPU;
@@ -15,7 +16,7 @@ using SpawnDev.SpawnJS.JSObjects;
 namespace SpawnDev.Codecs.Audio.Opus;
 
 /// <summary>
-/// Decoder for Opus streams of more than one Opus stream: surround sound (channel mapping family 1), ambisonics (2) and separate channels (255). One instance per sound (it keeps
+/// Decoder for Opus streams of more than one Opus stream: surround sound (channel mapping family 1), ambisonics (2, and 3 by <see cref="CreateProjection"/>) and separate channels (255). One instance per sound (it keeps
 /// the state between packets on the accelerator). Output is interleaved float PCM in the order of the channel mapping, equal to a fixed-point libopus 1.5.2's
 /// opus_multistream_decode / 32768.
 /// </summary>
@@ -26,7 +27,8 @@ public sealed class OpusMultistreamDecoderGpu : IDisposable
 
     private readonly Accelerator _accelerator;
     private readonly OpusDecoderGpu[] _streams;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _mapping;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _table;   // the channel mapping, or the matrix
+    private readonly bool _matrix;
     private readonly StageBuffer<byte> _packet;
     private readonly StageBuffer<float> _pcm;
     private Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<float>, int, int, int, int, float>? _placeKernel;
@@ -38,18 +40,43 @@ public sealed class OpusMultistreamDecoderGpu : IDisposable
     /// stream s, then one of each mono stream, or <see cref="SilentChannel"/>.
     /// </summary>
     public OpusMultistreamDecoderGpu(Accelerator accelerator, int sampleRateHz, int channelCount, int streamCount, int coupledCount, ReadOnlySpan<byte> mapping)
+        : this(accelerator, sampleRateHz, channelCount, streamCount, coupledCount, Table(channelCount, streamCount, coupledCount, mapping), false)
     {
-        ArgumentNullException.ThrowIfNull(accelerator);
+    }
+
+    /// <summary>
+    /// A decoder for ambisonics with a matrix (channel mapping family 3, RFC 8486 section 3.2; libopus opus_projection_decoder_create): every output channel is a sum of all the
+    /// decoded ones. <paramref name="demixingMatrix"/> has a column of <paramref name="channelCount"/> factors (1.0 = 32768) for each decoded channel, two of each stereo stream and
+    /// one of each mono stream: the numbers that follow the stream counts in the OpusHead. The samples are those of opus_projection_decode / 32768, but past full scale they go on
+    /// where its int16 ones wrap around.
+    /// </summary>
+    public static OpusMultistreamDecoderGpu CreateProjection(Accelerator accelerator, int sampleRateHz, int channelCount, int streamCount, int coupledCount, ReadOnlySpan<short> demixingMatrix)
+    {
+        if (!IsLayout(0, streamCount, coupledCount, default) || demixingMatrix.Length != channelCount * (streamCount + coupledCount))
+            throw new ArgumentException($"A matrix of {demixingMatrix.Length} factors for {channelCount} channels of {streamCount} streams, {coupledCount} of them stereo.", nameof(demixingMatrix));
+        return new OpusMultistreamDecoderGpu(accelerator, sampleRateHz, channelCount, streamCount, coupledCount, demixingMatrix.ToArray().Select(m => (int)m).ToArray(), true);
+    }
+
+    private static int[] Table(int channelCount, int streamCount, int coupledCount, ReadOnlySpan<byte> mapping)
+    {
         if (channelCount is < 1 or > 255) throw new ArgumentOutOfRangeException(nameof(channelCount));
         if (!IsLayout(channelCount, streamCount, coupledCount, mapping))
             throw new ArgumentException($"{channelCount} channels of {streamCount} streams, {coupledCount} of them stereo, with this mapping are not an Opus channel layout.", nameof(mapping));
+        return mapping[..channelCount].ToArray().Select(m => (int)m).ToArray();
+    }
+
+    private OpusMultistreamDecoderGpu(Accelerator accelerator, int sampleRateHz, int channelCount, int streamCount, int coupledCount, int[] table, bool matrix)
+    {
+        ArgumentNullException.ThrowIfNull(accelerator);
+        if (channelCount is < 1 or > 255) throw new ArgumentOutOfRangeException(nameof(channelCount));
         _accelerator = accelerator;
+        _matrix = matrix;
         SampleRateHz = sampleRateHz;
         ChannelCount = channelCount;
         CoupledCount = coupledCount;
         _streams = new OpusDecoderGpu[streamCount];
         for (int s = 0; s < streamCount; s++) _streams[s] = new OpusDecoderGpu(accelerator, sampleRateHz, s < coupledCount ? 2 : 1);
-        _mapping = accelerator.Allocate1D(mapping[..channelCount].ToArray().Select(m => (int)m).ToArray());
+        _table = accelerator.Allocate1D(table);
         _packet = new StageBuffer<byte>(accelerator);
         _pcm = new StageBuffer<float>(accelerator);
     }
@@ -106,7 +133,7 @@ public sealed class OpusMultistreamDecoderGpu : IDisposable
     internal float Scale { get; set; } = 1f / 32768f;
 
     private async Task LoadKernelsAsync()
-        => _placeKernel = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<float>, int, int, int, int, float>(PlaceKernel);
+        => _placeKernel = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<float>, int, int, int, int, float>(_matrix ? MixKernel : PlaceKernel);
 
     private Task EnsureKernelsAsync()
     {
@@ -268,7 +295,8 @@ public sealed class OpusMultistreamDecoderGpu : IDisposable
     {
         bool stereo = stream < CoupledCount;
         int first = stereo ? 2 * stream : stream + CoupledCount;
-        _placeKernel!(samples * ChannelCount, _streams[stream].Pcm16, _mapping.View, pcmOut, ChannelCount, first, stereo ? first + 1 : first, outAt, Scale);
+        float scale = _matrix && stream < _streams.Length - 1 ? 1 : Scale;   // a sum is scaled when it is complete
+        _placeKernel!(samples * ChannelCount, _streams[stream].Pcm16, _table.View, pcmOut, ChannelCount, first, stereo ? first + 1 : first, outAt, scale);
     }
 
     /// <summary>One thread a sample of the output: those whose channel is one of this stream's (<paramref name="first"/>, and <paramref name="last"/> if it is stereo) take it; the first stream also makes the silent ones.</summary>
@@ -280,11 +308,22 @@ public sealed class OpusMultistreamDecoderGpu : IDisposable
         else if (from == SilentChannel && first == 0) output[outAt + n] = 0;
     }
 
+    /// <summary>One thread a sample of the output: it adds what this stream's channels (<paramref name="first"/> to <paramref name="last"/>) give, each product rounded as in
+    /// mapping_matrix_multiply_channel_out_short. The sums are whole numbers below 2^24 until the last stream scales them, so they are exact.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    private static void MixKernel(Index1D i, ArrayView<short> pcm, ArrayView<int> matrix, ArrayView<float> output, int channels, int first, int last, int outAt, float scale)
+    {
+        int n = i, frame = n / channels, row = n - frame * channels, sum = 0;
+        for (int c = first; c <= last; c++) sum += matrix[c * channels + row] * pcm[frame * (last - first + 1) + c - first] + 16384 >> 15;
+        float before = first == 0 ? 0 : output[outAt + n];
+        output[outAt + n] = (before + sum) * scale;
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
         foreach (var s in _streams) s.Dispose();
-        _mapping.Dispose();
+        _table.Dispose();
         _packet.Dispose();
         _pcm.Dispose();
     }

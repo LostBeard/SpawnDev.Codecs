@@ -196,23 +196,36 @@ internal sealed class HeldDecoder<T> : IDisposable where T : class, IDisposable
     }
 }
 
-/// <summary>What an OpusHead (RFC 7845 section 5.1) says of the streams: their number, the stereo ones among them, for each channel the decoded one it is, and the first samples to leave out.</summary>
-internal sealed record OpusLayout(int Channels, int Streams, int Coupled, byte[] Mapping, int PreSkip, int GainQ8)
+/// <summary>What an OpusHead (RFC 7845 section 5.1) says of the streams: their number, the stereo ones among them, for each channel the decoded one it is or the matrix that makes it of them all, and the
+/// first samples to leave out.</summary>
+internal sealed record OpusLayout(int Channels, int Streams, int Coupled, byte[] Mapping, short[]? Matrix, int PreSkip, int GainQ8)
 {
     /// <summary>
     /// The layout with the channels in the order of the output, or null for one that no decoder takes: family 0 is one stream of one or two channels, 1 has the channels in Vorbis's
-    /// order, 2 (ambisonics) and 255 (no meaning) have a mapping too, 3 a matrix.
+    /// order, 2 (ambisonics) and 255 (no meaning) have a mapping too, 3 (ambisonics, RFC 8486) a matrix.
     /// </summary>
     public static OpusLayout? Of(byte[] head)
     {
         int channels = head[9], family = head[18], preSkip = head[10] | head[11] << 8, gain = (short)(head[16] | head[17] << 8);
-        if (family == 0) return channels is 1 or 2 ? new OpusLayout(channels, 1, channels - 1, [0, 1], preSkip, gain) : null;
+        if (family == 0) return channels is 1 or 2 ? new OpusLayout(channels, 1, channels - 1, [0, 1], null, preSkip, gain) : null;
+        if (family == 3)
+        {
+            if (channels == 0 || head.Length < 21 || !OpusMultistreamDecoderGpu.IsLayout(0, head[19], head[20], default)) return null;
+            int factors = channels * (head[19] + head[20]);
+            if (head.Length < 21 + 2 * factors) return null;
+            return new OpusLayout(channels, head[19], head[20], [], Enumerable.Range(0, factors).Select(k => (short)(head[21 + 2 * k] | head[22 + 2 * k] << 8)).ToArray(), preSkip, gain);
+        }
         if (family is not (1 or 2 or 255) || channels == 0 || family == 1 && channels > 8 || head.Length < 21 + channels) return null;
         var mapping = head.AsSpan(21, channels).ToArray();
         if (!OpusMultistreamDecoderGpu.IsLayout(channels, head[19], head[20], mapping)) return null;
         if (family == 1) mapping = Enumerable.Range(0, channels).Select(c => mapping[SoundLoaderGpu.VorbisOrder(channels) >> (c << 2) & 15]).ToArray();
-        return new OpusLayout(channels, head[19], head[20], mapping, preSkip, gain);
+        return new OpusLayout(channels, head[19], head[20], mapping, null, preSkip, gain);
     }
+
+    /// <summary>A decoder of it to 48000 samples a second.</summary>
+    public OpusMultistreamDecoderGpu Decoder(Accelerator accelerator) => Matrix == null
+        ? new OpusMultistreamDecoderGpu(accelerator, 48000, Channels, Streams, Coupled, Mapping)
+        : OpusMultistreamDecoderGpu.CreateProjection(accelerator, 48000, Channels, Streams, Coupled, Matrix);
 }
 
 /// <summary>Decodes sound tracks and holds the kernels of the codecs it has met.</summary>
@@ -280,7 +293,7 @@ internal sealed class SoundLoaderGpu : IDisposable
         if (head == null || head.Length < 19 || System.Text.Encoding.ASCII.GetString(head, 0, 8) != "OpusHead") throw new InvalidDataException("Opus track without an OpusHead.");
         var layout = OpusLayout.Of(head)!;
         int channels = layout.Channels;
-        using var dec = new OpusMultistreamDecoderGpu(_acc, 48000, channels, layout.Streams, layout.Coupled, layout.Mapping);
+        using var dec = layout.Decoder(_acc);
         if (layout.GainQ8 != 0) dec.Scale *= MathF.Pow(10, layout.GainQ8 / 5120f);   // 1/256 dB
         await dec.WarmUpAsync();
         // all packets at once, and the samples of many before they are read back: a packet of CELT alone needs nothing from the accelerator

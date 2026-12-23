@@ -63,6 +63,7 @@ files = [
     ('vp9_opus_7.1.mp4', VP9, 48000, 8, 4801, ['libopus', '-b:a', '300k'], LOSSY, 0),
     ('vp8_opus_10_channels.mkv', VP8, 48000, 10, 3001, ['libopus', '-b:a', '320k', '-mapping_family', '255'], LOSSY, 0),
     ('vp8_opus_gain.webm', VP8, 48000, 1, 4001, ['libopus', '-b:a', '64k'], LOSSY, 0),
+    ('vp8_opus_matrix.mkv', VP8, 48000, 4, 3001, ['libopus', '-b:a', '200k', '-mapping_family', '255'], LOSSY, 0),
     ('vp8_aac.mkv', VP8, 44100, 2, 9001, ['aac', '-b:a', '96k'], OTHER, 0),
     ('vp8_bt709.webm', VP8 + ['-vf', 'setparams=colorspace=bt709:color_trc=bt709'], 0, 0, 0, None, None, 0),
     ('vp8.ivf', VP8, 0, 0, 0, None, None, 0),
@@ -147,6 +148,29 @@ def packed(d, stripped):
     return walk(d)
 
 
+# Four separate streams made into ambisonics with a matrix (channel mapping family 3, RFC 8486), which ffmpeg does not decode: a column of four factors for each stream.
+MATRIX = np.random.default_rng(8).integers(-8000, 8000, (4, 4)).astype('<i2')
+
+
+def with_matrix(d):
+    """A Matroska file of ffmpeg's with MATRIX in its OpusHead in place of the channel mapping."""
+    out, at = b'', 0
+    while at < len(d):
+        id, n = vint(d, at, True)
+        size, m = vint(d, at + n, False)
+        body = d[at + n + m:at + n + m + size]
+        at += n + m + size
+        if id in (0x114D9B74, 0x1C53BB6B, 0xEC, 0xBF):   # SeekHead, Cues, Void, CRC-32
+            continue
+        if id in (0x18538067, 0x1654AE6B, 0xAE):   # Segment, Tracks, TrackEntry
+            body = with_matrix(body)
+        elif id == 0x63A2 and body[:8] == b'OpusHead':   # CodecPrivate
+            assert body[18:] == bytes([255, 4, 0, 0, 1, 2, 3])
+            body = body[:18] + bytes([3, 4, 0]) + MATRIX.tobytes()
+        out += element(id, body)
+    return out
+
+
 def pictures(path):
     st = probe(path, '-select_streams', 'v', '-show_entries', 'stream=width,height,avg_frame_rate:frame=color_space,color_range,color_transfer', '-read_intervals', '%+#1')
     s, f = st['streams'][0], st['frames'][0]
@@ -173,7 +197,7 @@ for name, vcodec, rate, channels, samples, encoder, kind, cut in files:
         rows.append([name, *pictures(path)])
         print(name, os.path.getsize(path), 'B')
         continue
-    layout = {1: 'mono', 2: 'stereo', 3: '3.0', 6: '5.1', 8: '7.1', 10: '5.1.4'}[channels]
+    layout = {1: 'mono', 2: 'stereo', 3: '3.0', 4: 'quad', 6: '5.1', 8: '7.1', 10: '5.1.4'}[channels]
     encoded = os.path.join(out, '_a.mkv')
     ending = name[name.rindex('.'):]
     whole = os.path.join(out, '_a' + (ending if ending != '.webm' else '.mkv'))
@@ -198,6 +222,10 @@ for name, vcodec, rate, channels, samples, encoder, kind, cut in files:
         pcm = np.frombuffer(ffmpeg(*(['-c:a', 'libopus'] if 'libopus' in encoder else []), '-i', path, '-map', '0:a', '-c:a', 'pcm_f32le', '-f', 'f32le', 'pipe:1'), dtype='<f4')
         if name == 'vp9_opus_7.1.mp4':   # the last packet's duration says where the sound ends (Encapsulation of Opus in ISOBMFF, 4.4); ffmpeg plays the padding behind it too
             pcm = pcm[:samples * channels]
+        if name == 'vp8_opus_matrix.mkv':   # so far the file has the four streams as they are; ffmpeg neither decodes nor copies one with a matrix
+            pcm = (pcm.reshape(-1, 4).astype('f8') @ (MATRIX / 32768)).ravel()
+            d = with_matrix(open(path, 'rb').read())
+            open(path, 'wb').write(d)
         row += [rate, channels, len(pcm) // channels, '~' if kind == LOSSY else hashlib.md5(pcm.tobytes()).hexdigest()]
         if kind == LOSSY:
             with open(os.path.join(out, name + '.s16.gz'), 'wb') as f:

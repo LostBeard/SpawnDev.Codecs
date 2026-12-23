@@ -26,6 +26,7 @@
   `LoadedVideo.UndecodedAudio`, as from MP4. `WebMVideoLoaderGpu` also takes AV1. `Vp8PictureFormat` has `FullRange`.
 - **NEW: `OpusMultistreamDecoderGpu`**: Opus with up to 255 channels (surround sound, ambisonics, separate channels), equal to libopus's multistream decoder. The loaders use
   it: such a WebM or Matroska file was refused, and from MP4 the sound came back undecoded. `OutputGainQ8` (libopus OPUS_SET_GAIN) on both Opus decoders.
+  `OpusMultistreamDecoderGpu.CreateProjection` decodes ambisonics with a matrix (channel mapping family 3), which ffmpeg does not; WebM and Matroska files with it load.
 - **NEW: a lost Opus packet from the copy in the next one** (in-band FEC): `DecodeLostAsync(samples, nextPacket)` on both Opus decoders is libopus's `decode_fec`, and
   `OpusPacket.HasLbrr` says whether a packet has a copy. Also new: `Reset`, `PhaseInversionDisabled` and `LastPacketSamples`, and on `OpusDecoderGpu` `Bandwidth` and `GetPitchAsync`.
 - **FIXED: `OpusDecoderGpu.DecodeLostAsync` threw an ArgumentNullException if no packet had been decoded yet** (in every release since 1.0.0). It gives silence now, as

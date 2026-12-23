@@ -31,7 +31,7 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
 
 | Codec | Decoder | Encoder |
 |---|---|---|
-| Opus | Multistream (families 1, 2, 255), output gain, in-band FEC (`decode_fec`), phase inversion off, reset: 2026-12-23, not built yet. Missing: family 3 (projection) | CELT only: no SILK / hybrid, no FEC, no DTX, no complexity-10 analysis; 1-2 channels |
+| Opus | Every option of libopus 1.5.2 without its neural nets (deep PLC, DRED, OSCE; off unless it is built with them): in-band FEC (`decode_fec`), phase inversion off, reset and the projection decoder (family 3) are of 2026-12-23, not built yet | CELT only: no SILK / hybrid, no FEC, no DTX, no complexity-10 analysis; 1-2 channels |
 | Vorbis | floor type 0 unsupported | mono only, fixed block size, minimal floor/residue: far from libvorbis |
 | FLAC | complete | 4-24 bit only; not byte-identical with libFLAC |
 | MP3 | Layer III only; files >= 2 GB rejected | no mixed blocks, intensity stereo, scfsi, preflag, VBR reservoir (PLAN-MP3.md, check current) |

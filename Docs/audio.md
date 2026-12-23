@@ -78,7 +78,8 @@ float[] pcm = await decoder.DecodePacketAsync(packet);
 `OpusMultistreamDecoderGpu` decodes sounds of up to 255 channels, whose packets hold several Opus streams: surround sound
 (channel mapping family 1), ambisonics (2) and separate channels (255). It takes the numbers of streams and the channel
 mapping of the OpusHead, and its output has the channels in that order (Vorbis's for surround sound: left, centre, right ...).
-`VideoLoaderGpu` puts them into the order of a WAVE file, as ffmpeg does. Family 3 (ambisonics with a matrix) is not decoded.
+`VideoLoaderGpu` puts them into the order of a WAVE file, as ffmpeg does. For ambisonics with a matrix in place of the mapping
+(family 3, RFC 8486) there is `OpusMultistreamDecoderGpu.CreateProjection`; the loader takes such Matroska and WebM files too.
 `OutputGainQ8` of both decoders is the output gain of an OpusHead (libopus OPUS_SET_GAIN, with its clipping).
 
 ```csharp

@@ -1,7 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
 // OpusMultistreamDecoderGpu, and OpusDecoderGpu's options, against libopus 1.5.2 (fixed point) on real packets (TestData/OpusMultistream, scripts/audio/make_opus_multistream_fixtures.py):
-// surround sound, separate streams, packets of several frames in the self-delimited framing, a mapping with a channel twice and a silent one, losses, mode switches; output gain, in-band
+// surround sound, separate streams, packets of several frames in the self-delimited framing, a mapping with a channel twice and a silent one, losses, mode switches; a matrix in place of the mapping; output gain, in-band
 // FEC (decode_fec), phase inversion off and on, reset.
 
 using System.IO.Compression;
@@ -20,7 +20,7 @@ public abstract partial class CodecsTestBase
 
     /// <summary>Every sample of every packet, and the range coders' final state, are libopus's.</summary>
     [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
-    public Task OpusMultistreamDecoderGpu_MatchesLibopus() => OpusCasesMatchLibopusAsync(7, name => !IsOpusOptionCase(name));
+    public Task OpusMultistreamDecoderGpu_MatchesLibopus() => OpusCasesMatchLibopusAsync(9, name => !IsOpusOptionCase(name));
 
     /// <summary>Lost packets from the copies in the packets after them are libopus's (decode_fec): SILK of every rate and duration, copies of one channel only or of some frames, hybrid,
     /// changes of rate, channels and mode at the loss, several packets lost, the first packet lost.</summary>
@@ -49,7 +49,8 @@ public abstract partial class CodecsTestBase
                 string name = r[0];
                 if (!take(name)) continue;
                 int rate = int.Parse(r[1]), channels = int.Parse(r[2]), streams = int.Parse(r[3]), coupled = int.Parse(r[4]), gain = int.Parse(r[6]);
-                byte[] mapping = r[5].Split(',').Select(byte.Parse).ToArray();
+                short[]? matrix = r[5].StartsWith("matrix ") ? r[5][7..].Split(',').Select(short.Parse).ToArray() : null;
+                byte[] mapping = matrix != null ? Array.Empty<byte>() : r[5].Split(',').Select(byte.Parse).ToArray();
                 int each = (int)(long.Parse(r[7]) * rate / 1_000_000);
                 uint[] ranges = r[8].Split(',').Select(x => Convert.ToUInt32(x, 16)).ToArray();
                 int[]? pitches = r[9] == "-" ? null : r[9].Split(',').Select(int.Parse).ToArray();
@@ -61,7 +62,9 @@ public abstract partial class CodecsTestBase
                 Buffer.BlockCopy(ms.ToArray(), 0, want, 0, want.Length * 2);
 
                 cases++;
-                using var dec = new OpusMultistreamDecoderGpu(acc, rate, channels, streams, coupled, mapping) { OutputGainQ8 = gain };
+                using var dec = matrix != null ? OpusMultistreamDecoderGpu.CreateProjection(acc, rate, channels, streams, coupled, matrix)
+                    : new OpusMultistreamDecoderGpu(acc, rate, channels, streams, coupled, mapping);
+                dec.OutputGainQ8 = gain;
                 // one stream with the usual mapping: OpusDecoderGpu itself must say the same
                 using var single = streams == 1 ? new OpusDecoderGpu(acc, rate, channels) { OutputGainQ8 = gain } : null;
                 using var alonePcm = acc.Allocate1D<float>(OpusDecoderGpu.MaxSamplesPerChannel * 2);
@@ -191,6 +194,13 @@ public abstract partial class CodecsTestBase
             Refused("a channel past the decoded ones", 3, 2, 1, 0, 1, 3);
             Refused("a mapping that is too short", 3, 2, 1, 0, 1);
             Refused("more than 255 decoded channels", 1, 200, 56, 0);
+            foreach (int factors in new[] { 11, 13 })
+            {
+                bool refused = false;
+                try { using var d = OpusMultistreamDecoderGpu.CreateProjection(acc, 48000, 4, 2, 1, new short[factors]); }
+                catch (ArgumentException) { refused = true; }
+                True(refused, $"a matrix of {factors} factors for 4 channels of 3 decoded ones was taken");
+            }
 
             byte[] stream = ReadEmbedded(OpusMultistreamPrefix + "mapping_twice_and_silent.opusp");
             var packets = new List<byte[]>();

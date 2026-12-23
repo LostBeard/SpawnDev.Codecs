@@ -3,7 +3,7 @@ its multistream decoder makes of them.
 
 libopus is the 1.5.2 of make_opus_fixtures.py (FIXED POINT, intrinsics off), which has the class that calls it and the signals.
 
-cases.tsv         name, samples a second, channels, streams, stereo streams, channel mapping (comma list), gain (1/256 dB), packet duration in microseconds, the decoder's
+cases.tsv         name, samples a second, channels, streams, stereo streams, channel mapping (comma list; "matrix " and the demixing matrix for the projection coders), gain (1/256 dB), packet duration in microseconds, the decoder's
                   OPUS_GET_FINAL_RANGE after each output (hexadecimal, comma list; 0 for a concealed one), OPUS_GET_PITCH after each output (comma list; - for more than one
                   stream), OPUS_SET_PHASE_INVERSION_DISABLED (- if it is not set), opus_packet_has_lbrr of each packet that arrives (one digit each; - for more than
                   one stream), notes
@@ -26,6 +26,7 @@ base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 OUT = os.path.normpath(os.path.join(HERE, "..", "..", "SpawnDev.Codecs.Demo.Shared", "TestData", "OpusMultistream"))
 VOIP, AUDIO, OPUS_SET_GAIN = 2048, 2049, 4034
+PROJECTION, GET_MATRIX_SIZE, GET_MATRIX = "projection", 6003, 6005
 OPUS_RESET_STATE, OPUS_GET_PITCH, OPUS_SET_PHASE_INVERSION_DISABLED, OPUS_MULTISTREAM_GET_DECODER_STATE = 4028, 4033, 4046, 5122
 ubytes = ctypes.POINTER(ctypes.c_ubyte)
 
@@ -41,11 +42,17 @@ class Multistream(base.Opus):
         l.opus_multistream_encoder_create.argtypes = [i, i, i, i, ubytes, i, ip]
         l.opus_multistream_decoder_create.restype = p
         l.opus_multistream_decoder_create.argtypes = [i, i, i, i, ubytes, ip]
-        l.opus_multistream_encode.argtypes = [p, ctypes.POINTER(ctypes.c_short), i, ctypes.c_char_p, i]
-        l.opus_multistream_decode.argtypes = [p, ctypes.c_char_p, i, ctypes.POINTER(ctypes.c_short), i, i]
+        l.opus_projection_ambisonics_encoder_create.restype = p
+        l.opus_projection_ambisonics_encoder_create.argtypes = [i, i, i, ip, ip, i, ip]
+        l.opus_projection_decoder_create.restype = p
+        l.opus_projection_decoder_create.argtypes = [i, i, i, i, ctypes.c_char_p, i, ip]
+        for family in "multistream", PROJECTION:
+            getattr(l, f"opus_{family}_encode").argtypes = [p, ctypes.POINTER(ctypes.c_short), i, ctypes.c_char_p, i]
+            getattr(l, f"opus_{family}_decode").argtypes = [p, ctypes.c_char_p, i, ctypes.POINTER(ctypes.c_short), i, i]
+        l.opus_projection_decode_float.argtypes = [p, ctypes.c_char_p, i, ctypes.POINTER(ctypes.c_float), i, i]
 
-    def ms_ctl(self, coder, state, request, value):
-        r = getattr(self.lib, f"opus_multistream_{coder}_ctl")(ctypes.c_void_p(state), ctypes.c_int(request), value)
+    def ms_ctl(self, coder, state, request, value, family="multistream"):
+        r = getattr(self.lib, f"opus_{family}_{coder}_ctl")(ctypes.c_void_p(state), ctypes.c_int(request), value)
         if r != 0:
             raise RuntimeError(f"{coder} ctl({request}) = {r}")
 
@@ -87,6 +94,10 @@ def opposed(rate, channels, samples, seed):
     for a, b in zip(left, noise):
         out += [a, max(-32768, min(32767, (-15 * a + b) // 16))]
     return out
+
+
+def half(rate, channels, samples, seed):
+    return [v // 2 for v in base.music(rate, channels, samples, seed)]
 
 
 def swinging(rate, channels, samples, seed):
@@ -139,6 +150,10 @@ MORE = [
      {"phase": 0, "coupled": 0}, "the same for a mono decoder, which leaves them out unless it is told not to"),
     ("reset_celt_and_hybrid", "music", 48000, 2, 20000, 16, AUDIO, (1, 1, [0, 1]), {base.OPUS_SET_FORCE_MODE: CELT, base.OPUS_SET_BITRATE: 96000}, 48000, None, 0,
      {"reset": {5, 11}, "lost": {6: 0}, "each": {8: {base.OPUS_SET_FORCE_MODE: HYBRID}}}, "a decoder that is reset in CELT and in hybrid frames, then goes on"),
+    ("projection_4_channels", "speech", 16000, 4, 20000, 10, VOIP, PROJECTION, fec(SILK, 96000, "WB"), 48000, None, 0, {"lost": {4: 1, 7: 0}},
+     "ambisonics of the first order through a matrix, two stereo streams, a loss with a copy and one without"),
+    ("projection_11_channels", "half", 48000, 11, 20000, 5, AUDIO, PROJECTION, {base.OPUS_SET_BITRATE: 500000}, 48000, None, 0, {},
+     "ambisonics of the second order and a stereo pair beside it through a matrix: five stereo streams and a mono one"),
 ]
 
 
@@ -153,7 +168,12 @@ def main():
         frame, err = rate * us // 1_000_000, ctypes.c_int(0)
         mapping = (ctypes.c_ubyte * 255)()
         streams, coupled = ctypes.c_int(0), ctypes.c_int(0)
-        if isinstance(layout, int):
+        family = PROJECTION if layout == PROJECTION else "multistream"
+        encode, decode = getattr(opus.lib, f"opus_{family}_encode"), getattr(opus.lib, f"opus_{family}_decode")
+        if family == PROJECTION:
+            enc = opus.lib.opus_projection_ambisonics_encoder_create(rate, channels, 3, ctypes.byref(streams), ctypes.byref(coupled), application, ctypes.byref(err))
+            streams, coupled = streams.value, coupled.value
+        elif isinstance(layout, int):
             enc = opus.lib.opus_multistream_surround_encoder_create(rate, channels, layout, ctypes.byref(streams), ctypes.byref(coupled), mapping, application, ctypes.byref(err))
             streams, coupled = streams.value, coupled.value
         else:
@@ -163,11 +183,21 @@ def main():
             enc = opus.lib.opus_multistream_encoder_create(rate, channels, streams, coupled, mapping, application, ctypes.byref(err))
         assert err.value == 0, (name, err.value)
         for k, v in settings.items():
-            opus.ms_ctl("encoder", enc, k, ctypes.c_int(v))
+            opus.ms_ctl("encoder", enc, k, ctypes.c_int(v), family)
         encoder_layout = (rate, channels, streams, coupled, mapping, application)
         table = out_mapping or list(mapping[:channels])
         coupled = events.get("coupled", coupled)
-        dec = opus.lib.opus_multistream_decoder_create(out_rate, len(table), streams, coupled, (ctypes.c_ubyte * 255)(*table), ctypes.byref(err))
+        if family == PROJECTION:
+            size = ctypes.c_int(0)
+            opus.ms_ctl("encoder", enc, GET_MATRIX_SIZE, ctypes.byref(size), family)
+            matrix = ctypes.create_string_buffer(size.value)
+            r = opus.lib.opus_projection_encoder_ctl(ctypes.c_void_p(enc), ctypes.c_int(GET_MATRIX), matrix, size)
+            assert r == 0 and size.value == 2 * channels * (streams + coupled), (name, r, size.value)
+            dec, exact = (opus.lib.opus_projection_decoder_create(out_rate, channels, streams, coupled, matrix.raw, size.value, ctypes.byref(err)) for _ in range(2))
+            mapped = "matrix " + ",".join(map(str, struct.unpack(f"<{size.value // 2}h", matrix.raw)))
+        else:
+            dec = opus.lib.opus_multistream_decoder_create(out_rate, len(table), streams, coupled, (ctypes.c_ubyte * 255)(*table), ctypes.byref(err))
+            mapped = ",".join(map(str, table))
         assert err.value == 0, (name, err.value)
         if gain:
             opus.ms_ctl("decoder", dec, OPUS_SET_GAIN, ctypes.c_int(gain))
@@ -189,7 +219,7 @@ def main():
                 opus.ms_ctl("encoder", enc, base.OPUS_SET_FORCE_MODE, ctypes.c_int(mode))
             part = pcm[p * frame * channels:(p + 1) * frame * channels]
             packet = ctypes.create_string_buffer(8000)
-            n = opus.lib.opus_multistream_encode(enc, (ctypes.c_short * len(part))(*part), frame, packet, 8000)
+            n = encode(enc, (ctypes.c_short * len(part))(*part), frame, packet, 8000)
             assert n > 0, (name, n)
             coded.append(packet.raw[:n])
             modes.add(packet.raw[0] >> 3)
@@ -211,18 +241,22 @@ def main():
                 copies += [opus.lib.opus_packet_has_lbrr(coded[p + 1], len(coded[p + 1]))] if streams == 1 else []
                 want, record, source, copy = how * out_frame, struct.pack("<HH", 0xFFFE, how * us // 2500), coded[p + 1], 1
             stream += record
-            n = opus.lib.opus_multistream_decode(dec, source, len(source) if source else 0, samples, want, copy)
+            n = decode(dec, source, len(source) if source else 0, samples, want, copy)
             assert n == want, (name, p, n)
+            if family == PROJECTION:   # past full scale the int16 sums would wrap around, which the float ones do not
+                floats = (ctypes.c_float * len(samples))()
+                opus.lib.opus_projection_decode_float(exact, source, len(source) if source else 0, floats, want, copy)
+                assert max(abs(a / 32768 - b) for a, b in zip(samples[:n * len(table)], floats)) < 1e-3, (name, p)
             out += samples[:n * len(table)]
             final = ctypes.c_uint32(0)
-            opus.ms_ctl("decoder", dec, base.OPUS_GET_FINAL_RANGE, ctypes.byref(final))
+            opus.ms_ctl("decoder", dec, base.OPUS_GET_FINAL_RANGE, ctypes.byref(final), family)
             ranges.append(final.value)
             pitches.append(opus.pitch(dec) if streams == 1 else None)
         with open(os.path.join(OUT, name + ".opusp"), "wb") as f:
             f.write(bytes(stream))
         with open(os.path.join(OUT, name + ".pcm16.gz"), "wb") as f:
             f.write(gzip.compress(struct.pack(f"<{len(out)}h", *out), 9, mtime=0))
-        rows.append("\t".join([name, str(out_rate), str(len(table)), str(streams), str(coupled), ",".join(map(str, table)), str(gain), str(us), ",".join(f"{r:X}" for r in ranges),
+        rows.append("\t".join([name, str(out_rate), str(len(table)), str(streams), str(coupled), mapped, str(gain), str(us), ",".join(f"{r:X}" for r in ranges),
                                ",".join(map(str, pitches)) if streams == 1 else "-", "-" if phase is None else str(phase),
                                "".join(str(opus.lib.opus_packet_has_lbrr(d, len(d))) for p, d in enumerate(coded) if p not in lost) if streams == 1 else "-", notes]))
         full = sum(1 for v in out if abs(v) == 32767)
