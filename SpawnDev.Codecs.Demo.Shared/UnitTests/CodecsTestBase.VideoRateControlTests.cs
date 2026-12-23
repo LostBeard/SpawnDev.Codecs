@@ -177,7 +177,7 @@ public abstract partial class CodecsTestBase
         Clip("bytes fall slowly with the step", 1_000_000, 300, 128, 0.8, f => f % 100 < 60 ? 0.3 : 0.06, 0.6, 0.97);
         Clip("bytes fall fast with the step", 1_000_000, 300, 128, 1.5, f => f % 100 < 60 ? 3 : 0.6, 0);
         Clip("half a second", 400_000, 15, 128, 1.2, _ => 0.5, 0, 0.95, 1.05);
-        Clip("half a second, bytes fall slowly", 400_000, 15, 128, 0.7, _ => 0.05, 0, 0.94, 1.06);
+        Clip("half a second, bytes fall slowly", 400_000, 15, 128, 0.7, _ => 0.1, 0, 0.94, 1.06);   // half of that content takes less than the bitrate at the finest quantizer
         Clip("half a second, bytes fall fast", 400_000, 15, 128, 1.6, _ => 2, 0, 0.94, 1.06);
         Clip("key frames only", 4_000_000, 60, 1, 1.2, _ => 0.5, -0.3);
         Clip("still pictures", 1_000_000, 300, 128, 1.2, _ => 0.002, 0, 0, 1);
