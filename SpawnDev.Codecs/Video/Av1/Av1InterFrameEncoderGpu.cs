@@ -44,7 +44,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _unitMotion = null!;
     private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int> _merge = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _split = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _mode = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _mode = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes = null!;
 
     /// <summary>Tests only: false leaves the motion at whole pixels (what sub-pixel motion gains is measured against it).</summary>
@@ -70,6 +70,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// encoder's inter frames have 100 and 48, which took a third off their bytes at the same luma PSNR.
     /// </summary>
     internal int InterDeadZone = Av1ForwardQuantizerGpu.RoundToNearest, IntraDeadZone = Av1ForwardQuantizerGpu.RoundToNearest;
+
+    /// <summary>Inter blocks choose among the vector stack's first entries (ref_mv_idx: NEWMV codes its vector against one of three, NEARMV is one of three), not only its first ones.</summary>
+    internal bool EveryPredictor = true;
 
     /// <summary>
     /// Inter blocks leave a transform block's coefficients out where they lower the error by less than their bits are worth, the AC step squared over this
@@ -289,8 +292,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.IntraKernel),
             async () => _refine = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
                 ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1InterEncodeKernels.RefineKernel),
-            async () => _mode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.ModeKernel),
+            async () => _mode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.ModeKernel),
             async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel),
             async () => _skip = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SkipKernel),
             async () =>
@@ -476,7 +479,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, 0, InterDeadZone));
             await pacer.LaunchedAsync();
         }
-        if (LargeTransforms | drop) StartPrices();
+        StartPrices();
         if (drop) await DropResidualsAsync(pacer, qAc);
         if (LargeTransforms) await CodeLargeBlocksAsync(pacer, qDc, qAc);   // before the intra blocks, which predict from this
         if (LastIntraPositions > 0) await ReconstructIntraAsync(pacer, qDc, qAc);
@@ -650,6 +653,21 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
+    /// <summary>The blocks of the last frame whose NEWMV or NEARMV takes the stack's first, second or third entry for it (ref_mv_idx; diagnostics).</summary>
+    internal async Task<int[]> CountPredictorsAsync()
+    {
+        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        var n = new int[3];
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+        {
+            int m = cell * Av1Mi.Stride;
+            if (mi[m + Av1Mi.RefFrame] > 0 && mi[m + Av1Mi.YMode] is Av1InterEncodeKernels.NearMvMode or Av1InterEncodeKernels.NewMvMode
+                && mi[m + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
+                n[mi[m + Av1Mi.RefMvIdx]]++;
+        }
+        return n;
+    }
+
     /// <summary>The blocks of the last frame with coefficients, by size as <see cref="CountBlocksAsync"/> (diagnostics).</summary>
     internal async Task<int[]> CountCodedBlocksAsync()
     {
@@ -743,6 +761,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         await EnsureKernelsAsync();
         _mvs!.View.MemSetToZero();
         PlaceBlocks();   // every block skipped
+        StartPrices();
         await DecideModesAsync();
         LastFilterLevels = (0, 0);
         LastCdef = Cdef ? Av1CdefChoice.Off(baseQIndex) : null;   // every block skipped: no unit is filtered
@@ -817,7 +836,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         var pacer = new LaunchPacer(_acc);
         for (int at = 0; at < units; at += wave)
         {
-            _mode(new Index1D(Math.Min(wave, units - at)), _constants!.View, _mi!.View, _modes!.View, _modeScratch.View, _p, at);
+            _mode(new Index1D(Math.Min(wave, units - at)), _constants!.View, _prices!.View, _mi!.View, _modes!.View, _modeScratch.View, _p, at, EveryPredictor ? 3 : 1);
             await pacer.LaunchedAsync();
         }
         _applyModes(new Index1D(cells), _mi!.View, _modes!.View, _p);
@@ -832,7 +851,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             _prices.View.SubView(Av1ContextLayout.Size, Av1LargeTransformKernels.PricesLength - Av1ContextLayout.Size).CopyFromCPU(Av1LargeTransformKernels.Prices());
         }
         // a 64x64 unit has 64 blocks of 8x8 and 60 planes of large blocks and their quarters
-        _priceLevels ??= _acc.Allocate1D<byte>(Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * 64L) * Av1FrameSequentialEncodeKernel.LevelsLength);
+        if (LargeTransforms | DropLambdaDivisor > 0) _priceLevels ??= _acc.Allocate1D<byte>(Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * 64L) * Av1FrameSequentialEncodeKernel.LevelsLength);
         var (cdfs, cdfsAt) = StartingCdfs(_contextKept && AdaptProbabilities);
         _startContexts(new Index1D(Av1ContextLayout.Size), _prices.View, cdfs, cdfsAt);
     }

@@ -84,7 +84,7 @@ internal static class Av1InterEncodeKernels
     public const int LocInts = Av1MvRef.Ints + 8;
 
     private const int LastFrame = 1, NoneFrame = -1;
-    private const int NearestMvMode = 13, NearMvMode = 14, GlobalMvMode = 15, NewMvMode = 16;
+    internal const int NearestMvMode = 13, NearMvMode = 14, GlobalMvMode = 15, NewMvMode = 16;
     internal const int Block8x8 = 3, Block16x16 = 6;
     private const int PartitionNone = 0, DcPred = 0, VPred = 1, D67Pred = 8;
 
@@ -1374,27 +1374,39 @@ internal static class Av1InterEncodeKernels
 
         // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, size4, p, out int modeCtx);
-        int ctx = Av1MvRef.ModeContextAnalyzer(modeCtx, NoneFrame);
-        int mode = mi[own + Av1Mi.YMode];
-        Bool(sym, slotBase, ref n, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, mode == NewMvMode ? 0 : 1);
-        if (mode == NewMvMode)
+        InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0]);
+    }
+
+    /// <summary>
+    /// An inter block's mode and vector, read_inter_mode, read_drl_idx and read_mv inverted, with the vector stack in <paramref name="loc"/> (<paramref name="count"/>
+    /// entries). NEWMV codes its vector against entry <paramref name="refMvIdx"/> (0 to 2), NEARMV takes entry 1 + <paramref name="refMvIdx"/>; without a
+    /// stack both have the two-entry list. <typeparamref name="TSink"/> writes the symbols or adds up their prices.
+    /// </summary>
+    private static void InterMode<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> loc, int count, int modeContext, int mode, int refMvIdx, int mv)
+        where TSink : struct, IAv1CoefficientSink
+    {
+        int ctx = Av1MvRef.ModeContextAnalyzer(modeContext, NoneFrame);
+        bool isNew = mode == NewMvMode;
+        default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(isNew ? 0 : 1, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, 2));
+        if (!isNew)
         {
-            // the reference vector: the stack's first entry (drl_mode 0 when there is a choice), else mv_ref_list[0]
-            if (count > 1) Bool(sym, slotBase, ref n, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, 0) * 3, 0);
-            int refMv = count > 1 ? loc[Av1MvRef.SThis] : Av1Mv.Lower(loc[Av1MvRef.SCompList], false, false);
-            int mv = mi[own + Av1Mi.Mv0];
-            SymbolizeMv(sym, slotBase, ref n, Av1Mv.Row(mv) - Av1Mv.Row(refMv), Av1Mv.Col(mv) - Av1Mv.Col(refMv));
-        }
-        else
-        {
-            Bool(sym, slotBase, ref n, Av1ContextLayout.ZeromvCdf + ((ctx >> 3) & 1) * 3, mode == GlobalMvMode ? 0 : 1);
+            default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(mode == GlobalMvMode ? 0 : 1, Av1ContextLayout.ZeromvCdf + ((ctx >> 3) & 1) * 3, 2));
             if (mode != GlobalMvMode)
+                default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(mode == NearestMvMode ? 0 : 1, Av1ContextLayout.RefmvCdf + ((ctx >> 4) & 15) * 3, 2));
+        }
+        // one drl_mode for each entry it passes, and one for that it takes, while the stack has another
+        int first = isNew ? 0 : 1, end = isNew | mode == NearMvMode ? first + 2 : first;
+        bool more = true;
+        for (int k = first; k < end; k++)
+            if (more & count > k + 1)
             {
-                Bool(sym, slotBase, ref n, Av1ContextLayout.RefmvCdf + ((ctx >> 4) & 15) * 3, mode == NearestMvMode ? 0 : 1);
-                // NEARMV: drl_mode 0 (the list's second vector) when the stack has a third
-                if (mode == NearMvMode && count > 2)
-                    Bool(sym, slotBase, ref n, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, 1) * 3, 0);
+                more = refMvIdx > k - first;
+                default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(more ? 1 : 0, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, k) * 3, 2));
             }
+        if (isNew)
+        {
+            int refMv = count > 1 ? loc[Av1MvRef.SThis + refMvIdx] : Av1Mv.Lower(loc[Av1MvRef.SCompList], false, false);
+            MvDifference<TSink>(to, at, ref n, Av1Mv.Row(mv) - Av1Mv.Row(refMv), Av1Mv.Col(mv) - Av1Mv.Col(refMv));
         }
     }
 
@@ -1415,12 +1427,13 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>
     /// Mode pass: thread = one 8x8 unit (raster, half the mode-info grid each way). The unit that starts a block writes the block's
-    /// mode to <paramref name="modes"/>: the cheapest that gives its vector. The grid's modes are still ModeInfoKernel's; the stack's
-    /// vectors do not depend on them.
+    /// mode to <paramref name="modes"/>, its ref_mv_idx &lt;&lt; 8: the cheapest that gives its vector, with the probabilities the frame starts from
+    /// (<paramref name="prices"/>, Av1LargeTransformKernels.PricesLength). The grid's modes are still ModeInfoKernel's: the stack's vectors do not depend
+    /// on them, the contexts may differ from those it is coded with. <paramref name="predictors"/>: the most entries of the stack a mode may choose from.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ModeKernel(Index1D i, ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> modes, ArrayView<int> scratch,
-        Av1FrameSeqEncodeParams p, int start)
+    public static void ModeKernel(Index1D i, ArrayView<int> constants, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> modes, ArrayView<int> scratch,
+        Av1FrameSeqEncodeParams p, int start, int predictors)
     {
         int unit = start + i, cols = p.FrameMiCols >> 1;
         if (unit >= cols * (p.FrameMiRows >> 1)) return;
@@ -1431,10 +1444,24 @@ internal static class Av1InterEncodeKernels
         SlotOf(p, miRow, miCol, 0, out var tile, out _);
         var loc = scratch.SubView((long)(int)i * LocInts, LocInts);
         int log2 = BlockLog2(mi, own);
-        FindStack(constants, mi, loc, miRow, miCol, SquareBlock(log2), 2 << log2, tile, out _);
+        int count = FindStack(constants, mi, loc, miRow, miCol, SquareBlock(log2), 2 << log2, tile, out int modeContext);
         int mv = mi[own + Av1Mi.Mv0];
         int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], false, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], false, false);
-        modes[unit] = mv == nearest ? NearestMvMode : mv == 0 ? GlobalMvMode : mv == near ? NearMvMode : NewMvMode;
+        int best = int.MaxValue;
+        // NEARESTMV, GLOBALMV, then NEARMV and NEWMV with each entry; one call site, for the size of the shader
+        for (int candidate = 0; candidate < 2 + 2 * predictors; candidate++)
+        {
+            int index = candidate < 2 ? 0 : (candidate - 2) >> 1;
+            int mode = candidate == 0 ? NearestMvMode : candidate == 1 ? GlobalMvMode : (candidate & 1) == 0 ? NearMvMode : NewMvMode;
+            int entry = mode == NearMvMode ? index + 1 : index;   // of the stack; without one, both modes have the list
+            int vector = mode == NearestMvMode ? nearest : mode == GlobalMvMode ? 0 : mode == NewMvMode ? mv : index == 0 ? near : loc[Av1MvRef.SThis + entry];
+            if (vector == mv & (index == 0 | count > entry))
+            {
+                int price = 0;
+                InterMode<Av1SymbolPrice>(prices, 0, ref price, loc, count, modeContext, mode, index, mv);
+                if (price < best) { best = price; modes[unit] = mode | index << 8; }
+            }
+        }
     }
 
     /// <summary>One thread per mode-info cell: its block's mode from <see cref="ModeKernel"/>.</summary>
@@ -1442,7 +1469,9 @@ internal static class Av1InterEncodeKernels
     public static void ApplyModesKernel(Index1D i, ArrayView<int> mi, ArrayView<int> modes, Av1FrameSeqEncodeParams p)
     {
         int m = i * Av1Mi.Stride, origin = mi[m + Av1Mi.Origin];
-        mi[m + Av1Mi.YMode] = modes[(origin >> 17) * (p.FrameMiCols >> 1) + ((origin & 0xFFFF) >> 1)];
+        int mode = modes[(origin >> 17) * (p.FrameMiCols >> 1) + ((origin & 0xFFFF) >> 1)];
+        mi[m + Av1Mi.YMode] = mode & 255;
+        mi[m + Av1Mi.RefMvIdx] = mode >> 8;
     }
 
     /// <summary>
@@ -1450,10 +1479,10 @@ internal static class Av1InterEncodeKernels
     /// quarter-pel fraction. Differences are even (1/8 pel units without high precision), so the high precision bit, which is
     /// not coded, is the 1 the decoder assumes.
     /// </summary>
-    private static void SymbolizeMv(ArrayView<int> sym, long slotBase, ref int n, int diffRow, int diffCol)
+    private static void MvDifference<TSink>(ArrayView<int> to, long at, ref int n, int diffRow, int diffCol) where TSink : struct, IAv1CoefficientSink
     {
         int joint = (diffCol != 0 ? 1 : 0) | (diffRow != 0 ? 2 : 0);
-        Symbol(sym, slotBase, ref n, Av1ContextLayout.NmvcJointsCdf, joint, 4);
+        default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(joint, Av1ContextLayout.NmvcJointsCdf, 4));
         for (int comp = joint >= 2 ? 0 : 1; comp < ((joint & 1) != 0 ? 2 : 1); comp++)
         {
             int b = comp == 0 ? 0 : Av1ContextLayout.NmvcC1ClassesCdf - Av1ContextLayout.NmvcC0ClassesCdf;
@@ -1463,14 +1492,13 @@ internal static class Av1InterEncodeKernels
             int mvClass = offset < 16 ? 0 : 28 - System.Numerics.BitOperations.LeadingZeroCount((uint)offset);
             int d = offset - (mvClass == 0 ? 0 : 2 << (mvClass + 2));
             int integer = d >> 3, fraction = (d >> 1) & 3;
-            Bool(sym, slotBase, ref n, Av1ContextLayout.NmvcC0SignCdf + b, v < 0 ? 1 : 0);
-            Symbol(sym, slotBase, ref n, Av1ContextLayout.NmvcC0ClassesCdf + b, mvClass, 11);
-            if (mvClass == 0) Bool(sym, slotBase, ref n, Av1ContextLayout.NmvcC0Class0Cdf + b, integer);
+            default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(v < 0 ? 1 : 0, Av1ContextLayout.NmvcC0SignCdf + b, 2));
+            default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(mvClass, Av1ContextLayout.NmvcC0ClassesCdf + b, 11));
+            if (mvClass == 0) default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(integer, Av1ContextLayout.NmvcC0Class0Cdf + b, 2));
             else
                 for (int i = 0; i < mvClass; i++)
-                    Bool(sym, slotBase, ref n, Av1ContextLayout.NmvcC0BitsCdf + b + i * 3, (integer >> i) & 1);
-            Symbol(sym, slotBase, ref n,
-                b + (mvClass == 0 ? Av1ContextLayout.NmvcC0Class0FpCdf + integer * 5 : Av1ContextLayout.NmvcC0FpCdf), fraction, 4);
+                    default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry((integer >> i) & 1, Av1ContextLayout.NmvcC0BitsCdf + b + i * 3, 2));
+            default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(fraction, b + (mvClass == 0 ? Av1ContextLayout.NmvcC0Class0FpCdf + integer * 5 : Av1ContextLayout.NmvcC0FpCdf), 4));
         }
     }
 

@@ -50,6 +50,12 @@ public abstract partial class CodecsTestBase
             (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, LargeBlocks = true, LargeTransforms = on },
             enc => enc.CountCodedBlocksAsync(), new[] { "coded 8x8", "16x16", "32x32", "64x64" }, new[] { 2, 3 }, keyBytes: 1, interBytes: 1);
 
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_EveryPredictor_CodesLess()
+        => Av1BlockSizesAsync("every vector predictor", every: 200, still: false,
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, EveryPredictor = on },
+            enc => enc.CountPredictorsAsync(), new[] { "first", "second", "third" }, new[] { 1, 2 }, keyBytes: 1, interBytes: 1);
+
     /// <summary>
     /// Encodes a key frame, three inter frames and a repeated one with an option off and on. <paramref name="count"/>: the last frame's blocks by
     /// <paramref name="kinds"/>, all of which must occur with it, and those of <paramref name="optional"/> not without it. <paramref name="keyBytes"/>,

@@ -487,7 +487,7 @@ internal static class Av1LargeTransformKernels
     private static int Place(int col, int row, int size, bool byRows) => byRows ? row * size + col : col * size + row;
 }
 
-/// <summary>What Av1LargeTransformKernels makes of a transform block's symbols.</summary>
+/// <summary>What the encoder makes of a block's symbols: a transform block's (Av1LargeTransformKernels), an inter mode's (Av1InterEncodeKernels).</summary>
 internal interface IAv1CoefficientSink
 {
     /// <summary>The next entry (Av1SymbolStreamGpu). What <paramref name="n"/> counts, and what is at <paramref name="at"/> of <paramref name="to"/>, is the sink's.</summary>
@@ -501,6 +501,16 @@ internal struct Av1SlotShare : IAv1CoefficientSink
     {
         if (n >= from & n < from + Av1LargeTransformKernels.Share) to[at + (n - from)] = entry;
         n++;
+    }
+}
+
+/// <summary>Writes every symbol, as Av1SymbolStreamGpu.Named does.</summary>
+internal struct Av1EverySymbol : IAv1CoefficientSink
+{
+    public void Put(ArrayView<int> to, long at, ref int n, int from, int entry)
+    {
+        n++;
+        to[at + n] = entry;
     }
 }
 

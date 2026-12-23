@@ -154,6 +154,8 @@ reference_select = 0, every global motion type IDENTITY.
         own that start over. Since 2026-12-23 (right on Velocity: 2 B less a tile, a repeated 352x288 frame 197 -> 88 B) the field has the bytes the largest tile needs instead of 4 (Av1ObuAssembleKernel), and the
         frame keeps the largest tile's probabilities instead of the first's (context_update_tile_id, as libaom). A repeated 352x288 frame takes
         197 B, 116 of them sizes. Measure tiles of 2, 4 superblocks and one tile (AV1_BENCH_TILE), bytes against time, then choose the default.
+  - [~] M7g the vector stack's other entries (2026-12-23, not built): NEWMV against one of three, NEARMV one of three (ref_mv_idx, drl_mode), and the mode by
+        what its symbols cost with the frame's starting probabilities, not by a fixed order (`EveryPredictor`, on; the bench can turn it off).
 - [~] M8 loop restoration. WRITTEN 2026-12-23 (c4299806), to be measured: Av1RestorationGpu + Av1RestorationEncodeKernels. Units of 128
       (256 above 640x480; chroma half). Wiener: alternating least squares, vertical and horizontal taps, two rounds, in integers.
       Self-guided: seven of the sixteen parameter sets, both weights by least squares. Each unit's two filters are really applied with
