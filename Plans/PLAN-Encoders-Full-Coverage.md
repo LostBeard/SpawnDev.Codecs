@@ -138,8 +138,10 @@ reference_select = 0, every global motion type IDENTITY.
            a position splits where that is closer by `SplitSteps` AC steps. Right on Velocity: same bytes with it off; moving squares -4 to -20 %.
         b. intra positions as four 8x8 blocks, by the same rate-distortion cost as the modes (key frames too). Right on Velocity 2026-12-23, moving squares, off -> on: key frames 352x288 q60 24594 -> 22597 B (luma MAE 1.017 -> 0.893), q140 13452 -> 13224 (2.479 -> 2.134), 834x470 q100 73022 -> 69655 (1.463 -> 1.298); inter frames with a and b -9 to -22 % B. Costs a second mode search a position.
         c. 32x32 and 64x64 blocks where all four parts have one vector and no coefficients (no larger transform needed; `LargeBlocks`: right on Velocity 2026-12-23, a repeated frame -20 to -26 % B); then with TX_32X32 / TX_64X64.
-           Moving clips hardly merged: a still background keeps a few +-1 coefficients. So `DropLambdaDivisor` (written, not built): an inter transform
-           block without coefficients where they lower the error by less than their bits are worth.
+           Moving clips hardly merged: a still background keeps a few +-1 coefficients. So `DropLambdaDivisor`: an inter transform block
+           without coefficients where they lower the error by less than their bits are worth. On Velocity, a still background with moving squares, 0 -> 16:
+           352x288 q60 7494 -> 4457 B (luma MAE 0.758 -> 0.751), q140 3582 -> 2733 (1.643 -> 1.696), 834x470 q100 21360 -> 14761 (1.053 -> 1.084); large
+           blocks then another -2 to -3 %. The bench on real video decides the divisor.
         d. rectangular blocks; 4x4 transforms and blocks below 8x8.
   - [ ] M7e-4 palette.
   - [ ] M7f tiles cost bytes: files have tiles of one superblock (30 at 352x288), for the symbol coder's speed. Each has a size field and probabilities of its
