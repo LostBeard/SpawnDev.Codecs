@@ -44,7 +44,7 @@ public abstract partial class CodecsTestBase
                     using var serial = new Vp9EncoderGpu(acc) { SerialEntropy = true, TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
                     using var parallel = new Vp9EncoderGpu(acc) { SerialEntropy = false, TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
                     // without the choices, and without a lambda: the other way through the same kernels
-                    using var plain = new Vp9EncoderGpu(acc) { TileColumnsLog2 = tiles, TileRowsLog2 = tiles, SmallBlocks = false, LargeBlocks = false, IntraBlocks = false,
+                    using var plain = new Vp9EncoderGpu(acc) { TileColumnsLog2 = tiles, TileRowsLog2 = tiles, SmallBlocks = false, LargeBlocks = false, LargeIntraBlocks = false, IntraBlocks = false,
                         SwitchableFilters = false, GoldenReferences = false, InterLambdaDivisor = 0 };
                     using var dec = new Vp9DecoderGpu(acc);
                     long bytes = 0, plainBytes = 0, raw = 0;

@@ -163,7 +163,7 @@ internal static class Vp9LargeBlockKernels
     /// The DCT of the <paramref name="n"/> x <paramref name="n"/> residual (16 or 32, raster) at <paramref name="at"/>, in place, through the 1024 ints after it: 8 times
     /// the orthonormal transform, as the smaller ones here have it. (VP9's own 32x32 coefficients are half of that, and so is what a level stands for.)
     /// </summary>
-    private static void Transform(ArrayView<int> work, ArrayView<int> t, int at, int n)
+    internal static void Transform(ArrayView<int> work, ArrayView<int> t, int at, int n)
     {
         int step = 32 / n;
         for (int pass = 0; pass < 2; pass++)   // the columns, then the rows

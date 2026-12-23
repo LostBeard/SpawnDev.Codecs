@@ -311,7 +311,7 @@ public abstract partial class CodecsTestBase
                     using var enc = new Vp9EncoderGpu(acc) { BackwardAdaptation = pass == 0 };
                     if (!tools)
                     {
-                        enc.TransformSizes = enc.SmallBlocks = enc.LargeBlocks = enc.ForwardUpdates = false;
+                        enc.TransformSizes = enc.SmallBlocks = enc.LargeBlocks = enc.LargeIntraBlocks = enc.ForwardUpdates = false;
                         enc.InterLambdaDivisor = 0;
                     }
                     using var dec = new Vp9DecoderGpu(acc);

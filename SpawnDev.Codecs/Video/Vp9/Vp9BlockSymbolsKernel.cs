@@ -176,10 +176,10 @@ internal static class Vp9BlockSymbols
     /// <summary>
     /// The coefficient context of the transform block at (<paramref name="x4"/>, <paramref name="y4"/>), 4 pixel units of the plane: whether a transform above it
     /// has a coefficient, plus whether one left of it has. The cells above and left of it are read from the eobs of the transform blocks that hold them; those past
-    /// the picture's right / bottom edge, above its first row and left of the tile are 0.
+    /// the picture's right / bottom edge, above its first row and left of the tile are 0. <paramref name="sides"/>: which cells count, 1 above, 2 left, 3 both.
     /// </summary>
     internal static int CoefContext(ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> t, int plane, int tx, int x4, int y4, int sx, int sy,
-        int miCols, int miRows, int sbCols, int grid, int tileMiCol)
+        int miCols, int miRows, int sbCols, int grid, int tileMiCol, int sides = 3)
     {
         int n = 1 << tx, above = 0, left = 0;
         int cols4 = (miCols * 2) >> sx, rows4 = (miRows * 2) >> sy, tileX4 = (tileMiCol * 2) >> sx;
@@ -187,7 +187,7 @@ internal static class Vp9BlockSymbols
         {
             bool side = k >= n;
             int cx = side ? x4 - 1 : x4 + k, cy = side ? y4 + k - n : y4 - 1;
-            bool inside = cx >= tileX4 & cy >= 0 & cx < cols4 & cy < rows4;
+            bool counts = (sides & (side ? 2 : 1)) != 0, inside = counts & cx >= tileX4 & cy >= 0 & cx < cols4 & cy < rows4;
             int nonzero = 0;
             if (inside)
             {

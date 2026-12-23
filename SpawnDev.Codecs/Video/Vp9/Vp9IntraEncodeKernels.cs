@@ -129,18 +129,19 @@ internal static class Vp9IntraEncodeKernels
     /// <summary>
     /// Thread i: the i-th 16x16 position of anti-diagonal <paramref name="diag"/> (row + col = diag, rows from the top), when its block is an intra block. Writes
     /// its modes, levels, eobs and skip flag, and its reconstruction into <paramref name="pool"/>. <paramref name="t"/>: <see cref="Vp9EncT.Tables"/>;
-    /// <paramref name="ctx"/>: the frame's probabilities.
+    /// <paramref name="ctx"/>: the frame's probabilities. <paramref name="costs"/>[2 * position]: what it costs. <paramref name="rows"/>: which positions of the
+    /// anti-diagonal, 0: all (<see cref="Vp9LargeIntraKernels.InTurn"/>).
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraWaveKernel(Index1D i, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
-        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<short> levels, ArrayView<int> scratch, int diag)
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> scratch, int diag, int rows)
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
         int leafCols = (miCols + 1) >> 1, leafRows = (miRows + 1) >> 1;
         int rMin = diag - (leafCols - 1);
         if (rMin < 0) rMin = 0;
         int leafRow = rMin + i, leafCol = diag - leafRow;
-        bool live = leafRow < leafRows & leafCol >= 0;
+        bool live = leafRow < leafRows & leafCol >= 0 & Vp9LargeIntraKernels.InTurn(leafRow, rows);
         int first = (leafRow * 2 * miCols + leafCol * 2) * Vp9Mi.Stride;
         if (live) live = mi[first + Vp9Mi.Ref0] == Vp9Mi.IntraFrame;
         if (!live) return;
@@ -272,5 +273,7 @@ internal static class Vp9IntraEncodeKernels
                 }
             }
         }
+        bool split = choose & splitCost < wholeCost;
+        costs[2 * (leafRow * leafCols + leafCol)] = split ? splitCost : wholeCost;
     }
 }

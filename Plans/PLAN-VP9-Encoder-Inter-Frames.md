@@ -135,7 +135,9 @@ one symbol pass that writes whatever they say, and the choices made by prices.
     the three prediction + transform passes.
   - [~] b. 32x32 / 64x64 inter blocks where the leaves agree (`LargeBlocks`, `Vp9LargeBlockKernels`), with TX_32X32 or TX_16X16: after the 16x16 positions are coded, four
     blocks of one vector are coded as one and joined where that costs less; first 32x32, then 64x64. Two launches a size (decide, write), then the prediction once more.
-  - [ ] c. 32x32 and 64x64 intra blocks with TX_32X32 on key frames.
+  - [~] c. 32x32 and 64x64 intra blocks with TX_32X32 or TX_16X16 on key frames (`LargeIntraBlocks`, `Vp9LargeIntraKernels`; written, not built yet): an area's quarters are
+    coded, then the area as one block with every mode, and the cheaper stays. The next blocks predict from it, so the anti-diagonals are those of the 64x64 areas, 13 launches
+    each (a frame has about three times as many as before). To measure: what it gives, and the time of a key frame. Open: large intra blocks in inter frames.
   - [ ] d. below 8x8: 4x4, 4x8, 8x4, intra and inter. Rectangular blocks above 8x8.
   - [ ] e. then the walker and the old key frame path go.
 - [~] **S5, probabilities** (`ForwardUpdates`, `Vp9ProbabilityUpdate`): forward updates in the compressed header from the frame's counts (all tiles are counted before the

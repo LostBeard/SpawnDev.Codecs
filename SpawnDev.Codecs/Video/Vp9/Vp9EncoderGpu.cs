@@ -7,7 +7,7 @@
 // The encoder writes the full decoder's own layouts and runs the decoder's reconstruction code on them, so the reference
 // it keeps is what any decoder reconstructs (see Vp9InterEncodeKernels.cs). Key frames have intra blocks only: of the steps
 // below they take the setup, then Vp9IntraEncodeKernels.IntraWaveKernel (modes, levels and reconstruction, one anti-diagonal
-// of blocks per launch), the loop filter, the tiles and headers of their own.
+// of blocks per launch) and Vp9LargeIntraKernels (32x32 and 64x64 blocks), the loop filter, the tiles and headers of their own.
 //
 //   PlanePadKernel                       tight source planes -> the source buffer (frame buffer layout)
 //   Vp9MotionSearchKernels               the motion search: pyramid, full-pel MV per leaf (before the setup), then
@@ -110,7 +110,10 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>>? _intraTest;
     /// <summary>Loaded with the first frame that chooses intra modes (<see cref="IntraModes"/>, <see cref="IntraBlocks"/>).</summary>
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
-        ArrayView<int>, int>? _intra;
+        ArrayView<long>, ArrayView<int>, int, int>? _intra;
+    /// <summary>Loaded with the first key frame that may join its blocks (<see cref="LargeIntraBlocks"/>).</summary>
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
+        ArrayView<long>, ArrayView<int>, int, int, int>? _largeIntra;
     /// <summary>Loaded with the first frame that filters (<see cref="LoopFilter"/>).</summary>
     private Vp9EncoderLoopFilterGpu? _filter;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _pack;
@@ -231,6 +234,12 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <see cref="Vp9LargeBlockKernels"/>). Needs a lambda (<see cref="InterLambdaDivisor"/>); <see cref="WalkerEntropy"/> needs it off.
     /// </summary>
     internal bool LargeBlocks { get; set; } = true;
+
+    /// <summary>
+    /// Key frames code areas of 32x32 and 64x64 as one intra block where that costs less than its quarters (the default; <see cref="Vp9LargeIntraKernels"/>). Needs
+    /// <see cref="IntraModes"/>; <see cref="WalkerEntropy"/> needs it off.
+    /// </summary>
+    internal bool LargeIntraBlocks { get; set; } = true;
 
     /// <summary>Key frames choose each block's modes among all ten (the default). Off: DC prediction only (<see cref="Vp9KeyframeEncoderGpu"/>, which has no lossless frames: those choose all the same), to compare with.</summary>
     internal bool IntraModes { get; set; } = true;
@@ -383,6 +392,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => { if (IntraModes || IntraBlocks) await LoadIntraAsync(); },
             async () => { if (SmallBlocks) await LoadSmallAsync(); },
             async () => { if (LargeBlocks) await LoadLargeAsync(); },
+            async () => { if (IntraModes && LargeIntraBlocks) await LoadLargeIntraAsync(); },
             async () => { if (IntraBlocks) await LoadIntraTestAsync(); },
             async () => { if (SwitchableFilters) await LoadFilterChoiceAsync(); },
             async () => { if (GoldenReferences) await LoadReferenceChoiceAsync(); },
@@ -407,7 +417,10 @@ public sealed class Vp9EncoderGpu : IDisposable
         ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>>(Vp9IntraEncodeKernels.IntraTestKernel);
 
     private async Task LoadIntraAsync() => _intra ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
-        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, int>(Vp9IntraEncodeKernels.IntraWaveKernel);
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int>(Vp9IntraEncodeKernels.IntraWaveKernel);
+
+    private async Task LoadLargeIntraAsync() => _largeIntra ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int, int>(Vp9LargeIntraKernels.LargeIntraKernel);
 
     /// <summary>The loop filter's kernels, unless they are loaded or not needed.</summary>
     private async Task LoadFilterAsync()
@@ -494,11 +507,12 @@ public sealed class Vp9EncoderGpu : IDisposable
         _dq = _acc.Allocate1D<int>((long)sbCount * _dqStride);
         _levels = _acc.Allocate1D<short>((long)sbCount * _dqStride);
         // the decoder kernels' scratch: per prediction unit, per inter transform block (Vp9RArg.ResidualScratchAt); the intra wave's: per thread;
-        // the 8x8 units' vector search: per unit; the large blocks: per 32x32 area
+        // the 8x8 units' vector search: per unit; the large blocks: per 32x32 area; the large intra blocks: per thread
         long predUnits = PredUnits(sbCols, sbRows);
         long intraThreads = Math.Min((miCols + 1) >> 1, (miRows + 1) >> 1);
+        long largeIntraInts = Math.Max(DiagonalUnits(miCols, miRows, 2) * (long)Vp9LargeIntraKernels.ThreadInts(2), DiagonalUnits(miCols, miRows, 3) * (long)Vp9LargeIntraKernels.ThreadInts(3));
         _scratch = _acc.Allocate1D<int>(Math.Max(Math.Max(predUnits * Vp9InterPred.RegionScratchInts, ((long)sbCount * _dqStride >> 2) * 5),
-            Math.Max(intraThreads * Vp9IntraEncodeKernels.ThreadInts, Math.Max((long)miCount * Vp9InterPred.ScratchInts, (long)LargeUnits(miCols, miRows, 2) * Vp9LargeBlockKernels.ThreadInts))));
+            Math.Max(Math.Max(intraThreads * Vp9IntraEncodeKernels.ThreadInts, largeIntraInts), Math.Max((long)miCount * Vp9InterPred.ScratchInts, (long)LargeUnits(miCols, miRows, 2) * Vp9LargeBlockKernels.ThreadInts))));
         // _tile: one slot per tile, allocated per frame for its grid (EncodeBlocksAsync)
         int leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
         _mvs = _acc.Allocate1D<int>(leafCount);
@@ -535,6 +549,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         Vp9EArg.BuildTokens(e, Vp9T.MvClassTree, Vp9EArg.ClassTok);
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
     }
+
+    /// <summary>The most blocks of 8 &lt;&lt; <paramref name="log2"/> pixels on one anti-diagonal of the picture.</summary>
+    private static int DiagonalUnits(int miCols, int miRows, int log2) => Math.Min(((miCols - 1) >> log2) + 1, ((miRows - 1) >> log2) + 1);
 
     /// <summary>Areas of 8 &lt;&lt; <paramref name="log2"/> pixels a picture has, those at its edges included.</summary>
     private static int LargeUnits(int miCols, int miRows, int log2) => (((miCols - 1) >> log2) + 1) * (((miRows - 1) >> log2) + 1);
@@ -635,8 +652,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> yPlane, ArrayView1D<byte, Stride1D.Dense> uPlane, ArrayView1D<byte, Stride1D.Dense> vPlane,
         int width, int height, ArrayView1D<byte, Stride1D.Dense> output, int baseQIndex, Vp9PlaneLayout layout, int cur, bool key, int references)
     {
-        if (WalkerEntropy && (TransformSizes || SmallBlocks || LargeBlocks || IntraBlocks || SwitchableFilters || GoldenReferences))
-            throw new InvalidOperationException("WalkerEntropy codes one inter block, transform size, filter and reference per position: TransformSizes, SmallBlocks, LargeBlocks, IntraBlocks, SwitchableFilters and GoldenReferences must be off.");
+        if (WalkerEntropy && (TransformSizes || SmallBlocks || LargeBlocks || LargeIntraBlocks || IntraBlocks || SwitchableFilters || GoldenReferences))
+            throw new InvalidOperationException("WalkerEntropy codes one block, transform size, filter and reference per position: TransformSizes, SmallBlocks, LargeBlocks, LargeIntraBlocks, IntraBlocks, SwitchableFilters and GoldenReferences must be off.");
         // Quantizer 0: the Walsh-Hadamard transform with exact levels, 4x4 only, no loop filter. The frames' choices then compare bits alone.
         bool lossless = baseQIndex == 0, txSelect = TransformSizes && !lossless;
         if (WalkerEntropy && lossless) throw new InvalidOperationException("WalkerEntropy knows one transform size per block size: no lossless frames (quantizer 0).");
@@ -800,12 +817,37 @@ public sealed class Vp9EncoderGpu : IDisposable
             await LoadIntraAsync();   // loaded already, unless IntraModes or IntraBlocks changed since
             int leafCols = (miCols + 1) >> 1, leafRows = (miRows + 1) >> 1;
             var waves = new LaunchPacer(_acc);
-            for (int d = 0; d < leafRows + leafCols - 1; d++)
+            async Task PositionsAsync(int d, int rows)
             {
-                if (found != null && found[1 + d] == 0) continue;
-                _intra!(Math.Min(leafRows, leafCols), pool, src, _args.View, _tables.View, frameContext, _mi!.View, _sb!.View, _levels!.View, _scratch!.View, d);
+                if (d > leafRows + leafCols - 2 || found != null && found[1 + d] == 0) return;
+                _intra!(Math.Min(leafRows, leafCols), pool, src, _args.View, _tables.View, frameContext, _mi!.View, _sb!.View, _levels!.View, _leafCosts!.View, _scratch!.View, d, rows);
                 await waves.LaunchedAsync();
             }
+            async Task AreasAsync(int log2, int d, int rows)
+            {
+                if (d > ((miRows - 1) >> log2) + ((miCols - 1) >> log2)) return;
+                _largeIntra!(DiagonalUnits(miCols, miRows, log2), pool, src, _args.View, _tables.View, frameContext, _mi!.View, _sb!.View, _levels!.View, _leafCosts!.View,
+                    _scratch!.View, d, rows, log2);
+                await waves.LaunchedAsync();
+            }
+            if (key && LargeIntraBlocks)
+            {
+                await LoadLargeIntraAsync();   // loaded already, unless LargeIntraBlocks changed since
+                // The areas of 64x64 by their anti-diagonals, of each the quarters in coding order, by theirs: the first (in even rows), the second and third (neither needs the
+                // other), the last (in odd rows), then the area as one block. Each quarter of 32x32 in the same way from its 16x16 positions.
+                int[] turns = { 1, 0, 2 };   // Vp9LargeIntraKernels.InTurn
+                for (int d = 0; d <= ((miRows - 1) >> 3) + ((miCols - 1) >> 3); d++)
+                {
+                    for (int q = 0; q < 3; q++)
+                    {
+                        for (int p = 0; p < 3; p++) await PositionsAsync(2 * (2 * d + q) + p, turns[q] << 2 | turns[p]);
+                        await AreasAsync(2, 2 * d + q, turns[q]);
+                    }
+                    await AreasAsync(3, d, 0);
+                }
+            }
+            else
+                for (int d = 0; d < leafRows + leafCols - 1; d++) await PositionsAsync(d, 0);
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "intra waves");
         }
         if (key)

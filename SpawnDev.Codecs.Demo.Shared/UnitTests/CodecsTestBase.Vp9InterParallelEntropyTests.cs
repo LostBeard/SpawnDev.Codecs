@@ -39,9 +39,9 @@ public abstract partial class CodecsTestBase
                     int[] mix = { 0, PackIntMv(-4, 6), PackIntMv(-4, 6), PackIntMv(4, -6), PackIntMv(250, -380), 0, PackIntMv(-130, 2), PackIntMv(-4, 6) };
                     for (int i = 0; i < mvs!.Length; i++) mvs[i] = field == 1 ? PackIntMv(-4, 6) : mix[(i * 5 + i / cols * 3) % mix.Length];
                 }
-                using var serial = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true, WalkerEntropy = true, TransformSizes = false, SmallBlocks = false, LargeBlocks = false, IntraBlocks = false, SwitchableFilters = false, GoldenReferences = false, ForwardUpdates = false };
-                using var serialCoder = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true, TransformSizes = false, SmallBlocks = false, LargeBlocks = false, IntraBlocks = false, SwitchableFilters = false, GoldenReferences = false, ForwardUpdates = false };
-                using var parallel = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = false, TransformSizes = false, SmallBlocks = false, LargeBlocks = false, IntraBlocks = false, SwitchableFilters = false, GoldenReferences = false, ForwardUpdates = false };
+                using var serial = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true, WalkerEntropy = true, TransformSizes = false, SmallBlocks = false, LargeBlocks = false, LargeIntraBlocks = false, IntraBlocks = false, SwitchableFilters = false, GoldenReferences = false, ForwardUpdates = false };
+                using var serialCoder = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true, TransformSizes = false, SmallBlocks = false, LargeBlocks = false, LargeIntraBlocks = false, IntraBlocks = false, SwitchableFilters = false, GoldenReferences = false, ForwardUpdates = false };
+                using var parallel = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = false, TransformSizes = false, SmallBlocks = false, LargeBlocks = false, LargeIntraBlocks = false, IntraBlocks = false, SwitchableFilters = false, GoldenReferences = false, ForwardUpdates = false };
                 long total = 0;
                 for (int n = 0; n < frames; n++)
                 {

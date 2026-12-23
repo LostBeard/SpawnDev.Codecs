@@ -324,6 +324,27 @@ public abstract partial class CodecsTestBase
     // Velocity, 288x288 at q 20 / 80 / 160: +0.1, -0.3, -1.2 %. All there is to save here is the syntax of still 16x16 blocks, which costs next to nothing once the
     // probabilities know them; what large blocks give on real clips is the bench's question
 
+    /// <summary>The key frames alone: the inter frames after them predict from other pixels then. The limit is an expectation, not measured.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_LargeIntraBlocks_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("32x32 and 64x64 intra blocks", Vp9SkyFrame, e => e.LargeIntraBlocks = false, new[] { 9, 12 }, keyFrames: true, limit: 0.99, interFrames: false);
+
+    /// <summary>The still shapes' ground, and over it two thirds of sky: a flat part, and one whose light changes over more than a block.</summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9SkyFrame(int w, int h, int n)
+    {
+        var (y, u, v) = Vp9ShapesFrame(w, h, n, 12000);
+        int cw = (w + 1) / 2, sky = h * 2 / 3;
+        for (int r = 0; r < sky; r++)
+            for (int c = 0; c < w; c++)
+            {
+                double light = c < w / 3 ? 0 : 24 * Math.Sin((c - w / 3) / 23.0) * Math.Cos(r / 19.0);
+                y[r * w + c] = (byte)Math.Round(150 + light);
+                u[(r / 2) * cw + c / 2] = 140;
+                v[(r / 2) * cw + c / 2] = 118;
+            }
+        return (y, u, v);
+    }
+
     /// <summary>The header changes a probability only where that saves bits, so no frame may get larger. (What a decoder makes of the changes: also the adaptation test.)</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_ForwardUpdates_DecoderAgreesAndCostsLess() =>
@@ -334,7 +355,7 @@ public abstract partial class CodecsTestBase
     /// bytes, blocks of every one of <paramref name="sizes"/> are used, and the choice makes the frames cost less, by the encoder's own measure.
     /// </summary>
     private async Task Vp9BlockChoiceTestAsync(string name, Func<int, int, int, (byte[] Y, byte[] U, byte[] V)> picture, Action<Vp9EncoderGpu> without, int[] sizes, bool keyFrames, double limit,
-        bool intraBlocks = false, bool filters = false, bool olderReferences = false, Action<Vp9EncoderGpu>? setup = null)
+        bool intraBlocks = false, bool filters = false, bool olderReferences = false, Action<Vp9EncoderGpu>? setup = null, bool interFrames = true)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
@@ -343,7 +364,8 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             var report = new List<string>();
             var used = new long[2, sizes.Length];   // of key frames, of inter frames
-            long largest = 0;   // inter blocks with 32x32 transforms
+            var largest = new long[2];   // intra blocks of key frames and inter blocks with 32x32 transforms
+            int kinds = interFrames ? 2 : 1;
             var filtered = new long[3];   // inter blocks with the regular, smooth and sharp filter
             var referenced = new long[4];   // blocks of inter frames: intra, from LAST, GOLDEN, ALTREF
             long intra = 0, positions = 0;   // of inter frames: 16x16 positions with intra blocks, all of them
@@ -377,7 +399,7 @@ public abstract partial class CodecsTestBase
                         int kind = key ? 0 : 1;
                         var blocks = await parallel.ReadBlockSizesAsync();
                         for (int k = 0; k < sizes.Length; k++) used[kind, k] += blocks[sizes[k]];
-                        largest += (await parallel.ReadTransformSizesAsync())[7];
+                        largest[kind] += (await parallel.ReadTransformSizesAsync())[key ? 3 : 7];
                         intra += parallel.LastIntraPositions;
                         if (!key) filtered = filtered.Zip(await parallel.ReadFiltersAsync(), (sum, k) => sum + k).ToArray();
                         if (!key) referenced = referenced.Zip(await parallel.ReadReferencesAsync(), (sum, k) => sum + k).ToArray();
@@ -389,7 +411,7 @@ public abstract partial class CodecsTestBase
                         wholeBytes[kind] += c.Length;
                         wholeError[kind] += SquaredError(source, await whole.ReadReconAsync());
                     }
-                    for (int kind = keyFrames ? 0 : 1; kind < 2; kind++)
+                    for (int kind = keyFrames ? 0 : 1; kind < kinds; kind++)
                     {
                         double worth = step * step / (kind == 0 ? 8 : 16) / 64;   // as the encoder decides: IntraLambdaDivisor, InterLambdaDivisor
                         double cost = error[kind] + 8 * worth * bytes[kind], wholeCost = wholeError[kind] + 8 * worth * wholeBytes[kind];
@@ -398,15 +420,15 @@ public abstract partial class CodecsTestBase
                     }
                 }
             string Counts(int kind) => string.Join(" / ", Enumerable.Range(0, sizes.Length).Select(k => used[kind, k]));
-            string counts = $"{name}: {Counts(0)} in key frames, {Counts(1)} in inter frames, {largest} inter blocks with 32x32 transforms, intra blocks at {intra} of the inter frames' {positions} positions, filters regular / smooth / sharp {string.Join(" / ", filtered)}, blocks intra / from LAST / GOLDEN / ALTREF {string.Join(" / ", referenced)}";
+            string counts = $"{name}: {Counts(0)} in key frames, {Counts(1)} in inter frames, {largest[0]} intra blocks of key frames and {largest[1]} inter blocks with 32x32 transforms, intra blocks at {intra} of the inter frames' {positions} positions, filters regular / smooth / sharp {string.Join(" / ", filtered)}, blocks intra / from LAST / GOLDEN / ALTREF {string.Join(" / ", referenced)}";
             Console.WriteLine($"[report] {acc.AcceleratorType}: {counts}; " + string.Join(" | ", report));
-            for (int kind = keyFrames ? 0 : 1; kind < 2; kind++)
+            for (int kind = keyFrames ? 0 : 1; kind < kinds; kind++)
                 for (int k = 0; k < sizes.Length; k++)
                     if (used[kind, k] == 0) failures.Add($"a block size is never used: {counts}");
             if (olderReferences && (referenced[2] == 0 || referenced[3] == 0)) failures.Add($"a reference is never used: {counts}");
             if (filters && filtered.Any(k => k == 0)) failures.Add($"a filter is never used: {counts}");
             if (intraBlocks && intra == 0) failures.Add($"no inter frame has an intra block: {counts}");
-            if (sizes.Contains(9) && largest == 0) failures.Add($"32x32 transforms are never used: {counts}");
+            if (sizes.Contains(9) && largest[keyFrames ? 0 : 1] == 0) failures.Add($"32x32 transforms are never used: {counts}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));
         }
         finally { ReleaseAccelerator(ctx, acc); }
