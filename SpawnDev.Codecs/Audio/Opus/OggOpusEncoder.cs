@@ -302,7 +302,7 @@ public static class OggOpusEncoder
     {
         ArgumentNullException.ThrowIfNull(accelerator);
         options ??= new OggOpusEncodeOptions();
-        var head = Array.Empty<byte>();
+        var head = System.Array.Empty<byte>();
         var packets = new List<EncodedOpusPacket>();
         await EncodeCoreAsync(accelerator, pcm, sampleRate, channels, options, h => head = h,
             (packet, pts, duration) => packets.Add(new EncodedOpusPacket(packet.ToArray(), pts, duration)));
