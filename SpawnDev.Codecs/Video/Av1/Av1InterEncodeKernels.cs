@@ -1237,7 +1237,7 @@ internal static class Av1InterEncodeKernels
             else
                 for (int i = 0; i < mvClass; i++)
                     Bool(sym, slotBase, ref n, Av1ContextLayout.NmvcC0BitsCdf + b + i * 3, (integer >> i) & 1);
-            Symbol(sym, slotBase, ref n, constants,
+            Symbol(sym, slotBase, ref n,
                 b + (mvClass == 0 ? Av1ContextLayout.NmvcC0Class0FpCdf + integer * 5 : Av1ContextLayout.NmvcC0FpCdf), fraction, 4);
         }
     }
