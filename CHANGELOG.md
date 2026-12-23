@@ -53,6 +53,8 @@
   encoder picks each frame's quantizer in one pass, from what the frames before it took; `QIndex` is then the finest one it may use.
   For streaming, `VideoBufferSeconds` also keeps every frame no larger than what a player that collected so many seconds first has received
   when the frame is due; a frame that would be larger is coded again.
+  `VideoTwoPass` codes the video twice, the first time to learn what each frame needs: the file meets the bitrate more closely, and clips whose
+  content changes look better for the same bytes.
 - **AV1 files: chroma from luma.** Intra blocks, in key frames and for new content in inter frames, can predict their colour from
   their own brightness (UV_CFL_PRED), where that codes better. 352x288 at q 60, off / on: a texture whose colour follows its
   brightness 45201 / 30136 bytes at a chroma error of 1.767 / 0.654; a smooth picture 16180 / 15242 bytes at 1.149 / 1.025; an inter

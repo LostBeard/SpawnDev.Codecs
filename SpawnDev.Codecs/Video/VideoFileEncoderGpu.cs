@@ -61,7 +61,7 @@ public sealed record VideoFileEncodeOptions
     /// <summary>Base quantizer index (VP9 / AV1 1..255, VP8 0..127; lower is better quality, bigger file). Null: 30 for VP8 and VP9, 32 for AV1.</summary>
     public int? QIndex { get; init; }
     /// <summary>
-    /// The video's bitrate in bits per second, on average over the file: the encoder picks each frame's quantizer (one pass). <see cref="QIndex"/> is then
+    /// The video's bitrate in bits per second, on average over the file: the encoder picks each frame's quantizer (in one pass, or two: <see cref="VideoTwoPass"/>). <see cref="QIndex"/> is then
     /// the finest one it may use, for pictures that need fewer bits than this; null: no limit. Null: <see cref="QIndex"/> for every frame.
     /// </summary>
     public long? VideoBitrate { get; init; }
@@ -71,6 +71,11 @@ public sealed record VideoFileEncodeOptions
     /// average over the file counts. Sound and the file's framing come on top.
     /// </summary>
     public double? VideoBufferSeconds { get; init; }
+    /// <summary>
+    /// With <see cref="VideoBitrate"/>: codes the video twice, the first time only to learn what each frame needs. The file then meets the bitrate closely, and
+    /// its bytes go where they do the most: the quality is more even and, for clips whose content changes, better. Takes up to twice the time.
+    /// </summary>
+    public bool VideoTwoPass { get; init; }
     /// <summary>Opus bitrate in bits per second. Null: 64000 mono, 96000 stereo.</summary>
     public int? AudioBitrate { get; init; }
     /// <summary>
@@ -378,11 +383,29 @@ public sealed class VideoFileEncoderGpu : IDisposable
             throw new NotSupportedException("VideoBitrate changes the frames' quantizer: segments with absolute quantizers (Vp8Segments.Absolute) do not follow it.");
         if (options.VideoBufferSeconds is { } buffer && (options.VideoBitrate == null || !(buffer > 0) || double.IsInfinity(buffer)))
             throw new ArgumentOutOfRangeException(nameof(options), "VideoBufferSeconds is a positive number of seconds of VideoBitrate, which it needs.");
+        if (options.VideoTwoPass && options.VideoBitrate == null) throw new ArgumentException("VideoTwoPass divides the bytes of VideoBitrate, which it needs.", nameof(options));
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
 
         // video packets (key frames keyInterval apart, inter frames between)
-        var packets = await EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, codec, q, keyInterval,
-            options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets, options);
+        Task<List<Packet>> VideoAsync(VideoRateControl? rate, bool measure) => EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, codec, q, keyInterval,
+            options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets, options, rate, measure);
+        VideoRateControl? rate = null;
+        if (options.VideoBitrate is { } bitrate)
+        {
+            double fps = (double)fpsNum / fpsDen;
+            long pixels = (long)width * height;
+            var steps = codec == VideoCodec.Vp8 ? Vp8Quantizer.AcQLookup : (av1 ? Av1DequantTables.AcLookup8 : Vp9Dequantizer.AcQLookup8).Select(s => (int)s);
+            int finest = options.QIndex ?? (codec == VideoCodec.Vp8 ? 0 : 1);
+            if (options.VideoTwoPass)
+            {
+                // what each frame needs, at quantizers near the final ones: one pass for the average alone, its frames thrown away
+                var first = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest);
+                await VideoAsync(first, measure: true);
+                rate = new VideoTwoPassRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, first.Log);
+            }
+            else rate = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds);
+        }
+        var packets = await VideoAsync(rate, measure: false);
         // audio packets
         OpusPacketStream? opus = null;
         if (audio != null && audio.Samples.Length > 0)
@@ -418,9 +441,12 @@ public sealed class VideoFileEncoderGpu : IDisposable
             throw new ArgumentException($"The segment map has {map.Length} bytes; a {width}x{height} picture has {mbs} macroblocks: one map, or one for each of the {frameCount} frames.", nameof(options));
     }
 
+    /// <summary>The video's frames, coded in order.</summary>
+    /// <param name="rate">Chooses each frame's quantizer; null: <paramref name="q"/> for all.</param>
+    /// <param name="measure">The first of two passes: no packets, only <paramref name="rate"/>'s log.</param>
     private async Task<List<Packet>> EncodeVideoAsync(int frameCount, bool staged, FrameSource frame, int width, int height,
         int fpsNum, int fpsDen, VideoCodec codec, int q, int keyInterval, int av1LevelLimit, int channels, bool hostPackets,
-        VideoFileEncodeOptions vp8Options)
+        VideoFileEncodeOptions vp8Options, VideoRateControl? rate, bool measure)
     {
         await EnsureKernelsAsync();
         await _toYuv.EnsureKernelsAsync();
@@ -478,17 +504,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // VP8 with hidden frames: the picture alt-ref holds ahead of time (none: -1), inter frames since golden was refreshed
         int altInterval = vp8 ? vp8Options.Vp8AltRefInterval ?? 0 : 0, altAt = -1, sinceGolden = 0;
         long used = 0;
-        // a bitrate: each frame's quantizer from the frames before it; the last key frame's, to compare sizes at one quantizer
-        var rate = vp8Options.VideoBitrate is { } bitrate
-            ? new VideoRateControl(bitrate, (double)fpsNum / fpsDen, frameCount, keyInterval, pixels,
-                vp8 ? Vp8Quantizer.AcQLookup : (av1 ? Av1DequantTables.AcLookup8 : Vp9Dequantizer.AcQLookup8).Select(s => (int)s), vp8Options.QIndex ?? (vp8 ? 0 : 1), vp8Options.VideoBufferSeconds)
-            : null;
+        // with a bitrate: the last key frame's quantizer, to compare sizes at one quantizer
         int keyQ = q;
-        bool undo = vp8Options.VideoBufferSeconds != null;
+        bool undo = vp8Options.VideoBufferSeconds != null && !measure;
         LastFramesAgain = 0;
         if (vp8) _vp8!.KeepUndo = undo;
         else if (!av1) _vp9!.KeepUndo = undo;
-        await EnsurePayloadsAsync(Math.Min((long)frameCount * max / 8, 64L << 20), 0);
+        if (!measure) await EnsurePayloadsAsync(Math.Min((long)frameCount * max / 8, 64L << 20), 0);
 
         // source picture k as Y, U, V
         void Load(int k)
@@ -518,16 +540,19 @@ public sealed class VideoFileEncoderGpu : IDisposable
             Load(k);
             int n;
             bool key = true;
+            // a second pass: the first one found the scene cuts
+            bool? planned = rate?.PlannedKey;
             if (av1)
             {
                 var tiles = av1Tiles;
-                key = k == 0 || sinceKey >= keyInterval;
+                key = planned ?? (k == 0 || sinceKey >= keyInterval);
+                int mostIntra = planned == null ? 50 : 100;
                 if (!key && rate != null) q = rate.Next(key: false);
-                n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, maxIntraPercent: 50);
-                if (!key && (n == 0 || n > KeyBytesAt(q))) key = true;   // a scene cut: the prediction is worth nothing
+                n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, maxIntraPercent: mostIntra);
+                if (!key && planned == null && (n == 0 || n > KeyBytesAt(q))) key = true;   // a scene cut: the prediction is worth nothing
                 if (!key)
                 {
-                    (n, q) = await FitAsync(n, q, at => _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, at, tiles, output.View, maxIntraPercent: 50), _av1Inter!.UndoFrame);
+                    (n, q) = await FitAsync(n, q, at => _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, at, tiles, output.View, maxIntraPercent: mostIntra), _av1Inter!.UndoFrame);
                     key = n == 0;
                 }
                 if (key)
@@ -545,14 +570,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 {
                     // VP8 (Vp8InterFrameEncoderGpu): key frames every keyInterval frames and at a scene cut (an inter frame larger
                     // than the last key frame), every intra mode, the loop filter; its frames reference the one before
-                    key = k == 0 || sinceKey >= keyInterval;
+                    key = planned ?? (k == 0 || sinceKey >= keyInterval);
                     // with hidden frames alt-ref is theirs; else the encoder's own scheme gives it golden's old frame
                     bool golden = ++sinceGolden >= _vp8!.GoldenInterval;
                     _vp8.Frame = altInterval == 0 ? null : new() { AltRefSignBias = k <= altAt, RefreshGolden = golden };
                     if (golden) sinceGolden = 0;
                     if (!key && rate != null) q = rate.Next(key: false);
                     n = key ? 0 : await _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
-                    if (!key && n > KeyBytesAt(q)) key = true;
+                    if (!key && planned == null && n > KeyBytesAt(q)) key = true;
                     if (!key) (n, q) = await FitAsync(n, q, at => _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, at, output.View), _vp8.UndoFrame);
                     if (key)
                     {
@@ -634,6 +659,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // the frame in output to the packets
         async Task StoreAsync(int n, bool key, bool show)
         {
+            if (measure) return;
             if (hostPackets)
             {
                 var bytes = await output.View.SubView(0, n).CopyToHostAsync();

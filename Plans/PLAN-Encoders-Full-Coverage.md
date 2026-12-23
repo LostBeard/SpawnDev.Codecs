@@ -34,7 +34,11 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
       code its last inter frame again (`UndoFrame`). AV1 swaps `_reference` / `_frame` back and, with adapting probabilities, the kept
       context (two buffers take turns); VP9 `_refBuffer`, `_sinceKey`, `_lastFrameType` and the saved frame contexts (adapted in place: a copy before each frame); VP8 the slots, `_sinceGolden`,
       `_segmentRestart` and the kept probabilities (a copy before each frame). Tests: `Vp8 / Vp9 / Av1InterFrameEncoder_UndoneFrame_IsCodedAsNew`
-      (a frame coded coarser, undone and coded again = the frame coded once), `VideoFileEncoder_Vp8 / Vp9 / Av1_FitsThePlayersBuffer`. R4 two passes. R5 crf that gives libvpx's / libaom's quality.
+      (a frame coded coarser, undone and coded again = the frame coded once), `VideoFileEncoder_Vp8 / Vp9 / Av1_FitsThePlayersBuffer`.
+   - [ ] R4 `VideoFileEncodeOptions.VideoTwoPass`: the first pass is R1's, for the average alone; `VideoTwoPassRateControl` plans from its log (one step for the file, key frames
+     finer, busy content coarser by complexity^0.2; with a buffer, stretches between full and empty share one factor) and follows what the frames take. Second pass: the first's key
+     frames, no trial inter frames at cuts. Simulated clips: no loss on steady ones, 0.4 to 4 dB on clips that change. Written 2026-12-23, tests not run yet.
+   - [ ] R5 crf that gives libvpx's / libaom's quality.
 5. **VP9 profiles 1..3 encoding** (4:4:4, 10 / 12-bit: the decoder's IVp9Bits split shows the way).
 
 Each step gets its own section with checkboxes when it starts.

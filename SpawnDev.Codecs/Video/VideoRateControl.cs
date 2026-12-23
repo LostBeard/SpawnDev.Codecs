@@ -9,18 +9,23 @@
 // With a buffer (streaming): the player holds up to that many seconds of the stream, starts when it is full, gets `bitrate` bits a second and takes each
 // frame out whole when it is due. No frame may be larger than what is in the buffer then (Fits); the caller codes one that is again (Coarser).
 // Plain arithmetic on the host (a few operations a frame); no pictures.
+// The frames coded are kept in Log: what a second pass (VideoTwoPassRateControl) plans from.
 
 namespace SpawnDev.Codecs.Video;
 
-internal sealed class VideoRateControl
+/// <summary>A frame as it went into the file, in coding order. <paramref name="Shown"/> false: a hidden frame, which takes no time of its own.</summary>
+internal readonly record struct CodedFrame(bool Key, int QIndex, int Bytes, bool Shown);
+
+internal class VideoRateControl
 {
-    private const double Exponent = 1.2;
+    protected const double Exponent = 1.2;
     /// <summary>A key frame's step is this much finer than the inter frames': its error stays in every frame predicted from it.</summary>
-    private const double KeyFiner = 1.25;
+    protected const double KeyFiner = 1.25;
     /// <summary>The most the step changes from one inter frame to the next.</summary>
     private const double LargestChange = 1.3;
 
     private readonly double[] _steps;
+    private readonly List<CodedFrame> _log = new();
     private readonly int _finest, _frames, _interval, _window;
     private readonly double _frameBytes, _pixels, _capacity;
     // of key frames, of inter frames; 0: none coded yet
@@ -53,17 +58,30 @@ internal sealed class VideoRateControl
         if (bufferSeconds is { } seconds) _buffered = _capacity = Math.Max(bitrate / 8.0 * seconds, _frameBytes);
     }
 
+    protected double[] Steps => _steps;
+    protected int Finest => _finest;
+    protected double FrameBytes => _frameBytes;
+    protected double Capacity => _capacity;
+    protected double Buffered => _buffered;
+    protected double Spent => _spent;
+
+    /// <summary>The frames coded so far.</summary>
+    public IReadOnlyList<CodedFrame> Log => _log;
+
+    /// <summary>In a second pass: whether the next frame is a key frame, as it was in the first. Null: the encoder decides.</summary>
+    public virtual bool? PlannedKey => null;
+
     /// <summary>The bytes the last <see cref="Next"/> aimed at.</summary>
-    public double Target { get; private set; }
+    public double Target { get; protected set; }
 
     /// <summary>True until a frame has been measured: the first key frame's quantizer is a guess, worth a second try when it misses (<see cref="Missed"/>).</summary>
-    public bool Guessing => _keyComplexity == 0;
+    public virtual bool Guessing => _keyComplexity == 0;
 
     /// <summary>Whether <paramref name="bytes"/> is far from what the last <see cref="Next"/> aimed at.</summary>
     public bool Missed(int bytes) => bytes < 0.7 * Target || bytes > 1.4 * Target;
 
     /// <summary>The next frame's quantizer index.</summary>
-    public int Next(bool key)
+    public virtual int Next(bool key)
     {
         int left = Math.Max(1, _frames - _done);
         double saved = _frameBytes * _done - _spent;
@@ -101,8 +119,9 @@ internal sealed class VideoRateControl
     public void Retry(int index, int bytes) => _keyComplexity = Complexity(index, bytes);
 
     /// <summary>A frame went into the file. Hidden frames count as bytes only (<paramref name="shown"/> false).</summary>
-    public void Coded(bool key, int index, int bytes, bool shown = true)
+    public virtual void Coded(bool key, int index, int bytes, bool shown = true)
     {
+        _log.Add(new CodedFrame(key, index, bytes, shown));
         _spent += bytes;
         _buffered -= bytes;
         if (!shown) return;
@@ -122,10 +141,10 @@ internal sealed class VideoRateControl
     /// <summary>The bytes of a frame at another quantizer index than the one it was coded at.</summary>
     public double BytesAt(int bytes, int index, int otherIndex) => bytes * Math.Pow(_steps[index] / _steps[otherIndex], Exponent);
 
-    private double Complexity(int index, int bytes) => Math.Max(1, bytes) * Math.Pow(_steps[index], Exponent);
+    protected double Complexity(int index, int bytes) => Math.Max(1, bytes) * Math.Pow(_steps[index], Exponent);
 
     /// <summary>The index whose step is closest to <paramref name="step"/>, by ratio.</summary>
-    private int IndexOf(double step)
+    protected int IndexOf(double step)
     {
         int best = _finest;
         for (int i = _finest + 1; i < _steps.Length; i++)
