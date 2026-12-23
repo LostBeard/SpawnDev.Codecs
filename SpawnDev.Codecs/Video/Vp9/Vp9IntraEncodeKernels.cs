@@ -33,7 +33,8 @@ internal static class Vp9IntraEncodeKernels
     /// One thread per 16x16 position of an inter frame, once its inter blocks have their levels: whether one intra block would cost less than they do
     /// (<paramref name="costs"/>[2 * position]). Tried are DC, V, H and TM with the block's largest transform size, predicted from the source's pixels above and left (the
     /// reconstruction's are not made yet). <paramref name="costs"/>[2 * position + 1]: 1 where it would, for <see cref="Vp9InterEncodeKernels.SetupIntra"/>;
-    /// <paramref name="found"/>: how many positions, then how many on each anti-diagonal (row + col).
+    /// <paramref name="found"/>: how many positions, how many of them because their segment has only intra blocks (<see cref="Vp9IArg.Reference"/>: a position of a segment that names
+    /// a reference is what that says, whatever it costs), then how many on each anti-diagonal (row + col).
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraTestKernel(Index1D index, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi,
@@ -54,7 +55,8 @@ internal static class Vp9IntraEncodeKernels
         var residual = LocalMemory.Allocate<short>(256);
         var coefs = LocalMemory.Allocate<int>(256 + 256 + 32);
 
-        long lambda = a[Vp9IArg.IntraLambda], inter = costs[leaf * 2];
+        int own = Vp9IArg.Of(mi, rec), wanted = a[own + Vp9IArg.Reference];
+        long lambda = a[own + Vp9IArg.IntraLambda], inter = costs[leaf * 2];
         int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7];
         // what depends on the blocks around: its middle case, as the inter blocks' costs have it
         int price = Vp9EncodeCost.Bit(t, 0, ctx[Vp9Ctx.IntraInter]) + Vp9EncodeCost.Bit(t, 0, ctx[Vp9Ctx.Skip + 1])
@@ -62,12 +64,12 @@ internal static class Vp9IntraEncodeKernels
         if (a[Vp9IArg.TxSelect] != 0) price += Vp9EncodeCost.TxSize(t, ctx, maxTx, 1, maxTx);
         long cost = (lambda * price) >> 9;
         int lumaMode = 0;
-        for (int group = 0; group < 2 & cost < inter; group++)   // luma, then U and V with one mode; most positions of a still picture cost less than the syntax alone
+        for (int group = 0; group < 2 & cost < inter & wanted < 0; group++)   // luma, then U and V with one mode; most positions of a still picture cost less than the syntax alone
         {
             bool luma = group == 0;
             int s = group, tx = lossless ? 0 : maxTx - group, n = 4 << tx;
             int across = (wide * 8 >> s) / n, blocks = across * ((high * 8 >> s) / n), jobs = luma ? blocks : 2 * blocks;
-            int dcQ = a[luma ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[luma ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
+            int dcQ = a[own + (luma ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (luma ? Vp9IArg.YAc : Vp9IArg.UvAc)];
             int modeProbs = luma ? Vp9Ctx.YMode + t[Vp9T.SizeGroupLookup + bsize] * 9 : Vp9Ctx.UvMode + lumaMode * 9;
             long best = long.MaxValue;
             for (int m = 0; m < 4; m++)
@@ -117,12 +119,13 @@ internal static class Vp9IntraEncodeKernels
             }
             cost += best;
         }
-        bool intra = cost < inter;
+        bool intra = wanted < 0 ? cost < inter : wanted == Vp9Mi.IntraFrame;
         costs[leaf * 2 + 1] = intra ? 1 : 0;
         if (intra)
         {
             Atomic.Add(ref found[0], 1);
-            Atomic.Add(ref found[1 + r16 + c16], 1);
+            if (wanted >= 0) Atomic.Add(ref found[1], 1);
+            Atomic.Add(ref found[2 + r16 + c16], 1);
         }
     }
 
@@ -154,7 +157,8 @@ internal static class Vp9IntraEncodeKernels
         bool key = a[Vp9IArg.Key] != 0, lossless = a[Vp9RArg.Lossless] != 0;   // lossless: every transform is 4x4
         int grid = a[Vp9RArg.GridOffset], sbCols = a[Vp9RArg.SbCols];
         int scratchAt = i * ThreadInts, dqAt = scratchAt + Vp9RArg.Scratch;
-        long lambda = a[Vp9IArg.IntraLambda];
+        int own = Vp9IArg.Of(mi, leafRow * 2 * miCols + leafCol * 2);   // the position's blocks are of one segment
+        long lambda = a[own + Vp9IArg.IntraLambda];
         int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7];
         int leafSize = mi[first + Vp9Mi.SbType], leafWide = t[Vp9T.Num8x8BlocksWideLookup + leafSize], leafHigh = t[Vp9T.Num8x8BlocksHighLookup + leafSize];
         bool choose = a[Vp9IArg.SmallBlocks] != 0 & leafSize > Vp9Mi.Block8x8;
@@ -197,7 +201,7 @@ internal static class Vp9IntraEncodeKernels
                     int sx = luma ? 0 : a[Vp9RArg.SsX], sy = luma ? 0 : a[Vp9RArg.SsY];
                     int bx4 = (miCol * 2) >> sx, by4 = (miRow * 2) >> sy, rows4 = (high * 2) >> sy;
                     if (rows4 > ((miRows * 2) >> sy) - by4) rows4 = ((miRows * 2) >> sy) - by4;
-                    int dcQ = a[luma ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[luma ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
+                    int dcQ = a[own + (luma ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (luma ? Vp9IArg.YAc : Vp9IArg.UvAc)];
                     int modeProbs;
                     if (!luma) modeProbs = (key ? Vp9T.KfUvModeProb : Vp9Ctx.UvMode) + mi[b + Vp9Mi.Mode] * 9;
                     else if (key) modeProbs = Vp9ParseKernels.KfYModeProbs(mi, rec, above, left, 0);

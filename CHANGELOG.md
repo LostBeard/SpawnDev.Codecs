@@ -45,8 +45,9 @@
 - **VP9 files: loop filter settings and quantizer deltas.** `VideoFileEncodeOptions.Vp9Filter` (sharpness 0 to 7, and what is added to the filter's level by
   reference and for blocks with and without motion) and `Vp9QuantizerDeltas` (luma DC, chroma DC and chroma AC against the frame's quantizer, such as a finer
   chroma); `Vp9EncoderGpu.Filter` and `QuantizerDeltas` for single frames. `Vp9ErrorResilient` keeps the frames after a lost one readable, `Vp9FrameParallel` lets
-  decoders work on several at once. `Vp9EncoderGpu` can also name the colour space and range of the planes it is given and the size to show them in (`ColorSpace`,
-  `FullRange`, `RenderSize`). The defaults change nothing.
+  decoders work on several at once. `Vp9Segments`: up to eight segments of the picture with their own quantizer, filter level or reference, or standing still, by a map
+  (one for the clip or one for each frame) or by how busy the picture is (`Vp9Segments.AdaptiveQuantization`). `Vp9EncoderGpu` can also name the colour space
+  and range of the planes it is given and the size to show them in (`ColorSpace`, `FullRange`, `RenderSize`). The defaults change nothing.
 - **VP9 files: every intra mode, transforms from 4x4 to 32x32, and blocks from 8x8 to 64x64, each chosen by squared error and bits together.** Until now a
   frame was one grid of 16x16 blocks, key frames with DC prediction only. On moving shapes (288x288, five frames) 8x8 blocks alone, off / on: key frame 8768 /
   8032 bytes at 10 % less squared error, the four inter frames 18072 / 15006 bytes at 10 % less (q 80).

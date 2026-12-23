@@ -37,7 +37,7 @@ internal static class Vp9LargeIntraKernels
 
     /// <summary>
     /// Thread i: the i-th block of 8 &lt;&lt; <paramref name="log2"/> pixels (2: 32x32, 3: 64x64) on their anti-diagonal <paramref name="diag"/> (row + column), of those
-    /// <paramref name="rows"/> means (<see cref="InTurn"/>), when it lies inside the picture's 8 pixel grid. A 64x64 block is only tried over four of 32x32: its transforms
+    /// <paramref name="rows"/> means (<see cref="InTurn"/>), when it lies inside the picture's 8 pixel grid and its quarters are of one segment. A 64x64 block is only tried over four of 32x32: its transforms
     /// are no larger than theirs, so it can save no more than their syntax. <paramref name="costs"/>, two a 16x16 position: in, [2 * position] what it costs
     /// (<see cref="Vp9IntraEncodeKernels.IntraWaveKernel"/>); [2 * an area's first position + 1] what the 32x32 area costs, for log2 3.
     /// </summary>
@@ -58,11 +58,13 @@ internal static class Vp9LargeIntraKernels
         int above = -1, left = -1;
         if (miRow != 0) above = mi[grid + rec - miCols];
         if (miCol > tileMiCol) left = mi[grid + rec - 1];
-        long lambda = a[Vp9IArg.IntraLambda], quarters = 0, sides = 0;
+        int segment = mi[b + Vp9Mi.SegmentId], own = Vp9IArg.Of(mi, rec);
+        long lambda = a[own + Vp9IArg.IntraLambda], quarters = 0, sides = 0;
         bool run = true;
         for (int q = 0; q < 4; q++)
         {
             int row = miRow + (q >> 1) * (side >> 1), col = miCol + (q & 1) * (side >> 1), part = row * miCols + col;
+            run &= mi[part * Vp9Mi.Stride + Vp9Mi.SegmentId] == segment;
             if (log2 == 3) run &= mi[grid + part] == part & mi[part * Vp9Mi.Stride + Vp9Mi.SbType] == bsize - 3;
             quarters += costs[2 * ((row >> 1) * cols16 + (col >> 1)) + second];
         }
@@ -107,7 +109,7 @@ internal static class Vp9LargeIntraKernels
                 e = tb + Vp9PLayout.SbBlocks + mi[b + Vp9Mi.TableSlot] * Vp9PLayout.BlkStride;
             }
             int s = luma ? 0 : 1, bx4 = (miCol * 2) >> s, by4 = (miRow * 2) >> s;
-            int dcQ = a[luma ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[luma ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
+            int dcQ = a[own + (luma ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (luma ? Vp9IArg.YAc : Vp9IArg.UvAc)];
             int modeProbs = luma ? lumaProbs : Vp9T.KfUvModeProb + lumaMode * 9;
             int kept = luma ? lumaMode : uvMode, rounds = write ? 1 : luma ? Modes * sizes : Modes;
             long best = limit, bestSkipped = 0;

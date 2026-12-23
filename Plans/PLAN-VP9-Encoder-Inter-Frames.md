@@ -162,7 +162,12 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   Intra-only frames, all four saved contexts and their resets (`Vp9FrameOptions.IntraOnly`, `Context`, `ResetContexts`), `Vp9EncoderGpu.FrameParallel` and `ErrorResilient` (both in
   files too), `ColorSpace`, `FullRange`, `RenderSize` (written, not built yet). Tests `Vp9EncoderGpu_IntraOnlyFramesAndContexts_DecodersShowWhatTheEncoderKeeps`,
   `Vp9EncoderGpu_ColoursAndRenderSize_AreInTheHeaders`. Files stay BT.601: another colour space there needs the RGB conversion for it (VP8, VP9 and AV1 alike).
-  Open: segmentation, profiles 1 to 3 (the header writer knows them).
+  Segments (`Vp9EncoderGpu.Segments`, `VideoFileEncodeOptions.Vp9Segments`; written, not built yet): all four features (quantizer, filter level, reference, skip as `Still`), by a map
+  of 16x16 positions or by activity, `AdaptiveQuantization`. The frame's map lies behind the grid in the mode info buffer (no further binding in any kernel); what a segment decides
+  is in the encoder's arguments (`Vp9IArg.Segments`), so quantizers and lambdas are the block's own everywhere. Map: not sent where decoders have it, else with or without temporal
+  prediction, whichever is shorter (`Vp9SegmentKernels.CodingKernel`, `Vp9Segments.Coding`). Tests `Vp9EncoderGpu_Segments_DecodersShowWhatTheEncoderKeeps`,
+  `Vp9EncoderGpu_SegmentsWithFrameOptions_DecodersShowWhatTheEncoderKeeps`. The motion search weighs vectors by the frame's quantizer, not the segment's.
+  Open: profiles 1 to 3 (the header writer knows them).
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 

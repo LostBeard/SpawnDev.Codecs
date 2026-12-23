@@ -93,17 +93,18 @@ public abstract partial class CodecsTestBase
             const int w = 176, h = 144, cw = 88, ch = 72;
             var failures = new List<string>();
             // golden frames among the undone ones; then hidden frames, frames that keep their probabilities to themselves, one that becomes no reference, and loop filter
-            // deltas that change: a decoder holds those of the frame before, not those of the undone one
+            // deltas that change: a decoder holds those of the frame before, not those of the undone one, and so it is with the features and the map of segments
             // (they use all four saved sets, and the intra-only one puts two of them back to the defaults: an undone frame may have changed any)
             Vp9FrameOptions? Options(int f) => f == 4 ? new() { Show = false, IntraOnly = true, RefreshLast = false, RefreshAltRef = true, Context = 1, ResetContexts = Vp9ContextReset.One }
                 : f % 3 == 1 ? new() { Show = false, RefreshLast = false, RefreshAltRef = true, Context = f % 4 }
                 : new() { AltRefSignBias = f % 3 == 2, RefreshGolden = f == 3, RefreshLast = f != 5, KeepProbabilities = f != 2, Context = f == 5 ? 1 : f % 4 };
-            foreach (var (adapt, script) in new[] { (true, false), (false, false), (true, true) })
+            foreach (var (adapt, script, segments) in new[] { (true, false, false), (false, false, false), (true, true, false), (true, true, true) })
             {
                 using var enc = new Vp9EncoderGpu(acc) { KeepUndo = true, ErrorResilient = !adapt, GoldenInterval = 3 };
-                string line = await UndoneFramesAsync($"adapting {adapt}, frame options {script}", 7, 60, 150, failures, async (f, q) =>
+                string line = await UndoneFramesAsync($"adapting {adapt}, frame options {script}, segments {segments}", 7, 60, 150, failures, async (f, q) =>
                 {
                     enc.Frame = script && f > 0 ? Options(f) : null;
+                    enc.Segments = segments && f != 2 ? Vp9Segments.AdaptiveQuantization() : null;   // their features depend on the quantizer; every one after a frame without is sent
                     enc.Filter = script ? new() { ReferenceDeltas = new[] { 1 + f % 2, 0, -q / 10, -1 }, ModeDeltas = new[] { f / 3, q / 30 } } : null;
                     byte[] y = Av1SmoothPan(w, h, 1, f), u = Av1SmoothPan(cw, ch, 2, f), v = Av1SmoothPan(cw, ch, 2, f + 40);
                     var (packet, isKey) = await enc.EncodeFrameAsync(y, u, v, w, h, q, forceKeyFrame: f == 0);

@@ -105,9 +105,10 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// A script, in several sizes, lossless, and with frames that are independent of each other's probabilities: both bool coders write the same bytes, our
     /// decoder and ffmpeg show the encoder's reconstruction of every shown frame, a frame that shows a reference is one byte, a hidden frame shares the packet of the next one, and blocks
-    /// next to a hidden later picture predict from it.
+    /// next to a hidden later picture predict from it. <paramref name="setup"/>: what else changes before frame n.
     /// </summary>
-    private async Task Vp9FrameScriptAsync(string title, (int Picture, Vp9FrameOptions? Options, Vp9Reference? Shows)[] script, (int W, int H, int Q, int Tiles, bool Resilient, bool Parallel)[] cases)
+    private async Task Vp9FrameScriptAsync(string title, (int Picture, Vp9FrameOptions? Options, Vp9Reference? Shows)[] script, (int W, int H, int Q, int Tiles, bool Resilient, bool Parallel)[] cases,
+        Action<Vp9EncoderGpu, int>? setup = null)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
@@ -148,6 +149,8 @@ public abstract partial class CodecsTestBase
                     {
                         var (y, u, v) = Vp9AppearingPatchesFrame(w, h, picture);
                         serial.Frame = parallel.Frame = options;
+                        setup?.Invoke(serial, n);
+                        setup?.Invoke(parallel, n);
                         var (a, _) = await serial.EncodeFrameAsync(y, u, v, w, h, q);
                         (bytes, key) = await parallel.EncodeFrameAsync(y, u, v, w, h, q);
                         if (key != (n == 0)) failures.Add($"{f}: {(key ? "a" : "no")} key frame");

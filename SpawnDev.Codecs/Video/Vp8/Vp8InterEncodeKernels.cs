@@ -2092,11 +2092,16 @@ internal static class Vp8InterEncodeKernels
             sum += p;
             squares += p * p;
         }
-        int v = squares - (int)(((long)sum * sum) >> 8) + 1;   // at most 256 x 255^2 / 4: under 2^23
+        activity[mb] = SixteenthOctaves(squares - (int)(((long)sum * sum) >> 8) + 1);   // at most 256 x 255^2 / 4: under 2^23
+    }
+
+    /// <summary>log2 of <paramref name="v"/> (1 .. 2^24 - 1) in 1/16, linear between the powers of two.</summary>
+    internal static int SixteenthOctaves(int v)
+    {
         int octave = 0;
         for (int k = 1; k < 24; k++) octave += (v >> k) != 0 ? 1 : 0;
         int fraction = octave >= 4 ? (v >> (octave - 4)) & 15 : (v << (4 - octave)) & 15;
-        activity[mb] = octave * 16 + fraction;
+        return octave * 16 + fraction;
     }
 
     /// <summary>One thread: the frame's mean activity into activity[<paramref name="mbs"/>].</summary>

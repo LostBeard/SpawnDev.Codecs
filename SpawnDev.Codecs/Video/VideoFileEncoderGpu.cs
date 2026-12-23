@@ -119,6 +119,12 @@ public sealed record VideoFileEncodeOptions
     public Vp9FilterOptions? Vp9Filter { get; init; }
     /// <summary>VP9: what is added to <see cref="QIndex"/> for luma DC and for chroma, such as a finer chroma quantizer. The default: nothing.</summary>
     public Vp9QuantizerDeltas Vp9QuantizerDeltas { get; init; }
+    /// <summary>
+    /// VP9: up to eight segments of a picture's 16x16 positions, each with its own quantizer, loop filter level or reference: a region of interest
+    /// (<see cref="Vp9.Vp9Segments.Map"/>: one map for the clip or one for each frame, on the encoder's accelerator), or
+    /// <see cref="Vp9.Vp9Segments.AdaptiveQuantization"/>. Null: every block takes <see cref="QIndex"/>.
+    /// </summary>
+    public Vp9Segments? Vp9Segments { get; init; }
     /// <summary>VP9: a lost frame costs the frames after it no more than its picture (<see cref="Vp9EncoderGpu.ErrorResilient"/>), for larger files.</summary>
     public bool Vp9ErrorResilient { get; init; }
     /// <summary>VP9: decoders can work on several frames at once (<see cref="Vp9EncoderGpu.FrameParallel"/>), for slightly larger files.</summary>
@@ -414,6 +420,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
         {
             options.Vp9Filter?.Check();
             options.Vp9QuantizerDeltas.Check();
+            options.Vp9Segments?.Check();
+            CheckSegmentMap(options.Vp9Segments?.Map, width, height, frameCount);
+            if (options.VideoBitrate != null && options.Vp9Segments is { Absolute: true })
+                throw new NotSupportedException("VideoBitrate changes the frames' quantizer: segments with absolute quantizers (Vp9Segments.Absolute) do not follow it.");
         }
         if (options.AltRefInterval is { } interval)
         {
@@ -500,7 +510,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// <inheritdoc cref="HiddenAltRef"/>
     private static readonly Vp9FrameOptions HiddenVp9AltRef = new() { Show = false, RefreshLast = false, RefreshAltRef = true };
 
-    /// <summary>The macroblocks of a VP8 picture.</summary>
+    /// <summary>The macroblocks of a VP8 picture, the 16x16 positions of a VP9 one: a segment map has a byte for each.</summary>
     private static int Vp8Macroblocks(int width, int height) => ((width + 15) >> 4) * ((height + 15) >> 4);
 
     private static void CheckVp8Options(VideoFileEncodeOptions options, int width, int height, int frameCount)
@@ -510,9 +520,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
         options.Vp8Filter?.Check();
         Vp8InterFrameEncoderGpu.CheckVersion(options.Vp8Version);
         options.Vp8QuantizerDeltas.Check();
+        CheckSegmentMap(options.Vp8Segments?.Map, width, height, frameCount);
+    }
+
+    private static void CheckSegmentMap(ArrayView1D<byte, Stride1D.Dense>? segments, int width, int height, int frameCount)
+    {
         long mbs = Vp8Macroblocks(width, height);
-        if (options.Vp8Segments?.Map is { } map && map.Length != mbs && map.Length != mbs * frameCount)
-            throw new ArgumentException($"The segment map has {map.Length} bytes; a {width}x{height} picture has {mbs} macroblocks: one map, or one for each of the {frameCount} frames.", nameof(options));
+        if (segments is { } map && map.Length != mbs && map.Length != mbs * frameCount)
+            throw new ArgumentException($"The segment map has {map.Length} bytes; a {width}x{height} picture has {mbs} macroblocks: one map, or one for each of the {frameCount} frames.", "options");
     }
 
     /// <summary>The video's frames, coded in order.</summary>
@@ -559,6 +574,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 _vp9.KeyFrameInterval = 0;   // the key frames are chosen here
                 _vp9.Filter = vp8Options.Vp9Filter;
                 _vp9.QuantizerDeltas = vp8Options.Vp9QuantizerDeltas;
+                _vp9.Segments = vp8Options.Vp9Segments;
+                _vp9.SegmentMapStart = 0;
                 _vp9.ErrorResilient = vp8Options.Vp9ErrorResilient;
                 _vp9.FrameParallel = vp8Options.Vp9FrameParallel;
                 Vp9Setup?.Invoke(_vp9);
@@ -577,8 +594,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         var sequenceHeaders = new List<byte[]>(av1 ? frameCount : 0);
         // AV1: frames since the last key frame, that key frame's bytes, the longest inter frame
         int sinceKey = 0, keyBytes = 0, longestInter = 0;
-        // VP8: from one frame's segment map to the next (0: one map for all)
-        int mbs = Vp8Macroblocks(width, height), mapStep = vp8Options.Vp8Segments?.Map is { } map && map.Length > mbs ? mbs : 0;
+        // from one frame's segment map to the next (0: one map for all, or none)
+        int mbs = Vp8Macroblocks(width, height), mapStep = !av1 && (vp8 ? vp8Options.Vp8Segments?.Map : vp8Options.Vp9Segments?.Map) is { } map && map.Length > mbs ? mbs : 0;
         // with hidden frames: the picture alt-ref holds ahead of time (none: -1), inter frames since golden was refreshed
         int altInterval = vp8Options.AltRefInterval ?? 0, altAt = -1, sinceGolden = 0;
         // VP9: the last hidden frame is not in a packet yet (it goes into the next shown one's): its bytes, at the end of the payloads or in `heldBack`
@@ -604,7 +621,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
         {
             _toRgba!(pixels, frame(k, stage != null ? stage.View : default), rgba.View, channels);
             _toYuv.Convert(rgba.View, width, height, y.View, u.View, v.View, alpha.View);
-            if (mapStep != 0) _vp8!.SegmentMapStart = checked(k * mapStep);
+            if (mapStep == 0) return;
+            if (vp8) _vp8!.SegmentMapStart = checked(k * mapStep);
+            else _vp9!.SegmentMapStart = checked(k * mapStep);
         }
         for (int k = 0; k < frameCount; k++)
         {

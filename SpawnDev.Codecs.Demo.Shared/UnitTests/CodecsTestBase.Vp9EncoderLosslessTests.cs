@@ -134,29 +134,31 @@ public abstract partial class CodecsTestBase
         try
         {
             const int w = 80, h = 50, n = 4;
-            var frames = TestFrames(w, h, n, smooth: true);
+            var frames = Enumerable.Range(0, n).Select(k => Vp9AppearingPatchesFrame(w, h, k).Y.Select(p => p / 255f).ToArray()).ToList();   // most of a picture is in the one before
             using var enc = new VideoFileEncoderGpu(acc);
-            async Task<(List<byte[]> Pictures, int Bytes)> ShownAsync(int q, int keyInterval)
+            async Task<(List<byte[]> Pictures, int Bytes, int Inter)> ShownAsync(int q, int keyInterval)
             {
-                var file = await enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { Container = VideoContainer.WebM, QIndex = q, KeyFrameInterval = keyInterval });
+                var file = await enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { Container = VideoContainer.WebM, QIndex = q, KeyFrameInterval = keyInterval, FrameChannels = 1 });
                 var packets = Vp9Packets.ReadFile(file).ToList();
                 Equal(n, packets.Count);
                 Equal(q == 0, new Vp9HeaderReader().ReadFrame(packets[0]).Lossless);
                 using var dec = new Vp9DecoderGpu(acc);
                 var pictures = new List<byte[]>();
                 foreach (var packet in packets) pictures.Add((await dec.DecodePacketAsync(packet))!.Planes.ToArray());
-                return (pictures, packets.Sum(p => p.Length));
+                return (pictures, packets.Sum(p => p.Length), packets.Count(p => (p[0] & 0b1100) == 0b0100));   // profile 0: show_existing_frame 0, frame_type 1
             }
             var inter = await ShownAsync(0, 128);
             var keys = await ShownAsync(0, 1);
             var lossy = await ShownAsync(1, 128);
+            True(inter.Inter > 0 && keys.Inter == 0, $"{inter.Inter} inter frames in the file with one key frame at least every 128, {keys.Inter} in the one with key frames only: nothing is compared");
+            True(inter.Bytes < keys.Bytes, $"{inter.Bytes} B with {inter.Inter} inter frames, {keys.Bytes} B with key frames only");
             for (int k = 0; k < n; k++)
                 True(inter.Pictures[k].AsSpan().SequenceEqual(keys.Pictures[k]), $"frame {k}: a key frame and an inter frame show different pictures");
-            Console.WriteLine($"[report] {acc.AcceleratorType}: lossless file {inter.Bytes} B of video, key frames only {keys.Bytes} B, quantizer 1 {lossy.Bytes} B, " +
+            Console.WriteLine($"[report] {acc.AcceleratorType}: lossless file {inter.Bytes} B of video ({inter.Inter} of {n} frames are inter frames), key frames only {keys.Bytes} B, quantizer 1 {lossy.Bytes} B, " +
                 $"its squared error {Enumerable.Range(0, n).Sum(k => SquaredError(keys.Pictures[k], lossy.Pictures[k]))}");
-            await ThrowsAsync<ArgumentException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { QIndex = 0, VideoBitrate = 500_000 }));
-            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { QIndex = 256 }));
-            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { Codec = VideoCodec.Av1, QIndex = 0 }));
+            await ThrowsAsync<ArgumentException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { FrameChannels = 1, QIndex = 0, VideoBitrate = 500_000 }));
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { FrameChannels = 1, QIndex = 256 }));
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { FrameChannels = 1, Codec = VideoCodec.Av1, QIndex = 0 }));
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

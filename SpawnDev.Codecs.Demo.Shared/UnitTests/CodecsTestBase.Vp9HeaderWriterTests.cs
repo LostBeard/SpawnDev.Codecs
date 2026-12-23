@@ -316,7 +316,7 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
-    /// <summary>A VP9 file's filter, quantizer and probability settings: ffmpeg shows what our decoder does, and the next file knows nothing of them.</summary>
+    /// <summary>A VP9 file's filter, quantizer, segment and probability settings: ffmpeg shows what our decoder does, and the next file knows nothing of them.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task VideoFileEncoder_Vp9_Settings()
     {
@@ -328,11 +328,12 @@ public abstract partial class CodecsTestBase
             var clip = Enumerable.Range(0, frames).Select(n => Vp9AppearingPatchesFrame(w, h, n).Y.Select(p => p / 255f).ToArray()).ToList();
             using var encoder = new VideoFileEncoderGpu(acc);
             var failures = new List<string>();
-            async Task<byte[]> EncodeAsync(string name, Vp9FilterOptions? filter = null, Vp9QuantizerDeltas quantizer = default, bool resilient = false, bool parallel = false)
+            async Task<byte[]> EncodeAsync(string name, Vp9FilterOptions? filter = null, Vp9QuantizerDeltas quantizer = default, bool resilient = false, bool parallel = false, Vp9Segments? segments = null,
+                int? bitrate = null)
             {
                 byte[] file = await encoder.EncodeAsync(clip, w, h, 24, 1, null, new VideoFileEncodeOptions
                     { Codec = VideoCodec.Vp9, Container = VideoContainer.WebM, QIndex = 90, FrameChannels = 1, Vp9Filter = filter, Vp9QuantizerDeltas = quantizer,
-                      Vp9ErrorResilient = resilient, Vp9FrameParallel = parallel });
+                      Vp9ErrorResilient = resilient, Vp9FrameParallel = parallel, Vp9Segments = segments, VideoBitrate = bitrate });
                 var pictures = new List<byte[]>();
                 using (var dec = new Vp9DecoderGpu(acc))
                     await foreach (var f in dec.DecodeFileAsync(file)) pictures.Add(f.Planes);
@@ -351,7 +352,22 @@ public abstract partial class CodecsTestBase
             byte[] finer = await EncodeAsync("a finer DC", null, new(YDc: -15, UvDc: -15));
             byte[] resilient = await EncodeAsync("error resilient", resilient: true);
             byte[] parallel = await EncodeAsync("frame parallel", parallel: true);
+            // segment 1 is coarse: the left half of the picture, from frame 2 on the right one
+            const int across = w / 16, positions = across * (h / 16);
+            byte[] Map(int side) => Enumerable.Range(0, positions).Select(k => (byte)(k % across >= across / 2 == (side == 1) ? 1 : 0)).ToArray();
+            using var one = acc.Allocate1D(Map(0));
+            using var repeated = acc.Allocate1D(Enumerable.Range(0, frames).SelectMany(_ => Map(0)).ToArray());
+            using var moving = acc.Allocate1D(Enumerable.Range(0, frames).SelectMany(f => Map(f < 2 ? 0 : 1)).ToArray());
+            Vp9Segments Region(ArrayView1D<byte, Stride1D.Dense> map) => new() { Quantizer = new int?[] { null, 100 }, Map = map };
+            byte[] region = await EncodeAsync("one segment map", segments: Region(one.View));
+            byte[] sameRegion = await EncodeAsync("the same segment map for each frame", segments: Region(repeated.View));
+            byte[] movingRegion = await EncodeAsync("a segment map for each frame", segments: Region(moving.View));
+            byte[] adaptive = await EncodeAsync("adaptive quantization", segments: Vp9Segments.AdaptiveQuantization());
             byte[] again = await EncodeAsync("default again");
+            if (region.Length >= plain.Length) failures.Add($"half of the picture at a coarser quantizer: {region.Length} B, without {plain.Length} B");
+            if (!sameRegion.AsSpan().SequenceEqual(region)) failures.Add("one segment map for the clip and the same map for each frame give different files");
+            if (movingRegion.AsSpan().SequenceEqual(region)) failures.Add("a segment map that changes gives the file of one that does not");
+            if (adaptive.AsSpan().SequenceEqual(plain)) failures.Add("adaptive quantization changed nothing");
             if (filtered.AsSpan().SequenceEqual(plain)) failures.Add("the filter settings changed nothing");
             if (finer.AsSpan().SequenceEqual(plain)) failures.Add("the quantizer deltas changed nothing");
             if (resilient.AsSpan().SequenceEqual(plain) || parallel.AsSpan().SequenceEqual(plain) || resilient.AsSpan().SequenceEqual(parallel)) failures.Add("error resilient or frame parallel mode changed nothing");
@@ -359,7 +375,10 @@ public abstract partial class CodecsTestBase
             await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("sharpness 8", new() { Sharpness = 8 }), "a sharpness of 8");
             await ThrowsAsync<ArgumentException>(() => EncodeAsync("three deltas", new() { ReferenceDeltas = new int[3] }), "three reference deltas");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("delta 16", null, new(UvAc: 16)), "a quantizer delta of 16");
-            Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 file settings, {frames} frames {w}x{h} q90: default {plain.Length} B, filter settings {filtered.Length} B, a finer DC {finer.Length} B, error resilient {resilient.Length} B, frame parallel {parallel.Length} B; ffmpeg {FfmpegVerdict(failures, "")}");
+            await ThrowsAsync<ArgumentException>(() => EncodeAsync("short map", segments: Region(moving.View.SubView(0, positions + 1))), "a segment map of a picture and a byte");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("quantizer 300", segments: new() { Quantizer = new int?[] { 300 } }), "a segment's quantizer of 300");
+            await ThrowsAsync<NotSupportedException>(() => EncodeAsync("absolute with a bitrate", segments: new() { Absolute = true, Quantizer = new int?[] { 30 } }, bitrate: 500_000), "absolute quantizers with a bitrate");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 file settings, {frames} frames {w}x{h} q90: default {plain.Length} B, filter settings {filtered.Length} B, a finer DC {finer.Length} B, error resilient {resilient.Length} B, frame parallel {parallel.Length} B, half of it coarser {region.Length} B, by turns {movingRegion.Length} B, adaptive quantization {adaptive.Length} B; ffmpeg {FfmpegVerdict(failures, "")}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));
         }
         finally { ReleaseAccelerator(ctx, acc); }

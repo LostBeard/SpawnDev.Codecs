@@ -143,17 +143,20 @@ internal sealed class Vp9EncoderLoopFilterGpu : IDisposable
     /// four levels around libvpx's guess the one whose result is closest to <paramref name="source"/> (all planes; the frame's layout from its
     /// start; level 0, no filter, wins a tie). <paramref name="masks"/>: <see cref="Vp9Lpf.SuperblockWords"/> per superblock of working memory.
     /// <paramref name="settings"/>: the frame's sharpness and deltas (its level is not read). With mode deltas the blocks' modes have to be those they are coded with.
+    /// <paramref name="segments"/>: the blocks' segments can have levels of their own.
     /// </summary>
     public async Task<int> FilterAsync(ArrayView<byte> pool, long frameAt, ArrayView1D<byte, Stride1D.Dense> source, Vp9PlaneLayout layout,
-        ArrayView1D<int, Stride1D.Dense> mi, int miCols, int miRows, ArrayView<uint> masks, int baseQIndex, bool keyFrame, int? level, Vp9LoopFilterInfo settings)
+        ArrayView1D<int, Stride1D.Dense> mi, int miCols, int miRows, ArrayView<uint> masks, int baseQIndex, bool keyFrame, int? level, Vp9LoopFilterInfo settings,
+        Vp9SegmentationInfo segments)
     {
-        int chosen = level ?? await PickAsync(pool.SubView(frameAt, layout.Bytes), source, layout, mi, miCols, miRows, masks, baseQIndex, keyFrame, settings);
-        await ApplyAsync(pool, frameAt, layout, mi, miCols, miRows, masks, chosen, settings);
+        int chosen = level ?? await PickAsync(pool.SubView(frameAt, layout.Bytes), source, layout, mi, miCols, miRows, masks, baseQIndex, keyFrame, settings, segments);
+        await ApplyAsync(pool, frameAt, layout, mi, miCols, miRows, masks, chosen, settings, segments);
         return chosen;
     }
 
     private async Task<int> PickAsync(ArrayView<byte> frame, ArrayView1D<byte, Stride1D.Dense> source, Vp9PlaneLayout layout,
-        ArrayView1D<int, Stride1D.Dense> mi, int miCols, int miRows, ArrayView<uint> masks, int baseQIndex, bool keyFrame, Vp9LoopFilterInfo settings)
+        ArrayView1D<int, Stride1D.Dense> mi, int miCols, int miRows, ArrayView<uint> masks, int baseQIndex, bool keyFrame, Vp9LoopFilterInfo settings,
+        Vp9SegmentationInfo segments)
     {
         int rows = layout.Height + 2 * layout.UvCropHeight;
         if (_trial == null || _trial.Length != layout.Bytes || _rowErrors!.Length != rows)
@@ -173,7 +176,7 @@ internal sealed class Vp9EncoderLoopFilterGpu : IDisposable
         for (int k = 0; k < Candidates; k++)
         {
             _trial.View.AsContiguous().CopyFrom(frame);
-            await ApplyAsync(_trial.View, 0, layout, mi, miCols, miRows, masks, levels[k], settings);
+            await ApplyAsync(_trial.View, 0, layout, mi, miCols, miRows, masks, levels[k], settings, segments);
             _rowError(new Index1D(rows), _trial.View, source, _rowErrors.View, planes);
             await _pacer.LaunchedAsync();
             _errorSum(new Index1D(2), _rowErrors.View, _errors.View, k, layout.Height);
@@ -188,11 +191,11 @@ internal sealed class Vp9EncoderLoopFilterGpu : IDisposable
 
     /// <summary>The decoder's loop filter over the frame at <paramref name="at"/> of <paramref name="pool"/> (Vp9DecodePipeline's launches, paced).</summary>
     private async Task ApplyAsync(ArrayView<byte> pool, long at, Vp9PlaneLayout layout, ArrayView1D<int, Stride1D.Dense> mi,
-        int miCols, int miRows, ArrayView<uint> masks, int level, Vp9LoopFilterInfo settings)
+        int miCols, int miRows, ArrayView<uint> masks, int level, Vp9LoopFilterInfo settings, Vp9SegmentationInfo segments)
     {
         if (level == 0) return;   // libvpx: filter_level 0 = no filtering
         var header = new int[Vp9LfHdr.Ints];
-        Vp9LfHdr.Pack(header, settings with { Level = level }, NoSegments);
+        Vp9LfHdr.Pack(header, settings with { Level = level }, segments);
         _header.View.CopyFromCPU(header);   // frame metadata scalars
         _init(new Index1D(1), _header.View, _table.View);
         var a = new int[Vp9LArg.Count];

@@ -53,7 +53,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>MV maps of two frames (the decoder's prev_frame_mvs layout): the one being written, the previous one.</summary>
     private MemoryBuffer1D<int, Stride1D.Dense>? _maps;
     private int[] _entropyArgsHost = new int[Vp9EArg.Count];
-    private int _miCount, _mapCur;
+    private int _miCount, _leafCount, _mapCur;
     /// <summary>The previous frame of the sequence: -1 none, 0 key, 1 inter.</summary>
     private int _lastFrameType = -1;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _compressedHeader, _uncompressedHeader;
@@ -71,15 +71,24 @@ public sealed class Vp9EncoderGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _filters;
     /// <summary><see cref="GoldenReferences"/>: the reference of each 16x16 position, and the vectors into the one that is being tried.</summary>
     private MemoryBuffer1D<int, Stride1D.Dense>? _refChoices, _mvsTried;
-    /// <summary><see cref="IntraBlocks"/>: how many positions of an inter frame are intra blocks, then how many on each anti-diagonal.</summary>
+    /// <summary><see cref="IntraBlocks"/>: how many positions of an inter frame are intra blocks, how many of them by their segment, then how many on each anti-diagonal.</summary>
     private MemoryBuffer1D<int, Stride1D.Dense>? _intraFound;
+    /// <summary><see cref="Segments"/>: how busy each 16x16 position is, then the frame's mean; what the map's coding is chosen by.</summary>
+    private MemoryBuffer1D<int, Stride1D.Dense>? _activity;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _segmentCounts;
+    // Loaded with the first frame that has segments
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>? _activityKernel;
+    private Action<Index1D, ArrayView<int>, int> _meanActivity = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _segmentByActivity = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, int, int> _placeSegments = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _segmentCoding = null!;
     private bool _mvsSet;
     private MemoryBuffer1D<short, Stride1D.Dense>? _levels;
     private int _dqStride;
 
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int> _setup = null!;
     /// <summary>Loaded with the first inter frame that may choose references (<see cref="GoldenReferences"/>).</summary>
-    private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _referenceChoice;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _referenceChoice;
     /// <summary>Loaded with the first inter frame that may choose filters (<see cref="SwitchableFilters"/>).</summary>
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>? _filterChoice;
     /// <summary>Loaded with the first inter frame that may split its blocks (<see cref="SmallBlocks"/>).</summary>
@@ -152,9 +161,11 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>Inter frames keep what <see cref="UndoFrame"/> needs (a copy of the saved probabilities before each); off by default.</summary>
     internal bool KeepUndo { get; set; }
     // the state before the last inter frame; null: nothing to undo. The saved probabilities: Vp9FrameContextsGpu.KeepSaved
-    private (References Refs, int SinceKey, int LastFrameType, bool LastShown, int MapCur, int Current, Vp9HeldDeltas HeldDeltas)? _undo;
+    private (References Refs, int SinceKey, int LastFrameType, bool LastShown, int MapCur, int Current, Vp9HeldDeltas HeldDeltas, (Vp9SegmentationInfo? Features, int Map) HeldSegments)? _undo;
     /// <summary>The loop filter deltas decoders hold after the last coded frame.</summary>
     private Vp9HeldDeltas _heldDeltas = Vp9HeldDeltas.Default;
+    /// <summary>The segments' features decoders hold after the last coded frame, and which of the two places in the mode info buffer has their map (<see cref="SegmentMapAt"/>); null, -1: none of ours.</summary>
+    private (Vp9SegmentationInfo? Features, int Map) _heldSegments = (null, -1);
 
     /// <summary>
     /// A key frame at least every this many frames (the first frame always is one). 0 = only when asked for
@@ -189,6 +200,21 @@ public sealed class Vp9EncoderGpu : IDisposable
         set { value.Check(); _quantizerDeltas = value; }
     }
     private Vp9QuantizerDeltas _quantizerDeltas;
+
+    /// <summary>
+    /// Segments of the picture with their own quantizer, loop filter level or reference, from the next frame on (null, the default: none). A <see cref="Vp9Segments.Map"/>
+    /// whose bytes change is noticed by the frame itself; frames whose map has not changed do not send it again.
+    /// </summary>
+    public Vp9Segments? Segments
+    {
+        get => _segments;
+        set { value?.Check(); _segments = value; }
+    }
+    private Vp9Segments? _segments;
+    /// <summary>Where the next frame's map starts in <see cref="Vp9Segments.Map"/>: clips with a map for each frame.</summary>
+    internal int SegmentMapStart { get; set; }
+    /// <summary>What the last frame's header says of segments.</summary>
+    internal Vp9SegmentationInfo LastSegmentation { get; private set; } = Vp9EncoderLoopFilterGpu.NoSegments;
 
     /// <summary>Tests: this level (0 .. 63) instead of the one closest to the source.</summary>
     internal int? LoopFilterLevel { get; set; }
@@ -289,7 +315,7 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     /// <summary>
     /// An inter frame with intra blocks at more than this many percent of its 16x16 positions (a scene cut) is not coded: its length is 0, and the next frame is coded as if
-    /// that one had never been given. The caller codes it as a key frame. 100 (the default): every inter frame is coded.
+    /// that one had never been given. The caller codes it as a key frame. 100 (the default): every inter frame is coded. Blocks that are intra blocks by their segment do not count.
     /// </summary>
     internal int MaxIntraPercent { get; set; } = 100;
     /// <summary>The last inter frame's 16x16 positions with intra blocks; 0 after a key frame.</summary>
@@ -388,6 +414,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _args = _acc.Allocate1D<int>(Vp9MArg.Count);
         _entropyArgs = _acc.Allocate1D<int>(Vp9EArg.Count);
         _state = _acc.Allocate1D<int>(Vp9InterEntropy.StateInts);
+        _segmentCounts = _acc.Allocate1D<int>(Vp9SegmentKernels.Counts);
         _compressedHeader = _acc.Allocate1D<byte>(5120);   // 2039 probabilities, at most 17 bits each when they change
         _headerSegments = _acc.Allocate1D(Vp9CompressedHeaderKernels.BuildSegments());
         _probNodes = _acc.Allocate1D(Vp9ProbabilityUpdate.BuildNodes());
@@ -447,6 +474,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => { if (IntraBlocks) await LoadIntraTestAsync(); },
             async () => { if (SwitchableFilters) await LoadFilterChoiceAsync(); },
             async () => { if (GoldenReferences) await LoadReferenceChoiceAsync(); },
+            async () => { if (Segments != null) await LoadSegmentsAsync(); },
             async () => _placeLength = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int>(
                 Vp9HeaderWriter.PlaceLengthKernel),
             _contexts.LoadKernelsAsync);
@@ -455,8 +483,57 @@ public sealed class Vp9EncoderGpu : IDisposable
     private async Task LoadSmallAsync() => _smallRefine ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
         ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp9MotionSearchKernels.SmallRefineKernel);
 
-    private async Task LoadReferenceChoiceAsync() => _referenceChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>,
-        ArrayView<int>, int>(Vp9InterEncodeKernels.ReferenceKernel);
+    private async Task LoadReferenceChoiceAsync() => _referenceChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>,
+        ArrayView<int>, ArrayView<int>, int>(Vp9InterEncodeKernels.ReferenceKernel);
+
+    private async Task LoadSegmentsAsync()
+    {
+        if (_activityKernel != null) return;
+        Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>? activity = null;
+        await KernelLoadBatch.TogetherAsync(_acc,
+            async () => activity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(Vp9SegmentKernels.ActivityKernel),
+            async () => _meanActivity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Vp8InterEncodeKernels.MeanActivityKernel),
+            async () => _segmentByActivity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp9SegmentKernels.ByActivityKernel),
+            async () => _placeSegments = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, int>(Vp9SegmentKernels.PlaceKernel),
+            async () => _segmentCoding = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
+                Vp9SegmentKernels.CodingKernel));
+        _activityKernel = activity;   // last: it says that all are loaded
+    }
+
+    /// <summary>Where segment map <paramref name="which"/> (0 or 1) is in the mode info buffer: behind the records and the grid.</summary>
+    private int SegmentMapAt(int which) => _miCount * (Vp9Mi.Stride + 1) + which * _leafCount;
+
+    /// <summary>The next frame's segment of each 16x16 position, from the caller's map or by the source's activity, to <paramref name="at"/> in the mode info buffer.</summary>
+    private async Task PlaceSegmentsAsync(Vp9Segments segments, int at)
+    {
+        await LoadSegmentsAsync();   // loaded already, unless Segments changed since
+        if (segments.Map is { } map)
+        {
+            if (map.Length < (long)SegmentMapStart + _leafCount) throw new ArgumentException($"The segment map has {map.Length} bytes; this picture's {_leafCount} positions of 16x16 start at {SegmentMapStart}.");
+            _placeSegments(_leafCount, map, _mi!.View, SegmentMapStart, at);
+        }
+        else
+        {
+            _activityKernel!(_leafCount, _src!.View, _args.View, _activity!.View);
+            _meanActivity(1, _activity.View, _leafCount);
+            _segmentByActivity(_leafCount, _activity.View, _mi!.View, _leafCount, at);
+        }
+    }
+
+    /// <summary>
+    /// How the frame's segments are coded, once its blocks are known. <paramref name="forgotten"/>: decoders have neither features nor a map from before
+    /// (vp9_setup_past_independence).
+    /// </summary>
+    private async Task<Vp9SegmentationInfo> CodeSegmentsAsync(Vp9SegmentationInfo features, bool forgotten)
+    {
+        bool held = !forgotten && _heldSegments.Map >= 0;
+        int last = held ? SegmentMapAt(_heldSegments.Map) : -1;
+        _segmentCounts.MemSetToZero();
+        for (int phase = 0; phase < (held ? 2 : 1); phase++) _segmentCoding(_miCount, _args.View, _mi!.View, _tables.View, _segmentCounts.View, last, phase);
+        int[] counts = await _segmentCounts.CopyToHostAsync();   // a few ints: the map's probabilities stand in the header
+        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "segment map");
+        return Vp9Segments.Coding(features, counts, held) with { UpdateData = forgotten || !Vp9Segments.SameFeatures(_heldSegments.Features, features) };
+    }
 
     private async Task LoadLargeAsync() => _large ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
         ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int>(Vp9LargeBlockKernels.LargeKernel);
@@ -483,7 +560,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// The loop filter on the reconstruction in frame buffer <paramref name="cur"/>, against the source planes in <c>_src</c>, to <see cref="LastFilterLevel"/>.
     /// <c>_scratch</c> holds the masks: the reconstruction's launches are done with it. <paramref name="plainKey"/>: a key frame whose blocks are not in the mode info yet.
     /// </summary>
-    private async Task FilterAsync(int cur, Vp9PlaneLayout layout, int baseQIndex, bool key, bool plainKey = false)
+    private async Task FilterAsync(int cur, Vp9PlaneLayout layout, int baseQIndex, bool key, Vp9SegmentationInfo segmentation, bool plainKey = false)
     {
         await LoadFilterAsync();   // loaded already, unless LoopFilter changed since
         int miCols = (layout.Width + 7) >> 3, miRows = (layout.Height + 7) >> 3;
@@ -491,7 +568,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         long superblocks = (long)((miCols + 7) >> 3) * ((miRows + 7) >> 3);
         var masks = _scratch!.View.AsContiguous().SubView(0, superblocks * Vp9Lpf.SuperblockWords).Cast<uint>();
         LastFilterLevel = await _filter!.FilterAsync(_frames.Pool, _frames.Offset(cur), _src!.View, layout, _mi!.View, miCols, miRows, masks,
-            baseQIndex, key, LoopFilterLevel, FilterInfo(0));
+            baseQIndex, key, LoopFilterLevel, FilterInfo(0), segmentation);
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "loop filter");
     }
 
@@ -540,10 +617,11 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (((width + 7) >> 3) > Vp9InterEntropy.MaxMiCols)
             throw new NotSupportedException($"VP9 encode: pictures wider than {Vp9InterEntropy.MaxMiCols * 8} pixels are not supported.");
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
-        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
+        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _activity?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
         _width = width;
         _height = height;
         _refs = References.None;
+        _heldSegments = (null, -1);
         var layout = Vp9PlaneLayout.For(width, height, 1, 1);
         for (int i = 0; i < FrameBuffers; i++) _frames.Ensure(i, width, height, 1, 1);
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
@@ -556,7 +634,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         _mapCur = 0;
         _dqStride = 4096 + 2 * 1024;   // per superblock: 4096 luma, 1024 per chroma plane (4:2:0)
         _src = _acc.Allocate1D<byte>(layout.Bytes);
-        _mi = _acc.Allocate1D<int>((long)miCount * (Vp9Mi.Stride + 1));
+        int leafCount = _leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
+        _mi = _acc.Allocate1D<int>((long)miCount * (Vp9Mi.Stride + 1) + 2L * leafCount);   // the records, the grid, two segment maps (SegmentMapAt)
         _sb = _acc.Allocate1D<int>((long)sbCount * Vp9PLayout.SbStride);
         _dq = _acc.Allocate1D<int>((long)sbCount * _dqStride);
         _levels = _acc.Allocate1D<short>((long)sbCount * _dqStride);
@@ -568,7 +647,6 @@ public sealed class Vp9EncoderGpu : IDisposable
         _scratch = _acc.Allocate1D<int>(Math.Max(Math.Max(predUnits * Vp9InterPred.RegionScratchInts, ((long)sbCount * _dqStride >> 2) * 5),
             Math.Max(Math.Max(intraThreads * Vp9IntraEncodeKernels.ThreadInts, largeIntraInts), Math.Max((long)miCount * Vp9InterPred.ScratchInts, (long)LargeUnits(miCols, miRows, 2) * Vp9LargeBlockKernels.ThreadInts))));
         // _tile: one slot per tile, allocated per frame for its grid (EncodeBlocksAsync)
-        int leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
         _mvs = _acc.Allocate1D<int>(leafCount);
         _mvs.MemSetToZero();
         _mvsSet = false;
@@ -581,7 +659,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         _filters = _acc.Allocate1D<int>(leafCount);
         _refChoices = _acc.Allocate1D<int>(leafCount);
         _mvsTried = _acc.Allocate1D<int>(leafCount);
-        _intraFound = _acc.Allocate1D<int>(((miCols + 1) >> 1) + ((miRows + 1) >> 1));
+        _intraFound = _acc.Allocate1D<int>(1L + ((miCols + 1) >> 1) + ((miRows + 1) >> 1));
+        _activity = _acc.Allocate1D<int>(leafCount + 1L);
         _half = _acc.Allocate1D<byte>(2L * halfW * halfH);
         _quarter = _acc.Allocate1D<byte>(2L * ((halfW + 1) >> 1) * ((halfH + 1) >> 1));
         _leafPred = _acc.Allocate1D<byte>((long)leafCount * Vp9MotionSearchKernels.LeafBytes);
@@ -651,7 +730,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         LastFilterLevel = 0;
         LastIntraPositions = 0;
         // the plain key frames have none of these
-        bool plain = !IntraModes && baseQIndex > 0 && Filter is not { HasDeltas: true } && QuantizerDeltas == default && !FrameParallel && ColorSpace == Vp9ColorSpace.Bt601 && !FullRange && RenderSize == null;
+        bool plain = !IntraModes && baseQIndex > 0 && Filter is not { HasDeltas: true } && QuantizerDeltas == default && !FrameParallel && ColorSpace == Vp9ColorSpace.Bt601 && !FullRange && RenderSize == null
+            && Segments == null;
         if (key && !plain)
         {
             length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, intra: true, stored: 0, options: null);
@@ -666,11 +746,13 @@ public sealed class Vp9EncoderGpu : IDisposable
                 _frames.Pool.SubView(curBase + layout.VOffset, uvBytes),
                 LoopFilter ? async () =>
                 {
-                    await FilterAsync(cur, layout, baseQIndex, key: true, plainKey: true);
+                    await FilterAsync(cur, layout, baseQIndex, key: true, Vp9EncoderLoopFilterGpu.NoSegments, plainKey: true);
                     return LastFilterLevel | (FilterInfo(0).Sharpness << 6);
                 } : null);
             _sinceKey = 1;
             _heldDeltas = Vp9HeldDeltas.Default;
+            _heldSegments = (null, -1);
+            LastSegmentation = Vp9EncoderLoopFilterGpu.NoSegments;
             // A key frame resets every saved context to the defaults. Its header has refresh_frame_context = 0, so
             // what a decoder adapts from the key frame's symbols is not saved: the next frame starts from the defaults.
             _contexts.BeginFrame(FrameInfo(intra: true));
@@ -678,7 +760,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         }
         else
         {
-            (References, int, int, bool, int, int, Vp9HeldDeltas)? before = KeepUndo ? (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current, _heldDeltas) : null;
+            (References, int, int, bool, int, int, Vp9HeldDeltas, (Vp9SegmentationInfo?, int))? before =
+                KeepUndo ? (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current, _heldDeltas, _heldSegments) : null;
             if (KeepUndo) _contexts.KeepSaved();
             int stored = 0xFF;   // the bitstream's slots; without a choice every one of them gets the frame
             if (options != null)
@@ -745,7 +828,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (_undo is not { } undo) throw new InvalidOperationException("No inter frame to undo (KeepUndo).");
         _undo = null;
-        (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current, _heldDeltas) = undo;
+        (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current, _heldDeltas, _heldSegments) = undo;   // the undone frame's segment map is in the other place
         _contexts.RestoreSaved();
     }
 
@@ -764,6 +847,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         // Quantizer 0: the Walsh-Hadamard transform with exact levels, 4x4 only, no loop filter. The frames' choices then compare bits alone.
         bool lossless = baseQIndex == 0, txSelect = TransformSizes && !lossless;
         if (WalkerEntropy && lossless) throw new InvalidOperationException("WalkerEntropy knows one transform size per block size: no lossless frames (quantizer 0).");
+        if (WalkerEntropy && Segments != null) throw new InvalidOperationException("WalkerEntropy knows no segments: Segments must be null.");
         if (WalkerEntropy && ForwardUpdates) throw new InvalidOperationException("WalkerEntropy counts the symbols while it codes them: ForwardUpdates must be off.");
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
         int sbCols = (miCols + 7) >> 3, sbRows = (miRows + 7) >> 3;
@@ -830,19 +914,41 @@ public sealed class Vp9EncoderGpu : IDisposable
             a[Vp9RArg.Scale + r * 4 + 2] = sf.XStepQ4;
             a[Vp9RArg.Scale + r * 4 + 3] = sf.YStepQ4;
         }
+        // Every segment's quantizer, what a bit is worth with it, and what it decides for its blocks. Without segments every block is in the first one, which has the frame's
         var deltas = lossless ? default : QuantizerDeltas;
-        a[Vp9IArg.DqYDc] = Vp9Dequantizer.DcQuant(baseQIndex, deltas.YDc);
-        a[Vp9IArg.DqYAc] = Vp9Dequantizer.AcQuant(baseQIndex, 0);
-        a[Vp9IArg.DqUvDc] = Vp9Dequantizer.DcQuant(baseQIndex, deltas.UvDc);
-        a[Vp9IArg.DqUvAc] = Vp9Dequantizer.AcQuant(baseQIndex, deltas.UvAc);
+        var segments = Segments;
+        var segmentation = segments?.Features(baseQIndex, intra) ?? Vp9EncoderLoopFilterGpu.NoSegments;
+        bool forgotten = intra || ErrorResilient;   // decoders start such frames without segments
+        bool still = false, givenIntra = false, givenOlder = false;
+        for (int s = 0; s < Vp9Segments.Count; s++)
+        {
+            int at = Vp9IArg.Segments + s * Vp9IArg.SegmentStride, q = Vp9Segments.QuantizerIndex(segmentation, s, baseQIndex), step = Vp9Dequantizer.AcQuant(q, 0);
+            a[at + Vp9IArg.YDc] = Vp9Dequantizer.DcQuant(q, deltas.YDc);
+            a[at + Vp9IArg.YAc] = step;
+            a[at + Vp9IArg.UvDc] = Vp9Dequantizer.DcQuant(q, deltas.UvDc);
+            a[at + Vp9IArg.UvAc] = Vp9Dequantizer.AcQuant(q, deltas.UvAc);
+            // without errors to weigh a bit is worth 512: the costs are then the prices, exactly
+            a[at + Vp9IArg.InterLambda] = InterLambdaDivisor == 0 ? 0 : lossless ? 512 : Math.Max(1, step * step / InterLambdaDivisor);
+            a[at + Vp9IArg.IntraLambda] = !intra && InterLambdaDivisor > 0 ? a[at + Vp9IArg.InterLambda]   // a frame's blocks are compared by one measure
+                : lossless ? 512 : Math.Max(1, step * step / IntraLambdaDivisor);
+            bool stands = Vp9Segments.Has(segmentation, s, Vp9ParseKernels.SegLvlSkip), names = Vp9Segments.Has(segmentation, s, Vp9ParseKernels.SegLvlRefFrame);
+            int reference = names ? segmentation.FeatureData[s, Vp9ParseKernels.SegLvlRefFrame] : stands ? Vp9Mi.LastFrame : -1;
+            a[at + Vp9IArg.Still] = stands ? 1 : 0;
+            a[at + Vp9IArg.Reference] = reference;
+            still |= stands;
+            givenIntra |= reference == Vp9Mi.IntraFrame;
+            givenOlder |= reference > Vp9Mi.LastFrame;
+        }
+        if (givenOlder && !ChoosesReferences) throw new InvalidOperationException("Segments that predict from GOLDEN or ALTREF need GoldenReferences, MotionSearch and InterLambdaDivisor.");
+        if (givenIntra && !(IntraBlocks && InterLambdaDivisor > 0 && DebugMvs == null)) throw new InvalidOperationException("Segments of intra blocks need IntraBlocks and InterLambdaDivisor.");
+        // of the references that are one frame the first is searched
+        for (int r = Vp9Mi.LastFrame; r <= Vp9Mi.AltrefFrame; r++) a[Vp9IArg.SameFrame + r] = Array.IndexOf(held, held[r - 1]) + 1;
+        int mapPlace = _heldSegments.Map == 0 ? 1 : 0;
+        a[Vp9IArg.SegmentMap] = segments != null ? SegmentMapAt(mapPlace) : 0;
         a[Vp9IArg.ZbinQ7] = lossless ? 0 : InterZbinQ7;
         a[Vp9IArg.RoundQ7] = lossless ? 0 : InterRoundQ7;
         a[Vp9IArg.IntraZbinQ7] = lossless ? 0 : IntraZbinQ7;
         a[Vp9IArg.IntraRoundQ7] = lossless ? 0 : IntraRoundQ7;
-        // without errors to weigh a bit is worth 512: the costs are then the prices, exactly
-        a[Vp9IArg.IntraLambda] = lossless ? 512 : Math.Max(1, a[Vp9IArg.DqYAc] * a[Vp9IArg.DqYAc] / IntraLambdaDivisor);
-        a[Vp9IArg.InterLambda] = InterLambdaDivisor == 0 ? 0 : lossless ? 512 : Math.Max(1, a[Vp9IArg.DqYAc] * a[Vp9IArg.DqYAc] / InterLambdaDivisor);
-        if (!intra && InterLambdaDivisor > 0) a[Vp9IArg.IntraLambda] = a[Vp9IArg.InterLambda];   // a frame's blocks are compared by one measure
         a[Vp9IArg.Key] = intra ? 1 : 0;
         a[Vp9IArg.TxSelect] = txSelect ? 1 : 0;
         a[Vp9IArg.SmallBlocks] = SmallBlocks ? 1 : 0;
@@ -856,15 +962,16 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9MArg.Stride] = layout.YStride;
         a[Vp9MArg.SrcAt] = 0;
         a[Vp9MArg.RefAt] = 0;   // the full-pel search gets the reference's own part of the pool
-        // costs in SAD units of a 16x16 block, scaled with the quantizer step (a bit is worth about one step of error)
-        int acStep = a[Vp9IArg.DqYAc];
+        // costs in SAD units of a 16x16 block, scaled with the quantizer step (a bit is worth about one step of error); the frame's, whatever the segments have: a search only
+        int acStep = Vp9Dequantizer.AcQuant(baseQIndex, 0);
         a[Vp9MArg.LengthCost] = 1 + acStep / 32;
         a[Vp9MArg.NewMvCost] = acStep * 3 / 2;
         bool search = !intra && MotionSearch && DebugMvs == null, filterSelect = search && SwitchableFilters && InterLambdaDivisor > 0;
         a[Vp9IArg.FilterSelect] = filterSelect ? 1 : 0;
         _args.View.CopyFromCPU(a);   // frame metadata scalars
+        if (segments != null) await PlaceSegmentsAsync(segments, a[Vp9IArg.SegmentMap]);   // before the first block is written
 
-        int leaves = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
+        int leaves = _leafCount;
         if (DebugMvs != null && !intra)
         {
             if (DebugMvs.Length != leaves) throw new ArgumentException($"DebugMvs must hold {leaves} MVs.");
@@ -894,7 +1001,8 @@ public sealed class Vp9EncoderGpu : IDisposable
 
         void SetupFrom(int phase, int reference, ArrayView<int> vectors) =>
             _setup(leaves, _args.View, _mi!.View, _sb!.View, vectors, _mvs8!.View, _refChoices!.View, _leafCosts!.View, phase, reference);
-        int chosen = older.Count > 0 ? 0 : Vp9Mi.LastFrame;   // 0: each position's own reference
+        bool byPosition = older.Count > 0 || givenOlder;   // also where a segment's reference is the frame before by another name
+        int chosen = byPosition ? 0 : Vp9Mi.LastFrame;   // 0: each position's own reference
         void Setup(int phase) => SetupFrom(phase, chosen, _mvs!.View);
         // every position's vector into one reference, to `vectors`; the mode info has those blocks afterwards
         async Task SearchAsync(int reference, ArrayView<int> vectors)
@@ -925,7 +1033,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             var waves = new LaunchPacer(_acc);
             async Task PositionsAsync(int d, int rows)
             {
-                if (d > leafRows + leafCols - 2 || found != null && found[1 + d] == 0) return;
+                if (d > leafRows + leafCols - 2 || found != null && found[2 + d] == 0) return;
                 _intra!(Math.Min(leafRows, leafCols), pool, src, _args.View, _tables.View, frameContext, _mi!.View, _sb!.View, _levels!.View, _leafCosts!.View, _scratch!.View, d, rows);
                 await waves.LaunchedAsync();
             }
@@ -982,20 +1090,23 @@ public sealed class Vp9EncoderGpu : IDisposable
                 await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: forward transform + quantize");
             }
             bool costsKnown = older.Count > 0;   // what each position costs as one block with the regular filter
-            if (older.Count > 0)
+            if (byPosition)
             {
                 await LoadReferenceChoiceAsync();   // loaded already, unless GoldenReferences changed since
-                void Choose(int tried) => _referenceChoice!(leaves, _leafCosts!.View, _mvs!.View, _mvsTried!.View, _refChoices!.View, tried);
-                await CodeAsync(0);
+                void Choose(int tried) => _referenceChoice!(leaves, _args.View, _mi!.View, _leafCosts!.View, _mvs!.View, _mvsTried!.View, _refChoices!.View, tried);
+                if (still) SetupFrom(Vp9InterEncodeKernels.SetupWhole, Vp9Mi.LastFrame, _mvs!.View);   // the search left vectors in the records of still blocks too
+                if (older.Count > 0) await CodeAsync(0);
                 Choose(Vp9Mi.LastFrame);
                 foreach (int reference in older)
                 {
                     await SearchAsync(reference, _mvsTried!.View);
+                    if (still) SetupFrom(Vp9InterEncodeKernels.SetupWhole, reference, _mvsTried.View);
                     await CodeAsync(Vp9InterEncodeKernels.OtherReference);
                     Choose(reference);
                 }
                 Setup(Vp9InterEncodeKernels.SetupWhole);
             }
+            else if (still) Setup(Vp9InterEncodeKernels.SetupWhole);   // as above
             bool small = search && SmallBlocks && InterLambdaDivisor > 0;
             if (small)
             {
@@ -1038,7 +1149,7 @@ public sealed class Vp9EncoderGpu : IDisposable
                 found = await _intraFound.CopyToHostAsync();   // a few ints: which launches the frame needs
                 await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: intra block test");
                 LastIntraPositions = found[0];
-                if (100L * LastIntraPositions > (long)MaxIntraPercent * leaves) return 0;
+                if (100L * (found[0] - found[1]) > (long)MaxIntraPercent * leaves) return 0;
                 if (LastIntraPositions > 0) Setup(Vp9InterEncodeKernels.SetupIntra);
             }
             if (large)
@@ -1057,8 +1168,11 @@ public sealed class Vp9EncoderGpu : IDisposable
             if (LastIntraPositions > 0) await IntraWavesAsync(found);   // they predict from the inter blocks around them
         }
 
+        // the blocks' sizes are known: how their segments are coded
+        if (segments != null) segmentation = await CodeSegmentsAsync(segmentation, forgotten);
         // the entropy pass's per-frame arguments: counting, the MV maps (this frame's and the previous frame's)
         var e = _entropyArgsHost;
+        Vp9PArg.SetSegments(e, segmentation);
         if (!intra) _mapCur ^= 1;
         e[Vp9PArg.IntraOnly] = intra ? 1 : 0;
         e[Vp9PArg.Interp] = (int)info.InterpFilter;
@@ -1130,16 +1244,19 @@ public sealed class Vp9EncoderGpu : IDisposable
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "adaptation + save");
         // After the blocks' modes are known: the filter's deltas ask whether a block is coded as one with the zero vector, and such a vector can also be NEARESTMV's.
         // Of the filter the frame's bytes have only what the header says
-        if (LoopFilter && !lossless) await FilterAsync(cur, layout, baseQIndex, key: info.FrameType == 0);
+        if (LoopFilter && !lossless) await FilterAsync(cur, layout, baseQIndex, key: info.FrameType == 0, segmentation);
         var header = info with
         {
             BitDepth = 8, ColorSpace = (int)ColorSpace, ColorRange = FullRange ? 1 : 0, SubsamplingX = 1, SubsamplingY = 1,   // profile 0
             Width = width, Height = height, RenderWidth = RenderSize?.Width ?? width, RenderHeight = RenderSize?.Height ?? height, RefSizes = new[] { (width, height), (width, height), (width, height) },
-            RefreshFrameFlags = stored, LoopFilter = FilterInfo(LastFilterLevel),
+            RefreshFrameFlags = stored, LoopFilter = FilterInfo(LastFilterLevel), Segmentation = segmentation,
             BaseQIndex = baseQIndex, YDcDeltaQ = deltas.YDc, UvDcDeltaQ = deltas.UvDc, UvAcDeltaQ = deltas.UvAc,
             Log2TileCols = grid.Log2Cols, Log2TileRows = grid.Log2Rows,
         };
         var (headerBytes, lengthAt) = Vp9HeaderWriter.Write(header, new[] { _refs.LastSlot, _refs.GoldenSlot, _refs.AltRefSlot }, ref _heldDeltas);
+        LastSegmentation = segmentation;
+        // A frame without segments: the next one that has them sends all of them again
+        _heldSegments = segments != null ? (segmentation, mapPlace) : (null, -1);
         DeviceTransfer.Upload(_uncompressedHeader.View, headerBytes);
         _placeLength(1, _uncompressedHeader.View, _compressedLen.View, _uncompressedLen.View, lengthAt, headerBytes.Length);
         _assemble.RunTiles(_uncompressedHeader.View, _compressedHeader.View, _tile.View, tileStride, _tileLen.View, grid.Count,
@@ -1338,6 +1455,27 @@ public sealed class Vp9EncoderGpu : IDisposable
         return used;
     }
 
+    /// <summary>
+    /// Tests: how many 8x8 units of each segment (8 rows) the last frame has in intra blocks (0) and in blocks that predict from LAST, GOLDEN and ALTREF (1 .. 3), how many in
+    /// blocks with coefficients (4) and with a vector other than zero (5); and whether every unit's block has the segment of its position in the map.
+    /// </summary>
+    internal async Task<(int[,] Units, bool AsMapped)> ReadSegmentsAsync()
+    {
+        var mi = await _mi!.View.CopyToHostAsync();
+        var used = new int[Vp9Segments.Count, 6];
+        bool asMapped = true;
+        int miCols = (_width + 7) >> 3;
+        for (int unit = 0; unit < _miCount; unit++)
+        {
+            int b = mi[_miCount * Vp9Mi.Stride + unit] * Vp9Mi.Stride, s = mi[b + Vp9Mi.SegmentId], reference = mi[b + Vp9Mi.Ref0];
+            used[s, reference]++;
+            if (mi[b + Vp9Mi.Skip] == 0) used[s, 4]++;
+            if (reference > Vp9Mi.IntraFrame && mi[b + Vp9Mi.Mv0] != 0) used[s, 5]++;
+            if (_heldSegments.Map >= 0) asMapped &= mi[SegmentMapAt(_heldSegments.Map) + unit / miCols / 2 * ((miCols + 1) / 2) + unit % miCols / 2] == s;
+        }
+        return (used, asMapped);
+    }
+
     /// <summary>Tests: how many inter blocks of the last frame have the zero vector, coded as ZEROMV and as another mode.</summary>
     internal async Task<(int AsZero, int AsOther)> ReadZeroVectorsAsync()
     {
@@ -1391,11 +1529,11 @@ public sealed class Vp9EncoderGpu : IDisposable
         _pad.Dispose();
         _assemble.Dispose();
         _frames.Dispose();
-        _tables.Dispose(); _contexts.Dispose(); _args.Dispose(); _entropyArgs.Dispose(); _state.Dispose(); _maps?.Dispose();
+        _tables.Dispose(); _contexts.Dispose(); _args.Dispose(); _entropyArgs.Dispose(); _state.Dispose(); _segmentCounts.Dispose(); _maps?.Dispose();
         _compressedHeader.Dispose(); _headerSegments.Dispose(); _probNodes.Dispose(); _probChoices.Dispose(); _uncompressedHeader.Dispose();
         _compressedLen.Dispose(); _uncompressedLen.Dispose(); _tileLen.Dispose(); _frameLen.Dispose();
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
-        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
+        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _activity?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
         _boolCoder?.Dispose();
         _serialCoder?.Dispose();
         _filter?.Dispose();

@@ -2,7 +2,7 @@
 //
 // VP9 encoder, inter blocks of 32x32 and 64x64 (Plans/PLAN-VP9-Encoder-Inter-Frames.md, S4 b): after the 16x16 positions have their
 // blocks, levels and costs, and before the residual is added (the frame buffer still holds the prediction). Four 16x16 blocks with one
-// reference, vector and filter become a 32x32 block, four of those a 64x64 block, where that costs less: one block's syntax, transforms of 32x32 or 16x16.
+// reference, vector, filter and segment become a 32x32 block, four of those a 64x64 block, where that costs less: one block's syntax, transforms of 32x32 or 16x16.
 //
 // Two launches a size. The first only reads what other blocks have (their vectors and sizes, for the prices) and decides; the second
 // writes the chosen blocks: records, grid, table, levels, eobs. In one launch a block would read a neighbour that is just being written.
@@ -22,7 +22,7 @@ internal static class Vp9LargeBlockKernels
 
     /// <summary>
     /// Thread = a block of 8 &lt;&lt; <paramref name="log2"/> pixels (2: 32x32, 3: 64x64; launch ((miCols - 1) >> log2) + 1 across, rows likewise), when it lies inside the
-    /// picture's 8 pixel grid and its quarters are one inter block each, all of one reference, vector and filter. <paramref name="apply"/> 0: decide; 1: write what was decided.
+    /// picture's 8 pixel grid and its quarters are one inter block each, all of one reference, vector, filter and segment. <paramref name="apply"/> 0: decide; 1: write what was decided.
     /// <paramref name="costs"/>, two a 16x16 position: in, at log2 2, [2 * position] what its blocks cost; between the launches [2 * the first position] the decision
     /// (0: stays, else the transform size + 1); [2 * the first position + 1] what a 32x32 area costs, for log2 3.
     /// </summary>
@@ -37,7 +37,8 @@ internal static class Vp9LargeBlockKernels
         if (!inside) return;
         int first = (miRow >> 1) * cols16 + (miCol >> 1), rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
         int bsize = 3 + 3 * log2, mv = mi[b + Vp9Mi.Mv0], filter = mi[b + Vp9Mi.Interp], reference = mi[b + Vp9Mi.Ref0];   // BLOCK_32X32 9, BLOCK_64X64 12
-        long lambda = a[Vp9IArg.InterLambda], quarters = 0, sides = 0;
+        int segment = mi[b + Vp9Mi.SegmentId], own = Vp9IArg.Of(mi, rec);
+        long lambda = a[own + Vp9IArg.InterLambda], quarters = 0, sides = 0;
         bool write = apply != 0, select = a[Vp9IArg.TxSelect] != 0, lossless = a[Vp9RArg.Lossless] != 0, run;
         int maxTx = lossless ? 0 : 3, bestTx = maxTx;   // lossless frames have only 4x4 transforms
         if (write)
@@ -53,7 +54,7 @@ internal static class Vp9LargeBlockKernels
             {
                 int row = miRow + (q >> 1) * (side >> 1), col = miCol + (q & 1) * (side >> 1), part = row * miCols + col, pb = part * Vp9Mi.Stride;
                 run &= mi[grid + part] == part & mi[pb + Vp9Mi.SbType] == bsize - 3 & mi[pb + Vp9Mi.Ref0] == reference & mi[pb + Vp9Mi.Mv0] == mv
-                    & mi[pb + Vp9Mi.Interp] == filter;
+                    & mi[pb + Vp9Mi.Interp] == filter & mi[pb + Vp9Mi.SegmentId] == segment;
                 quarters += costs[2 * ((row >> 1) * cols16 + (col >> 1)) + (log2 == 2 ? 0 : 1)];
             }
             int above = -1, left = -1;
@@ -94,7 +95,7 @@ internal static class Vp9LargeBlockKernels
                 int s = plane == 0 ? 0 : 1, tx = blockTx;
                 if (plane != 0) tx = t[Vp9T.UvTxsizeLookup + ((bsize * 4 + blockTx) * 2 + 1) * 2 + 1];
                 int n = 4 << tx, count = n * n, across = (side * 8 >> s) / n;
-                int dcQ = a[plane == 0 ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[plane == 0 ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
+                int dcQ = a[own + (plane == 0 ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (plane == 0 ? Vp9IArg.YAc : Vp9IArg.UvAc)];
                 int stride = a[Vp9RArg.Cur + plane * 4 + 1];
                 for (int k = 0; k < across * across & cost < best; k++)
                 {
@@ -144,7 +145,7 @@ internal static class Vp9LargeBlockKernels
         int skipProb = ctx[Vp9Ctx.Skip + 1];
         skipped += (lambda * Vp9EncodeCost.Bit(t, 1, skipProb)) >> 9;
         coded += (lambda * Vp9EncodeCost.Bit(t, 0, skipProb)) >> 9;
-        bool skip = any == 0 | skipped <= coded;
+        bool skip = any == 0 | skipped <= coded | a[own + Vp9IArg.Still] != 0;
         if (write)
         {
             mi[b + Vp9Mi.Skip] = skip ? 1 : 0;

@@ -32,23 +32,41 @@ internal static class Vp9IArg
 {
     /// <summary>Source planes Y, U, V: absolute offsets in the source buffer (strides = the current frame's).</summary>
     public const int SrcY = Vp9RArg.Count, SrcU = SrcY + 1, SrcV = SrcY + 2;
-    /// <summary>Quantizer steps: Y DC, Y AC, UV DC, UV AC.</summary>
-    public const int DqYDc = SrcY + 3, DqYAc = SrcY + 4, DqUvDc = SrcY + 5, DqUvAc = SrcY + 6;
+    /// <summary>
+    /// What the blocks of each of the eight segments have, <see cref="SegmentStride"/> values a segment, from <see cref="Of"/> on. In a frame without segments every block is
+    /// in the first one, which has the frame's.
+    /// </summary>
+    public const int Segments = SrcY + 3, SegmentStride = 8;
+    /// <summary>Of a segment: the quantizer steps.</summary>
+    public const int YDc = 0, YAc = 1, UvDc = 2, UvAc = 3;
+    /// <summary>Of a segment: what a bit is worth in an intra block's squared error (the transforms' scale: 64 times the pixels'); in inter frames as <see cref="InterLambda"/>.</summary>
+    public const int IntraLambda = 4;
+    /// <summary>Of a segment: what a bit is worth in inter blocks, as <see cref="IntraLambda"/>; 0: levels are kept as the quantizer makes them.</summary>
+    public const int InterLambda = 5;
+    /// <summary>Of a segment: the reference its blocks have to have (0 intra, 1 to 3); -1: they choose.</summary>
+    public const int Reference = 6;
+    /// <summary>Of a segment, 1: its blocks have the zero vector and no coefficients.</summary>
+    public const int Still = 7;
     /// <summary>The quantizer's dead zone and rounding, in 1/128 of a step (64, 64 = round to nearest).</summary>
-    public const int ZbinQ7 = SrcY + 7, RoundQ7 = SrcY + 8;
-    /// <summary>The same for intra blocks, and what a bit is worth in their squared error (the transforms' scale: 64 times the pixels'); in inter frames as <see cref="InterLambda"/>.</summary>
-    public const int IntraZbinQ7 = SrcY + 9, IntraRoundQ7 = SrcY + 10, IntraLambda = SrcY + 11;
-    /// <summary>1: a key frame, every block is an intra block.</summary>
-    public const int Key = SrcY + 12;
+    public const int ZbinQ7 = Segments + 8 * SegmentStride, RoundQ7 = ZbinQ7 + 1;
+    /// <summary>The same for intra blocks.</summary>
+    public const int IntraZbinQ7 = ZbinQ7 + 2, IntraRoundQ7 = ZbinQ7 + 3;
+    /// <summary>1: a key frame or an intra-only one, every block is an intra block.</summary>
+    public const int Key = ZbinQ7 + 4;
     /// <summary>1: blocks choose their transform size (TX_MODE_SELECT); 0: each block's largest.</summary>
-    public const int TxSelect = SrcY + 13;
-    /// <summary>What a bit is worth in inter blocks, as <see cref="IntraLambda"/>; 0: levels are kept as the quantizer makes them.</summary>
-    public const int InterLambda = SrcY + 14;
+    public const int TxSelect = ZbinQ7 + 5;
     /// <summary>1: a 16x16 position with intra modes can be four 8x8 blocks.</summary>
-    public const int SmallBlocks = SrcY + 15;
+    public const int SmallBlocks = ZbinQ7 + 6;
     /// <summary>1: every inter block says which interpolation filter it has.</summary>
-    public const int FilterSelect = SrcY + 16;
-    public const int Count = SrcY + 17;
+    public const int FilterSelect = ZbinQ7 + 7;
+    /// <summary>Where the frame's segment map starts in the mode info buffer, an int a 16x16 position; 0: no segments.</summary>
+    public const int SegmentMap = ZbinQ7 + 8;
+    /// <summary>For the references 1 to 3 (at SameFrame + reference): the first one that is the same frame, which vectors are searched in.</summary>
+    public const int SameFrame = ZbinQ7 + 9;
+    public const int Count = SameFrame + 4;
+
+    /// <summary>Where the values of the segment of the block with record <paramref name="rec"/> start.</summary>
+    public static int Of(ArrayView<int> mi, int rec) => Segments + mi[rec * Vp9Mi.Stride + Vp9Mi.SegmentId] * SegmentStride;
 }
 
 internal static class Vp9InterEncodeKernels
@@ -71,9 +89,17 @@ internal static class Vp9InterEncodeKernels
     internal static int LeafSlot(int miRow, int miCol) =>
         ((((miRow >> 2) & 1) * 2 + ((miCol >> 2) & 1)) << 2) + ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1);
 
+    /// <summary>The segment of the 16x16 position with the 8x8 unit (<paramref name="miRow"/>, <paramref name="miCol"/>); 0 in a frame without segments.</summary>
+    internal static int SegmentOf(ArrayView<int> a, ArrayView<int> mi, int miRow, int miCol)
+    {
+        int map = a[Vp9IArg.SegmentMap], segment = 0;
+        if (map != 0) segment = mi[map + (miRow >> 1) * ((a[Vp9RArg.MiCols] + 1) >> 1) + (miCol >> 1)];
+        return segment;
+    }
+
     /// <summary>
     /// A block of <paramref name="wide"/> x <paramref name="high"/> 8x8 units (1, 2, 4 or 8 each, one at most twice the other): its mode info record (<paramref name="reference"/>
-    /// <see cref="Vp9Mi.IntraFrame"/>: DC prediction so far; else inter: <paramref name="filter"/>, <paramref name="mv"/>), its grid entries and its block table entry. The table's slots are fixed (the z-order index of its first 8x8 unit), not packed in
+    /// <see cref="Vp9Mi.IntraFrame"/>: DC prediction so far; else inter: <paramref name="filter"/>, <paramref name="mv"/>), its segment (that of its first position: larger blocks are only made of positions of one segment), its grid entries and its block table entry. The table's slots are fixed (the z-order index of its first 8x8 unit), not packed in
     /// parse order: every reader here finds a block's entry by the slot in its record.
     /// </summary>
     internal static void WriteBlock(ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, int miRow, int miCol, int wide, int high, int reference, int mv,
@@ -90,6 +116,7 @@ internal static class Vp9InterEncodeKernels
         mi[b + Vp9Mi.SbType] = 3 + 3 * log2 + (log2H > log2W ? 1 : log2W > log2H ? 2 : 0);
         mi[b + Vp9Mi.Mode] = intra ? Vp9ParseKernels.DcPred : Vp9ParseKernels.ZeroMv;   // chosen by the intra wave; by the symbol pass from the vector
         mi[b + Vp9Mi.TxSize] = a[Vp9RArg.Lossless] != 0 ? 0 : log2 < 2 ? log2 + 1 : 3;     // the largest: TX_8X8 .. TX_32X32; lossless frames have only TX_4X4
+        mi[b + Vp9Mi.SegmentId] = SegmentOf(a, mi, miRow, miCol);
         mi[b + Vp9Mi.Ref0] = reference;
         mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
         mi[b + Vp9Mi.Interp] = intra ? Vp9Mi.SwitchableFilters : filter;   // an intra block: none, for the contexts of the blocks after it
@@ -125,7 +152,7 @@ internal static class Vp9InterEncodeKernels
     /// One thread per 16x16 position inside the picture (launch <c>((miCols + 1) / 2) * ((miRows + 1) / 2)</c>): the
     /// leaf's blocks (<see cref="WriteBlock"/>), as <paramref name="phase"/> says. <paramref name="mvs"/>: one packed int_mv
     /// per leaf, 1/8 pixel, even components; <paramref name="mvs8"/>: one per 8x8 unit of the picture. Key frames: intra blocks, whole.
-    /// <paramref name="reference"/>: the frame every inter block predicts from; 0: each leaf's own, in <paramref name="refs"/>.
+    /// <paramref name="reference"/>: the frame every inter block predicts from; 0: each leaf's own, in <paramref name="refs"/>. Segments of still blocks have the zero vector.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SetupKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> mvs, ArrayView<int> mvs8,
@@ -141,13 +168,14 @@ internal static class Vp9InterEncodeKernels
         if (phase == SetupIntra) stays = costs[index * 2 + 1] == 0;
         if (stays) return;
         int own = 0, from = Vp9Mi.IntraFrame;
+        bool still = a[Vp9IArg.Segments + SegmentOf(a, mi, miRow, miCol) * Vp9IArg.SegmentStride + Vp9IArg.Still] != 0;
         if (!intra)
         {
-            own = mvs[index];
+            if (!still) own = mvs[index];
             from = reference;
             if (from == 0) from = refs[index];
         }
-        if (phase == SetupSplit | phase == SetupBest)
+        if ((phase == SetupSplit | phase == SetupBest) & !still)
         {
             for (int y = 0; y < high; y++)
                 for (int x = 0; x < wide; x++)
@@ -170,24 +198,24 @@ internal static class Vp9InterEncodeKernels
     /// <summary>
     /// One thread per 16x16 position: the frame it predicts from, by tries, each with every position as one block from <paramref name="tried"/>. LAST is the first; its cost is
     /// <paramref name="costs"/>[2 * leaf]. Another one's is [2 * leaf + 1], its vector in <paramref name="mvsTried"/>. The better one stays: its cost in [2 * leaf], its vector in
-    /// <paramref name="mvs"/>, itself in <paramref name="refs"/>.
+    /// <paramref name="mvs"/>, itself in <paramref name="refs"/>. A segment with a reference of its own keeps that one, with the vector from the try of the same frame.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ReferenceKernel(Index1D index, ArrayView<long> costs, ArrayView<int> mvs, ArrayView<int> mvsTried, ArrayView<int> refs, int tried)
+    public static void ReferenceKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<long> costs, ArrayView<int> mvs, ArrayView<int> mvsTried, ArrayView<int> refs,
+        int tried)
     {
-        int leaf = index;
-        bool better = tried == Vp9Mi.LastFrame;
-        if (!better)
+        int leaf = index, miCols = a[Vp9RArg.MiCols], cols16 = (miCols + 1) >> 1, r16 = leaf / cols16, c16 = leaf - r16 * cols16;
+        int wanted = a[Vp9IArg.Of(mi, r16 * 2 * miCols + c16 * 2) + Vp9IArg.Reference], from = 0;
+        if (wanted > Vp9Mi.IntraFrame) from = a[Vp9IArg.SameFrame + wanted];
+        bool first = tried == Vp9Mi.LastFrame, better = first;
+        if (from != 0) better = tried == from;
+        else if (!first) better = costs[leaf * 2 + 1] < costs[leaf * 2];
+        if (better & !first)
         {
-            long cost = costs[leaf * 2 + 1];
-            if (cost < costs[leaf * 2])
-            {
-                costs[leaf * 2] = cost;
-                mvs[leaf] = mvsTried[leaf];
-                better = true;
-            }
+            costs[leaf * 2] = costs[leaf * 2 + 1];
+            mvs[leaf] = mvsTried[leaf];
         }
-        if (better) refs[leaf] = tried;
+        if (better) refs[leaf] = from != 0 ? wanted : tried;
     }
 
     /// <summary>
@@ -253,9 +281,10 @@ internal static class Vp9InterEncodeKernels
         var residual = LocalMemory.Allocate<short>(256);
         var coefs = LocalMemory.Allocate<int>(256 + 256 + 32);
 
-        long lambda = a[Vp9IArg.InterLambda];
+        int own = Vp9IArg.Of(mi, leafRow * miCols + leafCol);   // the leaf's blocks are of one segment
+        long lambda = a[own + Vp9IArg.InterLambda];
         int zbin = a[Vp9IArg.ZbinQ7], round = a[Vp9IArg.RoundQ7];
-        bool select = a[Vp9IArg.TxSelect] != 0, lossless = a[Vp9RArg.Lossless] != 0;
+        bool select = a[Vp9IArg.TxSelect] != 0, lossless = a[Vp9RArg.Lossless] != 0, still = a[own + Vp9IArg.Still] != 0;
         long leafCost = 0;
         for (int q = 0; q < 4; q++)
         {
@@ -282,7 +311,7 @@ internal static class Vp9InterEncodeKernels
                         int bx4 = (miCol * 2) >> s, by4 = (miRow * 2) >> s;
                         int across = Vp9BlockSymbols.TxAcross(t, bsize, tx, s, bx4, (miCols * 2) >> s);
                         int blocks = across * (((high4 >> s) + (1 << tx) - 1) >> tx);   // a block ends inside the picture's 8 pixel grid
-                        int dcQ = a[plane == 0 ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[plane == 0 ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
+                        int dcQ = a[own + (plane == 0 ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (plane == 0 ? Vp9IArg.YAc : Vp9IArg.UvAc)];
                         int stride = a[Vp9RArg.Cur + plane * 4 + 1], eobs = tb + Vp9PLayout.SbEobY + plane * 256 + sbBuf[e + Vp9PLayout.BlkEobY + plane];
                         for (int k = 0; k < blocks & cost < best; k++)
                         {
@@ -330,11 +359,11 @@ internal static class Vp9InterEncodeKernels
                     if (m == 0) best = long.MaxValue;   // the last round is not cut short
                 }
                 // libvpx: an inter block of 8x8 or more without coefficients is skipped (the skip flag, coded by the entropy pass); so is one whose coefficients
-                // are not worth their bits. Its transform size is not coded: decoders take the block's largest
+                // are not worth their bits, and every block of a still segment. Its transform size is not coded: decoders take the block's largest
                 int skipProb = ctx[Vp9Ctx.Skip + 1];
                 skipped += (lambda * Vp9EncodeCost.Bit(t, 1, skipProb)) >> 9;
                 coded += (lambda * Vp9EncodeCost.Bit(t, 0, skipProb)) >> 9;
-                bool skip = any == 0 | skipped <= coded;
+                bool skip = any == 0 | skipped <= coded | still;
                 mi[b + Vp9Mi.Skip] = skip ? 1 : 0;
                 if (skip) mi[b + Vp9Mi.TxSize] = maxTx;
                 if (variant >= 0)
