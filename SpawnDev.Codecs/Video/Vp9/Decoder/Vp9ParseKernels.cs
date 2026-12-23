@@ -328,7 +328,7 @@ internal static partial class Vp9ParseKernels
         mi[rec * Vp9Mi.Stride + Vp9Mi.SbType] < Block8x8 ? mi[rec * Vp9Mi.Stride + Vp9Mi.BmiMode + block] : mi[rec * Vp9Mi.Stride + Vp9Mi.Mode];
 
     /// <summary>Key frame y mode probabilities: vp9_kf_y_mode_prob[above][left] (vp9_above_block_mode / vp9_left_block_mode).</summary>
-    private static int KfYModeProbs(ArrayView<int> mi, int rec, int above, int left, int block)
+    internal static int KfYModeProbs(ArrayView<int> mi, int rec, int above, int left, int block)
     {
         int aboveMode, leftMode;
         if (block == 0 || block == 1)

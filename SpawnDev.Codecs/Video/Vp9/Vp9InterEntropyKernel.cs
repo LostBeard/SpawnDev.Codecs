@@ -27,27 +27,38 @@ internal static class Vp9EArg
 {
     /// <summary>
     /// vp9_mv_class_tree tokens, per class (11): the path's bits (first decision in the highest bit) and its length,
-    /// built on the host from the decoder's tree (<see cref="BuildClassTokens"/>).
+    /// built on the host from the decoder's tree (<see cref="BuildTokens(int[])"/>).
     /// </summary>
     public const int ClassTok = Vp9PArg.Count;
     /// <summary>Log2 of the frame's tile columns (Vp9TileGrid): a leaf's left neighbour and MV candidates stay in its tile.</summary>
     public const int TileLog2Cols = ClassTok + 22;
-    public const int Count = TileLog2Cols + 1;
+    /// <summary>vp9_intra_mode_tree tokens, per mode (10): (bits, length) as <see cref="ClassTok"/>.</summary>
+    public const int ModeTok = TileLog2Cols + 1;
+    /// <summary>1: tx_mode is TX_MODE_SELECT, blocks code their transform size.</summary>
+    public const int TxModeSelect = ModeTok + 20;
+    public const int Count = TxModeSelect + 1;
 
-    /// <summary>(bits, length) of every leaf of the tree at <paramref name="treeAt"/> in <see cref="Vp9T.Packed"/>.</summary>
-    public static void BuildClassTokens(int[] a)
+    /// <summary>The tokens of the MV class tree and of the intra mode tree.</summary>
+    public static void BuildTokens(int[] a)
+    {
+        BuildTokens(a, Vp9T.MvClassTree, ClassTok);
+        BuildTokens(a, Vp9T.IntraModeTree, ModeTok);
+    }
+
+    /// <summary>(bits, length) of every leaf of the tree at <paramref name="treeAt"/> in <see cref="Vp9T.Packed"/>, at <paramref name="tokens"/> + 2 * leaf.</summary>
+    private static void BuildTokens(int[] a, int treeAt, int tokens)
     {
         var t = Vp9T.Packed;
         void Walk(int node, int bits, int len)
         {
             for (int bit = 0; bit < 2; bit++)
             {
-                int next = t[Vp9T.MvClassTree + node + bit];
+                int next = t[treeAt + node + bit];
                 int b = (bits << 1) | bit;
                 if (next <= 0)
                 {
-                    a[ClassTok + -next * 2] = b;
-                    a[ClassTok + -next * 2 + 1] = len + 1;
+                    a[tokens + -next * 2] = b;
+                    a[tokens + -next * 2 + 1] = len + 1;
                 }
                 else Walk(next, b, len + 1);
             }

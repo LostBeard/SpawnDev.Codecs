@@ -17,7 +17,7 @@
 //   Vp9ReconKernels.InterResidualKernel  the residual added in place = the reconstruction   (the decoder's kernel)
 //   Vp9EncoderLoopFilterGpu              the loop filter at the level closest to the source (the decoder's kernels; key frames too)
 //   Vp9InterHeaderKernels                compressed header, then (after the tile) the uncompressed header
-//   Vp9InterEntropy.StepKernel           the tile, in bounded resumable launches
+//   Vp9BlockSymbols, Vp8BoolEncoderParallelGpu   the tiles: the inter modes, every block's symbols, the bool coder
 //   Vp9FrameAssembleKernel               the frame, into the caller's output
 
 using SpawnDev.Codecs.Video.Vp8;
@@ -72,11 +72,11 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _residual = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int, int, int> _entropy = null!;
-    // (the entropy step's symbol counts are in its state buffer: Vp9InterEntropy.Counts)
+    // (the symbol counts are in the state buffer: Vp9InterEntropy.Counts)
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _modes = null!;
-    private Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<ushort>,
-        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<ushort>, Vp9InterSymbolParams> _symbols = null!;
-    private Vp8BoolEncoderParallelGpu? _boolCoder;
+    private Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<ushort>, Vp9BlockSymbolParams>? _symbols;
+    private Vp8BoolEncoderParallelGpu? _boolCoder, _serialCoder;
     private MemoryBuffer1D<int, Stride1D.Dense>? _nearest, _slotCounts;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int> _downsample = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _fullPel = null!;
@@ -156,15 +156,21 @@ public sealed class Vp9EncoderGpu : IDisposable
     internal bool BackwardAdaptation { get; set; } = true;
 
     /// <summary>
-    /// Code every tile with the serial walkers (one thread: <see cref="Vp9InterEntropy"/>, <see cref="Vp9FrameEntropyKernel"/>)
-    /// instead of the parallel symbol passes + bool coder. Both write the same bytes and the same symbol counts. Default:
-    /// serial on the CPU accelerators (<see cref="Vp8BoolEncoderParallelGpu.PaysOn"/>); tests set it to run either path.
+    /// Code every tile's symbols with one thread (inter frames: the same symbol pass, then a serial bool coder; key frames: <see cref="Vp9FrameEntropyKernel"/>)
+    /// instead of the parallel bool coder. The same bytes and the same symbol counts. Default: serial on the CPU accelerators
+    /// (<see cref="Vp8BoolEncoderParallelGpu.PaysOn"/>); tests set it to run either path.
     /// </summary>
     internal bool SerialEntropy
     {
         get => _key.SerialEntropy;
         set => _key.SerialEntropy = value;
     }
+
+    /// <summary>
+    /// Tests: inter frames' tiles come from the serial walker (<see cref="Vp9InterEntropy"/>), which knows inter blocks of 16x16 with one reference only. It is
+    /// what the symbol pass is checked against.
+    /// </summary>
+    internal bool WalkerEntropy { get; set; }
 
     /// <summary>
     /// Log2 of the tile columns of every frame (clamped to what the width allows; -1 = the most it allows) and of the
@@ -191,7 +197,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _pad = new PlanePadKernel(_acc);
         _assemble = new Vp9FrameAssembleKernel(_acc);
         _frames = new Vp9FrameBuffersGpu(_acc);
-        _tables = _acc.Allocate1D(Vp9T.Packed);
+        _tables = _acc.Allocate1D(Vp9PScan.Tables);   // Vp9T.Packed, then the packed scans
         // the frame contexts (the defaults until a frame adapts them) are the decoder's: _contexts
         _contexts = new Vp9FrameContextsGpu(_acc);
         _args = _acc.Allocate1D<int>(Vp9MArg.Count);
@@ -286,18 +292,20 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>The kernels of the entropy coder this accelerator uses (<see cref="SerialEntropy"/>), unless they are loaded.</summary>
     private Task LoadEntropyAsync()
     {
-        if (SerialEntropy)
+        if (WalkerEntropy)
             return _entropy != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(_acc,
                 async () => _entropy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp9InterEntropy.StepKernel));
-        if (_boolCoder != null) return Task.CompletedTask;
-        _boolCoder = new Vp8BoolEncoderParallelGpu(_acc);   // its kernels are the key frame encoder's: the pipelines are built there
+        // the parallel coder's kernels are the key frame encoder's: the pipelines are built there
+        if (SerialEntropy) _serialCoder ??= new Vp8BoolEncoderParallelGpu(_acc, 1 << 22, Vp8BoolEncoderParallelGpu.DefaultBlockBytes, serial: true);
+        else _boolCoder ??= new Vp8BoolEncoderParallelGpu(_acc);
+        if (_symbols != null) return Task.CompletedTask;
         return KernelLoadBatch.TogetherAsync(_acc,
             async () => _modes = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, int>(Vp9InterSymbols.ModeKernel),
+                ArrayView<int>, int>(Vp9BlockSymbols.ModeKernel),
             async () => _symbols = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<ushort>,
-                Vp9InterSymbolParams>(Vp9InterSymbols.SymbolsKernel));
+                ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<ushort>,
+                Vp9BlockSymbolParams>(Vp9BlockSymbols.SymbolsKernel));
     }
 
     /// <summary>
@@ -346,9 +354,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         _half = _acc.Allocate1D<byte>(2L * halfW * halfH);
         _quarter = _acc.Allocate1D<byte>(2L * ((halfW + 1) >> 1) * ((halfH + 1) >> 1));
         _leafPred = _acc.Allocate1D<byte>((long)leafCount * Vp9MotionSearchKernels.LeafBytes);
-        // the parallel entropy pass: each slot's NEARESTMV (mode pass) and symbol count
-        _nearest = _acc.Allocate1D<int>((long)sbCount * 16);
-        _slotCounts = _acc.Allocate1D<int>((long)sbCount * 16);
+        // the symbol passes: each block's NEARESTMV (at its mode info record) and each 8x8 position's symbol count
+        _nearest = _acc.Allocate1D<int>(miCount);
+        _slotCounts = _acc.Allocate1D<int>((long)sbCount * Vp9BlockSymbols.SlotsPerSuperblock);
 
         // the entropy pass's arguments depend only on the size
         var e = _entropyArgsHost = new int[Vp9EArg.Count];
@@ -359,7 +367,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.DqStride] = _dqStride;
         e[Vp9PArg.DqU] = 4096;
         e[Vp9PArg.DqV] = 4096 + 1024;
-        Vp9EArg.BuildClassTokens(e);
+        e[Vp9PArg.SsX] = 1;
+        e[Vp9PArg.SsY] = 1;
+        Vp9EArg.BuildTokens(e);
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
     }
 
@@ -588,9 +598,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.PrevMvOffset] = (1 - _mapCur) * _miCount * Vp9PLayout.MvStride;
         e[Vp9EArg.TileLog2Cols] = grid.Log2Cols;
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
-        await LoadEntropyAsync();   // loaded already, unless SerialEntropy changed since
+        await LoadEntropyAsync();   // loaded already, unless SerialEntropy or WalkerEntropy changed since
         var pacer = new LaunchPacer(_acc);
-        if (SerialEntropy)
+        if (WalkerEntropy)
         {
             for (int tile = 0; tile < grid.Count; tile++)
             {
@@ -616,54 +626,15 @@ public sealed class Vp9EncoderGpu : IDisposable
         }
         else
         {
-            // 1. the inter modes, one anti-diagonal of 16x16 leaves per launch (a leaf's mode context reads the modes of
-            // the leaves above and left of it)
-            int leafRows = (miRows + 1) >> 1, leafCols = (miCols + 1) >> 1;
-            int diagLength = Math.Min(leafRows, leafCols);
-            for (int d = 0; d < leafRows + leafCols - 1; d++)
+            // the inter modes, one anti-diagonal of superblocks per launch (a block's mode context reads the modes of the
+            // blocks above and left of it), then every tile's symbols
+            for (int d = 0; d < sbRows + sbCols - 1; d++)
             {
-                _modes(diagLength, _mi.View, _entropyArgs.View, frameContext, _tables.View, _maps!.View, _nearest!.View, d);
+                _modes(Math.Min(sbRows, sbCols), _mi.View, _entropyArgs.View, frameContext, _tables.View, _maps!.View, _nearest!.View, d);
                 await pacer.LaunchedAsync();
             }
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: modes (diagonals)");
-            // 2. per tile: every slot's symbols (counted, with the frame's symbol counts), then written window by window
-            // and coded by the tile's own coder stream into the tile's slot
-            var coder = _boolCoder!;
-            // the coder's buffers for the largest tile, before any tile is queued (growing one later frees a buffer
-            // queued work of an earlier tile still uses)
-            int maxSlots = 0;
-            for (int tile = 0; tile < grid.Count; tile++)
-            {
-                var (mc0, mc1, mr0, mr1) = grid.Tile(tile);
-                maxSlots = Math.Max(maxSlots, (mc1 - mc0) * (mr1 - mr0) * 16);
-            }
-            coder.Prepare(maxSlots, tileStride);
-            for (int tile = 0; tile < grid.Count; tile++)
-            {
-                var (c0, c1, r0, r1) = grid.Tile(tile);
-                int tileSlots = (c1 - c0) * (r1 - r0) * 16;
-                var sp = new Vp9InterSymbolParams { SbColStart = c0, SbRowStart = r0, TileSbCols = c1 - c0 };
-                coder.Prepare(tileSlots, tileStride);
-                _symbols(tileSlots, _levels.View, _mi.View, _entropyArgs.View, frameContext, _tables.View, _key.ByteConsts, _key.UshortConsts,
-                    _state.View, _nearest!.View, _slotCounts!.View, coder.Offsets, coder.Window, sp);   // offsets unread here (a separate buffer: WebGPU bindings may not alias)
-                coder.Begin(_slotCounts.View, tileSlots, tileStride);
-                await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: count + offsets");
-                int waves = coder.WaveCount((long)tileSlots * Vp9InterSymbols.MaxSymbolsPerSlot);
-                for (int w = 0; w < waves; w++)
-                {
-                    var wp = sp;
-                    wp.Write = 1;
-                    wp.WindowBase = checked(w * coder.WindowSymbols);
-                    wp.WindowSymbols = coder.WindowSymbols;
-                    _symbols(tileSlots, _levels.View, _mi.View, _entropyArgs.View, frameContext, _tables.View, _key.ByteConsts, _key.UshortConsts,
-                        _state.View, _nearest.View, _slotCounts.View, coder.Offsets, coder.Window, wp);
-                    coder.CodeWave(w);
-                    await pacer.LaunchedAsync();
-                    await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: symbols + range pass, wave");
-                }
-                coder.Finish(_tile.View.SubView((long)tile * tileStride, tileStride), _tileLen.View.SubView(tile, 1), vp9: true);
-                await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: carries + bytes");
-            }
+            await EncodeTilesAsync(grid, tileStride, frameContext, pacer);
         }
         // libvpx's backward adaptation from the frame's counts, then the save (both do nothing for an error resilient frame)
         _contexts.Adapt(info, _state.View.SubView(Vp9InterEntropy.Counts, Vp9Cnt.Size), 1);
@@ -677,6 +648,56 @@ public sealed class Vp9EncoderGpu : IDisposable
         long length = (await _frameLen.CopyToHostAsync())[0];
         if (length < 0) throw new InvalidOperationException("VP9 encode: the tile outgrew its buffer; the frame was not assembled.");
         return (int)length;
+    }
+
+    /// <summary>
+    /// The frame's tiles from its mode info, block table, eobs and levels (<see cref="Vp9BlockSymbols.SymbolsKernel"/>): per tile every block's symbols, counted
+    /// (with the frame's symbol counts), then written window by window and coded by the tile's own coder into its slot of <c>_tile</c>.
+    /// </summary>
+    private async Task EncodeTilesAsync(Vp9TileGrid grid, int tileStride, ArrayView<int> frameContext, LaunchPacer pacer)
+    {
+        bool serial = SerialEntropy;
+        var coder = serial ? _serialCoder! : _boolCoder!;
+        // the coder's buffers for the largest tile, before any tile is queued (growing one later frees a buffer
+        // queued work of an earlier tile still uses)
+        int maxSlots = 0;
+        for (int tile = 0; tile < grid.Count; tile++)
+        {
+            var (c0, c1, r0, r1) = grid.Tile(tile);
+            maxSlots = Math.Max(maxSlots, (c1 - c0) * (r1 - r0) * Vp9BlockSymbols.SlotsPerSuperblock);
+        }
+        coder.Prepare(maxSlots, tileStride);
+        for (int tile = 0; tile < grid.Count; tile++)
+        {
+            var (c0, c1, r0, r1) = grid.Tile(tile);
+            int superblocks = (c1 - c0) * (r1 - r0), slots = superblocks * Vp9BlockSymbols.SlotsPerSuperblock;
+            var tileOut = _tile!.View.SubView((long)tile * tileStride, tileStride);
+            var lengthOut = _tileLen.View.SubView(tile, 1);
+            var sp = new Vp9BlockSymbolParams { SbColStart = c0, SbRowStart = r0, TileSbCols = c1 - c0 };
+            void Symbols(Vp9BlockSymbolParams p) => _symbols!(slots, _levels!.View, _mi!.View, _sb!.View, _entropyArgs.View, frameContext, _tables.View,
+                _state.View, _nearest!.View, _slotCounts!.View, coder.Offsets, coder.Window, p);
+            coder.Prepare(slots, tileStride);
+            Symbols(sp);   // offsets and window are not used here
+            coder.Begin(_slotCounts!.View, slots, tileStride);
+            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "symbols: count + offsets");
+            // the parallel coder: enough windows for the most symbols the tile can have, those past its end exit at once
+            int total = serial ? await coder.SymbolCountAsync() : 0;
+            int waves = serial ? (total + coder.WindowSymbols - 1) / coder.WindowSymbols
+                : coder.WaveCount((long)superblocks * Vp9BlockSymbols.MaxSymbolsPerSuperblock + 1);
+            for (int w = 0; w < waves; w++)
+            {
+                Symbols(sp with { Write = 1, WindowBase = checked(w * coder.WindowSymbols), WindowSymbols = coder.WindowSymbols });
+                if (serial) await coder.CodeWaveSeriallyAsync(w, total, tileOut, lengthOut, vp9: true, pacer);
+                else
+                {
+                    coder.CodeWave(w);
+                    await pacer.LaunchedAsync();
+                }
+                await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "symbols + bool coder, wave");
+            }
+            if (!serial) coder.Finish(tileOut, lengthOut, vp9: true);
+            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "carries + bytes");
+        }
     }
 
     /// <summary>
@@ -769,6 +790,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
         _mvsB?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
         _boolCoder?.Dispose();
+        _serialCoder?.Dispose();
         _filter?.Dispose();
         _stageY.Dispose(); _stageU.Dispose(); _stageV.Dispose(); _stageOut.Dispose();
     }
