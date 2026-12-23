@@ -41,7 +41,8 @@ public abstract partial class CodecsTestBase
             // the whole tiles of two streams, over and over: the longest reference stream, and weights by our encoder, which have hardly a match: a tile
             // is then a symbol for nearly every byte, several times the text's
             var c = GDeflateCases().Where(x => x.Expected == "ok").OrderByDescending(x => x.Length).First();
-            int memory = acc.MemorySize > 0 ? (int)Math.Min(2048, acc.MemorySize / 65536 / 8) : 512;   // an eighth of the memory at most; a browser does not say
+            int room = acc.MemorySize > 0 ? (int)Math.Min(WeightPackGpu.DecompressWave, acc.MemorySize / 65536 / 8) : 512;   // an eighth of the memory at most; a browser does not say
+            int memory = Math.Min(2048, room);
             byte[] literals;
             using (var encoder = new GDeflateCompressorGpu(acc)) literals = await encoder.CompressAsync(Weights(9 * 32768, 2, 22));
             foreach (var (name, stream) in new[] { (c.Name, ReadEmbedded(GDeflateFixturePrefix + c.Name + ".gdf")), ("BF16 weights", literals) })
@@ -58,7 +59,7 @@ public abstract partial class CodecsTestBase
                 });
                 if (longest > most) break;
             }
-            for (int chunks = 64; chunks <= Math.Min(memory, 1024); chunks *= 2)
+            for (int chunks = 64; chunks <= room; chunks *= 2)
             {
                 byte[] weights = Weights(chunks * 32768, 2, 21);   // BF16: two planes
                 using var pack = new WeightPackGpu(acc, chunks);
