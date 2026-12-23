@@ -7,7 +7,7 @@
 // The frames this encoder writes: non-key, shown, error_resilient_mode = 1 (so: every probability at libvpx's
 // defaults, no backward adaptation, no previous-frame MV candidates), every reference slot refreshed, the three
 // references all slot 0 without sign bias (single reference LAST), the frame size taken from the reference, quarter-pel
-// MVs, the EIGHTTAP filter for every block, no loop filter, no segmentation, one tile.
+// MVs, the EIGHTTAP filter for every block, no segmentation.
 
 using ILGPU;
 using SpawnDev.Codecs.Video.Vp8;
@@ -45,11 +45,11 @@ internal static class Vp9InterHeaderKernels
     /// <summary>
     /// One thread: the uncompressed header of an inter frame; <paramref name="firstPartitionSize"/>[0] = the compressed
     /// header's length (on the accelerator, from <see cref="CompressedHeaderKernel"/>). Its length to
-    /// <paramref name="outLen"/>[0].
+    /// <paramref name="outLen"/>[0]. <paramref name="loopFilter"/>: the level (0: off) + 64 * the sharpness.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void UncompressedHeaderKernel(Index1D index, ArrayView<byte> outBuf, ArrayView<long> outLen, ArrayView<long> firstPartitionSize,
-        int width, int baseQIndex, int errorResilient, int tileLog2)
+        int width, int baseQIndex, int errorResilient, int tileLog2, int loopFilter)
     {
         var bw = Vp9BitWriterGpu.Init();
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0b10u, 2);   // frame_marker
@@ -75,8 +75,8 @@ internal static class Vp9InterHeaderKernels
         // = 0 (the decoder counts and adapts); error resilient: neither bit is coded
         if (errorResilient == 0) Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0b10u, 2);
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 2);      // frame_context_idx
-        Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 6);      // loop filter level
-        Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 3);      // sharpness
+        Vp9BitWriterGpu.WriteBits(ref bw, outBuf, (uint)(loopFilter & 63), 6);   // loop filter level
+        Vp9BitWriterGpu.WriteBits(ref bw, outBuf, (uint)(loopFilter >> 6), 3);   // sharpness
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 1);      // mode_ref_delta_enabled
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, (uint)(baseQIndex & 0xFF), 8);
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 3);      // no y_dc / uv_dc / uv_ac delta

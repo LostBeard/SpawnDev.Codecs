@@ -102,6 +102,11 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
    - [ ] Velocity, CUDA, WebGPU lanes (NOT run: the entropy step's WGSL grew: screen it first, watchdog on).
    - [ ] Measure on the real clips (vp9-encode-bench) and against libvpx's files of the same clips at equal PSNR
      (`DemoConsole vp9-psnr`; ffmpeg -c:v libvpx-vp9 -crf N -b:v 0).
+   - [~] The loop filter (2026-12-23, `Vp9EncoderLoopFilterGpu`): key and inter frames, the decoder's kernels, of none and four levels around libvpx's guess from the
+         quantizer (a half, one, two and four times it) the one closest to the source over all planes. One level for the frame: no reference / mode deltas (they would only
+         matter with intra blocks or more references in inter frames), no segments. `LoopFilterSharpness` as libvpx's option. Test
+         `Vp9EncoderGpu_LoopFilter_DecoderAgreesAndCloserToTheSource`, measurement `Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx`. Open: what it gains, its time per
+         frame (every candidate is a wavefront of superblock columns + 2 * rows launches), Chrome's build time of the filter's pipeline in the encoder.
    - [ ] Forward probability updates in the compressed header (the reader side is already in the loop).
 5. [ ] **Loop filter** on the reconstruction (decoder's kernels; key frames too).
 6. [ ] Measure, then decide: intra blocks in inter frames, scene-cut key frames, high-precision MVs, golden / altref.

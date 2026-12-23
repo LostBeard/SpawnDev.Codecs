@@ -293,6 +293,8 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
     /// <summary>
     /// Encode a keyframe with its reconstruction written into the caller's planes (64-aligned strides and rows, the
     /// layout of a frame buffer): <see cref="Vp9EncoderGpu"/> keeps it as the next frame's reference, with no copy.
+    /// <paramref name="loopFilter"/>: called once the reconstruction's launches are queued; filters it and returns what the frame's
+    /// header says of it (the level + 64 * the sharpness). Null: no loop filter.
     /// </summary>
     internal async Task<int> EncodeKeyFrameIntoAsync(
         ArrayView1D<byte, Stride1D.Dense> yPlane,
@@ -301,9 +303,9 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         int width, int height,
         ArrayView1D<byte, Stride1D.Dense> output,
         int baseQIndex,
-        ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon)
+        ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon, Func<Task<int>>? loopFilter = null)
     {
-        await EncodeCoreAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, true, yRecon, uRecon, vRecon);
+        await EncodeCoreAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, true, yRecon, uRecon, vRecon, loopFilter);
         return CheckLength((await _dOutFrameLen!.CopyToHostAsync())[0]);
     }
 
@@ -314,7 +316,7 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         int width, int height,
         ArrayView1D<byte, Stride1D.Dense> output,
         int baseQIndex,
-        bool callerRecon, ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon)
+        bool callerRecon, ArrayView<byte> yRecon, ArrayView<byte> uRecon, ArrayView<byte> vRecon, Func<Task<int>>? loopFilter = null)
     {
         ValidateArgs(width, height, baseQIndex);
 
@@ -388,6 +390,8 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
             _dDequant!.View,
             mbCols, mbRows,
             frameMiRows: displayMiRows, frameMiCols: displayMiCols, tileInfo: grid.Log2Cols | (grid.SbCols << 8));
+        // the caller's loop filter: the whole frame is reconstructed, and the entropy coder reads only the coefficients
+        int filterField = loopFilter == null ? 0 : await loopFilter();
 
         // ---- 5. Entropy: every tile into its slot of _dTile (stride tileStride), its length in _dTileLen ----
         if (SerialEntropy)
@@ -408,7 +412,7 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
         _uncompressedHeaderKernel.Run(
             _dUncompressedHeader!.View, _dUncompressedHeaderLen!.View,
             _dCompressedHeaderLen!.View,
-            width, height, baseQIndex, grid.HeaderArg);
+            width, height, baseQIndex, grid.HeaderArg, filterField);
 
         // ---- 7. Assemble (GPU-resident: reads all 3 lens from views,
         // no host sync between header emit and concat) straight into the caller's output ----

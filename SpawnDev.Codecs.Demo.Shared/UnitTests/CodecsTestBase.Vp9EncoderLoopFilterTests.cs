@@ -1,0 +1,159 @@
+// The VP9 encoder's loop filter (Vp9EncoderLoopFilterGpu): whatever level and sharpness a frame has, a decoder shows what the encoder
+// predicts the next frame from; the level the encoder picks brings the frames closer to the source than no filter, and never further
+// away; and a measurement on real clips (CODECS_BENCH=1) of what it is worth in bytes, with libvpx as the yardstick.
+
+using System.Globalization;
+using SpawnDev.Codecs.Video.Vp8;
+using SpawnDev.Codecs.Video.Vp9;
+using SpawnDev.Codecs.Video.Vp9.Decoder;
+using SpawnDev.UnitTesting;
+using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
+
+namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
+
+public abstract partial class CodecsTestBase
+{
+    /// <summary>Frame <paramref name="n"/> of a picture without block edges of its own that moves by (2.5, -1.25) pixels a frame.</summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9SmoothClipFrame(int w, int h, int n)
+    {
+        int cw = (w + 1) / 2, ch = (h + 1) / 2;
+        var y = new byte[w * h]; var u = new byte[cw * ch]; var v = new byte[cw * ch];
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++) y[r * w + c] = (byte)Math.Clamp(Math.Round(Vp9SmoothTexture(c - 2.5 * n, r + 1.25 * n, 1)), 0, 255);
+        for (int r = 0; r < ch; r++)
+            for (int c = 0; c < cw; c++)
+            {
+                u[r * cw + c] = (byte)Math.Clamp(Math.Round(64 + Vp9SmoothTexture(2 * c - 2.5 * n, 2 * r + 1.25 * n, 11) / 2), 0, 255);
+                v[r * cw + c] = (byte)Math.Clamp(Math.Round(64 + Vp9SmoothTexture(2 * c - 2.5 * n, 2 * r + 1.25 * n, 21) / 2), 0, 255);
+            }
+        return (y, u, v);
+    }
+
+    private static long SquaredError(byte[] a, byte[] b)
+    {
+        long sum = 0;
+        for (int i = 0; i < a.Length; i++) { int d = a[i] - b[i]; sum += d * d; }
+        return sum;
+    }
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public async Task Vp9EncoderGpu_LoopFilter_DecoderAgreesAndCloserToTheSource()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            var report = new List<string>();
+            const int frames = 5;
+            // 144x72: whole blocks and more than one superblock row; 70x50: every kind of leaf at the picture's edges
+            foreach (var (w, h) in new[] { (144, 72), (70, 50) })
+                foreach (int q in new[] { 60, 140 })
+                {
+                    // null: the encoder's own choice; the fixed ones: every filter size at the strongest level, and a sharpness that changes the limits
+                    var errors = new Dictionary<string, (long Key, long All, int Bytes)>();
+                    foreach (var (name, on, level, sharpness) in new (string, bool, int?, int)[] { ("off", false, null, 0), ("on", true, null, 0), ("63", true, 63, 0), ("20 sharp 5", true, 20, 5) })
+                    {
+                        string tag = $"{w}x{h} q{q} filter {name}";
+                        using var enc = new Vp9EncoderGpu(acc) { LoopFilter = on, LoopFilterLevel = level, LoopFilterSharpness = sharpness };
+                        using var dec = new Vp9DecoderGpu(acc);
+                        long key = 0, all = 0;
+                        int total = 0;
+                        var levels = new List<int>();
+                        for (int n = 0; n < frames; n++)
+                        {
+                            var (y, u, v) = Vp9SmoothClipFrame(w, h, n);
+                            var (bytes, _) = await enc.EncodeFrameAsync(y, u, v, w, h, q);
+                            total += bytes.Length;
+                            levels.Add(enc.LastFilterLevel);
+                            var recon = await enc.ReadReconAsync();
+                            var shown = await dec.DecodePacketAsync(bytes);
+                            if (shown == null || !shown.Planes.AsSpan().SequenceEqual(recon)) { failures.Add($"{tag} frame {n}: decoder != encoder reconstruction"); break; }
+                            long error = SquaredError(y.Concat(u).Concat(v).ToArray(), recon);
+                            all += error;
+                            if (n == 0) key = error;
+                        }
+                        errors[name] = (key, all, total);
+                        report.Add($"{tag}: {total} B, squared error {all} (key {key}), levels {string.Join(' ', levels)}");
+                        int want = level ?? 0;
+                        if (on ? level != null && levels.Any(l => l != want) : levels.Any(l => l != 0)) failures.Add($"{tag}: levels {string.Join(' ', levels)}");
+                        if (on && level == null && levels.All(l => l == 0)) failures.Add($"{tag}: no frame was filtered");
+                    }
+                    if (errors.Count < 4) continue;
+                    // the key frame: the same coefficients, so the picked level can only bring it closer; the clip: closer, at no more than a few bytes more
+                    if (errors["on"].Key > errors["off"].Key) failures.Add($"{w}x{h} q{q}: the filtered key frame is further from the source ({errors["on"].Key} / {errors["off"].Key})");
+                    if (errors["on"].All >= errors["off"].All) failures.Add($"{w}x{h} q{q}: the filtered clip is no closer to the source ({errors["on"].All} / {errors["off"].All})");
+                    if (errors["on"].Bytes > errors["off"].Bytes * 1.05) failures.Add($"{w}x{h} q{q}: {errors["on"].Bytes} bytes filtered, {errors["off"].Bytes} not");
+                }
+            Console.WriteLine($"{acc.AcceleratorType}: " + string.Join(" | ", report));
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// The clips, the quantizers' range and the method of Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (VP9_BENCH_CLIP, VP9_BENCH_FRAMES); BD-rate
+    /// against the encoder without its loop filter and against libvpx.
+    /// </summary>
+    [TestMethod(Timeout = 1800000)]
+    public async Task Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx()
+    {
+        RequireBenchmarks();
+        FfmpegOracle.RequireAvailable();
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            int count = int.Parse(Environment.GetEnvironmentVariable("VP9_BENCH_FRAMES") ?? "30", CultureInfo.InvariantCulture);
+            foreach (var (name, w, h, clip) in Vp8BenchClips(count, "VP9_BENCH_CLIP"))
+            {
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, {w}x{h}, {clip.Count} frames, one key frame, fixed quantizers");
+                var reference = new List<(double Bytes, double Psnr)>();
+                foreach (int q in new[] { 15, 28, 40, 54 })
+                {
+                    var ivf = FfmpegOracle.EncodeVideoI420(clip, w, h, ".ivf", new[] { "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", $"{q}", "-qmin", $"{q}", "-qmax", $"{q}",
+                        "-deadline", "good", "-cpu-used", "0", "-auto-alt-ref", "0", "-lag-in-frames", "0", "-g", "9999" });
+                    var shown = FfmpegOracle.DecodeVideoI420(ivf, ".ivf", w, h);
+                    if (shown.Count != clip.Count) throw new Exception($"libvpx coded {shown.Count} of {clip.Count} frames");
+                    var sizes = Vp8Packets.ReadFile(ivf).Select(p => p.Length).ToList();
+                    reference.Add((sizes.Sum(), LumaPsnr(clip, shown, w, h)));
+                    Console.WriteLine($"[report] libvpx q {q}: {sizes.Sum()} B (key {sizes[0]}), luma PSNR {reference[^1].Psnr:F2} dB");
+                }
+                List<(double Bytes, double Psnr)>? unfiltered = null;
+                foreach (var (config, set) in new (string, Action<Vp9EncoderGpu>)[]
+                {
+                    ("no loop filter", e => e.LoopFilter = false), ("as files have it", _ => { }), ("sharpness 3", e => e.LoopFilterSharpness = 3), ("sharpness 7", e => e.LoopFilterSharpness = 7),
+                })
+                {
+                    using var enc = new Vp9EncoderGpu(acc);
+                    set(enc);
+                    var curve = new List<(double Bytes, double Psnr)>();
+                    string detail = "";
+                    foreach (int q in new[] { 40, 80, 125, 180 })
+                    {
+                        enc.Reset();
+                        var clock = System.Diagnostics.Stopwatch.StartNew();
+                        long bytes = 0, key = 0;
+                        var levels = new List<int>();
+                        var recon = new List<byte[]>();
+                        for (int f = 0; f < clip.Count; f++)
+                        {
+                            var (y, u, v) = Vp8BenchPlanes(clip[f], w, h);
+                            var (packet, _) = await enc.EncodeFrameAsync(y, u, v, w, h, q);
+                            if (f == 0) key = packet.Length;
+                            bytes += packet.Length;
+                            levels.Add(enc.LastFilterLevel);
+                            recon.Add(await enc.ReadReconAsync());
+                        }
+                        curve.Add((bytes, LumaPsnr(clip, recon, w, h)));
+                        detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F2} dB, levels {levels[0]}, then {levels.Skip(1).DefaultIfEmpty().Min()} to {levels.Skip(1).DefaultIfEmpty().Max()} " +
+                            $"(guesses {Vp9EncoderLoopFilterGpu.GuessLevel(q, true)}, {Vp9EncoderLoopFilterGpu.GuessLevel(q, false)}), {clock.Elapsed.TotalMilliseconds / clip.Count:F0} ms a frame";
+                    }
+                    unfiltered ??= curve;
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(unfiltered, curve):+0.0;-0.0} % against no loop filter, {BdRate(reference, curve):+0.0;-0.0} % against libvpx{detail}");
+                }
+            }
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+}

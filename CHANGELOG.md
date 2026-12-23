@@ -38,6 +38,9 @@
   that is not shown, which the frames before it predict from; WebM and Matroska only (MP4 has no place for a frame without a duration).
   Off by default: on a 26-frame 352x288 clip it costs 4 to 9 % more bytes at almost the same luma error.
   Macroblocks with several vectors can now also be predicted from golden and alt-ref.
+- **VP9 encoder: the loop filter** (`Vp9EncoderGpu.LoopFilter`, on by default, so VP9 files have it; `LoopFilterSharpness` 0 to 7). Until now every frame was
+  written with the filter off, which left the edges of its 16x16 blocks visible and in the picture the next frame is predicted from. Each frame, key frames
+  too, is now filtered at the level that brings it closest to the source, with the decoder's own filter kernels.
 - **AV1 files: blocks from 8x8 to 64x64, palettes, and mode choices by their real cost.** Until now every block was 16x16. Moving edges now get 8x8 blocks
   with a motion vector each, still areas one block of up to 64x64, with transforms as large where they pay. Intra blocks can have a palette of two to eight
   colours, for screens (a 352x288 screen's key frame: 69752 / 20519 bytes, off / on, at a luma error of 1.10 / 0.15). Intra modes are weighed by the bits they
