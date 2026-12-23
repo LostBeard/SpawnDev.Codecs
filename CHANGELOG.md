@@ -16,6 +16,8 @@
   a GPU after about 2 s). Its launches are bounded by the work in them now, not by a count of tiles or iterations; copying, clearing and adding up the
   histograms is spread over the GPU instead of one thread; the match search no longer covers a whole picture in one launch; and a submission holds at most
   eight long launches. The files are the same.
+- **FIXED: GDeflate decompression could work for over 2 s on one submission on a slow GPU** (`GDeflateDecompressorGpu`; RX 590, weights: 137 ms for a launch of
+  2048 tiles, and eight launches of 4096 went out together). The default is 1024 tiles a launch now, and a submission holds at most 2048 or one launch.
 - **FIXED: a large RLE-compressed BMP was unpacked by one thread in one launch**, however long its data; Windows resets a GPU that works
   about 2 s on one submission. A launch now does a fixed amount of work (16384 bytes and pixels) and the next one goes on from there.
   API: `BmpKernels.Rle` is now `RleAsync`.

@@ -69,7 +69,21 @@ public abstract partial class CodecsTestBase
         return got.Length != expected.Length ? $"{got.Length} bytes vs libwebp's {expected.Length}" : null;
     }
 
-    // in four parts: the 130 stills a GPU takes are 70 s on an RX 590, over the 30 s limit
+    // in four parts: the 130 stills a GPU takes are 70 s on an RX 590, over the 30 s limit, and 26 s of that build the kernels: a test of its own, before them
+    [TestMethod(Category = "NotOnWebGL")]
+    public async Task Vp8lEncoderGpu_Kernels_Load()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, Vp8lEncoderKernels);
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
+            Console.WriteLine($"[report] {acc.AcceleratorType}: the lossless WebP encoder's kernels loaded in {sw.Elapsed.TotalMilliseconds:F0} ms");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     [TestMethod(Category = "NotOnWebGL")]
     public Task Vp8lEncoderGpu_LosslessStills_Part1of4_MatchLibwebp() => Vp8lLosslessStillsAsync(0, 4);
 
@@ -83,14 +97,26 @@ public abstract partial class CodecsTestBase
     public Task Vp8lEncoderGpu_LosslessStills_Part4of4_MatchLibwebp() => Vp8lLosslessStillsAsync(3, 4);
 
     /// <summary>
-    /// The fixtures of a manifest this lane tests, every <paramref name="step"/>th without those <see cref="Vp8lSkip"/> leaves out, and of them each whose
-    /// number is <paramref name="part"/> modulo <paramref name="parts"/>: divided last, so no part is empty while others have fixtures.
+    /// The fixtures of a manifest this lane tests, every <paramref name="step"/>th without those <see cref="Vp8lSkip"/> leaves out, and of them
+    /// <paramref name="part"/> of <paramref name="parts"/>: the dearest first, each to the part with the least so far. Method 6 tries every combination of the
+    /// transforms; the parts' times on an RX 590 are nearly all its pictures'.
     /// </summary>
     private static List<string[]> Vp8lFixtures(Accelerator acc, string manifest, int step, int part, int parts, int widthAt, int methodAt)
-        => System.Text.Encoding.UTF8.GetString(ReadEmbedded(manifest)).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+    {
+        long Cost(string[] f) => (4096 + long.Parse(f[widthAt]) * long.Parse(f[widthAt + 1])) * (f[methodAt] == "6" ? 40 : 1);
+        var fixtures = System.Text.Encoding.UTF8.GetString(ReadEmbedded(manifest)).Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Where((_, row) => row % step == 0).Select(line => line.TrimEnd('\r').Split('\t'))
-            .Where(f => !Vp8lSkip(acc, int.Parse(f[methodAt]), int.Parse(f[widthAt]), int.Parse(f[widthAt + 1])))
-            .Where((_, i) => i % parts == part).ToList();
+            .Where(f => !Vp8lSkip(acc, int.Parse(f[methodAt]), int.Parse(f[widthAt]), int.Parse(f[widthAt + 1])));
+        var sums = new long[parts];
+        var mine = new List<string[]>();
+        foreach (var f in fixtures.OrderByDescending(Cost))
+        {
+            int least = System.Array.IndexOf(sums, sums.Min());
+            sums[least] += Cost(f);
+            if (least == part) mine.Add(f);
+        }
+        return mine;
+    }
 
     private async Task Vp8lLosslessStillsAsync(int part, int parts)
     {
