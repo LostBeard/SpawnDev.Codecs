@@ -139,7 +139,9 @@ reference_select = 0, every global motion type IDENTITY.
         b. intra positions as four 8x8 blocks, by the same rate-distortion cost as the modes (key frames too). Right on Velocity 2026-12-23, moving squares, off -> on: key frames 352x288 q60 24594 -> 22597 B (luma MAE 1.017 -> 0.893), q140 13452 -> 13224 (2.479 -> 2.134), 834x470 q100 73022 -> 69655 (1.463 -> 1.298); inter frames with a and b -9 to -22 % B. Costs a second mode search a position.
         c. 32x32 and 64x64 blocks where all four parts have one vector and no coefficients (no larger transform needed; `LargeBlocks`: right on Velocity 2026-12-23, a repeated frame -20 to -26 % B); then with TX_32X32 / TX_64X64.
            The second (`LargeTransforms`, Av1LargeTransformKernels; right on Velocity 2026-12-23, but 2 to 6 % MORE bytes: a rule of 4 + 2 log2 bits a level had no
-           price for zeros; since then the real symbols' prices with the frame's starting probabilities, for these and for `DropLambdaDivisor` (Av1DropKernels),
+           price for zeros. Since then the real symbols' prices with the frame's starting probabilities, for these and for `DropLambdaDivisor` (Av1DropKernels).
+           Velocity, moving squares, 352x288 q60 / q140 / 834x470 q100: dropping by real prices takes 6033 -> 4724, 2902 -> 2326, 14428 -> 10635 B at 3 % more
+           luma error; large transforms on top of it +1.0, +0.8, -3.1 %. They were favoured by a flat 4 bits for a block's other symbols: now real prices too,
            not built): after the inter residual pass, before the intra blocks, a
            block replaces its four quarters where its transforms are worth more for their bits. Forward: a plain DCT sum with a cosine table (small shader);
            inverse: the decoder's kernel. Its symbols are shared out over its slots. Key frames' intra blocks stay at 16x16 and below.
@@ -154,7 +156,7 @@ reference_select = 0, every global motion type IDENTITY.
         own that start over. Since 2026-12-23 (right on Velocity: 2 B less a tile, a repeated 352x288 frame 197 -> 88 B) the field has the bytes the largest tile needs instead of 4 (Av1ObuAssembleKernel), and the
         frame keeps the largest tile's probabilities instead of the first's (context_update_tile_id, as libaom). A repeated 352x288 frame takes
         197 B, 116 of them sizes. Measure tiles of 2, 4 superblocks and one tile (AV1_BENCH_TILE), bytes against time, then choose the default.
-  - [~] M7g the vector stack's other entries (2026-12-23, not built): NEWMV against one of three, NEARMV one of three (ref_mv_idx, drl_mode), and the mode by
+  - [~] M7g the vector stack's other entries (right on Velocity 2026-12-23; 7 B of 4859 on a clip of few vectors, the third entry never taken): NEWMV against one of three, NEARMV one of three (ref_mv_idx, drl_mode), and the mode by
         what its symbols cost with the frame's starting probabilities, not by a fixed order (`EveryPredictor`, on; the bench can turn it off).
 - [~] M8 loop restoration. WRITTEN 2026-12-23 (c4299806), to be measured: Av1RestorationGpu + Av1RestorationEncodeKernels. Units of 128
       (256 above 640x480; chroma half). Wiener: alternating least squares, vertical and horizontal taps, two rounds, in integers.

@@ -51,16 +51,17 @@ internal static class Av1LargeTransformKernels
 
     /// <summary>Ints of a block's record: its <see cref="Candidate"/> / <see cref="Chosen"/> state, then the entropy context of each plane (0: no coefficient), then
     /// the prices (<see cref="PriceKernel"/>). Four records a 64x64 unit; a 64x64 block has the first.</summary>
-    public const int BlockInts = 4 + PricedPlanes + 3;
+    public const int BlockInts = 4 + PricedPlanes + 3 + 2;
 
-    /// <summary>Planes with a price in a block's record: the block's three, then those of its quarters; after them the block's planes without a coefficient.</summary>
+    /// <summary>
+    /// Planes with a price in a block's record: the block's three, then those of its quarters (a quarter's first with what else the quarter costs); after them
+    /// the block's planes without a coefficient, then what else the block costs, with coefficients and without any.
+    /// </summary>
     public const int PricedPlanes = 5 * 3;
+    private const int WithoutAt = 4 + PricedPlanes, CodedAt = WithoutAt + 3, SkippedAt = CodedAt + 1;
 
     /// <summary>Ints of the prices' buffer: the CDFs (Av1ContextLayout), then what a symbol of probability i / 512 costs, 512 a bit.</summary>
     public const int PricesLength = Av1ContextLayout.Size + 513;
-
-    /// <summary>What a block's partition, skip flag, reference and mode cost: about 4 bits where it has its neighbour's vector, as three of the quarters do.</summary>
-    private const int BlockPrice = 4 << 9;
 
     /// <summary>The prices' second part. The range coder takes no more than nine bits of a probability; one below 1 / 512 counts as half of that.</summary>
     public static int[] Prices() => Enumerable.Range(0, 513).Select(i => (int)Math.Round(-512 * Math.Log2(Math.Max(0.5, i) / 512))).ToArray();
@@ -202,6 +203,33 @@ internal static class Av1LargeTransformKernels
     }
 
     /// <summary>
+    /// What a block of 8 &lt;&lt; <paramref name="log2"/> pixels costs besides its coefficients: the partition, the skip flag, the reference and the mode. The first two
+    /// have their own contexts, the rest those of a block among others that move like it: a block and its first quarter code one vector, the other quarters repeat it.
+    /// </summary>
+    private static int SidePrice(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int log2, int skip)
+    {
+        int cell = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride;
+        int skipContext = (miRow > tile.TileMiRowStart ? mi[cell - tile.FrameMiCols * Av1Mi.Stride + Av1Mi.Skip] : 0) + (miCol > tile.TileMiColStart ? mi[cell - Av1Mi.Stride + Av1Mi.Skip] : 0);
+        return PartitionPrice(tab, prices, mi, tile, miRow, miCol, log2, 0)
+            + BoolPrice(prices, Av1ContextLayout.SkipTxfmCdfs + skipContext * 3, skip)
+            + BoolPrice(prices, Av1ContextLayout.IntraInterCdf, 1)
+            // single_ref_p1, p3, p4 with LAST_FRAME around it (Av1ParseKernels.CountCtx: 2)
+            + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (2 * 6 + 0) * 3, 0) + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (2 * 6 + 2) * 3, 0)
+            + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (2 * 6 + 3) * 3, 0)
+            // NEARESTMV: new_mv and ref_mv in the context of two neighbours with the vector (Av1MvRef.Find: 5), zero_mv in that of a still one
+            + BoolPrice(prices, Av1ContextLayout.NewmvCdf + 5 * 3, 1) + BoolPrice(prices, Av1ContextLayout.ZeromvCdf, 1) + BoolPrice(prices, Av1ContextLayout.RefmvCdf + 5 * 3, 0);
+    }
+
+    private static int BoolPrice(ArrayView<int> prices, int cdf, int value) => Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(value, cdf, 2));
+
+    /// <summary>The price of partition <paramref name="symbol"/> (0: none, 3: split) of a square of 8 &lt;&lt; <paramref name="log2"/> pixels, 16 or more.</summary>
+    private static int PartitionPrice(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int log2, int symbol)
+    {
+        int ctx = Av1InterEncodeKernels.PartitionContext(tab, Av1Tables.PartitionContextLookup, mi, tile, miRow, miCol, log2);
+        return Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(symbol, Av1ContextLayout.PartitionCdf + ctx * 11, 10));
+    }
+
+    /// <summary>
     /// Prices: thread = a plane of a candidate or of one of its quarters, from <paramref name="first"/> on: its symbols' cost with the CDFs of
     /// <paramref name="prices"/> and the contexts of the neighbours as they are now. <paramref name="levels"/>: scratch.
     /// </summary>
@@ -235,9 +263,20 @@ internal static class Av1LargeTransformKernels
             if (part < 0)
             {
                 int tx = size == 64 ? 4 : size == 32 ? 3 : 2;
-                blocks[record + 4 + PricedPlanes + plane] = Av1SymbolPrice.Of(prices,
+                blocks[record + WithoutAt + plane] = Av1SymbolPrice.Of(prices,
                     Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (tx * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
             }
+        }
+        if (plane == 0)
+        {
+            int skip = part < 0 ? 0 : mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Skip];
+            int side = SidePrice(tab, prices, mi, tile, miRow, miCol, log2, skip);
+            if (part < 0)
+            {
+                blocks[record + CodedAt] = side;
+                blocks[record + SkippedAt] = SidePrice(tab, prices, mi, tile, miRow, miCol, log2, 1);
+            }
+            else price += side + (part == 0 ? PartitionPrice(tab, prices, mi, tile, miRow, miCol, a.Log2, 3) : 0);
         }
         blocks[record + 4 + priced] = price;
     }
@@ -277,16 +316,22 @@ internal static class Av1LargeTransformKernels
                 int before = s - prediction[pixel], after = s - frame[pixel];
                 taken += before * before - after * after;
             }
-            long value = gain - Worth(a, blocks[record + 4 + plane]), none = -Worth(a, blocks[record + 4 + PricedPlanes + plane]);
+            long value = gain - Worth(a, blocks[record + 4 + plane]), none = -Worth(a, blocks[record + WithoutAt + plane]);
             bool coded = sum != 0 & value > none;
             whole += coded ? value : none;
             any |= coded;
             blocks[record + 1 + plane] = coded ? Av1TxbCommonGpu.SetDcSign(sum < Av1TxbCommonGpu.CoeffContextMask ? sum : Av1TxbCommonGpu.CoeffContextMask, dc) : 0;
         }
-        if (!any) whole = 0;   // its skip flag says so
+        whole -= Worth(a, blocks[record + CodedAt]);
+        long skipped = -Worth(a, blocks[record + SkippedAt]);
+        if (!any | skipped >= whole)
+        {
+            whole = skipped;   // its skip flag says so
+            for (int plane = 0; plane < 3; plane++) blocks[record + 1 + plane] = 0;
+        }
         int price = 0;
         for (int k = 3; k < PricedPlanes; k++) price += blocks[record + 4 + k];
-        if (whole - Worth(a, BlockPrice) >= 64L * taken - Worth(a, price + 4 * BlockPrice)) blocks[record] = Chosen;
+        if (whole >= 64L * taken - Worth(a, price)) blocks[record] = Chosen;
     }
 
     /// <summary>The squared error that symbols of <paramref name="price"/> have to be worth.</summary>

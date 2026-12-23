@@ -153,11 +153,11 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>
     /// The partition context of a block of 8 &lt;&lt; <paramref name="log2"/> pixels (partition_plane_context): whether the blocks above and to the left, in
-    /// the tile, are smaller than it, from their sizes in the mode info.
+    /// the tile, are smaller than it, from their sizes in the mode info. <paramref name="table"/>: where Av1Tables.PartitionContextLookup is in <paramref name="constants"/>.
     /// </summary>
-    private static int PartitionContext(ArrayView<int> constants, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int log2)
+    internal static int PartitionContext(ArrayView<int> constants, int table, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int log2)
     {
-        int above = 0, left = 0, table = TabAt + Av1Tables.PartitionContextLookup;
+        int above = 0, left = 0;
         if (miRow > tile.TileMiRowStart)
             above = (constants[table + (mi[((miRow - 1) * tile.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.BSize] - 1) * 2] >> log2) & 1;
         if (miCol > tile.TileMiColStart)
@@ -1175,7 +1175,7 @@ internal static class Av1InterEncodeKernels
     private static void Partition(ArrayView<int> sym, long slotBase, ref int n, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
         Av1FrameSeqEncodeParams p, int miRow, int miCol, int log2, int blockLog2)
     {
-        int ctx = PartitionContext(constants, mi, p, miRow, miCol, log2);
+        int ctx = PartitionContext(constants, TabAt + Av1Tables.PartitionContextLookup, mi, p, miRow, miCol, log2);
         if (blockLog2 == log2)
             Av1FrameSequentialEncodeKernel.SymbolizePartition(sym, slotBase, ref n, constsUshort, SquareBlock(log2), PartitionNone, ctx, named: true);
         else

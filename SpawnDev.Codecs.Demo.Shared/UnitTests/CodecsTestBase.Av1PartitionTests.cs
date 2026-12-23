@@ -52,7 +52,7 @@ public abstract partial class CodecsTestBase
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_EveryPredictor_CodesLess()
-        => Av1BlockSizesAsync("every vector predictor", every: 200, still: false,
+        => Av1BlockSizesAsync("every vector predictor", every: 56, still: false,   // as many vectors as the small blocks' clip has
             (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, EveryPredictor = on },
             enc => enc.CountPredictorsAsync(), new[] { "first", "second", "third" }, new[] { 1, 2 }, keyBytes: 1, interBytes: 1);
 
