@@ -38,12 +38,48 @@ public abstract partial class CodecsTestBase
         => Av1BlockSizesAsync("8x8 blocks", every: 56, still: false, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = on },
             enc => enc.CountPositionsAsync(), new[] { "inter positions whole", "inter split", "intra whole", "intra split" }, new[] { 1, 3 }, keyBytes: 1, interBytes: 0.98);   // a key frame at q140 gains mostly in error: 1.7 % fewer bytes, 14 % less
 
+    /// <summary>
+    /// A cell of 8x8 pixels that asks for four 4x4 blocks: lines across, lines down, a slope, and lower right the lines down again, which the block above predicts
+    /// exactly: that last block has no coefficients (chroma is flat). The strengths differ from cell to cell.
+    /// </summary>
+    private static int Av1QuarteredCell(int r, int c)
+    {
+        int cell = (r >> 3) * 31 + (c >> 3) * 17, x = c & 3, line = (cell % 7 + 5) * 6;
+        if ((r & 4) == 0) return 128 + ((c & 4) == 0 ? (r & 1) == 0 ? line : -line : (x & 1) == 0 ? -line : line);
+        return (c & 4) != 0 ? 128 + ((x & 1) == 0 ? -line : line) : 90 + (x + (r & 3)) * (8 + cell % 5);
+    }
+
+    /// <summary>Such cells all over: in key frames the last of four 4x4 blocks without coefficients.</summary>
+    private static (byte[] Y, byte[] U, byte[] V) Av1QuarteredCells(int w, int h, int f)
+    {
+        var y = new byte[w * h];
+        for (int r = 0; r < h; r++) for (int c = 0; c < w; c++) y[r * w + c] = (byte)Av1QuarteredCell(r + f * 8, c);
+        return Av1FlatChroma(y, w, h);
+    }
+
+    /// <summary>A still, smooth ground on which such cells appear, four together, more in every frame: four 4x4 blocks beside inter blocks.</summary>
+    private static (byte[] Y, byte[] U, byte[] V) Av1CellsAppear(int w, int h, int f)
+    {
+        var y = Av1SmoothPan(w, h, 0.2, 0);
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++)
+                if ((r & 63) is >= 16 and < 32 && (c & 63) is >= 32 and < 48 && ((r >> 6) * 2 + (c >> 6)) % 3 < f) y[r * w + c] = (byte)Av1QuarteredCell(r, c);
+        return Av1FlatChroma(y, w, h);
+    }
+
+    private static (byte[] Y, byte[] U, byte[] V) Av1FlatChroma(byte[] y, int w, int h)
+    {
+        int size = ((w + 1) / 2) * ((h + 1) / 2);
+        return (y, Enumerable.Repeat((byte)120, size).ToArray(), Enumerable.Repeat((byte)134, size).ToArray());
+    }
+
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_Intra4x4_CodesLess()
         => Av1BlockSizesAsync("4x4 intra blocks", every: 56, still: false,
             (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraEdgeFilter = true, IntraPrices = true, Intra4x4 = on },
             enc => enc.CountIntra4x4Async(), new[] { "intra 8x8", "four 4x4", "with chroma from luma", "with filter intra", "last skipped", "last coded", "beside inter", "beside a larger one", "at the edge" },
-            new[] { 1, 2, 3, 4, 5, 6, 7, 8 }, keyBytes: 1, interBytes: 1, lambdaDivisor: Av1InterFrameEncoderGpu.DefaultIntraLambdaDivisor);
+            new[] { 1, 2, 3, 4, 5, 6, 7, 8 }, keyBytes: 1, interBytes: 1, lambdaDivisor: Av1InterFrameEncoderGpu.DefaultIntraLambdaDivisor,
+            more: new (int, int, int, string, Func<int, int, int, (byte[], byte[], byte[])>)[] { (352, 288, 60, "quartered cells", Av1QuarteredCells), (352, 288, 100, "cells that appear", Av1CellsAppear) });
 
     /// <summary>An intra wave as six launches (<see cref="Av1InterFrameEncoderGpu.IntraStepByStep"/>) makes the choices of one launch: the same file.</summary>
     [TestMethod(Timeout = 300000, Category = "NotOnWebGL")]
@@ -205,7 +241,8 @@ public abstract partial class CodecsTestBase
     /// error against bits (lambda the squared AC step over this, as DropLambdaDivisor): inter frames may take more where that sum still falls. 0: never.
     /// </summary>
     private async Task Av1BlockSizesAsync(string option, int every, bool still, Func<Accelerator, bool, Av1InterFrameEncoderGpu> make,
-        Func<Av1InterFrameEncoderGpu, Task<int[]>> count, string[] kinds, int[] optional, double keyBytes, double interBytes, int lambdaDivisor = 0)
+        Func<Av1InterFrameEncoderGpu, Task<int[]>> count, string[] kinds, int[] optional, double keyBytes, double interBytes, int lambdaDivisor = 0,
+        (int W, int H, int Q, string Name, Func<int, int, int, (byte[] Y, byte[] U, byte[] V)> Picture)[]? more = null)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -216,15 +253,21 @@ public abstract partial class CodecsTestBase
             var ever = new int[kinds.Length];   // over all clips: which of them a clip has is the encoder's choice
             const int frames = 4;
             // whole positions and 8x8 blocks at the edges, several tiles, a picture smaller than a superblock, a single pixel
-            foreach (var (w, h, q) in new[] { (352, 288, 60), (352, 288, 140), (834, 470, 100), (17, 33, 48), (1, 1, 48) })
+            (byte[] Y, byte[] U, byte[] V) Squares(int w, int h, int f)
             {
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                return (Av1MovingSquares(w, h, 1, f, every, still), Av1MovingSquares(cw, ch, 2, f, every, still), Av1SmoothPan(cw, ch, 2, still ? 40 : f + 40));
+            }
+            var clips = new[] { (352, 288, 60), (352, 288, 140), (834, 470, 100), (17, 33, 48), (1, 1, 48) }
+                .Select(x => (x.Item1, x.Item2, x.Item3, "", (Func<int, int, int, (byte[] Y, byte[] U, byte[] V)>)Squares)).Concat(more ?? []);
+            foreach (var (w, h, q, picture, frame) in clips)
+            {
                 var tiles = key.GetTileLayout(w, h);
-                string name = $"{w}x{h} q{q}, {tiles.TileCount} tiles";
+                string name = $"{w}x{h} q{q}, {tiles.TileCount} tiles" + (picture == "" ? "" : $", {picture}");
                 // [option, key frame / inter frames / repeated frame]
                 var bytes = new int[2, 3];
                 var error = new double[2, 2];
-                var cost = new double[2];   // of the inter frames: squared error of all planes + lambda * bits
+                var cost = new double[2, 2];   // of the key frame and of the inter frames: squared error of all planes + lambda * bits
                 int step = Av1DequantTables.AcLookup8[q];
                 double lambda = lambdaDivisor == 0 ? 0 : Math.Max(1, step * step / lambdaDivisor) / 64.0;
                 var found = new int[kinds.Length];
@@ -236,19 +279,16 @@ public abstract partial class CodecsTestBase
                     var recons = new List<byte[]>();
                     for (int f = 0; f < frames; f++)
                     {
-                        byte[] y = Av1MovingSquares(w, h, 1, f, every, still), u = Av1MovingSquares(cw, ch, 2, f, every, still), v = Av1SmoothPan(cw, ch, 2, still ? 40 : f + 40);
+                        var (y, u, v) = frame(w, h, f);
                         units.Add(f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles));
                         recons.Add(await enc.ReadReconAsync());
                         int kind = f == 0 ? 0 : 1;
                         bytes[on, kind] += units[f].Length;
                         error[on, kind] += LumaMae(recons[f], y, w, h) / (f == 0 ? 1 : frames - 1);
-                        if (f > 0)
-                        {
-                            byte[] source = y.Concat(u).Concat(v).ToArray();
-                            long squares = 0;
-                            for (int i = 0; i < source.Length; i++) squares += (source[i] - recons[f][i]) * (source[i] - recons[f][i]);
-                            cost[on] += squares + lambda * 8 * units[f].Length;
-                        }
+                        byte[] source = y.Concat(u).Concat(v).ToArray();
+                        long squares = 0;
+                        for (int i = 0; i < source.Length; i++) squares += (source[i] - recons[f][i]) * (source[i] - recons[f][i]);
+                        cost[on, kind] += squares + lambda * 8 * units[f].Length;
                         int[] n = await count(enc);
                         if (on == 0) foreach (int k in optional) if (n[k] != 0) failures.Add($"{name}, frame {f}: {n[k]} {kinds[k]} with the option off");
                         if (on != 0) for (int k = 0; k < kinds.Length; k++) found[k] += n[k];
@@ -274,19 +314,19 @@ public abstract partial class CodecsTestBase
                     + $"off {bytes[0, 0]} / {bytes[0, 1]} / {bytes[0, 2]} B, luma MAE {error[0, 0]:F3} / {error[0, 1]:F3}; "
                     + $"on {bytes[1, 0]} / {bytes[1, 1]} / {bytes[1, 2]} B, {error[1, 0]:F3} / {error[1, 1]:F3}; "
                     + string.Join(", ", kinds.Select((k, i) => $"{k} {found[i]}")) + $"; ffmpeg {FfmpegOracle.IsAvailable()}"
-                    + (lambdaDivisor == 0 ? "" : $"; squared error + {lambda:F1} a bit {cost[0]:F0} -> {cost[1]:F0}"));
+                    + (lambdaDivisor == 0 ? "" : $"; squared error + {lambda:F1} a bit {cost[0, 0]:F0} -> {cost[1, 0]:F0} / {cost[0, 1]:F0} -> {cost[1, 1]:F0}"));
                 if (w < 100) continue;
                 for (int k = 0; k < kinds.Length; k++) ever[k] += found[k];
                 foreach (int kind in new[] { 0, 1 })
                 {
-                    string frame = kind == 0 ? "key frame" : "inter frames";
+                    string what = kind == 0 ? "key frame" : "inter frames";
                     // each frame's choice is its own, and prices coefficients about 8 bits a block too low (2026-12-23): the sum over the frames may rise by 0.1 %
-                    bool worthIt = kind == 1 && lambdaDivisor != 0 && cost[1] < cost[0] * 1.001;
-                    if (bytes[1, kind] > bytes[0, kind] * (kind == 0 ? keyBytes : interBytes) && !worthIt) failures.Add($"{name}, {frame}: {bytes[1, kind]} bytes with {option}, {bytes[0, kind]} without");
+                    if (lambdaDivisor != 0 ? cost[1, kind] > cost[0, kind] * 1.001 : bytes[1, kind] > bytes[0, kind] * (kind == 0 ? keyBytes : interBytes))
+                        failures.Add($"{name}, {what}: {bytes[1, kind]} bytes with {option}, {bytes[0, kind]} without" + (lambdaDivisor == 0 ? "" : $", error and bits cost {cost[1, kind]:F0} / {cost[0, kind]:F0}"));
                     // more error only for bytes that a coarser quantizer would not save as cheaply: from q60 to q140 the 352x288 clip's error grows as its bytes fall
                     // (bytes ^ -1.06), so an option that is worth it lowers their product
                     if (error[1, kind] > error[0, kind] * 1.02 && error[1, kind] * bytes[1, kind] > error[0, kind] * bytes[0, kind])
-                        failures.Add($"{name}, {frame}: a luma error of {error[1, kind]:F3} with {option}, {error[0, kind]:F3} without");
+                        failures.Add($"{name}, {what}: a luma error of {error[1, kind]:F3} with {option}, {error[0, kind]:F3} without");
                 }
             }
             for (int k = 0; k < kinds.Length; k++) if (ever[k] == 0) failures.Add($"no {kinds[k]} in any clip, the test needs some");
