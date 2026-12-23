@@ -103,8 +103,7 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
    - [ ] Measure on the real clips (vp9-encode-bench) and against libvpx's files of the same clips at equal PSNR
      (`DemoConsole vp9-psnr`; ffmpeg -c:v libvpx-vp9 -crf N -b:v 0).
    - [~] The loop filter (2026-12-23, `Vp9EncoderLoopFilterGpu`): key and inter frames, the decoder's kernels, of none and four levels around libvpx's guess from the
-         quantizer (a half, one, two and four times it) the one closest to the source over all planes. One level for the frame: no reference / mode deltas (they would only
-         matter with intra blocks or more references in inter frames), no segments. `LoopFilterSharpness` as libvpx's option. Test
+         quantizer (a half, one, two and four times it) the one closest to the source over all planes. One level for the frame, with deltas by reference and mode on request (S7), no segments. Test
          `Vp9EncoderGpu_LoopFilter_DecoderAgreesAndCloserToTheSource`, measurement `Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx`. Open: what it gains, its time per
          frame (every candidate is a wavefront of superblock columns + 2 * rows launches), Chrome's build time of the filter's pipeline in the encoder.
    - [ ] Forward probability updates in the compressed header (the reader side is already in the loop).
@@ -155,8 +154,13 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   anything). Files: `QIndex` 0. Hidden and repeated frames (`Vp9EncoderGpu.Frame`, `ShowReference`, `EncodeRepeatFrame`; written, not built yet): a frame says
   whether it is shown, which references it becomes, the sign bias of golden and altref, and whether its probabilities are kept; one byte shows a stored picture, and the slots
   change names, nothing is copied. Files: `AltRefInterval` (VP8's too): the hidden frame shares the packet of the next shown one, so MP4 can have it; a key frame right after it
-  makes it worthless, and it is dropped. Off by default until measured; repeated source pictures are not looked for. Open: segmentation, reference / mode deltas of the loop
-  filter, intra-only frames, the other saved contexts (frame_context_idx: only 0 is used), frame_parallel_decoding_mode, profiles 1 to 3.
+  makes it worthless, and it is dropped. Off by default until measured; repeated source pictures are not looked for.
+  The uncompressed header is written on the host from the decoder's description of a frame (`Vp9HeaderWriter`, `Vp9FrameInfo`), every field of it, in all profiles; the
+  accelerator puts the compressed header's length in. Loop filter deltas by reference and mode with the sharpness (`Vp9FilterOptions`), quantizer deltas (`Vp9QuantizerDeltas`),
+  both in files too (written, not built yet). The filter now runs after the entropy pass: with mode deltas it has to know which mode a block is coded with (a zero vector can
+  be NEARESTMV's). Tests `Vp9HeaderWriter_EveryField_IsReadBackByTheDecoder`, `Vp9EncoderGpu_FilterAndQuantizerDeltas_DecodersAgree`, `VideoFileEncoder_Vp9_FilterAndQuantizerSettings`.
+  Open: segmentation, intra-only frames, the other saved contexts (frame_context_idx: only 0 is used), frame_parallel_decoding_mode, colour space and range, render size,
+  profiles 1 to 3 (the header writer knows them all).
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 
@@ -177,7 +181,7 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   [0,8) [8,15) [15,23) [23,30), libvpx [0,7) [7,15) [15,22) [22,30); its test asserts the wrong values. Use master's
   formula (decoder `Vp9ParseKernels.Tiles.cs:341`, `Vp9ReconKernels.cs:234`, References `Vp9TileLayout`).
   Steps, each green with tiles off by default:
-  1. Header kernels (key `Vp9FrameUncompressedHeaderKernel`, inter `Vp9InterHeaderKernels.UncompressedHeaderKernel`):
+  1. Header kernels (key `Vp9FrameUncompressedHeaderKernel`, inter `Vp9HeaderWriter` since 2026-12-23):
      log2TileCols / log2TileRows arguments.
   2. Assembler: multi-tile layout, one thread per output byte like the current one (the branch's is one thread).
   3. Tile-major slot order (tile row, tile col, superblock raster inside the tile); one coder stream per tile.

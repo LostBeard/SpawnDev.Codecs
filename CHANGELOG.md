@@ -39,9 +39,12 @@
   VP9: every container, and one byte shows the picture when its time comes.
   Off by default: on a 26-frame 352x288 clip it costs 4 to 9 % more bytes in VP8 at almost the same luma error.
   Macroblocks with several vectors can now also be predicted from golden and alt-ref.
-- **VP9 encoder: the loop filter** (`Vp9EncoderGpu.LoopFilter`, on by default, so VP9 files have it; `LoopFilterSharpness` 0 to 7). Until now every frame was
+- **VP9 encoder: the loop filter** (`Vp9EncoderGpu.LoopFilter`, on by default, so VP9 files have it). Until now every frame was
   written with the filter off, which left the edges of its 16x16 blocks visible and in the picture the next frame is predicted from. Each frame, key frames
   too, is now filtered at the level that brings it closest to the source, with the decoder's own filter kernels.
+- **VP9 files: loop filter settings and quantizer deltas.** `VideoFileEncodeOptions.Vp9Filter` (sharpness 0 to 7, and what is added to the filter's level by
+  reference and for blocks with and without motion) and `Vp9QuantizerDeltas` (luma DC, chroma DC and chroma AC against the frame's quantizer, such as a finer
+  chroma); `Vp9EncoderGpu.Filter` and `QuantizerDeltas` for single frames. The defaults change nothing.
 - **VP9 files: every intra mode, transforms from 4x4 to 32x32, and blocks from 8x8 to 64x64, each chosen by squared error and bits together.** Until now a
   frame was one grid of 16x16 blocks, key frames with DC prediction only. On moving shapes (288x288, five frames) 8x8 blocks alone, off / on: key frame 8768 /
   8032 bytes at 10 % less squared error, the four inter frames 18072 / 15006 bytes at 10 % less (q 80).

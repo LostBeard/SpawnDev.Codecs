@@ -55,7 +55,7 @@ public abstract partial class CodecsTestBase
                     foreach (var (name, on, level, sharpness) in new (string, bool, int?, int)[] { ("off", false, null, 0), ("on", true, null, 0), ("63", true, 63, 0), ("20 sharp 5", true, 20, 5) })
                     {
                         string tag = $"{w}x{h} q{q} filter {name}";
-                        using var enc = new Vp9EncoderGpu(acc) { LoopFilter = on, LoopFilterLevel = level, LoopFilterSharpness = sharpness };
+                        using var enc = new Vp9EncoderGpu(acc) { LoopFilter = on, LoopFilterLevel = level, Filter = new() { Sharpness = sharpness } };
                         using var dec = new Vp9DecoderGpu(acc);
                         long key = 0, all = 0;
                         int total = 0;
@@ -128,7 +128,7 @@ public abstract partial class CodecsTestBase
                 if (Environment.GetEnvironmentVariable("VP9_BENCH_FILTER") == "1")
                 {
                     configs.Add(("no loop filter", e => e.LoopFilter = false));
-                    foreach (int sharpness in new[] { 3, 7 }) configs.Add(($"sharpness {sharpness}", e => e.LoopFilterSharpness = sharpness));
+                    foreach (int sharpness in new[] { 3, 7 }) configs.Add(($"sharpness {sharpness}", e => e.Filter = new() { Sharpness = sharpness }));
                 }
                 foreach (string part in (Environment.GetEnvironmentVariable("VP9_BENCH_INTRA") ?? "16/64/64,32/64/64,8/80/48").Split(',', StringSplitOptions.RemoveEmptyEntries))
                 {

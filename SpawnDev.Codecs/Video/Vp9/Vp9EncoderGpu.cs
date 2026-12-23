@@ -17,7 +17,7 @@
 //   Vp9InterEncodeKernels.ForwardKernel  residual, forward DCT, quantizer: levels, dq, eobs, skip
 //   Vp9ReconKernels.InterResidualKernel  the residual added in place = the reconstruction   (the decoder's kernel)
 //   Vp9EncoderLoopFilterGpu              the loop filter at the level closest to the source (the decoder's kernels; key frames too)
-//   Vp9InterHeaderKernels                compressed header, then (after the tile) the uncompressed header
+//   Vp9HeaderWriter                      the uncompressed header, after the tiles (the compressed one: Vp9ProbabilityUpdate)
 //   Vp9BlockSymbols, Vp8BoolEncoderParallelGpu   the tiles: the inter modes, every block's symbols, the bool coder
 //   Vp9FrameAssembleKernel               the frame, into the caller's output
 
@@ -102,7 +102,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         ArrayView<int>, int, int> _refine = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _chooseProbs = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _compressed = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int, int> _uncompressed = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int> _placeLength = null!;
     /// <summary>Loaded with the first inter frame that may join its blocks (<see cref="LargeBlocks"/>).</summary>
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
         ArrayView<long>, ArrayView<int>, int, int>? _large;
@@ -152,7 +152,9 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>Inter frames keep what <see cref="UndoFrame"/> needs (a copy of the saved probabilities before each); off by default.</summary>
     internal bool KeepUndo { get; set; }
     // the state before the last inter frame; null: nothing to undo. Its saved context is in slot 3: this encoder uses slot 0 only
-    private (References Refs, int SinceKey, int LastFrameType, bool LastShown, int MapCur, int Current)? _undo;
+    private (References Refs, int SinceKey, int LastFrameType, bool LastShown, int MapCur, int Current, Vp9HeldDeltas HeldDeltas)? _undo;
+    /// <summary>The loop filter deltas decoders hold after the last coded frame.</summary>
+    private Vp9HeldDeltas _heldDeltas = Vp9HeldDeltas.Default;
 
     /// <summary>
     /// A key frame at least every this many frames (the first frame always is one). 0 = only when asked for
@@ -172,13 +174,21 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// </summary>
     public bool LoopFilter { get; set; } = true;
 
-    /// <summary>The loop filter's sharpness (0 .. 7, libvpx's option of that name): higher values leave more of the detail next to an edge unfiltered.</summary>
-    public int LoopFilterSharpness
+    /// <summary>The loop filter's settings, from the next frame on (null, the default: sharpness 0, no deltas). Its level the encoder chooses for each frame.</summary>
+    public Vp9FilterOptions? Filter
     {
-        get => _sharpness;
-        set => _sharpness = value is >= 0 and <= 7 ? value : throw new ArgumentOutOfRangeException(nameof(value), "The VP9 loop filter's sharpness is 0 .. 7.");
+        get => _filterOptions;
+        set { value?.Check(); _filterOptions = value; }
     }
-    private int _sharpness;
+    private Vp9FilterOptions? _filterOptions;
+
+    /// <summary>What is added to the quantizer index by kind of coefficient, from the next frame on. Lossless frames (quantizer 0) take no notice of it.</summary>
+    public Vp9QuantizerDeltas QuantizerDeltas
+    {
+        get => _quantizerDeltas;
+        set { value.Check(); _quantizerDeltas = value; }
+    }
+    private Vp9QuantizerDeltas _quantizerDeltas;
 
     /// <summary>Tests: this level (0 .. 63) instead of the one closest to the source.</summary>
     internal int? LoopFilterLevel { get; set; }
@@ -351,7 +361,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _headerSegments = _acc.Allocate1D(Vp9CompressedHeaderKernels.BuildSegments());
         _probNodes = _acc.Allocate1D(Vp9ProbabilityUpdate.BuildNodes());
         _probChoices = _acc.Allocate1D<int>(2 * Vp9Ctx.Bytes);
-        _uncompressedHeader = _acc.Allocate1D<byte>(32);
+        _uncompressedHeader = _acc.Allocate1D<byte>(Vp9HeaderWriter.MaxBytes);
         _compressedLen = _acc.Allocate1D<long>(1);
         _uncompressedLen = _acc.Allocate1D<long>(1);
         _tileLen = _acc.Allocate1D<long>(Vp9KeyframeEncoderGpu.MaxTiles);
@@ -398,7 +408,7 @@ public sealed class Vp9EncoderGpu : IDisposable
                 Vp9ProbabilityUpdate.CompressedHeaderKernel),
             LoadEntropyAsync,
             LoadFilterAsync,
-            IntraModes ? _key.BuildHeaderPipelinesAsync : _key.BuildPipelinesAsync,
+            IntraModes ? _key.BuildAssemblyPipelinesAsync : _key.BuildPipelinesAsync,
             async () => { if (IntraModes || IntraBlocks) await LoadIntraAsync(); },
             async () => { if (SmallBlocks) await LoadSmallAsync(); },
             async () => { if (LargeBlocks) await LoadLargeAsync(); },
@@ -406,8 +416,8 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => { if (IntraBlocks) await LoadIntraTestAsync(); },
             async () => { if (SwitchableFilters) await LoadFilterChoiceAsync(); },
             async () => { if (GoldenReferences) await LoadReferenceChoiceAsync(); },
-            async () => _uncompressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int, int>(
-                Vp9InterHeaderKernels.UncompressedHeaderKernel),
+            async () => _placeLength = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int>(
+                Vp9HeaderWriter.PlaceLengthKernel),
             _contexts.LoadKernelsAsync);
     }
 
@@ -439,21 +449,24 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// The loop filter on the reconstruction in frame buffer <paramref name="cur"/>, against the source planes in <c>_src</c>; what the frame's
-    /// header says of it (the level + 64 * the sharpness). <c>_scratch</c> holds the masks: the reconstruction's launches are done with it.
+    /// The loop filter on the reconstruction in frame buffer <paramref name="cur"/>, against the source planes in <c>_src</c>, to <see cref="LastFilterLevel"/>.
+    /// <c>_scratch</c> holds the masks: the reconstruction's launches are done with it. <paramref name="plainKey"/>: a key frame whose blocks are not in the mode info yet.
     /// </summary>
-    private async Task<int> FilterAsync(int cur, Vp9PlaneLayout layout, int baseQIndex, bool key)
+    private async Task FilterAsync(int cur, Vp9PlaneLayout layout, int baseQIndex, bool key, bool plainKey = false)
     {
         await LoadFilterAsync();   // loaded already, unless LoopFilter changed since
         int miCols = (layout.Width + 7) >> 3, miRows = (layout.Height + 7) >> 3;
-        if (key && !IntraModes) _filter!.KeyModes(_mi!.View, miCols, miRows);
+        if (plainKey) _filter!.KeyModes(_mi!.View, miCols, miRows);
         long superblocks = (long)((miCols + 7) >> 3) * ((miRows + 7) >> 3);
         var masks = _scratch!.View.AsContiguous().SubView(0, superblocks * Vp9Lpf.SuperblockWords).Cast<uint>();
         LastFilterLevel = await _filter!.FilterAsync(_frames.Pool, _frames.Offset(cur), _src!.View, layout, _mi!.View, miCols, miRows, masks,
-            baseQIndex, key, LoopFilterLevel, LoopFilterSharpness);
+            baseQIndex, key, LoopFilterLevel, FilterInfo(0));
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "loop filter");
-        return LastFilterLevel | (LoopFilterSharpness << 6);
     }
+
+    /// <summary>What a frame filtered at <paramref name="level"/> says of its loop filter.</summary>
+    private Vp9LoopFilterInfo FilterInfo(int level) => (LoopFilter ? Filter ?? DefaultFilter : DefaultFilter).Info(level);
+    private static readonly Vp9FilterOptions DefaultFilter = new();
 
     /// <summary>The source planes in the source buffer (a frame buffer's layout), zero padded.</summary>
     private void PadSource(ArrayView1D<byte, Stride1D.Dense> yPlane, ArrayView1D<byte, Stride1D.Dense> uPlane, ArrayView1D<byte, Stride1D.Dense> vPlane,
@@ -605,7 +618,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _undo = null;
         LastFilterLevel = 0;
         LastIntraPositions = 0;
-        if (key && (IntraModes || baseQIndex == 0))
+        if (key && (IntraModes || baseQIndex == 0 || Filter is { HasDeltas: true } || QuantizerDeltas != default))   // the plain key frames have none of these
         {
             length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, key: true, stored: 0, options: null);
             _sinceKey = 1;
@@ -617,8 +630,13 @@ public sealed class Vp9EncoderGpu : IDisposable
             length = await _key.EncodeKeyFrameIntoAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex,
                 _frames.Pool.SubView(curBase, yBytes), _frames.Pool.SubView(curBase + layout.UOffset, uvBytes),
                 _frames.Pool.SubView(curBase + layout.VOffset, uvBytes),
-                LoopFilter ? () => FilterAsync(cur, layout, baseQIndex, key: true) : null);
+                LoopFilter ? async () =>
+                {
+                    await FilterAsync(cur, layout, baseQIndex, key: true, plainKey: true);
+                    return LastFilterLevel | (FilterInfo(0).Sharpness << 6);
+                } : null);
             _sinceKey = 1;
+            _heldDeltas = Vp9HeldDeltas.Default;
             // A key frame resets every saved context to the defaults. Its header has refresh_frame_context = 0, so
             // what a decoder adapts from the key frame's symbols is not saved: the next frame starts from the defaults.
             _contexts.BeginFrame(FrameInfo(key: true, adapt: false));
@@ -626,7 +644,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         }
         else
         {
-            (References, int, int, bool, int, int)? before = KeepUndo ? (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current) : null;
+            (References, int, int, bool, int, int, Vp9HeldDeltas)? before = KeepUndo ? (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current, _heldDeltas) : null;
             if (KeepUndo) _contexts.CopyContext(to: 3, from: 0);
             int stored = 0xFF;   // the bitstream's slots; without a choice every one of them gets the frame
             if (options != null)
@@ -693,7 +711,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (_undo is not { } undo) throw new InvalidOperationException("No inter frame to undo (KeepUndo).");
         _undo = null;
-        (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current) = undo;
+        (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current, _heldDeltas) = undo;
         _contexts.CopyContext(to: 0, from: 3);
     }
 
@@ -727,7 +745,6 @@ public sealed class Vp9EncoderGpu : IDisposable
 
         // the bool encoders' carry reaches back into bytes already written: their targets start at zero
         _compressedHeader.View.MemSetToZero();
-        _uncompressedHeader.View.MemSetToZero();
         _tile.View.MemSetToZero();
         _compressedLen.View.MemSetToZero();
         _uncompressedLen.View.MemSetToZero();
@@ -778,10 +795,11 @@ public sealed class Vp9EncoderGpu : IDisposable
             a[Vp9RArg.Scale + r * 4 + 2] = sf.XStepQ4;
             a[Vp9RArg.Scale + r * 4 + 3] = sf.YStepQ4;
         }
-        a[Vp9IArg.DqYDc] = Vp9Dequantizer.DcQuant(baseQIndex, 0);
+        var deltas = lossless ? default : QuantizerDeltas;
+        a[Vp9IArg.DqYDc] = Vp9Dequantizer.DcQuant(baseQIndex, deltas.YDc);
         a[Vp9IArg.DqYAc] = Vp9Dequantizer.AcQuant(baseQIndex, 0);
-        a[Vp9IArg.DqUvDc] = Vp9Dequantizer.DcQuant(baseQIndex, 0);
-        a[Vp9IArg.DqUvAc] = Vp9Dequantizer.AcQuant(baseQIndex, 0);
+        a[Vp9IArg.DqUvDc] = Vp9Dequantizer.DcQuant(baseQIndex, deltas.UvDc);
+        a[Vp9IArg.DqUvAc] = Vp9Dequantizer.AcQuant(baseQIndex, deltas.UvAc);
         a[Vp9IArg.ZbinQ7] = lossless ? 0 : InterZbinQ7;
         a[Vp9IArg.RoundQ7] = lossless ? 0 : InterRoundQ7;
         a[Vp9IArg.IntraZbinQ7] = lossless ? 0 : IntraZbinQ7;
@@ -1004,7 +1022,6 @@ public sealed class Vp9EncoderGpu : IDisposable
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: residual reconstruction");
             if (LastIntraPositions > 0) await IntraWavesAsync(found);   // they predict from the inter blocks around them
         }
-        int filterField = LoopFilter && !lossless ? await FilterAsync(cur, layout, baseQIndex, key) : 0;
 
         // the entropy pass's per-frame arguments: counting, the MV maps (this frame's and the previous frame's)
         var e = _entropyArgsHost;
@@ -1077,10 +1094,20 @@ public sealed class Vp9EncoderGpu : IDisposable
         _contexts.EndFrame(info);
         (_lastFrameType, _lastShown) = (key ? 0 : 1, info.ShowFrame);
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "adaptation + save");
-        if (key) _key.UncompressedHeader.Run(_uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, height, baseQIndex, grid.HeaderArg, filterField, adapt ? 1 : 0);
-        else _uncompressed(1, _uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, baseQIndex,
-            (adapt ? 0 : 1) | (filterSelect ? 2 : 0) | (info.ShowFrame ? 0 : 4) | (info.RefreshFrameContext ? 0 : 8), grid.HeaderArg, filterField,
-            stored | (_refs.LastSlot << 8) | (_refs.GoldenSlot << 11) | (_refs.AltRefSlot << 14) | (info.SignBias[2] << 17) | (info.SignBias[3] << 18));
+        // After the blocks' modes are known: the filter's deltas ask whether a block is coded as one with the zero vector, and such a vector can also be NEARESTMV's.
+        // Of the filter the frame's bytes have only what the header says
+        if (LoopFilter && !lossless) await FilterAsync(cur, layout, baseQIndex, key);
+        var header = info with
+        {
+            BitDepth = 8, ColorSpace = 1, SubsamplingX = 1, SubsamplingY = 1,   // profile 0; BT.601, studio range
+            Width = width, Height = height, RenderWidth = width, RenderHeight = height, RefSizes = new[] { (width, height), (width, height), (width, height) },
+            RefreshFrameFlags = stored, LoopFilter = FilterInfo(LastFilterLevel),
+            BaseQIndex = baseQIndex, YDcDeltaQ = deltas.YDc, UvDcDeltaQ = deltas.UvDc, UvAcDeltaQ = deltas.UvAc,
+            Log2TileCols = grid.Log2Cols, Log2TileRows = grid.Log2Rows,
+        };
+        var (headerBytes, lengthAt) = Vp9HeaderWriter.Write(header, new[] { _refs.LastSlot, _refs.GoldenSlot, _refs.AltRefSlot }, ref _heldDeltas);
+        DeviceTransfer.Upload(_uncompressedHeader.View, headerBytes);
+        _placeLength(1, _uncompressedHeader.View, _compressedLen.View, _uncompressedLen.View, lengthAt, headerBytes.Length);
         _assemble.RunTiles(_uncompressedHeader.View, _compressedHeader.View, _tile.View, tileStride, _tileLen.View, grid.Count,
             output, _frameLen.View, _uncompressedLen.View, _compressedLen.View);
         await _acc.SynchronizeAsync();
@@ -1181,8 +1208,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         Lossless = lossless,
         UncompressedHeaderBytes = 0,
         FirstPartitionSize = (int)_compressedHeader.Length,   // the reader's bound: the whole (zeroed) buffer
-        LoopFilter = new Vp9LoopFilterInfo(0, 0, false, false, new int[4], new int[2]),
-        Segmentation = new Vp9SegmentationInfo(false, false, false, false, false, new byte[7], new byte[3], new int[8], new int[8, 4]),
+        LoopFilter = DefaultFilter.Info(0),   // the filter runs last: the header has what it did
+        Segmentation = Vp9EncoderLoopFilterGpu.NoSegments,
         Dequant = new short[8, 4],
     };
 
@@ -1266,6 +1293,21 @@ public sealed class Vp9EncoderGpu : IDisposable
         for (int rec = 0; rec < _miCount; rec++)
             if (mi[_miCount * Vp9Mi.Stride + rec] == rec) used[mi[rec * Vp9Mi.Stride + Vp9Mi.Ref0]]++;
         return used;
+    }
+
+    /// <summary>Tests: how many inter blocks of the last frame have the zero vector, coded as ZEROMV and as another mode.</summary>
+    internal async Task<(int AsZero, int AsOther)> ReadZeroVectorsAsync()
+    {
+        var mi = await _mi!.View.CopyToHostAsync();
+        int asZero = 0, asOther = 0;
+        for (int rec = 0; rec < _miCount; rec++)
+        {
+            int b = rec * Vp9Mi.Stride;
+            if (mi[_miCount * Vp9Mi.Stride + rec] != rec || mi[b + Vp9Mi.Ref0] <= Vp9Mi.IntraFrame || mi[b + Vp9Mi.Mv0] != 0) continue;
+            if (mi[b + Vp9Mi.Mode] == Vp9ParseKernels.ZeroMv) asZero++;
+            else asOther++;
+        }
+        return (asZero, asOther);
     }
 
     /// <summary>Tests: how many inter blocks of the last frame have each interpolation filter (<see cref="Vp9Interp"/> 0 .. 2).</summary>

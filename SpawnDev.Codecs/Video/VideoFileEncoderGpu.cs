@@ -115,6 +115,10 @@ public sealed record VideoFileEncodeOptions
     public Vp8FilterOptions? Vp8Filter { get; init; }
     /// <summary>VP8: what is added to <see cref="QIndex"/> for each kind of coefficient, such as a finer chroma quantizer. The default: nothing.</summary>
     public Vp8QuantizerDeltas Vp8QuantizerDeltas { get; init; }
+    /// <summary>VP9: the loop filter's sharpness and deltas (its level the encoder chooses for each frame). Null: sharpness 0, no deltas.</summary>
+    public Vp9FilterOptions? Vp9Filter { get; init; }
+    /// <summary>VP9: what is added to <see cref="QIndex"/> for luma DC and for chroma, such as a finer chroma quantizer. The default: nothing.</summary>
+    public Vp9QuantizerDeltas Vp9QuantizerDeltas { get; init; }
     /// <summary>
     /// VP8 and VP9: every this many frames (at least 2) the picture that many frames ahead is coded first, as a hidden frame that no player shows; the frames up to
     /// it are predicted from it too (alt-ref), not only from those before them. Null: no hidden frames. In VP8 that picture is coded again when its time comes, and
@@ -402,6 +406,11 @@ public sealed class VideoFileEncoderGpu : IDisposable
             throw new ArgumentOutOfRangeException(nameof(options), "VideoBufferSeconds is a positive number of seconds of VideoBitrate, which it needs.");
         if (options.VideoTwoPass && options.VideoBitrate == null) throw new ArgumentException("VideoTwoPass divides the bytes of VideoBitrate, which it needs.", nameof(options));
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
+        if (codec == VideoCodec.Vp9)
+        {
+            options.Vp9Filter?.Check();
+            options.Vp9QuantizerDeltas.Check();
+        }
         if (options.AltRefInterval is { } interval)
         {
             if (interval < 2) throw new ArgumentOutOfRangeException(nameof(options), "AltRefInterval is at least 2 frames.");
@@ -544,6 +553,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
             {
                 _vp9!.Reset();
                 _vp9.KeyFrameInterval = 0;   // the key frames are chosen here
+                _vp9.Filter = vp8Options.Vp9Filter;
+                _vp9.QuantizerDeltas = vp8Options.Vp9QuantizerDeltas;
                 Vp9Setup?.Invoke(_vp9);
             }
         }

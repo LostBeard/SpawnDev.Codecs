@@ -1,6 +1,45 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions.
 
+using SpawnDev.Codecs.Video.Vp9.Decoder;
+
 namespace SpawnDev.Codecs.Video.Vp9;
+
+/// <summary>
+/// The settings of VP9's loop filter besides its level (which the encoder chooses for each frame, by trying it with these settings): the sharpness, and what is added
+/// to the level of a block by the picture it predicts from and by its vector. The deltas count twice in frames whose level is 32 or more.
+/// </summary>
+public sealed class Vp9FilterOptions
+{
+    /// <summary>0 (the default) .. 7: the higher, the more of the detail next to an edge stays as it is.</summary>
+    public int Sharpness { get; init; }
+
+    /// <summary>What is added to the level of intra blocks, and of those that predict from LAST, GOLDEN and ALTREF: four values, -63 .. 63 (libvpx: 1, 0, -1, -1). Null: nothing.</summary>
+    public int[]? ReferenceDeltas { get; init; }
+
+    /// <summary>What is added to the level of inter blocks coded with the zero vector, and of the other inter blocks: two values, -63 .. 63. Null: nothing.</summary>
+    public int[]? ModeDeltas { get; init; }
+
+    internal bool HasDeltas => (ReferenceDeltas ?? ModeDeltas) != null;
+
+    internal Vp9LoopFilterInfo Info(int level) => new(level, Sharpness, HasDeltas, HasDeltas, ReferenceDeltas ?? new int[4], ModeDeltas ?? new int[2]);
+
+    internal void Check()
+    {
+        if (Sharpness is < 0 or > 7) throw new ArgumentOutOfRangeException(nameof(Sharpness), "The VP9 loop filter's sharpness is 0 .. 7.");
+        if (ReferenceDeltas is { } r && (r.Length != 4 || r.Any(d => d is < -63 or > 63)) || ModeDeltas is { } m && (m.Length != 2 || m.Any(d => d is < -63 or > 63)))
+            throw new ArgumentException("The VP9 loop filter has four reference and two mode deltas, each -63 .. 63.");
+    }
+}
+
+/// <summary>What is added to a VP9 frame's quantizer index for luma DC, chroma DC and chroma AC (-15 .. 15); luma AC has the index itself.</summary>
+public readonly record struct Vp9QuantizerDeltas(int YDc = 0, int UvDc = 0, int UvAc = 0)
+{
+    internal void Check()
+    {
+        if (YDc is < -15 or > 15 || UvDc is < -15 or > 15 || UvAc is < -15 or > 15)
+            throw new ArgumentOutOfRangeException(nameof(Vp9QuantizerDeltas), "VP9 quantizer deltas are -15 .. 15.");
+    }
+}
 
 /// <summary>The three pictures a VP9 inter frame can predict from.</summary>
 internal enum Vp9Reference

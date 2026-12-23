@@ -91,7 +91,8 @@ public abstract partial class CodecsTestBase
         {
             const int w = 176, h = 144, cw = 88, ch = 72;
             var failures = new List<string>();
-            // golden frames among the undone ones; then hidden frames, frames that keep their probabilities to themselves, one that becomes no reference
+            // golden frames among the undone ones; then hidden frames, frames that keep their probabilities to themselves, one that becomes no reference, and loop filter
+            // deltas that change: a decoder holds those of the frame before, not those of the undone one
             Vp9FrameOptions? Options(int f) => f % 3 == 1 ? new() { Show = false, RefreshLast = false, RefreshAltRef = true, KeepProbabilities = f != 4 }
                 : new() { AltRefSignBias = f % 3 == 2, RefreshGolden = f == 3, RefreshLast = f != 5, KeepProbabilities = f != 2 };
             foreach (var (adapt, script) in new[] { (true, false), (false, false), (true, true) })
@@ -100,6 +101,7 @@ public abstract partial class CodecsTestBase
                 string line = await UndoneFramesAsync($"adapting {adapt}, frame options {script}", 7, 60, 150, failures, async (f, q) =>
                 {
                     enc.Frame = script && f > 0 ? Options(f) : null;
+                    enc.Filter = script ? new() { ReferenceDeltas = new[] { 1 + f % 2, 0, -q / 10, -1 }, ModeDeltas = new[] { f / 3, q / 30 } } : null;
                     byte[] y = Av1SmoothPan(w, h, 1, f), u = Av1SmoothPan(cw, ch, 2, f), v = Av1SmoothPan(cw, ch, 2, f + 40);
                     var (packet, isKey) = await enc.EncodeFrameAsync(y, u, v, w, h, q, forceKeyFrame: f == 0);
                     if (isKey != (f == 0)) failures.Add($"adapting {adapt}: frame {f} is {(isKey ? "a" : "no")} key frame");

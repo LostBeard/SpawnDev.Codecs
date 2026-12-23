@@ -179,10 +179,8 @@ public sealed class Vp9KeyframeEncoderGpu : IDisposable
     /// <summary>The packed entropy constants on the accelerator (<see cref="Vp9KeyframeConstantsGpu"/>), shared with <see cref="Vp9EncoderGpu"/>.</summary>
     internal ArrayView<byte> ByteConsts => _dByteConsts.View;
     /// <summary>The key frame header kernel, shared with <see cref="Vp9EncoderGpu"/>.</summary>
-    internal Vp9FrameUncompressedHeaderKernel UncompressedHeader => _uncompressedHeaderKernel;
-    /// <summary>WebGPU: builds the pipelines of the header kernels only (<see cref="BuildPipelinesAsync"/>).</summary>
-    internal Task BuildHeaderPipelinesAsync() => Task.WhenAll(_uncompressedHeaderKernel.BuildPipelinesAsync(),
-        _assembleKernel.BuildPipelinesAsync());
+    /// <summary>WebGPU: builds the pipelines of the kernel that puts a frame together only (<see cref="BuildPipelinesAsync"/>).</summary>
+    internal Task BuildAssemblyPipelinesAsync() => _assembleKernel.BuildPipelinesAsync();
     /// <summary>The packed scan / neighbor tables on the accelerator (<see cref="Vp9KeyframeConstantsGpu"/>).</summary>
     internal ArrayView<ushort> UshortConsts => _dUshortConsts.View;
 
