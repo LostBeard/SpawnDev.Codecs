@@ -166,7 +166,7 @@ public sealed class WebMWriter : IDisposable
     {
         public required TrackState Track;
         public long InputTs, FileTs, Duration, Discard;
-        public bool Key;
+        public bool Key, Hidden;
         public byte[] Data = Array.Empty<byte>();
         public int Length;
         public long ExtSource;      // payload bytes after Data held by reference (IExternalPayloadSink)
@@ -271,19 +271,20 @@ public sealed class WebMWriter : IDisposable
     /// <summary>
     /// As <see cref="WriteFrame"/> for a payload of <paramref name="prefix"/> followed by <paramref name="externalLength"/>
     /// bytes held by reference at <paramref name="externalSource"/> (the output stream must be an
-    /// <see cref="IExternalPayloadSink"/>).
+    /// <see cref="IExternalPayloadSink"/>). <paramref name="hidden"/>: a frame a player decodes and does not show (the block's
+    /// invisible flag); its timestamp is that of the frame after it.
     /// </summary>
     internal void WriteFrameExternal(int trackNumber, ReadOnlySpan<byte> prefix, long externalSource, int externalLength,
-        long timestampMs, bool keyFrame, long durationMs = 0)
+        long timestampMs, bool keyFrame, long durationMs = 0, bool hidden = false)
     {
         if (externalLength > 0 && _stream is not IExternalPayloadSink)
             throw new InvalidOperationException("A payload held by reference needs an output that takes one (IExternalPayloadSink).");
         ArgumentOutOfRangeException.ThrowIfNegative(externalLength);
-        WriteFrameCore(trackNumber, prefix, externalSource, externalLength, timestampMs, keyFrame, durationMs, default, 0);
+        WriteFrameCore(trackNumber, prefix, externalSource, externalLength, timestampMs, keyFrame, durationMs, default, 0, hidden);
     }
 
     private void WriteFrameCore(int trackNumber, ReadOnlySpan<byte> data, long extSource, int extLength, long timestampMs,
-        bool keyFrame, long durationMs, ReadOnlySpan<byte> blockAdditional, long discardPaddingNs)
+        bool keyFrame, long durationMs, ReadOnlySpan<byte> blockAdditional, long discardPaddingNs, bool hidden = false)
     {
         ThrowIfDone();
         if (trackNumber < 1 || trackNumber > _tracks.Count) throw new ArgumentOutOfRangeException(nameof(trackNumber));
@@ -293,7 +294,7 @@ public sealed class WebMWriter : IDisposable
         var p = new Packet
         {
             Track = t, InputTs = timestampMs, FileTs = timestampMs + t.DelayMs, Duration = durationMs, Discard = discardPaddingNs,
-            Key = keyFrame, Length = data.Length, ExtSource = extSource, ExtLength = extLength,
+            Key = keyFrame, Hidden = hidden, Length = data.Length, ExtSource = extSource, ExtLength = extLength,
         };
         if (data.Length > 0)
         {
@@ -423,7 +424,7 @@ public sealed class WebMWriter : IDisposable
             if (!group)
             {
                 _cluster.WriteHeader(MatroskaIds.SimpleBlock, blockData);
-                WriteBlockHead(t.Number, (short)rel, p.Key ? (byte)0x80 : (byte)0x00);
+                WriteBlockHead(t.Number, (short)rel, (byte)((p.Key ? 0x80 : 0) | (p.Hidden ? 0x08 : 0)));
                 _cluster.WriteBytes(p.Data.AsSpan(0, p.Length));
                 _cluster.WriteHole(p.ExtSource, p.ExtLength);
             }
@@ -435,7 +436,7 @@ public sealed class WebMWriter : IDisposable
                 g.WriteByte((byte)(0x80 | t.Number));
                 g.WriteByte((byte)(rel >> 8));
                 g.WriteByte((byte)rel);
-                g.WriteByte(0x00);
+                g.WriteByte((byte)(p.Hidden ? 0x08 : 0));
                 g.WriteBytes(p.Data.AsSpan(0, p.Length));
                 g.WriteHole(p.ExtSource, p.ExtLength);
                 if (p.AddLength > 0)

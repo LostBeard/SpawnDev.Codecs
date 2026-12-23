@@ -87,6 +87,85 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// Hidden alt-ref frames in a file (Vp8AltRefInterval): a picture some frames ahead is coded first and shown by nobody. Our decoder and ffmpeg show as many
+    /// pictures as were encoded, the same ones, over a scene cut and in WebM and MKV; every shown frame has one packet, every hidden one another. The report
+    /// compares sizes and errors with a file without them, for three quantizers of the hidden frames. MP4 and an interval of 1 are refused.
+    /// </summary>
+    [TestMethod(Timeout = 900000)]
+    public async Task VideoFileEncoder_Vp8_HiddenAltRefFrames()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            const int w = 352, h = 288, frames = 26, cut = 15, interval = 6;
+            // a pan with noise of its own in each frame (as a camera's), another picture from the cut on
+            float[] Grey(int t)
+            {
+                var plane = Vp8PanPlane(w, h, 1, 1.25, 0.5, t < cut ? t : t + 100, t < cut ? 0 : 3);
+                var f = new float[w * h];
+                for (int k = 0; k < w * h; k++)
+                {
+                    uint r = (uint)(k * 7919 + t * 104729 + 12345) * 2654435761u;
+                    r ^= r >> 15; r *= 2246822519u; r ^= r >> 13;
+                    f[k] = Math.Clamp((plane[k] * 0.8f + 25 + (r & 15) - 7.5f) / 255, 0, 1);
+                }
+                return f;
+            }
+            var clip = Enumerable.Range(0, frames).Select(Grey).ToList();
+            var expected = clip.Select(f => f.Select(v => 16 + 219 * (double)v).ToArray()).ToList();
+            using var encoder = new VideoFileEncoderGpu(acc);
+            var failures = new List<string>();
+
+            async Task<(int Bytes, double Mae, int Hidden, int Keys)> EncodeAsync(string name, int? altInterval, int quantizerOffset, int q, VideoContainer container = VideoContainer.WebM)
+            {
+                encoder.AltRefQuantizerOffset = quantizerOffset;
+                byte[] file = await encoder.EncodeAsync(clip, w, h, 25, 1, null, new VideoFileEncodeOptions
+                    { Codec = VideoCodec.Vp8, Container = container, QIndex = q, FrameChannels = 1, Vp8AltRefInterval = altInterval });
+                var pictures = new List<byte[]>();
+                using (var dec = new Vp8DecoderGpu(acc))
+                    await foreach (var f in dec.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                if (pictures.Count != frames) failures.Add($"{name}: {pictures.Count} pictures decoded, {frames} encoded");
+                if (FfmpegOracle.IsAvailable())
+                {
+                    var theirs = FfmpegOracle.DecodeVideoI420(file, container == VideoContainer.Mkv ? ".mkv" : ".webm", w, h);
+                    if (theirs.Count != frames) failures.Add($"{name}: ffmpeg decoded {theirs.Count} pictures");
+                    for (int f = 0; f < Math.Min(theirs.Count, pictures.Count); f++)
+                        if (!theirs[f].AsSpan().SequenceEqual(pictures[f])) failures.Add($"{name} frame {f}: ffmpeg's picture differs from ours");
+                }
+                double mae = 0;
+                for (int f = 0; f < pictures.Count; f++)
+                    for (int k = 0; k < w * h; k++) mae += Math.Abs(pictures[f][k] - expected[f][k]) / ((double)w * h * frames);
+                var packets = Vp8Packets.ReadFile(file).ToList();
+                int hidden = packets.Count(p => p.Length > 0 && (p[0] >> 4 & 1) == 0), keys = packets.Count(p => p.Length > 0 && (p[0] & 1) == 0);
+                if (packets.Count != frames + hidden) failures.Add($"{name}: {packets.Count} packets, {hidden} of them hidden, {frames} frames");
+                return (file.Length, mae, hidden, keys);
+            }
+            string lines = "";
+            foreach (int q in new[] { 30, 70 })
+            {
+                var none = await EncodeAsync($"q{q}, no hidden frames", null, 0, q);
+                if (none.Hidden != 0) failures.Add($"q{q}: {none.Hidden} hidden frames without asking");
+                lines += $"; q{q}: none {none.Bytes} B (luma MAE {none.Mae:F3}, {none.Keys} key frames)";
+                foreach (int offset in new[] { 0, -10, -20 })
+                {
+                    var with = await EncodeAsync($"q{q}, hidden frames {offset}", interval, offset, q);
+                    lines += $", every {interval} at q{offset:+0;-0;+0} {with.Bytes} B ({with.Mae:F3}, {with.Hidden} hidden, {with.Keys} key frames)";
+                    if (with.Hidden < 3) failures.Add($"q{q}: {with.Hidden} hidden frames, expected one every {interval} frames");
+                }
+            }
+            var mkv = await EncodeAsync("MKV", interval, 0, 30, VideoContainer.Mkv);
+            if (mkv.Hidden < 3) failures.Add($"MKV: {mkv.Hidden} hidden frames");
+            encoder.AltRefQuantizerOffset = 0;
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("interval 1", 1, 0, 30), "a hidden frame for each frame");
+            await ThrowsAsync<NotSupportedException>(() => EncodeAsync("MP4", interval, 0, 30, VideoContainer.Mp4), "hidden frames in MP4");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP8 files with hidden alt-ref frames, {frames} frames {w}x{h}, a cut at {cut}{lines}; ffmpeg {FfmpegVerdict(failures, "")}");
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// The VP8 options of a file: token partitions (the same pictures, each frame a few bytes longer), a region of interest that changes sides
     /// during the clip (a segment map for each frame: the finer side's error must follow it), one map for the clip, adaptive quantization over a
     /// scene cut, and options that make no sense. Our decoder and ffmpeg show the same pictures; the encoder keeps nothing for the next file.
@@ -136,7 +215,7 @@ public abstract partial class CodecsTestBase
                     for (int f = 0; f < Math.Min(theirs.Count, pictures.Count); f++)
                         if (!theirs[f].AsSpan().SequenceEqual(pictures[f])) failures.Add($"{name} frame {f}: ffmpeg's picture differs from ours");
                 }
-                var packets = Vp8Packets.ReadFile(file);
+                var packets = Vp8Packets.ReadFile(file).ToList();
                 return (file, pictures, packets.Select(p => p.Length).ToArray(), packets.Select((p, i) => p.Length > 0 && (p[0] & 1) == 0 ? i : -1).Where(i => i >= 0).ToArray());
             }
             // the luma error of the left (0) or right (1) half of frame f

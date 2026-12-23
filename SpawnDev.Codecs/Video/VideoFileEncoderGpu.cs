@@ -96,6 +96,11 @@ public sealed record VideoFileEncodeOptions
     /// <summary>VP8: what is added to <see cref="QIndex"/> for each kind of coefficient, such as a finer chroma quantizer. The default: nothing.</summary>
     public Vp8QuantizerDeltas Vp8QuantizerDeltas { get; init; }
     /// <summary>
+    /// VP8 in WebM or MKV: every this many frames the picture that many frames ahead is coded first, as a hidden frame that no player shows; the frames up to
+    /// it are predicted from it too (alt-ref), not only from those before them. Null: no hidden frames. MP4 has no place for a frame without a duration.
+    /// </summary>
+    public int? Vp8AltRefInterval { get; init; }
+    /// <summary>
     /// Floats per pixel of the input frames: 3 (R, G, B: ComfyUI's IMAGE), 4 (R, G, B, A: alpha is not coded) or 1
     /// (grey: R = G = B). A frame is <c>height * width * FrameChannels</c> floats.
     /// </summary>
@@ -335,7 +340,11 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private static Task<byte[]> DownloadAsync(ArrayView1D<byte, Stride1D.Dense> file) => DeviceTransfer.DownloadAsync(file, file.Length);
 
     /// <summary>A packet for the muxer: <see cref="Prefix"/> on the host, then <see cref="Length"/> bytes at <see cref="Source"/> in the payload store.</summary>
-    private readonly record struct Packet(byte[] Prefix, long Source, int Length, bool Key);
+    /// <remarks><see cref="Show"/> false: a hidden frame, which takes no time of its own.</remarks>
+    private readonly record struct Packet(byte[] Prefix, long Source, int Length, bool Key, bool Show = true);
+
+    /// <summary>What is added to the quantizer index of the hidden frames of <see cref="VideoFileEncodeOptions.Vp8AltRefInterval"/>.</summary>
+    internal int AltRefQuantizerOffset;
 
     /// <summary>Encode the video and audio and lay the file out (framing on the host, payloads by reference).</summary>
     private async Task<DeviceFileLayout> LayoutAsync(int frameCount, bool staged, FrameSource frame,
@@ -365,6 +374,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
         return layout;
     }
 
+    /// <summary>A later picture's hidden frame: alt-ref for the frames up to it, nothing else.</summary>
+    private static readonly Vp8FrameOptions HiddenAltRef = new() { Show = false, RefreshLast = false, RefreshAltRef = true };
+
     /// <summary>The macroblocks of a VP8 picture.</summary>
     private static int Vp8Macroblocks(int width, int height) => ((width + 15) >> 4) * ((height + 15) >> 4);
 
@@ -375,6 +387,11 @@ public sealed class VideoFileEncoderGpu : IDisposable
         options.Vp8Filter?.Check();
         Vp8InterFrameEncoderGpu.CheckVersion(options.Vp8Version);
         options.Vp8QuantizerDeltas.Check();
+        if (options.Vp8AltRefInterval is { } interval)
+        {
+            if (interval < 2) throw new ArgumentOutOfRangeException(nameof(options), "Vp8AltRefInterval is at least 2 frames.");
+            if (options.Container == VideoContainer.Mp4) throw new NotSupportedException("VP8 hidden frames (Vp8AltRefInterval) need WebM or MKV: MP4 has no place for a frame without a duration.");
+        }
         long mbs = Vp8Macroblocks(width, height);
         if (options.Vp8Segments?.Map is { } map && map.Length != mbs && map.Length != mbs * frameCount)
             throw new ArgumentException($"The segment map has {map.Length} bytes; a {width}x{height} picture has {mbs} macroblocks: one map, or one for each of the {frameCount} frames.", nameof(options));
@@ -412,6 +429,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 _vp8.Filter = vp8Options.Vp8Filter;
                 _vp8.QuantizerDeltas = vp8Options.Vp8QuantizerDeltas;
                 _vp8.SegmentMapStart = 0;
+                _vp8.Frame = null;
             }
             else _vp9 ??= new Vp9EncoderGpu(_acc);
             if (!vp8)
@@ -436,12 +454,34 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int sinceKey = 0, keyBytes = 0, longestInter = 0;
         // VP8: from one frame's segment map to the next (0: one map for all)
         int mbs = Vp8Macroblocks(width, height), mapStep = vp8Options.Vp8Segments?.Map is { } map && map.Length > mbs ? mbs : 0;
+        // VP8 with hidden frames: the picture alt-ref holds ahead of time (none: -1), inter frames since golden was refreshed
+        int altInterval = vp8 ? vp8Options.Vp8AltRefInterval ?? 0 : 0, altAt = -1, sinceGolden = 0;
         long used = 0;
         await EnsurePayloadsAsync(Math.Min((long)frameCount * max / 8, 64L << 20), 0);
-        for (int k = 0; k < frameCount; k++)
+
+        // source picture k as Y, U, V
+        void Load(int k)
         {
             _toRgba!(pixels, frame(k, stage != null ? stage.View : default), rgba.View, channels);
             _toYuv.Convert(rgba.View, width, height, y.View, u.View, v.View, alpha.View);
+            if (mapStep != 0) _vp8!.SegmentMapStart = checked(k * mapStep);
+        }
+        for (int k = 0; k < frameCount; k++)
+        {
+            if (altInterval != 0 && k > altAt && k > 0 && sinceKey < keyInterval)
+            {
+                // the frames up to the last hidden one are coded: the next hidden frame, not past the next key frame
+                int ahead = Math.Min(Math.Min(k + altInterval, frameCount), k + keyInterval - sinceKey) - 1;
+                if (ahead > k)
+                {
+                    Load(ahead);
+                    _vp8!.Frame = HiddenAltRef;
+                    int hidden = await _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, Math.Clamp(q + AltRefQuantizerOffset, 0, 127), output.View);
+                    await StoreAsync(hidden, key: false, show: false);
+                    altAt = ahead;
+                }
+            }
+            Load(k);
             int n;
             bool key = true;
             if (av1)
@@ -466,13 +506,17 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     // VP8 (Vp8InterFrameEncoderGpu): key frames every keyInterval frames and at a scene cut (an inter frame larger
                     // than the last key frame), every intra mode, the loop filter; its frames reference the one before
                     key = k == 0 || sinceKey >= keyInterval;
-                    if (mapStep != 0) _vp8!.SegmentMapStart = checked(k * mapStep);
-                    n = key ? 0 : await _vp8!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
+                    // with hidden frames alt-ref is theirs; else the encoder's own scheme gives it golden's old frame
+                    bool golden = ++sinceGolden >= _vp8!.GoldenInterval;
+                    _vp8.Frame = altInterval == 0 ? null : new() { AltRefSignBias = k <= altAt, RefreshGolden = golden };
+                    if (golden) sinceGolden = 0;
+                    n = key ? 0 : await _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
                     if (!key && n > keyBytes) key = true;
                     if (key)
                     {
-                        n = keyBytes = await _vp8!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
-                        sinceKey = 0;
+                        n = keyBytes = await _vp8.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
+                        sinceKey = sinceGolden = 0;
+                        altAt = -1;   // a key frame is every reference
                     }
                     sinceKey++;
                 }
@@ -483,11 +527,17 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     key = encoded.IsKeyFrame;
                 }
             }
+            await StoreAsync(n, key, show: true);
+        }
+
+        // the frame in output to the packets
+        async Task StoreAsync(int n, bool key, bool show)
+        {
             if (hostPackets)
             {
                 var bytes = await output.View.SubView(0, n).CopyToHostAsync();
-                packets.Add(new Packet(av1 ? Av1Isobmff.ToSample(bytes) : bytes, 0, 0, key));
-                continue;
+                packets.Add(new Packet(av1 ? Av1Isobmff.ToSample(bytes) : bytes, 0, 0, key, show));
+                return;
             }
             // AV1: the temporal delimiter goes, the sequence header is rewritten for the file (below): read those
             // few bytes; the rest of the packet stays on the accelerator
@@ -502,7 +552,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             if (used + body > int.MaxValue) throw new InvalidOperationException("The video is too large to encode (over 2 GB of encoded frames).");
             await EnsurePayloadsAsync(used + body, used);
             if (body > 0) _copy!(body, _payloads!.View, output.View, (int)used, bodyStart);
-            packets.Add(new Packet(System.Array.Empty<byte>(), used, body, key));
+            packets.Add(new Packet(System.Array.Empty<byte>(), used, body, key, show));
             used += body;
         }
         if (av1 && packets.Count > 0)
@@ -662,10 +712,11 @@ public sealed class VideoFileEncoderGpu : IDisposable
             CodecId = "A_OPUS", CodecPrivate = opus.OpusHead, SampleRate = 48000, Channels = opus.Channels, InitialPaddingSamples = opus.PreSkip,
         }) : 0;
         long frameMs = RoundDiv(1000L * fpsDen, fpsNum);
-        for (int k = 0; k < packets.Count; k++)
+        long shown = 0;   // a hidden frame has the time of the one after it
+        foreach (var p in packets)
         {
-            var p = packets[k];
-            w.WriteFrameExternal(video, p.Prefix, p.Source, p.Length, RoundDiv(1000L * k * fpsDen, fpsNum), p.Key, frameMs);
+            w.WriteFrameExternal(video, p.Prefix, p.Source, p.Length, RoundDiv(1000L * shown * fpsDen, fpsNum), p.Key, p.Show ? frameMs : 0, hidden: !p.Show);
+            if (p.Show) shown++;
         }
         if (opus != null)
             foreach (var p in opus.Packets)
