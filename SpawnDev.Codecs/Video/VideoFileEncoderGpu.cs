@@ -418,6 +418,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
         return layout;
     }
 
+    /// <summary>The AV1 encoder with the tools files have: those that save bytes at the same quality on real video (Bench_Av1InterFrameEncoder_RateDistortionAgainstLibaom).</summary>
+    internal static Av1InterFrameEncoderGpu NewAv1Encoder(Accelerator accelerator) => new(accelerator)
+    {
+        Cdef = true, FilterIntra = true, IntraEdgeFilter = true, Restoration = true, AdaptProbabilities = true, Palette = true, IntraPrices = true,
+        SmallBlocks = true, LargeBlocks = true, LargeTransforms = true,
+    };
+
     /// <summary>The AC quantizer step of each quantizer index.</summary>
     private static int[] QuantizerSteps(VideoCodec codec) => codec switch
     {
@@ -476,7 +483,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // one-superblock tiles, at most Av1TileLayout.HardwareDecoderMaxTiles). Key frames too come from the inter encoder: every
             // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
             av1Tiles = Av1Level.TileLayout(width, height, 1, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
-            _av1Inter ??= new Av1InterFrameEncoderGpu(_acc) { Cdef = true, FilterIntra = true, IntraEdgeFilter = true, Restoration = true, AdaptProbabilities = true };
+            _av1Inter ??= NewAv1Encoder(_acc);
         }
         else
         {

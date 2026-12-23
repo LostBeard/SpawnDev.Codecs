@@ -13,6 +13,7 @@
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
+using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
@@ -38,6 +39,7 @@ public abstract partial class CodecsTestBase
             var configs = new List<(string Name, Func<Av1InterFrameEncoderGpu> Make)>
             {
                 ("everything", () => Make()),
+                ("as files have it", () => VideoFileEncoderGpu.NewAv1Encoder(acc)),
                 ("fixed probabilities", () => Make(adapt: false)),
                 ("no restoration", () => Make(restore: false)),
                 ("restoration units of 64", () => Make(unit: 64)),

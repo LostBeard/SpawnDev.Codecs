@@ -38,6 +38,10 @@
   that is not shown, which the frames before it predict from; WebM and Matroska only (MP4 has no place for a frame without a duration).
   Off by default: on a 26-frame 352x288 clip it costs 4 to 9 % more bytes at almost the same luma error.
   Macroblocks with several vectors can now also be predicted from golden and alt-ref.
+- **AV1 files: blocks from 8x8 to 64x64, palettes, and mode choices by their real cost.** Until now every block was 16x16. Moving edges now get 8x8 blocks
+  with a motion vector each, still areas one block of up to 64x64, with transforms as large where they pay. Intra blocks can have a palette of two to eight
+  colours, for screens (a 352x288 screen's key frame: 69752 / 20519 bytes, off / on, at a luma error of 1.10 / 0.15). Intra modes are weighed by the bits they
+  take with the frame's probabilities instead of a fixed guess. On two real clips the block sizes save 9.6 and 4.9 % at the same luma PSNR.
 - **AV1 files: probabilities that adapt.** The entropy coder's probabilities follow the picture, block by block, and an inter frame goes on
   with those of the frame before it; before, every frame used the standard's fixed ones. The same pictures, fixed / adapting: a textured
   key frame 37235 / 35177 bytes, a smooth one 15242 / 13580, an inter frame with a new object 17766 / 16105 (352x288, q 60); at q 140

@@ -62,7 +62,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// A 16x16 position can be four 8x8 blocks: in inter frames each with its own motion vector, where that is closer to the source (the edge of something
-    /// that moves); intra blocks, key frames' too, each with its own modes, where that costs less. Off until its gain is measured.
+    /// that moves); intra blocks, key frames' too, each with its own modes, where that costs less. Two real clips: 8.6 and 4.0 % fewer bytes at the
+    /// same luma PSNR (Bench_Av1InterFrameEncoder_RateDistortionAgainstLibaom, 2026-12-23; so are the numbers of the tools below).
     /// </summary>
     internal bool SmallBlocks;
 
@@ -83,13 +84,13 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// Inter frames: four blocks of one vector without coefficients become one, up to 64x64: the same prediction in fewer bits. (The loop filter then has
-    /// no edges inside it.) Off until its gain is measured.
+    /// no edges inside it.) 0.3 and 0.1 % fewer bytes.
     /// </summary>
     internal bool LargeBlocks;
 
     /// <summary>
     /// Inter frames, with <see cref="LargeBlocks"/>: blocks of 32x32 and 64x64 with coefficients too, of transforms as large, where that is worth more for its
-    /// bits than the four quarters' own (Av1LargeTransformKernels). Off until its gain is measured.
+    /// bits than the four quarters' own (Av1LargeTransformKernels). 0.7 and 0.8 % fewer bytes.
     /// </summary>
     internal bool LargeTransforms;
 
@@ -150,21 +151,21 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// Palettes for intra blocks: two to eight colours and which of them each pixel has (Av1PaletteKernels), for screen content. For a stream as
-    /// <see cref="FilterIntra"/>. Off until its cost on other pictures is measured: every DC_PRED block then says that it has none.
+    /// <see cref="FilterIntra"/>. Every DC_PRED block then says whether it has one, and camera pictures still gain: 1.1 and 0 % fewer bytes, their key frames 4.1 and 0.4 %.
     /// </summary>
     internal bool Palette { get; init; }
 
     /// <summary>
     /// The intra modes, their angles, filters and transform types at their real prices, from the probabilities the frame starts with, instead of about 2 bits for
-    /// every mode but DC, and coefficients by the block's size and its last one (<see cref="Av1InterEncodeKernels.RdCost"/>). Palettes always have it. Off until its
-    /// gain is measured.
+    /// every mode but DC, and coefficients by the block's size and its last one (<see cref="Av1InterEncodeKernels.RdCost"/>). Palettes always have it. With
+    /// 8x8 blocks 0.4 and 1.5 % fewer bytes, key frames by themselves 3.1 and 5.3 %.
     /// </summary>
     internal bool IntraPrices { get; init; }
 
     /// <summary>With <see cref="Restoration"/>: a luma unit's width and height, 64, 128 or 256 pixels. 0: 128, 256 above 640x480, until measured.</summary>
     internal int RestorationUnitSize { get; init; }
 
-    /// <summary>With <see cref="Restoration"/>: the self-guided filter tries all sixteen parameter sets instead of seven. Off until its gain is measured.</summary>
+    /// <summary>With <see cref="Restoration"/>: the self-guided filter tries all sixteen parameter sets instead of seven: no gain (+0.2 and -0.1 %) for a third more time.</summary>
     internal bool EveryRestorationSet;
 
     /// <summary>
