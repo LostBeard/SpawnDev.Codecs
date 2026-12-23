@@ -22,11 +22,13 @@ public abstract partial class CodecsTestBase
         var steps = Av1DequantTables.AcLookup8.Select(s => (int)s).ToArray();
         var failures = new List<string>();
         // a frame's bytes: pixels * content / step^exponent, with noise; key frames `key` times an inter frame's content
-        void Clip(string name, long bitrate, int frames, int interval, double exponent, double key, Func<int, double> content, double low = 0.95, double high = 1.05, int finest = 1)
+        void Clip(string name, long bitrate, int frames, int interval, double exponent, double key, Func<int, double> content, double low = 0.95, double high = 1.05, int finest = 1, double? buffer = null)
         {
             var noise = new Random(7);
-            var rate = new VideoRateControl(bitrate, 30, frames, interval, pixels, steps, finest);
-            double total = 0;
+            var rate = new VideoRateControl(bitrate, 30, frames, interval, pixels, steps, finest, buffer);
+            // the player: its buffer starts full, each frame leaves it whole, then one frame time of the stream comes in
+            double total = 0, frameBytes = bitrate / 8.0 / 30, held = frameBytes * 30 * (buffer ?? 0), lowest = held;
+            int again = 0;
             int sinceKey = 0, smallest = 255;
             int Bytes(int f, bool isKey, int q) => (int)(30 + pixels * content(f) * (isKey ? key : 1) * Math.Pow(steps[q], -exponent) * (0.9 + 0.2 * noise.NextDouble()));
             for (int f = 0; f < frames; f++)
@@ -39,13 +41,25 @@ public abstract partial class CodecsTestBase
                     q = rate.Next(isKey);
                     bytes = Bytes(f, isKey, q);
                 }
+                while (!rate.Fits(bytes) && rate.Coarser(q, bytes) is { } coarser)
+                {
+                    if (coarser <= q) { failures.Add($"{name}: frame {f} again at quantizer {coarser} after {q}"); break; }
+                    q = coarser;
+                    bytes = Bytes(f, isKey, q);
+                    again++;
+                }
                 rate.Coded(isKey, q, bytes);
+                held -= bytes;
+                lowest = Math.Min(lowest, held);
+                held = Math.Min(held + frameBytes, frameBytes * 30 * (buffer ?? 0));
                 sinceKey = isKey ? 1 : sinceKey + 1;
                 smallest = Math.Min(smallest, q);
                 total += bytes;
             }
             double part = total / (bitrate / 8.0 / 30 * frames);
-            Console.WriteLine($"[report] {name}: {part:P1} of the bitrate, finest quantizer {smallest}");
+            Console.WriteLine($"[report] {name}: {part:P1} of the bitrate, finest quantizer {smallest}{(buffer == null ? "" : $"; a buffer of {buffer} s: at least {lowest / (frameBytes * 30 * buffer.Value):P0} full, {again} of {frames} frames coded again")}");
+            if (buffer != null && lowest < 0) failures.Add($"{name}: a frame was {-lowest:F0} bytes larger than what the player had");
+            if (again > frames / 10) failures.Add($"{name}: {again} of {frames} frames coded again");
             if (part < low || part > high) failures.Add($"{name}: {part:P1} of the bitrate");
             if (smallest < finest) failures.Add($"{name}: quantizer {smallest}, the finest allowed is {finest}");
         }
@@ -57,6 +71,12 @@ public abstract partial class CodecsTestBase
         Clip("key frames only", 4_000_000, 60, 1, 1.2, 6, _ => 0.5);
         Clip("half a second", 400_000, 15, 128, 1.2, 6, _ => 0.5, 0.85, 1.15);
         Clip("still pictures", 1_000_000, 300, 128, 1.2, 6, _ => 0.005, 0, 1);
+        // streaming: the bitrate and what the player holds; a frame larger than that would stop the picture
+        Clip("1 s buffer, steady", 1_000_000, 300, 128, 1.2, 6, _ => 0.5, buffer: 1);
+        Clip("1 s buffer, bytes fall slowly", 1_000_000, 300, 128, 0.8, 6, _ => 0.5, 0.9, buffer: 1);
+        Clip("1 s buffer, still, then busy", 1_000_000, 300, 128, 1.2, 6, f => f < 150 ? 0.005 : 2, 0.4, buffer: 1);
+        Clip("1 s buffer, busy bursts", 1_000_000, 300, 60, 1.2, 6, f => f % 50 < 5 ? 5 : 0.3, 0.7, buffer: 1);
+        Clip("0.25 s buffer, busy bursts", 1_000_000, 300, 60, 1.2, 6, f => f % 50 < 5 ? 5 : 0.3, 0.5, buffer: 0.25);
         Clip("no finer than 60", 4_000_000, 120, 128, 1.2, 6, _ => 0.5, 0, 1, finest: 60);
         True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures));
     }
