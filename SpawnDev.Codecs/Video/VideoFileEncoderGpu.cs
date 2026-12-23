@@ -60,6 +60,11 @@ public sealed record VideoFileEncodeOptions
     public VideoCodec Codec { get; init; } = VideoCodec.Vp9;
     /// <summary>Base quantizer index (VP9 / AV1 1..255, VP8 0..127; lower is better quality, bigger file). Null: 30 for VP8 and VP9, 32 for AV1.</summary>
     public int? QIndex { get; init; }
+    /// <summary>
+    /// The video's bitrate in bits per second, on average over the file: the encoder picks each frame's quantizer (one pass). <see cref="QIndex"/> is then
+    /// the finest one it may use, for pictures that need fewer bits than this; null: no limit. Null: <see cref="QIndex"/> for every frame.
+    /// </summary>
+    public long? VideoBitrate { get; init; }
     /// <summary>Opus bitrate in bits per second. Null: 64000 mono, 96000 stereo.</summary>
     public int? AudioBitrate { get; init; }
     /// <summary>
@@ -110,7 +115,7 @@ public sealed record VideoFileEncodeOptions
     /// <summary>
     /// The base quantizer index for a libvpx / libaom style quantizer (crf / cq-level, 0..63): their quantizer_to_qindex
     /// table (q * 4 for 0..61, 62 -> 249, 63 -> 255), at least 1 (lossless is not implemented). A fixed quantizer for
-    /// every frame (no rate control): the same crf does not give the file size libvpx / libaom give.
+    /// every frame: the same crf does not give the file size libvpx / libaom give (<see cref="VideoBitrate"/> gives a size).
     /// </summary>
     public static int QIndexFromCrf(int crf)
     {
@@ -358,6 +363,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (codec == VideoCodec.Vp8 && (q < 0 || q > 127)) throw new ArgumentOutOfRangeException(nameof(options), "VP8 quantizer indices are 0 .. 127.");
         int keyInterval = options.KeyFrameInterval ?? 128;
         if (keyInterval < 1) throw new ArgumentOutOfRangeException(nameof(options), "KeyFrameInterval must be at least 1.");
+        if (options.VideoBitrate is < 1) throw new ArgumentOutOfRangeException(nameof(options), "VideoBitrate must be positive.");
+        if (options.VideoBitrate != null && options.Vp8Segments is { Absolute: true })
+            throw new NotSupportedException("VideoBitrate changes the frames' quantizer: segments with absolute quantizers (Vp8Segments.Absolute) do not follow it.");
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
 
         // video packets (key frames keyInterval apart, inter frames between)
@@ -458,6 +466,12 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // VP8 with hidden frames: the picture alt-ref holds ahead of time (none: -1), inter frames since golden was refreshed
         int altInterval = vp8 ? vp8Options.Vp8AltRefInterval ?? 0 : 0, altAt = -1, sinceGolden = 0;
         long used = 0;
+        // a bitrate: each frame's quantizer from the frames before it; the last key frame's, to compare sizes at one quantizer
+        var rate = vp8Options.VideoBitrate is { } bitrate
+            ? new VideoRateControl(bitrate, (double)fpsNum / fpsDen, frameCount, keyInterval, pixels,
+                vp8 ? Vp8Quantizer.AcQLookup : (av1 ? Av1DequantTables.AcLookup8 : Vp9Dequantizer.AcQLookup8).Select(s => (int)s), vp8Options.QIndex ?? (vp8 ? 0 : 1))
+            : null;
+        int keyQ = q;
         await EnsurePayloadsAsync(Math.Min((long)frameCount * max / 8, 64L << 20), 0);
 
         // source picture k as Y, U, V
@@ -477,7 +491,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 {
                     Load(ahead);
                     _vp8!.Frame = HiddenAltRef;
-                    int hidden = await _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, Math.Clamp(q + AltRefQuantizerOffset, 0, 127), output.View);
+                    int hiddenQ = Math.Clamp((rate?.Next(key: false) ?? q) + AltRefQuantizerOffset, 0, 127);
+                    int hidden = await _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, hiddenQ, output.View);
+                    rate?.Coded(key: false, hiddenQ, hidden, shown: false);
                     await StoreAsync(hidden, key: false, show: false);
                     altAt = ahead;
                 }
@@ -489,12 +505,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
             {
                 var tiles = av1Tiles;
                 key = k == 0 || sinceKey >= keyInterval;
+                if (!key && rate != null) q = rate.Next(key: false);
                 n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, maxIntraPercent: 50);
-                if (!key && (n == 0 || n > keyBytes)) key = true;   // a scene cut: the prediction is worth nothing
+                if (!key && (n == 0 || n > KeyBytesAt(q))) key = true;   // a scene cut: the prediction is worth nothing
                 if (key)
                 {
                     // its reconstruction becomes the next inter frame's reference
-                    n = keyBytes = await _av1Inter!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, fpsNum, fpsDen);
+                    n = keyBytes = await KeyFrameAsync(() => _av1Inter!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, fpsNum, fpsDen));
                     sinceKey = 0;
                 }
                 else longestInter = Math.Max(longestInter, n);
@@ -511,11 +528,12 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     bool golden = ++sinceGolden >= _vp8!.GoldenInterval;
                     _vp8.Frame = altInterval == 0 ? null : new() { AltRefSignBias = k <= altAt, RefreshGolden = golden };
                     if (golden) sinceGolden = 0;
+                    if (!key && rate != null) q = rate.Next(key: false);
                     n = key ? 0 : await _vp8.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
-                    if (!key && n > keyBytes) key = true;
+                    if (!key && n > KeyBytesAt(q)) key = true;
                     if (key)
                     {
-                        n = keyBytes = await _vp8.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
+                        n = keyBytes = await KeyFrameAsync(() => _vp8.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, output.View));
                         sinceKey = sinceGolden = 0;
                         altAt = -1;   // a key frame is every reference
                     }
@@ -523,12 +541,39 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 }
                 else
                 {
-                    var encoded = await _vp9!.EncodeFrameAsync(y.View, u.View, v.View, width, height, output.View, q);
-                    n = encoded.Length;
-                    key = encoded.IsKeyFrame;
+                    // the encoder counts the frames between key frames itself, as here
+                    key = k % keyInterval == 0;
+                    if (!key && rate != null) q = rate.Next(key: false);
+                    async Task<int> EncodeAsync()
+                    {
+                        var encoded = await _vp9!.EncodeFrameAsync(y.View, u.View, v.View, width, height, output.View, q, forceKeyFrame: key);
+                        key = encoded.IsKeyFrame;
+                        return encoded.Length;
+                    }
+                    n = key ? await KeyFrameAsync(EncodeAsync) : await EncodeAsync();
                 }
             }
+            rate?.Coded(key, q, n);
             await StoreAsync(n, key, show: true);
+        }
+
+        // the last key frame's bytes, at the quantizer of the frame it is compared with
+        double KeyBytesAt(int at) => rate == null || at == keyQ ? keyBytes : rate.BytesAt(keyBytes, keyQ, at);
+
+        // a key frame at a quantizer for the bitrate; the first one, whose quantizer is a guess, again when it misses by far
+        async Task<int> KeyFrameAsync(Func<Task<int>> encode)
+        {
+            if (rate == null) return await encode();
+            for (int tries = 0; ; tries++)
+            {
+                bool guess = tries == 0 ? rate.Guessing : tries < 2;   // at most three times
+                int before = q;
+                keyQ = q = rate.Next(key: true);
+                if (tries > 0 && q == before) return keyBytes;
+                int bytes = keyBytes = await encode();
+                if (!guess || !rate.Missed(bytes)) return bytes;
+                rate.Retry(q, bytes);
+            }
         }
 
         // the frame in output to the packets
