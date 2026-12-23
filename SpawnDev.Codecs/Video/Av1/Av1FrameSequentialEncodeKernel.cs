@@ -1565,7 +1565,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>The txb_skip CDF context of a block.</summary>
-    private static int GetTxbSkipContext(
+    internal static int GetTxbSkipContext(
         ArrayView<int> coefs, Av1FrameSeqEncodeParams p, int sbCols,
         int plane, int miRow, int miCol, int txWMi, int txHMi)
     {
@@ -1587,7 +1587,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>The dc_sign CDF context of a block: the DC signs of the mi units above and to the left.</summary>
-    private static int GetDcSignContext(
+    internal static int GetDcSignContext(
         ArrayView<int> coefs, Av1FrameSeqEncodeParams p, int sbCols,
         int plane, int miRow, int miCol, int txWMi, int txHMi)
     {

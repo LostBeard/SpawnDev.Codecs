@@ -46,6 +46,7 @@ public abstract partial class CodecsTestBase
                 ("with 8x8 blocks", () => Blocks(true, false)),
                 ("with large blocks", () => Blocks(false, true)),
                 ("with 8x8 and large blocks", () => Blocks(true, true)),
+                ("with 8x8 and large blocks and transforms", () => { var e = Blocks(true, true); e.LargeTransforms = true; return e; }),
             };
             // block sizes: off in "everything" until this bench says what they are worth
             Av1InterFrameEncoderGpu Blocks(bool small, bool large) { var e = Make(); e.SmallBlocks = small; e.LargeBlocks = large; return e; }

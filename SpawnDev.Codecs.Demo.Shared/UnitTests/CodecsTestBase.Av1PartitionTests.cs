@@ -1,7 +1,8 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
 // Block sizes in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md, M7e-3), each option off and on: 16x16 positions as four 8x8 blocks, with motion
-// vectors or intra modes of their own; blocks of one vector without coefficients as one block of up to 64x64. Every decoder must get the encoder's
+// vectors or intra modes of their own; blocks of one vector without coefficients as one block of up to 64x64, and with coefficients, of transforms as
+// large. Every decoder must get the encoder's
 // reconstruction, every size must occur, and at the same quantizer the frames must take fewer bytes at no more error.
 
 using ILGPU.Runtime;
@@ -42,6 +43,12 @@ public abstract partial class CodecsTestBase
         => Av1BlockSizesAsync("32x32 and 64x64 blocks", every: 200, still: true,
             (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, LargeBlocks = on },
             enc => enc.CountBlocksAsync(), new[] { "8x8", "16x16", "32x32", "64x64" }, new[] { 2, 3 }, keyBytes: 1, interBytes: 0.99);   // the squares take most of the bytes: 2 to 3 % fewer in all
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_LargeTransforms_CodeLess()
+        => Av1BlockSizesAsync("32x32 and 64x64 transforms", every: 200, still: false,
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, LargeBlocks = true, LargeTransforms = on },
+            enc => enc.CountCodedBlocksAsync(), new[] { "coded 8x8", "16x16", "32x32", "64x64" }, new[] { 2, 3 }, keyBytes: 1, interBytes: 1);
 
     /// <summary>
     /// Encodes a key frame, three inter frames and a repeated one with an option off and on. <paramref name="count"/>: the last frame's blocks by

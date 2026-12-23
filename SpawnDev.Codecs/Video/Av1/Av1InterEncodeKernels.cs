@@ -146,10 +146,10 @@ internal static class Av1InterEncodeKernels
         => mi[(miRow16 * p.FrameMiCols + miCol16) * Av1Mi.Stride + Av1Mi.BSize] - 1 == Block16x16;
 
     /// <summary>The size of the block at a mode info cell (<paramref name="cell"/>: its index times the stride), a square one of 8 &lt;&lt; this pixels.</summary>
-    private static int BlockLog2(ArrayView<int> mi, int cell) => (mi[cell + Av1Mi.BSize] - 1) / 3 - 1;
+    internal static int BlockLog2(ArrayView<int> mi, int cell) => (mi[cell + Av1Mi.BSize] - 1) / 3 - 1;
 
     /// <summary>BLOCK_8X8, 16X16, 32X32, 64X64 for <paramref name="log2"/> 0 to 3; the transform as large as the block is <paramref name="log2"/> + 1.</summary>
-    private static int SquareBlock(int log2) => 3 * (log2 + 1);
+    internal static int SquareBlock(int log2) => 3 * (log2 + 1);
 
     /// <summary>
     /// The partition context of a block of 8 &lt;&lt; <paramref name="log2"/> pixels (partition_plane_context): whether the blocks above and to the left, in
@@ -483,7 +483,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>The tile a 16x16 position is in, its parameters, and the position's slot in the tile's coefficient buffer.</summary>
-    private static int SlotOf(Av1FrameSeqEncodeParams p, int miRow, int miCol, int coefStride, out Av1FrameSeqEncodeParams tile, out int slotBase)
+    internal static int SlotOf(Av1FrameSeqEncodeParams p, int miRow, int miCol, int coefStride, out Av1FrameSeqEncodeParams tile, out int slotBase)
     {
         int g = miRow / (p.TileHeightSb * 16) * p.TileCols + miCol / (p.TileWidthSb * 16);
         tile = Av1FrameSequentialEncodeKernel.TileParams(p, g);
@@ -494,7 +494,7 @@ internal static class Av1InterEncodeKernels
         return g;
     }
 
-    private static int SbCols(Av1FrameSeqEncodeParams tile) => (tile.TileMiColEnd - tile.TileMiColStart + 15) >> 4;
+    internal static int SbCols(Av1FrameSeqEncodeParams tile) => (tile.TileMiColEnd - tile.TileMiColStart + 15) >> 4;
 
     /// <summary>Bytes of scratch per residual thread: the prediction of a transform block, which its coding overwrites, and a copy of it.</summary>
     public const int PredictBytes = 2 * LargestTransform;
@@ -998,7 +998,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>Where a block's plane starts in the frame, and the plane's stride.</summary>
-    private static int PlaneAt(Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, out int stride)
+    internal static int PlaneAt(Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, out int stride)
     {
         stride = plane == 0 ? p.ReconWidth : p.ReconWidth >> 1;
         return plane == 0 ? miRow * 4 * stride + miCol * 4 : (plane == 1 ? p.ReconUOff : p.ReconVOff) + miRow * 2 * stride + miCol * 2;
@@ -1211,7 +1211,7 @@ internal static class Av1InterEncodeKernels
                 int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
                 if (!whole) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow, miCol, 0, 0);
                 SymbolizeInterBlock(sym, slotBase, ref n, constants, mi, loc, miRow, miCol, SquareBlock(log2), 2 << log2, p, keyFrame);
-                if (mi[own + Av1Mi.Skip] == 0)   // never a block larger than 16x16
+                if (mi[own + Av1Mi.Skip] == 0 & log2 < 2)   // a larger block's: Av1LargeTransformKernels.CoefficientsKernel
                     SymbolizeCoefficients(sym, slotBase, ref n, constsByte, constsUshort, coefs,
                         slot * Av1FrameSequentialEncodeKernel.SlotInts + (whole ? 0 : k * Av1FrameSequentialEncodeKernel.CoefsPerLeaf8),
                         levels, sbCols, miRow, miCol, whole, mi[own + Av1Mi.RefFrame] > 0, p, mi[own + Av1Mi.YMode], mi[own + Av1Mi.FilterIntra], mi[own + Av1Mi.TxType], constants);

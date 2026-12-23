@@ -97,8 +97,14 @@ public static class Av1SymbolStreamGpu
     public static void Named(ArrayView<int> sym, long slotBase, ref int n, int s, int cdf, int nsyms, Edge edge = Edge.None)
     {
         n++;
-        sym[slotBase + n] = NamedFlag | cdf | (s << 14) | (nsyms << 18) | ((int)edge << 23);
+        sym[slotBase + n] = NamedEntry(s, cdf, nsyms) | ((int)edge << 23);
     }
+
+    /// <summary>The entry <see cref="Named"/> appends.</summary>
+    public static int NamedEntry(int s, int cdf, int nsyms) => NamedFlag | cdf | (s << 14) | (nsyms << 18);
+
+    /// <summary>The entry of one run of 1 to <see cref="MaxRunBits"/> raw bits.</summary>
+    public static int BitsEntry(int bits, int count) => unchecked((int)0x80000000) | (count << 24) | bits;
 
     /// <summary>
     /// Append <paramref name="count"/> raw bits of <paramref name="value"/> (most significant first, what
@@ -112,7 +118,7 @@ public static class Av1SymbolStreamGpu
             int shift = count - take;
             int bits = (int)((value >> shift) & ((1u << take) - 1u));
             n++;
-            sym[slotBase + n] = unchecked((int)0x80000000) | (take << 24) | bits;
+            sym[slotBase + n] = BitsEntry(bits, take);
             count = shift;
         }
     }
