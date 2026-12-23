@@ -26,6 +26,10 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
 3. **VP8 inter frames + the missing intra modes + loop filter**: the VP8 decoder (1.1.16) has every tool; the encoder
    reuses its prediction / filter kernels.
 4. **Rate control** (all three): a target bitrate / crf that matches what libvpx / libaom give for the same crf.
+   - [ ] R1 `VideoFileEncodeOptions.VideoBitrate`: one pass, an average over the file, `QIndex` the finest quantizer allowed (`VideoRateControl`: complexity of key
+     and inter frames from the frames coded, what the file is ahead or behind paid back over two seconds). Written 2026-12-23, tests not run yet.
+   - [ ] R2 the AV1 encoder takes a quantizer for each frame and keeps its reference (`Av1InterFrameEncoder_QuantizerOfEachFrame`). Written, not run yet.
+   - [ ] R3 a largest size for a frame / a buffer model (constant bitrate, for streaming). R4 two passes. R5 crf that gives libvpx's / libaom's quality.
 5. **VP9 profiles 1..3 encoding** (4:4:4, 10 / 12-bit: the decoder's IVp9Bits split shows the way).
 
 Each step gets its own section with checkboxes when it starts.
