@@ -34,6 +34,8 @@ public sealed record FlacDecodeResult
     public int[] InterleavedSamples { get; init; } = Array.Empty<int>();
     /// <summary>Float32 samples, planar [channel][sample] (<see cref="FlacDecoderGpu.DecodeFloatAsync"/>; else null).</summary>
     public float[]? PlanarFloat { get; init; }
+    /// <summary>The same floats interleaved (<see cref="FlacDecoderGpu.DecodeTrackAsync"/>; else null).</summary>
+    internal float[]? InterleavedFloat { get; init; }
     /// <summary>True when STREAMINFO holds an MD5 of the samples (not all zero) and it was checked.</summary>
     public required bool Md5Checked { get; init; }
     /// <summary>True when the decoded samples' MD5 equals STREAMINFO's (false when not checked).</summary>
@@ -214,7 +216,26 @@ public sealed class FlacDecoderGpu : IDisposable
     /// </summary>
     public Task<FlacDecodeResult> DecodeFloatAsync(ReadOnlyMemory<byte> file) => DecodeCoreAsync(file, toFloat: true);
 
-    /// <summary>One thread per sample: interleaved int -> planar float32 (see <see cref="DecodeFloatAsync"/>).</summary>
+    /// <summary>
+    /// Decode the frames of a container's track (Matroska, MP4) to the floats of <see cref="DecodeFloatAsync"/>, interleaved. <paramref name="streamInfo"/> is STREAMINFO's 34 bytes.
+    /// A track may be a part of the stream STREAMINFO describes: its length and MD5 do not count, and the first frame is the start whatever its number.
+    /// </summary>
+    internal Task<FlacDecodeResult> DecodeTrackAsync(byte[] streamInfo, IReadOnlyList<byte[]> frames)
+    {
+        const int head = 4 + 4 + 34;
+        var file = new byte[checked((int)(head + frames.Sum(f => (long)f.Length)))];
+        "fLaC"u8.CopyTo(file);
+        file[4] = 0x80;                                  // the only metadata block
+        file[7] = 34;
+        streamInfo.AsSpan(0, 34).CopyTo(file.AsSpan(8));
+        file[8 + 13] &= 0xF0;                            // the length: 36 bits, 0 = unknown
+        file.AsSpan(8 + 14, 4 + 16).Clear();             // and the MD5: none
+        int at = head;
+        foreach (var f in frames) { f.CopyTo(file, at); at += f.Length; }
+        return DecodeCoreAsync(file, toFloat: true, track: true);
+    }
+
+    /// <summary>One thread per sample: interleaved int -> planar float32 (see <see cref="DecodeFloatAsync"/>). As one channel: in the order they are in.</summary>
     private static void ToFloatKernel(Index1D index, ArrayView<int> interleaved, ArrayView<float> planar, int channels, long n, int bps, long first)
     {
         long i = first + index;
@@ -226,7 +247,7 @@ public sealed class FlacDecoderGpu : IDisposable
         planar[(long)c * n + s] = v;
     }
 
-    private async Task<FlacDecodeResult> DecodeCoreAsync(ReadOnlyMemory<byte> file, bool toFloat)
+    private async Task<FlacDecodeResult> DecodeCoreAsync(ReadOnlyMemory<byte> file, bool toFloat, bool track = false)
     {
         var si = ParseMetadata(file.Span);
         await EnsureKernelsAsync();
@@ -244,6 +265,7 @@ public sealed class FlacDecoderGpu : IDisposable
         m0[K.MChannels] = channels; m0[K.MBps] = bps; m0[K.MRate] = si.Rate; m0[K.MMaxFrame] = si.MaxFrame;
         m0[K.MSyncBlocks] = syncBlocks;
         m0[K.MBlockSize] = si.MinBlock == si.MaxBlock ? si.MinBlock : 0;
+        m0[K.MFromFirst] = track ? 1 : 0;
         meta.View.CopyFromCPU(m0);
 
         // 1-2. frame header candidates, in file order
@@ -333,17 +355,17 @@ public sealed class FlacDecoderGpu : IDisposable
         await a.SynchronizeAsync();
         mHost = await meta.CopyToHostAsync();
         int[] samples = Array.Empty<int>();
-        float[]? planar = null;
+        float[]? floated = null;
         if (toFloat)
         {
             using var floats = a.Allocate1D<float>(Math.Max(1, total * channels));
             for (long first = 0; first < total * channels; first += SampleChunk)
             {
-                _toFloat((int)Math.Min(SampleChunk, total * channels - first), output.View, floats.View, channels, total, bps, first);
+                _toFloat((int)Math.Min(SampleChunk, total * channels - first), output.View, floats.View, track ? 1 : channels, total, bps, first);
                 await pacer.LaunchedAsync();
             }
             await a.SynchronizeAsync();
-            planar = total > 0 ? await floats.View.SubView(0, total * channels).CopyToHostAsync() : Array.Empty<float>();
+            floated = total > 0 ? await floats.View.SubView(0, total * channels).CopyToHostAsync() : Array.Empty<float>();
         }
         else if (total > 0) samples = await output.View.SubView(0, total * channels).CopyToHostAsync();
         return new FlacDecodeResult
@@ -353,7 +375,8 @@ public sealed class FlacDecoderGpu : IDisposable
             BitsPerSample = bps,
             TotalSamplesPerChannel = total,
             InterleavedSamples = samples,
-            PlanarFloat = planar,
+            PlanarFloat = track ? null : floated,
+            InterleavedFloat = track ? floated : null,
             Md5Checked = md5Checked,
             Md5Matches = md5Matches,
             Frames = frames,

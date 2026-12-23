@@ -34,6 +34,11 @@ public readonly record struct Vp8PictureFormat(int Width, int Height)
     public int ChromaHeight => (Height + 1) >> 1;
     /// <summary>Bytes of the tight planar picture: Y (Width x Height), then U, then V (ChromaWidth x ChromaHeight each).</summary>
     public long PlanarBytes => (long)Width * Height + 2L * ChromaWidth * ChromaHeight;
+    /// <summary>
+    /// The key frame's clamping type: set, no value of the pictures needs clamping to 0 .. 255. ffmpeg shows such pictures as full range, all others as studio range (RFC 6386
+    /// itself gives VP8 no range); the colours are BT.601 in both.
+    /// </summary>
+    public bool FullRange { get; init; }
 }
 
 /// <summary>
@@ -98,7 +103,7 @@ public sealed class Vp8DecoderGpu : IDisposable
         public MemoryBuffer1D<byte, Stride1D.Dense>? Pool;
         public int Width, Height, MbCols, MbRows;
         public int Last = -1, Golden = -1, Alt = -1;
-        public bool HaveKeyFrame;
+        public bool HaveKeyFrame, FullRange;
 
         public Stream(Accelerator a) { State = new Vp8FullStreamState(a); }
 
@@ -108,6 +113,7 @@ public sealed class Vp8DecoderGpu : IDisposable
         public long VOffset => Vp8FrameLayout.VOffset(MbCols, MbRows);
         public long FrameBytes => Vp8FrameLayout.FrameBytes(MbCols, MbRows);
         public long Base(int slot) => slot * FrameBytes;
+        public Vp8PictureFormat Format => new(Width, Height) { FullRange = FullRange };
 
         public void Dispose() { State.Dispose(); Pool?.Dispose(); }
     }
@@ -117,6 +123,7 @@ public sealed class Vp8DecoderGpu : IDisposable
     private readonly Stream _main;
     private Stream? _alpha;
     private readonly StageBuffer<byte> _stageIn;
+    private readonly StageBuffer<byte> _out;   // DecodePacketOnDeviceAsync's picture
 
     /// <summary>A decoder on <paramref name="accelerator"/>. Compiles no kernels: they load (awaited) with the first packet.</summary>
     public Vp8DecoderGpu(Accelerator accelerator)
@@ -125,6 +132,7 @@ public sealed class Vp8DecoderGpu : IDisposable
         _kernels = new Vp8FullKernels(_acc);
         _main = new Stream(_acc);
         _stageIn = new StageBuffer<byte>(_acc);
+        _out = new StageBuffer<byte>(_acc);
     }
 
     /// <summary>
@@ -138,7 +146,7 @@ public sealed class Vp8DecoderGpu : IDisposable
     }
 
     /// <summary>The size of the current stream (zero before the first key frame).</summary>
-    public Vp8PictureFormat Format => new(_main.Width, _main.Height);
+    public Vp8PictureFormat Format => _main.Format;
 
     // ------------------------------------------------------------------
     // Core: one packet that is on the accelerator
@@ -186,7 +194,11 @@ public sealed class Vp8DecoderGpu : IDisposable
             pool.SubView(b, s.YSize), pool.SubView(b + s.UOffset, s.CSize), pool.SubView(b + s.VOffset, s.CSize),
             pool, checked((int)b), Base(s, s.Last), Base(s, s.Golden), Base(s, s.Alt));
         if (meta[Vp8FullMeta.Error] != 0) throw Vp8DecodeException.From((Vp8DecodeError)meta[Vp8FullMeta.Error]);
-        if (key) s.HaveKeyFrame = true;
+        if (key)
+        {
+            s.HaveKeyFrame = true;
+            s.FullRange = meta[Vp8FullMeta.ClampingType] != 0;
+        }
 
         // libvpx swap_frame_buffers: alt-ref copy, then golden copy (a copy from "alt" sees the updated alt), then refreshes.
         int copyAlt = meta[Vp8FullMeta.CopyToAlt];
@@ -206,7 +218,7 @@ public sealed class Vp8DecoderGpu : IDisposable
     /// <summary>Write slot <paramref name="slot"/> cropped as tight planar I420 into <paramref name="dst"/>.</summary>
     private void Pack(Stream s, int slot, ArrayView<byte> dst)
     {
-        var f = new Vp8PictureFormat(s.Width, s.Height);
+        var f = s.Format;
         long b = s.Base(slot);
         int yStride = s.MbCols * 16, cStride = s.MbCols * 8;
         var pool = s.Pool!.View;
@@ -248,10 +260,23 @@ public sealed class Vp8DecoderGpu : IDisposable
         var head = Head(await DeviceTransfer.DownloadAsync(packet, Math.Min(10, length)));
         int slot = await DecodeCoreAsync(_main, packet, length, head);
         if (slot < 0) return null;
-        var f = new Vp8PictureFormat(_main.Width, _main.Height);
+        var f = _main.Format;
         if (dst.Length < f.PlanarBytes) throw new ArgumentException($"dst holds {dst.Length} bytes, the picture needs {f.PlanarBytes}.", nameof(dst));
         Pack(_main, slot, dst);
         return f;
+    }
+
+    /// <summary>
+    /// Decode one packet; its picture (tight planar I420) stays on the accelerator in a buffer of the decoder's, which the next packet overwrites. Null for a hidden frame.
+    /// </summary>
+    internal async Task<(Vp8PictureFormat Format, ArrayView1D<byte, Stride1D.Dense> Planes)?> DecodePacketOnDeviceAsync(ReadOnlyMemory<byte> packet)
+    {
+        int length = StageManaged(packet);
+        int slot = await DecodeCoreAsync(_main, _stageIn.View, length, Head(packet.Span));
+        if (slot < 0) return null;
+        var planes = _out.Ensure(_main.Format.PlanarBytes);
+        Pack(_main, slot, planes);
+        return (_main.Format, planes);
     }
 
     // ------------------------------------------------------------------
@@ -266,12 +291,12 @@ public sealed class Vp8DecoderGpu : IDisposable
         int length = StageManaged(packet);
         int slot = await DecodeCoreAsync(_main, _stageIn.View, length, Head(packet.Span));
         if (slot < 0) return null;
-        return new Vp8VideoFrame(new Vp8PictureFormat(_main.Width, _main.Height), await DownloadAsync(_main, slot));
+        return new Vp8VideoFrame(_main.Format, await DownloadAsync(_main, slot));
     }
 
     private async Task<byte[]> DownloadAsync(Stream s, int slot)
     {
-        var f = new Vp8PictureFormat(s.Width, s.Height);
+        var f = s.Format;
         using var dst = _acc.Allocate1D<byte>(f.PlanarBytes);
         Pack(s, slot, dst.View);
         return await DeviceTransfer.DownloadAsync(dst.View, f.PlanarBytes);
@@ -325,7 +350,7 @@ public sealed class Vp8DecoderGpu : IDisposable
         var head = Head(await DeviceTransfer.DownloadAsync(_stageIn.View, Math.Min(10, length)));
         int slot = await DecodeCoreAsync(_main, _stageIn.View, checked((int)length), head);
         if (slot < 0) return null;
-        var f = new Vp8PictureFormat(_main.Width, _main.Height);
+        var f = _main.Format;
         using var dst = _acc.Allocate1D<byte>(f.PlanarBytes);
         Pack(_main, slot, dst.View);
         return new Vp8VideoFrameJS(f, await DeviceTransfer.DownloadUint8ArrayAsync(dst.View, f.PlanarBytes));
@@ -338,5 +363,6 @@ public sealed class Vp8DecoderGpu : IDisposable
         _alpha?.Dispose();
         _kernels.Dispose();
         _stageIn.Dispose();
+        _out.Dispose();
     }
 }

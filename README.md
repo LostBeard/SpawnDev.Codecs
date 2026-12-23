@@ -45,8 +45,8 @@ and reads back the finished file or picture. The same library and the same kerne
   matches libvpx bit for bit on its 303 profile-0 and 11 profile 1..3 conformance vectors; the VP8 decoder (`Vp8DecoderGpu`, key and inter frames) matches libvpx bit for bit on its 62 VP8 conformance
   vectors; the AV1 decoder (`Av1DecoderGpu`, every AV1 tool, 8 / 10-bit, IVF / WebM / MP4) matches libaom bit for bit on
   its 242 conformance vectors; the AV1 and VP8 encoders write inter frames in files. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
-  `WebMVideoLoaderGpu` loads a VP9 WebM back as RGB frames; `VideoLoaderGpu` loads VP9 and AV1 from WebM, MP4 and IVF,
-  bit-exact with ComfyUI's LoadVideo, in every chroma format, bit depth and colour matrix.
+  `VideoLoaderGpu` loads VP8, VP9 and AV1 from WebM, Matroska, MP4 and IVF back as RGB frames, bit-exact with ComfyUI's
+  LoadVideo, in every chroma format, bit depth and colour matrix, with Opus, Vorbis, MP3, FLAC or PCM sound.
 - **Audio:** an Opus decoder (SILK, CELT, hybrid, loss concealment) and a CELT-only Opus encoder that are byte-identical
   with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
   and an MP3 encoder and decoder.
@@ -192,7 +192,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **Opus** | `OpusEncoderGpu` (CELT-only: 2.5 .. 120 ms, CBR / VBR / constrained VBR, complexity 0..9, 8 .. 48 kHz; byte-identical with libopus 1.5.2); `OggOpusEncoder` (a whole `.opus` file) | `OpusDecoderGpu` (SILK, CELT, hybrid, mode switches, redundancy, loss concealment, DTX; equal to libopus 1.5.2) |
 | **Textures** | `BcnEncoderGpu` (BC1, BC3, BC4, BC5), `Bc7EncoderGpu` | `BcnDecoderGpu` (BC1, BC3, BC4, BC5, BC7) |
 | **Compression** | `ZlibCompressorGpu`, `DeflateGpu`, `Lz4FrameCompressorGpu`, `SnappyCompressorGpu`, `GDeflateCompressorGpu`; `ShuffleFilterGpu` and `WeightPackGpu` (lossless tensor packing) | `InflateGpu`, `Lz4FrameDecompressorGpu`, `SnappyDecompressorGpu`, `GDeflateDecompressorGpu` |
-| **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP9 or AV1 video and Opus audio) | `VideoLoaderGpu` (VP9 / AV1 in WebM, MP4 or IVF to RGB frames, frame rate and Opus audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (VP9 WebM) |
+| **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP9 or AV1 video and Opus audio) | `VideoLoaderGpu` (VP8 / VP9 / AV1 in WebM, Matroska, MP4 or IVF to RGB frames, frame rate and Opus, Vorbis, MP3, FLAC or PCM audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (one WebM or Matroska file) |
 | **Containers** | Ogg (`OggOpusWriter`), IVF, `WebMWriter` (WebM and MKV), `Mp4Writer` (AV1 or VP9 video, Opus audio) | Ogg, IVF, Matroska / WebM, an MP4 box reader |
 
 RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 encoder is

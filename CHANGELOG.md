@@ -21,6 +21,11 @@
   FCC in either range, and lossless RGB, which loads as the very frames it was made from. Before, everything but 4:2:0 was refused, and VP9 above 8 bits. Pictures larger than
   4096x2304 load too. New: `YuvToRgbGpu`, the conversion behind it; every float is that of ffmpeg's bilinear swscale, which ComfyUI's LoadVideo uses.
   10-bit pictures with an odd width or height were off by 1 or 2 of 65535 in a fifth of their values.
+- **NEW: the loaders take VP8 and more sound.** `VideoLoaderGpu` and `WebMVideoLoaderGpu` load VP8 (WebM, Matroska, MP4, IVF), and Vorbis (up to 8 channels), MP3, FLAC and
+  PCM sound besides Opus, as many samples as ffmpeg plays. A Matroska file whose sound does not decode here (AAC) was refused; its packets now come back in
+  `LoadedVideo.UndecodedAudio`, as from MP4, and so does Opus with more than two channels. `WebMVideoLoaderGpu` also takes AV1. `Vp8PictureFormat` has `FullRange`.
+- **FIXED: an IVF file that ffmpeg copied out of a WebM loaded with 1000 frames a second** (`VideoLoaderGpu`): the header of such a file has the clock of the frames' times,
+  not their rate. The rate now comes from the times.
 - **NEW: VP8 files with inter frames: `VideoFileEncoderGpu` with `VideoCodec.Vp8`** (WebM, Matroska, MP4), key frames every
   `KeyFrameInterval` frames and at scene cuts. The encoder uses quarter-pixel motion, one vector for a macroblock or its own for each
   half, quarter or sixteenth, the last, golden and alt-ref references, every intra mode including the ten 4x4 ones, probabilities

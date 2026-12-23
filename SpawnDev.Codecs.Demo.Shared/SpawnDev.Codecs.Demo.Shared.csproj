@@ -63,6 +63,7 @@
 		<EmbeddedResource Include="TestData\Yuv420Rgb16\*" />
 		<!-- YuvToRgbGpu and the loaders in every format, against ffmpeg: scripts/video/make_yuv_rgb_fixtures.py -->
 		<EmbeddedResource Include="TestData\YuvRgb\*" />
+		<EmbeddedResource Include="TestData\VideoSound\*" />
 		<EmbeddedResource Include="TestData\LoadVideo\*" />
 		<EmbeddedResource Include="TestData\Mp4Mux\*" />
 		<EmbeddedResource Include="TestData\WebPLossy\*" />

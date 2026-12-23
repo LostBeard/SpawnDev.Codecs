@@ -1,0 +1,441 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// The sound of a video file: a track's packets, as WebM / Matroska or MP4 holds them, to interleaved float samples, cut where the file says the sound begins and ends. Opus,
+// Vorbis, MP3, FLAC and PCM decode here; any other codec (AAC, for example) is handed over undecoded, with what a decoder needs.
+//
+// The rules are ffmpeg's, which ComfyUI's LoadVideo uses, measured as a black box (scripts/video/make_video_sound_fixtures.py):
+//   Matroska  CodecDelay is cut from the start (Opus: the pre-skip of its header, the same time) and DiscardPadding from the end. ffmpeg's Vorbis decoder also plays the half
+//             block of the first packet, which CodecDelay then cuts; ours gives nothing for that packet, so only what goes past it is cut.
+//   MP4       the first edit's media time is cut from the start; the sound ends with the last sample's duration.
+//   Samples   integers over 2^(bits - 1); Vorbis channels in the order of a WAVE file (Vorbis has the centre second), as ffmpeg gives them.
+
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.Codecs.Audio.Flac;
+using SpawnDev.Codecs.Audio.Mp3;
+using SpawnDev.Codecs.Audio.Opus;
+using SpawnDev.Codecs.Audio.Vorbis;
+using SpawnDev.Codecs.Container.Matroska;
+using SpawnDev.Codecs.Container.Mp4;
+using SpawnDev.ILGPU;
+
+namespace SpawnDev.Codecs.Video;
+
+/// <summary>How a PCM track stores a sample.</summary>
+public struct PcmSampleFormat
+{
+    /// <summary>Bytes a sample: 1 (unsigned), 2, 3 or 4 (signed), or 4 or 8 of floating point.</summary>
+    public int Bytes;
+    /// <summary>1: floating point.</summary>
+    public int IsFloat;
+    /// <summary>1: the most significant byte comes first.</summary>
+    public int BigEndian;
+}
+
+/// <summary>The codecs of a sound that decode here.</summary>
+internal enum SoundCodec { Opus, Vorbis, Mp3, Flac, Pcm }
+
+/// <summary>A sound track that decodes here. Start, End and Length count samples of a channel.</summary>
+/// <param name="Codec">The codec.</param>
+/// <param name="Config">Its headers: the OpusHead, the three Vorbis headers (Xiph lacing), FLAC's STREAMINFO.</param>
+/// <param name="Packets">The packets in order.</param>
+/// <param name="SampleRate">What the container says, samples a second (48000 for Opus).</param>
+/// <param name="Channels">What the container says.</param>
+internal sealed record SoundTrack(SoundCodec Codec, byte[]? Config, IReadOnlyList<byte[]> Packets, int SampleRate, int Channels)
+{
+    /// <summary>What the container cuts from the start and from the end.</summary>
+    public long Start { get; init; }
+    public long End { get; init; }
+    /// <summary>The most that plays; -1: everything.</summary>
+    public long Length { get; init; } = -1;
+    public PcmSampleFormat Pcm { get; init; }
+
+    private static long Samples(long ns, int rate) => (long)(((Int128)ns * rate + 500_000_000) / 1_000_000_000);
+
+    /// <summary>A Matroska track with its blocks: one of the two is null.</summary>
+    public static (SoundTrack? Sound, UndecodedAudio? Undecoded) FromMatroska(MatroskaTrack track, IReadOnlyList<MatroskaFrame> blocks, ulong scaleNs)
+    {
+        int channels = (int)(track.Channels ?? 1), bits = (int)(track.BitDepth ?? 0);
+        SoundCodec? codec = track.CodecId switch
+        {
+            "A_OPUS" when OpusDecodes(track.CodecPrivate) => SoundCodec.Opus,
+            "A_VORBIS" => SoundCodec.Vorbis,
+            "A_MPEG/L3" => SoundCodec.Mp3,
+            "A_FLAC" => SoundCodec.Flac,
+            "A_PCM/INT/LIT" or "A_PCM/INT/BIG" when bits is 8 or 16 or 24 or 32 => SoundCodec.Pcm,
+            "A_PCM/FLOAT/IEEE" when bits is 32 or 64 => SoundCodec.Pcm,
+            _ => null,
+        };
+        int rate = codec == SoundCodec.Opus ? 48000 : (int)Math.Round(track.SamplingFrequency ?? 8000);   // 8000: Matroska's default
+        long delay = Samples((long)(track.CodecDelayNs ?? 0), rate);
+        if (codec is { } known)
+        {
+            long end = 0;
+            foreach (var b in blocks)
+                if (b.DiscardPaddingNs is > 0 and var ns) end = Samples(ns, rate);
+            return (new SoundTrack(known, known == SoundCodec.Flac ? FlacStreamInfo(track.CodecPrivate, 4) : track.CodecPrivate, blocks.Select(b => b.Data).ToList(), rate, channels)
+            {
+                Start = delay,
+                End = end,
+                Pcm = new PcmSampleFormat { Bytes = bits / 8, IsFloat = track.CodecId == "A_PCM/FLOAT/IEEE" ? 1 : 0, BigEndian = track.CodecId == "A_PCM/INT/BIG" ? 1 : 0 },
+            }, null);
+        }
+        // the times are those of the blocks; the packets laced into one block follow each other by the track's duration of one
+        long each = Samples((long)(track.DefaultDurationNs ?? 0), rate);
+        var pts = blocks.Select(b => (long)((Int128)b.Timestamp * scaleNs * rate / 1_000_000_000) + b.LaceIndex * each - delay).ToList();
+        var packets = new List<UndecodedAudioPacket>();
+        for (int i = 0; i < blocks.Count; i++)
+            packets.Add(new UndecodedAudioPacket(blocks[i].Data, pts[i], each > 0 ? each : i + 1 < pts.Count ? pts[i + 1] - pts[i] : i > 0 ? pts[i] - pts[i - 1] : 0));
+        return (null, new UndecodedAudio(track.CodecId, track.CodecPrivate, rate, channels, rate, delay, packets));
+    }
+
+    /// <summary>An MP4 track: one of the two is null.</summary>
+    public static (SoundTrack? Sound, UndecodedAudio? Undecoded) FromMp4(Mp4Track track)
+    {
+        long priming = track.Edits.FirstOrDefault(e => e.MediaTime >= 0).MediaTime;
+        var boxes = track.SampleEntryBoxes;
+        var packets = track.Samples.Select(s => s.Data).ToList();
+        if (track.SampleEntry == "Opus" && boxes.TryGetValue("dOps", out var dOps) && OpusDecodes(VideoLoaderGpu.OpusHeadFromDOps(dOps)))
+            return (new SoundTrack(SoundCodec.Opus, VideoLoaderGpu.OpusHeadFromDOps(dOps), packets, 48000, track.Channels) { Length = VideoLoaderGpu.Mp4OpusLength(track, dOps) }, null);
+
+        int type = 0;
+        byte[]? config = null;
+        if (boxes.TryGetValue("esds", out var esds)) (type, config) = VideoLoaderGpu.DecoderConfig(esds);
+        SoundCodec? codec = track.SampleEntry switch
+        {
+            "mp4a" when type is 0x6B or 0x69 => SoundCodec.Mp3,   // ISO/IEC 11172-3 and 13818-3 audio
+            ".mp3" => SoundCodec.Mp3,
+            "fLaC" when boxes.ContainsKey("dfLa") => SoundCodec.Flac,
+            "ipcm" or "fpcm" when boxes.TryGetValue("pcmC", out var c) && c.Length >= 6 && (track.SampleEntry == "ipcm" ? c[5] is 16 or 24 or 32 : c[5] is 32 or 64) => SoundCodec.Pcm,
+            _ => null,
+        };
+        if (codec is { } known)
+        {
+            int rate = track.SampleRate;
+            long unit = Math.Max(1, track.Timescale), start = priming * rate / unit, end = track.Samples.Sum(s => s.Duration) * rate / unit;
+            var pcm = known == SoundCodec.Pcm
+                ? new PcmSampleFormat { Bytes = boxes["pcmC"][5] / 8, IsFloat = track.SampleEntry == "fpcm" ? 1 : 0, BigEndian = 1 - (boxes["pcmC"][4] & 1) } : default;
+            return (new SoundTrack(known, known == SoundCodec.Flac ? FlacStreamInfo(boxes["dfLa"], 4) : null, packets, rate, track.Channels)
+            {
+                Start = start,
+                Length = end > start ? end - start : -1,
+                Pcm = pcm,
+            }, null);
+        }
+        // not a codec that decodes here (ComfyUI writes AAC into MP4): handed over undecoded, with the encoder delay (the first non-empty edit's media time) and each
+        // packet's presentation time
+        config ??= boxes.GetValueOrDefault("dOps");
+        return (null, new UndecodedAudio(track.SampleEntry, config, track.SampleRate, track.Channels, track.Timescale, priming,
+            track.Samples.Select(s => new UndecodedAudioPacket(s.Data, s.DecodeTime - priming, s.Duration)).ToList()));
+    }
+
+    /// <summary>Whether an OpusHead is of one stream with one or two channels. One that is missing or broken is an error of the file, which the decoding reports.</summary>
+    private static bool OpusDecodes(byte[]? head) => head == null || head.Length < 19 || head[18] == 0 && head[9] is 1 or 2;
+
+    /// <summary>The 34 bytes of STREAMINFO among FLAC metadata blocks from <paramref name="at"/> on (behind "fLaC" in Matroska, behind version and flags in MP4), or null.</summary>
+    private static byte[]? FlacStreamInfo(byte[]? blocks, int at)
+    {
+        while (blocks != null && at + 4 <= blocks.Length)
+        {
+            int size = blocks[at + 1] << 16 | blocks[at + 2] << 8 | blocks[at + 3];
+            if ((blocks[at] & 0x7F) == 0 && size >= 34 && at + 38 <= blocks.Length) return blocks.AsSpan(at + 4, 34).ToArray();
+            at += 4 + size;
+        }
+        return null;
+    }
+}
+
+/// <summary>
+/// One warmed decoder, kept for its kernels. ILGPU's kernel caches hold kernels WEAKLY: once a load's decoder is disposed, a collection drops its kernels and the next load builds
+/// them again (measured on CUDA: 4.5 - 8 s a load after a 24 s warm-up; minutes in a browser). While this one lives, each load's own decoder (a fresh stream state) finds
+/// every kernel in the cache. Held as the BUILD, not the finished decoder: a load that comes while a warm-up is still building joins it (Lore, 2026-12-16: a WebM load during a
+/// warm-up built the Opus kernels a second time, 84 s in Chrome on an RTX 2060).
+/// </summary>
+internal sealed class HeldDecoder<T> : IDisposable where T : class, IDisposable
+{
+    /// <summary>The build, running or finished; null before the first <see cref="EnsureAsync"/>.</summary>
+    public Task<T>? Build { get; private set; }
+
+    /// <summary>Builds started.</summary>
+    public int Builds { get; private set; }
+
+    /// <summary>The running or finished build, or a new one when there is none or the last one failed.</summary>
+    public Task<T> EnsureAsync(Func<T> create, Func<T, Task> warmUp)
+    {
+        if (Build == null || Build.IsFaulted || Build.IsCanceled)
+        {
+            Builds++;
+            Build = BuildAsync(create, warmUp);
+        }
+        return Build;
+    }
+
+    private static async Task<T> BuildAsync(Func<T> create, Func<T, Task> warmUp)
+    {
+        var decoder = create();
+        try { await warmUp(decoder); }
+        catch { decoder.Dispose(); throw; }
+        return decoder;
+    }
+
+    /// <summary>Disposes the decoder: a finished one before this returns, one whose build is running when that ends (a failed build disposed its own).</summary>
+    public void Dispose()
+    {
+        _ = ReleaseAsync(Build);
+        Build = null;
+    }
+
+    private static async Task ReleaseAsync(Task<T>? held)
+    {
+        if (held == null) return;
+        T decoder;
+        try { decoder = await held; }
+        catch { return; }
+        decoder.Dispose();
+    }
+}
+
+/// <summary>Decodes sound tracks and holds the kernels of the codecs it has met.</summary>
+internal sealed class SoundLoaderGpu : IDisposable
+{
+    /// <summary>PCM samples converted, and Vorbis samples gathered, between read backs.</summary>
+    private const int Chunk = 1 << 20;
+
+    private readonly Accelerator _acc;
+    private readonly HeldDecoder<OpusDecoderGpu> _opus = new();
+    private readonly HeldDecoder<VorbisAudioDecoderGpu> _vorbis = new();
+    private readonly HeldDecoder<Mp3DecoderGpu> _mp3 = new();
+    private readonly HeldDecoder<FlacDecoderGpu> _flac = new();
+    private Action<Index1D, ArrayView<byte>, ArrayView<float>, PcmSampleFormat>? _pcmToFloat;
+    private Action<Index1D, ArrayView<float>, ArrayView<float>, int, int, int>? _gather;
+
+    public SoundLoaderGpu(Accelerator accelerator) => _acc = accelerator;
+
+    /// <summary>Decoders started to build to hold their kernels.</summary>
+    public int HeldBuilds => _opus.Builds + _vorbis.Builds + _mp3.Builds + _flac.Builds;
+
+    public Task HoldOpusAsync() => _opus.EnsureAsync(() => new OpusDecoderGpu(_acc, 48000, 2), d => d.WarmUpAsync());
+
+    /// <summary>Builds what <paramref name="track"/> needs, or joins the build that runs.</summary>
+    public Task HoldAsync(SoundTrack? track) => track?.Codec switch
+    {
+        SoundCodec.Opus => HoldOpusAsync(),
+        SoundCodec.Vorbis => HoldVorbisAsync(track),
+        SoundCodec.Mp3 => _mp3.EnsureAsync(() => new Mp3DecoderGpu(_acc), d => d.WarmUpAsync()),
+        SoundCodec.Flac => _flac.EnsureAsync(() => new FlacDecoderGpu(_acc), d => d.WarmUpAsync()),
+        SoundCodec.Pcm => EnsurePcmAsync(),
+        _ => Task.CompletedTask,
+    };
+
+    private async Task HoldVorbisAsync(SoundTrack track)
+    {
+        await _vorbis.EnsureAsync(() => { var (ident, setup) = VorbisHeaders(track.Config); return new VorbisAudioDecoderGpu(_acc, ident, setup); }, d => d.WarmUpAsync());
+        _gather ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, int, int, int>(GatherKernel));
+    }
+
+    private async Task EnsurePcmAsync()
+        => _pcmToFloat ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<float>, PcmSampleFormat>(PcmToFloatKernel));
+
+    /// <summary>The samples <paramref name="track"/> plays, and how long its kernels and its decoding took (milliseconds).</summary>
+    public async Task<(LoadedAudio Sound, double KernelsMs, double DecodeMs)> DecodeAsync(SoundTrack track)
+    {
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await HoldAsync(track);
+        double kernels = sw.Elapsed.TotalMilliseconds;
+        sw.Restart();
+        var sound = track.Codec switch
+        {
+            SoundCodec.Opus => await OpusAsync(track),
+            SoundCodec.Vorbis => await VorbisAsync(track),
+            SoundCodec.Mp3 => await Mp3Async(track),
+            SoundCodec.Flac => await FlacAsync(track),
+            _ => await PcmAsync(track),
+        };
+        return (sound, kernels, sw.Elapsed.TotalMilliseconds);
+    }
+
+    private async Task<LoadedAudio> OpusAsync(SoundTrack track)
+    {
+        var head = track.Config;
+        if (head == null || head.Length < 19 || System.Text.Encoding.ASCII.GetString(head, 0, 8) != "OpusHead") throw new InvalidDataException("Opus track without an OpusHead.");
+        int channels = head[9], preSkip = head[10] | head[11] << 8;
+        using var dec = new OpusDecoderGpu(_acc, 48000, channels);
+        await dec.WarmUpAsync();
+        var parts = new List<float[]>();
+        foreach (var p in track.Packets) parts.Add(await dec.DecodePacketAsync(p));
+        return new LoadedAudio(48000, channels, Cut(parts, channels, preSkip, track.End, track.Length));
+    }
+
+    /// <summary>The identification and the setup header of the three that a track holds: packets less one, the sizes of all but the last in bytes of up to 255, the packets.</summary>
+    private static (VorbisIdentificationHeader Ident, VorbisSetupHeader Setup) VorbisHeaders(byte[]? config)
+    {
+        var sizes = new int[2];
+        int at = 1;
+        bool whole = config is { Length: > 3 } && config[0] == 2;
+        for (int k = 0; k < 2 && whole; k++)
+        {
+            int b = 255;
+            while (b == 255 && at < config!.Length) sizes[k] += b = config[at++];
+            whole = b != 255;
+        }
+        if (!whole || (long)at + sizes[0] + sizes[1] > config!.Length) throw new InvalidDataException("Vorbis track without its three headers.");
+        var ident = VorbisIdentificationHeaderParser.Parse(config.AsSpan(at, sizes[0]));
+        return (ident, VorbisSetupHeaderParser.Parse(config.AsSpan(at + sizes[0] + sizes[1]), ident.AudioChannels));
+    }
+
+    /// <summary>
+    /// Which of Vorbis's channels each channel of the output is, four bits each from the lowest on: Vorbis (Vorbis I specification, 4.3.9) has left, centre, right, the sides or
+    /// the back, and the low frequencies last; a WAVE file left, right, centre, low frequencies, the back, the sides.
+    /// </summary>
+    internal static int VorbisOrder(int channels) => channels switch
+    {
+        3 => 0x120,
+        5 => 0x43120,
+        6 => 0x435120,
+        7 => 0x4356120,
+        8 => 0x43657120,
+        _ => 0x76543210,
+    };
+
+    private async Task<LoadedAudio> VorbisAsync(SoundTrack track)
+    {
+        var (ident, setup) = VorbisHeaders(track.Config);
+        int channels = ident.AudioChannels;
+        if (channels > 8) throw new NotSupportedException($"Vorbis with {channels} channels: up to 8 load.");
+        using var dec = new VorbisAudioDecoderGpu(_acc, ident, setup);
+        await dec.WarmUpAsync();
+        using var packet = new StageBuffer<byte>(_acc);
+        using var pcm = _acc.Allocate1D<float>(dec.MaxSamplesPerPacket);
+        using var held = _acc.Allocate1D<float>(Math.Max(Chunk, dec.MaxSamplesPerPacket));
+        var parts = new List<float[]>();
+        int count = 0;
+        foreach (var p in track.Packets)
+        {
+            if (p.Length == 0) continue;
+            packet.Ensure(p.Length);
+            DeviceTransfer.Upload(packet.View, p);
+            int samples = channels * await dec.DecodePacketAsync(packet.View, p.Length, pcm.View);
+            if (samples == 0) continue;
+            if (count + samples > held.Length)
+            {
+                parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
+                count = 0;
+            }
+            _gather!(samples, pcm.View, held.View, channels, VorbisOrder(channels), count);
+            count += samples;
+        }
+        if (count > 0) parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
+        return new LoadedAudio(ident.SampleRateHz, channels, Cut(parts, channels, Math.Max(0, track.Start - ident.BlockSize0 / 2), track.End, track.Length));
+    }
+
+    /// <summary>One thread a sample: a packet's samples behind those that <paramref name="gathered"/> has, each channel where <paramref name="order"/> wants it.</summary>
+    private static void GatherKernel(Index1D i, ArrayView<float> pcm, ArrayView<float> gathered, int channels, int order, int first)
+    {
+        int n = i, frame = n / channels, channel = n - frame * channels;
+        gathered[first + n] = pcm[frame * channels + (order >> (channel << 2) & 15)];
+    }
+
+    private async Task<LoadedAudio> Mp3Async(SoundTrack track)
+    {
+        var dec = await _mp3.EnsureAsync(() => new Mp3DecoderGpu(_acc), d => d.WarmUpAsync());
+        var r = await dec.DecodeAsync(Concat(track.Packets));
+        // a track that still has the encoder's Info frame: the decoder has cut what that says
+        bool cut = r.StartTrim > 0;
+        return new LoadedAudio(r.SampleRateHz, r.Channels, Cut([r.Interleaved], r.Channels, cut ? 0 : track.Start, cut ? 0 : track.End, cut ? -1 : track.Length));
+    }
+
+    private async Task<LoadedAudio> FlacAsync(SoundTrack track)
+    {
+        if (track.Config == null) throw new InvalidDataException("FLAC track without a STREAMINFO.");
+        var dec = await _flac.EnsureAsync(() => new FlacDecoderGpu(_acc), d => d.WarmUpAsync());
+        var r = await dec.DecodeTrackAsync(track.Config, track.Packets);
+        return new LoadedAudio(r.SampleRateHz, r.Channels, Cut([r.InterleavedFloat!], r.Channels, track.Start, track.End, track.Length));
+    }
+
+    private async Task<LoadedAudio> PcmAsync(SoundTrack track)
+    {
+        int bytes = track.Pcm.Bytes;
+        var data = Concat(track.Packets);
+        int count = data.Length / (bytes * track.Channels) * track.Channels;
+        using var raw = _acc.Allocate1D<byte>(Math.Max(1, (long)Math.Min(Chunk, count) * bytes));
+        using var samples = _acc.Allocate1D<float>(Math.Max(1, Math.Min(Chunk, count)));
+        var parts = new List<float[]>();
+        for (int first = 0; first < count; first += Chunk)
+        {
+            int n = Math.Min(Chunk, count - first);
+            DeviceTransfer.Upload(raw.View, data.AsSpan(first * bytes, n * bytes));
+            _pcmToFloat!(n, raw.View, samples.View, track.Pcm);
+            parts.Add(await samples.View.SubView(0, n).CopyToHostAsync());
+        }
+        return new LoadedAudio(track.SampleRate, track.Channels, Cut(parts, track.Channels, track.Start, track.End, track.Length));
+    }
+
+    /// <summary>
+    /// One thread a sample: an integer over 2^(bits - 1), a 32-bit float as it is, a 64-bit one rounded to the nearest (ties to even; below 2^-126, which nobody hears, 0).
+    /// In 32-bit integers, which every backend has.
+    /// </summary>
+    private static void PcmToFloatKernel(Index1D i, ArrayView<byte> pcm, ArrayView<float> samples, PcmSampleFormat format)
+    {
+        // the sample's bytes from the most significant on, at the top of 64 bits
+        int at = i * format.Bytes;
+        uint high = 0, low = 0;
+        for (int b = 0; b < format.Bytes; b++)
+        {
+            uint v = pcm[at + (format.BigEndian != 0 ? b : format.Bytes - 1 - b)];
+            if (b < 4) high |= v << (24 - (b << 3));
+            else low |= v << (56 - (b << 3));
+        }
+        if (format.IsFloat == 0)
+        {
+            int value = (int)(format.Bytes == 1 ? high ^ 0x80000000u : high);
+            samples[i] = value * (1f / 2147483648f);
+            return;
+        }
+        uint bits = high;
+        if (format.Bytes == 8)
+        {
+            int exponent = (int)(high >> 20 & 0x7FF) - 896;   // 1023 - 127
+            uint mantissa = (high & 0xFFFFF) << 3 | low >> 29, rest = low & 0x1FFFFFFF;
+            uint size = 0x7F800000;                           // past the largest float
+            if (exponent <= 0) size = 0;
+            else if (exponent < 255) size = ((uint)exponent << 23 | mantissa) + (rest > 0x10000000 || rest == 0x10000000 && (mantissa & 1) != 0 ? 1u : 0u);
+            bits = high & 0x80000000u | size;
+        }
+        samples[i] = Interop.IntAsFloat(bits);
+    }
+
+    private static byte[] Concat(IReadOnlyList<byte[]> packets)
+    {
+        var all = new byte[checked((int)packets.Sum(p => (long)p.Length))];
+        int at = 0;
+        foreach (var p in packets) { p.CopyTo(all, at); at += p.Length; }
+        return all;
+    }
+
+    /// <summary><paramref name="parts"/> in a row without the first <paramref name="start"/> and the last <paramref name="end"/> samples of each channel, at most <paramref name="length"/> (-1: all).</summary>
+    internal static float[] Cut(IReadOnlyList<float[]> parts, int channels, long start, long end, long length)
+    {
+        long total = parts.Sum(p => (long)p.Length) / channels;
+        start = Math.Min(start, total);
+        long keep = Math.Max(0, total - start - end);
+        if (length >= 0) keep = Math.Min(keep, length);
+        if (parts.Count == 1 && start == 0 && keep * channels == parts[0].Length) return parts[0];
+        var all = new float[checked((int)(keep * channels))];
+        long from = start * channels, at = 0;
+        foreach (var p in parts)
+        {
+            long a = Math.Max(from, at), b = Math.Min(from + all.Length, at + p.Length);
+            if (a < b) Array.Copy(p, a - at, all, a - from, b - a);
+            at += p.Length;
+        }
+        return all;
+    }
+
+    public void Dispose()
+    {
+        _opus.Dispose();
+        _vorbis.Dispose();
+        _mp3.Dispose();
+        _flac.Dispose();
+    }
+}

@@ -113,6 +113,7 @@ internal static class Vp8FullMeta
     public const int CopyToAlt = 76;       // 0 none, 1 last frame, 2 golden frame
     public const int RefreshLast = 77;
     public const int RefreshEntropy = 78;
+    public const int ClampingType = 79;    // key frames: 1 = no value of the pictures needs clamping (ffmpeg takes them as full range)
 
     // The bool decoder states (partition 0, then up to 8 token partitions) live in their own int buffer so that a
     // kernel that handles one macroblock row can pick its decoder up and put it back (long loops stay chunked).

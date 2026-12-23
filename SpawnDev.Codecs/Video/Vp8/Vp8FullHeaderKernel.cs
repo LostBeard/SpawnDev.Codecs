@@ -60,7 +60,7 @@ internal static class Vp8FullHeaderKernel
         if (key != 0)
         {
             Vp8BdOps.Literal(ref bd, enc, 1);                      // colour space (ignored by every decoder)
-            Vp8BdOps.Literal(ref bd, enc, 1);                      // clamping type (decoders always clamp)
+            meta[Vp8FullMeta.ClampingType] = Vp8BdOps.Literal(ref bd, enc, 1);   // decoding clamps either way
         }
 
         // ---- segmentation ----

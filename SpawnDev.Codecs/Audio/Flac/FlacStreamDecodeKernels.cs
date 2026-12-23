@@ -29,7 +29,7 @@ public static class FlacStreamDecodeKernels
 
     /// <summary>The meta view (ints): STREAMINFO fields in, counts out.</summary>
     public const int MChannels = 0, MBps = 1, MRate = 2, MMaxFrame = 3, MCandidates = 4, MFrames = 5, MSkippedBytes = 6,
-        MBadFrames = 7, MSyncBlocks = 8, MBlockSize = 9, MGapSamples = 10, MetaSize = 11;
+        MBadFrames = 7, MSyncBlocks = 8, MBlockSize = 9, MGapSamples = 10, MFromFirst = 11, MetaSize = 12;
 
     /// <summary>FLAC's largest channel count and LPC order (the per-frame coefficient scratch: frames x 8 x 32 ints).</summary>
     public const int MaxChannels = 8, MaxLpcOrder = 32;
@@ -281,7 +281,7 @@ public static class FlacStreamDecodeKernels
         int count = meta[MCandidates];
         int siBlock = meta[MBlockSize];
         int frames = 0;
-        long sample = 0, gap = 0, skipped = 0;
+        long sample = 0, gap = 0, skipped = 0, start = 0;
         int k = 0;
         long expect = 0;   // where the next frame should start
         while (k < count)
@@ -296,6 +296,9 @@ public static class FlacStreamDecodeKernels
             ParseHeader(data, at, data.Length, meta[MChannels], meta[MBps], meta[MRate], out int blockSize, out _, out _,
                 out long number, out bool variable);
             long coded = variable ? number : number * (siBlock > 0 ? siBlock : blockSize);
+            // a track cut out of a longer stream keeps its frame numbers: its first frame is the start
+            if (frames == 0 && meta[MFromFirst] != 0) start = coded;
+            coded -= start;
             if (coded > sample)
             {
                 gap += coded - sample;
