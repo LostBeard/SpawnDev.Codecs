@@ -121,7 +121,21 @@ reference_select = 0, every global motion type IDENTITY.
         than CFL and V4). The same wrong bytes every run. Decoder: inter frames (8 and 10 bits; the finer the quantizer the more files);
         parser, inverse transform and intra frames are right by their stage tests. Encoder: every failure of the CFL test has CFL on.
         Cause not found; no workaround. VP8 is right on the same card.
-  - [ ] M7e-2 filter intra, palette, smaller partitions / transform sizes (all intra tools still open).
+  - [~] M7e-2 filter intra and the intra edge filter. WRITTEN 2026-12-23 (7e0c2efa, e33178b3), to be measured: `FilterIntra`,
+        `IntraEdgeFilter` on the inter encoder, five more luma candidates in IntraPlane; a tool stays on in files only if it pays.
+        The decoder's filter intra moved out of its "rare tools" parser, so our own files do not need the largest one.
+  - [ ] M7e-3 palette, smaller partitions / transform sizes.
+- [~] M8 loop restoration. WRITTEN 2026-12-23 (c4299806), to be measured: Av1RestorationGpu + Av1RestorationEncodeKernels. Units of 128
+      (256 above 640x480; chroma half). Wiener: alternating least squares, vertical and horizontal taps, two rounds, in integers.
+      Self-guided: seven of the sixteen parameter sets, both weights by least squares. Each unit's two filters are really applied with
+      the decoder's LrKernel; none / Wiener / self-guided by error + lambda * bits. The units' records and what each is coded against
+      (the last unit with that filter in the tile) lie behind the frame's constants, the superblocks code them in parallel.
+      Open: the 64 pixel units, the other nine sets, the bits by the real CDFs.
+- [~] M9 adapting probabilities. WRITTEN 2026-12-23 (75e0e759), to be measured: disable_cdf_update = 0. The symbol pass stays parallel: its
+      entries name the CDF (offset in Av1ContextLayout, symbol, size) and the tile's range coder, serial anyway, looks it up and
+      adapts it as Av1SymbolGpu.ReadSymbol does. Splits at the picture's edge gather their two-symbol CDF from the adapted partition
+      CDF there. Inter frames: error_resilient_mode 0, primary_ref_frame = LAST's slot, which keeps the CDFs of tile 0
+      (context_update_tile_id 0) with their counters reset. Open: the mode decision's prices still are the default CDFs'.
 
 ## Step 3: VP8 inter frames, intra modes, loop filter (designed 2026-12-20, during the 1.1.21 sweep)
 The AV1 recipe: a new internal `Vp8InterFrameEncoderGpu` that keeps a decoder-layout state and calls the DECODER's own kernels
