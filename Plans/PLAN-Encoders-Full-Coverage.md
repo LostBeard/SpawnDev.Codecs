@@ -136,7 +136,7 @@ reference_select = 0, every global motion type IDENTITY.
   - [~] M7e-3 partitions. The mode info tells each block's size (written 2026-12-23, not built): contexts no longer follow from the position.
         a. 8x8 blocks with vectors of their own in inter frames (`SmallBlocks`, off until measured): each 8x8 unit refines from the vectors around;
            a position splits where that is closer by `SplitSteps` AC steps.
-        b. intra positions as four 8x8 blocks, by the same rate-distortion cost as the modes (key frames too).
+        b. intra positions as four 8x8 blocks, by the same rate-distortion cost as the modes (key frames too). Written 2026-12-23 with a.
         c. 32x32 and 64x64 blocks where all four parts have one vector and no coefficients (no larger transform needed); then with TX_32X32 / TX_64X64.
         d. rectangular blocks; 4x4 transforms and blocks below 8x8.
   - [ ] M7e-4 palette.

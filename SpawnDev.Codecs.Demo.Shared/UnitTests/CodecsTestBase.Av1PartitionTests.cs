@@ -10,7 +10,7 @@ using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
 namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 
-// AV1 inter frames whose 16x16 positions can be four 8x8 blocks with motion vectors of their own.
+// AV1 frames whose 16x16 positions can be four 8x8 blocks, with motion vectors or intra modes of their own.
 public abstract partial class CodecsTestBase
 {
     /// <summary>Squares of 21 pixels with a texture of their own, moving by (-3, 2) pixels a frame over a background that moves by (2.25, -1.5).</summary>
@@ -45,9 +45,10 @@ public abstract partial class CodecsTestBase
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
                 var tiles = key.GetTileLayout(w, h);
                 string name = $"{w}x{h} q{q}, {tiles.TileCount} tiles";
-                var bytes = new int[2];
-                var error = new double[2];
-                int split = 0, whole = 0;
+                // [option, key frame / inter frames]
+                var bytes = new int[2, 2];
+                var error = new double[2, 2];
+                var positions = new int[4];   // with the option: inter, whole and split; intra, whole and split
                 for (int on = 0; on < 2; on++)
                 {
                     using var enc = new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = on != 0 };
@@ -59,19 +60,12 @@ public abstract partial class CodecsTestBase
                         byte[] y = Av1MovingSquares(w, h, 1, f), u = Av1MovingSquares(cw, ch, 2, f), v = Av1SmoothPan(cw, ch, 2, f + 40);
                         units.Add(f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles));
                         recons.Add(await enc.ReadReconAsync());
-                        if (f == 0) continue;
-                        bytes[on] += units[f].Length;
-                        error[on] += LumaMae(recons[f], y, w, h) / (frames - 1);
-                        int[] motion = await enc.ReadMotionAsync();
-                        int cols = (w + 15) / 16;
-                        for (int i = 0; i < motion.Length; i++)
-                        {
-                            // positions that could be one block: all of it (in whole 8x8 units) inside the picture
-                            if ((i % cols * 16 + 8 >= w) | (i / cols * 16 + 8 >= h)) continue;
-                            if (motion[i] != Av1InterEncodeKernels.SplitBlock) { if (on != 0) whole++; }
-                            else if (on != 0) split++;
-                            else failures.Add($"{name}: position {i} of frame {f} is split with the option off");
-                        }
+                        int kind = f == 0 ? 0 : 1;
+                        bytes[on, kind] += units[f].Length;
+                        error[on, kind] += LumaMae(recons[f], y, w, h) / (f == 0 ? 1 : frames - 1);
+                        int[] n = await enc.CountPositionsAsync();
+                        if (on == 0 && n[1] + n[3] != 0) failures.Add($"{name}, frame {f}: {n[1]} inter and {n[3]} intra positions are split with the option off");
+                        if (on != 0) for (int k = 0; k < 4; k++) positions[k] += n[k];
                     }
                     for (int f = 0; f < frames; f++)
                     {
@@ -87,12 +81,17 @@ public abstract partial class CodecsTestBase
                             if (!decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}, small blocks {on != 0}, frame {f}: ffmpeg differs from the encoder's reconstruction");
                     }
                 }
-                Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {name}, {frames - 1} inter frames: 16x16 only {bytes[0]} B, luma MAE {error[0]:F3}; "
-                    + $"8x8 too {bytes[1]} B, {error[1]:F3}; {split} positions split, {whole} whole, ffmpeg {FfmpegOracle.IsAvailable()}");
+                Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {name}, key frame / {frames - 1} inter frames: 16x16 only {bytes[0, 0]} / {bytes[0, 1]} B, luma MAE {error[0, 0]:F3} / {error[0, 1]:F3}; "
+                    + $"8x8 too {bytes[1, 0]} / {bytes[1, 1]} B, {error[1, 0]:F3} / {error[1, 1]:F3}; inter positions {positions[0]} whole, {positions[1]} split, "
+                    + $"intra {positions[2]} whole, {positions[3]} split, ffmpeg {FfmpegOracle.IsAvailable()}");
                 if (w < 100) continue;
-                if (split == 0 || whole == 0) failures.Add($"{name}: {split} positions split and {whole} whole, the test needs both");
-                if (bytes[1] > bytes[0] * 0.98) failures.Add($"{name}: {bytes[1]} bytes with small blocks, {bytes[0]} without");
-                if (error[1] > error[0] * 1.02) failures.Add($"{name}: a luma error of {error[1]:F3} with small blocks, {error[0]:F3} without");
+                if (positions.Contains(0)) failures.Add($"{name}: the test needs positions of all four kinds ({string.Join(", ", positions)})");
+                foreach (int kind in new[] { 0, 1 })
+                {
+                    string frame = kind == 0 ? "key frame" : "inter frames";
+                    if (bytes[1, kind] > bytes[0, kind] * 0.98) failures.Add($"{name}, {frame}: {bytes[1, kind]} bytes with small blocks, {bytes[0, kind]} without");
+                    if (error[1, kind] > error[0, kind] * 1.02) failures.Add($"{name}, {frame}: a luma error of {error[1, kind]:F3} with small blocks, {error[0, kind]:F3} without");
+                }
             }
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
         }

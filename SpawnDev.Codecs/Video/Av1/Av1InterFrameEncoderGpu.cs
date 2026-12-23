@@ -59,13 +59,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     internal bool ChromaFromLuma = true;
 
     /// <summary>
-    /// Inter frames: a 16x16 position can be four 8x8 blocks, each with its own motion vector, where that is closer to the source (the edge of something
-    /// that moves). Off until its gain is measured.
+    /// A 16x16 position can be four 8x8 blocks: in inter frames each with its own motion vector, where that is closer to the source (the edge of something
+    /// that moves); intra blocks, key frames' too, each with its own modes, where that costs less. Off until its gain is measured.
     /// </summary>
     internal bool SmallBlocks;
 
     /// <summary>With <see cref="SmallBlocks"/>: how much closer, in quantizer steps (the AC step) of luma difference, four blocks have to be than one.</summary>
     internal double SplitSteps = 2;
+
+    /// <summary>With <see cref="SmallBlocks"/>: the bits four intra blocks are taken to code more than one, before their modes and coefficients (partitions, skip flags, DC modes).</summary>
+    internal int IntraSplitBits = 12;
 
     /// <summary>
     /// The intra decision's lambda as a divisor of the squared AC step (lambda = qAc^2 / IntraLambdaDivisor, the transform's units).
@@ -408,7 +411,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
-                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0), qDc, qAc, IntraLambda(qAc)));
+                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0), qDc, qAc, IntraLambda(qAc), SmallBlocks ? IntraSplitBits : 0));
             await pacer.LaunchedAsync();
         }
     }
@@ -531,6 +534,23 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int n = 0;
         for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
             if (mi[m + Av1Mi.RefFrame] == 0 && mi[m + Av1Mi.UvMode] == 13) n++;
+        return n;
+    }
+
+    /// <summary>
+    /// The 16x16 positions of the last frame that lie inside the picture and so can be one block: inter ones that are, that are 8x8 blocks, intra ones that
+    /// are, that are 8x8 blocks (diagnostics).
+    /// </summary>
+    internal async Task<int[]> CountPositionsAsync()
+    {
+        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        var n = new int[4];
+        for (int row = 0; row + 2 < _p.FrameMiRows; row += 4)
+            for (int col = 0; col + 2 < _p.FrameMiCols; col += 4)
+            {
+                int m = (row * _p.FrameMiCols + col) * Av1Mi.Stride;
+                n[(mi[m + Av1Mi.RefFrame] == 0 ? 2 : 0) + (mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block16x16 ? 0 : 1)]++;
+            }
         return n;
     }
 
@@ -714,7 +734,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         // column of positions, or every other one of a row)
         _intraScratchAt = checked((int)(wave * Av1FrameSequentialEncodeKernel.XfIntLength));
         long intraThreads = Math.Min(_mvs.Length / Av1InterEncodeKernels.Cols16(_p), (Av1InterEncodeKernels.Cols16(_p) + 1) / 2);
-        _xfInt = _acc.Allocate1D<int>(_intraScratchAt + intraThreads * Av1IntraPred.ScratchInts);
+        _xfInt = _acc.Allocate1D<int>(_intraScratchAt + intraThreads * Av1InterEncodeKernels.IntraScratchInts);
         _xfShort = _acc.Allocate1D<short>(wave * Av1FrameSequentialEncodeKernel.XfShortLength);
         // the search's arguments (its mode-info units are 8x8 blocks)
         var a = new int[Vp9MArg.Count];
