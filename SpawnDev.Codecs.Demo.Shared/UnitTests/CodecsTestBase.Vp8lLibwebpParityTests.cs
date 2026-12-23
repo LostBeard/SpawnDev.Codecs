@@ -116,6 +116,58 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    /// <summary>
+    /// A picture larger than the fixtures, whose passes take many launches: the file is the same whether a launch does the default's work or a sixteenth of it
+    /// (every pass that goes on from the launch before), with and without the serial residual rows (exact).
+    /// </summary>
+    [TestMethod(Category = "NotOnWebGL")]
+    public async Task Vp8lEncoderGpu_LaunchScale_GivesTheSameFile()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, Vp8lEncoderKernels);
+        int scale = Vp8lEncoderGpu.LaunchScale;
+        try
+        {
+            // the photo fixture side by side, each copy brighter or darker and with some noise: matches of every length
+            const int pw = 96, ph = 64;
+            byte[] photo = Vp8lGunzip(ReadEmbedded(Vp8lLosslessPrefix + "photo_96x64.rgba.gz"));
+            bool small = Vp8lCpuFamily(acc) || Vp8lBrowser(acc);
+            int width = small ? 160 : 384, height = small ? 96 : 256;
+            var rgba = new byte[4 * width * height];
+            var random = new Random(3);
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                    for (int c = 0; c < 4; c++)
+                    {
+                        int v = photo[4 * (y % ph * pw + x % pw) + c];
+                        if (c < 3) v += 3 * (x / pw) - 5 * (y / ph) + (random.Next(16) == 0 ? 1 : 0);
+                        rgba[4 * (y * width + x) + c] = (byte)Math.Clamp(v, 0, 255);
+                    }
+            using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
+            using var dRgba = acc.Allocate1D(rgba);
+            using var dOut = acc.Allocate1D<byte>(8 * width * height + 4096);
+            foreach (var (quality, method, exact) in new[] { (75f, 4, true), (100f, 3, false) })
+            {
+                byte[]? first = null;
+                foreach (int s in new[] { scale, Math.Max(1, scale / 16) })
+                {
+                    Vp8lEncoderGpu.LaunchScale = s;
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    int len = await enc.EncodeStillAsync(dRgba.View, width, height, quality, method, 100, exact, dOut.View);
+                    byte[] file = (await dOut.CopyToHostAsync()).AsSpan(0, len).ToArray();
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: lossless WebP {width}x{height} q{quality} m{method}, launch scale {s}: {len} bytes, {Vp8lEncoderGpu.LastReplayOps} operations, {sw.Elapsed.TotalMilliseconds:F0} ms");
+                    if (first == null) first = file;
+                    else if (Vp8lFirstDifference(file, first) is { } diff) throw new Exception($"q{quality} m{method}: launch scale {s} gives another file: {diff}");
+                }
+            }
+        }
+        finally
+        {
+            Vp8lEncoderGpu.LaunchScale = scale;
+            ReleaseAccelerator(ctx, acc);
+        }
+    }
+
     /// <summary>The chunk (fourcc, payload offset, payload length) list of a RIFF/WEBP file.</summary>
     private static List<(string Fourcc, int Offset, int Length)> Vp8lChunks(byte[] file)
     {

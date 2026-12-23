@@ -10,6 +10,10 @@
   positions each walked every frame with one thread in one launch, and the audio's CRC a megabyte. A launch now does 512 frames, and the CRC is computed in
   segments, side by side, and joined; the quantizers' launches are submitted one by one. The files are the same.
   API: `Mp3EncodeKernels`' kernels for these take other arguments.
+- **FIXED: the libwebp-exact lossless WebP encoder had launches of up to a second on a slow GPU** (RX 590: 951 ms, eight in a row 1988 ms, where Windows resets
+  a GPU after about 2 s). Its launches are bounded by the work in them now, not by a count of tiles or iterations; copying, clearing and adding up the
+  histograms is spread over the GPU instead of one thread; the match search no longer covers a whole picture in one launch; and a submission holds at most
+  eight long launches. The files are the same.
 - **FIXED: a large RLE-compressed BMP was unpacked by one thread in one launch**, however long its data; Windows resets a GPU that works
   about 2 s on one submission. A launch now does a fixed amount of work (16384 bytes and pixels) and the next one goes on from there.
   API: `BmpKernels.Rle` is now `RleAsync`.

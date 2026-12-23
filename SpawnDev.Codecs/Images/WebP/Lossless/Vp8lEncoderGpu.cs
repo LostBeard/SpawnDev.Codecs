@@ -82,10 +82,29 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     /// <summary>Which method recorded each operation, while a test measures launches (<see cref="LaunchPacer.LaunchTimes"/>); else null.</summary>
     private List<string>? _recordedBy;
 
+    /// <summary>What each recorded operation counts for in the replay's pacing: 1, or <see cref="HeavyWeight"/> within <see cref="Heavy"/>.</summary>
+    private readonly List<int> _weights = new();
+    private int _weight = 1;
+
+    /// <summary>
+    /// A long launch (up to ~0.1 s on a slow GPU) among the recorded ones counts for 32, so a submission has 8 of them at most: 256 in one command buffer would
+    /// take longer than the OS lets a GPU work (~2 s).
+    /// </summary>
+    private const int HeavyWeight = 32;
+
+    /// <summary>Records what <paramref name="launches"/> launches as long launches.</summary>
+    private void Heavy(Action launches)
+    {
+        _weight = HeavyWeight;
+        try { launches(); }
+        finally { _weight = 1; }
+    }
+
     private void Record(Action op)
     {
         _recording!.Add(op);
-        _recordedBy?.Add(LaunchPacer.Caller(nameof(Record), nameof(Op), nameof(D), nameof(Stage)));
+        _weights.Add(_weight);
+        _recordedBy?.Add(LaunchPacer.Caller(nameof(Record), nameof(Op), nameof(D), nameof(Stage), nameof(Heavy)));
     }
 
     /// <summary>A loaded kernel that is recorded while an async entry point records, launched directly otherwise.</summary>
@@ -209,6 +228,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private void BeginRecording()
     {
         _recording = new List<Action>();
+        _weights.Clear();
         _recordedBy = LaunchPacer.LaunchTimes != null ? new List<string>() : null;
         _markers = ReplayProfiling ? new List<(int, string, bool)>() : null;
     }
@@ -244,7 +264,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             }
             if (i == ops.Count) break;
             ops[i]();
-            await pacer.LaunchedAsync();
+            await pacer.LaunchedAsync(null, _weights[i]);
         }
     }
 
@@ -258,7 +278,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         for (int i = 0; i < ops.Count; i++)
         {
             ops[i]();
-            await pacer.LaunchedAsync(owners?[i]);
+            await pacer.LaunchedAsync(owners?[i], _weights[i]);
         }
     }
 
@@ -314,14 +334,14 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>> _hashInit;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _chainStart;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _chain;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _search;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _search;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _extend;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _lz77;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _rle;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _loc2d;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _boxCounts;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _boxWindow;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _boxSearch;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _boxSearch;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _boxPick;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _storeRefs;
     private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>> _estimate;
@@ -339,6 +359,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _clAdd;
     private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>> _clCost;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _clCopy;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>> _clCopyUsed;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _clBin;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _clBinStart;
     private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int> _clCombine;
@@ -346,9 +367,9 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, int, int> _clStochStart;
     private Action<Index1D, ArrayView<int>, int, int> _clDecide;
     private Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _clStoch;
-    private Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _clGreedy;
-    private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>> _clRemapChoose;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>> _clRemapFix;
+    private Action<KernelConfig, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _clGreedy;
+    private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int> _clRemapChoose;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>> _clRemapFix, _clRemapClear, _clRemapAdd;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _huffman;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _codeDesc;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _codeDescShared;
@@ -462,7 +483,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         var group = new KernelSpecialization(WideGroup, null);   // the loads' specialization: the exact shaders they dispatch
         return Task.WhenAll(
             web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel), group),
-            web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel), group),
+            web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.GreedyGroupKernel), group),
             web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>(Vp8lPredictorGpu.SearchGroupKernel), group),
             web.PrecompileAsync(new Action<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lCrossColorGpu.TransformGroupKernel), group));
     }
@@ -483,14 +504,14 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         var t0 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lBackwardRefsGpu.HashInitKernel);
         var t1 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lGlueGpu.ChainStartKernel);
         var t2 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel);
-        var t3 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
+        var t3 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
         var t4 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel);
         var t5 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
         var t6 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel);
         var t7 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBackwardRefsGpu.Locality2DKernel);
         var t8 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
         var t9 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
-        var t10 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.BoxSearchKernel);
+        var t10 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxSearchKernel);
         var t10b = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxPickKernel);
         var t11 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lEntropyGpu.StoreRefsKernel);
         var t12 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<long>>(Vp8lEntropyGpu.EstimateBitsKernel);
@@ -518,9 +539,12 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         // [PrecompiledKernel(GroupSize = 256)]) at that width, so a dispatch uses it as is and its pipeline can be prebuilt
         var groupSpec = new KernelSpecialization(WideGroup, null);
         var t33 = LoadSpecializedAsync(() => _acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel, groupSpec));
-        var t34 = LoadSpecializedAsync(() => _acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel, groupSpec));
-        var t35 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapChooseKernel);
+        var t34 = LoadSpecializedAsync(() => _acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.GreedyGroupKernel, groupSpec));
+        var t35 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lClusterGpu.RemapChooseKernel);
         var t36 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapFixKernel);
+        var tCopyUsed = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.CopyUsedKernel);
+        var tRemapClear = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapClearKernel);
+        var tRemapAdd = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapAddKernel);
         var t37 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lHuffmanGpu.CreateHuffmanTreeKernel);
         var t38 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.CodeDescKernel);
         var t39 = _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lGlueGpu.CodeDescSharedKernel);
@@ -635,6 +659,9 @@ internal sealed class Vp8lEncoderGpu : IDisposable
         _clGreedy = D(await t34);
         _clRemapChoose = D(await t35);
         _clRemapFix = D(await t36);
+        _clCopyUsed = D(await tCopyUsed);
+        _clRemapClear = D(await tRemapClear);
+        _clRemapAdd = D(await tRemapAdd);
         _huffman = D(await t37);
         _codeDesc = D(await t38);
         _codeDescShared = D(await t39);
@@ -922,7 +949,11 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             _hashInit(Vp8lBackwardRefsGpu.HashSize, hash.View);
             _chainStart(1, argb.View, job.View, st.View);
             for (int k = 0; k <= size / S(500) + 1; k++) _chain(1, argb.View, job.View, chain.View, hash.View, st.View, S(500));
-            _search(size - 2, argb.View, job.View, chain.View, found.View, quality, lowEffort ? 1 : 0);
+            Heavy(() =>
+            {
+                for (int first = 0; first < size - 2; first += S(2048))
+                    _search(Math.Min(S(2048), size - 2 - first), argb.View, job.View, chain.View, found.View, quality, lowEffort ? 1 : 0, first);
+            });
             Write(st, 0, -1, 0, 0, 0);
             for (int k = 0; k <= size / S(700) + 1; k++) _extend(1, argb.View, job.View, found.View, ol.View, st.View, S(700));
             return ol;
@@ -962,7 +993,11 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             _boxWindow(1, job.View, win.View);
             // the search per position in parallel, then libwebp's serial choice (O(1) a position: budgeted like the cache walks)
             var cand = Alloc(Vp8lBoxGpu.CandInts(pix));
-            _boxSearch(pix, argb.View, job.View, olBest.View, counts.View, win.View, cand.View);
+            Heavy(() =>
+            {
+                for (int first = 0; first < pix; first += S(2048))
+                    _boxSearch(Math.Min(S(2048), pix - first), argb.View, job.View, olBest.View, counts.View, win.View, cand.View, first);
+            });
             Write(st, 0, 1, -1, -1, 0);
             for (int k = 0; k <= pix / CacheLaunchPixels + 1; k++) _boxPick(1, job.View, cand.View, boxOl.View, st.View, CacheLaunchPixels);
             Lz77(argb, job, pix, boxOl, dst);
@@ -1022,7 +1057,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     /// row copy and the cache walks scale too. A browser pays per operation, so the count matters most there (CUDA, 512x352
     /// ALPH m4, recorded + paced: 6199 operations at 8, 4285 at 16, 3323 at 32, 2845 at 64; 201 / 187 / 181 / 180 ms, the
     /// same bytes). 32: a launch averages ~0.15 ms on an RTX 4070, so a flushed batch of ReplayFlushEvery (256) stays far
-    /// below the OS watchdog's 2 s even on a GPU ten times slower.
+    /// below the OS watchdog's 2 s even on a GPU ten times slower. An average says nothing of the longest: the group kernels' budgets are for ~60 ms a launch
+    /// on an RX 590 (where they had taken up to 951), and <see cref="Heavy"/> counts them as more than one.
     /// </summary>
     public static int LaunchScale { get; set; } = 32;
 
@@ -1146,6 +1182,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 _clAdd(refs.Cap, refs.Buf.View, job.View, dW.View);
                 _clCost(raw, _tables.View, job.View, dW.View);
                 _clCopy(1, job.View, dW.View, lowEffort ? 1 : 0);
+                _clCopyUsed(raw, job.View, dW.View);
                 _clDecide(1, dW.View, quality, lowEffort ? 1 : 0);
             });
             // libwebp's entropy_combine branch on the device (the kernels read the decision)
@@ -1153,8 +1190,11 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             {
                 _clBin(1, job.View, dW.View, lowEffort ? 1 : 0);
                 _clBinStart(64, job.View, dW.View);
-                for (int k = 0; k <= raw / S(50) + 1; k++)
-                    _clCombine(1, _tables.View, job.View, dW.View, quality, lowEffort ? 1 : 0, S(50));
+                Heavy(() =>
+                {
+                    for (int k = 0; k <= raw / S(3) + 1; k++)
+                        _clCombine(1, _tables.View, job.View, dW.View, quality, lowEffort ? 1 : 0, S(3));
+                });
                 if (lowEffort) _clImageCost(raw, _tables.View, job.View, dW.View);
             });
             int sizeBefore = Timing ? dW.View.SubView(Vp8lClusterGpu.StatImageSize, 1).GetAsArray1D()[0] : 0;
@@ -1163,8 +1203,15 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
                 _clStochStart(1, dW.View, thresholdSize, lowEffort ? 1 : 0);
                 var cand = Alloc(Vp8lClusterGpu.CandBufferInts(raw));
-                for (int k = 0; k <= raw / S(7) + 1; k++) _clStoch(new KernelConfig(1, WideGroup), _tables.View, job.View, dW.View, cand.View, S(7));
-                _clGreedy(new KernelConfig(1, WideGroup), _tables.View, job.View, dW.View, cand.View);
+                int group = WideGroup;
+                Heavy(() =>
+                {
+                    for (int k = Vp8lClusterGpu.StochasticLaunches(raw, S(5), group); k > 0; k--)
+                        _clStoch(new KernelConfig(1, group), _tables.View, job.View, dW.View, cand.View, S(5));
+                    // the greedy combine starts with at most thresholdSize histograms (StochasticStartKernel, StochasticGroupKernel)
+                    for (int k = Vp8lClusterGpu.GreedyLaunches(Math.Min(raw, thresholdSize), S(512)); k > 0; k--)
+                        _clGreedy(new KernelConfig(1, group), _tables.View, job.View, dW.View, cand.View, S(512));
+                });
             });
             if (Timing)
             {
@@ -1173,8 +1220,13 @@ internal sealed class Vp8lEncoderGpu : IDisposable
             }
             Stage("cluster remap", () =>
             {
-                _clRemapChoose(raw, _tables.View, job.View, dW.View);
+                Heavy(() =>
+                {
+                    for (int first = 0; first < raw; first += S(2)) _clRemapChoose(raw, _tables.View, job.View, dW.View, first, S(2));
+                });
                 _clRemapFix(1, job.View, dW.View);
+                _clRemapClear(raw, job.View, dW.View);
+                _clRemapAdd(raw, job.View, dW.View);
             });
             return (dW, L);
         }
@@ -1728,10 +1780,20 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                     else
                     {
                         _prSearchStart(1, pw.View, predJob.View);
-                        for (int k = 0; k <= tileMax / S(13) + 1; k++)
-                            _prSearch(new KernelConfig(1, WideGroup), _tables.View, argb.View, pw.View, costs.View, predJob.View, exact ? 1 : 0, S(13));
+                        Heavy(() =>
+                        {
+                            for (int k = 0; k <= tileMax / S(13) + 1; k++)
+                                _prSearch(new KernelConfig(1, WideGroup), _tables.View, argb.View, pw.View, costs.View, predJob.View, exact ? 1 : 0, S(13));
+                        });
                         _prChoose(1, _tables.View, pw.View, predJob.View, image.View);
                     }
+                    // rows a launch of the serial pass: by their pixels
+                    int copyRows = Math.Max(1, S(512) / width);
+                    void CopyRows() => Heavy(() =>
+                    {
+                        for (int k = 0; k <= height / copyRows + 1; k++)
+                            _prCopy(1, argb.View, pw.View, image.View, predJob.View, exact ? 1 : 0, copyRows);
+                    });
                     // the residual pass: one thread a pixel without source rewrites (low effort, or exact without
                     // near-lossless: the quantization is in the job, 1 = none); else serial over rows
                     if (lowEffort || exact)
@@ -1745,15 +1807,13 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                         else
                         {
                             _prCopyStart(1, pw.View, predJob.View);
-                            for (int k = 0; k <= height / S(5) + 1; k++)
-                                _prCopy(1, argb.View, pw.View, image.View, predJob.View, exact ? 1 : 0, S(5));
+                            CopyRows();
                         }
                     }
                     else
                     {
                         _prCopyStart(1, pw.View, predJob.View);
-                        for (int k = 0; k <= height / S(5) + 1; k++)
-                            _prCopy(1, argb.View, pw.View, image.View, predJob.View, exact ? 1 : 0, S(5));
+                        CopyRows();
                     }
                     var bitsOut = Alloc(1);
                     _prBits(1, pw.View, bitsOut.View);
@@ -1773,8 +1833,12 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                 var bestBits = Stage("cross color", () =>
                 {
                     var st = Alloc(Vp8lCrossColorGpu.StateInts);
-                    for (int k = 0; k <= crossTiles / S(7) + 1; k++)
-                        _crossColor(new KernelConfig(1, WideGroup), _tables.View, argb.View, image.View, st.View, crossJob.View, quality, S(7));
+                    int tiles = Math.Max(1, LaunchScale / 2);
+                    Heavy(() =>
+                    {
+                        for (int k = 0; k <= crossTiles / tiles + 1; k++)
+                            _crossColor(new KernelConfig(1, WideGroup), _tables.View, argb.View, image.View, st.View, crossJob.View, quality, tiles);
+                    });
                     var bitsOut = Alloc(1);
                     _optimizeSampling(1, image.View, crossJob.View, MaxTransformBits, bitsOut.View);
                     return bitsOut;

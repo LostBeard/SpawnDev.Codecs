@@ -57,14 +57,19 @@ public sealed class LaunchPacer
     /// <summary>Call after each launch: submits every <see cref="FlushEvery"/> launches, waits every <see cref="WaitEvery"/>.</summary>
     public ValueTask LaunchedAsync() => LaunchedAsync(null);
 
-    /// <summary><see cref="LaunchedAsync()"/> for a loop that replays recorded launches: <paramref name="owner"/> is the method that recorded this one (measurements).</summary>
-    internal ValueTask LaunchedAsync(string? owner)
+    /// <summary>
+    /// <see cref="LaunchedAsync()"/> for a loop that replays recorded launches: <paramref name="owner"/> is the method that recorded this one (measurements),
+    /// <paramref name="weight"/> how many launches it counts for (a long one among many tiny ones: more than 1).
+    /// </summary>
+    internal ValueTask LaunchedAsync(string? owner, int weight = 1)
     {
-        _count++;
+        int before = _count;
+        _count += weight;
         Interlocked.Increment(ref TotalLaunches);
         if (LaunchTimes is { } times) return TimedAsync(times, owner ?? Caller());
-        if (_count % (WaitEveryOverride ?? _waitEvery) == 0) return new ValueTask(_accelerator.SynchronizeAsync());
-        if (_count % (FlushEveryOverride ?? _flushEvery) == 0) _accelerator.Flush();
+        int wait = WaitEveryOverride ?? _waitEvery, flush = FlushEveryOverride ?? _flushEvery;
+        if (_count / wait != before / wait) return new ValueTask(_accelerator.SynchronizeAsync());
+        if (_count / flush != before / flush) _accelerator.Flush();
         return default;
     }
 
