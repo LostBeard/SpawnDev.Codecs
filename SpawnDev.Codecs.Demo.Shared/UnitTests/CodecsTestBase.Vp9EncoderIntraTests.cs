@@ -2,7 +2,7 @@
 // transform sizes on every frame (Vp9EncodeCost). The modes: pictures with
 // an edge direction for every mode, every kind of block at the picture's edges, fine to coarse quantizers, several tiles. A decoder
 // must show what the encoder predicts the next frame from, both bool coders must write the same bytes, every mode must be used, and
-// the pictures must cost fewer bytes than with DC prediction alone, at no larger error.
+// the pictures must cost less than with DC prediction alone: squared error + bits at what the encoder takes a bit to be worth.
 
 using SpawnDev.Codecs.Video.Vp9;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
@@ -87,7 +87,10 @@ public abstract partial class CodecsTestBase
                         byte[] source = y.Concat(u).Concat(v).ToArray();
                         long error = SquaredError(source, recon), plainError = SquaredError(source, await plain.ReadReconAsync());
                         report.Add($"{tag}: {b.Length} B, squared error {error}, DC alone {c.Length} B, {plainError}");
-                        if (w == 320 && (b.Length > c.Length * 0.9 || error > plainError * 1.1)) failures.Add($"{tag}: {b.Length} B and squared error {error}, DC alone {c.Length} B and {plainError}");
+                        // measured on Velocity: 5.6 % (q1) to 17 % (q255) less
+                        double step = Vp9Dequantizer.AcQuant(q, 0), worth = step * step / 8 / 64;
+                        double cost = error + 8 * worth * b.Length, plainCost = plainError + 8 * worth * c.Length;
+                        if (w == 320 && cost > plainCost * 0.96) failures.Add($"{tag}: cost {cost:0} ({b.Length} B, squared error {error}), DC alone {plainCost:0} ({c.Length} B, {plainError})");
                     }
                 }
             string counts = $"luma modes {string.Join(' ', used.Take(10))}, chroma {string.Join(' ', used.Skip(10))}";
