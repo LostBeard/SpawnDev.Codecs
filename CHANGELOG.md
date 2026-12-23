@@ -6,6 +6,10 @@
   284 us for each 64 bytes, eight such launches in one submission; Windows resets a GPU that works about 2 s on one). The digest is one
   chain, so one thread computes it, and that thread also gathered every byte, with a 64-bit division each. Now many threads prepare the message and
   the one only computes. API: `FlacMd5Kernels` is gone.
+- **FIXED: writing an MP3 had launches as long as the music**: the bit reservoir's plan, the variable bit rate's frame layout and the frames' main data
+  positions each walked every frame with one thread in one launch, and the audio's CRC a megabyte. A launch now does 512 frames, and the CRC is computed in
+  segments, side by side, and joined; the quantizers' launches are submitted one by one. The files are the same.
+  API: `Mp3EncodeKernels`' kernels for these take other arguments.
 - **FIXED: a large RLE-compressed BMP was unpacked by one thread in one launch**, however long its data; Windows resets a GPU that works
   about 2 s on one submission. A launch now does a fixed amount of work (16384 bytes and pixels) and the next one goes on from there.
   API: `BmpKernels.Rle` is now `RleAsync`.

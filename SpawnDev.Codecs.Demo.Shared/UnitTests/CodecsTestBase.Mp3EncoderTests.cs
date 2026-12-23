@@ -309,6 +309,49 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// The passes that walk the frames with one thread, and the audio's CRC, go on from launch to launch: the file is the same whether a launch does 7
+    /// frames and 3 CRC segments, the default, or everything, and the Info frame's CRC is the audio's. More frames than one launch's default.
+    /// </summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task Mp3EncoderGpu_FramesPerLaunch_GiveTheSameFile()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var enc = new Mp3EncoderGpu(acc);
+            const int rate = 8000, seconds = 45;   // 625 frames
+            var src = Mp3TestTone(rate * seconds, 1, rate, 5);
+            for (int i = 0; i < src.Length; i++) if (i / rate % 5 == 3) src[i] *= 0.02f;   // quiet seconds, for the reservoir
+            int frames = 0;
+            foreach (int? quality in new int?[] { null, 4 })
+            {
+                byte[]? first = null;
+                foreach (var (perLaunch, segments) in new[] { (7, 3), (512, 4096), (1 << 20, 1 << 20) })
+                {
+                    enc.FramesPerLaunch = perLaunch;
+                    enc.CrcSegmentsPerLaunch = segments;
+                    byte[] file = await enc.EncodeAsync(src, 1, rate, new Mp3EncodeOptions { BitrateKbps = 32, VbrQuality = quality, WriteId3 = false });
+                    first ??= file;
+                    True(file.AsSpan().SequenceEqual(first), $"VBR {quality}: {perLaunch} frames and {segments} CRC segments a launch give another file");
+                }
+                int x = 4 + 9, infoBytes = 72000 * new[] { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160 }[first![2] >> 4] / rate;   // MPEG-2.5 mono
+                frames = first[x + 8] << 24 | first[x + 9] << 16 | first[x + 10] << 8 | first[x + 11];
+                True(frames > 512, $"{frames} frames: the default launch does them all");
+                int crc = 0;
+                foreach (byte b in first.AsSpan(infoBytes))
+                {
+                    crc ^= b;
+                    for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xA001 : crc >> 1;
+                }
+                True((first[x + 152] << 8 | first[x + 153]) == crc, $"VBR {quality}: the audio's CRC");
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3, {frames} frames, the same files however many a launch does");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// Variable bit rate (V0 = ComfyUI's "V0", and V4): FFmpeg decodes every file gaplessly, the Info frame says "Xing",
     /// V0 spends more bits than V4 and keeps a high SNR on the test tones.
     /// </summary>
