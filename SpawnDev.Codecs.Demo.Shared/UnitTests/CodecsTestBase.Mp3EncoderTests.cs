@@ -324,6 +324,7 @@ public abstract partial class CodecsTestBase
             var src = Mp3TestTone(rate * seconds, 1, rate, 5);
             for (int i = 0; i < src.Length; i++) if (i / rate % 5 == 3) src[i] *= 0.02f;   // quiet seconds, for the reservoir
             int frames = 0;
+            string files = "";   // to compare builds
             foreach (int? quality in new int?[] { null, 4 })
             {
                 byte[]? first = null;
@@ -346,8 +347,9 @@ public abstract partial class CodecsTestBase
                     for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? (crc >> 1) ^ 0xA001 : crc >> 1;
                 }
                 True((first[x + 152] << 8 | first[x + 153]) == crc, $"VBR {quality}: the audio's CRC");
+                files += $", {(quality == null ? "CBR" : $"V{quality}")} {first.Length} bytes, CRC {crc:X4}";
             }
-            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3, {frames} frames, the same files however many a launch does");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3, {frames} frames, the same files however many a launch does{files}");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

@@ -677,18 +677,7 @@ public static class Mp3EncodeKernels
         int best = -1, bestBits = int.MaxValue;
         for (int k = 0; k < 17; k++)
         {
-            int t = -1;
-            if (k < 15)
-            {
-                int c = k + 1;
-                if ((max <= 15) & (c != 4) & (c != 14) && tables[IMax + c] >= max) t = c;
-            }
-            else
-            {
-                int grp = 16 + (k - 15) * 8;
-                for (int u = grp; u < grp + 8; u++)
-                    if (max - 15 < (1 << tables[ILinbits + u]) || (max <= 15 && u == grp)) { t = u; break; }
-            }
+            int t = TableOf(k, max, tables);
             if (t < 0) continue;
             int b = PairBits(ix, at, from, to, t, tables);
             if (b < bestBits) { bestBits = b; best = t; }
@@ -748,37 +737,81 @@ public static class Mp3EncodeKernels
     private static int SwitchedRegion0End(ArrayView<int> tables, int bt) => bt == 2 ? tables[IGroup + 9] : tables[IBounds + 8];
 
     /// <summary>
-    /// Huffman bits of a granule with the region split and best tables; returns the bits and the chosen tables. Long
-    /// granules (block type 0): <paramref name="exhaustive"/> tries every (region0_count, region1_count), otherwise a fixed
-    /// split. Window-switched granules (1, 2, 3): the implicit two regions.
+    /// Huffman bits of a granule's big values with a fixed region split (region0_count and region1_count 7) and the best tables; window-switched granules
+    /// (block types 1, 2, 3): their implicit two regions. What the inner loop counts at each gain; the split the file gets is <see cref="BestSplit"/>'s.
     /// </summary>
-    private static int BigValueBits(ArrayView<int> ix, long at, ArrayView<int> tables, int bigValues, int bt, bool exhaustive,
+    private static int BigValueBits(ArrayView<int> ix, long at, ArrayView<int> tables, int bigValues, int bt)
+    {
+        int end = bigValues * 2, bits = 0;
+        int e0 = XMath.Min(bt != 0 ? SwitchedRegion0End(tables, bt) : tables[IBounds + 8], end), e1 = bt != 0 ? end : XMath.Min(tables[IBounds + 16], end);
+        for (int reg = 0; reg < 3; reg++)
+        {
+            int from = reg == 0 ? 0 : reg == 1 ? e0 : e1;
+            int to = reg == 0 ? e0 : reg == 1 ? e1 : end;
+            BestTable(ix, at, from, to, MaxAbs(ix, at, from, to), tables, out int x);
+            bits += x;
+        }
+        return bits;
+    }
+
+    /// <summary>Ints of <see cref="BestSplit"/>'s sums per unit: a row for each band and one after the last, each of <see cref="SplitColumns"/>.</summary>
+    public const int SplitInts = 23 * SplitColumns;
+    // a row: the bits of tables 1..15 and of the two escape groups' codes, and the values that need linbits, all of the bands before it; the band's largest value
+    private const int SplitColumns = 19, SplitEscapes = 17, SplitMax = 18;
+
+    /// <summary>
+    /// The region split of a granule with the fewest Huffman bits and its tables: a long granule's best (region0_count, region1_count), the first of equals;
+    /// a window-switched one's two implicit regions. Regions end where bands do, so each band is counted once with every table (into
+    /// <paramref name="sums"/>, <see cref="SplitInts"/> from <paramref name="sumsAt"/> on) and a region's bits are a difference, instead of
+    /// counting every value again, with every table, for each of about 125 splits.
+    /// </summary>
+    private static int BestSplit(ArrayView<int> ix, long at, ArrayView<int> tables, int bigValues, int bt, ArrayView<int> sums, long sumsAt,
         out int region0, out int region1, out int t0, out int t1, out int t2)
     {
         int end = bigValues * 2;
         region0 = 0; region1 = 0; t0 = 0; t1 = 0; t2 = 0;
         if (end == 0) return 0;
-        // a window-switched granule is one split (its two implicit regions, the third empty); a long one tries every
-        // (region0_count, region1_count) when exhaustive, else (7, 7). The regions of a split go through one BestTable
-        // call (one copy of it in the WGSL, see BestTable).
         bool switched = bt != 0;
-        int rLo = switched ? 0 : exhaustive ? 0 : 7;
-        int r0Hi = switched ? 0 : exhaustive ? 15 : 7, r1Hi = switched ? 0 : 7;
-        int best = int.MaxValue;
-        for (int r0 = rLo; r0 <= r0Hi; r0++)
+        int bands = switched ? 2 : 22;
+        for (int k = 0; k <= SplitEscapes; k++) sums[sumsAt + k] = 0;
+        for (int b = 0; b < bands; b++)
         {
-            int b0 = switched ? SwitchedRegion0End(tables, bt) : tables[IBounds + XMath.Min(r0 + 1, 22)];
-            for (int r1 = rLo; r1 <= r1Hi; r1++)
+            long row = sumsAt + b * SplitColumns;
+            int from = b == 0 ? 0 : switched ? SwitchedRegion0End(tables, bt) : tables[IBounds + b], to = switched ? (b == 0 ? SwitchedRegion0End(tables, bt) : end) : tables[IBounds + b + 1];
+            from = XMath.Min(from, end);
+            to = XMath.Min(to, end);
+            int max = 0, escapes = 0;
+            for (int i = from; i < to; i++)
+            {
+                int v = XMath.Abs(ix[at + i]);
+                max = XMath.Max(max, v);
+                if (v >= 15) escapes++;
+            }
+            sums[row + SplitMax] = max;
+            sums[row + SplitColumns + SplitEscapes] = sums[row + SplitEscapes] + escapes;
+            for (int k = 0; k < SplitEscapes; k++)
+            {
+                int t = k < 15 ? k + 1 : 16 + (k - 15) * 8, bits = 0;
+                // a table that cannot code the band codes no region with it either: its sum is never read across the band (zeros cost bits too)
+                if (k >= 15 || tables[IMax + t] >= max)
+                    for (int i = from; i < to; i += 2)
+                    {
+                        int x = XMath.Abs(ix[at + i]), y = XMath.Abs(ix[at + i + 1]);
+                        bits += tables[IHLen + t * 256 + XMath.Min(x, 15) * 16 + XMath.Min(y, 15)] + (x != 0 ? 1 : 0) + (y != 0 ? 1 : 0);
+                    }
+                sums[row + SplitColumns + k] = sums[row + k] + bits;
+            }
+        }
+        int best = int.MaxValue, r0Hi = switched ? 0 : 15, r1Hi = switched ? 0 : 7;
+        for (int r0 = 0; r0 <= r0Hi; r0++)
+            for (int r1 = 0; r1 <= r1Hi; r1++)
             {
                 if (!switched && r0 + r1 + 2 > 22) break;
-                int b1 = switched ? end : tables[IBounds + XMath.Min(r0 + r1 + 2, 22)];
-                int e0 = XMath.Min(b0, end), e1 = XMath.Min(b1, end);
                 int bits = 0, a0 = 0, a1 = 0, a2 = 0;
                 for (int reg = 0; reg < 3; reg++)
                 {
-                    int from = reg == 0 ? 0 : reg == 1 ? e0 : e1;
-                    int to = reg == 0 ? e0 : reg == 1 ? e1 : end;
-                    int a = BestTable(ix, at, from, to, MaxAbs(ix, at, from, to), tables, out int x);
+                    int lo = reg == 0 ? 0 : reg == 1 ? r0 + 1 : r0 + r1 + 2, hi = reg == 0 ? r0 + 1 : reg == 1 ? r0 + r1 + 2 : bands;
+                    int a = BestTableOfBands(sums, sumsAt, lo, hi, tables, out int x);
                     bits += x;
                     if (reg == 0) a0 = a; else if (reg == 1) a1 = a; else a2 = a;
                 }
@@ -789,8 +822,46 @@ public static class Mp3EncodeKernels
                     t0 = a0; t1 = a1; t2 = a2;
                 }
             }
-        }
         return best;
+    }
+
+    /// <summary><see cref="BestTable"/> for the bands [lo, hi) of <see cref="BestSplit"/>'s sums: the same candidates in the same order.</summary>
+    private static int BestTableOfBands(ArrayView<int> sums, long sumsAt, int lo, int hi, ArrayView<int> tables, out int bits)
+    {
+        bits = 0;
+        int max = 0;
+        for (int b = lo; b < hi; b++) max = XMath.Max(max, sums[sumsAt + b * SplitColumns + SplitMax]);
+        if (max == 0) return 0;
+        long first = sumsAt + lo * SplitColumns, after = sumsAt + hi * SplitColumns;
+        int escapes = sums[after + SplitEscapes] - sums[first + SplitEscapes];
+        int best = -1, bestBits = int.MaxValue;
+        for (int k = 0; k < SplitEscapes; k++)
+        {
+            int t = TableOf(k, max, tables);
+            if (t < 0) continue;
+            int b = sums[after + k] - sums[first + k] + (k < 15 ? 0 : tables[ILinbits + t] * escapes);
+            if (b < bestBits) { bestBits = b; best = t; }
+        }
+        bits = bestBits;
+        return best;
+    }
+
+    /// <summary>Candidate <paramref name="k"/> (0..16) of <see cref="BestTable"/> for values up to <paramref name="max"/>; -1: none.</summary>
+    private static int TableOf(int k, int max, ArrayView<int> tables)
+    {
+        int t = -1;
+        if (k < 15)
+        {
+            int c = k + 1;
+            if ((max <= 15) & (c != 4) & (c != 14) && tables[IMax + c] >= max) t = c;
+        }
+        else
+        {
+            int grp = 16 + (k - 15) * 8;
+            for (int u = grp; u < grp + 8; u++)
+                if (max - 15 < (1 << tables[ILinbits + u]) || (max <= 15 && u == grp)) { t = u; break; }
+        }
+        return t;
     }
 
     /// <summary>
@@ -883,7 +954,7 @@ public static class Mp3EncodeKernels
             int g = (lo + hi) >> 1;
             QuantizeAll(xr, xr34, ix, at, side, s, tables, g);
             Regions(ix, at, tables, out int bv, out _, out _, out int c1Bits);
-            int bits = BigValueBits(ix, at, tables, bv, bt, false, out _, out _, out _, out _, out _) + c1Bits;
+            int bits = BigValueBits(ix, at, tables, bv, bt) + c1Bits;
             if (bits <= huffBudget && MaxAbs(ix, at, 0, 576) <= 8206) { found = g; hi = g - 1; }
             else lo = g + 1;
         }
@@ -964,10 +1035,11 @@ public static class Mp3EncodeKernels
     /// side info written.
     /// An iteration quantizes the granule and counts its bits again and again, one value after another, and there may be 64. So a launch does at most
     /// <paramref name="iterations"/>, and the next goes on (<see cref="QuantizeLaunches"/>; <paramref name="launch"/> 0 starts).
+    /// <paramref name="work"/>: <see cref="WorkInts"/> for each of the file's <paramref name="units"/>, then <see cref="SplitInts"/> for each thread of a launch.
     /// </summary>
     public static void QuantizeKernel(Index1D i0, ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, ArrayView<int> ix,
         ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, ArrayView<int> work, int lsf, int requantOnly, int first,
-        int launch, int iterations)
+        int launch, int iterations, int units)
     {
         int index = first + i0;
         long at = (long)index * 576;
@@ -1093,7 +1165,7 @@ public static class Mp3EncodeKernels
         {
             QuantizeAll(xr, xr34, ix, at, side, s, tables, gain);
             Regions(ix, at, tables, out int bv, out _, out int c1t, out int c1Bits);
-            int bits = BigValueBits(ix, at, tables, bv, bt, true, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
+            int bits = BestSplit(ix, at, tables, bv, bt, work, (long)units * WorkInts + (long)(int)i0 * SplitInts, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
             if (bits + p2 > budget && gain == 255)
             {
                 // the budget is a hard bound (the frame layout and the reservoir rely on it): still over at the coarsest
@@ -1184,7 +1256,7 @@ public static class Mp3EncodeKernels
     /// budget).
     /// </summary>
     public static void VbrQuantizeKernel(Index1D i0, ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, ArrayView<int> ix,
-        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, int lsf, int first)
+        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, ArrayView<int> work, int lsf, int first, int units)
     {
         int index = first + i0;
         long at = (long)index * 576;
@@ -1213,7 +1285,7 @@ public static class Mp3EncodeKernels
         QuantizeAll(xr, xr34, ix, at, side, s, tables, best);
         int p2 = ScfBits(side, s, lsf, out int compress);
         Regions(ix, at, tables, out int bv, out _, out int c1t, out int c1Bits);
-        int bits = BigValueBits(ix, at, tables, bv, bt, true, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
+        int bits = BestSplit(ix, at, tables, bv, bt, work, (long)units * WorkInts + (long)(int)i0 * SplitInts, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
         side[s + SPart23] = bits + p2;
         side[s + SBigValues] = bv;
         side[s + SGlobalGain] = best;

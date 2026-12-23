@@ -80,8 +80,8 @@ public sealed class Mp3EncoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _crcTable;
     private MemoryBuffer1D<int, Stride1D.Dense>? _crcShift;
     private Action<Index1D, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<float>, ArrayView<float>, float, int> _psy = null!;
-    private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int, int, int, int> _quantize = null!;
-    private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int> _vbrQuantize = null!;
+    private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int, int, int, int, int> _quantize = null!;
+    private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int, int> _vbrQuantize = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, long> _threeQuarter = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int, long> _vbrLayout = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int> _writeGranule = null!;
@@ -101,7 +101,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     internal int FramesPerLaunch = 512;
 
     /// <summary>Iterations of the quantizer's outer loop a launch does (tests set others).</summary>
-    internal int QuantizerIterations = 8;
+    internal int QuantizerIterations = 4;
 
     /// <summary>Segments (Mp3EncodeKernels.CrcSegment bytes) a launch of the audio's CRC does (tests set others).</summary>
     internal int CrcSegmentsPerLaunch = 4096;
@@ -221,7 +221,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Task EnsureQuantizeKernelsAsync() => EnsureGroup("Quantize", async () =>
     {
         var a = _accelerator;
-        _quantize = await KernelLoadTrace.Timed("QuantizeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int, int, int, int>(K.QuantizeKernel));
+        _quantize = await KernelLoadTrace.Timed("QuantizeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int, int, int, int, int>(K.QuantizeKernel));
     });
 
     /// <summary>Kernels of variable bit rate.</summary>
@@ -230,7 +230,7 @@ public sealed class Mp3EncoderGpu : IDisposable
         var a = _accelerator;
         // started together: the browser builds their pipelines side by side
         await KernelLoadBatch.TogetherAsync(a,
-            async () => _vbrQuantize = await KernelLoadTrace.Timed("VbrQuantizeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int>(K.VbrQuantizeKernel)),
+            async () => _vbrQuantize = await KernelLoadTrace.Timed("VbrQuantizeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int, int>(K.VbrQuantizeKernel)),
             async () => _vbrLayout = await KernelLoadTrace.Timed("VbrLayoutKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int, long>(K.VbrLayoutKernel)));
     });
 
@@ -372,7 +372,8 @@ public sealed class Mp3EncoderGpu : IDisposable
         using var psyScratch = a.Allocate1D<float>((long)units * K.ScratchFloats);
         using var xmin = a.Allocate1D<float>((long)units * K.XStride);
         using var attack = a.Allocate1D<int>(granules);
-        using var work = a.Allocate1D<int>((long)units * K.WorkInts);
+        const int UnitChunk = 1024;   // granules (of a channel) a launch
+        using var work = a.Allocate1D<int>((long)units * K.WorkInts + (long)Math.Min(units, UnitChunk) * K.SplitInts);
         using var frameOffsets = a.Allocate1D<long>(frames + 1);
         using var frameInfo = a.Allocate1D<int>(Math.Max(1, frames * 2));
         using var vmeta = a.Allocate1D<long>(K.VMeta);
@@ -417,15 +418,16 @@ public sealed class Mp3EncoderGpu : IDisposable
 
         // masks: CBR at the model's threshold; VBR scaled by quality, 6 dB below (0) .. 6 dB above (9)
         float maskScale = vbr ? (float)Math.Pow(10, (-6 + 12.0 * o.VbrQuality!.Value / 9) / 10) : 1f;
-        const int UnitChunk = 1024;
         async Task QuantizeAsync(int requantOnly)
         {
+            int launches = K.QuantizeLaunches(QuantizerIterations);
             for (int first = 0; first < units; first += UnitChunk)
-                for (int launch = 0; launch < K.QuantizeLaunches(QuantizerIterations); launch++)
+                for (int launch = 0; launch < launches; launch++)
                 {
                     _quantize(Math.Min(UnitChunk, units - first), xr.View, xr34.View, _consts.View, ix.View, side.View, tables.View, xmin.View, work.View, lsf ? 1 : 0, requantOnly, first,
-                        launch, QuantizerIterations);
-                    await quantizers.LaunchedAsync(nameof(_quantize));
+                        launch, QuantizerIterations, units);
+                    // the first of a chunk, those that go on and the last (the split) by their own names: measurements
+                    await quantizers.LaunchedAsync(launch == 0 ? nameof(_quantize) + " first" : launch == launches - 1 ? nameof(_quantize) + " last" : nameof(_quantize));
                 }
         }
         for (int first = 0; first < units; first += UnitChunk)
@@ -475,7 +477,7 @@ public sealed class Mp3EncoderGpu : IDisposable
         {
             for (int first = 0; first < units; first += UnitChunk)
             {
-                _vbrQuantize(Math.Min(UnitChunk, units - first), xr.View, xr34.View, _consts.View, ix.View, side.View, tables.View, xmin.View, lsf ? 1 : 0, first);
+                _vbrQuantize(Math.Min(UnitChunk, units - first), xr.View, xr34.View, _consts.View, ix.View, side.View, tables.View, xmin.View, work.View, lsf ? 1 : 0, first, units);
                 await quantizers.LaunchedAsync(nameof(_vbrQuantize));
             }
             if (frames == 0) vmeta.MemSetToZero();
