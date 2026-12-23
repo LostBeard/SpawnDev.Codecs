@@ -30,7 +30,7 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      and inter frames from the frames coded, what the file is ahead or behind paid back over two seconds). Written 2026-12-23, tests not run yet.
    - [ ] R2 the AV1 encoder takes a quantizer for each frame and keeps its reference (`Av1InterFrameEncoder_QuantizerOfEachFrame`). Written, not run yet.
    - [ ] R3 a largest size for a frame / a buffer model (constant bitrate, for streaming). R3a DONE in `VideoRateControl` (`bufferSeconds`, `Fits`, `Coarser`; simulated clips: no
-      frame larger than what the player holds, at most 5 % of the frames coded again), `VideoFileEncodeOptions.VideoBufferSeconds`. R3b written, not built: each encoder can
+      frame larger than what the player holds, at most 5 % of the frames coded again), `VideoFileEncodeOptions.VideoBufferSeconds`. R3b written 2026-12-23, right on Velocity (CUDA, OpenCL, WebGPU, Wasm to come): each encoder can
       code its last inter frame again (`UndoFrame`). AV1 swaps `_reference` / `_frame` back and, with adapting probabilities, the kept
       context (two buffers take turns); VP9 `_refBuffer`, `_sinceKey`, `_lastFrameType` and the saved frame contexts (adapted in place: a copy before each frame); VP8 the slots, `_sinceGolden`,
       `_segmentRestart` and the kept probabilities (a copy before each frame). Tests: `Vp8 / Vp9 / Av1InterFrameEncoder_UndoneFrame_IsCodedAsNew`

@@ -140,23 +140,22 @@ public abstract partial class CodecsTestBase
     }
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task VideoFileEncoder_Vp8_FitsThePlayersBuffer() => PlayersBufferAsync(VideoCodec.Vp8, 40);
+    public Task VideoFileEncoder_Vp8_FitsThePlayersBuffer() => PlayersBufferAsync(VideoCodec.Vp8, 40, 0.5);
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task VideoFileEncoder_Vp9_FitsThePlayersBuffer() => PlayersBufferAsync(VideoCodec.Vp9, 80);
+    public Task VideoFileEncoder_Vp9_FitsThePlayersBuffer() => PlayersBufferAsync(VideoCodec.Vp9, 80, 0.25);
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task VideoFileEncoder_Av1_FitsThePlayersBuffer() => PlayersBufferAsync(VideoCodec.Av1, 80);
+    public Task VideoFileEncoder_Av1_FitsThePlayersBuffer() => PlayersBufferAsync(VideoCodec.Av1, 80, 0.5);
 
-    /// <summary>A calm clip with a burst of new pictures, at the bitrate it has at quantizer <paramref name="q"/>: a player with half a second of buffer never waits.</summary>
-    private async Task PlayersBufferAsync(VideoCodec codec, int q)
+    /// <summary>A calm clip with a burst of new pictures, at the bitrate it has at quantizer <paramref name="q"/>: a player that collects <paramref name="seconds"/> first never waits.</summary>
+    private async Task PlayersBufferAsync(VideoCodec codec, int q, double seconds)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try
         {
             const int w = 176, h = 144, frames = 20, fps = 20;
-            const double seconds = 0.5;
             // pictures 8 to 11: each a pan that jumps far
             var luma = Enumerable.Range(0, frames).Select(f => Av1SmoothPan(w, h, 1, f is >= 8 and < 12 ? f * 23 : f)).ToList();
             var rgb = luma.Select(y => y.Select(v => v / 255f).ToArray()).ToList();
@@ -203,6 +202,7 @@ public abstract partial class CodecsTestBase
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: {codec}, {w}x{h}, {frames} frames at {bitrate} bits/s, a buffer of {seconds} s ({bitrate / 8 * seconds:F0} B): only the average {average.Total} B, " +
                 $"{(average.Lowest < 0 ? $"a frame {-average.Lowest:F0} B too large" : $"at least {average.Lowest:F0} B held")}; with the buffer {fits.Total} B, at least {fits.Lowest:F0} B held, {again} tries again (luma MAE {error:F3})");
+            if (average.Lowest >= 0) failures.Add("the file fits without the buffer too: the test shows nothing");
             if (fits.Lowest < 0) failures.Add($"a frame was {-fits.Lowest:F0} B larger than what the player had");
             if (fits.Total > bitrate / 8.0 * (frames / (double)fps + seconds)) failures.Add($"{fits.Total} B are more than the bitrate and the buffer hold");
             foreach (var wrong in new[] { Options(null, 1, null), Options(bitrate, 0, null), Options(bitrate, double.NaN, null) })

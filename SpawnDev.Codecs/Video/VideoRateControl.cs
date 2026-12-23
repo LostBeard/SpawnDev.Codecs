@@ -28,6 +28,8 @@ internal sealed class VideoRateControl
     /// <summary>The bytes in the player's buffer when the next frame is due; without a buffer: no limit.</summary>
     private double _buffered = double.PositiveInfinity;
     private int _done;
+    /// <summary>The frame being coded did not fit at first (<see cref="Coarser"/>): the content changed, and the frames before it say little about the next.</summary>
+    private bool _again;
 
     /// <param name="bitrate">Bits per second, on average over the file.</param>
     /// <param name="framesPerSecond">Frames shown a second.</param>
@@ -89,6 +91,7 @@ internal sealed class VideoRateControl
     public int? Coarser(int index, int bytes)
     {
         if (index >= _steps.Length - 1) return null;
+        _again = true;
         // at least a sixth coarser a try: content whose bytes hardly follow the step does not take one try for each index
         double step = Math.Max(Math.Pow(Complexity(index, bytes) / Math.Max(1, 0.8 * _buffered), 1 / Exponent), _steps[index] * 7 / 6);
         return Math.Max(index + 1, IndexOf(step));
@@ -106,10 +109,12 @@ internal sealed class VideoRateControl
         if (_capacity > 0) _buffered = Math.Min(_capacity, _buffered + _frameBytes);
         _done++;
         double measured = Complexity(index, bytes);
-        if (key) _keyComplexity = _keyComplexity == 0 ? measured : Math.Sqrt(_keyComplexity * measured);
+        bool anew = _again;
+        _again = false;
+        if (key) _keyComplexity = _keyComplexity == 0 || anew ? measured : Math.Sqrt(_keyComplexity * measured);
         else
         {
-            _interComplexity = _interComplexity == 0 ? measured : Math.Sqrt(_interComplexity * measured);
+            _interComplexity = _interComplexity == 0 || anew ? measured : Math.Sqrt(_interComplexity * measured);
             _lastStep = _steps[index];
         }
     }
