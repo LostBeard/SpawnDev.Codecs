@@ -196,6 +196,10 @@ prediction's SAD.
       Shader size (2026-12-22): FrameKernel called the bool encoder at about 100 places, each a copy in WebGPU: 63,000 lines, 39 s to
       generate on the RX 590's PC. HeaderKernel and ModesKernel (a thread per macroblock) now put the decisions into a list
       (Vp8DecisionList), FrameKernel writes them with one call.
+      Launch length (2026-12-23): Windows resets a GPU after about 2 s in one submission. The serial kernels are resumable now, with their
+      state in device buffers: TokenKernel (16 macroblocks a launch), FirstPartitionKernel (64 regions), FrameHeadKernel and
+      CopyBytesKernel (they replace FrameKernel); the wave, search and filter passes go through a LaunchPacer. Test:
+      Vp8InterFrameEncoder_LaunchSizes_WriteTheSameFrames (1, 7 and 1000 macroblocks a launch: the same bytes).
 - [x] V4c golden / alt-ref references. DONE 2026-12-22 (tests: see V4e). Four frame slots (LAST, golden, alt-ref, the current frame); references move by
       slot, no copies. Golden = the key frame, then every GoldenInterval-th inter frame (7); the golden frame before
       it becomes alt-ref (refresh_golden 1, copy_to_alt 2; libvpx's order: the copy first, then the refresh). The motion search runs once

@@ -557,6 +557,55 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// The bool encoders stop after so many macroblocks and go on in the next launch, so that no launch grows with the picture: the frames must
+    /// not depend on where they stop. A key frame and two inter frames with 1, 7 and more macroblocks than the picture has a launch, against the
+    /// default; with one token partition, with four, and with more partitions than macroblock rows.
+    /// </summary>
+    [TestMethod(Timeout = 900000)]
+    public async Task Vp8InterFrameEncoder_LaunchSizes_WriteTheSameFrames()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var inter = new Vp8InterFrameEncoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (w, h, q, parts) in new[] { (175, 143, 8, 1), (175, 143, 40, 4), (16, 40, 10, 8) })
+            {
+                int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                inter.TokenPartitions = parts;
+                async Task<List<byte[]>> EncodeAsync(int? macroblocks)
+                {
+                    Vp8InterFrameEncoderGpu.MbsPerLaunchOverride = macroblocks;
+                    try
+                    {
+                        var frames = new List<byte[]>();
+                        for (int t = 0; t < 3; t++)
+                        {
+                            byte[] y = Vp8PanPlane(w, h, 2.5, 0.75, 0.5, t, 0), u = Vp8PanPlane(cw, ch, 3, 0.75, 0.5, t, 1), v = Vp8PanPlane(cw, ch, 3, 0.75, 0.5, t, 2);
+                            frames.Add(t == 0 ? await inter.EncodeKeyFrameAsync(y, u, v, w, h, q) : await inter.EncodeFrameAsync(y, u, v, w, h, q));
+                        }
+                        return frames;
+                    }
+                    finally { Vp8InterFrameEncoderGpu.MbsPerLaunchOverride = null; }
+                }
+                var expected = await EncodeAsync(null);
+                foreach (int macroblocks in new[] { 1, 7, 1000 })
+                {
+                    var frames = await EncodeAsync(macroblocks);
+                    for (int t = 0; t < 3; t++)
+                        if (!frames[t].AsSpan().SequenceEqual(expected[t]))
+                            failures.Add($"{w}x{h} q{q}, {parts} partitions: frame {t} with {macroblocks} macroblocks a launch is {frames[t].Length} bytes, others than the {expected[t].Length} by default");
+                }
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {w}x{h} q{q}, {parts} partitions: {string.Join(", ", expected.Select(f => f.Length))} bytes, the same for 1, 7 and 1000 macroblocks a launch: {failures.Count == 0}");
+                inter.TokenPartitions = 0;
+            }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// V4e token partitions: the same three frames with 1, 2, 4 and 8 partitions. Which partition a row's tokens are in changes no decision:
     /// the reconstructions are the same, our decoder and ffmpeg show them, and each partition past the first costs its size field and its
     /// coder's end. 16 x 40 has fewer macroblock rows than partitions (empty ones).

@@ -80,8 +80,10 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private readonly Accelerator _acc;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<short>, int, int, int, int, int> _header;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int, int, int> _modes;
-    private readonly Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int, int, int> _frame;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _tokens;
+    private readonly Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _firstPartition;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int> _frameHead;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int> _copyBytes;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int, int> _tokens;
     private readonly Action<Index1D, ArrayView<long>> _allIntra;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int> _loopFilter;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int> _rowSse;
@@ -251,10 +253,12 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             Vp8InterEncodeKernels.HeaderKernel);
         _modes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
             int, int, int>(Vp8InterEncodeKernels.ModesKernel);
-        _frame = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            int, int, int, int, int>(Vp8InterEncodeKernels.FrameKernel);
+        _firstPartition = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(
+            Vp8InterEncodeKernels.FirstPartitionKernel);
+        _frameHead = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(Vp8InterEncodeKernels.FrameHeadKernel);
+        _copyBytes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>(Vp8InterEncodeKernels.CopyBytesKernel);
         _tokens = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
-            int, int, int, int, int>(Vp8InterEncodeKernels.TokenKernel);
+            int, int, int, int, int, int, int, int>(Vp8InterEncodeKernels.TokenKernel);
         _allIntra = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>>(Vp8InterEncodeKernels.AllIntraKernel);
         _loopFilter = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
             ArrayView<int>, int, int>(Vp8FullLoopFilterKernel.LoopFilterKernel);
@@ -303,7 +307,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             ArrayView<int>, ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel);
         _pad = new PlanePadKernel(accelerator);
         // the decoder's tables, the block coder's constants, the frame's coefficient probabilities (the defaults to start) and their
-        // update flags (Vp8InterEncodeKernels.ProbsAt / FlagsAt): one buffer, FrameKernel's binding count stays
+        // update flags (Vp8InterEncodeKernels.ProbsAt / FlagsAt): one buffer, the kernels' binding counts stay
         var full = Vp8FullTables.Build();
         var tables = new byte[Vp8InterEncodeKernels.TablesTotal];
         Array.Copy(full, tables, full.Length);
@@ -323,7 +327,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             Vp8InterEncodeKernels.ChooseProbsKernel);
         _resetProbsKernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>>(Vp8InterEncodeKernels.ResetProbsKernel);
         _itab = accelerator.Allocate1D(Vp8FullIntTables.Build());
-        _outLen = accelerator.Allocate1D<int>(9);   // the frame's length, then its token partitions'
+        _outLen = accelerator.Allocate1D<int>(Vp8InterEncodeKernels.OutLenInts);
     }
 
     /// <summary>
@@ -500,7 +504,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// The motion search on the frame in <paramref name="slot"/>, as <paramref name="reference"/> 0 LAST (it writes the macroblocks' records), 1 golden,
     /// 2 alt-ref: its luma's pyramid (the source's is there), coarse to fine, then half / quarter pixels on the decoder's prediction.
     /// </summary>
-    private void SearchReference(ArrayView1D<byte, Stride1D.Dense> src, int slot, int reference, int lengthCost)
+    private async Task SearchReferenceAsync(ArrayView1D<byte, Stride1D.Dense> src, int slot, int reference, int lengthCost, LaunchPacer pacer)
     {
         int w = _mbCols * 16, h = _mbRows * 16, mbs = _mbCols * _mbRows;
         int half = _halfW * _halfH, quarter = _quarterW * _quarterH;
@@ -509,7 +513,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _downsample(new Index1D(half), luma, _half!.View, 0, w, w, h, half, _halfW);
         _downsample(new Index1D(quarter), _half.View, _quarter!.View, half, _halfW, _halfW, _halfH, quarter, _quarterW);
         _fullPel(new Index1D(mbs), _quarter.View, _half.View, src, luma, _searchArgs!.View, _fullMvs!.View);
+        await pacer.LaunchedAsync();
         _refine(new Index1D(mbs), _frames.View, _itab.View, src, _fullMvs.View, _recs!.View, _mvs!.View, (int)at, _mbCols, _mbRows, lengthCost, reference);
+        await pacer.LaunchedAsync();
     }
 
     /// <summary>The inter frame of the padded source <paramref name="src"/> into <paramref name="output"/>; its length.</summary>
@@ -526,13 +532,18 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         int lengthCost = 1 + Vp8Quantizer.Y1Ac(qIndex) / 32;
         // golden and alt-ref where they are another picture than LAST (and than each other)
         bool golden = GoldenReferences && _goldenSlot != _refSlot, alt = GoldenReferences && _altSlot != _refSlot && _altSlot != _goldenSlot;
-        if (golden) SearchReference(src, _goldenSlot, 1, lengthCost);
-        if (alt) SearchReference(src, _altSlot, 2, lengthCost);
-        SearchReference(src, _refSlot, 0, lengthCost);
+        // launches over the whole picture: a submission each
+        var searchPacer = new LaunchPacer(_acc, flushEvery: 1, waitEvery: 4);
+        if (golden) await SearchReferenceAsync(src, _goldenSlot, 1, lengthCost, searchPacer);
+        if (alt) await SearchReferenceAsync(src, _altSlot, 2, lengthCost, searchPacer);
+        await SearchReferenceAsync(src, _refSlot, 0, lengthCost, searchPacer);
         if (SplitMacroblocks)
             for (int sub = 0; sub < 2; sub++)   // the 8x8 quadrants, then the 4x4 sub-blocks from their vectors
+            {
                 _splitSearch(new Index1D(_mbCols * _mbRows * (sub == 0 ? 4 : 16)), _frames!.View, _itab.View, src, _mvs!.View, (int)refAt, _mbCols, _mbRows,
                     SadPerBit(qIndex), sub);
+                await searchPacer.LaunchedAsync();
+            }
 
         // the decoder's prediction into the other frame (it becomes the reference), then the residual against it
         EnsureDequantizers(qIndex);
@@ -552,7 +563,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _q.View.SubView(Vp8InterEncodeKernels.QArg.GoldenBase, 2).CopyFromCPU(new[] { golden ? (int)(_goldenSlot * _frameBytes) : -1, alt ? (int)(_altSlot * _frameBytes) : -1 });
         bool refreshGolden = GoldenReferences && ++_sinceGolden >= GoldenInterval;
         SetGoldenRefresh(refreshGolden);
-        WavePasses(src, cur, curAt, inter: true);
+        await WavePassesAsync(src, cur, curAt, inter: true);
         int length = await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: false, output);
         // the decoder's order (libvpx swap_frame_buffers): golden to alt-ref, then this frame to golden
         if (refreshGolden) { _altSlot = _goldenSlot; _goldenSlot = curSlot; _sinceGolden = 0; }
@@ -634,7 +645,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _mvs!.View.MemSetToZero();
         PlaceSegments(src, keyFrame: true);
         _allIntra(new Index1D(_mbCols * _mbRows), _costs!.View);
-        WavePasses(src, cur, curAt, inter: false);
+        await WavePassesAsync(src, cur, curAt, inter: false);
         int length = await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: true, output);
         SetAllReferences(curSlot);
         _hasReference = true;
@@ -673,8 +684,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// finished): in an inter frame the inter choice (four launches: CandidateKernel ..), then the intra choice against its cost (IntraBlockKernel ..), then the decoder's inter and
     /// intra passes on that diagonal.
     /// </summary>
-    private void WavePasses(ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<byte, Stride1D.Dense> cur, int curAt, bool inter)
+    private async Task WavePassesAsync(ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<byte, Stride1D.Dense> cur, int curAt, bool inter)
     {
+        var pacer = WavePacer();
         long lumaBytes = Vp8FrameLayout.LumaSize(_mbCols, _mbRows), chromaBytes = Vp8FrameLayout.ChromaSize(_mbCols, _mbRows);
         long uAt = Vp8FrameLayout.UOffset(_mbCols, _mbRows), vAt = Vp8FrameLayout.VOffset(_mbCols, _mbRows);
         int diagonals = _mbCols + Vp8FullMeta.WaveRowWeight * (_mbRows - 1);
@@ -687,28 +699,47 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
                 const int candidates = Vp8InterEncodeKernels.Candidate.Count;
                 _candidates(new Index1D(count * 3), _frames!.View, src, _coeffs!.View, _recs!.View, _mvs!.View, _cands!.View, _q!.View, _tables.View, _cost.View, _itab.View,
                     _mbCols, _mbRows, d, rowLo);
+                await pacer.LaunchedAsync();
                 _codeCandidates(new Index1D(count * candidates * 24), _frames.View, src, _coeffs.View, _recs.View, _cands.View, _q.View, _itab.View, _mbCols, _mbRows, d, rowLo);
+                await pacer.LaunchedAsync();
                 _price(new Index1D(count * candidates), _coeffs.View, _recs.View, _costs!.View, _cands.View, _q.View, _tables.View, _cost.View, _mbCols, _mbRows, d, rowLo);
+                await pacer.LaunchedAsync();
                 _commit(new Index1D(count * 25), _frames.View, _coeffs.View, _recs.View, _mvs.View, _costs.View, _cands.View, _q.View, _itab.View, _mbCols, _mbRows, d, rowLo);
+                await pacer.LaunchedAsync();
             }
             if (!inter || IntraMacroblocks)
             {
                 const int modes = Vp8InterEncodeKernels.IntraTrial.Modes;
                 _intraBlocks(new Index1D(count * modes * 24), _frames!.View, src, _coeffs!.View, _recs!.View, _cands!.View, _q!.View, curAt, _mbCols, _mbRows, d, rowLo);
+                await pacer.LaunchedAsync();
                 if (BPredMacroblocks)
+                {
                     _bPredSearch(new KernelConfig(count, _bPredLanes), _frames.View, src, _coeffs.View, _recs.View, _costs!.View, _cands.View, _q.View, _tables.View, _cost.View,
                         curAt, _mbCols, _mbRows, d, rowLo);
+                    await pacer.LaunchedAsync();
+                }
                 _intraPrice(new Index1D(count * modes * 2), _coeffs.View, _recs.View, _costs!.View, _cands.View, _q.View, _tables.View, _cost.View, _mbCols, _mbRows, d, rowLo);
+                await pacer.LaunchedAsync();
                 _intraCommit(new Index1D(count * 25), _coeffs.View, _recs.View, _mvs!.View, _costs.View, _cands.View, _q.View, _mbCols, _mbRows, d, rowLo);
+                await pacer.LaunchedAsync();
             }
             if (inter)
+            {
                 _recon(new Index1D(count), cur.SubView(0, lumaBytes), cur.SubView(uAt, chromaBytes), cur.SubView(vAt, chromaBytes),
                     _recs!.View, _coeffs!.View, _meta!.View, d, rowLo, 2);
+                await pacer.LaunchedAsync();
+            }
             if (!inter || IntraMacroblocks)
+            {
                 _recon(new Index1D(count), cur.SubView(0, lumaBytes), cur.SubView(uAt, chromaBytes), cur.SubView(vAt, chromaBytes),
                     _recs!.View, _coeffs!.View, _meta!.View, d, rowLo, 0);
+                await pacer.LaunchedAsync();
+            }
         }
     }
+
+    /// <summary>The pacer of the launches over one diagonal: a thread a macroblock (or a block of one), so each is much shorter than a few ms.</summary>
+    private LaunchPacer WavePacer() => new(_acc, LaunchPacer.FlushEvery, 2 * LaunchPacer.WaitEvery);
 
     /// <summary>The loop filter search and application, the bitstream, the frame's diagnostics; the frame becomes the reference.</summary>
     private async Task<int> FinishFrameAsync(ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<byte, Stride1D.Dense> cur, int curSlot, int qIndex, bool keyFrame,
@@ -716,15 +747,16 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     {
         // every candidate level on a copy, the closest to the source chosen (into _meta), then applied
         var trial = _trial!.View;
+        var pacer = WavePacer();
         for (int c = 0; c < FilterLevels.Length; c++)
         {
             cur.CopyTo(trial);
             _lfMeta!.View.SubView(Vp8FullMeta.FilterLevel, 1).CopyFromCPU(new[] { FilterLevels[c] });
-            Filter(trial, _lfMeta.View);
+            await FilterAsync(trial, _lfMeta.View, pacer);
             _rowSse(new Index1D(SseRows), trial, src, _sums!.View, 0, c * SseRows, _mbCols, _mbRows, _width, _height);
         }
         _pick(new Index1D(1), _sums!.View, _levels.View, _meta!.View, FilterLevels.Length, SseRows);
-        Filter(cur, _meta.View);
+        await FilterAsync(cur, _meta.View, pacer);
         int packet = await WriteFrameIntoAsync(qIndex, keyFrame, output);
         var levelAndIntra = await _meta.View.CopyToHostAsync();
         LastFilterLevel = levelAndIntra[Vp8FullMeta.FilterLevel];
@@ -784,7 +816,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private int SseRows => _height + 2 * ((_height + 1) >> 1);
 
     /// <summary>The decoder's loop filter on the Vp8FrameLayout frame <paramref name="frame"/> at the level in <paramref name="meta"/> (0: nothing), diagonal by diagonal.</summary>
-    private void Filter(ArrayView1D<byte, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> meta)
+    private async Task FilterAsync(ArrayView1D<byte, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> meta, LaunchPacer pacer)
     {
         long lumaBytes = Vp8FrameLayout.LumaSize(_mbCols, _mbRows), chromaBytes = Vp8FrameLayout.ChromaSize(_mbCols, _mbRows);
         var y = frame.SubView(0, lumaBytes);
@@ -796,6 +828,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             Vp8FullKeyframeDecoderGpu.GetWaveRows(d, _mbCols, _mbRows, out int rowLo, out int count);
             if (count <= 0) continue;   // a single-column picture has no macroblock on odd diagonals
             _loopFilter(new Index1D(count), y, u, v, _recs!.View, meta, d, rowLo);
+            await pacer.LaunchedAsync();
         }
     }
 
@@ -860,12 +893,40 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         ChooseProbabilities(reset: keyFrame || _resetProbs, estimate: false);
         _resetProbs = false;
         int log2Parts = Log2Partitions(), partBytes = PartitionBytes(_mbCols, _mbRows, log2Parts);
-        _tokens(new Index1D(1 << log2Parts), _tables.View, _recs.View, _coeffs.View, _scratch!.View, _outLen.View, _mbCols, _mbRows, log2Parts, _p1At, partBytes);
         _header(new Index1D(1), _tables.View, _recs.View, _meta!.View, _decisions!.View, _mbCols, _mbRows, qIndex, keyFrame ? 1 : 0, log2Parts);
         _modes(new Index1D(_mbCols * _mbRows), _tables.View, _recs.View, _mvs!.View, _meta.View, _decisions.View, _mbCols, _mbRows, keyFrame ? 1 : 0);
-        _frame(new Index1D(1), _decisions.View, _scratch.View, output, _outLen.View, _meta.View, _mbCols * _mbRows, _p1At, keyFrame ? 1 : 0, log2Parts, partBytes);
-        return (await _outLen.CopyToHostAsync())[0];
+        // the bool encoders, a thread each, so many macroblocks a launch
+        var pacer = new LaunchPacer(_acc);
+        int parts = 1 << log2Parts, mbs = _mbCols * _mbRows;
+        int own = ((_mbRows + parts - 1) >> log2Parts) * _mbCols, step = MbsPerLaunchOverride ?? Vp8InterEncodeKernels.MbsPerLaunch;   // the first partition has the most rows
+        for (int at = 0; at < own; at += step)
+        {
+            _tokens(new Index1D(parts), _tables.View, _recs.View, _coeffs!.View, _scratch!.View, _outLen.View, _mbCols, _mbRows, log2Parts, _p1At, partBytes,
+                at, step, at + step >= own ? 1 : 0);
+            await pacer.LaunchedAsync();
+        }
+        int regions = MbsPerLaunchOverride ?? Vp8InterEncodeKernels.RegionsPerLaunch;
+        for (int at = 0; at <= mbs; at += regions)
+        {
+            _firstPartition(new Index1D(1), _decisions.View, _scratch!.View, _outLen.View, mbs, _p1At, at, regions, at + regions > mbs ? 1 : 0);
+            await pacer.LaunchedAsync();
+        }
+        _frameHead(new Index1D(1), output, _outLen.View, _meta.View, keyFrame ? 1 : 0, log2Parts);
+        // the partitions to their places: their lengths are all the host reads
+        var lengths = await _outLen.View.SubView(0, Vp8InterEncodeKernels.Lengths).CopyToHostAsync();
+        int to = Vp8InterEncodeKernels.HeadBytes(keyFrame);
+        _copyBytes(new Index1D(lengths[0]), _scratch!.View, output, 0, to);
+        to += lengths[0] + 3 * (parts - 1);
+        for (int p = 0; p < parts; p++)
+        {
+            _copyBytes(new Index1D(lengths[1 + p]), _scratch.View, output, _p1At + p * partBytes, to);
+            to += lengths[1 + p];
+        }
+        return to;
     }
+
+    /// <summary>Tests only: the macroblocks (and decision list regions) a launch of the bool encoders codes.</summary>
+    internal static int? MbsPerLaunchOverride;
 
     private void Release()
     {

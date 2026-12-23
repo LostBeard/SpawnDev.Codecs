@@ -57,7 +57,7 @@ internal static class Vp8InterEncodeKernels
         TablesTotal = EstAt + 1056;
 
     /// <summary>
-    /// One thread, the first of three kernels that write a frame (then <see cref="ModesKernel"/>, <see cref="FrameKernel"/>): the frame's own
+    /// One thread, the first of three kernels that write a frame's first partition (then <see cref="ModesKernel"/>, <see cref="FirstPartitionKernel"/>): the frame's own
     /// probabilities and counts from the records into <paramref name="meta"/>, and the header's decisions into <paramref name="list"/>
     /// (<see cref="Vp8DecisionList"/>). <paramref name="tables"/>: <see cref="Vp8FullTables"/> and the frame's coefficient probabilities
     /// (<see cref="ProbsAt"/>).
@@ -206,18 +206,36 @@ internal static class Vp8InterEncodeKernels
     }
 
     /// <summary>
-    /// One thread: the decisions of <paramref name="list"/> (the header's, then every macroblock's) through the bool encoder into the first
-    /// partition, at 0 in <paramref name="scratch"/>, then the frame into <paramref name="output"/>: its tag, that partition and the
-    /// 2^<paramref name="log2Parts"/> token partitions TokenKernel wrote from <paramref name="p1At"/>, <paramref name="partBytes"/> apart, their lengths in
-    /// outLen[1 ..]. The frame's length to <paramref name="outLen"/>[0].
+    /// A bool encoder is one thread, so its launches are bounded by work, not by the picture: the macroblocks a launch codes of each token
+    /// partition, and the regions of the decision list a launch codes of the first one. A launch over a whole frame grows with the picture and
+    /// the quantizer until a slow GPU cannot finish it within the OS watchdog's limit.
     /// </summary>
-    public static void FrameKernel(Index1D i, ArrayView<short> list, ArrayView<byte> scratch, ArrayView<byte> output, ArrayView<int> outLen, ArrayView<int> meta,
-        int macroblocks, int p1At, int keyFrame, int log2Parts, int partBytes)
+    public const int MbsPerLaunch = 16, RegionsPerLaunch = 64;
+
+    /// <summary>
+    /// outLen: the first partition's length, the token partitions' (<see cref="Lengths"/> in all), then each one's bool encoder between two
+    /// launches (<see cref="CoderAt"/>, the first partition's last).
+    /// </summary>
+    public const int Lengths = 9, OutLenInts = Lengths + Lengths * CoderInts;
+    private const int CoderInts = 4;   // Vp8BoolEncoderGpu.Save
+
+    private static long CoderAt(int coder) => Lengths + coder * CoderInts;
+
+    /// <summary>
+    /// One thread: <paramref name="regions"/> regions of <paramref name="list"/> from <paramref name="first"/> on (0 the header's decisions, then a
+    /// region per macroblock) through the bool encoder into the first partition, at 0 in <paramref name="scratch"/>.
+    /// <paramref name="finish"/> != 0, the last launch: ends the partition, its length to outLen[0].
+    /// </summary>
+    public static void FirstPartitionKernel(Index1D i, ArrayView<short> list, ArrayView<byte> scratch, ArrayView<int> outLen,
+        int macroblocks, int p1At, int first, int regions, int finish)
     {
         if (i != 0) return;
         var p0 = scratch.SubView(0, p1At);
         var bw = Vp8BoolEncoderGpu.Init();
-        for (int region = 0; region <= macroblocks; region++)
+        if (first != 0) bw = Vp8BoolEncoderGpu.Load(outLen, CoderAt(Lengths - 1));
+        int last = first + regions;
+        last = last < macroblocks + 1 ? last : macroblocks + 1;
+        for (int region = first; region < last; region++)
         {
             long start = Vp8DecisionList.At(region);
             int count = list[start];
@@ -227,12 +245,27 @@ internal static class Vp8InterEncodeKernels
                 Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, decision & 1, decision >> 1);
             }
         }
-        Vp8BoolEncoderGpu.Stop(ref bw, p0);
-        int first = (int)bw.OutLen;
+        if (finish != 0)
+        {
+            Vp8BoolEncoderGpu.Stop(ref bw, p0);
+            outLen[0] = (int)bw.OutLen;
+        }
+        else Vp8BoolEncoderGpu.Save(outLen, CoderAt(Lengths - 1), ref bw);
+    }
 
+    /// <summary>The bytes before a frame's first partition: the tag, and a key frame's start code and size.</summary>
+    public static int HeadBytes(bool keyFrame) => keyFrame ? 10 : 3;
+
+    /// <summary>
+    /// One thread: what a frame holds besides its partitions, from their lengths in <paramref name="outLen"/>: the tag (and a key frame's start code
+    /// and size) at 0 in <paramref name="output"/>, and behind the first partition the sizes of the token partitions but the last.
+    /// </summary>
+    public static void FrameHeadKernel(Index1D i, ArrayView<byte> output, ArrayView<int> outLen, ArrayView<int> meta, int keyFrame, int log2Parts)
+    {
+        if (i != 0) return;
         // frame tag (little endian): bit 0 = 0 key / 1 inter frame, bits 1..3 version 0, bit 4 shown, bits 5..23 the first
         // partition's size; a key frame then the start code 9D 01 2A and the width and height (14 bits each, scale 0)
-        int tag = (keyFrame != 0 ? 0 : 1) | (1 << 4) | (first << 5);
+        int first = outLen[0], tag = (keyFrame != 0 ? 0 : 1) | (1 << 4) | (first << 5);
         output[0] = (byte)tag;
         output[1] = (byte)(tag >> 8);
         output[2] = (byte)(tag >> 16);
@@ -245,46 +278,51 @@ internal static class Vp8InterEncodeKernels
             output[8] = (byte)height; output[9] = (byte)(height >> 8);
             head = 10;
         }
-        for (int k = 0; k < first; k++) output[head + k] = p0[k];
-        // the token partitions: the size of each but the last (3 bytes, little endian), then their bytes
-        int parts = 1 << log2Parts, at = head + first;
-        for (int p = 0; p < parts - 1; p++)
+        // 3 bytes each, little endian
+        int at = head + first;
+        for (int p = 0; p < (1 << log2Parts) - 1; p++)
         {
             int size = outLen[1 + p];
             output[at + p * 3] = (byte)size;
             output[at + p * 3 + 1] = (byte)(size >> 8);
             output[at + p * 3 + 2] = (byte)(size >> 16);
         }
-        at += 3 * (parts - 1);
-        for (int p = 0; p < parts; p++)
-        {
-            int size = outLen[1 + p];
-            long from = (long)p1At + (long)p * partBytes;
-            for (int k = 0; k < size; k++) output[at + k] = scratch[from + k];
-            at += size;
-        }
-        outLen[0] = at;
     }
 
+    /// <summary>Thread = one byte: a partition from <paramref name="scratch"/> to its place in the frame.</summary>
+    public static void CopyBytesKernel(Index1D i, ArrayView<byte> scratch, ArrayView<byte> output, int from, int to) => output[to + i] = scratch[from + i];
+
     /// <summary>
-    /// Thread = one token partition (of 2^<paramref name="log2Parts"/>): the tokens of every 2^log2Parts-th macroblock row from its own on, into
-    /// <paramref name="scratch"/> at p1At + part * partBytes; its length to outLen[1 + part]. The coded macroblocks' blocks (Y2, 16 luma, 4 U, 4 V) in
+    /// Thread = one token partition (of 2^<paramref name="log2Parts"/>): the tokens of the macroblocks <paramref name="first"/> to
+    /// <paramref name="first"/> + <paramref name="macroblocks"/> of its own rows (every 2^log2Parts-th from its own on), into
+    /// <paramref name="scratch"/> at p1At + part * partBytes; <paramref name="finish"/> != 0, the last launch: ends the partition, its length to
+    /// outLen[1 + part]. The coded macroblocks' blocks (Y2, 16 luma, 4 U, 4 V) in
     /// raster order, each with the above / left "has coefficients" contexts a decoder has there (Vp8FullTokenKernel): they come from the
     /// neighbours' levels (<see cref="NeighbourContexts"/>), all final by now, so no partition waits for the row above in another one.
     /// </summary>
     public static void TokenKernel(Index1D index, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<short> coeffs, ArrayView<byte> scratch,
-        ArrayView<int> outLen, int mbCols, int mbRows, int log2Parts, int p1At, int partBytes)
+        ArrayView<int> outLen, int mbCols, int mbRows, int log2Parts, int p1At, int partBytes, int first, int macroblocks, int finish)
     {
         int part = index;
         var p = scratch.SubView((long)p1At + (long)part * partBytes, partBytes);
         var blockConsts = tables.SubView(Vp8FullTables.Total, Vp8CoefBlockEncoderGpu.ConstsTotalBytes);
         var tw = Vp8BoolEncoderGpu.Init();
-        for (int mbRow = part; mbRow < mbRows; mbRow += 1 << log2Parts)
-            for (int mbCol = 0; mbCol < mbCols; mbCol++)
-                if (recs[((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size + Vp8MbRecord.Skip] == 0)
-                    WriteTokens(ref tw, p, tables, recs, coeffs, blockConsts, mbCols, mbRow, mbCol);
-        Vp8BoolEncoderGpu.Stop(ref tw, p);
-        outLen[1 + part] = (int)tw.OutLen;
+        if (first != 0) tw = Vp8BoolEncoderGpu.Load(outLen, CoderAt(part));
+        // the partitions have the same number of rows, or one less from some partition on
+        int own = ((mbRows - part + (1 << log2Parts) - 1) >> log2Parts) * mbCols, last = first + macroblocks;
+        last = last < own ? last : own;
+        for (int k = first; k < last; k++)
+        {
+            int row = k / mbCols, mbCol = k - row * mbCols, mbRow = part + (row << log2Parts);
+            if (recs[((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size + Vp8MbRecord.Skip] == 0)
+                WriteTokens(ref tw, p, tables, recs, coeffs, blockConsts, mbCols, mbRow, mbCol);
+        }
+        if (finish != 0)
+        {
+            Vp8BoolEncoderGpu.Stop(ref tw, p);
+            outLen[1 + part] = (int)tw.OutLen;
+        }
+        else Vp8BoolEncoderGpu.Save(outLen, CoderAt(part), ref tw);
     }
 
     /// <summary>
