@@ -138,8 +138,8 @@ internal class VideoRateControl
         }
     }
 
-    /// <summary>The bytes of a frame at another quantizer index than the one it was coded at.</summary>
-    public double BytesAt(int bytes, int index, int otherIndex) => bytes * Math.Pow(_steps[index] / _steps[otherIndex], Exponent);
+    /// <summary>The bytes of a frame at another quantizer step than the one it was coded at.</summary>
+    public static double BytesAt(int bytes, double step, double otherStep) => bytes * Math.Pow(step / otherStep, Exponent);
 
     protected double Complexity(int index, int bytes) => Math.Max(1, bytes) * Math.Pow(_steps[index], Exponent);
 

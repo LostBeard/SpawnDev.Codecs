@@ -38,7 +38,8 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
    - [ ] R4 `VideoFileEncodeOptions.VideoTwoPass`: the first pass is R1's, for the average alone; `VideoTwoPassRateControl` plans from its log (one step for the file, key frames
      finer, busy content coarser by complexity^0.2; with a buffer, stretches between full and empty share one factor) and follows what the frames take. Second pass: the first's key
      frames, no trial inter frames at cuts. Simulated clips: no loss on steady ones, 0.4 to 4 dB on clips that change. Written 2026-12-23, tests not run yet.
-   - [ ] R5 crf that gives libvpx's / libaom's quality.
+   - [ ] R5 crf that gives libvpx's / libaom's quality. First the measurement: `Bench_VideoFileEncoder_Vp8 / Vp9 / Av1_QualityOfCrf` (which quantizer gives the PSNR of ffmpeg's crf N; key
+     frames finer by `KeyStepRatio`, default 1, worth it?). Then `VideoFileEncodeOptions.Crf` from its numbers; `QIndex` stays one quantizer for every frame. Bench written 2026-12-23, not run yet.
 5. **VP9 profiles 1..3 encoding** (4:4:4, 10 / 12-bit: the decoder's IVp9Bits split shows the way).
 
 Each step gets its own section with checkboxes when it starts.
