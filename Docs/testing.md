@@ -72,6 +72,7 @@ assembly):
 | `scripts/audio/make_mp3_decoder_fixtures.py`, `minimp3_ref.c` | minimp3 | `TestData/Mp3Dec` |
 | `scripts/audio/make_opus_channel_file_cases.py` | libopus 1.5.2 (fixed point, built from source) | the table in `CodecsTestBase.OpusFileChannelsTests.cs` |
 | `scripts/audio/make_ogg_opus_fixtures.py`, `make_ogg_opus_layout_fixtures.py` | the ffmpeg binary, as a black box | `TestData/OggOpus`, `TestData/OggOpusLayout` |
+| `scripts/audio/make_sound_file_fixtures.py` | the ffmpeg binary, as a black box, and the formats' specifications where it departs from them | `TestData/SoundFiles` |
 | `scripts/images/make_webp_anim_lossy_fixtures.py` | Pillow 13 / libwebp 1.6.0 | `TestData/WebPAnimLossy` |
 | `scripts/video/make_webm_mux_fixtures.py`, `make_mp4_mux_fixtures.py` | `ffmpeg -c copy -fflags +bitexact` | `TestData/WebMMux`, `TestData/Mp4Mux` |
 | `scripts/video/libvpx_ref`, `make_vp9_header_fixtures.py` | libvpx v1.17.0 built from source with stage hooks | VP9 decoder oracle |

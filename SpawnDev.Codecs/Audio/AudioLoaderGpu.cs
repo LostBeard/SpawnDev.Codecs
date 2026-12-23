@@ -1,0 +1,110 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// Sound files to interleaved float samples, for what VideoLoaderGpu does with a video's sound: Ogg (Opus, Vorbis, FLAC, also chained), MP3, FLAC, WAV, Wave64, AIFF, AU, and the first sound track
+// of a WebM / Matroska or MP4 (M4A) file. The reading of the files is in OggSoundReader, PcmFileReader and SoundTrack, the decoding in SoundLoaderGpu.
+
+using ILGPU.Runtime;
+using SpawnDev.Codecs.Container;
+using SpawnDev.Codecs.Container.Matroska;
+using SpawnDev.Codecs.Container.Mp4;
+using SpawnDev.Codecs.Container.Ogg;
+using SpawnDev.Codecs.Video;
+
+namespace SpawnDev.Codecs.Audio;
+
+/// <summary>A sound file's sound.</summary>
+/// <param name="Audio">The samples; null if the codec does not decode here.</param>
+public sealed record LoadedAudioFile(LoadedAudio? Audio)
+{
+    /// <summary>The track of a WebM, Matroska or MP4 file whose codec does not decode here (AAC: SpawnDev.MultiMedia's decoder takes it), with what a decoder needs.</summary>
+    public UndecodedAudio? UndecodedAudio { get; init; }
+}
+
+/// <summary>
+/// Loads sound files: Ogg (.opus, .ogg, .oga) with Opus, Vorbis or FLAC, MP3, FLAC, WAV (8 to 64 bits, floating point, A-law, mu-law, MP3), Wave64, AIFF, AU, and the sound of WebM, Matroska
+/// and MP4 files. As many samples as the file says play, without a codec's padding, with the channels in the order of a WAVE file. Keep one per accelerator: it holds the kernels that it built.
+/// </summary>
+public sealed class AudioLoaderGpu : IDisposable
+{
+    private readonly SoundLoaderGpu _sounds;
+
+    /// <summary>Compiles nothing: the first load of a codec builds its kernels, or <see cref="WarmUpAsync"/>.</summary>
+    public AudioLoaderGpu(Accelerator accelerator)
+    {
+        ArgumentNullException.ThrowIfNull(accelerator);
+        _sounds = new SoundLoaderGpu(accelerator);
+    }
+
+    /// <summary>Builds the kernels that loading <paramref name="file"/> needs, without decoding it. In a browser the first build of a codec can take long.</summary>
+    public Task WarmUpAsync(byte[] file)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        return _sounds.HoldAsync(Open(file).Tracks.FirstOrDefault());
+    }
+
+    /// <summary>
+    /// Decodes <paramref name="file"/>. Throws a NotSupportedException for a codec or container that does not load, and for a chained Ogg file whose links differ in their rate or number of
+    /// channels: there is one of each for the result.
+    /// </summary>
+    public async Task<LoadedAudioFile> LoadAsync(byte[] file)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        var (tracks, undecoded) = Open(file);
+        if (undecoded != null) return new LoadedAudioFile((LoadedAudio?)null) { UndecodedAudio = undecoded };
+        var sounds = new List<LoadedAudio>();
+        foreach (var track in tracks)
+        {
+            var sound = (await _sounds.DecodeAsync(track)).Sound;
+            if (sounds.Count > 0 && (sound.SampleRate != sounds[0].SampleRate || sound.Channels != sounds[0].Channels))
+                throw new NotSupportedException($"A chained Ogg file whose links differ: {sounds[0].Channels} channels at {sounds[0].SampleRate} Hz, then {sound.Channels} at {sound.SampleRate}.");
+            sounds.Add(sound);
+        }
+        if (sounds.Count == 1) return new LoadedAudioFile(sounds[0]);
+        return new LoadedAudioFile(sounds[0] with { Samples = SoundLoaderGpu.Cut(sounds.Select(s => s.Samples).ToList(), sounds[0].Channels, 0, 0, -1) });
+    }
+
+    private static (IReadOnlyList<SoundTrack> Tracks, UndecodedAudio? Undecoded) Open(byte[] file)
+    {
+        if (VideoLoaderGpu.IsMatroska(file))
+        {
+            var mkv = new MatroskaContainer(new MemoryStream(file, writable: false));
+            var track = mkv.Tracks.FirstOrDefault(t => t.IsAudio) ?? throw new InvalidDataException("No sound track.");
+            return One(SoundTrack.FromMatroska(track, mkv.Frames.Where(f => f.TrackNumber == track.TrackNumber).ToList(), mkv.SegmentInfo.TimestampScaleNs));
+        }
+        if (file.AsSpan(Math.Min(4, file.Length)).StartsWith("ftyp"u8))
+            return One(SoundTrack.FromMp4(Mp4Demuxer.Read(file).FirstOrDefault(t => t.Handler == "soun") ?? throw new InvalidDataException("No sound track.")));
+        if (PcmFileReader.Read(file) is { } pcm) return ([pcm], null);
+        if (file.AsSpan().StartsWith("OggS"u8)) return (OggSoundReader.Read(file), null);
+
+        int start = BehindId3(file);
+        if (file.AsSpan(start).StartsWith("fLaC"u8)) return ([new SoundTrack(SoundCodec.Flac, null, [start == 0 ? file : file[start..]], 0, 0)], null);
+        // the first header of MPEG audio: 11 bits of 1; layer III is 1. Layer 0 is ADTS.
+        bool mpeg = file.Length > start + 1 && file[start] == 0xFF && (file[start + 1] & 0xE0) == 0xE0;
+        if (mpeg && (file[start + 1] >> 1 & 3) == 0) throw new NotSupportedException("AAC (ADTS) does not decode here.");
+        if (!mpeg && file.AsSpan().IndexOf("OggS"u8) >= 0) return (OggSoundReader.Read(file), null);   // other data in front
+        // ID3v1, junk between frames and so on are the decoder's to find
+        return ([new SoundTrack(SoundCodec.Mp3, null, [file], 0, 0)], null);
+    }
+
+    private static (IReadOnlyList<SoundTrack>, UndecodedAudio?) One((SoundTrack? Sound, UndecodedAudio? Undecoded) track)
+    {
+        var tracks = new List<SoundTrack>();
+        if (track.Sound != null) tracks.Add(track.Sound);
+        return (tracks, track.Undecoded);
+    }
+
+    /// <summary>Where the file goes on behind the ID3v2 tags in front.</summary>
+    private static int BehindId3(byte[] file)
+    {
+        long at = 0;
+        while (at + 10 <= file.Length && file.AsSpan((int)at).StartsWith("ID3"u8))
+        {
+            var h = file.AsSpan((int)at, 10);
+            at += 10 + (h[6] << 21 | h[7] << 14 | h[8] << 7 | h[9]) + ((h[5] & 0x10) != 0 ? 10 : 0);   // sizes have 7 bits a byte; a footer is as long as the header
+        }
+        return (int)Math.Min(at, file.Length);
+    }
+
+    /// <summary>Releases the decoders that keep the kernels built.</summary>
+    public void Dispose() => _sounds.Dispose();
+}

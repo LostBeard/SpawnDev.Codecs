@@ -49,7 +49,7 @@ and reads back the finished file or picture. The same library and the same kerne
   LoadVideo, in every chroma format, bit depth and colour matrix, with Opus, Vorbis, MP3, FLAC or PCM sound.
 - **Audio:** an Opus decoder (SILK, CELT, hybrid, loss concealment) and a CELT-only Opus encoder that are byte-identical
   with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
-  and an MP3 encoder and decoder.
+  and an MP3 encoder and decoder. `AudioLoaderGpu` turns a sound file (Ogg, MP3, FLAC, WAV, AIFF, AU, WebM, MP4) into samples.
 - **One API shape everywhere.** Every entry point has three overloads: data already on the accelerator (`ArrayView1D`),
   a JS typed array in the browser (`TypedArray`, never touching the .NET heap) and managed memory (`byte[]`).
 - **Bounded launches.** Serial stages (bit writers, entropy coders) are resumable chains of short launches, so no kernel
@@ -192,7 +192,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **Opus** | `OpusEncoderGpu` (CELT-only: 2.5 .. 120 ms, CBR / VBR / constrained VBR, complexity 0..9, 8 .. 48 kHz; byte-identical with libopus 1.5.2), `OpusMultistreamEncoderGpu` (surround sound, ambisonics, up to 255 channels); `OggOpusEncoder` (a whole `.opus` file, also with surround sound) | `OpusDecoderGpu` (SILK, CELT, hybrid, mode switches, redundancy, loss concealment, in-band FEC, DTX; equal to libopus 1.5.2), `OpusMultistreamDecoderGpu` (surround sound and up to 255 channels) |
 | **Textures** | `BcnEncoderGpu` (BC1, BC3, BC4, BC5), `Bc7EncoderGpu` | `BcnDecoderGpu` (BC1, BC3, BC4, BC5, BC7) |
 | **Compression** | `ZlibCompressorGpu`, `DeflateGpu`, `Lz4FrameCompressorGpu`, `SnappyCompressorGpu`, `GDeflateCompressorGpu`; `ShuffleFilterGpu` and `WeightPackGpu` (lossless tensor packing) | `InflateGpu`, `Lz4FrameDecompressorGpu`, `SnappyDecompressorGpu`, `GDeflateDecompressorGpu` |
-| **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP9 or AV1 video and Opus audio) | `VideoLoaderGpu` (VP8 / VP9 / AV1 in WebM, Matroska, MP4 or IVF to RGB frames, frame rate and Opus, Vorbis, MP3, FLAC or PCM audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (one WebM or Matroska file) |
+| **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP9 or AV1 video and Opus audio) | `VideoLoaderGpu` (VP8 / VP9 / AV1 in WebM, Matroska, MP4 or IVF to RGB frames, frame rate and Opus, Vorbis, MP3, FLAC or PCM audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (one WebM or Matroska file), `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU and the sound of WebM, Matroska and MP4) |
 | **Containers** | Ogg (`OggOpusWriter`), IVF, `WebMWriter` (WebM and MKV), `Mp4Writer` (AV1 or VP9 video, Opus audio) | Ogg, IVF, Matroska / WebM, an MP4 box reader |
 
 RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 encoder is
@@ -277,7 +277,7 @@ red-checked: the fix is disabled and the test must fail by name.
 | [Status](Docs/status.md) | Every codec by backend, with the evidence |
 | [Images](Docs/images.md) | PNG, JPEG, WebP, GIF, BMP, layered PSD: API, options, limits |
 | [Video](Docs/video.md) | VP8, VP9, AV1: API, batches, limits |
-| [Audio](Docs/audio.md) | Vorbis, FLAC, Opus, audio containers |
+| [Audio](Docs/audio.md) | sound files, Vorbis, FLAC, Opus, MP3, audio containers |
 | [API shape](Docs/api.md) | The three overloads, buffers, zero copy in the browser |
 | [Architecture](Docs/architecture.md) | Host as coordinator, bounded launches, browser shader budget |
 | [Testing](Docs/testing.md) | PlaywrightMultiTest, fixtures and oracles, environment switches |

@@ -35,6 +35,7 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
 | Vorbis | floor type 0 unsupported | mono only, fixed block size, minimal floor/residue: far from libvorbis |
 | FLAC | complete | 4-24 bit only; not byte-identical with libFLAC |
 | MP3 | Layer III only; files >= 2 GB rejected | no mixed blocks, intensity stereo, scfsi, preflag, VBR reservoir (PLAN-MP3.md, check current) |
+| Sound files | `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU, WebM, Matroska, MP4) is of 2026-12-23, not built yet. Missing: ADPCM (IMA, Microsoft), CAF, raw AAC (ADTS), FLAC in Ogg from before 1.1.1 | `OggOpusEncoder`, `Mp3EncoderGpu`, `FlacEncoderGpu` write whole files; WAV and AIFF only host-side in References; no Vorbis or FLAC into Ogg |
 
 ## Compression
 

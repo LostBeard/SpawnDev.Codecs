@@ -1,12 +1,13 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The sound of a video file: a track's packets, as WebM / Matroska or MP4 holds them, to interleaved float samples, cut where the file says the sound begins and ends. Opus,
-// Vorbis, MP3, FLAC and PCM decode here; any other codec (AAC, for example) is handed over undecoded, with what a decoder needs.
+// The sound of a video or sound file: a track's packets, as WebM / Matroska, MP4 or Ogg holds them, or the samples of a WAV, AIFF or AU file, to interleaved float samples, cut
+// where the file says the sound begins and ends. Opus, Vorbis, MP3, FLAC and PCM decode here; any other codec (AAC, for example) is handed over undecoded, with what a decoder needs.
 //
 // The rules are ffmpeg's, which ComfyUI's LoadVideo uses, measured as a black box (scripts/video/make_video_sound_fixtures.py):
 //   Matroska  CodecDelay is cut from the start (Opus: the pre-skip of its header, the same time) and DiscardPadding from the end. ffmpeg's Vorbis decoder also plays the half
 //             block of the first packet, which CodecDelay then cuts; ours gives nothing for that packet, so only what goes past it is cut.
 //   MP4       the first edit's media time is cut from the start; the sound ends with the last sample's duration.
+//   Ogg       see OggSoundReader.
 //   Samples   integers over 2^(bits - 1); the channels of Vorbis, and of Opus with its channel order (mapping family 1), in the order of a WAVE file (Vorbis has the centre
 //             second), as ffmpeg gives them; the output gain of an OpusHead, without a limit at full scale.
 
@@ -25,12 +26,18 @@ namespace SpawnDev.Codecs.Video;
 /// <summary>How a PCM track stores a sample.</summary>
 public struct PcmSampleFormat
 {
-    /// <summary>Bytes a sample: 1 (unsigned), 2, 3 or 4 (signed), or 4 or 8 of floating point.</summary>
+    /// <summary>Bytes a sample: 1 (unsigned, unless <see cref="SignedByte"/> or <see cref="Law"/> say otherwise), 2, 3, 4 or 8 (signed), or 4 or 8 of floating point.</summary>
     public int Bytes;
     /// <summary>1: floating point.</summary>
     public int IsFloat;
     /// <summary>1: the most significant byte comes first.</summary>
     public int BigEndian;
+    /// <summary>1: a sample of one byte is signed, as in AIFF and AU files.</summary>
+    public int SignedByte;
+    /// <summary>1: A-law, 2: mu-law (ITU-T G.711), a byte a sample.</summary>
+    public int Law;
+    /// <summary>Floating point whose full scale is 2 to this power, not 1 (24.0 samples of Cool Edit: 23).</summary>
+    public int Exponent;
 }
 
 /// <summary>The codecs of a sound that decode here.</summary>
@@ -50,6 +57,14 @@ internal sealed record SoundTrack(SoundCodec Codec, byte[]? Config, IReadOnlyLis
     /// <summary>The most that plays; -1: everything.</summary>
     public long Length { get; init; } = -1;
     public PcmSampleFormat Pcm { get; init; }
+    /// <summary>Ogg: packets of the pages before the last one, and how many samples those of the last one play at most.</summary>
+    public (int Packets, long Samples)? Tail { get; init; }
+    /// <summary>Ogg with Vorbis: packets of the first page, and the samples of them that play; those before that are left out.</summary>
+    public (int Packets, long Samples)? Front { get; init; }
+
+    /// <summary>What <see cref="Front"/> and <see cref="Tail"/> cut from the start and from the end, if the first k packets decode to <paramref name="after"/>[k] samples.</summary>
+    public (long Start, long End) Edges(long[] after) =>
+        (Front is { } f ? Math.Max(0, after[f.Packets] - f.Samples) : 0, Tail is { } t ? Math.Max(0, after[^1] - after[t.Packets] - t.Samples) : 0);
 
     private static long Samples(long ns, int rate) => (long)(((Int128)ns * rate + 500_000_000) / 1_000_000_000);
 
@@ -303,18 +318,23 @@ internal sealed class SoundLoaderGpu : IDisposable
         using var held = _acc.Allocate1D<float>(Math.Max(Chunk, dec.MaxSamplesPerPacket));
         var parts = new List<float[]>();
         var pacer = new LaunchPacer(_acc, 2, 8);   // a packet of a stream is about five launches
-        int count = 0, at = 0;
+        var after = new long[track.Packets.Count + 1];
+        int count = 0, at = 0, k = 0;
         try
         {
             foreach (var p in track.Packets)
             {
+                after[k + 1] = after[k];
+                k++;
                 if (p.Length == 0) continue;
                 if (count + dec.MaxSamplesPerPacket > held.Length)
                 {
                     parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
                     count = 0;
                 }
-                count += channels * await dec.DecodePacketAsync(data, at, p.Length, stream.View, held.View, count);
+                int samples = await dec.DecodePacketAsync(data, at, p.Length, stream.View, held.View, count);
+                after[k] += samples;
+                count += channels * samples;
                 at += p.Length;
                 for (int s = 0; s < layout.Streams; s++) await pacer.LaunchedAsync();
             }
@@ -325,7 +345,7 @@ internal sealed class SoundLoaderGpu : IDisposable
             throw;
         }
         if (count > 0) parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
-        return new LoadedAudio(48000, channels, Cut(parts, channels, layout.PreSkip, track.End, track.Length));
+        return new LoadedAudio(48000, channels, Cut(parts, channels, layout.PreSkip, track.End + track.Edges(after).End, track.Length));
     }
 
     /// <summary>The identification and the setup header of the three that a track holds: packets less one, the sizes of all but the last in bytes of up to 255, the packets.</summary>
@@ -370,13 +390,17 @@ internal sealed class SoundLoaderGpu : IDisposable
         using var pcm = _acc.Allocate1D<float>(dec.MaxSamplesPerPacket);
         using var held = _acc.Allocate1D<float>(Math.Max(Chunk, dec.MaxSamplesPerPacket));
         var parts = new List<float[]>();
-        int count = 0;
+        var after = new long[track.Packets.Count + 1];
+        int count = 0, k = 0;
         foreach (var p in track.Packets)
         {
+            after[k + 1] = after[k];
+            k++;
             if (p.Length == 0) continue;
             packet.Ensure(p.Length);
             DeviceTransfer.Upload(packet.View, p);
             int samples = channels * await dec.DecodePacketAsync(packet.View, p.Length, pcm.View);
+            after[k] += samples / channels;
             if (samples == 0) continue;
             if (count + samples > held.Length)
             {
@@ -387,7 +411,8 @@ internal sealed class SoundLoaderGpu : IDisposable
             count += samples;
         }
         if (count > 0) parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
-        return new LoadedAudio(ident.SampleRateHz, channels, Cut(parts, channels, Math.Max(0, track.Start - ident.BlockSize0 / 2), track.End, track.Length));
+        var (before, behind) = track.Edges(after);
+        return new LoadedAudio(ident.SampleRateHz, channels, Cut(parts, channels, before + Math.Max(0, track.Start - ident.BlockSize0 / 2), track.End + behind, track.Length));
     }
 
     /// <summary>One thread a sample: a packet's samples behind those that <paramref name="gathered"/> has, each channel where <paramref name="order"/> wants it.</summary>
@@ -408,9 +433,10 @@ internal sealed class SoundLoaderGpu : IDisposable
 
     private async Task<LoadedAudio> FlacAsync(SoundTrack track)
     {
-        if (track.Config == null) throw new InvalidDataException("FLAC track without a STREAMINFO.");
+        bool file = track.Packets is [{ Length: > 4 } one] && one.AsSpan(0, 4).SequenceEqual("fLaC"u8);   // a FLAC file has its own headers
+        if (track.Config == null && !file) throw new InvalidDataException("FLAC track without a STREAMINFO.");
         var dec = await _flac.EnsureAsync(() => new FlacDecoderGpu(_acc), d => d.WarmUpAsync());
-        var r = await dec.DecodeTrackAsync(track.Config, track.Packets);
+        var r = track.Config == null ? await dec.DecodeInterleavedAsync(track.Packets[0]) : await dec.DecodeTrackAsync(track.Config, track.Packets);
         return new LoadedAudio(r.SampleRateHz, r.Channels, Cut([r.InterleavedFloat!], r.Channels, track.Start, track.End, track.Length));
     }
 
@@ -433,8 +459,8 @@ internal sealed class SoundLoaderGpu : IDisposable
     }
 
     /// <summary>
-    /// One thread a sample: an integer over 2^(bits - 1), a 32-bit float as it is, a 64-bit one rounded to the nearest (ties to even; below 2^-126, which nobody hears, 0).
-    /// In 32-bit integers, which every backend has.
+    /// One thread a sample: an integer over 2^(bits - 1), a 32-bit float as it is, a 64-bit one rounded to the nearest (ties to even; below 2^-126, which nobody hears, 0), a byte of
+    /// G.711 as the 16 bits it stands for. In 32-bit integers, which every backend has.
     /// </summary>
     private static void PcmToFloatKernel(Index1D i, ArrayView<byte> pcm, ArrayView<float> samples, PcmSampleFormat format)
     {
@@ -447,10 +473,15 @@ internal sealed class SoundLoaderGpu : IDisposable
             if (b < 4) high |= v << (24 - (b << 3));
             else low |= v << (56 - (b << 3));
         }
+        if (format.Law != 0)
+        {
+            samples[i] = (format.Law == 1 ? ALaw((int)(high >> 24)) : MuLaw((int)(high >> 24))) * (1f / 32768f);
+            return;
+        }
         if (format.IsFloat == 0)
         {
-            int value = (int)(format.Bytes == 1 ? high ^ 0x80000000u : high);
-            samples[i] = value * (1f / 2147483648f);
+            if (format.Bytes == 8) samples[i] = Int64ToFloat(high, low);
+            else samples[i] = (int)(format.Bytes == 1 && format.SignedByte == 0 ? high ^ 0x80000000u : high) * (1f / 2147483648f);
             return;
         }
         uint bits = high;
@@ -463,11 +494,58 @@ internal sealed class SoundLoaderGpu : IDisposable
             else if (exponent < 255) size = ((uint)exponent << 23 | mantissa) + (rest > 0x10000000 || rest == 0x10000000 && (mantissa & 1) != 0 ? 1u : 0u);
             bits = high & 0x80000000u | size;
         }
-        samples[i] = Interop.IntAsFloat(bits);
+        float value = Interop.IntAsFloat(bits);
+        samples[i] = format.Exponent == 0 ? value : value * Interop.IntAsFloat((uint)(127 - format.Exponent) << 23);
+    }
+
+    /// <summary>ITU-T G.711, A-law to 16 bits.</summary>
+    private static int ALaw(int code)
+    {
+        code ^= 0x55;
+        int segment = code >> 4 & 7, value = (code & 15) << 4;
+        value = segment == 0 ? value + 8 : (value + 0x108) << (segment - 1);
+        return (code & 0x80) != 0 ? value : -value;
+    }
+
+    /// <summary>ITU-T G.711, mu-law to 16 bits.</summary>
+    private static int MuLaw(int code)
+    {
+        code ^= 0xFF;
+        int value = (((code & 15) << 3) + 0x84 << (code >> 4 & 7)) - 0x84;
+        return (code & 0x80) != 0 ? -value : value;
+    }
+
+    /// <summary>A signed 64-bit integer over 2^63, rounded once.</summary>
+    private static float Int64ToFloat(uint high, uint low)
+    {
+        bool negative = (high & 0x80000000u) != 0;
+        if (negative)
+        {
+            low = ~low + 1;
+            high = ~high + (low == 0 ? 1u : 0u);
+        }
+        if ((high | low) == 0) return 0;
+        // the most significant 1 to the top of 64 bits
+        int shift = 0;
+        if (high == 0) { high = low; low = 0; shift = 32; }
+        for (int step = 16; step > 0; step >>= 1)
+        {
+            if (high >> (32 - step) == 0)
+            {
+                high = high << step | low >> (32 - step);
+                low <<= step;
+                shift += step;
+            }
+        }
+        // 24 bits stay: what is below the lowest of these 31 counts only for a tie
+        int top = (int)(high >> 1 | high & 1 | (low != 0 ? 1u : 0u));
+        float value = top * Interop.IntAsFloat((uint)(127 - 30 - shift) << 23);
+        return negative ? -value : value;
     }
 
     private static byte[] Concat(IReadOnlyList<byte[]> packets)
     {
+        if (packets.Count == 1) return packets[0];
         var all = new byte[checked((int)packets.Sum(p => (long)p.Length))];
         int at = 0;
         foreach (var p in packets) { p.CopyTo(all, at); at += p.Length; }

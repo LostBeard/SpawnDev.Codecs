@@ -18,16 +18,21 @@ public static class OggPageReader
     /// segment table, and the CRC-32 over the page contents.
     /// </summary>
     public static OggPage ParseAt(ReadOnlySpan<byte> data)
+        => TryParseAt(data, out string error) ?? throw new InvalidDataException(error);
+
+    /// <summary>As <see cref="ParseAt"/>; null and what is wrong if there is no whole page.</summary>
+    private static OggPage? TryParseAt(ReadOnlySpan<byte> data, out string error)
     {
+        error = "";
         if (data.Length < OggConstants.FixedHeaderLength)
-            throw new InvalidDataException("Ogg page header truncated (<27 bytes).");
+            return Wrong("Ogg page header truncated (<27 bytes).", out error);
         for (int i = 0; i < 4; i++)
             if (data[i] != OggConstants.CapturePattern[i])
-                throw new InvalidDataException(
-                    $"Ogg capture pattern mismatch at offset {i}: expected '{(char)OggConstants.CapturePattern[i]}' (0x{OggConstants.CapturePattern[i]:X2}), got 0x{data[i]:X2}.");
+                return Wrong(
+                    $"Ogg capture pattern mismatch at offset {i}: expected '{(char)OggConstants.CapturePattern[i]}' (0x{OggConstants.CapturePattern[i]:X2}), got 0x{data[i]:X2}.", out error);
         byte version = data[4];
         if (version != OggConstants.Version)
-            throw new InvalidDataException($"Ogg page version must be 0, got {version}.");
+            return Wrong($"Ogg page version must be 0, got {version}.", out error);
         byte headerType = data[5];
         long granulePos = ReadInt64Le(data.Slice(6, 8));
         uint serial = ReadUInt32Le(data.Slice(14, 4));
@@ -36,7 +41,7 @@ public static class OggPageReader
         int segmentCount = data[26];
 
         if (data.Length < OggConstants.FixedHeaderLength + segmentCount)
-            throw new InvalidDataException("Ogg page segment table truncated.");
+            return Wrong("Ogg page segment table truncated.", out error);
         var segLens = new byte[segmentCount];
         int payloadLength = 0;
         for (int i = 0; i < segmentCount; i++)
@@ -47,22 +52,17 @@ public static class OggPageReader
 
         int headerBytes = OggConstants.FixedHeaderLength + segmentCount;
         if (data.Length < headerBytes + payloadLength)
-            throw new InvalidDataException(
-                $"Ogg page payload truncated: expected {payloadLength} bytes, have {data.Length - headerBytes}.");
+            return Wrong(
+                $"Ogg page payload truncated: expected {payloadLength} bytes, have {data.Length - headerBytes}.", out error);
 
         var payload = data.Slice(headerBytes, payloadLength).ToArray();
 
         // CRC-32: compute over the whole page with the 4-byte CRC field zeroed.
         int totalBytes = headerBytes + payloadLength;
-        byte[] forCrc = data.Slice(0, totalBytes).ToArray();
-        forCrc[22] = 0;
-        forCrc[23] = 0;
-        forCrc[24] = 0;
-        forCrc[25] = 0;
-        uint actualCrc = OggCrc32.Compute(forCrc);
+        uint actualCrc = OggCrc32.Compute(data[26..totalBytes], OggCrc32.Compute([0, 0, 0, 0], OggCrc32.Compute(data[..22])));
         if (actualCrc != storedCrc)
-            throw new InvalidDataException(
-                $"Ogg page CRC-32 mismatch: stored 0x{storedCrc:X8}, computed 0x{actualCrc:X8}.");
+            return Wrong(
+                $"Ogg page CRC-32 mismatch: stored 0x{storedCrc:X8}, computed 0x{actualCrc:X8}.", out error);
 
         return new OggPage
         {
@@ -75,6 +75,27 @@ public static class OggPageReader
             Payload = payload,
             TotalPageBytes = totalBytes,
         };
+    }
+
+    private static OggPage? Wrong(string what, out string error)
+    {
+        error = what;
+        return null;
+    }
+
+    /// <summary>The whole pages of <paramref name="data"/>, in order, without what is between them: damaged pages, the end of a file that was cut off, other data.</summary>
+    internal static IEnumerable<OggPage> EnumerateWholePages(byte[] data)
+    {
+        int at = 0;
+        while (true)
+        {
+            int next = data.AsSpan(at).IndexOf("OggS"u8);
+            if (next < 0) yield break;
+            at += next;
+            var page = TryParseAt(data.AsSpan(at), out _);
+            if (page != null) yield return page;
+            at += page?.TotalPageBytes ?? 4;
+        }
     }
 
     /// <summary>Iterate over every Ogg page in <paramref name="data"/>, in order.</summary>

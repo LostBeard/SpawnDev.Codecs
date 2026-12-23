@@ -24,6 +24,9 @@
 - **NEW: the loaders take VP8 and more sound.** `VideoLoaderGpu` and `WebMVideoLoaderGpu` load VP8 (WebM, Matroska, MP4, IVF), and Vorbis (up to 8 channels), MP3, FLAC and
   PCM sound besides Opus, as many samples as ffmpeg plays. A Matroska file whose sound does not decode here (AAC) was refused; its packets now come back in
   `LoadedVideo.UndecodedAudio`, as from MP4. `WebMVideoLoaderGpu` also takes AV1. `Vp8PictureFormat` has `FullRange`.
+- **NEW: `AudioLoaderGpu`: sound files to samples.** Ogg with Opus, Vorbis or FLAC (also chained, cut off or damaged), MP3, FLAC, WAV (also RIFX, RF64 and Wave64; 8 to 64 bits,
+  floating point, A-law, mu-law, MP3), AIFF, AU, and the sound of WebM, Matroska and MP4 files, to interleaved floats: as many samples as the file says play, with the channels in
+  the order of a WAVE file. Until now a caller had to take such files apart to use the decoders.
 - **NEW: `OpusMultistreamDecoderGpu`**: Opus with up to 255 channels (surround sound, ambisonics, separate channels), equal to libopus's multistream decoder. The loaders use
   it: such a WebM or Matroska file was refused, and from MP4 the sound came back undecoded. `OutputGainQ8` (libopus OPUS_SET_GAIN) on both Opus decoders.
   `OpusMultistreamDecoderGpu.CreateProjection` decodes ambisonics with a matrix (channel mapping family 3), which ffmpeg does not; WebM and Matroska files with it load.

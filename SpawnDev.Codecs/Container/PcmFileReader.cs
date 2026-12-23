@@ -1,0 +1,182 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// Files of samples without compression: WAV (RIFF, RIFX, RF64, BW64), Wave64, AIFF and AIFC, AU. The headers only: where the samples are and how they are stored; an accelerator makes floats of
+// them (SoundLoaderGpu). A WAV file with MP3 in it gives an MP3 track.
+//
+// Written from the formats' public descriptions (Multimedia Programming Interface and Data Specifications 1.0, EBU Tech 3306, ITU-R BS.2088, Sony's Wave64, Audio Interchange File Format 1.3 and the
+// AIFF-C draft, Sun's audio file format) and from what ffmpeg 8.1 plays (measured as a black box, 2026-12-23):
+//   The first chunk of samples counts, wherever the format's chunk is. A size that is 0, unknown or larger than the file means: up to its end. Part of a sample at the end is left out.
+//   AIFF's number of samples does not count, only the size of its chunk.
+//   WAV samples of 24 bits in 4 bytes, without the extensible header, are floats with a full scale of 2^23: only Cool Edit wrote such files.
+// Where ffmpeg does not do what the format's description says, the description counts: with the extensible header 24 valid bits in 4 bytes are integers at the top of 32 bits (ffmpeg takes them
+// for those floats too, and plays noise); the samples of RIFX have the most significant byte first (it reads them the other way round); AIFC's sowt has as many bits as COMM says (it always
+// reads 16), and 42ni and 23ni are integers with the least significant byte first (it does not know them).
+
+using System.Buffers.Binary;
+using System.Text;
+using SpawnDev.Codecs.Video;
+
+namespace SpawnDev.Codecs.Container;
+
+/// <summary>Reads the headers of WAV, Wave64, AIFF and AU files.</summary>
+internal static class PcmFileReader
+{
+    private static bool Has(byte[] file, int at, ReadOnlySpan<byte> what) => file.AsSpan(Math.Min(at, file.Length)).StartsWith(what);
+
+    // Wave64's names are GUIDs: the four letters and these
+    private static ReadOnlySpan<byte> RiffGuid => [0x72, 0x69, 0x66, 0x66, 0x2E, 0x91, 0xCF, 0x11, 0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00];
+    private static ReadOnlySpan<byte> Wave64Guid => [0xF3, 0xAC, 0xD3, 0x11, 0x8C, 0xD1, 0x00, 0xC0, 0x4F, 0x8E, 0xDB, 0x8A];
+
+    /// <summary>The file's track, or null if it is none of these.</summary>
+    public static SoundTrack? Read(byte[] file)
+    {
+        if (Has(file, 8, "WAVE"u8) && (Has(file, 0, "RIFF"u8) || Has(file, 0, "RIFX"u8) || Has(file, 0, "RF64"u8) || Has(file, 0, "BW64"u8))) return Wav(file);
+        if (Has(file, 0, RiffGuid) && Has(file, 24, "wave"u8)) return Wave64(file);
+        if (Has(file, 0, "FORM"u8) && (Has(file, 8, "AIFF"u8) || Has(file, 8, "AIFC"u8))) return Aiff(file);
+        if (Has(file, 0, ".snd"u8)) return Au(file);
+        return null;
+    }
+
+    private static SoundTrack Wav(byte[] file)
+    {
+        bool big = file[3] == (byte)'X', long64 = file[0] != (byte)'R' || file[1] == (byte)'F';   // RIFX; RF64, BW64
+        uint U32(int at) => big ? BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(at)) : BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(at));
+        long size64 = 0;
+        ReadOnlyMemory<byte> format = default;
+        (int At, int Size)? data = null;
+        long at = 12;
+        while (at + 8 <= file.Length && (data == null || format.IsEmpty))
+        {
+            int body = (int)at + 8;
+            long size = U32((int)at + 4);
+            if (long64 && Has(file, (int)at, "ds64"u8) && body + 16 <= file.Length) size64 = BinaryPrimitives.ReadInt64LittleEndian(file.AsSpan(body + 8));
+            if (Has(file, (int)at, "data"u8))
+            {
+                if (long64 && size == uint.MaxValue) size = size64;
+                if (size <= 0 || size > file.Length - body) size = file.Length - body;
+                data ??= (body, (int)size);
+            }
+            else if (Has(file, (int)at, "fmt "u8) && size >= 14 && body + size <= file.Length) format = file.AsMemory(body, (int)size);
+            at = body + size + (size & 1);
+        }
+        if (format.IsEmpty) throw new InvalidDataException("WAV without a format chunk.");
+        return WavTrack(file, data ?? throw new InvalidDataException("WAV without samples."), format.Span, big);
+    }
+
+    private static SoundTrack Wave64(byte[] file)
+    {
+        ReadOnlyMemory<byte> format = default;
+        (int At, int Size)? data = null;
+        long at = 40;
+        while (at + 24 <= file.Length && (data == null || format.IsEmpty))
+        {
+            int body = (int)at + 24;
+            long size = BinaryPrimitives.ReadInt64LittleEndian(file.AsSpan((int)at + 16)) - 24;   // its size counts the header
+            bool wave = Has(file, (int)at + 4, Wave64Guid), known = size > 0 && size <= file.Length - body;
+            if (!known) size = file.Length - body;
+            if (wave && Has(file, (int)at, "data"u8)) data ??= (body, (int)size);
+            else if (!known) break;
+            else if (wave && Has(file, (int)at, "fmt "u8) && size >= 14) format = file.AsMemory(body, (int)size);
+            at = body + (size + 7 & ~7L);
+        }
+        if (format.IsEmpty) throw new InvalidDataException("Wave64 without a format chunk.");
+        return WavTrack(file, data ?? throw new InvalidDataException("Wave64 without samples."), format.Span, false);
+    }
+
+    private static SoundTrack WavTrack(byte[] file, (int At, int Size) data, ReadOnlySpan<byte> format, bool big)
+    {
+        static int U16(ReadOnlySpan<byte> f, int at, bool big) => big ? BinaryPrimitives.ReadUInt16BigEndian(f[at..]) : BinaryPrimitives.ReadUInt16LittleEndian(f[at..]);
+        int tag = U16(format, 0, big), channels = U16(format, 2, big), align = U16(format, 12, big), bits = format.Length >= 16 ? U16(format, 14, big) : 8;
+        int rate = big ? BinaryPrimitives.ReadInt32BigEndian(format[4..]) : BinaryPrimitives.ReadInt32LittleEndian(format[4..]);
+        bool extensible = tag == 0xFFFE && format.Length >= 40;
+        if (extensible) tag = U16(format, 24, big);   // the first two bytes of the GUID
+        int bytes = (bits + 7) / 8;
+        PcmSampleFormat? pcm = tag switch
+        {
+            1 when !extensible && bits == 24 && align == 4 * channels => new PcmSampleFormat { Bytes = 4, IsFloat = 1, Exponent = 23 },
+            1 when bytes is 1 or 2 or 3 or 4 or 8 => new PcmSampleFormat { Bytes = bytes },
+            3 when bits is 32 or 64 => new PcmSampleFormat { Bytes = bytes, IsFloat = 1 },
+            6 => new PcmSampleFormat { Bytes = 1, Law = 1 },
+            7 => new PcmSampleFormat { Bytes = 1, Law = 2 },
+            _ => null,
+        };
+        if (tag == 0x55) return new SoundTrack(SoundCodec.Mp3, null, [file.AsSpan(data.At, data.Size).ToArray()], rate, channels);
+        if (pcm is not { } known) throw new NotSupportedException($"WAV with format 0x{tag:X4} and {bits} bits a sample: PCM, floating point, A-law, mu-law and MP3 load.");
+        known.BigEndian = big ? 1 : 0;
+        return Pcm(file, data, known, rate, channels);
+    }
+
+    private static SoundTrack Aiff(byte[] file)
+    {
+        bool compressed = file[11] == (byte)'C';
+        int channels = 0, bits = 0;
+        double rate = 0;
+        string kind = "NONE";
+        (int At, int Size)? data = null;
+        bool common = false;
+        long at = 12;
+        while (at + 8 <= file.Length && (data == null || !common))
+        {
+            int body = (int)at + 8;
+            long size = BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan((int)at + 4));
+            if (Has(file, (int)at, "COMM"u8) && size >= 18 && body + size <= file.Length)
+            {
+                var f = file.AsSpan(body);
+                (channels, bits) = (BinaryPrimitives.ReadInt16BigEndian(f), BinaryPrimitives.ReadInt16BigEndian(f[6..]));
+                // an 80-bit float
+                rate = Math.ScaleB(BinaryPrimitives.ReadUInt64BigEndian(f[10..]), (BinaryPrimitives.ReadUInt16BigEndian(f[8..]) & 0x7FFF) - 16383 - 63);
+                if (compressed && size >= 22) kind = Encoding.ASCII.GetString(f.Slice(18, 4));
+                common = true;
+            }
+            else if (Has(file, (int)at, "SSND"u8) && body + 8 <= file.Length)
+            {
+                if (size < 8 || size > file.Length - body) size = file.Length - body;
+                long first = 8L + BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(body));   // behind the offset, the size of a block and as many bytes as the offset says
+                if (first > size) first = size;
+                data ??= (body + (int)first, (int)(size - first));
+            }
+            at = body + size + (size & 1);
+        }
+        if (!common) throw new InvalidDataException("AIFF without a COMM chunk.");
+        int bytes = (bits + 7) / 8;
+        PcmSampleFormat? pcm = kind switch
+        {
+            "NONE" or "none" or "twos" when bytes is >= 1 and <= 4 => new PcmSampleFormat { Bytes = bytes, SignedByte = 1, BigEndian = 1 },
+            "sowt" when bytes is >= 1 and <= 4 => new PcmSampleFormat { Bytes = bytes, SignedByte = 1 },
+            "raw " => new PcmSampleFormat { Bytes = 1 },
+            "in24" or "in32" => new PcmSampleFormat { Bytes = kind == "in24" ? 3 : 4, BigEndian = 1 },
+            "42ni" or "23ni" => new PcmSampleFormat { Bytes = kind == "42ni" ? 3 : 4 },
+            "fl32" or "FL32" or "fl64" or "FL64" => new PcmSampleFormat { Bytes = kind[2] == '3' ? 4 : 8, IsFloat = 1, BigEndian = 1 },
+            "alaw" or "ALAW" => new PcmSampleFormat { Bytes = 1, Law = 1 },
+            "ulaw" or "ULAW" => new PcmSampleFormat { Bytes = 1, Law = 2 },
+            _ => null,
+        };
+        if (pcm is not { } known) throw new NotSupportedException($"AIFF with compression '{kind}' and {bits} bits a sample: PCM, floating point, A-law and mu-law load.");
+        return Pcm(file, data ?? (file.Length, 0), known, rate is >= 1 and < int.MaxValue ? (int)Math.Round(rate) : 0, channels);
+    }
+
+    private static SoundTrack Au(byte[] file)
+    {
+        if (file.Length < 24) throw new InvalidDataException("AU: a broken header.");
+        uint Word(int k) => BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(4 * k));
+        uint at = Word(1), size = Word(2), encoding = Word(3);
+        if (at < 24 || at > file.Length) throw new InvalidDataException("AU: a broken header.");
+        PcmSampleFormat? pcm = encoding switch
+        {
+            1 => new PcmSampleFormat { Bytes = 1, Law = 2 },
+            >= 2 and <= 5 => new PcmSampleFormat { Bytes = (int)encoding - 1, SignedByte = 1, BigEndian = 1 },
+            6 or 7 => new PcmSampleFormat { Bytes = encoding == 6 ? 4 : 8, IsFloat = 1, BigEndian = 1 },
+            27 => new PcmSampleFormat { Bytes = 1, Law = 1 },
+            _ => null,
+        };
+        if (pcm is not { } known) throw new NotSupportedException($"AU with encoding {encoding}: PCM, floating point, A-law and mu-law load.");
+        if (size == 0 || size > file.Length - at) size = (uint)file.Length - at;
+        return Pcm(file, ((int)at, (int)size), known, (int)Word(4), (int)Math.Min(Word(5), int.MaxValue));
+    }
+
+    private static SoundTrack Pcm(byte[] file, (int At, int Size) data, PcmSampleFormat format, int rate, int channels)
+    {
+        if (rate <= 0 || channels is <= 0 or > 65535) throw new InvalidDataException($"A sound of {channels} channels at {rate} Hz.");
+        return new SoundTrack(SoundCodec.Pcm, null, [file.AsSpan(data.At, data.Size).ToArray()], rate, channels) { Pcm = format };
+    }
+}

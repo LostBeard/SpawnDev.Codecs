@@ -23,10 +23,9 @@ internal static class OggCrc32
         return t;
     }
 
-    /// <summary>Compute Ogg CRC-32 over a span of bytes.</summary>
-    internal static uint Compute(ReadOnlySpan<byte> data)
+    /// <summary>Compute Ogg CRC-32 over a span of bytes, or go on from <paramref name="crc"/>, that of the bytes before them.</summary>
+    internal static uint Compute(ReadOnlySpan<byte> data, uint crc = 0)
     {
-        uint crc = 0;
         for (int i = 0; i < data.Length; i++)
             crc = (crc << 8) ^ Table[(byte)(crc >> 24) ^ data[i]];
         return crc;

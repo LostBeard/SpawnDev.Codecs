@@ -216,8 +216,11 @@ public sealed class FlacDecoderGpu : IDisposable
     /// </summary>
     public Task<FlacDecodeResult> DecodeFloatAsync(ReadOnlyMemory<byte> file) => DecodeCoreAsync(file, toFloat: true);
 
+    /// <summary>A FLAC file to the floats of <see cref="DecodeFloatAsync"/>, interleaved.</summary>
+    internal Task<FlacDecodeResult> DecodeInterleavedAsync(ReadOnlyMemory<byte> file) => DecodeCoreAsync(file, toFloat: true, interleaved: true);
+
     /// <summary>
-    /// Decode the frames of a container's track (Matroska, MP4) to the floats of <see cref="DecodeFloatAsync"/>, interleaved. <paramref name="streamInfo"/> is STREAMINFO's 34 bytes.
+    /// Decode the frames of a container's track (Matroska, MP4, Ogg) to the floats of <see cref="DecodeFloatAsync"/>, interleaved. <paramref name="streamInfo"/> is STREAMINFO's 34 bytes.
     /// A track may be a part of the stream STREAMINFO describes: its length and MD5 do not count, and the first frame is the start whatever its number.
     /// </summary>
     internal Task<FlacDecodeResult> DecodeTrackAsync(byte[] streamInfo, IReadOnlyList<byte[]> frames)
@@ -232,7 +235,7 @@ public sealed class FlacDecoderGpu : IDisposable
         file.AsSpan(8 + 14, 4 + 16).Clear();             // and the MD5: none
         int at = head;
         foreach (var f in frames) { f.CopyTo(file, at); at += f.Length; }
-        return DecodeCoreAsync(file, toFloat: true, track: true);
+        return DecodeCoreAsync(file, toFloat: true, track: true, interleaved: true);
     }
 
     /// <summary>One thread per sample: interleaved int -> planar float32 (see <see cref="DecodeFloatAsync"/>). As one channel: in the order they are in.</summary>
@@ -247,7 +250,7 @@ public sealed class FlacDecoderGpu : IDisposable
         planar[(long)c * n + s] = v;
     }
 
-    private async Task<FlacDecodeResult> DecodeCoreAsync(ReadOnlyMemory<byte> file, bool toFloat, bool track = false)
+    private async Task<FlacDecodeResult> DecodeCoreAsync(ReadOnlyMemory<byte> file, bool toFloat, bool track = false, bool interleaved = false)
     {
         var si = ParseMetadata(file.Span);
         await EnsureKernelsAsync();
@@ -361,7 +364,7 @@ public sealed class FlacDecoderGpu : IDisposable
             using var floats = a.Allocate1D<float>(Math.Max(1, total * channels));
             for (long first = 0; first < total * channels; first += SampleChunk)
             {
-                _toFloat((int)Math.Min(SampleChunk, total * channels - first), output.View, floats.View, track ? 1 : channels, total, bps, first);
+                _toFloat((int)Math.Min(SampleChunk, total * channels - first), output.View, floats.View, interleaved ? 1 : channels, total, bps, first);
                 await pacer.LaunchedAsync();
             }
             await a.SynchronizeAsync();
@@ -375,8 +378,8 @@ public sealed class FlacDecoderGpu : IDisposable
             BitsPerSample = bps,
             TotalSamplesPerChannel = total,
             InterleavedSamples = samples,
-            PlanarFloat = track ? null : floated,
-            InterleavedFloat = track ? floated : null,
+            PlanarFloat = interleaved ? null : floated,
+            InterleavedFloat = interleaved ? floated : null,
             Md5Checked = md5Checked,
             Md5Matches = md5Matches,
             Frames = frames,

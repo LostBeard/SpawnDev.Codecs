@@ -1,7 +1,38 @@
 # Audio codecs
 
-Namespaces `SpawnDev.Codecs.Audio.Vorbis`, `.Flac`, `.Mp3`, `.Opus`, and `SpawnDev.Codecs.Container.Ogg`. `.Wav` and `.Aiff`
-are in the `SpawnDev.Codecs.References` assembly.
+Namespaces `SpawnDev.Codecs.Audio` (sound files), `.Vorbis`, `.Flac`, `.Mp3`, `.Opus`, and `SpawnDev.Codecs.Container.Ogg`. `.Wav` and `.Aiff`
+(host-side readers and writers) are in the `SpawnDev.Codecs.References` assembly.
+
+## Sound files
+
+`AudioLoaderGpu` turns a sound file into interleaved float samples, whatever its codec, as `VideoLoaderGpu` does with the sound of a video:
+
+```csharp
+using SpawnDev.Codecs.Audio;
+
+using var loader = new AudioLoaderGpu(accelerator);      // keep it: it holds the kernels that it built
+var file = await loader.LoadAsync(bytes);
+if (file.Audio is { } sound) Play(sound.Samples, sound.Channels, sound.SampleRate);
+```
+
+| File | Sound |
+|---|---|
+| Ogg (`.opus`, `.ogg`, `.oga`) | Opus (1 to 255 channels), Vorbis (1 to 8), FLAC |
+| MP3, FLAC | also behind ID3v2 tags |
+| WAV (RIFF, RIFX, RF64, BW64), Wave64 | PCM of 8 to 32 and 64 bits, 32 and 64-bit floating point, A-law, mu-law, MP3 |
+| AIFF, AIFC, AU | PCM of 8 to 32 bits, 32 and 64-bit floating point, A-law, mu-law |
+| WebM, Matroska, MP4 (`.m4a`) | the first sound track: Opus, Vorbis, MP3, FLAC, PCM; AAC comes back in `UndecodedAudio` |
+
+You get as many samples as the file says play, without the padding of a codec, and the channels in the order of a WAVE file. A chained Ogg
+file (a recorded radio stream) gives its links in a row; if they differ in their rate or number of channels it is refused. Damaged or missing
+pages of an Ogg file are left out, with the packets that lie partly in them, and so is other data between the pages. Integer samples become
+floats by 2^(bits - 1), so 8 to 24 bits are exact.
+
+Not read: ADPCM in WAV or AIFF, CAF, raw AAC (ADTS), and FLAC in Ogg as it was before FLAC 1.1.1.
+
+`WarmUpAsync(bytes)` builds the kernels that a file needs without decoding it. The sound is what ffmpeg 8.1 plays, measured as a black box on
+the files of `scripts/audio/make_sound_file_fixtures.py`, except where ffmpeg departs from a format's own specification; the script and the two
+readers (`OggSoundReader.cs`, `PcmFileReader.cs`) say where.
 
 ## Vorbis
 
