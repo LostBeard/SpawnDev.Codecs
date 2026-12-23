@@ -137,7 +137,7 @@ public abstract partial class CodecsTestBase
             const int pw = 96, ph = 64;
             byte[] photo = Vp8lGunzip(ReadEmbedded(Vp8lLosslessPrefix + "photo_96x64.rgba.gz"));
             bool small = Vp8lCpuFamily(acc) || Vp8lBrowser(acc);
-            int width = small ? 128 : 384, height = small ? 64 : 256;
+            int width = small ? 64 : 384, height = small ? 32 : 256;
             var rgba = new byte[4 * width * height];
             var random = new Random(3);
             for (int y = 0; y < height; y++)
@@ -152,6 +152,7 @@ public abstract partial class CodecsTestBase
             using var dRgba = acc.Allocate1D(rgba);
             using var dOut = acc.Allocate1D<byte>(8 * width * height + 4096);
             byte[]? first = null;
+            long firstOps = 0;
             foreach (int s in new[] { scale, Math.Max(1, scale / 16) })
             {
                 Vp8lEncoderGpu.LaunchScale = s;
@@ -159,8 +160,9 @@ public abstract partial class CodecsTestBase
                 int len = await enc.EncodeStillAsync(dRgba.View, width, height, quality, method, 100, exact, dOut.View);
                 byte[] file = (await dOut.CopyToHostAsync()).AsSpan(0, len).ToArray();
                 Console.WriteLine($"[report] {acc.AcceleratorType}: lossless WebP {width}x{height} q{quality} m{method}, launch scale {s}: {len} bytes, {Vp8lEncoderGpu.LastReplayOps} operations, {sw.Elapsed.TotalMilliseconds:F0} ms");
-                if (first == null) first = file;
+                if (first == null) { first = file; firstOps = Vp8lEncoderGpu.LastReplayOps; }
                 else if (Vp8lFirstDifference(file, first) is { } diff) throw new Exception($"q{quality} m{method}: launch scale {s} gives another file: {diff}");
+                else if (Vp8lEncoderGpu.LastReplayOps <= firstOps) throw new Exception($"the picture is too small to test launch scales: {firstOps} operations, {Vp8lEncoderGpu.LastReplayOps} at scale {s}");
             }
         }
         finally
