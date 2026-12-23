@@ -14,6 +14,13 @@
   tokens on the CPU, from the same inputs.
   API: `Vp8FrameEntropyKernel.RunAsync` / `RunBatchAsync` take one `levels` view laid out by the new `Vp8LevelLayout` instead of four
   coefficient views, and `Vp8FrameEntropyBatchStrides` lost `Y4Stride`, `Y2Stride` and `UvStride`.
+- **FIXED: VP9 files in BT.709 loaded with the colours of BT.601** (`WebMVideoLoaderGpu`, `VideoLoaderGpu`; since 1.1.0): the loaders did not
+  look at the colour space in VP9's frame headers. They now convert by the matrix and range it names, as ffmpeg and ComfyUI do; `Vp9PictureFormat` has
+  `ColorSpace`, `MatrixCoefficients` and `FullRange`. VP9 in MP4 reports the transfer characteristics its container names.
+- **NEW: the loaders take every format.** VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 and without chroma, with 8, 10 or 12 bits, by BT.601, BT.709, SMPTE 240M, BT.2020 or
+  FCC in either range, and lossless RGB, which loads as the very frames it was made from. Before, everything but 4:2:0 was refused, and VP9 above 8 bits. Pictures larger than
+  4096x2304 load too. New: `YuvToRgbGpu`, the conversion behind it; every float is that of ffmpeg's bilinear swscale, which ComfyUI's LoadVideo uses.
+  10-bit pictures with an odd width or height were off by 1 or 2 of 65535 in a fifth of their values.
 - **NEW: VP8 files with inter frames: `VideoFileEncoderGpu` with `VideoCodec.Vp8`** (WebM, Matroska, MP4), key frames every
   `KeyFrameInterval` frames and at scene cuts. The encoder uses quarter-pixel motion, one vector for a macroblock or its own for each
   half, quarter or sixteenth, the last, golden and alt-ref references, every intra mode including the ten 4x4 ones, probabilities

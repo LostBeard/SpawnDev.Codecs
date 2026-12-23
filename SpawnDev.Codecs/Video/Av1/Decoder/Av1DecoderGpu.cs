@@ -137,6 +137,13 @@ public sealed class Av1DecoderGpu : IDisposable
     }
 
     /// <summary>
+    /// Decode one packet; its picture (tight planar Y, U, V) stays on the accelerator in a buffer of the decoder's, which the next packet overwrites. Null when the packet shows
+    /// nothing.
+    /// </summary>
+    internal async Task<(Av1PictureFormat Format, ArrayView1D<byte, Stride1D.Dense> Planes)?> DecodePacketOnDeviceAsync(ReadOnlyMemory<byte> packet)
+        => await DecodeCoreAsync(packet) is { } format ? (format, _out!.View) : null;
+
+    /// <summary>
     /// Decode one packet held in a JS typed array (browser accelerators only). The compressed packet is read into .NET
     /// for the host's metadata parse (OBU and frame headers); the picture comes back as a JS <see cref="Uint8Array"/> and
     /// never enters the .NET heap. The caller disposes the result. Returns null when the packet shows nothing.

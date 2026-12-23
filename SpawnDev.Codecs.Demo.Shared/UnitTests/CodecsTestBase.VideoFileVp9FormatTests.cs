@@ -111,7 +111,8 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// Files of every kind of format: our decoder and ffmpeg show the same pictures in the file's own format, close to the frames converted by the formulas (lossless RGB: the
-    /// frames' own bytes), and the container says what they are. One is coded for a bitrate, in two passes.
+    /// frames' own bytes), and the container says what they are. One is coded for a bitrate, in two passes. Our loader makes RGB of each again, float for float what ffmpeg makes of
+    /// it (lossless RGB: what saving the frames as bytes keeps).
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task VideoFileEncoder_Vp9Formats_PlayersShowTheFrames()
@@ -122,6 +123,7 @@ public abstract partial class CodecsTestBase
             RequireFeatures(acc, SerialStreamKernels);
             const int w = 79, h = 45, fps = 24;
             using var encoder = new VideoFileEncoderGpu(acc);
+            using var loader = new VideoLoaderGpu(acc);
             var failures = new List<string>();
             var report = new List<string>();
             var rgb8 = new VideoFileEncodeOptions { Vp9Chroma = ChromaSampling.Yuv444, Vp9ColorSpace = Vp9ColorSpace.Srgb };
@@ -156,7 +158,8 @@ public abstract partial class CodecsTestBase
                     {
                         var shown = await dec.DecodePacketAsync(p);
                         if (shown == null) { failures.Add($"{name}: packet {pictures.Count} shows nothing"); break; }
-                        if (shown.Format != new Vp9PictureFormat(w, h, ssX, ssY, depth)) failures.Add($"{name}: the decoder says {shown.Format}");
+                        if (shown.Format != new Vp9PictureFormat(w, h, ssX, ssY, depth, options.Vp9ColorSpace, matrix == 0) || shown.Format.MatrixCoefficients != matrix)
+                            failures.Add($"{name}: the decoder says {shown.Format}");
                         pictures.Add(shown.Planes);
                     }
 
@@ -203,18 +206,50 @@ public abstract partial class CodecsTestBase
                     double want = bitrate / 8.0 * frames / fps;
                     if (Math.Abs(bytes - want) > 0.1 * want) failures.Add($"{name}: {bytes} B of {want:F0}");
                 }
+
+                // RGB again
+                var loaded = await loader.LoadAsync(file);
+                if (loaded.Width != w || loaded.Height != h || loaded.BitDepth != depth || loaded.Frames.Count != frames || loaded.TransferCharacteristics != colours[1])
+                    failures.Add($"{name}: loaded {loaded.Frames.Count} pictures of {loaded.Width}x{loaded.Height}, {loaded.BitDepth} bits, transfer {loaded.TransferCharacteristics}");
+                double back = 0;
+                int changed = 0;
+                for (int n = 0; n < Math.Min(frames, loaded.Frames.Count); n++)
+                    for (int k = 0; k < Math.Min(source[n].Length, loaded.Frames[n].Length); k++)
+                    {
+                        float was = Math.Clamp(source[n][k], 0f, 1f), now = loaded.Frames[n][k];
+                        back += Math.Abs(was - now) * 255.0 / ((double)frames * source[n].Length);
+                        if ((int)(was * 255f) != (int)(now * 255f)) changed++;
+                    }
+                if (options.QIndex == 0 && changed > 0) failures.Add($"{name}: {changed} values of the loaded pictures are not saved as the frames' bytes");
+                if (options.VideoBitrate == null && back > 6) failures.Add($"{name}: the loaded pictures are {back:F2} steps from the frames");
+
                 string ffmpeg = "not run";
                 if (FfmpegOracle.IsAvailable())
                 {
                     string pixels = (matrix == 0 ? "gbrp" : options.Vp9Chroma switch { ChromaSampling.Yuv422 => "yuv422p", ChromaSampling.Yuv440 => "yuv440p", ChromaSampling.Yuv444 => "yuv444p", _ => "yuv420p" })
                         + (depth == 8 ? "" : $"{depth}le");
-                    var theirs = FfmpegOracle.DecodeVideo(file, mp4 ? ".mp4" : options.Container == VideoContainer.Mkv ? ".mkv" : ".webm", pixels, (w * h + 2 * cw * ch) * (depth == 8 ? 1 : 2));
+                    string kind = mp4 ? ".mp4" : options.Container == VideoContainer.Mkv ? ".mkv" : ".webm";
+                    var theirs = FfmpegOracle.DecodeVideo(file, kind, pixels, (w * h + 2 * cw * ch) * (depth == 8 ? 1 : 2));
                     ffmpeg = $"{theirs.Count} pictures";
                     if (theirs.Count != pictures.Count) failures.Add($"{name}: ffmpeg shows {theirs.Count} pictures, we {pictures.Count}");
                     for (int n = 0; n < Math.Min(theirs.Count, pictures.Count); n++)
                         if (!theirs[n].AsSpan().SequenceEqual(pictures[n])) { failures.Add($"{name}: ffmpeg's picture {n} is not ours"); break; }
+                    if (matrix != 0)   // swscale takes RGB planes through YUV: up to a step off
+                    {
+                        var rgb = FfmpegOracle.DecodeVideo(file, kind, "gbrp16le", w * h * 6, "scale=flags=bilinear,format=gbrp16le");
+                        for (int n = 0; n < Math.Min(rgb.Count, loaded.Frames.Count); n++)
+                        {
+                            int other = 0;
+                            for (int k = 0; k < w * h * 3; k++)
+                            {
+                                int at = 2 * ((k % 3 == 0 ? 2 : k % 3 - 1) * w * h + k / 3);   // G, B, R
+                                if (loaded.Frames[n][k] != (rgb[n][at] | rgb[n][at + 1] << 8) * (1f / 65535f)) other++;
+                            }
+                            if (other > 0) { failures.Add($"{name}: {other} values of loaded picture {n} are not ffmpeg's"); break; }
+                        }
+                    }
                 }
-                report.Add($"{name}: {bytes} B, errors {error[0]:F2} / {error[1]:F2} / {error[2]:F2}, ffmpeg {ffmpeg}");
+                report.Add($"{name}: {bytes} B, errors {error[0]:F2} / {error[1]:F2} / {error[2]:F2}, as RGB {back:F2}, ffmpeg {ffmpeg}");
             }
 
             // what no file can have

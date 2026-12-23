@@ -90,14 +90,9 @@ public sealed class RgbToYuvGpu
             int all = ((1 << bitDepth) - 1) << (15 - bitDepth);
             return new() { BitDepth = bitDepth, YG = all, UB = all, VR = all, YBase = half, ChromaBase = half };
         }
-        var (kr, kb) = matrixCoefficients switch
-        {
-            1 => (0.2126, 0.0722),
-            5 or 6 => (0.299, 0.114),
-            7 => (0.212, 0.087),
-            9 => (0.2627, 0.0593),
-            _ => throw new ArgumentOutOfRangeException(nameof(matrixCoefficients), "The matrix is 0 (G, B, R), 1 (BT.709), 5 or 6 (BT.601), 7 (SMPTE 240M) or 9 (BT.2020)."),
-        };
+        if (matrixCoefficients is not (1 or 5 or 6 or 7 or 9))
+            throw new ArgumentOutOfRangeException(nameof(matrixCoefficients), "The matrix is 0 (G, B, R), 1 (BT.709), 5 or 6 (BT.601), 7 (SMPTE 240M) or 9 (BT.2020).");
+        var (kr, kb) = YuvToRgbGpu.LumaWeights(matrixCoefficients)!.Value;
         const int luma = 219 << 7, chroma = 224 << 7;   // 219 and 224 steps of 8 bits: 2^23 / 65536 for each, and the same at every depth
         int yr = (int)Math.Round(kr * luma), yb = (int)Math.Round(kb * luma);
         int ur = (int)Math.Round(-kr / (2 * (1 - kb)) * chroma), vb = (int)Math.Round(-kb / (2 * (1 - kr)) * chroma);

@@ -6,7 +6,8 @@
 // WebGPU's binding limits).
 //
 // Measured against ComfyUI as a black box (Plans/PLAN-ComfyUI-Video-IO.md): frames are YUV -> 16-bit RGB with bilinear
-// chroma (Yuv420ToRgb16Gpu) times 1/65535, alpha dropped; audio is the Opus track decoded with the pre-skip (CodecDelay)
+// chroma (YuvToRgbGpu: any chroma format and bit depth, by the matrix and range the frame headers name, as ffmpeg does; the
+// container's Colour element does not count) times 1/65535, alpha dropped; audio is the Opus track decoded with the pre-skip (CodecDelay)
 // and the end padding (DiscardPadding) trimmed. Our Opus decoder is libopus-exact; ComfyUI's ffmpeg uses its own Opus
 // decoder, which differs by at most about 1.5e-5.
 
@@ -15,6 +16,7 @@ using ILGPU.Runtime;
 using SpawnDev.Codecs.Audio.Opus;
 using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Images.Yuv;
+using SpawnDev.Codecs.Video.Av1.Decoder;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 using SpawnDev.ILGPU;
 
@@ -63,13 +65,13 @@ public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadO
     /// </summary>
     public UndecodedAudio? UndecodedAudio { get; init; }
 
-    /// <summary>Bits per sample of the decoded video (8, or 10): ComfyUI's GetVideoComponents bit_depth.</summary>
+    /// <summary>Bits per sample of the decoded video (8, 10 or 12): ComfyUI's GetVideoComponents bit_depth.</summary>
     public int BitDepth { get; init; } = 8;
 
     /// <summary>
     /// The stream's transfer_characteristics (ISO 23091-4 / H.273: 1 BT.709, 2 unspecified, 13 sRGB, 16 PQ, 18 HLG ...): what
     /// ComfyUI's GetVideoComponents maps to its color_space ("sRGB" when unspecified). From the AV1 sequence header; for VP9 (whose
-    /// bitstream carries none) the Matroska Colour element's, else 2.
+    /// bitstream carries none) the container's: the Matroska Colour element's or the MP4 vpcC box's, else 2.
     /// </summary>
     public int TransferCharacteristics { get; init; } = 2;
 
@@ -94,17 +96,60 @@ public sealed record UndecodedAudioPacket(byte[] Data, long Pts, long Duration);
 public sealed record UndecodedAudio(string Codec, byte[]? Config, int SampleRate, int Channels, long Timescale, long PrimingSamples,
     IReadOnlyList<UndecodedAudioPacket> Packets);
 
+/// <summary>
+/// The pictures a loader has so far: each one a decoder shows is converted to float RGB on the accelerator and read back (a whole clip in one device buffer would exceed
+/// WebGPU's binding limits).
+/// </summary>
+internal sealed class LoadedPictures : IDisposable
+{
+    private readonly Accelerator _acc;
+    private readonly YuvToRgbGpu _rgb;
+    private MemoryBuffer1D<float, Stride1D.Dense>? _buffer;
+
+    /// <summary><paramref name="rgb"/>'s kernels must be loaded before the first picture comes.</summary>
+    public LoadedPictures(Accelerator accelerator, YuvToRgbGpu rgb) => (_acc, _rgb) = (accelerator, rgb);
+
+    /// <summary>One array a picture, <c>Height * Width * 3</c>.</summary>
+    public List<float[]> Frames { get; } = new();
+    /// <summary>The last picture's size and bits a sample.</summary>
+    public int Width { get; private set; }
+    public int Height { get; private set; }
+    public int BitDepth { get; private set; } = 8;
+
+    /// <summary>A VP9 decoder's picture.</summary>
+    public Task AddAsync(Vp9PictureFormat f, ArrayView<byte> planes)
+        => AddAsync(planes, f.Width, f.Height, ChromaSamplingExtensions.From(f.SubsamplingX, f.SubsamplingY), f.BitDepth, f.MatrixCoefficients, f.FullRange);
+
+    /// <summary>An AV1 decoder's picture. One without chroma comes with grey planes, which any YUV matrix leaves grey.</summary>
+    public Task AddAsync(Av1PictureFormat f, ArrayView<byte> planes)
+        => AddAsync(planes, f.Width, f.Height, ChromaSamplingExtensions.From(f.SubsamplingX, f.SubsamplingY), f.BitDepth, f.Monochrome ? 2 : f.MatrixCoefficients, f.FullRange);
+
+    private async Task AddAsync(ArrayView<byte> planes, int width, int height, ChromaSampling chroma, int bitDepth, int matrix, bool fullRange)
+    {
+        if (!YuvToRgbGpu.Knows(matrix))
+            throw new NotSupportedException($"matrix_coefficients {matrix}: BT.601, BT.709, FCC, SMPTE 240M, BT.2020 and RGB planes load.");
+        long values = (long)width * height * 3;
+        if (_buffer == null || _buffer.Length < values) { _buffer?.Dispose(); _buffer = _acc.Allocate1D<float>(values); }   // the last picture has been read back
+        _rgb.Convert(planes, width, height, chroma, bitDepth, matrix, fullRange, _buffer.View);
+        Frames.Add(await _buffer.View.SubView(0, values).CopyToHostAsync());
+        (Width, Height, BitDepth) = (width, height, bitDepth);
+    }
+
+    /// <summary>Releases the device buffer; the pictures stay.</summary>
+    public void Dispose() => _buffer?.Dispose();
+}
+
 /// <summary>Loads WebM files the way ComfyUI's LoadVideo does (VP9 video, Opus audio).</summary>
 public sealed class WebMVideoLoaderGpu
 {
     private readonly Accelerator _acc;
-    private readonly Yuv420ToRgb16Gpu _rgb;
+    private readonly YuvToRgbGpu _rgb;
 
     /// <summary>A loader on <paramref name="accelerator"/>. Compiles nothing until the first load.</summary>
     public WebMVideoLoaderGpu(Accelerator accelerator)
     {
         _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
-        _rgb = new Yuv420ToRgb16Gpu(accelerator);
+        _rgb = new YuvToRgbGpu(accelerator);
     }
 
     /// <summary>Decode <paramref name="file"/> (a WebM / Matroska file with a VP9 video track).</summary>
@@ -122,30 +167,10 @@ public sealed class WebMVideoLoaderGpu
 
         // video
         await _rgb.EnsureKernelsAsync();
-        var pictures = new List<float[]>();
-        int width = 0, height = 0;
+        using var pictures = new LoadedPictures(_acc, _rgb);
         using (var dec = new Vp9DecoderGpu(_acc))
-        {
-            MemoryBuffer1D<byte, Stride1D.Dense>? planes = null;
-            MemoryBuffer1D<float, Stride1D.Dense>? rgb = null;
-            try
-            {
-                foreach (var f in frames.Where(f => f.TrackNumber == video.TrackNumber))
-                {
-                    long need = PlanarBound(video, f);
-                    if (planes == null || planes.Length < need) { planes?.Dispose(); planes = _acc.Allocate1D<byte>(need); }
-                    var format = await dec.DecodePacketAsync(f.Data, planes.View);
-                    if (format is not { } fmt) continue;
-                    if (fmt.SubsamplingX != 1 || fmt.SubsamplingY != 1) throw new NotSupportedException("Only 4:2:0 VP9 is supported.");
-                    width = fmt.Width; height = fmt.Height;
-                    long values = (long)fmt.Width * fmt.Height * 3;
-                    if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
-                    _rgb.ConvertToFloat(planes.View, fmt.Width, fmt.Height, rgb.View);
-                    pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
-                }
-            }
-            finally { planes?.Dispose(); rgb?.Dispose(); }
-        }
+            foreach (var f in frames.Where(f => f.TrackNumber == video.TrackNumber))
+                if (await dec.DecodePacketOnDeviceAsync(f.Data) is { } shown) await pictures.AddAsync(shown.Format, shown.Planes);
 
         // frame rate: the track's DefaultDuration, else the mean spacing of the frame timestamps
         double fps = 0;
@@ -159,8 +184,9 @@ public sealed class WebMVideoLoaderGpu
         LoadedAudio? sound = null;
         if (audio != null) sound = await DecodeAudioAsync(audio, frames.Where(f => f.TrackNumber == audio.TrackNumber).ToList());
         // VP9 carries no transfer characteristics: ffmpeg (ComfyUI's color_space) takes the container's Colour tag
-        return new LoadedVideo(width, height, fps, pictures, sound)
+        return new LoadedVideo(pictures.Width, pictures.Height, fps, pictures.Frames, sound)
         {
+            BitDepth = pictures.BitDepth,
             TransferCharacteristics = video.ColourTransferCharacteristics is { } tc and <= 255 ? (int)tc : 2,
         };
     }
@@ -181,18 +207,6 @@ public sealed class WebMVideoLoaderGpu
                 if (pp > 0 && (ulong)(1_000_000_000L * q / pp) == durationNs) return (double)pp / q;
         }
         return 1e9 / durationNs;
-    }
-
-    /// <summary>
-    /// Planar bytes to hold one picture: the track's PixelWidth x PixelHeight (4:2:0), else 4096 x 4096. A stream that
-    /// grows past it fails in the decoder with a clear message rather than silently.
-    /// </summary>
-    private static long PlanarBound(MatroskaTrack video, MatroskaFrame f)
-    {
-        long w = (long)(video.PixelWidth ?? 0), h = (long)(video.PixelHeight ?? 0);
-        if (w <= 0 || h <= 0) { w = 4096; h = 4096; }
-        long cw = (w + 1) / 2, ch = (h + 1) / 2;
-        return w * h + 2 * cw * ch;
     }
 
     private async Task<LoadedAudio?> DecodeAudioAsync(MatroskaTrack track, List<MatroskaFrame> blocks)

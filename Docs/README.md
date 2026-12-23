@@ -9,6 +9,6 @@
 | [API shape](api.md) | The three overloads every entry point has, buffer ownership, zero copy in the browser |
 | [Architecture](architecture.md) | Host as coordinator, bounded launches, the browser shader-compile budget |
 | [Testing](testing.md) | PlaywrightMultiTest, fixtures and their oracles, environment switches, red-checks, the DemoConsole benches |
-| [ComfyUI LoadVideo conversion](comfyui-loadvideo-yuv-to-rgb.md) | The YUV 4:2:0 to RGB rule `Yuv420ToRgb16Gpu` implements, derived as a black box |
+| [ComfyUI LoadVideo conversion](comfyui-loadvideo-yuv-to-rgb.md) | The YUV to RGB rules `YuvToRgbGpu` implements (every chroma format, bit depth, matrix and range), derived as a black box |
 
 Design documents and open work live in [`Plans/`](../Plans/); every change is in the [CHANGELOG](../CHANGELOG.md).

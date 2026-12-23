@@ -184,8 +184,9 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   within 8 bits more than the samples, category 6 with 16 and 18 extra bits. Tests `Vp9EncoderGpu_HighBitDepth_`, `_SamePictureAtEveryBitDepth_`, `_FullScaleStepsAt12Bits_`.
   In files (`VideoFileEncodeOptions.Vp9Chroma`, `Vp9BitDepth`, `Vp9ColorSpace`; written, not built yet): `RgbToYuvGpu` makes the planes from the float frames, in integers, so
   that every backend gets the same; files without these options take the old way and stay byte for byte what they were. `vpcC` has the profile, bits, chroma code and
-  colours, WebM the VP9 CodecPrivate and a Colour element. MP4 has no code for 4:4:0. Rate control counts steps in 8-bit units. Open: our own loaders
-  (`WebMVideoLoaderGpu`, `VideoLoaderGpu`) turn only 4:2:0 back into RGB.
+  colours, WebM the VP9 CodecPrivate and a Colour element. MP4 has no code for 4:4:0. Rate control counts steps in 8-bit units.
+  The loaders (`WebMVideoLoaderGpu`, `VideoLoaderGpu`) make RGB of every one of these formats again, of AV1's too (`YuvToRgbGpu`; written, not built yet), by the colours the
+  frame headers name. Tests `YuvToRgbGpu_EveryFormat_MatchesFfmpeg`, `VideoLoaderGpu_EveryFormat_MatchesFfmpeg`, and the loaded pictures in `VideoFileEncoder_Vp9Formats_`.
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 

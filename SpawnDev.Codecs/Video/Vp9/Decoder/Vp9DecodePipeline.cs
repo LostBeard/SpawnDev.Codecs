@@ -178,6 +178,7 @@ internal sealed class Vp9DecodePipeline : IDisposable
             return h;
         }
         _frames.Ensure(h.NewBuffer, h.Width, h.Height, h.SubsamplingX, h.SubsamplingY, h.BitDepth);
+        _frames.SetColour(h.NewBuffer, (Vp9ColorSpace)h.ColorSpace, h.ColorRange != 0);
         if (h.BitDepth > 8) await EnsureHighBitDepthKernelsAsync();
         var timer = StageTimes != null ? System.Diagnostics.Stopwatch.StartNew() : null;
         _contexts.BeginFrame(h);

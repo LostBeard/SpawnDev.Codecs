@@ -21,6 +21,8 @@ internal static class ChromaSamplingExtensions
     public static int SubsamplingX(this ChromaSampling chroma) => chroma is ChromaSampling.Yuv420 or ChromaSampling.Yuv422 ? 1 : 0;
     /// <summary>log2 of the luma samples down a chroma sample has.</summary>
     public static int SubsamplingY(this ChromaSampling chroma) => chroma is ChromaSampling.Yuv420 or ChromaSampling.Yuv440 ? 1 : 0;
+    /// <summary>The format whose chroma samples have that many luma samples (log2) across and down.</summary>
+    public static ChromaSampling From(int subsamplingX, int subsamplingY) => (ChromaSampling)(2 * (1 - subsamplingX) + 1 - subsamplingY);
     /// <summary>The samples of a 16x16 macroblock's three planes: 384 for 4:2:0.</summary>
     public static int MacroblockSamples(this ChromaSampling chroma) => 256 + (512 >> (chroma.SubsamplingX() + chroma.SubsamplingY()));
 }

@@ -3,11 +3,13 @@
 // One call from a video file to what ComfyUI's LoadVideo -> GetVideoComponents gives (RGB float frames, frame rate,
 // audio), for the containers and codecs ComfyUI writes: WebM / Matroska (VP9, AV1), MP4 (AV1; plain or fragmented) and
 // IVF (VP9, AV1). The container and codec are sniffed from the bytes. WebM with VP9 is WebMVideoLoaderGpu's path
-// (bit-exact with ComfyUI); AV1 uses the same YUV -> RGB conversion (Yuv420ToRgb16Gpu: 16-bit RGB, bilinear chroma) with
-// the stream's matrix (BT.709 when tagged, else swscale's default BT.601) at 8 or 10 bits: every float equal to ComfyUI's
-// LoadVideo on Lore's fixtures (untagged SVT clips, ComfyUI-written BT.709 8 and 10-bit). Other layouts throw until
-// ComfyUI's output for them is measured. Audio that does not decode here (AAC in MP4) comes back undecoded for
-// SpawnDev.MultiMedia (LoadedVideo.UndecodedAudio).
+// (bit-exact with ComfyUI); every codec uses the same YUV -> RGB conversion (YuvToRgbGpu: 16-bit RGB, bilinear chroma) with
+// the matrix and range the stream itself names (swscale's default BT.601 when it names none): every float equal to ComfyUI's
+// LoadVideo on Lore's fixtures (untagged SVT clips, ComfyUI-written BT.709 8 and 10-bit), and to ffmpeg's bilinear swscale,
+// which ComfyUI uses, for every other chroma format, bit depth, matrix and range. Two things are not ffmpeg's: planes of G, B and
+// R give exactly the values they stand for (swscale is up to 1/255 off), and pictures without chroma keep their range
+// (swscale takes every grey picture as full range, so black becomes dark grey). Audio that does not decode here (AAC in MP4)
+// comes back undecoded for SpawnDev.MultiMedia (LoadedVideo.UndecodedAudio).
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -26,7 +28,7 @@ namespace SpawnDev.Codecs.Video;
 public sealed class VideoLoaderGpu : IDisposable
 {
     private readonly Accelerator _acc;
-    private readonly Yuv420ToRgb16Gpu _rgb;
+    private readonly YuvToRgbGpu _rgb;
     // Kernel holders. ILGPU's kernel caches hold kernels WEAKLY: once a load's decoder is disposed, a collection drops its
     // kernels and the next load builds them again (measured on CUDA: 4.5 - 8 s a load after a 24 s warm-up; minutes in a
     // browser). One warmed instance of each decoder lives as long as the loader, so each load's own decoder (a fresh
@@ -47,7 +49,7 @@ public sealed class VideoLoaderGpu : IDisposable
     public VideoLoaderGpu(Accelerator accelerator)
     {
         _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
-        _rgb = new Yuv420ToRgb16Gpu(accelerator);
+        _rgb = new YuvToRgbGpu(accelerator);
     }
 
     /// <summary>
@@ -210,13 +212,15 @@ public sealed class VideoLoaderGpu : IDisposable
                 // the average frame rate: frames over the track's duration
                 long total = video.Samples.Sum(s => s.Duration);
                 double fps = total > 0 ? video.Samples.Count * (double)video.Timescale / total : 0;
-                int w, h, bits = 8, transfer = 2;   // VP9: 8 bits, transfer unspecified (LoadedVideo's defaults)
+                int w, h, bits, transfer;
                 List<float[]> pictures;
                 if (vp9)
                 {
                     // a VP9 sample is one frame or a superframe, as an IVF frame (ISO/IEC 14496-12 + the VP9 codec ISO binding)
                     t.Demux = demux.Elapsed.TotalMilliseconds;
-                    (w, h, pictures) = await DecodeVp9Async(video.Samples.Select(s => s.Data), t);
+                    (w, h, pictures, bits) = await DecodeVp9Async(video.Samples.Select(s => s.Data), t);
+                    // VP9's own headers have no transfer characteristics; ffmpeg takes the vpcC box's (behind its version, flags, profile, level, depth and primaries)
+                    transfer = video.SampleEntryBoxes.TryGetValue("vpcC", out var vpcC) && vpcC.Length > 8 && vpcC[0] == 1 ? vpcC[8] : 2;
                 }
                 else
                 {
@@ -252,8 +256,8 @@ public sealed class VideoLoaderGpu : IDisposable
                 {
                     var vpackets = Vp9Packets.ReadFile(file).ToList();
                     t.Demux = demux.Elapsed.TotalMilliseconds;
-                    var (vw, vh, vpics) = await DecodeVp9Async(vpackets, t);
-                    return new LoadedVideo(vw, vh, fps, vpics, null);
+                    var (vw, vh, vpics, vbits) = await DecodeVp9Async(vpackets, t);
+                    return new LoadedVideo(vw, vh, fps, vpics, null) { BitDepth = vbits };
                 }
                 if (header.FourCc != "AV01") throw new NotSupportedException($"IVF FourCC {header.FourCc}: VP9 and AV1 load.");
                 var packets = Av1Packets.ReadFile(file).ToList();
@@ -326,88 +330,48 @@ public sealed class VideoLoaderGpu : IDisposable
         return head;
     }
 
-    /// <summary>Every AV1 picture of <paramref name="packets"/> as RGB floats (8-bit 4:2:0).</summary>
+    /// <summary>Every AV1 picture of <paramref name="packets"/> as RGB floats.</summary>
     private async Task<(int Width, int Height, List<float[]> Frames, int BitDepth, int Transfer)> DecodeAv1Async(IEnumerable<byte[]> packets, TimingSink t)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         await _rgb.EnsureKernelsAsync();
         await HoldAv1Async();
-        var pictures = new List<float[]>();
-        int width = 0, height = 0, bitDepth = 8, transfer = 2;
+        using var pictures = new LoadedPictures(_acc, _rgb);
+        int transfer = 2;
         using var dec = new Av1DecoderGpu(_acc);
         await dec.WarmUpAsync();
         t.VideoKernels = sw.Elapsed.TotalMilliseconds;
         sw.Restart();
-        MemoryBuffer1D<byte, Stride1D.Dense>? planes = null;
-        MemoryBuffer1D<float, Stride1D.Dense>? rgb = null;
-        try
+        foreach (byte[] packet in packets)
         {
-            foreach (byte[] packet in packets)
-            {
-                // the largest picture a frame header can describe is known only after parsing it: size the buffer for
-                // 4096 x 2304 4:2:0 8-bit first and grow when a picture needs more (the decoder says how much)
-                // 4096 x 2304 4:2:0 at 16-bit samples; a larger picture fails in the decoder with a clear message
-                planes ??= _acc.Allocate1D<byte>(4096L * 2304 * 3);
-                var format = await dec.DecodePacketAsync(packet, planes.View);
-                if (format is not { } f) continue;
-                if ((f.BitDepth != 8 && f.BitDepth != 10) || f.SubsamplingX != 1 || f.SubsamplingY != 1 || f.Monochrome || f.FullRange)
-                    throw new NotSupportedException($"AV1 {f.BitDepth}-bit {(f.Monochrome ? "monochrome" : $"subsampling {f.SubsamplingX}/{f.SubsamplingY}")}" +
-                        $"{(f.FullRange ? " full range" : "")}: 8 and 10-bit 4:2:0 studio range load (ComfyUI's conversion of the others is not measured yet).");
-                // the matrix swscale uses: the stream's tag, else its default BT.601 (matched with ComfyUI: untagged SVT clips,
-                // BT.709-tagged ComfyUI files)
-                Yuv420Matrix matrix = f.MatrixCoefficients switch
-                {
-                    1 => Yuv420Matrix.Bt709,
-                    2 or 5 or 6 => Yuv420Matrix.Bt601,
-                    _ => throw new NotSupportedException($"AV1 matrix_coefficients {f.MatrixCoefficients}: BT.601 and BT.709 load so far."),
-                };
-                width = f.Width; height = f.Height; bitDepth = f.BitDepth; transfer = f.TransferCharacteristics;
-                long values = (long)f.Width * f.Height * 3;
-                if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
-                _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View, matrix, f.BitDepth);
-                pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
-                t.Frames.Add(sw.Elapsed.TotalMilliseconds);   // since the previous frame: includes packets that show nothing
-                sw.Restart();
-            }
+            if (await dec.DecodePacketOnDeviceAsync(packet) is not { } shown) continue;
+            await pictures.AddAsync(shown.Format, shown.Planes);
+            transfer = shown.Format.TransferCharacteristics;
+            t.Frames.Add(sw.Elapsed.TotalMilliseconds);   // since the previous frame: includes packets that show nothing
+            sw.Restart();
         }
-        finally { planes?.Dispose(); rgb?.Dispose(); }
-        return (width, height, pictures, bitDepth, transfer);
+        return (pictures.Width, pictures.Height, pictures.Frames, pictures.BitDepth, transfer);
     }
 
-    /// <summary>Every VP9 picture of <paramref name="packets"/> as RGB floats (8-bit 4:2:0), as WebMVideoLoaderGpu.</summary>
-    private async Task<(int Width, int Height, List<float[]> Frames)> DecodeVp9Async(IEnumerable<byte[]> packets, TimingSink t)
+    /// <summary>Every VP9 picture of <paramref name="packets"/> as RGB floats, as WebMVideoLoaderGpu.</summary>
+    private async Task<(int Width, int Height, List<float[]> Frames, int BitDepth)> DecodeVp9Async(IEnumerable<byte[]> packets, TimingSink t)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
         await _rgb.EnsureKernelsAsync();
         await HoldVp9Async();
-        var pictures = new List<float[]>();
-        int width = 0, height = 0;
+        using var pictures = new LoadedPictures(_acc, _rgb);
         using var dec = new Vp9DecoderGpu(_acc);
         await dec.WarmUpAsync();
         t.VideoKernels = sw.Elapsed.TotalMilliseconds;
         sw.Restart();
-        MemoryBuffer1D<byte, Stride1D.Dense>? planes = null;
-        MemoryBuffer1D<float, Stride1D.Dense>? rgb = null;
-        try
+        foreach (byte[] packet in packets)
         {
-            foreach (byte[] packet in packets)
-            {
-                planes ??= _acc.Allocate1D<byte>(4096L * 2304 * 3 / 2);
-                var format = await dec.DecodePacketAsync(packet, planes.View);
-                if (format is not { } f) continue;
-                if (f.BitDepth != 8 || f.SubsamplingX != 1 || f.SubsamplingY != 1)
-                    throw new NotSupportedException("Only 8-bit 4:2:0 VP9 loads so far.");
-                width = f.Width; height = f.Height;
-                long values = (long)f.Width * f.Height * 3;
-                if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
-                _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View);
-                pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
-                t.Frames.Add(sw.Elapsed.TotalMilliseconds);
-                sw.Restart();
-            }
+            if (await dec.DecodePacketOnDeviceAsync(packet) is not { } shown) continue;
+            await pictures.AddAsync(shown.Format, shown.Planes);
+            t.Frames.Add(sw.Elapsed.TotalMilliseconds);
+            sw.Restart();
         }
-        finally { planes?.Dispose(); rgb?.Dispose(); }
-        return (width, height, pictures);
+        return (pictures.Width, pictures.Height, pictures.Frames, pictures.BitDepth);
     }
 
     /// <summary>An Opus track: decoded at 48 kHz, the pre-skip and <paramref name="discardEnd"/> trailing samples trimmed.</summary>

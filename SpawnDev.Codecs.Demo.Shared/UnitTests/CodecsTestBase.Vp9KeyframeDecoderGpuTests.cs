@@ -263,7 +263,7 @@ public abstract partial class CodecsTestBase
                 using var full = new Vp9DecoderGpu(acc);
                 var frame = await Step("Vp9DecoderGpu.DecodePacketAsync", () => full.DecodePacketAsync(bytes));
                 True(frame != null, $"{tag}: the full decoder shows no picture");
-                Equal(new Vp9PictureFormat(w, h, 1, 1), frame!.Format, $"{tag}: format");
+                Equal(new Vp9PictureFormat(w, h, 1, 1, 8, SpawnDev.Codecs.Video.Vp9.Vp9ColorSpace.Bt601), frame!.Format, $"{tag}: format");
                 byte[] planes = frame.Planes;
                 int ySize = w * h, cSize = w * h / 4;
                 EqualBytes(ry, planes[..ySize], $"{tag}: Y vs the encoder's reconstruction");

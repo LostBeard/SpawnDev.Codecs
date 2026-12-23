@@ -80,9 +80,12 @@ internal static class FfmpegOracle
     public static List<byte[]> DecodeVideoI420(byte[] file, string ext, int width, int height) =>
         DecodeVideo(file, ext, "yuv420p", width * height + 2 * ((width + 1) / 2) * ((height + 1) / 2));
 
-    /// <summary>FFmpeg's own decode of a video file, one <paramref name="pixelFormat"/> buffer of <paramref name="frameBytes"/> bytes a picture: no conversion when it is the stream's.</summary>
+    /// <summary>
+    /// FFmpeg's own decode of a video file, one <paramref name="pixelFormat"/> buffer of <paramref name="frameBytes"/> bytes a picture: no conversion when it is the stream's.
+    /// <paramref name="filter"/>: a filter graph to run the pictures through.
+    /// </summary>
     [UnsupportedOSPlatform("browser")]
-    public static List<byte[]> DecodeVideo(byte[] file, string ext, string pixelFormat, int frameBytes)
+    public static List<byte[]> DecodeVideo(byte[] file, string ext, string pixelFormat, int frameBytes, string? filter = null)
     {
         RequireAvailable();
         string work = Path.Combine(Path.GetTempPath(), "spawndev-ffv-" + Guid.NewGuid().ToString("N"));
@@ -95,7 +98,10 @@ internal static class FfmpegOracle
             {
                 RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
             };
-            foreach (var arg in new[] { "-hide_banner", "-v", "error", "-i", input, "-f", "rawvideo", "-pix_fmt", pixelFormat, "-fps_mode", "passthrough", "-y", output })
+            foreach (var arg in new[] { "-hide_banner", "-v", "error", "-i", input })
+                psi.ArgumentList.Add(arg);
+            if (filter != null) { psi.ArgumentList.Add("-vf"); psi.ArgumentList.Add(filter); }
+            foreach (var arg in new[] { "-f", "rawvideo", "-pix_fmt", pixelFormat, "-fps_mode", "passthrough", "-y", output })
                 psi.ArgumentList.Add(arg);
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("could not start ffmpeg");
             string stderr = proc.StandardError.ReadToEnd();
