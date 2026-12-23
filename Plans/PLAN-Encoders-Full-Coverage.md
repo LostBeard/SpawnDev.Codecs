@@ -152,7 +152,10 @@ reference_select = 0, every global motion type IDENTITY.
            blocks then another -2 to -3 %. The bench on real video decides the divisor. Also written, not built: a dead zone in the quantizer
            (`InterDeadZone`, `IntraDeadZone`; round to nearest so far), which took a third off VP9's inter frames.
         d. rectangular blocks; 4x4 transforms and blocks below 8x8.
-  - [ ] M7e-4 palette.
+  - [ ] M7e-4 palette: written 2026-12-23 (`Palette`, Av1PaletteKernels), not built. Two to eight colours for luma and for chroma of 16x16 and 8x8 intra blocks, chosen by
+        k-means and real prices before the intra waves, coded with the neighbours' colours. Off until the bench says what its flag costs on camera pictures.
+        Open: the choice does not know which colours the neighbours have (each saves up to 8 bits); whether an inter frame's block becomes intra does not ask palettes;
+        rectangular and larger blocks; copying from the same frame (intrabc), the other screen content tool.
   - [ ] M7f tiles cost bytes: files have tiles of one superblock (30 at 352x288), for the symbol coder's speed. Each has a size field and probabilities of its
         own that start over. Since 2026-12-23 (right on Velocity: 2 B less a tile, a repeated 352x288 frame 197 -> 88 B) the field has the bytes the largest tile needs instead of 4 (Av1ObuAssembleKernel), and the
         frame keeps the largest tile's probabilities instead of the first's (context_update_tile_id, as libaom). A repeated 352x288 frame takes

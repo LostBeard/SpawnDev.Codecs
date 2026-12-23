@@ -33,6 +33,12 @@ internal static partial class Av1ParseKernels
         int aboveAt = 0, leftAt = 0;
         if (aboveN > 0) { int o = mi[aboveMi + Av1Mi.Origin]; aboveAt = PaletteAt(st, fm, o >> 16, o & 0xFFFF) + plane * 8; }
         if (leftN > 0) { int o = mi[leftMi + Av1Mi.Origin]; leftAt = PaletteAt(st, fm, o >> 16, o & 0xFFFF) + plane * 8; }
+        return MergePalettes(st, aboveAt, aboveN, leftAt, leftN, loc, cacheAt);
+    }
+
+    /// <summary>The colours of two palettes (ascending, in <paramref name="st"/>), each once and ascending, into loc[<paramref name="cacheAt"/> ..]; returns how many.</summary>
+    internal static int MergePalettes(ArrayView<int> st, int aboveAt, int aboveN, int leftAt, int leftN, ArrayView<int> loc, int cacheAt)
+    {
         int n = 0;
         while (aboveN > 0 && leftN > 0)
         {
@@ -54,7 +60,7 @@ internal static partial class Av1ParseKernels
         return n;
     }
 
-    private static int CeilLog2(int x)
+    internal static int CeilLog2(int x)
     {
         if (x < 2) return 0;
         int i = 1, p = 2;
@@ -211,7 +217,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>av1_get_palette_color_index_context: the context, and the color order (local, 8) the symbol indexes.</summary>
-    private static int ColorIndexContext(ArrayView<int> st, int mapAt, int stride, int r, int c, int n, ArrayView<int> order, ArrayView<int> tab)
+    internal static int ColorIndexContext(ArrayView<int> st, int mapAt, int stride, int r, int c, int n, ArrayView<int> order, ArrayView<int> tab)
     {
         int n0 = c - 1 >= 0 ? st[mapAt + r * stride + c - 1] : -1;
         int n1 = (c - 1 >= 0 && r - 1 >= 0) ? st[mapAt + (r - 1) * stride + c - 1] : -1;

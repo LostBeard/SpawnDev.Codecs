@@ -30,6 +30,8 @@ internal enum Av1SequenceTools
     EdgeFilter = 2,
     /// <summary>enable_restoration: every frame header then says which planes have loop restoration.</summary>
     Restoration = 4,
+    /// <summary>seq_force_screen_content_tools: every DC_PRED block then says whether it has a palette. Vectors stay in quarter pixels, and no block is copied from its own frame.</summary>
+    Palette = 8,
 }
 
 /// <summary>The probabilities a frame is coded with.</summary>
@@ -216,7 +218,9 @@ internal static class Av1KeyframeFraming
             EnableDualFilter = false,
             EnableOrderHint = false,
             SeqChooseScreenContentTools = false,
-            SeqForceScreenContentTools = 0,
+            SeqForceScreenContentTools = (tools & Av1SequenceTools.Palette) != 0 ? 1 : 0,
+            SeqChooseIntegerMv = (tools & Av1SequenceTools.Palette) == 0,   // with screen content tools: force_integer_mv 0 for every frame, no bit in its header
+            SeqForceIntegerMv = 0,
             EnableSuperres = false,
             EnableCdef = cdef,
             EnableRestoration = (tools & Av1SequenceTools.Restoration) != 0,
@@ -310,8 +314,8 @@ internal static class Av1KeyframeFraming
         // adapted CDFs that we never wrote).
         // The inter frame encoder's key frames adapt them (Av1Probabilities.Adapted), as the decoder does.
         bw.WriteFlag(probabilities == Av1Probabilities.Fixed); // disable_cdf_update
-        // SH chose force=0 (no SELECT), so allow_screen_content_tools NOT emitted.
-        // SH SCC=0 means force_integer_mv not emitted.
+        // SH chose force=0 or 1 (no SELECT), so allow_screen_content_tools NOT emitted.
+        // SH SCC=0, or seq_force_integer_mv=0, means force_integer_mv not emitted.
         // FrameIdNumbersPresent=false: no current_frame_id.
         // KeyFrame is not SwitchFrame, SH not reduced -&gt; emit frame_size_override.
         bw.WriteFlag(false); // frame_size_override -&gt; SH defaults define frame size.
@@ -322,7 +326,7 @@ internal static class Av1KeyframeFraming
         // ---- Post-prefix ----
         // SH.EnableSuperres=false: no superres bits.
         bw.WriteFlag(false); // render_and_frame_size_different
-        // allowSccTools=0 -&gt; no allow_intrabc emission.
+        if (sh.SeqForceScreenContentTools == 1) bw.WriteFlag(false);   // allow_intrabc: only with screen content tools
         // disable_cdf_update=true -&gt; mightBwdAdapt=false -&gt; NO refresh_frame_context bit.
         // (libaom encoder gates this on `!disable_cdf_update`.)
         if (probabilities != Av1Probabilities.Fixed) bw.WriteFlag(false);   // disable_frame_end_update_cdf: the frame's references keep its CDFs
@@ -427,8 +431,8 @@ internal static class Av1KeyframeFraming
 
     /// <summary>
     /// The uncompressed header of an inter frame (AV1 spec 5.9.2) for the sequence header of
-    /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, no screen content tools, so
-    /// force_integer_mv = 0): shown, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
+    /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, force_integer_mv = 0 with
+    /// screen content tools or without): shown, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
     /// the frame's disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01),
     /// single reference, quarter-pel MVs, EIGHTTAP for every block, SIMPLE motion mode, identity global motion.
     /// </summary>

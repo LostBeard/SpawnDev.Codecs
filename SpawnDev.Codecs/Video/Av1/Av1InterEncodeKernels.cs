@@ -83,6 +83,9 @@ internal static class Av1InterEncodeKernels
     /// next to the two parameter structs): the MV stack search, then the 8 neighbour reference counts.</summary>
     public const int LocInts = Av1MvRef.Ints + 8;
 
+    /// <summary>Scratch ints of a <see cref="SymbolizeKernel"/> thread: those, then a palette block's.</summary>
+    public const int SymbolLocInts = LocInts + Av1PaletteKernels.LocInts;
+
     private const int LastFrame = 1, NoneFrame = -1;
     internal const int NearestMvMode = 13, NearMvMode = 14, GlobalMvMode = 15, NewMvMode = 16;
     internal const int Block8x8 = 3, Block16x16 = 6;
@@ -687,6 +690,7 @@ internal static class Av1InterEncodeKernels
     /// prediction plus the block's reconstructed luma (complete: plane 0 is coded before plane 1) times an alpha per plane. With
     /// <see cref="WithFilterIntra"/> luma also tries the five filter intra modes, which the block codes as DC_PRED with a filter (FilterIntra in
     /// <paramref name="mi"/>); their default transform type and its CDF are those of the mode each stands for (Av1Tables.FimodeToIntradir).
+    /// With <see cref="WithPalette"/> luma's and chroma's palettes compete too (Av1PaletteKernels, which has worked them out); such a block is DC_PRED.
     /// Returns the choice's cost (plane 1: U and V together; plane 2: 0; no choice without modes).
     /// </summary>
     /// <remarks>
@@ -722,6 +726,27 @@ internal static class Av1InterEncodeKernels
             lumaAvg = Av1IntraPred.CflLuma(frame, scratch, sAt, miRow * 4 * p.ReconWidth + miCol * 4, p.ReconWidth, 2 * size, 2 * size, size, size, 1, 1);
         bool edgeFilter = (modes & WithEdgeFilter) != 0;
         int edgeType = edgeFilter ? EdgeType(mi, miRow, miCol, plane, p, frameP.FrameMiCols) : 0;
+        // palettes: how many colours the block's has, and the bits that a DC_PRED block pays for having one or none. Luma's by the neighbours that have
+        // one (none, one, both: default_palette_y_mode_cdf), chroma's by the block's luma (default_palette_uv_mode_cdf)
+        int palette = 0, choice = 0, yes = 0, no = 0;
+        if ((modes & WithPalette) != 0)
+        {
+            choice = Av1PaletteKernels.ChoiceOf(mi, frameP, cell);
+            if (plane == 0)
+            {
+                int having = (miRow > p.TileMiRowStart && (mi[cell - frameP.FrameMiCols * Av1Mi.Stride + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0)
+                    + (miCol > p.TileMiColStart && (mi[cell - Av1Mi.Stride + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0);
+                yes = having == 0 ? 5 : 0;
+                no = having == 0 ? 0 : having == 1 ? 3 : 5;
+            }
+            else
+            {
+                bool luma = (mi[cell + Av1Mi.PaletteSize] & 255) != 0;
+                yes = luma ? 2 : 7;
+                no = luma ? 1 : 0;
+            }
+            palette = plane == 2 ? mi[cell + Av1Mi.PaletteSize] >> 8 : Av1PaletteKernels.SizeOf(mi, choice, plane);
+        }
         for (int k = 0; k <= last; k++)
         {
             bool cfl = tryCfl & k == tries;   // the CFL candidate
@@ -819,10 +844,22 @@ internal static class Av1InterEncodeKernels
             // where filter intra is enabled a DC_PRED block says whether it filters: no costs 1.4 bits (16x16) or 2 (8x8), yes with its mode
             // about 2 for FILTER_DC and FILTER_D157 and 4 for the others (default_filter_intra_cdfs, default_filter_intra_mode_cdf)
             if (tryFilter & m == DcPred) modeRate += lambda * (fi < 0 ? (size == 16 ? 1 : 2) : fi == 0 | fi == 3 ? 2 : 4);
+            if (m == DcPred & !cfl) modeRate += lambda * no;
             // both alphas 0 is DC_PRED, and has no joint sign
             if (cfl & cflU == 0 & cflV == 0) continue;
             if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = cfl ? UvCflPred : m; delta = dl; txType = defType; filter = fi; }
             if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; delta = dl; txType = 0; filter = fi; }
+        }
+        if (plane < 2 & palette != 0)
+        {
+            long cost = Av1PaletteKernels.CostOf(mi, choice, plane) + lambda * yes;
+            if (cost < best) { best = cost; mode = DcPred; delta = 0; txType = 0; filter = -1; }
+            else palette = 0;
+        }
+        if (palette != 0)
+        {
+            int at = PlaneAt(p, plane, miRow, miCol, out int stride);
+            Av1PaletteKernels.Paint(mi, choice, plane, size, frame, at, stride);
         }
         if (plane == 2) return 0;
         // as the decoder keeps them (read_cfl_alphas): idx U << 4 | idx V, the joint sign << 8; signs 0 zero, 1 negative, 2 positive
@@ -840,8 +877,9 @@ internal static class Av1InterEncodeKernels
                     {
                         mi[at + Av1Mi.YMode] = mode; mi[at + Av1Mi.TxType] = txType; mi[at + Av1Mi.AngleDelta] = (delta + 3) | 3 << 4;
                         mi[at + Av1Mi.FilterIntra] = filter < 0 ? 0 : 1 | filter << 1;   // as the decoder keeps it
+                        mi[at + Av1Mi.PaletteSize] = palette;                            // luma's | chroma's << 8
                     }
-                    else { mi[at + Av1Mi.UvMode] = mode; mi[at + Av1Mi.Cfl] = cflInfo; mi[at + Av1Mi.AngleDelta] = (mi[at + Av1Mi.AngleDelta] & 15) | (delta + 3) << 4; }
+                    else { mi[at + Av1Mi.PaletteSize] = (mi[at + Av1Mi.PaletteSize] & 255) | palette << 8; mi[at + Av1Mi.UvMode] = mode; mi[at + Av1Mi.Cfl] = cflInfo; mi[at + Av1Mi.AngleDelta] = (mi[at + Av1Mi.AngleDelta] & 15) | (delta + 3) << 4; }
                 }
         return best == long.MaxValue ? 0 : best;
     }
@@ -851,7 +889,7 @@ internal static class Av1InterEncodeKernels
     /// units: 8x orthonormal at every square size): D + <paramref name="lambda"/> R with D the quantizer's squared error (with
     /// its dead zone) and R about 4 + 2 log2 |level| bits per non-zero level.
     /// </summary>
-    private static long RdCost(ArrayView<int> c, int n, int qDc, int qAc, long lambda, int deadZone)
+    internal static long RdCost(ArrayView<int> c, int n, int qDc, int qAc, long lambda, int deadZone)
     {
         long d = 0;
         int r = 0;
@@ -958,8 +996,8 @@ internal static class Av1InterEncodeKernels
 
     private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13, FilterIntraModes = 5;
 
-    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra and the intra edge filter (<see cref="Av1SequenceTools"/>).</summary>
-    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8;
+    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra, the intra edge filter and palettes (<see cref="Av1SequenceTools"/>).</summary>
+    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8, WithPalette = 16;
 
     /// <summary>
     /// An intra transform block's prediction into <paramref name="frame"/> at <paramref name="at"/>: the decoder's
@@ -1060,14 +1098,14 @@ internal static class Av1InterEncodeKernels
         var tp = Av1FrameSequentialEncodeKernel.TileParams(p, g);
         tp.LevelsOff = 0;
         long slotBase = (long)t * Av1SymbolStreamGpu.SlotInts;
-        long scratchAt = (long)p.TileCols * p.TileRows * s.WaveSlots * Av1SymbolStreamGpu.SlotInts + (long)t * LocInts;
+        long scratchAt = (long)p.TileCols * p.TileRows * s.WaveSlots * Av1SymbolStreamGpu.SlotInts + (long)t * SymbolLocInts;
         int sbCols = SbCols(tp);
         int sbRows = (tp.TileMiRowEnd - tp.TileMiRowStart + 15) >> 4;
         int n = 0;
         if (slot < sbRows * sbCols * 16)
             SymbolizeSlot(sym, slotBase, ref n, constsByte, constsUshort, constants, mi, coefs.SubView((long)g * s.CoefStride, s.CoefStride),
                 levels.SubView((long)t * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength),
-                sym.SubView(scratchAt, LocInts), slot, sbCols, tp, keyFrame);
+                sym.SubView(scratchAt, SymbolLocInts), slot, sbCols, tp, keyFrame);
         sym[slotBase] = n;
     }
 
@@ -1306,7 +1344,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode with their angles or CFL's alphas, the filter intra mode where it is enabled (palette is off). A
+    /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode with their angles or CFL's alphas, its palettes and the filter intra mode where they are enabled. A
     /// block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv, then drl_mode and the vector
     /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode. Nothing else is coded: no segmentation, CDEF or delta q; TX_MODE_LARGEST; the frame's filter, SIMPLE motion.
     /// </summary>
@@ -1351,13 +1389,17 @@ internal static class Av1InterEncodeKernels
                 }
             }
             if (uvMode >= VPred && uvMode <= D67Pred) Symbol(sym, slotBase, ref n, Av1ContextLayout.AngleDeltaCdf + (uvMode - VPred) * 8, angles >> 4, 7);
-            // read_filter_intra_mode_info: allowed for DC_PRED up to 32x32
-            if (yMode == DcPred && constants[MetaAt + Av1FrameMeta.EnableFilterIntra] != 0)
+            bool palettes = constants[MetaAt + Av1FrameMeta.AllowScreenContentTools] != 0;
+            if (palettes) Av1PaletteKernels.SymbolizeModes(sym, slotBase, ref n, mi, loc.SubView(LocInts, Av1PaletteKernels.LocInts), own, a, l, miRow, bsize, p);
+            // read_filter_intra_mode_info: allowed for DC_PRED up to 32x32, without a luma palette
+            if (yMode == DcPred && constants[MetaAt + Av1FrameMeta.EnableFilterIntra] != 0 && (mi[own + Av1Mi.PaletteSize] & 255) == 0)
             {
                 int filter = mi[own + Av1Mi.FilterIntra];
                 Bool(sym, slotBase, ref n, Av1ContextLayout.FilterIntraCdfs + bsize * 3, filter & 1);
                 if ((filter & 1) != 0) Symbol(sym, slotBase, ref n, Av1ContextLayout.FilterIntraModeCdf, filter >> 1, FilterIntraModes);
             }
+            if (palettes)
+                Av1PaletteKernels.SymbolizeMaps(sym, slotBase, ref n, mi, loc.SubView(LocInts, Av1PaletteKernels.LocInts), constants.SubView(TabAt, constants.IntLength - TabAt), own, bsize, p);
             return;
         }
 

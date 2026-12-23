@@ -43,6 +43,7 @@ public abstract partial class CodecsTestBase
                 ("restoration units of 128", () => Make(unit: 128)),
                 ("every restoration set", () => { var e = Make(); e.EveryRestorationSet = true; return e; }),
                 ("no filter intra", () => Make(filterIntra: false)),
+                ("with palettes", () => new(acc) { AdaptProbabilities = true, Restoration = true, FilterIntra = true, IntraEdgeFilter = true, Cdef = true, Palette = true }),
                 ("no edge filter", () => Make(edge: false)),
                 ("no CDEF", () => Make(cdef: false)),
                 ("none of the five", () => Make(false, false, false, false, false)),

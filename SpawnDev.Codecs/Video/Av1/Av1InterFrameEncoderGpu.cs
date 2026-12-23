@@ -34,6 +34,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         ArrayView<short>, ArrayView<int>, Av1ResidualArgs> _residual = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
         Av1ResidualArgs> _intraResidual = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, Av1ResidualArgs> _choosePalettes = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _intra = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _skip = null!;
     private Av1LoopFilterGpu? _filter;
@@ -142,6 +143,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>Loop restoration after CDEF: a Wiener or self-guided filter per unit of the frame, by squared error and bits. For a stream as <see cref="FilterIntra"/>.</summary>
     internal bool Restoration { get; init; }
 
+    /// <summary>
+    /// Palettes for intra blocks: two to eight colours and which of them each pixel has (Av1PaletteKernels), for screen content. For a stream as
+    /// <see cref="FilterIntra"/>. Off until its cost on other pictures is measured: every DC_PRED block then says that it has none.
+    /// </summary>
+    internal bool Palette { get; init; }
+
     /// <summary>With <see cref="Restoration"/>: a luma unit's width and height, 64, 128 or 256 pixels. 0: 128, 256 above 640x480, until measured.</summary>
     internal int RestorationUnitSize { get; init; }
 
@@ -159,7 +166,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>What the stream's sequence header must enable for this encoder's frames.</summary>
     internal Av1SequenceTools Tools => (FilterIntra ? Av1SequenceTools.FilterIntra : 0) | (IntraEdgeFilter ? Av1SequenceTools.EdgeFilter : 0) |
-        (Restoration ? Av1SequenceTools.Restoration : 0);
+        (Restoration ? Av1SequenceTools.Restoration : 0) | (Palette ? Av1SequenceTools.Palette : 0);
 
     /// <summary>The last frame's loop restoration (diagnostics).</summary>
     internal Av1RestorationChoice LastRestoration { get; private set; }
@@ -200,7 +207,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     // per picture size: the frame's prediction, the samples being transformed (two halves), the blocks' records, the decoder's transform records and scratch
     private MemoryBuffer1D<int, Stride1D.Dense>? _prediction, _largeWork, _largeBlocks, _largeRecords, _inverseScratch;
     private int _levelsAt;
-    private MemoryBuffer1D<int, Stride1D.Dense>? _prices, _gains;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _prices, _gains, _paletteScratch;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _dropGains = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1ResidualArgs> _dropChoose = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _dropApply = null!;
@@ -236,6 +243,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     // the residual pass: coefficients and contexts per tile (the key frame transform pass's layout), and a wave's scratch
     // 16x16 positions a launch (about 5 KB of scratch each); more than any diagonal has (65536 / 16)
     private const int ResidualWave = 4096;
+
+    /// <summary>Blocks of a launch that chooses palettes: a fifth of them 16x16, each at most seven palettes of 256 pixels.</summary>
+    private const int PaletteWave = 1024;
     private MemoryBuffer1D<int, Stride1D.Dense>? _coefs, _xfInt;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _xfByte;
     private MemoryBuffer1D<short, Stride1D.Dense>? _xfShort;
@@ -322,6 +332,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => _fill = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Av1InterEncodeKernels.FillKernel),
             async () => { if (LargeTransforms) await LoadLargeTransformsAsync(); },
             async () => { if (DropLambdaDivisor > 0) await LoadDropAsync(); },
+            async () =>
+            {
+                if (Palette)
+                    _choosePalettes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                        ArrayView<short>, Av1ResidualArgs>(Av1PaletteKernels.ChooseKernel);
+            },
             async () =>
             {
                 _rangeCode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
@@ -525,13 +541,26 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private async Task ReconstructIntraAsync(LaunchPacer pacer, int qDc, int qAc)
     {
         int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = checked((int)_mvs!.Length) / cols16;
+        bool palettes = Palette & IntraModes;
+        if (palettes)
+        {
+            // every block's best palettes, before the waves: they need no neighbour
+            int blocks = checked((int)_mvs.Length * Av1PaletteKernels.Blocks), threads = checked((int)(_paletteScratch!.Length / Av1PaletteKernels.ScratchInts));
+            for (int at = 0; at < blocks; at += threads)
+            {
+                _choosePalettes(new Index1D(Math.Min(threads, blocks - at)), _source!.View, _mi!.View, _tables.View, _prices!.View, _paletteScratch.View, _xfShort!.View,
+                    new Av1ResidualArgs(_p, at, _coefStride, -1, 0, 0, qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0));
+                await pacer.LaunchedAsync();
+            }
+        }
         for (int d = 0; d < 2 * (rows16 - 1) + cols16; d++)
         {
             _intraResidual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source!.View, _frame!.View, _coefs!.View,
                 _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
-                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0), qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0));
+                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
+                        | (palettes ? Av1InterEncodeKernels.WithPalette : 0), qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0));
             await pacer.LaunchedAsync();
         }
     }
@@ -582,6 +611,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _fill(new Index1D(checked((int)_mvs!.Length)), _mvs.View, Av1InterEncodeKernels.IntraBlock);
         LastIntraPositions = checked((int)_mvs.Length);
         PlaceBlocks();   // every block intra (DC so far) and skipped so far
+        if (Palette) StartPrices(keyFrame: true);
         var pacer = new LaunchPacer(_acc);
         await ReconstructIntraAsync(pacer, Av1DequantTables.DcLookup8[_p.BaseQIndex], Av1DequantTables.AcLookup8[_p.BaseQIndex]);
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _coefs!.View, _p, _coefStride);
@@ -648,10 +678,38 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return await packed.View.CopyToHostAsync();
     }
 
+    /// <summary>The last frame's mode info cells (Av1Mi).</summary>
+    private Task<int[]> ReadModeInfoAsync()
+        => (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.SubView(0, (long)_p.FrameMiCols * _p.FrameMiRows * Av1Mi.Stride).CopyToHostAsync();
+
+    /// <summary>
+    /// The last frame's palettes (diagnostics): luma's by their colours, two to eight; chroma's; the 16x16 and the 8x8 blocks that have one; the luma ones with a
+    /// colour of the palette above them or to their left in the superblock.
+    /// </summary>
+    internal async Task<int[]> CountPalettesAsync()
+    {
+        var n = new int[11];
+        if (!Palette) return n;
+        int[] mi = await _mi!.View.CopyToHostAsync();
+        int cols = _p.FrameMiCols;
+        for (int cell = 0; cell < cols * _p.FrameMiRows; cell++)
+        {
+            int m = cell * Av1Mi.Stride, sizes = mi[m + Av1Mi.PaletteSize], row = cell / cols, col = cell % cols;
+            if (sizes == 0 || mi[m + Av1Mi.Origin] != ((row << 16) | col)) continue;
+            if ((sizes & 255) != 0) n[(sizes & 255) - 2]++;
+            if (sizes >> 8 != 0) n[7]++;
+            n[mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block16x16 ? 8 : 9]++;
+            int[] own = Av1PaletteKernels.LumaColors(mi, _p, m);
+            if ((row & 15) != 0 && own.Intersect(Av1PaletteKernels.LumaColors(mi, _p, m - cols * Av1Mi.Stride)).Any()
+                || (col & 15) != 0 && own.Intersect(Av1PaletteKernels.LumaColors(mi, _p, m - Av1Mi.Stride)).Any()) n[10]++;
+        }
+        return n;
+    }
+
     /// <summary>The 4x4 cells of the last frame whose chroma is predicted from luma (UV_CFL_PRED; diagnostics).</summary>
     internal async Task<int> CountCflCellsAsync()
     {
-        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        int[] mi = await ReadModeInfoAsync();
         int n = 0;
         for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
             if (mi[m + Av1Mi.RefFrame] == 0 && mi[m + Av1Mi.UvMode] == 13) n++;
@@ -661,7 +719,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The blocks of the last frame by size: 8x8, 16x16, 32x32, 64x64 (diagnostics).</summary>
     internal async Task<int[]> CountBlocksAsync()
     {
-        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        int[] mi = await ReadModeInfoAsync();
         var n = new int[4];
         for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
             if (mi[cell * Av1Mi.Stride + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
@@ -672,7 +730,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The blocks of the last frame whose NEWMV or NEARMV takes the stack's first, second or third entry for it (ref_mv_idx; diagnostics).</summary>
     internal async Task<int[]> CountPredictorsAsync()
     {
-        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        int[] mi = await ReadModeInfoAsync();
         var n = new int[3];
         for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
         {
@@ -687,7 +745,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The blocks of the last frame with coefficients, by size as <see cref="CountBlocksAsync"/> (diagnostics).</summary>
     internal async Task<int[]> CountCodedBlocksAsync()
     {
-        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        int[] mi = await ReadModeInfoAsync();
         var n = new int[4];
         for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
             if (mi[cell * Av1Mi.Stride + Av1Mi.Skip] == 0 && mi[cell * Av1Mi.Stride + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
@@ -701,7 +759,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal async Task<int[]> CountPositionsAsync()
     {
-        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        int[] mi = await ReadModeInfoAsync();
         var n = new int[4];
         for (int row = 0; row + 2 < _p.FrameMiRows; row += 4)
             for (int col = 0; col + 2 < _p.FrameMiCols; col += 4)
@@ -715,7 +773,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The 4x4 cells of the last frame whose luma is predicted from above, from both sides, straight (90 or 180 degrees), by angle (diagnostics).</summary>
     internal async Task<int[]> CountDirectionalCellsAsync()
     {
-        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        int[] mi = await ReadModeInfoAsync();
         var n = new int[3];
         for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
         {
@@ -730,7 +788,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The 4x4 cells of the last frame whose luma a filter intra mode predicts, by mode (FILTER_DC, V, H, D157, PAETH; diagnostics).</summary>
     internal async Task<int[]> CountFilterIntraCellsAsync()
     {
-        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        int[] mi = await ReadModeInfoAsync();
         var n = new int[5];
         for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
             if (mi[m + Av1Mi.RefFrame] == 0 && mi[m + Av1Mi.YMode] == 0 && (mi[m + Av1Mi.FilterIntra] & 1) != 0) n[mi[m + Av1Mi.FilterIntra] >> 1]++;
@@ -881,7 +939,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The probabilities this frame starts from to <c>_prices</c>, and the buffers of the passes that price symbols.</summary>
-    private void StartPrices()
+    private void StartPrices(bool keyFrame = false)
     {
         if (_prices == null)
         {
@@ -890,7 +948,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
         // a 64x64 unit has 64 blocks of 8x8 and 60 planes of large blocks and their quarters
         if (LargeTransforms | DropLambdaDivisor > 0) _priceLevels ??= _acc.Allocate1D<byte>(Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * 64L) * Av1FrameSequentialEncodeKernel.LevelsLength);
-        var (cdfs, cdfsAt) = StartingCdfs(_contextKept && AdaptProbabilities);
+        var (cdfs, cdfsAt) = StartingCdfs(_contextKept && AdaptProbabilities && !keyFrame);
         _startContexts(new Index1D(Av1ContextLayout.Size), _prices.View, cdfs, cdfsAt);
     }
 
@@ -992,6 +1050,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int tileCount = tiles.TileCount;
         int[] constants = Av1InterEncodeKernels.BuildConstants(_p);
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
+        constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowScreenContentTools] = Palette ? 1 : 0;
         if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p, Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize));
         _constants = _acc.Allocate1D(constants);
         _meta = _acc.Allocate1D(constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
@@ -1043,7 +1102,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         a[Vp9MArg.LengthCost] = LengthCost(baseQIndex);   // as the VP9 encoder: a bit is worth about one step
         _searchArgs = _acc.Allocate1D(a);
         _tiles = tiles;
-        _mi = _acc.Allocate1D<int>((long)_p.FrameMiCols * _p.FrameMiRows * Av1Mi.Stride);
+        // behind the cells: every position's palettes
+        _mi = _acc.Allocate1D<int>(checked(_p.FrameMiCols * _p.FrameMiRows * Av1Mi.Stride + (Palette ? (int)_mvs.Length * Av1PaletteKernels.PositionInts : 0)));
+        if (Palette)
+            _paletteScratch = _acc.Allocate1D<int>(Math.Min(PaletteWave, wave) * Av1PaletteKernels.ScratchInts);   // as many threads as _xfShort has room for
         _scratchInt = _acc.Allocate1D<int>((long)tileCount * _scratchIntLen);
         _tileOff = _acc.Allocate1D<int>(Av1ObuAssembleKernel.OffsetsLength(tileCount));
         _tile = _acc.Allocate1D<byte>((long)tileCount * _tileStride);
@@ -1076,7 +1138,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         if (_levels != null && _levels.Length >= (long)threads * Av1FrameSequentialEncodeKernel.LevelsLength) return;
         _sym?.Dispose(); _levels?.Dispose();
-        _sym = _acc.Allocate1D<int>((long)threads * (Av1SymbolStreamGpu.SlotInts + Av1InterEncodeKernels.LocInts));
+        _sym = _acc.Allocate1D<int>((long)threads * (Av1SymbolStreamGpu.SlotInts + Av1InterEncodeKernels.SymbolLocInts));
         _levels = _acc.Allocate1D<byte>((long)threads * Av1FrameSequentialEncodeKernel.LevelsLength);
     }
 
@@ -1095,9 +1157,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _source?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
         _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _mvs8 = _mvs8Next = _costs8 = _searchArgs = _modes = _modeScratch = null;
         _coefs?.Dispose(); _xfInt?.Dispose(); _xfByte?.Dispose(); _xfShort?.Dispose();
-        _prediction?.Dispose(); _largeWork?.Dispose(); _largeBlocks?.Dispose(); _largeRecords?.Dispose(); _inverseScratch?.Dispose(); _priceLevels?.Dispose(); _gains?.Dispose();
+        _prediction?.Dispose(); _largeWork?.Dispose(); _largeBlocks?.Dispose(); _largeRecords?.Dispose(); _inverseScratch?.Dispose(); _priceLevels?.Dispose(); _gains?.Dispose(); _paletteScratch?.Dispose();
         _priceLevels = null;
-        _gains = null;
+        _gains = _paletteScratch = null;
         _prediction = _largeWork = _largeBlocks = _largeRecords = _inverseScratch = null;
         _coefs = _xfInt = null; _xfByte = null; _xfShort = null;
         _source = _referenceLuma = _half = _quarter = null;

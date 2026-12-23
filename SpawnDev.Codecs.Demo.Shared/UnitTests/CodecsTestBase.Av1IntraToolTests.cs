@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Filter intra, the intra edge filter, loop restoration and adapting probabilities in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md), each off and on. Filter intra: rings,
+// Filter intra, the intra edge filter, palettes, loop restoration and adapting probabilities in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md), each off and on. Filter intra: rings,
 // whose edges bend inside a block, so no straight direction predicts them. The edge filter: stripes in many directions with noise on them, which
 // the directional modes otherwise carry into the block. The whole picture is like that on the first key frame; on the inter frame an object like
 // that appears on a panning background, so intra blocks of inter frames use the tool as well. Loop restoration: squares of both kinds, in colour too;
@@ -45,6 +45,36 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_IntraEdgeFilter_CodesNoMore()
         => Av1IntraToolAsync("intra edge filter", EdgeFilterPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, IntraEdgeFilter = on },
             enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight" }, countsTheTool: false);
+
+    /// <summary>
+    /// A screen: windows of 64x64 pixels with text-like dots, in two to eight colours of their own; every fourth window has a dithered slope of more colours.
+    /// </summary>
+    private static byte PalettePicture(int x, int y)
+    {
+        int k = x / 64 + y / 64 * 5, colors = 2 + k % 7;
+        uint h = (uint)(x / 2) * 374761393u + (uint)y * 668265263u + (uint)k * 2246822519u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        h ^= h >> 16;
+        if (k % 4 == 3) return (byte)(40 + x % 64 * 2 + h % 2 * 30);
+        // most of a window is its first colour, as paper is
+        int color = h % 5 < 3 ? 0 : (int)(h / 5 % (uint)colors);
+        return (byte)(16 + (k * 37 + color * 29) % 224);
+    }
+
+    /// <summary>Three colours in dots of 2x2 pixels that do not follow the luma; the same dots in U and V, whose pictures are 64 pixels apart.</summary>
+    private static byte PaletteColors(int x, int y)
+    {
+        uint h = (uint)(x % 64 / 2) * 2654435761u + (uint)(y / 2) * 3266489917u;
+        h = (h ^ (h >> 15)) * 2246822519u;
+        return (byte)(70 + (h ^ (h >> 13)) % 3 * 55);
+    }
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_Palette_CodesNoMore()
+        => Av1IntraToolAsync("palettes", PalettePicture,
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, Palette = on },
+            enc => enc.CountPalettesAsync(),
+            new[] { "2 colours", "3", "4", "5", "6", "7", "8", "chroma", "16x16 blocks", "8x8 blocks", "with a neighbour's colour" }, countsTheTool: true, chroma: PaletteColors);
 
     /// <summary>Noisy stripes and rings, in squares of the largest restoration unit's size: noise suits the self-guided filters, sharp structure the Wiener ones.</summary>
     private static byte RestorationPicture(int x, int y) => ((x / 128 + y / 128) & 1) == 0 ? EdgeFilterPicture(x, y) : FilterIntraPicture(x, y);
