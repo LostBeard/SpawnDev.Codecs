@@ -75,6 +75,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _filters;
     /// <summary><see cref="GoldenReferences"/>: the reference of each 16x16 position, and the vectors into the one that is being tried.</summary>
     private MemoryBuffer1D<int, Stride1D.Dense>? _refChoices, _mvsTried;
+    /// <summary>For blocks with two references: every position's vector into each reference (<see cref="Vp9InterEncodeKernels.CompoundKernel"/>), how many positions have two.</summary>
+    private MemoryBuffer1D<int, Stride1D.Dense>? _vectorsByReference, _compoundFound;
     /// <summary><see cref="IntraBlocks"/>: how many positions of an inter frame are intra blocks, how many of them by their segment, then how many on each anti-diagonal.</summary>
     private MemoryBuffer1D<int, Stride1D.Dense>? _intraFound;
     /// <summary><see cref="Segments"/>: how busy each 16x16 position is, then the frame's mean; what the map's coding is chosen by.</summary>
@@ -93,6 +95,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int> _setup = null!;
     /// <summary>Loaded with the first inter frame that may choose references (<see cref="GoldenReferences"/>).</summary>
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _referenceChoice;
+    /// <summary>Loaded with the first frame whose blocks may have two references (<see cref="CompoundPrediction"/>).</summary>
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _compoundChoice;
     /// <summary>Loaded with the first inter frame that may choose filters (<see cref="SwitchableFilters"/>).</summary>
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>? _filterChoice;
     /// <summary>Loaded with the first inter frame that may split its blocks (<see cref="SmallBlocks"/>).</summary>
@@ -305,6 +309,15 @@ public sealed class Vp9EncoderGpu : IDisposable
     internal bool GoldenReferences { get; set; } = true;
     /// <summary>Inter frames from one golden frame to the next. 7 is libvpx's default for VP8 in one pass; not measured here yet.</summary>
     internal int GoldenInterval { get; set; } = 7;
+
+    /// <summary>
+    /// In frames with references on both sides in time (<see cref="Vp9FrameOptions.AltRefSignBias"/>, <see cref="Vp9FrameOptions.GoldenSignBias"/>) the blocks of a 16x16
+    /// position, and larger ones, can predict from the mean of two, one of each side, where that costs less (the default). VP9 allows it in no others. One coding pass for each
+    /// pair (at most two). Needs what <see cref="GoldenReferences"/> needs. The vectors are those found in each reference alone.
+    /// </summary>
+    internal bool CompoundPrediction { get; set; } = true;
+    /// <summary>The 16x16 positions of the last frame that took two references, before some of them became four blocks or intra blocks.</summary>
+    internal int LastCompoundPositions { get; private set; }
 
     /// <summary>
     /// What the inter frames from the next one on do with the references and the probabilities, and whether they are shown. Null, the default: shown, the
@@ -546,6 +559,9 @@ public sealed class Vp9EncoderGpu : IDisposable
     private async Task LoadReferenceChoiceAsync() => _referenceChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>,
         ArrayView<int>, ArrayView<int>, int>(Vp9InterEncodeKernels.ReferenceKernel);
 
+    private async Task LoadCompoundAsync() => _compoundChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>,
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp9InterEncodeKernels.CompoundKernel);
+
     private async Task LoadSegmentsAsync()
     {
         if (_activityKernel != null) return;
@@ -690,7 +706,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (((width + 7) >> 3) > Vp9InterEntropy.MaxMiCols)
             throw new NotSupportedException($"VP9 encode: pictures wider than {Vp9InterEntropy.MaxMiCols * 8} pixels are not supported.");
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
-        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _activity?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
+        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _activity?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _vectorsByReference?.Dispose(); _compoundFound?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
         _width = width;
         _height = height;
         _allocatedChroma = _chroma;
@@ -734,15 +750,17 @@ public sealed class Vp9EncoderGpu : IDisposable
         _mvs8 = _acc.Allocate1D<int>(miCount);
         _leafCosts = _acc.Allocate1D<long>(2L * leafCount);
         _filters = _acc.Allocate1D<int>(leafCount);
-        _refChoices = _acc.Allocate1D<int>(leafCount);
+        _refChoices = _acc.Allocate1D<int>(2L * leafCount);   // the references, then the vectors into second ones
+        _vectorsByReference = _acc.Allocate1D<int>(3L * leafCount);
+        _compoundFound = _acc.Allocate1D<int>(1);
         _mvsTried = _acc.Allocate1D<int>(leafCount);
         _intraFound = _acc.Allocate1D<int>(1L + ((miCols + 1) >> 1) + ((miRows + 1) >> 1));
         _activity = _acc.Allocate1D<int>(leafCount + 1L);
         _half = _acc.Allocate1D<byte>(2L * halfW * halfH << shift);
         _quarter = _acc.Allocate1D<byte>(2L * ((halfW + 1) >> 1) * ((halfH + 1) >> 1) << shift);
         _leafPred = _acc.Allocate1D<byte>((long)leafCount * Vp9MotionSearchKernels.LeafBytes << shift);
-        // the symbol passes: each block's NEARESTMV (at its mode info record) and each 8x8 position's symbol count
-        _nearest = _acc.Allocate1D<int>(miCount);
+        // the symbol passes: each block's NEARESTMV (at its mode info record; then those into second references) and each 8x8 position's symbol count
+        _nearest = _acc.Allocate1D<int>(2L * miCount);
         _slotCounts = _acc.Allocate1D<int>((long)sbCount * Vp9BlockSymbols.SlotsPerSuperblock);
 
         // the entropy pass's arguments depend only on the size
@@ -809,6 +827,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _undo = null;
         LastFilterLevel = 0;
         LastIntraPositions = 0;
+        LastCompoundPositions = 0;
         // the plain key frames have none of these
         bool plain = !IntraModes && baseQIndex > 0 && Filter is not { HasDeltas: true } && QuantizerDeltas == default && !FrameParallel && ColorSpace == Vp9ColorSpace.Bt601 && !FullRange && RenderSize == null
             && Segments == null && _chroma == ChromaSampling.Yuv420 && _bitDepth == 8;
@@ -1051,6 +1070,25 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9MArg.NewMvCost] = acStep * 3 / 2;
         bool search = !intra && MotionSearch && DebugMvs == null, filterSelect = search && SwitchableFilters && InterLambdaDivisor > 0;
         a[Vp9IArg.FilterSelect] = filterSelect ? 1 : 0;
+        // The frame's probabilities: the saved context (or the defaults) for every choice's prices; the entropy pass changes them (WriteCompressedHeader)
+        var info = FrameInfo(intra, filterSelect, lossless, options);
+        // Two references for a block: one is the same for all such blocks (vp9_setup_compound_reference_mode), the one whose sign bias no other has. The pairs worth a try are
+        // those of two different frames, each once
+        var pairedWith = new List<int>();
+        if (search && ChoosesReferences && CompoundPrediction && (info.SignBias[Vp9Mi.GoldenFrame] | info.SignBias[Vp9Mi.AltrefFrame]) != 0)
+        {
+            int always = info.SignBias[Vp9Mi.GoldenFrame] == 0 ? Vp9Mi.AltrefFrame : info.SignBias[Vp9Mi.AltrefFrame] == 0 ? Vp9Mi.GoldenFrame : Vp9Mi.LastFrame;
+            a[Vp9IArg.CompoundPlace] = info.SignBias[always];
+            int at = Vp9IArg.CompoundOther;
+            for (int r = Vp9Mi.LastFrame; r <= Vp9Mi.AltrefFrame; r++)
+            {
+                if (r == always) continue;
+                a[at++] = r;
+                int frame = a[Vp9IArg.SameFrame + r];
+                if (frame != a[Vp9IArg.SameFrame + always] && !pairedWith.Any(p => a[Vp9IArg.SameFrame + p] == frame)) pairedWith.Add(r);
+            }
+            if (pairedWith.Count > 0) a[Vp9IArg.Compound] = always;
+        }
         _args.View.CopyFromCPU(a);   // frame metadata scalars
         if (segments != null) await PlaceSegmentsAsync(segments, a[Vp9IArg.SegmentMap]);   // before the first block is written
 
@@ -1076,8 +1114,6 @@ public sealed class Vp9EncoderGpu : IDisposable
             if (_refs.AltRef != _refs.Last && _refs.AltRef != _refs.Golden) older.Add(Vp9Mi.AltrefFrame);
         }
         var passes = new LaunchPacer(_acc);
-        // The frame's probabilities: the saved context (or the defaults) for every choice's prices; the entropy pass changes them (WriteCompressedHeader)
-        var info = FrameInfo(intra, filterSelect, lossless, options);
         _contexts.BeginFrame(info);
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "frame context");
         ArrayView<int> frameContext = _contexts.Contexts.SubView((long)Vp9Ctx.Current * Vp9Ctx.Bytes, Vp9Ctx.Bytes);
@@ -1176,6 +1212,12 @@ public sealed class Vp9EncoderGpu : IDisposable
             if (byPosition)
             {
                 await LoadReferenceChoiceAsync();   // loaded already, unless GoldenReferences changed since
+                bool pairs = pairedWith.Count > 0;
+                void KeepVectors(int reference, ArrayView<int> vectors)
+                {
+                    if (pairs) _vectorsByReference!.View.AsContiguous().SubView((reference - 1L) * leaves, leaves).CopyFrom(vectors);
+                }
+                KeepVectors(Vp9Mi.LastFrame, _mvs!.View);   // before a better reference's take their places
                 void Choose(int tried) => _referenceChoice!(leaves, _args.View, _mi!.View, _leafCosts!.View, _mvs!.View, _mvsTried!.View, _refChoices!.View, tried);
                 if (still) SetupFrom(Vp9InterEncodeKernels.SetupWhole, Vp9Mi.LastFrame, _mvs!.View);   // the search left vectors in the records of still blocks too
                 if (older.Count > 0) await CodeAsync(0);
@@ -1183,9 +1225,25 @@ public sealed class Vp9EncoderGpu : IDisposable
                 foreach (int reference in older)
                 {
                     await SearchAsync(reference, _mvsTried!.View);
+                    KeepVectors(reference, _mvsTried.View);
                     if (still) SetupFrom(Vp9InterEncodeKernels.SetupWhole, reference, _mvsTried.View);
                     await CodeAsync(Vp9InterEncodeKernels.OtherReference);
                     Choose(reference);
+                }
+                if (pairs)
+                {
+                    await LoadCompoundAsync();   // loaded with the first frame that has pairs
+                    _compoundFound!.MemSetToZero();
+                    void Pair(int other, int choose) => _compoundChoice!(leaves, _args.View, _mi!.View, _sb!.View, _leafCosts!.View, _mvs!.View, _vectorsByReference!.View, _refChoices!.View,
+                        _compoundFound.View, other, choose);
+                    foreach (int other in pairedWith)
+                    {
+                        Pair(other, 0);
+                        await CodeAsync(Vp9InterEncodeKernels.OtherReference);
+                        Pair(other, 1);
+                    }
+                    LastCompoundPositions = (await _compoundFound.CopyToHostAsync())[0];   // one int: whether the header lets blocks have two, which costs each block a bool
+                    await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: two references");
                 }
                 Setup(Vp9InterEncodeKernels.SetupWhole);
             }
@@ -1268,6 +1326,10 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.PrevMvOffset] = (1 - _mapCur) * _miCount * Vp9PLayout.MvStride;
         e[Vp9EArg.TileLog2Cols] = grid.Log2Cols;
         e[Vp9EArg.TxModeSelect] = txSelect ? 1 : 0;
+        e[Vp9EArg.Compound] = LastCompoundPositions > 0 ? 1 : 0;
+        e[Vp9EArg.CompoundAlways] = a[Vp9IArg.Compound];
+        e[Vp9EArg.CompoundOther] = a[Vp9IArg.CompoundOther];
+        e[Vp9EArg.CompoundOther + 1] = a[Vp9IArg.CompoundOther + 1];
         e[Vp9PArg.Lossless] = lossless ? 1 : 0;
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
         await LoadEntropyAsync();   // loaded already, unless SerialEntropy or WalkerEntropy changed since
@@ -1279,7 +1341,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             if (ForwardUpdates) _chooseProbs(Vp9Ctx.Bytes, _state.View, _contexts.Contexts, _tables.View, _probNodes.View, _probChoices.View);
             else _probChoices.View.MemSetToZero();
             _compressed(1, _compressedHeader.View, _compressedLen.View, _headerSegments.View, _probChoices.View, _tables.View, intra ? 1 : 0, lossless ? 0 : txSelect ? 4 : 3,
-                (filterSelect ? 1 : 0) | ((info.SignBias[2] | info.SignBias[3]) << 1));
+                (filterSelect ? 1 : 0) | ((info.SignBias[2] | info.SignBias[3]) << 1) | (LastCompoundPositions > 0 ? 4 : 0));
             _contexts.ReadCompressedHeader(_compressedHeader.View, 0, info);
         }
         if (WalkerEntropy && !intra)
@@ -1540,6 +1602,25 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     /// <summary>
+    /// Tests: how many blocks of the last frame have two references, how many of those are larger than 16x16, and how many have a vector into each that is not zero and none a
+    /// decoder predicts (NEWMV).
+    /// </summary>
+    internal async Task<(int Blocks, int Large, int NewVectors)> ReadCompoundAsync()
+    {
+        var mi = await _mi!.View.CopyToHostAsync();
+        int blocks = 0, large = 0, vectors = 0;
+        for (int rec = 0; rec < _miCount; rec++)
+        {
+            int b = rec * Vp9Mi.Stride;
+            if (mi[_miCount * Vp9Mi.Stride + rec] != rec || mi[b + Vp9Mi.Ref0] <= Vp9Mi.IntraFrame || mi[b + Vp9Mi.Ref1] <= Vp9Mi.IntraFrame) continue;
+            blocks++;
+            if (mi[b + Vp9Mi.SbType] > 6) large++;
+            if (mi[b + Vp9Mi.Mode] == Vp9ParseKernels.NewMv && mi[b + Vp9Mi.Mv0] != 0 && mi[b + Vp9Mi.Mv1] != 0) vectors++;
+        }
+        return (blocks, large, vectors);
+    }
+
+    /// <summary>
     /// Tests: how many 8x8 units of each segment (8 rows) the last frame has in intra blocks (0) and in blocks that predict from LAST, GOLDEN and ALTREF (1 .. 3), how many in
     /// blocks with coefficients (4) and with a vector other than zero (5); and whether every unit's block has the segment of its position in the map.
     /// </summary>
@@ -1617,7 +1698,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _compressedHeader.Dispose(); _headerSegments.Dispose(); _probNodes.Dispose(); _probChoices.Dispose(); _uncompressedHeader.Dispose();
         _compressedLen.Dispose(); _uncompressedLen.Dispose(); _tileLen.Dispose(); _frameLen.Dispose();
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
-        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _activity?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
+        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _activity?.Dispose(); _filters?.Dispose(); _refChoices?.Dispose(); _mvsTried?.Dispose(); _vectorsByReference?.Dispose(); _compoundFound?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
         _boolCoder?.Dispose();
         _serialCoder?.Dispose();
         _filter?.Dispose();

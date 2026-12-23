@@ -42,11 +42,11 @@ internal static class Vp9BlockSymbols
     public const int SlotsPerSuperblock = 64;
 
     /// <summary>
-    /// Most symbols the mode info of the block at one 8x8 position can take: the segment's prediction and its three bools, skip, is-inter, two reference bools, three transform
-    /// size bools, then either five intra modes of at most 7 bools each, or 3 mode bools, 2 filter bools and an MV difference (3 joint bools and, for each component, sign,
+    /// Most symbols the mode info of the block at one 8x8 position can take: the segment's prediction and its three bools, skip, is-inter, three reference bools, three transform
+    /// size bools, then either five intra modes of at most 7 bools each, or 3 mode bools, 2 filter bools and two MV differences (3 joint bools and, for each component, sign,
     /// 10 class bools, 10 integer bits, 3 fraction bools).
     /// </summary>
-    private const int MaxModeSymbols = 4 + 7 + 3 + 2 + 3 + 2 * 24;
+    private const int MaxModeSymbols = 4 + 8 + 3 + 2 + 2 * (3 + 2 * 24);
 
     /// <summary>
     /// Most symbols of one superblock with <paramref name="samples"/> samples of <paramref name="depth"/> bits in its three planes (4:2:0: 6144): 3 for each of the 85
@@ -77,7 +77,8 @@ internal static class Vp9BlockSymbols
 
     /// <summary>
     /// Thread i: the i-th superblock of anti-diagonal <paramref name="diag"/> (row + col = diag, rows from the top), its blocks in coding order. Of the modes
-    /// that give the block's MV without coding it the most probable, else NEWMV. <paramref name="nearest"/>: each block's NEARESTMV, at its mode info record.
+    /// that give the block's MV (with two references both) without coding it the most probable, else NEWMV. <paramref name="nearest"/>: each block's NEARESTMV, at its mode
+    /// info record; after those of all records the ones into second references.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ModeKernel(Index1D i, ArrayView<int> mi, ArrayView<int> a, ArrayView<int> ctx, ArrayView<int> t,
@@ -108,26 +109,33 @@ internal static class Vp9BlockSymbols
         {
             var p = PositionOf(a, t, miRow, miCol, bsize);
             int modeProbs = Vp9Ctx.InterMode + ModeContext(mi, a, t, p, bsize) * 3;
-            Vp9ParseKernels.FindMvRefs(mi, maps, a, t, p, bsize, Vp9ParseKernels.NearMv, mi[b + Vp9Mi.Ref0], -1, out int l0, out int l1);
-            int nearest = Vp9ParseKernels.LowerMvPrecision(l0, false), near = Vp9ParseKernels.LowerMvPrecision(l1, false);
-            int mv = mi[b + Vp9Mi.Mv0];
+            bool zero = true, isNearest = true, isNear = true;
+            int refs = mi[b + Vp9Mi.Ref1] > Vp9Mi.IntraFrame ? 2 : 1;
+            for (int r = 0; r < refs; r++)
+            {
+                Vp9ParseKernels.FindMvRefs(mi, maps, a, t, p, bsize, Vp9ParseKernels.NearMv, mi[b + Vp9Mi.Ref0 + r], -1, out int l0, out int l1);
+                int nearest = Vp9ParseKernels.LowerMvPrecision(l0, false), near = Vp9ParseKernels.LowerMvPrecision(l1, false), mv = mi[b + Vp9Mi.Mv0 + r];
+                zero &= mv == 0;
+                isNearest &= mv == nearest;
+                isNear &= mv == near;
+                nearestBuf[r * miRows * miCols + rec] = nearest;
+            }
             int p0 = ctx[modeProbs], p1 = ctx[modeProbs + 1], p2 = ctx[modeProbs + 2];
             int mode = Vp9ParseKernels.NewMv, weight = -1;
-            if (mv == 0)
+            if (zero)
             {
                 mode = Vp9ParseKernels.ZeroMv;
                 weight = p0 * 65536;
             }
             int wNearest = (256 - p0) * p1 * 256, wNear = (256 - p0) * (256 - p1) * p2;
-            if (mv == nearest & wNearest > weight)
+            if (isNearest & wNearest > weight)
             {
                 mode = Vp9ParseKernels.NearestMv;
                 weight = wNearest;
             }
-            if (mv == near & wNear > weight) mode = Vp9ParseKernels.NearMv;
+            if (isNear & wNear > weight) mode = Vp9ParseKernels.NearMv;
             if (Vp9ParseKernels.SegFeatureActive(a, mi[b + Vp9Mi.SegmentId], Vp9ParseKernels.SegLvlSkip)) mode = Vp9ParseKernels.ZeroMv;   // not coded: the only one it can have
             mi[b + Vp9Mi.Mode] = mode;
-            nearestBuf[rec] = nearest;
         }
         int curMv = a[Vp9PArg.CurMvOffset];
         int high = t[Vp9T.Num8x8BlocksHighLookup + bsize], wide = t[Vp9T.Num8x8BlocksWideLookup + bsize];
@@ -395,25 +403,50 @@ internal static class Vp9BlockSymbols
         }
     }
 
-    /// <summary>read_inter_block_mode_info of a block of 8x8 or more with one reference: the reference (unless its segment has <paramref name="given"/> it), the mode (unless
-    /// its segment is <paramref name="still"/>), the filter where it is switchable, the MV difference.</summary>
+    /// <summary>read_inter_block_mode_info of a block of 8x8 or more: its references (unless its segment has <paramref name="given"/> it), the mode (unless
+    /// its segment is <paramref name="still"/>), the filter where it is switchable, the MV difference of each reference.</summary>
     private static void PutInterModes(ref Vp8BoolSymbolSink sink, ArrayView<ushort> window, ArrayView<int> mi, ArrayView<int> a, ArrayView<int> ctx, ArrayView<int> t,
         ArrayView<int> counts, int cnt, ArrayView<int> nearestBuf, int miRow, int miCol, int rec, int above, int left, bool still, bool given)
     {
         int b = rec * Vp9Mi.Stride, bsize = mi[b + Vp9Mi.SbType], reference = mi[b + Vp9Mi.Ref0];
-        // LAST 0, GOLDEN 10, ALTREF 11
-        int bit1 = reference != Vp9Mi.LastFrame ? 1 : 0;
-        if (!given)
+        bool two = mi[b + Vp9Mi.Ref1] > Vp9Mi.IntraFrame;
+        // read_ref_frames: 0 whether the block has two references (in a frame where blocks may), 1 which one beside the one all those have, 2 LAST or not, 3 GOLDEN or ALTREF
+        int always = a[Vp9EArg.CompoundAlways], step = given ? 4 : a[Vp9EArg.Compound] != 0 ? 0 : 2;
+        while (step < 4)
         {
-            int c1 = Vp9ParseContexts.SingleRefP1Context(mi, above, left);
-            Vp8BoolSymbolSink.Put(ref sink, window, bit1, ctx[Vp9Ctx.SingleRef + c1 * 2]);
-            Count(counts, cnt, Vp9Cnt.SingleRef + c1 * 4 + bit1);
-        }
-        if (!given & bit1 != 0)
-        {
-            int c2 = Vp9ParseContexts.SingleRefP2Context(mi, above, left), bit2 = reference != Vp9Mi.GoldenFrame ? 1 : 0;
-            Vp8BoolSymbolSink.Put(ref sink, window, bit2, ctx[Vp9Ctx.SingleRef + c2 * 2 + 1]);
-            Count(counts, cnt, Vp9Cnt.SingleRef + c2 * 4 + 2 + bit2);
+            int c, prob, tally, bit;
+            if (step == 0)
+            {
+                c = Vp9ParseContexts.ReferenceModeContext(mi, above, left, always);
+                prob = Vp9Ctx.CompInter + c;
+                tally = Vp9Cnt.CompInter + c * 2;
+                bit = two ? 1 : 0;
+            }
+            else if (step == 1)
+            {
+                int place = a[Vp9PArg.SignBias + always], other = a[Vp9EArg.CompoundOther + 1];
+                c = Vp9ParseContexts.CompRefContext(mi, above, left, always, a[Vp9EArg.CompoundOther], other, place);
+                prob = Vp9Ctx.CompRef + c;
+                tally = Vp9Cnt.CompRef + c * 2;
+                bit = mi[b + Vp9Mi.Ref0 + (place == 0 ? 1 : 0)] == other ? 1 : 0;
+            }
+            else if (step == 2)
+            {
+                c = Vp9ParseContexts.SingleRefP1Context(mi, above, left);
+                prob = Vp9Ctx.SingleRef + c * 2;
+                tally = Vp9Cnt.SingleRef + c * 4;
+                bit = reference != Vp9Mi.LastFrame ? 1 : 0;
+            }
+            else
+            {
+                c = Vp9ParseContexts.SingleRefP2Context(mi, above, left);
+                prob = Vp9Ctx.SingleRef + c * 2 + 1;
+                tally = Vp9Cnt.SingleRef + c * 4 + 2;
+                bit = reference != Vp9Mi.GoldenFrame ? 1 : 0;
+            }
+            Vp8BoolSymbolSink.Put(ref sink, window, bit, ctx[prob]);
+            Count(counts, cnt, tally + bit);
+            step = step == 0 ? (two ? 1 : 2) : step == 2 & bit != 0 ? 3 : 4;
         }
         var p = PositionOf(a, t, miRow, miCol, bsize);
         int modeCtx = ModeContext(mi, a, t, p, bsize), mode = mi[b + Vp9Mi.Mode];
@@ -425,14 +458,14 @@ internal static class Vp9BlockSymbols
         for (int k = still ? 3 : 0; k < (switchable ? 5 : 3); k++)
         {
             bool ofMode = k < 3;
-            int value = ofMode ? depth : filter, step = ofMode ? k : k - 3;
-            if (value >= step)
-                Vp8BoolSymbolSink.Put(ref sink, window, value > step ? 1 : 0, ctx[(ofMode ? Vp9Ctx.InterMode + modeCtx * 3 : Vp9Ctx.SwitchableInterp + filterCtx * 2) + step]);
+            int value = ofMode ? depth : filter, node = ofMode ? k : k - 3;
+            if (value >= node)
+                Vp8BoolSymbolSink.Put(ref sink, window, value > node ? 1 : 0, ctx[(ofMode ? Vp9Ctx.InterMode + modeCtx * 3 : Vp9Ctx.SwitchableInterp + filterCtx * 2) + node]);
         }
         if (switchable) Count(counts, cnt, Vp9Cnt.SwitchableInterp + filterCtx * 3 + filter);
-        if (mode == Vp9ParseKernels.NewMv)
+        for (int r = 0; r < (mode != Vp9ParseKernels.NewMv ? 0 : two ? 2 : 1); r++)
         {
-            int mv = mi[b + Vp9Mi.Mv0], nearest = nearestBuf[rec];
+            int mv = mi[b + Vp9Mi.Mv0 + r], nearest = nearestBuf[r * a[Vp9PArg.MiRows] * a[Vp9PArg.MiCols] + rec];
             int dRow = Vp9ParseKernels.MvRow(mv) - Vp9ParseKernels.MvRow(nearest), dCol = Vp9ParseKernels.MvCol(mv) - Vp9ParseKernels.MvCol(nearest);
             int joint = (dRow != 0 ? 2 : 0) | (dCol != 0 ? 1 : 0);
             // the joint tree: ZERO 0, HNZVZ (1) 10, HZVNZ (2) 110, HNZVNZ (3) 111

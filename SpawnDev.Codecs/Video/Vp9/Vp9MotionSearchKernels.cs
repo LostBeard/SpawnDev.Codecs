@@ -279,7 +279,7 @@ internal static class Vp9MotionSearchKernels
     /// One thread per 8x8 unit of the picture (launch miCols x miRows): the vector it would have as a block of its own, to <paramref name="mvsOut"/>. Candidates: its
     /// leaf's, zero and those of the leaves around (<paramref name="mvs"/>), then twice the 8 full-pel neighbours of the best so far, its half-pel and its quarter-pel
     /// neighbours. Uses the mode info record at the unit's position for the prediction: <see cref="Vp9InterEncodeKernels.SetupKernel"/> writes the records after it.
-    /// <paramref name="reference"/>: the frame searched; 0: the leaf's own, in <paramref name="refs"/>.
+    /// <paramref name="reference"/>: the frame searched; 0: the leaf's own (of two the first), in <paramref name="refs"/>.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SmallRefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
@@ -295,7 +295,7 @@ internal static class Vp9MotionSearchKernels
         int cols16 = (miCols + 1) >> 1, rows16 = (miRows + 1) >> 1;
         int miRow = index / miCols, miCol = index - miRow * miCols, r16 = miRow >> 1, c16 = miCol >> 1;
         int b = index * Vp9Mi.Stride, from = reference;
-        if (from == 0) from = refs[r16 * cols16 + c16];
+        if (from == 0) from = refs[r16 * cols16 + c16] & 3;   // of two references the first
         for (int k = 0; k < Vp9Mi.Stride; k++) mi[b + k] = 0;
         mi[b + Vp9Mi.SbType] = Vp9Mi.Block8x8;
         mi[b + Vp9Mi.Ref0] = from;

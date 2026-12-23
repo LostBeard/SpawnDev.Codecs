@@ -23,7 +23,7 @@ internal static class Vp9LargeBlockKernels
 
     /// <summary>
     /// Thread = a block of 8 &lt;&lt; <paramref name="log2"/> pixels (2: 32x32, 3: 64x64; launch ((miCols - 1) >> log2) + 1 across, rows likewise), when it lies inside the
-    /// picture's 8 pixel grid and its quarters are one inter block each, all of one reference, vector, filter and segment. <paramref name="apply"/> 0: decide; 1: write what was decided.
+    /// picture's 8 pixel grid and its quarters are one inter block each, all of the same references, vectors, filter and segment. <paramref name="apply"/> 0: decide; 1: write what was decided.
     /// <paramref name="costs"/>, two a 16x16 position: in, at log2 2, [2 * position] what its blocks cost; between the launches [2 * the first position] the decision
     /// (0: stays, else the transform size + 1); [2 * the first position + 1] what a 32x32 area costs, for log2 3.
     /// </summary>
@@ -44,6 +44,7 @@ internal static class Vp9LargeBlockKernels
         if (!inside) return;
         int first = (miRow >> 1) * cols16 + (miCol >> 1), rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
         int bsize = 3 + 3 * log2, mv = mi[b + Vp9Mi.Mv0], filter = mi[b + Vp9Mi.Interp], reference = mi[b + Vp9Mi.Ref0];   // BLOCK_32X32 9, BLOCK_64X64 12
+        int reference1 = mi[b + Vp9Mi.Ref1], mv1 = mi[b + Vp9Mi.Mv1];
         int segment = mi[b + Vp9Mi.SegmentId], own = Vp9IArg.Of(mi, rec);
         long lambda = a[own + Vp9IArg.InterLambda], quarters = 0, sides = 0;
         bool write = apply != 0, select = a[Vp9IArg.TxSelect] != 0, lossless = a[Vp9RArg.Lossless] != 0, run;
@@ -61,7 +62,7 @@ internal static class Vp9LargeBlockKernels
             {
                 int row = miRow + (q >> 1) * (side >> 1), col = miCol + (q & 1) * (side >> 1), part = row * miCols + col, pb = part * Vp9Mi.Stride;
                 run &= mi[grid + part] == part & mi[pb + Vp9Mi.SbType] == bsize - 3 & mi[pb + Vp9Mi.Ref0] == reference & mi[pb + Vp9Mi.Mv0] == mv
-                    & mi[pb + Vp9Mi.Interp] == filter & mi[pb + Vp9Mi.SegmentId] == segment;
+                    & mi[pb + Vp9Mi.Ref1] == reference1 & mi[pb + Vp9Mi.Mv1] == mv1 & mi[pb + Vp9Mi.Interp] == filter & mi[pb + Vp9Mi.SegmentId] == segment;
                 quarters += costs[2 * ((row >> 1) * cols16 + (col >> 1)) + (log2 == 2 ? 0 : 1)];
             }
             int above = -1, left = -1;
@@ -73,7 +74,8 @@ internal static class Vp9LargeBlockKernels
                 if (k == 0) quarters += price;
                 else sides = price;
             }
-            if (run) sides += (lambda * Vp9EncodeCost.InterMode(t, ctx, mi, reference, false, mv, a[Vp9IArg.FilterSelect] != 0 ? filter : -1, above, left)) >> 9;
+            if (run) sides += (lambda * Vp9EncodeCost.InterMode(t, ctx, mi, reference, reference1, Vp9EncodeCost.Pair(a, reference, reference1), false, mv, mv1,
+                a[Vp9IArg.FilterSelect] != 0 ? filter : -1, above, left)) >> 9;
             else
             {
                 costs[2 * first] = 0;
@@ -85,7 +87,7 @@ internal static class Vp9LargeBlockKernels
         int tb = ((miRow >> 3) * a[Vp9RArg.SbCols] + (miCol >> 3)) * Vp9PLayout.SbStride, e = 0;
         if (write)
         {
-            Vp9InterEncodeKernels.WriteBlock(a, mi, sbBuf, miRow, miCol, side, side, reference, mv, filter);
+            Vp9InterEncodeKernels.WriteBlock(a, mi, sbBuf, miRow, miCol, side, side, reference, mv, filter, reference1, mv1);
             e = tb + Vp9PLayout.SbBlocks + mi[b + Vp9Mi.TableSlot] * Vp9PLayout.BlkStride;
         }
         int zbin = a[Vp9IArg.ZbinQ7], round = a[Vp9IArg.RoundQ7];

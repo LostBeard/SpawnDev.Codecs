@@ -148,7 +148,11 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   frame). High-precision vectors need NEARESTMV before the prediction (an odd vector can only be coded next to a small one), which the mode pass knows after it.
   Golden and altref (`GoldenReferences`, `ReferenceKernel`; written, not measured): golden is the key frame, then every `GoldenInterval`-th inter frame, altref the golden frame before it; each
   older frame gets a motion search and a coding pass, and every 16x16 position keeps the cheapest before it is split or gets a filter. A hidden
-  altref of a later picture: S7. Open: compound prediction, scaled references.
+  altref of a later picture: S7. Two references for a block (`CompoundPrediction`, `CompoundKernel`; written, not built yet): only in frames whose references have different
+  sign biases (VP9 allows no others), so with a hidden later frame. After the single references every 16x16 position is coded with each pair, at most two passes, and keeps one
+  that costs less; the header lets blocks have two only when a position took them. Large blocks join such positions; the four 8x8 blocks of a split one have the first
+  reference only. The vectors are those found in each reference alone. Test `Vp9EncoderGpu_CompoundPrediction_CostsLessInAFade`. Open: a search of both vectors together,
+  two references below 16x16, scaled references.
 - [~] **S7, the frame's options**: lossless frames (quantizer 0; written, not built yet): the 4x4 Walsh-Hadamard transform with exact levels for every block size, no loop
   filter, no transform size in the headers; the same kernels, whose choices then compare exact bits (`Vp9EncodeCost.Levels` makes "without its levels" cost more than
   anything). Files: `QIndex` 0. Hidden and repeated frames (`Vp9EncoderGpu.Frame`, `ShowReference`, `EncodeRepeatFrame`; written, not built yet): a frame says

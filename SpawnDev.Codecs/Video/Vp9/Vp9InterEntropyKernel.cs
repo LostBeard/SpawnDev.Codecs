@@ -34,7 +34,9 @@ internal static class Vp9EArg
     public const int TileLog2Cols = ClassTok + 22;
     /// <summary>1: tx_mode is TX_MODE_SELECT, blocks code their transform size.</summary>
     public const int TxModeSelect = TileLog2Cols + 1;
-    public const int Count = TxModeSelect + 1;
+    /// <summary>1: reference_mode is REFERENCE_MODE_SELECT, blocks say whether they have two references. Then the one all those have, and the two that can be the other one.</summary>
+    public const int Compound = TxModeSelect + 1, CompoundAlways = Compound + 1, CompoundOther = Compound + 2;
+    public const int Count = Compound + 4;
 
     /// <summary>(bits, length) of every leaf of the tree at <paramref name="treeAt"/> in <see cref="Vp9T.Packed"/>, at <paramref name="tokens"/> + 2 * leaf.</summary>
     public static void BuildTokens(int[] a, int treeAt, int tokens)

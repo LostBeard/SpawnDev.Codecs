@@ -64,7 +64,12 @@ internal static class Vp9IArg
     public const int SegmentMap = ZbinQ7 + 8;
     /// <summary>For the references 1 to 3 (at SameFrame + reference): the first one that is the same frame, which vectors are searched in.</summary>
     public const int SameFrame = ZbinQ7 + 9;
-    public const int Count = SameFrame + 4;
+    /// <summary>
+    /// In a frame whose blocks may have two references, the one that all such blocks have (vp9_setup_compound_reference_mode); 0: every block has one reference.
+    /// Then the two that can be the other one, and which of a block's two is the one all have (0 or 1: its sign bias).
+    /// </summary>
+    public const int Compound = SameFrame + 4, CompoundOther = Compound + 1, CompoundPlace = Compound + 3;
+    public const int Count = Compound + 4;
 
     /// <summary>Where the values of the segment of the block with record <paramref name="rec"/> start.</summary>
     public static int Of(ArrayView<int> mi, int rec) => Segments + mi[rec * Vp9Mi.Stride + Vp9Mi.SegmentId] * SegmentStride;
@@ -100,11 +105,11 @@ internal static class Vp9InterEncodeKernels
 
     /// <summary>
     /// A block of <paramref name="wide"/> x <paramref name="high"/> 8x8 units (1, 2, 4 or 8 each, one at most twice the other): its mode info record (<paramref name="reference"/>
-    /// <see cref="Vp9Mi.IntraFrame"/>: DC prediction so far; else inter: <paramref name="filter"/>, <paramref name="mv"/>), its segment (that of its first position: larger blocks are only made of positions of one segment), its grid entries and its block table entry. The table's slots are fixed (the z-order index of its first 8x8 unit), not packed in
+    /// <see cref="Vp9Mi.IntraFrame"/>: DC prediction so far; else inter: <paramref name="filter"/>, <paramref name="mv"/>), the second reference and its vector <paramref name="second"/> and <paramref name="mv1"/>, its segment (that of its first position: larger blocks are only made of positions of one segment), its grid entries and its block table entry. The table's slots are fixed (the z-order index of its first 8x8 unit), not packed in
     /// parse order: every reader here finds a block's entry by the slot in its record.
     /// </summary>
     internal static void WriteBlock(ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, int miRow, int miCol, int wide, int high, int reference, int mv,
-        int filter = (int)Vp9Interp.EightTap)
+        int filter = (int)Vp9Interp.EightTap, int second = Vp9Mi.NoRefFrame, int mv1 = 0)
     {
         bool intra = reference == Vp9Mi.IntraFrame;
         int miCols = a[Vp9RArg.MiCols], rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
@@ -119,9 +124,10 @@ internal static class Vp9InterEncodeKernels
         mi[b + Vp9Mi.TxSize] = a[Vp9RArg.Lossless] != 0 ? 0 : log2 < 2 ? log2 + 1 : 3;     // the largest: TX_8X8 .. TX_32X32; lossless frames have only TX_4X4
         mi[b + Vp9Mi.SegmentId] = SegmentOf(a, mi, miRow, miCol);
         mi[b + Vp9Mi.Ref0] = reference;
-        mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
+        mi[b + Vp9Mi.Ref1] = second;
         mi[b + Vp9Mi.Interp] = intra ? Vp9Mi.SwitchableFilters : filter;   // an intra block: none, for the contexts of the blocks after it
         mi[b + Vp9Mi.Mv0] = mv;
+        mi[b + Vp9Mi.Mv1] = mv1;
         int slot = LeafSlot(miRow, miCol) * 4 + (miRow & 1) * 2 + (miCol & 1);
         mi[b + Vp9Mi.TableSlot] = slot;
 
@@ -154,7 +160,8 @@ internal static class Vp9InterEncodeKernels
     /// One thread per 16x16 position inside the picture (launch <c>((miCols + 1) / 2) * ((miRows + 1) / 2)</c>): the
     /// leaf's blocks (<see cref="WriteBlock"/>), as <paramref name="phase"/> says. <paramref name="mvs"/>: one packed int_mv
     /// per leaf, 1/8 pixel, even components; <paramref name="mvs8"/>: one per 8x8 unit of the picture. Key frames: intra blocks, whole.
-    /// <paramref name="reference"/>: the frame every inter block predicts from; 0: each leaf's own, in <paramref name="refs"/>. Segments of still blocks have the zero vector.
+    /// <paramref name="reference"/>: the frame every inter block predicts from; 0: each leaf's own, in <paramref name="refs"/>, with a second one and its vector where the leaf has two (<see cref="CompoundKernel"/>): as one block; its four
+    /// blocks have the first one only. Segments of still blocks have the zero vector.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SetupKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> mvs, ArrayView<int> mvs8,
@@ -169,13 +176,19 @@ internal static class Vp9InterEncodeKernels
         bool intra = a[Vp9IArg.Key] != 0 | phase == SetupIntra, split = false, stays = false;
         if (phase == SetupIntra) stays = costs[index * 2 + 1] == 0;
         if (stays) return;
-        int own = 0, from = Vp9Mi.IntraFrame;
+        int own = 0, from = Vp9Mi.IntraFrame, second = Vp9Mi.NoRefFrame, own1 = 0;
         bool still = a[Vp9IArg.Segments + SegmentOf(a, mi, miRow, miCol) * Vp9IArg.SegmentStride + Vp9IArg.Still] != 0;
         if (!intra)
         {
             if (!still) own = mvs[index];
             from = reference;
             if (from == 0) from = refs[index];
+            if (from > Vp9Mi.AltrefFrame)
+            {
+                second = from >> 2;
+                from &= 3;
+                own1 = refs[cols16 * ((miRows + 1) >> 1) + index];
+            }
         }
         if ((phase == SetupSplit | phase == SetupBest) & !still)
         {
@@ -193,7 +206,7 @@ internal static class Vp9InterEncodeKernels
         {
             int row = miRow + (split ? k / wide : 0), col = miCol + (split ? k % wide : 0), mv = own;
             if (split) mv = mvs8[row * miCols + col];
-            WriteBlock(a, mi, sbBuf, row, col, split ? 1 : wide, split ? 1 : high, from, mv);
+            WriteBlock(a, mi, sbBuf, row, col, split ? 1 : wide, split ? 1 : high, from, mv, (int)Vp9Interp.EightTap, split ? Vp9Mi.NoRefFrame : second, split ? 0 : own1);
         }
     }
 
@@ -218,6 +231,45 @@ internal static class Vp9InterEncodeKernels
             mvs[leaf] = mvsTried[leaf];
         }
         if (better) refs[leaf] = from != 0 ? wanted : tried;
+    }
+
+    /// <summary>
+    /// One thread per 16x16 position, after <see cref="ReferenceKernel"/>'s tries: two references, the mean of their predictions. <paramref name="choose"/> 0: every position as
+    /// one block that predicts from the reference all such blocks have (<see cref="Vp9IArg.Compound"/>) and from <paramref name="other"/>, with the vectors that were found in
+    /// each (<paramref name="vectors"/>: the positions' into LAST, then into GOLDEN, then into ALTREF). 1: where that cost less ([2 * leaf + 1] of <paramref name="costs"/>
+    /// against [2 * leaf]) it stays: in <paramref name="refs"/> the first reference and four times the second, after all positions' references its vector; the first one's in
+    /// <paramref name="mvs"/>. <paramref name="counted"/>[0]: how many positions have two. Segments with a reference of their own keep that one.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void CompoundKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<long> costs, ArrayView<int> mvs, ArrayView<int> vectors,
+        ArrayView<int> refs, ArrayView<int> counted, int other, int choose)
+    {
+        int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], cols16 = (miCols + 1) >> 1, leaves = cols16 * ((miRows + 1) >> 1);
+        int leaf = index, r16 = leaf / cols16, c16 = leaf - r16 * cols16, miRow = r16 * 2, miCol = c16 * 2;
+        int always = a[Vp9IArg.Compound], first = other, second = always;
+        if (a[Vp9IArg.CompoundPlace] == 0)
+        {
+            first = always;
+            second = other;
+        }
+        int mv = vectors[(a[Vp9IArg.SameFrame + first] - 1) * leaves + leaf], mv1 = vectors[(a[Vp9IArg.SameFrame + second] - 1) * leaves + leaf];
+        if (choose == 0)
+        {
+            int shape = LeafShape(miRow, miCol, miRows, miCols);
+            WriteBlock(a, mi, sbBuf, miRow, miCol, shape == 0 | shape == 1 ? 2 : 1, shape == 0 | shape == 2 ? 2 : 1, first, mv, (int)Vp9Interp.EightTap, second, mv1);
+        }
+        else
+        {
+            bool better = costs[leaf * 2 + 1] < costs[leaf * 2] & a[Vp9IArg.Of(mi, miRow * miCols + miCol) + Vp9IArg.Reference] < 0;
+            if (better)
+            {
+                if (refs[leaf] <= Vp9Mi.AltrefFrame) Atomic.Add(ref counted[0], 1);
+                costs[leaf * 2] = costs[leaf * 2 + 1];
+                mvs[leaf] = mv;
+                refs[leaf] = first | second << 2;
+                refs[leaves + leaf] = mv1;
+            }
+        }
     }
 
     /// <summary>
@@ -248,14 +300,15 @@ internal static class Vp9InterEncodeKernels
             if (miRow < miRows & miCol < miCols) starts = mi[grid + rec] == rec;
             if (starts)
             {
-                // in 1/8 luma pixels: where chroma has half as many, 16 is its whole pixel
-                int mv = mi[b + Vp9Mi.Mv0], part = (Vp9ParseKernels.MvRow(mv) | Vp9ParseKernels.MvCol(mv)) & fraction;
+                // in 1/8 luma pixels: where chroma has half as many, 16 is its whole pixel. The second vector is 0 without a second reference
+                int mv = mi[b + Vp9Mi.Mv0], mv1 = mi[b + Vp9Mi.Mv1];
+                int part = (Vp9ParseKernels.MvRow(mv) | Vp9ParseKernels.MvCol(mv) | Vp9ParseKernels.MvRow(mv1) | Vp9ParseKernels.MvCol(mv1)) & fraction;
                 mi[b + Vp9Mi.Interp] = part == 0 ? (int)Vp9Interp.EightTap : next != 0 ? next : kept;
             }
         }
     }
 
-    /// <summary><see cref="ForwardKernel"/>'s variant for a reference that is being tried (<see cref="ReferenceKernel"/>).</summary>
+    /// <summary><see cref="ForwardKernel"/>'s variant for a reference, or two, that are being tried (<see cref="ReferenceKernel"/>, <see cref="CompoundKernel"/>).</summary>
     public const int OtherReference = 3;
 
     /// <summary>
@@ -384,7 +437,8 @@ internal static class Vp9InterEncodeKernels
                     int aboveRec = -1, leftRec = -1;
                     if (miRow != 0) aboveRec = mi[grid + rec - miCols];
                     if (miCol != 0) leftRec = mi[grid + rec - 1];
-                    leafCost += (skip ? skipped : coded) + ((lambda * (Vp9EncodeCost.InterMode(t, ctx, mi, mi[b + Vp9Mi.Ref0], variant == OtherReference, mi[b + Vp9Mi.Mv0], a[Vp9IArg.FilterSelect] != 0 ? mi[b + Vp9Mi.Interp] : -1, aboveRec, leftRec)
+                    leafCost += (skip ? skipped : coded) + ((lambda * (Vp9EncodeCost.InterMode(t, ctx, mi, mi[b + Vp9Mi.Ref0], mi[b + Vp9Mi.Ref1], Vp9EncodeCost.Pair(a, mi[b + Vp9Mi.Ref0], mi[b + Vp9Mi.Ref1]), variant == OtherReference,
+                            mi[b + Vp9Mi.Mv0], mi[b + Vp9Mi.Mv1], a[Vp9IArg.FilterSelect] != 0 ? mi[b + Vp9Mi.Interp] : -1, aboveRec, leftRec)
                         + Vp9EncodeCost.Partitions(t, ctx, mi, false, bsize, aboveRec, leftRec, miRow, miCol, miRows, miCols))) >> 9);
                 }
             }
