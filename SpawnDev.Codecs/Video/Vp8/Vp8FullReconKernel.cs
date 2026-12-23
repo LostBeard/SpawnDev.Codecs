@@ -42,6 +42,7 @@ internal static class Vp8FullReconKernel
     /// inter macroblock of the frame (thread = macroblock); 2: the inter macroblocks of the diagonal (the encoder, whose inter
     /// decisions depend on the macroblocks before them: Vp8InterFrameEncoderGpu).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ReconKernel(
         Index1D idx,
         ArrayView<byte> yP, ArrayView<byte> uP, ArrayView<byte> vP,

@@ -121,19 +121,21 @@ internal sealed class Vp8FullKernels : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<byte>, ArrayView<int>, ArrayView<int>>(Vp8FullHeaderKernel.HeaderKernel);
-        _modes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(Vp8FullModeKernel.ModeKernel);
-        _tokens = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<byte>, int, int, int>(Vp8FullTokenKernel.TokenKernel);
-        _inter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, int, int, int, int>(Vp8FullInterKernel.InterPredictKernel);
-        _recon = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<short>, ArrayView<int>, int, int, int>(Vp8FullReconKernel.ReconKernel);
-        _loopFilter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-            ArrayView<int>, int, int>(Vp8FullLoopFilterKernel.LoopFilterKernel);
-        await Crop.EnsureKernelsAsync();
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
+                ArrayView<byte>, ArrayView<int>, ArrayView<int>>(Vp8FullHeaderKernel.HeaderKernel),
+            async () => _modes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
+                ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(Vp8FullModeKernel.ModeKernel),
+            async () => _tokens = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
+                ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<byte>, int, int, int>(Vp8FullTokenKernel.TokenKernel),
+            async () => _inter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, int, int, int, int>(Vp8FullInterKernel.InterPredictKernel),
+            async () => _recon = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+                ArrayView<short>, ArrayView<int>, int, int, int>(Vp8FullReconKernel.ReconKernel),
+            async () => _loopFilter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+                ArrayView<int>, int, int>(Vp8FullLoopFilterKernel.LoopFilterKernel),
+            Crop.EnsureKernelsAsync);
     }
 
     /// <summary>

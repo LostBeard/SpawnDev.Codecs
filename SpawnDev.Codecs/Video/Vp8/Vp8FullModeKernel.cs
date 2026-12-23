@@ -147,6 +147,7 @@ internal static class Vp8FullIntTables
 
 internal static class Vp8FullModeKernel
 {
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ModeKernel(
         Index1D _,
         ArrayView<byte> enc, ArrayView<int> meta, ArrayView<int> bdStates,

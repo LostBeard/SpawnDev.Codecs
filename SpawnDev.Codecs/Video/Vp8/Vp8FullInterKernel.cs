@@ -31,6 +31,7 @@ internal static class Vp8FullInterKernel
     /// <paramref name="frames"/> holds every frame buffer; a frame at byte offset <c>base</c> is laid out by
     /// <see cref="Vp8FrameLayout"/> (Y, U, V of the macroblock-aligned picture, each 256-byte aligned). <paramref name="dstBase"/> is the frame being decoded, the others the references.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void InterPredictKernel(
         Index1D idx,
         ArrayView<byte> frames, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<int> meta, ArrayView<int> itab,

@@ -128,8 +128,8 @@ public sealed class Vp8DecoderGpu : IDisposable
     }
 
     /// <summary>
-    /// Compile and load every kernel a decode uses, so the first packet does not wait for them (awaited one kernel at a time,
-    /// yielding to the browser's event loop before each compile).
+    /// Compile and load every kernel a decode uses, so the first packet does not wait for them (started together, yielding to
+    /// the browser's event loop before each compile).
     /// </summary>
     public async Task WarmUpAsync()
     {

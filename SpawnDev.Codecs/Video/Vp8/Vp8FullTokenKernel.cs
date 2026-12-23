@@ -29,6 +29,7 @@ internal static class Vp8FullTokenKernel
     /// non-zero context carries over in <c>aboveCtx[mbCols * 9 ..]</c> (9 bytes after the above context), the bool decoder
     /// state in its slot.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void TokenKernel(
         Index1D _,
         ArrayView<byte> enc, ArrayView<int> meta, ArrayView<int> bdStates,

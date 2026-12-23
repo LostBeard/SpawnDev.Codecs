@@ -25,6 +25,7 @@ namespace SpawnDev.Codecs.Video.Vp8;
 
 internal static class Vp8FullLoopFilterKernel
 {
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void LoopFilterKernel(
         Index1D idx,
         ArrayView<byte> yP, ArrayView<byte> uP, ArrayView<byte> vP,

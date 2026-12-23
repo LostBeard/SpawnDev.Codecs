@@ -25,6 +25,7 @@ namespace SpawnDev.Codecs.Video.Vp8;
 
 internal static class Vp8FullHeaderKernel
 {
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void HeaderKernel(
         Index1D _,
         ArrayView<byte> enc, ArrayView<int> meta, ArrayView<int> bdStates,
