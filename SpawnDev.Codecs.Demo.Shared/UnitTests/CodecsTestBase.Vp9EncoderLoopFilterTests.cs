@@ -96,6 +96,7 @@ public abstract partial class CodecsTestBase
     /// against the encoder with DC prediction only in its key frames, one block and transform size and no dropped blocks, and against libvpx, of the clip and of its key frame alone. VP9_BENCH_FILTER=1: also without the
     /// loop filter and with sharpness 3 and 7. VP9_BENCH_ONLY: parts of configurations' names, such as golden,reference: besides the first two only those (for more
     /// frames in the time). VP9_BENCH_INTRA, VP9_BENCH_INTER: lists of lambda divisor / dead zone / rounding of the intra / inter blocks, such as 16/64/64.
+    /// VP9_BENCH_BOTH: the same for both kinds at once, such as 16/64/64+8/100/48.
     /// </summary>
     [TestMethod(Timeout = 1800000)]
     public async Task Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx()
@@ -140,6 +141,15 @@ public abstract partial class CodecsTestBase
                 {
                     int[] z = Array.ConvertAll(part.Split('/'), s => int.Parse(s, CultureInfo.InvariantCulture));
                     configs.Add(($"inter lambda divisor {z[0]}, dead zone {z[1]}/{z[2]}", e => { e.InterLambdaDivisor = z[0]; e.InterZbinQ7 = z[1]; e.InterRoundQ7 = z[2]; }));
+                }
+                foreach (string part in (Environment.GetEnvironmentVariable("VP9_BENCH_BOTH") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int[] z = Array.ConvertAll(part.Split('/', '+'), s => int.Parse(s, CultureInfo.InvariantCulture));
+                    configs.Add(($"both lambda divisors and dead zones: intra {z[0]}, {z[1]}/{z[2]}, inter {z[3]}, {z[4]}/{z[5]}", e =>
+                    {
+                        (e.IntraLambdaDivisor, e.IntraZbinQ7, e.IntraRoundQ7) = (z[0], z[1], z[2]);
+                        (e.InterLambdaDivisor, e.InterZbinQ7, e.InterRoundQ7) = (z[3], z[4], z[5]);
+                    }));
                 }
                 configs.Add(("no 8x8 blocks", e => e.SmallBlocks = false));
                 configs.Add(("no 32x32 and 64x64 inter blocks", e => e.LargeBlocks = false));
