@@ -38,17 +38,20 @@ public abstract partial class CodecsTestBase
                 return longest;
             }
 
-            // the longest reference stream, its whole tiles over and over
+            // the whole tiles of two streams, over and over: the longest reference stream, and weights by our encoder, which have hardly a match: a tile
+            // is then a symbol for nearly every byte, several times the text's
             var c = GDeflateCases().Where(x => x.Expected == "ok").OrderByDescending(x => x.Length).First();
-            byte[] stream = ReadEmbedded(GDeflateFixturePrefix + c.Name + ".gdf");
             int memory = acc.MemorySize > 0 ? (int)Math.Min(2048, acc.MemorySize / 65536 / 8) : 512;   // an eighth of the memory at most; a browser does not say
+            byte[] literals;
+            using (var encoder = new GDeflateCompressorGpu(acc)) literals = await encoder.CompressAsync(Weights(9 * 32768, 2, 22));
+            foreach (var (name, stream) in new[] { (c.Name, ReadEmbedded(GDeflateFixturePrefix + c.Name + ".gdf")), ("BF16 weights", literals) })
             for (int tiles = 64; tiles <= memory; tiles *= 2)
             {
                 byte[] repeated = RepeatGDeflateTiles(stream, tiles);
                 using var input = acc.Allocate1D(repeated);
                 using var output = acc.Allocate1D<byte>(tiles * 65536L);
                 using var dec = new GDeflateDecompressorGpu(acc, tiles);
-                double longest = await Measure($"GDeflate ({c.Name}, {repeated.Length} B)", tiles, async () =>
+                double longest = await Measure($"GDeflate ({name}, {repeated.Length} B)", tiles, async () =>
                 {
                     int n = await dec.DecompressAsync(input.View, repeated.Length, output.View);
                     True(n == tiles * 65536, $"{tiles} tiles decode to {n} bytes");
