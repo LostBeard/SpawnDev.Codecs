@@ -2,8 +2,9 @@
 
 ## 1.1.21 (unreleased)
 
-- **FIXED: compressing could hang the GPU or give a wrong stream when other work had used its memory before** (`WeightPackGpu`, `ZlibCompressorGpu` and the PNG
-  encoder that uses it). The Huffman codes were assigned to four symbols that no block uses, by lengths that were never written: whatever the memory
+- **FIXED: compressing could write a damaged stream without an error, or hang the GPU, when other work had used its memory before** (`WeightPackGpu`,
+  `ZlibCompressorGpu` and the PNG encoder that uses it; every release so far, on desktop GPUs: a browser clears the memory it hands to WebGPU). A damaged stream has the
+  right size but does not decompress to what went in. The Huffman codes were assigned to four symbols that no block uses, by lengths that were never written: whatever the memory
   held became an index and the number of rounds of a loop. Memory that held zeros, as it usually does, gave the right stream. Found on a Radeon RX 590,
   where `WeightPackGpu` hung after GDeflate; it could happen on every GPU.
 - **FIXED: the MD5 of a FLAC file's samples took far too long, and up to 1.2 s in one launch** (`FlacEncoderGpu`, `FlacDecoderGpu`; Radeon RX 590:
@@ -22,6 +23,8 @@
   eight long launches. The files are the same.
 - **FIXED: GDeflate decompression could work for over 2 s on one submission on a slow GPU** (`GDeflateDecompressorGpu`; RX 590, weights: 137 ms for a launch of
   2048 tiles, and eight launches of 4096 went out together). The default is 1024 tiles a launch now, and a submission holds at most 2048 or one launch.
+- **FIXED: `WeightPackGpu` could decompress for over a second in one launch on a slow GPU** (RX 590: 1338 ms with its default of 8192 chunks, eight such launches in
+  one submission). The default is 2048 chunks, which that card also decompresses fastest (171 ms, 0.71 instead of 0.38 GB/s), each launch a submission of its own.
 - **FIXED: a large RLE-compressed BMP was unpacked by one thread in one launch**, however long its data; Windows resets a GPU that works
   about 2 s on one submission. A launch now does a fixed amount of work (16384 bytes and pixels) and the next one goes on from there.
   API: `BmpKernels.Rle` is now `RleAsync`.

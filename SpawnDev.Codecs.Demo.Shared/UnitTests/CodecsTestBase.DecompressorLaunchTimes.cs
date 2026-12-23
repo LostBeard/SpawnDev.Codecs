@@ -2,7 +2,7 @@
 //
 // How long one launch of the decompressors that decode many 64 KB pieces at once holds the GPU, by how many a launch has: a measurement (CODECS_BENCH=1).
 // A piece takes the same time however long the stream is, but a GPU runs only so many side by side (GDeflate's have 3.4 KB of shared memory and 32 threads
-// each), and the rest of the launch waits for them. The default waves are 4096 tiles (GDeflateDecompressorGpu) and 8192 chunks (WeightPackGpu); the tests'
+// each), and the rest of the launch waits for them. The default waves were 4096 tiles (GDeflateDecompressorGpu) and 8192 chunks (WeightPackGpu) before this; the tests'
 // streams have at most 123 and 1220. Windows resets a GPU after about 2 s, so the waves here double, and stop once a launch takes 400 ms.
 
 using ILGPU;
@@ -41,7 +41,7 @@ public abstract partial class CodecsTestBase
             // the whole tiles of two streams, over and over: the longest reference stream, and weights by our encoder, which have hardly a match: a tile
             // is then a symbol for nearly every byte, several times the text's
             var c = GDeflateCases().Where(x => x.Expected == "ok").OrderByDescending(x => x.Length).First();
-            int room = acc.MemorySize > 0 ? (int)Math.Min(WeightPackGpu.DecompressWave, acc.MemorySize / 65536 / 8) : 512;   // an eighth of the memory at most; a browser does not say
+            int room = acc.MemorySize > 0 ? (int)Math.Min(8192, acc.MemorySize / 65536 / 8) : 512;   // an eighth of the memory at most; a browser does not say
             int memory = Math.Min(2048, room);
             byte[] literals;
             using (var encoder = new GDeflateCompressorGpu(acc)) literals = await encoder.CompressAsync(Weights(9 * 32768, 2, 22));

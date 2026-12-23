@@ -45,8 +45,12 @@ public sealed class WeightPackGpu : IDisposable
     public const int CompressWave = 1024;
     /// <summary>Most threads per chunk in the counting and emitting kernels (fewer where the device's groups are smaller).</summary>
     private const int MaxPackLanes = 256;
-    /// <summary>Default chunks decompressed at once (each needs InflateGpu.ScratchInts ints: ~75 MB at 8192).</summary>
-    public const int DecompressWave = 8192;
+    /// <summary>
+    /// Default chunks decompressed at once, in one launch (each needs InflateGpu.ScratchInts ints: ~19 MB). A launch lasts as long as one chunk while the GPU
+    /// has a lane for each, then grows with their number. Radeon RX 590 (2304 lanes), BF16: 64 chunks 106 ms, 1024 155, 2048 171 (0.71 GB/s, the most), 4096 390,
+    /// 8192 1338 (0.38 GB/s; Windows resets a GPU after about 2 s).
+    /// </summary>
+    public const int DecompressWave = 2048;
     /// <summary>
     /// Output budget of one decompress launch per chunk: a whole chunk and its end (a chunk is at most ChunkBytes, so a
     /// launch stays bounded however big the tensor; one launch per wave instead of one per 2 KB of input).
@@ -90,7 +94,7 @@ public sealed class WeightPackGpu : IDisposable
 
     /// <summary>
     /// Allocates the working memory (compiles no kernels; see <see cref="WarmUpAsync"/>): ~86 MB to compress, ~9.5 KB per chunk of
-    /// <paramref name="decompressWave"/> to decompress (~78 MB at the default 8192).
+    /// <paramref name="decompressWave"/> to decompress (~19 MB at the default 2048).
     /// </summary>
     public WeightPackGpu(Accelerator accelerator, int decompressWave = DecompressWave)
     {
@@ -318,7 +322,7 @@ public sealed class WeightPackGpu : IDisposable
             // One launch inflates every chunk of the wave to its end (DecodeOutputBudget); the check refuses a chunk
             // that did not finish.
             _dStep(count, data, planes, _dScratch.View, _prm.View, first);
-            await _pacer.LaunchedAsync();
+            await _pacer.LaunchedAsync(null, LaunchPacer.FlushEvery);   // a submission of its own: a tenth of a second and more on a slow GPU
             _dCheck(count, offsets, _dScratch.View, _prm.View, first);
         }
         await _shuffle.UnshuffleAsync(planes, output, total, elementSize);
