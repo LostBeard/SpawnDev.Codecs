@@ -68,30 +68,40 @@ internal static class Vp9EncodeCost
     }
 
     /// <summary>
-    /// About what an inter block with the vector <paramref name="mv"/> costs besides partition, skip flag and coefficients: LAST, its mode, its <paramref name="filter"/>
-    /// (-1: the frame has one filter; its context as if the blocks around had different ones), the vector. Which vectors
-    /// a decoder predicts is only known once every block is chosen; here those of the blocks above and left of it (records, -1: none).
+    /// About what an inter block with the vector <paramref name="mv"/> into <paramref name="reference"/> costs besides partition, skip flag and coefficients: its reference,
+    /// its mode, its <paramref name="filter"/> (-1: the frame has one filter; its context as if the blocks around had different ones), the vector. Which vectors
+    /// a decoder predicts is only known once every block is chosen; here those of the blocks above and left of it (records, -1: none), of the same reference first.
+    /// <paramref name="tried"/>: every block has this reference for now, to see where it is good; the price is that among blocks of LAST.
     /// </summary>
-    public static int InterMode(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, int mv, int filter, int above, int left)
+    public static int InterMode(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, int reference, bool tried, int mv, int filter, int above, int left)
     {
-        int first = 0, second = 0, zeros = 0, intras = 0;
-        for (int k = 0; k < 2; k++)
+        int first = 0, second = 0, zeros = 0, inters = 0, lasts = 0, goldens = 0;
+        for (int k = 0; k < 4; k++)   // the blocks with another reference, then those with this one: the last vector is the first candidate
         {
-            int block = k == 0 ? left : above;
-            if (block >= 0)
+            int block = (k & 1) == 0 ? left : above, other = Vp9Mi.IntraFrame;
+            if (block >= 0) other = mi[block * Vp9Mi.Stride + Vp9Mi.Ref0];
+            if (other > Vp9Mi.IntraFrame)
             {
-                if (mi[block * Vp9Mi.Stride + Vp9Mi.Ref0] > Vp9Mi.IntraFrame)
+                int round = other == reference ? 1 : 0;
+                if (round == k >> 1)
                 {
                     second = first;
                     first = mi[block * Vp9Mi.Stride + Vp9Mi.Mv0];
                     if (first == 0) zeros++;
+                    inters++;
+                    if (tried | other == Vp9Mi.LastFrame) lasts++;
+                    else if (other == Vp9Mi.GoldenFrame) goldens++;
                 }
-                else intras++;
             }
         }
+        int around = (above >= 0 ? 1 : 0) + (left >= 0 ? 1 : 0), intras = around - inters, others = inters - lasts;
+        // vp9_get_pred_context_single_ref_p1 and _p2, for blocks with one reference
+        int c1 = inters == 0 ? 2 : (inters == 1 ? 4 : 2) * lasts;
+        int c2 = others == 0 ? (around == 2 & inters > 0 ? 3 : 2) : (others == 1 ? 4 : 2) * goldens;
         // BOTH_ZERO 0, ZERO_PLUS_PREDICTED 1, BOTH_PREDICTED 2, INTRA_PLUS_NON_INTRA 5, BOTH_INTRA 6; the tree: ZERO 0, NEAREST 10, NEAR 110, NEW 111
         int p = Vp9Ctx.InterMode + (intras > 0 ? 4 + intras : 2 - zeros) * 3, depth = mv == 0 ? 0 : mv == first ? 1 : mv == second ? 2 : 3;
-        int price = Bit(t, 1, ctx[Vp9Ctx.IntraInter]) + Bit(t, 0, ctx[Vp9Ctx.SingleRef + 4 * 2]);   // among other blocks of LAST
+        int price = Bit(t, 1, ctx[Vp9Ctx.IntraInter]) + Bit(t, reference != Vp9Mi.LastFrame ? 1 : 0, ctx[Vp9Ctx.SingleRef + c1 * 2]);   // LAST 0, GOLDEN 10, ALTREF 11
+        if (reference != Vp9Mi.LastFrame) price += Bit(t, reference != Vp9Mi.GoldenFrame ? 1 : 0, ctx[Vp9Ctx.SingleRef + c2 * 2 + 1]);
         for (int k = 0; k < 3; k++)
             if (depth >= k) price += Bit(t, depth > k ? 1 : 0, ctx[p + k]);
         for (int k = 0; k < 2; k++)   // EIGHTTAP 0, SMOOTH 10, SHARP 11

@@ -433,7 +433,7 @@ public abstract partial class CodecsTestBase
                     string tag = $"{w}x{h} motion ({mx}, {my}){(noise > 0 ? $" noise {noise}" : "")}";
                     int cw = (w + 1) / 2, ch = (h + 1) / 2, cols = (w + 15) / 16, rows = (h + 15) / 16;
                     int expected = PackIntMv((int)Math.Round(-my * 8), (int)Math.Round(-mx * 8));
-                    using var enc = new Vp9EncoderGpu(acc);
+                    using var enc = new Vp9EncoderGpu(acc) { GoldenReferences = false };   // the vectors are those since the frame before
                     using var still = new Vp9EncoderGpu(acc) { MotionSearch = false };   // the noise case's yardstick: zero motion
                     using var dec = new Vp9DecoderGpu(acc);
                     int interior = 0, exact = 0, interBytes = 0, stillBytes = 0;

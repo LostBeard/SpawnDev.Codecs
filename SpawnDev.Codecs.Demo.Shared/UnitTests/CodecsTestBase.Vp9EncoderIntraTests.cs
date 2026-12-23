@@ -285,6 +285,31 @@ public abstract partial class CodecsTestBase
     public Task Vp9EncoderGpu_Filters_DecoderAgreesAndCostsLess() =>
         Vp9BlockChoiceTestAsync("interpolation filters", Vp9PartPixelFrame, e => e.SwitchableFilters = false, Array.Empty<int>(), keyFrames: false, limit: 0.99, filters: true);
 
+    /// <summary>
+    /// Three pictures that take turns, their shapes moving on: the fourth frame's picture was last seen in the key frame (alt-ref by then), the fifth's in the third frame (golden).
+    /// A frame that comes back should cost little, so the limit is what the other two inter frames leave of it: an expectation, not measured.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_GoldenReferences_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("golden and alt-ref references", Vp9TakingTurnsFrame, e => e.GoldenReferences = false, Array.Empty<int>(), keyFrames: false, limit: 0.75, olderReferences: true,
+            setup: e => e.GoldenInterval = 2);
+
+    private static (byte[] Y, byte[] U, byte[] V) Vp9TakingTurnsFrame(int w, int h, int n)
+    {
+        int picture = new[] { 0, 1, 2, 0, 2 }[n % 5];
+        var (y, u, v) = Vp9ShapesFrame(w, h, n + 40 * picture, 2500);
+        if (picture == 1)
+        {
+            // upside down, the ground too: a decoder that takes the wrong frame shows it everywhere
+            Array.Reverse(y);
+            Array.Reverse(u);
+            Array.Reverse(v);
+        }
+        if (picture == 2)
+            for (int i = 0; i < y.Length; i++) y[i] = (byte)(255 - y[i]);
+        return (y, u, v);
+    }
+
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_IntraBlocks_DecoderAgreesAndCostsLess() =>
         Vp9BlockChoiceTestAsync("intra blocks in inter frames", Vp9NewPatchesFrame, e => e.IntraBlocks = false, Array.Empty<int>(), keyFrames: false, limit: 0.97, intraBlocks: true);
@@ -309,7 +334,7 @@ public abstract partial class CodecsTestBase
     /// bytes, blocks of every one of <paramref name="sizes"/> are used, and the choice makes the frames cost less, by the encoder's own measure.
     /// </summary>
     private async Task Vp9BlockChoiceTestAsync(string name, Func<int, int, int, (byte[] Y, byte[] U, byte[] V)> picture, Action<Vp9EncoderGpu> without, int[] sizes, bool keyFrames, double limit,
-        bool intraBlocks = false, bool filters = false)
+        bool intraBlocks = false, bool filters = false, bool olderReferences = false, Action<Vp9EncoderGpu>? setup = null)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
@@ -320,6 +345,7 @@ public abstract partial class CodecsTestBase
             var used = new long[2, sizes.Length];   // of key frames, of inter frames
             long largest = 0;   // inter blocks with 32x32 transforms
             var filtered = new long[3];   // inter blocks with the regular, smooth and sharp filter
+            var referenced = new long[4];   // blocks of inter frames: intra, from LAST, GOLDEN, ALTREF
             long intra = 0, positions = 0;   // of inter frames: 16x16 positions with intra blocks, all of them
             const int frames = 5;
             // sizes with every kind of block at the right and bottom edges; the last one with two tile columns and two tile rows
@@ -332,6 +358,7 @@ public abstract partial class CodecsTestBase
                     using var parallel = new Vp9EncoderGpu(acc) { SerialEntropy = false, TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
                     using var whole = new Vp9EncoderGpu(acc) { TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
                     without(whole);
+                    foreach (var e in new[] { serial, parallel, whole }) setup?.Invoke(e);
                     using var dec = new Vp9DecoderGpu(acc);
                     double step = Vp9Dequantizer.AcQuant(q, 0);
                     var bytes = new long[2]; var error = new long[2]; var wholeBytes = new long[2]; var wholeError = new long[2];   // key, inter
@@ -353,6 +380,7 @@ public abstract partial class CodecsTestBase
                         largest += (await parallel.ReadTransformSizesAsync())[7];
                         intra += parallel.LastIntraPositions;
                         if (!key) filtered = filtered.Zip(await parallel.ReadFiltersAsync(), (sum, k) => sum + k).ToArray();
+                        if (!key) referenced = referenced.Zip(await parallel.ReadReferencesAsync(), (sum, k) => sum + k).ToArray();
                         if (!key) positions += (w + 15) / 16 * ((h + 15) / 16);
                         var (c, _) = await whole.EncodeFrameAsync(y, u, v, w, h, q);
                         byte[] source = y.Concat(u).Concat(v).ToArray();
@@ -370,11 +398,12 @@ public abstract partial class CodecsTestBase
                     }
                 }
             string Counts(int kind) => string.Join(" / ", Enumerable.Range(0, sizes.Length).Select(k => used[kind, k]));
-            string counts = $"{name}: {Counts(0)} in key frames, {Counts(1)} in inter frames, {largest} inter blocks with 32x32 transforms, intra blocks at {intra} of the inter frames' {positions} positions, filters regular / smooth / sharp {string.Join(" / ", filtered)}";
+            string counts = $"{name}: {Counts(0)} in key frames, {Counts(1)} in inter frames, {largest} inter blocks with 32x32 transforms, intra blocks at {intra} of the inter frames' {positions} positions, filters regular / smooth / sharp {string.Join(" / ", filtered)}, blocks intra / from LAST / GOLDEN / ALTREF {string.Join(" / ", referenced)}";
             Console.WriteLine($"[report] {acc.AcceleratorType}: {counts}; " + string.Join(" | ", report));
             for (int kind = keyFrames ? 0 : 1; kind < 2; kind++)
                 for (int k = 0; k < sizes.Length; k++)
                     if (used[kind, k] == 0) failures.Add($"a block size is never used: {counts}");
+            if (olderReferences && (referenced[2] == 0 || referenced[3] == 0)) failures.Add($"a reference is never used: {counts}");
             if (filters && filtered.Any(k => k == 0)) failures.Add($"a filter is never used: {counts}");
             if (intraBlocks && intra == 0) failures.Add($"no inter frame has an intra block: {counts}");
             if (sizes.Contains(9) && largest == 0) failures.Add($"32x32 transforms are never used: {counts}");

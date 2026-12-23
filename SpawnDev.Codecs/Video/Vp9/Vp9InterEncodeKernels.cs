@@ -14,7 +14,7 @@
 //
 //   SetupKernel    mode info record + grid + block table entry of each leaf (its MV from the MV buffer), or of its four 8x8 blocks
 //   [Vp9ReconKernels.InterPredictKernel: the prediction, into the new frame buffer]
-//   FilterKernel   between codings with one filter and another: which one each leaf keeps
+//   ReferenceKernel, FilterKernel  between codings with one reference frame or filter and another: which one each leaf keeps
 //   ForwardKernel  source - prediction, the transform size by cost, forward DCT, quantize: levels (the entropy coder's input),
 //                  dequantized coefficients and eobs (the decoder's layout), the leaf's skip flag
 //   [Vp9ReconKernels.InterResidualKernel: the residual, added in place = the reconstruction]
@@ -73,13 +73,14 @@ internal static class Vp9InterEncodeKernels
         ((((miRow >> 2) & 1) * 2 + ((miCol >> 2) & 1)) << 2) + ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1);
 
     /// <summary>
-    /// A block of <paramref name="wide"/> x <paramref name="high"/> 8x8 units (1, 2, 4 or 8 each, one at most twice the other): its mode info record (intra: DC prediction so far; inter: LAST, <paramref name="filter"/>,
-    /// <paramref name="mv"/>), its grid entries and its block table entry. The table's slots are fixed (the z-order index of its first 8x8 unit), not packed in
+    /// A block of <paramref name="wide"/> x <paramref name="high"/> 8x8 units (1, 2, 4 or 8 each, one at most twice the other): its mode info record (<paramref name="reference"/>
+    /// <see cref="Vp9Mi.IntraFrame"/>: DC prediction so far; else inter: <paramref name="filter"/>, <paramref name="mv"/>), its grid entries and its block table entry. The table's slots are fixed (the z-order index of its first 8x8 unit), not packed in
     /// parse order: every reader here finds a block's entry by the slot in its record.
     /// </summary>
-    internal static void WriteBlock(ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, int miRow, int miCol, int wide, int high, bool intra, int mv,
+    internal static void WriteBlock(ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, int miRow, int miCol, int wide, int high, int reference, int mv,
         int filter = (int)Vp9Interp.EightTap)
     {
+        bool intra = reference == Vp9Mi.IntraFrame;
         int miCols = a[Vp9RArg.MiCols], rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
         int grid = a[Vp9RArg.GridOffset];
         for (int y = 0; y < high; y++)
@@ -90,7 +91,7 @@ internal static class Vp9InterEncodeKernels
         mi[b + Vp9Mi.SbType] = 3 + 3 * log2 + (log2H > log2W ? 1 : log2W > log2H ? 2 : 0);
         mi[b + Vp9Mi.Mode] = intra ? Vp9ParseKernels.DcPred : Vp9ParseKernels.ZeroMv;   // chosen by the intra wave; by the symbol pass from the vector
         mi[b + Vp9Mi.TxSize] = log2 < 2 ? log2 + 1 : 3;     // the largest: TX_8X8 .. TX_32X32
-        mi[b + Vp9Mi.Ref0] = intra ? Vp9Mi.IntraFrame : Vp9Mi.LastFrame;
+        mi[b + Vp9Mi.Ref0] = reference;
         mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
         mi[b + Vp9Mi.Interp] = intra ? Vp9Mi.SwitchableFilters : filter;   // an intra block: none, for the contexts of the blocks after it
         mi[b + Vp9Mi.Mv0] = mv;
@@ -125,10 +126,11 @@ internal static class Vp9InterEncodeKernels
     /// One thread per 16x16 position inside the picture (launch <c>((miCols + 1) / 2) * ((miRows + 1) / 2)</c>): the
     /// leaf's blocks (<see cref="WriteBlock"/>), as <paramref name="phase"/> says. <paramref name="mvs"/>: one packed int_mv
     /// per leaf, 1/8 pixel, even components; <paramref name="mvs8"/>: one per 8x8 unit of the picture. Key frames: intra blocks, whole.
+    /// <paramref name="reference"/>: the frame every inter block predicts from; 0: each leaf's own, in <paramref name="refs"/>.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SetupKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> mvs, ArrayView<int> mvs8,
-        ArrayView<long> costs, int phase)
+        ArrayView<int> refs, ArrayView<long> costs, int phase, int reference)
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
         int cols16 = (miCols + 1) >> 1;
@@ -139,8 +141,13 @@ internal static class Vp9InterEncodeKernels
         bool intra = a[Vp9IArg.Key] != 0 | phase == SetupIntra, split = false, stays = false;
         if (phase == SetupIntra) stays = costs[index * 2 + 1] == 0;
         if (stays) return;
-        int own = 0;
-        if (!intra) own = mvs[index];
+        int own = 0, from = Vp9Mi.IntraFrame;
+        if (!intra)
+        {
+            own = mvs[index];
+            from = reference;
+            if (from == 0) from = refs[index];
+        }
         if (phase == SetupSplit | phase == SetupBest)
         {
             for (int y = 0; y < high; y++)
@@ -157,8 +164,31 @@ internal static class Vp9InterEncodeKernels
         {
             int row = miRow + (split ? k / wide : 0), col = miCol + (split ? k % wide : 0), mv = own;
             if (split) mv = mvs8[row * miCols + col];
-            WriteBlock(a, mi, sbBuf, row, col, split ? 1 : wide, split ? 1 : high, intra, mv);
+            WriteBlock(a, mi, sbBuf, row, col, split ? 1 : wide, split ? 1 : high, from, mv);
         }
+    }
+
+    /// <summary>
+    /// One thread per 16x16 position: the frame it predicts from, by tries, each with every position as one block from <paramref name="tried"/>. LAST is the first; its cost is
+    /// <paramref name="costs"/>[2 * leaf]. Another one's is [2 * leaf + 1], its vector in <paramref name="mvsTried"/>. The better one stays: its cost in [2 * leaf], its vector in
+    /// <paramref name="mvs"/>, itself in <paramref name="refs"/>.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void ReferenceKernel(Index1D index, ArrayView<long> costs, ArrayView<int> mvs, ArrayView<int> mvsTried, ArrayView<int> refs, int tried)
+    {
+        int leaf = index;
+        bool better = tried == Vp9Mi.LastFrame;
+        if (!better)
+        {
+            long cost = costs[leaf * 2 + 1];
+            if (cost < costs[leaf * 2])
+            {
+                costs[leaf * 2] = cost;
+                mvs[leaf] = mvsTried[leaf];
+                better = true;
+            }
+        }
+        if (better) refs[leaf] = tried;
     }
 
     /// <summary>
@@ -196,6 +226,9 @@ internal static class Vp9InterEncodeKernels
         }
     }
 
+    /// <summary><see cref="ForwardKernel"/>'s variant for a reference that is being tried (<see cref="ReferenceKernel"/>).</summary>
+    public const int OtherReference = 3;
+
     /// <summary>
     /// One thread per 16x16 position inside the picture, after the prediction is in the new frame buffer: of each of the leaf's blocks the transform size by what its luma costs
     /// (<see cref="Vp9EncodeCost.Levels"/>), then per transform block of every plane (the decoder's order) the residual source - prediction, the forward DCT and the
@@ -203,7 +236,8 @@ internal static class Vp9InterEncodeKernels
     /// <see cref="Vp9ReconKernels.InterResidualKernel"/>, and the block's skip flag (nothing to code, or not worth its bits).
     /// <paramref name="t"/>: <see cref="Vp9EncT.Tables"/>; <paramref name="ctx"/>: the frame's probabilities. The blocks around a leaf are chosen at the same time, so
     /// what depends on them (contexts of the outer transform blocks, of the size and of the skip flag) is taken as its middle case: for the prices only.
-    /// <paramref name="variant"/> 0 or 1: what all of the leaf costs, squared error + lambda * bits, to <paramref name="costs"/>[2 * leaf + variant]; -1: not needed.
+    /// <paramref name="variant"/> 0 or 1: what all of the leaf costs, squared error + lambda * bits, to <paramref name="costs"/>[2 * leaf + variant]; <see cref="OtherReference"/>: the same
+    /// as 1, while every block has a reference that is being tried; -1: not needed.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ForwardKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
@@ -309,11 +343,11 @@ internal static class Vp9InterEncodeKernels
                     int aboveRec = -1, leftRec = -1;
                     if (miRow != 0) aboveRec = mi[grid + rec - miCols];
                     if (miCol != 0) leftRec = mi[grid + rec - 1];
-                    leafCost += (skip ? skipped : coded) + ((lambda * (Vp9EncodeCost.InterMode(t, ctx, mi, mi[b + Vp9Mi.Mv0], a[Vp9IArg.FilterSelect] != 0 ? mi[b + Vp9Mi.Interp] : -1, aboveRec, leftRec)
+                    leafCost += (skip ? skipped : coded) + ((lambda * (Vp9EncodeCost.InterMode(t, ctx, mi, mi[b + Vp9Mi.Ref0], variant == OtherReference, mi[b + Vp9Mi.Mv0], a[Vp9IArg.FilterSelect] != 0 ? mi[b + Vp9Mi.Interp] : -1, aboveRec, leftRec)
                         + Vp9EncodeCost.Partitions(t, ctx, mi, false, bsize, aboveRec, leftRec, miRow, miCol, miRows, miCols))) >> 9);
                 }
             }
         }
-        if (variant >= 0) costs[index * 2 + variant] = leafCost;
+        if (variant >= 0) costs[index * 2 + (variant & 1)] = leafCost;
     }
 }

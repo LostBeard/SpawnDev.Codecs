@@ -175,7 +175,7 @@ internal static class Vp9IntraEncodeKernels
             if (run)
             {
                 int rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
-                if (step > 0) Vp9InterEncodeKernels.WriteBlock(a, mi, sbBuf, miRow, miCol, wide, high, true, 0);
+                if (step > 0) Vp9InterEncodeKernels.WriteBlock(a, mi, sbBuf, miRow, miCol, wide, high, Vp9Mi.IntraFrame, 0);
                 int bsize = mi[b + Vp9Mi.SbType];
                 int toTop = -(miRow * 64), toBottom = (miRows - high - miRow) * 64, toLeft = -(miCol * 64), toRight = (miCols - wide - miCol) * 64;
                 int tileMiCol = Vp9ReconKernels.TileColStart(miCol, miCols, a[Vp9RArg.Log2TileCols]);

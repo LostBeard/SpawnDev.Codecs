@@ -161,11 +161,11 @@ internal static class Vp9MotionSearchKernels
     /// mode info record and <paramref name="mvsOut"/>. The candidates start from the leaf's MV in <paramref name="mvsIn"/>:
     /// <paramref name="mode"/> 0 its 8 half-pel neighbours, 1 its 8 quarter-pel neighbours, 2 zero and the MVs of the
     /// leaves to the left, above, right and below (from <paramref name="mvsIn"/>: every leaf reads the same snapshot).
-    /// One prediction call site, in the candidate loop.
+    /// One prediction call site, in the candidate loop. <paramref name="reference"/>: the frame searched (LAST 1, GOLDEN 2, ALTREF 3).
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
-        ArrayView<int> mi, ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> scratch, int mode)
+        ArrayView<int> mi, ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> scratch, int mode, int reference)
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
         int cols16 = (miCols + 1) >> 1, rows16 = (miRows + 1) >> 1;
@@ -177,7 +177,7 @@ internal static class Vp9MotionSearchKernels
         int stride = a[Vp9MArg.Stride];
         int srcAt = a[Vp9MArg.SrcAt] + r16 * 16 * stride + c16 * 16;
         int tmpAt = index * LeafBytes;
-        var plane = Vp9ReconKernels.RefPlane(a, Vp9Mi.LastFrame, 0);
+        var plane = Vp9ReconKernels.RefPlane(a, reference, 0);
         int center = mvsIn[index];
         int step = mode == 0 ? 4 : 2;   // half-pel, quarter-pel (1/8 pixel units)
         int newMvCost = a[Vp9MArg.NewMvCost];
@@ -259,22 +259,24 @@ internal static class Vp9MotionSearchKernels
     /// One thread per 8x8 unit of the picture (launch miCols x miRows): the vector it would have as a block of its own, to <paramref name="mvsOut"/>. Candidates: its
     /// leaf's, zero and those of the leaves around (<paramref name="mvs"/>), then twice the 8 full-pel neighbours of the best so far, its half-pel and its quarter-pel
     /// neighbours. Uses the mode info record at the unit's position for the prediction: <see cref="Vp9InterEncodeKernels.SetupKernel"/> writes the records after it.
+    /// <paramref name="reference"/>: the frame searched; 0: the leaf's own, in <paramref name="refs"/>.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SmallRefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
-        ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> mvsOut, ArrayView<int> scratch)
+        ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> refs, ArrayView<int> mvsOut, ArrayView<int> scratch, int reference)
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
         int cols16 = (miCols + 1) >> 1, rows16 = (miRows + 1) >> 1;
         int miRow = index / miCols, miCol = index - miRow * miCols, r16 = miRow >> 1, c16 = miCol >> 1;
-        int b = index * Vp9Mi.Stride;
+        int b = index * Vp9Mi.Stride, from = reference;
+        if (from == 0) from = refs[r16 * cols16 + c16];
         for (int k = 0; k < Vp9Mi.Stride; k++) mi[b + k] = 0;
         mi[b + Vp9Mi.SbType] = Vp9Mi.Block8x8;
-        mi[b + Vp9Mi.Ref0] = Vp9Mi.LastFrame;
+        mi[b + Vp9Mi.Ref0] = from;
         mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
         mi[b + Vp9Mi.Interp] = (int)Vp9Interp.EightTap;
         int stride = a[Vp9MArg.Stride], srcAt = a[Vp9MArg.SrcAt] + miRow * 8 * stride + miCol * 8, tmpAt = index * 64;
-        var plane = Vp9ReconKernels.RefPlane(a, Vp9Mi.LastFrame, 0);
+        var plane = Vp9ReconKernels.RefPlane(a, from, 0);
         int newMvCost = a[Vp9MArg.NewMvCost];
         // only the pixels inside the picture
         int w = a[Vp9MArg.Width] - miCol * 8, h = a[Vp9MArg.Height] - miRow * 8;

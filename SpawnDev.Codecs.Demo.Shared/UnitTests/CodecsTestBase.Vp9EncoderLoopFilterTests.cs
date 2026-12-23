@@ -145,6 +145,8 @@ public abstract partial class CodecsTestBase
                 configs.Add(("each block's largest transform", e => e.TransformSizes = false));
                 configs.Add(("one interpolation filter", e => e.SwitchableFilters = false));
                 configs.Add(("no intra blocks in inter frames", e => e.IntraBlocks = false));
+                configs.Add(("the frame before as the only reference", e => e.GoldenReferences = false));
+                foreach (int interval in new[] { 4, 12 }) configs.Add(($"a golden frame every {interval} frames", e => e.GoldenInterval = interval));
                 configs.Add(("no probabilities in the headers", e => e.ForwardUpdates = false));
                 configs.Add(("none of these", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.TransformSizes = false; }));
                 configs.Add(("none of these, no dropped inter blocks", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.TransformSizes = false; e.InterLambdaDivisor = 0; }));

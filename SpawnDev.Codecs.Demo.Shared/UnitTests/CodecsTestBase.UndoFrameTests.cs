@@ -93,7 +93,7 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             foreach (bool adapt in new[] { true, false })
             {
-                using var enc = new Vp9EncoderGpu(acc) { KeepUndo = true, BackwardAdaptation = adapt };
+                using var enc = new Vp9EncoderGpu(acc) { KeepUndo = true, BackwardAdaptation = adapt, GoldenInterval = 3 };   // golden frames among the undone ones
                 string line = await UndoneFramesAsync($"adapting {adapt}", 7, 60, 150, failures, async (f, q) =>
                 {
                     byte[] y = Av1SmoothPan(w, h, 1, f), u = Av1SmoothPan(cw, ch, 2, f), v = Av1SmoothPan(cw, ch, 2, f + 40);
