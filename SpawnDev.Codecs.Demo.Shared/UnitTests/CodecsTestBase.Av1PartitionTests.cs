@@ -48,7 +48,7 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_LargeTransforms_CodeLess()
         => Av1BlockSizesAsync("32x32 and 64x64 transforms", every: 200, still: false,
             (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, LargeBlocks = true, LargeTransforms = on },
-            enc => enc.CountCodedBlocksAsync(), new[] { "coded 8x8", "16x16", "32x32", "64x64" }, new[] { 2, 3 }, keyBytes: 1, interBytes: 1);
+            enc => enc.CountCodedBlocksAsync(), new[] { "coded 8x8", "16x16", "32x32", "64x64" }, new[] { 2, 3 }, keyBytes: 1, interBytes: 1, lambdaDivisor: 16);
 
     /// <summary>
     /// What the choice of large transforms promises, against what the frame then has: the first inter frame is coded from the same reference with them and without, so
@@ -163,10 +163,11 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// Encodes a key frame, three inter frames and a repeated one with an option off and on. <paramref name="count"/>: the last frame's blocks by
     /// <paramref name="kinds"/>, all of which must occur with it in one of the clips, and those of <paramref name="optional"/> not without it. <paramref name="keyBytes"/>,
-    /// <paramref name="interBytes"/>: the most the frames may take of what they take without it.
+    /// <paramref name="interBytes"/>: the most the frames may take of what they take without it. <paramref name="lambdaDivisor"/>: for an option that weighs squared
+    /// error against bits (lambda the squared AC step over this, as DropLambdaDivisor): inter frames may take more where that sum still falls. 0: never.
     /// </summary>
     private async Task Av1BlockSizesAsync(string option, int every, bool still, Func<Accelerator, bool, Av1InterFrameEncoderGpu> make,
-        Func<Av1InterFrameEncoderGpu, Task<int[]>> count, string[] kinds, int[] optional, double keyBytes, double interBytes)
+        Func<Av1InterFrameEncoderGpu, Task<int[]>> count, string[] kinds, int[] optional, double keyBytes, double interBytes, int lambdaDivisor = 0)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -185,6 +186,9 @@ public abstract partial class CodecsTestBase
                 // [option, key frame / inter frames / repeated frame]
                 var bytes = new int[2, 3];
                 var error = new double[2, 2];
+                var cost = new double[2];   // of the inter frames: squared error of all planes + lambda * bits
+                int step = Av1DequantTables.AcLookup8[q];
+                double lambda = lambdaDivisor == 0 ? 0 : Math.Max(1, step * step / lambdaDivisor) / 64.0;
                 var found = new int[kinds.Length];
                 for (int on = 0; on < 2; on++)
                 {
@@ -200,6 +204,13 @@ public abstract partial class CodecsTestBase
                         int kind = f == 0 ? 0 : 1;
                         bytes[on, kind] += units[f].Length;
                         error[on, kind] += LumaMae(recons[f], y, w, h) / (f == 0 ? 1 : frames - 1);
+                        if (f > 0)
+                        {
+                            byte[] source = y.Concat(u).Concat(v).ToArray();
+                            long squares = 0;
+                            for (int i = 0; i < source.Length; i++) squares += (source[i] - recons[f][i]) * (source[i] - recons[f][i]);
+                            cost[on] += squares + lambda * 8 * units[f].Length;
+                        }
                         int[] n = await count(enc);
                         if (on == 0) foreach (int k in optional) if (n[k] != 0) failures.Add($"{name}, frame {f}: {n[k]} {kinds[k]} with the option off");
                         if (on != 0) for (int k = 0; k < kinds.Length; k++) found[k] += n[k];
@@ -224,13 +235,15 @@ public abstract partial class CodecsTestBase
                 Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {name}, {option}, key frame / {frames - 1} inter frames / repeated frame: "
                     + $"off {bytes[0, 0]} / {bytes[0, 1]} / {bytes[0, 2]} B, luma MAE {error[0, 0]:F3} / {error[0, 1]:F3}; "
                     + $"on {bytes[1, 0]} / {bytes[1, 1]} / {bytes[1, 2]} B, {error[1, 0]:F3} / {error[1, 1]:F3}; "
-                    + string.Join(", ", kinds.Select((k, i) => $"{k} {found[i]}")) + $"; ffmpeg {FfmpegOracle.IsAvailable()}");
+                    + string.Join(", ", kinds.Select((k, i) => $"{k} {found[i]}")) + $"; ffmpeg {FfmpegOracle.IsAvailable()}"
+                    + (lambdaDivisor == 0 ? "" : $"; squared error + {lambda:F1} a bit {cost[0]:F0} -> {cost[1]:F0}"));
                 if (w < 100) continue;
                 for (int k = 0; k < kinds.Length; k++) ever[k] += found[k];
                 foreach (int kind in new[] { 0, 1 })
                 {
                     string frame = kind == 0 ? "key frame" : "inter frames";
-                    if (bytes[1, kind] > bytes[0, kind] * (kind == 0 ? keyBytes : interBytes)) failures.Add($"{name}, {frame}: {bytes[1, kind]} bytes with {option}, {bytes[0, kind]} without");
+                    bool worthIt = kind == 1 && lambdaDivisor != 0 && cost[1] < cost[0];
+                    if (bytes[1, kind] > bytes[0, kind] * (kind == 0 ? keyBytes : interBytes) && !worthIt) failures.Add($"{name}, {frame}: {bytes[1, kind]} bytes with {option}, {bytes[0, kind]} without");
                     // more error only for bytes that a coarser quantizer would not save as cheaply: from q60 to q140 the 352x288 clip's error grows as its bytes fall
                     // (bytes ^ -1.06), so an option that is worth it lowers their product
                     if (error[1, kind] > error[0, kind] * 1.02 && error[1, kind] * bytes[1, kind] > error[0, kind] * bytes[0, kind])

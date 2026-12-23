@@ -141,8 +141,9 @@ reference_select = 0, every global motion type IDENTITY.
            The second (`LargeTransforms`, Av1LargeTransformKernels; right on Velocity 2026-12-23, but 2 to 6 % MORE bytes: a rule of 4 + 2 log2 bits a level had no
            price for zeros. Since then the real symbols' prices with the frame's starting probabilities, for these and for `DropLambdaDivisor` (Av1DropKernels).
            Velocity, moving squares, 352x288 q60 / q140 / 834x470 q100: dropping by real prices takes 6033 -> 4724, 2902 -> 2326, 14428 -> 10635 B at 3 % more
-           luma error; large transforms on top of it +1.0, +0.8, -3.1 %. They were favoured by a flat 4 bits for a block's other symbols: now real prices too,
-           not built): after the inter residual pass, before the intra blocks, a
+           luma error; large transforms on top of it -1.3, +0.6, -2.6 % (same luma error to 0.3 % more), since a block's other symbols have
+           real prices and its gain is measured on what a decoder shows, as its quarters' (it is the frame's exactly). The +0.6 % buys squared error for more than
+           its bits. Left: coefficients cost about 8 bits a block more than said, their probabilities adapt; real video decides whether that matters): after the inter residual pass, before the intra blocks, a
            block replaces its four quarters where its transforms are worth more for their bits. Forward: a plain DCT sum with a cosine table (small shader);
            inverse: the decoder's kernel. Its symbols are shared out over its slots. Key frames' intra blocks stay at 16x16 and below.
            Moving clips hardly merged: a still background keeps a few +-1 coefficients. So `DropLambdaDivisor`: an inter transform block
