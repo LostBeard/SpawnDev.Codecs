@@ -102,8 +102,9 @@ public static class Av1KeyframeEncoder
             ySrc, ySrcStride, uSrc, uvSrcStride, vSrc,
             width, height, baseQIndex, tiles);
 
-        byte[] uncompressedHeader = Av1KeyframeFraming.BuildUncompressedHeader(sh, width, height, baseQIndex, tiles);
-        byte[] frameOuter = BuildFramePayload(uncompressedHeader, tileBytes);
+        int tileSizeBytes = Av1KeyframeFraming.TileSizeBytesFor(tileBytes.SkipLast(1).Select(t => t.Length - 1).DefaultIfEmpty(0).Max());
+        byte[] uncompressedHeader = Av1KeyframeFraming.BuildUncompressedHeader(sh, width, height, baseQIndex, tiles, tileSizeBytes);
+        byte[] frameOuter = BuildFramePayload(uncompressedHeader, tileBytes, tileSizeBytes);
 
         byte[] frameObu = Av1ObuWriter.EmitObu(
             Av1ObuType.Frame, frameOuter, hasSizeField: true);
@@ -128,13 +129,13 @@ public static class Av1KeyframeEncoder
     /// <summary>
     /// The Frame OBU payload: the uncompressed header, then the tile group: one zero byte when there is more than
     /// one tile (tile_start_and_end_present_flag = 0 and the byte alignment), then each tile in raster order, every
-    /// tile but the last preceded by its tile_size_minus_1 (4 bytes, little-endian).
+    /// tile but the last preceded by its tile_size_minus_1 (<paramref name="tileSizeBytes"/> bytes, little-endian).
     /// </summary>
-    private static byte[] BuildFramePayload(byte[] uncompressedHeader, byte[][] tileBytes)
+    private static byte[] BuildFramePayload(byte[] uncompressedHeader, byte[][] tileBytes, int tileSizeBytes)
     {
         int total = uncompressedHeader.Length + (tileBytes.Length > 1 ? 1 : 0);
         for (int t = 0; t < tileBytes.Length; t++)
-            total += tileBytes[t].Length + (t < tileBytes.Length - 1 ? Av1KeyframeFraming.TileSizeBytes : 0);
+            total += tileBytes[t].Length + (t < tileBytes.Length - 1 ? tileSizeBytes : 0);
         var payload = new byte[total];
         Buffer.BlockCopy(uncompressedHeader, 0, payload, 0, uncompressedHeader.Length);
         int at = uncompressedHeader.Length;
@@ -144,7 +145,7 @@ public static class Av1KeyframeEncoder
             if (t < tileBytes.Length - 1)
             {
                 int sizeMinus1 = tileBytes[t].Length - 1;
-                for (int b = 0; b < Av1KeyframeFraming.TileSizeBytes; b++) payload[at++] = (byte)(sizeMinus1 >> (8 * b));
+                for (int b = 0; b < tileSizeBytes; b++) payload[at++] = (byte)(sizeMinus1 >> (8 * b));
             }
             Buffer.BlockCopy(tileBytes[t], 0, payload, at, tileBytes[t].Length);
             at += tileBytes[t].Length;

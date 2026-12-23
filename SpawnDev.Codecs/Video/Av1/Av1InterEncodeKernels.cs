@@ -1163,6 +1163,11 @@ internal static class Av1InterEncodeKernels
         Av1RangeEncoderGpu.Save(state, Av1FrameSequentialEncodeKernel.StEnc, ref re);
     }
 
+    /// <summary>The CDFs that the frame's kept tile (Av1ObuAssembleKernel's choice, at <paramref name="tileAt"/> of <paramref name="tileOffsets"/>) ended with.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void KeepContextKernel(Index1D i, ArrayView<int> ctx, ArrayView<int> kept, ArrayView<int> tileOffsets, int tileAt)
+        => kept[i] = ctx[tileOffsets[tileAt] * Av1ContextLayout.Size + i];
+
     /// <summary>Every tile's CDFs (one after another in <paramref name="ctx"/>) from the ones at <paramref name="at"/> of <paramref name="from"/>.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void StartContextsKernel(Index1D i, ArrayView<int> ctx, ArrayView<int> from, int at) => ctx[i] = from[at + i % Av1ContextLayout.Size];

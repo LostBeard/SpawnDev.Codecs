@@ -146,6 +146,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int> _rangeCode = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _startContexts = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _resetCounters = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _keepContext = null!;
     // the tiles' probabilities, and those the last frame ended with (its first tile's), which the next inter frame may continue
     private MemoryBuffer1D<int, Stride1D.Dense>? _contexts;
     private MemoryBuffer1D<int, Stride1D.Dense> _keptContext, _keptBefore;   // the last frame's, the one before it (UndoFrame)
@@ -227,6 +228,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => _obu = await Av1ObuAssembleKernel.CreateAsync(a),
             async () => _filter ??= await Av1LoopFilterGpu.CreateAsync(a),
             async () => _startContexts = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Av1InterEncodeKernels.StartContextsKernel),
+            async () => _keepContext = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1InterEncodeKernels.KeepContextKernel),
             async () => _resetCounters = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Av1ReconKernels.ResetCdfCountersKernel),
             async () => { if (Cdef) _cdef ??= await Av1CdefGpu.CreateAsync(a); },
             async () => { if (Restoration) _restoration ??= await Av1RestorationGpu.CreateAsync(a); },
@@ -711,18 +713,17 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             await pacer.LaunchedAsync();
         }
 
-        if (AdaptProbabilities)
-        {
-            // context_update_tile_id 0, with every adaptation counter back at 0 (av1_reset_cdf_symbol_counters)
-            (_keptContext, _keptBefore) = (_keptBefore, _keptContext);
-            _keptContext.View.CopyFrom(_contexts.View.SubView(0, Av1ContextLayout.Size));
-            _resetCounters(new Index1D(Av1TableData.Data[Av1Tables.CdfCounters]), _keptContext.View, _tables.View);
-            _contextKept = true;
-        }
-
         int cap = Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height);
         var (blob, bOffset, bLen) = Framing(keyFrame);
         _obu.Run(blob, _tile.View, _tileLen.View, _tileOff!.View, output, _outLen.View, bOffset, bLen, tileCount, _tileStride, cap);
+        if (AdaptProbabilities)
+        {
+            // the CDFs of the tile the header names (context_update_tile_id), with every adaptation counter back at 0 (av1_reset_cdf_symbol_counters)
+            (_keptContext, _keptBefore) = (_keptBefore, _keptContext);
+            _keepContext(new Index1D(Av1ContextLayout.Size), _contexts!.View, _keptContext.View, _tileOff.View, Av1ObuAssembleKernel.KeptTileAt(tileCount));
+            _resetCounters(new Index1D(Av1TableData.Data[Av1Tables.CdfCounters]), _keptContext.View, _tables.View);
+            _contextKept = true;
+        }
         await _acc.SynchronizeAsync();
         return (await _outLen.CopyToHostAsync())[0];
     }

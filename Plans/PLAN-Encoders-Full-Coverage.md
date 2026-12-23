@@ -142,8 +142,9 @@ reference_select = 0, every global motion type IDENTITY.
            block without coefficients where they lower the error by less than their bits are worth.
         d. rectangular blocks; 4x4 transforms and blocks below 8x8.
   - [ ] M7e-4 palette.
-  - [ ] M7f tiles cost bytes: files have tiles of one superblock (30 at 352x288), for the symbol coder's speed. Each has a 4-byte size (most need 1 or 2:
-        tile_size_bytes_minus_1 from the largest tile, known on the device) and probabilities of its own that start over. A repeated 352x288 frame takes
+  - [ ] M7f tiles cost bytes: files have tiles of one superblock (30 at 352x288), for the symbol coder's speed. Each has a size field and probabilities of its
+        own that start over. Written 2026-12-23, not built: the field has the bytes the largest tile needs instead of 4 (Av1ObuAssembleKernel), and the
+        frame keeps the largest tile's probabilities instead of the first's (context_update_tile_id, as libaom). A repeated 352x288 frame takes
         197 B, 116 of them sizes. Measure tiles of 2, 4 superblocks and one tile (AV1_BENCH_TILE), bytes against time, then choose the default.
 - [~] M8 loop restoration. WRITTEN 2026-12-23 (c4299806), to be measured: Av1RestorationGpu + Av1RestorationEncodeKernels. Units of 128
       (256 above 640x480; chroma half). Wiener: alternating least squares, vertical and horizontal taps, two rounds, in integers.

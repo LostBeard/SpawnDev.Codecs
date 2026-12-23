@@ -37,7 +37,7 @@ internal enum Av1Probabilities
 {
     /// <summary>libaom's defaults from the first symbol to the last (disable_cdf_update).</summary>
     Fixed,
-    /// <summary>The defaults, adapted from symbol to symbol; the first tile's last ones are kept with the frame.</summary>
+    /// <summary>The defaults, adapted from symbol to symbol; the largest tile's last ones are kept with the frame.</summary>
     Adapted,
     /// <summary>The ones kept with the frame's reference (primary_ref_frame), adapted from there. Inter frames only.</summary>
     Continued,
@@ -58,7 +58,8 @@ internal static class Av1KeyframeFraming
     /// <remarks>
     /// Blob layout (<see cref="Av1ObuAssembleKernel"/> reads it): the level table, then the candidates' prefixes,
     /// then the uncompressed header at <paramref name="bOffset"/>. The table is little-endian 32-bit integers: the
-    /// candidate count, then per candidate, in order of preference, the largest Frame OBU length it allows, the
+    /// candidate count; for the fields the tiles' lengths decide, the bit in the uncompressed header where context_update_tile_id
+    /// starts (0: one tile, no such fields), its bits, and whether it matters (the probabilities adapt); then per candidate, in order of preference, the largest Frame OBU length it allows, the
     /// offset of its prefix (temporal delimiter and sequence header OBUs) in the blob and the prefix's length. The
     /// last candidate (maximum parameters) allows any length.
     /// </remarks>
@@ -71,13 +72,14 @@ internal static class Av1KeyframeFraming
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null, tools);
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null, tools));
-        byte[] uncompressedHeader = BuildUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities);
+        var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
         bOffset = tableLen + candidates.Sum(c => c.Prefix.Length);
         bLen = uncompressedHeader.Length;
         var blob = new byte[bOffset + bLen];
         WriteInt32(blob, 0, candidates.Count);
+        WriteTileFields(blob, tileFieldsAt, tiles, probabilities);
         int at = tableLen;
         for (int c = 0; c < candidates.Count; c++)
         {
@@ -104,12 +106,13 @@ internal static class Av1KeyframeFraming
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, new Av1LevelSignal(Av1Level.MaximumParameters, 0), cdef != null, tools));
         byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
-        byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities);
+        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
         bLen = header.Length;
         var blob = new byte[bOffset + bLen];
         WriteInt32(blob, 0, 1);
+        WriteTileFields(blob, tileFieldsAt, tiles, probabilities);
         WriteInt32(blob, LevelTableHeaderBytes, int.MaxValue);
         WriteInt32(blob, LevelTableHeaderBytes + 4, at);
         WriteInt32(blob, LevelTableHeaderBytes + 8, prefix.Length);
@@ -118,8 +121,15 @@ internal static class Av1KeyframeFraming
         return blob;
     }
 
-    /// <summary>Bytes of the candidate count at the start of the framing blob.</summary>
-    internal const int LevelTableHeaderBytes = 4;
+    private static void WriteTileFields(byte[] blob, int tileFieldsAt, Av1TileLayout tiles, Av1Probabilities probabilities)
+    {
+        WriteInt32(blob, 4, tileFieldsAt);
+        WriteInt32(blob, 8, tiles.TileColsLog2 + tiles.TileRowsLog2);
+        WriteInt32(blob, 12, probabilities == Av1Probabilities.Fixed ? 0 : 1);
+    }
+
+    /// <summary>Bytes of the candidate count and the tile fields' place at the start of the framing blob.</summary>
+    internal const int LevelTableHeaderBytes = 16;
     /// <summary>Bytes of one candidate's entry in the framing blob's level table (limit, prefix offset, prefix length).</summary>
     internal const int LevelTableEntryBytes = 12;
 
@@ -272,9 +282,16 @@ internal static class Av1KeyframeFraming
     // Uncompressed header (mirrors Av1CompleteFrameHeaderParser bit-for-bit)
     // ------------------------------------------------------------------
 
-    /// <summary>The uncompressed frame header for a frame coded with the tile grid <paramref name="tiles"/>.</summary>
-    internal static byte[] BuildUncompressedHeader(
-        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
+    /// <summary>The uncompressed header of a key frame with fixed probabilities and no filters, whose tile sizes have <paramref name="tileSizeBytes"/> bytes.</summary>
+    internal static byte[] BuildUncompressedHeader(Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int tileSizeBytes = TileSizeBytes)
+        => WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, tileSizeBytes).Bytes;
+
+    /// <summary>
+    /// The uncompressed frame header for a frame coded with the tile grid <paramref name="tiles"/>, and where in it, in bits, the fields start that the
+    /// tiles' lengths decide (<see cref="EmitTileInfo"/>; 0: none).
+    /// </summary>
+    private static (byte[] Bytes, int TileFieldsAt) WriteUncompressedHeader(
+        Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int tileSizeBytes, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
         Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed)
     {
         var bw = new Av1BitWriter();
@@ -310,7 +327,7 @@ internal static class Av1KeyframeFraming
         // (libaom encoder gates this on `!disable_cdf_update`.)
         if (probabilities != Av1Probabilities.Fixed) bw.WriteFlag(false);   // disable_frame_end_update_cdf: the frame's references keep its CDFs
 
-        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null);
+        int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, tileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null);
 
         // ---- reference_mode skipped: intra-only frame ----
 
@@ -328,14 +345,14 @@ internal static class Av1KeyframeFraming
         //   byte_alignment()
         //   tile_group_obu (tile_start_and_end_present_flag: one bit, 0, when the frame has more than one
         //                   tile, absent for a single tile; then byte_alignment(); then, per tile, a
-        //                   TileSizeBytes-byte tile_size_minus_1 (not for the last tile) and the
+        //                   tile_size_bytes-byte tile_size_minus_1 (not for the last tile) and the
         //                   entropy-coded tile bytes). The tile group is written by the caller.
         //
         // byte_alignment() is zero-pad to byte boundary; it does NOT emit a
         // trailing 1 bit (that's WriteTrailingBits, used by SH and standalone
         // FrameHeader OBUs but NOT by combined Frame OBU).
         bw.ByteAlign();
-        return bw.ToArray();
+        return (bw.ToArray(), tileFieldsAt);
     }
 
     /// <summary>
@@ -343,13 +360,13 @@ internal static class Av1KeyframeFraming
     /// segmentation, TX_MODE_LARGEST; the loop filter's levels (the luma one for both edge directions, the chroma one for U and V;
     /// luma 0: no filtering at all), sharpness 0, no reference or mode deltas; CDEF's parameters when the sequence header enables it
     /// (<paramref name="cdef"/> not null): its damping and one strength set (cdef_bits 0: the blocks code no cdef_idx);
-    /// loop restoration's when the sequence header enables that (<paramref name="restoration"/> not null).
+    /// loop restoration's when the sequence header enables that (<paramref name="restoration"/> not null). Returns what <see cref="EmitTileInfo"/> does.
     /// </summary>
-    private static void EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int baseQIndex, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
+    private static int EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int tileSizeBytes, int baseQIndex, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
         Av1CdefChoice? cdef = null, Av1RestorationChoice? restoration = null)
     {
         // ---- Tile info (Av1CompleteFrameHeaderParser.ReadTileInfo) ----
-        EmitTileInfo(bw, tiles);
+        int tileFieldsAt = EmitTileInfo(bw, tiles, tileSizeBytes);
 
         // ---- Quantization ----
         bw.WriteBits(baseQIndex & 0xFF, 8);
@@ -405,6 +422,7 @@ internal static class Av1KeyframeFraming
 
         // ---- tx_mode: emit 0 (Largest), since !coded_lossless ----
         bw.WriteFlag(false); // tx_mode == TX_MODE_SELECT? No -&gt; LARGEST
+        return tileFieldsAt;
     }
 
     /// <summary>
@@ -414,7 +432,7 @@ internal static class Av1KeyframeFraming
     /// the frame's disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01),
     /// single reference, quarter-pel MVs, EIGHTTAP for every block, SIMPLE motion mode, identity global motion.
     /// </summary>
-    internal static byte[] BuildInterUncompressedHeader(
+    private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
         Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed)
     {
@@ -440,7 +458,7 @@ internal static class Av1KeyframeFraming
         // no order hints: use_ref_frame_mvs = 0 (no bit)
         if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf
 
-        EmitTileInfoThroughTxMode(bw, tiles, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null);
+        int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null);
 
         bw.WriteFlag(false);                            // reference_select (frame_reference_mode): single reference
         // skip_mode: not allowed without reference_select; allow_warped_motion: no (error resilient)
@@ -448,19 +466,23 @@ internal static class Av1KeyframeFraming
         for (int rf = 0; rf < 7; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
         // film_grain_params_present = 0
         bw.ByteAlign();                                 // byte_alignment() before the tile group (Frame OBU)
-        return bw.ToArray();
+        return (bw.ToArray(), tileFieldsAt);
     }
 
-    /// <summary>Bytes of a <c>tile_size_minus_1</c> field (the header codes <c>tile_size_bytes_minus_1 = 3</c>).</summary>
+    /// <summary>The most bytes a <c>tile_size_minus_1</c> field can have. A frame's have as many as its largest tile needs (<see cref="TileSizeBytesFor"/>).</summary>
     internal const int TileSizeBytes = 4;
+
+    /// <summary>The bytes of every <c>tile_size_minus_1</c> field of a frame whose largest value is <paramref name="largestSizeMinus1"/> (the last tile codes none).</summary>
+    internal static int TileSizeBytesFor(int largestSizeMinus1)
+        => largestSizeMinus1 < 1 << 8 ? 1 : largestSizeMinus1 < 1 << 16 ? 2 : largestSizeMinus1 < 1 << 24 ? 3 : 4;
 
     /// <summary>
     /// AV1 <c>tile_info()</c> with uniform tile spacing for the grid <paramref name="tiles"/>: the increment bits up
     /// to TileColsLog2 / TileRowsLog2 (a run of ones, then a zero unless the maximum is reached), and, when there is
-    /// more than one tile column or row, context_update_tile_id (0: CDF updates are disabled anyway) and
-    /// tile_size_bytes_minus_1.
+    /// more than one tile column or row, context_update_tile_id (0) and tile_size_bytes_minus_1. Returns the bit where these two start (0: one tile),
+    /// for who learns the tiles' lengths later (<see cref="Av1ObuAssembleKernel"/>).
     /// </summary>
-    internal static void EmitTileInfo(Av1BitWriter bw, Av1TileLayout tiles)
+    private static int EmitTileInfo(Av1BitWriter bw, Av1TileLayout tiles, int tileSizeBytes)
     {
         bw.WriteFlag(true); // uniform_tile_spacing_flag
 
@@ -477,11 +499,11 @@ internal static class Av1KeyframeFraming
             if (!increment) break;
         }
 
-        if (tiles.TileColsLog2 > 0 || tiles.TileRowsLog2 > 0)
-        {
-            bw.WriteBits(0, tiles.TileColsLog2 + tiles.TileRowsLog2); // context_update_tile_id
-            bw.WriteBits(TileSizeBytes - 1, 2);                        // tile_size_bytes_minus_1
-        }
+        if (tiles.TileColsLog2 == 0 && tiles.TileRowsLog2 == 0) return 0;
+        int at = bw.BitPosition;
+        bw.WriteBits(0, tiles.TileColsLog2 + tiles.TileRowsLog2); // context_update_tile_id
+        bw.WriteBits(tileSizeBytes - 1, 2);                        // tile_size_bytes_minus_1
+        return at;
     }
 
     internal static int TileLog2(int blkSize, int target) => Av1TileLayout.TileLog2(blkSize, target);
