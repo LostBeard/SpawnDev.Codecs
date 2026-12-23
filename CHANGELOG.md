@@ -2,6 +2,10 @@
 
 ## 1.1.21 (unreleased)
 
+- **FIXED: compressing could hang the GPU or give a wrong stream when other work had used its memory before** (`WeightPackGpu`, `ZlibCompressorGpu` and the PNG
+  encoder that uses it). The Huffman codes were assigned to four symbols that no block uses, by lengths that were never written: whatever the memory
+  held became an index and the number of rounds of a loop. Memory that held zeros, as it usually does, gave the right stream. Found on a Radeon RX 590,
+  where `WeightPackGpu` hung after GDeflate; it could happen on every GPU.
 - **FIXED: the MD5 of a FLAC file's samples took far too long, and up to 1.2 s in one launch** (`FlacEncoderGpu`, `FlacDecoderGpu`; Radeon RX 590:
   284 us for each 64 bytes, eight such launches in one submission; Windows resets a GPU that works about 2 s on one). The digest is one
   chain, so one thread computes it, and that thread also gathered every byte, with a 64-bit division each. Now many threads prepare the message and
