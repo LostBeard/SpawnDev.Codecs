@@ -8,6 +8,7 @@
 // quarter, the second and third, the last, then the area itself. The quarters' reconstruction makes room for the tries and comes back
 // where the area stays split; records, levels and eobs are only written for a block that is kept.
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 
@@ -43,7 +44,13 @@ internal static class Vp9LargeIntraKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void LargeIntraKernel(Index1D i, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
-        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> scratch, int diag, int rows, int log2)
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> scratch, int diag, int rows, int log2) =>
+        LargeIntra<Vp9Bits8>(i, pool, src, a, t, ctx, mi, sbBuf, levels, costs, scratch, diag, rows, log2);
+
+    /// <summary><see cref="LargeIntraKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void LargeIntra<TB>(Index1D i, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> scratch, int diag, int rows, int log2) where TB : struct, IVp9Bits
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], grid = a[Vp9RArg.GridOffset], sbCols = a[Vp9RArg.SbCols];
         int side = 1 << log2, rMin = diag - ((miCols - 1) >> log2);
@@ -82,10 +89,10 @@ internal static class Vp9LargeIntraKernels
         var coefs = LocalMemory.Allocate<int>(256 + 256 + 32);
 
         int scratchAt = i * ThreadInts(log2, a[Vp9RArg.SsX], a[Vp9RArg.SsY]), workAt = scratchAt + WorkAt, dqAt = scratchAt + DqAt, eobAt = scratchAt + EobAt;
-        Pixels(pool, a, scratch, scratchAt + KeptAt, miRow, miCol, side, keep: true);
+        Pixels<TB>(pool, a, scratch, scratchAt + KeptAt, miRow, miCol, side, keep: true);
         bool lossless = a[Vp9RArg.Lossless] != 0;   // then every transform is 4x4
         int maxTx = lossless ? 0 : 3, sizes = a[Vp9IArg.TxSelect] != 0 ? 2 : 1, txCtx = Vp9ParseContexts.TxSizeContext(mi, above, left, maxTx);
-        int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7];
+        int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7], depth = a[Vp9RArg.BitDepth];
         int toTop = -(miRow * 64), toBottom = (miRows - side - miRow) * 64, toLeft = -(miCol * 64), toRight = (miCols - side - miCol) * 64;
         int skipProb = ctx[Vp9Ctx.Skip + Vp9ParseContexts.SkipContext(mi, above, left)];
         int lumaProbs = Vp9ParseKernels.KfYModeProbs(mi, rec, above, left, 0);
@@ -144,15 +151,15 @@ internal static class Vp9LargeIntraKernels
                     int down = k / across, right = k - down * across, x4 = right << tx, y4 = down << tx;
                     int stride = a[Vp9RArg.Cur + plane * 4 + 1], at = (by4 + y4) * 4 * stride + (bx4 + x4) * 4;
                     int dstAt = a[Vp9RArg.Cur + plane * 4] + at, srcAt = a[Vp9IArg.SrcY + plane] + at;
-                    Vp9IntraPred.Predict<Vp9Bits8>(log2 + 1 - sx, tx, mode, x4, y4, miRow != 0, miCol > tileMiCol, toLeft, toTop, toRight, toBottom, sx, sy,
-                        a[Vp9RArg.Cur + plane * 4 + 2], a[Vp9RArg.Cur + plane * 4 + 3], pool, dstAt, stride, scratch, scratchAt, 8);
+                    Vp9IntraPred.Predict<TB>(log2 + 1 - sx, tx, mode, x4, y4, miRow != 0, miCol > tileMiCol, toLeft, toTop, toRight, toBottom, sx, sy,
+                        a[Vp9RArg.Cur + plane * 4 + 2], a[Vp9RArg.Cur + plane * 4 + 3], pool, dstAt, stride, scratch, scratchAt, depth);
                     // no residual past the picture's edge: no decoder shows it
                     int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - (bx4 + x4) * 4, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - (by4 + y4) * 4;
                     for (int r = 0; r < n; r++)
                         for (int c = 0; c < n; c++)
                         {
                             int off = 0;
-                            if (r < insideH & c < insideW) off = src[srcAt + r * stride + c] - pool[dstAt + r * stride + c];
+                            if (r < insideH & c < insideW) off = default(TB).Get(src, srcAt + r * stride + c) - default(TB).Get(pool, dstAt + r * stride + c);
                             if (tx == 3) scratch[workAt + r * n + c] = off;
                             else residual[r * n + c] = (short)off;
                         }
@@ -171,7 +178,7 @@ internal static class Vp9LargeIntraKernels
                     int start = aboveSet + leftSet
                         + Vp9BlockSymbols.CoefContext(mi, sbBuf, t, plane, tx, bx4 + x4, by4 + y4, sx, sy, miCols, miRows, sbCols, grid, tileMiCol, outside);
                     cost += Vp9EncodeCost.Levels(scratch.SubView(workAt, 1024), ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + chroma * 2, start, dcQ, acQ, zbin, round, lambda,
-                        lossless, out int eob, out long nothing);
+                        depth, lossless, out int eob, out long nothing);
                     scratch[eobAt + job] = eob;
                     some |= eob;
                     none += nothing;
@@ -190,7 +197,7 @@ internal static class Vp9LargeIntraKernels
                             if (tx == 3) magnitude >>= 1;   // vp9_decode_block_tokens: (val * dqv) >> dq_shift, then the sign
                             scratch[dqAt + j] = level < 0 ? -magnitude : magnitude;
                         }
-                        Vp9Itx.InverseTransformAdd(scratch, dqAt, tx, type, lossless, eob, pool, dstAt, stride, scratch, scratchAt);
+                        default(TB).ItxAdd(scratch, dqAt, tx, type, lossless, eob, pool, dstAt, stride, scratch, scratchAt, depth);
                     }
                 }
                 if (!write & cost < best)
@@ -225,13 +232,13 @@ internal static class Vp9LargeIntraKernels
                     go = whole < quarters;
                     if (go) costs[2 * first + 1] = whole;
                 }
-                if (!go) Pixels(pool, a, scratch, scratchAt + KeptAt, miRow, miCol, side, keep: false);
+                if (!go) Pixels<TB>(pool, a, scratch, scratchAt + KeptAt, miRow, miCol, side, keep: false);
             }
         }
     }
 
     /// <summary>The reconstruction of a block of <paramref name="side"/> 8 pixel units, three planes, to the scratch at <paramref name="at"/> (<paramref name="keep"/>), or back.</summary>
-    private static void Pixels(ArrayView<byte> pool, ArrayView<int> a, ArrayView<int> scratch, int at, int miRow, int miCol, int side, bool keep)
+    private static void Pixels<TB>(ArrayView<byte> pool, ArrayView<int> a, ArrayView<int> scratch, int at, int miRow, int miCol, int side, bool keep) where TB : struct, IVp9Bits
     {
         for (int plane = 0; plane < 3; plane++)
         {
@@ -246,8 +253,8 @@ internal static class Vp9LargeIntraKernels
             for (int j = 0; j < wide * high; j++)
             {
                 int pixel = origin + j / wide * stride + j % wide;
-                if (keep) scratch[at + j] = pool[pixel];
-                else pool[pixel] = (byte)scratch[at + j];
+                if (keep) scratch[at + j] = default(TB).Get(pool, pixel);
+                else default(TB).Set(pool, pixel, scratch[at + j]);
             }
             at += wide * high;
         }

@@ -68,7 +68,7 @@ public static class Vp9ForwardQuantizerGpu
     /// <summary>
     /// The level of a coefficient of this <paramref name="magnitude"/> with step <paramref name="q"/>, as <see cref="QuantizeBlockDeadZone"/> makes it. One
     /// less where the rounded up level's coefficient would not fit 16 bits: VP9 requires that it does, and decoders that keep 16 bits would read another number.
-    /// <paramref name="limit"/>: the largest level * step; 65535 at 32x32, where a coefficient is half of that.
+    /// <paramref name="limit"/>: the largest level * step; 65535 at 32x32, where a coefficient is half of that; more with samples above 8 bits (<see cref="Vp9EncodeCost.Levels"/>).
     /// </summary>
     internal static int LevelOf(int magnitude, int q, int zbinQ7, int roundQ7, int limit = 32767)
     {

@@ -19,6 +19,7 @@
 //                  dequantized coefficients and eobs (the decoder's layout), the leaf's skip flag
 //   [Vp9ReconKernels.InterResidualKernel: the residual, added in place = the reconstruction]
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 
@@ -269,7 +270,13 @@ internal static class Vp9InterEncodeKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ForwardKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
-        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> dq, ArrayView<short> levels, ArrayView<long> costs, int variant)
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> dq, ArrayView<short> levels, ArrayView<long> costs, int variant) =>
+        Forward<Vp9Bits8>(index, pool, src, a, t, ctx, mi, sbBuf, dq, levels, costs, variant);
+
+    /// <summary><see cref="ForwardKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Forward<TB>(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> dq, ArrayView<short> levels, ArrayView<long> costs, int variant) where TB : struct, IVp9Bits
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], grid = a[Vp9RArg.GridOffset];
         int cols16 = (miCols + 1) >> 1;
@@ -331,14 +338,14 @@ internal static class Vp9InterEncodeKernels
                             int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - x, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - y;
                             for (int r = 0; r < n; r++)
                                 for (int c = 0; c < n; c++)
-                                    residual[r * n + c] = r < insideH & c < insideW ? (short)(src[srcAt + r * stride + c] - pool[predAt + r * stride + c]) : (short)0;
+                                    residual[r * n + c] = r < insideH & c < insideW ? (short)(default(TB).Get(src, srcAt + r * stride + c) - default(TB).Get(pool, predAt + r * stride + c)) : (short)0;
                             Vp9EncodeCost.Forward(residual, coefs, tx, 0, lossless);
                             // the first coefficient's context: the block's own transform blocks above and left, else one of the two
                             int above = 1, left = 0;
                             if (down > 0) above = sbBuf[eobs + k - across] > 0 ? 1 : 0;
                             if (right > 0) left = sbBuf[eobs + k - 1] > 0 ? 1 : 0;
                             cost += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, 0), tx * 4 + chroma * 2 + 1, above + left, dcQ, acQ, zbin, round, lambda,
-                                lossless, out int eob, out long nothing);
+                                a[Vp9RArg.BitDepth], lossless, out int eob, out long nothing);
                             sbBuf[eobs + k] = eob;
                             if (keep)
                             {
@@ -383,5 +390,18 @@ internal static class Vp9InterEncodeKernels
             }
         }
         if (variant >= 0) costs[index * 2 + (variant & 1)] = leafCost;
+    }
+
+    /// <summary>
+    /// The source above 8 bits, one thread per sample of a plane of the source buffer (<paramref name="stride"/> samples a row, from sample <paramref name="at"/> on): that of the
+    /// tight plane <paramref name="plane"/> of <paramref name="w"/> x <paramref name="h"/> samples, at most <paramref name="largest"/>; past its edges 0 (<see cref="PlanePadKernel"/>).
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void SourceHighKernel(Index1D index, ArrayView<byte> plane, ArrayView<byte> src, int w, int h, int stride, int at, int largest)
+    {
+        int i = index, r = i / stride, c = i - r * stride, v = 0;
+        bool inside = r < h & c < w;
+        if (inside) v = default(Vp9Bits16).Get(plane, r * w + c);
+        default(Vp9Bits16).Set(src, at + i, v > largest ? largest : v);
     }
 }

@@ -170,7 +170,11 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   Profile 1 (`Vp9EncoderGpu.Chroma`: 4:2:2, 4:4:0, 4:4:4; `ColorSpace` Srgb = G, B, R planes; written, not built yet): the kernels take the chroma planes' subsampling from the decoder's
   arguments (`Vp9RArg.SsX`, `SsY`), transform sizes from `uv_txsize_lookup`; a chroma plane has 4096 >> (SsX + SsY) coefficients a superblock. Plain key frames
   (`Vp9KeyframeEncoderGpu`) stay 4:2:0. Test `Vp9EncoderGpu_ChromaFormats_DecodersShowWhatTheEncoderKeeps`.
-  Open: profiles 2 and 3 (10 and 12 bits); chroma formats and bit depths in files (`VideoFileEncoderGpu` converts to 4:2:0 only; the containers' codec strings).
+  Profiles 2 and 3 (`Vp9EncoderGpu.BitDepth` 10 and 12; written, not built yet): the kernels that touch samples are generic over the decoder's `IVp9Bits`; the 8-bit entries
+  stay as they were (precompiled for WebGPU), those for two-byte samples are loaded by the first frame that needs them. Ranges at 12 bits: coefficients (8 x orthonormal) below
+  2^20, squares summed in three 32-bit parts, levels kept as shorts (a larger one is clamped and its error counted, so the choice falls on smaller transforms), level * step
+  within 8 bits more than the samples, category 6 with 16 and 18 extra bits. Tests `Vp9EncoderGpu_HighBitDepth_`, `_SamePictureAtEveryBitDepth_`, `_FullScaleStepsAt12Bits_`.
+  Open: chroma formats and bit depths in files (`VideoFileEncoderGpu` converts to 4:2:0 with 8 bits only; the containers' codec strings).
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 

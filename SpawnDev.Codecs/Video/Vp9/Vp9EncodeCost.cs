@@ -162,23 +162,34 @@ internal static class Vp9EncodeCost
     /// when that costs no more. The coefficients are 8 times the orthonormal transform's at every size, also at 32x32, where VP9's are half of that and a level stands for
     /// half of level * step: the same level. <paramref name="model"/>: transform size * 4 + chroma * 2 + inter; <paramref name="start"/>: the first coefficient's context.
     /// </summary>
+    /// <param name="depth">The samples' bits, 8, 10 or 12: how large a coefficient a decoder has to hold.</param>
     /// <param name="lossless">Every level stays, and leaving them out is no choice for the caller either. The dead zone and the rounding must be 0.</param>
     /// <param name="eob">The tokens to code: up to the last nonzero level in scan order.</param>
     /// <param name="nothing">The squared error with every level 0; in a lossless frame, if there are any, <see cref="Never"/>.</param>
     public static long Levels(ArrayView<int> coefs, ArrayView<int> ctx, ArrayView<int> t, int tx, int scan, int model, int start, int dcQ, int acQ,
-        int zbinQ7, int roundQ7, long lambda, bool lossless, out int eob, out long nothing)
+        int zbinQ7, int roundQ7, long lambda, int depth, bool lossless, out int eob, out long nothing)
     {
-        int count = 16 << (2 * tx), limit = tx == 3 ? 65535 : 32767;
-        long error = 0, zero = 0;
+        // a decoder's coefficients have 8 bits more than the samples, with their sign; levels are kept in 16
+        int count = 16 << (2 * tx), limit = ((tx == 3 ? 65536 : 32768) << (depth - 8)) - 1;
+        // The sums of squares of numbers below 2^20 (12 bits: 4095 * 32 * 8), in three parts that each fit 32 bits: with x = 1024 h + l, x^2 = 2^20 h^2 + 2^11 h l + l^2
+        int high = 0, middle = 0, low = 0, zeroHigh = 0, zeroMiddle = 0, zeroLow = 0;
         for (int j = 0; j < count; j++)
         {
             int q = j == 0 ? dcQ : acQ, v = coefs[j], magnitude = v < 0 ? -v : v;
             int level = Vp9ForwardQuantizerGpu.LevelOf(magnitude, q, zbinQ7, roundQ7, limit);
-            int off = magnitude - level * q;   // below 65536: the squares fit 32 bits without a sign
-            error += (uint)(off * off);
-            zero += (uint)(magnitude * magnitude);
+            if (level > Vp9EncT.MaxMagnitude) level = Vp9EncT.MaxMagnitude;   // 12 bits with the finest steps, and transforms of 32x32
+            int off = magnitude - level * q, h = off >> 10, l = off & 1023;
+            high += h * h;
+            middle += h * l;
+            low += l * l;
+            h = magnitude >> 10;
+            l = magnitude & 1023;
+            zeroHigh += h * h;
+            zeroMiddle += h * l;
+            zeroLow += l * l;
             coefs[j] = v < 0 ? -level : level;
         }
+        long error = ((long)high << 20) + ((long)middle << 11) + low, zero = ((long)zeroHigh << 20) + ((long)zeroMiddle << 11) + zeroLow;
         int end = 0;
         for (int j = 0; j < count; j++)
             if (coefs[t[scan + j] & 1023] != 0) end = j + 1;

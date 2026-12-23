@@ -16,6 +16,7 @@
 // The search only chooses MVs. The prediction, and so the reference the encoder keeps, is made by the decoder's
 // InterPredictKernel from the MVs in the mode info, whatever the search did.
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 
@@ -39,7 +40,7 @@ internal static class Vp9MotionSearchKernels
 {
     /// <summary>The search range at 1/4 size (+-8 = +-32 pixels) and the refinement range at 1/2 and full size.</summary>
     public const int CoarseRange = 8, FineRange = 2;
-    /// <summary>Bytes of prediction scratch per leaf (one 16x16 block).</summary>
+    /// <summary>Prediction scratch per leaf (one 16x16 block), in samples: bytes with 8 bits.</summary>
     public const int LeafBytes = 256;
 
     /// <summary>
@@ -48,22 +49,29 @@ internal static class Vp9MotionSearchKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void DownsampleKernel(Index1D index, ArrayView<byte> src, ArrayView<byte> dst, int srcAt, int srcStride, int srcW, int srcH,
-        int dstAt, int dstW)
+        int dstAt, int dstW) =>
+        Downsample<Vp9Bits8>(index, src, dst, srcAt, srcStride, srcW, srcH, dstAt, dstW);
+
+    /// <summary><see cref="DownsampleKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Downsample<TB>(Index1D index, ArrayView<byte> src, ArrayView<byte> dst, int srcAt, int srcStride, int srcW, int srcH,
+        int dstAt, int dstW) where TB : struct, IVp9Bits
     {
         int y = index / dstW, x = index - y * dstW;
         int x0 = 2 * x, x1 = x0 + 1, y0 = 2 * y, y1 = y0 + 1;
         if (x1 > srcW - 1) x1 = srcW - 1;
         if (y1 > srcH - 1) y1 = srcH - 1;
         int r0 = srcAt + y0 * srcStride, r1 = srcAt + y1 * srcStride;
-        dst[dstAt + index] = (byte)((src[r0 + x0] + src[r0 + x1] + src[r1 + x0] + src[r1 + x1] + 2) >> 2);
+        int sum = default(TB).Get(src, r0 + x0) + default(TB).Get(src, r0 + x1) + default(TB).Get(src, r1 + x0) + default(TB).Get(src, r1 + x1);
+        default(TB).Set(dst, dstAt + (int)index, (sum + 2) >> 2);
     }
 
     /// <summary>
     /// Sum of absolute differences between the <paramref name="w"/> x <paramref name="h"/> block of the current plane at
     /// (x, y) and the reference plane's block at (x + dx, y + dy); positions outside a plane repeat its edge.
     /// </summary>
-    private static int Sad(ArrayView<byte> cur, int curAt, ArrayView<byte> reference, int refAt, int stride, int planeW, int planeH,
-        int x, int y, int w, int h, int dx, int dy)
+    private static int Sad<TB>(ArrayView<byte> cur, int curAt, ArrayView<byte> reference, int refAt, int stride, int planeW, int planeH,
+        int x, int y, int w, int h, int dx, int dy) where TB : struct, IVp9Bits
     {
         int sad = 0;
         for (int r = 0; r < h; r++)
@@ -80,7 +88,7 @@ internal static class Vp9MotionSearchKernels
                 if (cx > planeW - 1) cx = planeW - 1;
                 if (rx < 0) rx = 0;
                 if (rx > planeW - 1) rx = planeW - 1;
-                int d = cur[curAt + cy * stride + cx] - reference[refAt + ry * stride + rx];
+                int d = default(TB).Get(cur, curAt + cy * stride + cx) - default(TB).Get(reference, refAt + ry * stride + rx);
                 sad += d < 0 ? -d : d;
             }
         }
@@ -94,7 +102,13 @@ internal static class Vp9MotionSearchKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FullPelKernel(Index1D index, ArrayView<byte> quarter, ArrayView<byte> half, ArrayView<byte> src, ArrayView<byte> pool,
-        ArrayView<int> a, ArrayView<int> mvs)
+        ArrayView<int> a, ArrayView<int> mvs) =>
+        FullPel<Vp9Bits8>(index, quarter, half, src, pool, a, mvs);
+
+    /// <summary><see cref="FullPelKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void FullPel<TB>(Index1D index, ArrayView<byte> quarter, ArrayView<byte> half, ArrayView<byte> src, ArrayView<byte> pool,
+        ArrayView<int> a, ArrayView<int> mvs) where TB : struct, IVp9Bits
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
         int cols16 = (miCols + 1) >> 1;
@@ -110,7 +124,7 @@ internal static class Vp9MotionSearchKernels
         for (int dy = -CoarseRange; dy <= CoarseRange; dy++)
             for (int dx = -CoarseRange; dx <= CoarseRange; dx++)
             {
-                int cost = Sad(quarter, 0, quarter, qw * qh, qw, qw, qh, (x >> 2) - 2, (y >> 2) - 2, 8, 8, dx, dy) * 16
+                int cost = Sad<TB>(quarter, 0, quarter, qw * qh, qw, qw, qh, (x >> 2) - 2, (y >> 2) - 2, 8, 8, dx, dy) * 16
                     + ((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy)) * lengthCost;
                 if (cost < best)
                 {
@@ -126,7 +140,7 @@ internal static class Vp9MotionSearchKernels
         for (int dy = cy - FineRange; dy <= cy + FineRange; dy++)
             for (int dx = cx - FineRange; dx <= cx + FineRange; dx++)
             {
-                int cost = Sad(half, 0, half, hw * hh, hw, hw, hh, x >> 1, y >> 1, bw >> 1, bh >> 1, dx, dy) * 4
+                int cost = Sad<TB>(half, 0, half, hw * hh, hw, hw, hh, x >> 1, y >> 1, bw >> 1, bh >> 1, dx, dy) * 4
                     + ((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy)) * lengthCost * 2;
                 if (cost < best)
                 {
@@ -143,7 +157,7 @@ internal static class Vp9MotionSearchKernels
         for (int dy = cy - FineRange; dy <= cy + FineRange; dy++)
             for (int dx = cx - FineRange; dx <= cx + FineRange; dx++)
             {
-                int cost = Sad(src, a[Vp9MArg.SrcAt], pool, a[Vp9MArg.RefAt], stride, w, h, x, y, bw, bh, dx, dy)
+                int cost = Sad<TB>(src, a[Vp9MArg.SrcAt], pool, a[Vp9MArg.RefAt], stride, w, h, x, y, bw, bh, dx, dy)
                     + ((dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy)) * lengthCost;
                 if (cost < best)
                 {
@@ -165,7 +179,13 @@ internal static class Vp9MotionSearchKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
-        ArrayView<int> mi, ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> scratch, int mode, int reference)
+        ArrayView<int> mi, ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> scratch, int mode, int reference) =>
+        Refine<Vp9Bits8>(index, pool, src, tmp, a, mi, mvsIn, mvsOut, scratch, mode, reference);
+
+    /// <summary><see cref="RefineKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Refine<TB>(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
+        ArrayView<int> mi, ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> scratch, int mode, int reference) where TB : struct, IVp9Bits
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
         int cols16 = (miCols + 1) >> 1, rows16 = (miRows + 1) >> 1;
@@ -233,13 +253,13 @@ internal static class Vp9MotionSearchKernels
             if (valid)
             {
                 mi[b + Vp9Mi.Mv0] = cand;
-                Vp9InterPred.PredictBlockPlane<Vp9Bits8>(0, 0, miRow, miCol, miRows, miCols, mi, b, pool, plane, plane, tmp, tmpAt, 16,
+                Vp9InterPred.PredictBlockPlane<TB>(0, 0, miRow, miCol, miRows, miCols, mi, b, pool, plane, plane, tmp, tmpAt, 16,
                     scratch, index * Vp9InterPred.ScratchInts);
                 int sad = 0;
                 for (int r = 0; r < bh; r++)
                     for (int c = 0; c < bw; c++)
                     {
-                        int d = src[srcAt + r * stride + c] - tmp[tmpAt + r * 16 + c];
+                        int d = default(TB).Get(src, srcAt + r * stride + c) - default(TB).Get(tmp, tmpAt + r * 16 + c);
                         sad += d < 0 ? -d : d;
                     }
                 // in the merge pass an MV of the leaf's own costs a NEWMV unless it is zero
@@ -263,7 +283,13 @@ internal static class Vp9MotionSearchKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SmallRefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
-        ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> refs, ArrayView<int> mvsOut, ArrayView<int> scratch, int reference)
+        ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> refs, ArrayView<int> mvsOut, ArrayView<int> scratch, int reference) =>
+        SmallRefine<Vp9Bits8>(index, pool, src, tmp, a, mi, mvs, refs, mvsOut, scratch, reference);
+
+    /// <summary><see cref="SmallRefineKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void SmallRefine<TB>(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
+        ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> refs, ArrayView<int> mvsOut, ArrayView<int> scratch, int reference) where TB : struct, IVp9Bits
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
         int cols16 = (miCols + 1) >> 1, rows16 = (miRows + 1) >> 1;
@@ -307,13 +333,13 @@ internal static class Vp9MotionSearchKernels
             if (valid)
             {
                 mi[b + Vp9Mi.Mv0] = cand;
-                Vp9InterPred.PredictBlockPlane<Vp9Bits8>(0, 0, miRow, miCol, miRows, miCols, mi, b, pool, plane, plane, tmp, tmpAt, 8,
+                Vp9InterPred.PredictBlockPlane<TB>(0, 0, miRow, miCol, miRows, miCols, mi, b, pool, plane, plane, tmp, tmpAt, 8,
                     scratch, index * Vp9InterPred.ScratchInts);
                 int cost = free ? 0 : newMvCost;
                 for (int r = 0; r < h; r++)
                     for (int c = 0; c < w; c++)
                     {
-                        int d = src[srcAt + r * stride + c] - tmp[tmpAt + r * 8 + c];
+                        int d = default(TB).Get(src, srcAt + r * stride + c) - default(TB).Get(tmp, tmpAt + r * 8 + c);
                         cost += d < 0 ? -d : d;
                     }
                 if (cost < best)

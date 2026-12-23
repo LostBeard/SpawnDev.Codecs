@@ -63,6 +63,9 @@ public sealed class Vp9EncoderGpu : IDisposable
     // per picture size
     private int _width = -1, _height = -1;
     private ChromaSampling _allocatedChroma;
+    private int _allocatedDepth = 8;
+    /// <summary>Whether the loaded kernels read and write samples of two bytes.</summary>
+    private bool _kernelsHigh;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _src, _tile, _half, _quarter, _leafPred;
     private MemoryBuffer1D<int, Stride1D.Dense>? _mi, _sb, _dq, _scratch, _mvs, _mvsB;
     /// <summary><see cref="SmallBlocks"/>: a vector per 8x8 unit, and what each 16x16 position costs as one block and as four.</summary>
@@ -127,6 +130,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>Loaded with the first frame that filters (<see cref="LoopFilter"/>).</summary>
     private Vp9EncoderLoopFilterGpu? _filter;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _pack;
+    /// <summary>Loaded with the first frame above 8 bits.</summary>
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int>? _sourceHigh;
     private Task? _kernelsLoad;
 
     /// <summary>
@@ -358,10 +363,24 @@ public sealed class Vp9EncoderGpu : IDisposable
     private ChromaSampling _chroma;
     private int SsX => _chroma.SubsamplingX();
     private int SsY => _chroma.SubsamplingY();
-    /// <summary>The bitstream's profile: 0 for 4:2:0, 1 for the others.</summary>
-    private int Profile => _chroma == ChromaSampling.Yuv420 ? 0 : 1;
 
-    /// <summary>The planes use all values from 0 to 255 (key frames say so), not the studio range of 16 to 235 and 240, the default.</summary>
+    /// <summary>
+    /// The bits of a sample: 8 (the default), 10 or 12. Above 8 every sample of the planes has two bytes, little endian, with its value in the low bits (one above the largest
+    /// counts as the largest). Such streams are profile 2, or 3 without 4:2:0. A quantizer index means about the same steps for the picture as with 8 bits from 60 on, and finer
+    /// ones below. A change starts a new sequence with a key frame.
+    /// </summary>
+    public int BitDepth
+    {
+        get => _bitDepth;
+        set => _bitDepth = value is 8 or 10 or 12 ? value : throw new ArgumentOutOfRangeException(nameof(value), "VP9 samples have 8, 10 or 12 bits.");
+    }
+    private int _bitDepth = 8;
+    /// <summary>log2 of the bytes a sample has.</summary>
+    private int SampleShift => _bitDepth > 8 ? 1 : 0;
+    /// <summary>The bitstream's profile: 0 for 4:2:0, 1 for the others, 2 more above 8 bits.</summary>
+    private static int ProfileOf(ChromaSampling chroma, int bitDepth) => (chroma == ChromaSampling.Yuv420 ? 0 : 1) + (bitDepth > 8 ? 2 : 0);
+
+    /// <summary>The planes use all values (0 to 255 with 8 bits; key frames say so), not the studio range of 16 to 235 and 240 (four and sixteen times that with 10 and 12 bits), the default.</summary>
     public bool FullRange { get; set; }
 
     /// <summary>The size a player is asked to show the pictures in, 1 .. 65536 each way (null, the default: as they are). Decoders give the coded size.</summary>
@@ -450,36 +469,52 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>The output bytes one encoded frame of a <paramref name="width"/> x <paramref name="height"/> picture can need.</summary>
     public static int GetMaxEncodedSize(int width, int height) => GetMaxEncodedSize(width, height, ChromaSampling.Yuv420);
 
-    /// <summary>As <see cref="GetMaxEncodedSize(int, int)"/>, for planes with <paramref name="chroma"/> samples.</summary>
-    public static int GetMaxEncodedSize(int width, int height, ChromaSampling chroma) => Vp9KeyframeEncoderGpu.MaxEncodedSize(width, height, chroma.MacroblockSamples());
+    /// <summary>As <see cref="GetMaxEncodedSize(int, int)"/>, for planes with <paramref name="chroma"/> samples of <paramref name="bitDepth"/> bits.</summary>
+    public static int GetMaxEncodedSize(int width, int height, ChromaSampling chroma, int bitDepth = 8) =>
+        Vp9KeyframeEncoderGpu.MaxEncodedSize(width, height, MacroblockSize(chroma, bitDepth));
+
+    /// <summary>What a macroblock can need, in samples of 8 bits (<see cref="Vp9KeyframeEncoderGpu.TileSlotStride"/>).</summary>
+    private static int MacroblockSize(ChromaSampling chroma, int bitDepth) => chroma.MacroblockSamples() * bitDepth / 8;
 
     /// <summary>The next frame starts a new sequence (a key frame).</summary>
     public void Reset() { _refs = References.None; _undo = null; }
 
     private Task EnsureKernelsAsync()
     {
+        if (_kernelsHigh != _bitDepth > 8)
+        {
+            // Samples of another size: the kernels that touch them are others. Every earlier encode ended with a wait, so nothing pending uses the filter's buffers
+            _kernelsHigh = _bitDepth > 8;
+            _kernelsLoad = null;
+            (_smallRefine, _large, _intraTest, _intra, _largeIntra, _activityKernel) = (null, null, null, null, null, null);
+            _filter?.Dispose();
+            _filter = null;
+        }
         if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = KernelLoadBatch.RunAsync(_acc, LoadKernelsAsync);
         return _kernelsLoad;
     }
 
     private async Task LoadKernelsAsync()
     {
+        bool high = _kernelsHigh;
         // started together: the browser builds their pipelines side by side
         await KernelLoadBatch.TogetherAsync(_acc,
             async () => _setup = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int>(
                 Vp9InterEncodeKernels.SetupKernel),
             async () => _predict = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
-                Vp9ReconKernels.InterPredictKernel<Vp9Bits8>),
+                high ? Vp9ReconKernels.InterPredictKernel<Vp9Bits16> : Vp9ReconKernels.InterPredictKernel<Vp9Bits8>),
             async () => _forward = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, int>(Vp9InterEncodeKernels.ForwardKernel),
+                ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, int>(
+                high ? Vp9InterEncodeKernels.Forward<Vp9Bits16> : Vp9InterEncodeKernels.ForwardKernel),
             async () => _residual = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits8>),
+                ArrayView<int>, ArrayView<int>>(high ? Vp9ReconKernels.InterResidualKernel<Vp9Bits16> : Vp9ReconKernels.InterResidualKernel<Vp9Bits8>),
             async () => _downsample = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(
-                Vp9MotionSearchKernels.DownsampleKernel),
+                high ? Vp9MotionSearchKernels.Downsample<Vp9Bits16> : Vp9MotionSearchKernels.DownsampleKernel),
             async () => _fullPel = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
-                ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel),
+                ArrayView<int>>(high ? Vp9MotionSearchKernels.FullPel<Vp9Bits16> : Vp9MotionSearchKernels.FullPelKernel),
             async () => _refine = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp9MotionSearchKernels.RefineKernel),
+                ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
+                high ? Vp9MotionSearchKernels.Refine<Vp9Bits16> : Vp9MotionSearchKernels.RefineKernel),
             async () => _chooseProbs = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
                 Vp9ProbabilityUpdate.ChooseKernel),
             async () => _compressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(
@@ -495,13 +530,18 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => { if (SwitchableFilters) await LoadFilterChoiceAsync(); },
             async () => { if (GoldenReferences) await LoadReferenceChoiceAsync(); },
             async () => { if (Segments != null) await LoadSegmentsAsync(); },
+            async () =>
+            {
+                if (high) _sourceHigh ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int>(Vp9InterEncodeKernels.SourceHighKernel);
+            },
             async () => _placeLength = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int>(
                 Vp9HeaderWriter.PlaceLengthKernel),
             _contexts.LoadKernelsAsync);
     }
 
     private async Task LoadSmallAsync() => _smallRefine ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
-        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp9MotionSearchKernels.SmallRefineKernel);
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
+        _kernelsHigh ? Vp9MotionSearchKernels.SmallRefine<Vp9Bits16> : Vp9MotionSearchKernels.SmallRefineKernel);
 
     private async Task LoadReferenceChoiceAsync() => _referenceChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>,
         ArrayView<int>, ArrayView<int>, int>(Vp9InterEncodeKernels.ReferenceKernel);
@@ -511,7 +551,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (_activityKernel != null) return;
         Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>? activity = null;
         await KernelLoadBatch.TogetherAsync(_acc,
-            async () => activity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(Vp9SegmentKernels.ActivityKernel),
+            async () => activity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(
+                _kernelsHigh ? Vp9SegmentKernels.Activity<Vp9Bits16> : Vp9SegmentKernels.ActivityKernel),
             async () => _meanActivity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Vp8InterEncodeKernels.MeanActivityKernel),
             async () => _segmentByActivity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp9SegmentKernels.ByActivityKernel),
             async () => _placeSegments = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, int>(Vp9SegmentKernels.PlaceKernel),
@@ -556,24 +597,28 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     private async Task LoadLargeAsync() => _large ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
-        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int>(Vp9LargeBlockKernels.LargeKernel);
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int>(
+        _kernelsHigh ? Vp9LargeBlockKernels.Large<Vp9Bits16> : Vp9LargeBlockKernels.LargeKernel);
 
     private async Task LoadFilterChoiceAsync() => _filterChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>,
         ArrayView<int>, int, int>(Vp9InterEncodeKernels.FilterKernel);
 
     private async Task LoadIntraTestAsync() => _intraTest ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-        ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>>(Vp9IntraEncodeKernels.IntraTestKernel);
+        ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>>(
+        _kernelsHigh ? Vp9IntraEncodeKernels.IntraTest<Vp9Bits16> : Vp9IntraEncodeKernels.IntraTestKernel);
 
     private async Task LoadIntraAsync() => _intra ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
-        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int>(Vp9IntraEncodeKernels.IntraWaveKernel);
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int>(
+        _kernelsHigh ? Vp9IntraEncodeKernels.IntraWave<Vp9Bits16> : Vp9IntraEncodeKernels.IntraWaveKernel);
 
     private async Task LoadLargeIntraAsync() => _largeIntra ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
-        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int, int>(Vp9LargeIntraKernels.LargeIntraKernel);
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int, int>(
+        _kernelsHigh ? Vp9LargeIntraKernels.LargeIntra<Vp9Bits16> : Vp9LargeIntraKernels.LargeIntraKernel);
 
     /// <summary>The loop filter's kernels, unless they are loaded or not needed.</summary>
     private async Task LoadFilterAsync()
     {
-        if (LoopFilter) _filter ??= await Vp9EncoderLoopFilterGpu.CreateAsync(_acc);
+        if (LoopFilter) _filter ??= await Vp9EncoderLoopFilterGpu.CreateAsync(_acc, _kernelsHigh);
     }
 
     /// <summary>
@@ -602,6 +647,14 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         var src = _src!.View;
         int width = layout.Width, height = layout.Height, uvWidth = layout.UvCropWidth, uvHeight = layout.UvCropHeight;
+        if (layout.SampleShift != 0)
+        {
+            int largest = (1 << layout.BitDepth) - 1;
+            _sourceHigh!(layout.YStride * layout.YRows, yPlane, src, width, height, layout.YStride, 0, largest);
+            _sourceHigh(layout.UvStride * layout.UvRows, uPlane, src, uvWidth, uvHeight, layout.UvStride, checked((int)layout.UOffset), largest);
+            _sourceHigh(layout.UvStride * layout.UvRows, vPlane, src, uvWidth, uvHeight, layout.UvStride, checked((int)layout.VOffset), largest);
+            return;
+        }
         long yBytes = layout.UOffset, uvBytes = layout.VOffset - layout.UOffset;
         _pad.Run(yPlane, 0, width, width, height, src.SubView(0, yBytes), layout.YStride, layout.YRows);
         _pad.Run(uPlane, 0, uvWidth, uvWidth, uvHeight, src.SubView(layout.UOffset, uvBytes), layout.UvStride, layout.UvRows);
@@ -633,7 +686,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// </summary>
     private void EnsureBuffers(int width, int height)
     {
-        if (width == _width && height == _height && _chroma == _allocatedChroma) return;
+        if (width == _width && height == _height && _chroma == _allocatedChroma && _bitDepth == _allocatedDepth) return;
         if (((width + 7) >> 3) > Vp9InterEntropy.MaxMiCols)
             throw new NotSupportedException($"VP9 encode: pictures wider than {Vp9InterEntropy.MaxMiCols * 8} pixels are not supported.");
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
@@ -641,11 +694,13 @@ public sealed class Vp9EncoderGpu : IDisposable
         _width = width;
         _height = height;
         _allocatedChroma = _chroma;
+        _allocatedDepth = _bitDepth;
         int ssX = SsX, ssY = SsY, chromaCoefs = 4096 >> (ssX + ssY);
         _refs = References.None;
         _heldSegments = (null, -1);
-        var layout = Vp9PlaneLayout.For(width, height, ssX, ssY);
-        for (int i = 0; i < FrameBuffers; i++) _frames.Ensure(i, width, height, ssX, ssY);
+        var layout = Vp9PlaneLayout.For(width, height, ssX, ssY, _bitDepth);
+        int shift = layout.SampleShift;
+        for (int i = 0; i < FrameBuffers; i++) _frames.Ensure(i, width, height, ssX, ssY, _bitDepth);
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
         int sbCols = (miCols + 7) >> 3, sbRows = (miRows + 7) >> 3, sbCount = sbCols * sbRows;
         int miCount = miCols * miRows;
@@ -655,7 +710,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _maps.MemSetToZero();
         _mapCur = 0;
         _dqStride = 4096 + 2 * chromaCoefs;   // per superblock: 4096 luma, 1024 per chroma plane with 4:2:0
-        _src = _acc.Allocate1D<byte>(layout.Bytes);
+        _src = _acc.Allocate1D<byte>(layout.Bytes << shift);
         int leafCount = _leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
         _mi = _acc.Allocate1D<int>((long)miCount * (Vp9Mi.Stride + 1) + 2L * leafCount);   // the records, the grid, two segment maps (SegmentMapAt)
         _sb = _acc.Allocate1D<int>((long)sbCount * Vp9PLayout.SbStride);
@@ -683,9 +738,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         _mvsTried = _acc.Allocate1D<int>(leafCount);
         _intraFound = _acc.Allocate1D<int>(1L + ((miCols + 1) >> 1) + ((miRows + 1) >> 1));
         _activity = _acc.Allocate1D<int>(leafCount + 1L);
-        _half = _acc.Allocate1D<byte>(2L * halfW * halfH);
-        _quarter = _acc.Allocate1D<byte>(2L * ((halfW + 1) >> 1) * ((halfH + 1) >> 1));
-        _leafPred = _acc.Allocate1D<byte>((long)leafCount * Vp9MotionSearchKernels.LeafBytes);
+        _half = _acc.Allocate1D<byte>(2L * halfW * halfH << shift);
+        _quarter = _acc.Allocate1D<byte>(2L * ((halfW + 1) >> 1) * ((halfH + 1) >> 1) << shift);
+        _leafPred = _acc.Allocate1D<byte>((long)leafCount * Vp9MotionSearchKernels.LeafBytes << shift);
         // the symbol passes: each block's NEARESTMV (at its mode info record) and each 8x8 position's symbol count
         _nearest = _acc.Allocate1D<int>(miCount);
         _slotCounts = _acc.Allocate1D<int>((long)sbCount * Vp9BlockSymbols.SlotsPerSuperblock);
@@ -701,6 +756,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.DqV] = 4096 + chromaCoefs;
         e[Vp9PArg.SsX] = ssX;
         e[Vp9PArg.SsY] = ssY;
+        e[Vp9PArg.BitDepth] = _bitDepth;
         Vp9EArg.BuildTokens(e, Vp9T.MvClassTree, Vp9EArg.ClassTok);
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
     }
@@ -714,12 +770,12 @@ public sealed class Vp9EncoderGpu : IDisposable
     private int PredUnits(int sbCols, int sbRows) => sbCols * 16 * (sbRows * 16) + 2 * ((sbCols * 16) >> SsX) * ((sbRows * 16) >> SsY);
 
     /// <summary>
-    /// Encode the next frame of the sequence from tightly packed planes (4:2:0, or as <see cref="Chroma"/> says) that are already on the accelerator:
+    /// Encode the next frame of the sequence from tightly packed planes (4:2:0 and a byte a sample, or as <see cref="Chroma"/> and <see cref="BitDepth"/> say) that are already on the accelerator:
     /// a key frame when it is the first, when <paramref name="forceKeyFrame"/> is set, when the size changed or after
     /// <see cref="KeyFrameInterval"/> frames; else an inter frame predicted from the previous frame. The frame is
-    /// assembled straight into <paramref name="output"/> (at least <see cref="GetMaxEncodedSize(int, int, ChromaSampling)"/> bytes); only its
+    /// assembled straight into <paramref name="output"/> (at least <see cref="GetMaxEncodedSize(int, int, ChromaSampling, int)"/> bytes); only its
     /// length crosses to the host. <paramref name="baseQIndex"/>: the frame's quantizer, 1 (finest) .. 255, or 0: a lossless frame, whose
-    /// decoded planes are the given ones, every byte.
+    /// decoded planes are the given ones, every sample.
     /// </summary>
     public async Task<Vp9EncodedFrame> EncodeFrameAsync(
         ArrayView1D<byte, Stride1D.Dense> yPlane, ArrayView1D<byte, Stride1D.Dense> uPlane, ArrayView1D<byte, Stride1D.Dense> vPlane,
@@ -728,17 +784,18 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         if (baseQIndex is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex must be in [0, 255].");
-        int uvWidth = (width + SsX) >> SsX, uvHeight = (height + SsY) >> SsY, most = GetMaxEncodedSize(width, height, _chroma);
+        int uvWidth = (width + SsX) >> SsX, uvHeight = (height + SsY) >> SsY, most = GetMaxEncodedSize(width, height, _chroma, _bitDepth);
         if (ColorSpace == Vp9ColorSpace.Srgb && _chroma != ChromaSampling.Yuv444) throw new InvalidOperationException("sRGB planes (green, blue, red) are 4:4:4: Chroma must be Yuv444.");
-        if (yPlane.Length < (long)width * height) throw new ArgumentException("yPlane too short.", nameof(yPlane));
-        if (uPlane.Length < (long)uvWidth * uvHeight) throw new ArgumentException("uPlane too short.", nameof(uPlane));
-        if (vPlane.Length < (long)uvWidth * uvHeight) throw new ArgumentException("vPlane too short.", nameof(vPlane));
+        long yLength = (long)width * height << SampleShift, uvLength = (long)uvWidth * uvHeight << SampleShift;
+        if (yPlane.Length < yLength) throw new ArgumentException("yPlane too short.", nameof(yPlane));
+        if (uPlane.Length < uvLength) throw new ArgumentException("uPlane too short.", nameof(uPlane));
+        if (vPlane.Length < uvLength) throw new ArgumentException("vPlane too short.", nameof(vPlane));
         if (output.Length < most)
-            throw new ArgumentException($"output must be at least GetMaxEncodedSize({width}, {height}, {_chroma}) = {most} bytes.", nameof(output));
+            throw new ArgumentException($"output must be at least GetMaxEncodedSize({width}, {height}, {_chroma}, {_bitDepth}) = {most} bytes.", nameof(output));
 
         await EnsureKernelsAsync();
         EnsureBuffers(width, height);
-        var layout = Vp9PlaneLayout.For(width, height, SsX, SsY);
+        var layout = Vp9PlaneLayout.For(width, height, SsX, SsY, _bitDepth);
         long yBytes = (long)layout.YStride * layout.YRows, uvBytes = (long)layout.UvStride * layout.UvRows;
         var options = Frame;
         bool hidden = options is { Show: false };
@@ -754,7 +811,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         LastIntraPositions = 0;
         // the plain key frames have none of these
         bool plain = !IntraModes && baseQIndex > 0 && Filter is not { HasDeltas: true } && QuantizerDeltas == default && !FrameParallel && ColorSpace == Vp9ColorSpace.Bt601 && !FullRange && RenderSize == null
-            && Segments == null && _chroma == ChromaSampling.Yuv420;
+            && Segments == null && _chroma == ChromaSampling.Yuv420 && _bitDepth == 8;
         if (key && !plain)
         {
             length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, intra: true, stored: 0, options: null);
@@ -817,20 +874,22 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// The next frame shows the last one again: a frame of one byte, to <paramref name="output"/>. The frame after it is predicted as if this one were not there.
+    /// The next frame shows the last one again: a frame of one byte (two in profile 3), to <paramref name="output"/>. The frame after it is predicted as if this one were not there.
     /// </summary>
     public Vp9EncodedFrame EncodeRepeatFrame(ArrayView1D<byte, Stride1D.Dense> output) => ShowReference(Vp9Reference.Last, output);
 
     /// <summary>
-    /// The next frame shows a reference as it is: a frame of one byte (show_existing_frame), to <paramref name="output"/>. That reference is LAST from then on, as the
+    /// The next frame shows a reference as it is: a frame of one byte, two in profile 3 (show_existing_frame), to <paramref name="output"/>. That reference is LAST from then on, as the
     /// picture before the next one, and LAST takes its place. The way to show a hidden frame (<see cref="Vp9FrameOptions.Show"/>) when its time has come.
     /// </summary>
     internal Vp9EncodedFrame ShowReference(Vp9Reference reference, ArrayView1D<byte, Stride1D.Dense> output)
     {
         if (_refs.Last < 0) throw new InvalidOperationException("No frame has been encoded: there is nothing to show again.");
         int slot = reference switch { Vp9Reference.Golden => _refs.GoldenSlot, Vp9Reference.AltRef => _refs.AltRefSlot, _ => _refs.LastSlot };
-        // frame_marker (2 bits), the profile's low bit and its high one, show_existing_frame, frame_to_show_map_idx (3)
-        DeviceTransfer.Upload(output, new[] { (byte)(0b1000_1000 | Profile << 5 | slot) });
+        // frame_marker 2 (2 bits), the profile's low bit and its high one, in profile 3 a zero, show_existing_frame, frame_to_show_map_idx (3)
+        int profile = ProfileOf(_allocatedChroma, _allocatedDepth), start = 0b1000 | (profile & 1) << 1 | profile >> 1;
+        byte[] frame = profile == 3 ? new[] { (byte)(start << 4 | 0b0100 | slot >> 1), (byte)(slot << 7) } : new[] { (byte)(start << 4 | 0b1000 | slot) };
+        DeviceTransfer.Upload(output, frame);
         _refs = reference switch
         {
             Vp9Reference.Golden => _refs with { Last = _refs.Golden, LastSlot = _refs.GoldenSlot, Golden = _refs.Last, GoldenSlot = _refs.LastSlot },
@@ -840,7 +899,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _current = _refs.Last;
         _sinceKey++;
         _undo = null;
-        return new Vp9EncodedFrame(1, false);
+        return new Vp9EncodedFrame(frame.Length, false);
     }
 
     /// <summary>
@@ -870,7 +929,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         // Quantizer 0: the Walsh-Hadamard transform with exact levels, 4x4 only, no loop filter. The frames' choices then compare bits alone.
         bool lossless = baseQIndex == 0, txSelect = TransformSizes && !lossless;
         if (WalkerEntropy && lossless) throw new InvalidOperationException("WalkerEntropy knows one transform size per block size: no lossless frames (quantizer 0).");
-        if (WalkerEntropy && _chroma != ChromaSampling.Yuv420) throw new InvalidOperationException("WalkerEntropy knows 4:2:0 planes only.");
+        if (WalkerEntropy && (_chroma != ChromaSampling.Yuv420 || _bitDepth != 8)) throw new InvalidOperationException("WalkerEntropy knows 4:2:0 planes of 8 bits only.");
         if (WalkerEntropy && Segments != null) throw new InvalidOperationException("WalkerEntropy knows no segments: Segments must be null.");
         if (WalkerEntropy && ForwardUpdates) throw new InvalidOperationException("WalkerEntropy counts the symbols while it codes them: ForwardUpdates must be off.");
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
@@ -879,7 +938,7 @@ public sealed class Vp9EncoderGpu : IDisposable
 
         // the tile grid (key and inter frames share it) and one output slot per tile
         var grid = Vp9TileGrid.For(width, height, TileColumnsLog2, TileRowsLog2);
-        int tileStride = Vp9KeyframeEncoderGpu.TileSlotStride(grid, _chroma.MacroblockSamples());
+        int tileStride = Vp9KeyframeEncoderGpu.TileSlotStride(grid, MacroblockSize(_chroma, _bitDepth));
         if (_tile == null || _tile.Length < (long)tileStride * grid.Count)
         {
             _tile?.Dispose();   // every earlier encode ended with a wait: nothing pending reads it
@@ -904,7 +963,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9RArg.MiRows] = miRows;
         a[Vp9RArg.SsX] = layout.SsX;
         a[Vp9RArg.SsY] = layout.SsY;
-        a[Vp9RArg.BitDepth] = 8;   // the decoder's recon kernels
+        a[Vp9RArg.BitDepth] = _bitDepth;
         a[Vp9RArg.SbCols] = sbCols;
         a[Vp9RArg.GridOffset] = miCols * miRows * Vp9Mi.Stride;
         a[Vp9RArg.DqStride] = _dqStride;
@@ -941,16 +1000,16 @@ public sealed class Vp9EncoderGpu : IDisposable
         // Every segment's quantizer, what a bit is worth with it, and what it decides for its blocks. Without segments every block is in the first one, which has the frame's
         var deltas = lossless ? default : QuantizerDeltas;
         var segments = Segments;
-        var segmentation = segments?.Features(baseQIndex, intra) ?? Vp9EncoderLoopFilterGpu.NoSegments;
+        var segmentation = segments?.Features(baseQIndex, intra, _bitDepth) ?? Vp9EncoderLoopFilterGpu.NoSegments;
         bool forgotten = intra || ErrorResilient;   // decoders start such frames without segments
         bool still = false, givenIntra = false, givenOlder = false;
         for (int s = 0; s < Vp9Segments.Count; s++)
         {
-            int at = Vp9IArg.Segments + s * Vp9IArg.SegmentStride, q = Vp9Segments.QuantizerIndex(segmentation, s, baseQIndex), step = Vp9Dequantizer.AcQuant(q, 0);
-            a[at + Vp9IArg.YDc] = Vp9Dequantizer.DcQuant(q, deltas.YDc);
+            int at = Vp9IArg.Segments + s * Vp9IArg.SegmentStride, q = Vp9Segments.QuantizerIndex(segmentation, s, baseQIndex), step = Vp9Dequantizer.AcQuant(q, 0, _bitDepth);
+            a[at + Vp9IArg.YDc] = Vp9Dequantizer.DcQuant(q, deltas.YDc, _bitDepth);
             a[at + Vp9IArg.YAc] = step;
-            a[at + Vp9IArg.UvDc] = Vp9Dequantizer.DcQuant(q, deltas.UvDc);
-            a[at + Vp9IArg.UvAc] = Vp9Dequantizer.AcQuant(q, deltas.UvAc);
+            a[at + Vp9IArg.UvDc] = Vp9Dequantizer.DcQuant(q, deltas.UvDc, _bitDepth);
+            a[at + Vp9IArg.UvAc] = Vp9Dequantizer.AcQuant(q, deltas.UvAc, _bitDepth);
             // without errors to weigh a bit is worth 512: the costs are then the prices, exactly
             a[at + Vp9IArg.InterLambda] = InterLambdaDivisor == 0 ? 0 : lossless ? 512 : Math.Max(1, step * step / InterLambdaDivisor);
             a[at + Vp9IArg.IntraLambda] = !intra && InterLambdaDivisor > 0 ? a[at + Vp9IArg.InterLambda]   // a frame's blocks are compared by one measure
@@ -987,7 +1046,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9MArg.SrcAt] = 0;
         a[Vp9MArg.RefAt] = 0;   // the full-pel search gets the reference's own part of the pool
         // costs in SAD units of a 16x16 block, scaled with the quantizer step (a bit is worth about one step of error); the frame's, whatever the segments have: a search only
-        int acStep = Vp9Dequantizer.AcQuant(baseQIndex, 0);
+        int acStep = Vp9Dequantizer.AcQuant(baseQIndex, 0, _bitDepth);
         a[Vp9MArg.LengthCost] = 1 + acStep / 32;
         a[Vp9MArg.NewMvCost] = acStep * 3 / 2;
         bool search = !intra && MotionSearch && DebugMvs == null, filterSelect = search && SwitchableFilters && InterLambdaDivisor > 0;
@@ -1032,10 +1091,10 @@ public sealed class Vp9EncoderGpu : IDisposable
         async Task SearchAsync(int reference, ArrayView<int> vectors)
         {
             // the reference's pyramid (the source's is there), every leaf's full-pel vector
-            int refAt = a[Vp9RArg.Ref + (reference - 1) * 12];
+            int refAt = a[Vp9RArg.Ref + (reference - 1) * 12], shift = layout.SampleShift;
             _downsample(hw * hh, pool, _half!.View, refAt, layout.YStride, width, height, hw * hh, hw);
             _downsample(qw * qh, _half.View, _quarter!.View, hw * hh, hw, hw, hh, qw * qh, qw);
-            _fullPel(leaves, _quarter.View, _half.View, src, pool.SubView(refAt, layout.Bytes), _args.View, vectors);
+            _fullPel(leaves, _quarter.View, _half.View, src, pool.SubView((long)refAt << shift, layout.Bytes << shift), _args.View, vectors);
             await passes.LaunchedAsync();
             SetupFrom(Vp9InterEncodeKernels.SetupWhole, reference, vectors);
             // half-pel, quarter-pel, then two passes of merging with the neighbours' MVs; the last pass leaves the
@@ -1271,7 +1330,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (LoopFilter && !lossless) await FilterAsync(cur, layout, baseQIndex, key: info.FrameType == 0, segmentation);
         var header = info with
         {
-            Profile = Profile, BitDepth = 8, ColorSpace = (int)ColorSpace, ColorRange = FullRange ? 1 : 0, SubsamplingX = layout.SsX, SubsamplingY = layout.SsY,
+            Profile = ProfileOf(_chroma, _bitDepth), BitDepth = _bitDepth, ColorSpace = (int)ColorSpace, ColorRange = FullRange ? 1 : 0, SubsamplingX = layout.SsX, SubsamplingY = layout.SsY,
             Width = width, Height = height, RenderWidth = RenderSize?.Width ?? width, RenderHeight = RenderSize?.Height ?? height, RefSizes = new[] { (width, height), (width, height), (width, height) },
             RefreshFrameFlags = stored, LoopFilter = FilterInfo(LastFilterLevel), Segmentation = segmentation,
             BaseQIndex = baseQIndex, YDcDeltaQ = deltas.YDc, UvDcDeltaQ = deltas.UvDc, UvAcDeltaQ = deltas.UvAc,
@@ -1344,7 +1403,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             // the parallel coder: enough windows for the most symbols the tile can have, those past its end exit at once
             int total = serial ? await coder.SymbolCountAsync() : 0;
             int waves = serial ? (total + coder.WindowSymbols - 1) / coder.WindowSymbols
-                : coder.WaveCount((long)superblocks * Vp9BlockSymbols.MaxSymbolsPerSuperblock(_dqStride) + 1);   // a coefficient for each sample
+                : coder.WaveCount((long)superblocks * Vp9BlockSymbols.MaxSymbolsPerSuperblock(_dqStride, _bitDepth) + 1);   // a coefficient for each sample
             for (int w = 0; w < waves; w++)
             {
                 Symbols(slotCounts, slots, sp with { Write = 1, WindowBase = checked(w * coder.WindowSymbols), WindowSymbols = coder.WindowSymbols });
@@ -1398,7 +1457,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// Encode the next frame from managed, tightly packed planes (4:2:0, or as <see cref="Chroma"/> says); returns the frame's bytes (a terminal CPU
+    /// Encode the next frame from managed, tightly packed planes (4:2:0 and a byte a sample, or as <see cref="Chroma"/> and <see cref="BitDepth"/> say); returns the frame's bytes (a terminal CPU
     /// sink: desktop and small inputs).
     /// </summary>
     public async Task<(byte[] Bytes, bool IsKeyFrame)> EncodeFrameAsync(
@@ -1408,10 +1467,11 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         int uvWidth = (width + SsX) >> SsX, uvHeight = (height + SsY) >> SsY;
-        DeviceTransfer.UploadPlane(_stageY, yPlane, width, width, height, nameof(yPlane));
-        DeviceTransfer.UploadPlane(_stageU, uPlane, uvWidth, uvWidth, uvHeight, nameof(uPlane));
-        DeviceTransfer.UploadPlane(_stageV, vPlane, uvWidth, uvWidth, uvHeight, nameof(vPlane));
-        _stageOut.Ensure(GetMaxEncodedSize(width, height, _chroma));
+        int row = width << SampleShift, uvRow = uvWidth << SampleShift;
+        DeviceTransfer.UploadPlane(_stageY, yPlane, row, row, height, nameof(yPlane));
+        DeviceTransfer.UploadPlane(_stageU, uPlane, uvRow, uvRow, uvHeight, nameof(uPlane));
+        DeviceTransfer.UploadPlane(_stageV, vPlane, uvRow, uvRow, uvHeight, nameof(vPlane));
+        _stageOut.Ensure(GetMaxEncodedSize(width, height, _chroma, _bitDepth));
         var frame = await EncodeFrameAsync(_stageY.View, _stageU.View, _stageV.View, width, height, _stageOut.View, baseQIndex, forceKeyFrame);
         return (await DeviceTransfer.DownloadAsync(_stageOut.View, frame.Length), frame.IsKeyFrame);
     }
@@ -1426,11 +1486,11 @@ public sealed class Vp9EncoderGpu : IDisposable
         var l = _frames.Layout(_current);
         long b = _frames.Offset(_current);
         int uvW = l.UvCropWidth, uvH = l.UvCropHeight;
-        long total = (long)l.Width * l.Height + 2L * uvW * uvH;
+        long total = (long)l.Width * l.Height + 2L * uvW * uvH << l.SampleShift;
         using var dst = _acc.Allocate1D<byte>(total);
         var pack = _pack ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>(
             Vp9OutputKernels.PackPlanesKernel);
-        pack((int)total, _frames.Pool, dst.View, l.Width, l.Height, uvW, uvH, l.YStride, l.UvStride, b, b + l.UOffset, b + l.VOffset, 0);
+        pack((int)total, _frames.Pool, dst.View, l.Width, l.Height, uvW, uvH, l.YStride, l.UvStride, b, b + l.UOffset, b + l.VOffset, l.SampleShift);
         return await dst.View.CopyToHostAsync();
     }
 

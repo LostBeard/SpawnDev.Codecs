@@ -49,10 +49,10 @@ internal static class Vp9BlockSymbols
     private const int MaxModeSymbols = 4 + 7 + 3 + 2 + 3 + 2 * 24;
 
     /// <summary>
-    /// Most symbols of one superblock with <paramref name="samples"/> samples in its three planes (4:2:0: 6144): 3 for each of the 85 partition nodes, the mode info of 64
-    /// blocks, an end-of-block symbol for each transform block of 4x4 and at most 22 for each coefficient.
+    /// Most symbols of one superblock with <paramref name="samples"/> samples of <paramref name="depth"/> bits in its three planes (4:2:0: 6144): 3 for each of the 85
+    /// partition nodes, the mode info of 64 blocks, an end-of-block symbol for each transform block of 4x4 and for each coefficient at most 22, or 24 and 26 with 10 and 12 bits.
     /// </summary>
-    public static int MaxSymbolsPerSuperblock(int samples) => 3 * 85 + 64 * MaxModeSymbols + samples / 16 + 22 * samples;
+    public static int MaxSymbolsPerSuperblock(int samples, int depth) => 3 * 85 + 64 * MaxModeSymbols + samples / 16 + (22 + depth - 8) * samples;
 
     /// <summary>(row, col) in 8x8 units of position <paramref name="q"/> of a superblock.</summary>
     private static void ZOrder(int q, out int row, out int col)
@@ -524,7 +524,7 @@ internal static class Vp9BlockSymbols
             int start = CoefContext(mi, sbBuf, t, plane, tx, x4, y4, sx, sy, miCols, miRows, sbCols, grid, tileMiCol);
             int eob = sbBuf[tb + Vp9PLayout.SbEobY + plane * 256 + sbBuf[e + Vp9PLayout.BlkEobY + plane] + k];
             int model = (tx * 2 + (plane == 0 ? 0 : 1)) * 2 + inter;
-            PutTokens(ref sink, window, levels, sbBuf[e + Vp9PLayout.BlkDqY + plane] + (k << (2 * tx + 4)), ctx, t, counts, cnt, tx, Vp9PScan.Offset(tx, type), model, start, eob);
+            PutTokens(ref sink, window, levels, sbBuf[e + Vp9PLayout.BlkDqY + plane] + (k << (2 * tx + 4)), ctx, t, counts, cnt, tx, Vp9PScan.Offset(tx, type), model, start, eob, a[Vp9PArg.BitDepth]);
             k++;
             if (k >= blocks)
             {
@@ -550,7 +550,7 @@ internal static class Vp9BlockSymbols
     /// order. The context of a coefficient is made from the levels of its two neighbours, which the scan has passed.
     /// </summary>
     private static void PutTokens(ref Vp8BoolSymbolSink sink, ArrayView<ushort> window, ArrayView<short> levels, int at, ArrayView<int> ctx, ArrayView<int> t,
-        ArrayView<int> counts, int cnt, int tx, int scan, int model, int start, int eob)
+        ArrayView<int> counts, int cnt, int tx, int scan, int model, int start, int eob, int depth)
     {
         int n = 16 << (2 * tx), probs = Vp9Ctx.Coef + model * 108, tally = Vp9Cnt.Coef + model * 144, branch = Vp9Cnt.EobBranch + model * 36;
         int c = 0;
@@ -580,7 +580,12 @@ internal static class Vp9BlockSymbols
                     int token = magnitude > 1 ? TokenOf(magnitude) : 0;
                     if (token != 0) Count(counts, cnt, Vp9InterEntropy.TokenCounts - Vp9InterEntropy.Counts + (model * 36 + cell) * 9 + token - 2);
                     int info = t[Vp9PScan.TokenInfo + token];
-                    int extraBits = magnitude > 1 ? (info >> 10) & 15 : 0;
+                    int extraBits = magnitude > 1 ? (info >> 10) & 15 : 0, extraProbs = info >> 14;
+                    if (token == 10 & depth > 8)   // category 6 with 16 or 18 extra bits (decode_coefs)
+                    {
+                        extraBits = depth == 12 ? 18 : 16;
+                        extraProbs = Vp9PScan.Cat6High12 + (depth == 12 ? 0 : 2);
+                    }
                     int length = magnitude > 1 ? (token == 2 ? 2 : token <= 6 ? 3 : 4) : 0;
                     int path = token == 2 ? 0 : token <= 6 ? token - 1 : token + 5;
                     int extra = magnitude - ((info >> 3) & 127), row = Vp9T.Pareto8Full + (pivot - 1) * 8, node = 0;
@@ -596,7 +601,7 @@ internal static class Vp9BlockSymbols
                         else if (k < length + extraBits)
                         {
                             bit = (extra >> (length + extraBits - 1 - k)) & 1;
-                            prob = t[(info >> 14) + k - length];
+                            prob = t[extraProbs + k - length];
                         }
                         else bit = value < 0 ? 1 : 0;
                         Vp8BoolSymbolSink.Put(ref sink, window, bit, prob);

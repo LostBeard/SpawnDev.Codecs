@@ -10,6 +10,7 @@
 // The transform here is a DCT as the sum it is: one small loop for every size, in a buffer (two 32x32 areas a thread are too much for
 // function-scope arrays). No decoder repeats a forward transform, so it needs no particular rounding.
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 
@@ -28,7 +29,13 @@ internal static class Vp9LargeBlockKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void LargeKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
-        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> dq, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> work, int log2, int apply)
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> dq, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> work, int log2, int apply) =>
+        Large<Vp9Bits8>(index, pool, src, a, t, ctx, mi, sbBuf, dq, levels, costs, work, log2, apply);
+
+    /// <summary><see cref="LargeKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Large<TB>(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> dq, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> work, int log2, int apply) where TB : struct, IVp9Bits
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], grid = a[Vp9RArg.GridOffset];
         int side = 1 << log2, cols = ((miCols - 1) >> log2) + 1, cols16 = (miCols + 1) >> 1;
@@ -111,14 +118,14 @@ internal static class Vp9LargeBlockKernels
                     int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - x, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - y;
                     for (int r = 0; r < n; r++)
                         for (int c = 0; c < n; c++)
-                            work[areaAt + r * n + c] = r < insideH & c < insideW ? src[srcAt + r * stride + c] - pool[predAt + r * stride + c] : 0;
+                            work[areaAt + r * n + c] = r < insideH & c < insideW ? default(TB).Get(src, srcAt + r * stride + c) - default(TB).Get(pool, predAt + r * stride + c) : 0;
                     if (lossless) Vp9ForwardWht4x4Gpu.TransformInPlace(work, areaAt);
                     else Transform(work, t, areaAt, n);
                     int aboveSet = 1, leftSet = 0;   // outside the block: one of the two, as its middle case
                     if (down > 0) aboveSet = work[eobAt + k - across] > 0 ? 1 : 0;
                     if (right > 0) leftSet = work[eobAt + k - 1] > 0 ? 1 : 0;
                     cost += Vp9EncodeCost.Levels(work.SubView(areaAt, 1024), ctx, t, tx, Vp9PScan.Offset(tx, 0), tx * 4 + chroma * 2 + 1, aboveSet + leftSet, dcQ, acQ,
-                        zbin, round, lambda, lossless, out int eob, out long nothing);
+                        zbin, round, lambda, a[Vp9RArg.BitDepth], lossless, out int eob, out long nothing);
                     work[eobAt + k] = eob;
                     if (all)
                     {
@@ -182,7 +189,7 @@ internal static class Vp9LargeBlockKernels
                         // 16384 cos((2k + 1) u pi / 2n), the first frequency's 1 / sqrt(2)
                         int c = t[Vp9EncT.Cosine + (u == 0 ? 16 : ((2 * k + 1) * u * step) & 127)];
                         int v = pass == 0 ? work[at + k * n + line] : work[at + 1024 + line * n + k];
-                        // the rows' inputs have 18 bits: their products are summed in two parts, so that each sum fits 32
+                        // the rows' inputs have 18 bits, 22 with 12-bit samples: their products are summed in two parts, so that each sum fits 32
                         high += (v >> 9) * c;
                         low += (v & 511) * c;
                     }

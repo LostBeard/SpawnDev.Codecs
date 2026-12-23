@@ -16,6 +16,7 @@
 // In inter frames a position becomes an intra block where IntraTestKernel expects that to cost less than its inter blocks: before any of it is reconstructed, from the
 // source's own pixels around it, so in one launch. The wave then codes those positions, after every inter block's reconstruction.
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 
@@ -38,7 +39,13 @@ internal static class Vp9IntraEncodeKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraTestKernel(Index1D index, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi,
-        ArrayView<long> costs, ArrayView<int> found)
+        ArrayView<long> costs, ArrayView<int> found) =>
+        IntraTest<Vp9Bits8>(index, src, a, t, ctx, mi, costs, found);
+
+    /// <summary><see cref="IntraTestKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void IntraTest<TB>(Index1D index, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi,
+        ArrayView<long> costs, ArrayView<int> found) where TB : struct, IVp9Bits
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], grid = a[Vp9RArg.GridOffset];
         int leaf = index, cols16 = (miCols + 1) >> 1, r16 = leaf / cols16, c16 = leaf - r16 * cols16;
@@ -58,6 +65,7 @@ internal static class Vp9IntraEncodeKernels
         int own = Vp9IArg.Of(mi, rec), wanted = a[own + Vp9IArg.Reference];
         long lambda = a[own + Vp9IArg.IntraLambda], inter = costs[leaf * 2];
         int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7];
+        int depth = a[Vp9RArg.BitDepth], grey = 128 << (depth - 8), largest = (1 << depth) - 1;
         // what depends on the blocks around: its middle case, as the inter blocks' costs have it
         int price = Vp9EncodeCost.Bit(t, 0, ctx[Vp9Ctx.IntraInter]) + Vp9EncodeCost.Bit(t, 0, ctx[Vp9Ctx.Skip + 1])
             + Vp9EncodeCost.Partitions(t, ctx, mi, false, bsize, above, left, miRow, miCol, miRows, miCols);
@@ -90,13 +98,13 @@ internal static class Vp9IntraEncodeKernels
                     // the picture's part of the block: at least a pixel each way, as the block starts inside the 8 pixel grid
                     int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - x, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - y;
                     bool up = y > 0, before = x > (tileMiCol * 8 >> sx);
-                    int corner = 127, sum = 0, edge = (up ? n : 0) + (before ? n : 0), dc = 128;
-                    if (up) corner = 129;
-                    if (up & before) corner = src[at - stride - 1];
+                    int corner = grey - 1, sum = 0, edge = (up ? n : 0) + (before ? n : 0), dc = grey;
+                    if (up) corner = grey + 1;
+                    if (up & before) corner = default(TB).Get(src, at - stride - 1);
                     for (int j = 0; j < n; j++)
                     {
-                        if (up) sum += src[at - stride + (j < insideW ? j : insideW - 1)];
-                        if (before) sum += src[at - 1 + (j < insideH ? j : insideH - 1) * stride];
+                        if (up) sum += default(TB).Get(src, at - stride + (j < insideW ? j : insideW - 1));
+                        if (before) sum += default(TB).Get(src, at - 1 + (j < insideH ? j : insideH - 1) * stride);
                     }
                     if (edge != 0) dc = (sum + (edge >> 1)) / edge;
                     for (int r = 0; r < n; r++)
@@ -105,17 +113,17 @@ internal static class Vp9IntraEncodeKernels
                             int off = 0;
                             if (r < insideH & c < insideW)
                             {
-                                int top = 127, side = 129;
-                                if (up) top = src[at - stride + c];
-                                if (before) side = src[at - 1 + r * stride];
+                                int top = grey - 1, side = grey + 1;
+                                if (up) top = default(TB).Get(src, at - stride + c);
+                                if (before) side = default(TB).Get(src, at - 1 + r * stride);
                                 int sloped = top + side - corner;
-                                sloped = sloped < 0 ? 0 : sloped > 255 ? 255 : sloped;
-                                off = src[at + r * stride + c] - (m == 0 ? dc : m == 1 ? top : m == 2 ? side : sloped);
+                                sloped = sloped < 0 ? 0 : sloped > largest ? largest : sloped;
+                                off = default(TB).Get(src, at + r * stride + c) - (m == 0 ? dc : m == 1 ? top : m == 2 ? side : sloped);
                             }
                             residual[r * n + c] = (short)off;
                         }
                     Vp9EncodeCost.Forward(residual, coefs, tx, type, lossless);
-                    tried += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + (luma ? 0 : 2), 1, dcQ, acQ, zbin, round, lambda, lossless, out _, out _);
+                    tried += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + (luma ? 0 : 2), 1, dcQ, acQ, zbin, round, lambda, depth, lossless, out _, out _);
                 }
                 if (tried < best)
                 {
@@ -143,7 +151,13 @@ internal static class Vp9IntraEncodeKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraWaveKernel(Index1D i, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
-        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> scratch, int diag, int rows)
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> scratch, int diag, int rows) =>
+        IntraWave<Vp9Bits8>(i, pool, src, a, t, ctx, mi, sbBuf, levels, costs, scratch, diag, rows);
+
+    /// <summary><see cref="IntraWaveKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void IntraWave<TB>(Index1D i, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<short> levels, ArrayView<long> costs, ArrayView<int> scratch, int diag, int rows) where TB : struct, IVp9Bits
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
         int leafCols = (miCols + 1) >> 1, leafRows = (miRows + 1) >> 1;
@@ -165,7 +179,7 @@ internal static class Vp9IntraEncodeKernels
         int scratchAt = i * ThreadInts, dqAt = scratchAt + Vp9RArg.Scratch;
         int own = Vp9IArg.Of(mi, leafRow * 2 * miCols + leafCol * 2);   // the position's blocks are of one segment
         long lambda = a[own + Vp9IArg.IntraLambda];
-        int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7];
+        int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7], depth = a[Vp9RArg.BitDepth];
         int leafSize = mi[first + Vp9Mi.SbType], leafWide = t[Vp9T.Num8x8BlocksWideLookup + leafSize], leafHigh = t[Vp9T.Num8x8BlocksHighLookup + leafSize];
         bool choose = a[Vp9IArg.SmallBlocks] != 0 & leafSize > Vp9Mi.Block8x8;
         long wholeCost = 0, splitCost = 0;
@@ -234,17 +248,17 @@ internal static class Vp9IntraEncodeKernels
                             int down = k / across, x4 = bx4 + ((k - down * across) << tx), y4 = by4 + (down << tx);
                             int stride = a[Vp9RArg.Cur + plane * 4 + 1], at = y4 * 4 * stride + x4 * 4;
                             int dstAt = a[Vp9RArg.Cur + plane * 4] + at, srcAt = a[Vp9IArg.SrcY + plane] + at;
-                            Vp9IntraPred.Predict<Vp9Bits8>(bwl - sx, tx, mode, x4 - bx4, y4 - by4, miRow != 0, miCol > tileMiCol, toLeft, toTop, toRight, toBottom, sx, sy,
-                                a[Vp9RArg.Cur + plane * 4 + 2], a[Vp9RArg.Cur + plane * 4 + 3], pool, dstAt, stride, scratch, scratchAt, 8);
+                            Vp9IntraPred.Predict<TB>(bwl - sx, tx, mode, x4 - bx4, y4 - by4, miRow != 0, miCol > tileMiCol, toLeft, toTop, toRight, toBottom, sx, sy,
+                                a[Vp9RArg.Cur + plane * 4 + 2], a[Vp9RArg.Cur + plane * 4 + 3], pool, dstAt, stride, scratch, scratchAt, depth);
                             // no residual past the picture's edge (as in the inter kernel): no decoder shows it
                             int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - x4 * 4, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - y4 * 4;
                             for (int r = 0; r < n; r++)
                                 for (int c = 0; c < n; c++)
-                                    residual[r * n + c] = r < insideH & c < insideW ? (short)(src[srcAt + r * stride + c] - pool[dstAt + r * stride + c]) : (short)0;
+                                    residual[r * n + c] = r < insideH & c < insideW ? (short)(default(TB).Get(src, srcAt + r * stride + c) - default(TB).Get(pool, dstAt + r * stride + c)) : (short)0;
                             Vp9EncodeCost.Forward(residual, coefs, tx, type, lossless);
                             int start = Vp9BlockSymbols.CoefContext(mi, sbBuf, t, plane, tx, x4, y4, sx, sy, miCols, miRows, sbCols, grid, tileMiCol);
                             cost += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + (luma ? 0 : 2), start, dcQ, acQ, zbin, round, lambda,
-                                lossless, out int eob, out long nothing);
+                                depth, lossless, out int eob, out long nothing);
                             sbBuf[tb + Vp9PLayout.SbEobY + plane * 256 + sbBuf[e + Vp9PLayout.BlkEobY + plane] + k] = eob;
                             if (keep)
                             {
@@ -257,7 +271,7 @@ internal static class Vp9IntraEncodeKernels
                             if (eob > 0 & (keep | k + 1 < blocks))
                             {
                                 for (int j = 0; j < count; j++) scratch[dqAt + j] = coefs[j] * (j == 0 ? dcQ : acQ);
-                                Vp9Itx.InverseTransformAdd(scratch, dqAt, tx, type, lossless, eob, pool, dstAt, stride, scratch, scratchAt);
+                                default(TB).ItxAdd(scratch, dqAt, tx, type, lossless, eob, pool, dstAt, stride, scratch, scratchAt, depth);
                             }
                         }
                         if (keep) coded += cost;

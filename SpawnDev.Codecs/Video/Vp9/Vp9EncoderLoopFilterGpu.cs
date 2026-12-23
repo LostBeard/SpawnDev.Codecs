@@ -7,9 +7,9 @@
 //
 // Host side: a pure coordinator. The errors are summed on the accelerator; the host reads one pair of sums per level and picks.
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using ILGPU.Runtime;
-using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 using SpawnDev.ILGPU;
 
@@ -52,7 +52,12 @@ internal static class Vp9EncoderLoopFilterKernels
     /// and <paramref name="source"/> (one layout).
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void RowErrorKernel(Index1D row, ArrayView<byte> frame, ArrayView<byte> source, ArrayView<int> rows, Vp9PlanesParams p)
+    public static void RowErrorKernel(Index1D row, ArrayView<byte> frame, ArrayView<byte> source, ArrayView<long> rows, Vp9PlanesParams p) =>
+        RowError<Vp9Bits8>(row, frame, source, rows, p);
+
+    /// <summary><see cref="RowErrorKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void RowError<TB>(Index1D row, ArrayView<byte> frame, ArrayView<byte> source, ArrayView<long> rows, Vp9PlanesParams p) where TB : struct, IVp9Bits
     {
         int r = row, width = p.Width, stride = p.YStride, plane = 0;
         if (r >= p.Height)
@@ -67,13 +72,24 @@ internal static class Vp9EncoderLoopFilterKernels
                 plane = p.VOffset;
             }
         }
-        int at = plane + r * stride, sum = 0;   // at most 4096 pixels of 255 * 255 (Vp9InterEntropy.MaxMiCols)
+        int at = plane + r * stride, high = 0, low = 0;   // at most 4096 pixels (Vp9InterEntropy.MaxMiCols) of 4095 * 4095: in two parts, which each fit 32 bits
         for (int c = 0; c < width; c++)
         {
-            int d = frame[at + c] - source[at + c];
-            sum += d * d;
+            int d = default(TB).Get(frame, at + c) - default(TB).Get(source, at + c), square = d * d;
+            high += square >> 12;
+            low += square & 4095;
         }
-        rows[row] = sum;
+        rows[row] = ((long)high << 12) + low;
+    }
+
+    /// <summary>Thread 0: the luma rows' sum, thread 1: the chroma rows', to <paramref name="sums"/>[slot * 2 + thread].</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void ErrorSumKernel(Index1D i, ArrayView<long> rows, ArrayView<long> sums, int slot, int lumaRows)
+    {
+        int from = i == 0 ? 0 : lumaRows, to = i == 0 ? lumaRows : rows.IntLength;
+        long sum = 0;
+        for (int r = from; r < to; r++) sum += rows[r];
+        sums[slot * 2 + i] = sum;
     }
 }
 
@@ -87,13 +103,13 @@ internal sealed class Vp9EncoderLoopFilterGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _header, _table, _args;
     private readonly MemoryBuffer1D<long, Stride1D.Dense> _errors;   // per candidate the luma and the chroma error
     private MemoryBuffer1D<byte, Stride1D.Dense>? _trial;
-    private MemoryBuffer1D<int, Stride1D.Dense>? _rowErrors;
+    private MemoryBuffer1D<long, Stride1D.Dense>? _rowErrors;
     private Action<Index1D, ArrayView<int>, int, int> _keyModes = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _init = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>> _masks = null!;
     private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int> _wave = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, Vp9PlanesParams> _rowError = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<long>, Vp9PlanesParams> _rowError = null!;
+    private Action<Index1D, ArrayView<long>, ArrayView<long>, int, int> _errorSum = null!;
 
     private Vp9EncoderLoopFilterGpu(Accelerator accelerator)
     {
@@ -105,8 +121,8 @@ internal sealed class Vp9EncoderLoopFilterGpu : IDisposable
         _errors = accelerator.Allocate1D<long>(Candidates * 2);
     }
 
-    /// <summary>One with its kernels loaded (started together: the browser builds their pipelines side by side).</summary>
-    public static async Task<Vp9EncoderLoopFilterGpu> CreateAsync(Accelerator accelerator)
+    /// <summary>One with its kernels loaded (started together: the browser builds their pipelines side by side). <paramref name="high"/>: for frames above 8 bits, else for those with 8.</summary>
+    public static async Task<Vp9EncoderLoopFilterGpu> CreateAsync(Accelerator accelerator, bool high)
     {
         var f = new Vp9EncoderLoopFilterGpu(accelerator);
         try
@@ -117,11 +133,11 @@ internal sealed class Vp9EncoderLoopFilterGpu : IDisposable
                 async () => f._masks = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>>(
                     Vp9LoopFilterKernels.MaskKernel),
                 async () => f._wave = await accelerator.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int>(
-                    Vp9LoopFilterKernels.WavefrontKernel<Vp9Bits8>),
-                async () => f._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, Vp9PlanesParams>(
-                    Vp9EncoderLoopFilterKernels.RowErrorKernel),
-                async () => f._errorSum = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int>(
-                    Av1InterEncodeKernels.ErrorSumKernel));
+                    high ? Vp9LoopFilterKernels.WavefrontKernel<Vp9Bits16> : Vp9LoopFilterKernels.WavefrontKernel<Vp9Bits8>),
+                async () => f._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<long>, Vp9PlanesParams>(
+                    high ? Vp9EncoderLoopFilterKernels.RowError<Vp9Bits16> : Vp9EncoderLoopFilterKernels.RowErrorKernel),
+                async () => f._errorSum = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<long>, int, int>(
+                    Vp9EncoderLoopFilterKernels.ErrorSumKernel));
             return f;
         }
         catch { f.Dispose(); throw; }
@@ -131,15 +147,16 @@ internal sealed class Vp9EncoderLoopFilterGpu : IDisposable
     public void KeyModes(ArrayView1D<int, Stride1D.Dense> mi, int miCols, int miRows) =>
         _keyModes(new Index1D(((miCols + 1) >> 1) * ((miRows + 1) >> 1)), mi, miCols, miRows);
 
-    /// <summary>libvpx's guess of the level from the quantizer (vp9_pick_filter_level, LPF_PICK_FROM_Q, 8 bits).</summary>
-    internal static int GuessLevel(int baseQIndex, bool keyFrame)
+    /// <summary>libvpx's guess of the level from the quantizer (vp9_pick_filter_level, LPF_PICK_FROM_Q).</summary>
+    internal static int GuessLevel(int baseQIndex, bool keyFrame, int bitDepth = 8)
     {
-        long q = Vp9Dequantizer.AcQuant(baseQIndex, 0);
-        return Math.Clamp((int)((q * 20723 + 1015158 + (1 << 17)) >> 18) - (keyFrame ? 4 : 0), 1, 63);
+        long q = Vp9Dequantizer.AcQuant(baseQIndex, 0, bitDepth), offset = bitDepth switch { 8 => 1015158, 10 => 4060632, _ => 16242526 };
+        int shift = 10 + bitDepth;
+        return Math.Clamp((int)((q * 20723 + offset + (1L << (shift - 1))) >> shift) - (keyFrame ? 4 : 0), 1, 63);
     }
 
     /// <summary>
-    /// Filters the frame at <paramref name="frameAt"/> of <paramref name="pool"/> and returns the level: <paramref name="level"/>, or of none and
+    /// Filters the frame at sample <paramref name="frameAt"/> of <paramref name="pool"/> and returns the level: <paramref name="level"/>, or of none and
     /// four levels around libvpx's guess the one whose result is closest to <paramref name="source"/> (all planes; the frame's layout from its
     /// start; level 0, no filter, wins a tie). <paramref name="masks"/>: <see cref="Vp9Lpf.SuperblockWords"/> per superblock of working memory.
     /// <paramref name="settings"/>: the frame's sharpness and deltas (its level is not read). With mode deltas the blocks' modes have to be those they are coded with.
@@ -149,7 +166,7 @@ internal sealed class Vp9EncoderLoopFilterGpu : IDisposable
         ArrayView1D<int, Stride1D.Dense> mi, int miCols, int miRows, ArrayView<uint> masks, int baseQIndex, bool keyFrame, int? level, Vp9LoopFilterInfo settings,
         Vp9SegmentationInfo segments)
     {
-        int chosen = level ?? await PickAsync(pool.SubView(frameAt, layout.Bytes), source, layout, mi, miCols, miRows, masks, baseQIndex, keyFrame, settings, segments);
+        int chosen = level ?? await PickAsync(pool.SubView(frameAt << layout.SampleShift, layout.Bytes << layout.SampleShift), source, layout, mi, miCols, miRows, masks, baseQIndex, keyFrame, settings, segments);
         await ApplyAsync(pool, frameAt, layout, mi, miCols, miRows, masks, chosen, settings, segments);
         return chosen;
     }
@@ -159,19 +176,20 @@ internal sealed class Vp9EncoderLoopFilterGpu : IDisposable
         Vp9SegmentationInfo segments)
     {
         int rows = layout.Height + 2 * layout.UvCropHeight;
-        if (_trial == null || _trial.Length != layout.Bytes || _rowErrors!.Length != rows)
+        long bytes = layout.Bytes << layout.SampleShift;
+        if (_trial == null || _trial.Length != bytes || _rowErrors!.Length != rows)
         {
             // every earlier frame ended with a wait: nothing pending reads these
             _trial?.Dispose(); _rowErrors?.Dispose();
-            _trial = _acc.Allocate1D<byte>(layout.Bytes);
-            _rowErrors = _acc.Allocate1D<int>(rows);
+            _trial = _acc.Allocate1D<byte>(bytes);
+            _rowErrors = _acc.Allocate1D<long>(rows);
         }
         var planes = new Vp9PlanesParams
         {
             Width = layout.Width, Height = layout.Height, UvWidth = layout.UvCropWidth, UvHeight = layout.UvCropHeight,
             YStride = layout.YStride, UvStride = layout.UvStride, UOffset = checked((int)layout.UOffset), VOffset = checked((int)layout.VOffset),
         };
-        int guess = GuessLevel(baseQIndex, keyFrame);
+        int guess = GuessLevel(baseQIndex, keyFrame, layout.BitDepth);
         var levels = new[] { 0, Math.Max(1, guess / 2), guess, Math.Min(63, guess * 2), Math.Min(63, guess * 4) };
         for (int k = 0; k < Candidates; k++)
         {

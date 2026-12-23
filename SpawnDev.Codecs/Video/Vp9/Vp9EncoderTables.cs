@@ -18,8 +18,8 @@ internal static class Vp9EncT
     public const int TokenCost = BitCost + 257;
     /// <summary>Per magnitude (0 .. <see cref="MaxMagnitude"/>) the price of what follows its token: the extra bits and the sign.</summary>
     public const int ValueCost = TokenCost + 256 * 9;
-    /// <summary>The largest magnitude the 8-bit category 6 token holds: 67 + 2^14 - 1.</summary>
-    public const int MaxMagnitude = 67 + (1 << 14) - 1;
+    /// <summary>The largest level the encoder keeps (as a short). 8-bit samples have none above 16383, and their category 6 token holds 67 + 2^14 - 1.</summary>
+    public const int MaxMagnitude = short.MaxValue;
     /// <summary>vp9_mv_class_tree tokens, per class (11), as <see cref="ModeTok"/>.</summary>
     public const int ClassTok = ValueCost + MaxMagnitude + 1;
     /// <summary>16384 cos(m pi / 64), m = 0 .. 127 (<see cref="Vp9LargeBlockKernels"/>).</summary>
@@ -58,6 +58,8 @@ internal static class Vp9EncT
             {
                 int info = all[Vp9PScan.TokenInfo + Vp9BlockSymbols.TokenOf(m)], bits = (info >> 10) & 15, extra = m - ((info >> 3) & 127);
                 for (int k = 0; k < bits; k++) cost += Bit((extra >> (bits - 1 - k)) & 1, all[(info >> 14) + k]);
+                // Above 8 bits category 6 has 2 or 4 bits more in front, at probability 255: a set one costs 8 bits. Clear ones cost 1/85 bit each, which is left out here
+                if (extra >> bits != 0) cost += Bit(1, 255);
             }
             all[ValueCost + m] = cost;
         }

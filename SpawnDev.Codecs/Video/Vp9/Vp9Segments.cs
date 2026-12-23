@@ -6,6 +6,7 @@
 // The map of a frame is behind the grid in the mode info buffer (Vp9IArg.SegmentMap), so every kernel that writes a block's record finds its segment there, and every later
 // one in the record. There is room for two maps: a decoder keeps the last one, and the next frame's can be coded against it.
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Video.Vp8;
@@ -72,8 +73,8 @@ public sealed class Vp9Segments
 
     private static T? At<T>(T?[] values, int segment) where T : struct => segment < values.Length ? values[segment] : null;
 
-    /// <summary>The features of a frame of <paramref name="baseQIndex"/>. <paramref name="intra"/>: it cannot predict from others.</summary>
-    internal Vp9SegmentationInfo Features(int baseQIndex, bool intra)
+    /// <summary>The features of a frame of <paramref name="baseQIndex"/> with samples of <paramref name="bitDepth"/> bits. <paramref name="intra"/>: it cannot predict from others.</summary>
+    internal Vp9SegmentationInfo Features(int baseQIndex, bool intra, int bitDepth)
     {
         var mask = new int[Count];
         var data = new int[Count, 4];
@@ -84,7 +85,7 @@ public sealed class Vp9Segments
                 mask[s] |= 1 << feature;
                 data[s, feature] = value;
             }
-            int? quantizer = StepPerOctave is { } strength ? NearestStep(Vp9Dequantizer.AcQuant(baseQIndex, 0) * Math.Pow(2, strength * (s - 3.5))) - baseQIndex : At(Quantizer, s);
+            int? quantizer = StepPerOctave is { } strength ? NearestStep(Vp9Dequantizer.AcQuant(baseQIndex, 0, bitDepth) * Math.Pow(2, strength * (s - 3.5)), bitDepth) - baseQIndex : At(Quantizer, s);
             if (quantizer is { } q && baseQIndex != 0 && (Absolute || q != 0)) Set(Vp9ParseKernels.SegLvlAltQ, q);
             if (At(FilterLevel, s) is { } level && (Absolute || level != 0)) Set(Vp9ParseKernels.SegLvlAltLf, level);
             if (!intra && At(Reference, s) is { } reference) Set(Vp9ParseKernels.SegLvlRefFrame, (int)reference);
@@ -94,11 +95,11 @@ public sealed class Vp9Segments
     }
 
     /// <summary>The quantizer index (1 .. 255) whose luma AC step is nearest to <paramref name="step"/>.</summary>
-    private static int NearestStep(double step)
+    private static int NearestStep(double step, int bitDepth)
     {
         int best = 1;
         for (int q = 2; q <= 255; q++)
-            if (Math.Abs(Vp9Dequantizer.AcQuant(q, 0) - step) < Math.Abs(Vp9Dequantizer.AcQuant(best, 0) - step)) best = q;
+            if (Math.Abs(Vp9Dequantizer.AcQuant(q, 0, bitDepth) - step) < Math.Abs(Vp9Dequantizer.AcQuant(best, 0, bitDepth) - step)) best = q;
         return best;
     }
 
@@ -188,7 +189,12 @@ internal static class Vp9SegmentKernels
     /// deviation from its mean (plus 1), in 1/16 octaves. At the picture's edge that of the pixels inside, for as many as a whole position has.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ActivityKernel(Index1D index, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> activity)
+    public static void ActivityKernel(Index1D index, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> activity) =>
+        Activity<Vp9Bits8>(index, src, a, activity);
+
+    /// <summary><see cref="ActivityKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Activity<TB>(Index1D index, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> activity) where TB : struct, IVp9Bits
     {
         int leaf = index, cols16 = (a[Vp9RArg.MiCols] + 1) >> 1, row = leaf / cols16, col = leaf - row * cols16;
         int wide = a[Vp9MArg.Width] - col * 16, high = a[Vp9MArg.Height] - row * 16, at = a[Vp9IArg.SrcY] + row * 16 * a[Vp9MArg.Stride] + col * 16;
@@ -198,7 +204,7 @@ internal static class Vp9SegmentKernels
         for (int y = 0; y < high; y++)
             for (int x = 0; x < wide; x++)
             {
-                uint p = src[at + y * a[Vp9MArg.Stride] + x];
+                uint p = (uint)(default(TB).Get(src, at + y * a[Vp9MArg.Stride] + x) >> (a[Vp9RArg.BitDepth] - 8));   // 8 bits of them say how busy it is
                 sum += p;
                 squares += p * p;
             }
