@@ -38,6 +38,19 @@
   that is not shown, which the frames before it predict from; WebM and Matroska only (MP4 has no place for a frame without a duration).
   Off by default: on a 26-frame 352x288 clip it costs 4 to 9 % more bytes at almost the same luma error.
   Macroblocks with several vectors can now also be predicted from golden and alt-ref.
+- **AV1 files: probabilities that adapt.** The entropy coder's probabilities follow the picture, block by block, and an inter frame goes on
+  with those of the frame before it; before, every frame used the standard's fixed ones. The same pictures, fixed / adapting: a textured
+  key frame 37235 / 35177 bytes, a smooth one 15242 / 13580, an inter frame with a new object 17766 / 16105 (352x288, q 60); at q 140
+  16243 / 14711, 8899 / 7624 and 9205 / 7906; 834x470 at q 100 108730 / 101344, 47670 / 41246 and 24600 / 22095.
+- **AV1 files: loop restoration.** After CDEF, areas of 128x128 or 256x256 pixels can get a Wiener filter fitted to the source or one of
+  the self-guided filters, each where it brings the picture closer for its bits. Off / on: a smooth key frame 13580 / 13648 bytes at a
+  luma error of 0.734 / 0.676, an inter frame 16105 / 15837 bytes at 0.843 / 0.734 (352x288, q 60); 834x470 at q 100 41246 / 41320 at
+  1.040 / 0.918 and 22095 / 21131 at 1.052 / 0.885. On fine texture it gains little (1.406 / 1.391).
+- **AV1 files: the intra edge filter.** The directional modes smooth the row and column they predict from, by the angle and the
+  neighbours' modes. Stripes, off / on: 38751 / 37589 bytes (352x288, q 60), 14719 / 13780 (q 140), 110831 / 106500 (834x470, q 100), at
+  the same luma error; smooth pictures 0.1 - 0.6% fewer bytes at 1 - 3% less error.
+- **A bitrate for video files: `VideoFileEncodeOptions.VideoBitrate`** (bits per second, on average over the file; VP8, VP9 and AV1). The
+  encoder picks each frame's quantizer in one pass, from what the frames before it took; `QIndex` is then the finest one it may use.
 - **AV1 files: chroma from luma.** Intra blocks, in key frames and for new content in inter frames, can predict their colour from
   their own brightness (UV_CFL_PRED), where that codes better. 352x288 at q 60, off / on: a texture whose colour follows its
   brightness 45201 / 30136 bytes at a chroma error of 1.767 / 0.654; a smooth picture 16180 / 15242 bytes at 1.149 / 1.025; an inter
