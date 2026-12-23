@@ -193,9 +193,11 @@ public abstract partial class CodecsTestBase
                 foreach (int f in new[] { 0, 2 })
                     if (cells[1, f] == 0) failures.Add($"{name}, frame {f}: the {tool} was never used");
                 for (int f = 0; f < 3; f++)
+                {
                     bool worse = moreOfBoth is { } both ? (bytes[1, f] - 8) * (luma[1, f] - 0.01) > bytes[0, f] * luma[0, f] * both
                         : bytes[1, f] > bytes[0, f] * moreBytes + 8 || luma[1, f] > luma[0, f] * moreError + 0.01;
                     if (worse) failures.Add($"{name}, frame {f}: the {tool} makes it worse: {Part(f)}");
+                }
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: {tool}, how often: {string.Join(", ", kinds.Select((k, i) => $"{k} {chosen[i]}"))}");
             for (int k = 0; k < kinds.Length; k++)
