@@ -108,8 +108,30 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
          `Vp9EncoderGpu_LoopFilter_DecoderAgreesAndCloserToTheSource`, measurement `Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx`. Open: what it gains, its time per
          frame (every candidate is a wavefront of superblock columns + 2 * rows launches), Chrome's build time of the filter's pipeline in the encoder.
    - [ ] Forward probability updates in the compressed header (the reader side is already in the loop).
-5. [ ] **Loop filter** on the reconstruction (decoder's kernels; key frames too).
-6. [ ] Measure, then decide: intra blocks in inter frames, scene-cut key frames, high-precision MVs, golden / altref.
+5. [~] **Loop filter** on the reconstruction: stage 4's note, 2026-12-23.
+6. [ ] The rest of the format: "All options" below.
+
+## All options (2026-12-23, Geordi)
+
+Goal: every option the decoder reads (`PLAN-Encoders-Full-Coverage.md`). The base is one path for every frame: the layouts of the decoder,
+one symbol pass that writes whatever they say, and the choices made by prices.
+
+- [~] **S1, one symbol pass** (`Vp9BlockSymbols`, b507b0c8): every block size, intra and inter blocks, coded transform sizes, all three references,
+  switchable filters; contexts from the finished layouts, so every 8x8 position is a thread of its own. The bool coder has a serial mode
+  (`Vp8BoolEncoderParallelGpu`, for the CPU accelerator). The old serial walker stays as the oracle (`WalkerEntropy`) until S4.
+- [~] **S2, key frames with all ten intra modes** (`Vp9IntraEncodeKernels.IntraWaveKernel`, 99af7aa0): one launch per anti-diagonal of 16x16 blocks,
+  luma then chroma: every mode's prediction, transform (DCT / ADST by mode), levels, D + lambda R with exact token prices (`Vp9EncT`), then the best one
+  for good. No residual past the picture's edge (fixes the key frames' zero padding below). `IntraModes = false`: the old DC-only frames, to compare with.
+  To measure: `IntraLambdaDivisor` (8; 16, 32), `IntraZbinQ7` / `IntraRoundQ7` (64 / 64; 80 / 48), Chrome's build time of the kernel (if it is
+  too long: the choice and the final round as two kernels).
+- [ ] **S3, transform size per block** (TX_MODE_SELECT): 4x4 .. the block's size, for intra and inter blocks; the header's tx probabilities.
+- [ ] **S4, block sizes**: 8x8 and below by cost, 32x32 / 64x64 where the leaves agree (stage 3), 32x32 transforms. Then the walker and the old key
+  frame path go.
+- [ ] **S5, probabilities**: forward updates in the compressed header from the frame's counts; key frames adapt and save theirs
+  (refresh_frame_context = 1), so the first inter frame starts from them.
+- [ ] **S6, inter**: intra blocks in inter frames, scene cuts, high-precision vectors, switchable filters, golden and altref, compound prediction, scaled
+  references.
+- [ ] **S7, the frame's options**: segmentation, reference / mode deltas of the loop filter, lossless, hidden and repeated frames, intra-only frames, profiles 1 to 3.
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 
@@ -160,8 +182,7 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
   the last 8x8 costs bits on every frame. INTER FRAMES FIXED 2026-11-12 (no residual past the picture's edge, the
   motion search scores only pixels inside it): inter / key bytes went from 66% / 72% / 101% to 36% / 33% / 23% at
   80x50 / 70x50 / 200x9; guard in `Vp9EncoderGpu_InterFrames_DecoderMatchesEncoderReconstruction`, red-checked.
-  KEY FRAMES still code the zero padding: repeat the edge (or drop the residual) there (changes key frame bytes:
-  CPU reference too).
+  KEY FRAMES: dropped with S2's kernel (99af7aa0); only the old DC-only path (`IntraModes = false`) still codes it.
 
 ## Tests (per stage)
 - Every frame: encoder's frame buffer == `Vp9DecoderGpu` output (no drift over a clip, sizes with every edge leaf
