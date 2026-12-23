@@ -9,8 +9,10 @@
 //   2. Residual (thread = sample): source - prediction.
 //   3. Transform (thread = coefficient), columns, then rows: a DCT as the sum it is. A forward transform is the encoder's own business, no decoder
 //      repeats it; as sums it is one small loop for every size, where the butterflies of 32 and 64 points would be most of a shader.
-//   4. Choice (thread = block): does the block, coded with these, lower the squared error by more for its bits than its quarters do?
-//   5. Quantizer (thread = coefficient), then the DECODER's inverse transform (Av1ReconKernels.InverseTransformKernel), the reconstruction
+//   4. Levels (thread = coefficient), and what they and the quarters' cost in bits (thread = a plane of either): the walk that writes the symbols, with the
+//      probabilities the frame starts from. A rule by the levels alone took large blocks for too cheap: it had no price for the zeros between them.
+//   5. Choice (thread = block): does the block, coded with these, lower the squared error by more for its bits than its quarters do?
+//   6. Quantizer (thread = coefficient), then the DECODER's inverse transform (Av1ReconKernels.InverseTransformKernel), the reconstruction
 //      (thread = sample) and the grid (thread = mode-info cell).
 // The symbols of such a block do not fit one 16x16 slot. Each of its slots walks all of them and keeps its share (CoefficientsKernel).
 //
@@ -47,8 +49,21 @@ internal static class Av1LargeTransformKernels
     /// <summary>Ints of a 64x64 unit: its luma, and two chroma planes of a quarter each.</summary>
     public const int UnitInts = 64 * 64 * 3 / 2;
 
-    /// <summary>Ints of a block's record: its <see cref="Candidate"/> / <see cref="Chosen"/> state, then the entropy context of each plane (0: no coefficient). Four records a 64x64 unit; a 64x64 block has the first.</summary>
-    public const int BlockInts = 4;
+    /// <summary>Ints of a block's record: its <see cref="Candidate"/> / <see cref="Chosen"/> state, then the entropy context of each plane (0: no coefficient), then
+    /// the prices (<see cref="PriceKernel"/>). Four records a 64x64 unit; a 64x64 block has the first.</summary>
+    public const int BlockInts = 4 + PricedPlanes + 3;
+
+    /// <summary>Planes with a price in a block's record: the block's three, then those of its quarters; after them the block's planes without a coefficient.</summary>
+    public const int PricedPlanes = 5 * 3;
+
+    /// <summary>Ints of the prices' buffer: the CDFs (Av1ContextLayout), then what a symbol of probability i / 512 costs, 512 a bit.</summary>
+    public const int PricesLength = Av1ContextLayout.Size + 513;
+
+    /// <summary>What a block's partition, skip flag, reference and mode cost: about 4 bits where it has its neighbour's vector, as three of the quarters do.</summary>
+    private const int BlockPrice = 4 << 9;
+
+    /// <summary>The prices' second part. The range coder takes no more than nine bits of a probability; one below 1 / 512 counts as half of that.</summary>
+    public static int[] Prices() => Enumerable.Range(0, 513).Select(i => (int)Math.Round(-512 * Math.Log2(Math.Max(0.5, i) / 512))).ToArray();
 
     private const int Candidate = 1, Chosen = 2;
 
@@ -59,7 +74,7 @@ internal static class Av1LargeTransformKernels
     /// The entries each slot of a large block takes: what a slot has room for after its count, the header, and the seven the range coder may read past the
     /// last. Four slots hold 32x32's worst case, 8 a coefficient and 5 a plane: 12303 of 12320.
     /// </summary>
-    private const int Share = Av1SymbolStreamGpu.SlotInts - 1 - HeaderEntries - 7;
+    internal const int Share = Av1SymbolStreamGpu.SlotInts - 1 - HeaderEntries - 7;
 
     /// <summary>64x64 units in a row of the frame.</summary>
     public static int UnitCols(Av1FrameSeqEncodeParams p) => (p.FrameMiCols + 15) >> 4;
@@ -174,36 +189,80 @@ internal static class Av1LargeTransformKernels
         work[to] = (high + (low >> split) + (1 << (shift - 1))) >> shift;
     }
 
-    /// <summary>A level's bits, as Av1InterEncodeKernels.RdCost takes them: about 4 + 2 log2.</summary>
-    private static int LevelBits(int level)
+    private static int Abs(int v) => v < 0 ? -v : v;
+
+    /// <summary>The candidates' levels: thread = coefficient. They wait behind those of the chosen blocks, which may be this one's quarters'.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void LevelsKernel(Index1D i, ArrayView<int> coefs, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
     {
-        int bits = level != 0 ? 4 : 0;
-        for (int v = level; v > 1; v >>= 1) bits += 2;
-        return bits;
+        int block = Locate(i, a.Log2, out _, out int n, out int start, out _, out _);
+        if (blocks[block * BlockInts] == 0) return;
+        int c = work[i], level = Av1ForwardQuantizerGpu.LevelOf(Abs(c) << Scale(n), i == start ? a.QDc : a.QAc, a.DeadZone);
+        coefs[a.LevelsAt + a.Half + i] = c < 0 ? -level : level;
     }
 
-    private static int Abs(int v) => v < 0 ? -v : v;
+    /// <summary>
+    /// Prices: thread = a plane of a candidate or of one of its quarters, from <paramref name="first"/> on: its symbols' cost with the CDFs of
+    /// <paramref name="prices"/> and the contexts of the neighbours as they are now. <paramref name="levels"/>: scratch.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void PriceKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> coefs, ArrayView<int> blocks, ArrayView<byte> levels,
+        Av1LargeTransformArgs a, int first)
+    {
+        var p = a.P;
+        int index = first + i, b = index / PricedPlanes, priced = index - b * PricedPlanes, part = priced / 3 - 1, plane = priced % 3;   // part -1: the block
+        int block = BlockOf(b, a, out int miRow, out int miCol), record = block * BlockInts, log2 = a.Log2;
+        if (blocks[record] == 0) return;
+        if (part >= 0)
+        {
+            miRow += (part >> 1) << log2;
+            miCol += (part & 1) << log2;
+            log2--;
+        }
+        int g = Av1InterEncodeKernels.SlotOf(p, miRow, miCol, a.CoefStride, out var tile, out int slotBase), sbCols = Av1InterEncodeKernels.SbCols(tile);
+        int at = part < 0 ? a.LevelsAt + a.Half + BlockAt(block, log2) + PlaneOffset(log2, plane)
+            : log2 == 2 ? a.LevelsAt + BlockAt(block + part, 2) + PlaneOffset(2, plane)
+            : slotBase + (plane == 0 ? 0 : 256 + (plane - 1) * 64);
+        int price = 0;
+        if (part < 0 || mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Skip] == 0)
+        {
+            var tileCoefs = coefs.SubView((long)g * a.CoefStride, a.CoefStride);
+            int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
+            int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
+            int size = SizeOf(log2, plane);
+            Coefficients<Av1SymbolPrice>(tab, coefs, at, log2 == 1, prices, 0, ref price, 0,
+                levels.SubView((long)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength), size, plane, skipContext, signContext);
+            if (part < 0)
+            {
+                int tx = size == 64 ? 4 : size == 32 ? 3 : 2;
+                blocks[record + 4 + PricedPlanes + plane] = Av1SymbolPrice.Of(prices,
+                    Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (tx * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
+            }
+        }
+        blocks[record + 4 + priced] = price;
+    }
 
     /// <summary>
     /// Choice: thread = block. What the coefficients take off the prediction's squared error, less lambda a bit: the block's (a plane that gains nothing
     /// stays without) against its quarters'. The quarters' is measured on their reconstruction, the block's on its transform, which keeps the squares.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ChooseKernel(Index1D i, ArrayView<byte> src, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> coefs, ArrayView<int> mi,
-        ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
+    public static void ChooseKernel(Index1D i, ArrayView<byte> src, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> blocks, ArrayView<int> work,
+        Av1LargeTransformArgs a)
     {
         var p = a.P;
         int block = BlockOf(i, a, out int miRow, out int miCol), record = block * BlockInts;
         if (blocks[record] == 0) return;
         int samples = BlockAt(block, a.Log2);
         long whole = 0;
-        int taken = 0, bits = 0;   // the quarters': at most 6144 * 255^2
+        int taken = 0;   // the quarters': at most 6144 * 255^2
+        bool any = false;
         for (int plane = 0; plane < 3; plane++)
         {
             int n = SizeOf(a.Log2, plane), scale = Scale(n), from = samples + PlaneOffset(a.Log2, plane);
             int at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
             long gain = 0;
-            int planeBits = 0, sum = 0, dc = 0;
+            int sum = 0, dc = 0;
             for (int k = 0; k < n * n; k++)
             {
                 int col = k / n, row = k - col * n;
@@ -211,7 +270,6 @@ internal static class Av1LargeTransformKernels
                 int level = Av1ForwardQuantizerGpu.LevelOf(v, q, a.DeadZone);
                 // v^2 - (v - level q)^2
                 gain += (long)(level * q) * (2 * v - level * q);
-                planeBits += LevelBits(level);
                 sum += level;
                 if (k == 0) dc = c < 0 ? -level : level;
 
@@ -219,25 +277,20 @@ internal static class Av1LargeTransformKernels
                 int before = s - prediction[pixel], after = s - frame[pixel];
                 taken += before * before - after * after;
             }
-            long value = gain - (long)a.Lambda * planeBits;
-            bool coded = sum != 0 & value > 0;
-            if (coded) whole += value;
+            long value = gain - Worth(a, blocks[record + 4 + plane]), none = -Worth(a, blocks[record + 4 + PricedPlanes + plane]);
+            bool coded = sum != 0 & value > none;
+            whole += coded ? value : none;
+            any |= coded;
             blocks[record + 1 + plane] = coded ? Av1TxbCommonGpu.SetDcSign(sum < Av1TxbCommonGpu.CoeffContextMask ? sum : Av1TxbCommonGpu.CoeffContextMask, dc) : 0;
         }
-        int half = 1 << a.Log2, count = a.Log2 == 3 ? UnitInts / 4 : Av1FrameSequentialEncodeKernel.CoefsPerSlot;
-        for (int k = 0; k < 4; k++)
-        {
-            int r = miRow + (k >> 1) * half, c = miCol + (k & 1) * half;
-            if (mi[(r * p.FrameMiCols + c) * Av1Mi.Stride + Av1Mi.Skip] == 0)
-            {
-                // a 16x16 quarter's levels are in its slot, a 32x32 one's where this pass left them
-                Av1InterEncodeKernels.SlotOf(p, r, c, a.CoefStride, out _, out int slotBase);
-                int at = a.Log2 == 3 ? a.LevelsAt + samples + k * count : slotBase;
-                for (int j = 0; j < count; j++) bits += LevelBits(Abs(coefs[at + j]));
-            }
-        }
-        if (whole >= 64L * taken - (long)a.Lambda * bits) blocks[record] = Chosen;
+        if (!any) whole = 0;   // its skip flag says so
+        int price = 0;
+        for (int k = 3; k < PricedPlanes; k++) price += blocks[record + 4 + k];
+        if (whole - Worth(a, BlockPrice) >= 64L * taken - Worth(a, price + 4 * BlockPrice)) blocks[record] = Chosen;
     }
+
+    /// <summary>The squared error that symbols of <paramref name="price"/> have to be worth.</summary>
+    private static long Worth(Av1LargeTransformArgs a, int price) => ((long)a.Lambda * price) >> 9;
 
     /// <summary>Quantizer: thread = coefficient. The levels to the coefficient buffer, and what a decoder makes of them in their place.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
@@ -246,7 +299,7 @@ internal static class Av1LargeTransformKernels
         int block = Locate(i, a.Log2, out int plane, out int n, out int start, out _, out _);
         if (blocks[block * BlockInts] != Chosen) return;
         int c = work[i], q = i == start ? a.QDc : a.QAc, scale = Scale(n);
-        int level = blocks[block * BlockInts + 1 + plane] != 0 ? Av1ForwardQuantizerGpu.LevelOf(Abs(c) << scale, q, a.DeadZone) : 0;
+        int level = blocks[block * BlockInts + 1 + plane] != 0 ? Abs(coefs[a.LevelsAt + a.Half + i]) : 0;
         int value = ((level * q) & 0xFFFFFF) >> scale;   // read_coeffs_txb's, 8 bits a sample
         coefs[a.LevelsAt + i] = c < 0 ? -level : level;
         work[i] = c < 0 ? (value > 32768 ? -32768 : -value) : value > 32767 ? 32767 : value;
@@ -326,64 +379,57 @@ internal static class Av1LargeTransformKernels
         {
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
-            Coefficients(tab, coefs, levelsAt + BlockAt(block, log2) + PlaneOffset(log2, plane), sym, slotBase + header + 1, ref n, from, lv,
+            Coefficients<Av1SlotShare>(tab, coefs, levelsAt + BlockAt(block, log2) + PlaneOffset(log2, plane), false, sym, slotBase + header + 1, ref n, from, lv,
                 SizeOf(log2, plane), plane, skipContext, signContext);
         }
         int own = n - from;
         sym[slotBase] = header + (own < 0 ? 0 : own < Share ? own : Share);
     }
 
-    /// <summary>Entry number <paramref name="n"/> of the block, kept if it is one of the slot's.</summary>
-    private static void Emit(ArrayView<int> sym, long at, ref int n, int from, int entry)
-    {
-        if (n >= from & n < from + Share) sym[at + (n - from)] = entry;
-        n++;
-    }
-
     private const int LevelsStride = 32 + 4;   // a column of 32 levels, then TX_PAD_HOR zeros
 
     /// <summary>
-    /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a DCT_DCT inter block of <paramref name="size"/> 16, 32 or 64 with its levels at
-    /// <paramref name="at"/>, column by column.
+    /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a DCT_DCT inter block of <paramref name="size"/> 4 to 64 with its levels at
+    /// <paramref name="at"/>, column by column, or row by row as the slots have them. <typeparamref name="TSink"/> writes them or adds up their prices.
     /// </summary>
-    private static void Coefficients(ArrayView<int> tab, ArrayView<int> coefs, int at, ArrayView<int> sym, long symAt, ref int n, int from, ArrayView<byte> lv,
-        int size, int plane, int skipContext, int signContext)
+    private static void Coefficients<TSink>(ArrayView<int> tab, ArrayView<int> coefs, int at, bool byRows, ArrayView<int> sym, long symAt, ref int n, int from, ArrayView<byte> lv,
+        int size, int plane, int skipContext, int signContext) where TSink : struct, IAv1CoefficientSink
     {
-        int tx = size == 64 ? 4 : size == 32 ? 3 : 2, log2 = size == 16 ? 4 : 5, coded = 1 << log2;   // 64 points: the lower 32 frequencies
+        int tx = size == 64 ? 4 : size == 32 ? 3 : size == 16 ? 2 : size == 8 ? 1 : 0, area = tx < 3 ? tx : 3, log2 = area + 2, coded = 1 << log2;   // 64 points: the lower 32 frequencies
         int type = plane == 0 ? 0 : 1, row = tx * 2 + type, scan = tab[Av1Tables.ScanOffset + tx * 16];
         int eob = 0;
         for (int c = 0; c < coded * coded; c++)
         {
             int pos = tab[scan + c];
-            if (coefs[at + (pos >> log2) * size + (pos & (coded - 1))] != 0) eob = c + 1;
+            if (coefs[at + Place(pos >> log2, pos & (coded - 1), size, byRows)] != 0) eob = c + 1;
         }
-        Emit(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(eob == 0 ? 1 : 0, Av1ContextLayout.TxbSkipCdf + (tx * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
+        default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(eob == 0 ? 1 : 0, Av1ContextLayout.TxbSkipCdf + (tx * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
         if (eob == 0) return;
         // DCT_DCT of an inter block's reduced set; 64 points have no other type
-        if (plane == 0 & tx < 4) Emit(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.InterExtTxCdf + (3 * 4 + tx) * 17, 2));
+        if (plane == 0 & tx < 4) default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.InterExtTxCdf + (3 * 4 + tx) * 17, 2));
 
         // the end of the block: its power of two, then the rest
         int group = 1;
         while (group < 11 && tab[Av1Tables.EobGroupStart + group + 1] <= eob) group++;
         int offsetBits = tab[Av1Tables.EobOffsetBits + group], extra = eob - tab[Av1Tables.EobGroupStart + group];
-        bool small = tx == 2;   // 256 coefficients, else 1024
-        Emit(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(group - 1,
-            small ? Av1ContextLayout.EobFlagCdf256 + type * 2 * 10 : Av1ContextLayout.EobFlagCdf1024 + type * 2 * 12, small ? 9 : 11));
+        // a table for each number of coefficients: 16, 64, 256, 1024
+        int flags = area == 0 ? Av1ContextLayout.EobFlagCdf16 : area == 1 ? Av1ContextLayout.EobFlagCdf64 : area == 2 ? Av1ContextLayout.EobFlagCdf256 : Av1ContextLayout.EobFlagCdf1024;
+        default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(group - 1, flags + type * 2 * (2 * area + 6), 2 * area + 5));
         if (offsetBits > 0)
         {
             int shift = offsetBits - 1;
-            Emit(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry((extra >> shift) & 1, Av1ContextLayout.EobExtraCdf + (row * Av1KeyframeConstantsGpu.EobCoefContexts + group - 3) * 3, 2));
-            if (shift > 0) Emit(sym, symAt, ref n, from, Av1SymbolStreamGpu.BitsEntry(extra & ((1 << shift) - 1), shift));
+            default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry((extra >> shift) & 1, Av1ContextLayout.EobExtraCdf + (row * Av1KeyframeConstantsGpu.EobCoefContexts + group - 3) * 3, 2));
+            if (shift > 0) default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.BitsEntry(extra & ((1 << shift) - 1), shift));
         }
 
         // the levels with a border of zeros, for the contexts
-        for (int k = 0; k < Av1FrameSequentialEncodeKernel.LevelsLength; k++) lv[k] = 0;
+        for (int k = 0; k < (coded + 4) * LevelsStride; k++) lv[k] = 0;
         for (int k = 0; k < coded * coded; k++)
         {
-            int col = k >> log2, r = k & (coded - 1), v = Abs(coefs[at + col * size + r]);
+            int col = k >> log2, r = k & (coded - 1), v = Abs(coefs[at + Place(col, r, size, byRows)]);
             if (v != 0) lv[col * LevelsStride + r] = (byte)(v < 127 ? v : 127);
         }
-        int offsets = tab[Av1Tables.NzMapCtxOffsetOffset + tx], brRow = (tx < 3 ? tx : 3) * 2 + type;
+        int offsets = tab[Av1Tables.NzMapCtxOffsetOffset + tx], brRow = area * 2 + type;
         for (int c = eob - 1; c >= 0; c--)
         {
             bool last = c == eob - 1;
@@ -393,7 +439,7 @@ internal static class Av1LargeTransformKernels
             int context = last ? (c == 0 ? 0 : c <= coded * coded / 8 ? 1 : c <= coded * coded / 4 ? 2 : 3)
                 : pos == 0 ? 0 : (near < 4 ? near : 4) + tab[offsets + pos];
             int symbol = last ? (level < 3 ? level : 3) - 1 : Three(level);
-            Emit(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(symbol, last
+            default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(symbol, last
                 ? Av1ContextLayout.CoeffBaseEobCdf + (row * Av1KeyframeConstantsGpu.SigCoefContextsEob + context) * 4
                 : Av1ContextLayout.CoeffBaseCdf + (row * Av1KeyframeConstantsGpu.SigCoefContexts + context) * 5, last ? 3 : 4));
             if (level > 2)
@@ -406,7 +452,7 @@ internal static class Av1LargeTransformKernels
                 for (int k = 0; k < 4 & more; k++)
                 {
                     int part = rest < 3 ? rest : 3;
-                    Emit(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(part, cdf, 4));
+                    default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(part, cdf, 4));
                     rest -= part;
                     more = part == 3;
                 }
@@ -416,22 +462,55 @@ internal static class Av1LargeTransformKernels
         // the signs, each with what its level has over 14
         for (int c = 0; c < eob; c++)
         {
-            int pos = tab[scan + c], v = coefs[at + (pos >> log2) * size + (pos & (coded - 1))], level = Abs(v);
+            int pos = tab[scan + c], v = coefs[at + Place(pos >> log2, pos & (coded - 1), size, byRows)], level = Abs(v);
             if (level != 0)
             {
                 int sign = v < 0 ? 1 : 0;
-                Emit(sym, symAt, ref n, from, c == 0 ? Av1SymbolStreamGpu.NamedEntry(sign, Av1ContextLayout.DcSignCdf + (type * 3 + signContext) * 3, 2)
+                default(TSink).Put(sym, symAt, ref n, from, c == 0 ? Av1SymbolStreamGpu.NamedEntry(sign, Av1ContextLayout.DcSignCdf + (type * 3 + signContext) * 3, 2)
                     : Av1SymbolStreamGpu.BitsEntry(sign, 1));
                 if (level > 14)
                 {
                     int x = level - 14, length = 0;   // Golomb: as many zeros as x has bits after its first, then x
                     for (int y = x; y != 0; y >>= 1) length++;
-                    if (length > 1) Emit(sym, symAt, ref n, from, Av1SymbolStreamGpu.BitsEntry(0, length - 1));
-                    Emit(sym, symAt, ref n, from, Av1SymbolStreamGpu.BitsEntry(x, length));
+                    if (length > 1) default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.BitsEntry(0, length - 1));
+                    default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.BitsEntry(x, length));
                 }
             }
         }
     }
 
     private static int Three(int v) => v < 3 ? v : 3;
+
+    private static int Place(int col, int row, int size, bool byRows) => byRows ? row * size + col : col * size + row;
+}
+
+/// <summary>What Av1LargeTransformKernels makes of a transform block's symbols.</summary>
+internal interface IAv1CoefficientSink
+{
+    /// <summary>The next entry (Av1SymbolStreamGpu). What <paramref name="n"/> counts, and what is at <paramref name="at"/> of <paramref name="to"/>, is the sink's.</summary>
+    void Put(ArrayView<int> to, long at, ref int n, int from, int entry);
+}
+
+/// <summary>Writes the symbols: entry number n of the block, kept if it is one of the slot's, which start at <c>from</c>.</summary>
+internal struct Av1SlotShare : IAv1CoefficientSink
+{
+    public void Put(ArrayView<int> to, long at, ref int n, int from, int entry)
+    {
+        if (n >= from & n < from + Av1LargeTransformKernels.Share) to[at + (n - from)] = entry;
+        n++;
+    }
+}
+
+/// <summary>Adds up what the symbols cost, 512 a bit, with the CDFs and prices of Av1LargeTransformKernels.PricesLength ints.</summary>
+internal struct Av1SymbolPrice : IAv1CoefficientSink
+{
+    public void Put(ArrayView<int> to, long at, ref int n, int from, int entry) => n += Of(to, entry);
+
+    public static int Of(ArrayView<int> prices, int entry)
+    {
+        if (entry < 0) return ((entry >> 24) & 31) << 9;
+        int cdf = entry & 0x3FFF, s = (entry >> 14) & 15;
+        int probability = (s > 0 ? prices[cdf + s - 1] : Av1RangeEncoderGpu.CdfProbTop) - prices[cdf + s];
+        return prices[Av1ContextLayout.Size + (probability >> 6)];
+    }
 }
