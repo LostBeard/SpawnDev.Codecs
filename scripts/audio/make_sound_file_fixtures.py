@@ -138,7 +138,8 @@ add('opus_5.1.opus', 48000, 6, far=OPUS)
 encode('opus_one_page.opus', 48000, 1, 3001, 'libopus', '-b:a', '48k')
 add('opus_one_page.opus', 48000, 1, far=OPUS)
 b = pages(encode('_b.opus', 48000, 2, 5003, *opus, seed=5))
-add('opus_chain.opus', 48000, 2, b''.join(a + b), far=OPUS)
+# ffmpeg goes on at the new link with the decoder's state of the old one, and its sound is wrong for as long as that lasts; a link is a stream of its own (RFC 7845)
+add('opus_chain.opus', 48000, 2, b''.join(a + b), np.concatenate([whole, play('_b.opus')]), OPUS)
 assert rows[-1][3] == 9001 + 5003
 add('opus_start_cut.opus', 48000, 2, b''.join(a[:2] + a[4:]), far=OPUS)
 add('opus_end_cut.opus', 48000, 2, b''.join(a)[:-100], far=OPUS)
@@ -197,7 +198,10 @@ whole = add('flac.oga', 48000, 2)
 b = pages(encode('_b.oga', 48000, 2, 5003, *flac, seed=5))
 add('flac_chain.oga', 48000, 2, b''.join(a + b))
 assert rows[-1][3] == 9001 + 5003
-add('flac_page_missing.oga', 48000, 2, b''.join(a[:3] + a[4:]))
+# FLAC's frames have their numbers: three are missing, and in their place is silence as libFLAC has it, so that the rest keeps its time. ffmpeg leaves them out.
+silent = whole.copy()
+silent[2 * 3456:2 * 6912] = 0
+add('flac_page_missing.oga', 48000, 2, b''.join(a[:3] + a[4:]), silent)
 b = pages(encode('_c.oga', 48000, 1, 5003, *flac))
 open('flac_chain_differs.oga', 'wb').write(b''.join(a + b))   # refused: two numbers of channels
 

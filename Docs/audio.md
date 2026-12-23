@@ -25,8 +25,8 @@ if (file.Audio is { } sound) Play(sound.Samples, sound.Channels, sound.SampleRat
 
 You get as many samples as the file says play, without the padding of a codec, and the channels in the order of a WAVE file. A chained Ogg
 file (a recorded radio stream) gives its links in a row; if they differ in their rate or number of channels it is refused. Damaged or missing
-pages of an Ogg file are left out, with the packets that lie partly in them, and so is other data between the pages. Integer samples become
-floats by 2^(bits - 1), so 8 to 24 bits are exact.
+pages of an Ogg file are left out, with the packets that lie partly in them (FLAC, whose frames are numbered, has silence there), and so is
+other data between the pages. Integer samples become floats by 2^(bits - 1), so 8 to 24 bits are exact.
 
 Not read: ADPCM in WAV or AIFF, CAF, raw AAC (ADTS), and FLAC in Ogg as it was before FLAC 1.1.1.
 

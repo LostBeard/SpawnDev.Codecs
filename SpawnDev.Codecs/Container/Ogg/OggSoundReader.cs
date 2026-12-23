@@ -4,13 +4,13 @@
 // here; of a chained file (streams one behind the other, such as recordings of a radio station) every link.
 //
 // What plays, by the specifications and by what ffmpeg 8.1 does with the same files (measured as a black box, 2026-12-23):
-//   A page that is damaged (its CRC says so) or missing is left out, and with it the packets that lie partly in it.
+//   A page that is damaged (its CRC says so) or missing is left out, and with it the packets that lie partly in it. FLAC's frames have their numbers, so that its decoder puts silence there.
 //   Opus drops the pre-skip from what it decodes first, also in a file whose beginning was cut off.
 //   The last page of a link (the one that says so) has the sample where the sound ends; what its packets have beyond that is left out, but nothing before that page.
 //   Vorbis's first page has the sample where its packets end: if they decode to more, the first of them lie before the beginning and are left out, unless it is the last page too.
 //
 // ffmpeg keeps to the last two rules for Opus. For Vorbis it plays what lies before the beginning and the padding behind the end of a file of one page, and at a new link half a block more,
-// which its decoder makes from the end of the link before. Those samples are not part of the sound.
+// which its decoder makes from the end of the link before. Those samples are not part of the sound. Its Opus decoder goes on at a new link with the state of the old one, and that sounds wrong.
 
 using SpawnDev.Codecs.Video;
 

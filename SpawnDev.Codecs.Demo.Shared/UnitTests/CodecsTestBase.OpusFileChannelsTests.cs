@@ -138,7 +138,8 @@ public abstract partial class CodecsTestBase
 
                 var opus = OpusLayout.Of(head) ?? throw new Exception($"{name}: no decoder takes this OpusHead: {Convert.ToHexString(head)}");
                 using var dec = opus.Decoder(acc);
-                dec.OutputGainQ8 = opus.GainQ8;
+                // the gain after the matrix, as the loaders apply it (libopus's own, OutputGainQ8, clips every stream before the matrix: 0.7 dB less for 11 channels)
+                dec.Scale *= MathF.Pow(10, opus.GainQ8 / 5120f);
                 var decoded = new List<float>();
                 foreach (var p in packets) decoded.AddRange(await dec.DecodePacketAsync(p));
                 var snr = ChannelSnr(pcm, decoded, channels, preSkip);

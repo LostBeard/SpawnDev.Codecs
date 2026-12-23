@@ -182,8 +182,8 @@ def pictures(path):
         g, b, r = np.frombuffer(raw[at:at + size], dtype='<u2').reshape(3, h, w)
         md5s.append(hashlib.md5((np.stack([r, g, b], axis=2).astype(np.float32) * K).astype('<f4').tobytes()).hexdigest())
     print(f'  {len(md5s)} pictures {w}x{h}', f)
-    a, b = s['avg_frame_rate'].split('/')
-    return [w, h, int(a) // int(b) if int(b) else 24, {None: 2, 'bt709': 1}[f.get('color_transfer')], ','.join(md5s)]
+    a, b = (int(x) for x in s['avg_frame_rate'].split('/'))
+    return [w, h, 24 if b == 0 else a // b if a % b == 0 else a / b, {None: 2, 'bt709': 1}[f.get('color_transfer')], ','.join(md5s)]
 
 
 rows = []
