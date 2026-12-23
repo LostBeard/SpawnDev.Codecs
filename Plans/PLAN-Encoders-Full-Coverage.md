@@ -138,7 +138,9 @@ reference_select = 0, every global motion type IDENTITY.
            a position splits where that is closer by `SplitSteps` AC steps. Right on Velocity: same bytes with it off; moving squares -4 to -20 %.
         b. intra positions as four 8x8 blocks, by the same rate-distortion cost as the modes (key frames too). Right on Velocity 2026-12-23, moving squares, off -> on: key frames 352x288 q60 24594 -> 22597 B (luma MAE 1.017 -> 0.893), q140 13452 -> 13224 (2.479 -> 2.134), 834x470 q100 73022 -> 69655 (1.463 -> 1.298); inter frames with a and b -9 to -22 % B. Costs a second mode search a position.
         c. 32x32 and 64x64 blocks where all four parts have one vector and no coefficients (no larger transform needed; `LargeBlocks`: right on Velocity 2026-12-23, a repeated frame -20 to -26 % B); then with TX_32X32 / TX_64X64.
-           The second (`LargeTransforms`, Av1LargeTransformKernels; written 2026-12-23, not built): after the inter residual pass, before the intra blocks, a
+           The second (`LargeTransforms`, Av1LargeTransformKernels; right on Velocity 2026-12-23, but 2 to 6 % MORE bytes: a rule of 4 + 2 log2 bits a level had no
+           price for zeros; since then the real symbols' prices with the frame's starting probabilities, for these and for `DropLambdaDivisor` (Av1DropKernels),
+           not built): after the inter residual pass, before the intra blocks, a
            block replaces its four quarters where its transforms are worth more for their bits. Forward: a plain DCT sum with a cosine table (small shader);
            inverse: the decoder's kernel. Its symbols are shared out over its slots. Key frames' intra blocks stay at 16x16 and below.
            Moving clips hardly merged: a still background keeps a few +-1 coefficients. So `DropLambdaDivisor`: an inter transform block

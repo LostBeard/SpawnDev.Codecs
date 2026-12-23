@@ -290,7 +290,10 @@ internal static class Av1LargeTransformKernels
     }
 
     /// <summary>The squared error that symbols of <paramref name="price"/> have to be worth.</summary>
-    private static long Worth(Av1LargeTransformArgs a, int price) => ((long)a.Lambda * price) >> 9;
+    private static long Worth(Av1LargeTransformArgs a, int price) => Worth(a.Lambda, price);
+
+    /// <inheritdoc cref="Worth(Av1LargeTransformArgs, int)"/>
+    internal static long Worth(int lambda, int price) => ((long)lambda * price) >> 9;
 
     /// <summary>Quantizer: thread = coefficient. The levels to the coefficient buffer, and what a decoder makes of them in their place.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
@@ -392,7 +395,7 @@ internal static class Av1LargeTransformKernels
     /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a DCT_DCT inter block of <paramref name="size"/> 4 to 64 with its levels at
     /// <paramref name="at"/>, column by column, or row by row as the slots have them. <typeparamref name="TSink"/> writes them or adds up their prices.
     /// </summary>
-    private static void Coefficients<TSink>(ArrayView<int> tab, ArrayView<int> coefs, int at, bool byRows, ArrayView<int> sym, long symAt, ref int n, int from, ArrayView<byte> lv,
+    internal static void Coefficients<TSink>(ArrayView<int> tab, ArrayView<int> coefs, int at, bool byRows, ArrayView<int> sym, long symAt, ref int n, int from, ArrayView<byte> lv,
         int size, int plane, int skipContext, int signContext) where TSink : struct, IAv1CoefficientSink
     {
         int tx = size == 64 ? 4 : size == 32 ? 3 : size == 16 ? 2 : size == 8 ? 1 : 0, area = tx < 3 ? tx : 3, log2 = area + 2, coded = 1 << log2;   // 64 points: the lower 32 frequencies

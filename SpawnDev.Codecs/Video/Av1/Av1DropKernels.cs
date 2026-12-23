@@ -1,0 +1,110 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// AV1 inter blocks: which transform blocks keep their coefficients. After the residual pass (Av1InterEncodeKernels.ResidualKernel), which codes every
+// coefficient that does not round to zero, and before anything looks at the blocks' contexts:
+//   1. Gains (thread = a plane of a block): the squared error its coefficients take away.
+//   2. Choice (thread = block): a plane keeps them if that is worth more than their symbols cost, with the probabilities the frame starts from
+//      (Av1LargeTransformKernels.Coefficients, the walk that writes them); and the block any at all only if they are worth more than its skip flag, with which no
+//      plane has a symbol. The contexts are the neighbours' as the residual pass left them, so every backend decides alike, in any order.
+//   3. Apply (thread = a plane of a block): the others get their prediction back and no coefficients.
+// A pass of its own, not a part of the residual kernel: the time WebGPU takes to build a pipeline grows faster than the shader.
+
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.Codecs.Video.Av1.Decoder;
+
+namespace SpawnDev.Codecs.Video.Av1;
+
+/// <summary>The passes that leave out coefficients of AV1 inter blocks which are not worth their bits (see the file header).</summary>
+internal static class Av1DropKernels
+{
+    /// <summary>Block number <paramref name="block"/> (four a 16x16 position, raster): false where there is no inter block.</summary>
+    private static bool Locate(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int block, out int miRow, out int miCol, out bool whole)
+    {
+        int cols = Av1InterEncodeKernels.Cols16(p), position = block >> 2, k = block & 3;
+        int row16 = position / cols * 4, col16 = (position - position / cols * cols) * 4;
+        miRow = row16 + (k >> 1) * 2;
+        miCol = col16 + (k & 1) * 2;
+        whole = false;
+        if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return false;
+        whole = Av1InterEncodeKernels.IsWhole(mi, p, row16, col16);
+        return !(whole & k != 0) && mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] != 0;
+    }
+
+    /// <summary>Gains: thread = a plane of a block (<see cref="Locate"/>; a 16x16 block is its position's first). Pixels past the picture count for nothing.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void GainsKernel(Index1D i, ArrayView<byte> src, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> mi, ArrayView<int> gains,
+        Av1FrameSeqEncodeParams p)
+    {
+        int block = i / 3, plane = i - block * 3;
+        if (!Locate(mi, p, block, out int miRow, out int miCol, out bool whole)) return;
+        int size = Av1InterEncodeKernels.PlaneSize(whole, plane), at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
+        int x = plane == 0 ? miCol * 4 : miCol * 2, y = plane == 0 ? miRow * 4 : miRow * 2;
+        int srcW = plane == 0 ? p.Width : p.ChromaWidth, srcH = plane == 0 ? p.Height : p.ChromaHeight;
+        int srcAt = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
+        int gain = 0;   // at most 256 * 255^2
+        for (int k = 0; k < size * size; k++)
+        {
+            int r = k / size, c = k - r * size;
+            if (y + r < srcH & x + c < srcW)
+            {
+                int s = src[srcAt + (y + r) * srcW + x + c], before = s - prediction[at + r * stride + c], after = s - frame[at + r * stride + c];
+                gain += before * before - after * after;
+            }
+        }
+        gains[i] = gain;
+    }
+
+    /// <summary>
+    /// Choice: thread = block, from args.Start on. In the place of its first gain it leaves the planes that keep their coefficients, a bit each.
+    /// <paramref name="levels"/>: Av1FrameSequentialEncodeKernel.LevelsLength bytes of scratch a thread.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void ChooseKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> coefs, ArrayView<int> mi, ArrayView<int> gains, ArrayView<byte> levels,
+        Av1ResidualArgs args)
+    {
+        var p = args.P;
+        int block = args.Start + i;
+        if (!Locate(mi, p, block, out int miRow, out int miCol, out bool whole)) return;
+        int g = Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase), sbCols = Av1InterEncodeKernels.SbCols(tile);
+        var tileCoefs = coefs.SubView((long)g * args.CoefStride, args.CoefStride);
+        var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
+        int size4 = whole ? 4 : 2, kept = 0;
+        long value = 0;   // against the skip flag
+        for (int plane = 0; plane < 3; plane++)
+        {
+            int size = Av1InterEncodeKernels.PlaneSize(whole, plane), tx = size == 16 ? 2 : size == 8 ? 1 : 0;
+            int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, size4, size4);
+            int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, size4, size4);
+            int price = 0;
+            Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.PlaneCoefs(slotBase, whole, block & 3, plane), true, prices, 0, ref price, 0,
+                scratch, size, plane, skipContext, signContext);
+            long with = 64L * gains[block * 3 + plane] - Av1LargeTransformKernels.Worth(args.Lambda, price);
+            long without = -Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
+                Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (tx * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2)));
+            bool keep = with > without;   // never where it has none: the same price, and no gain
+            if (keep) kept |= 1 << plane;
+            value += keep ? with : without;
+        }
+        gains[block * 3] = value > 0 ? kept : 0;
+    }
+
+    /// <summary>Apply: thread = a plane of a block.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void ApplyKernel(Index1D i, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> coefs, ArrayView<int> mi, ArrayView<int> gains, Av1ResidualArgs args)
+    {
+        var p = args.P;
+        int block = i / 3, plane = i - block * 3;
+        if (!Locate(mi, p, block, out int miRow, out int miCol, out bool whole) || ((gains[block * 3] >> plane) & 1) != 0) return;
+        Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out _, out int slotBase);
+        int size = Av1InterEncodeKernels.PlaneSize(whole, plane), at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
+        int from = Av1InterEncodeKernels.PlaneCoefs(slotBase, whole, block & 3, plane), context = Av1InterEncodeKernels.PlaneContext(slotBase, whole, block & 3, plane);
+        for (int k = 0; k < size * size; k++)
+        {
+            int r = k / size, pixel = at + r * stride + (k - r * size);
+            coefs[from + k] = 0;
+            frame[pixel] = prediction[pixel];
+        }
+        for (int k = 0; k < (whole ? 4 : 1); k++) coefs[context + k * 3] = 0;   // a 16x16 block's are there for each 8x8 unit
+    }
+}

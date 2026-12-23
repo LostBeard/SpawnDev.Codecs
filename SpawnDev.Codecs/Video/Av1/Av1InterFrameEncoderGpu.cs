@@ -182,10 +182,13 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     // per picture size: the frame's prediction, the samples being transformed (two halves), the blocks' records, the decoder's transform records and scratch
     private MemoryBuffer1D<int, Stride1D.Dense>? _prediction, _largeWork, _largeBlocks, _largeRecords, _inverseScratch;
     private int _levelsAt;
-    private MemoryBuffer1D<int, Stride1D.Dense>? _prices;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _prices, _gains;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _dropGains = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1ResidualArgs> _dropChoose = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _dropApply = null!;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _priceLevels;
 
-    /// <summary>Threads of a launch that prices coefficients (Av1LargeTransformKernels.PriceKernel); each has its own scratch.</summary>
+    /// <summary>Threads of a launch that prices coefficients (Av1LargeTransformKernels.PriceKernel, Av1DropKernels.ChooseKernel); each has its own scratch.</summary>
     private const int PriceWave = 8192;
     private readonly MemoryBuffer1D<ushort, Stride1D.Dense> _constsUshort;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
@@ -300,6 +303,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             },
             async () => _fill = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Av1InterEncodeKernels.FillKernel),
             async () => { if (LargeTransforms) await LoadLargeTransformsAsync(); },
+            async () => { if (DropLambdaDivisor > 0) await LoadDropAsync(); },
             async () =>
             {
                 _rangeCode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
@@ -310,15 +314,22 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             });
     }
 
+    private Task LoadDropAsync()
+    {
+        var a = _acc;
+        return KernelLoadBatch.TogetherAsync(a,
+            async () => _dropGains = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams>(Av1DropKernels.GainsKernel),
+            async () => _dropChoose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<byte>, Av1ResidualArgs>(Av1DropKernels.ChooseKernel),
+            async () => _dropApply = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1ResidualArgs>(Av1DropKernels.ApplyKernel));
+    }
+
     private Task LoadLargeTransformsAsync()
     {
         var a = _acc;
         _cosines ??= a.Allocate1D(Av1LargeTransformKernels.Cosines());
-        if (_prices == null)
-        {
-            _prices = a.Allocate1D<int>(Av1LargeTransformKernels.PricesLength);
-            _prices.View.SubView(Av1ContextLayout.Size, Av1LargeTransformKernels.PricesLength - Av1ContextLayout.Size).CopyFromCPU(Av1LargeTransformKernels.Prices());
-        }
         return KernelLoadBatch.TogetherAsync(a,
             async () => _candidates = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.CandidatesKernel),
             async () => _largeResidual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
@@ -452,7 +463,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int plane = 0; plane < 3; plane++)
             _predict(new Index1D((_p.ReconWidth >> (plane > 0 ? 1 : 0)) * (_p.ReconHeight >> (plane > 0 ? 1 : 0))),
                 _frame!.View, _reference.View, _meta!.View, _mi!.View, _tables.View, _noMask!.View, plane);
-        if (LargeTransforms) _prediction!.View.CopyFrom(_frame!.View);
+        bool drop = DropLambdaDivisor > 0;
+        if (LargeTransforms | drop) (_prediction ??= _acc.Allocate1D<int>(_frame!.Length)).View.CopyFrom(_frame!.View);
         int positions = checked((int)_mvs.Length), wave = checked((int)(_xfByte!.Length / Av1InterEncodeKernels.PredictBytes));
         var pacer = new LaunchPacer(_acc);
         // the quantizer's steps (8-bit tables, the frame's base_q_idx: a frame parameter, as the key frame encoder's)
@@ -461,9 +473,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         {
             _residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
                 _xfByte.View, _xfInt!.View, _xfShort!.View, _mi.View,
-                new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, DropLambdaDivisor == 0 ? 0 : Math.Max(1, qAc * qAc / DropLambdaDivisor), InterDeadZone));
+                new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, 0, InterDeadZone));
             await pacer.LaunchedAsync();
         }
+        if (LargeTransforms | drop) StartPrices();
+        if (drop) await DropResidualsAsync(pacer, qAc);
         if (LargeTransforms) await CodeLargeBlocksAsync(pacer, qDc, qAc);   // before the intra blocks, which predict from this
         if (LastIntraPositions > 0) await ReconstructIntraAsync(pacer, qDc, qAc);
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi.View, _coefs!.View, _p, _coefStride);
@@ -756,8 +770,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         var samples = new Index1D(half);
         _skip(cells, _mi!.View, _coefs!.View, _p, _coefStride);
         if (LargeBlocks) Merge(1);
-        var (cdfs, cdfsAt) = StartingCdfs(_contextKept && AdaptProbabilities);
-        _startContexts(new Index1D(Av1ContextLayout.Size), _prices!.View, cdfs, cdfsAt);
         for (int log2 = 2; log2 <= 3; log2++)
         {
             int blocks = log2 == 2 ? units * 4 : units, records = blocks * 3;
@@ -776,7 +788,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             _candidateLevels(samples, _coefs.View, _largeBlocks.View, _largeWork.View, a);
             for (int first = 0; first < blocks * Av1LargeTransformKernels.PricedPlanes; first += PriceWave)
             {
-                _price(new Index1D(Math.Min(PriceWave, blocks * Av1LargeTransformKernels.PricedPlanes - first)), _tables.View, _prices.View, _mi.View, _coefs.View, _largeBlocks.View,
+                _price(new Index1D(Math.Min(PriceWave, blocks * Av1LargeTransformKernels.PricedPlanes - first)), _tables.View, _prices!.View, _mi.View, _coefs.View, _largeBlocks.View,
                     _priceLevels!.View, a, first);
                 await pacer.LaunchedAsync();
             }
@@ -809,6 +821,36 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             await pacer.LaunchedAsync();
         }
         _applyModes(new Index1D(cells), _mi!.View, _modes!.View, _p);
+    }
+
+    /// <summary>The probabilities this frame starts from to <c>_prices</c>, and the buffers of the passes that price symbols.</summary>
+    private void StartPrices()
+    {
+        if (_prices == null)
+        {
+            _prices = _acc.Allocate1D<int>(Av1LargeTransformKernels.PricesLength);
+            _prices.View.SubView(Av1ContextLayout.Size, Av1LargeTransformKernels.PricesLength - Av1ContextLayout.Size).CopyFromCPU(Av1LargeTransformKernels.Prices());
+        }
+        // a 64x64 unit has 64 blocks of 8x8 and 60 planes of large blocks and their quarters
+        _priceLevels ??= _acc.Allocate1D<byte>(Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * 64L) * Av1FrameSequentialEncodeKernel.LevelsLength);
+        var (cdfs, cdfsAt) = StartingCdfs(_contextKept && AdaptProbabilities);
+        _startContexts(new Index1D(Av1ContextLayout.Size), _prices.View, cdfs, cdfsAt);
+    }
+
+    /// <summary>Leaves out the inter blocks' coefficients that are not worth their bits (Av1DropKernels).</summary>
+    private async Task DropResidualsAsync(LaunchPacer pacer, int qAc)
+    {
+        int blocks = checked((int)_mvs!.Length * 4);
+        _gains ??= _acc.Allocate1D<int>(blocks * 3L);
+        _dropGains(new Index1D(blocks * 3), _source!.View, _prediction!.View, _frame!.View, _mi!.View, _gains.View, _p);
+        int lambda = Math.Max(1, qAc * qAc / DropLambdaDivisor), wave = Math.Min(PriceWave, blocks);
+        for (int at = 0; at < blocks; at += wave)
+        {
+            _dropChoose(new Index1D(Math.Min(wave, blocks - at)), _tables.View, _prices!.View, _coefs!.View, _mi.View, _gains.View, _priceLevels!.View,
+                new Av1ResidualArgs(_p, at, _coefStride, -1, 0, 0, 0, 0, lambda));
+            await pacer.LaunchedAsync();
+        }
+        _dropApply(new Index1D(blocks * 3), _prediction.View, _frame.View, _coefs!.View, _mi.View, _gains.View, new Av1ResidualArgs(_p, 0, _coefStride, -1, 0, 0, 0, 0, lambda));
     }
 
     /// <summary>The CDFs a frame starts from: those kept of the frame before, or the defaults for its quantizer; and where they start in their buffer.</summary>
@@ -912,11 +954,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (LargeTransforms)
         {
             int records = Av1LargeTransformKernels.Units(_p) * 4 * 3;
-            _prediction = _acc.Allocate1D<int>(_frame!.Length);
             _largeWork = _acc.Allocate1D<int>(2L * largeInts);
             _largeBlocks = _acc.Allocate1D<int>(Av1LargeTransformKernels.Units(_p) * 4 * Av1LargeTransformKernels.BlockInts);
             _largeRecords = _acc.Allocate1D<int>(records * Av1TxRec.Stride);
-            _priceLevels = _acc.Allocate1D<byte>((long)Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * 4 * Av1LargeTransformKernels.PricedPlanes) * Av1FrameSequentialEncodeKernel.LevelsLength);
             _inverseScratch = _acc.Allocate1D<int>((long)Math.Min(records, Av1ReconKernels.ItxThreads) * Av1Itx.ScratchInts);
         }
         long wave = Math.Min(ResidualWave, _mvs.Length);
@@ -987,8 +1027,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _source?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
         _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _mvs8 = _mvs8Next = _costs8 = _searchArgs = _modes = _modeScratch = null;
         _coefs?.Dispose(); _xfInt?.Dispose(); _xfByte?.Dispose(); _xfShort?.Dispose();
-        _prediction?.Dispose(); _largeWork?.Dispose(); _largeBlocks?.Dispose(); _largeRecords?.Dispose(); _inverseScratch?.Dispose(); _priceLevels?.Dispose();
+        _prediction?.Dispose(); _largeWork?.Dispose(); _largeBlocks?.Dispose(); _largeRecords?.Dispose(); _inverseScratch?.Dispose(); _priceLevels?.Dispose(); _gains?.Dispose();
         _priceLevels = null;
+        _gains = null;
         _prediction = _largeWork = _largeBlocks = _largeRecords = _inverseScratch = null;
         _coefs = _xfInt = null; _xfByte = null; _xfShort = null;
         _source = _referenceLuma = _half = _quarter = null;
