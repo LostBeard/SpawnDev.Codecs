@@ -44,7 +44,7 @@ and reads back the finished file or picture. The same library and the same kerne
   coding, tiles) and the VP9 decoder decodes every profile (0..3: 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4, 8 / 10 / 12-bit) and
   matches libvpx bit for bit on its 303 profile-0 and 11 profile 1..3 conformance vectors; the VP8 decoder (`Vp8DecoderGpu`, key and inter frames) matches libvpx bit for bit on its 62 VP8 conformance
   vectors; the AV1 decoder (`Av1DecoderGpu`, every AV1 tool, 8 / 10-bit, IVF / WebM / MP4) matches libaom bit for bit on
-  its 242 conformance vectors; the AV1 encoder writes inter frames in files, the VP8 encoder is keyframe-only. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
+  its 242 conformance vectors; the AV1 and VP8 encoders write inter frames in files. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
   `WebMVideoLoaderGpu` loads a VP9 WebM back as RGB frames; `VideoLoaderGpu` loads VP9 and AV1 from WebM, MP4 and IVF,
   bit-exact with ComfyUI's LoadVideo (BT.601 / BT.709, 8 and 10-bit).
 - **Audio:** an Opus decoder (SILK, CELT, hybrid, loss concealment) and a CELT-only Opus encoder that are byte-identical

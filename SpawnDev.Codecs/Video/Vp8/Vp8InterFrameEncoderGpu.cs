@@ -39,7 +39,7 @@ namespace SpawnDev.Codecs.Video.Vp8;
 /// Up to four segments of a VP8 picture's macroblocks, each with its own quantizer and loop filter level (RFC 6386 section 9.3): a region of interest
 /// (<see cref="Map"/>), or adaptive quantization by the macroblocks' activity (no map).
 /// </summary>
-internal sealed class Vp8Segments
+public sealed class Vp8Segments
 {
     /// <summary>The values below replace the frame's quantizer index and filter level (true), or are added to them (false).</summary>
     public bool Absolute { get; init; }
@@ -52,7 +52,8 @@ internal sealed class Vp8Segments
 
     /// <summary>
     /// The segment (0 .. 3) of each macroblock, a byte each in raster order, on the encoder's accelerator; it must live while frames are encoded and may
-    /// change between them. Null: by activity (0 flat .. 3 busy, against the frame's mean).
+    /// change between them. Null: by activity (0 flat .. 3 busy, against the frame's mean). For a video file (<see cref="VideoFileEncodeOptions.Vp8Segments"/>):
+    /// one picture's map for every frame, or a map for each frame, one after the other.
     /// </summary>
     public ArrayView1D<byte, Stride1D.Dense>? Map { get; init; }
 
@@ -180,10 +181,12 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         set { value?.Check(); _segments = value; _metaQ = -1; _segmentRestart = true; }
     }
     private Vp8Segments? _segments;
+    /// <summary>Where the next frame's map starts in <see cref="Vp8Segments.Map"/>: clips with a map for each frame.</summary>
+    internal int SegmentMapStart;
     private bool _segmentRestart = true;   // the next frame sends the segments' data and map: the decoder does not hold them
     private MemoryBuffer1D<byte, Stride1D.Dense>? _segmentMap;
     private MemoryBuffer1D<int, Stride1D.Dense>? _activity;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>> _segment;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, int> _segment;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, int> _activityKernel;
     private readonly Action<Index1D, ArrayView<int>, int> _meanActivity;
     private readonly Action<Index1D, ArrayView<int>, ArrayView<byte>, int> _activityMap;
@@ -266,7 +269,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             Vp8InterEncodeKernels.RowSseKernel);
         _pick = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8InterEncodeKernels.PickLevelKernel);
         _levels = accelerator.Allocate1D(FilterLevels);
-        _segment = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>>(Vp8InterEncodeKernels.SegmentKernel);
+        _segment = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, int>(Vp8InterEncodeKernels.SegmentKernel);
         _activityKernel = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, int>(Vp8InterEncodeKernels.ActivityKernel);
         _meanActivity = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int>(Vp8InterEncodeKernels.MeanActivityKernel);
         _activityMap = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, int>(Vp8InterEncodeKernels.ActivityMapKernel);
@@ -577,9 +580,11 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         if (segments == null) { SetSegmentHeader(enabled: false); return; }
         int mbs = _mbCols * _mbRows;
         ArrayView<byte> map;
+        int mapStart = 0;
         if (segments.Map is { } given)
         {
-            if (given.Length < mbs) throw new ArgumentException($"The segment map has {given.Length} bytes; this picture has {mbs} macroblocks.");
+            mapStart = SegmentMapStart;
+            if (given.Length < (long)mapStart + mbs) throw new ArgumentException($"The segment map has {given.Length} bytes; this picture's {mbs} macroblocks start at {mapStart}.");
             map = given;
         }
         else
@@ -589,7 +594,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             _activityMap(new Index1D(mbs), _activity.View, _segmentMap!.View, mbs);
             map = _segmentMap.View;
         }
-        _segment(new Index1D(mbs), _recs!.View, map);
+        _segment(new Index1D(mbs), _recs!.View, map, mapStart);
         SetSegmentHeader(enabled: true, restart: keyFrame || _segmentRestart);
         _segmentRestart = false;
     }

@@ -22,6 +22,8 @@
   (1.32 / 1.57). ffmpeg shows the encoder's own reconstruction in every test, also on a Radeon RX 590. No launch
   grows with the picture: the tokens are written 16 macroblocks at a time, and the search and filter passes are submitted in parts.
   CUDA, OpenCL, WebGPU and Wasm; not WebGL.
+  Options: `VideoFileEncodeOptions.Vp8TokenPartitions` (1, 2, 4 or 8) and `Vp8Segments` (up to four segments of macroblocks with their
+  own quantizer and loop filter level: a region of interest with one map for the clip or one for each frame, or adaptive quantization).
 - **AV1 files: chroma from luma.** Intra blocks, in key frames and for new content in inter frames, can predict their colour from
   their own brightness (UV_CFL_PRED), where that codes better. 352x288 at q 60, off / on: a texture whose colour follows its
   brightness 45201 / 30136 bytes at a chroma error of 1.767 / 0.654; a smooth picture 16180 / 15242 bytes at 1.149 / 1.025; an inter

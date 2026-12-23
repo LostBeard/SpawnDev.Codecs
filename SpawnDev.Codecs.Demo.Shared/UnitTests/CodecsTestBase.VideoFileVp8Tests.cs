@@ -6,6 +6,8 @@
 // also at its frames. WebM and Matroska: our decoder (Vp8DecoderGpu) and ffmpeg (libvpx) decode the same pictures; MP4 (vp08):
 // ffmpeg decodes the WebM's pictures.
 
+using ILGPU;
+using ILGPU.Runtime;
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Vp8;
 using SpawnDev.UnitTesting;
@@ -79,6 +81,114 @@ public abstract partial class CodecsTestBase
             // key-frames-only file at a LOWER error. The bound is what they do now; V4 (probability updates, SPLITMV, golden) tightens it
             if (inter.File.Length * 4 > keyOnly.File.Length * 3) failures.Add($"inter frames: {inter.File.Length} bytes, more than 75 % of the {keyOnly.File.Length} with key frames only");
             if (inter.Error > keyOnly.Error + 0.05) failures.Add($"inter frames: luma error {inter.Error:F2}, key frames only {keyOnly.Error:F2}");
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// The VP8 options of a file: token partitions (the same pictures, each frame a few bytes longer), a region of interest that changes sides
+    /// during the clip (a segment map for each frame: the finer side's error must follow it), one map for the clip, adaptive quantization over a
+    /// scene cut, and options that make no sense. Our decoder and ffmpeg show the same pictures; the encoder keeps nothing for the next file.
+    /// </summary>
+    [TestMethod(Timeout = 900000)]
+    public async Task VideoFileEncoder_Vp8_SegmentsAndTokenPartitions()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            const int w = 352, h = 288, frames = 8, cut = 4, swap = 2, mbCols = 22, mbs = 22 * 18;
+            // fine detail everywhere (every block has a residual), panning; another picture from the cut on
+            float[] Grey(int t)
+            {
+                var plane = Vp8PanPlane(w, h, 1, 0.75, 0.25, t < cut ? t : t + 100, 0);
+                var f = new float[w * h];
+                for (int y = 0; y < h; y++)
+                    for (int x = 0; x < w; x++)
+                    {
+                        double v = plane[y * w + x] * 0.7 + 38 + 24 * Math.Sin((x - 0.75 * t) * 1.9 + y * 0.7) * Math.Cos((y - 0.25 * t) * 1.6);
+                        f[y * w + x] = (float)Math.Clamp((t < cut ? v : 255 - v) / 255, 0, 1);
+                    }
+                return f;
+            }
+            var clip = Enumerable.Range(0, frames).Select(Grey).ToList();
+            var expected = clip.Select(f => f.Select(v => (byte)Math.Round(16 + 219 * v)).ToArray()).ToList();
+            using var encoder = new VideoFileEncoderGpu(acc);
+            var failures = new List<string>();
+
+            async Task<(byte[] File, List<byte[]> Pictures, int[] Lengths, int[] Keys)> EncodeAsync(string name, int? partitions, Vp8Segments? segments)
+            {
+                byte[] file = await encoder.EncodeAsync(clip, w, h, 24, 1, null, new VideoFileEncodeOptions
+                {
+                    Codec = VideoCodec.Vp8, Container = VideoContainer.WebM, QIndex = 45, FrameChannels = 1, Vp8TokenPartitions = partitions, Vp8Segments = segments,
+                });
+                var pictures = new List<byte[]>();
+                using (var dec = new Vp8DecoderGpu(acc))
+                    await foreach (var f in dec.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                if (pictures.Count != frames) failures.Add($"{name}: {pictures.Count} pictures decoded, {frames} encoded");
+                if (FfmpegOracle.IsAvailable())
+                {
+                    var theirs = FfmpegOracle.DecodeVideoI420(file, ".webm", w, h);
+                    if (theirs.Count != frames) failures.Add($"{name}: ffmpeg decoded {theirs.Count} pictures");
+                    for (int f = 0; f < Math.Min(theirs.Count, pictures.Count); f++)
+                        if (!theirs[f].AsSpan().SequenceEqual(pictures[f])) failures.Add($"{name} frame {f}: ffmpeg's picture differs from ours");
+                }
+                var packets = Vp8Packets.ReadFile(file);
+                return (file, pictures, packets.Select(p => p.Length).ToArray(), packets.Select((p, i) => p.Length > 0 && (p[0] & 1) == 0 ? i : -1).Where(i => i >= 0).ToArray());
+            }
+            // the luma error of the left (0) or right (1) half of frame f
+            double Half(List<byte[]> pictures, int f, int side)
+            {
+                if (f >= pictures.Count) return double.NaN;
+                long sum = 0;
+                for (int y = 0; y < h; y++)
+                    for (int x = side * w / 2; x < (side + 1) * w / 2; x++) sum += Math.Abs(pictures[f][y * w + x] - expected[f][y * w + x]);
+                return sum / (w / 2.0 * h);
+            }
+            // segment 1 (finer) on one half, segment 0 (coarser) on the other
+            byte[] Map(int fine) => Enumerable.Range(0, mbs).Select(k => (byte)((k % mbCols >= mbCols / 2 ? 1 : 0) == fine ? 1 : 0)).ToArray();
+            Vp8Segments Region(ArrayView1D<byte, Stride1D.Dense> map) => new() { Quantizer = new[] { 40, -35, 0, 0 }, Map = map };
+
+            var plain = await EncodeAsync("default", null, null);
+            var eight = await EncodeAsync("8 partitions", 8, null);
+            for (int f = 0; f < frames; f++)
+            {
+                int more = eight.Lengths[f] - plain.Lengths[f];
+                if (more is < 21 or > 70) failures.Add($"8 partitions, frame {f}: {more} bytes more than with one, expected 21 .. 70");
+                if (!eight.Pictures[f].AsSpan().SequenceEqual(plain.Pictures[f])) failures.Add($"8 partitions, frame {f}: another picture than with one");
+            }
+
+            // the finer half: left, from frame `swap` on right
+            using var moving = acc.Allocate1D(Enumerable.Range(0, frames).SelectMany(f => Map(f < swap ? 0 : 1)).ToArray());
+            var region = await EncodeAsync("a map for each frame", null, Region(moving.View));
+            string errors = string.Join(", ", Enumerable.Range(0, frames).Select(f => $"{Half(region.Pictures, f, 0):F2}/{Half(region.Pictures, f, 1):F2}"));
+            foreach (int f in new[] { 0, 1 })
+                if (!(Half(region.Pictures, f, 0) * 1.3 < Half(region.Pictures, f, 1))) failures.Add($"a map for each frame: frame {f} is not finer on the left: {errors}");
+            foreach (int f in new[] { cut, cut + 1 })
+                if (!(Half(region.Pictures, f, 1) * 1.3 < Half(region.Pictures, f, 0))) failures.Add($"a map for each frame: frame {f} is not finer on the right: {errors}");
+            if (!(Half(region.Pictures, swap, 1) * 1.3 < Half(region.Pictures, swap - 1, 1))) failures.Add($"a map for each frame: the right half does not get finer at frame {swap}: {errors}");
+
+            // one map for the clip = the same map for every frame
+            using var one = acc.Allocate1D(Map(0));
+            using var repeated = acc.Allocate1D(Enumerable.Range(0, frames).SelectMany(_ => Map(0)).ToArray());
+            var single = await EncodeAsync("one map", null, Region(one.View));
+            var same = await EncodeAsync("the same map for each frame", null, Region(repeated.View));
+            if (!single.File.AsSpan().SequenceEqual(same.File)) failures.Add("one map for the clip and the same map for each frame give different files");
+
+            var adaptive = await EncodeAsync("adaptive quantization", null, Vp8Segments.AdaptiveQuantization());
+            if (adaptive.File.AsSpan().SequenceEqual(plain.File)) failures.Add("adaptive quantization changed nothing");
+
+            var again = await EncodeAsync("default again", null, null);
+            if (!again.File.AsSpan().SequenceEqual(plain.File)) failures.Add("the file after those with segments differs from the first one: the encoder kept something");
+
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("3 partitions", 3, null), "3 token partitions");
+            await ThrowsAsync<ArgumentException>(() => EncodeAsync("short map", null, Region(moving.View.SubView(0, mbs + 1))), "a map of a picture and a byte");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("quantizer 200", null, new Vp8Segments { Quantizer = new[] { 200, 0, 0, 0 } }), "a quantizer of 200");
+
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP8 file options, {frames} frames {w}x{h} q45: default {plain.File.Length} B (key frames {string.Join(",", plain.Keys)}), 8 partitions {eight.File.Length} B, " +
+                $"region of interest {region.File.Length} B (key frames {string.Join(",", region.Keys)}; luma error left/right by frame {errors}), one map {single.File.Length} B, " +
+                $"adaptive quantization {adaptive.File.Length} B; ffmpeg {FfmpegVerdict(failures, "")}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
         }
         finally { ReleaseAccelerator(ctx, acc); }

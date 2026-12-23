@@ -76,6 +76,17 @@ public sealed record VideoFileEncodeOptions
     /// </summary>
     public int? Av1LevelLimit { get; init; }
     /// <summary>
+    /// VP8: the token partitions of a frame, 1, 2, 4 or 8: a decoder can read each with its own thread; every one past the first costs a frame
+    /// about seven bytes. The pictures are the same. Null: 1, from 640x480 on 4, from 1280x720 on 8.
+    /// </summary>
+    public int? Vp8TokenPartitions { get; init; }
+    /// <summary>
+    /// VP8: up to four segments of a picture's macroblocks, each with its own quantizer and loop filter level: a region of interest
+    /// (<see cref="Vp8.Vp8Segments.Map"/>: one map for the clip or one for each frame, on the encoder's accelerator), or
+    /// <see cref="Vp8.Vp8Segments.AdaptiveQuantization"/>. Null: every macroblock takes <see cref="QIndex"/>.
+    /// </summary>
+    public Vp8Segments? Vp8Segments { get; init; }
+    /// <summary>
     /// Floats per pixel of the input frames: 3 (R, G, B: ComfyUI's IMAGE), 4 (R, G, B, A: alpha is not coded) or 1
     /// (grey: R = G = B). A frame is <c>height * width * FrameChannels</c> floats.
     /// </summary>
@@ -330,10 +341,11 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (codec == VideoCodec.Vp8 && (q < 0 || q > 127)) throw new ArgumentOutOfRangeException(nameof(options), "VP8 quantizer indices are 0 .. 127.");
         int keyInterval = options.KeyFrameInterval ?? 128;
         if (keyInterval < 1) throw new ArgumentOutOfRangeException(nameof(options), "KeyFrameInterval must be at least 1.");
+        if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
 
         // video packets (key frames keyInterval apart, inter frames between)
         var packets = await EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, codec, q, keyInterval,
-            options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets);
+            options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets, options.Vp8TokenPartitions ?? 0, options.Vp8Segments);
         // audio packets
         OpusPacketStream? opus = null;
         if (audio != null && audio.Samples.Length > 0)
@@ -346,8 +358,21 @@ public sealed class VideoFileEncoderGpu : IDisposable
         return layout;
     }
 
+    /// <summary>The macroblocks of a VP8 picture.</summary>
+    private static int Vp8Macroblocks(int width, int height) => ((width + 15) >> 4) * ((height + 15) >> 4);
+
+    private static void CheckVp8Options(VideoFileEncodeOptions options, int width, int height, int frameCount)
+    {
+        if (options.Vp8TokenPartitions is not (null or 1 or 2 or 4 or 8)) throw new ArgumentOutOfRangeException(nameof(options), "VP8 frames have 1, 2, 4 or 8 token partitions.");
+        options.Vp8Segments?.Check();
+        long mbs = Vp8Macroblocks(width, height);
+        if (options.Vp8Segments?.Map is { } map && map.Length != mbs && map.Length != mbs * frameCount)
+            throw new ArgumentException($"The segment map has {map.Length} bytes; a {width}x{height} picture has {mbs} macroblocks: one map, or one for each of the {frameCount} frames.", nameof(options));
+    }
+
     private async Task<List<Packet>> EncodeVideoAsync(int frameCount, bool staged, FrameSource frame, int width, int height,
-        int fpsNum, int fpsDen, VideoCodec codec, int q, int keyInterval, int av1LevelLimit, int channels, bool hostPackets)
+        int fpsNum, int fpsDen, VideoCodec codec, int q, int keyInterval, int av1LevelLimit, int channels, bool hostPackets,
+        int vp8TokenPartitions, Vp8Segments? vp8Segments)
     {
         await EnsureKernelsAsync();
         await _toYuv.EnsureKernelsAsync();
@@ -368,7 +393,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
         else
         {
             // one file = one sequence: it starts with a key frame
-            if (vp8) _vp8 ??= new Vp8InterFrameEncoderGpu(_acc);
+            if (vp8)
+            {
+                _vp8 ??= new Vp8InterFrameEncoderGpu(_acc);
+                _vp8.TokenPartitions = vp8TokenPartitions;
+                _vp8.Segments = vp8Segments;
+                _vp8.SegmentMapStart = 0;
+            }
             else _vp9 ??= new Vp9EncoderGpu(_acc);
             if (!vp8)
             {
@@ -390,6 +421,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         var sequenceHeaders = new List<byte[]>(av1 ? frameCount : 0);
         // AV1: frames since the last key frame, that key frame's bytes, the longest inter frame
         int sinceKey = 0, keyBytes = 0, longestInter = 0;
+        // VP8: from one frame's segment map to the next (0: one map for all)
+        int mbs = Vp8Macroblocks(width, height), mapStep = vp8Segments?.Map is { } map && map.Length > mbs ? mbs : 0;
         long used = 0;
         await EnsurePayloadsAsync(Math.Min((long)frameCount * max / 8, 64L << 20), 0);
         for (int k = 0; k < frameCount; k++)
@@ -420,6 +453,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     // VP8 (Vp8InterFrameEncoderGpu): key frames every keyInterval frames and at a scene cut (an inter frame larger
                     // than the last key frame), every intra mode, the loop filter; its frames reference the one before
                     key = k == 0 || sinceKey >= keyInterval;
+                    if (mapStep != 0) _vp8!.SegmentMapStart = checked(k * mapStep);
                     n = key ? 0 : await _vp8!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, output.View);
                     if (!key && n > keyBytes) key = true;
                     if (key)

@@ -214,7 +214,8 @@ prediction's SAD.
       neighbours' final levels, so no partition waits for another). By default 1 under 640x480, 4 from there, 8 from 1280x720.
       Tests of V4a-V4e (2026-12-22): the 9 Vp8InterFrameEncoder tests, the vector writer and the file encoder give the same 32 result
       lines on CUDA, WebGPU, Wasm (RTX 4070), OpenCL and Velocity (RX 590's PC), and ffmpeg agrees; six deliberate breaks were all caught.
-- [ ] After V4: the options in VideoFileEncodeOptions (segments, partitions); a hidden alt-ref; probability updates for modes and vectors.
+- [ ] After V4: the options in VideoFileEncodeOptions (segments, partitions): written 2026-12-23, test VideoFileEncoder_Vp8_SegmentsAndTokenPartitions
+      not run yet; a hidden alt-ref; probability updates for modes and vectors.
 - [ ] Rate-distortion yardstick: Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (CODECS_BENCH=1): BD-rate against libvpx on two natural
       clips, per tool. Not measured yet; the lambda sweep on real content follows from it.
 - [x] V5 `VideoFileEncoderGpu` Codec = Vp8. DONE 2026-12-21 (ee14da19): WebM / Matroska (V_VP8) and MP4 (vp08), key frame interval

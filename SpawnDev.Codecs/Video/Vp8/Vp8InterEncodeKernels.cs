@@ -1900,9 +1900,9 @@ internal static class Vp8InterEncodeKernels
         meta[Vp8FullMeta.FilterLevel] = level;
     }
 
-    /// <summary>Thread = one macroblock: its segment (V4d; <paramref name="map"/>, a byte a macroblock) into its record, where every later kernel reads it.</summary>
-    public static void SegmentKernel(Index1D mb, ArrayView<byte> recs, ArrayView<byte> map)
-        => recs[(long)(int)mb * Vp8MbRecord.Size + Vp8MbRecord.Segment] = (byte)(map[mb] & 3);
+    /// <summary>Thread = one macroblock: its segment (V4d; <paramref name="map"/>, a byte a macroblock from <paramref name="mapStart"/> on) into its record, where every later kernel reads it.</summary>
+    public static void SegmentKernel(Index1D mb, ArrayView<byte> recs, ArrayView<byte> map, int mapStart)
+        => recs[(long)(int)mb * Vp8MbRecord.Size + Vp8MbRecord.Segment] = (byte)(map[mapStart + mb] & 3);
 
     /// <summary>
     /// Thread = one macroblock: its activity into <paramref name="activity"/>: log2 of the source luma's squared deviation from the macroblock's mean
