@@ -7,7 +7,8 @@
 // AV1_BENCH_CLIP: a video instead of the two clips (anything ffmpeg reads); AV1_BENCH_FRAMES: how many frames of it (default 12); AV1_BENCH_CONFIGS: only
 // configurations whose name contains one of these (separated by commas; "everything" always runs); AV1_BENCH_LAMBDAS, AV1_BENCH_SPLITS,
 // AV1_BENCH_SPLITBITS, AV1_BENCH_DROPS: values of IntraLambdaDivisor, SplitSteps, IntraSplitBits (these two with 8x8 blocks), DropLambdaDivisor (with 8x8 and
-// large blocks) to add, each a configuration; AV1_BENCH_DEADZONES, AV1_BENCH_INTRADEADZONES: dead zones in 1/128 of a step to add,
+// large blocks) to add, each a configuration; AV1_BENCH_PRICEDLAMBDAS: IntraLambdaDivisor with the intra modes at their real prices and 8x8 blocks (compare
+// "with 8x8 blocks"); AV1_BENCH_DEADZONES, AV1_BENCH_INTRADEADZONES: dead zones in 1/128 of a step to add,
 // such as 100/48, of inter and of intra blocks (with 8x8 and large blocks); AV1_BENCH_TILE: superblocks a tile is wide and high (default: the encoder's, 1).
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
@@ -87,6 +88,14 @@ public abstract partial class CodecsTestBase
                 int divisor = int.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add(($"lambda divisor {divisor}", () => { var e = Make(); e.IntraLambdaDivisor = divisor; return e; }));
             }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_PRICEDLAMBDAS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int divisor = int.Parse(part, CultureInfo.InvariantCulture);
+                configs.Add(($"real prices, 8x8 blocks, lambda divisor {divisor}", () => new(acc)
+                {
+                    AdaptProbabilities = true, Restoration = true, FilterIntra = true, IntraEdgeFilter = true, Cdef = true, SmallBlocks = true, IntraPrices = true, IntraLambdaDivisor = divisor,
+                }));
+            }
             using var layouts = new Av1KeyframeEncoderGpu(acc)   // its tile layout only
             {
                 TileSizeSuperblocks = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_TILE") ?? "1", CultureInfo.InvariantCulture),
@@ -108,11 +117,12 @@ public abstract partial class CodecsTestBase
                     Console.WriteLine($"[report] libaom crf {q / 4}: {obu.Length} B, luma PSNR {reference[^1].Psnr:F2} dB");
                 }
 
-                List<(double Bytes, double Psnr)>? everything = null;
+                List<(double Bytes, double Psnr)>? everything = null, everythingKey = null;
                 foreach (var (config, make) in configs)
                 {
                     if (config != "everything" && only.Length > 0 && !only.Any(config.Contains)) continue;
                     var curve = new List<(double Bytes, double Psnr)>();
+                    var keyCurve = new List<(double Bytes, double Psnr)>();   // the key frame by itself: what it saves the frames after it may pay for
                     string detail = "";
                     foreach (int q in new[] { 60, 100, 140, 192 })
                     {
@@ -132,10 +142,12 @@ public abstract partial class CodecsTestBase
                             recon.Add(await enc.ReadReconAsync());
                         }
                         curve.Add((bytes, LumaPsnr(clip, recon, w, h)));
+                        keyCurve.Add((key, LumaPsnr(clip.Take(1).ToList(), recon.Take(1).ToList(), w, h)));
                         detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F2} dB, {clock.Elapsed.TotalMilliseconds / clip.Count:F0} ms a frame";
                     }
                     everything ??= curve;
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(everything, curve):+0.0;-0.0;0.0} % against every tool, " +
+                    everythingKey ??= keyCurve;
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(everything, curve):+0.0;-0.0;0.0} % against every tool (the key frame alone {BdRate(everythingKey, keyCurve):+0.0;-0.0;0.0} %), " +
                         $"{BdRate(reference, curve):+0.0;-0.0;0.0} % against libaom{detail}");
                 }
             }
