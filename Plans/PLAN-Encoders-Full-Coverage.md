@@ -137,9 +137,14 @@ reference_select = 0, every global motion type IDENTITY.
         a. 8x8 blocks with vectors of their own in inter frames (`SmallBlocks`, off until measured): each 8x8 unit refines from the vectors around;
            a position splits where that is closer by `SplitSteps` AC steps. Right on Velocity: same bytes with it off; moving squares -4 to -20 %.
         b. intra positions as four 8x8 blocks, by the same rate-distortion cost as the modes (key frames too). Right on Velocity 2026-12-23, moving squares, off -> on: key frames 352x288 q60 24594 -> 22597 B (luma MAE 1.017 -> 0.893), q140 13452 -> 13224 (2.479 -> 2.134), 834x470 q100 73022 -> 69655 (1.463 -> 1.298); inter frames with a and b -9 to -22 % B. Costs a second mode search a position.
-        c. 32x32 and 64x64 blocks where all four parts have one vector and no coefficients (no larger transform needed; `LargeBlocks`, written 2026-12-23, not built); then with TX_32X32 / TX_64X64.
+        c. 32x32 and 64x64 blocks where all four parts have one vector and no coefficients (no larger transform needed; `LargeBlocks`: right on Velocity 2026-12-23, a repeated frame -20 to -26 % B); then with TX_32X32 / TX_64X64.
+           Moving clips hardly merged: a still background keeps a few +-1 coefficients. So `DropLambdaDivisor` (written, not built): an inter transform
+           block without coefficients where they lower the error by less than their bits are worth.
         d. rectangular blocks; 4x4 transforms and blocks below 8x8.
   - [ ] M7e-4 palette.
+  - [ ] M7f tiles cost bytes: files have tiles of one superblock (30 at 352x288), for the symbol coder's speed. Each has a 4-byte size (most need 1 or 2:
+        tile_size_bytes_minus_1 from the largest tile, known on the device) and probabilities of its own that start over. A repeated 352x288 frame takes
+        197 B, 116 of them sizes. Measure tiles of 2, 4 superblocks and one tile (AV1_BENCH_TILE), bytes against time, then choose the default.
 - [~] M8 loop restoration. WRITTEN 2026-12-23 (c4299806), to be measured: Av1RestorationGpu + Av1RestorationEncodeKernels. Units of 128
       (256 above 640x480; chroma half). Wiener: alternating least squares, vertical and horizontal taps, two rounds, in integers.
       Self-guided: seven of the sixteen parameter sets, both weights by least squares. Each unit's two filters are really applied with

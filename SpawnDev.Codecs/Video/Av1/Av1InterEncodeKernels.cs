@@ -55,7 +55,10 @@ public struct Av1ResidualArgs
     public int Modes;
     /// <summary>The quantizer's DC and AC steps (8-bit, the frame's base_q_idx).</summary>
     public int QDc, QAc;
-    /// <summary>The intra decision's rate-distortion lambda: the squared error (transform units) one bit is worth.</summary>
+    /// <summary>
+    /// The rate-distortion lambda, the squared error (transform units) one bit is worth: IntraResidualKernel's for its modes; ResidualKernel's for
+    /// leaving a transform block's coefficients out (0: none are left out).
+    /// </summary>
     public int Lambda;
     /// <summary>IntraResidualKernel: the bits four 8x8 blocks take more than one 16x16 block, before their modes and coefficients; 0: a position stays what it is.</summary>
     public int SplitBits;
@@ -491,8 +494,9 @@ internal static class Av1InterEncodeKernels
 
     private static int SbCols(Av1FrameSeqEncodeParams tile) => (tile.TileMiColEnd - tile.TileMiColStart + 15) >> 4;
 
-    /// <summary>Bytes of prediction scratch per residual thread (one 16x16 block).</summary>
-    public const int PredictBytes = 256;
+    /// <summary>Bytes of scratch per residual thread: the prediction of a transform block, which its coding overwrites, and a copy of it.</summary>
+    public const int PredictBytes = 2 * LargestTransform;
+    private const int LargestTransform = 256;
 
     /// <summary>
     /// The first position row of the intra wave <paramref name="wave"/>: the positions with 2 * row + column == wave, so each
@@ -538,10 +542,12 @@ internal static class Av1InterEncodeKernels
                 for (int plane = 0; plane < 3; plane++)
                 {
                     int size = PlaneSize(whole, plane), at = PlaneCoefs(slotBase, whole, k, plane), ctx = PlaneContext(slotBase, whole, k, plane);
+                    if (args.Lambda > 0) KeepPrediction(frame, bytes, r, c, plane, size, tile);
                     // one call site per transform size, the size a constant (as the key frame's TransformLeaf)
                     if (size == 16) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 16, 2, tile);
                     else if (size == 8) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 8, 1, tile);
                     else ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 4, 0, tile);
+                    if (args.Lambda > 0 && coefs[ctx] != 0) DropResidual(src, frame, coefs, at, ctx, args.Lambda, bytes, r, c, plane, size, tile);
                 }
         }
         if (whole) Av1FrameSequentialEncodeKernel.SpreadContexts(coefs, slotBase);
@@ -942,6 +948,58 @@ internal static class Av1InterEncodeKernels
             xfByte, 0, size, coefs, coefBase, ctxIndex, qDc, qAc, xfByte, 0, xfInt, xfShort, x, y, size, size, txSizeIdx);
         for (int r = 0; r < size; r++)
             for (int c = 0; c < size; c++) frame[at + r * stride + c] = xfByte[r * size + c];
+    }
+
+    /// <summary>Copies a block's prediction from <paramref name="frame"/> behind the thread's transform block in <paramref name="bytes"/>.</summary>
+    private static void KeepPrediction(ArrayView<int> frame, ArrayView<byte> bytes, int miRow, int miCol, int plane, int size, Av1FrameSeqEncodeParams p)
+    {
+        int at = PlaneAt(p, plane, miRow, miCol, out int stride);
+        for (int k = 0; k < size * size; k++) bytes[LargestTransform + k] = (byte)frame[at + k / size * stride + k % size];
+    }
+
+    /// <summary>
+    /// A coded inter transform block (prediction: <see cref="KeepPrediction"/>) stays only if its coefficients lower the squared error by more than their
+    /// bits are worth: 64 * SSE is the transform's scale, a level about 4 + 2 log2 bits, as <see cref="RdCost"/> has them. Else it has none, and the
+    /// frame the prediction. Pixels past the picture count for nothing.
+    /// </summary>
+    private static void DropResidual(ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex, int lambda,
+        ArrayView<byte> bytes, int miRow, int miCol, int plane, int size, Av1FrameSeqEncodeParams p)
+    {
+        int at = PlaneAt(p, plane, miRow, miCol, out int stride);
+        int x = plane == 0 ? miCol * 4 : miCol * 2, y = plane == 0 ? miRow * 4 : miRow * 2;
+        int srcW = plane == 0 ? p.Width : p.ChromaWidth, srcH = plane == 0 ? p.Height : p.ChromaHeight;
+        int srcAt = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
+        int gain = 0, bits = 0;   // the squared error it takes away: at most 256 * 255^2
+        for (int k = 0; k < size * size; k++)
+        {
+            int r = k / size, c = k % size;
+            if (y + r < srcH & x + c < srcW)
+            {
+                int s = src[srcAt + (y + r) * srcW + x + c], before = s - bytes[LargestTransform + k], after = s - frame[at + r * stride + c];
+                gain += before * before - after * after;
+            }
+            int level = coefs[coefBase + k];
+            level = level < 0 ? -level : level;
+            if (level != 0)
+            {
+                bits += 4;
+                for (int v = level; v > 1; v >>= 1) bits += 2;
+            }
+        }
+        if (64L * gain > (long)lambda * bits) return;
+        for (int k = 0; k < size * size; k++)
+        {
+            coefs[coefBase + k] = 0;
+            frame[at + k / size * stride + k % size] = bytes[LargestTransform + k];
+        }
+        coefs[ctxIndex] = 0;
+    }
+
+    /// <summary>Where a block's plane starts in the frame, and the plane's stride.</summary>
+    private static int PlaneAt(Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, out int stride)
+    {
+        stride = plane == 0 ? p.ReconWidth : p.ReconWidth >> 1;
+        return plane == 0 ? miRow * 4 * stride + miCol * 4 : (plane == 1 ? p.ReconUOff : p.ReconVOff) + miRow * 2 * stride + miCol * 2;
     }
 
     private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13, FilterIntraModes = 5;

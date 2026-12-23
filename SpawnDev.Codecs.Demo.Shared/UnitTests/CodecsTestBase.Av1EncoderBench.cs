@@ -6,7 +6,8 @@
 //
 // AV1_BENCH_CLIP: a video instead of the two clips (anything ffmpeg reads); AV1_BENCH_FRAMES: how many frames of it (default 12); AV1_BENCH_CONFIGS: only
 // configurations whose name contains one of these (separated by commas; "everything" always runs); AV1_BENCH_LAMBDAS, AV1_BENCH_SPLITS,
-// AV1_BENCH_SPLITBITS: values of IntraLambdaDivisor, SplitSteps, IntraSplitBits to add, each a configuration (the last two with 8x8 blocks).
+// AV1_BENCH_SPLITBITS, AV1_BENCH_DROPS: values of IntraLambdaDivisor, SplitSteps, IntraSplitBits (these two with 8x8 blocks), DropLambdaDivisor (with 8x8 and
+// large blocks) to add, each a configuration; AV1_BENCH_TILE: superblocks a tile is wide and high (default: the encoder's, 1).
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -52,6 +53,11 @@ public abstract partial class CodecsTestBase
                 double steps = double.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add((FormattableString.Invariant($"8x8 blocks, split steps {steps}"), () => { var e = Blocks(true, false); e.SplitSteps = steps; return e; }));
             }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_DROPS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int divisor = int.Parse(part, CultureInfo.InvariantCulture);
+                configs.Add(($"8x8 and large blocks, drop divisor {divisor}", () => { var e = Blocks(true, true); e.DropLambdaDivisor = divisor; return e; }));
+            }
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SPLITBITS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
                 int bits = int.Parse(part, CultureInfo.InvariantCulture);
@@ -62,7 +68,10 @@ public abstract partial class CodecsTestBase
                 int divisor = int.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add(($"lambda divisor {divisor}", () => { var e = Make(); e.IntraLambdaDivisor = divisor; return e; }));
             }
-            using var layouts = new Av1KeyframeEncoderGpu(acc);   // its tile layout only
+            using var layouts = new Av1KeyframeEncoderGpu(acc)   // its tile layout only
+            {
+                TileSizeSuperblocks = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_TILE") ?? "1", CultureInfo.InvariantCulture),
+            };
             foreach (var (name, w, h, clip) in Vp8BenchClips(count, "AV1_BENCH_CLIP"))
             {
                 var tiles = layouts.GetTileLayout(w, h);

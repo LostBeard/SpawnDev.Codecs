@@ -40,7 +40,7 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_LargeBlocks_CodeLess()
         => Av1BlockSizesAsync("32x32 and 64x64 blocks", every: 200, still: true,
-            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, LargeBlocks = on },
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, LargeBlocks = on },
             enc => enc.CountBlocksAsync(), new[] { "8x8", "16x16", "32x32", "64x64" }, new[] { 2, 3 }, keyBytes: 1, interBytes: 0.95);
 
     /// <summary>

@@ -66,6 +66,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     internal bool SmallBlocks;
 
     /// <summary>
+    /// Inter blocks leave a transform block's coefficients out where they lower the error by less than their bits are worth, the AC step squared over this
+    /// a bit (transform units; libaom's own is about a tenth of it). 0: every coefficient that does not round to zero is coded. 0 until measured.
+    /// </summary>
+    internal int DropLambdaDivisor;
+
+    /// <summary>
     /// Inter frames: four blocks of one vector without coefficients become one, up to 64x64: the same prediction in fewer bits. (The loop filter then has
     /// no edges inside it.) Off until its gain is measured.
     /// </summary>
@@ -383,7 +389,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         {
             _residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
                 _xfByte.View, _xfInt!.View, _xfShort!.View, _mi.View,
-                new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, 0));
+                new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, DropLambdaDivisor == 0 ? 0 : Math.Max(1, qAc * qAc / DropLambdaDivisor)));
             await pacer.LaunchedAsync();
         }
         if (LastIntraPositions > 0) await ReconstructIntraAsync(pacer, qDc, qAc);
