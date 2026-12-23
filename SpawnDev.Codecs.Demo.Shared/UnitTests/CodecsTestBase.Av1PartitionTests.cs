@@ -1,7 +1,12 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// Block sizes in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md, M7e-3).
+
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
 using SpawnDev.UnitTesting;
+using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
 namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 

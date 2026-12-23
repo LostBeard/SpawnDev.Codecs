@@ -280,7 +280,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// One thread per 16x16 position: it becomes <see cref="SplitBlock"/> where its 8x8 units with vectors of their own (<paramref name="mvs8"/>'s, whose
+    /// One thread per 16x16 position: it becomes <see cref="SplitBlock"/> where its 8x8 units with vectors of their own (whose
     /// costs are <paramref name="costs8"/>) cost less than its one vector by more than <paramref name="bias"/>, what three more blocks take to code. At the
     /// picture's edge it is 8x8 blocks either way. <paramref name="costs"/> gets the cost of what the position is now.
     /// </summary>
