@@ -150,4 +150,55 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>
+    /// A quantizer of its own for every frame, as a rate control picks them, through the four ranges of default coefficient probabilities: the reference
+    /// stays, so inter frames stay small, and the decoders follow.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_QuantizerOfEachFrame_KeepsTheReference()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 354, h = 290;
+            using var key = new Av1KeyframeEncoderGpu(acc);   // its tile layout only
+            using var dec = new Av1DecoderGpu(acc);
+            var tiles = key.GetTileLayout(w, h);
+            int cw = (w + 1) / 2, ch = (h + 1) / 2;
+            var failures = new List<string>();
+            foreach (bool adapt in new[] { false, true })
+            {
+                using var enc = new Av1InterFrameEncoderGpu(acc) { Cdef = true, Restoration = true, FilterIntra = true, IntraEdgeFilter = true, AdaptProbabilities = adapt };
+                var units = new List<byte[]>();
+                var recons = new List<byte[]>();
+                var q = new[] { 80, 60, 20, 90, 130, 220, 121, 40 };
+                string line = "";
+                for (int f = 0; f < q.Length; f++)
+                {
+                    byte[] y = Av1SmoothPan(w, h, 1, f), u = Av1SmoothPan(cw, ch, 2, f), v = Av1SmoothPan(cw, ch, 2, f + 40);
+                    units.Add(f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q[f], tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q[f], tiles));
+                    recons.Add(await enc.ReadReconAsync());
+                    line += $"; q {q[f]}: {units[f].Length} B, luma MAE {LumaMae(recons[f], y, w, h):F3}";
+                    if (f > 0 && q[f] >= q[0] && units[f].Length * 2 > units[0].Length) failures.Add($"adapting {adapt}, frame {f}: {units[f].Length} B, the key frame has {units[0].Length} B at a finer quantizer");
+                }
+                for (int f = 0; f < units.Count; f++)
+                {
+                    var shown = await dec.DecodePacketAsync(units[f]);
+                    if (shown == null || !shown.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"adapting {adapt}, frame {f}: decodes to another picture than the encoder's reconstruction");
+                }
+                if (FfmpegOracle.IsAvailable())
+                {
+                    var decoded = FfmpegOracle.DecodeVideoI420(units.SelectMany(b => b).ToArray(), ".obu", w, h);
+                    if (decoded.Count != units.Count) failures.Add($"adapting {adapt}: ffmpeg decoded {decoded.Count} of {units.Count} frames");
+                    for (int f = 0; f < Math.Min(decoded.Count, recons.Count); f++)
+                        if (!decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"adapting {adapt}, frame {f}: ffmpeg differs from the encoder's reconstruction");
+                }
+                Console.WriteLine($"[report] {acc.AcceleratorType}: a quantizer of each frame's own, {w}x{h}, adapting probabilities {adapt}{line}; ffmpeg {FfmpegVerdict(failures, $"adapting {adapt}")}");
+            }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

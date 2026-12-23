@@ -127,17 +127,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
-    // per picture size, quantizer and tile grid
-    private (int, int, int, int, int) _key = (-1, 0, 0, 0, 0);
+    // per picture size and tile grid
+    private (int, int, int, int) _key = (-1, 0, 0, 0);
     private Av1FrameSeqEncodeParams _p;
     private int _tileStride, _scratchIntLen, _intraScratchAt;
     private Av1TileLayout _tiles;
     private MemoryBuffer1D<int, Stride1D.Dense>? _constants, _mi, _scratchInt, _tileOff;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _tile, _out;
-    // the framing of a frame by its loop filter levels and CDEF parameters, the only things in the header that change from frame to frame
-    private readonly Dictionary<((int Luma, int Chroma), Av1CdefChoice?, Av1RestorationChoice, Av1Probabilities), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _blobs = new();
-    // a key frame's framing by its filters and frame rate (the level candidates)
-    private readonly Dictionary<((int Luma, int Chroma), Av1CdefChoice?, Av1RestorationChoice, (int Num, int Den)), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _keyBlobs = new();
+    // the framing (headers) of the last frame: on the accelerator, and here to see whether the next one differs
+    private MemoryBuffer1D<byte, Stride1D.Dense>? _blob;
+    private byte[] _framing = Array.Empty<byte>();
     private (int Num, int Den) _frameRate = (30, 1);
     private MemoryBuffer1D<long, Stride1D.Dense>? _tileLen;
     // the reference (the last frame's reconstruction) and the frame being predicted, int samples; the two swap per frame
@@ -437,24 +436,28 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             LastRestoration = await _restoration!.RunAsync(_frame.View, _source!.View, _constants!.View, _tables.View, _p, Av1DequantTables.AcLookup8[_p.BaseQIndex]);
     }
 
-    /// <summary>The framing blob of a frame with the levels <see cref="LastFilterLevels"/>, CDEF's <see cref="LastCdef"/> and <see cref="LastRestoration"/>.</summary>
-    private (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen) Framing()
+    /// <summary>
+    /// The framing blob of the frame just coded: its headers with the last frame's filters and probabilities; a key frame's with the level candidates and
+    /// their Sequence Header OBUs. One buffer: whoever calls has waited for the frame before.
+    /// </summary>
+    private (ArrayView1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen) Framing(bool keyFrame)
     {
-        var key = (LastFilterLevels, LastCdef, LastRestoration, LastProbabilities);
-        if (_blobs.TryGetValue(key, out var framing)) return framing;
-        byte[] blob = Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out int bOffset, out int bLen,
-            LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities);
-        return _blobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
-    }
-
-    /// <summary>The framing blob of a key frame (the level candidates, Sequence Header OBUs, its header) with the last frame's filters.</summary>
-    private (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen) KeyFraming()
-    {
-        var key = (LastFilterLevels, LastCdef, LastRestoration, _frameRate);
-        if (_keyBlobs.TryGetValue(key, out var framing)) return framing;
-        byte[] blob = Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den,
-            out int bOffset, out int bLen, LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities);
-        return _keyBlobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
+        int bOffset, bLen;
+        byte[] framing = keyFrame
+            ? Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
+                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities)
+            : Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
+                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities);
+        if (_blob == null || _blob.Length < framing.Length)
+        {
+            _blob?.Dispose();
+            _blob = null;
+            _blob = _acc.Allocate1D<byte>(Math.Max(framing.Length, 2048));
+            _framing = Array.Empty<byte>();
+        }
+        if (!framing.AsSpan().SequenceEqual(_framing)) DeviceTransfer.Upload(_blob.View.SubView(0, framing.Length), framing);
+        _framing = framing;
+        return (_blob.View, bOffset, bLen);
     }
 
     /// <summary>The last frame's reconstruction: Y, U, V planes cropped to the picture, tightly packed (diagnostics).</summary>
@@ -595,16 +598,20 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
 
         int cap = Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height);
-        var (blob, bOffset, bLen) = keyFrame ? KeyFraming() : Framing();
-        _obu.Run(blob.View, _tile.View, _tileLen.View, _tileOff!.View, output, _outLen.View, bOffset, bLen, tileCount, _tileStride, cap);
+        var (blob, bOffset, bLen) = Framing(keyFrame);
+        _obu.Run(blob, _tile.View, _tileLen.View, _tileOff!.View, output, _outLen.View, bOffset, bLen, tileCount, _tileStride, cap);
         await _acc.SynchronizeAsync();
         return (await _outLen.CopyToHostAsync())[0];
     }
 
     private void Prepare(int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
-        var key = (width, height, baseQIndex, tiles.TileColsLog2, tiles.TileRowsLog2);
-        if (key == _key) return;
+        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2);
+        if (key == _key)
+        {
+            ChangeQuantizer(baseQIndex);
+            return;
+        }
         DisposeFrameBuffers();
         _p = Av1KeyframeEncoderGpu.BuildParams(width, height, baseQIndex, tiles, out _scratchIntLen);
         _tileStride = Av1KeyframeEncoderGpu.TileCapacity(tiles);
@@ -646,7 +653,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         a[Vp9RArg.MiCols] = (width + 7) >> 3; a[Vp9RArg.MiRows] = (height + 7) >> 3;
         a[Vp9MArg.Width] = width; a[Vp9MArg.Height] = height; a[Vp9MArg.Stride] = width;
         a[Vp9MArg.HalfW] = _halfW; a[Vp9MArg.HalfH] = _halfH; a[Vp9MArg.QuarterW] = _quarterW; a[Vp9MArg.QuarterH] = _quarterH;
-        a[Vp9MArg.LengthCost] = 1 + Av1DequantTables.AcLookup8[baseQIndex] / 32;   // as the VP9 encoder: a bit is worth about one step
+        a[Vp9MArg.LengthCost] = LengthCost(baseQIndex);   // as the VP9 encoder: a bit is worth about one step
         _searchArgs = _acc.Allocate1D(a);
         _tiles = tiles;
         _mi = _acc.Allocate1D<int>((long)_p.FrameMiCols * _p.FrameMiRows * Av1Mi.Stride);
@@ -657,6 +664,25 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _contexts = _acc.Allocate1D<int>((long)tileCount * Av1ContextLayout.Size);
         _out = _acc.Allocate1D<byte>(Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height));
         _key = key;
+    }
+
+    /// <summary>The motion search's cost of a vector's length at a quantizer.</summary>
+    private static int LengthCost(int baseQIndex) => 1 + Av1DequantTables.AcLookup8[baseQIndex] / 32;
+
+    /// <summary>
+    /// The next frame's quantizer; the reference stays. It is in the parameters every launch gets and in the headers. What else depends on it: the motion
+    /// search's cost of a vector, and among the constants the default coefficient CDFs, which come in four ranges of it.
+    /// </summary>
+    private void ChangeQuantizer(int baseQIndex)
+    {
+        if (baseQIndex == _p.BaseQIndex) return;
+        if (baseQIndex is < 1 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex must be in [1, 255].");
+        int from = Av1DefaultContext.QContext(_p.BaseQIndex), to = Av1DefaultContext.QContext(baseQIndex);
+        _p.BaseQIndex = baseQIndex;
+        if (from != to)
+            _constants!.View.SubView(Av1InterEncodeKernels.CtxAt, Av1ContextLayout.Size).CopyFromCPU(
+                Array.ConvertAll(Av1DefaultContext.All[(to * Av1ContextLayout.Size)..((to + 1) * Av1ContextLayout.Size)], c => (int)c));
+        _searchArgs!.View.SubView(Vp9MArg.LengthCost, 1).CopyFromCPU(new[] { LengthCost(baseQIndex) });
     }
 
     private void EnsureSymbolBuffers(int threads)
@@ -670,9 +696,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private void DisposeFrameBuffers()
     {
         _constants?.Dispose(); _mi?.Dispose(); _scratchInt?.Dispose(); _tileOff?.Dispose();
-        foreach (var framing in _blobs.Values) framing.Blob.Dispose();
-        foreach (var framing in _keyBlobs.Values) framing.Blob.Dispose();
-        _blobs.Clear(); _keyBlobs.Clear();
         _tile?.Dispose(); _out?.Dispose(); _tileLen?.Dispose(); _contexts?.Dispose();
         _constants = _mi = _scratchInt = _tileOff = null;
         _tile = _out = null;
@@ -687,7 +710,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _coefs = _xfInt = null; _xfByte = null; _xfShort = null;
         _source = _referenceLuma = _half = _quarter = null;
         _hasReference = false;
-        _key = (-1, 0, 0, 0, 0);
+        _key = (-1, 0, 0, 0);
     }
 
     /// <inheritdoc/>
@@ -695,6 +718,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _keptContext.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _keptContext.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

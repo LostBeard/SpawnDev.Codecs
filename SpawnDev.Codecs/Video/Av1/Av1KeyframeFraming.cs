@@ -102,8 +102,7 @@ internal static class Av1KeyframeFraming
         Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
-        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height,
-            BuildLevelCandidates(width, height, tiles, 30, 1, cdef != null, tools)[0].Signal, cdef != null, tools));
+        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, new Av1LevelSignal(Av1Level.MaximumParameters, 0), cdef != null, tools));
         byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
         byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
