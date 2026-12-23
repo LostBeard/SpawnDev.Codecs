@@ -31,7 +31,7 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
 
 | Codec | Decoder | Encoder |
 |---|---|---|
-| Opus | Every option of libopus 1.5.2 without its neural nets (deep PLC, DRED, OSCE; off unless it is built with them): in-band FEC (`decode_fec`), phase inversion off, reset and the projection decoder (family 3) are of 2026-12-23, not built yet | CELT only: no SILK / hybrid, no FEC, no DTX, no complexity-10 analysis; 1-2 channels |
+| Opus | Every option of libopus 1.5.2 without its neural nets (deep PLC, DRED, OSCE; off unless it is built with them): in-band FEC (`decode_fec`), phase inversion off, reset and the projection decoder (family 3) are of 2026-12-23, not built yet | CELT only: no SILK / hybrid, no FEC, no DTX, no complexity-10 analysis. The multistream encoder (surround, ambisonics, matrix, any layout) is of 2026-12-23, not built yet; Ogg files 1-2 channels |
 | Vorbis | floor type 0 unsupported | mono only, fixed block size, minimal floor/residue: far from libvorbis |
 | FLAC | complete | 4-24 bit only; not byte-identical with libFLAC |
 | MP3 | Layer III only; files >= 2 GB rejected | no mixed blocks, intensity stereo, scfsi, preflag, VBR reservoir (PLAN-MP3.md, check current) |
@@ -52,7 +52,7 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
    conformance streams.
 3. **VP9 decoder profiles 1-3** (libvpx vp91/vp92/vp93 vectors).
 4. Video encoders: AV1 and VP9 toolsets, VP8 encoder (all modes, inter frames), rate control in all three.
-5. Opus SILK/hybrid encoder + multistream; Vorbis encoder; MP3 encoder features.
+5. Opus SILK/hybrid encoder; Vorbis encoder; MP3 encoder features.
 6. JPEG decode modes; PNG APNG + low-bit output; WebP lossy partitions + options; BCn BC2/BC6H; PSD; compression levels.
 
 Test coverage note: only the VP9 decoder runs reference conformance vectors today. Every item above lands with the

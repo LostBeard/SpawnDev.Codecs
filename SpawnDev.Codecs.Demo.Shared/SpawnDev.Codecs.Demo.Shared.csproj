@@ -65,6 +65,7 @@
 		<EmbeddedResource Include="TestData\YuvRgb\*" />
 		<EmbeddedResource Include="TestData\VideoSound\*" />
 		<EmbeddedResource Include="TestData\OpusMultistream\*" />
+		<EmbeddedResource Include="TestData\OpusMultistreamEnc\*" />
 		<EmbeddedResource Include="TestData\LoadVideo\*" />
 		<EmbeddedResource Include="TestData\Mp4Mux\*" />
 		<EmbeddedResource Include="TestData\WebPLossy\*" />

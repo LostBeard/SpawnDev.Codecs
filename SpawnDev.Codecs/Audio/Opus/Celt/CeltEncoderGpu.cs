@@ -7,8 +7,8 @@
 // dispatches (SpawnDev.Codecs' host-is-coordinator rule).
 //
 // Scope: the Opus layer's CELT calls (enc == NULL here: the Opus layer's CELT-only frames start the range coder at tell 1),
-// no custom modes (signalling 0), no tonality analysis (libopus' fixed-point build runs it only at complexity 10), no
-// surround energy mask.
+// no custom modes (signalling 0), no tonality analysis (libopus' fixed-point build runs it only at complexity 10). A stream of
+// a surround sound has an energy mask (OPUS_SET_ENERGY_MASK), which OpusMultistreamEncoderGpu puts into the work view.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -28,6 +28,8 @@ public static class CeltEncoderGpu
         /// <summary>First int16 of the call's interleaved input in the pcm view.</summary>
         PcmAt, FrameSize, CC, NbCompressedBytes, Bitrate, Vbr, ConstrainedVbr, Complexity, Start, End, C, LsbDepth, DisablePf,
         ForceIntra, Lfe, DisableInv, LossRate, Upsample,
+        /// <summary>1 if the work view has an energy mask at <see cref="WMask"/>.</summary>
+        HasMask,
         /// <summary>Where the CELT bytes go in the out view, and where the byte count goes in the length view.</summary>
         OutAt, LengthAt,
         /// <summary>Ints in the CTL view.</summary>
@@ -50,7 +52,8 @@ public static class CeltEncoderGpu
     public const int WIn = 0, WFreq = WIn + 2 * (960 + Overlap), WX = WFreq + 2 * 960, WBandE = WX + 2 * 960, WBandLogE = WBandE + 2 * Nb,
         WBandLogE2 = WBandLogE + 2 * Nb, WError = WBandLogE2 + 2 * Nb, WOffsets = WError + 2 * Nb, WImportance = WOffsets + Nb,
         WSpreadWeight = WImportance + Nb, WTfRes = WSpreadWeight + Nb, WCap = WTfRes + Nb, WPulses = WCap + Nb, WFineQuant = WPulses + Nb,
-        WFinePriority = WFineQuant + Nb, WRes = WFinePriority + Nb, WVars = WRes + 32, WScr = WVars + 48, WorkInts = WScr + 8192;
+        WFinePriority = WFineQuant + Nb, WRes = WFinePriority + Nb, WVars = WRes + 32, WMask = WVars + 48, WSurround = WMask + 2 * Nb,
+        WScr = WSurround + Nb, WorkInts = WScr + 8192;
     /// <summary>Decision slots at <see cref="WRes"/>.</summary>
     public const int RPfOn = 0, RPitch = 1, RGain = 2, RQg = 3, RTransient = 4, RShortBlocks = 5, RTfEstimate = 6, RTfSelect = 7,
         RSpread = 8, RTotBoost = 9, RTotalBoost = 10, RDual = 11, RIntensity = 12, RTrim = 13, RCodedBands = 14, RBalance = 15,
@@ -60,7 +63,7 @@ public static class CeltEncoderGpu
     private const int VEnc = 0, VStorage = 10, VNb = 11, VNbAvail = 12, VTotalBits = 13, VEffBytes = 14, VVbrRate = 15, VEquivRate = 16,
         VLM = 17, VSilence = 18, VPitch = 19, VGain1 = 20, VTapset = 21, VPfOn = 22, VTransient = 23, VShortBlocks = 24, VTfEstimate = 25,
         VTransDisabled = 26, VTemporalVbr = 27, VMaxDepth = 28, VTotBoost = 29, VTfSelect = 30, VDual = 31, VIntensity = 32, VCoded = 33,
-        VBalance = 34, VAntiCollapseRsv = 35, VValid = 36;
+        VBalance = 34, VAntiCollapseRsv = 35, VValid = 36, VSurroundMasking = 37, VSurroundTrim = 38;
 
     private static void SaveEnc(ArrayView<int> w, int at, ref OpusRangeEncoderGpuState e)
     {
@@ -121,9 +124,10 @@ public static class CeltEncoderGpu
         st[stAt + STonalAverage] = 256;
     }
 
-    /// <summary>libopus compute_vbr without tonality analysis or a surround mask: the VBR target (1/8 bits).</summary>
+    /// <summary>libopus compute_vbr without tonality analysis: the VBR target (1/8 bits).</summary>
     internal static int ComputeVbr(CeltModeGpu m, int base_target, int LM, int bitrate, int lastCodedBands, int C, int intensity,
-        int constrained_vbr, int stereo_saving, int tot_boost, int tf_estimate, int maxDepth, int lfe, int temporal_vbr)
+        int constrained_vbr, int stereo_saving, int tot_boost, int tf_estimate, int maxDepth, int lfe, int has_mask,
+        int surround_masking, int temporal_vbr)
     {
         int coded_bands = lastCodedBands != 0 ? lastCodedBands : Nb;
         int coded_bins = m.EBandsOf(coded_bands) << LM;
@@ -143,6 +147,8 @@ public static class CeltEncoderGpu
         target += tot_boost - (19 << LM);
         // Apply transient boost, compensating for average boost.
         target += SHL32(MULT16_32_Q15(tf_estimate - 721, target), 1);   // QCONST16(0.044f, 14)
+        if (has_mask != 0 && lfe == 0)
+            target = IMAX(target / 4, target + (surround_masking * (coded_bins << BITRES) >> DB_SHIFT));
         {
             int bins = m.EBandsOf(Nb - 2) << LM;
             int floor_depth = MULT16_16(C * bins << BITRES, maxDepth) >> DB_SHIFT;
@@ -150,8 +156,9 @@ public static class CeltEncoderGpu
             target = IMIN(target, floor_depth);
         }
         // Make VBR less aggressive for constrained VBR because we can't keep a higher bitrate for long.
-        if (constrained_vbr != 0) target = base_target + MULT16_32_Q15(21954, target - base_target);   // QCONST16(0.67f, 15)
-        if (tf_estimate < 3277)   // QCONST16(.2f, 14)
+        if ((has_mask == 0 || lfe != 0) && constrained_vbr != 0)
+            target = base_target + MULT16_32_Q15(21954, target - base_target);   // QCONST16(0.67f, 15)
+        if (has_mask == 0 && tf_estimate < 3277)   // QCONST16(.2f, 14)
         {
             int amount = S16(MULT16_16_Q15(3329, IMAX(0, IMIN(32000, 96000 - bitrate))));   // QCONST16(.0000031f, 30)
             int tvbr_factor = S16(MULT16_16(temporal_vbr, amount) >> DB_SHIFT);
@@ -365,9 +372,14 @@ public static class CeltEncoderGpu
         CeltEncoderAnalysisGpu.NormaliseBands(mode, w, freqAt, w, X, w, bandE, effEnd, C, M);
         int enable_tf_analysis = effectiveBytes >= 15 * C && hybrid == 0 && complexity >= 2 && lfe == 0 ? 1 : 0;
         int offsets = wAt + WOffsets, importance = wAt + WImportance, spread_weight = wAt + WSpreadWeight, tf_res = wAt + WTfRes;
+        int surround = wAt + WSurround, surround_masking = 0, surround_trim = 0;
+        for (int i = 0; i < Nb; i++) w[surround + i] = 0;
+        if (hybrid == 0 && lfe == 0 && ctl[ctlAt + (int)Ctl.HasMask] != 0)
+            CeltEncoderAnalysisGpu.SurroundMasking(mode, w, wAt + WMask, surround, C, st[s + SLastCodedBands], out surround_masking, out surround_trim);
+        w[V + VSurroundMasking] = surround_masking; w[V + VSurroundTrim] = surround_trim;
         int tot_boost = 0;
         int maxDepth = CeltEncoderAnalysisGpu.DynallocAnalysis(mode, w, bandLogE, w, bandLogE2, st, s + OldBandEAt, start, end, C, w, offsets,
-            lsb_depth, isTransient, vbr, constrained_vbr, LM, effectiveBytes, ref tot_boost, lfe, w, importance, w, spread_weight, w, scr);
+            lsb_depth, isTransient, vbr, constrained_vbr, LM, effectiveBytes, ref tot_boost, lfe, w, importance, w, spread_weight, surround, w, scr);
         w[R + RMaxDepth] = maxDepth; w[R + RTotBoost] = tot_boost;
         int tf_select;
         // Disable variable tf resolution for hybrid and at very low bitrate
@@ -509,7 +521,7 @@ public static class CeltEncoderGpu
             {
                 int stereo_saving = st[s + SStereoSaving];
                 alloc_trim = CeltEncoderAnalysisGpu.AllocTrimAnalysis(mode, w, X, w, bandLogE, end, LM, C, N, ref stereo_saving, tf_estimate,
-                    st[s + SIntensity], equiv_rate);
+                    st[s + SIntensity], w[V + VSurroundTrim], equiv_rate);
                 st[s + SStereoSaving] = stereo_saving;
             }
             CeltEnergyEncGpu.EncodeIcdfMode(ref enc, outv, outAt, storage, alloc_trim, mode, mode.TrimIcdfAt, 7);
@@ -526,7 +538,7 @@ public static class CeltEncoderGpu
             int base_target = vbr_rate - ((40 * C + 20) << BITRES);
             if (constrained_vbr != 0) base_target += st[s + SVbrOffset] >> lm_diff;
             int target = ComputeVbr(mode, base_target, LM, equiv_rate, st[s + SLastCodedBands], C, st[s + SIntensity], constrained_vbr,
-                st[s + SStereoSaving], tot_boost, tf_estimate, maxDepth, lfe, temporal_vbr);
+                st[s + SStereoSaving], tot_boost, tf_estimate, maxDepth, lfe, ctl[ctlAt + (int)Ctl.HasMask], w[V + VSurroundMasking], temporal_vbr);
             // The current offset is removed from the target and the space used so far is added
             target = target + tell;
             // The frame must not shrink so much that the encoder runs out of bits; 2 bytes of margin keep the decoder's

@@ -88,6 +88,18 @@ using var surround = new OpusMultistreamDecoderGpu(accelerator, 48000, 6, 4, 2, 
 float[] pcm = await surround.DecodePacketAsync(packet);
 ```
 
+`OpusMultistreamEncoderGpu` makes such packets, CELT only like `OpusEncoderGpu`: `CreateSurround` for the channel mapping families
+(1: 3 to 8 channels, whose bits follow how much the channels mask each other; 2: ambisonics; 255: separate channels), `CreateProjection`
+for ambisonics with a matrix (family 3, first to fifth order), the constructor for any other layout. The packets are meant to be those of libopus
+1.5.2 byte for byte, and 27 streams of its own are there to check them. Set a `Bitrate`: without one libopus codes surround sound narrowband, and
+so does this. `GetOpusHead` has the header for a container.
+
+```csharp
+using var encoder = OpusMultistreamEncoderGpu.CreateSurround(accelerator, 48000, 6, 1, OpusEncoderApplication.Audio);
+encoder.Bitrate = 256000;                                            // all channels together
+byte[] packet = await encoder.EncodePacketAsync(pcm16, frameSize: 960);   // left, centre, right, left and right behind, low frequencies
+```
+
 A lost packet: `DecodeLostAsync(samples)` conceals it. A SILK or hybrid packet can hold a copy of the packet before it at a lower rate
 (in-band FEC; `OpusPacket.HasLbrr` tells), so once the next packet is there, `DecodeLostAsync(samples, nextPacket)` decodes the copy,
 and conceals what it leaves out (libopus's `decode_fec`). Then decode the next packet as usual.

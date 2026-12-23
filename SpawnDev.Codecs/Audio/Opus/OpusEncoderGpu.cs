@@ -95,7 +95,7 @@ public sealed class OpusEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<short>, int, ArrayView<short>, int, ArrayView<int>, int, int, HpBiquad> _hpCutoffKernel = null!;
     private Action<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int> _delayUpdateKernel = null!;
     private Action<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int> _stereoFadeKernel = null!;
-    private Action<Index1D, ArrayView<byte>, int, ArrayView<int>, int, int, int, int, ArrayView<byte>, ArrayView<int>> _assembleKernel = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, PacketForm> _assembleKernel = null!;
 
     // The CELT encoder (CeltEncoderGpu: celt_encode_with_ec, one thread per call) and its persistent state.
     private readonly CeltModeGpu _celtMode;
@@ -186,7 +186,7 @@ public sealed class OpusEncoderGpu : IDisposable
         public Action<Index1D, ArrayView<short>, int, ArrayView<short>, int, ArrayView<int>, int, int, HpBiquad> HpCutoff = null!;
         public Action<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int> DelayUpdate = null!;
         public Action<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int> StereoFade = null!;
-        public Action<Index1D, ArrayView<byte>, int, ArrayView<int>, int, int, int, int, ArrayView<byte>, ArrayView<int>> Assemble = null!;
+        public Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, PacketForm> Assemble = null!;
         public Action<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>[] CeltStages = null!;
         public Action<Index1D, ArrayView<int>> CeltReset = null!;
         public Action<Index1D, ArrayView<float>, ArrayView<short>> FloatToS16 = null!;
@@ -200,7 +200,7 @@ public sealed class OpusEncoderGpu : IDisposable
             k.HpCutoff = await KernelLoadTrace.Timed("HpCutoffKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int, ArrayView<int>, int, int, HpBiquad>(HpCutoffKernel));
             k.DelayUpdate = await KernelLoadTrace.Timed("DelayUpdateKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int>(DelayUpdateKernel));
             k.StereoFade = await KernelLoadTrace.Timed("StereoFadeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int>(StereoFadeKernel));
-            k.Assemble = await KernelLoadTrace.Timed("AssembleKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, ArrayView<int>, int, int, int, int, ArrayView<byte>, ArrayView<int>>(AssembleKernel));
+            k.Assemble = await KernelLoadTrace.Timed("AssembleKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, PacketForm>(AssembleKernel));
             k.CeltStages = new[]
             {
                 await KernelLoadTrace.Timed("AnalysisKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, CeltModeGpu, ArrayView<uint>>(CeltEncoderGpu.AnalysisKernel)),
@@ -260,15 +260,15 @@ public sealed class OpusEncoderGpu : IDisposable
     /// <summary>The application the encoder was created for.</summary>
     public OpusEncoderApplication Application { get; }
 
-    /// <summary>Bits per second (OPUS_SET_BITRATE): 500..512000, <see cref="BitrateAuto"/> (the default) or
-    /// <see cref="BitrateMax"/>.</summary>
+    /// <summary>Bits per second (OPUS_SET_BITRATE): 500..300000 for each channel, as libopus limits it,
+    /// <see cref="BitrateAuto"/> (the default) or <see cref="BitrateMax"/>.</summary>
     public int Bitrate
     {
         get => _userBitrate;
         set
         {
             if (value != BitrateAuto && value != BitrateMax && value <= 0) throw new ArgumentOutOfRangeException(nameof(value));
-            _userBitrate = value == BitrateAuto || value == BitrateMax ? value : Math.Clamp(value, 500, 750000 * ChannelCount);
+            _userBitrate = value == BitrateAuto || value == BitrateMax ? value : Math.Clamp(value, 500, 300000 * ChannelCount);
         }
     }
     private int _userBitrate = BitrateAuto;
@@ -351,6 +351,42 @@ public sealed class OpusEncoderGpu : IDisposable
     }
     private int _lsbDepth = 24;
 
+    // ---- a stream of a multistream packet (OpusMultistreamEncoderGpu) ----
+
+    /// <summary>OPUS_SET_LFE: the channel of low frequencies of a surround sound. Narrowband, and CELT codes only its first bands.</summary>
+    internal bool Lfe { get; set; }
+
+    /// <summary>OPUS_SET_ENERGY_MASK: the work view has the energy mask of the packet (at <see cref="CeltEncoderGpu.WMask"/>, by an earlier kernel).</summary>
+    internal bool HasEnergyMask { get; set; }
+
+    /// <summary>The CELT encoder's work view, for the kernel that writes the energy mask.</summary>
+    internal ArrayView<int> CeltWork => _celtWork.View;
+
+    /// <summary>The encoder's own input buffer, for a kernel that writes the packet's samples.</summary>
+    internal ArrayView<short> EnsureInput(int samples) => _dInput.Ensure(samples).SubView(0, samples);
+
+    /// <summary>From how many bytes on the limit for a packet of <paramref name="frameSize"/> samples changes nothing at all.</summary>
+    internal int UnlimitedBytes(int frameSize)
+    {
+        int encFrameSize = SampleRateHz / 50, nbFrames = frameSize / encFrameSize;
+        if (nbFrames <= 1) return MaxPacketBytes;
+        return Math.Max(MaxPacketBytes, nbFrames * (3 * UserBitrateToBitrate(frameSize, MaxPacketBytes) / (3 * 8 * 50)) + MultiFrameHeaderBytes(nbFrames) - nbFrames);
+    }
+
+    /// <summary>The coded frames of a packet, in slots of a buffer: how many, how long (all the same, or -1 if only <see cref="_frameLengths"/> has it), the TOC, and the bytes the packet may have.</summary>
+    internal readonly record struct PacketFrames(ArrayView<byte> Slots, int SlotBytes, int Count, int FrameBytes, byte Toc, int MaxBytes);
+
+    /// <summary>
+    /// Append the packet of <paramref name="frames"/> to a multistream packet in <paramref name="packet"/>, whose length so far (or an error) is <paramref name="length"/>[0]
+    /// (<paramref name="first"/>: nothing so far). All but the last stream are in the self-delimited framing; a last one at a constant rate fills the packet to
+    /// <paramref name="maxBytes"/> (libopus opus_multistream_encode_native).
+    /// </summary>
+    internal void Append(in PacketFrames frames, ArrayView<byte> packet, ArrayView<int> length, int maxBytes, bool first, bool last)
+        => _assembleKernel(1, frames.Slots, _frameLengths.View, packet, length, new PacketForm
+        {
+            SlotBytes = frames.SlotBytes, Count = frames.Count, Toc = frames.Toc, Pad = last && !Vbr ? 1 : 0, MaxBytes = maxBytes, SelfDelimited = last ? 0 : 1, Continue = first ? 0 : 1,
+        });
+
     // ---- the CELT seam ----
 
     /// <summary>One celt_encode_with_ec call of the Opus layer: the CTL values on entry and where its input and output are.</summary>
@@ -382,7 +418,8 @@ public sealed class OpusEncoderGpu : IDisposable
         c[(int)CeltEncoderGpu.Ctl.LsbDepth] = call.LsbDepth;
         c[(int)CeltEncoderGpu.Ctl.DisablePf] = call.DisablePrefilter ? 1 : 0;
         c[(int)CeltEncoderGpu.Ctl.ForceIntra] = call.ForceIntra ? 1 : 0;
-        c[(int)CeltEncoderGpu.Ctl.Lfe] = 0;
+        c[(int)CeltEncoderGpu.Ctl.Lfe] = Lfe ? 1 : 0;
+        c[(int)CeltEncoderGpu.Ctl.HasMask] = HasEnergyMask ? 1 : 0;
         c[(int)CeltEncoderGpu.Ctl.DisableInv] = call.DisableInv ? 1 : 0;
         c[(int)CeltEncoderGpu.Ctl.LossRate] = call.LossRate;
         c[(int)CeltEncoderGpu.Ctl.Upsample] = 48000 / SampleRateHz;
@@ -451,8 +488,27 @@ public sealed class OpusEncoderGpu : IDisposable
         return await DeviceTransfer.DownloadAsync(_packet.View, length);
     }
 
-    // opus_encode_native, CELT-only. Leaves the packet in _packet; returns its length.
+    // Leaves the packet in _packet; returns its length.
     private async Task<int> EncodeDeviceAsync(ArrayView<short> pcm, int frameSize, int outDataBytes)
+    {
+        var f = await EncodeFramesAsync(pcm, frameSize, outDataBytes);
+        bool coded = _rangeValid;
+        _rangeValid = false;
+        var packet = _packet.Ensure(Math.Max(f.MaxBytes, 1));
+        _assembleKernel(1, f.Slots, _frameLengths.View, packet, _packetLength.View,
+            new PacketForm { SlotBytes = f.SlotBytes, Count = f.Count, Toc = f.Toc, Pad = Vbr ? 0 : 1, MaxBytes = f.MaxBytes });
+        if (!coded) return f.MaxBytes;                                             // too small to code anything: the length is known
+        var len = await _packetLength.View.SubView(0, 1).CopyToHostAsync();
+        if (len[0] <= 0) throw new InvalidOperationException($"Opus packet assembly failed ({len[0]}).");
+        _rangeValid = true;
+        return len[0];
+    }
+
+    /// <summary>
+    /// opus_encode_native, CELT-only, up to the coded frames: the packet around them is the caller's (<see cref="EncodeDeviceAsync"/>, <see cref="Append"/>). It returns before the
+    /// accelerator has done the work, and reads nothing back.
+    /// </summary>
+    internal async Task<PacketFrames> EncodeFramesAsync(ArrayView<short> pcm, int frameSize, int outDataBytes)
     {
         int fs = SampleRateHz, ch = ChannelCount;
         if (!ValidFrameSize(frameSize)) throw new ArgumentOutOfRangeException(nameof(frameSize), "2.5, 5, 10, 20, 40, 60, 80, 100 or 120 ms.");
@@ -524,6 +580,7 @@ public sealed class OpusEncoderGpu : IDisposable
         if (fs <= 12000 && _bandwidth > BwMedium) _bandwidth = BwMedium;
         if (fs <= 8000 && _bandwidth > BwNarrow) _bandwidth = BwNarrow;
         if (_bandwidth == BwMedium) _bandwidth = BwWide;                         // CELT has no mediumband
+        if (Lfe) _bandwidth = BwNarrow;
         int currBandwidth = _bandwidth;
 
         if (frameSize > fs / 50)
@@ -531,7 +588,7 @@ public sealed class OpusEncoderGpu : IDisposable
             // 40..120 ms: 20 ms CELT frames, repacketized.
             int encFrameSize = fs / 50;
             int nbFrames = frameSize / encFrameSize;
-            int maxHeaderBytes = nbFrames == 2 ? 3 : 2 + (nbFrames - 1) * 2;
+            int maxHeaderBytes = MultiFrameHeaderBytes(nbFrames);
             int repacketizeLen = Vbr || _userBitrate == BitrateMax ? outDataBytes : Math.Min(cbrBytes, outDataBytes);
             int maxLenSum = nbFrames + repacketizeLen - maxHeaderBytes;
             // curr_max = IMIN(max_len_sum - tot_size, ...) never binds: every frame is at most the first term.
@@ -540,22 +597,21 @@ public sealed class OpusEncoderGpu : IDisposable
             for (int i = 0; i < nbFrames; i++)
                 await EncodeFrameAsync(pcm.SubView((long)i * ch * encFrameSize), encFrameSize, currMax, bitrate, equivRate, currBandwidth, lsbDepth, slots, i * currMax, i);
             byte toc = GenToc(ModeCelt, fs / encFrameSize, currBandwidth, _streamChannels);
-            var packet = _packet.Ensure(Math.Max(repacketizeLen, 1));
-            _assembleKernel(1, slots, currMax, _frameLengths.View, nbFrames, toc, Vbr ? 0 : 1, repacketizeLen, packet, _packetLength.View);
+            _rangeValid = true;
+            return new PacketFrames(slots, currMax, nbFrames, Vbr ? -1 : Math.Min(1275, currMax - 1), toc, repacketizeLen);
         }
         else
         {
             var slots = _frames.Ensure(maxDataBytes);
             await EncodeFrameAsync(pcm, frameSize, maxDataBytes, bitrate, equivRate, currBandwidth, lsbDepth, slots, 0, 0);
             byte toc = GenToc(ModeCelt, frameRate, currBandwidth, _streamChannels);
-            var packet = _packet.Ensure(maxDataBytes);
-            _assembleKernel(1, slots, maxDataBytes, _frameLengths.View, 1, toc, Vbr ? 0 : 1, maxDataBytes, packet, _packetLength.View);
+            _rangeValid = true;
+            return new PacketFrames(slots, maxDataBytes, 1, Vbr ? -1 : Math.Min(1275, maxDataBytes - 1), toc, maxDataBytes);
         }
-        var len = await _packetLength.View.SubView(0, 1).CopyToHostAsync();
-        if (len[0] <= 0) throw new InvalidOperationException($"Opus packet assembly failed ({len[0]}).");
-        _rangeValid = true;
-        return len[0];
     }
+
+    // max_header_bytes of a packet of several frames
+    private static int MultiFrameHeaderBytes(int nbFrames) => nbFrames == 2 ? 3 : 2 + (nbFrames - 1) * 2;
 
     // opus_encode_frame_native, CELT-only: the CELT frame's bytes go to slots[slotAt..], their count to _frameLengths[frame].
     private async Task EncodeFrameAsync(ArrayView<short> pcm, int frameSize, int maxDataBytes, int bitrate, int equivRate, int currBandwidth,
@@ -583,7 +639,7 @@ public sealed class OpusEncoderGpu : IDisposable
 
         // Stereo width reduction at low rates (CELT-only: the SILK width from the equivalent rate).
         int stereoWidthQ14 = equivRate > 32000 ? 16384 : equivRate < 16000 ? 0 : 16384 - 2048 * (32000 - equivRate) / (equivRate - 14000);
-        if (ch == 2 && (_hybridStereoWidthQ14 < (1 << 14) || stereoWidthQ14 < (1 << 14)))
+        if (ch == 2 && !HasEnergyMask && (_hybridStereoWidthQ14 < (1 << 14) || stereoWidthQ14 < (1 << 14)))
         {
             int g1 = _hybridStereoWidthQ14 == 16384 ? 32767 : _hybridStereoWidthQ14 << 1;
             int g2 = stereoWidthQ14 == 16384 ? 32767 : stereoWidthQ14 << 1;
@@ -611,7 +667,7 @@ public sealed class OpusEncoderGpu : IDisposable
     }
 
     // The packet too small to code anything (libopus' 'PLC' frame): the TOC, and for CBR padding to the budget.
-    private int EncodeTooSmall(int frameRate, int maxDataBytes, int outDataBytes)
+    private PacketFrames EncodeTooSmall(int frameRate, int maxDataBytes, int outDataBytes)
     {
         int tocMode = _mode;
         int bw = _bandwidth == 0 ? BwNarrow : _bandwidth;
@@ -647,10 +703,7 @@ public sealed class OpusEncoderGpu : IDisposable
         int ret = packetCode <= 1 ? 1 : 2;
         maxDataBytes = Math.Max(maxDataBytes, ret);
         _frameLengths.View.SubView(0, frames).MemSetToZero();
-        var slots = _frames.Ensure(1);
-        var packet = _packet.Ensure(maxDataBytes);
-        _assembleKernel(1, slots, 0, _frameLengths.View, frames, toc, Vbr ? 0 : 1, Vbr ? ret : maxDataBytes, packet, _packetLength.View);
-        return Vbr ? ret : maxDataBytes;
+        return new PacketFrames(_frames.Ensure(1), 0, frames, 0, toc, Vbr ? ret : maxDataBytes);
     }
 
     private int UserBitrateToBitrate(int frameSize, int maxDataBytes)
@@ -677,7 +730,7 @@ public sealed class OpusEncoderGpu : IDisposable
         return equiv;
     }
 
-    private bool ValidFrameSize(int n)
+    internal bool ValidFrameSize(int n)
     {
         int fs = SampleRateHz;
         return 400 * n == fs || 200 * n == fs || 100 * n == fs || 50 * n == fs || 25 * n == fs || 50 * n == 3 * fs
@@ -810,21 +863,35 @@ public sealed class OpusEncoderGpu : IDisposable
         pcm[2 * i + 1] = (short)(r + diff);
     }
 
-    // opus_repacketizer_out_range_impl (not self-delimited, no extensions) over `count` frames of one TOC: frame f is
-    // slots[f * slotSize ..] with lengths[f] bytes. pad != 0 fills the packet to maxlen (code 3 padding). The length (or a
-    // negative libopus error) goes to outLen[0].
-    private static void AssembleKernel(Index1D _, ArrayView<byte> slots, int slotSize, ArrayView<int> lengths, int count, int toc, int pad,
-        int maxlen, ArrayView<byte> data, ArrayView<int> outLen)
+    /// <summary>What <see cref="AssembleKernel"/> makes of the frames (public for the kernel loaders).</summary>
+    public struct PacketForm
     {
+        /// <summary>Frame f is at f * SlotBytes; there are Count of them, and the TOC byte is Toc.</summary>
+        public int SlotBytes, Count, Toc;
+        /// <summary>1: code 3 padding fills the packet to MaxBytes. MaxBytes: the most bytes of the packet, with what is in front of it.</summary>
+        public int Pad, MaxBytes;
+        /// <summary>1: the packet has its own length in it (RFC 6716 appendix B). Continue = 1: it goes behind the outLen[0] bytes there are.</summary>
+        public int SelfDelimited, Continue;
+    }
+
+    // opus_repacketizer_out_range_impl (no extensions) over the frames of one TOC: frame f is slots[f * SlotBytes ..] with
+    // lengths[f] bytes. The length of the packet and what is in front of it (or a negative libopus error) goes to outLen[0].
+    private static void AssembleKernel(Index1D _, ArrayView<byte> slots, ArrayView<int> lengths, ArrayView<byte> data, ArrayView<int> outLen, PacketForm form)
+    {
+        int count = form.Count, toc = form.Toc, pad = form.Pad, slotSize = form.SlotBytes;
+        int start = form.Continue != 0 ? outLen[0] : 0;
+        if (start < 0) return;                                              // an earlier stream failed
+        int maxlen = form.MaxBytes - start;
         for (int f = 0; f < count; f++)
             if (lengths[f] < 0) { outLen[0] = -3; return; }                 // CELT reported an internal error
         int len0 = lengths[0];
+        int own = form.SelfDelimited == 0 ? 0 : lengths[count - 1] >= 252 ? 2 : 1;   // self-delimited: the last frame's length too
         int totSize = 0;
-        int ptr = 0;
+        int ptr = start;
         bool code3 = count > 2;
         if (count == 1)
         {
-            totSize = len0 + 1;
+            totSize = own + len0 + 1;
             if (totSize > maxlen) { outLen[0] = -2; return; }
             data[ptr++] = (byte)(toc & 0xFC);
         }
@@ -833,13 +900,13 @@ public sealed class OpusEncoderGpu : IDisposable
             int len1 = lengths[1];
             if (len1 == len0)
             {
-                totSize = 2 * len0 + 1;
+                totSize = own + 2 * len0 + 1;
                 if (totSize > maxlen) { outLen[0] = -2; return; }
                 data[ptr++] = (byte)((toc & 0xFC) | 1);
             }
             else
             {
-                totSize = len0 + len1 + 2 + (len0 >= 252 ? 1 : 0);
+                totSize = own + len0 + len1 + 2 + (len0 >= 252 ? 1 : 0);
                 if (totSize > maxlen) { outLen[0] = -2; return; }
                 data[ptr++] = (byte)((toc & 0xFC) | 2);
                 ptr = EncodeSize(len0, data, ptr);
@@ -847,8 +914,8 @@ public sealed class OpusEncoderGpu : IDisposable
         }
         if (code3 || (pad != 0 && totSize < maxlen))
         {
-            ptr = 0;
-            totSize = 0;
+            ptr = start;
+            totSize = own;
             bool vbr = false;
             for (int i = 1; i < count; i++)
                 if (lengths[i] != len0) vbr = true;
@@ -872,7 +939,7 @@ public sealed class OpusEncoderGpu : IDisposable
             int padAmount = pad != 0 ? maxlen - totSize : 0;
             if (padAmount != 0)
             {
-                data[1] = (byte)(data[1] | 0x40);
+                data[start + 1] = (byte)(data[start + 1] | 0x40);
                 int nb255s = (padAmount - 1) / 255;
                 if (totSize + nb255s + 1 > maxlen) { outLen[0] = -2; return; }
                 for (int i = 0; i < nb255s; i++)
@@ -884,6 +951,7 @@ public sealed class OpusEncoderGpu : IDisposable
                 for (int i = 0; i < count - 1; i++)
                     ptr = EncodeSize(lengths[i], data, ptr);
         }
+        if (own != 0) ptr = EncodeSize(lengths[count - 1], data, ptr);
         for (int f = 0; f < count; f++)
         {
             int n = lengths[f];
@@ -892,9 +960,9 @@ public sealed class OpusEncoderGpu : IDisposable
             ptr += n;
         }
         if (pad != 0)
-            while (ptr < maxlen)
+            while (ptr < start + maxlen)
                 data[ptr++] = 0;
-        outLen[0] = totSize;
+        outLen[0] = start + totSize;
     }
 
     // encode_size
