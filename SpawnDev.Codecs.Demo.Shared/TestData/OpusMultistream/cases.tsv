@@ -1,0 +1,8 @@
+# libopus 1.5.2-fixed, fixed point, intrinsics off
+surround_5.1_celt_loss	48000	6	4	2	0,4,1,2,3,5	0	20000	189F800,E097800,232A7EA7,111BD800,DD3BBFC,0,4EEC500,E8F7F00,142D5700,0,103B19,1778A580	family 1, 5.1: two stereo and two mono streams, one of them of low frequencies only; losses
+surround_7.1_low_rate	48000	8	5	3	0,6,1,2,3,4,5,7	0	20000	26CF36FB,1C4B2000,15F24464,2EF8BA00,44107700,43D92800,14A53BB5,32AD1A00,10143E60,49433055,68E27700,9FB2600	family 1, 7.1 at a low rate: a hybrid stream (the centre) beside those of CELT
+separate_3_silk_60ms	16000	3	3	0	0,1,2	0	60000	38F97396,1A71FC92,1AD8680B,0,345990F4	three mono streams of SILK, 60 ms a packet
+separate_3_celt_60ms_cbr	48000	3	2	1	0,1,2	0	60000	21026900,2BB9C654,5E366B00,24677000	a stereo and a mono stream, CELT frames of 20 ms three to a packet, constant rate: self-delimited packets with a count byte
+mapping_twice_and_silent	24000	5	2	1	2,255,1,0,1	0	20000	62FEE6,52C58700,348C0E00,2F8BE5A,0,1578DCE0,174D5700,3C4CCE00	five output channels of three decoded ones: one of them twice, one silent
+gain_up_clips	48000	3	2	1	0,1,2	3500	20000	78D595B6,6C141800,B5FC400,0,2D6CF500,B14DAA2	a gain of 13.7 dB: samples past full scale
+gain_down_mode_switches	48000	1	1	0	0	-1801	20000	56D87000,3A72FB6,4AA0F000,19ABEE8,14660500,1833300,2506C00,29A5900,D09A500,FBA200,2E2C8700,2C2C3900,651CA000,657AFE00,0,59A59E00,9913600,A0FC78,1A452100,2B444400,153238C,13F6B900,302DAD00,120B300	one mono stream that goes SILK, CELT, hybrid (transitions, redundant frames) with a gain of -7 dB

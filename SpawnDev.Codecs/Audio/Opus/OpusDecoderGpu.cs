@@ -59,6 +59,7 @@ public sealed class OpusDecoderGpu : IDisposable
     private Action<Index1D, ArrayView<short>, int, ArrayView<short>, int, int, int, int, ArrayView<short>, int> _fadeKernel = null!;
     private Action<Index1D, ArrayView<short>, int, ArrayView<short>, int> _addKernel = null!;
     private Action<Index1D, ArrayView<short>, int, ArrayView<short>, int> _copyKernel = null!;
+    private Action<Index1D, ArrayView<short>, int, int> _gainKernel = null!;
     private Action<Index1D, ArrayView<short>, ArrayView<float>> _toFloatKernel = null!;
     private Action<Index1D, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>> _rangeKernel = null!;
     private Task? _kernelsLoad;
@@ -114,6 +115,7 @@ public sealed class OpusDecoderGpu : IDisposable
             async () => _fadeKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int, int, int, int, ArrayView<short>, int>(FadeKernel),
             async () => _addKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int>(AddKernel),
             async () => _copyKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, ArrayView<short>, int>(CopyKernel),
+            async () => _gainKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, int, int>(GainKernel),
             async () => _toFloatKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<float>>(ToFloatKernel),
             async () => _rangeKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<OpusRangeDecoderGpuState>, ArrayView<int>>(RangeKernel));
     }
@@ -146,6 +148,36 @@ public sealed class OpusDecoderGpu : IDisposable
 
     /// <summary>Output channels.</summary>
     public int ChannelCount { get; }
+
+    /// <summary>
+    /// Gain of the output in 1/256 dB, -32768 to 32767 (libopus OPUS_SET_GAIN; the output gain of an OpusHead, RFC 7845 section 5.1). 0, the default, changes nothing. Samples that
+    /// go past full scale are clipped, as libopus does it. It holds from the next packet on.
+    /// </summary>
+    public int OutputGainQ8
+    {
+        get => _outputGain;
+        set
+        {
+            if (value is < short.MinValue or > short.MaxValue) throw new ArgumentOutOfRangeException(nameof(value));
+            _outputGain = value;
+            _gain = GainQ16(value);
+        }
+    }
+    private int _outputGain, _gain = 65536;
+
+    /// <summary>The factor of a gain, 1.0 = 65536 (libopus opus_decode_frame's decode_gain with the fixed-point celt_exp2).</summary>
+    internal static int GainQ16(int gainQ8)
+    {
+        if (gainQ8 == 0) return 65536;   // libopus applies none
+        int x = 16384 + 21771 * gainQ8 >> 15;   // log2 of the factor, 1.0 = 1024: MULT16_16_P15(QCONST16(6.48814081e-4, 25), gain)
+        int whole = x >> 10;
+        if (whole > 14) return 0x7F000000;
+        if (whole < -15) return 0;
+        int f = x - (whole << 10) << 4;
+        int fraction = 16383 + (f * (22804 + (f * (14819 + (10204 * f >> 15)) >> 15)) >> 15);   // celt_exp2_frac
+        int shift = -whole - 2;
+        return shift > 0 ? fraction >> shift : fraction << -shift;
+    }
 
     /// <summary>Most floats one packet can produce (<see cref="MaxSamplesPerChannel"/> * channels).</summary>
     public int MaxSamplesPerPacket => MaxSamplesPerChannel * ChannelCount;
@@ -217,10 +249,24 @@ public sealed class OpusDecoderGpu : IDisposable
     /// Returns the samples per channel written.</summary>
     public async Task<int> DecodeLostAsync(int samplesPerChannel, ArrayView1D<float, Stride1D.Dense> pcmOut)
     {
-        if (samplesPerChannel <= 0 || samplesPerChannel > MaxSamplesPerChannel || samplesPerChannel % (SampleRateHz / 400) != 0)
-            throw new ArgumentOutOfRangeException(nameof(samplesPerChannel), "A multiple of 2.5 ms, at most 120 ms.");
         if (pcmOut.Length < MaxSamplesPerPacket)
             throw new ArgumentException($"pcmOut must hold {MaxSamplesPerPacket} floats (MaxSamplesPerPacket).", nameof(pcmOut));
+        await ConcealToPcm16Async(samplesPerChannel);
+        _toFloatKernel(samplesPerChannel * ChannelCount, _pcm16.View, pcmOut);
+        return samplesPerChannel;
+    }
+
+    /// <summary>The int16 samples of the last packet (<see cref="DecodeToPcm16Async"/>, <see cref="ConcealToPcm16Async"/>), interleaved.</summary>
+    internal ArrayView<short> Pcm16 => _pcm16.View;
+
+    /// <summary>Decode a parsed packet, whose frames are views of <paramref name="bytes"/>, all of which <paramref name="device"/> has too, into <see cref="Pcm16"/>. Returns the samples per channel.</summary>
+    internal Task<int> DecodeToPcm16Async(OpusPacket packet, byte[] bytes, ArrayView1D<byte, Stride1D.Dense> device) => DecodeParsedAsync(packet, bytes, device);
+
+    /// <summary>Conceal a lost packet into <see cref="Pcm16"/>. Returns <paramref name="samplesPerChannel"/>.</summary>
+    internal async Task<int> ConcealToPcm16Async(int samplesPerChannel)
+    {
+        if (samplesPerChannel <= 0 || samplesPerChannel > MaxSamplesPerChannel || samplesPerChannel % (SampleRateHz / 400) != 0)
+            throw new ArgumentOutOfRangeException(nameof(samplesPerChannel), "A multiple of 2.5 ms, at most 120 ms.");
         await EnsureKernelsAsync();
         // opus_decode_native with data == NULL.
         int count = 0;
@@ -229,7 +275,6 @@ public sealed class OpusDecoderGpu : IDisposable
             count += await DecodeFrameAsync(false, default, 0, 0, _pcm16.View, count * ChannelCount, samplesPerChannel - count);
         }
         while (count < samplesPerChannel);
-        _toFloatKernel(samplesPerChannel * ChannelCount, _pcm16.View, pcmOut);
         return samplesPerChannel;
     }
 
@@ -436,6 +481,9 @@ public sealed class OpusDecoderGpu : IDisposable
             }
         }
 
+        // every frame, the concealment that a transition fades from too (libopus: twice there)
+        if (_outputGain != 0) _gainKernel(frameSize * ch, pcm, pcmAt, _gain);
+
         // st->rangeFinal: 0 for concealment, else the frame's range decoder (^ the redundant frame's).
         _rangeSource = len <= 1 || !hasData ? 0 : mode == ModeCelt ? 2 : 1;
         _prevMode = mode;
@@ -510,6 +558,15 @@ public sealed class OpusDecoderGpu : IDisposable
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void CopyKernel(Index1D i, ArrayView<short> dst, int dstAt, ArrayView<short> src, int srcAt)
         => dst[dstAt + i] = src[srcAt + i];
+
+    // pcm[i] = SATURATE(MULT16_32_P16(pcm[i], gain), 32767), in 32 bits.
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    private static void GainKernel(Index1D i, ArrayView<short> pcm, int pcmAt, int gain)
+    {
+        int s = pcm[pcmAt + i];
+        int v = s * (gain >> 16) + (s * (gain & 0xFFFF) + 32768 >> 16);
+        pcm[pcmAt + i] = (short)(v > 32767 ? 32767 : v < -32767 ? -32767 : v);
+    }
 
     // The fixed-point decoder's float API: int16 / 32768.
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]

@@ -59,6 +59,10 @@ files = [
     ('vp8_pcm_f64.mkv', VP8, 48000, 1, 4001, ['pcm_f64le'], EXACT, 0),
     ('vp9_pcm_s24be.mp4', VP9, 48000, 2, 2001, ['pcm_s24be'], EXACT, 0),
     ('vp9_pcm_f32.mp4', VP9, 44100, 1, 4001, ['pcm_f32le'], EXACT, 0),
+    ('vp8_opus_5.1.mkv', VP8, 48000, 6, 6007, ['libopus', '-b:a', '256k'], LOSSY, 0),
+    ('vp9_opus_7.1.mp4', VP9, 48000, 8, 4801, ['libopus', '-b:a', '300k'], LOSSY, 0),
+    ('vp8_opus_10_channels.mkv', VP8, 48000, 10, 3001, ['libopus', '-b:a', '320k', '-mapping_family', '255'], LOSSY, 0),
+    ('vp8_opus_gain.webm', VP8, 48000, 1, 4001, ['libopus', '-b:a', '64k'], LOSSY, 0),
     ('vp8_aac.mkv', VP8, 44100, 2, 9001, ['aac', '-b:a', '96k'], OTHER, 0),
     ('vp8_bt709.webm', VP8 + ['-vf', 'setparams=colorspace=bt709:color_trc=bt709'], 0, 0, 0, None, None, 0),
     ('vp8.ivf', VP8, 0, 0, 0, None, None, 0),
@@ -169,7 +173,7 @@ for name, vcodec, rate, channels, samples, encoder, kind, cut in files:
         rows.append([name, *pictures(path)])
         print(name, os.path.getsize(path), 'B')
         continue
-    layout = {1: 'mono', 2: 'stereo', 3: '3.0', 6: '5.1', 8: '7.1'}[channels]
+    layout = {1: 'mono', 2: 'stereo', 3: '3.0', 6: '5.1', 8: '7.1', 10: '5.1.4'}[channels]
     encoded = os.path.join(out, '_a.mkv')
     ending = name[name.rindex('.'):]
     whole = os.path.join(out, '_a' + (ending if ending != '.webm' else '.mkv'))
@@ -179,12 +183,21 @@ for name, vcodec, rate, channels, samples, encoder, kind, cut in files:
     if name == 'vp8_mp3_packed.mkv':
         d = packed(open(path, 'rb').read(), b'\xFF\xFB')
         open(path, 'wb').write(d)
+    if name == 'vp8_opus_gain.webm':   # RFC 7845's output gain, here 6 dB; ffmpeg's encoder leaves it 0
+        d = bytearray(open(path, 'rb').read())
+        at = d.index(b'OpusHead') + 16
+        assert d[at:at + 2] == bytes(2)
+        d[at:at + 2] = struct.pack('<h', 1536)
+        open(path, 'wb').write(d)
     row = [name, *pictures(path)]
     if kind == OTHER:
         p = probe(path, '-select_streams', 'a', '-show_packets', '-show_entries', 'stream=initial_padding:packet=size')
         row += [rate, channels, '-', len(p['packets']), p['streams'][0]['initial_padding'], sum(int(x['size']) for x in p['packets'])]
     else:
-        pcm = np.frombuffer(ffmpeg('-i', path, '-map', '0:a', '-c:a', 'pcm_f32le', '-f', 'f32le', 'pipe:1'), dtype='<f4')
+        # Opus by libopus, whose sound ours is: ffmpeg's own decoder resamples the SILK part of a frame in another way, up to 0.17 away in hybrid frames
+        pcm = np.frombuffer(ffmpeg(*(['-c:a', 'libopus'] if 'libopus' in encoder else []), '-i', path, '-map', '0:a', '-c:a', 'pcm_f32le', '-f', 'f32le', 'pipe:1'), dtype='<f4')
+        if name == 'vp9_opus_7.1.mp4':   # the last packet's duration says where the sound ends (Encapsulation of Opus in ISOBMFF, 4.4); ffmpeg plays the padding behind it too
+            pcm = pcm[:samples * channels]
         row += [rate, channels, len(pcm) // channels, '~' if kind == LOSSY else hashlib.md5(pcm.tobytes()).hexdigest()]
         if kind == LOSSY:
             with open(os.path.join(out, name + '.s16.gz'), 'wb') as f:

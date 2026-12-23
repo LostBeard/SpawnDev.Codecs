@@ -265,7 +265,8 @@ public sealed class VideoLoaderGpu : IDisposable
     /// <summary>
     /// The samples (48 kHz) an MP4 Opus track plays: its sample table's durations past the pre-skip (a writer shortens the last
     /// packet's duration to where the sound ends), and no more than its edit list's segment (Encapsulation of Opus in ISO Base Media File
-    /// Format, 4.4). -1: everything the packets decode to.
+    /// Format, 4.4), whose length counts the movie's ticks, often milliseconds: one that is less than a tick shorter is the same length, rounded. ffmpeg plays the padding
+    /// behind the end too. -1: everything the packets decode to.
     /// </summary>
     internal static long Mp4OpusLength(Mp4Track audio, byte[] dOps)
     {
@@ -274,7 +275,10 @@ public sealed class VideoLoaderGpu : IDisposable
         long length = audio.Samples.Sum(s => s.Duration) * 48000 / audio.Timescale - preSkip;
         var edit = audio.Edits.FirstOrDefault(e => e.MediaTime >= 0);
         if (audio.Edits.Count > 0 && edit.SegmentDuration > 0 && audio.MovieTimescale > 0)
-            length = Math.Min(length, (edit.SegmentDuration * 48000 + audio.MovieTimescale / 2) / audio.MovieTimescale);
+        {
+            long segment = (edit.SegmentDuration * 48000 + audio.MovieTimescale / 2) / audio.MovieTimescale;
+            if (length - segment >= 48000.0 / audio.MovieTimescale) length = segment;
+        }
         return Math.Max(0, length);
     }
 
@@ -312,11 +316,13 @@ public sealed class VideoLoaderGpu : IDisposable
         return (type, p + len <= esds.Length ? esds.AsSpan(p, len).ToArray() : null);
     }
 
-    /// <summary>The 19-byte OpusHead (RFC 7845) an MP4 'dOps' box stands for (its fields are big endian, OpusHead's little).</summary>
+    /// <summary>The OpusHead (RFC 7845) an MP4 'dOps' box stands for (its fields are big endian, OpusHead's little).</summary>
     internal static byte[] OpusHeadFromDOps(byte[] dOps)
     {
         if (dOps.Length < 11 || dOps[0] != 0) throw new InvalidDataException("MP4: unsupported dOps.");
-        var head = new byte[19];
+        int mapping = dOps[10] == 0 ? 0 : 2 + dOps[1];       // streams, stereo streams, one byte a channel
+        if (dOps.Length < 11 + mapping) throw new InvalidDataException("MP4: a dOps without its channel mapping.");
+        var head = new byte[19 + mapping];
         System.Text.Encoding.ASCII.GetBytes("OpusHead").CopyTo(head, 0);
         head[8] = 1;
         head[9] = dOps[1];                                   // channels
@@ -324,6 +330,7 @@ public sealed class VideoLoaderGpu : IDisposable
         head[12] = dOps[7]; head[13] = dOps[6]; head[14] = dOps[5]; head[15] = dOps[4];   // input sample rate
         head[16] = dOps[9]; head[17] = dOps[8];              // output gain
         head[18] = dOps[10];                                 // channel mapping family
+        dOps.AsSpan(11, mapping).CopyTo(head.AsSpan(19));
         return head;
     }
 }

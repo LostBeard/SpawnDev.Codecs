@@ -7,7 +7,8 @@
 //   Matroska  CodecDelay is cut from the start (Opus: the pre-skip of its header, the same time) and DiscardPadding from the end. ffmpeg's Vorbis decoder also plays the half
 //             block of the first packet, which CodecDelay then cuts; ours gives nothing for that packet, so only what goes past it is cut.
 //   MP4       the first edit's media time is cut from the start; the sound ends with the last sample's duration.
-//   Samples   integers over 2^(bits - 1); Vorbis channels in the order of a WAVE file (Vorbis has the centre second), as ffmpeg gives them.
+//   Samples   integers over 2^(bits - 1); the channels of Vorbis, and of Opus with its channel order (mapping family 1), in the order of a WAVE file (Vorbis has the centre
+//             second), as ffmpeg gives them; the output gain of an OpusHead, without a limit at full scale.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -129,8 +130,8 @@ internal sealed record SoundTrack(SoundCodec Codec, byte[]? Config, IReadOnlyLis
             track.Samples.Select(s => new UndecodedAudioPacket(s.Data, s.DecodeTime - priming, s.Duration)).ToList()));
     }
 
-    /// <summary>Whether an OpusHead is of one stream with one or two channels. One that is missing or broken is an error of the file, which the decoding reports.</summary>
-    private static bool OpusDecodes(byte[]? head) => head == null || head.Length < 19 || head[18] == 0 && head[9] is 1 or 2;
+    /// <summary>Whether a decoder takes an OpusHead's channel layout. A head that is missing or broken is an error of the file, which the decoding reports.</summary>
+    private static bool OpusDecodes(byte[]? head) => head == null || head.Length < 19 || OpusLayout.Of(head) != null;
 
     /// <summary>The 34 bytes of STREAMINFO among FLAC metadata blocks from <paramref name="at"/> on (behind "fLaC" in Matroska, behind version and flags in MP4), or null.</summary>
     private static byte[]? FlacStreamInfo(byte[]? blocks, int at)
@@ -195,6 +196,25 @@ internal sealed class HeldDecoder<T> : IDisposable where T : class, IDisposable
     }
 }
 
+/// <summary>What an OpusHead (RFC 7845 section 5.1) says of the streams: their number, the stereo ones among them, for each channel the decoded one it is, and the first samples to leave out.</summary>
+internal sealed record OpusLayout(int Channels, int Streams, int Coupled, byte[] Mapping, int PreSkip, int GainQ8)
+{
+    /// <summary>
+    /// The layout with the channels in the order of the output, or null for one that no decoder takes: family 0 is one stream of one or two channels, 1 has the channels in Vorbis's
+    /// order, 2 (ambisonics) and 255 (no meaning) have a mapping too, 3 a matrix.
+    /// </summary>
+    public static OpusLayout? Of(byte[] head)
+    {
+        int channels = head[9], family = head[18], preSkip = head[10] | head[11] << 8, gain = (short)(head[16] | head[17] << 8);
+        if (family == 0) return channels is 1 or 2 ? new OpusLayout(channels, 1, channels - 1, [0, 1], preSkip, gain) : null;
+        if (family is not (1 or 2 or 255) || channels == 0 || family == 1 && channels > 8 || head.Length < 21 + channels) return null;
+        var mapping = head.AsSpan(21, channels).ToArray();
+        if (!OpusMultistreamDecoderGpu.IsLayout(channels, head[19], head[20], mapping)) return null;
+        if (family == 1) mapping = Enumerable.Range(0, channels).Select(c => mapping[SoundLoaderGpu.VorbisOrder(channels) >> (c << 2) & 15]).ToArray();
+        return new OpusLayout(channels, head[19], head[20], mapping, preSkip, gain);
+    }
+}
+
 /// <summary>Decodes sound tracks and holds the kernels of the codecs it has met.</summary>
 internal sealed class SoundLoaderGpu : IDisposable
 {
@@ -202,7 +222,7 @@ internal sealed class SoundLoaderGpu : IDisposable
     private const int Chunk = 1 << 20;
 
     private readonly Accelerator _acc;
-    private readonly HeldDecoder<OpusDecoderGpu> _opus = new();
+    private readonly HeldDecoder<OpusMultistreamDecoderGpu> _opus = new();
     private readonly HeldDecoder<VorbisAudioDecoderGpu> _vorbis = new();
     private readonly HeldDecoder<Mp3DecoderGpu> _mp3 = new();
     private readonly HeldDecoder<FlacDecoderGpu> _flac = new();
@@ -214,7 +234,7 @@ internal sealed class SoundLoaderGpu : IDisposable
     /// <summary>Decoders started to build to hold their kernels.</summary>
     public int HeldBuilds => _opus.Builds + _vorbis.Builds + _mp3.Builds + _flac.Builds;
 
-    public Task HoldOpusAsync() => _opus.EnsureAsync(() => new OpusDecoderGpu(_acc, 48000, 2), d => d.WarmUpAsync());
+    public Task HoldOpusAsync() => _opus.EnsureAsync(() => new OpusMultistreamDecoderGpu(_acc, 48000, 2, 1, 1, [0, 1]), d => d.WarmUpAsync());
 
     /// <summary>Builds what <paramref name="track"/> needs, or joins the build that runs.</summary>
     public Task HoldAsync(SoundTrack? track) => track?.Codec switch
@@ -258,12 +278,41 @@ internal sealed class SoundLoaderGpu : IDisposable
     {
         var head = track.Config;
         if (head == null || head.Length < 19 || System.Text.Encoding.ASCII.GetString(head, 0, 8) != "OpusHead") throw new InvalidDataException("Opus track without an OpusHead.");
-        int channels = head[9], preSkip = head[10] | head[11] << 8;
-        using var dec = new OpusDecoderGpu(_acc, 48000, channels);
+        var layout = OpusLayout.Of(head)!;
+        int channels = layout.Channels;
+        using var dec = new OpusMultistreamDecoderGpu(_acc, 48000, channels, layout.Streams, layout.Coupled, layout.Mapping);
+        if (layout.GainQ8 != 0) dec.Scale *= MathF.Pow(10, layout.GainQ8 / 5120f);   // 1/256 dB
         await dec.WarmUpAsync();
+        // all packets at once, and the samples of many before they are read back: a packet of CELT alone needs nothing from the accelerator
+        var data = Concat(track.Packets);
+        using var stream = _acc.Allocate1D<byte>(Math.Max(1, data.Length));
+        DeviceTransfer.Upload(stream.View, data);
+        using var held = _acc.Allocate1D<float>(Math.Max(Chunk, dec.MaxSamplesPerPacket));
         var parts = new List<float[]>();
-        foreach (var p in track.Packets) parts.Add(await dec.DecodePacketAsync(p));
-        return new LoadedAudio(48000, channels, Cut(parts, channels, preSkip, track.End, track.Length));
+        var pacer = new LaunchPacer(_acc, 2, 8);   // a packet of a stream is about five launches
+        int count = 0, at = 0;
+        try
+        {
+            foreach (var p in track.Packets)
+            {
+                if (p.Length == 0) continue;
+                if (count + dec.MaxSamplesPerPacket > held.Length)
+                {
+                    parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
+                    count = 0;
+                }
+                count += channels * await dec.DecodePacketAsync(data, at, p.Length, stream.View, held.View, count);
+                at += p.Length;
+                for (int s = 0; s < layout.Streams; s++) await pacer.LaunchedAsync();
+            }
+        }
+        catch
+        {
+            await _acc.SynchronizeAsync();   // a broken packet: the launches before it still use the buffers that go now
+            throw;
+        }
+        if (count > 0) parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
+        return new LoadedAudio(48000, channels, Cut(parts, channels, layout.PreSkip, track.End, track.Length));
     }
 
     /// <summary>The identification and the setup header of the three that a track holds: packets less one, the sizes of all but the last in bytes of up to 255, the packets.</summary>

@@ -75,6 +75,18 @@ using var decoder = new OpusDecoderGpu(accelerator, 48000, 2);
 float[] pcm = await decoder.DecodePacketAsync(packet);
 ```
 
+`OpusMultistreamDecoderGpu` decodes sounds of up to 255 channels, whose packets hold several Opus streams: surround sound
+(channel mapping family 1), ambisonics (2) and separate channels (255). It takes the numbers of streams and the channel
+mapping of the OpusHead, and its output has the channels in that order (Vorbis's for surround sound: left, centre, right ...).
+`VideoLoaderGpu` puts them into the order of a WAVE file, as ffmpeg does. Family 3 (ambisonics with a matrix) is not decoded.
+`OutputGainQ8` of both decoders is the output gain of an OpusHead (libopus OPUS_SET_GAIN, with its clipping).
+
+```csharp
+// 5.1: four streams, the first two stereo
+using var surround = new OpusMultistreamDecoderGpu(accelerator, 48000, 6, 4, 2, new byte[] { 0, 4, 1, 2, 3, 5 });
+float[] pcm = await surround.DecodePacketAsync(packet);
+```
+
 `OggOpusEncoder.EncodeAsync` encodes interleaved int16 or float PCM (8, 12, 16, 24 or 48 kHz, 1 or 2 channels) to a
 whole Ogg Opus file or into a `Stream` (managed, JS typed array and `ArrayView1D` overloads): application Audio,
 unconstrained VBR, 20 ms packets, 64000 b/s mono or 96000 b/s stereo unless `OggOpusEncodeOptions.Bitrate` says

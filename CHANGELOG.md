@@ -23,7 +23,10 @@
   10-bit pictures with an odd width or height were off by 1 or 2 of 65535 in a fifth of their values.
 - **NEW: the loaders take VP8 and more sound.** `VideoLoaderGpu` and `WebMVideoLoaderGpu` load VP8 (WebM, Matroska, MP4, IVF), and Vorbis (up to 8 channels), MP3, FLAC and
   PCM sound besides Opus, as many samples as ffmpeg plays. A Matroska file whose sound does not decode here (AAC) was refused; its packets now come back in
-  `LoadedVideo.UndecodedAudio`, as from MP4, and so does Opus with more than two channels. `WebMVideoLoaderGpu` also takes AV1. `Vp8PictureFormat` has `FullRange`.
+  `LoadedVideo.UndecodedAudio`, as from MP4. `WebMVideoLoaderGpu` also takes AV1. `Vp8PictureFormat` has `FullRange`.
+- **NEW: `OpusMultistreamDecoderGpu`**: Opus with up to 255 channels (surround sound, ambisonics, separate channels), equal to libopus's multistream decoder. The loaders use
+  it: such a WebM or Matroska file was refused, and from MP4 the sound came back undecoded. `OutputGainQ8` (libopus OPUS_SET_GAIN) on both Opus decoders.
+- **FIXED: the loaders did not apply the output gain of an Opus header**, so a file that has one (RFC 7845; ffmpeg and opusenc leave it 0) loaded too loud or too soft.
 - **FIXED: Matroska tracks with packed frames** (`MatroskaContainer`): mkvmerge can leave out the bytes that every frame of a track starts with, or compress the frames with zlib.
   They were handed on as they are stored, which no decoder can read; they now come out whole. Encrypted tracks and those packed with bzlib or lzo1x are refused.
 - **FIXED: an IVF file that ffmpeg copied out of a WebM loaded with 1000 frames a second** (`VideoLoaderGpu`): the header of such a file has the clock of the frames' times,
