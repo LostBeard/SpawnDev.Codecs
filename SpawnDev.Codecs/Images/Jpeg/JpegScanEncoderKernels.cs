@@ -69,15 +69,17 @@ public sealed class JpegScanEncoderKernels : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _clearHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ClearHistKernel);
-        _scan = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<byte>, int, int, int, int>(ScanKernel);
-        _gen = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(GenTablesKernel);
-        _place = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(PlaceKernel);
-        _finish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(FinishKernel);
-        _eoi = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(EoiKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _clearHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ClearHistKernel),
+            async () => _scan = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<byte>, int, int, int, int>(ScanKernel),
+            async () => _gen = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(GenTablesKernel),
+            async () => _place = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(PlaceKernel),
+            async () => _finish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(FinishKernel),
+            async () => _eoi = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(EoiKernel));
     }
 
     /// <summary>Zero the four symbol-frequency tables.</summary>

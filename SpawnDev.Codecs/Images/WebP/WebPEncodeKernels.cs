@@ -183,103 +183,105 @@ public sealed class WebPEncodeKernels : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _toArgb = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<uint>, ArrayView<int>, int>(ToArgbKernel);
-        _transparentFill = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, int>(TransparentFillKernel);
-        _analyzeInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeInitKernel);
-        _analyze = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(AnalyzeKernel);
-        _analyzeFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeFinishKernel);
-        _analyzeInsert = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, int>(AnalyzeInsertKernel);
-        _analyzeCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeCountKernel);
-        _analyzeRank = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeRankKernel);
-        _analyzeDelta = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeDeltaKernel);
-        _paletteIndex = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(PaletteIndexKernel);
-        _subtractGreen = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<int>>(SubtractGreenKernel);
-        _predictorMode = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, ArrayView<int>, int>(PredictorModeKernel);
-        _predictorResidual = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(PredictorResidualKernel);
-        _crossMode = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(CrossColorModeKernel);
-        _crossForward = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(CrossColorKernel);
-        _tokenizeInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(TokenizeInitKernel);
-        _tokenize = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(TokenizeKernel);
-        _buildCodes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(BuildCodesKernel);
-        _ptFill = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Vp8lTokenizeParallel.FillKernel);
-        _ptLinks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.LinksKernel);
-        _ptFixup = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.FixupKernel);
-        _ptSearch = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.SearchKernel);
-        _ptRuns = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.RunsKernel);
-        _ptCacheLinks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.CacheLinksKernel);
-        _ptCarry = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.CarryKernel);
-        _ptCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.CountKernel);
-        _ptScan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.ScanKernel);
-        _ptParse = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.ParseKernel);
-        _ptParseSpec = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.ParseSpecKernel);
-        _ptParseFix = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.ParseFixKernel);
-        _ptFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.FinishKernel);
-        _ptEmit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.EmitKernel);
-        _peBits = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.BitsKernel);
-        _peScan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.ScanKernel);
-        _peWrite = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.WriteKernel);
-        _peCopy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.CopyKernel);
-        _peFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.FinishKernel);
-        _peTileHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.TileHistKernel);
-        _pcChoose = await a.LoadStreamKernelAsync<ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int>(Vp8lPredictorChoose.ChooseKernel);
-        _pcClear = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lPredictorChoose.ClearKernel);
-        _pcHist = await a.LoadStreamKernelAsync<ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lPredictorChoose.HistKernel);
-        _pcWalk = await a.LoadStreamKernelAsync<ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int>(Vp8lPredictorChoose.WalkKernel);
-        _emitHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(EmitHeaderKernel);
-        _emitBits = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(EmitBitsKernel);
-        _subImageBegin = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(SubImageBeginKernel);
-        _subImageHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(SubImageHistKernel);
-        _subImageBuild = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(SubImageBuildKernel);
-        _subImageSymbols = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(SubImageSymbolsKernel);
-        _emitCode = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(EmitCodeKernel);
-        _emitTokens = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(EmitTokensKernel);
-        _emitTail = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(EmitTailKernel);
-        _finalize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(FinalizeKernel);
-        _copyBlob = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int>(CopyBlobKernel);
-        _tileHistInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(TileHistInitKernel);
-        _tileHist = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(TileHistKernel);
-        _clusterSeedFirst = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterSeedFirstKernel);
-        _clusterTileMin = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterTileMinKernel);
-        _clusterSeedNext = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterSeedNextKernel);
-        _clusterLengths = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterLengthsKernel);
-        _clusterAssign = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterAssignKernel);
-        _clusterAccumulate = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterAccumulateKernel);
-        _clusterFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterFinishKernel);
-        _buildGroupCodes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(BuildGroupCodesKernel);
-        _alphaCost = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AlphaCostKernel);
-        _alphaPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AlphaPickKernel);
-        _alphaFastBins = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AlphaFastBinsKernel);
-        _alphaFastPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AlphaFastPickKernel);
-        _alphaToArgb = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<uint>, ArrayView<int>>(AlphaToArgbKernel);
-        _alphaRaw = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(AlphaRawKernel);
-        _finalizeAlpha = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int>(FinalizeAlphaKernel);
-        _finalizeFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(FinalizeFrameKernel);
-        _finalizeAnim = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(FinalizeAnimKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _toArgb = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<uint>, ArrayView<int>, int>(ToArgbKernel),
+            async () => _transparentFill = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, int>(TransparentFillKernel),
+            async () => _analyzeInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeInitKernel),
+            async () => _analyze = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(AnalyzeKernel),
+            async () => _analyzeFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeFinishKernel),
+            async () => _analyzeInsert = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, int>(AnalyzeInsertKernel),
+            async () => _analyzeCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeCountKernel),
+            async () => _analyzeRank = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeRankKernel),
+            async () => _analyzeDelta = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AnalyzeDeltaKernel),
+            async () => _paletteIndex = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(PaletteIndexKernel),
+            async () => _subtractGreen = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<int>>(SubtractGreenKernel),
+            async () => _predictorMode = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, ArrayView<int>, int>(PredictorModeKernel),
+            async () => _predictorResidual = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(PredictorResidualKernel),
+            async () => _crossMode = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(CrossColorModeKernel),
+            async () => _crossForward = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>>(CrossColorKernel),
+            async () => _tokenizeInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(TokenizeInitKernel),
+            async () => _tokenize = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(TokenizeKernel),
+            async () => _buildCodes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(BuildCodesKernel),
+            async () => _ptFill = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Vp8lTokenizeParallel.FillKernel),
+            async () => _ptLinks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.LinksKernel),
+            async () => _ptFixup = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.FixupKernel),
+            async () => _ptSearch = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.SearchKernel),
+            async () => _ptRuns = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.RunsKernel),
+            async () => _ptCacheLinks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.CacheLinksKernel),
+            async () => _ptCarry = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.CarryKernel),
+            async () => _ptCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.CountKernel),
+            async () => _ptScan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.ScanKernel),
+            async () => _ptParse = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.ParseKernel),
+            async () => _ptParseSpec = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.ParseSpecKernel),
+            async () => _ptParseFix = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.ParseFixKernel),
+            async () => _ptFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.FinishKernel),
+            async () => _ptEmit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lTokenizeParallel.EmitKernel),
+            async () => _peBits = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.BitsKernel),
+            async () => _peScan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.ScanKernel),
+            async () => _peWrite = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.WriteKernel),
+            async () => _peCopy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.CopyKernel),
+            async () => _peFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.FinishKernel),
+            async () => _peTileHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, Vp8lTokenizeParallel.Args>(Vp8lEmitParallel.TileHistKernel),
+            async () => _pcChoose = await a.LoadStreamKernelAsync<ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int>(Vp8lPredictorChoose.ChooseKernel),
+            async () => _pcClear = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(Vp8lPredictorChoose.ClearKernel),
+            async () => _pcHist = await a.LoadStreamKernelAsync<ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lPredictorChoose.HistKernel),
+            async () => _pcWalk = await a.LoadStreamKernelAsync<ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int>(Vp8lPredictorChoose.WalkKernel),
+            async () => _emitHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(EmitHeaderKernel),
+            async () => _emitBits = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(EmitBitsKernel),
+            async () => _subImageBegin = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(SubImageBeginKernel),
+            async () => _subImageHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(SubImageHistKernel),
+            async () => _subImageBuild = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(SubImageBuildKernel),
+            async () => _subImageSymbols = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(SubImageSymbolsKernel),
+            async () => _emitCode = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(EmitCodeKernel),
+            async () => _emitTokens = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(EmitTokensKernel),
+            async () => _emitTail = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(EmitTailKernel),
+            async () => _finalize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(FinalizeKernel),
+            async () => _copyBlob = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int>(CopyBlobKernel),
+            async () => _tileHistInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(TileHistInitKernel),
+            async () => _tileHist = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(TileHistKernel),
+            async () => _clusterSeedFirst = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterSeedFirstKernel),
+            async () => _clusterTileMin = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterTileMinKernel),
+            async () => _clusterSeedNext = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterSeedNextKernel),
+            async () => _clusterLengths = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterLengthsKernel),
+            async () => _clusterAssign = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterAssignKernel),
+            async () => _clusterAccumulate = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterAccumulateKernel),
+            async () => _clusterFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(ClusterFinishKernel),
+            async () => _buildGroupCodes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(BuildGroupCodesKernel),
+            async () => _alphaCost = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AlphaCostKernel),
+            async () => _alphaPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AlphaPickKernel),
+            async () => _alphaFastBins = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AlphaFastBinsKernel),
+            async () => _alphaFastPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(AlphaFastPickKernel),
+            async () => _alphaToArgb = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<uint>, ArrayView<int>>(AlphaToArgbKernel),
+            async () => _alphaRaw = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(AlphaRawKernel),
+            async () => _finalizeAlpha = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int>(FinalizeAlphaKernel),
+            async () => _finalizeFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(FinalizeFrameKernel),
+            async () => _finalizeAnim = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(FinalizeAnimKernel));
     }
 
     // ------------------------------------------------------------------

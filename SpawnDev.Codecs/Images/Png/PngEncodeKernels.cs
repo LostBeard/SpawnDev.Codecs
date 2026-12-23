@@ -83,21 +83,23 @@ internal sealed class PngEncodeKernels : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _analyze = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(AnalyzeKernel);
-        _pack = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(PackKernel);
-        _filterCost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(FilterCostKernel);
-        _filterPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(FilterPickKernel);
-        _filterApply = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(FilterApplyKernel);
-        _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(LayoutKernel);
-        _frameHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>>(FrameHeaderKernel);
-        _frameChunk = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FrameChunkKernel);
-        _frameCopy = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FrameCopyKernel);
-        _crcPiece = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int>(FrameCrcPieceKernel);
-        _crcCombine = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int>(FrameCrcCombineKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _analyze = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(AnalyzeKernel),
+            async () => _pack = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(PackKernel),
+            async () => _filterCost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(FilterCostKernel),
+            async () => _filterPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(FilterPickKernel),
+            async () => _filterApply = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(FilterApplyKernel),
+            async () => _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(LayoutKernel),
+            async () => _frameHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>>(FrameHeaderKernel),
+            async () => _frameChunk = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FrameChunkKernel),
+            async () => _frameCopy = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FrameCopyKernel),
+            async () => _crcPiece = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int>(FrameCrcPieceKernel),
+            async () => _crcCombine = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int>(FrameCrcCombineKernel));
     }
 
     /// <summary>Filter-cost segments of a row of <paramref name="rowBytes"/> bytes.</summary>

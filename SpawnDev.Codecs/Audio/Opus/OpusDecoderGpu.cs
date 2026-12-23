@@ -119,11 +119,12 @@ public sealed class OpusDecoderGpu : IDisposable
     }
 
     /// <summary>
-    /// Compile and load every kernel the decoder uses (the SILK and CELT layers' too; the CELT layer is created here
-    /// instead of at the first CELT or hybrid frame), so the first packet does not wait for them. It decodes nothing: the
-    /// decoder keeps the stream's state between packets. On browser backends the first compile of the shaders can take
-    /// tens of seconds; call this early. The loads are awaited one kernel at a time and yield to the browser's event loop
-    /// before each compile (WebGPU builds the pipelines asynchronously), so the page keeps painting meanwhile.
+    /// Compile and load every kernel the decoder uses (the SILK and CELT layers' too; the CELT layer is created here instead
+    /// of at the first CELT or hybrid frame), so the first packet does not wait for them. It decodes nothing: the decoder
+    /// keeps the stream's state between packets. On browser backends the first compile of the shaders can take tens of
+    /// seconds; call this early. The loads start together (a browser builds their pipelines side by side) and yield to the
+    /// browser's event loop before each compile (WebGPU builds the pipelines asynchronously), so the page keeps painting
+    /// meanwhile.
     /// </summary>
     public async Task WarmUpAsync()
     {

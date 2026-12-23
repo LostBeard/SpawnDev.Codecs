@@ -158,23 +158,27 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Task EnsureCoreKernelsAsync() => EnsureGroup("Core", async () =>
     {
         var a = _accelerator;
-        _polyphase = await KernelLoadTrace.Timed("PolyphaseKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, int, long, int, long>(K.PolyphaseKernel));
-        _matrix = await KernelLoadTrace.Timed("MatrixKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, long>(K.MatrixKernel));
-        _mdct = await KernelLoadTrace.Timed("MdctKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, int, int, int, long>(K.MdctKernel));
-        _alias = await KernelLoadTrace.Timed("AliasReduceKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, long>(K.AliasReduceKernel));
-        _psy = await KernelLoadTrace.Timed("PsyKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<float>, ArrayView<float>, float, int>(K.PsyKernel));
-        _threeQuarter = await KernelLoadTrace.Timed("ThreeQuarterPowerKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, long>(K.ThreeQuarterPowerKernel));
-        _writeGranule = await KernelLoadTrace.Timed("WriteGranuleKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int>(K.WriteGranuleKernel));
-        _writeFrame = await KernelLoadTrace.Timed("WriteFrameKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int>(K.WriteFrameKernel));
-        _mainData = await KernelLoadTrace.Timed("MainDataKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int, int, int, int>(K.MainDataKernel));
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _polyphase = await KernelLoadTrace.Timed("PolyphaseKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, int, long, int, long>(K.PolyphaseKernel)),
+            async () => _matrix = await KernelLoadTrace.Timed("MatrixKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, long>(K.MatrixKernel)),
+            async () => _mdct = await KernelLoadTrace.Timed("MdctKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, int, int, int, long>(K.MdctKernel)),
+            async () => _alias = await KernelLoadTrace.Timed("AliasReduceKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, long>(K.AliasReduceKernel)),
+            async () => _psy = await KernelLoadTrace.Timed("PsyKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<float>, ArrayView<float>, float, int>(K.PsyKernel)),
+            async () => _threeQuarter = await KernelLoadTrace.Timed("ThreeQuarterPowerKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, long>(K.ThreeQuarterPowerKernel)),
+            async () => _writeGranule = await KernelLoadTrace.Timed("WriteGranuleKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int>(K.WriteGranuleKernel)),
+            async () => _writeFrame = await KernelLoadTrace.Timed("WriteFrameKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int>(K.WriteFrameKernel)),
+            async () => _mainData = await KernelLoadTrace.Timed("MainDataKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int, int, int, int>(K.MainDataKernel)));
     });
 
     /// <summary>Kernels of window switching (unless ForceLongBlocks).</summary>
     private Task EnsureSwitchKernelsAsync() => EnsureGroup("Switch", async () =>
     {
         var a = _accelerator;
-        _attack = await KernelLoadTrace.Timed("AttackKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>, int, long, int>(K.AttackKernel));
-        _blockType = await KernelLoadTrace.Timed("BlockTypeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(K.BlockTypeKernel));
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _attack = await KernelLoadTrace.Timed("AttackKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>, int, long, int>(K.AttackKernel)),
+            async () => _blockType = await KernelLoadTrace.Timed("BlockTypeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(K.BlockTypeKernel)));
     });
 
     /// <summary>Kernels of two channels: mid / side.</summary>
@@ -188,9 +192,11 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Task EnsureCbrKernelsAsync() => EnsureGroup("Cbr", async () =>
     {
         var a = _accelerator;
-        _pe = await KernelLoadTrace.Timed("PerceptualEntropyKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int>(K.PerceptualEntropyKernel));
-        _layout = await KernelLoadTrace.Timed("FrameLayoutKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<float>, long, long, int, int, int, int, int, long>(K.FrameLayoutKernel));
-        _reservoir = await KernelLoadTrace.Timed("ReservoirBudgetKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<long>, int, int, int, int, int>(K.ReservoirBudgetKernel));
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _pe = await KernelLoadTrace.Timed("PerceptualEntropyKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int>(K.PerceptualEntropyKernel)),
+            async () => _layout = await KernelLoadTrace.Timed("FrameLayoutKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<float>, long, long, int, int, int, int, int, long>(K.FrameLayoutKernel)),
+            async () => _reservoir = await KernelLoadTrace.Timed("ReservoirBudgetKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<long>, int, int, int, int, int>(K.ReservoirBudgetKernel)));
     });
 
     /// <summary>Kernels of the budgeted quantizer: every CBR granule, and VBR frames over the highest rate (rare).</summary>
@@ -204,16 +210,20 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Task EnsureVbrKernelsAsync() => EnsureGroup("Vbr", async () =>
     {
         var a = _accelerator;
-        _vbrQuantize = await KernelLoadTrace.Timed("VbrQuantizeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int>(K.VbrQuantizeKernel));
-        _vbrLayout = await KernelLoadTrace.Timed("VbrLayoutKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, long>(K.VbrLayoutKernel));
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _vbrQuantize = await KernelLoadTrace.Timed("VbrQuantizeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int, int>(K.VbrQuantizeKernel)),
+            async () => _vbrLayout = await KernelLoadTrace.Timed("VbrLayoutKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, long>(K.VbrLayoutKernel)));
     });
 
     /// <summary>Kernels of the Info (Xing / LAME) frame.</summary>
     private Task EnsureInfoKernelsAsync() => EnsureGroup("Info", async () =>
     {
         var a = _accelerator;
-        _musicCrc = await KernelLoadTrace.Timed("MusicCrcKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, long, int>(K.MusicCrcKernel));
-        _infoFrame = await KernelLoadTrace.Timed("InfoFrameKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>>(K.InfoFrameKernel));
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _musicCrc = await KernelLoadTrace.Timed("MusicCrcKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, long, int>(K.MusicCrcKernel)),
+            async () => _infoFrame = await KernelLoadTrace.Timed("InfoFrameKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>>(K.InfoFrameKernel)));
     });
 
     /// <summary>Kernels of int32 input.</summary>
@@ -224,24 +234,17 @@ public sealed class Mp3EncoderGpu : IDisposable
     });
 
     /// <summary>Every kernel (WarmUpAsync).</summary>
-    private async Task EnsureKernelsAsync()
-    {
-        await EnsureCoreKernelsAsync();
-        await EnsureSwitchKernelsAsync();
-        await EnsureStereoKernelsAsync();
-        await EnsureCbrKernelsAsync();
-        await EnsureQuantizeKernelsAsync();
-        await EnsureVbrKernelsAsync();
-        await EnsureInfoKernelsAsync();
-        await EnsureInt32KernelsAsync();
-    }
+    private Task EnsureKernelsAsync() => KernelLoadBatch.TogetherAsync(_accelerator,
+        EnsureCoreKernelsAsync, EnsureSwitchKernelsAsync, EnsureStereoKernelsAsync, EnsureCbrKernelsAsync,
+        EnsureQuantizeKernelsAsync, EnsureVbrKernelsAsync, EnsureInfoKernelsAsync, EnsureInt32KernelsAsync);
 
     /// <summary>
-    /// Compile and load every kernel <see cref="EncodeAsync(ReadOnlyMemory{float}, int, int, Mp3EncodeOptions?)"/> uses,
-    /// then encode a short built-in stereo signal (constant bit rate from float, variable bit rate from int32), so the
-    /// first real encode does not wait for them. On browser backends the first compile of the shaders can take tens of
-    /// seconds; call this early. The loads are awaited one kernel at a time and yield to the browser's event loop before
-    /// each compile (WebGPU builds the pipelines asynchronously), so the page keeps painting and answering input meanwhile.
+    /// Compile and load every kernel <see cref="EncodeAsync(ReadOnlyMemory{float}, int, int, Mp3EncodeOptions?)"/> uses, then
+    /// encode a short built-in stereo signal (constant bit rate from float, variable bit rate from int32), so the first real
+    /// encode does not wait for them. On browser backends the first compile of the shaders can take tens of seconds; call
+    /// this early. The loads start together (a browser builds their pipelines side by side) and yield to the browser's event
+    /// loop before each compile (WebGPU builds the pipelines asynchronously), so the page keeps painting and answering input
+    /// meanwhile.
     /// </summary>
     public async Task WarmUpAsync()
     {
@@ -325,13 +328,14 @@ public sealed class Mp3EncoderGpu : IDisposable
         int infoBytes = o.WriteInfoFrame ? (int)((long)coeff * Mp3Tables.BitratesKbps[brBase + infoIndex] / sampleRate) : 0;
         long num = (long)coeff * (vbr ? 0 : o.BitrateKbps);   // CBR bytes per frame = num / rate
         var a = _accelerator;
-        // the kernels this encode needs (each group compiles on its first use)
-        await EnsureCoreKernelsAsync();
-        if (!o.ForceLongBlocks) await EnsureSwitchKernelsAsync();
-        if (channels == 2) await EnsureStereoKernelsAsync();
-        if (vbr) await EnsureVbrKernelsAsync();
-        else { await EnsureCbrKernelsAsync(); await EnsureQuantizeKernelsAsync(); }
-        if (o.WriteInfoFrame) await EnsureInfoKernelsAsync();
+        // the kernels this encode needs (each group compiles on its first use), started together
+        var groups = new List<Func<Task>> { EnsureCoreKernelsAsync };
+        if (!o.ForceLongBlocks) groups.Add(EnsureSwitchKernelsAsync);
+        if (channels == 2) groups.Add(EnsureStereoKernelsAsync);
+        if (vbr) groups.Add(EnsureVbrKernelsAsync);
+        else { groups.Add(EnsureCbrKernelsAsync); groups.Add(EnsureQuantizeKernelsAsync); }
+        if (o.WriteInfoFrame) groups.Add(EnsureInfoKernelsAsync);
+        await KernelLoadBatch.TogetherAsync(a, groups.ToArray());
 
         using var tables = a.Allocate1D<int>(K.IntConsts);
         tables.View.CopyFromCPU(IntTables(sampleRate));

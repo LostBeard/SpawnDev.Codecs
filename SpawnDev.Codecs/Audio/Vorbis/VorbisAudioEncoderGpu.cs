@@ -118,30 +118,32 @@ public sealed class VorbisAudioEncoderGpu : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _inputWindowKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<float>, int, int, ArrayView<float>>(VorbisEncodeInputWindowKernel);
-        _windowKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<float>, ArrayView<float>, int>(VorbisEncodeWindowKernel);
-        _mdctKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<float>, ArrayView<float>, int>(VorbisEncodeMdctKernel);
-        _floorFitKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, int, float>(VorbisEncodeFloorFitKernel);
-        _floorRenderKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<float>,
-            ArrayView<int>, ArrayView<byte>, int, int, int>(VorbisEncodeFloorRenderKernel);
-        _divQuantKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, int, float, int>(VorbisEncodeDivQuantKernel);
-        _emitKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>,
-            ArrayView<uint>, ArrayView<int>, ArrayView<uint>, ArrayView<int>,
-            ArrayView<int>, EmitPacketParams>(VorbisEncodeEmitKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _inputWindowKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<float>, int, int, ArrayView<float>>(VorbisEncodeInputWindowKernel),
+            async () => _windowKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<float>, ArrayView<float>, int>(VorbisEncodeWindowKernel),
+            async () => _mdctKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<float>, ArrayView<float>, int>(VorbisEncodeMdctKernel),
+            async () => _floorFitKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, int, float>(VorbisEncodeFloorFitKernel),
+            async () => _floorRenderKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<float>,
+                ArrayView<int>, ArrayView<byte>, int, int, int>(VorbisEncodeFloorRenderKernel),
+            async () => _divQuantKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, int, float, int>(VorbisEncodeDivQuantKernel),
+            async () => _emitKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>,
+                ArrayView<uint>, ArrayView<int>, ArrayView<uint>, ArrayView<int>,
+                ArrayView<int>, EmitPacketParams>(VorbisEncodeEmitKernel));
     }
 
     /// <summary>
     /// Compile and load every kernel the encoder uses, then encode one built-in packet, so the first real encode does not
     /// wait for them. On browser backends the first compile of the shaders can take tens of seconds; call this early. The
-    /// loads are awaited one kernel at a time and yield to the browser's event loop before each compile (WebGPU builds the
-    /// pipelines asynchronously), so the page keeps painting and answering input meanwhile.
+    /// loads start together (a browser builds their pipelines side by side) and yield to the browser's event loop before each
+    /// compile (WebGPU builds the pipelines asynchronously), so the page keeps painting and answering input meanwhile.
     /// </summary>
     public async Task WarmUpAsync()
     {

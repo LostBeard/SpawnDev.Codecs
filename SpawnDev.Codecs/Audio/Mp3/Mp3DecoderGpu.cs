@@ -101,17 +101,19 @@ public sealed class Mp3DecoderGpu : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _walk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(K.WalkKernel);
-        _sideInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(K.SideInfoKernel);
-        _reservoir = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(K.ReservoirKernel);
-        _gather = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int>(K.GatherKernel);
-        _granule = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int>(K.GranuleKernel);
-        _stereo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int>(K.StereoKernel);
-        _imdctPrep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int>(K.ImdctPrepKernel);
-        _imdctOut = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, int, int>(K.ImdctOutKernel);
-        _carry = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, long, long>(K.CarryKernel);
-        _dct = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, int>(K.DctKernel);
-        _synth = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, long, long, long, int, long>(K.SynthKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _walk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(K.WalkKernel),
+            async () => _sideInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(K.SideInfoKernel),
+            async () => _reservoir = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(K.ReservoirKernel),
+            async () => _gather = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int>(K.GatherKernel),
+            async () => _granule = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int>(K.GranuleKernel),
+            async () => _stereo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int>(K.StereoKernel),
+            async () => _imdctPrep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<float>, ArrayView<int>, int, int>(K.ImdctPrepKernel),
+            async () => _imdctOut = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, int, int>(K.ImdctOutKernel),
+            async () => _carry = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, long, long>(K.CarryKernel),
+            async () => _dct = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, int>(K.DctKernel),
+            async () => _synth = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, long, long, long, int, long>(K.SynthKernel));
     }
 
     /// <summary>A 3-frame stereo 44.1 kHz MP3 (Info frame + 2 audio frames, FFmpeg / libmp3lame 32k) for <see cref="WarmUpAsync"/>.</summary>
@@ -120,10 +122,10 @@ public sealed class Mp3DecoderGpu : IDisposable
 
     /// <summary>
     /// Compile and load every kernel <see cref="DecodeAsync"/> and <see cref="DecodeFloatAsync"/> use, then decode a tiny
-    /// built-in file both ways, so the first real decode does not wait for them. On browser backends the first compile
-    /// of the shaders can take tens of seconds; call this early, for example when a page shows a node that loads audio.
-    /// The loads are awaited one kernel at a time and yield to the browser's event loop before each compile (WebGPU builds
-    /// the pipelines asynchronously), so the page keeps painting and answering input meanwhile.
+    /// built-in file both ways, so the first real decode does not wait for them. On browser backends the first compile of the
+    /// shaders can take tens of seconds; call this early, for example when a page shows a node that loads audio. The loads
+    /// start together (a browser builds their pipelines side by side) and yield to the browser's event loop before each
+    /// compile (WebGPU builds the pipelines asynchronously), so the page keeps painting and answering input meanwhile.
     /// </summary>
     public async Task WarmUpAsync()
     {

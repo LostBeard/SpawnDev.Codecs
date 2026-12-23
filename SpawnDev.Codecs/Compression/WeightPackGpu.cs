@@ -139,23 +139,27 @@ public sealed class WeightPackGpu : IDisposable
     private async Task LoadPackKernelsAsync()
     {
         var a = _accelerator;
-        _cCount = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int, int>(CompressCountKernel);
-        _cPlan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int>(CompressPlanKernel);
-        _cEmit = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<uint>, ArrayView<int>, int, int>(CompressEmitKernel);
-        _cLayout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(CompressLayoutKernel);
-        _cCopy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<uint>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(CompressCopyKernel);
-        _cHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(CompressHeaderKernel);
-        await _shuffle.WarmUpAsync();
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _cCount = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int, int>(CompressCountKernel),
+            async () => _cPlan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int>(CompressPlanKernel),
+            async () => _cEmit = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<uint>, ArrayView<int>, int, int>(CompressEmitKernel),
+            async () => _cLayout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(CompressLayoutKernel),
+            async () => _cCopy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<uint>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(CompressCopyKernel),
+            async () => _cHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(CompressHeaderKernel),
+            _shuffle.WarmUpAsync);
     }
 
     private async Task LoadUnpackKernelsAsync()
     {
         var a = _accelerator;
-        _dLayout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(DecompressLayoutKernel);
-        _dInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(DecompressInitKernel);
-        _dStep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(DecompressStepKernel);
-        _dCheck = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(DecompressCheckKernel);
-        await _shuffle.WarmUpAsync();
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _dLayout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(DecompressLayoutKernel),
+            async () => _dInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(DecompressInitKernel),
+            async () => _dStep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(DecompressStepKernel),
+            async () => _dCheck = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(DecompressCheckKernel),
+            _shuffle.WarmUpAsync);
     }
 
     /// <summary>Chunks per plane of <paramref name="elements"/> elements.</summary>

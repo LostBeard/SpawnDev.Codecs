@@ -59,9 +59,9 @@ public abstract partial class CodecsTestBase
                 warm = sw.Elapsed.TotalSeconds;
             }
             finally { KernelLoadTrace.Sink = null; }
-            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 V0 cold first encode {t1:F2} s ({coldLoads.Sum(l => l.Seconds):F2} s of kernel loads: " +
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 V0 cold first encode {t1:F2} s ({coldLoads.Sum(l => l.Seconds):F2} s of kernel loads, which overlap: " +
                 string.Join(", ", coldLoads.OrderByDescending(l => l.Seconds).Take(6).Select(l => $"{l.Name} {l.Seconds:F2}")) + ")");
-            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 warm-up {warm:F2} s ({loads.Sum(l => l.Seconds):F2} s of loads of the other kernels: " +
+            Console.WriteLine($"[report] {acc.AcceleratorType}: MP3 warm-up {warm:F2} s ({loads.Sum(l => l.Seconds):F2} s of loads of the other kernels, which overlap: " +
                 string.Join(", ", loads.OrderByDescending(l => l.Seconds).Take(6).Select(l => $"{l.Name} {l.Seconds:F2}")) + ")");
             True(!coldLoads.Any(l => l.Name == "QuantizeKernel"), "a VBR encode with no frame over the top rate loaded the budgeted quantizer");
             sw.Restart();

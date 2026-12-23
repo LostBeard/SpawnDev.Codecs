@@ -43,10 +43,12 @@ public sealed class InflateKernel : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _init = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, int, int, ArrayView<int>, ArrayView<int>, int>(InflateInitKernel);
-        _step = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(InflateStepKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _init = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, int, int, ArrayView<int>, ArrayView<int>, int>(InflateInitKernel),
+            async () => _step = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(InflateStepKernel));
     }
 
     /// <summary>

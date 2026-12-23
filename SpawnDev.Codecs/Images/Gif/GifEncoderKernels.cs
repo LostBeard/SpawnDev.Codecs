@@ -215,34 +215,36 @@ internal sealed class GifEncoderKernels : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _prepGlobal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(PrepGlobalKernel);
-        _framePalette = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(FramePaletteKernel);
-        _hist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(HistKernel);
-        _medLaneCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MedLaneCountKernel);
-        _medSetup = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MedSetupKernel);
-        _medCompact = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedCompactKernel);
-        _medSelect = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedSelectKernel);
-        _medAxisHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedAxisHistKernel);
-        _medPartCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedPartCountKernel);
-        _medPrefix = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedPrefixKernel);
-        _medScatter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedScatterKernel);
-        _medFinalCopy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedFinalCopyKernel);
-        _medAccumulate = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedAccumulateKernel);
-        _medMeans = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedMeansKernel);
-        _medSort = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MedSortKernel);
-        _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(LayoutKernel);
-        _quantFlags = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(QuantFlagsKernel);
-        _map = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MapKernel);
-        _fsWave = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(FsWaveKernel);
-        _lzwInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(LzwInitKernel);
-        _lzwStep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(LzwStepKernel);
-        _segOffsets = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(SegOffsetsKernel);
-        _frameOffsets = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(FrameOffsetsKernel);
-        _gather = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(GatherKernel);
-        _writePrefix = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(WritePrefixKernel);
-        _copyFramed = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(CopyFramedKernel);
-        _header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(HeaderKernel);
-        _trailer = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(TrailerKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _prepGlobal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(PrepGlobalKernel),
+            async () => _framePalette = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(FramePaletteKernel),
+            async () => _hist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(HistKernel),
+            async () => _medLaneCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MedLaneCountKernel),
+            async () => _medSetup = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MedSetupKernel),
+            async () => _medCompact = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedCompactKernel),
+            async () => _medSelect = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedSelectKernel),
+            async () => _medAxisHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedAxisHistKernel),
+            async () => _medPartCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedPartCountKernel),
+            async () => _medPrefix = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedPrefixKernel),
+            async () => _medScatter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedScatterKernel),
+            async () => _medFinalCopy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedFinalCopyKernel),
+            async () => _medAccumulate = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedAccumulateKernel),
+            async () => _medMeans = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedMeansKernel),
+            async () => _medSort = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MedSortKernel),
+            async () => _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(LayoutKernel),
+            async () => _quantFlags = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(QuantFlagsKernel),
+            async () => _map = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MapKernel),
+            async () => _fsWave = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(FsWaveKernel),
+            async () => _lzwInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(LzwInitKernel),
+            async () => _lzwStep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(LzwStepKernel),
+            async () => _segOffsets = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(SegOffsetsKernel),
+            async () => _frameOffsets = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(FrameOffsetsKernel),
+            async () => _gather = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(GatherKernel),
+            async () => _writePrefix = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(WritePrefixKernel),
+            async () => _copyFramed = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(CopyFramedKernel),
+            async () => _header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(HeaderKernel),
+            async () => _trailer = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(TrailerKernel));
     }
 
     // ------------------------------------------------------------------

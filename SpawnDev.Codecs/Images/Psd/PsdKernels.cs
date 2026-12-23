@@ -43,10 +43,12 @@ internal sealed class PsdKernels : IDisposable
     private async Task LoadAsync()
     {
         var a = _accelerator;
-        _countRows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(CountRowsKernel);
-        _planeTotals = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(PlaneTotalsKernel);
-        _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int>(LayoutKernel);
-        _emitRows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(EmitRowsKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _countRows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(CountRowsKernel),
+            async () => _planeTotals = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(PlaneTotalsKernel),
+            async () => _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int>(LayoutKernel),
+            async () => _emitRows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(EmitRowsKernel));
     }
 
     /// <summary>Count the packed length of <paramref name="rows"/> (a batch of them) of a source whose planes start at row index <paramref name="rowStart"/>.</summary>

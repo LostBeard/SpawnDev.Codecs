@@ -109,47 +109,61 @@ public sealed class SilkDecodeFrameGpuOrchestrator : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        var indices = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D,
-            ArrayView<byte>, int, int,
-            SilkIndicesInputs,
-            SilkIndicesScalars,
-            ArrayView<OpusRangeDecoderGpuState>,
-            ArrayView<int>>(SilkFrameIndicesKernel);
-        _indicesKernel ??= indices;
-
-        var pulses = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D,
-            ArrayView<byte>, int, int,
-            SilkPulsesInputs,
-            ArrayView<int>,
-            int,
-            ArrayView<OpusRangeDecoderGpuState>,
-            ArrayView<short>>(SilkFramePulsesKernel);
-        _pulsesKernel ??= pulses;
-
-        var parameters = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D,
-            ArrayView<int>,
-            SilkParametersInputs,
-            SilkParametersState,
-            SilkParametersScalars,
-            ArrayView<int>,
-            ArrayView<short>>(SilkFrameParametersKernel);
-        _parametersKernel ??= parameters;
-
-        var decodeCore = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D,
-            SilkDecodeCoreInputs,
-            SilkDecodeCoreScalars>(SilkFrameDecodeCoreKernel);
-        _decodeCoreKernel ??= decodeCore;
-
-        var finalize = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D,
-            ArrayView<short>,
-            int, int,
-            int, int>(SilkFrameFinalizeKernel);
-        _finalizeKernel ??= finalize;
+        // started together: the browser builds their pipelines side by side
+        // (??= after the wait: a synchronous call may have loaded the kernel meanwhile)
+        await KernelLoadBatch.TogetherAsync(a,
+            async () =>
+            {
+                var kernel = await a.LoadAutoGroupedStreamKernelAsync<
+                    Index1D,
+                    ArrayView<byte>, int, int,
+                    SilkIndicesInputs,
+                    SilkIndicesScalars,
+                    ArrayView<OpusRangeDecoderGpuState>,
+                    ArrayView<int>>(SilkFrameIndicesKernel);
+                _indicesKernel ??= kernel;
+            },
+            async () =>
+            {
+                var kernel = await a.LoadAutoGroupedStreamKernelAsync<
+                    Index1D,
+                    ArrayView<byte>, int, int,
+                    SilkPulsesInputs,
+                    ArrayView<int>,
+                    int,
+                    ArrayView<OpusRangeDecoderGpuState>,
+                    ArrayView<short>>(SilkFramePulsesKernel);
+                _pulsesKernel ??= kernel;
+            },
+            async () =>
+            {
+                var kernel = await a.LoadAutoGroupedStreamKernelAsync<
+                    Index1D,
+                    ArrayView<int>,
+                    SilkParametersInputs,
+                    SilkParametersState,
+                    SilkParametersScalars,
+                    ArrayView<int>,
+                    ArrayView<short>>(SilkFrameParametersKernel);
+                _parametersKernel ??= kernel;
+            },
+            async () =>
+            {
+                var kernel = await a.LoadAutoGroupedStreamKernelAsync<
+                    Index1D,
+                    SilkDecodeCoreInputs,
+                    SilkDecodeCoreScalars>(SilkFrameDecodeCoreKernel);
+                _decodeCoreKernel ??= kernel;
+            },
+            async () =>
+            {
+                var kernel = await a.LoadAutoGroupedStreamKernelAsync<
+                    Index1D,
+                    ArrayView<short>,
+                    int, int,
+                    int, int>(SilkFrameFinalizeKernel);
+                _finalizeKernel ??= kernel;
+            });
     }
 
     // The launchers of the synchronous methods: each loads synchronously when nothing has loaded it.

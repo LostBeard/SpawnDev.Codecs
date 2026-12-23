@@ -92,10 +92,10 @@ public sealed class Vp9DecoderGpu : IDisposable
     }
 
     /// <summary>
-    /// Compile and load every kernel a decode uses, so the first packet does not wait for them. On browser backends the
-    /// first compile of the shaders can take tens of seconds; call this early. The loads are awaited one kernel at a time
-    /// and yield to the browser's event loop before each compile (WebGPU builds the pipelines asynchronously), so the
-    /// page keeps painting and answering input meanwhile.
+    /// Compile and load every kernel a decode uses, so the first packet does not wait for them. On browser backends the first
+    /// compile of the shaders can take tens of seconds; call this early. The loads start together (a browser builds their
+    /// pipelines side by side) and yield to the browser's event loop before each compile (WebGPU builds the pipelines
+    /// asynchronously), so the page keeps painting and answering input meanwhile.
     /// </summary>
     public async Task WarmUpAsync()
     {

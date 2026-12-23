@@ -268,28 +268,22 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     private Task EnsureRdNoneKernelsAsync()
     {
         if (_rdNoneLoad == null || _rdNoneLoad.IsFaulted || _rdNoneLoad.IsCanceled)
-            _rdNoneLoad = KernelLoadBatch.RunAsync(_accelerator, async () =>
-            {
-                var a = _accelerator;
-                _refine = await LoadStage(a, WebPLossyEncodeRowKernel.RefineStage);
-                _clearRows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(WebPLossyEncodeRowKernel.ClearRowTokensKernel);
-                _compactPlan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(WebPLossyFinishKernel.CompactPlanKernel);
-                _compactCopy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossyFinishKernel.CompactCopyKernel);
-            });
+            _rdNoneLoad = KernelLoadBatch.TogetherAsync(_accelerator,   // started together: the browser builds their pipelines side by side
+                async () => _refine = await LoadStage(_accelerator, WebPLossyEncodeRowKernel.RefineStage),
+                async () => _clearRows = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(WebPLossyEncodeRowKernel.ClearRowTokensKernel),
+                async () => _compactPlan = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(WebPLossyFinishKernel.CompactPlanKernel),
+                async () => _compactCopy = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossyFinishKernel.CompactCopyKernel));
         return _rdNoneLoad;
     }
 
     private Task EnsureTrellisAllKernelsAsync()
     {
         if (_trellisAllLoad == null || _trellisAllLoad.IsFaulted || _trellisAllLoad.IsCanceled)
-            _trellisAllLoad = KernelLoadBatch.RunAsync(_accelerator, async () =>
-            {
-                var a = _accelerator;
-                _intra16Trellis = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
-                    ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra16StageTrellis);
-                _intra4Trellis = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
-                    ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra4StageTrellis);
-            });
+            _trellisAllLoad = KernelLoadBatch.TogetherAsync(_accelerator,   // started together: the browser builds their pipelines side by side
+                async () => _intra16Trellis = await _accelerator.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+                    ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra16StageTrellis),
+                async () => _intra4Trellis = await _accelerator.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+                    ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra4StageTrellis));
         return _trellisAllLoad;
     }
 
@@ -315,52 +309,54 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        await _toYuv.EnsureKernelsAsync();
-        _analysis = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(WebPLossyAnalysisKernel.AnalysisKernel);
-        _setup = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossySetupKernel.SetupKernel);
-        // the RD loop, one macroblock at a time as five stage kernels (each small enough for a browser shader compiler)
-        _stages = new[]
-        {
-            null!,   // PrepareStage: grouped, _prepare
-            null!,   // Intra16Stage: grouped, _intra16
-            null!,   // Intra4Stage: grouped, _intra4
-            null!,   // UVStage: grouped, _uv
-            await LoadStage(a, WebPLossyEncodeRowKernel.RecordStage),
-        };
-        _prepare = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.PrepareStage);
-        _uv = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.UVStage);
-        _intra16 = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra16Stage);
-        _intra4 = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra4Stage);
-        _refresh = await a.LoadStreamKernelAsync<ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossyEncodeRowKernel.RefreshKernel);
-        _window = await a.LoadStreamKernelAsync<ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
-            WebPLossyEncodeRowKernel.WindowKernel);
-        _windowApply = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
-            WebPLossyEncodeRowKernel.WindowApplyKernel);
-        _tpMap = await LoadTp(a, WebPLossyTokenPartitionKernels.MapKernel);
-        _tpCompose = await LoadTp(a, WebPLossyTokenPartitionKernels.ComposeKernel);
-        _tpAdd = await LoadTp(a, WebPLossyTokenPartitionKernels.AddKernel);
-        _tpDigits = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int>(
-            WebPLossyTokenPartitionKernels.DigitsKernel);
-        _tpTail = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int>(
-            WebPLossyTokenPartitionKernels.TailKernel);
-        _finishProbas = await LoadFinish(a, WebPLossyFinishKernel.FinishProbasKernel);
-        _finishTokens = await LoadFinish(a, WebPLossyFinishKernel.FinishTokensKernel);
-        _finishHeader = await LoadFinish(a, WebPLossyFinishKernel.FinishHeaderKernel);
-        _finishModes = await LoadFinish(a, WebPLossyFinishKernel.FinishModesKernel);
-        _finishEnd = await LoadFinish(a, WebPLossyFinishKernel.FinishEndKernel);
-        _assemble = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<byte>>(WebPLossyFinishKernel.AssembleKernel);
-        _assembleExtended = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, int>(
-            WebPLossyFinishKernel.AssembleExtendedKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            _toYuv.EnsureKernelsAsync,
+            async () => _analysis = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(WebPLossyAnalysisKernel.AnalysisKernel),
+            async () => _setup = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossySetupKernel.SetupKernel),
+            // the RD loop, one macroblock at a time as five stage kernels (each small enough for a browser shader compiler)
+            async () => _stages = new[]
+            {
+                null!,   // PrepareStage: grouped, _prepare
+                null!,   // Intra16Stage: grouped, _intra16
+                null!,   // Intra4Stage: grouped, _intra4
+                null!,   // UVStage: grouped, _uv
+                await LoadStage(a, WebPLossyEncodeRowKernel.RecordStage),
+            },
+            async () => _prepare = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.PrepareStage),
+            async () => _uv = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.UVStage),
+            async () => _intra16 = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra16Stage),
+            async () => _intra4 = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, int, int>(WebPLossyEncodeRowKernel.Intra4Stage),
+            async () => _refresh = await a.LoadStreamKernelAsync<ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossyEncodeRowKernel.RefreshKernel),
+            async () => _window = await a.LoadStreamKernelAsync<ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
+                WebPLossyEncodeRowKernel.WindowKernel),
+            async () => _windowApply = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
+                WebPLossyEncodeRowKernel.WindowApplyKernel),
+            async () => _tpMap = await LoadTp(a, WebPLossyTokenPartitionKernels.MapKernel),
+            async () => _tpCompose = await LoadTp(a, WebPLossyTokenPartitionKernels.ComposeKernel),
+            async () => _tpAdd = await LoadTp(a, WebPLossyTokenPartitionKernels.AddKernel),
+            async () => _tpDigits = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int>(
+                WebPLossyTokenPartitionKernels.DigitsKernel),
+            async () => _tpTail = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int>(
+                WebPLossyTokenPartitionKernels.TailKernel),
+            async () => _finishProbas = await LoadFinish(a, WebPLossyFinishKernel.FinishProbasKernel),
+            async () => _finishTokens = await LoadFinish(a, WebPLossyFinishKernel.FinishTokensKernel),
+            async () => _finishHeader = await LoadFinish(a, WebPLossyFinishKernel.FinishHeaderKernel),
+            async () => _finishModes = await LoadFinish(a, WebPLossyFinishKernel.FinishModesKernel),
+            async () => _finishEnd = await LoadFinish(a, WebPLossyFinishKernel.FinishEndKernel),
+            async () => _assemble = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<byte>>(WebPLossyFinishKernel.AssembleKernel),
+            async () => _assembleExtended = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, int>(
+                WebPLossyFinishKernel.AssembleExtendedKernel));
     }
 
     /// <summary>
     /// Compile and load every kernel the encoder uses (the RGBA to YUV import, the VP8 encode, the lossless ALPH coder and
-    /// the container writer), so the first encode does not wait for them. The loads are awaited one kernel at a time and
-    /// yield to the browser's event loop before each compile.
+    /// the container writer), so the first encode does not wait for them. The loads start together (a browser builds their
+    /// pipelines side by side) and yield to the browser's event loop before each compile.
     /// </summary>
     public async Task WarmUpAsync()
     {

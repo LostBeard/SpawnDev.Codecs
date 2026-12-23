@@ -62,12 +62,14 @@ public sealed class Yuv420ToRgb16Gpu
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _toFloat = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<float>, int, int, int, int, int, int, int, int>(FloatKernel);
-        _toFloat16 = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<float>, int, int, int, int, int, int, int, int>(Float16Kernel);
-        _toInt = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int, int>(IntKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _toFloat = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<float>, int, int, int, int, int, int, int, int>(FloatKernel),
+            async () => _toFloat16 = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<float>, int, int, int, int, int, int, int, int>(Float16Kernel),
+            async () => _toInt = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int, int>(IntKernel));
     }
 
     /// <summary>The 16.16 position step for <paramref name="chroma"/> samples over <paramref name="output"/> pixels.</summary>

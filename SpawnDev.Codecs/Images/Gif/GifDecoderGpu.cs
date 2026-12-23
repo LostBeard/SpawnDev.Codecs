@@ -167,8 +167,8 @@ public sealed class GifDecoderGpu : IDisposable
     }
 
     /// <summary>
-    /// Compile and load every kernel the decoder uses, so the first decode does not wait for them. The loads are awaited
-    /// one kernel at a time and yield to the browser's event loop before each compile.
+    /// Compile and load every kernel the decoder uses, so the first decode does not wait for them. The loads start together
+    /// (a browser builds their pipelines side by side) and yield to the browser's event loop before each compile.
     /// </summary>
     public Task WarmUpAsync() => EnsureKernelsAsync();
 

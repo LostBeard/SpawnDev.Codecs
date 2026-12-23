@@ -148,26 +148,28 @@ internal sealed class WebPAnimEncoder : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _acc;
-        _setRect = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, int, int>(K.SetRectKernel);
-        _copyRect = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(K.CopyRectKernel);
-        _columns = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(K.ColumnsKernel);
-        _rows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(K.RowsKernel);
-        _blendRows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(K.BlendRowsKernel);
-        _columnsReduce = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(K.ColumnsReduceKernel);
-        _rowsReduce = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(K.RowsReduceKernel);
-        _any = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(K.AnyKernel);
-        _extract = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(K.ExtractKernel);
-        _place = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(K.PlaceKernel);
-        _flatten = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, int, int>(K.FlattenKernel);
-        _increaseTransparency = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(K.IncreaseTransparencyKernel);
-        _copyCanvas = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>>(K.CopyCanvasKernel);
-        _clearCanvas = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>>(K.ClearCanvasKernel);
-        _clearRect = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, int, int, int>(K.ClearRectKernel);
-        _fileHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, int, int, int>(K.FileHeaderKernel);
-        _animChunk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, int, int>(K.AnimChunkKernel);
-        _blobChunk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(K.BlobChunkKernel);
-        _frame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, int, int, int>(K.FrameKernel);
-        _copy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>(K.CopyKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _setRect = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, int, int>(K.SetRectKernel),
+            async () => _copyRect = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(K.CopyRectKernel),
+            async () => _columns = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(K.ColumnsKernel),
+            async () => _rows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(K.RowsKernel),
+            async () => _blendRows = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int>(K.BlendRowsKernel),
+            async () => _columnsReduce = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(K.ColumnsReduceKernel),
+            async () => _rowsReduce = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(K.RowsReduceKernel),
+            async () => _any = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(K.AnyKernel),
+            async () => _extract = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(K.ExtractKernel),
+            async () => _place = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(K.PlaceKernel),
+            async () => _flatten = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, int, int>(K.FlattenKernel),
+            async () => _increaseTransparency = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(K.IncreaseTransparencyKernel),
+            async () => _copyCanvas = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>>(K.CopyCanvasKernel),
+            async () => _clearCanvas = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>>(K.ClearCanvasKernel),
+            async () => _clearRect = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, int, int, int>(K.ClearRectKernel),
+            async () => _fileHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, int, int, int>(K.FileHeaderKernel),
+            async () => _animChunk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, int, int>(K.AnimChunkKernel),
+            async () => _blobChunk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(K.BlobChunkKernel),
+            async () => _frame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, int, int, int>(K.FrameKernel),
+            async () => _copy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>(K.CopyKernel));
     }
 
     public WebPAnimEncoder(Accelerator a)

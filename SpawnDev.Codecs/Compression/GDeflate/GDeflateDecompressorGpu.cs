@@ -140,9 +140,11 @@ public sealed class GDeflateDecompressorGpu : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(HeaderKernel);
-        _decode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(DecodeKernel);
-        _decodeLanes = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(DecodeLanesKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _header = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(HeaderKernel),
+            async () => _decode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(DecodeKernel),
+            async () => _decodeLanes = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(DecodeLanesKernel));
     }
 
     // ------------------------------------------------------------------

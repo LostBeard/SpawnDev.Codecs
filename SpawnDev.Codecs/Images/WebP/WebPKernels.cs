@@ -76,31 +76,33 @@ public sealed class WebPKernels : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _scan = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, int, ArrayView<int>, ArrayView<int>, int>(ScanKernel);
-        _decode = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, int, int, int, int, int,
-            ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<int>>(DecodeKernel);
-        _subtractGreen = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>>(SubtractGreenKernel);
-        _crossColor = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<int>, int, int, int>(CrossColorKernel);
-        _predictor = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<int>, int, int, int, int, int, int>(PredictorKernel);
-        _colorIndex = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, int, int, int, int, int>(ColorIndexKernel);
-        _toRgba = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<byte>>(ToRgbaKernel);
-        _alphaGreen = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>>(AlphaGreenKernel);
-        _alphaCopy = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, int, ArrayView<uint>>(AlphaCopyKernel);
-        _alphaUnfilter = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<uint>, int, int, int, int, int>(AlphaUnfilterKernel);
-        _alphaPack = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<byte>>(AlphaPackKernel);
-        _applyAlpha = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>>(ApplyAlphaKernel);
-        _clearRect = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, int, int, int, int, int>(ClearRectKernel);
-        _clearAll = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>>(ClearAllKernel);
-        _composite = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, int, int, int, int, int>(CompositeKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _scan = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, int, ArrayView<int>, ArrayView<int>, int>(ScanKernel),
+            async () => _decode = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, int, int, int, int, int,
+                ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<int>>(DecodeKernel),
+            async () => _subtractGreen = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>>(SubtractGreenKernel),
+            async () => _crossColor = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<int>, int, int, int>(CrossColorKernel),
+            async () => _predictor = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<int>, int, int, int, int, int, int>(PredictorKernel),
+            async () => _colorIndex = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, int, int, int, int, int>(ColorIndexKernel),
+            async () => _toRgba = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<byte>>(ToRgbaKernel),
+            async () => _alphaGreen = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>>(AlphaGreenKernel),
+            async () => _alphaCopy = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, int, ArrayView<uint>>(AlphaCopyKernel),
+            async () => _alphaUnfilter = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<uint>, int, int, int, int, int>(AlphaUnfilterKernel),
+            async () => _alphaPack = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<uint>, ArrayView<byte>>(AlphaPackKernel),
+            async () => _applyAlpha = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>>(ApplyAlphaKernel),
+            async () => _clearRect = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, int, int, int, int, int>(ClearRectKernel),
+            async () => _clearAll = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>>(ClearAllKernel),
+            async () => _composite = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, int, int, int, int, int>(CompositeKernel));
     }
 
     // ------------------------------------------------------------------

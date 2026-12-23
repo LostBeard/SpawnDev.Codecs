@@ -67,27 +67,29 @@ public sealed class JpegKernels : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _scan = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(ScanMarkersKernel);
-        _ecsSummary = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, ArrayView<int>>(EcsSummaryKernel);
-        _rstCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(RstCountKernel);
-        _rstPrefix = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(RstPrefixKernel);
-        _rstFill = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(RstFillKernel);
-        _rstFinish = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(RstFinishKernel);
-        _buildHuff = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(BuildHuffKernel);
-        _clearCoef = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>>(ClearCoefKernel);
-        _decodeScan = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, int, int, int>(DecodeScanKernel);
-        _idct = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>>(IdctKernel);
-        _color = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, int>(ColorKernel);
-        _orient = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(OrientKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _scan = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, ArrayView<int>>(ScanMarkersKernel),
+            async () => _ecsSummary = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, ArrayView<int>>(EcsSummaryKernel),
+            async () => _rstCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(RstCountKernel),
+            async () => _rstPrefix = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(RstPrefixKernel),
+            async () => _rstFill = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(RstFillKernel),
+            async () => _rstFinish = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(RstFinishKernel),
+            async () => _buildHuff = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(BuildHuffKernel),
+            async () => _clearCoef = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>>(ClearCoefKernel),
+            async () => _decodeScan = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, int, int, int>(DecodeScanKernel),
+            async () => _idct = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>>(IdctKernel),
+            async () => _color = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, int>(ColorKernel),
+            async () => _orient = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(OrientKernel));
     }
 
     /// <summary>Ints of the per-chunk work buffer for a file / scan of <paramref name="bytes"/> bytes (2 per chunk + 1).</summary>

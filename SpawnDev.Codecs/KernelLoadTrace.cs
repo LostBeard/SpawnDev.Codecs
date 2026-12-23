@@ -2,7 +2,8 @@
 //
 // Diagnostics of first-use cost: on the browser backends loading a kernel compiles its shader (Chrome's WebGPU compiler
 // spent 14.5 s on the MP3 encoder's kernels and ~1 min on Opus' on an RTX 2060, 2026-12-07). Encoders wrap their kernel
-// loads in Timed; a test sets Sink to collect each kernel's name and seconds (the timing tests report them).
+// loads in Timed; a test sets Sink to collect each kernel's name and seconds (the timing tests report them). Loads started
+// together overlap: each kernel's seconds include its wait for the others, and their sum is more than the time that passed.
 
 namespace SpawnDev.Codecs;
 

@@ -207,37 +207,39 @@ public sealed class VorbisAudioDecoderGpu : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _v2DecodeKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D,
-            ArrayView<byte>,
-            ArrayView<int>,
-            ArrayView<double>,
-            ArrayView<int>,
-            ArrayView<float>,
-            ArrayView<int>,
-            ArrayView<float>,
-            ArrayView<int>,
-            VorbisPacketDecodeScalars>(VorbisPacketDecodeKernel.Step);
-
-        _floorRenderKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<int>, ArrayView<int>, ArrayView<float>,
-            ArrayView<float>, ArrayView<int>, ArrayView<byte>, int, int, int, int>(VorbisDecodeFloorRenderKernel);
-        _multiplyKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>>(VorbisDecodeMultiplyKernel);
-        _inverseCouplingKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<float>, ArrayView<float>>(VorbisDecodeInverseCouplingKernel);
-        _imdctKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<float>, ArrayView<float>, int>(VorbisDecodeImdctKernel);
-        _overlapKernel = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>,
-            ArrayView<float>, ArrayView<float>, int, int, int, int>(VorbisDecodeOverlapKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _v2DecodeKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D,
+                ArrayView<byte>,
+                ArrayView<int>,
+                ArrayView<double>,
+                ArrayView<int>,
+                ArrayView<float>,
+                ArrayView<int>,
+                ArrayView<float>,
+                ArrayView<int>,
+                VorbisPacketDecodeScalars>(VorbisPacketDecodeKernel.Step),
+            async () => _floorRenderKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<int>, ArrayView<int>, ArrayView<float>,
+                ArrayView<float>, ArrayView<int>, ArrayView<byte>, int, int, int, int>(VorbisDecodeFloorRenderKernel),
+            async () => _multiplyKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>>(VorbisDecodeMultiplyKernel),
+            async () => _inverseCouplingKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<float>, ArrayView<float>>(VorbisDecodeInverseCouplingKernel),
+            async () => _imdctKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<float>, ArrayView<float>, int>(VorbisDecodeImdctKernel),
+            async () => _overlapKernel = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>,
+                ArrayView<float>, ArrayView<float>, int, int, int, int>(VorbisDecodeOverlapKernel));
     }
 
     /// <summary>
-    /// Compile and load every kernel the decoder uses, so the first packet does not wait for them. It decodes nothing:
-    /// the decoder keeps the stream's overlap state between packets. On browser backends the first compile of the shaders
-    /// can take tens of seconds; call this early. The loads are awaited one kernel at a time and yield to the browser's
-    /// event loop before each compile (WebGPU builds the pipelines asynchronously), so the page keeps painting meanwhile.
+    /// Compile and load every kernel the decoder uses, so the first packet does not wait for them. It decodes nothing: the
+    /// decoder keeps the stream's overlap state between packets. On browser backends the first compile of the shaders can
+    /// take tens of seconds; call this early. The loads start together (a browser builds their pipelines side by side) and
+    /// yield to the browser's event loop before each compile (WebGPU builds the pipelines asynchronously), so the page keeps
+    /// painting meanwhile.
     /// </summary>
     public Task WarmUpAsync() => EnsureKernelsAsync();
 

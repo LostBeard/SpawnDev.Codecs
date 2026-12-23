@@ -156,16 +156,18 @@ public sealed class JpegEncoderKernels : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _prep = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(PrepKernel);
-        _fdct = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<int>, ArrayView<int>>(FdctQuantKernel);
-        _entropy = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(EntropyKernel);
-        _prefix = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(PrefixKernel);
-        _assemble = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AssembleKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _prep = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(PrepKernel),
+            async () => _fdct = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<int>, ArrayView<int>>(FdctQuantKernel),
+            async () => _entropy = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(EntropyKernel),
+            async () => _prefix = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(PrefixKernel),
+            async () => _assemble = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AssembleKernel));
     }
 
     /// <summary>RGBA -> component planes.</summary>

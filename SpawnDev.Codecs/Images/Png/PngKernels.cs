@@ -85,19 +85,21 @@ public sealed class PngKernels : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _scanInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, ArrayView<int>>(ScanInitKernel);
-        _scan = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(ScanKernel);
-        _scanFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ScanFinishKernel);
-        _crcPiece = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, ArrayView<int>>(CrcPieceKernel);
-        _crcCombine = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, int>(CrcCombineKernel);
-        _gather = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(GatherKernel);
-        _unfilter = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, int, int>(UnfilterRowsKernel);
-        _toRgba = await a.LoadAutoGroupedStreamKernelAsync<
-            Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(ToRgbaKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _scanInit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, int, ArrayView<int>>(ScanInitKernel),
+            async () => _scan = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, int, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(ScanKernel),
+            async () => _scanFinish = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ScanFinishKernel),
+            async () => _crcPiece = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, ArrayView<int>>(CrcPieceKernel),
+            async () => _crcCombine = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, int>(CrcCombineKernel),
+            async () => _gather = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(GatherKernel),
+            async () => _unfilter = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, int, int>(UnfilterRowsKernel),
+            async () => _toRgba = await a.LoadAutoGroupedStreamKernelAsync<
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(ToRgbaKernel));
     }
 
     /// <summary>Upper bound of the chunks a file of <paramref name="fileLength"/> bytes holds (each chunk is at least 12 bytes).</summary>

@@ -317,12 +317,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private Task EnsureKernelsAsync()
     {
         if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled)
-            _kernelsLoad = KernelLoadBatch.RunAsync(_acc, async () =>
-            {
-                _toRgba = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<byte>, int>(ToRgbaKernel);
-                _copy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>(CopyKernel);
-                _gather = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(GatherKernel);
-            });
+            _kernelsLoad = KernelLoadBatch.TogetherAsync(_acc,   // started together: the browser builds their pipelines side by side
+                async () => _toRgba = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<byte>, int>(ToRgbaKernel),
+                async () => _copy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>(CopyKernel),
+                async () => _gather = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(GatherKernel));
         return _kernelsLoad;
     }
 

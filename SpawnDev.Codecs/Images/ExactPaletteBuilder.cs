@@ -76,12 +76,14 @@ internal sealed class ExactPaletteBuilder : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _scanAlpha = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int>(ScanAlphaKernel);
-        _setLimit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(SetLimitKernel);
-        _setLimitFrom = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(SetLimitFromKernel);
-        _insert = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(InsertKernel);
-        _finishCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(FinishCountKernel);
-        _finishRank = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FinishRankKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _scanAlpha = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int>(ScanAlphaKernel),
+            async () => _setLimit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(SetLimitKernel),
+            async () => _setLimitFrom = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(SetLimitFromKernel),
+            async () => _insert = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(InsertKernel),
+            async () => _finishCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(FinishCountKernel),
+            async () => _finishRank = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FinishRankKernel));
     }
 
     /// <summary>Sorted palette (0xRRGGBB per entry); valid when <c>State[Exact] == 1</c>.</summary>

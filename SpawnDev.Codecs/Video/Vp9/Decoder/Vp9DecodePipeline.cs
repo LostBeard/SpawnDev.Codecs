@@ -77,17 +77,15 @@ internal sealed class Vp9DecodePipeline : IDisposable
     private Task EnsureHighBitDepthKernelsAsync()
     {
         if (_hbdLoad == null || _hbdLoad.IsFaulted || _hbdLoad.IsCanceled)
-            _hbdLoad = KernelLoadBatch.RunAsync(_acc, async () =>
-            {
-                _interResidualHbd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-                    ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits16>);
-                _reconIntraHbd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-                    ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp9ReconKernels.IntraWaveKernel<Vp9Bits16>);
-                _interPredictHbd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-                    ArrayView<int>>(Vp9ReconKernels.InterPredictKernel<Vp9Bits16>);
-                _lfWaveHbd = await _acc.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int>(
-                    Vp9LoopFilterKernels.WavefrontKernel<Vp9Bits16>);
-            });
+            _hbdLoad = KernelLoadBatch.TogetherAsync(_acc,   // started together: the browser builds their pipelines side by side
+                async () => _interResidualHbd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                    ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits16>),
+                async () => _reconIntraHbd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                    ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp9ReconKernels.IntraWaveKernel<Vp9Bits16>),
+                async () => _interPredictHbd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                    ArrayView<int>>(Vp9ReconKernels.InterPredictKernel<Vp9Bits16>),
+                async () => _lfWaveHbd = await _acc.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<int>, int>(
+                    Vp9LoopFilterKernels.WavefrontKernel<Vp9Bits16>));
         return _hbdLoad;
     }
 

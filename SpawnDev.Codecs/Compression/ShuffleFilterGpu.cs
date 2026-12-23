@@ -74,10 +74,12 @@ public sealed class ShuffleFilterGpu : IDisposable
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
-        _shuffle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(ShuffleKernel);
-        _unshuffle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(UnshuffleKernel);
-        _bitShuffle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(BitShuffleKernel);
-        _bitUnshuffle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(BitUnshuffleKernel);
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _shuffle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(ShuffleKernel),
+            async () => _unshuffle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(UnshuffleKernel),
+            async () => _bitShuffle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(BitShuffleKernel),
+            async () => _bitUnshuffle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int>(BitUnshuffleKernel));
     }
 
     /// <summary>The reference library's default bitshuffle block (in elements) for <paramref name="elementSize"/>-byte elements.</summary>
