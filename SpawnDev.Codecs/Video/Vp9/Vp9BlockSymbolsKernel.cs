@@ -486,7 +486,7 @@ internal static class Vp9BlockSymbols
             int blocks = across * ((rows4 + (1 << tx) - 1) >> tx);
             int down = k / across, x4 = bx4 + ((k - down * across) << tx), y4 = by4 + (down << tx);
             int type = 0;
-            if (inter == 0 & plane == 0)
+            if (inter == 0 & plane == 0 & a[Vp9PArg.Lossless] == 0)
             {
                 int mode = bsize < Vp9Mi.Block8x8 ? mi[b + Vp9Mi.BmiMode + k] : mi[b + Vp9Mi.Mode];
                 type = t[Vp9T.IntraModeToTxTypeLookup + mode];

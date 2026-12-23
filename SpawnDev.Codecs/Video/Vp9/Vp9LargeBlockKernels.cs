@@ -17,8 +17,8 @@ namespace SpawnDev.Codecs.Video.Vp9;
 
 internal static class Vp9LargeBlockKernels
 {
-    /// <summary>Work ints of one thread: two areas of 32x32, then the block's transform blocks' eobs (at most 16 a plane).</summary>
-    public const int ThreadInts = 2 * 1024 + 16;
+    /// <summary>Work ints of one thread: two areas of 32x32, then the eobs of a plane's transform blocks (at most 16; 256 of 4x4 in a lossless 64x64 block).</summary>
+    public const int ThreadInts = 2 * 1024 + 256;
 
     /// <summary>
     /// Thread = a block of 8 &lt;&lt; <paramref name="log2"/> pixels (2: 32x32, 3: 64x64; launch ((miCols - 1) >> log2) + 1 across, rows likewise), when it lies inside the
@@ -36,9 +36,10 @@ internal static class Vp9LargeBlockKernels
         bool inside = miRow + side <= miRows & miCol + side <= miCols;
         if (!inside) return;
         int first = (miRow >> 1) * cols16 + (miCol >> 1), rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
-        int bsize = 3 + 3 * log2, mv = mi[b + Vp9Mi.Mv0], filter = mi[b + Vp9Mi.Interp], reference = mi[b + Vp9Mi.Ref0], bestTx = 3;   // BLOCK_32X32 9, BLOCK_64X64 12
+        int bsize = 3 + 3 * log2, mv = mi[b + Vp9Mi.Mv0], filter = mi[b + Vp9Mi.Interp], reference = mi[b + Vp9Mi.Ref0];   // BLOCK_32X32 9, BLOCK_64X64 12
         long lambda = a[Vp9IArg.InterLambda], quarters = 0, sides = 0;
-        bool write = apply != 0, select = a[Vp9IArg.TxSelect] != 0, run;
+        bool write = apply != 0, select = a[Vp9IArg.TxSelect] != 0, lossless = a[Vp9RArg.Lossless] != 0, run;
+        int maxTx = lossless ? 0 : 3, bestTx = maxTx;   // lossless frames have only 4x4 transforms
         if (write)
         {
             int choice = (int)costs[2 * first];
@@ -105,12 +106,13 @@ internal static class Vp9LargeBlockKernels
                     for (int r = 0; r < n; r++)
                         for (int c = 0; c < n; c++)
                             work[areaAt + r * n + c] = r < insideH & c < insideW ? src[srcAt + r * stride + c] - pool[predAt + r * stride + c] : 0;
-                    Transform(work, t, areaAt, n);
+                    if (lossless) Vp9ForwardWht4x4Gpu.TransformInPlace(work, areaAt);
+                    else Transform(work, t, areaAt, n);
                     int aboveSet = 1, leftSet = 0;   // outside the block: one of the two, as its middle case
                     if (down > 0) aboveSet = work[eobAt + k - across] > 0 ? 1 : 0;
                     if (right > 0) leftSet = work[eobAt + k - 1] > 0 ? 1 : 0;
                     cost += Vp9EncodeCost.Levels(work.SubView(areaAt, 1024), ctx, t, tx, Vp9PScan.Offset(tx, 0), tx * 4 + s * 2 + 1, aboveSet + leftSet, dcQ, acQ,
-                        zbin, round, lambda, out int eob, out long nothing);
+                        zbin, round, lambda, lossless, out int eob, out long nothing);
                     work[eobAt + k] = eob;
                     if (all)
                     {
@@ -146,7 +148,7 @@ internal static class Vp9LargeBlockKernels
         if (write)
         {
             mi[b + Vp9Mi.Skip] = skip ? 1 : 0;
-            mi[b + Vp9Mi.TxSize] = skip ? 3 : bestTx;   // a skipped block codes no size: decoders take the largest
+            mi[b + Vp9Mi.TxSize] = skip ? maxTx : bestTx;   // a skipped block codes no size: decoders take the largest
         }
         else
         {

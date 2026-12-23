@@ -148,7 +148,9 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   Golden and altref (`GoldenReferences`, `ReferenceKernel`; written, not measured): golden is the key frame, then every `GoldenInterval`-th inter frame, altref the golden frame before it; each
   older frame gets a motion search and a coding pass, and every 16x16 position keeps the cheapest before it is split or gets a filter. Open: compound prediction, a hidden
   altref of a later picture, scaled references.
-- [ ] **S7, the frame's options**: segmentation, reference / mode deltas of the loop filter, lossless, hidden and repeated frames, intra-only frames, profiles 1 to 3.
+- [~] **S7, the frame's options**: lossless frames (quantizer 0; written, not built yet): the 4x4 Walsh-Hadamard transform with exact levels for every block size, no loop
+  filter, no transform size in the headers; the same kernels, whose choices then compare exact bits (`Vp9EncodeCost.Levels` makes "without its levels" cost more than
+  anything). Files: `QIndex` 0. Open: segmentation, reference / mode deltas of the loop filter, hidden and repeated frames, intra-only frames, profiles 1 to 3.
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 

@@ -17,7 +17,6 @@
 // source's own pixels around it, so in one launch. The wave then codes those positions, after every inter block's reconstruction.
 
 using ILGPU;
-using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 
 namespace SpawnDev.Codecs.Video.Vp9;
@@ -45,6 +44,7 @@ internal static class Vp9IntraEncodeKernels
         int miRow = r16 * 2, miCol = c16 * 2, rec = miRow * miCols + miCol;
         int shape = Vp9InterEncodeKernels.LeafShape(miRow, miCol, miRows, miCols), bsize = Vp9Mi.Block8x8 + 3 - shape;   // 16X16, 16X8, 8X16, 8X8
         int wide = shape == 0 | shape == 1 ? 2 : 1, high = shape == 0 | shape == 2 ? 2 : 1, maxTx = shape == 0 ? 2 : 1;
+        bool lossless = a[Vp9RArg.Lossless] != 0;   // then every transform is 4x4
         int tileMiCol = Vp9ReconKernels.TileColStart(miCol, miCols, a[Vp9RArg.Log2TileCols]);
         int above = -1, left = -1;
         if (miRow != 0) above = mi[grid + rec - miCols];
@@ -65,14 +65,14 @@ internal static class Vp9IntraEncodeKernels
         for (int group = 0; group < 2 & cost < inter; group++)   // luma, then U and V with one mode; most positions of a still picture cost less than the syntax alone
         {
             bool luma = group == 0;
-            int s = group, tx = maxTx - group, n = 4 << tx;
+            int s = group, tx = lossless ? 0 : maxTx - group, n = 4 << tx;
             int across = (wide * 8 >> s) / n, blocks = across * ((high * 8 >> s) / n), jobs = luma ? blocks : 2 * blocks;
             int dcQ = a[luma ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[luma ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
             int modeProbs = luma ? Vp9Ctx.YMode + t[Vp9T.SizeGroupLookup + bsize] * 9 : Vp9Ctx.UvMode + lumaMode * 9;
             long best = long.MaxValue;
             for (int m = 0; m < 4; m++)
             {
-                int mode = m == 3 ? 9 : m, type = luma ? t[Vp9T.IntraModeToTxTypeLookup + mode] : 0;   // DC_PRED 0, V_PRED 1, H_PRED 2, TM_PRED 9
+                int mode = m == 3 ? 9 : m, type = luma & !lossless ? t[Vp9T.IntraModeToTxTypeLookup + mode] : 0;   // DC_PRED 0, V_PRED 1, H_PRED 2, TM_PRED 9
                 long tried = (lambda * Vp9EncodeCost.Mode(t, ctx, modeProbs, false, mode)) >> 9;
                 for (int job = 0; job < jobs & tried < best; job++)
                 {
@@ -106,8 +106,8 @@ internal static class Vp9IntraEncodeKernels
                             }
                             residual[r * n + c] = (short)off;
                         }
-                    Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, n, (type & 1) != 0, type >= 2);
-                    tried += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + (luma ? 0 : 2), 1, dcQ, acQ, zbin, round, lambda, out _, out _);
+                    Vp9EncodeCost.Forward(residual, coefs, tx, type, lossless);
+                    tried += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + (luma ? 0 : 2), 1, dcQ, acQ, zbin, round, lambda, lossless, out _, out _);
                 }
                 if (tried < best)
                 {
@@ -150,7 +150,7 @@ internal static class Vp9IntraEncodeKernels
         var residual = LocalMemory.Allocate<short>(256);
         var coefs = LocalMemory.Allocate<int>(256 + 256 + 32);
 
-        bool key = a[Vp9IArg.Key] != 0;
+        bool key = a[Vp9IArg.Key] != 0, lossless = a[Vp9RArg.Lossless] != 0;   // lossless: every transform is 4x4
         int grid = a[Vp9RArg.GridOffset], sbCols = a[Vp9RArg.SbCols];
         int scratchAt = i * ThreadInts, dqAt = scratchAt + Vp9RArg.Scratch;
         long lambda = a[Vp9IArg.IntraLambda];
@@ -186,7 +186,7 @@ internal static class Vp9IntraEncodeKernels
                 int e = tb + Vp9PLayout.SbBlocks + mi[b + Vp9Mi.TableSlot] * Vp9PLayout.BlkStride;
                 int bwl = sbBuf[e + Vp9PLayout.BlkBwl];   // log2 of the width in 4 pixel units
                 mi[b + Vp9Mi.Skip] = 0;   // the second transform block of a plane takes its context from the first one's eob
-                int maxTx = t[Vp9T.MaxTxsizeLookup + bsize], sizes = a[Vp9IArg.TxSelect] != 0 ? maxTx + 1 : 1;
+                int maxTx = lossless ? 0 : t[Vp9T.MaxTxsizeLookup + bsize], sizes = a[Vp9IArg.TxSelect] != 0 ? maxTx + 1 : 1;
                 int txCtx = Vp9ParseContexts.TxSizeContext(mi, above, left, maxTx);
                 int any = 0, partitions = Vp9EncodeCost.Partitions(t, ctx, mi, key, bsize, above, left, miRow, miCol, miRows, miCols);
                 long coded = (lambda * partitions) >> 9, skipped = coded;   // the block's cost, with its coefficients and without any
@@ -212,7 +212,7 @@ internal static class Vp9IntraEncodeKernels
                         int tx = Vp9BlockSymbols.PlaneTx(mi, t, b, group, sx, sy), n = 4 << tx, count = n * n;
                         int across = Vp9BlockSymbols.TxAcross(t, bsize, tx, sx, bx4, (miCols * 2) >> sx);
                         int blocks = across * ((rows4 + (1 << tx) - 1) >> tx), jobs = luma ? blocks : 2 * blocks;
-                        int type = luma ? t[Vp9T.IntraModeToTxTypeLookup + mode] : 0;
+                        int type = luma & !lossless ? t[Vp9T.IntraModeToTxTypeLookup + mode] : 0;
                         int price = Vp9EncodeCost.Mode(t, ctx, modeProbs, key, mode);
                         if (luma & sizes > 1) price += Vp9EncodeCost.TxSize(t, ctx, maxTx, txCtx, blockTx);
                         long cost = (lambda * price) >> 9;
@@ -230,10 +230,10 @@ internal static class Vp9IntraEncodeKernels
                             for (int r = 0; r < n; r++)
                                 for (int c = 0; c < n; c++)
                                     residual[r * n + c] = r < insideH & c < insideW ? (short)(src[srcAt + r * stride + c] - pool[dstAt + r * stride + c]) : (short)0;
-                            Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, n, (type & 1) != 0, type >= 2);
+                            Vp9EncodeCost.Forward(residual, coefs, tx, type, lossless);
                             int start = Vp9BlockSymbols.CoefContext(mi, sbBuf, t, plane, tx, x4, y4, sx, sy, miCols, miRows, sbCols, grid, tileMiCol);
                             cost += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + (luma ? 0 : 2), start, dcQ, acQ, zbin, round, lambda,
-                                out int eob, out long nothing);
+                                lossless, out int eob, out long nothing);
                             sbBuf[tb + Vp9PLayout.SbEobY + plane * 256 + sbBuf[e + Vp9PLayout.BlkEobY + plane] + k] = eob;
                             if (keep)
                             {
@@ -246,7 +246,7 @@ internal static class Vp9IntraEncodeKernels
                             if (eob > 0 & (keep | k + 1 < blocks))
                             {
                                 for (int j = 0; j < count; j++) scratch[dqAt + j] = coefs[j] * (j == 0 ? dcQ : acQ);
-                                Vp9Itx.InverseTransformAdd(scratch, dqAt, tx, type, false, eob, pool, dstAt, stride, scratch, scratchAt);
+                                Vp9Itx.InverseTransformAdd(scratch, dqAt, tx, type, lossless, eob, pool, dstAt, stride, scratch, scratchAt);
                             }
                         }
                         if (keep) coded += cost;

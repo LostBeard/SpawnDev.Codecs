@@ -15,12 +15,11 @@
 //   SetupKernel    mode info record + grid + block table entry of each leaf (its MV from the MV buffer), or of its four 8x8 blocks
 //   [Vp9ReconKernels.InterPredictKernel: the prediction, into the new frame buffer]
 //   ReferenceKernel, FilterKernel  between codings with one reference frame or filter and another: which one each leaf keeps
-//   ForwardKernel  source - prediction, the transform size by cost, forward DCT, quantize: levels (the entropy coder's input),
+//   ForwardKernel  source - prediction, the transform size by cost, forward transform, quantize: levels (the entropy coder's input),
 //                  dequantized coefficients and eobs (the decoder's layout), the leaf's skip flag
 //   [Vp9ReconKernels.InterResidualKernel: the residual, added in place = the reconstruction]
 
 using ILGPU;
-using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 
 namespace SpawnDev.Codecs.Video.Vp9;
@@ -90,7 +89,7 @@ internal static class Vp9InterEncodeKernels
         // BLOCK_8X8 3, 8X16 4, 16X8 5, 16X16 6 .. 64X64 12
         mi[b + Vp9Mi.SbType] = 3 + 3 * log2 + (log2H > log2W ? 1 : log2W > log2H ? 2 : 0);
         mi[b + Vp9Mi.Mode] = intra ? Vp9ParseKernels.DcPred : Vp9ParseKernels.ZeroMv;   // chosen by the intra wave; by the symbol pass from the vector
-        mi[b + Vp9Mi.TxSize] = log2 < 2 ? log2 + 1 : 3;     // the largest: TX_8X8 .. TX_32X32
+        mi[b + Vp9Mi.TxSize] = a[Vp9RArg.Lossless] != 0 ? 0 : log2 < 2 ? log2 + 1 : 3;     // the largest: TX_8X8 .. TX_32X32; lossless frames have only TX_4X4
         mi[b + Vp9Mi.Ref0] = reference;
         mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
         mi[b + Vp9Mi.Interp] = intra ? Vp9Mi.SwitchableFilters : filter;   // an intra block: none, for the contexts of the blocks after it
@@ -231,7 +230,7 @@ internal static class Vp9InterEncodeKernels
 
     /// <summary>
     /// One thread per 16x16 position inside the picture, after the prediction is in the new frame buffer: of each of the leaf's blocks the transform size by what its luma costs
-    /// (<see cref="Vp9EncodeCost.Levels"/>), then per transform block of every plane (the decoder's order) the residual source - prediction, the forward DCT and the
+    /// (<see cref="Vp9EncodeCost.Levels"/>), then per transform block of every plane (the decoder's order) the residual source - prediction, the forward transform and the
     /// levels. Writes the levels (raster order, at the decoder's coefficient positions) for the entropy coder, the dequantized coefficients and the eobs for
     /// <see cref="Vp9ReconKernels.InterResidualKernel"/>, and the block's skip flag (nothing to code, or not worth its bits).
     /// <paramref name="t"/>: <see cref="Vp9EncT.Tables"/>; <paramref name="ctx"/>: the frame's probabilities. The blocks around a leaf are chosen at the same time, so
@@ -256,7 +255,7 @@ internal static class Vp9InterEncodeKernels
 
         long lambda = a[Vp9IArg.InterLambda];
         int zbin = a[Vp9IArg.ZbinQ7], round = a[Vp9IArg.RoundQ7];
-        bool select = a[Vp9IArg.TxSelect] != 0;
+        bool select = a[Vp9IArg.TxSelect] != 0, lossless = a[Vp9RArg.Lossless] != 0;
         long leafCost = 0;
         for (int q = 0; q < 4; q++)
         {
@@ -267,7 +266,7 @@ internal static class Vp9InterEncodeKernels
             {
                 int e = tb + Vp9PLayout.SbBlocks + mi[b + Vp9Mi.TableSlot] * Vp9PLayout.BlkStride;
                 int bsize = mi[b + Vp9Mi.SbType], high4 = t[Vp9T.Num8x8BlocksHighLookup + bsize] * 2;
-                int maxTx = t[Vp9T.MaxTxsizeLookup + bsize], bestTx = maxTx, any = 0;
+                int maxTx = lossless ? 0 : t[Vp9T.MaxTxsizeLookup + bsize], bestTx = maxTx, any = 0;
                 long best = long.MaxValue, coded = 0, skipped = 0;
                 for (int m = select ? maxTx : -1; m >= -1; m--)   // the largest size first: it costs the least to try
                 {
@@ -298,13 +297,13 @@ internal static class Vp9InterEncodeKernels
                             for (int r = 0; r < n; r++)
                                 for (int c = 0; c < n; c++)
                                     residual[r * n + c] = r < insideH & c < insideW ? (short)(src[srcAt + r * stride + c] - pool[predAt + r * stride + c]) : (short)0;
-                            Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, n, false, false);
+                            Vp9EncodeCost.Forward(residual, coefs, tx, 0, lossless);
                             // the first coefficient's context: the block's own transform blocks above and left, else one of the two
                             int above = 1, left = 0;
                             if (down > 0) above = sbBuf[eobs + k - across] > 0 ? 1 : 0;
                             if (right > 0) left = sbBuf[eobs + k - 1] > 0 ? 1 : 0;
                             cost += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, 0), tx * 4 + s * 2 + 1, above + left, dcQ, acQ, zbin, round, lambda,
-                                out int eob, out long nothing);
+                                lossless, out int eob, out long nothing);
                             sbBuf[eobs + k] = eob;
                             if (keep)
                             {

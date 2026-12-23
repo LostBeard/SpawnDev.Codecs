@@ -232,7 +232,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// </summary>
     internal bool LargeBlocks { get; set; } = true;
 
-    /// <summary>Key frames choose each block's modes among all ten (the default). Off: DC prediction only (<see cref="Vp9KeyframeEncoderGpu"/>), to compare with.</summary>
+    /// <summary>Key frames choose each block's modes among all ten (the default). Off: DC prediction only (<see cref="Vp9KeyframeEncoderGpu"/>, which has no lossless frames: those choose all the same), to compare with.</summary>
     internal bool IntraModes { get; set; } = true;
 
     /// <summary>
@@ -546,7 +546,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// a key frame when it is the first, when <paramref name="forceKeyFrame"/> is set, when the size changed or after
     /// <see cref="KeyFrameInterval"/> frames; else an inter frame predicted from the previous frame. The frame is
     /// assembled straight into <paramref name="output"/> (at least <see cref="GetMaxEncodedSize"/> bytes); only its
-    /// length crosses to the host.
+    /// length crosses to the host. <paramref name="baseQIndex"/>: the frame's quantizer, 1 (finest) .. 255, or 0: a lossless frame, whose
+    /// decoded planes are the given ones, every byte.
     /// </summary>
     public async Task<Vp9EncodedFrame> EncodeFrameAsync(
         ArrayView1D<byte, Stride1D.Dense> yPlane, ArrayView1D<byte, Stride1D.Dense> uPlane, ArrayView1D<byte, Stride1D.Dense> vPlane,
@@ -554,7 +555,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
-        if (baseQIndex <= 0 || baseQIndex > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex must be in [1, 255].");
+        if (baseQIndex is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex must be in [0, 255].");
         int uvWidth = (width + 1) / 2, uvHeight = (height + 1) / 2;
         if (yPlane.Length < (long)width * height) throw new ArgumentException("yPlane too short.", nameof(yPlane));
         if (uPlane.Length < (long)uvWidth * uvHeight) throw new ArgumentException("uPlane too short.", nameof(uPlane));
@@ -574,7 +575,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _undo = null;
         LastFilterLevel = 0;
         LastIntraPositions = 0;
-        if (key && IntraModes)
+        if (key && (IntraModes || baseQIndex == 0))
         {
             length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, key: true, references: 0);
             _sinceKey = 1;
@@ -636,6 +637,9 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (WalkerEntropy && (TransformSizes || SmallBlocks || LargeBlocks || IntraBlocks || SwitchableFilters || GoldenReferences))
             throw new InvalidOperationException("WalkerEntropy codes one inter block, transform size, filter and reference per position: TransformSizes, SmallBlocks, LargeBlocks, IntraBlocks, SwitchableFilters and GoldenReferences must be off.");
+        // Quantizer 0: the Walsh-Hadamard transform with exact levels, 4x4 only, no loop filter. The frames' choices then compare bits alone.
+        bool lossless = baseQIndex == 0, txSelect = TransformSizes && !lossless;
+        if (WalkerEntropy && lossless) throw new InvalidOperationException("WalkerEntropy knows one transform size per block size: no lossless frames (quantizer 0).");
         if (WalkerEntropy && ForwardUpdates) throw new InvalidOperationException("WalkerEntropy counts the symbols while it codes them: ForwardUpdates must be off.");
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
         int sbCols = (miCols + 7) >> 3, sbRows = (miRows + 7) >> 3;
@@ -676,6 +680,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9RArg.DqU] = 4096;
         a[Vp9RArg.DqV] = 4096 + 1024;
         a[Vp9RArg.Log2TileCols] = grid.Log2Cols;
+        a[Vp9RArg.Lossless] = lossless ? 1 : 0;
         long curBase = _frames.Offset(cur);
         int[] held = { _refs.Last, _refs.Golden, _refs.AltRef };   // frame buffers
         var sf = Vp9InterPred.SetupScaleFactors(width, height, width, height);
@@ -706,15 +711,16 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9IArg.DqYAc] = Vp9Dequantizer.AcQuant(baseQIndex, 0);
         a[Vp9IArg.DqUvDc] = Vp9Dequantizer.DcQuant(baseQIndex, 0);
         a[Vp9IArg.DqUvAc] = Vp9Dequantizer.AcQuant(baseQIndex, 0);
-        a[Vp9IArg.ZbinQ7] = InterZbinQ7;
-        a[Vp9IArg.RoundQ7] = InterRoundQ7;
-        a[Vp9IArg.IntraZbinQ7] = IntraZbinQ7;
-        a[Vp9IArg.IntraRoundQ7] = IntraRoundQ7;
-        a[Vp9IArg.IntraLambda] = Math.Max(1, a[Vp9IArg.DqYAc] * a[Vp9IArg.DqYAc] / IntraLambdaDivisor);
-        a[Vp9IArg.InterLambda] = InterLambdaDivisor == 0 ? 0 : Math.Max(1, a[Vp9IArg.DqYAc] * a[Vp9IArg.DqYAc] / InterLambdaDivisor);
+        a[Vp9IArg.ZbinQ7] = lossless ? 0 : InterZbinQ7;
+        a[Vp9IArg.RoundQ7] = lossless ? 0 : InterRoundQ7;
+        a[Vp9IArg.IntraZbinQ7] = lossless ? 0 : IntraZbinQ7;
+        a[Vp9IArg.IntraRoundQ7] = lossless ? 0 : IntraRoundQ7;
+        // without errors to weigh a bit is worth 512: the costs are then the prices, exactly
+        a[Vp9IArg.IntraLambda] = lossless ? 512 : Math.Max(1, a[Vp9IArg.DqYAc] * a[Vp9IArg.DqYAc] / IntraLambdaDivisor);
+        a[Vp9IArg.InterLambda] = InterLambdaDivisor == 0 ? 0 : lossless ? 512 : Math.Max(1, a[Vp9IArg.DqYAc] * a[Vp9IArg.DqYAc] / InterLambdaDivisor);
         if (!key && InterLambdaDivisor > 0) a[Vp9IArg.IntraLambda] = a[Vp9IArg.InterLambda];   // a frame's blocks are compared by one measure
         a[Vp9IArg.Key] = key ? 1 : 0;
-        a[Vp9IArg.TxSelect] = TransformSizes ? 1 : 0;
+        a[Vp9IArg.TxSelect] = txSelect ? 1 : 0;
         a[Vp9IArg.SmallBlocks] = SmallBlocks ? 1 : 0;
         int hw = (width + 1) >> 1, hh = (height + 1) >> 1, qw = (hw + 1) >> 1, qh = (hh + 1) >> 1;
         a[Vp9MArg.Width] = width;
@@ -758,7 +764,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         var passes = new LaunchPacer(_acc);
         // The frame's probabilities: the saved context (or the defaults) for every choice's prices; the entropy pass changes them (WriteCompressedHeader)
         bool adapt = BackwardAdaptation;
-        var info = FrameInfo(key, adapt, filterSelect);
+        var info = FrameInfo(key, adapt, filterSelect, lossless);
         _contexts.BeginFrame(info);
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "frame context");
         ArrayView<int> frameContext = _contexts.Contexts.SubView((long)Vp9Ctx.Current * Vp9Ctx.Bytes, Vp9Ctx.Bytes);
@@ -902,7 +908,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: residual reconstruction");
             if (LastIntraPositions > 0) await IntraWavesAsync(found);   // they predict from the inter blocks around them
         }
-        int filterField = LoopFilter ? await FilterAsync(cur, layout, baseQIndex, key) : 0;
+        int filterField = LoopFilter && !lossless ? await FilterAsync(cur, layout, baseQIndex, key) : 0;
 
         // the entropy pass's per-frame arguments: counting, the MV maps (this frame's and the previous frame's)
         var e = _entropyArgsHost;
@@ -916,7 +922,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.CurMvOffset] = _mapCur * _miCount * Vp9PLayout.MvStride;
         e[Vp9PArg.PrevMvOffset] = (1 - _mapCur) * _miCount * Vp9PLayout.MvStride;
         e[Vp9EArg.TileLog2Cols] = grid.Log2Cols;
-        e[Vp9EArg.TxModeSelect] = TransformSizes ? 1 : 0;
+        e[Vp9EArg.TxModeSelect] = txSelect ? 1 : 0;
+        e[Vp9PArg.Lossless] = lossless ? 1 : 0;
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
         await LoadEntropyAsync();   // loaded already, unless SerialEntropy or WalkerEntropy changed since
         var pacer = new LaunchPacer(_acc);
@@ -926,7 +933,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         {
             if (ForwardUpdates) _chooseProbs(Vp9Ctx.Bytes, _state.View, _contexts.Contexts, _tables.View, _probNodes.View, _probChoices.View);
             else _probChoices.View.MemSetToZero();
-            _compressed(1, _compressedHeader.View, _compressedLen.View, _headerSegments.View, _probChoices.View, _tables.View, key ? 1 : 0, TransformSizes ? 1 : 0,
+            _compressed(1, _compressedHeader.View, _compressedLen.View, _headerSegments.View, _probChoices.View, _tables.View, key ? 1 : 0, lossless ? 0 : txSelect ? 4 : 3,
                 filterSelect ? 1 : 0);
             _contexts.ReadCompressedHeader(_compressedHeader.View, 0, info);
         }
@@ -1057,7 +1064,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// What the decoder's frame context class needs to know of a frame this encoder writes (the fields its
     /// BeginFrame / ReadCompressedHeader / Adapt / EndFrame read; the header kernels write the same choices).
     /// </summary>
-    private Vp9FrameInfo FrameInfo(bool key, bool adapt, bool filterSelect = false) => new()
+    private Vp9FrameInfo FrameInfo(bool key, bool adapt, bool filterSelect = false, bool lossless = false) => new()
     {
         FrameType = key ? 0 : 1,
         LastFrameType = _lastFrameType == 0 ? 0 : 1,
@@ -1070,6 +1077,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         ContextReset = key || !adapt ? Vp9ContextReset.All : Vp9ContextReset.None,
         InterpFilter = filterSelect ? Vp9Interp.Switchable : Vp9Interp.EightTap,
         AllowHighPrecisionMv = false,
+        Lossless = lossless,
         UncompressedHeaderBytes = 0,
         FirstPartitionSize = (int)_compressedHeader.Length,   // the reader's bound: the whole (zeroed) buffer
         LoopFilter = new Vp9LoopFilterInfo(0, 0, false, false, new int[4], new int[2]),

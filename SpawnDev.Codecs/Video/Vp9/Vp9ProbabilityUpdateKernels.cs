@@ -153,12 +153,12 @@ internal static class Vp9ProbabilityUpdate
 
     /// <summary>
     /// One thread: the compressed header with the changes in <paramref name="choices"/>; its length to <paramref name="outLen"/>[0]. <paramref name="key"/> 1: a key frame (nothing
-    /// after the skip probabilities); <paramref name="txSelect"/> 1: TX_MODE_SELECT, else ALLOW_32X32; <paramref name="filterSelect"/> 1: blocks have filters of
+    /// after the skip probabilities); <paramref name="txMode"/>: 4 TX_MODE_SELECT, 3 ALLOW_32X32, 0 ONLY_4X4 (a lossless frame: decoders know, nothing is coded); <paramref name="filterSelect"/> 1: blocks have filters of
     /// their own. Other frames have single references without sign bias and no high-precision vectors, so nothing is coded for those.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CompressedHeaderKernel(Index1D index, ArrayView<byte> outBuf, ArrayView<long> outLen, ArrayView<int> segments, ArrayView<int> choices,
-        ArrayView<int> t, int key, int txSelect, int filterSelect)
+        ArrayView<int> t, int key, int txMode, int filterSelect)
     {
         var state = Vp8BoolEncoderGpu.Init();
         Vp8BoolEncoderGpu.EncodeBool(ref state, outBuf, 0, 128);   // marker bit
@@ -168,12 +168,21 @@ internal static class Vp9ProbabilityUpdate
         {
             int kind = segments[s * 4], condition = segments[s * 4 + 1], at = segments[s * 4 + 2], items = segments[s * 4 + 3];
             bool on = condition == Vp9CompressedHeaderKernels.CondAlways
-                | (condition == Vp9CompressedHeaderKernels.CondTxSelect & txSelect != 0)
+                | (condition == Vp9CompressedHeaderKernels.CondTxSelect & txMode == 4)
                 | (condition == Vp9CompressedHeaderKernels.CondCoefUpdate & coefs)
                 | (condition == Vp9CompressedHeaderKernels.CondSwitchable & filterSelect != 0)
                 | ((condition == Vp9CompressedHeaderKernels.CondInter | condition == Vp9CompressedHeaderKernels.CondNotCompoundOnly) & key == 0);
             bool changes = kind == Vp9CompressedHeaderKernels.SegDiff | kind == Vp9CompressedHeaderKernels.SegMv;
             if (!changes) items = kind == Vp9CompressedHeaderKernels.SegRefMode ? 0 : 1;   // compound prediction is not allowed: no reference mode bits
+            if (txMode == 0)
+            {
+                if (kind == Vp9CompressedHeaderKernels.SegTxMode) on = false;
+                if (kind == Vp9CompressedHeaderKernels.SegCoefBit & at > 0)   // read_coef_probs: only the sizes the frame can have
+                {
+                    on = false;
+                    coefs = false;
+                }
+            }
             if (!on) items = 0;
             for (int k = 0; k < items; k++)
             {
@@ -193,7 +202,7 @@ internal static class Vp9ProbabilityUpdate
                 }
                 else if (kind == Vp9CompressedHeaderKernels.SegTxMode)
                 {
-                    flag = 3 * 2 + txSelect;   // read_tx_mode: ALLOW_32X32, then TX_MODE_SELECT or not
+                    flag = 3 * 2 + txMode - 3;   // read_tx_mode: ALLOW_32X32, then TX_MODE_SELECT or not
                     flagBits = 3;
                 }
                 else

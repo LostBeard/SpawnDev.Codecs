@@ -4,6 +4,7 @@
 // transform block by squared error + lambda * bits. The error is the coefficients', in the transforms' scale (64 times the pixels').
 
 using ILGPU;
+using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 
 namespace SpawnDev.Codecs.Video.Vp9;
@@ -138,15 +139,34 @@ internal static class Vp9EncodeCost
         return price;
     }
 
+    /// <summary>What a lossless frame's block without its levels costs: more than any other choice, also as the sum of a 64x64 block's 384 transform blocks.</summary>
+    private const long Never = 1L << 50;
+
+    /// <summary>
+    /// A transform block's residual (4 &lt;&lt; <paramref name="tx"/> pixels a side, raster) to coefficients at the start of <paramref name="coefs"/>, which has two work areas for
+    /// blocks up to 16x16 after its first 256 ints. <paramref name="type"/>: the decoder's transform type (0 DCT_DCT .. 3 ADST_ADST). <paramref name="lossless"/>: the 4x4
+    /// Walsh-Hadamard transform, which has only DCT_DCT's place: every coefficient is a whole level * the step 4 of quantizer 0, and those levels give the residual back exactly.
+    /// </summary>
+    public static void Forward(ArrayView<short> residual, ArrayView<int> coefs, int tx, int type, bool lossless)
+    {
+        if (lossless)
+        {
+            for (int i = 0; i < 16; i++) coefs[i] = residual[i];
+            Vp9ForwardWht4x4Gpu.TransformInPlace(coefs, 0);
+        }
+        else Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, 4 << tx, (type & 1) != 0, type >= 2);
+    }
+
     /// <summary>
     /// A transform block's coefficients (at the start of <paramref name="coefs"/>, raster order) to levels in place; returns what they cost. All of them become 0
     /// when that costs no more. The coefficients are 8 times the orthonormal transform's at every size, also at 32x32, where VP9's are half of that and a level stands for
     /// half of level * step: the same level. <paramref name="model"/>: transform size * 4 + chroma * 2 + inter; <paramref name="start"/>: the first coefficient's context.
     /// </summary>
+    /// <param name="lossless">Every level stays, and leaving them out is no choice for the caller either. The dead zone and the rounding must be 0.</param>
     /// <param name="eob">The tokens to code: up to the last nonzero level in scan order.</param>
-    /// <param name="nothing">The squared error with every level 0.</param>
+    /// <param name="nothing">The squared error with every level 0; in a lossless frame, if there are any, <see cref="Never"/>.</param>
     public static long Levels(ArrayView<int> coefs, ArrayView<int> ctx, ArrayView<int> t, int tx, int scan, int model, int start, int dcQ, int acQ,
-        int zbinQ7, int roundQ7, long lambda, out int eob, out long nothing)
+        int zbinQ7, int roundQ7, long lambda, bool lossless, out int eob, out long nothing)
     {
         int count = 16 << (2 * tx), limit = tx == 3 ? 65535 : 32767;
         long error = 0, zero = 0;
@@ -162,6 +182,7 @@ internal static class Vp9EncodeCost
         int end = 0;
         for (int j = 0; j < count; j++)
             if (coefs[t[scan + j] & 1023] != 0) end = j + 1;
+        if (lossless & end > 0) zero = Never;
         long cost = error + ((lambda * Tokens(coefs, ctx, t, tx, scan, model, start, end)) >> 9);
         long none = zero + ((lambda * Bit(t, 0, ctx[Vp9Ctx.Coef + model * 108 + start * 3])) >> 9);   // the end-of-block symbol alone
         bool drop = end > 0 & none <= cost;

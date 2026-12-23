@@ -58,7 +58,10 @@ public sealed record VideoFileEncodeOptions
     public VideoContainer Container { get; init; } = VideoContainer.Mp4;
     /// <summary>The video codec: VP8, VP9 or AV1 (each: key frames + inter frames), any picture size.</summary>
     public VideoCodec Codec { get; init; } = VideoCodec.Vp9;
-    /// <summary>Base quantizer index (VP9 / AV1 1..255, VP8 0..127; lower is better quality, bigger file). Null: 30 for VP8 and VP9, 32 for AV1.</summary>
+    /// <summary>
+    /// Base quantizer index (VP9 0..255, AV1 1..255, VP8 0..127; lower is better quality, bigger file). Null: 30 for VP8 and VP9, 32 for AV1. VP9's 0 is lossless: the decoded
+    /// YUV 4:2:0 pictures are those the RGB frames were converted to, every byte. It has no <see cref="VideoBitrate"/>.
+    /// </summary>
     public int? QIndex { get; init; }
     /// <summary>
     /// The video's bitrate in bits per second, on average over the file: the encoder picks each frame's quantizer (in one pass, or two: <see cref="VideoTwoPass"/>). <see cref="QIndex"/> is then
@@ -126,7 +129,7 @@ public sealed record VideoFileEncodeOptions
 
     /// <summary>
     /// The base quantizer index for a libvpx / libaom style quantizer (crf / cq-level, 0..63): their quantizer_to_qindex
-    /// table (q * 4 for 0..61, 62 -> 249, 63 -> 255), at least 1 (lossless is not implemented). A fixed quantizer for
+    /// table (q * 4 for 0..61, 62 -> 249, 63 -> 255), at least 1 (not lossless, which VP9 has as <see cref="QIndex"/> 0). A fixed quantizer for
     /// every frame: the same crf does not give the file size libvpx / libaom give (<see cref="VideoBitrate"/> gives a size).
     /// </summary>
     public static int QIndexFromCrf(int crf)
@@ -383,6 +386,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
         bool av1 = codec == VideoCodec.Av1;
         int q = options.QIndex ?? (av1 ? 32 : 30);
         if (codec == VideoCodec.Vp8 && (q < 0 || q > 127)) throw new ArgumentOutOfRangeException(nameof(options), "VP8 quantizer indices are 0 .. 127.");
+        if (codec == VideoCodec.Vp9 && (q < 0 || q > 255)) throw new ArgumentOutOfRangeException(nameof(options), "VP9 quantizer indices are 0 (lossless) .. 255.");
+        if (av1 && (q < 1 || q > 255)) throw new ArgumentOutOfRangeException(nameof(options), "AV1 quantizer indices are 1 .. 255.");
+        if (codec == VideoCodec.Vp9 && q == 0 && options.VideoBitrate != null)
+            throw new ArgumentException("QIndex 0 is lossless VP9, whose size follows from the pictures: no VideoBitrate with it.", nameof(options));
         int keyInterval = options.KeyFrameInterval ?? 128;
         if (keyInterval < 1) throw new ArgumentOutOfRangeException(nameof(options), "KeyFrameInterval must be at least 1.");
         if (options.VideoBitrate is < 1) throw new ArgumentOutOfRangeException(nameof(options), "VideoBitrate must be positive.");
