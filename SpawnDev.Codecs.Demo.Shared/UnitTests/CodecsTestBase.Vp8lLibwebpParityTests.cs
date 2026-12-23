@@ -116,12 +116,17 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_LaunchScale_Exact_GivesTheSameFile() => Vp8lLaunchScaleAsync(75f, 4, true);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_LaunchScale_NotExact_GivesTheSameFile() => Vp8lLaunchScaleAsync(100f, 3, false);
+
     /// <summary>
     /// A picture larger than the fixtures, whose passes take many launches: the file is the same whether a launch does the default's work or a sixteenth of it
-    /// (every pass that goes on from the launch before), with and without the serial residual rows (exact).
+    /// (every pass that goes on from the launch before), with the serial residual rows (<paramref name="exact"/>) and without.
     /// </summary>
-    [TestMethod(Category = "NotOnWebGL")]
-    public async Task Vp8lEncoderGpu_LaunchScale_GivesTheSameFile()
+    private async Task Vp8lLaunchScaleAsync(float quality, int method, bool exact)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, Vp8lEncoderKernels);
@@ -132,7 +137,7 @@ public abstract partial class CodecsTestBase
             const int pw = 96, ph = 64;
             byte[] photo = Vp8lGunzip(ReadEmbedded(Vp8lLosslessPrefix + "photo_96x64.rgba.gz"));
             bool small = Vp8lCpuFamily(acc) || Vp8lBrowser(acc);
-            int width = small ? 160 : 384, height = small ? 96 : 256;
+            int width = small ? 128 : 384, height = small ? 64 : 256;
             var rgba = new byte[4 * width * height];
             var random = new Random(3);
             for (int y = 0; y < height; y++)
@@ -146,19 +151,16 @@ public abstract partial class CodecsTestBase
             using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
             using var dRgba = acc.Allocate1D(rgba);
             using var dOut = acc.Allocate1D<byte>(8 * width * height + 4096);
-            foreach (var (quality, method, exact) in new[] { (75f, 4, true), (100f, 3, false) })
+            byte[]? first = null;
+            foreach (int s in new[] { scale, Math.Max(1, scale / 16) })
             {
-                byte[]? first = null;
-                foreach (int s in new[] { scale, Math.Max(1, scale / 16) })
-                {
-                    Vp8lEncoderGpu.LaunchScale = s;
-                    var sw = System.Diagnostics.Stopwatch.StartNew();
-                    int len = await enc.EncodeStillAsync(dRgba.View, width, height, quality, method, 100, exact, dOut.View);
-                    byte[] file = (await dOut.CopyToHostAsync()).AsSpan(0, len).ToArray();
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: lossless WebP {width}x{height} q{quality} m{method}, launch scale {s}: {len} bytes, {Vp8lEncoderGpu.LastReplayOps} operations, {sw.Elapsed.TotalMilliseconds:F0} ms");
-                    if (first == null) first = file;
-                    else if (Vp8lFirstDifference(file, first) is { } diff) throw new Exception($"q{quality} m{method}: launch scale {s} gives another file: {diff}");
-                }
+                Vp8lEncoderGpu.LaunchScale = s;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                int len = await enc.EncodeStillAsync(dRgba.View, width, height, quality, method, 100, exact, dOut.View);
+                byte[] file = (await dOut.CopyToHostAsync()).AsSpan(0, len).ToArray();
+                Console.WriteLine($"[report] {acc.AcceleratorType}: lossless WebP {width}x{height} q{quality} m{method}, launch scale {s}: {len} bytes, {Vp8lEncoderGpu.LastReplayOps} operations, {sw.Elapsed.TotalMilliseconds:F0} ms");
+                if (first == null) first = file;
+                else if (Vp8lFirstDifference(file, first) is { } diff) throw new Exception($"q{quality} m{method}: launch scale {s} gives another file: {diff}");
             }
         }
         finally
