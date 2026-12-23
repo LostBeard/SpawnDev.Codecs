@@ -99,7 +99,8 @@ try
     services.AddSingleton<OpenCLCodecsTests>();
     services.AddSingleton<VelocityCodecsTests>();
     var sp = services.BuildServiceProvider();
-    var runner = new UnitTestRunner(sp, true);
+    // one test by its name: the runner looks up just that one (listing every test of every loaded assembly takes about a second)
+    var runner = new UnitTestRunner(sp, args.Length == 0 || args[0] == "--batch");
     // --batch <file>: every test named in the file ("Type.Method" per line) in this one process. Starting a process per
     // test costs ~0.75 s each (~90 min of a full desktop sweep). "BEGIN: name" before and "TEST: {...}" after each test
     // let scripts/dev/run-desktop-tests.ps1 -Batch charge a crash or hang to the test that was running and restart the
