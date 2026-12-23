@@ -295,6 +295,7 @@ internal static class Av1RestorationEncodeKernels
     private static int Clamp(int v, int min, int max) => v < min ? min : v > max ? max : v;
 
     /// <summary>Every unit takes its candidate <paramref name="which"/> (0 Wiener, 1 self-guided).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void TakeKernel(Index1D unit, ArrayView<int> st, ArrayView<int> cand, int which)
     {
         int from = unit * CandidateStride + which * Av1LrUnit.Stride, to = st[Av1FrameMeta.LrUnitsAt] + unit * Av1LrUnit.Stride;
@@ -302,6 +303,7 @@ internal static class Av1RestorationEncodeKernels
     }
 
     /// <summary>The squared error of a row in a unit.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ErrorRowKernel(Index1D i, ArrayView<int> frame, ArrayView<byte> source, ArrayView<int> st, ArrayView<long> sums, Av1FrameSeqEncodeParams p)
     {
         var r = RowOf(st, i, p);
@@ -315,6 +317,7 @@ internal static class Av1RestorationEncodeKernels
     }
 
     /// <summary>A unit's squared error with candidate <paramref name="slot"/> - 1 (0: unfiltered).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ErrorUnitKernel(Index1D unit, ArrayView<int> st, ArrayView<long> sums, ArrayView<long> errors, int slot)
     {
         int rows = UnitRows(st, unit, out _, out int first, out int step);
@@ -327,6 +330,7 @@ internal static class Av1RestorationEncodeKernels
     /// A unit's choice: the least squared error plus lambda times about its bits. Lambda is a 2048th of the squared AC step
     /// (<paramref name="qAc"/>), the intra mode decision's (Av1InterFrameEncoderGpu.IntraLambdaDivisor) in pixels.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void DecideKernel(Index1D unit, ArrayView<int> st, ArrayView<int> cand, ArrayView<long> errors, int qAc)
     {
         long bit = (long)qAc * qAc;
@@ -345,6 +349,7 @@ internal static class Av1RestorationEncodeKernels
     /// Thread = tile. A unit's taps and weights are coded as differences to those of the unit with the same filter before it in the tile (the first:
     /// to fixed ones). This walks the tile's superblocks in coding order and notes them, so the superblocks can be coded in parallel.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ReferenceKernel(Index1D tile, ArrayView<int> st, ArrayView<int> tab, Av1FrameSeqEncodeParams p)
     {
         var t = Av1FrameSequentialEncodeKernel.TileParams(p, tile);
@@ -373,6 +378,7 @@ internal static class Av1RestorationEncodeKernels
     /// One thread: each plane's frame type (Av1RestorationChoice) from its units' filters, for the host and, in <paramref name="st"/>, for the symbol
     /// pass. <paramref name="on"/> 0: none.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FrameTypesKernel(Index1D i, ArrayView<int> st, ArrayView<int> types, int on)
     {
         for (int plane = 0; plane < 3; plane++)
