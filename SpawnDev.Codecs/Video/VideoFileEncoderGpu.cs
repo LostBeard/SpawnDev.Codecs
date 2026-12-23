@@ -675,6 +675,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// ComfyUI's save: each channel x * 255, clamped to [0, 255], truncated to a byte; alpha 255. Input pixels of
     /// <paramref name="channels"/> floats: R, G, B (3), R, G, B, A (4; alpha not used) or grey (1).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void ToRgbaKernel(Index1D index, ArrayView<float> src, ArrayView<byte> rgba, int channels)
     {
         int i = index;
@@ -688,6 +689,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     }
 
     /// <summary>dst[dstOffset + i] = src[srcOffset + i] (any byte offsets: the payloads sit back to back).</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void CopyKernel(Index1D index, ArrayView<byte> dst, ArrayView<byte> src, int dstOffset, int srcOffset)
     {
         int i = index;
@@ -699,6 +701,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// holds file start, source offset, 1 for a payload / 0 for framing, per segment in file order), then the byte from
     /// the framing or the payload store.
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     private static void GatherKernel(Index1D index, ArrayView<byte> file, ArrayView<byte> framing, ArrayView<byte> payloads,
         ArrayView<int> segments, int count)
     {

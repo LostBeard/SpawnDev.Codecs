@@ -45,6 +45,7 @@ internal static class Vp9MotionSearchKernels
     /// One thread per pixel of the smaller plane (launch <paramref name="dstW"/> x its height): the rounded mean of the
     /// 2x2 pixels of the larger one (positions past its edge repeat the edge).
     /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void DownsampleKernel(Index1D index, ArrayView<byte> src, ArrayView<byte> dst, int srcAt, int srcStride, int srcW, int srcH,
         int dstAt, int dstW)
     {

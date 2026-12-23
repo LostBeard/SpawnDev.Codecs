@@ -31,7 +31,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int> _symbolize = null!;
     private Action<Index1D, ArrayView<int>, int> _fill = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
-        ArrayView<short>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _residual = null!;
+        ArrayView<short>, ArrayView<int>, Av1ResidualArgs> _residual = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
+        Av1ResidualArgs> _intraResidual = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _intra = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _skip = null!;
     private Av1LoopFilterGpu? _filter;
@@ -205,8 +207,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => _luma = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, int, int>(Av1InterEncodeKernels.LumaKernel),
             async () => _pack = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.PackKernel),
             async () => _residual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
-                ArrayView<byte>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
+                ArrayView<byte>, ArrayView<int>, ArrayView<short>, ArrayView<int>,
                 Av1ResidualArgs>(Av1InterEncodeKernels.ResidualKernel),
+            async () => _intraResidual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
+                Av1ResidualArgs>(Av1InterEncodeKernels.IntraResidualKernel),
             async () => _intra = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.IntraKernel),
             async () => _refine = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
@@ -333,7 +338,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int at = 0; at < positions; at += wave)
         {
             _residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
-                _xfByte.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi.View,
+                _xfByte.View, _xfInt!.View, _xfShort!.View, _mi.View,
                 new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, 0));
             await pacer.LaunchedAsync();
         }
@@ -352,8 +357,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = checked((int)_mvs!.Length) / cols16;
         for (int d = 0; d < 2 * (rows16 - 1) + cols16; d++)
         {
-            _residual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source!.View, _frame!.View, _coefs!.View,
-                _xfByte!.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
+            _intraResidual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source!.View, _frame!.View, _coefs!.View,
+                _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
                         | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0), qDc, qAc, IntraLambda(qAc)));
