@@ -1344,7 +1344,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             // the parallel coder: enough windows for the most symbols the tile can have, those past its end exit at once
             int total = serial ? await coder.SymbolCountAsync() : 0;
             int waves = serial ? (total + coder.WindowSymbols - 1) / coder.WindowSymbols
-                : coder.WaveCount((long)superblocks * Vp9BlockSymbols.MaxSymbolsPerSuperblock + 1);
+                : coder.WaveCount((long)superblocks * Vp9BlockSymbols.MaxSymbolsPerSuperblock(_dqStride) + 1);   // a coefficient for each sample
             for (int w = 0; w < waves; w++)
             {
                 Symbols(slotCounts, slots, sp with { Write = 1, WindowBase = checked(w * coder.WindowSymbols), WindowSymbols = coder.WindowSymbols });

@@ -49,10 +49,10 @@ internal static class Vp9BlockSymbols
     private const int MaxModeSymbols = 4 + 7 + 3 + 2 + 3 + 2 * 24;
 
     /// <summary>
-    /// Most symbols of one superblock (4:2:0): 3 for each of the 85 partition nodes, the mode info of 64 blocks, an end-of-block symbol for each of at most
-    /// 384 transforms and at most 22 for each of 6144 coefficients.
+    /// Most symbols of one superblock with <paramref name="samples"/> samples in its three planes (4:2:0: 6144): 3 for each of the 85 partition nodes, the mode info of 64
+    /// blocks, an end-of-block symbol for each transform block of 4x4 and at most 22 for each coefficient.
     /// </summary>
-    public const int MaxSymbolsPerSuperblock = 3 * 85 + 64 * MaxModeSymbols + 384 + 22 * 6144;
+    public static int MaxSymbolsPerSuperblock(int samples) => 3 * 85 + 64 * MaxModeSymbols + samples / 16 + 22 * samples;
 
     /// <summary>(row, col) in 8x8 units of position <paramref name="q"/> of a superblock.</summary>
     private static void ZOrder(int q, out int row, out int col)

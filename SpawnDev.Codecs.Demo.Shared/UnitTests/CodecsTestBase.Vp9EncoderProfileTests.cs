@@ -156,4 +156,32 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>
+    /// A lossless 4:4:4 key frame of noise: most coefficients take all the symbols one can take, more in a superblock than any 4:2:0 picture has. The parallel coder, which plans
+    /// its launches by the most symbols a tile can have, writes the serial one's bytes, and they decode to the source.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public async Task Vp9EncoderGpu_NoiseInThreeFullPlanes_IsCodedToItsEnd()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, AtomicKernels);
+        try
+        {
+            const int w = 448, h = 256;   // 28 superblocks: by 4:2:0's limit one launch of the parallel coder's window would do
+            var random = new Random(5);
+            byte[] y = new byte[w * h], u = new byte[w * h], v = new byte[w * h];
+            foreach (byte[] plane in new[] { y, u, v }) random.NextBytes(plane);
+            using var serial = new Vp9EncoderGpu(acc) { SerialEntropy = true, Chroma = ChromaSampling.Yuv444 };
+            using var parallel = new Vp9EncoderGpu(acc) { SerialEntropy = false, Chroma = ChromaSampling.Yuv444 };
+            using var dec = new Vp9DecoderGpu(acc);
+            var (a, _) = await serial.EncodeFrameAsync(y, u, v, w, h, 0);
+            var (b, _) = await parallel.EncodeFrameAsync(y, u, v, w, h, 0);
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 lossless 4:4:4 noise {w}x{h}: {b.Length} B, {8.0 * b.Length / (3 * w * h):F2} bits a sample (serial {a.Length} B)");
+            True(a.AsSpan().SequenceEqual(b), $"{b.Length} bytes from the parallel coder, {a.Length} from the serial one, not the same");
+            var shown = await dec.DecodePacketAsync(b);
+            True(shown != null && shown.Planes.AsSpan().SequenceEqual(y.Concat(u).Concat(v).ToArray()), "the decoded planes are not the source");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }
