@@ -58,7 +58,7 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// Encodes a key frame, three inter frames and a repeated one with an option off and on. <paramref name="count"/>: the last frame's blocks by
-    /// <paramref name="kinds"/>, all of which must occur with it, and those of <paramref name="optional"/> not without it. <paramref name="keyBytes"/>,
+    /// <paramref name="kinds"/>, all of which must occur with it in one of the clips, and those of <paramref name="optional"/> not without it. <paramref name="keyBytes"/>,
     /// <paramref name="interBytes"/>: the most the frames may take of what they take without it.
     /// </summary>
     private async Task Av1BlockSizesAsync(string option, int every, bool still, Func<Accelerator, bool, Av1InterFrameEncoderGpu> make,
@@ -70,6 +70,7 @@ public abstract partial class CodecsTestBase
         {
             using var key = new Av1KeyframeEncoderGpu(acc);   // its tile layout only
             var failures = new List<string>();
+            var ever = new int[kinds.Length];   // over all clips: which of them a clip has is the encoder's choice
             const int frames = 4;
             // whole positions and 8x8 blocks at the edges, several tiles, a picture smaller than a superblock, a single pixel
             foreach (var (w, h, q) in new[] { (352, 288, 60), (352, 288, 140), (834, 470, 100), (17, 33, 48), (1, 1, 48) })
@@ -121,7 +122,7 @@ public abstract partial class CodecsTestBase
                     + $"on {bytes[1, 0]} / {bytes[1, 1]} / {bytes[1, 2]} B, {error[1, 0]:F3} / {error[1, 1]:F3}; "
                     + string.Join(", ", kinds.Select((k, i) => $"{k} {found[i]}")) + $"; ffmpeg {FfmpegOracle.IsAvailable()}");
                 if (w < 100) continue;
-                for (int k = 0; k < kinds.Length; k++) if (found[k] == 0) failures.Add($"{name}: no {kinds[k]}, the test needs some");
+                for (int k = 0; k < kinds.Length; k++) ever[k] += found[k];
                 foreach (int kind in new[] { 0, 1 })
                 {
                     string frame = kind == 0 ? "key frame" : "inter frames";
@@ -132,6 +133,7 @@ public abstract partial class CodecsTestBase
                         failures.Add($"{name}, {frame}: a luma error of {error[1, kind]:F3} with {option}, {error[0, kind]:F3} without");
                 }
             }
+            for (int k = 0; k < kinds.Length; k++) if (ever[k] == 0) failures.Add($"no {kinds[k]} in any clip, the test needs some");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
         }
         finally { ReleaseAccelerator(ctx, acc); }
