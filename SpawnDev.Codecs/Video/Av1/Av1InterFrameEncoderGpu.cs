@@ -36,6 +36,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _skip = null!;
     private Av1LoopFilterGpu? _filter;
     private Av1CdefGpu? _cdef;
+    private Av1RestorationGpu? _restoration;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         Av1FrameSeqEncodeParams, int, int> _refine = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _mode = null!;
@@ -85,7 +86,15 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The intra edge filter: directional modes predict from smoothed (small blocks: doubled) neighbours. For a stream as <see cref="FilterIntra"/>.</summary>
     internal bool IntraEdgeFilter { get; init; }
 
-    private Av1IntraTools Tools => (FilterIntra ? Av1IntraTools.FilterIntra : 0) | (IntraEdgeFilter ? Av1IntraTools.EdgeFilter : 0);
+    /// <summary>Loop restoration after CDEF: a Wiener or self-guided filter per unit of the frame, by squared error and bits. For a stream as <see cref="FilterIntra"/>.</summary>
+    internal bool Restoration { get; init; }
+
+    /// <summary>What the stream's sequence header must enable for this encoder's frames.</summary>
+    internal Av1SequenceTools Tools => (FilterIntra ? Av1SequenceTools.FilterIntra : 0) | (IntraEdgeFilter ? Av1SequenceTools.EdgeFilter : 0) |
+        (Restoration ? Av1SequenceTools.Restoration : 0);
+
+    /// <summary>The last frame's loop restoration (diagnostics).</summary>
+    internal Av1RestorationChoice LastRestoration { get; private set; }
 
     /// <summary>Tests only: the CDEF strengths of every frame; null: the encoder picks them.</summary>
     internal Av1CdefChoice? CdefStrengths;
@@ -111,9 +120,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _constants, _mi, _scratchInt, _tileOff;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _tile, _out;
     // the framing of a frame by its loop filter levels and CDEF parameters, the only things in the header that change from frame to frame
-    private readonly Dictionary<((int Luma, int Chroma), Av1CdefChoice?), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _blobs = new();
+    private readonly Dictionary<((int Luma, int Chroma), Av1CdefChoice?, Av1RestorationChoice), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _blobs = new();
     // a key frame's framing by its filters and frame rate (the level candidates)
-    private readonly Dictionary<((int Luma, int Chroma), Av1CdefChoice?, (int Num, int Den)), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _keyBlobs = new();
+    private readonly Dictionary<((int Luma, int Chroma), Av1CdefChoice?, Av1RestorationChoice, (int Num, int Den)), (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen)> _keyBlobs = new();
     private (int Num, int Den) _frameRate = (30, 1);
     private MemoryBuffer1D<long, Stride1D.Dense>? _tileLen;
     // the reference (the last frame's reconstruction) and the frame being predicted, int samples; the two swap per frame
@@ -169,6 +178,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => _obu = await Av1ObuAssembleKernel.CreateAsync(a),
             async () => _filter ??= await Av1LoopFilterGpu.CreateAsync(a),
             async () => { if (Cdef) _cdef ??= await Av1CdefGpu.CreateAsync(a); },
+            async () => { if (Restoration) _restoration ??= await Av1RestorationGpu.CreateAsync(a); },
             async () => _modeInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel),
             async () => _downsample = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(Vp9MotionSearchKernels.DownsampleKernel),
             async () => _fullPel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
@@ -395,30 +405,36 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             : await _filter!.PickAsync(_frame!.View, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame);
         await _filter!.ApplyAsync(_frame!.View, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels.Luma, LastFilterLevels.Chroma);
         LastCdef = null;
-        if (!Cdef) return;
-        _cdef ??= await Av1CdefGpu.CreateAsync(_acc);
-        _cdef.MarkUnits(_mi.View, _p, keyFrame: false);
-        LastCdef = CdefStrengths ?? await _cdef.PickAsync(_frame.View, _source!.View, _mi.View, _meta.View, _p);
-        await _cdef.ApplyAsync(_frame.View, _mi.View, _meta.View, _p, LastCdef.Value);
+        LastRestoration = default;
+        if (Restoration) _restoration!.KeepDeblocked(_frame.View);
+        if (Cdef)
+        {
+            _cdef ??= await Av1CdefGpu.CreateAsync(_acc);
+            _cdef.MarkUnits(_mi.View, _p, keyFrame: false);
+            LastCdef = CdefStrengths ?? await _cdef.PickAsync(_frame.View, _source!.View, _mi.View, _meta.View, _p);
+            await _cdef.ApplyAsync(_frame.View, _mi.View, _meta.View, _p, LastCdef.Value);
+        }
+        if (Restoration)
+            LastRestoration = await _restoration!.RunAsync(_frame.View, _source!.View, _constants!.View, _tables.View, _p, Av1DequantTables.AcLookup8[_p.BaseQIndex]);
     }
 
-    /// <summary>The framing blob of a frame with the levels <see cref="LastFilterLevels"/> and CDEF's <see cref="LastCdef"/>.</summary>
+    /// <summary>The framing blob of a frame with the levels <see cref="LastFilterLevels"/>, CDEF's <see cref="LastCdef"/> and <see cref="LastRestoration"/>.</summary>
     private (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen) Framing()
     {
-        var key = (LastFilterLevels, LastCdef);
+        var key = (LastFilterLevels, LastCdef, LastRestoration);
         if (_blobs.TryGetValue(key, out var framing)) return framing;
         byte[] blob = Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out int bOffset, out int bLen,
-            LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools);
+            LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration);
         return _blobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
     }
 
-    /// <summary>The framing blob of a key frame (the level candidates, Sequence Header OBUs, its header) with <see cref="LastFilterLevels"/> and <see cref="LastCdef"/>.</summary>
+    /// <summary>The framing blob of a key frame (the level candidates, Sequence Header OBUs, its header) with the last frame's filters.</summary>
     private (MemoryBuffer1D<byte, Stride1D.Dense> Blob, int BOffset, int BLen) KeyFraming()
     {
-        var key = (LastFilterLevels, LastCdef, _frameRate);
+        var key = (LastFilterLevels, LastCdef, LastRestoration, _frameRate);
         if (_keyBlobs.TryGetValue(key, out var framing)) return framing;
         byte[] blob = Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den,
-            out int bOffset, out int bLen, LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools);
+            out int bOffset, out int bLen, LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration);
         return _keyBlobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
     }
 
@@ -468,6 +484,21 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
+    /// <summary>The last frame's restoration units that luma and chroma filter with Wiener and self-guided filters (diagnostics).</summary>
+    internal async Task<int[]> CountRestorationUnitsAsync()
+    {
+        var n = new int[4];
+        if (!LastRestoration.Any) return n;
+        int[] c = await _constants!.View.CopyToHostAsync();
+        for (int plane = 0; plane < 3; plane++)
+            for (int u = 0; u < c[Av1FrameMeta.LrUnitCols + plane] * c[Av1FrameMeta.LrUnitRows + plane]; u++)
+            {
+                int type = c[c[Av1FrameMeta.LrUnitsAt + plane] + u * Av1LrUnit.Stride + Av1LrUnit.Type];
+                if (type != 0) n[(plane == 0 ? 0 : 2) + type - 1]++;
+            }
+        return n;
+    }
+
     /// <summary>The last frame's motion vectors, one per 16x16 position in raster order (Av1InterEncodeKernels.IntraBlock: intra; diagnostics).</summary>
     public async Task<int[]> ReadMotionAsync() => await (_mvs ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
 
@@ -484,6 +515,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         await DecideModesAsync();   // every block skipped
         LastFilterLevels = (0, 0);
         LastCdef = Cdef ? Av1CdefChoice.Off(baseQIndex) : null;   // every block skipped: no unit is filtered
+        LastRestoration = default;
+        if (Restoration) _restoration!.Clear(_constants!.View);
         int length = await EncodeSymbolsAsync(width, height, tiles, _out!.View);
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
@@ -547,6 +580,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int tileCount = tiles.TileCount;
         int[] constants = Av1InterEncodeKernels.BuildConstants(_p);
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
+        if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p);
         _constants = _acc.Allocate1D(constants);
         _meta = _acc.Allocate1D(constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
         long samples = (long)_p.ReconWidth * _p.ReconHeight * 3 / 2;
@@ -627,6 +661,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

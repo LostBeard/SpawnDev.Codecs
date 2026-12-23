@@ -416,7 +416,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // one-superblock tiles, at most Av1TileLayout.HardwareDecoderMaxTiles). Key frames too come from the inter encoder: every
             // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
             av1Tiles = Av1Level.TileLayout(width, height, 1, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
-            _av1Inter ??= new Av1InterFrameEncoderGpu(_acc) { Cdef = true, FilterIntra = true, IntraEdgeFilter = true };
+            _av1Inter ??= new Av1InterFrameEncoderGpu(_acc) { Cdef = true, FilterIntra = true, IntraEdgeFilter = true, Restoration = true };
         }
         else
         {
@@ -564,7 +564,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // inter frames carry no sequence header: the one the longest of them would need takes part in the choice
             if (longestInter > 0)
                 units.Add(Av1Isobmff.ToSample(Av1KeyframeFraming.SelectLevelCandidate(
-                    Av1KeyframeFraming.BuildLevelCandidates(width, height, av1Tiles, fpsNum, fpsDen, cdef: true, Av1IntraTools.FilterIntra | Av1IntraTools.EdgeFilter), longestInter).Prefix));
+                    Av1KeyframeFraming.BuildLevelCandidates(width, height, av1Tiles, fpsNum, fpsDen, cdef: true, _av1Inter!.Tools), longestInter).Prefix));
             Av1Isobmff.UnifySequenceHeaders(units);
             for (int k = 0; k < packets.Count; k++) packets[k] = packets[k] with { Prefix = units[k] };
         }

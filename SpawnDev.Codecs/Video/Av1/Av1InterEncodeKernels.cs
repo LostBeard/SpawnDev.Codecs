@@ -769,7 +769,7 @@ internal static class Av1InterEncodeKernels
 
     private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13, FilterIntraModes = 5;
 
-    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra and the intra edge filter (<see cref="Av1IntraTools"/>).</summary>
+    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra and the intra edge filter (<see cref="Av1SequenceTools"/>).</summary>
     public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8;
 
     /// <summary>
@@ -868,7 +868,10 @@ internal static class Av1InterEncodeKernels
         int miRow16 = miRow32 + (q16 >> 1) * 4, miCol16 = miCol32 + (q16 & 1) * 4;
 
         if (q == 0)
+        {
+            SymbolizeRestoration(sym, slotBase, ref n, constants, sbMiRow, sbMiCol);
             Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, sbMiRow, sbMiCol, 12, 8);
+        }
         if (!((miRow32 < p.FrameMiRows) & (miCol32 < p.FrameMiCols))) return;
         if (q16 == 0)
             Av1FrameSequentialEncodeKernel.SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow32, miCol32, 9, 4);
@@ -897,6 +900,100 @@ internal static class Av1InterEncodeKernels
                         mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType], constants);
             }
         }
+    }
+
+    /// <summary>
+    /// The restoration units a superblock codes before its partition (at most one a plane: the decoder's ReadSbLr and ReadLrUnit inverted). Their
+    /// filters and what those are coded against: Av1RestorationEncodeKernels.
+    /// </summary>
+    private static void SymbolizeRestoration(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, int miRow, int miCol)
+    {
+        const int taps = TabAt + Av1Tables.LrConsts, weights = taps + 12;   // per tap: least, most, code parameter, middle; the weights' least and most
+        for (int plane = 0; plane < 3; plane++)
+        {
+            int frameType = constants[MetaAt + Av1FrameMeta.LrType + plane];
+            int unit = -1;
+            if (frameType != 0) unit = Av1RestorationEncodeKernels.UnitOfSuperblock(constants, plane, miRow, miCol);
+            if (unit >= 0)
+            {
+                int type = constants[unit + Av1LrUnit.Type], against = unit + Av1RestorationEncodeKernels.ReferenceShift(constants);
+                int cdf = frameType == 3 ? Av1ContextLayout.SwitchableRestoreCdf : frameType == 1 ? Av1ContextLayout.WienerRestoreCdf : Av1ContextLayout.SgrprojRestoreCdf;
+                Symbol(sym, slotBase, ref n, constants, cdf, frameType == 3 ? type : type != 0 ? 1 : 0, frameType == 3 ? 3 : 2);
+                int r0 = 1, r1 = 1;
+                if (type == 2)
+                {
+                    int ep = constants[unit + Av1LrUnit.Ep];
+                    Av1SymbolStreamGpu.Bits(sym, slotBase, ref n, (uint)ep, constants[weights + 5]);
+                    r0 = constants[TabAt + Av1Tables.SgrParams + ep * 4];
+                    r1 = constants[TabAt + Av1Tables.SgrParams + ep * 4 + 2];
+                }
+                // Wiener: the taps v0 v1 v2 h0 h1 h2 (chroma: no v0 and h0, which are 0); self-guided: the weights its filters need
+                int count = type == 1 ? 6 : type == 2 ? 2 : 0;
+                for (int i = 0; i < count; i++)
+                {
+                    int min, max, k, at, to;
+                    bool coded;
+                    if (type == 1)
+                    {
+                        int tap = taps + i % 3 * 4;
+                        min = constants[tap]; max = constants[tap + 1]; k = constants[tap + 2];
+                        at = unit + Av1LrUnit.V0 + i; to = against + i;
+                        coded = i % 3 != 0 | plane == 0;
+                    }
+                    else
+                    {
+                        min = constants[weights + i * 2]; max = constants[weights + i * 2 + 1]; k = constants[weights + 4];
+                        at = unit + Av1LrUnit.Xqd0 + i; to = against + 6 + i;
+                        coded = i == 0 ? r0 != 0 : r0 == 0 | r1 != 0;
+                    }
+                    if (coded) RefSubexpfin(sym, slotBase, ref n, max - min + 1, k, constants[to] - min, constants[at] - min);
+                }
+            }
+        }
+    }
+
+    /// <summary>aom_write_primitive_refsubexpfin: <paramref name="value"/> of 0 .. <paramref name="count"/> - 1 by its distance to <paramref name="reference"/>, as one run of raw bits.</summary>
+    private static void RefSubexpfin(ArrayView<int> sym, long slotBase, ref int n, int count, int k, int reference, int value)
+    {
+        bool low = (reference << 1) <= count;
+        int r = low ? reference : count - 1 - reference, v = low ? value : count - 1 - value;
+        int c = v > (r << 1) ? v : v >= r ? (v - r) << 1 : ((r - v) << 1) - 1;
+        uint bits = 0;
+        int length = 0, i = 0, mk = 0;
+        bool done = false;
+        while (!done)
+        {
+            int b = i != 0 ? k + i - 1 : k, a = 1 << b, rest = count - mk;
+            if (rest <= 3 * a)
+            {
+                // the last range: a truncated binary code of its rest values
+                int l = 0;
+                for (int x = rest; x != 0; x >>= 1) l++;
+                int spare = (1 << l) - rest, w = c - mk;
+                bool brief = w < spare;
+                if (rest > 1)
+                {
+                    int take = brief ? l - 1 : l;
+                    bits = (bits << take) | (uint)(brief ? w : w + spare);
+                    length += take;
+                }
+                done = true;
+            }
+            else if (c >= mk + a)
+            {
+                bits = (bits << 1) | 1u;
+                length++;
+                i++;
+                mk += a;
+            }
+            else
+            {
+                bits = (bits << (b + 1)) | (uint)(c - mk);
+                length += b + 1;
+                done = true;
+            }
+        }
+        Av1SymbolStreamGpu.Bits(sym, slotBase, ref n, bits, length);
     }
 
     /// <summary>The three planes' coefficients of a block that is not skipped (as the key frame's SymbolizeLeaf: a call site per transform size).</summary>

@@ -37,9 +37,10 @@ public static class Av1SymbolStreamGpu
     /// Ints of a slot: its count, then the entries of one 16x16 position at the worst case. Per coefficient at most
     /// 8 entries (the base level, 4 range symbols, a sign, and a Golomb code as two runs); 384 coefficients; per
     /// transform block (3, or 12 for four 8x8 leaves) txb_skip, tx_type, eob_pt, eob_extra and its bits: 5; per
-    /// leaf 3 mode symbols; 7 partition symbols: 3072 + 60 + 12 + 7 = 3151.
+    /// leaf at most 32 mode, reference and motion vector symbols; 7 partition symbols; 3 loop restoration units of 7
+    /// (Av1InterEncodeKernels.SymbolizeRestoration): 3072 + 60 + 128 + 7 + 21 = 3288.
     /// </summary>
-    public const int SlotInts = 3200;
+    public const int SlotInts = 3328;
 
     /// <summary>
     /// Append CDF symbol <paramref name="s"/> of the <paramref name="nsyms"/>-symbol inverse CDF at

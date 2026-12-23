@@ -1,9 +1,10 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Filter intra and the intra edge filter in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md, M7e), each off and on. Filter intra: rings,
+// Filter intra, the intra edge filter and loop restoration in the AV1 encoder (Plans/PLAN-Encoders-Full-Coverage.md, M7e), each off and on. Filter intra: rings,
 // whose edges bend inside a block, so no straight direction predicts them. The edge filter: stripes in many directions with noise on them, which
 // the directional modes otherwise carry into the block. The whole picture is like that on the first key frame; on the inter frame an object like
-// that appears on a panning background, so intra blocks of inter frames use the tool as well. Every decoder must get the encoder's
+// that appears on a panning background, so intra blocks of inter frames use the tool as well. Loop restoration: squares of both kinds, in colour too;
+// it is there to lower the error, so it may cost a few bytes but not one bit of quality. Every decoder must get the encoder's
 // reconstruction, the tool must really be used, and at the same quantizer the frames must not cost more than without it.
 
 using ILGPU.Runtime;
@@ -44,12 +45,23 @@ public abstract partial class CodecsTestBase
         => Av1IntraToolAsync("intra edge filter", EdgeFilterPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, IntraEdgeFilter = on },
             enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight" }, countsTheTool: false);
 
+    /// <summary>Noisy stripes and rings, in squares of the largest restoration unit's size: noise suits the self-guided filters, sharp structure the Wiener ones.</summary>
+    private static byte RestorationPicture(int x, int y) => ((x / 128 + y / 128) & 1) == 0 ? EdgeFilterPicture(x, y) : FilterIntraPicture(x, y);
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_LoopRestoration_LowersTheError()
+        => Av1IntraToolAsync("loop restoration", RestorationPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, Restoration = on },
+            enc => enc.CountRestorationUnitsAsync(), new[] { "luma Wiener", "luma self-guided", "chroma Wiener", "chroma self-guided" }, countsTheTool: true,
+            chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreBytes: 1.02, moreError: 1.0);
+
     /// <summary>
     /// Encodes three frames of <paramref name="picture"/> with a tool off and on (<paramref name="make"/>). <paramref name="count"/>: the last frame's 4x4
     /// cells by <paramref name="kinds"/>, each of which must occur; <paramref name="countsTheTool"/>: with the tool off there must be none.
+    /// <paramref name="chroma"/>: the picture's colour (null: only a smooth one); <paramref name="moreBytes"/>, <paramref name="moreError"/>: what the tool may cost.
     /// </summary>
     private async Task Av1IntraToolAsync(string tool, Func<int, int, byte> picture, Func<Accelerator, bool, Av1InterFrameEncoderGpu> make,
-        Func<Av1InterFrameEncoderGpu, Task<int[]>> count, string[] kinds, bool countsTheTool)
+        Func<Av1InterFrameEncoderGpu, Task<int[]>> count, string[] kinds, bool countsTheTool, Func<int, int, byte>? chroma = null,
+        double moreBytes = 1.005, double moreError = 1.02)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -74,6 +86,9 @@ public abstract partial class CodecsTestBase
                     if (f != 1)
                         for (int r = from; r < Math.Min(h, to); r++)
                             for (int c = from; c < Math.Min(w, to); c++) y[r * w + c] = picture(c, r);
+                    if (f != 1 && chroma != null)
+                        for (int r = from / 2; r < Math.Min(ch, to); r++)
+                            for (int c = from / 2; c < Math.Min(cw, to); c++) { u[r * cw + c] = chroma(c, r); v[r * cw + c] = chroma(c + 64, r); }
                     frames.Add((y, u, v, f < 2));
                 }
                 var bytes = new int[2, 3];
@@ -109,18 +124,18 @@ public abstract partial class CodecsTestBase
                             if (!decoded[i].AsSpan().SequenceEqual(recons[i])) failures.Add($"{which}, frame {i}: ffmpeg differs from the encoder's reconstruction");
                     }
                 }
-                string Part(int f) => $"{bytes[0, f]} -> {bytes[1, f]} B (luma MAE {luma[0, f]:F3} -> {luma[1, f]:F3}, {cells[1, f]} cells)";
+                string Part(int f) => $"{bytes[0, f]} -> {bytes[1, f]} B (luma MAE {luma[0, f]:F3} -> {luma[1, f]:F3}, {cells[1, f]} times)";
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, {tool} off -> on: key frame {Part(0)}; smooth key frame {Part(1)}; " +
                     $"inter frame with an object {Part(2)}; ffmpeg {FfmpegVerdict(failures, name)}");
                 for (int f = 0; f < 3; f++)
-                    if (countsTheTool && cells[0, f] != 0) failures.Add($"{name}, frame {f}: {cells[0, f]} cells with the {tool} off");
+                    if (countsTheTool && cells[0, f] != 0) failures.Add($"{name}, frame {f}: {tool} {cells[0, f]} times although it is off");
                 if (w * h < 1000) continue;   // tiny pictures: only that every decoder agrees
                 foreach (int f in new[] { 0, 2 })
                     if (cells[1, f] == 0) failures.Add($"{name}, frame {f}: the {tool} was never used");
                 for (int f = 0; f < 3; f++)
-                    if (bytes[1, f] > bytes[0, f] * 1.005 + 8 || luma[1, f] > luma[0, f] * 1.02 + 0.01) failures.Add($"{name}, frame {f}: the {tool} makes it worse: {Part(f)}");
+                    if (bytes[1, f] > bytes[0, f] * moreBytes + 8 || luma[1, f] > luma[0, f] * moreError + 0.01) failures.Add($"{name}, frame {f}: the {tool} makes it worse: {Part(f)}");
             }
-            Console.WriteLine($"[report] {acc.AcceleratorType}: {tool}, cells: {string.Join(", ", kinds.Select((k, i) => $"{k} {chosen[i]}"))}");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {tool}, how often: {string.Join(", ", kinds.Select((k, i) => $"{k} {chosen[i]}"))}");
             for (int k = 0; k < kinds.Length; k++)
                 if (chosen[k] == 0) failures.Add($"{tool}: {kinds[k]} never occurred, so it is untested");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
