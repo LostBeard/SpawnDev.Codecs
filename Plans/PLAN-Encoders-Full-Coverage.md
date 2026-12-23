@@ -133,7 +133,13 @@ reference_select = 0, every global motion type IDENTITY.
   - [~] M7e-2 filter intra and the intra edge filter. WRITTEN 2026-12-23 (7e0c2efa, e33178b3), to be measured: `FilterIntra`,
         `IntraEdgeFilter` on the inter encoder, five more luma candidates in IntraPlane; a tool stays on in files only if it pays.
         The decoder's filter intra moved out of its "rare tools" parser, so our own files do not need the largest one.
-  - [ ] M7e-3 palette, smaller partitions / transform sizes.
+  - [~] M7e-3 partitions. The mode info tells each block's size (written 2026-12-23, not built): contexts no longer follow from the position.
+        a. 8x8 blocks with vectors of their own in inter frames (`SmallBlocks`, off until measured): each 8x8 unit refines from the vectors around;
+           a position splits where that is closer by `SplitSteps` AC steps.
+        b. intra positions as four 8x8 blocks, by the same rate-distortion cost as the modes (key frames too).
+        c. 32x32 and 64x64 blocks where all four parts have one vector and no coefficients (no larger transform needed); then with TX_32X32 / TX_64X64.
+        d. rectangular blocks; 4x4 transforms and blocks below 8x8.
+  - [ ] M7e-4 palette.
 - [~] M8 loop restoration. WRITTEN 2026-12-23 (c4299806), to be measured: Av1RestorationGpu + Av1RestorationEncodeKernels. Units of 128
       (256 above 640x480; chroma half). Wiener: alternating least squares, vertical and horizontal taps, two rounds, in integers.
       Self-guided: seven of the sixteen parameter sets, both weights by least squares. Each unit's two filters are really applied with

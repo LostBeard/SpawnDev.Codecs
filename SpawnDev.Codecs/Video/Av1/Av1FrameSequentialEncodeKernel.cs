@@ -912,6 +912,14 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
                     slotBase + CoefsPerSlot + (whole16 ? 0 : k * 3),
                     qDc, qAc, xfByte, xfInt, xfShort, miRowLeaf, miColLeaf, whole16, p);
         }
+        if (whole16) SpreadContexts(coefs, slotBase);
+    }
+
+    /// <summary>The entropy contexts of a slot's 16x16 block, for each of its four 8x8 units: what reads them (<see cref="BlockContextAt"/>) need not know the block's size.</summary>
+    internal static void SpreadContexts(ArrayView<int> coefs, int slotBase)
+    {
+        int at = slotBase + CoefsPerSlot;
+        for (int k = 3; k < 12; k++) coefs[at + k] = coefs[at + k % 3];
     }
 
     /// <summary>
@@ -1128,7 +1136,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         int sbMiCol = p.TileMiColStart + sbCol * 16;
 
         if (q == 0)
-            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, sbMiRow, sbMiCol, BsizeBlock64x64, 8);
+            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, sbMiRow, sbMiCol, BsizeBlock64x64, 8, GetPartitionContext(p, sbMiRow, sbMiCol, BsizeBlock64x64));
 
         int q32 = q >> 2;
         int q16 = q & 3;
@@ -1138,7 +1146,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         if (!in32) return;
 
         if (q16 == 0)
-            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow32, miCol32, BsizeBlock32x32, 4);
+            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow32, miCol32, BsizeBlock32x32, 4, GetPartitionContext(p, miRow32, miCol32, BsizeBlock32x32));
 
         int miRow16 = miRow32 + (q16 >> 1) * 4;
         int miCol16 = miCol32 + (q16 & 1) * 4;
@@ -1150,10 +1158,9 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         // Crossing the bottom / right edge: PARTITION_NONE is not codable; SPLIT, then the 8x8 leaves inside.
         bool whole16 = (miRow16 + 2 < frameMiRows) & (miCol16 + 2 < frameMiCols);
         if (whole16)
-            SymbolizePartition(sym, slotBase, ref n, constsUshort, p,
-                miRow16, miCol16, BsizeBlock16x16, PartitionNone);
+            SymbolizePartition(sym, slotBase, ref n, constsUshort, BsizeBlock16x16, PartitionNone, GetPartitionContext(p, miRow16, miCol16, BsizeBlock16x16));
         else
-            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow16, miCol16, BsizeBlock16x16, 2);
+            SymbolizeSplit(sym, slotBase, ref n, constsUshort, p, miRow16, miCol16, BsizeBlock16x16, 2, GetPartitionContext(p, miRow16, miCol16, BsizeBlock16x16));
 
         // One loop and ONE SymbolizeLeaf call site for both cases (a second call site would be a second copy of the
         // whole leaf syntax in the generated shader): 1 iteration for the 16x16 leaf, 4 for the 8x8 positions.
@@ -1168,8 +1175,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             {
                 // An 8x8 block that starts inside is whole: always the full (4-symbol) partition CDF.
                 if (!whole16)
-                    SymbolizePartition(sym, slotBase, ref n, constsUshort, p,
-                        miRowLeaf, miColLeaf, BsizeBlock8x8, PartitionNone);
+                    SymbolizePartition(sym, slotBase, ref n, constsUshort, BsizeBlock8x8, PartitionNone, GetPartitionContext(p, miRowLeaf, miColLeaf, BsizeBlock8x8));
 
                 SymbolizeLeaf(sym, slotBase, ref n,
                     constsByte, constsUshort,
@@ -1184,25 +1190,24 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// The partition syntax of a block the walker splits (libaom write_partition / AV1 spec 5.11.4): the full
     /// partition symbol when the block's lower and right halves both start inside the picture, split_or_horz when
     /// only the lower half is outside, split_or_vert when only the right half is outside, nothing when both are
-    /// (PARTITION_SPLIT is implied). <paramref name="halfMi"/> is half the block size in mi units;
+    /// (PARTITION_SPLIT is implied). <paramref name="halfMi"/> is half the block size in mi units; <paramref name="ctx"/>: the block's partition context;
     /// <paramref name="named"/>: entries that name their CDF (Av1SymbolStreamGpu.Named).
     /// </summary>
     internal static void SymbolizeSplit(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<ushort> constsUshort,
         Av1FrameSeqEncodeParams p,
-        int miRow, int miCol, int bsize, int halfMi, bool named = false)
+        int miRow, int miCol, int bsize, int halfMi, int ctx, bool named = false)
     {
         bool hasRows = miRow + halfMi < p.FrameMiRows;
         bool hasCols = miCol + halfMi < p.FrameMiCols;
         if (hasRows & hasCols)
         {
-            SymbolizePartition(sym, slotBase, ref n, constsUshort, p, miRow, miCol, bsize, PartitionSplit, named);
+            SymbolizePartition(sym, slotBase, ref n, constsUshort, bsize, PartitionSplit, ctx, named);
         }
         else if (hasCols)
         {
             // bottom edge: SPLIT (1) or HORZ (0)
-            int ctx = GetPartitionContext(p, miRow, miCol, bsize);
             if (named)
                 Av1SymbolStreamGpu.Named(sym, slotBase, ref n, 1, Decoder.Av1ContextLayout.PartitionCdf + ctx * 11, 2, Av1SymbolStreamGpu.Edge.SplitOrHorizontal);
             else
@@ -1212,7 +1217,6 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         else if (hasRows)
         {
             // right edge: SPLIT (1) or VERT (0)
-            int ctx = GetPartitionContext(p, miRow, miCol, bsize);
             if (named)
                 Av1SymbolStreamGpu.Named(sym, slotBase, ref n, 1, Decoder.Av1ContextLayout.PartitionCdf + ctx * 11, 2, Av1SymbolStreamGpu.Edge.SplitOrVertical);
             else
@@ -1221,14 +1225,12 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         }
     }
 
-    /// <summary>A partition CDF symbol.</summary>
+    /// <summary>A partition CDF symbol, in the partition context <paramref name="ctx"/>.</summary>
     internal static void SymbolizePartition(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<ushort> constsUshort,
-        Av1FrameSeqEncodeParams p,
-        int miRow, int miCol, int bsize, int partition, bool named = false)
+        int bsize, int partition, int ctx, bool named = false)
     {
-        int ctx = GetPartitionContext(p, miRow, miCol, bsize);
         int nsyms = PartitionCdfNsyms(bsize);
         long cdfBase = Av1KeyframeConstantsGpu.PartitionCdfOffset + ctx * 11;
         if (named) Av1SymbolStreamGpu.Named(sym, slotBase, ref n, partition, Decoder.Av1ContextLayout.PartitionCdf + ctx * 11, nsyms);
@@ -1546,7 +1548,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// <summary>
     /// The context (cul_level + DC sign) of the transform block of <paramref name="plane"/> in the leaf that
     /// contains mi (<paramref name="miRow"/>, <paramref name="miCol"/>) of the tile: the transform pass stored it
-    /// after the coefficients of the leaf's 16x16 slot.
+    /// after the coefficients of the leaf's 16x16 slot, for every 8x8 unit of the leaf (<see cref="SpreadContexts"/>).
     /// </summary>
     internal static int BlockContextAt(
         ArrayView<int> coefs, Av1FrameSeqEncodeParams p, int sbCols, int plane, int miRow, int miCol)
@@ -1556,7 +1558,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         int sb = (row >> 2) * sbCols + (col >> 2);
         int q32 = ((row >> 1) & 1) * 2 + ((col >> 1) & 1);
         int q16 = (row & 1) * 2 + (col & 1);
-        int leaf = Is16At(p, miRow, miCol) ? 0 : ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1);
+        int leaf = ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1);
         return coefs[(sb * 16 + q32 * 4 + q16) * SlotInts + CoefsPerSlot + leaf * 3 + plane];
     }
 

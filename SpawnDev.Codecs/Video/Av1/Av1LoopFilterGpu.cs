@@ -265,7 +265,7 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
     private Av1CdefGpu? _cdef;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>> _toSamples = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<byte>> _toBytes = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo = null!;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;
     private (int, int) _size;
     private MemoryBuffer1D<int, Stride1D.Dense>? _frame, _mi, _meta;
@@ -286,7 +286,7 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
                 async () => filter._filter = await Av1LoopFilterGpu.CreateAsync(accelerator),
                 async () => filter._toSamples = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(Av1InterEncodeKernels.ToSamplesKernel),
                 async () => filter._toBytes = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>>(Av1InterEncodeKernels.ToBytesKernel),
-                async () => filter._modeInfo = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel));
+                async () => filter._modeInfo = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel));
             return filter;
         }
         catch { filter.Dispose(); throw; }
@@ -308,7 +308,8 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
             var intra = new int[Av1InterEncodeKernels.Cols16(p) * ((p.FrameMiRows + 3) >> 2)];
             Array.Fill(intra, Av1InterEncodeKernels.IntraBlock);
             using var blocks = _acc.Allocate1D(intra);
-            _modeInfo(new Index1D(p.FrameMiCols * p.FrameMiRows), _mi.View, blocks.View, p);
+            using var units = _acc.Allocate1D<int>(1);   // no position is split
+            _modeInfo(new Index1D(p.FrameMiCols * p.FrameMiRows), _mi.View, blocks.View, units.View, p);
             await _acc.SynchronizeAsync();   // before the blocks' buffer goes
             _size = (p.Width, p.Height);
         }

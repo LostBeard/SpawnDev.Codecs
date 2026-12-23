@@ -20,7 +20,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 {
     private readonly Accelerator _acc;
     private Av1ObuAssembleKernel _obu = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int> _downsample = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _fullPel = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _predict = null!;
@@ -40,7 +40,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Av1CdefGpu? _cdef;
     private Av1RestorationGpu? _restoration;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-        Av1FrameSeqEncodeParams, int, int> _refine = null!;
+        Av1FrameSeqEncodeParams, int, int, int> _refine = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _unitMotion = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _split = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _mode = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes = null!;
 
@@ -55,6 +57,15 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>Tests only: false leaves chroma from luma out of the intra modes (what it gains is measured against it).</summary>
     internal bool ChromaFromLuma = true;
+
+    /// <summary>
+    /// Inter frames: a 16x16 position can be four 8x8 blocks, each with its own motion vector, where that is closer to the source (the edge of something
+    /// that moves). Off until its gain is measured.
+    /// </summary>
+    internal bool SmallBlocks;
+
+    /// <summary>With <see cref="SmallBlocks"/>: how much closer, in quantizer steps (the AC step) of luma difference, four blocks have to be than one.</summary>
+    internal double SplitSteps = 2;
 
     /// <summary>
     /// The intra decision's lambda as a divisor of the squared AC step (lambda = qAc^2 / IntraLambdaDivisor, the transform's units).
@@ -147,6 +158,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _reference, _frame;
     private bool _hasReference;
     private MemoryBuffer1D<int, Stride1D.Dense>? _meta, _noMask, _mvs, _mvsNext, _costs, _searchArgs, _modes, _modeScratch;
+    // a value per 8x8 unit (SmallBlocks)
+    private MemoryBuffer1D<int, Stride1D.Dense>? _mvs8, _mvs8Next, _costs8;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _source, _referenceLuma, _half, _quarter;
     private int _halfW, _halfH, _quarterW, _quarterH;
     // the residual pass: coefficients and contexts per tile (the key frame transform pass's layout), and a wave's scratch
@@ -201,7 +214,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => _resetCounters = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Av1ReconKernels.ResetCdfCountersKernel),
             async () => { if (Cdef) _cdef ??= await Av1CdefGpu.CreateAsync(a); },
             async () => { if (Restoration) _restoration ??= await Av1RestorationGpu.CreateAsync(a); },
-            async () => _modeInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel),
+            async () => _modeInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ModeInfoKernel),
+            async () => _unitMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.UnitMotionKernel),
+            async () => _split = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SplitKernel),
             async () => _downsample = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(Vp9MotionSearchKernels.DownsampleKernel),
             async () => _fullPel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
                 ArrayView<int>, ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel),
@@ -218,7 +233,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => _intra = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.IntraKernel),
             async () => _refine = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
-                ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.RefineKernel),
+                ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1InterEncodeKernels.RefineKernel),
             async () => _mode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.ModeKernel),
             async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel),
@@ -316,8 +331,20 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int pass = SubPixelMotion ? Av1InterEncodeKernels.RefineHalf : Av1InterEncodeKernels.RefineMerge; pass < Av1InterEncodeKernels.RefinePasses; pass++)
         {
             _refine(new Index1D(checked((int)_mvs.Length)), _reference.View, _meta!.View, _tables.View, _source.View, _mvs.View, _mvsNext!.View,
-                _costs!.View, _p, pass, newMvCost);
+                _costs!.View, _p, pass, newMvCost, 16);
             (_mvs, _mvsNext) = (_mvsNext, _mvs);
+        }
+        if (SmallBlocks)
+        {
+            // the 8x8 units' own vectors: from the positions around, then whole, half and quarter pixels, then the units around
+            var units = new Index1D(checked((int)_mvs8!.Length));
+            _unitMotion(units, _mvs.View, _mvs8.View, _p);
+            foreach (int pass in SubPixelMotion ? UnitPasses : WholePixelUnitPasses)
+            {
+                _refine(units, _reference.View, _meta!.View, _tables.View, _source.View, _mvs8.View, _mvs8Next!.View, _costs8!.View, _p, pass, newMvCost, 8);
+                (_mvs8, _mvs8Next) = (_mvs8Next, _mvs8);
+            }
+            _split(new Index1D(checked((int)_mvs.Length)), _mvs.View, _costs!.View, _costs8!.View, _p, (int)(Av1DequantTables.AcLookup8[baseQIndex] * SplitSteps));
         }
 
         // where the picture is new: intra blocks
@@ -547,7 +574,18 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
-    /// <summary>The last frame's motion vectors, one per 16x16 position in raster order (Av1InterEncodeKernels.IntraBlock: intra; diagnostics).</summary>
+    // a distance of two units: the 16x16 positions around
+    private static readonly int[] WholePixelUnitPasses = { Av1InterEncodeKernels.RefineMerge + 1, Av1InterEncodeKernels.RefineWhole, Av1InterEncodeKernels.RefineMerge + 2 };
+    private static readonly int[] UnitPasses =
+    {
+        Av1InterEncodeKernels.RefineMerge + 1, Av1InterEncodeKernels.RefineWhole, Av1InterEncodeKernels.RefineHalf, Av1InterEncodeKernels.RefineQuarter,
+        Av1InterEncodeKernels.RefineMerge + 2,
+    };
+
+    /// <summary>
+    /// The last frame's motion vectors, one per 16x16 position in raster order (Av1InterEncodeKernels.IntraBlock: intra; SplitBlock: 8x8 blocks with their
+    /// own; diagnostics).
+    /// </summary>
     public async Task<int[]> ReadMotionAsync() => await (_mvs ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
 
     /// <summary>
@@ -573,7 +611,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private async Task DecideModesAsync()
     {
         int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, wave = checked((int)(_modeScratch!.Length / Av1InterEncodeKernels.LocInts));
-        _modeInfo(new Index1D(cells), _mi!.View, _mvs!.View, _p);
+        _modeInfo(new Index1D(cells), _mi!.View, _mvs!.View, _mvs8!.View, _p);
         var pacer = new LaunchPacer(_acc);
         for (int at = 0; at < units; at += wave)
         {
@@ -657,6 +695,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _costs = _acc.Allocate1D<int>(_mvs.Length);
         int units = _p.FrameMiCols * _p.FrameMiRows / 4;   // 8x8 units
         _modes = _acc.Allocate1D<int>(units);
+        _mvs8 = _acc.Allocate1D<int>(units);
+        _mvs8Next = _acc.Allocate1D<int>(units);
+        _costs8 = _acc.Allocate1D<int>(units);
         _modeScratch = _acc.Allocate1D<int>((long)Math.Min(units, 1 << 16) * Av1InterEncodeKernels.LocInts);
         _halfW = (width + 1) >> 1; _halfH = (height + 1) >> 1;
         _quarterW = (_halfW + 1) >> 1; _quarterH = (_halfH + 1) >> 1;
@@ -731,9 +772,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _undo = null;
         _contextKept = false;
         _reference?.Dispose(); _frame?.Dispose(); _meta?.Dispose(); _noMask?.Dispose(); _mvs?.Dispose(); _searchArgs?.Dispose();
-        _mvsNext?.Dispose(); _costs?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
+        _mvsNext?.Dispose(); _costs?.Dispose(); _mvs8?.Dispose(); _mvs8Next?.Dispose(); _costs8?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
         _source?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
-        _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _searchArgs = _modes = _modeScratch = null;
+        _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _mvs8 = _mvs8Next = _costs8 = _searchArgs = _modes = _modeScratch = null;
         _coefs?.Dispose(); _xfInt?.Dispose(); _xfByte?.Dispose(); _xfShort?.Dispose();
         _coefs = _xfInt = null; _xfByte = null; _xfShort = null;
         _source = _referenceLuma = _half = _quarter = null;
