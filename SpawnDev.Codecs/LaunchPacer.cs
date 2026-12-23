@@ -55,22 +55,34 @@ public sealed class LaunchPacer
     }
 
     /// <summary>Call after each launch: submits every <see cref="FlushEvery"/> launches, waits every <see cref="WaitEvery"/>.</summary>
-    public ValueTask LaunchedAsync()
+    public ValueTask LaunchedAsync() => LaunchedAsync(null);
+
+    /// <summary><see cref="LaunchedAsync()"/> for a loop that replays recorded launches: <paramref name="owner"/> is the method that recorded this one (measurements).</summary>
+    internal ValueTask LaunchedAsync(string? owner)
     {
         _count++;
         Interlocked.Increment(ref TotalLaunches);
-        if (LaunchTimes is { } times) return TimedAsync(times);
+        if (LaunchTimes is { } times) return TimedAsync(times, owner ?? Caller());
         if (_count % (WaitEveryOverride ?? _waitEvery) == 0) return new ValueTask(_accelerator.SynchronizeAsync());
         if (_count % (FlushEveryOverride ?? _flushEvery) == 0) _accelerator.Flush();
         return default;
     }
 
-    private async ValueTask TimedAsync(List<(string Owner, double Ms)> times)
+    /// <summary>
+    /// The method of this library that called, as "Namespace.Type.Method" (measurements): the first one on the stack outside this class and without a name in
+    /// <paramref name="skip"/>.
+    /// </summary>
+    internal static string Caller(params string[] skip)
     {
-        // the first frame outside this class; an async method's frame is its state machine's MoveNext: Type+<Method>d__n
+        // an async method's frame is its state machine's MoveNext: Type+<Method>d__n; a lambda's is Type+<>c__DisplayClass.<Method>b__n
         var caller = new System.Diagnostics.StackTrace().GetFrames().Select(f => f.GetMethod())
-            .FirstOrDefault(m => m?.DeclaringType is { } t && t != typeof(LaunchPacer) && t.DeclaringType != typeof(LaunchPacer) && t.Namespace?.StartsWith("SpawnDev.Codecs") == true);
-        string owner = caller == null ? "?" : $"{caller.DeclaringType!.FullName!["SpawnDev.Codecs.".Length..]}.{caller.Name}".Replace(".MoveNext", "");
+            .FirstOrDefault(m => m?.DeclaringType is { } t && t != typeof(LaunchPacer) && t.DeclaringType != typeof(LaunchPacer) && t.Namespace?.StartsWith("SpawnDev.Codecs") == true
+                && !skip.Any(s => m.Name == s || m.Name.StartsWith($"<{s}>")));
+        return caller == null ? "?" : $"{caller.DeclaringType!.FullName!["SpawnDev.Codecs.".Length..]}.{caller.Name}".Replace(".MoveNext", "");
+    }
+
+    private async ValueTask TimedAsync(List<(string Owner, double Ms)> times, string owner)
+    {
         var clock = System.Diagnostics.Stopwatch.StartNew();
         await _accelerator.SynchronizeAsync();
         times.Add((owner, clock.Elapsed.TotalMilliseconds));
