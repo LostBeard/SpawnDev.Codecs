@@ -8,7 +8,7 @@ using ILGPU;
 
 namespace SpawnDev.Codecs.Video.Vp8;
 
-/// <summary>Writes VP8 motion vectors with the boolean encoder (see the file header).</summary>
+/// <summary>Writes VP8 motion vectors as bool decisions (<see cref="Vp8DecisionList"/>; see the file header).</summary>
 internal static class Vp8MvWriter
 {
     /// <summary>
@@ -16,10 +16,10 @@ internal static class Vp8MvWriter
     /// best_mv): the row difference, then the column difference, each halved (quarter pixels), with the component
     /// probabilities at <paramref name="ctx"/>[<paramref name="mvAt"/> ..] (row) and [mvAt + <see cref="Vp8FullContext.MvComponent"/> ..] (column).
     /// </summary>
-    public static void WriteMv(ref Vp8BoolEncoderGpuState bw, ArrayView<byte> output, ArrayView<byte> ctx, int mvAt, int mv, int best)
+    public static void WriteMv(ArrayView<short> list, ref long pos, ArrayView<byte> ctx, int mvAt, int mv, int best)
     {
-        WriteComponent(ref bw, output, ctx, mvAt, (Vp8MvRecord.Row(mv) - Vp8MvRecord.Row(best)) >> 1);
-        WriteComponent(ref bw, output, ctx, mvAt + Vp8FullContext.MvComponent, (Vp8MvRecord.Col(mv) - Vp8MvRecord.Col(best)) >> 1);
+        WriteComponent(list, ref pos, ctx, mvAt, (Vp8MvRecord.Row(mv) - Vp8MvRecord.Row(best)) >> 1);
+        WriteComponent(list, ref pos, ctx, mvAt + Vp8FullContext.MvComponent, (Vp8MvRecord.Col(mv) - Vp8MvRecord.Col(best)) >> 1);
     }
 
     /// <summary>
@@ -27,28 +27,55 @@ internal static class Vp8MvWriter
     /// (|v| &lt; 8) through vp8_small_mvtree, long as bits 0..2, 9..4, then bit 3 unless the others leave it implicit; the sign
     /// for a non-zero value.
     /// </summary>
-    public static void WriteComponent(ref Vp8BoolEncoderGpuState bw, ArrayView<byte> output, ArrayView<byte> ctx, int pb, int v)
+    public static void WriteComponent(ArrayView<short> list, ref long pos, ArrayView<byte> ctx, int pb, int v)
     {
         int x = v < 0 ? -v : v;
         if (x < 8)
         {
-            Vp8BoolEncoderGpu.EncodeBool(ref bw, output, 0, ctx[pb + 0]);
+            Vp8DecisionList.Put(list, ref pos, 0, ctx[pb + 0]);
             // vp8_small_mvtree {2, 8, 4, 6, -0, -1, -2, -3, 10, 12, -4, -5, -6, -7} on the probabilities at pb + 2
             int p = pb + 2;
             int high = x >> 2, mid = (x >> 1) & 1, low = x & 1;
-            Vp8BoolEncoderGpu.EncodeBool(ref bw, output, high, ctx[p + 0]);
-            Vp8BoolEncoderGpu.EncodeBool(ref bw, output, mid, ctx[p + (high == 0 ? 1 : 4)]);
-            Vp8BoolEncoderGpu.EncodeBool(ref bw, output, low, ctx[p + (high == 0 ? (mid == 0 ? 2 : 3) : (mid == 0 ? 5 : 6))]);
+            Vp8DecisionList.Put(list, ref pos, high, ctx[p + 0]);
+            Vp8DecisionList.Put(list, ref pos, mid, ctx[p + (high == 0 ? 1 : 4)]);
+            Vp8DecisionList.Put(list, ref pos, low, ctx[p + (high == 0 ? (mid == 0 ? 2 : 3) : (mid == 0 ? 5 : 6))]);
             if (x == 0) return;   // no sign bit
         }
         else
         {
-            Vp8BoolEncoderGpu.EncodeBool(ref bw, output, 1, ctx[pb + 0]);
-            for (int i = 0; i < 3; i++) Vp8BoolEncoderGpu.EncodeBool(ref bw, output, (x >> i) & 1, ctx[pb + 9 + i]);
-            for (int i = 9; i > 3; i--) Vp8BoolEncoderGpu.EncodeBool(ref bw, output, (x >> i) & 1, ctx[pb + 9 + i]);
+            Vp8DecisionList.Put(list, ref pos, 1, ctx[pb + 0]);
+            for (int i = 0; i < 3; i++) Vp8DecisionList.Put(list, ref pos, (x >> i) & 1, ctx[pb + 9 + i]);
+            for (int i = 9; i > 3; i--) Vp8DecisionList.Put(list, ref pos, (x >> i) & 1, ctx[pb + 9 + i]);
             // bit 3 is implicit (1) when no bit above it is set
-            if ((x & 0xFFF0) != 0) Vp8BoolEncoderGpu.EncodeBool(ref bw, output, (x >> 3) & 1, ctx[pb + 9 + 3]);
+            if ((x & 0xFFF0) != 0) Vp8DecisionList.Put(list, ref pos, (x >> 3) & 1, ctx[pb + 9 + 3]);
         }
-        Vp8BoolEncoderGpu.EncodeBool(ref bw, output, v < 0 ? 1 : 0, ctx[pb + 1]);
+        Vp8DecisionList.Put(list, ref pos, v < 0 ? 1 : 0, ctx[pb + 1]);
     }
+
+    /// <summary>What <see cref="WriteMv"/> costs in 1/256 bits (<paramref name="cost"/>: a bool's by its probability of a 0, vp8_prob_cost).</summary>
+    public static int MvCost(ArrayView<int> cost, ArrayView<byte> ctx, int mvAt, int mv, int best)
+        => ComponentCost(cost, ctx, mvAt, (Vp8MvRecord.Row(mv) - Vp8MvRecord.Row(best)) >> 1)
+            + ComponentCost(cost, ctx, mvAt + Vp8FullContext.MvComponent, (Vp8MvRecord.Col(mv) - Vp8MvRecord.Col(best)) >> 1);
+
+    /// <summary>What <see cref="WriteComponent"/> costs in 1/256 bits: its walk, priced.</summary>
+    private static int ComponentCost(ArrayView<int> cost, ArrayView<byte> ctx, int pb, int v)
+    {
+        int x = v < 0 ? -v : v, c;
+        if (x < 8)
+        {
+            int p = pb + 2;
+            int high = x >> 2, mid = (x >> 1) & 1, low = x & 1;
+            c = Bit(cost, ctx[pb + 0], 0) + Bit(cost, ctx[p + 0], high) + Bit(cost, ctx[p + (high == 0 ? 1 : 4)], mid)
+                + Bit(cost, ctx[p + (high == 0 ? (mid == 0 ? 2 : 3) : (mid == 0 ? 5 : 6))], low);
+        }
+        else
+        {
+            c = Bit(cost, ctx[pb + 0], 1);
+            for (int i = 0; i < 10; i++)
+                if ((i != 3) | ((x & 0xFFF0) != 0)) c += Bit(cost, ctx[pb + 9 + i], (x >> i) & 1);
+        }
+        return x == 0 ? c : c + Bit(cost, ctx[pb + 1], v < 0 ? 1 : 0);
+    }
+
+    private static int Bit(ArrayView<int> cost, int p, int bit) => cost[bit != 0 ? 256 - p : p];
 }

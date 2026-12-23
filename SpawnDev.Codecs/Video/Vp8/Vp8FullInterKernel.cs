@@ -73,13 +73,27 @@ internal static class Vp8FullInterKernel
         bool clamp = recs[rec + Vp8MbRecord.NeedClamp] != 0;
         long mvb = mb * Vp8MvRecord.Stride;
 
+        int refBase = refFrame == 1 ? lastBase : (refFrame == 2 ? goldenBase : altBase);
+        int fullMask = meta[Vp8FullMeta.FullPixel] != 0 ? ~7 : ~0;
+        int v = PredictPixel(frames, itab, mvs, mvb, mode, clamp, refBase, mbCols, mbRows, mbc, mbr, plane, x, y, fullMask, meta[Vp8FullMeta.McFilter]);
+        int dst = dstBase + (plane == 0 ? 0 : (int)(plane == 1 ? Vp8FrameLayout.UOffset(mbCols, mbRows) : Vp8FrameLayout.VOffset(mbCols, mbRows)));
+        frames[dst + y * (plane == 0 ? w : cw) + x] = (byte)v;
+    }
+
+    /// <summary>
+    /// The prediction of one pixel (<paramref name="x"/>, <paramref name="y"/>) of plane <paramref name="plane"/> (0 Y, 1 U, 2 V) in the inter
+    /// macroblock at column <paramref name="mbc"/>, row <paramref name="mbr"/>, whose vectors are at mvs[<paramref name="mvb"/> ..]
+    /// (<see cref="Vp8MvRecord"/>) and whose luma mode is <paramref name="mode"/>, from the reference frame at <paramref name="refBase"/>: the
+    /// vector of its block (SPLITMV: the sub-block's; chroma: derived), clamped where <paramref name="clamp"/>. Shared with the encoder
+    /// (Vp8InterEncodeKernels), which predicts its candidates with it.
+    /// </summary>
+    internal static int PredictPixel(ArrayView<byte> frames, ArrayView<int> itab, ArrayView<int> mvs, long mvb, int mode, bool clamp, int refBase,
+        int mbCols, int mbRows, int mbc, int mbr, int plane, int x, int y, int fullMask, int bilinear)
+    {
         int toLeft = -((mbc * 16) << 3);
         int toRight = ((mbCols - 1 - mbc) * 16) << 3;
         int toTop = -((mbr * 16) << 3);
         int toBottom = ((mbRows - 1 - mbr) * 16) << 3;
-
-        int refBase = refFrame == 1 ? lastBase : (refFrame == 2 ? goldenBase : altBase);
-        int fullMask = meta[Vp8FullMeta.FullPixel] != 0 ? ~7 : ~0;
 
         int row, col, pw, ph, src;
         if (plane == 0)
@@ -96,7 +110,7 @@ internal static class Vp8FullInterKernel
                 if (row < toTop - (19 << 3)) row = toTop - (16 << 3);
                 else if (row > toBottom + (18 << 3)) row = toBottom + (16 << 3);
             }
-            pw = w; ph = h;
+            pw = mbCols * 16; ph = mbRows * 16;
             src = refBase;
         }
         else
@@ -139,14 +153,11 @@ internal static class Vp8FullInterKernel
                     if (2 * row > toBottom + (18 << 3)) row = (toBottom + (16 << 3)) >> 1;
                 }
             }
-            pw = cw; ph = ch;
+            pw = mbCols * 8; ph = mbRows * 8;
             src = refBase + (int)(plane == 1 ? Vp8FrameLayout.UOffset(mbCols, mbRows) : Vp8FrameLayout.VOffset(mbCols, mbRows));
         }
 
-        int v = Sample(frames, itab, src, pw, ph, x, y, row, col, meta[Vp8FullMeta.McFilter]);
-
-        int dst = dstBase + (plane == 0 ? 0 : (int)(plane == 1 ? Vp8FrameLayout.UOffset(mbCols, mbRows) : Vp8FrameLayout.VOffset(mbCols, mbRows)));
-        frames[dst + y * pw + x] = (byte)v;
+        return Sample(frames, itab, src, pw, ph, x, y, row, col, bilinear);
     }
 
     /// <summary>

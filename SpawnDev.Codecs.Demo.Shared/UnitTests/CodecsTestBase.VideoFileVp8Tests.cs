@@ -71,7 +71,7 @@ public abstract partial class CodecsTestBase
             var mp4 = await EncodeAsync("MP4 (vp08), default", VideoContainer.Mp4, null);
             Console.WriteLine($"[report] {acc.AcceleratorType}: VP8 {frames} frames {w}x{h} q30: key frames only {keyOnly.File.Length} B (luma MAE {keyOnly.Error:F2}), " +
                 $"inter frames {inter.File.Length} B ({inter.Error:F2}), key frames at {string.Join(",", inter.Keys)}; Matroska with interval 4 {mkv.File.Length} B, " +
-                $"key frames at {string.Join(",", mkv.Keys)}; MP4 {mp4.File.Length} B; ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                $"key frames at {string.Join(",", mkv.Keys)}; MP4 {mp4.File.Length} B; ffmpeg {FfmpegVerdict(failures, "")}");
             if (!keyOnly.Keys.SequenceEqual(Enumerable.Range(0, frames))) failures.Add($"key frames only: key frames at {string.Join(",", keyOnly.Keys)}");
             if (!inter.Keys.SequenceEqual(new[] { 0, cut })) failures.Add($"default: key frames at {string.Join(",", inter.Keys)}, expected 0,{cut}");
             if (!mkv.Keys.SequenceEqual(new[] { 0, 4, cut, 10 })) failures.Add($"interval 4: key frames at {string.Join(",", mkv.Keys)}, expected 0,4,{cut},10");

@@ -174,6 +174,44 @@ internal static class FfmpegOracle
         }
     }
 
+    /// <summary>
+    /// FFmpeg's encode of tight I420 frames (as <see cref="DecodeVideoI420(byte[], string, int, int)"/> returns them) with the encoder options
+    /// <paramref name="options"/> (<c>-c:v libvpx ...</c>) into the format <paramref name="ext"/> names: a reference encoder to measure against.
+    /// </summary>
+    [UnsupportedOSPlatform("browser")]
+    public static byte[] EncodeVideoI420(List<byte[]> frames, int width, int height, string ext, string[] options, int timeoutMs = 300_000)
+    {
+        RequireAvailable();
+        string work = Path.Combine(Path.GetTempPath(), "spawndev-ffe-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(work);
+        try
+        {
+            string input = Path.Combine(work, "in.yuv"), output = Path.Combine(work, "out" + ext);
+            using (var fs = File.Create(input))
+                foreach (var f in frames) fs.Write(f);
+            var psi = new ProcessStartInfo("ffmpeg")
+            {
+                RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
+            };
+            foreach (var arg in new[] { "-hide_banner", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", $"{width}x{height}", "-r", "30", "-i", input })
+                psi.ArgumentList.Add(arg);
+            foreach (var arg in options) psi.ArgumentList.Add(arg);
+            foreach (var arg in new[] { "-fps_mode", "passthrough", "-y", output }) psi.ArgumentList.Add(arg);
+            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("could not start ffmpeg");
+            var stderr = proc.StandardError.ReadToEndAsync();
+            var stdout = proc.StandardOutput.ReadToEndAsync();
+            if (!proc.WaitForExit(timeoutMs)) { proc.Kill(true); throw new Exception($"ffmpeg did not finish encoding in {timeoutMs} ms"); }
+            stdout.Wait();
+            string err = stderr.Result.Trim();
+            if (proc.ExitCode != 0) throw new Exception($"ffmpeg reported: {(err.Length > 600 ? err.Substring(0, 600) : err)} (exit {proc.ExitCode})");
+            return File.ReadAllBytes(output);
+        }
+        finally
+        {
+            try { Directory.Delete(work, true); } catch { /* best effort */ }
+        }
+    }
+
     /// <summary>Run an FFmpeg tool (ffprobe, ffmpeg) on a file and return its stdout; stderr output fails.</summary>
     [UnsupportedOSPlatform("browser")]
     public static string Probe(byte[] file, string ext, params string[] args)

@@ -116,7 +116,11 @@ reference_select = 0, every global motion type IDENTITY.
   - [x] M7e-1 CFL (chroma from luma). DONE 2026-12-22 (Anakin): the least-squares alpha and its two neighbours per plane, priced
         on their quantized transforms (3 transforms a plane; the full search would take 33, the difference is not measured).
         352x288 q60 off -> on: texture 45201 -> 30136 B, chroma MAE 1.767 -> 0.654; smooth 16180 -> 15242 B. Same lines on CUDA,
-        WebGPU and Wasm; ffmpeg agrees (CUDA, Velocity). OpenCL still to run.
+        WebGPU and Wasm; ffmpeg agrees (CUDA, Velocity). OpenCL on the RX 590: wrong, see the next entry.
+  - [ ] AV1 on the RX 590's OpenCL is WRONG (found 2026-12-22, its first AV1 run on that GPU; also with SpawnDev.ILGPU 5.4.93, so older
+        than CFL and V4). The same wrong bytes every run. Decoder: inter frames (8 and 10 bits; the finer the quantizer the more files);
+        parser, inverse transform and intra frames are right by their stage tests. Encoder: every failure of the CFL test has CFL on.
+        Cause not found; no workaround. VP8 is right on the same card.
   - [ ] M7e-2 filter intra, palette, smaller partitions / transform sizes (all intra tools still open).
 
 ## Step 3: VP8 inter frames, intra modes, loop filter (designed 2026-12-20, during the 1.1.21 sweep)
@@ -164,8 +168,47 @@ prediction's SAD.
       TAIL of the tables buffer (FrameKernel is at 10 storage buffers and 15 kernel arguments: no new binding). FrameKernel writes
       the updates in the header and codes tokens with the frame's probabilities. refresh_entropy_probs = 1: the frame's
       probabilities persist to the next frame (the encoder keeps them in the tail); a key frame starts from the defaults.
-- [ ] V4 SPLITMV (16x8 / 8x16 / 8x8 / 4x4), golden / alt-ref, coefficient probability updates (savings vs cost), segmentation,
-      several token partitions.
+      Lesson (2026-12-22): B_PRED was never chosen in inter frames once the probabilities adapt, because the decisions priced every
+      block's tokens with context 0, which penalises sixteen DC-carrying blocks. The decision runs in wavefront order, so the
+      neighbours' levels are final and every candidate gets the bitstream's own contexts (NeighbourContexts, TokenRate).
+      Changed 2026-12-22: the counting runs a thread per macroblock (CountTokensKernel), the choice a thread per probability
+      (ChooseProbsKernel); one thread over the whole frame, twice a frame, does not scale with the picture.
+      Open: the estimate the decisions price tokens with is counted on the first inter pass, where every macroblock has a Y2 block, so
+      block type 3 (B_PRED, SPLITMV) keeps the last frame's probabilities. Measure what better prices gain in the RD yardstick
+      (decide twice, the second time on the first decision's counts: the upper bound), then fix the estimate or close this.
+- [x] V4b inter modes by rate-distortion, then SPLITMV. DONE 2026-12-22 (tests: see V4e). The inter choice moves into the wavefront
+      (before IntraKernel on each diagonal): neighbours are final there, so the near vectors, mode contexts,
+      vector bits and token contexts are exact. Candidates: the searched vector, NEARESTMV, NEARMV, ZEROMV, then SPLITMV with the
+      vectors of a parallel search (SplitSearchKernel: 8x8 quadrants from the surrounding macroblocks' vectors, then 4x4), settled
+      partition by partition to LEFT / ABOVE / ZERO / NEW4X4. Each candidate is predicted by the decoder's own per-pixel rule
+      (Vp8FullInterKernel.PredictPixel) and coded; least D + lambda R wins. The first partition's
+      capacity grows to the worst case (it was 8 bytes a macroblock: B_PRED and SPLITMV can exceed it).
+      Speed (2026-12-22): as one kernel with a thread per macroblock the choice took 2.2 of 3.3 s a frame on the RX 590 (352x288): a diagonal
+      has at most 11 macroblocks there, so 11 threads each predicted up to twelve candidates pixel by pixel. Now four launches a
+      diagonal: CandidateKernel (vectors and mode bits; settling a split stays serial, from differences the search measured), CodeCandidateKernel
+      (a thread per 4x4 block of a candidate), PriceKernel (a thread per candidate), CommitKernel (the winner, a thread per block). The split
+      search has a thread per block too. Verified 2026-12-22: the same numbers on CUDA and WebGPU. Next by the same measurement:
+      IntraKernel (0.65 s of GPU time; its split is written, not built yet).
+      Shader size (2026-12-22): FrameKernel called the bool encoder at about 100 places, each a copy in WebGPU: 63,000 lines, 39 s to
+      generate on the RX 590's PC. HeaderKernel and ModesKernel (a thread per macroblock) now put the decisions into a list
+      (Vp8DecisionList), FrameKernel writes them with one call.
+- [x] V4c golden / alt-ref references. DONE 2026-12-22 (tests: see V4e). Four frame slots (LAST, golden, alt-ref, the current frame); references move by
+      slot, no copies. Golden = the key frame, then every GoldenInterval-th inter frame (7); the golden frame before
+      it becomes alt-ref (refresh_golden 1, copy_to_alt 2; libvpx's order: the copy first, then the refresh). The motion search runs once
+      per distinct reference; golden / alt-ref enter the RD choice (searched, nearest, zero vector) only where their search score beats
+      LAST's. prob_last / prob_gf are counted from the frame. Test: two pictures taking turns. Not in it: a hidden alt-ref (needs lookahead),
+      sign bias 1, SPLITMV on golden / alt-ref.
+- [x] V4d segmentation. DONE 2026-12-22 (tests: see V4e). Vp8Segments: four quantizers and filter levels, relative or absolute, with the caller's
+      map (region of interest) or a map by activity (adaptive quantization: log2 of the luma's deviation against the frame's mean). The
+      record's Segment picks the quantizer, lambda and filter level in every kernel; the map sent last stays behind the records, so the
+      frame kernel sends a map only when it changed. Off by default.
+- [x] V4e token partitions. DONE 2026-12-22. 1, 2, 4 or 8, each written by its own thread (TokenKernel: the contexts come from the
+      neighbours' final levels, so no partition waits for another). By default 1 under 640x480, 4 from there, 8 from 1280x720.
+      Tests of V4a-V4e (2026-12-22): the 9 Vp8InterFrameEncoder tests, the vector writer and the file encoder give the same 32 result
+      lines on CUDA, WebGPU, Wasm (RTX 4070), OpenCL and Velocity (RX 590's PC), and ffmpeg agrees; six deliberate breaks were all caught.
+- [ ] After V4: the options in VideoFileEncodeOptions (segments, partitions); a hidden alt-ref; probability updates for modes and vectors.
+- [ ] Rate-distortion yardstick: Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (CODECS_BENCH=1): BD-rate against libvpx on two natural
+      clips, per tool. Not measured yet; the lambda sweep on real content follows from it.
 - [x] V5 `VideoFileEncoderGpu` Codec = Vp8. DONE 2026-12-21 (ee14da19): WebM / Matroska (V_VP8) and MP4 (vp08), key frame interval
       and scene cuts as AV1; the encoder takes accelerator views. 12 frames 352x288 q30: 67935 B vs 106760 key frames only (64 %: V4's
       probability updates / SPLITMV / golden should bring it toward AV1's ~36 %). V2c DONE too (1418a7b7): key frames from this

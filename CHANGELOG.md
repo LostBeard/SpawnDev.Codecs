@@ -9,6 +9,12 @@
   binds 9 storage buffers instead of 12. Why the copy went wrong on that card is not known yet.
   API: `Vp8FrameEntropyKernel.RunAsync` / `RunBatchAsync` take one `levels` view laid out by the new `Vp8LevelLayout` instead of four
   coefficient views, and `Vp8FrameEntropyBatchStrides` lost `Y4Stride`, `Y2Stride` and `UvStride`.
+- **NEW: VP8 files with inter frames: `VideoFileEncoderGpu` with `VideoCodec.Vp8`** (WebM, Matroska, MP4), key frames every
+  `KeyFrameInterval` frames and at scene cuts. The encoder uses quarter-pixel motion, one vector for a macroblock or its own for each
+  half, quarter or sixteenth, the last, golden and alt-ref references, every intra mode including the ten 4x4 ones, probabilities
+  chosen for each frame, the loop filter level closest to the source, and 1 to 8 token partitions by picture size; each choice by its
+  exact bits and error together. 12 frames of a 352x288 clip at q 30: 25776 bytes, with key frames only 92597, at a lower luma error
+  (1.32 / 1.57). ffmpeg shows the encoder's own reconstruction in every test. CUDA, OpenCL, WebGPU and Wasm; not WebGL.
 - **AV1 files: chroma from luma.** Intra blocks, in key frames and for new content in inter frames, can predict their colour from
   their own brightness (UV_CFL_PRED), where that codes better. 352x288 at q 60, off / on: a texture whose colour follows its
   brightness 45201 / 30136 bytes at a chroma error of 1.767 / 0.654; a smooth picture 16180 / 15242 bytes at 1.149 / 1.025; an inter

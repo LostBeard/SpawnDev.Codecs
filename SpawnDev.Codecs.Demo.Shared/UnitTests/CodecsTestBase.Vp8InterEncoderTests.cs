@@ -6,6 +6,7 @@
 // macroblocks and a single pixel. V1b / V1c: a panning picture (quarter pixels): our decoder and ffmpeg show the encoder's
 // reconstruction of every frame, the inter frames are much smaller than the key frame at about its error.
 
+using ILGPU.Runtime;
 using SpawnDev.Codecs.Container.Ivf;
 using SpawnDev.Codecs.Video.Vp8;
 using SpawnDev.UnitTesting;
@@ -15,6 +16,13 @@ namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 
 public abstract partial class CodecsTestBase
 {
+    /// <summary>A packet through our decoder. One it rejects is a failure of the case (null here), not the end of the test: the failures before it stay in the report.</summary>
+    private static async Task<Vp8VideoFrame?> DecodeOrFailAsync(Vp8DecoderGpu dec, byte[] packet, List<string> failures, string name)
+    {
+        try { return await dec.DecodePacketAsync(packet); }
+        catch (Vp8DecodeException e) { failures.Add($"{name}: our decoder rejects a packet: {e.Message}"); return null; }
+    }
+
     [TestMethod(Timeout = 600000)]
     public async Task Vp8InterFrameEncoder_RepeatFrames_DecodeToTheKeyFrame()
     {
@@ -39,7 +47,7 @@ public abstract partial class CodecsTestBase
                 var pictures = new List<byte[]>();
                 foreach (var packet in frames)
                 {
-                    var picture = await dec.DecodePacketAsync(packet);
+                    var picture = await DecodeOrFailAsync(dec, packet, failures, name);
                     if (picture == null) { failures.Add($"{name}: a frame did not decode to a picture"); break; }
                     pictures.Add(picture.Planes);
                 }
@@ -57,7 +65,7 @@ public abstract partial class CodecsTestBase
                         if (!decoded[f].AsSpan().SequenceEqual(pictures[0])) failures.Add($"{name}, frame {f}: ffmpeg shows another picture than our decoder's key frame");
                 }
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame {frames[0].Length} B, repeat frames {frames[1].Length} / {frames[2].Length} B; " +
-                    $"ffmpeg {(FfmpegOracle.IsAvailable() ? "decoded them" : "not here")}");
+                    $"ffmpeg {FfmpegVerdict(failures, name)}");
             }
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
         }
@@ -116,7 +124,7 @@ public abstract partial class CodecsTestBase
                 var pictures = new List<byte[]>();
                 foreach (var packet in frames)
                 {
-                    var picture = await dec.DecodePacketAsync(packet);
+                    var picture = await DecodeOrFailAsync(dec, packet, failures, name);
                     if (picture == null) { failures.Add($"{name}: a frame did not decode to a picture"); break; }
                     pictures.Add(picture.Planes);
                 }
@@ -130,14 +138,15 @@ public abstract partial class CodecsTestBase
                     ivf.Finish();
                     var decoded = FfmpegOracle.DecodeVideoI420(ms.ToArray(), ".ivf", w, h);
                     if (decoded.Count != frames.Count) failures.Add($"{name}: ffmpeg decoded {decoded.Count} of {frames.Count} frames");
-                    for (int f = 0; f < Math.Min(decoded.Count, pictures.Count); f++)
-                        if (!decoded[f].AsSpan().SequenceEqual(pictures[f])) failures.Add($"{name}, frame {f}: ffmpeg shows another picture than our decoder");
+                    if (pictures.Count > 0 && decoded.Count > 0 && !decoded[0].AsSpan().SequenceEqual(pictures[0])) failures.Add($"{name}: ffmpeg shows another key frame than our decoder");
+                    for (int f = 1; f < Math.Min(decoded.Count, frames.Count); f++)
+                        if (!decoded[f].AsSpan().SequenceEqual(recons[f - 1])) failures.Add($"{name}, frame {f}: ffmpeg shows another picture than the encoder's reconstruction");
                 }
                 double keyError = 0;
                 if (pictures.Count > 0) { var y0 = Y(0); for (int k = 0; k < w * h; k++) keyError += Math.Abs(pictures[0][k] - y0[k]); keyError /= w * h; }
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame {frames[0].Length} B (luma MAE {keyError:F2}), inter frames " +
                     $"{string.Join(" / ", frames.Skip(1).Select(f => f.Length))} B, worst luma MAE {error:F2}, loop filter levels {string.Join(" / ", levels)}; " +
-                    $"ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                    $"ffmpeg {FfmpegVerdict(failures, name)}");
                 // a coarse quantizer blocks: the filter must be used there (and the decoders must agree with it, above)
                 if (q >= 100 && levels.All(l => l == 0)) failures.Add($"{name}: no frame chose a loop filter level");
                 if (w * h > 1000 && frames.Skip(1).Any(f => f.Length * 2 > frames[0].Length)) failures.Add($"{name}: an inter frame is more than half the key frame");
@@ -189,8 +198,8 @@ public abstract partial class CodecsTestBase
                     mae /= w * h;
                     results.Add((frames[1].Length, mae, intra));
                     using var dec = new Vp8DecoderGpu(acc);
-                    await dec.DecodePacketAsync(frames[0]);
-                    var pic = await dec.DecodePacketAsync(frames[1]);
+                    await DecodeOrFailAsync(dec, frames[0], failures, name);
+                    var pic = await DecodeOrFailAsync(dec, frames[1], failures, name);
                     if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recon)) failures.Add($"{name}, intra {(intraOn ? "on" : "off")}: our decoder shows another picture than the encoder's reconstruction");
                     if (FfmpegOracle.IsAvailable())
                     {
@@ -205,7 +214,7 @@ public abstract partial class CodecsTestBase
                 inter.IntraMacroblocks = true;
                 var (on, off) = (results[0], results[1]);
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, a new vertically striped object: intra macroblocks {on.Intra} -> {on.Bytes} B (luma MAE {on.Mae:F2}), " +
-                    $"inter only {off.Bytes} B ({off.Mae:F2}); ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                    $"inter only {off.Bytes} B ({off.Mae:F2}); ffmpeg {FfmpegVerdict(failures, name)}");
                 if (on.Intra == 0) failures.Add($"{name}: no macroblock went intra");
                 bool notWorse = on.Bytes <= off.Bytes * 1.02 && on.Mae <= off.Mae + 0.05;
                 bool better = on.Bytes < off.Bytes * 0.97 || on.Mae < off.Mae - 0.05;
@@ -228,13 +237,22 @@ public abstract partial class CodecsTestBase
             foreach (var (w, h, q) in new[] { (352, 288, 40), (834, 470, 70) })
             {
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
-                // frame 1: a new 96 x 96 object of DIAGONAL stripes, which no 16x16 mode predicts and the 4x4 diagonal modes do
+                // frame 1: a new 96 x 96 object of DIAGONAL bars of irregular width and brightness, which no 16x16 mode predicts and
+                // B_RD_PRED does from the pixels above and to the left. Not regular stripes: with a period of 8 every macroblock is
+                // the same, and B_PRED forced on them made the frame 7 to 14 % larger (measured 2026-12-22), so not choosing it is right
+                var bars = new byte[96 * 2];
+                var rng = new Random(7);
+                for (int k = 0; k < bars.Length;)
+                {
+                    byte level = (byte)rng.Next(20, 236);
+                    for (int end = Math.Min(bars.Length, k + rng.Next(2, 8)); k < end; k++) bars[k] = level;
+                }
                 byte[] Y(int t)
                 {
                     var p = Vp8PanPlane(w, h, 1, 1.5, 0.75, t, 0);
                     if (t > 0)
                         for (int y = h / 3; y < Math.Min(h, h / 3 + 96); y++)
-                            for (int x = w / 3; x < Math.Min(w, w / 3 + 96); x++) p[y * w + x] = (byte)(((x + y) / 4 & 1) != 0 ? 220 : 35);
+                            for (int x = w / 3; x < Math.Min(w, w / 3 + 96); x++) p[y * w + x] = bars[x - w / 3 - (y - h / 3) + 96];
                     return p;
                 }
                 byte[] U(int t) => Vp8PanPlane(cw, ch, 2, 1.5, 0.75, t, 1);
@@ -254,8 +272,8 @@ public abstract partial class CodecsTestBase
                     for (int k = 0; k < w * h; k++) mae += Math.Abs(recon[k] - y1[k]);
                     results.Add((frames[1].Length, mae / (w * h), inter.LastIntraMacroblocks));
                     using var dec = new Vp8DecoderGpu(acc);
-                    await dec.DecodePacketAsync(frames[0]);
-                    var pic = await dec.DecodePacketAsync(frames[1]);
+                    await DecodeOrFailAsync(dec, frames[0], failures, name);
+                    var pic = await DecodeOrFailAsync(dec, frames[1], failures, name);
                     if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recon)) failures.Add($"{name}, B_PRED {(bPred ? "on" : "off")}: our decoder shows another picture than the encoder's reconstruction");
                     if (FfmpegOracle.IsAvailable())
                     {
@@ -269,8 +287,8 @@ public abstract partial class CodecsTestBase
                 }
                 inter.BPredMacroblocks = true;
                 var (on, off) = (results[0], results[1]);
-                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, a new diagonally striped object: B_PRED on {on.Bytes} B (luma MAE {on.Mae:F2}, {on.Intra} intra), " +
-                    $"16x16 modes only {off.Bytes} B ({off.Mae:F2}, {off.Intra} intra); ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, a new object of diagonal bars: B_PRED on {on.Bytes} B (luma MAE {on.Mae:F2}, {on.Intra} intra), " +
+                    $"16x16 modes only {off.Bytes} B ({off.Mae:F2}, {off.Intra} intra); ffmpeg {FfmpegVerdict(failures, name)}");
                 bool notWorse = on.Bytes <= off.Bytes * 1.02 && on.Mae <= off.Mae + 0.05;
                 bool better = on.Bytes < off.Bytes * 0.97 || on.Mae < off.Mae - 0.05;
                 if (!notWorse || !better) failures.Add($"{name}: B_PRED {on.Bytes} B at MAE {on.Mae:F2}, 16x16 only {off.Bytes} B at {off.Mae:F2}");
@@ -279,6 +297,329 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+    /// <summary>
+    /// V4b SPLITMV: textured objects that move apart from the panning background, their edges off the macroblock grid, so the
+    /// macroblocks on an edge hold two motions. With SPLITMV the frames must be smaller at no higher error than without, and our
+    /// decoder and ffmpeg must show the encoder's reconstruction (every partitioning's syntax, the sub-block vector contexts).
+    /// </summary>
+    [TestMethod(Timeout = 900000)]
+    public async Task Vp8InterFrameEncoder_MovingObjects_SplitMvCodesLess()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var inter = new Vp8InterFrameEncoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (w, h, q) in new[] { (352, 288, 20), (352, 288, 60), (834, 470, 40) })
+            {
+                int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                // the background pans by (1.5, 0.75) pixels a frame; the objects (52 x 44, every 97 x 83 pixels) by (-3, 2), with a texture of their own
+                byte[] Y(int t)
+                {
+                    var p = Vp8PanPlane(w, h, 1, 1.5, 0.75, t, 0);
+                    for (int oy = 21; oy + 60 < h; oy += 83)
+                        for (int ox = 37; ox + 60 < w; ox += 97)
+                            for (int y = 0; y < 44; y++)
+                                for (int x = 0; x < 52; x++)
+                                {
+                                    int px = ox + x - 3 * t, py = oy + y + 2 * t;
+                                    if ((px >= 0) & (px < w) & (py >= 0) & (py < h))
+                                        p[py * w + px] = (byte)(128 + 70 * Math.Sin(x * 0.55 + ox) * Math.Cos(y * 0.45) + 30 * Math.Sin((x + y) * 0.21));
+                                }
+                    return p;
+                }
+                byte[] U(int t) => Vp8PanPlane(cw, ch, 2, 1.5, 0.75, t, 1);
+                byte[] V(int t) => Vp8PanPlane(cw, ch, 2, 1.5, 0.75, t, 2);
+                string name = $"{w}x{h} q{q}";
+                var results = new List<(int Bytes, double Mae, int Split)>();
+                foreach (bool split in new[] { true, false })
+                {
+                    inter.SplitMacroblocks = split;
+                    var frames = new List<byte[]> { await inter.EncodeKeyFrameAsync(Y(0), U(0), V(0), w, h, q) };
+                    using var dec = new Vp8DecoderGpu(acc);
+                    await DecodeOrFailAsync(dec, frames[0], failures, name);
+                    var recons = new List<byte[]> { await inter.ReadReconAsync() };
+                    int bytes = 0, splits = 0;
+                    double mae = 0;
+                    for (int t = 1; t <= 3; t++)
+                    {
+                        frames.Add(await inter.EncodeFrameAsync(Y(t), U(t), V(t), w, h, q));
+                        recons.Add(await inter.ReadReconAsync());
+                        bytes += frames[t].Length;
+                        splits += inter.LastSplitMacroblocks;
+                        var y = Y(t);
+                        for (int k = 0; k < w * h; k++) mae += Math.Abs(recons[t][k] - y[k]);
+                        var pic = await DecodeOrFailAsync(dec, frames[t], failures, name);
+                        if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recons[t])) failures.Add($"{name}, SPLITMV {(split ? "on" : "off")}: our decoder shows another frame {t} than the encoder's reconstruction");
+                    }
+                    results.Add((bytes, mae / (3.0 * w * h), splits));
+                    if (FfmpegOracle.IsAvailable())
+                    {
+                        using var ms = new MemoryStream();
+                        var ivf = new IvfWriter(ms, "VP80", w, h);
+                        for (int f = 0; f < frames.Count; f++) ivf.WriteFrame(frames[f], f);
+                        ivf.Finish();
+                        var decoded = FfmpegOracle.DecodeVideoI420(ms.ToArray(), ".ivf", w, h);
+                        for (int f = 0; f < frames.Count; f++)
+                            if (decoded.Count != frames.Count || !decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}, SPLITMV {(split ? "on" : "off")}: ffmpeg differs from the encoder's reconstruction at frame {f}");
+                    }
+                }
+                inter.SplitMacroblocks = true;
+                var (on, off) = (results[0], results[1]);
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, objects moving over a pan, 3 inter frames: SPLITMV on {on.Bytes} B (luma MAE {on.Mae:F2}, {on.Split} split), " +
+                    $"off {off.Bytes} B ({off.Mae:F2}); ffmpeg {FfmpegVerdict(failures, name)}");
+                if (on.Split == 0) failures.Add($"{name}: no macroblock is split");
+                if (off.Split != 0) failures.Add($"{name}: {off.Split} macroblocks are split with SPLITMV off");
+                if (on.Bytes > off.Bytes * 0.98 || on.Mae > off.Mae + 0.03) failures.Add($"{name}: SPLITMV {on.Bytes} B at MAE {on.Mae:F2}, without {off.Bytes} B at {off.Mae:F2}");
+            }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// V4c golden and alt-ref: two pictures that take turns (a cut and back, as in a dialogue). The key frame shows A, frames 1 .. 3 B,
+    /// then A and B alternate. With a golden refresh every third frame, golden is B's frame 3 and alt-ref the key frame's A when A
+    /// returns: the returning picture is predicted from the reference that holds it, not coded again. Our decoder and ffmpeg must show
+    /// the encoder's reconstruction (the reference bits, the refresh and copy fields, the order they apply in).
+    /// </summary>
+    [TestMethod(Timeout = 900000)]
+    public async Task Vp8InterFrameEncoder_ReturningPictures_GoldenAndAltRefCodeLess()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var inter = new Vp8InterFrameEncoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (w, h, q) in new[] { (352, 288, 40), (175, 143, 20) })
+            {
+                int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                int[] shows = { 0, 1, 1, 1, 0, 1, 0, 0, 1 };   // the picture of each frame
+                byte[] Y(int t) => Vp8PanPlane(w, h, shows[t] == 0 ? 1 : 1.7, 0.25, 0, t, shows[t] * 3);
+                byte[] U(int t) => Vp8PanPlane(cw, ch, 2, 0.25, 0, t, 1 + shows[t]);
+                byte[] V(int t) => Vp8PanPlane(cw, ch, 2, 0.25, 0, t, 2 + shows[t]);
+                string name = $"{w}x{h} q{q}";
+                var results = new List<(int Bytes, double Mae, int Golden, int Alt)>();
+                foreach (bool on in new[] { true, false })
+                {
+                    inter.GoldenReferences = on;
+                    inter.GoldenInterval = 3;
+                    var frames = new List<byte[]>();
+                    var recons = new List<byte[]>();
+                    using var dec = new Vp8DecoderGpu(acc);
+                    int bytes = 0, golden = 0, alt = 0;
+                    double mae = 0;
+                    for (int t = 0; t < shows.Length; t++)
+                    {
+                        frames.Add(t == 0 ? await inter.EncodeKeyFrameAsync(Y(0), U(0), V(0), w, h, q) : await inter.EncodeFrameAsync(Y(t), U(t), V(t), w, h, q));
+                        recons.Add(await inter.ReadReconAsync());
+                        if (t > 0) { bytes += frames[t].Length; golden += inter.LastGoldenMacroblocks; alt += inter.LastAltRefMacroblocks; }
+                        var y = Y(t);
+                        for (int k = 0; k < w * h; k++) mae += Math.Abs(recons[t][k] - y[k]);
+                        var pic = await DecodeOrFailAsync(dec, frames[t], failures, name);
+                        if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recons[t])) failures.Add($"{name}, golden {(on ? "on" : "off")}: our decoder shows another frame {t} than the encoder's reconstruction");
+                    }
+                    results.Add((bytes, mae / ((double)shows.Length * w * h), golden, alt));
+                    if (FfmpegOracle.IsAvailable())
+                    {
+                        using var ms = new MemoryStream();
+                        var ivf = new IvfWriter(ms, "VP80", w, h);
+                        for (int f = 0; f < frames.Count; f++) ivf.WriteFrame(frames[f], f);
+                        ivf.Finish();
+                        var decoded = FfmpegOracle.DecodeVideoI420(ms.ToArray(), ".ivf", w, h);
+                        for (int f = 0; f < frames.Count; f++)
+                            if (decoded.Count != frames.Count || !decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}, golden {(on ? "on" : "off")}: ffmpeg differs from the encoder's reconstruction at frame {f}");
+                    }
+                }
+                inter.GoldenReferences = true;
+                inter.GoldenInterval = 7;
+                var (with, without) = (results[0], results[1]);
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, two pictures taking turns, {shows.Length - 1} inter frames: golden / alt-ref on {with.Bytes} B (luma MAE {with.Mae:F2}, " +
+                    $"{with.Golden} golden and {with.Alt} alt-ref macroblocks), off {without.Bytes} B ({without.Mae:F2}); ffmpeg {FfmpegVerdict(failures, name)}");
+                if (with.Golden == 0 || with.Alt == 0) failures.Add($"{name}: {with.Golden} golden and {with.Alt} alt-ref macroblocks, expected both");
+                if (without.Golden + without.Alt != 0) failures.Add($"{name}: golden / alt-ref macroblocks with the references off");
+                if (with.Bytes > without.Bytes * 0.7 || with.Mae > without.Mae + 0.1) failures.Add($"{name}: golden / alt-ref {with.Bytes} B at MAE {with.Mae:F2}, without {without.Bytes} B at {without.Mae:F2}");
+            }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// V4d segments: a region map with quantizers and filter levels relative to the frame's, the same absolute, and the map by activity. Our
+    /// decoder and ffmpeg must show the encoder's reconstruction (the header's data, the map and its probabilities, each segment's
+    /// quantizers and filter level, a map kept by the frames that do not send it, one sent again after a frame without segments); the
+    /// map travels only when it changed; the finely quantized region is closer to the source than the coarse one.
+    /// </summary>
+    [TestMethod(Timeout = 900000)]
+    public async Task Vp8InterFrameEncoder_Segments_DecodeWithTheirOwnQuantizers()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var inter = new Vp8InterFrameEncoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (w, h, q) in new[] { (352, 288, 40), (175, 143, 70) })
+            {
+                int cw = (w + 1) / 2, ch = (h + 1) / 2, mbCols = (w + 15) / 16, mbRows = (h + 15) / 16;
+                // fine detail (every block has a residual), panning; the left half of the picture with a little of it, for the activity map
+                byte[] Y(int t)
+                {
+                    var p = Vp8PanPlane(w, h, 1, 0.75, 0.25, t, 0);
+                    for (int y = 0; y < h; y++)
+                        for (int x = 0; x < w; x++)
+                        {
+                            double fine = Math.Sin((x - 0.75 * t) * 1.9 + y * 0.7) * Math.Cos((y - 0.25 * t) * 1.6);
+                            p[y * w + x] = (byte)Math.Clamp((int)Math.Round(p[y * w + x] + fine * (x < w / 2 ? 3 : 34)), 0, 255);
+                        }
+                    return p;
+                }
+                byte[] U(int t) => Vp8PanPlane(cw, ch, 2, 0.75, 0.25, t, 1);
+                byte[] V(int t) => Vp8PanPlane(cw, ch, 2, 0.75, 0.25, t, 2);
+                // the four segments as columns; at "moved" one macroblock more in each
+                byte[] Map(int moved)
+                {
+                    var m = new byte[mbCols * mbRows];
+                    for (int k = 0; k < m.Length; k++) m[k] = (byte)Math.Min(3, (k % mbCols + moved) * 4 / mbCols);
+                    return m;
+                }
+                using var map = acc.Allocate1D(Map(0));
+                const int MapChanges = 3, NoSegments = 5, Frames = 8;
+                foreach (var (kind, segments) in new[]
+                {
+                    ("relative", new Vp8Segments { Quantizer = new[] { -30, 0, 12, 40 }, FilterLevel = new[] { -6, 0, 3, 12 }, Map = map.View }),
+                    ("absolute", new Vp8Segments { Absolute = true, Quantizer = new[] { 10, 40, 60, 110 }, FilterLevel = new[] { 2, 0, 12, 40 }, Map = map.View }),
+                    ("by activity", Vp8Segments.AdaptiveQuantization()),
+                })
+                {
+                    string name = $"{w}x{h} q{q} {kind}";
+                    map.View.CopyFromCPU(Map(0));
+                    inter.Segments = segments;
+                    var frames = new List<byte[]>();
+                    var recons = new List<byte[]>();
+                    var sent = new List<bool>();
+                    var error = new double[4];
+                    var pixels = new int[4];
+                    using var dec = new Vp8DecoderGpu(acc);
+                    int bytes = 0;
+                    for (int t = 0; t < Frames; t++)
+                    {
+                        if (t == MapChanges) map.View.CopyFromCPU(Map(1));
+                        frames.Add(t == 0 ? await inter.EncodeKeyFrameAsync(Y(0), U(0), V(0), w, h, q)
+                            : t == NoSegments ? await inter.EncodeRepeatFrameAsync(w, h, q)
+                            : await inter.EncodeFrameAsync(Y(t), U(t), V(t), w, h, q));
+                        recons.Add(await inter.ReadReconAsync());
+                        sent.Add(t != NoSegments && inter.LastSegmentMapSent);
+                        bytes += frames[t].Length;
+                        var pic = await DecodeOrFailAsync(dec, frames[t], failures, name);
+                        if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recons[t])) failures.Add($"{name}: our decoder shows another frame {t} than the encoder's reconstruction");
+                        if (t == NoSegments) continue;
+                        var source = Y(t);
+                        var where = Map(t < MapChanges ? 0 : 1);
+                        for (int y = 0; y < h; y++)
+                            for (int x = 0; x < w; x++)
+                            {
+                                int s = where[y / 16 * mbCols + x / 16];
+                                error[s] += Math.Abs(recons[t][y * w + x] - source[y * w + x]);
+                                pixels[s]++;
+                            }
+                    }
+                    if (FfmpegOracle.IsAvailable())
+                    {
+                        using var ms = new MemoryStream();
+                        var ivf = new IvfWriter(ms, "VP80", w, h);
+                        for (int f = 0; f < frames.Count; f++) ivf.WriteFrame(frames[f], f);
+                        ivf.Finish();
+                        var decoded = FfmpegOracle.DecodeVideoI420(ms.ToArray(), ".ivf", w, h);
+                        for (int f = 0; f < frames.Count; f++)
+                            if (decoded.Count != frames.Count || !decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}: ffmpeg differs from the encoder's reconstruction at frame {f}");
+                    }
+                    var mae = Enumerable.Range(0, 4).Select(s => error[s] / Math.Max(1, pixels[s])).ToArray();
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: {bytes} B in {Frames} frames, luma MAE by map column {string.Join(" / ", mae.Select(m => $"{m:F2}"))}, " +
+                        $"map sent in frames {string.Join(",", Enumerable.Range(0, Frames).Where(t => sent[t]))}; ffmpeg {FfmpegVerdict(failures, name)}");
+                    if (segments.Map != null)
+                    {
+                        // the key frame, the changed map, the first frame with segments after one without
+                        var expected = new[] { 0, MapChanges, NoSegments + 1 };
+                        for (int t = 0; t < Frames; t++)
+                            if (sent[t] != expected.Contains(t)) failures.Add($"{name}: frame {t} {(sent[t] ? "sent" : "did not send")} the map");
+                        if (mae[2] * 1.3 > mae[3]) failures.Add($"{name}: the coarse segment's error {mae[3]:F2}, a finer one's {mae[2]:F2} on the same detail");
+                    }
+                }
+                inter.Segments = null;
+            }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// V4e token partitions: the same three frames with 1, 2, 4 and 8 partitions. Which partition a row's tokens are in changes no decision:
+    /// the reconstructions are the same, our decoder and ffmpeg show them, and each partition past the first costs its size field and its
+    /// coder's end. 16 x 40 has fewer macroblock rows than partitions (empty ones).
+    /// </summary>
+    [TestMethod(Timeout = 900000)]
+    public async Task Vp8InterFrameEncoder_TokenPartitions_ShowTheSamePictures()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var inter = new Vp8InterFrameEncoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (w, h, q) in new[] { (352, 288, 20), (175, 143, 50), (16, 40, 10) })
+            {
+                int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                byte[] Y(int t) => Vp8PanPlane(w, h, 2.5, 0.75, 0.5, t, 0);
+                byte[] U(int t) => Vp8PanPlane(cw, ch, 3, 0.75, 0.5, t, 1);
+                byte[] V(int t) => Vp8PanPlane(cw, ch, 3, 0.75, 0.5, t, 2);
+                List<byte[]>? one = null, oneRecons = null;
+                string sizes = "";
+                foreach (int parts in new[] { 1, 2, 4, 8 })
+                {
+                    string name = $"{w}x{h} q{q}, {parts} partitions";
+                    inter.TokenPartitions = parts;
+                    var frames = new List<byte[]>();
+                    var recons = new List<byte[]>();
+                    using var dec = new Vp8DecoderGpu(acc);
+                    for (int t = 0; t < 3; t++)
+                    {
+                        frames.Add(t == 0 ? await inter.EncodeKeyFrameAsync(Y(0), U(0), V(0), w, h, q) : await inter.EncodeFrameAsync(Y(t), U(t), V(t), w, h, q));
+                        recons.Add(await inter.ReadReconAsync());
+                        var pic = await DecodeOrFailAsync(dec, frames[t], failures, name);
+                        if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recons[t])) failures.Add($"{name}: our decoder shows another frame {t} than the encoder's reconstruction");
+                    }
+                    one ??= frames;
+                    oneRecons ??= recons;
+                    for (int t = 0; t < 3; t++)
+                    {
+                        if (!recons[t].AsSpan().SequenceEqual(oneRecons[t])) failures.Add($"{name}: frame {t} is another picture than with one partition");
+                        int more = frames[t].Length - one[t].Length;
+                        if (more < 3 * (parts - 1) || more > 10 * (parts - 1)) failures.Add($"{name}: frame {t} is {more} bytes longer than with one partition, expected {3 * (parts - 1)} .. {10 * (parts - 1)}");
+                    }
+                    sizes += $" {parts}: {frames.Sum(f => f.Length)} B";
+                    if (FfmpegOracle.IsAvailable())
+                    {
+                        using var ms = new MemoryStream();
+                        var ivf = new IvfWriter(ms, "VP80", w, h);
+                        for (int f = 0; f < frames.Count; f++) ivf.WriteFrame(frames[f], f);
+                        ivf.Finish();
+                        var decoded = FfmpegOracle.DecodeVideoI420(ms.ToArray(), ".ivf", w, h);
+                        for (int f = 0; f < frames.Count; f++)
+                            if (decoded.Count != frames.Count || !decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}: ffmpeg differs from the encoder's reconstruction at frame {f}");
+                    }
+                }
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {w}x{h} q{q}, 3 frames by token partitions:{sizes}; ffmpeg {FfmpegVerdict(failures, $"{w}x{h} q{q}")}");
+                inter.TokenPartitions = 0;
+            }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     [TestMethod(Timeout = 900000)]
     public async Task Vp8InterFrameEncoder_KeyFrames_EveryIntraMode()
     {
@@ -290,8 +631,10 @@ public abstract partial class CodecsTestBase
             using var enc = new Vp8InterFrameEncoderGpu(acc);
             var failures = new List<string>();
             // kind 0 smooth, 1 diagonal stripes over the right half (B_PRED's ground), 2 a flat left half (DC) and vertical stripes on
-            // the right (V_PRED from the row above): every key frame luma mode gets used
-            foreach (var (w, h, q, kind) in new[] { (352, 288, 40, 1), (352, 288, 60, 0), (352, 288, 40, 2), (834, 470, 70, 1), (17, 33, 20, 1), (1, 1, 60, 1) })
+            // the right (V_PRED from the row above): every key frame luma mode gets used.
+            // maxMae bounds both encoders' luma error (CUDA and WebGPU: DC only 3.42, 3.30, 0.01, 5.89, 1.98, 29): "not worse than DC only"
+            // alone passed on an RX 590 (OpenCL) whose DC-only pictures were garbage (41 to 210)
+            foreach (var (w, h, q, kind, maxMae) in new[] { (352, 288, 40, 1, 4.0), (352, 288, 60, 0, 4.0), (352, 288, 40, 2, 1.0), (834, 470, 70, 1, 7.0), (17, 33, 20, 1, 3.0), (1, 1, 60, 1, 32.0) })
             {
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
                 bool striped = kind != 0;
@@ -327,7 +670,7 @@ public abstract partial class CodecsTestBase
                     using var dec = new Vp8DecoderGpu(acc);
                     for (int f = 0; f < frames.Count; f++)
                     {
-                        var pic = await dec.DecodePacketAsync(frames[f]);
+                        var pic = await DecodeOrFailAsync(dec, frames[f], failures, name);
                         if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}, frame {f}: our decoder shows another picture than the encoder's reconstruction");
                     }
                     if (FfmpegOracle.IsAvailable())
@@ -343,8 +686,10 @@ public abstract partial class CodecsTestBase
                     }
                     Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: key frame DC only {dcUnit.Length} B (luma MAE {dcErr:F2}), every mode {frames[0].Length} B " +
                         $"({keyErr:F2}; {keyIntra} macroblocks, loop filter {keyLevel}); inter frames on it {frames[1].Length} / {frames[2].Length} B; " +
-                        $"ffmpeg {(FfmpegOracle.IsAvailable() ? "agrees" : "not here")}");
-                    if (w * h < 1000) continue;   // tiny pictures: only that every decoder agrees
+                        $"ffmpeg {FfmpegVerdict(failures, name)}");
+                    if (dcErr > maxMae) failures.Add($"{name}: the DC-only encoder's key frame is wrong (luma MAE {dcErr:F2}, at most {maxMae:F2}), so it is no yardstick");
+                    if (keyErr > maxMae) failures.Add($"{name}: the key frame's luma MAE is {keyErr:F2}, at most {maxMae:F2} expected");
+                    if (w * h < 1000) continue;   // tiny pictures: no size comparison
                     // kind 2 covers the DC / V key frame modes (decoders, red-check); its stripes sit on the 4x4 grid, so the DC-only
                     // encoder codes it almost losslessly (MAE 0.01) and any rate saving costs error against that: no quality bound
                     if (kind == 2) continue;

@@ -37,6 +37,11 @@ internal static class Vp8FullReconKernel
     internal const int ScLeft = 41;     // 41..44 = left I..L
     internal const int ScPred = 48;     // 16 predicted 4x4 pixels
 
+    /// <summary>
+    /// <paramref name="interPass"/> 0: the intra macroblocks of the diagonal <paramref name="diag"/> (rows from <paramref name="rowLo"/>); 1: every
+    /// inter macroblock of the frame (thread = macroblock); 2: the inter macroblocks of the diagonal (the encoder, whose inter
+    /// decisions depend on the macroblocks before them: Vp8InterFrameEncoderGpu).
+    /// </summary>
     public static void ReconKernel(
         Index1D idx,
         ArrayView<byte> yP, ArrayView<byte> uP, ArrayView<byte> vP,
@@ -46,7 +51,7 @@ internal static class Vp8FullReconKernel
         if (meta[Vp8FullMeta.Error] != 0) return;
         int mbCols = meta[Vp8FullMeta.MbCols];
         int r, c;
-        if (interPass != 0)
+        if (interPass == 1)
         {
             r = idx.X / mbCols;
             c = idx.X - r * mbCols;

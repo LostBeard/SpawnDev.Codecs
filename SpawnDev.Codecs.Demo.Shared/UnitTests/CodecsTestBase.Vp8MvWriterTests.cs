@@ -16,11 +16,13 @@ namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 public abstract partial class CodecsTestBase
 {
     /// <summary>Thread 0: values[k] written with the probabilities of component k % 2, the stream stopped, then read back to decoded[k].</summary>
-    private static void Vp8MvWriterRoundTripKernel(Index1D i, ArrayView<int> values, ArrayView<byte> probs, ArrayView<byte> stream, ArrayView<int> decoded, int count)
+    private static void Vp8MvWriterRoundTripKernel(Index1D i, ArrayView<int> values, ArrayView<byte> probs, ArrayView<short> list, ArrayView<byte> stream, ArrayView<int> decoded, int count)
     {
         if (i != 0) return;
         var bw = Vp8BoolEncoderGpu.Init();
-        for (int k = 0; k < count; k++) Vp8MvWriter.WriteComponent(ref bw, stream, probs, (k & 1) * Vp8FullContext.MvComponent, values[k]);
+        long decisions = 0;
+        for (int k = 0; k < count; k++) Vp8MvWriter.WriteComponent(list, ref decisions, probs, (k & 1) * Vp8FullContext.MvComponent, values[k]);
+        for (long k = 0; k < decisions; k++) Vp8BoolEncoderGpu.EncodeBool(ref bw, stream, list[k] & 1, list[k] >> 1);
         Vp8BoolEncoderGpu.Stop(ref bw, stream);
         var bd = Vp8BdOps.Init(stream, 0, (int)bw.OutLen);
         for (int k = 0; k < count; k++) decoded[k] = Vp8FullModeKernel.ReadMvComponent(ref bd, stream, probs, (k & 1) * Vp8FullContext.MvComponent);
@@ -34,7 +36,7 @@ public abstract partial class CodecsTestBase
         try
         {
             RequireFeatures(acc, SerialStreamKernels);
-            var kernel = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(Vp8MvWriterRoundTripKernel);
+            var kernel = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int>(Vp8MvWriterRoundTripKernel);
             var rng = new Random(11);
             var values = Enumerable.Range(-1023, 2047).ToList();
             values.AddRange(Enumerable.Range(0, 1000).Select(_ => rng.Next(-1023, 1024)));   // and a random order of them
@@ -42,9 +44,10 @@ public abstract partial class CodecsTestBase
             for (int k = 0; k < probs.Length; k++) probs[k] = (byte)rng.Next(1, 256);
             using var dValues = acc.Allocate1D(values.ToArray());
             using var dProbs = acc.Allocate1D(probs);
+            using var dList = acc.Allocate1D<short>(values.Count * 12);   // a component is at most 12 decisions
             using var dStream = acc.Allocate1D<byte>(values.Count * 4 + 64);
             using var dDecoded = acc.Allocate1D<int>(values.Count + 1);
-            kernel(1, dValues.View, dProbs.View, dStream.View, dDecoded.View, values.Count);
+            kernel(1, dValues.View, dProbs.View, dList.View, dStream.View, dDecoded.View, values.Count);
             var decoded = await dDecoded.CopyToHostAsync();
             int wrong = 0;
             string first = "";
