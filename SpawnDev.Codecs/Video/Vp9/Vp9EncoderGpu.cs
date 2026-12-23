@@ -120,16 +120,16 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Task? _kernelsLoad;
 
     /// <summary>
-    /// The reconstructions a decoder keeps for the next frame, as frame buffers (of <see cref="FrameBuffers"/>; several can be one): LAST is the frame before, in the
-    /// bitstream's slot 0; GOLDEN and ALTREF are in slots 1 and 2, GOLDEN in <paramref name="GoldenSlot"/>. A frame that becomes GOLDEN is stored where ALTREF was, and the two change
-    /// places: the old GOLDEN is ALTREF then, and nothing is copied.
+    /// The reconstructions a decoder keeps for the next frame, as frame buffers (of <see cref="FrameBuffers"/>; several can be one), and the bitstream's slots (0 to 2)
+    /// they are in. Every frame's header names the slots, so references change places without a copy: a frame that becomes GOLDEN is stored where ALTREF was, and the old
+    /// GOLDEN is ALTREF then.
     /// </summary>
-    private readonly record struct References(int Last, int Golden, int AltRef, int GoldenSlot, int SinceGolden)
+    private readonly record struct References(int Last, int Golden, int AltRef, int LastSlot, int GoldenSlot, int AltRefSlot, int SinceGolden)
     {
         /// <summary>Before the first frame.</summary>
-        public static readonly References None = new(-1, -1, -1, 1, 0);
+        public static readonly References None = All(-1);
         /// <summary>After a frame that is stored in every slot.</summary>
-        public static References All(int buffer) => new(buffer, buffer, buffer, 1, 0);
+        public static References All(int buffer) => new(buffer, buffer, buffer, 0, 1, 2, 0);
         /// <summary>A frame buffer that none of them needs.</summary>
         public int Free
         {
@@ -145,10 +145,14 @@ public sealed class Vp9EncoderGpu : IDisposable
     private const int FrameBuffers = 4;
     private References _refs = References.None;
     private int _sinceKey;
+    /// <summary>The frame buffer with the last frame's picture: LAST, or that of a frame which did not become LAST.</summary>
+    private int _current = -1;
+    /// <summary>Whether the last coded frame was shown: decoders predict no vectors from a hidden frame's.</summary>
+    private bool _lastShown = true;
     /// <summary>Inter frames keep what <see cref="UndoFrame"/> needs (a copy of the saved probabilities before each); off by default.</summary>
     internal bool KeepUndo { get; set; }
     // the state before the last inter frame; null: nothing to undo. Its saved context is in slot 3: this encoder uses slot 0 only
-    private (References Refs, int SinceKey, int LastFrameType, int MapCur)? _undo;
+    private (References Refs, int SinceKey, int LastFrameType, bool LastShown, int MapCur, int Current)? _undo;
 
     /// <summary>
     /// A key frame at least every this many frames (the first frame always is one). 0 = only when asked for
@@ -259,6 +263,12 @@ public sealed class Vp9EncoderGpu : IDisposable
     internal bool GoldenReferences { get; set; } = true;
     /// <summary>Inter frames from one golden frame to the next. 7 is libvpx's default for VP8 in one pass; not measured here yet.</summary>
     internal int GoldenInterval { get; set; } = 7;
+
+    /// <summary>
+    /// What the inter frames from the next one on do with the references and the probabilities, and whether they are shown. Null, the default: shown, the
+    /// probabilities kept, the references by <see cref="GoldenReferences"/> (which says with options too whether blocks may use the older ones).
+    /// </summary>
+    internal Vp9FrameOptions? Frame { get; set; }
     private bool ChoosesReferences => GoldenReferences && MotionSearch && InterLambdaDivisor > 0 && DebugMvs == null;
 
     /// <summary>
@@ -584,7 +594,10 @@ public sealed class Vp9EncoderGpu : IDisposable
         EnsureBuffers(width, height);
         var layout = Vp9PlaneLayout.For(width, height, 1, 1);
         long yBytes = (long)layout.YStride * layout.YRows, uvBytes = (long)layout.UvStride * layout.UvRows;
-        bool key = _refs.Last < 0 || forceKeyFrame || (KeyFrameInterval > 0 && _sinceKey >= KeyFrameInterval);
+        var options = Frame;
+        bool hidden = options is { Show: false };
+        bool key = _refs.Last < 0 || forceKeyFrame || (KeyFrameInterval > 0 && _sinceKey >= KeyFrameInterval && !hidden);
+        if (key && hidden) throw new InvalidOperationException("A hidden frame is an inter frame: it needs a frame before it, of the same size.");
         int cur = _refs.Free;
         var next = References.All(cur);
         long curBase = _frames.Offset(cur);
@@ -594,9 +607,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         LastIntraPositions = 0;
         if (key && (IntraModes || baseQIndex == 0))
         {
-            length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, key: true, references: 0);
+            length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, key: true, stored: 0, options: null);
             _sinceKey = 1;
-            _lastFrameType = 0;
         }
         else if (key)
         {
@@ -610,26 +622,67 @@ public sealed class Vp9EncoderGpu : IDisposable
             // A key frame resets every saved context to the defaults. Its header has refresh_frame_context = 0, so
             // what a decoder adapts from the key frame's symbols is not saved: the next frame starts from the defaults.
             _contexts.BeginFrame(FrameInfo(key: true, adapt: false));
-            _lastFrameType = 0;
+            (_lastFrameType, _lastShown) = (0, true);
         }
         else
         {
-            (References, int, int, int)? before = KeepUndo ? (_refs, _sinceKey, _lastFrameType, _mapCur) : null;
+            (References, int, int, bool, int, int)? before = KeepUndo ? (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current) : null;
             if (KeepUndo) _contexts.CopyContext(to: 3, from: 0);
-            int stored = 0xFF, golden = _refs.GoldenSlot, altRef = 3 - golden;   // the bitstream's slots; without a choice every one of them gets the frame
-            if (ChoosesReferences)
+            int stored = 0xFF;   // the bitstream's slots; without a choice every one of them gets the frame
+            if (options != null)
+            {
+                stored = (options.RefreshLast ? 1 << _refs.LastSlot : 0) | (options.RefreshGolden ? 1 << _refs.GoldenSlot : 0) | (options.RefreshAltRef ? 1 << _refs.AltRefSlot : 0);
+                next = _refs with
+                {
+                    Last = options.RefreshLast ? cur : _refs.Last,
+                    Golden = options.RefreshGolden ? cur : _refs.Golden,
+                    AltRef = options.RefreshAltRef ? cur : _refs.AltRef,
+                    SinceGolden = options.RefreshGolden ? 0 : _refs.SinceGolden + (hidden ? 0 : 1),
+                };
+            }
+            else if (ChoosesReferences)
             {
                 bool becomesGolden = _refs.SinceGolden + 1 >= GoldenInterval;
-                stored = becomesGolden ? 1 | (1 << altRef) : 1;
-                next = becomesGolden ? new References(cur, cur, _refs.Golden, altRef, 0) : _refs with { Last = cur, SinceGolden = _refs.SinceGolden + 1 };
+                stored = (1 << _refs.LastSlot) | (becomesGolden ? 1 << _refs.AltRefSlot : 0);
+                next = becomesGolden
+                    ? _refs with { Last = cur, Golden = cur, AltRef = _refs.Golden, GoldenSlot = _refs.AltRefSlot, AltRefSlot = _refs.GoldenSlot, SinceGolden = 0 }
+                    : _refs with { Last = cur, SinceGolden = _refs.SinceGolden + 1 };
             }
-            length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, key: false, stored | (golden << 8) | (altRef << 11));
+            length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, key: false, stored, options);
             if (length == 0) return new Vp9EncodedFrame(0, false);   // a scene cut (MaxIntraPercent): the references and the saved probabilities are as they were
-            _sinceKey++;
+            if (!hidden) _sinceKey++;
             _undo = before;
         }
         _refs = next;
+        _current = cur;
         return new Vp9EncodedFrame(length, key);
+    }
+
+    /// <summary>
+    /// The next frame shows the last one again: a frame of one byte, to <paramref name="output"/>. The frame after it is predicted as if this one were not there.
+    /// </summary>
+    public Vp9EncodedFrame EncodeRepeatFrame(ArrayView1D<byte, Stride1D.Dense> output) => ShowReference(Vp9Reference.Last, output);
+
+    /// <summary>
+    /// The next frame shows a reference as it is: a frame of one byte (show_existing_frame), to <paramref name="output"/>. That reference is LAST from then on, as the
+    /// picture before the next one, and LAST takes its place. The way to show a hidden frame (<see cref="Vp9FrameOptions.Show"/>) when its time has come.
+    /// </summary>
+    internal Vp9EncodedFrame ShowReference(Vp9Reference reference, ArrayView1D<byte, Stride1D.Dense> output)
+    {
+        if (_refs.Last < 0) throw new InvalidOperationException("No frame has been encoded: there is nothing to show again.");
+        int slot = reference switch { Vp9Reference.Golden => _refs.GoldenSlot, Vp9Reference.AltRef => _refs.AltRefSlot, _ => _refs.LastSlot };
+        // frame_marker (2 bits), profile 0 (2), show_existing_frame, frame_to_show_map_idx (3)
+        DeviceTransfer.Upload(output, new[] { (byte)(0b1000_1000 | slot) });
+        _refs = reference switch
+        {
+            Vp9Reference.Golden => _refs with { Last = _refs.Golden, LastSlot = _refs.GoldenSlot, Golden = _refs.Last, GoldenSlot = _refs.LastSlot },
+            Vp9Reference.AltRef => _refs with { Last = _refs.AltRef, LastSlot = _refs.AltRefSlot, AltRef = _refs.Last, AltRefSlot = _refs.LastSlot },
+            _ => _refs,
+        };
+        _current = _refs.Last;
+        _sinceKey++;
+        _undo = null;
+        return new Vp9EncodedFrame(1, false);
     }
 
     /// <summary>
@@ -640,17 +693,18 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (_undo is not { } undo) throw new InvalidOperationException("No inter frame to undo (KeepUndo).");
         _undo = null;
-        (_refs, _sinceKey, _lastFrameType, _mapCur) = undo;
+        (_refs, _sinceKey, _lastFrameType, _lastShown, _mapCur, _current) = undo;
         _contexts.CopyContext(to: 0, from: 3);
     }
 
     /// <summary>
     /// A frame from the encoder's block layouts: an inter frame, or (<paramref name="key"/>) a key frame with chosen intra modes. 0: see <see cref="MaxIntraPercent"/>.
-    /// <paramref name="references"/>: an inter frame's slots, for its header (<see cref="Vp9InterHeaderKernels.UncompressedHeaderKernel"/>).
+    /// <paramref name="stored"/>: the slots an inter frame is stored in, a bit each. <paramref name="options"/>: what else it does (<see cref="Frame"/>).
     /// </summary>
     private async Task<int> EncodeBlocksAsync(
         ArrayView1D<byte, Stride1D.Dense> yPlane, ArrayView1D<byte, Stride1D.Dense> uPlane, ArrayView1D<byte, Stride1D.Dense> vPlane,
-        int width, int height, ArrayView1D<byte, Stride1D.Dense> output, int baseQIndex, Vp9PlaneLayout layout, int cur, bool key, int references)
+        int width, int height, ArrayView1D<byte, Stride1D.Dense> output, int baseQIndex, Vp9PlaneLayout layout, int cur, bool key, int stored,
+        Vp9FrameOptions? options)
     {
         if (WalkerEntropy && (TransformSizes || SmallBlocks || LargeBlocks || LargeIntraBlocks || IntraBlocks || SwitchableFilters || GoldenReferences))
             throw new InvalidOperationException("WalkerEntropy codes one block, transform size, filter and reference per position: TransformSizes, SmallBlocks, LargeBlocks, LargeIntraBlocks, IntraBlocks, SwitchableFilters and GoldenReferences must be off.");
@@ -781,7 +835,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         var passes = new LaunchPacer(_acc);
         // The frame's probabilities: the saved context (or the defaults) for every choice's prices; the entropy pass changes them (WriteCompressedHeader)
         bool adapt = BackwardAdaptation;
-        var info = FrameInfo(key, adapt, filterSelect, lossless);
+        var info = FrameInfo(key, adapt, filterSelect, lossless, options);
         _contexts.BeginFrame(info);
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "frame context");
         ArrayView<int> frameContext = _contexts.Contexts.SubView((long)Vp9Ctx.Current * Vp9Ctx.Bytes, Vp9Ctx.Bytes);
@@ -959,8 +1013,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.Interp] = (int)info.InterpFilter;
         e[Vp9PArg.CountsOn] = adapt || ForwardUpdates ? 1 : 0;
         // vp9_decode_frame: the previous frame's MVs are candidates when it was an inter frame of the same size, shown,
-        // and this frame is not error resilient (every frame here is shown, a new size starts with a key frame)
-        e[Vp9PArg.UsePrevMvs] = !key && adapt && _lastFrameType == 1 ? 1 : 0;
+        // and this frame is not error resilient (a new size starts with a key frame)
+        e[Vp9PArg.UsePrevMvs] = !key && adapt && _lastFrameType == 1 && _lastShown ? 1 : 0;
+        for (int r = 0; r < 4; r++) e[Vp9PArg.SignBias + r] = info.SignBias[r];
         e[Vp9PArg.CurMvOffset] = _mapCur * _miCount * Vp9PLayout.MvStride;
         e[Vp9PArg.PrevMvOffset] = (1 - _mapCur) * _miCount * Vp9PLayout.MvStride;
         e[Vp9EArg.TileLog2Cols] = grid.Log2Cols;
@@ -976,7 +1031,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             if (ForwardUpdates) _chooseProbs(Vp9Ctx.Bytes, _state.View, _contexts.Contexts, _tables.View, _probNodes.View, _probChoices.View);
             else _probChoices.View.MemSetToZero();
             _compressed(1, _compressedHeader.View, _compressedLen.View, _headerSegments.View, _probChoices.View, _tables.View, key ? 1 : 0, lossless ? 0 : txSelect ? 4 : 3,
-                filterSelect ? 1 : 0);
+                (filterSelect ? 1 : 0) | ((info.SignBias[2] | info.SignBias[3]) << 1));
             _contexts.ReadCompressedHeader(_compressedHeader.View, 0, info);
         }
         if (WalkerEntropy && !key)
@@ -1016,14 +1071,16 @@ public sealed class Vp9EncoderGpu : IDisposable
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: modes (diagonals)");
             await EncodeTilesAsync(grid, tileStride, frameContext, pacer, WriteCompressedHeader);
         }
-        // libvpx's backward adaptation from the frame's counts, then the save: what the next frame starts from (neither when frames are error resilient; a key
-        // frame's header then has refresh_frame_context = 0)
-        if (adapt) _contexts.Adapt(info, _state.View.SubView(Vp9InterEntropy.Counts, Vp9Cnt.Size), 1);
+        // libvpx's backward adaptation from the frame's counts, then the save: what the next frame starts from (neither when frames are error resilient or keep their
+        // probabilities to themselves; a key frame's header then has refresh_frame_context = 0)
+        if (info.RefreshFrameContext) _contexts.Adapt(info, _state.View.SubView(Vp9InterEntropy.Counts, Vp9Cnt.Size), 1);
         _contexts.EndFrame(info);
-        _lastFrameType = key ? 0 : 1;
+        (_lastFrameType, _lastShown) = (key ? 0 : 1, info.ShowFrame);
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "adaptation + save");
         if (key) _key.UncompressedHeader.Run(_uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, height, baseQIndex, grid.HeaderArg, filterField, adapt ? 1 : 0);
-        else _uncompressed(1, _uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, baseQIndex, (adapt ? 0 : 1) | (filterSelect ? 2 : 0), grid.HeaderArg, filterField, references);
+        else _uncompressed(1, _uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, baseQIndex,
+            (adapt ? 0 : 1) | (filterSelect ? 2 : 0) | (info.ShowFrame ? 0 : 4) | (info.RefreshFrameContext ? 0 : 8), grid.HeaderArg, filterField,
+            stored | (_refs.LastSlot << 8) | (_refs.GoldenSlot << 11) | (_refs.AltRefSlot << 14) | (info.SignBias[2] << 17) | (info.SignBias[3] << 18));
         _assemble.RunTiles(_uncompressedHeader.View, _compressedHeader.View, _tile.View, tileStride, _tileLen.View, grid.Count,
             output, _frameLen.View, _uncompressedLen.View, _compressedLen.View);
         await _acc.SynchronizeAsync();
@@ -1106,14 +1163,15 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// What the decoder's frame context class needs to know of a frame this encoder writes (the fields its
     /// BeginFrame / ReadCompressedHeader / Adapt / EndFrame read; the header kernels write the same choices).
     /// </summary>
-    private Vp9FrameInfo FrameInfo(bool key, bool adapt, bool filterSelect = false, bool lossless = false) => new()
+    private Vp9FrameInfo FrameInfo(bool key, bool adapt, bool filterSelect = false, bool lossless = false, Vp9FrameOptions? options = null) => new()
     {
         FrameType = key ? 0 : 1,
         LastFrameType = _lastFrameType == 0 ? 0 : 1,
-        ShowFrame = true,
+        ShowFrame = options?.Show ?? true,
+        SignBias = new[] { 0, 0, options is { GoldenSignBias: true } ? 1 : 0, options is { AltRefSignBias: true } ? 1 : 0 },   // intra, LAST, GOLDEN, ALTREF
         ErrorResilient = !key && !adapt,
         FrameParallel = !key && !adapt,
-        RefreshFrameContext = adapt,
+        RefreshFrameContext = adapt && options is not { KeepProbabilities: false },
         FrameContextIdx = 0,
         // key frames and error resilient frames reset every saved context (vp9_setup_past_independence)
         ContextReset = key || !adapt ? Vp9ContextReset.All : Vp9ContextReset.None,
@@ -1148,13 +1206,13 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     /// <summary>
     /// Tests / diagnostics: the last encoded frame's reconstruction, the cropped planes (Y, U, V, tight): what a decoder
-    /// shows for that frame.
+    /// shows for that frame (for a hidden one: would show).
     /// </summary>
     internal async Task<byte[]> ReadReconAsync()
     {
         if (_refs.Last < 0) throw new InvalidOperationException("No frame has been encoded.");
-        var l = _frames.Layout(_refs.Last);
-        long b = _frames.Offset(_refs.Last);
+        var l = _frames.Layout(_current);
+        long b = _frames.Offset(_current);
         int uvW = l.UvCropWidth, uvH = l.UvCropHeight;
         long total = (long)l.Width * l.Height + 2L * uvW * uvH;
         using var dst = _acc.Allocate1D<byte>(total);

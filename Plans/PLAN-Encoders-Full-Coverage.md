@@ -309,7 +309,7 @@ prediction's SAD.
       The last options of the syntax: DONE 2026-12-23 (`Vp8FrameOptions`, `Vp8KeyFrameHeader`): sign biases, every refresh and copy of golden and alt-ref, a frame that does
       not become LAST, refresh_entropy_probs 0, hidden frames, SPLITMV on golden / alt-ref, scaling bits and colour space of a key frame; tests
       Vp8InterFrameEncoder_ReferenceChoices_DecodeToTheEncodersReconstruction (18 frames, each with its own choice), _KeyFrameHints_ChangeOnlyTheHeader. Files:
-      `Vp8AltRefInterval` codes a later picture ahead as a hidden frame (WebM, MKV), test VideoFileEncoder_Vp8_HiddenAltRefFrames: 4 to 9 % MORE bytes on a 26-frame clip at
+      `AltRefInterval` (VP9 has it too) codes a later picture ahead as a hidden frame (WebM, MKV), test VideoFileEncoder_Vp8_HiddenAltRefFrames: 4 to 9 % MORE bytes on a 26-frame clip at
       almost the same error, so off by default (libvpx filters several pictures into its hidden frame; not done here). The encoder can write every
       bitstream option of VP8 now. `Vp8FrameOptions` and `Vp8KeyFrameHeader` are internal: open is which of them a caller gets (key frame hints as file options), then the
       yardstick below and V4a's open point.

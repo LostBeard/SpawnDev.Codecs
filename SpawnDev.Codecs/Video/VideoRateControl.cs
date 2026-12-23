@@ -13,8 +13,11 @@
 
 namespace SpawnDev.Codecs.Video;
 
-/// <summary>A frame as it went into the file, in coding order. <paramref name="Shown"/> false: a hidden frame, which takes no time of its own.</summary>
-internal readonly record struct CodedFrame(bool Key, int QIndex, int Bytes, bool Shown);
+/// <summary>
+/// A frame as it went into the file, in coding order. <paramref name="Shown"/> false: a hidden frame, which takes no time of its own. <paramref name="Again"/>: only a
+/// few bytes that show a hidden frame.
+/// </summary>
+internal readonly record struct CodedFrame(bool Key, int QIndex, int Bytes, bool Shown, bool Again = false);
 
 internal class VideoRateControl
 {
@@ -123,15 +126,19 @@ internal class VideoRateControl
     /// <summary>The first key frame came out at <paramref name="bytes"/> and is coded again: what it says about the next try.</summary>
     public void Retry(int index, int bytes) => _keyComplexity = Complexity(index, bytes);
 
-    /// <summary>A frame went into the file. Hidden frames count as bytes only (<paramref name="shown"/> false).</summary>
-    public virtual void Coded(bool key, int index, int bytes, bool shown = true)
+    /// <summary>
+    /// A frame went into the file. Hidden frames count as bytes only (<paramref name="shown"/> false), and one that shows such a frame (<paramref name="again"/>) says
+    /// nothing about what the others need.
+    /// </summary>
+    public virtual void Coded(bool key, int index, int bytes, bool shown = true, bool again = false)
     {
-        _log.Add(new CodedFrame(key, index, bytes, shown));
+        _log.Add(new CodedFrame(key, index, bytes, shown, again));
         _spent += bytes;
         _buffered -= bytes;
         if (!shown) return;
         if (_capacity > 0) _buffered = Math.Min(_capacity, _buffered + _frameBytes);
         _done++;
+        if (again) return;
         double measured = Complexity(index, bytes);
         bool anew = _again;
         _again = false;
@@ -141,6 +148,15 @@ internal class VideoRateControl
             _interComplexity = _interComplexity == 0 || anew ? measured : Math.Sqrt(_interComplexity * measured);
             _lastStep = _steps[index];
         }
+    }
+
+    /// <summary>The last frame, a hidden one, does not go into the file after all.</summary>
+    public virtual void Dropped()
+    {
+        var last = _log[^1];
+        _spent -= last.Bytes;
+        _buffered += last.Bytes;
+        _log[^1] = last with { Bytes = 0 };
     }
 
     /// <summary>The bytes of a frame at another quantizer step than the one it was coded at.</summary>

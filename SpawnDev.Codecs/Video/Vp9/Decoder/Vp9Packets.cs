@@ -54,6 +54,25 @@ public static class Vp9Packets
         return frames;
     }
 
+    /// <summary>
+    /// The index that follows the frames of one packet (a superframe; libvpx write_superframe_index) and says how long each is: hidden frames travel in the packet
+    /// of the next shown one.
+    /// </summary>
+    /// <param name="lengths">The frames' bytes, 1 to 8 frames in coding order.</param>
+    public static byte[] SuperframeIndex(params int[] lengths)
+    {
+        ArgumentNullException.ThrowIfNull(lengths);
+        if (lengths.Length is < 1 or > 8) throw new ArgumentException("A VP9 superframe has 1 to 8 frames.", nameof(lengths));
+        if (lengths.Any(length => length < 1)) throw new ArgumentException("A VP9 frame has at least one byte.", nameof(lengths));
+        int longest = lengths.Max(), mag = 1;
+        while (mag < 4 && longest >> (8 * mag) != 0) mag++;
+        var index = new byte[2 + mag * lengths.Length];
+        index[0] = index[^1] = (byte)(0xC0 | ((mag - 1) << 3) | (lengths.Length - 1));
+        for (int i = 0; i < lengths.Length; i++)
+            for (int j = 0; j < mag; j++) index[1 + i * mag + j] = (byte)(lengths[i] >> (8 * j));
+        return index;
+    }
+
     /// <summary>The header length in bytes when <paramref name="frame"/> is a show_existing_frame frame, else 0.</summary>
     private static int ShowExistingHeaderBytes(ReadOnlySpan<byte> frame)
     {

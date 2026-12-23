@@ -116,16 +116,26 @@ internal sealed class VideoTwoPassRateControl : VideoRateControl
     }
 
     /// <inheritdoc/>
-    public override void Coded(bool key, int index, int bytes, bool shown = true)
+    public override void Coded(bool key, int index, int bytes, bool shown = true, bool again = false)
     {
-        base.Coded(key, index, bytes, shown);
+        base.Coded(key, index, bytes, shown, again);
         // by bytes, not by the ratios of single frames: a still frame is nearly all header, whatever its step
         int kind = key ? 1 : 0;
         _took[kind] = _took[kind] * Memory + bytes;
         _said[kind] = _said[kind] * Memory + _complexity[_at] / Math.Pow(Steps[index], Exponent);
-        _scale[kind] = (_took[kind] + 4 * FrameBytes) / (_said[kind] + 4 * FrameBytes);
+        Scale(kind);
         _at++;
     }
+
+    /// <inheritdoc/>
+    public override void Dropped()
+    {
+        _took[0] -= Log[^1].Bytes;   // hidden frames are inter frames
+        Scale(0);
+        base.Dropped();
+    }
+
+    private void Scale(int kind) => _scale[kind] = (_took[kind] + 4 * FrameBytes) / (_said[kind] + 4 * FrameBytes);
 
     /// <summary>Each frame's step against the file's: by the mean complexity of the shown inter frames up to <paramref name="reach"/> frames away.</summary>
     private double[] Ratios(int reach)
@@ -135,7 +145,7 @@ internal sealed class VideoTwoPassRateControl : VideoRateControl
         var count = new int[n + 1];
         for (int f = 0; f < n; f++)
         {
-            bool counts = !_first[f].Key && _first[f].Shown;
+            bool counts = !_first[f].Key && _first[f].Shown && !_first[f].Again;
             sum[f + 1] = sum[f] + (counts ? _complexity[f] : 0);
             count[f + 1] = count[f] + (counts ? 1 : 0);
         }

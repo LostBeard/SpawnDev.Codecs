@@ -222,7 +222,7 @@ public abstract partial class CodecsTestBase
             long bitrate = 0;
             VideoFileEncodeOptions Options(bool twoPass, double? buffer = null, int? hidden = null) => new()
             {
-                Codec = codec, Container = VideoContainer.WebM, FrameChannels = 1, VideoBitrate = bitrate, VideoTwoPass = twoPass, VideoBufferSeconds = buffer, Vp8AltRefInterval = hidden,
+                Codec = codec, Container = VideoContainer.WebM, FrameChannels = 1, VideoBitrate = bitrate, VideoTwoPass = twoPass, VideoBufferSeconds = buffer, AltRefInterval = hidden,
             };
             // the video's bytes, the mean squared error, the least the player's buffer held
             async Task<(long Bytes, double Error, double Lowest)> EncodeAsync(string name, VideoFileEncodeOptions options)
@@ -263,10 +263,11 @@ public abstract partial class CodecsTestBase
             // the error for the bytes: it falls about as fast as they grow
             if (two.Error * two.Bytes > one.Error * one.Bytes * 1.02) failures.Add($"two passes: MSE {two.Error:F3} with {two.Bytes} B, one pass {one.Error:F3} with {one.Bytes} B");
             if (buffered.Lowest < 0) failures.Add($"a frame was {-buffered.Lowest:F0} B larger than what the player had");
-            if (codec == VideoCodec.Vp8)
+            if (codec != VideoCodec.Av1)
             {
                 var hidden = await EncodeAsync("two passes and hidden frames", Options(twoPass: true, hidden: 6));
-                if (encoder.LastVideoPackets.Length == frames) failures.Add("no hidden frames");
+                if (encoder.LastVideoPasses[^1].All(f => f.Shown)) failures.Add("no hidden frames");
+                if (encoder.LastVideoPackets.Sum(p => (long)p.Bytes) < encoder.LastVideoPasses[^1].Sum(f => (long)f.Bytes)) failures.Add("the file has fewer bytes than its frames");
                 if (Math.Abs(hidden.Bytes - plain.Bytes) > 0.1 * plain.Bytes) failures.Add($"asked for {plain.Bytes} B, two passes with hidden frames give {hidden.Bytes}");
             }
             bool refused = false;

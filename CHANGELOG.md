@@ -34,9 +34,10 @@
   side instead of one after another, and more of the WebGPU shaders are made at build time instead of in the browser. First two-frame
   352x288 file with an empty shader cache, Chrome on an RTX 4070, before / after (one run each): VP8 16.9 / 6.5 s, VP9 29.3 / 7.2 s,
   AV1 67.6 / 31.9 s. The library grows by those shaders: 5.7 to 6.4 MB as a Brotli download.
-- **VP8 files: hidden alt-ref frames.** `VideoFileEncodeOptions.Vp8AltRefInterval` codes a later picture ahead of its turn as a frame
-  that is not shown, which the frames before it predict from; WebM and Matroska only (MP4 has no place for a frame without a duration).
-  Off by default: on a 26-frame 352x288 clip it costs 4 to 9 % more bytes at almost the same luma error.
+- **VP8 and VP9 files: hidden alt-ref frames.** `VideoFileEncodeOptions.AltRefInterval` codes a later picture ahead of its turn as a frame
+  that is not shown, which the frames before it predict from. VP8: WebM and Matroska only (MP4 has no place for a frame without a duration).
+  VP9: every container, and one byte shows the picture when its time comes.
+  Off by default: on a 26-frame 352x288 clip it costs 4 to 9 % more bytes in VP8 at almost the same luma error.
   Macroblocks with several vectors can now also be predicted from golden and alt-ref.
 - **VP9 encoder: the loop filter** (`Vp9EncoderGpu.LoopFilter`, on by default, so VP9 files have it; `LoopFilterSharpness` 0 to 7). Until now every frame was
   written with the filter off, which left the edges of its 16x16 blocks visible and in the picture the next frame is predicted from. Each frame, key frames

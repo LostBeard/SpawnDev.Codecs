@@ -148,11 +148,15 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   interpolation filters (`SwitchableFilters`, `FilterKernel`: each 16x16 position coded with every filter, the cheapest stays; written, not measured: two more passes a
   frame). High-precision vectors need NEARESTMV before the prediction (an odd vector can only be coded next to a small one), which the mode pass knows after it.
   Golden and altref (`GoldenReferences`, `ReferenceKernel`; written, not measured): golden is the key frame, then every `GoldenInterval`-th inter frame, altref the golden frame before it; each
-  older frame gets a motion search and a coding pass, and every 16x16 position keeps the cheapest before it is split or gets a filter. Open: compound prediction, a hidden
-  altref of a later picture, scaled references.
+  older frame gets a motion search and a coding pass, and every 16x16 position keeps the cheapest before it is split or gets a filter. A hidden
+  altref of a later picture: S7. Open: compound prediction, scaled references.
 - [~] **S7, the frame's options**: lossless frames (quantizer 0; written, not built yet): the 4x4 Walsh-Hadamard transform with exact levels for every block size, no loop
   filter, no transform size in the headers; the same kernels, whose choices then compare exact bits (`Vp9EncodeCost.Levels` makes "without its levels" cost more than
-  anything). Files: `QIndex` 0. Open: segmentation, reference / mode deltas of the loop filter, hidden and repeated frames, intra-only frames, profiles 1 to 3.
+  anything). Files: `QIndex` 0. Hidden and repeated frames (`Vp9EncoderGpu.Frame`, `ShowReference`, `EncodeRepeatFrame`; written, not built yet): a frame says
+  whether it is shown, which references it becomes, the sign bias of golden and altref, and whether its probabilities are kept; one byte shows a stored picture, and the slots
+  change names, nothing is copied. Files: `AltRefInterval` (VP8's too): the hidden frame shares the packet of the next shown one, so MP4 can have it; a key frame right after it
+  makes it worthless, and it is dropped. Off by default until measured; repeated source pictures are not looked for. Open: segmentation, reference / mode deltas of the loop
+  filter, intra-only frames, the other saved contexts (frame_context_idx: only 0 is used), frame_parallel_decoding_mode, profiles 1 to 3.
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 
