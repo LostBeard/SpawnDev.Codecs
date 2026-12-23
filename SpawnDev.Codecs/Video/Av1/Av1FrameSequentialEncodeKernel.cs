@@ -1456,7 +1456,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     private const int PartitionPlaneOffset = 4;
 
     private const int PartitionNone = 0;
-    private const int PartitionSplit = 3;
+    internal const int PartitionSplit = 3;
     /// <summary>libaom partition_context_lookup for BLOCK_16X16 (above and left).</summary>
     private const int PartitionContext16 = 28;
     /// <summary>libaom partition_context_lookup for BLOCK_8X8 (above and left).</summary>

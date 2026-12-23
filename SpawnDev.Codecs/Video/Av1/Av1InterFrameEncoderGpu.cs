@@ -126,7 +126,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     private int IntraLambda(int qAc) => (int)Math.Min(int.MaxValue, (long)qAc * qAc / IntraLambdaDivisor);
 
-    private bool PricesIntra => IntraPrices | (Palette & IntraModes);
+    private bool PricesIntra => IntraPrices | ((Palette | Intra4x4) & IntraModes);
 
     /// <summary>Tests only: the loop filter level of luma and chroma of every frame; null: the encoder picks them (0: no filter).</summary>
     internal int? LoopFilterLevel;
@@ -164,6 +164,15 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// 8x8 blocks 0.4 and 1.5 % fewer bytes, key frames by themselves 3.1 and 5.3 %.
     /// </summary>
     internal bool IntraPrices { get; init; }
+
+    /// <summary>
+    /// Four 4x4 blocks where an 8x8 intra block is one: each has a luma mode of its own, chroma is coded once. For the 8x8 blocks of <see cref="SmallBlocks"/> and
+    /// of the picture's edge, with <see cref="IntraModes"/>; it takes the modes at their real prices, as <see cref="IntraPrices"/>. Off until its gain is measured.
+    /// </summary>
+    internal bool Intra4x4 { get; init; }
+
+    /// <summary>With <see cref="Intra4x4"/>: a wave of intra blocks is six launches, one for each size and 8x8 block, instead of one: shorter ones, the same choice.</summary>
+    internal bool IntraStepByStep { get; init; }
 
     /// <summary>With <see cref="Restoration"/>: a luma unit's width and height, 64, 128 or 256 pixels. 0: 128, 256 above 640x480, until measured.</summary>
     internal int RestorationUnitSize { get; init; }
@@ -574,15 +583,22 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 await pacer.LaunchedAsync();
             }
         }
+        bool below8 = Intra4x4 & IntraModes;
+        // the inter blocks' skip flags, which the prices of the intra blocks next to them ask for
+        if (below8) _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _coefs!.View, _p, _coefStride);
         for (int d = 0; d < 2 * (rows16 - 1) + cols16; d++)
+        for (int step = 0, next; step < Av1InterEncodeKernels.IntraSteps; step = next)
         {
+            // step by step: the 16x16 block, each 8x8 block with its four 4x4 blocks, the choice
+            next = !(below8 & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1 : Math.Min(step + 2, Av1InterEncodeKernels.IntraSteps);
             _intraResidual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source!.View, _frame!.View, _coefs!.View,
                 _xfInt!.View, _xfShort!.View, _intraTables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
                         | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
-                        | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0),
-                    qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, Av1TableData.Data.Length));
+                        | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
+                        | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0),
+                    qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, Av1TableData.Data.Length, step, next));
             await pacer.LaunchedAsync();
         }
     }
@@ -788,6 +804,36 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             {
                 int m = (row * _p.FrameMiCols + col) * Av1Mi.Stride;
                 n[(mi[m + Av1Mi.RefFrame] == 0 ? 2 : 0) + (mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block16x16 ? 0 : 1)]++;
+            }
+        return n;
+    }
+
+    /// <summary>
+    /// The intra 8x8 positions of the last frame that are one block and those that are four 4x4 blocks; of these: chroma from luma, one that filters, the last block
+    /// skipped and coded, next to an inter block, to a larger intra block, and cut off from a 16x16 position by the picture's edge (diagnostics).
+    /// </summary>
+    internal async Task<int[]> CountIntra4x4Async()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[9];
+        for (int row = 0; row < _p.FrameMiRows; row += 2)
+            for (int col = 0; col < _p.FrameMiCols; col += 2)
+            {
+                int At(int r, int c) => (r * _p.FrameMiCols + c) * Av1Mi.Stride;
+                int m = At(row, col), last = At(row + 1, col + 1), size = mi[m + Av1Mi.BSize] - 1;
+                if (mi[m + Av1Mi.RefFrame] != 0 || size > Av1InterEncodeKernels.Block8x8) continue;
+                n[size == Av1InterEncodeKernels.Block8x8 ? 0 : 1]++;
+                if (size == Av1InterEncodeKernels.Block8x8) continue;
+                if (mi[last + Av1Mi.UvMode] == 13) n[2]++;
+                for (int k = 0; k < 4; k++) if ((mi[At(row + (k >> 1), col + (k & 1)) + Av1Mi.FilterIntra] & 1) != 0) { n[3]++; break; }
+                n[mi[last + Av1Mi.Skip] != 0 ? 4 : 5]++;
+                foreach (int beside in new[] { row > 0 ? At(row - 1, col) : -1, col > 0 ? At(row, col - 1) : -1 })
+                {
+                    if (beside < 0) continue;
+                    if (mi[beside + Av1Mi.RefFrame] > 0) n[6]++;
+                    else if (mi[beside + Av1Mi.BSize] - 1 > Av1InterEncodeKernels.Block8x8) n[7]++;
+                }
+                if ((row & ~3) + 2 >= _p.FrameMiRows || (col & ~3) + 2 >= _p.FrameMiCols) n[8]++;
             }
         return n;
     }

@@ -39,6 +39,44 @@ public abstract partial class CodecsTestBase
             enc => enc.CountPositionsAsync(), new[] { "inter positions whole", "inter split", "intra whole", "intra split" }, new[] { 1, 3 }, keyBytes: 1, interBytes: 0.98);   // a key frame at q140 gains mostly in error: 1.7 % fewer bytes, 14 % less
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_Intra4x4_CodesLess()
+        => Av1BlockSizesAsync("4x4 intra blocks", every: 56, still: false,
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraEdgeFilter = true, IntraPrices = true, Intra4x4 = on },
+            enc => enc.CountIntra4x4Async(), new[] { "intra 8x8", "four 4x4", "with chroma from luma", "with filter intra", "last skipped", "last coded", "beside inter", "beside a larger one", "at the edge" },
+            new[] { 1, 2, 3, 4, 5, 6, 7, 8 }, keyBytes: 1, interBytes: 1, lambdaDivisor: Av1InterFrameEncoderGpu.DefaultIntraLambdaDivisor);
+
+    /// <summary>An intra wave as six launches (<see cref="Av1InterFrameEncoderGpu.IntraStepByStep"/>) makes the choices of one launch: the same file.</summary>
+    [TestMethod(Timeout = 300000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_Intra4x4_StepByStep_GivesTheSameFile()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var key = new Av1KeyframeEncoderGpu(acc);   // its tile layout only
+            const int w = 354, h = 290, q = 80;               // 8x8 blocks at the right and lower edge
+            var tiles = key.GetTileLayout(w, h);
+            foreach (bool below8 in new[] { true, false })
+            {
+                var files = new List<byte[]>[2];
+                for (int steps = 0; steps < 2; steps++)
+                {
+                    using var enc = new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraPrices = true, Intra4x4 = below8, IntraStepByStep = steps != 0 };
+                    files[steps] = new List<byte[]>();
+                    for (int f = 0; f < 2; f++)
+                    {
+                        byte[] y = Av1MovingSquares(w, h, 1, f, 56, false), u = Av1MovingSquares(w / 2, h / 2, 2, f, 56, false), v = Av1SmoothPan(w / 2, h / 2, 2, f + 40);
+                        files[steps].Add(f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles));
+                    }
+                }
+                for (int f = 0; f < 2; f++) True(files[0][f].AsSpan().SequenceEqual(files[1][f]), $"4x4 blocks {below8}, frame {f}: {files[1][f].Length} bytes step by step, {files[0][f].Length} in one launch, or others");
+                Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {w}x{h} q{q}, 4x4 intra blocks {below8}: {files[0][0].Length} / {files[0][1].Length} B, the same step by step");
+            }
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_LargeBlocks_CodeLess()
         => Av1BlockSizesAsync("32x32 and 64x64 blocks", every: 200, still: true,
             (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, LargeBlocks = on },
