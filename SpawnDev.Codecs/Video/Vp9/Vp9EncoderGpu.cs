@@ -272,7 +272,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         // started together: the browser builds their pipelines side by side
         await KernelLoadBatch.TogetherAsync(_acc,
-            async () => _setup = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
+            async () => _setup = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(
                 Vp9InterEncodeKernels.SetupKernel),
             async () => _predict = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
                 Vp9ReconKernels.InterPredictKernel<Vp9Bits8>),
