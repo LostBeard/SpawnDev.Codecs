@@ -236,12 +236,12 @@ public abstract partial class CodecsTestBase
                         failures.Add($"batch of {frames} one-tile frames at {w}x{h}, 5 slots per wave: frame {f} differs from the CPU reference");
             }
             // The wave size itself (it changes memory and launches, never a byte, so the encodes above cannot see it).
-            // A slot is 3328 ints + 1384 bytes = 14696 bytes; the budget is 96 MB.
+            // A slot is 3776 ints + 1384 bytes = 16488 bytes; the budget is 96 MB.
             Av1FrameSequentialEncodeKernel.WaveOverride = default;
             Equal(16, Av1FrameSequentialEncodeKernel.GetWaveSlots(104, 16), "104 tiles of 16 slots: a tile's slots in one wave");
             Equal(64, Av1FrameSequentialEncodeKernel.GetWaveSlots(1, 1664), "one tile of 1664 slots: MaxWaveSlots");
             Equal(64, Av1FrameSequentialEncodeKernel.GetWaveSlots(32, 320), "32 tiles of 320 slots: MaxWaveSlots");
-            Equal(4, Av1FrameSequentialEncodeKernel.GetWaveSlots(1664, 16), "1664 tiles: 96 MB / (1664 * 14696 bytes) = 4 slots");
+            Equal(3, Av1FrameSequentialEncodeKernel.GetWaveSlots(1664, 16), "1664 tiles: 96 MB / (1664 * 16488 bytes) = 3 slots");
             Equal(1, Av1FrameSequentialEncodeKernel.GetWaveSlots(100000, 16), "more tiles than the budget has slots for: one slot each");
             Av1FrameSequentialEncodeKernel.WaveOverride = (1, 0);
             Equal(1, Av1FrameSequentialEncodeKernel.GetWaveSlots(104, 16), "a budget of one byte: one slot");
