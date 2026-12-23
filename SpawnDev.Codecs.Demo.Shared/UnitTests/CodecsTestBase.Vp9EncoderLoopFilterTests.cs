@@ -93,7 +93,8 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// The clips, the quantizers' range and the method of Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (VP9_BENCH_CLIP, VP9_BENCH_FRAMES); BD-rate
-    /// against the encoder without its loop filter and against libvpx.
+    /// against the encoder with DC prediction only in its key frames and against libvpx, of the clip and of its key frame alone. VP9_BENCH_FILTER=1: also without the
+    /// loop filter and with sharpness 3 and 7. VP9_BENCH_INTRA: a list of lambda divisor / dead zone / rounding of the intra blocks, such as 16/64/64.
     /// </summary>
     [TestMethod(Timeout = 1800000)]
     public async Task Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx()
@@ -109,6 +110,7 @@ public abstract partial class CodecsTestBase
             {
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, {w}x{h}, {clip.Count} frames, one key frame, fixed quantizers");
                 var reference = new List<(double Bytes, double Psnr)>();
+                var referenceKey = new List<(double Bytes, double Psnr)>();
                 foreach (int q in new[] { 15, 28, 40, 54 })
                 {
                     var ivf = FfmpegOracle.EncodeVideoI420(clip, w, h, ".ivf", new[] { "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", $"{q}", "-qmin", $"{q}", "-qmax", $"{q}",
@@ -117,17 +119,27 @@ public abstract partial class CodecsTestBase
                     if (shown.Count != clip.Count) throw new Exception($"libvpx coded {shown.Count} of {clip.Count} frames");
                     var sizes = Vp8Packets.ReadFile(ivf).Select(p => p.Length).ToList();
                     reference.Add((sizes.Sum(), LumaPsnr(clip, shown, w, h)));
+                    referenceKey.Add((sizes[0], LumaPsnr(clip.Take(1).ToList(), shown.Take(1).ToList(), w, h)));
                     Console.WriteLine($"[report] libvpx q {q}: {sizes.Sum()} B (key {sizes[0]}), luma PSNR {reference[^1].Psnr:F2} dB");
                 }
-                List<(double Bytes, double Psnr)>? unfiltered = null;
-                foreach (var (config, set) in new (string, Action<Vp9EncoderGpu>)[]
+                List<(double Bytes, double Psnr)>? first = null, firstKey = null;
+                var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames", e => e.IntraModes = false), ("as files have it", _ => { }) };
+                if (Environment.GetEnvironmentVariable("VP9_BENCH_FILTER") == "1")
                 {
-                    ("no loop filter", e => e.LoopFilter = false), ("as files have it", _ => { }), ("sharpness 3", e => e.LoopFilterSharpness = 3), ("sharpness 7", e => e.LoopFilterSharpness = 7),
-                })
+                    configs.Add(("no loop filter", e => e.LoopFilter = false));
+                    foreach (int sharpness in new[] { 3, 7 }) configs.Add(($"sharpness {sharpness}", e => e.LoopFilterSharpness = sharpness));
+                }
+                foreach (string part in (Environment.GetEnvironmentVariable("VP9_BENCH_INTRA") ?? "16/64/64,32/64/64,8/80/48").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int[] z = Array.ConvertAll(part.Split('/'), s => int.Parse(s, CultureInfo.InvariantCulture));
+                    configs.Add(($"intra lambda divisor {z[0]}, dead zone {z[1]}/{z[2]}", e => { e.IntraLambdaDivisor = z[0]; e.IntraZbinQ7 = z[1]; e.IntraRoundQ7 = z[2]; }));
+                }
+                foreach (var (config, set) in configs)
                 {
                     using var enc = new Vp9EncoderGpu(acc);
                     set(enc);
                     var curve = new List<(double Bytes, double Psnr)>();
+                    var keyCurve = new List<(double Bytes, double Psnr)>();
                     string detail = "";
                     foreach (int q in new[] { 40, 80, 125, 180 })
                     {
@@ -146,11 +158,14 @@ public abstract partial class CodecsTestBase
                             recon.Add(await enc.ReadReconAsync());
                         }
                         curve.Add((bytes, LumaPsnr(clip, recon, w, h)));
+                        keyCurve.Add((key, LumaPsnr(clip.Take(1).ToList(), recon.Take(1).ToList(), w, h)));
                         detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F2} dB, levels {levels[0]}, then {levels.Skip(1).DefaultIfEmpty().Min()} to {levels.Skip(1).DefaultIfEmpty().Max()} " +
                             $"(guesses {Vp9EncoderLoopFilterGpu.GuessLevel(q, true)}, {Vp9EncoderLoopFilterGpu.GuessLevel(q, false)}), {clock.Elapsed.TotalMilliseconds / clip.Count:F0} ms a frame";
                     }
-                    unfiltered ??= curve;
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(unfiltered, curve):+0.0;-0.0} % against no loop filter, {BdRate(reference, curve):+0.0;-0.0} % against libvpx{detail}");
+                    first ??= curve;
+                    firstKey ??= keyCurve;
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(first, curve):+0.0;-0.0} % against DC key frames (the key frame alone {BdRate(firstKey, keyCurve):+0.0;-0.0} %), " +
+                        $"{BdRate(reference, curve):+0.0;-0.0} % against libvpx (the key frame alone {BdRate(referenceKey, keyCurve):+0.0;-0.0} %){detail}");
                 }
             }
         }

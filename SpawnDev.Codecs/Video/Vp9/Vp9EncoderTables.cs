@@ -1,0 +1,57 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions.
+//
+// The VP9 encoder's constant table: the decoder's parse tables (Vp9PScan.Tables: every tree, scan and default probability),
+// then what an encoder needs besides them: the tokens of the intra mode tree and the prices of symbols, in 1/512 bit.
+
+using SpawnDev.Codecs.Video.Vp9.Decoder;
+
+namespace SpawnDev.Codecs.Video.Vp9;
+
+/// <summary>Offsets in the VP9 encoder's constant table (<see cref="Tables"/>).</summary>
+internal static class Vp9EncT
+{
+    /// <summary>vp9_intra_mode_tree tokens, per mode (10): the path's bits (first decision in the highest bit) and its length.</summary>
+    public const int ModeTok = Vp9PScan.TotalInts;
+    /// <summary>The price of a 0 coded with probability p, for p = 0 .. 256 (0 counts as 1); of a 1: the entry of 256 - p.</summary>
+    public const int BitCost = ModeTok + 20;
+    /// <summary>Per pivot probability (256) the price of each token under it, TWO .. CATEGORY6: its path in vp9_coef_con_tree.</summary>
+    public const int TokenCost = BitCost + 257;
+    /// <summary>Per magnitude (0 .. <see cref="MaxMagnitude"/>) the price of what follows its token: the extra bits and the sign.</summary>
+    public const int ValueCost = TokenCost + 256 * 9;
+    /// <summary>The largest magnitude the 8-bit category 6 token holds: 67 + 2^14 - 1.</summary>
+    public const int MaxMagnitude = 67 + (1 << 14) - 1;
+    public const int TotalInts = ValueCost + MaxMagnitude + 1;
+
+    /// <summary>The whole table (built once).</summary>
+    public static readonly int[] Tables = Build();
+
+    private static int[] Build()
+    {
+        var all = new int[TotalInts];
+        Array.Copy(Vp9PScan.Tables, all, Vp9PScan.TotalInts);
+        Vp9EArg.BuildTokens(all, Vp9T.IntraModeTree, ModeTok);
+        for (int p = 0; p <= 256; p++) all[BitCost + p] = (int)Math.Round(-512 * Math.Log2(Math.Max(1, p) / 256.0));
+        int Bit(int bit, int prob) => all[BitCost + (bit != 0 ? 256 - prob : prob)];
+        void Walk(int pivot, int node, int cost)
+        {
+            for (int bit = 0; bit < 2; bit++)
+            {
+                int next = all[Vp9PScan.CoefConTree + node + bit], c = cost + Bit(bit, all[Vp9T.Pareto8Full + (pivot - 1) * 8 + (node >> 1)]);
+                if (next <= 0) all[TokenCost + pivot * 9 + -next - 2] = c;
+                else Walk(pivot, next, c);
+            }
+        }
+        for (int pivot = 1; pivot < 256; pivot++) Walk(pivot, 0, 0);
+        for (int m = 1; m <= MaxMagnitude; m++)
+        {
+            int cost = 512;   // the sign, at 128
+            if (m > 1)
+            {
+                int info = all[Vp9PScan.TokenInfo + Vp9BlockSymbols.TokenOf(m)], bits = (info >> 10) & 15, extra = m - ((info >> 3) & 127);
+                for (int k = 0; k < bits; k++) cost += Bit((extra >> (bits - 1 - k)) & 1, all[(info >> 14) + k]);
+            }
+            all[ValueCost + m] = cost;
+        }
+        return all;
+    }
+}

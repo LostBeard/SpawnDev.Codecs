@@ -4,9 +4,10 @@
 // the reference frame on the accelerator and dispatches the kernel chain; nothing but the encoded length (a scalar)
 // crosses to the host.
 //
-// Key frames go through Vp9KeyframeEncoderGpu, whose reconstruction is written straight into this encoder's frame
-// buffer pool. Inter frames: the encoder writes the full decoder's own layouts and runs the decoder's reconstruction
-// kernels on them, so the reference it keeps is what any decoder reconstructs (see Vp9InterEncodeKernels.cs):
+// The encoder writes the full decoder's own layouts and runs the decoder's reconstruction code on them, so the reference
+// it keeps is what any decoder reconstructs (see Vp9InterEncodeKernels.cs). Key frames have intra blocks only: of the steps
+// below they take the setup, then Vp9IntraEncodeKernels.IntraWaveKernel (modes, levels and reconstruction, one anti-diagonal
+// of blocks per launch), the loop filter, the tiles and headers of their own.
 //
 //   PlanePadKernel                       tight source planes -> the source buffer (frame buffer layout)
 //   Vp9MotionSearchKernels               the motion search: pyramid, full-pel MV per leaf (before the setup), then
@@ -84,6 +85,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         ArrayView<int>, int> _refine = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>> _compressed = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int> _uncompressed = null!;
+    /// <summary>Loaded with the first key frame that chooses its modes (<see cref="IntraModes"/>).</summary>
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
+        ArrayView<int>, int>? _intra;
     /// <summary>Loaded with the first frame that filters (<see cref="LoopFilter"/>).</summary>
     private Vp9EncoderLoopFilterGpu? _filter;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _pack;
@@ -147,6 +151,20 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>See <see cref="InterZbinQ7"/>.</summary>
     internal int InterRoundQ7 { get; set; } = 48;
 
+    /// <summary>Intra blocks' quantizer, as <see cref="InterZbinQ7"/>: round to nearest until measured.</summary>
+    internal int IntraZbinQ7 { get; set; } = 64;
+    /// <summary>See <see cref="IntraZbinQ7"/>.</summary>
+    internal int IntraRoundQ7 { get; set; } = 64;
+
+    /// <summary>
+    /// Intra modes are chosen by squared error + bits * AC step squared over this (in the transforms' scale). libvpx's own multiplier is about 1 / 8.7 of the
+    /// step squared. Not measured yet.
+    /// </summary>
+    internal int IntraLambdaDivisor { get; set; } = 8;
+
+    /// <summary>Key frames choose each block's modes among all ten (the default). Off: DC prediction only (<see cref="Vp9KeyframeEncoderGpu"/>), to compare with.</summary>
+    internal bool IntraModes { get; set; } = true;
+
     /// <summary>
     /// Inter frames adapt their probabilities backward (the default): each frame starts from the context the frame
     /// before left (libvpx's adaptation of the probabilities to the symbols that frame coded) and its MV candidates
@@ -197,7 +215,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _pad = new PlanePadKernel(_acc);
         _assemble = new Vp9FrameAssembleKernel(_acc);
         _frames = new Vp9FrameBuffersGpu(_acc);
-        _tables = _acc.Allocate1D(Vp9PScan.Tables);   // Vp9T.Packed, then the packed scans
+        _tables = _acc.Allocate1D(Vp9EncT.Tables);
         // the frame contexts (the defaults until a frame adapts them) are the decoder's: _contexts
         _contexts = new Vp9FrameContextsGpu(_acc);
         _args = _acc.Allocate1D<int>(Vp9MArg.Count);
@@ -248,11 +266,15 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => _compressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>>(Vp9InterHeaderKernels.CompressedHeaderKernel),
             LoadEntropyAsync,
             LoadFilterAsync,
-            _key.BuildPipelinesAsync,
+            IntraModes ? _key.BuildHeaderPipelinesAsync : _key.BuildPipelinesAsync,
+            async () => { if (IntraModes) await LoadIntraAsync(); },
             async () => _uncompressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int>(
                 Vp9InterHeaderKernels.UncompressedHeaderKernel),
             _contexts.LoadKernelsAsync);
     }
+
+    private async Task LoadIntraAsync() => _intra ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, int>(Vp9IntraEncodeKernels.IntraWaveKernel);
 
     /// <summary>The loop filter's kernels, unless they are loaded or not needed.</summary>
     private async Task LoadFilterAsync()
@@ -268,7 +290,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         await LoadFilterAsync();   // loaded already, unless LoopFilter changed since
         int miCols = (layout.Width + 7) >> 3, miRows = (layout.Height + 7) >> 3;
-        if (key) _filter!.KeyModes(_mi!.View, miCols, miRows);
+        if (key && !IntraModes) _filter!.KeyModes(_mi!.View, miCols, miRows);
         long superblocks = (long)((miCols + 7) >> 3) * ((miRows + 7) >> 3);
         var masks = _scratch!.View.AsContiguous().SubView(0, superblocks * Vp9Lpf.SuperblockWords).Cast<uint>();
         LastFilterLevel = await _filter!.FilterAsync(_frames.Pool, _frames.Offset(cur), _src!.View, layout, _mi!.View, miCols, miRows, masks,
@@ -290,17 +312,17 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     /// <summary>The kernels of the entropy coder this accelerator uses (<see cref="SerialEntropy"/>), unless they are loaded.</summary>
-    private Task LoadEntropyAsync()
+    private async Task LoadEntropyAsync()
     {
-        if (WalkerEntropy)
-            return _entropy != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(_acc,
+        if (WalkerEntropy && _entropy == null)
+            await KernelLoadBatch.TogetherAsync(_acc,
                 async () => _entropy = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp9InterEntropy.StepKernel));
-        // the parallel coder's kernels are the key frame encoder's: the pipelines are built there
         if (SerialEntropy) _serialCoder ??= new Vp8BoolEncoderParallelGpu(_acc, 1 << 22, Vp8BoolEncoderParallelGpu.DefaultBlockBytes, serial: true);
         else _boolCoder ??= new Vp8BoolEncoderParallelGpu(_acc);
-        if (_symbols != null) return Task.CompletedTask;
-        return KernelLoadBatch.TogetherAsync(_acc,
+        if (_symbols != null) return;
+        await KernelLoadBatch.TogetherAsync(_acc,
+            (SerialEntropy ? _serialCoder! : _boolCoder!).BuildPipelinesAsync,
             async () => _modes = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, int>(Vp9BlockSymbols.ModeKernel),
             async () => _symbols = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
@@ -339,10 +361,12 @@ public sealed class Vp9EncoderGpu : IDisposable
         _sb = _acc.Allocate1D<int>((long)sbCount * Vp9PLayout.SbStride);
         _dq = _acc.Allocate1D<int>((long)sbCount * _dqStride);
         _levels = _acc.Allocate1D<short>((long)sbCount * _dqStride);
-        // the decoder kernels' scratch: per prediction unit, per inter transform block (Vp9RArg.ResidualScratchAt)
+        // the decoder kernels' scratch: per prediction unit, per inter transform block (Vp9RArg.ResidualScratchAt); the intra wave's: per thread
         long predUnits = PredUnits(sbCols, sbRows);
-        _scratch = _acc.Allocate1D<int>(Math.Max(predUnits * Vp9InterPred.RegionScratchInts, ((long)sbCount * _dqStride >> 2) * 5));
-        // _tile: one slot per tile, allocated per frame for its grid (EncodeInterAsync)
+        long intraThreads = Math.Min((miCols + 1) >> 1, (miRows + 1) >> 1);
+        _scratch = _acc.Allocate1D<int>(Math.Max(Math.Max(predUnits * Vp9InterPred.RegionScratchInts, ((long)sbCount * _dqStride >> 2) * 5),
+            intraThreads * Vp9IntraEncodeKernels.ThreadInts));
+        // _tile: one slot per tile, allocated per frame for its grid (EncodeBlocksAsync)
         int leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
         _mvs = _acc.Allocate1D<int>(leafCount);
         _mvs.MemSetToZero();
@@ -369,7 +393,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.DqV] = 4096 + 1024;
         e[Vp9PArg.SsX] = 1;
         e[Vp9PArg.SsY] = 1;
-        Vp9EArg.BuildTokens(e);
+        Vp9EArg.BuildTokens(e, Vp9T.MvClassTree, Vp9EArg.ClassTok);
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
     }
 
@@ -406,7 +430,13 @@ public sealed class Vp9EncoderGpu : IDisposable
         int length;
         _undo = null;
         LastFilterLevel = 0;
-        if (key)
+        if (key && IntraModes)
+        {
+            length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, key: true);
+            _sinceKey = 1;
+            _lastFrameType = 0;
+        }
+        else if (key)
         {
             if (LoopFilter) PadSource(yPlane, uPlane, vPlane, layout);
             // the key frame's reconstruction goes straight into frame buffer cur (same plane geometry)
@@ -424,7 +454,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         {
             (int, int, int, int)? before = KeepUndo ? (_refBuffer, _sinceKey, _lastFrameType, _mapCur) : null;
             if (KeepUndo) _contexts.CopyContext(to: 3, from: 0);
-            length = await EncodeInterAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur);
+            length = await EncodeBlocksAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur, key: false);
             _sinceKey++;
             _undo = before;
         }
@@ -444,9 +474,10 @@ public sealed class Vp9EncoderGpu : IDisposable
         _contexts.CopyContext(to: 0, from: 3);
     }
 
-    private async Task<int> EncodeInterAsync(
+    /// <summary>A frame from the encoder's block layouts: an inter frame, or (<paramref name="key"/>) a key frame with chosen intra modes.</summary>
+    private async Task<int> EncodeBlocksAsync(
         ArrayView1D<byte, Stride1D.Dense> yPlane, ArrayView1D<byte, Stride1D.Dense> uPlane, ArrayView1D<byte, Stride1D.Dense> vPlane,
-        int width, int height, ArrayView1D<byte, Stride1D.Dense> output, int baseQIndex, Vp9PlaneLayout layout, int cur)
+        int width, int height, ArrayView1D<byte, Stride1D.Dense> output, int baseQIndex, Vp9PlaneLayout layout, int cur, bool key)
     {
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
         int sbCols = (miCols + 7) >> 3, sbRows = (miRows + 7) >> 3;
@@ -472,7 +503,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _state.View.MemSetToZero();   // the entropy walk and every context start at zero
 
         PadSource(yPlane, uPlane, vPlane, layout);
-        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: clear + pad");
+        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "clear + pad");
 
         // the decoder's reconstruction arguments (Vp9DecodePipeline.Reconstruct) + the encoder's
         var a = new int[Vp9MArg.Count];
@@ -486,7 +517,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9RArg.DqStride] = _dqStride;
         a[Vp9RArg.DqU] = 4096;
         a[Vp9RArg.DqV] = 4096 + 1024;
-        long curBase = _frames.Offset(cur), refBase = _frames.Offset(_refBuffer);
+        a[Vp9RArg.Log2TileCols] = grid.Log2Cols;
+        long curBase = _frames.Offset(cur), refBase = key ? 0 : _frames.Offset(_refBuffer);   // a key frame reads no reference
         var sf = Vp9InterPred.SetupScaleFactors(width, height, width, height);
         for (int p = 0; p < 3; p++)
         {
@@ -517,6 +549,10 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9IArg.DqUvAc] = Vp9Dequantizer.AcQuant(baseQIndex, 0);
         a[Vp9IArg.ZbinQ7] = InterZbinQ7;
         a[Vp9IArg.RoundQ7] = InterRoundQ7;
+        a[Vp9IArg.IntraZbinQ7] = IntraZbinQ7;
+        a[Vp9IArg.IntraRoundQ7] = IntraRoundQ7;
+        a[Vp9IArg.IntraLambda] = Math.Max(1, a[Vp9IArg.DqYAc] * a[Vp9IArg.DqYAc] / IntraLambdaDivisor);
+        a[Vp9IArg.Key] = key ? 1 : 0;
         int hw = (width + 1) >> 1, hh = (height + 1) >> 1, qw = (hw + 1) >> 1, qh = (hh + 1) >> 1;
         a[Vp9MArg.Width] = width;
         a[Vp9MArg.Height] = height;
@@ -534,20 +570,20 @@ public sealed class Vp9EncoderGpu : IDisposable
         _args.View.CopyFromCPU(a);   // frame metadata scalars
 
         int leaves = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
-        if (DebugMvs != null)
+        if (DebugMvs != null && !key)
         {
             if (DebugMvs.Length != leaves) throw new ArgumentException($"DebugMvs must hold {leaves} MVs.");
             _mvs!.View.CopyFromCPU(DebugMvs);   // tests only
             _mvsSet = true;
         }
-        else if (_mvsSet && !MotionSearch)
+        else if (_mvsSet && !MotionSearch && !key)
         {
             _mvs!.MemSetToZero();
             _mvsSet = false;
         }
         int residUnits = miCols * 2 * (miRows * 2) + 2 * ((miCols * 2) >> 1) * ((miRows * 2) >> 1);
         var pool = _frames.Pool;
-        bool search = MotionSearch && DebugMvs == null;
+        bool search = !key && MotionSearch && DebugMvs == null;
         if (search)
         {
             // the pyramid of the source and of the reference, then every leaf's full-pel MV
@@ -559,37 +595,55 @@ public sealed class Vp9EncoderGpu : IDisposable
             _mvsSet = true;
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: pyramid + full-pel search");
         }
-        _setup(leaves, _args.View, _mi!.View, _sb!.View, _mvs!.View);
-        if (search)
-        {
-            // half-pel, quarter-pel, then two passes of merging with the neighbours' MVs; the last pass leaves the
-            // MVs in the mode info
-            _refine(leaves, pool, src, _leafPred!.View, _args.View, _mi.View, _mvs.View, _mvsB!.View, _scratch!.View, 0);
-            _refine(leaves, pool, src, _leafPred.View, _args.View, _mi.View, _mvsB.View, _mvs.View, _scratch.View, 1);
-            _refine(leaves, pool, src, _leafPred.View, _args.View, _mi.View, _mvs.View, _mvsB.View, _scratch.View, 2);
-            _refine(leaves, pool, src, _leafPred.View, _args.View, _mi.View, _mvsB.View, _mvs.View, _scratch.View, 2);
-        }
-        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: setup + sub-pel refine + merge");
-        _predict(PredUnits(sbCols, sbRows), pool, _args.View, _mi.View, _scratch!.View);
-        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: predict");
-        _forward(leaves, pool, src, _args.View, _mi.View, _sb.View, _dq!.View, _levels!.View, _key.UshortConsts);
-        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: forward transform + quantize");
-        _residual(residUnits, pool, _args.View, _tables.View, _mi.View, _sb.View, _dq.View, _scratch.View);
-        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: residual reconstruction");
-        int filterField = LoopFilter ? await FilterAsync(cur, layout, baseQIndex, key: false) : 0;
-
         // The frame's probabilities: the saved context (or the defaults), then whatever the compressed header changes,
         // read back by the decoder's own reader (it also leaves the tx mode the adaptation needs).
-        bool adapt = BackwardAdaptation;
-        var info = FrameInfo(key: false, adapt);
+        bool adapt = BackwardAdaptation && !key;
+        var info = FrameInfo(key, adapt);
         _contexts.BeginFrame(info);
-        _compressed(1, _compressedHeader.View, _compressedLen.View);
+        if (key) _key.CompressedHeader.Run(_compressedHeader.View, _compressedLen.View);
+        else _compressed(1, _compressedHeader.View, _compressedLen.View);
         _contexts.ReadCompressedHeader(_compressedHeader.View, 0, info);
-        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: frame context + compressed header");
-        var frameContext = _contexts.Contexts.SubView((long)Vp9Ctx.Current * Vp9Ctx.Bytes, Vp9Ctx.Bytes);
+        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "frame context + compressed header");
+        ArrayView<int> frameContext = _contexts.Contexts.SubView((long)Vp9Ctx.Current * Vp9Ctx.Bytes, Vp9Ctx.Bytes);
+
+        _setup(leaves, _args.View, _mi!.View, _sb!.View, _mvs!.View);
+        if (key)
+        {
+            await LoadIntraAsync();   // loaded already, unless IntraModes changed since
+            int leafCols = (miCols + 1) >> 1, leafRows = (miRows + 1) >> 1;
+            var waves = new LaunchPacer(_acc);
+            for (int d = 0; d < leafRows + leafCols - 1; d++)
+            {
+                _intra!(Math.Min(leafRows, leafCols), pool, src, _args.View, _tables.View, frameContext, _mi.View, _sb.View, _levels!.View, _scratch!.View, d);
+                await waves.LaunchedAsync();
+            }
+            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "intra waves");
+        }
+        else
+        {
+            if (search)
+            {
+                // half-pel, quarter-pel, then two passes of merging with the neighbours' MVs; the last pass leaves the
+                // MVs in the mode info
+                _refine(leaves, pool, src, _leafPred!.View, _args.View, _mi!.View, _mvs!.View, _mvsB!.View, _scratch!.View, 0);
+                _refine(leaves, pool, src, _leafPred.View, _args.View, _mi!.View, _mvsB.View, _mvs!.View, _scratch.View, 1);
+                _refine(leaves, pool, src, _leafPred.View, _args.View, _mi!.View, _mvs!.View, _mvsB.View, _scratch.View, 2);
+                _refine(leaves, pool, src, _leafPred.View, _args.View, _mi!.View, _mvsB.View, _mvs!.View, _scratch.View, 2);
+            }
+            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: setup + sub-pel refine + merge");
+            _predict(PredUnits(sbCols, sbRows), pool, _args.View, _mi!.View, _scratch!.View);
+            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: predict");
+            _forward(leaves, pool, src, _args.View, _mi!.View, _sb!.View, _dq!.View, _levels!.View, _key.UshortConsts);
+            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: forward transform + quantize");
+            _residual(residUnits, pool, _args.View, _tables.View, _mi!.View, _sb!.View, _dq.View, _scratch.View);
+            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: residual reconstruction");
+        }
+        int filterField = LoopFilter ? await FilterAsync(cur, layout, baseQIndex, key) : 0;
+
         // the entropy pass's per-frame arguments: counting, the MV maps (this frame's and the previous frame's)
         var e = _entropyArgsHost;
-        _mapCur ^= 1;
+        if (!key) _mapCur ^= 1;
+        e[Vp9PArg.IntraOnly] = key ? 1 : 0;
         e[Vp9PArg.CountsOn] = adapt ? 1 : 0;
         // vp9_decode_frame: the previous frame's MVs are candidates when it was an inter frame of the same size, shown,
         // and this frame is not error resilient (every frame here is shown, a new size starts with a key frame)
@@ -600,7 +654,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _entropyArgs.View.CopyFromCPU(e);   // frame metadata scalars
         await LoadEntropyAsync();   // loaded already, unless SerialEntropy or WalkerEntropy changed since
         var pacer = new LaunchPacer(_acc);
-        if (WalkerEntropy)
+        if (WalkerEntropy && !key)
         {
             for (int tile = 0; tile < grid.Count; tile++)
             {
@@ -628,7 +682,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         {
             // the inter modes, one anti-diagonal of superblocks per launch (a block's mode context reads the modes of the
             // blocks above and left of it), then every tile's symbols
-            for (int d = 0; d < sbRows + sbCols - 1; d++)
+            for (int d = 0; d < sbRows + sbCols - 1 && !key; d++)
             {
                 _modes(Math.Min(sbRows, sbCols), _mi.View, _entropyArgs.View, frameContext, _tables.View, _maps!.View, _nearest!.View, d);
                 await pacer.LaunchedAsync();
@@ -636,12 +690,14 @@ public sealed class Vp9EncoderGpu : IDisposable
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: modes (diagonals)");
             await EncodeTilesAsync(grid, tileStride, frameContext, pacer);
         }
-        // libvpx's backward adaptation from the frame's counts, then the save (both do nothing for an error resilient frame)
-        _contexts.Adapt(info, _state.View.SubView(Vp9InterEntropy.Counts, Vp9Cnt.Size), 1);
+        // libvpx's backward adaptation from the frame's counts, then the save (both do nothing for an error resilient frame, and for a key
+        // frame: its header has refresh_frame_context = 0, so the next frame starts from the defaults)
+        if (!key) _contexts.Adapt(info, _state.View.SubView(Vp9InterEntropy.Counts, Vp9Cnt.Size), 1);
         _contexts.EndFrame(info);
-        _lastFrameType = 1;
-        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: adaptation + save");
-        _uncompressed(1, _uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, baseQIndex, adapt ? 0 : 1, grid.HeaderArg, filterField);
+        _lastFrameType = key ? 0 : 1;
+        await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "adaptation + save");
+        if (key) _key.UncompressedHeader.Run(_uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, height, baseQIndex, grid.HeaderArg, filterField);
+        else _uncompressed(1, _uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, baseQIndex, adapt ? 0 : 1, grid.HeaderArg, filterField);
         _assemble.RunTiles(_uncompressedHeader.View, _compressedHeader.View, _tile.View, tileStride, _tileLen.View, grid.Count,
             output, _frameLen.View, _uncompressedLen.View, _compressedLen.View);
         await _acc.SynchronizeAsync();
@@ -769,6 +825,21 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (_mvs == null) throw new InvalidOperationException("No frame has been encoded.");
         return await _mvs.View.CopyToHostAsync();
+    }
+
+    /// <summary>Tests: how many blocks of the last frame have each intra luma mode (0 .. 9) and chroma mode (10 .. 19).</summary>
+    internal async Task<int[]> ReadIntraModesAsync()
+    {
+        var mi = await _mi!.View.CopyToHostAsync();
+        var used = new int[20];
+        for (int rec = 0; rec < _miCount; rec++)
+        {
+            int b = rec * Vp9Mi.Stride;
+            if (mi[_miCount * Vp9Mi.Stride + rec] != rec || mi[b + Vp9Mi.Ref0] != Vp9Mi.IntraFrame) continue;
+            used[mi[b + Vp9Mi.Mode]]++;
+            used[10 + mi[b + Vp9Mi.UvMode]]++;
+        }
+        return used;
     }
 
     /// <summary>Tests: the last inter frame's symbol counts (the decoder's FRAME_COUNTS layout, <see cref="Vp9Cnt"/>).</summary>

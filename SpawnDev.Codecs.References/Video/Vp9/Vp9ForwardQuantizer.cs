@@ -29,7 +29,8 @@ public static class Vp9ForwardQuantizer
 
     private static int RoundedDivide(int value, int divisor)
     {
-        if (value >= 0) return (value + divisor / 2) / divisor;
-        return -(((-value) + divisor / 2) / divisor);
+        int level = (Math.Abs(value) + divisor / 2) / divisor;
+        if (level * divisor > 32767) level--;   // VP9: a dequantized coefficient fits 16 bits
+        return value < 0 ? -level : level;
     }
 }

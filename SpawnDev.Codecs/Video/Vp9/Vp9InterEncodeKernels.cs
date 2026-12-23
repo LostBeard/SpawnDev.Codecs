@@ -35,7 +35,11 @@ internal static class Vp9IArg
     public const int DqYDc = SrcY + 3, DqYAc = SrcY + 4, DqUvDc = SrcY + 5, DqUvAc = SrcY + 6;
     /// <summary>The quantizer's dead zone and rounding, in 1/128 of a step (64, 64 = round to nearest).</summary>
     public const int ZbinQ7 = SrcY + 7, RoundQ7 = SrcY + 8;
-    public const int Count = SrcY + 9;
+    /// <summary>The same for intra blocks, and what a bit is worth in their squared error (the transforms' scale: 64 times the pixels').</summary>
+    public const int IntraZbinQ7 = SrcY + 9, IntraRoundQ7 = SrcY + 10, IntraLambda = SrcY + 11;
+    /// <summary>1: a key frame, every block is an intra block.</summary>
+    public const int Key = SrcY + 12;
+    public const int Count = SrcY + 13;
 }
 
 internal static class Vp9InterEncodeKernels
@@ -80,12 +84,14 @@ internal static class Vp9InterEncodeKernels
         for (int k = 0; k < Vp9Mi.Stride; k++) mi[b + k] = 0;
         // BLOCK_8X8 3, 8X16 4, 16X8 5, 16X16 6
         mi[b + Vp9Mi.SbType] = 3 + (high - 1) + 2 * (wide - 1);
-        mi[b + Vp9Mi.Mode] = Vp9ParseKernels.ZeroMv;   // the entropy pass writes the mode it codes
+        // key frames: an intra block (its modes come from the intra wave); else the entropy pass writes the mode it codes
+        bool key = a[Vp9IArg.Key] != 0;
+        mi[b + Vp9Mi.Mode] = key ? Vp9ParseKernels.DcPred : Vp9ParseKernels.ZeroMv;
         mi[b + Vp9Mi.TxSize] = shape == 0 ? 2 : 1;     // TX_16X16, at the edge TX_8X8 (tx_mode ALLOW_32X32)
-        mi[b + Vp9Mi.Ref0] = Vp9Mi.LastFrame;
+        mi[b + Vp9Mi.Ref0] = key ? Vp9Mi.IntraFrame : Vp9Mi.LastFrame;
         mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
         mi[b + Vp9Mi.Interp] = (int)Vp9Interp.EightTap;
-        mi[b + Vp9Mi.Mv0] = mvs[index];
+        if (!key) mi[b + Vp9Mi.Mv0] = mvs[index];
         int slot = LeafSlot(miRow, miCol);
         mi[b + Vp9Mi.TableSlot] = slot;
 

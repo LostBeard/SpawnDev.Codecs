@@ -218,7 +218,7 @@ internal static class Vp9BlockSymbols
 
     /// <summary>
     /// Thread = 8x8 position (superblock of the tile * 64 + z-order). Count mode: the slot's symbol count into <paramref name="slotCounts"/>, and the frame's
-    /// symbol counts (when the frame adapts). Write mode: the slot's symbols that fall in the coder's window. <paramref name="t"/>: <see cref="Vp9PScan.Tables"/>.
+    /// symbol counts (when the frame adapts). Write mode: the slot's symbols that fall in the coder's window. <paramref name="t"/>: <see cref="Vp9EncT.Tables"/>.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SymbolsKernel(Index1D slot, ArrayView<short> levels, ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> a, ArrayView<int> ctx,
@@ -344,8 +344,8 @@ internal static class Vp9BlockSymbols
                 int m = uv ? mi[b + Vp9Mi.UvMode] : sub8 ? mi[b + Vp9Mi.BmiMode + j] : mode;
                 int probs = uv ? (key ? Vp9T.KfUvModeProb : Vp9Ctx.UvMode) + mode * 9
                     : key ? Vp9ParseKernels.KfYModeProbs(mi, rec, above, left, j) : Vp9Ctx.YMode + sizeGroup * 9;
-                int bits = a[Vp9EArg.ModeTok + m * 2], node = 0;
-                for (int k = a[Vp9EArg.ModeTok + m * 2 + 1] - 1; k >= 0; k--)
+                int bits = t[Vp9EncT.ModeTok + m * 2], node = 0;
+                for (int k = t[Vp9EncT.ModeTok + m * 2 + 1] - 1; k >= 0; k--)
                 {
                     int bit = (bits >> k) & 1;
                     Vp8BoolSymbolSink.Put(ref sink, window, bit, key ? t[probs + (node >> 1)] : ctx[probs + (node >> 1)]);

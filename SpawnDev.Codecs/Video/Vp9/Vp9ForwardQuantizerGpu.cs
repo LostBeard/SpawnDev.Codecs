@@ -59,25 +59,34 @@ public static class Vp9ForwardQuantizerGpu
     {
         for (int i = 0; i < count; i++)
         {
-            int q = i == 0 ? dcQ : acQ;
             int v = coefs[coefBase + i];
-            int mag = v < 0 ? -v : v;
-            int level = 0;
-            if (mag * 128 >= zbinQ7 * q) level = (mag + ((roundQ7 * q) >> 7)) / q;
+            int level = LevelOf(v < 0 ? -v : v, i == 0 ? dcQ : acQ, zbinQ7, roundQ7);
             coefs[coefBase + i] = v < 0 ? -level : level;
         }
     }
 
     /// <summary>
+    /// The level of a coefficient of this <paramref name="magnitude"/> (at most 32768) with step <paramref name="q"/>, as <see cref="QuantizeBlockDeadZone"/> makes it. One
+    /// less where the rounded up level's coefficient would not fit 16 bits: VP9 requires that it does, and decoders that keep 16 bits would read another number.
+    /// </summary>
+    internal static int LevelOf(int magnitude, int q, int zbinQ7, int roundQ7)
+    {
+        int level = 0;
+        if (magnitude * 128 >= zbinQ7 * q) level = (magnitude + ((roundQ7 * q) >> 7)) / q;
+        if (level * q > 32767) level--;
+        return level;
+    }
+
+    /// <summary>
     /// Round-half-up signed integer division. Mirrors C#
     /// <c>(value + divisor/2) / divisor</c> for positive values and
-    /// <c>-(((-value) + divisor/2) / divisor)</c> for negatives.
+    /// <c>-(((-value) + divisor/2) / divisor)</c> for negatives, one step closer to zero where the
+    /// dequantized value would not fit 16 bits (<see cref="LevelOf"/>).
     /// Caller guarantees <paramref name="divisor"/> &gt; 0.
     /// </summary>
     private static int RoundedDivide(int value, int divisor)
     {
-        int half = divisor >> 1; // divisor > 0 so >> 1 == /2.
-        if (value >= 0) return (value + half) / divisor;
-        return -(((-value) + half) / divisor);
+        int level = LevelOf(value < 0 ? -value : value, divisor, 64, 64);
+        return value < 0 ? -level : level;
     }
 }
