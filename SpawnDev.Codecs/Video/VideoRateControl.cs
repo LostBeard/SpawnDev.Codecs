@@ -18,7 +18,8 @@ internal readonly record struct CodedFrame(bool Key, int QIndex, int Bytes, bool
 
 internal class VideoRateControl
 {
-    protected const double Exponent = 1.2;
+    /// <summary>How fast a frame's bytes fall with its step, where nothing was measured.</summary>
+    public const double UsualExponent = 1.2;
     /// <summary>A key frame's step is this much finer than the inter frames': its error stays in every frame predicted from it.</summary>
     protected const double KeyFiner = 1.25;
     /// <summary>The most the step changes from one inter frame to the next.</summary>
@@ -44,10 +45,13 @@ internal class VideoRateControl
     /// <param name="steps">The codec's AC quantizer step for each quantizer index.</param>
     /// <param name="finest">The smallest quantizer index to use: content that needs fewer bytes than the bitrate allows gets no finer one.</param>
     /// <param name="bufferSeconds">The player's buffer in seconds of <paramref name="bitrate"/>. Null: none, only the average counts.</param>
-    public VideoRateControl(long bitrate, double framesPerSecond, int frames, int keyInterval, long pixels, IEnumerable<int> steps, int finest, double? bufferSeconds = null)
+    /// <param name="exponent">How fast a frame's bytes fall with its step.</param>
+    public VideoRateControl(long bitrate, double framesPerSecond, int frames, int keyInterval, long pixels, IEnumerable<int> steps, int finest, double? bufferSeconds = null,
+        double exponent = UsualExponent)
     {
         if (bufferSeconds is <= 0) throw new ArgumentOutOfRangeException(nameof(bufferSeconds), "The buffer must hold something.");
         if (bitrate < 1) throw new ArgumentOutOfRangeException(nameof(bitrate), "The bitrate must be positive.");
+        Exponent = exponent;
         _steps = steps.Select(s => (double)s).ToArray();
         _finest = finest;
         _frames = frames;
@@ -58,6 +62,7 @@ internal class VideoRateControl
         if (bufferSeconds is { } seconds) _buffered = _capacity = Math.Max(bitrate / 8.0 * seconds, _frameBytes);
     }
 
+    protected double Exponent { get; }
     protected double[] Steps => _steps;
     protected int Finest => _finest;
     protected double FrameBytes => _frameBytes;
@@ -139,7 +144,7 @@ internal class VideoRateControl
     }
 
     /// <summary>The bytes of a frame at another quantizer step than the one it was coded at.</summary>
-    public static double BytesAt(int bytes, double step, double otherStep) => bytes * Math.Pow(step / otherStep, Exponent);
+    public static double BytesAt(int bytes, double step, double otherStep) => bytes * Math.Pow(step / otherStep, UsualExponent);
 
     protected double Complexity(int index, int bytes) => Math.Max(1, bytes) * Math.Pow(_steps[index], Exponent);
 

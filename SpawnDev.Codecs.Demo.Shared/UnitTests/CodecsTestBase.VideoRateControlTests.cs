@@ -139,13 +139,23 @@ public abstract partial class CodecsTestBase
                 return (total / (frameBytes * frames), error, lowest, again);
             }
             double worst = double.PositiveInfinity, least = double.PositiveInfinity, most = 0, lowest = double.PositiveInfinity;
-            int again = 0;
+            int again = 0, passes = 0;
             for (int seed = 0; seed < 5; seed++)
             {
                 // the first pass and the second meet other noise: a frame does not take exactly what it took before
                 var first = new VideoRateControl(bitrate, 30, frames, interval, pixels, steps, finest);
                 Run(first, seed, fit: false);
-                var two = Run(new VideoTwoPassRateControl(bitrate, 30, frames, interval, pixels, steps, finest, buffer, first.Log), 100 + seed, buffer != null);
+                var second = new VideoTwoPassRateControl(bitrate, 30, frames, interval, pixels, steps, finest, buffer, first.Log);
+                var two = Run(second, 100 + seed, buffer != null);
+                // as VideoFileEncoderGpu: again when the file misses its bytes
+                int more = 0;
+                for (; more < 2 && Math.Abs(second.Miss) > 0.05; more++)
+                {
+                    second = new VideoTwoPassRateControl(bitrate, 30, frames, interval, pixels, steps, finest, buffer, second.Log, second.MeasuredExponent());
+                    two = Run(second, 200 + 100 * more + seed, buffer != null);
+                }
+                if (more > 0 && frames > 60) failures.Add($"{name}: {more} more passes over {frames} frames");
+                passes = Math.Max(passes, 2 + more);
                 var one = Run(new VideoRateControl(bitrate, 30, frames, interval, pixels, steps, finest, buffer), 100 + seed, buffer != null);
                 worst = Math.Min(worst, 10 * Math.Log10(one.Error / two.Error));
                 least = Math.Min(least, two.Part);
@@ -153,7 +163,7 @@ public abstract partial class CodecsTestBase
                 lowest = Math.Min(lowest, two.Lowest);
                 again = Math.Max(again, two.Again);
             }
-            Console.WriteLine($"[report] {name}: {least:P1} to {most:P1} of the bitrate, the error at least {worst:F2} dB below one pass's{(buffer == null ? "" : $"; a buffer of {buffer} s: at least {lowest / size:P0} held, {again} tries again")}");
+            Console.WriteLine($"[report] {name}: {passes} passes, {least:P1} to {most:P1} of the bitrate, the error at least {worst:F2} dB below one pass's{(buffer == null ? "" : $"; a buffer of {buffer} s: at least {lowest / size:P0} held, {again} tries again")}");
             if (least < low || most > high) failures.Add($"{name}: {least:P1} to {most:P1} of the bitrate");
             if (worst < gain) failures.Add($"{name}: the error is only {worst:F2} dB below one pass's");
             if (buffer != null && lowest < 0) failures.Add($"{name}: a frame was {-lowest:F0} bytes larger than what the player had");
@@ -167,6 +177,8 @@ public abstract partial class CodecsTestBase
         Clip("bytes fall slowly with the step", 1_000_000, 300, 128, 0.8, f => f % 100 < 60 ? 0.3 : 0.06, 0.6, 0.97);
         Clip("bytes fall fast with the step", 1_000_000, 300, 128, 1.5, f => f % 100 < 60 ? 3 : 0.6, 0);
         Clip("half a second", 400_000, 15, 128, 1.2, _ => 0.5, 0, 0.95, 1.05);
+        Clip("half a second, bytes fall slowly", 400_000, 15, 128, 0.7, _ => 0.05, 0, 0.94, 1.06);
+        Clip("half a second, bytes fall fast", 400_000, 15, 128, 1.6, _ => 2, 0, 0.94, 1.06);
         Clip("key frames only", 4_000_000, 60, 1, 1.2, _ => 0.5, -0.3);
         Clip("still pictures", 1_000_000, 300, 128, 1.2, _ => 0.002, 0, 0, 1);
         Clip("no finer than 60", 4_000_000, 120, 128, 1.2, _ => 0.5, 0, 0, 1, finest: 60);
@@ -238,7 +250,8 @@ public abstract partial class CodecsTestBase
                     }
                 }
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {codec}, {w}x{h}, {frames} frames, {name}: {total} B{(bitrate > 0 ? $" of {bitrate / 8 * frames / fps}" : "")}, luma MSE {error:F3}" +
-                    $"{(options.VideoBufferSeconds == null ? "" : $", a buffer of {seconds} s ({full:F0} B): at least {lowest:F0} B held, {encoder.LastFramesAgain} tries again")}");
+                    $"{(options.VideoBufferSeconds == null ? "" : $", a buffer of {seconds} s ({full:F0} B): at least {lowest:F0} B held, {encoder.LastFramesAgain} tries again")}" +
+                    string.Concat(encoder.LastVideoPasses.Select((pass, n) => $"; pass {n + 1} {pass.Sum(f => (long)f.Bytes)} B (q:bytes {string.Join(' ', pass.Select(f => $"{f.QIndex}:{f.Bytes}"))})")));
                 return (total, error, lowest);
             }
             var plain = await EncodeAsync($"quantizer {q}", new VideoFileEncodeOptions { Codec = codec, Container = VideoContainer.WebM, FrameChannels = 1, QIndex = q });

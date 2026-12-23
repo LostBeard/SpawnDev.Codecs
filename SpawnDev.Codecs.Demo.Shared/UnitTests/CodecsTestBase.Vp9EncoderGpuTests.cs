@@ -79,7 +79,10 @@ public abstract partial class CodecsTestBase
                         }
                         using var enc = new Vp9EncoderGpu(acc) { DebugMvs = mvs };
                         using var dec = new Vp9DecoderGpu(acc);
-                        int keyBytes = 0, interBytes = 0;
+                        // a picture that is not a multiple of 8 has blocks reaching into padding, where nothing may be coded: the same picture, its edges repeated to a
+                        // multiple of 8, must take about as many bytes
+                        using var padded = field == 5 && q == 30 && (w % 8 != 0 || h % 8 != 0) ? new Vp9EncoderGpu(acc) : null;
+                        int keyBytes = 0, interBytes = 0, paddedBytes = 0;
                         double worst = double.MaxValue;
                         for (int n = 0; n < frames; n++)
                         {
@@ -87,6 +90,19 @@ public abstract partial class CodecsTestBase
                             var (bytes, isKey) = await enc.EncodeFrameAsync(y, u, v, w, h, q);
                             if (isKey != (n == 0)) { failures.Add($"{tag} frame {n}: key = {isKey}"); break; }
                             if (isKey) keyBytes = bytes.Length; else interBytes += bytes.Length;
+                            if (padded != null)
+                            {
+                                int w8 = (w + 7) & ~7, h8 = (h + 7) & ~7;
+                                byte[] Extend(byte[] plane, int fromW, int fromH, int toW, int toH)
+                                {
+                                    var all = new byte[toW * toH];
+                                    for (int i = 0; i < all.Length; i++) all[i] = plane[Math.Min(i / toW, fromH - 1) * fromW + Math.Min(i % toW, fromW - 1)];
+                                    return all;
+                                }
+                                var (same, _) = await padded.EncodeFrameAsync(Extend(y, w, h, w8, h8), Extend(u, (w + 1) / 2, (h + 1) / 2, w8 / 2, h8 / 2),
+                                    Extend(v, (w + 1) / 2, (h + 1) / 2, w8 / 2, h8 / 2), w8, h8, q);
+                                if (!isKey) paddedBytes += same.Length;
+                            }
                             var recon = await enc.ReadReconAsync();
                             Vp9VideoFrame? shown;
                             try { shown = await dec.DecodePacketAsync(bytes); }
@@ -109,12 +125,10 @@ public abstract partial class CodecsTestBase
                             worst = Math.Min(worst, p);
                             if (p < floor) { failures.Add($"{tag} frame {n}: {p:F1} dB < {floor}"); break; }
                         }
-                        report.Add($"{tag}: key {keyBytes} B, inter avg {interBytes / (frames - 1)} B, worst {worst:F1} dB");
-                        // A picture that is not a multiple of 8 has leaves reaching into padding. Nothing may be coded
-                        // there: measured inter / key bytes 36% (80x50), 33% (70x50), 23% (200x9); with the zero
-                        // padded source coded against the prediction 66%, 72% and 101% (every frame, the same step).
-                        if (field == 5 && q == 30 && (w % 8 != 0 || h % 8 != 0) && interBytes / (frames - 1) * 2 > keyBytes)
-                            failures.Add($"{tag}: inter frames average {interBytes / (frames - 1)} B, the key frame {keyBytes} B: more than half (is the padding coded?)");
+                        report.Add($"{tag}: key {keyBytes} B, inter avg {interBytes / (frames - 1)} B{(padded == null ? "" : $" ({paddedBytes / (frames - 1)} with the edges repeated)")}, worst {worst:F1} dB");
+                        // with the zero padded source coded against the prediction the inter frames had twice the bytes and more
+                        if (padded != null && interBytes > paddedBytes * 1.25)
+                            failures.Add($"{tag}: inter frames average {interBytes / (frames - 1)} B, {paddedBytes / (frames - 1)} with the edges repeated: is the padding coded?");
                     }
             // all flat mid-gray: nothing but skipped blocks in the inter frames
             {

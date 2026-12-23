@@ -8,6 +8,8 @@
 // is paid for by the frames before it, evenly. While coding, the plan follows what the frames really take: a slow turn of every step so that the rest of the
 // plan ends at the rest of the bytes.
 // Which frames are key frames is the first pass's decision (PlannedKey): the second pass codes the same frames in the same order.
+// A short file ends before its plan is corrected. When it misses its bytes (Miss), another pass follows, planned from the last one: it was coded near the
+// right steps, and between two passes every frame shows how its bytes follow the step (MeasuredExponent), which one pass has to assume.
 
 namespace SpawnDev.Codecs.Video;
 
@@ -31,17 +33,17 @@ internal sealed class VideoTwoPassRateControl : VideoRateControl
     private readonly int[] _shown;
     // the bytes planned from each frame to the end, of inter frames and of key frames
     private readonly double[] _interAhead, _keyAhead;
-    private readonly double _total;
+    private readonly double _total, _possible;
     // what the frames so far took and what the first pass said they would, inter frames and key frames
     private readonly double[] _took = new double[2], _said = new double[2], _scale = { 1, 1 };
     private double _turn = 1;
     private int _at;
 
-    /// <inheritdoc cref="VideoRateControl(long, double, int, int, long, IEnumerable{int}, int, double?)"/>
-    /// <param name="first">The frames of the first pass, in coding order.</param>
+    /// <inheritdoc cref="VideoRateControl(long, double, int, int, long, IEnumerable{int}, int, double?, double)"/>
+    /// <param name="first">The frames of the pass before this one, in coding order.</param>
     public VideoTwoPassRateControl(long bitrate, double framesPerSecond, int frames, int keyInterval, long pixels, IEnumerable<int> steps, int finest,
-        double? bufferSeconds, IReadOnlyList<CodedFrame> first)
-        : base(bitrate, framesPerSecond, frames, keyInterval, pixels, steps, finest, bufferSeconds)
+        double? bufferSeconds, IReadOnlyList<CodedFrame> first, double exponent = UsualExponent)
+        : base(bitrate, framesPerSecond, frames, keyInterval, pixels, steps, finest, bufferSeconds, exponent)
     {
         int n = first.Count;
         _first = first;
@@ -62,6 +64,7 @@ internal sealed class VideoTwoPassRateControl : VideoRateControl
         double planned = Plan(Math.Exp(high));
         // with a buffer the plan may not be able to spend everything: time in which the full buffer takes nothing is lost
         _total = Capacity > 0 ? Math.Min(total, planned) : total;
+        _possible = Math.Min(total, planned);
         _interAhead = new double[n + 1];
         _keyAhead = new double[n + 1];
         for (int f = n - 1; f >= 0; f--)
@@ -69,6 +72,28 @@ internal sealed class VideoTwoPassRateControl : VideoRateControl
             _interAhead[f] = _interAhead[f + 1] + (first[f].Key ? 0 : _plan[f]);
             _keyAhead[f] = _keyAhead[f + 1] + (first[f].Key ? _plan[f] : 0);
         }
+    }
+
+    /// <summary>After the last frame: the bytes over (or, below 0, under) what the file could take, as a part of that. Not the bitrate's bytes where the finest quantizer needs fewer.</summary>
+    public double Miss => Spent / Math.Max(1, _possible) - 1;
+
+    /// <summary>
+    /// After the last frame: how fast the bytes fell with the step from the pass before to this one, by least squares on the logarithms, frames weighted with their bytes.
+    /// Where the steps hardly changed that says little, and the exponent stays near this pass's.
+    /// </summary>
+    public double MeasuredExponent()
+    {
+        double bytes = 0, square = 0, product = 0;
+        for (int f = 0; f < _at; f++) bytes += Math.Max(_first[f].Bytes, Log[f].Bytes);
+        for (int f = 0; f < _at; f++)
+        {
+            double finer = Math.Log(Steps[_first[f].QIndex] / Steps[Log[f].QIndex]), more = Math.Log((double)Math.Max(1, Log[f].Bytes) / Math.Max(1, _first[f].Bytes));
+            double weight = Math.Max(_first[f].Bytes, Log[f].Bytes) / bytes;
+            square += weight * finer * finer;
+            product += weight * finer * more;
+        }
+        const double Doubt = 0.01;   // the weight of what was assumed: that of a tenth of a step's change (e-fold) in every frame
+        return Math.Clamp((product + Doubt * Exponent) / (square + Doubt), 0.5, 1.8);
     }
 
     /// <inheritdoc/>

@@ -73,7 +73,8 @@ public sealed record VideoFileEncodeOptions
     public double? VideoBufferSeconds { get; init; }
     /// <summary>
     /// With <see cref="VideoBitrate"/>: codes the video twice, the first time only to learn what each frame needs. The file then meets the bitrate closely, and
-    /// its bytes go where they do the most: the quality is more even and, for clips whose content changes, better. Takes up to twice the time.
+    /// its bytes go where they do the most: the quality is more even and, for clips whose content changes, better. Takes up to twice the time. A file that
+    /// misses its bytes by more than a twentieth (short clips can) is coded once or twice more, with what the passes before have shown.
     /// </summary>
     public bool VideoTwoPass { get; init; }
     /// <summary>Opus bitrate in bits per second. Null: 64000 mono, 96000 stereo.</summary>
@@ -366,6 +367,12 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// <summary>Tests: the last file's video packets in coding order: their bytes, and whether they are shown; how many frames were coded again to fit the player's buffer.</summary>
     internal (int Bytes, bool Show)[] LastVideoPackets = System.Array.Empty<(int, bool)>();
     internal int LastFramesAgain;
+    /// <summary>Tests: the frames of every pass over the last file's video that had a bitrate, the last pass at the end.</summary>
+    internal readonly List<IReadOnlyList<CodedFrame>> LastVideoPasses = new();
+
+    /// <summary><see cref="VideoFileEncodeOptions.VideoTwoPass"/>: how far the file's bytes may be from the bitrate's, and how many passes may follow the second for that.</summary>
+    private const double LargestMiss = 0.05;
+    private const int MorePasses = 2;
 
     /// <summary>Encode the video and audio and lay the file out (framing on the host, payloads by reference).</summary>
     private async Task<DeviceFileLayout> LayoutAsync(int frameCount, bool staged, FrameSource frame,
@@ -390,6 +397,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         Task<List<Packet>> VideoAsync(VideoRateControl? rate, bool measure) => EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, codec, q, keyInterval,
             options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets, options, rate, measure);
         VideoRateControl? rate = null;
+        Func<IReadOnlyList<CodedFrame>, double, VideoTwoPassRateControl>? planFrom = null;   // two passes: the next one's plan, from the last one's frames
+        LastVideoPasses.Clear();
         if (options.VideoBitrate is { } bitrate)
         {
             double fps = (double)fpsNum / fpsDen;
@@ -401,11 +410,20 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 // what each frame needs, at quantizers near the final ones: one pass for the average alone, its frames thrown away
                 var first = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest);
                 await VideoAsync(first, measure: true);
-                rate = new VideoTwoPassRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, first.Log);
+                LastVideoPasses.Add(first.Log);
+                planFrom = (log, exponent) => new VideoTwoPassRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, log, exponent);
+                rate = planFrom(first.Log, VideoRateControl.UsualExponent);
             }
             else rate = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds);
         }
         var packets = await VideoAsync(rate, measure: false);
+        if (rate != null) LastVideoPasses.Add(rate.Log);
+        for (int more = 0; more < MorePasses && rate is VideoTwoPassRateControl last && Math.Abs(last.Miss) > LargestMiss; more++)
+        {
+            rate = planFrom!(last.Log, last.MeasuredExponent());
+            packets = await VideoAsync(rate, measure: false);   // from the first frame, over the packets before
+            LastVideoPasses.Add(rate.Log);
+        }
         // audio packets
         OpusPacketStream? opus = null;
         if (audio != null && audio.Samples.Length > 0)
