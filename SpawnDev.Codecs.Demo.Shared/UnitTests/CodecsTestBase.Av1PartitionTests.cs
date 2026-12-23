@@ -53,7 +53,8 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// What the choice of large transforms promises, against what the frame then has: the first inter frame is coded from the same reference with them and without, so
     /// its bits and its squared error differ only by them. The choice lowers squared error + lambda * bits, so that sum has to fall (without the filters, which
-    /// change the error after the choice; with them it is reported).
+    /// change the error after the choice; with them it is reported). The error it promises without filters is the frame's own, where no intra block predicts from
+    /// these and the blocks lie in the picture. The bits by kind of symbol show what it does not see.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task Av1InterFrameEncoder_LargeTransforms_CostWhatTheChoiceSays()
@@ -72,6 +73,8 @@ public abstract partial class CodecsTestBase
                     var bits = new long[2];
                     var error = new long[2];
                     var choices = new List<int[]>();
+                    var kinds = new Dictionary<string, double>[2];
+                    int intra = 0;
                     for (int on = 0; on < 2; on++)
                     {
                         using var enc = new Av1InterFrameEncoderGpu(acc)
@@ -88,7 +91,10 @@ public abstract partial class CodecsTestBase
                                 continue;
                             }
                             if (on != 0) enc.LargeChoices = choices;
+                            enc.TileSymbols = new();
                             bits[on] = 8L * (await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles)).Length;
+                            kinds[on] = Av1BitsByKind(enc.TileSymbols);
+                            intra = enc.LastIntraPositions;
                             byte[] recon = await enc.ReadReconAsync(), source = y.Concat(u).Concat(v).ToArray();
                             for (int i = 0; i < source.Length; i++) error[on] += (source[i] - recon[i]) * (source[i] - recon[i]);
                         }
@@ -97,17 +103,55 @@ public abstract partial class CodecsTestBase
                     double lambda = Math.Max(1, step * step / 16) / 64.0;   // a sample's squared error a bit
                     double saidBits = choices.Sum(c => (c[0] - c[1]) / 512.0), saidError = choices.Sum(c => (double)(c[3] - c[2]));
                     double realBits = bits[1] - bits[0], realError = error[1] - error[0];
-                    double said = saidError + lambda * saidBits, real = realError + lambda * realBits;
+                    double said = saidError + lambda * saidBits, real = realError + lambda * realBits, saidSide = choices.Sum(c => (c[4] - c[5]) / 512.0);
+                    var differences = kinds[0].Keys.Union(kinds[1].Keys).Select(k => (Kind: k, Bits: kinds[1].GetValueOrDefault(k) - kinds[0].GetValueOrDefault(k)))
+                        .Where(d => Math.Abs(d.Bits) >= 0.5).OrderByDescending(d => Math.Abs(d.Bits));
                     string name = $"{w}x{h} q{q}, filters {filters}";
                     Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 large transforms, {name}, first inter frame, {choices.Count} blocks chosen, lambda {lambda:F1}: "
                         + $"off {bits[0]} bits, squared error {error[0]}; with them, said {saidBits:+0;-0;0} bits, error {saidError:+0;-0;0}, cost {said:+0;-0;0}; "
-                        + $"real {realBits:+0;-0;0} bits, error {realError:+0;-0;0}, cost {real:+0;-0;0}");
+                        + $"real {realBits:+0;-0;0} bits, error {realError:+0;-0;0}, cost {real:+0;-0;0}; {intra} intra positions; "
+                        + $"said besides coefficients {saidSide:+0.0;-0.0;0}; symbols {kinds[1].Values.Sum() - kinds[0].Values.Sum():+0.0;-0.0;0}: "
+                        + string.Join(", ", differences.Select(d => $"{d.Kind} {d.Bits:+0.0;-0.0}")));
+                    if (!filters && w == 352 && intra == 0 && saidError != realError) failures.Add($"{name}: the choice said an error of {saidError:+0;-0;0}, the frame has {realError:+0;-0;0}");
                     if (choices.Count == 0) failures.Add($"{name}: no block was chosen, the test needs some");
                     if (!filters && real > 0) failures.Add($"{name}: squared error + {lambda:F1} a bit rises by {real:F0} with large transforms, the choice said {said:F0}");
                 }
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures));
         }
         finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>The bits of a frame's symbols (<see cref="Av1InterFrameEncoderGpu.TileSymbols"/>) by the CDFs they are coded with, which adapt as the range coder's do.</summary>
+    private static Dictionary<string, double> Av1BitsByKind(List<List<int>> symbols)
+    {
+        var names = typeof(Av1ContextLayout).GetFields(System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+            .Where(f => f.IsLiteral && f.Name != "Size" && !f.Name.EndsWith("Len")).Select(f => (At: (int)f.GetRawConstantValue()!, f.Name)).OrderBy(f => f.At).ToArray();
+        var bits = new Dictionary<string, double>();
+        foreach (var tile in symbols.Skip(1))
+        {
+            int[] cdfs = symbols[0].ToArray();
+            int Part(int at, int s) => (s > 0 ? cdfs[at + s - 1] : 32768) - cdfs[at + s];
+            foreach (int entry in tile)
+            {
+                string kind = "raw";
+                double cost = (entry >> 24) & 31;
+                if (entry >= 0)
+                {
+                    int cdf = entry & 0x3FFF, s = (entry >> 14) & 15, count = (entry >> 18) & 31, edge = (entry >> 23) & 3, own = edge == 1 ? 1 : 0;
+                    kind = names.Last(f => f.At <= cdf).Name;
+                    int part = edge == 0 ? Part(cdf, s) : Part(cdf, 3) + Part(cdf, 4) + Part(cdf, 6) + Part(cdf, 1 + own) + Part(cdf, 5 + own * 2) + Part(cdf, 8 + own);
+                    cost = -Math.Log2(Math.Max(part, 1) / 32768.0);
+                    if (edge == 0)
+                    {
+                        int seen = cdfs[cdf + count], rate = 4 + (seen >> 4) + (count > 3 ? 1 : 0);
+                        for (int i = 0; i < count - 1; i++) cdfs[cdf + i] += i < s ? (32768 - cdfs[cdf + i]) >> rate : -(cdfs[cdf + i] >> rate);
+                        if (seen < 32) cdfs[cdf + count]++;
+                    }
+                }
+                bits[kind] = bits.GetValueOrDefault(kind) + cost;
+            }
+        }
+        return bits;
     }
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]

@@ -95,6 +95,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>Tests only: while set, every block that <see cref="LargeTransforms"/> chooses adds what the choice weighed (<see cref="Av1LargeTransformKernels.Choice"/>).</summary>
     internal List<int[]>? LargeChoices;
 
+    /// <summary>
+    /// Tests only: while set, a frame adds the entries of its symbols (Av1SymbolStreamGpu), a list a tile in the stream's order, and before them, as the first
+    /// list, the CDFs its tiles start from (Av1ContextLayout).
+    /// </summary>
+    internal List<List<int>>? TileSymbols;
+
     /// <summary>With <see cref="SmallBlocks"/>: how much closer, in quantizer steps (the AC step) of luma difference, four blocks have to be than one.</summary>
     internal double SplitSteps = 2;
 
@@ -176,10 +182,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidates = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _largeResidual = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int> _transform = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _choose = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _choose = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1LargeTransformArgs, int> _price = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidateLevels = null!, _quantize = null!, _place = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _records = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidateLevels = null!, _place = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _records = null!, _keep = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _inverse = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _largeReconstruct = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int> _coefficients = null!;
@@ -344,9 +350,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => _candidateLevels = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.LevelsKernel),
             async () => _price = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<byte>, Av1LargeTransformArgs, int>(Av1LargeTransformKernels.PriceKernel),
-            async () => _choose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+            async () => _choose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1LargeTransformArgs>(Av1LargeTransformKernels.ChooseKernel),
-            async () => _quantize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.QuantizeKernel),
+            async () => _keep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.KeepKernel),
             async () => _place = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.PlaceKernel),
             async () => _records = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.RecordsKernel),
             async () => _inverse = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Av1ReconKernels.InverseTransformKernel),
@@ -814,7 +820,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                     _priceLevels!.View, a, first);
                 await pacer.LaunchedAsync();
             }
-            _choose(new Index1D(blocks), _source.View, _prediction.View, _frame!.View, _largeBlocks.View, _largeWork.View, a);
+            // what a decoder would show of every candidate: the choice is made on it
+            _records(new Index1D(records), _largeBlocks.View, _largeRecords!.View, a);
+            _inverse(new Index1D(Math.Min(records, Av1ReconKernels.ItxThreads)), _largeRecords.View, _largeWork.View, _tables.View, _inverseScratch!.View, records, 8);
+            await pacer.LaunchedAsync();
+            _choose(new Index1D(blocks), _source.View, _prediction.View, _frame!.View, _coefs.View, _largeBlocks.View, _largeWork.View, a);
             await pacer.LaunchedAsync();
             if (LargeChoices != null)
             {
@@ -822,10 +832,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 for (int block = 0; block < units * 4; block += log2 == 3 ? 4 : 1)
                     if (Av1LargeTransformKernels.Choice(weighed, block) is { } choice) LargeChoices.Add(choice);
             }
-            _quantize(samples, _coefs.View, _largeBlocks.View, _largeWork.View, a);
-            _records(new Index1D(records), _largeBlocks.View, _largeRecords!.View, a);
-            _inverse(new Index1D(Math.Min(records, Av1ReconKernels.ItxThreads)), _largeRecords.View, _largeWork.View, _tables.View, _inverseScratch!.View, records, 8);
-            await pacer.LaunchedAsync();
+            _keep(samples, _coefs.View, _largeBlocks.View, a);
             _largeReconstruct(samples, _prediction.View, _frame.View, _largeBlocks.View, _largeWork.View, a);
             _place(cells, _mi.View, _coefs.View, _largeBlocks.View, a);
             await pacer.LaunchedAsync();
@@ -905,6 +912,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         LastProbabilities = !AdaptProbabilities ? Av1Probabilities.Fixed : keyFrame || !_contextKept ? Av1Probabilities.Adapted : Av1Probabilities.Continued;
         var (cdfs, cdfsAt) = StartingCdfs(LastProbabilities == Av1Probabilities.Continued);
         _startContexts(new Index1D(checked((int)_contexts!.Length)), _contexts.View, cdfs, cdfsAt);
+        if (TileSymbols != null)
+        {
+            TileSymbols.Add((await _contexts.View.SubView(0, Av1ContextLayout.Size).CopyToHostAsync()).ToList());
+            for (int tile = 0; tile < tileCount; tile++) TileSymbols.Add(new List<int>());
+        }
         for (int w = 0; w < slots; w += wave)
         {
             strides.Placement = symPlacement;
@@ -916,6 +928,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 strides.Placement = largePlacement;
                 _coefficients(new Index1D(checked((int)largePlacement.Extent)), _tables.View, _mi.View, _coefs.View, _sym.View, _levels.View, _p, strides, w, _levelsAt);
                 await pacer.LaunchedAsync();
+            }
+            if (TileSymbols != null)
+            {
+                int[] entries = await _sym!.View.CopyToHostAsync();
+                for (int t = 0; t < threads; t++)
+                    TileSymbols[TileSymbols.Count - tileCount + t / wave].AddRange(entries.AsSpan(t * Av1SymbolStreamGpu.SlotInts + 1, entries[t * Av1SymbolStreamGpu.SlotInts]).ToArray());
             }
             strides.Placement = tilePlacement;
             _rangeCode(new Index1D(checked((int)tilePlacement.Extent)), _tile.View, _tileLen.View, _sym.View, _scratchInt.View, _contexts.View, _p, strides, w,
