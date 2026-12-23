@@ -112,11 +112,15 @@ float[] next = await decoder.DecodePacketAsync(nextPacket);
 Both decoders also have `Reset` (another stream, or a seek), `PhaseInversionDisabled` (for stereo that is mixed down to mono later) and
 `LastPacketSamples`; `OpusDecoderGpu` has `Bandwidth` and `GetPitchAsync` as well.
 
-`OggOpusEncoder.EncodeAsync` encodes interleaved int16 or float PCM (8, 12, 16, 24 or 48 kHz, 1 or 2 channels) to a
+`OggOpusEncoder.EncodeAsync` encodes interleaved int16 or float PCM (8, 12, 16, 24 or 48 kHz, 1 to 255 channels) to a
 whole Ogg Opus file or into a `Stream` (managed, JS typed array and `ArrayView1D` overloads): application Audio,
 unconstrained VBR, 20 ms packets, 64000 b/s mono or 96000 b/s stereo unless `OggOpusEncodeOptions.Bitrate` says
-otherwise, pre-skip equal to the encoder's lookahead. `EncodePacketsAsync` returns the packets, the OpusHead and the
-pre-skip for a container writer (`VideoFileEncoderGpu` uses it); `WarmUpAsync` loads the kernels ahead of time.
+otherwise, pre-skip equal to the encoder's lookahead. Three to eight channels are surround sound, in the order of a WAVE file
+(5.1: left, right, centre, low frequencies, left and right behind; `OpusMultistreamEncoderGpu` itself has Vorbis's order unless
+`CreateSurround` is given `waveOrder: true`), at 64000 b/s a stream and 32000 more for a stereo one, as ffmpeg does: 320000 for
+5.1. `ChannelMappingFamily` chooses ambisonics (2, or 3 with a matrix) or separate channels (255) instead. `PacketDurationMs`
+(2.5 to 120), `Bandwidth`, `Signal`, `ForceChannels`, `OutputGainQ8`, `PageDurationUs` and the rest are options too. `EncodePacketsAsync` returns the packets, the OpusHead and the
+pre-skip for a container writer (`VideoFileEncoderGpu` uses it, with `VideoFileEncodeOptions.AudioOptions`); `WarmUpAsync` loads the kernels ahead of time.
 `OggOpusWriter` frames already-encoded packets into Ogg pages (RFC 3533, RFC 7845 OpusHead / OpusTags). The Ogg Opus
 writer and encoder are written from those specifications; the stream layout was worked out by running ffmpeg and reading
 its output, and no FFmpeg code is used.

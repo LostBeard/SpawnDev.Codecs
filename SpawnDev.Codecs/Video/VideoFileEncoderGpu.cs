@@ -82,8 +82,12 @@ public sealed record VideoFileEncodeOptions
     /// misses its bytes by more than a twentieth (short clips can) is coded once or twice more, with what the passes before have shown.
     /// </summary>
     public bool VideoTwoPass { get; init; }
-    /// <summary>Opus bitrate in bits per second. Null: 64000 mono, 96000 stereo.</summary>
+    /// <summary>Opus bitrate in bits per second. Null: 64000 mono, 96000 stereo, and for more channels the sum over their streams (5.1: 320000).</summary>
     public int? AudioBitrate { get; init; }
+
+    /// <summary>The other settings of the sound (<see cref="OggOpusEncodeOptions"/>): packet duration, constant bitrate, bandwidth, channel mapping family and so on. Its tags, vendor and
+    /// serial number are for Ogg files only. <see cref="AudioBitrate"/>, if there is one, goes before its bitrate.</summary>
+    public OggOpusEncodeOptions? AudioOptions { get; init; }
     /// <summary>
     /// A key frame at least every this many frames; the frames between are predicted from the frame before them (much smaller
     /// files for moving pictures that change little from frame to frame). Null: 128. 1: every frame a key frame. A scene cut
@@ -491,7 +495,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         OpusPacketStream? opus = null;
         if (audio != null && audio.Samples.Length > 0)
             opus = await OggOpusEncoder.EncodePacketsAsync(_acc, audio.Samples, audio.SampleRate, audio.Channels,
-                new OggOpusEncodeOptions { Bitrate = options.AudioBitrate });
+                (options.AudioOptions ?? new OggOpusEncodeOptions()) with { Bitrate = options.AudioBitrate ?? options.AudioOptions?.Bitrate });
 
         var layout = new DeviceFileLayout();
         var format = codec == VideoCodec.Vp9 ? Vp9Format.Of(options) : Vp9Format.Usual;
@@ -1108,7 +1112,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (opus != null)
             foreach (var p in opus.Packets)
             {
-                long discardNs = p.Duration < 960 ? (960 - p.Duration) * 1_000_000_000L / 48000 : 0;
+                long discardNs = (opus.PacketSamples - p.Duration) * 1_000_000_000L / 48000;   // of the last packet
                 w.WriteFrame(audio, p.Data, RoundDiv(p.Pts * 1000, 48000), true, RoundDiv(p.Duration * 1000L, 48000), default, discardNs);
             }
         w.Finish();

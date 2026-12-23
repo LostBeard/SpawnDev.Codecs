@@ -19,7 +19,8 @@ namespace SpawnDev.Codecs.Audio.Opus;
 /// Encoder for Opus packets of more than one Opus stream. <see cref="CreateSurround"/> makes the ones of a channel mapping family (1: surround sound of up to 8 channels, 2: ambisonics,
 /// 255: separate channels), <see cref="CreateProjection"/> those of ambisonics with a matrix (3), the constructor any other layout. CELT only, as <see cref="OpusEncoderGpu"/>: byte-identical
 /// to a fixed-point libopus 1.5.2 multistream encoder with OPUS_SET_FORCE_MODE(MODE_CELT_ONLY) (or OPUS_APPLICATION_RESTRICTED_LOWDELAY) at the same settings, complexity 0..9. One instance
-/// per sound. The input is interleaved int16 PCM; the channels of a surround sound are in the order of Vorbis (5.1: left, centre, right, left and right behind, low frequencies).
+/// per sound. The input is interleaved int16 PCM; the channels of a surround sound are in the order of Vorbis (5.1: left, centre, right, left and right behind, low frequencies) or,
+/// if <see cref="CreateSurround"/> is told so, in that of a WAVE file.
 /// </summary>
 public sealed class OpusMultistreamEncoderGpu : IDisposable
 {
@@ -42,6 +43,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     private readonly Kind _kind;
     private readonly int _family, _lfeStream = -1;
     private readonly byte[] _mapping;
+    private readonly int[] _order;                                                          // which channel of the input each one of the mapping is
     private readonly short[]? _demixing;
     private readonly int _demixingGainQ8;
     private readonly LaunchPacer _pacer;
@@ -53,12 +55,12 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense>? _surroundState, _surroundWork, _bandLogE;
     private readonly CeltModeGpu _mode;
     private readonly IDisposable? _modeBuffer;
-    private readonly int _positions, _maskOffset;
+    private readonly int _positions, _packedOrder, _maskOffset;
 
     private Task? _kernelsLoad;
     private Action<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int>? _takeKernel;
     private Action<Index1D, ArrayView<short>, ArrayView<short>, ArrayView<int>, int, int, int, int>? _mixKernel;
-    private Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, CeltModeGpu, int, int, int>? _analysisKernel;
+    private Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, CeltModeGpu, int, int, int, int>? _analysisKernel;
     private Action<Index1D, ArrayView<int>, int, int, int>? _maskKernel;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int>? _maskToStreamKernel;
 
@@ -70,7 +72,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     public OpusMultistreamEncoderGpu(Accelerator accelerator, int sampleRateHz, int channelCount, int streamCount, int coupledCount, ReadOnlySpan<byte> mapping,
         OpusEncoderApplication application)
         : this(accelerator, sampleRateHz, channelCount, streamCount, coupledCount, Checked(channelCount, streamCount, coupledCount, mapping), application, Kind.Separate,
-            channelCount <= 2 && streamCount == 1 && coupledCount == channelCount - 1 && mapping[0] == 0 ? 0 : 255, null, null, 0)
+            channelCount <= 2 && streamCount == 1 && coupledCount == channelCount - 1 && mapping[0] == 0 ? 0 : 255, null, null, 0, false)
     {
     }
 
@@ -78,8 +80,11 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     /// An encoder for the channels of a mapping family (libopus opus_multistream_surround_encoder_create): 0 for mono and stereo, 1 for surround sound of 1 to 8 channels, 2 for ambisonics
     /// (all channels of an order, and perhaps a stereo pair beside them), 255 for channels that have nothing to do with each other. Surround sound gives its channels bits by how much they
     /// mask each other. Set its <see cref="Bitrate"/>: without one libopus codes it narrowband, and so does this.
+    /// With <paramref name="waveOrder"/> the input of family 1 has its channels in the order of a WAVE file (5.1: left, right, centre, low frequencies, left and right behind), which is
+    /// also the order of a <see cref="SpawnDev.Codecs.Video.LoadedAudio"/>; the packets are the same as from Vorbis's order.
     /// </summary>
-    public static OpusMultistreamEncoderGpu CreateSurround(Accelerator accelerator, int sampleRateHz, int channelCount, int mappingFamily, OpusEncoderApplication application)
+    public static OpusMultistreamEncoderGpu CreateSurround(Accelerator accelerator, int sampleRateHz, int channelCount, int mappingFamily, OpusEncoderApplication application,
+        bool waveOrder = false)
     {
         if (channelCount is < 1 or > 255) throw new ArgumentOutOfRangeException(nameof(channelCount));
         int streams, coupled;
@@ -103,7 +108,8 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
                 throw new ArgumentException($"Channel mapping family {mappingFamily} does not have {channelCount} channels.", nameof(mappingFamily));
         }
         var kind = mappingFamily == 1 && channelCount > 2 ? Kind.Surround : mappingFamily == 2 ? Kind.Ambisonics : Kind.Separate;
-        return new OpusMultistreamEncoderGpu(accelerator, sampleRateHz, channelCount, streams, coupled, mapping, application, kind, mappingFamily, null, null, 0);
+        return new OpusMultistreamEncoderGpu(accelerator, sampleRateHz, channelCount, streams, coupled, mapping, application, kind, mappingFamily, null, null, 0,
+            waveOrder && mappingFamily == 1);
     }
 
     /// <summary>
@@ -126,17 +132,20 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
                 demix[column * channelCount + row] = demixing[column * size + row];
             }
         var mapping = Enumerable.Range(0, channelCount).Select(i => (byte)i).ToArray();
-        return new OpusMultistreamEncoderGpu(accelerator, sampleRateHz, channelCount, streams, coupled, mapping, application, Kind.Separate, 3, mix, demix, gain);
+        return new OpusMultistreamEncoderGpu(accelerator, sampleRateHz, channelCount, streams, coupled, mapping, application, Kind.Separate, 3, mix, demix, gain, false);
     }
 
     private OpusMultistreamEncoderGpu(Accelerator accelerator, int sampleRateHz, int channelCount, int streamCount, int coupledCount, byte[] mapping, OpusEncoderApplication application,
-        Kind kind, int family, int[]? mixing, short[]? demixing, int demixingGainQ8)
+        Kind kind, int family, int[]? mixing, short[]? demixing, int demixingGainQ8, bool waveOrder)
     {
         ArgumentNullException.ThrowIfNull(accelerator);
         _accelerator = accelerator;
         ChannelCount = channelCount;
         CoupledCount = coupledCount;
         _mapping = mapping;
+        _order = Enumerable.Range(0, channelCount).ToArray();
+        if (waveOrder)
+            for (int c = 0; c < channelCount; c++) _order[SpawnDev.Codecs.Video.SoundLoaderGpu.VorbisOrder(channelCount) >> (c << 2) & 15] = c;
         _kind = kind;
         _family = family;
         _demixing = demixing;
@@ -164,7 +173,11 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
             8 => new[] { 1, 2, 3, 1, 3, 1, 3, 0 },
             _ => new[] { 1, 2, 3, 1, 3, 0 },
         };
-        for (int c = 0; c < channelCount; c++) _positions |= positions[c] << 2 * c;
+        for (int c = 0; c < channelCount; c++)
+        {
+            _positions |= positions[c] << 2 * c;
+            _packedOrder |= _order[c] << 4 * c;
+        }
         _maskOffset = CeltOps.HALF16(CeltOps.celt_log2((2 << 14) / (channelCount - 1)));
     }
 
@@ -203,7 +216,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     /// <summary>The channel mapping family for a container (<see cref="GetOpusHead"/>).</summary>
     public int MappingFamily => _family;
 
-    /// <summary>For each input channel the coded one that it is (255: none).</summary>
+    /// <summary>For each input channel the coded one that it is (255: none), in the order of the OpusHead: Vorbis's for surround sound.</summary>
     public ReadOnlySpan<byte> Mapping => _mapping;
 
     /// <summary>What makes the channels of the coded ones again (channel mapping family 3; empty for the others): a column of <see cref="ChannelCount"/> factors (1.0 = 32768) for each coded
@@ -328,7 +341,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
         else
             _mixKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, ArrayView<int>, int, int, int, int>(MixKernel);
         if (_kind != Kind.Surround) return;
-        _analysisKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, CeltModeGpu, int, int, int>(SurroundAnalysisKernel);
+        _analysisKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, CeltModeGpu, int, int, int, int>(SurroundAnalysisKernel);
         _maskKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int>(SurroundMaskKernel);
         _maskToStreamKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(MaskToStreamKernel);
     }
@@ -381,7 +394,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
         await EnsureKernelsAsync();
         if (_kind == Kind.Surround)
         {
-            _analysisKernel!(ChannelCount, pcm, _surroundState!.View, _surroundWork!.View, _bandLogE!.View, _mode, frameSize, ChannelCount, 48000 / fs);
+            _analysisKernel!(ChannelCount, pcm, _surroundState!.View, _surroundWork!.View, _bandLogE!.View, _mode, frameSize, ChannelCount, _packedOrder, 48000 / fs);
             _maskKernel!(Nb, _bandLogE.View, ChannelCount, _positions, _maskOffset);
         }
         bool vbr = Vbr;
@@ -427,7 +440,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
             int left = Array.IndexOf(_mapping, (byte)(coupled ? 2 * s : s + CoupledCount)), right = coupled ? Array.IndexOf(_mapping, (byte)(2 * s + 1)) : left;
             int width = coupled ? 2 : 1;
             var input = enc.EnsureInput(frameSize * width);
-            if (_mixing == null) _takeKernel!(frameSize * width, pcm, input, ChannelCount, width, left, right);
+            if (_mixing == null) _takeKernel!(frameSize * width, pcm, input, ChannelCount, width, _order[left], _order[right]);
             else _mixKernel!(frameSize * width, pcm, input, _mixing.View, ChannelCount, width, left, right);
             if (_kind == Kind.Surround) _maskToStreamKernel!(Nb * width, _bandLogE!.View, enc.CeltWork, left, right);
             var frames = await enc.EncodeFramesAsync(input, frameSize, limit);
@@ -506,15 +519,16 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
         input[n] = (short)((sum + 64) >> 7);
     }
 
-    /// <summary>The first half of surround_analysis, one thread a channel: the energy of its bands (for more than 20 ms the most of any 20 ms), spread over the bands beside them.</summary>
+    /// <summary>The first half of surround_analysis, one thread a channel: the energy of its bands (for more than 20 ms the most of any 20 ms), spread over the bands beside them.
+    /// <paramref name="order"/> has four bits for where the input has each channel.</summary>
     private static void SurroundAnalysisKernel(Index1D channel, ArrayView<short> pcm, ArrayView<int> state, ArrayView<int> work, ArrayView<int> bandLogE, CeltModeGpu mode, int samples,
-        int channels, int upsample)
+        int channels, int order, int upsample)
     {
         int c = channel, frameSize = samples * upsample, freqSize = CeltOps.IMIN(960, frameSize), lm = 0;
         while (lm < 3 && 120 << lm != frameSize) lm++;
         int memory = c * SurroundStateInts, inAt = c * SurroundWorkInts, freqAt = inAt + MaxFrame + Overlap, bandsAt = freqAt + 960, mostAt = bandsAt + Nb, scratch = mostAt + Nb;
         for (int i = 0; i < Overlap; i++) work[inAt + i] = state[memory + i];
-        CeltEncoderAnalysisGpu.Preemphasis(pcm, c, channels, work, inAt + Overlap, frameSize, upsample, state, memory + Overlap);
+        CeltEncoderAnalysisGpu.Preemphasis(pcm, order >> 4 * c & 15, channels, work, inAt + Overlap, frameSize, upsample, state, memory + Overlap);
         for (int i = 0; i < Nb; i++) work[mostAt + i] = 0;
         for (int at = 0; at < frameSize; at += freqSize)
         {

@@ -26,11 +26,18 @@ namespace SpawnDev.Codecs.Container.Ogg;
 /// <summary>Settings of an <see cref="OggOpusWriter"/> (the OpusHead and OpusTags fields and the page layout).</summary>
 public sealed record OggOpusWriterOptions
 {
-    /// <summary>Output channels, 1 or 2 (channel mapping family 0).</summary>
+    /// <summary>Output channels: 1 or 2 (channel mapping family 0), or as many as <see cref="OpusHead"/> says.</summary>
     public required int Channels { get; init; }
 
     /// <summary>Samples at 48 kHz the decoder drops from the start (the encoder's lookahead, RFC 7845 section 4.2).</summary>
     public required int PreSkip { get; init; }
+
+    /// <summary>
+    /// The whole OpusHead packet, for the channel mapping families that need more than the settings here say (surround sound, ambisonics, separate channels:
+    /// <see cref="SpawnDev.Codecs.Audio.Opus.OpusMultistreamEncoderGpu.GetOpusHead"/>). <see cref="Channels"/> and <see cref="PreSkip"/> must be those in it, and
+    /// <see cref="InputSampleRate"/> and <see cref="OutputGain"/> are not used. Null: an OpusHead of family 0.
+    /// </summary>
+    public byte[]? OpusHead { get; init; }
 
     /// <summary>The original input sample rate, informational (OpusHead).</summary>
     public int InputSampleRate { get; init; } = 48000;
@@ -80,7 +87,13 @@ public sealed class OggOpusWriter : IDisposable
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(options);
         if (!stream.CanWrite) throw new ArgumentException("The stream is not writable.", nameof(stream));
-        if (options.Channels is not (1 or 2)) throw new ArgumentOutOfRangeException(nameof(options), "Channels must be 1 or 2.");
+        if (options.OpusHead is { } head)
+        {
+            if (head.Length < 19 || !head.AsSpan(0, 8).SequenceEqual("OpusHead"u8)) throw new ArgumentException("Not an OpusHead.", nameof(options));
+            if (head[9] != options.Channels || BinaryPrimitives.ReadUInt16LittleEndian(head.AsSpan(10)) != options.PreSkip)
+                throw new ArgumentException("Channels and PreSkip are not those of the OpusHead.", nameof(options));
+        }
+        else if (options.Channels is not (1 or 2)) throw new ArgumentOutOfRangeException(nameof(options), "Channels must be 1 or 2 without an OpusHead.");
         if (options.PreSkip is < 0 or > ushort.MaxValue) throw new ArgumentOutOfRangeException(nameof(options), "PreSkip must be 0..65535.");
         if (options.InputSampleRate < 0) throw new ArgumentOutOfRangeException(nameof(options), "InputSampleRate must not be negative.");
         if (options.PageDurationUs < 0) throw new ArgumentOutOfRangeException(nameof(options), "PageDurationUs must not be negative.");
@@ -89,7 +102,7 @@ public sealed class OggOpusWriter : IDisposable
         _leaveOpen = leaveOpen;
         _options = options;
 
-        WriteHeaderPacket(BuildOpusHead(options));
+        WriteHeaderPacket(options.OpusHead ?? BuildOpusHead(options));
         WriteHeaderPacket(BuildOpusTags(options));
     }
 

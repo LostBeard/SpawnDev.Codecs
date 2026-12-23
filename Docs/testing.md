@@ -70,6 +70,7 @@ assembly):
 | `scripts/audio/make_opus_fixtures.py`, `make_opus_encoder_fixtures.py` | libopus 1.5.2 (fixed point, built from source) | `TestData/Opus`, `TestData/OpusEnc` |
 | `scripts/audio/make_flac_decoder_fixtures.py`, `make_flac_encoder_fixtures.py`, `flac_decode.py` | FFmpeg and libFLAC | `TestData/FlacDec`, `TestData/FlacEnc` |
 | `scripts/audio/make_mp3_decoder_fixtures.py`, `minimp3_ref.c` | minimp3 | `TestData/Mp3Dec` |
+| `scripts/audio/make_opus_channel_file_cases.py` | libopus 1.5.2 (fixed point, built from source) | the table in `CodecsTestBase.OpusFileChannelsTests.cs` |
 | `scripts/audio/make_ogg_opus_fixtures.py`, `make_ogg_opus_layout_fixtures.py` | the ffmpeg binary, as a black box | `TestData/OggOpus`, `TestData/OggOpusLayout` |
 | `scripts/images/make_webp_anim_lossy_fixtures.py` | Pillow 13 / libwebp 1.6.0 | `TestData/WebPAnimLossy` |
 | `scripts/video/make_webm_mux_fixtures.py`, `make_mp4_mux_fixtures.py` | `ffmpeg -c copy -fflags +bitexact` | `TestData/WebMMux`, `TestData/Mp4Mux` |

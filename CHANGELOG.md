@@ -29,6 +29,10 @@
   `OpusMultistreamDecoderGpu.CreateProjection` decodes ambisonics with a matrix (channel mapping family 3), which ffmpeg does not; WebM and Matroska files with it load.
 - **NEW: `OpusMultistreamEncoderGpu`**: Opus packets of more than two channels, CELT only: surround sound of 3 to 8 channels, ambisonics with and without a matrix, separate
   channels and any other layout, after libopus's multistream and projection encoders.
+- **NEW: Opus files with more than two channels.** `OggOpusEncoder` and `VideoFileEncoderGpu` (MP4, WebM, Matroska) take 3 to 8 channels as surround sound, in the order of a WAVE
+  file, which is the one the loaders return; ambisonics and separate channels by `OggOpusEncodeOptions.ChannelMappingFamily`. MP4 has no place for a matrix (family 3) and refuses it.
+  More options: `PacketDurationMs`, `Bandwidth`, `MaxBandwidth`, `Signal`, `ForceChannels`, `PredictionDisabled`, `LsbDepth`, `OutputGainQ8`, `PageDurationUs`, and for the
+  sound of a video file all of them by `VideoFileEncodeOptions.AudioOptions`. `OggOpusWriterOptions.OpusHead` takes a whole header.
 - **FIXED: `OpusEncoderGpu.Bitrate` went up to 750000 for each channel**, where libopus stops at 300000 (in every release since 1.0.0). A mono stream above 300 kb/s, or a stereo
   one above 600, was not the one libopus makes.
 - **NEW: a lost Opus packet from the copy in the next one** (in-band FEC): `DecodeLostAsync(samples, nextPacket)` on both Opus decoders is libopus's `decode_fec`, and

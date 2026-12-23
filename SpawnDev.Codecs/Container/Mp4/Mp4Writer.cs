@@ -180,6 +180,7 @@ public sealed class Mp4Writer : IDisposable
         if (_started) throw new InvalidOperationException("Add every track before the first frame.");
         var h = track.OpusHead;
         if (h == null || h.Length < 19 || Encoding.ASCII.GetString(h, 0, 8) != "OpusHead") throw new ArgumentException("Not an OpusHead.", nameof(track));
+        if (h[18] == 3) throw new NotSupportedException("MP4 has no place for an Opus track with a demixing matrix (channel mapping family 3); WebM and Matroska do.");
         if (h[18] != 0 && h.Length < 21 + h[9]) throw new ArgumentException("OpusHead channel mapping table missing.", nameof(track));
         _tracks.Add(new Track { Audio = track, Timescale = 48000 });
         return _tracks.Count;
