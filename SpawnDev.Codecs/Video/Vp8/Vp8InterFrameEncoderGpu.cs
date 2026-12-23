@@ -118,6 +118,86 @@ public readonly record struct Vp8QuantizerDeltas(int Y1Dc = 0, int Y2Dc = 0, int
     }
 }
 
+/// <summary>What a VP8 inter frame copies to golden or alt-ref before it takes their places itself (RFC 6386 section 9.7).</summary>
+internal enum Vp8ReferenceCopy
+{
+    /// <summary>Nothing: the frame that is there stays.</summary>
+    None = 0,
+    /// <summary>The last frame (as it was before this one).</summary>
+    Last = 1,
+    /// <summary>The other one of the two: alt-ref to golden, golden to alt-ref.</summary>
+    Other = 2,
+}
+
+/// <summary>
+/// What a VP8 frame does with the three frames a decoder keeps and with its probabilities, and whether it is shown (RFC 6386 sections 9.1, 9.7, 9.10, 9.11).
+/// A key frame becomes all three; only <see cref="Show"/> and <see cref="KeepProbabilities"/> count for it.
+/// </summary>
+internal sealed class Vp8FrameOptions
+{
+    /// <summary>False: a decoder shows nothing for this frame; later frames can predict from it.</summary>
+    public bool Show { get; init; } = true;
+
+    /// <summary>Whether the frame becomes the last frame (true, the default), golden, alt-ref.</summary>
+    public bool RefreshLast { get; init; } = true;
+
+    /// <inheritdoc cref="RefreshLast"/>
+    public bool RefreshGolden { get; init; }
+
+    /// <inheritdoc cref="RefreshLast"/>
+    public bool RefreshAltRef { get; init; }
+
+    /// <summary>What golden becomes where the frame does not refresh it.</summary>
+    public Vp8ReferenceCopy CopyToGolden { get; init; }
+
+    /// <summary>What alt-ref becomes where the frame does not refresh it.</summary>
+    public Vp8ReferenceCopy CopyToAltRef { get; init; }
+
+    /// <summary>
+    /// Vectors on golden point the other way in time than those on the last frame (golden is a later picture): a neighbour's vector is turned round before
+    /// it predicts one on a reference of another sign bias.
+    /// </summary>
+    public bool GoldenSignBias { get; init; }
+
+    /// <summary>As <see cref="GoldenSignBias"/>, for alt-ref: a later picture's hidden frame.</summary>
+    public bool AltRefSignBias { get; init; }
+
+    /// <summary>False: the probabilities this frame updates are its own; the next frame starts from those before it.</summary>
+    public bool KeepProbabilities { get; init; } = true;
+
+    internal void Check()
+    {
+        if ((RefreshGolden && CopyToGolden != Vp8ReferenceCopy.None) || (RefreshAltRef && CopyToAltRef != Vp8ReferenceCopy.None))
+            throw new ArgumentException("A VP8 frame that refreshes golden or alt-ref cannot copy another frame to it.");
+        // libvpx copies to alt-ref first, so golden would get alt-ref's new frame; other decoders take the old one
+        if (CopyToGolden == Vp8ReferenceCopy.Other && CopyToAltRef != Vp8ReferenceCopy.None)
+            throw new ArgumentException("VP8 decoders disagree on a frame that copies alt-ref to golden and another frame to alt-ref.");
+    }
+}
+
+/// <summary>
+/// What a VP8 key frame tells a player and does not change the decoded picture (RFC 6386 sections 9.1, 9.2).
+/// </summary>
+internal sealed class Vp8KeyFrameHeader
+{
+    /// <summary>How much larger than coded the picture should be shown: 0 as coded, 1 by 5/4, 2 by 5/3, 3 by 2.</summary>
+    public int HorizontalScale { get; init; }
+
+    /// <inheritdoc cref="HorizontalScale"/>
+    public int VerticalScale { get; init; }
+
+    /// <summary>The colour space bit: false is the only defined one (BT.601); true is reserved.</summary>
+    public bool ReservedColorSpace { get; init; }
+
+    /// <summary>The clamping type: true promises a decoder that no value of the pictures ever needs clamping to 0 .. 255. This encoder does not check that.</summary>
+    public bool NoClampingNeeded { get; init; }
+
+    internal void Check()
+    {
+        if (HorizontalScale is < 0 or > 3 || VerticalScale is < 0 or > 3) throw new ArgumentOutOfRangeException(nameof(HorizontalScale), "A VP8 key frame's scales are 0 .. 3.");
+    }
+}
+
 /// <summary>VP8 inter frames on the accelerator (see the file header). Internal while the encoder grows (V1 .. V5).</summary>
 internal sealed class Vp8InterFrameEncoderGpu : IDisposable
 {
@@ -146,7 +226,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         int, int, int, int> _price = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         int, int, int, int> _commit = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int> _splitSearch = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int, int> _splitSearch = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
         int, int, int, int, int> _intraBlocks = null!;
     private Action<KernelConfig, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
@@ -184,6 +264,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private long _frameBytes;
     // which of the frames in _frames LAST, golden and alt-ref are (several can be the same one); the frame being coded takes another
     private int _refSlot, _goldenSlot, _altSlot;
+    private int _codedSlot;        // the frame coded last, a reference or not
     private const int FrameSlots = 4;
     private int _sinceGolden;      // inter frames since golden was refreshed
     private bool _hasReference;
@@ -221,6 +302,28 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
 
     /// <summary>Inter frames from one golden refresh to the next (libvpx's one-pass default is 7).</summary>
     internal int GoldenInterval = 7;
+
+    /// <summary>
+    /// What the frames from the next one on do with the references and the probabilities, and whether they are shown. Null, the default: shown, the
+    /// probabilities kept, the references by <see cref="GoldenReferences"/>.
+    /// </summary>
+    internal Vp8FrameOptions? Frame
+    {
+        get => _frame;
+        set { value?.Check(); _frame = value; }
+    }
+    private Vp8FrameOptions? _frame;
+    private static readonly Vp8FrameOptions PlainFrame = new(), GoldenFrame = new() { RefreshGolden = true, CopyToAltRef = Vp8ReferenceCopy.Other };
+
+    /// <summary>What key frames tell a player (null, the default: nothing).</summary>
+    internal Vp8KeyFrameHeader? KeyFrameHeader
+    {
+        get => _keyFrameHeader;
+        set { value?.Check(); _keyFrameHeader = value; }
+    }
+    private Vp8KeyFrameHeader? _keyFrameHeader;
+    // the probabilities before a frame that does not keep its own: the coefficients', then the modes' and vectors'
+    private readonly MemoryBuffer1D<byte, Stride1D.Dense> _savedProbs;
 
     /// <summary>
     /// Segments of macroblocks with their own quantizer and loop filter level (V4d; null, the default: none). A new object is sent with the next
@@ -321,6 +424,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// <summary>The SPLITMV macroblocks the last inter frame coded.</summary>
     public int LastSplitMacroblocks { get; private set; }
 
+    /// <summary>Those of them on golden or alt-ref.</summary>
+    public int LastOtherSplitMacroblocks { get; private set; }
+
     /// <summary>The macroblocks the last inter frame predicted from golden, and from alt-ref.</summary>
     public int LastGoldenMacroblocks { get; private set; }
 
@@ -351,6 +457,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         Array.Copy(full, Vp8FullTables.DefaultCoef, tables, Vp8InterEncodeKernels.ProbsAt, 1056);
         Array.Copy(full, Vp8FullTables.DefaultCoef, tables, Vp8InterEncodeKernels.EstAt, 1056);
         _tables = accelerator.Allocate1D(tables);
+        _savedProbs = accelerator.Allocate1D<byte>(1056 + Vp8InterEncodeKernels.ModeSlots);
         // vp8_prob_cost: a bool of probability p / 256 costs -log2(p / 256) bits, in 1/256 bits
         var cost = new int[256];
         for (int p = 1; p < 256; p++) cost[p] = (int)Math.Round(-Math.Log2(p / 256.0) * 256);
@@ -401,7 +508,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             async () => _activityMap = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, int>(Vp8InterEncodeKernels.ActivityMapKernel),
             async () => _residual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>,
                 ArrayView<long>, ArrayView<int>, int, int, int>(Vp8InterEncodeKernels.ResidualKernel),
-            async () => _splitSearch = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int>(Vp8InterEncodeKernels.SplitSearchKernel),
+            async () => _splitSearch = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int, int>(Vp8InterEncodeKernels.SplitSearchKernel),
             async () => _candidates = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CandidateKernel),
             async () => _codeCandidates = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
@@ -475,7 +582,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// <summary>What a key frame leaves: LAST, golden and alt-ref are all the frame in <paramref name="slot"/>.</summary>
     private void SetAllReferences(int slot)
     {
-        _refSlot = _goldenSlot = _altSlot = slot;
+        _refSlot = _goldenSlot = _altSlot = _codedSlot = slot;
         _sinceGolden = 0;
     }
 
@@ -561,14 +668,15 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         Prepare(width, height);
         await EnsureKernelsAsync();
         _zeroMv(new Index1D(_mbCols * _mbRows), _recs!.View, _mvs!.View);
-        SetGoldenRefresh(false);
+        EnsureDequantizers(qIndex);
+        StartFrame(PlainFrame);
         // no segments either: the next frame that has them sends them again
         SetSegmentHeader(enabled: false);
         _segmentRestart = true;
         _meta!.View.SubView(Vp8InterEncodeKernels.MetaFilterRestart, 1).CopyFromCPU(new[] { 0 });
         // no loop filter: the decoder must show the reference as it is (filtering it again would change it)
         _meta.View.SubView(Vp8FullMeta.FilterLevel, 1).CopyFromCPU(new[] { 0 });
-        return await WriteFrameAsync(qIndex);
+        return await WriteFrameAsync(qIndex, PlainFrame);
     }
 
     /// <summary>
@@ -640,13 +748,14 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         bool golden = GoldenReferences && _goldenSlot != _refSlot, alt = GoldenReferences && _altSlot != _refSlot && _altSlot != _goldenSlot;
         // launches over the whole picture: a submission each
         var searchPacer = new LaunchPacer(_acc, flushEvery: 1, waitEvery: 4);
+        int goldenAt = golden ? (int)(_goldenSlot * _frameBytes) : -1, altAt = alt ? (int)(_altSlot * _frameBytes) : -1;
         if (golden) await SearchReferenceAsync(src, _goldenSlot, 1, lengthCost, searchPacer);
         if (alt) await SearchReferenceAsync(src, _altSlot, 2, lengthCost, searchPacer);
         await SearchReferenceAsync(src, _refSlot, 0, lengthCost, searchPacer);
         if (SplitMacroblocks)
             for (int sub = 0; sub < 2; sub++)   // the 8x8 quadrants, then the 4x4 sub-blocks from their vectors
             {
-                _splitSearch(new Index1D(_mbCols * _mbRows * (sub == 0 ? 4 : 16)), _frames!.View, _itab.View, src, _mvs!.View, (int)refAt, _mbCols, _mbRows,
+                _splitSearch(new Index1D(_mbCols * _mbRows * (sub == 0 ? 4 : 16)), _frames!.View, _itab.View, src, _mvs!.View, (int)refAt, goldenAt, altAt, _mbCols, _mbRows,
                     SadPerBit(qIndex), sub, Taps);
                 await searchPacer.LaunchedAsync();
             }
@@ -666,13 +775,18 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         // diagonal by diagonal: the inter choice, the intra choice, the decoder's own reconstruction
         var cur = _frames.View.SubView(curAt, _frameBytes);
         _q.View.SubView(Vp8InterEncodeKernels.QArg.CurBase, 2).CopyFromCPU(new[] { curAt, (int)refAt });
-        _q.View.SubView(Vp8InterEncodeKernels.QArg.GoldenBase, 2).CopyFromCPU(new[] { golden ? (int)(_goldenSlot * _frameBytes) : -1, alt ? (int)(_altSlot * _frameBytes) : -1 });
-        bool refreshGolden = GoldenReferences && ++_sinceGolden >= GoldenInterval;
-        SetGoldenRefresh(refreshGolden);
+        _q.View.SubView(Vp8InterEncodeKernels.QArg.GoldenBase, 2).CopyFromCPU(new[] { goldenAt, altAt });
+        var frame = _frame ?? (GoldenReferences && ++_sinceGolden >= GoldenInterval ? GoldenFrame : PlainFrame);
+        StartFrame(frame);
         await WavePassesAsync(src, cur, curAt, inter: true);
-        int length = await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: false, output);
-        // the decoder's order (libvpx swap_frame_buffers): golden to alt-ref, then this frame to golden
-        if (refreshGolden) { _altSlot = _goldenSlot; _goldenSlot = curSlot; _sinceGolden = 0; }
+        int length = await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: false, frame, output);
+        // as the decoder (libvpx swap_frame_buffers): the copies, then this frame
+        int last = _refSlot, golden0 = _goldenSlot, alt0 = _altSlot;
+        if (frame.CopyToAltRef != Vp8ReferenceCopy.None) _altSlot = frame.CopyToAltRef == Vp8ReferenceCopy.Last ? last : golden0;
+        if (frame.CopyToGolden != Vp8ReferenceCopy.None) _goldenSlot = frame.CopyToGolden == Vp8ReferenceCopy.Last ? last : alt0;
+        if (frame.RefreshGolden) { _goldenSlot = curSlot; _sinceGolden = 0; }
+        if (frame.RefreshAltRef) _altSlot = curSlot;
+        if (frame.RefreshLast) _refSlot = curSlot;
         return length;
     }
 
@@ -711,9 +825,19 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _meta.View.SubView(Vp8InterEncodeKernels.MetaSegmentRestart, 1).CopyFromCPU(new[] { enabled && restart ? 1 : 0 });
     }
 
-    /// <summary>The header's golden fields: this frame becomes golden and the golden frame before it alt-ref, or neither changes.</summary>
-    private void SetGoldenRefresh(bool refresh)
-        => _meta!.View.SubView(Vp8FullMeta.RefreshGolden, 4).CopyFromCPU(new[] { refresh ? 1 : 0, 0, 0, refresh ? 2 : 0 });   // refresh golden / alt, copy to golden / alt
+    /// <summary>The header's fields of <paramref name="frame"/>, and of a key frame what it tells a player; the sign biases for the decisions. After EnsureDequantizers.</summary>
+    private void StartFrame(Vp8FrameOptions frame)
+    {
+        static int Bit(bool b) => b ? 1 : 0;
+        int signGolden = Bit(frame.GoldenSignBias), signAlt = Bit(frame.AltRefSignBias);
+        // SignBiasGolden, SignBiasAlt, RefreshGolden, RefreshAlt, CopyToGolden, CopyToAlt, RefreshLast, RefreshEntropy
+        _meta!.View.SubView(Vp8FullMeta.SignBiasGolden, 8).CopyFromCPU(new[] { signGolden, signAlt, Bit(frame.RefreshGolden), Bit(frame.RefreshAltRef),
+            (int)frame.CopyToGolden, (int)frame.CopyToAltRef, Bit(frame.RefreshLast), Bit(frame.KeepProbabilities) });
+        var key = _keyFrameHeader;
+        _meta.View.SubView(Vp8InterEncodeKernels.MetaShow, 3).CopyFromCPU(new[] { Bit(frame.Show),   // MetaShow, MetaKeyBits, MetaScale
+            key == null ? 0 : Bit(key.ReservedColorSpace) | Bit(key.NoClampingNeeded) << 1, key == null ? 0 : key.HorizontalScale | key.VerticalScale << 2 });
+        _q!.View.SubView(Vp8InterEncodeKernels.QArg.SignBias, 1).CopyFromCPU(new[] { signGolden | signAlt << 1 });
+    }
 
     /// <summary>
     /// A key frame of the host planes (tight, I420): every macroblock intra, each in its best 16x16 or B_PRED and chroma mode by
@@ -755,8 +879,10 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _mvs!.View.MemSetToZero();
         PlaceSegments(src, keyFrame: true);
         _allIntra(new Index1D(_mbCols * _mbRows), _costs!.View);
+        var frame = _frame ?? PlainFrame;
+        StartFrame(frame);
         await WavePassesAsync(src, cur, curAt, inter: false);
-        int length = await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: true, output);
+        int length = await FinishFrameAsync(src, cur, curSlot, qIndex, keyFrame: true, frame, output);
         SetAllReferences(curSlot);
         _hasReference = true;
         return length;
@@ -851,9 +977,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// <summary>The pacer of the launches over one diagonal: a thread a macroblock (or a block of one), so each is much shorter than a few ms.</summary>
     private LaunchPacer WavePacer() => new(_acc, LaunchPacer.FlushEvery, 2 * LaunchPacer.WaitEvery);
 
-    /// <summary>The loop filter search and application, the bitstream, the frame's diagnostics; the frame becomes the reference.</summary>
+    /// <summary>The loop filter search and application, the bitstream, the frame's diagnostics.</summary>
     private async Task<int> FinishFrameAsync(ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<byte, Stride1D.Dense> cur, int curSlot, int qIndex, bool keyFrame,
-        ArrayView1D<byte, Stride1D.Dense> output)
+        Vp8FrameOptions frame, ArrayView1D<byte, Stride1D.Dense> output)
     {
         // every candidate level on a copy, the closest to the source chosen (into _meta), then applied
         var trial = _trial!.View;
@@ -867,15 +993,16 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         }
         _pick(new Index1D(1), _sums!.View, _levels.View, _meta!.View, FilterLevels.Length, SseRows);
         await FilterAsync(cur, _meta.View, pacer);
-        int packet = await WriteFrameIntoAsync(qIndex, keyFrame, output);
+        int packet = await WriteFrameIntoAsync(qIndex, keyFrame, frame, output);
         var levelAndIntra = await _meta.View.CopyToHostAsync();
         LastFilterLevel = levelAndIntra[Vp8FullMeta.FilterLevel];
         LastIntraMacroblocks = levelAndIntra[Vp8InterEncodeKernels.MetaIntraCount];
         LastSplitMacroblocks = levelAndIntra[Vp8InterEncodeKernels.MetaSplitCount];
+        LastOtherSplitMacroblocks = levelAndIntra[Vp8InterEncodeKernels.MetaOtherSplitCount];
         LastGoldenMacroblocks = levelAndIntra[Vp8InterEncodeKernels.MetaGoldenCount];
         LastAltRefMacroblocks = levelAndIntra[Vp8InterEncodeKernels.MetaAltCount];
         LastSegmentMapSent = levelAndIntra[Vp8InterEncodeKernels.MetaSegmentMapSent] != 0;
-        _refSlot = curSlot;
+        _codedSlot = curSlot;
         return packet;
     }
 
@@ -896,11 +1023,11 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _q!.View.SubView(Vp8InterEncodeKernels.QArg.Lambda, 4).CopyFromCPU(lambda);
     }
 
-    /// <summary>The last frame's reconstruction (the reference now), cropped to the picture: Y, U, V tightly packed (diagnostics / tests).</summary>
+    /// <summary>The reconstruction of the frame coded last, cropped to the picture: Y, U, V tightly packed (diagnostics / tests).</summary>
     public async Task<byte[]> ReadReconAsync()
     {
         if (_frames == null) throw new InvalidOperationException("No frame has been encoded.");
-        var all = await _frames.View.SubView(_refSlot * _frameBytes, _frameBytes).CopyToHostAsync();
+        var all = await _frames.View.SubView(_codedSlot * _frameBytes, _frameBytes).CopyToHostAsync();
         int w = _mbCols * 16, cwAligned = _mbCols * 8;
         int cw = (_width + 1) >> 1, ch = (_height + 1) >> 1;
         var outp = new byte[_width * _height + 2 * cw * ch];
@@ -998,9 +1125,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The frame of the records in _recs / _mvs, read back as the packet.</summary>
-    private async Task<byte[]> WriteFrameAsync(int qIndex, bool keyFrame = false)
+    private async Task<byte[]> WriteFrameAsync(int qIndex, Vp8FrameOptions frame)
     {
-        int length = await WriteFrameIntoAsync(qIndex, keyFrame, _out!.View);
+        int length = await WriteFrameIntoAsync(qIndex, keyFrame: false, frame, _out!.View);
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
 
@@ -1016,8 +1143,14 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The frame of the records in _recs / _mvs into <paramref name="output"/>; its length (the one scalar read back).</summary>
-    private async Task<int> WriteFrameIntoAsync(int qIndex, bool keyFrame, ArrayView1D<byte, Stride1D.Dense> output)
+    private async Task<int> WriteFrameIntoAsync(int qIndex, bool keyFrame, Vp8FrameOptions frame, ArrayView1D<byte, Stride1D.Dense> output)
     {
+        const int coefProbs = 1056;
+        if (!frame.KeepProbabilities)
+        {
+            _copyBytes(new Index1D(coefProbs), _tables.View, _savedProbs.View, Vp8InterEncodeKernels.ProbsAt, 0);
+            _copyBytes(new Index1D(Vp8InterEncodeKernels.ModeSlots), _tables.View, _savedProbs.View, Vp8InterEncodeKernels.ModeProbsAt, coefProbs);
+        }
         // the coefficient probabilities this frame updates (from the defaults after a key frame), then the frame; the flags'
         // probabilities are counted by HeaderKernel
         ChooseProbabilities(reset: keyFrame || _resetProbs, estimate: false);
@@ -1046,6 +1179,11 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         {
             _firstPartition(new Index1D(1), _tables.View, _decisions.View, _scratch!.View, _outLen.View, mbs, _p1At, at, regions, at + regions > mbs ? 1 : 0);
             await pacer.LaunchedAsync();
+        }
+        if (!frame.KeepProbabilities)   // coded: back to those before it, as the decoder
+        {
+            _copyBytes(new Index1D(coefProbs), _savedProbs.View, _tables.View, 0, Vp8InterEncodeKernels.ProbsAt);
+            _copyBytes(new Index1D(Vp8InterEncodeKernels.ModeSlots), _savedProbs.View, _tables.View, coefProbs, Vp8InterEncodeKernels.ModeProbsAt);
         }
         _frameHead(new Index1D(1), output, _outLen.View, _meta.View, keyFrame ? 1 : 0, log2Parts);
         // the partitions to their places: their lengths are all the host reads
@@ -1081,6 +1219,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     {
         Release();
         _pad.Dispose();
+        _savedProbs.Dispose();
         _tables.Dispose();
         _itab.Dispose();
         _levels.Dispose();

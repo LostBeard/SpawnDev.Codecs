@@ -52,11 +52,18 @@ internal static class Vp8InterEncodeKernels
     internal const int MetaQuantizerDeltas = 107;
     /// <summary>Meta slots of the picture's width and height (a key frame's header carries them).</summary>
     internal const int MetaWidth = 121, MetaHeight = 122;
+    /// <summary>
+    /// Meta slots set by the host: whether the frame is shown; a key frame's colour space bit | clamping type &lt;&lt; 1; its horizontal | vertical &lt;&lt; 2
+    /// scale. What the frame does with the references and the probabilities is where the decoder has it (Vp8FullMeta.SignBiasGolden .. RefreshEntropy).
+    /// </summary>
+    internal const int MetaShow = 100, MetaKeyBits = 101, MetaScale = 102;
+    /// <summary>The meta slot of a frame's SPLITMV macroblocks on golden and alt-ref.</summary>
+    internal const int MetaOtherSplitCount = 103;
 
     /// <summary>
     /// The tables buffer: Vp8FullTables, then (from Vp8FullTables.Total) the block coder's constants, then the frame's coefficient
-    /// probabilities (1056: what the decoder's context holds after this frame's updates, persisting to the next frame because every
-    /// frame refreshes the entropy context), then the frame's update flags (1056, 0 / 1), then the estimate the decisions price their
+    /// probabilities (1056: what the decoder's context holds after this frame's updates, for the next frame too unless the frame says
+    /// otherwise: refresh_entropy_probs), then the frame's update flags (1056, 0 / 1), then the estimate the decisions price their
     /// tokens with (1056: the probabilities this frame's inter residual alone would choose). ChooseProbsKernel writes the last three.
     /// </summary>
     internal const int ProbsAt = Vp8FullTables.Total + Vp8CoefBlockEncoderGpu.ConstsTotalBytes, FlagsAt = ProbsAt + 1056, EstAt = FlagsAt + 1056,
@@ -83,7 +90,7 @@ internal static class Vp8InterEncodeKernels
     {
         if (i != 0) return;
         // prob_skip_false: how often a macroblock is NOT skipped (1 .. 255)
-        int mbs = mbCols * mbRows, coded = 0, intra = 0, split = 0, golden = 0, alt = 0;
+        int mbs = mbCols * mbRows, coded = 0, intra = 0, split = 0, golden = 0, alt = 0, otherSplit = 0;
         for (int k = 0; k < mbs; k++)
         {
             coded += recs[(long)k * Vp8MbRecord.Size + Vp8MbRecord.Skip] == 0 ? 1 : 0;
@@ -91,6 +98,7 @@ internal static class Vp8InterEncodeKernels
             split += recs[(long)k * Vp8MbRecord.Size + Vp8MbRecord.YMode] == Vp8MbRecord.SplitMv ? 1 : 0;
             golden += recs[(long)k * Vp8MbRecord.Size + Vp8MbRecord.RefFrame] == 2 ? 1 : 0;
             alt += recs[(long)k * Vp8MbRecord.Size + Vp8MbRecord.RefFrame] == 3 ? 1 : 0;
+            otherSplit += (recs[(long)k * Vp8MbRecord.Size + Vp8MbRecord.YMode] == Vp8MbRecord.SplitMv) & (recs[(long)k * Vp8MbRecord.Size + Vp8MbRecord.RefFrame] > 1) ? 1 : 0;
         }
         int probSkipFalse = (coded * 256 + mbs / 2) / mbs;
         probSkipFalse = probSkipFalse < 1 ? 1 : probSkipFalse > 255 ? 255 : probSkipFalse;
@@ -99,6 +107,7 @@ internal static class Vp8InterEncodeKernels
         meta[MetaSplitCount] = split;
         meta[MetaGoldenCount] = golden;
         meta[MetaAltCount] = alt;
+        meta[MetaOtherSplitCount] = otherSplit;
         // prob_last: how often an inter macroblock is on LAST; prob_gf: how often another one is on golden
         int probLast = Probability(mbs - intra - golden - alt, mbs - intra), probGolden = Probability(golden, golden + alt);
         int probIntra = (intra * 256 + mbs / 2) / mbs;
@@ -130,8 +139,12 @@ internal static class Vp8InterEncodeKernels
         meta[MetaProbs + 5] = prob1;
         meta[MetaProbs + 6] = prob3;
         long pos = 1;
-        // a key frame: colour space 0, clamping 0 (decoders clamp)
-        if (keyFrame != 0) { Vp8DecisionList.PutValue(list, ref pos, 0, 1); Vp8DecisionList.PutValue(list, ref pos, 0, 1); }
+        // a key frame: the colour space, the clamping type
+        if (keyFrame != 0)
+        {
+            Vp8DecisionList.PutValue(list, ref pos, meta[MetaKeyBits] & 1, 1);
+            Vp8DecisionList.PutValue(list, ref pos, (meta[MetaKeyBits] >> 1) & 1, 1);
+        }
         // segmentation: enabled; update_mb_segmentation_map, update_segment_feature_data; the data (mode: 1 absolute; four quantizers of 7
         // bits, four filter levels of 6, each with a present flag and a sign); the map's three tree probabilities (absent: 255)
         Vp8DecisionList.PutValue(list, ref pos, segments, 1);
@@ -182,19 +195,18 @@ internal static class Vp8InterEncodeKernels
         for (int k = 0; k < 5; k++) WriteOptionalSigned(list, ref pos, meta[MetaQuantizerDeltas + k], 4);
         if (keyFrame == 0)
         {
-            // refresh_golden, refresh_alt 0, copy_to_golden 0 (coded when golden is not refreshed), copy_to_alt (2: the golden frame before
-            // this one refreshes it), sign_bias_golden 0, sign_bias_alt 0
-            int refreshGolden = meta[Vp8FullMeta.RefreshGolden];
+            // refresh_golden, refresh_alt; what is copied to golden and to alt-ref (each only where the frame does not refresh it); their sign biases
+            int refreshGolden = meta[Vp8FullMeta.RefreshGolden], refreshAlt = meta[Vp8FullMeta.RefreshAlt];
             Vp8DecisionList.PutValue(list, ref pos, refreshGolden, 1);
-            Vp8DecisionList.PutValue(list, ref pos, 0, 1);
-            if (refreshGolden == 0) Vp8DecisionList.PutValue(list, ref pos, 0, 2);
-            Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.CopyToAlt], 2);
-            Vp8DecisionList.PutValue(list, ref pos, 0, 1);
-            Vp8DecisionList.PutValue(list, ref pos, 0, 1);
+            Vp8DecisionList.PutValue(list, ref pos, refreshAlt, 1);
+            if (refreshGolden == 0) Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.CopyToGolden], 2);
+            if (refreshAlt == 0) Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.CopyToAlt], 2);
+            Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.SignBiasGolden], 1);
+            Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.SignBiasAlt], 1);
         }
-        // refresh_entropy_probs 1; refresh_last 1 (inter frames: a key frame refreshes every reference)
-        Vp8DecisionList.PutValue(list, ref pos, 1, 1);
-        if (keyFrame == 0) Vp8DecisionList.PutValue(list, ref pos, 1, 1);
+        // refresh_entropy_probs; refresh_last (inter frames: a key frame refreshes every reference)
+        Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.RefreshEntropy], 1);
+        if (keyFrame == 0) Vp8DecisionList.PutValue(list, ref pos, meta[Vp8FullMeta.RefreshLast], 1);
         // the coefficient probability updates ChooseProbsKernel chose (4 x 8 x 3 x 11): the flag, then the new probability
         for (int k = 0; k < 1056; k++)
         {
@@ -233,7 +245,7 @@ internal static class Vp8InterEncodeKernels
         if (keyFrame != 0) WriteKeyMacroblock(list, ref pos, tables, recs, mbRow, mbCol, mbCols, meta[MetaProbs + 0]);
         else
             WriteMacroblock(list, ref pos, tables, recs, mvs, mbRow, mbCol, mbCols, mbRows, meta[MetaProbs + 0], meta[MetaProbs + 1], meta[MetaProbs + 2],
-                meta[MetaProbs + 3]);
+                meta[MetaProbs + 3], meta[Vp8FullMeta.SignBiasGolden] | (meta[Vp8FullMeta.SignBiasAlt] << 1));
         list[start] = (short)(pos - start - 1);
     }
 
@@ -362,15 +374,15 @@ internal static class Vp8InterEncodeKernels
     {
         if (i != 0) return;
         // frame tag (little endian): bit 0 = 0 key / 1 inter frame, bits 1..3 the version, bit 4 shown, bits 5..23 the first
-        // partition's size; a key frame then the start code 9D 01 2A and the width and height (14 bits each, scale 0)
-        int first = outLen[0], tag = (keyFrame != 0 ? 0 : 1) | (meta[MetaVersion] << 1) | (1 << 4) | (first << 5);
+        // partition's size; a key frame then the start code 9D 01 2A and the width and height (14 bits each, the scale above them)
+        int first = outLen[0], tag = (keyFrame != 0 ? 0 : 1) | (meta[MetaVersion] << 1) | (meta[MetaShow] << 4) | (first << 5);
         output[0] = (byte)tag;
         output[1] = (byte)(tag >> 8);
         output[2] = (byte)(tag >> 16);
         int head = 3;
         if (keyFrame != 0)
         {
-            int width = meta[MetaWidth], height = meta[MetaHeight];
+            int width = meta[MetaWidth] | ((meta[MetaScale] & 3) << 14), height = meta[MetaHeight] | ((meta[MetaScale] >> 2) << 14);
             output[3] = 0x9D; output[4] = 0x01; output[5] = 0x2A;
             output[6] = (byte)width; output[7] = (byte)(width >> 8);
             output[8] = (byte)height; output[9] = (byte)(height >> 8);
@@ -623,7 +635,7 @@ internal static class Vp8InterEncodeKernels
     /// <summary>One inter macroblock's mode info (pack_inter_mode_mvs): mb_skip_coeff, is_inter_mb, the reference, its mode and vector.</summary>
     private static void WriteMacroblock(
         ArrayView<short> list, ref long pos, ArrayView<byte> tables, ArrayView<byte> recs, ArrayView<int> mvs,
-        int mbRow, int mbCol, int mbCols, int mbRows, int probSkipFalse, int probIntra, int probLast, int probGolden)
+        int mbRow, int mbCol, int mbCols, int mbRows, int probSkipFalse, int probIntra, int probLast, int probGolden, int signBias)
     {
         long rec = ((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size;
         long mvb = ((long)mbRow * mbCols + mbCol) * Vp8MvRecord.Stride;
@@ -657,7 +669,7 @@ internal static class Vp8InterEncodeKernels
         Vp8DecisionList.Put(list, ref pos, reference == 1 ? 0 : 1, probLast);
         if (reference != 1) Vp8DecisionList.Put(list, ref pos, reference - 2, probGolden);
 
-        var near = FindNear(recs, mvs, mbRow, mbCol, mbCols, mbRows);
+        var near = FindNear(recs, mvs, mbRow, mbCol, mbCols, mbRows, signBias, SignBiasOf(reference, signBias));
         // the mode the vector is cheapest as: ZEROMV, NEARESTMV / NEARMV when it is that vector, else NEWMV
         int mv = mvs[mvb + Vp8MvRecord.Mb];
         int mode = recs[rec + Vp8MbRecord.YMode] == Vp8MbRecord.SplitMv ? Vp8MbRecord.SplitMv : InterMode(near, mv);
@@ -680,8 +692,9 @@ internal static class Vp8InterEncodeKernels
     /// <summary>
     /// The near vectors and mode contexts of a macroblock from its neighbours' records and vectors as the decoder sees them (outside the
     /// frame: intra, zero vector): what ModesKernel codes with and CandidateKernel prices with, once the neighbours are final.
+    /// <paramref name="signBias"/>: golden's | alt-ref's &lt;&lt; 1; <paramref name="signHere"/>: that of the macroblock's own reference.
     /// </summary>
-    private static Vp8NearMvs FindNear(ArrayView<byte> recs, ArrayView<int> mvs, int mbRow, int mbCol, int mbCols, int mbRows)
+    private static Vp8NearMvs FindNear(ArrayView<byte> recs, ArrayView<int> mvs, int mbRow, int mbCol, int mbCols, int mbRows, int signBias, int signHere)
     {
         long rec = ((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size;
         long mvb = ((long)mbRow * mbCols + mbCol) * Vp8MvRecord.Stride;
@@ -707,11 +720,13 @@ internal static class Vp8InterEncodeKernels
             alMode = recs[alr + Vp8MbRecord.YMode];
             alMv = mvs[mvb - ((long)mbCols + 1) * Vp8MvRecord.Stride + Vp8MvRecord.Mb];
         }
-        // every reference's sign bias is 0
-        return Vp8NearMvs.Find(aRef, aMode, aMv, 0, lRef, lMode, lMv, 0, alRef, alMode, alMv, 0, 0,
+        return Vp8NearMvs.Find(aRef, aMode, aMv, SignBiasOf(aRef, signBias), lRef, lMode, lMv, SignBiasOf(lRef, signBias),
+            alRef, alMode, alMv, SignBiasOf(alRef, signBias), signHere,
             -((mbCol * 16) << 3), ((mbCols - 1 - mbCol) * 16) << 3, -((mbRow * 16) << 3), ((mbRows - 1 - mbRow) * 16) << 3);
-
     }
+
+    /// <summary>The sign bias of a record's reference (0 intra, 1 LAST: 0; 2 golden, 3 alt-ref: their bits of <paramref name="signBias"/>).</summary>
+    private static int SignBiasOf(int reference, int signBias) => reference < 2 ? 0 : (signBias >> (reference - 2)) & 1;
 
     /// <summary>The mode a macroblock's vector is coded as: ZEROMV, NEARESTMV or NEARMV where it is that vector, else NEWMV.</summary>
     private static int InterMode(Vp8NearMvs near, int mv)
@@ -826,6 +841,17 @@ internal static class Vp8InterEncodeKernels
 
     private static long ReferenceAt(int mbCols, int mbRows, int mb) => (long)mbCols * mbRows * (Vp8MvRecord.Stride + SplitStride) + (long)mb * ReferenceStride;
 
+    /// <summary>
+    /// The reference a macroblock's split vectors are searched and tried on: the one its own search found the least difference on (the results at
+    /// <paramref name="refs"/>), 0 LAST, 1 golden, 2 alt-ref, the last two where they were searched for this frame.
+    /// </summary>
+    private static int SplitReference(ArrayView<int> mvs, long refs, bool golden, bool alt)
+    {
+        int reference = golden & (mvs[refs + 2] < mvs[refs]) ? 1 : 0;
+        int least = reference == 0 ? mvs[refs] : mvs[refs + 2];
+        return alt & (mvs[refs + 4] < least) ? 2 : reference;
+    }
+
     private static long SplitAt(int mbCols, int mbRows, int mb) => (long)mbCols * mbRows * Vp8MvRecord.Stride + (long)mb * SplitStride;
 
     /// <summary>A vector inside the frame plus 16 pixels as seen from the macroblock (libvpx's bounds: the decoder does not clamp it).</summary>
@@ -839,17 +865,23 @@ internal static class Vp8InterEncodeKernels
     /// surrounding macroblocks' (an edge of a moving object: one side moves as a neighbour does) and zero, then moves by whole
     /// pixels twice, half and quarter pixels; a sub-block starts from the quadrants' vectors, then half and quarter pixels. Scored by
     /// the sum of absolute differences on the decoder's prediction plus <paramref name="sadPerBit"/> a bit for what a vector other than
-    /// the macroblock's costs (CandidateKernel settles them and PriceKernel compares them exactly).
+    /// the macroblock's costs (CandidateKernel settles them and PriceKernel compares them exactly). All on the macroblock's best reference
+    /// (<see cref="SplitReference"/>): LAST at <paramref name="lastBase"/>, golden, alt-ref (-1: not searched).
     /// </summary>
     public static void SplitSearchKernel(Index1D index, ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, ArrayView<int> mvs,
-        int refBase, int mbCols, int mbRows, int sadPerBit, int subBlocks, int taps)
+        int lastBase, int goldenBase, int altBase, int mbCols, int mbRows, int sadPerBit, int subBlocks, int taps)
     {
         bool quad = subBlocks == 0;
         int i = index, units = quad ? 4 : 16, mb = i / units, b = i - mb * units;
         int mbRow = mb / mbCols, mbCol = mb - mbRow * mbCols;
         int w = mbCols * 16, h = mbRows * 16, n = quad ? 8 : 4;
         long outAt = SplitAt(mbCols, mbRows, mb);
-        int own = mvs[(long)mb * Vp8MvRecord.Stride + Vp8MvRecord.Mb];
+        long refs = ReferenceAt(mbCols, mbRows, mb);
+        int reference = SplitReference(mvs, refs, goldenBase >= 0, altBase >= 0), refBase = reference == 0 ? lastBase : reference == 1 ? goldenBase : altBase;
+        // where a macroblock's vector on that reference is, and how far the next one's
+        long vectors = reference == 0 ? Vp8MvRecord.Mb : ReferenceAt(mbCols, mbRows, 0) + reference * 2 - 1;
+        int stride = reference == 0 ? Vp8MvRecord.Stride : ReferenceStride;
+        int own = mvs[vectors + (long)mb * stride];
         int x0 = mbCol * 16 + (quad ? (b & 1) * 8 : (b & 3) * 4), y0 = mbRow * 16 + (quad ? (b >> 1) * 8 : (b >> 2) * 4);
         int q0 = quad ? 0 : (b >> 3) * 2 + ((b & 3) >> 1);   // a sub-block's quadrant
         int start = quad ? own : mvs[outAt + Quadrant(q0)];
@@ -873,7 +905,7 @@ internal static class Vp8InterEncodeKernels
                     int r = mbRow + k / 3 - 1, c = mbCol + k % 3 - 1;
                     use = (k == 9) | ((r >= 0) & (r < mbRows) & (c >= 0) & (c < mbCols));
                     mv = 0;
-                    if (use & (k != 9)) mv = mvs[((long)r * mbCols + c) * Vp8MvRecord.Stride + Vp8MvRecord.Mb];
+                    if (use & (k != 9)) mv = mvs[vectors + ((long)r * mbCols + c) * stride];
                 }
                 else
                 {
@@ -1138,13 +1170,16 @@ internal static class Vp8InterEncodeKernels
         // one value for the frame
         public const int BPred = 32, KeyFrame = 33, CurBase = 34, RefBase = 35, Split = 36, GoldenBase = 37, AltBase = 38;
         // the stream version's prediction: where its filter's taps start in the int tables, what chroma vectors are masked with (~7: full pixels)
-        public const int Taps = 39, FullMask = 40, Count = 41;
+        public const int Taps = 39, FullMask = 40;
+        // golden's sign bias | alt-ref's << 1
+        public const int SignBias = 41, Count = 42;
     }
 
     /// <summary>
     /// The inter choice's candidates, <see cref="Stride"/> ints each, <see cref="Count"/> for each macroblock of a diagonal (its slot: the row
     /// less the diagonal's first). 0: the searched vector (coded already: ResidualKernel); 1 .. 3: NEARESTMV's, NEARMV's and the zero vector,
-    /// the first of equal ones only; 4: SPLITMV with the 8x8 search's vectors as 16x8, 8x16 or 8x8 partitions; 5: with the 4x4 search's.
+    /// the first of equal ones only; 4: SPLITMV with the 8x8 search's vectors as 16x8, 8x16 or 8x8 partitions; 5: with the 4x4 search's, both on
+    /// the reference the macroblock's search liked best.
     /// Then golden (6 .. 8) and alt-ref (9 .. 11), where they are other pictures than LAST and their search found less difference than
     /// LAST's: the searched vector, the nearest one, zero.
     /// </summary>
@@ -1155,12 +1190,12 @@ internal static class Vp8InterEncodeKernels
         public const int Use = 0, Mode = 1, Partitioning = 2, Rate = 3;
         // its vectors as a Vp8MvRecord (17); for each of its 24 4x4 blocks the quantizer's squared error, then DC * 2 + 1 if a level is not 0
         public const int Vectors = 4, Blocks = 21;
-        // whether any level is not 0; the token contexts of the macroblock (in candidate 0's record only)
-        public const int Coded = 69, Contexts = 70, Stride = 72;
+        // whether any level is not 0; the token contexts of the macroblock (in candidate 0's record only); the reference: 0 LAST, 1 golden, 2 alt-ref
+        public const int Coded = 69, Contexts = 70, Ref = 71, Stride = 72;
 
         public static long At(int slot, int k) => ((long)slot * Count + k) * Stride;
 
-        /// <summary>The reference: 0 LAST, 1 golden, 2 alt-ref.</summary>
+        /// <summary>The reference: 0 LAST, 1 golden, 2 alt-ref; the split candidates' (4, 5) is the macroblock's (<see cref="SplitReference"/>).</summary>
         public static int Reference(int k) => k < 6 ? 0 : k < 9 ? 1 : 2;
 
         /// <summary>Where a candidate's levels are: past the frame's and the intra trials' (<see cref="IntraScratch"/> for each row and one).</summary>
@@ -1186,16 +1221,22 @@ internal static class Vp8InterEncodeKernels
         int mbRow = rowLo + slot, mbCol = diag - Vp8FullMeta.WaveRowWeight * mbRow;
         int mb = mbRow * mbCols + mbCol;
         long splits = SplitAt(mbCols, mbRows, mb);
-        var near = FindNear(recs, mvs, mbRow, mbCol, mbCols, mbRows);
+        int signBias = q[QArg.SignBias];
+        var near = FindNear(recs, mvs, mbRow, mbCol, mbCols, mbRows, signBias, 0);   // for LAST, whose sign bias is 0
         if (part == 0)
         {
+            // toward a reference of sign bias 1 the vectors of neighbours on the others turn round
+            var turned = near;
+            if (signBias != 0) turned = FindNear(recs, mvs, mbRow, mbCol, mbCols, mbRows, signBias, 1);
             cands[Candidate.At(slot, 0) + Candidate.Contexts] = NeighbourContexts(coeffs, recs, mbCols, mbRow, mbCol);
-            int nearest = near.Nearest, near2 = near.Near, searched = mvs[(long)mb * Vp8MvRecord.Stride + Vp8MvRecord.Mb];
+            int near2 = near.Near, searched = mvs[(long)mb * Vp8MvRecord.Stride + Vp8MvRecord.Mb];
             long refs = ReferenceAt(mbCols, mbRows, mb);
             int lastScore = mvs[refs];
             for (int k = 0; k < Candidate.Count; k++)
             {
                 int reference = Candidate.Reference(k), kind = k < 6 ? k : (k - 6) % 3;
+                var own = SignBiasOf(reference + 1, signBias) != 0 ? turned : near;
+                int nearest = own.Nearest;
                 int mv = k == 0 ? searched : k == 1 ? nearest : k == 2 ? near2 : 0;
                 bool seen = ((k >= 1) & (mv == searched)) | ((k >= 2) & (mv == nearest)) | ((k == 3) & (mv == near2));
                 bool use = !seen;
@@ -1212,9 +1253,10 @@ internal static class Vp8InterEncodeKernels
                     cands[at + Candidate.Use] = use ? 1 : 0;
                     if (use)
                     {
-                        cands[at + Candidate.Mode] = InterMode(near, mv);
+                        cands[at + Candidate.Mode] = InterMode(own, mv);
                         cands[at + Candidate.Partitioning] = 0;
-                        cands[at + Candidate.Rate] = InterModeCost(tables, cost, near, mv) + ReferenceCost(cost, reference);
+                        cands[at + Candidate.Ref] = reference;
+                        cands[at + Candidate.Rate] = InterModeCost(tables, cost, own, mv) + ReferenceCost(cost, reference);
                         for (int v = 0; v < Vp8MvRecord.Stride; v++) cands[at + Candidate.Vectors + v] = mv;
                     }
                 }
@@ -1229,10 +1271,13 @@ internal static class Vp8InterEncodeKernels
             if (use)
             {
                 int seg = recs[(long)mb * Vp8MbRecord.Size + Vp8MbRecord.Segment];
+                int reference = SplitReference(mvs, ReferenceAt(mbCols, mbRows, mb), q[QArg.GoldenBase] >= 0, q[QArg.AltBase] >= 0);
+                if (SignBiasOf(reference + 1, signBias) != 0) near = FindNear(recs, mvs, mbRow, mbCol, mbCols, mbRows, signBias, 1);
                 cands[at + Candidate.Mode] = Vp8MbRecord.SplitMv;
                 cands[at + Candidate.Partitioning] = partitioning;
-                cands[at + Candidate.Rate] = SplitModeCost(tables, cost, near, partitioning) + ReferenceCost(cost, 0)
-                    + SettleSplit(frames, itab, src, recs, mvs, cands, own, tables, cost, q[QArg.RefBase], mbCols, mbRows, mbRow, mbCol, partitioning, splits,
+                cands[at + Candidate.Ref] = reference;
+                cands[at + Candidate.Rate] = SplitModeCost(tables, cost, near, partitioning) + ReferenceCost(cost, reference)
+                    + SettleSplit(frames, itab, src, recs, mvs, cands, own, tables, cost, reference == 0 ? q[QArg.RefBase] : q[QArg.GoldenBase + reference - 1], mbCols, mbRows, mbRow, mbCol, partitioning, splits,
                         near.Best, q[QArg.SadPerBit + seg], q[QArg.Taps]);
                 cands[own + Vp8MvRecord.Mb] = cands[own + 15];   // the last sub-block's vector stands for the macroblock
             }
@@ -1265,7 +1310,7 @@ internal static class Vp8InterEncodeKernels
         {
             int mbRow = rowLo + slot, mbCol = diag - Vp8FullMeta.WaveRowWeight * mbRow;
             int seg = recs[((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size + Vp8MbRecord.Segment];
-            int mode = cands[cand + Candidate.Mode], reference = Candidate.Reference(k);
+            int mode = cands[cand + Candidate.Mode], reference = cands[cand + Candidate.Ref];
             int refBase = reference == 0 ? q[QArg.RefBase] : q[QArg.GoldenBase + reference - 1], fullMask = q[QArg.FullMask], taps = q[QArg.Taps];
             long at = Candidate.Levels(mbCols, mbRows, slot, k) + block * 16;
             BlockPlace(block, mbCols, mbRows, mbRow, mbCol, out int plane, out int x0, out int y0, out int planeAt, out int stride);
@@ -1360,7 +1405,7 @@ internal static class Vp8InterEncodeKernels
             if (j < least) { least = j; best = k; }
         }
         long cand = Candidate.At(slot, best);
-        int mode = cands[cand + Candidate.Mode], reference = Candidate.Reference(best);
+        int mode = cands[cand + Candidate.Mode], reference = cands[cand + Candidate.Ref];
         if (best != 0)
         {
             long from = Candidate.Levels(mbCols, mbRows, slot, best) + block * 16, to = (long)mb * Vp8FullTokenKernel.CoeffsPerMb + block * 16;
