@@ -9,6 +9,7 @@ using ILGPU.Runtime;
 using SpawnDev.Codecs.Audio.Opus;
 using SpawnDev.Codecs.Images.Png;
 using SpawnDev.Codecs.Images.WebP.Lossy;
+using SpawnDev.Codecs.Video;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
@@ -306,6 +307,38 @@ public abstract partial class CodecsTestBase
                 }
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: lossy WebP m4 512x352 GPU split (flush 1024, no waits): " + string.Join("; ", split));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task VideoFileEncoder_FirstUseAndWarmTimes()
+    {
+        RequireBenchmarks();   // a measurement, not a check: CODECS_BENCH=1 runs it
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            // a key frame and an inter frame of a panning 352x288 picture
+            const int w = 352, h = 288;
+            var clip = Enumerable.Range(0, 2).Select(t => Vp8PanPlane(w, h, 1, 0.75, 0.25, t, 0).Select(v => v / 255f).ToArray()).ToList();
+            var report = new List<string>();
+            foreach (var codec in new[] { VideoCodec.Vp8, VideoCodec.Av1, VideoCodec.Vp9 })
+            {
+                using var encoder = new VideoFileEncoderGpu(acc);
+                var options = new VideoFileEncodeOptions { Codec = codec, Container = VideoContainer.WebM, QIndex = 45, FrameChannels = 1 };
+                long loaded = acc.LoadedKernelCount;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                var cold = await encoder.EncodeAsync(clip, w, h, 24, 1, null, options);
+                double tCold = sw.Elapsed.TotalSeconds;
+                loaded = acc.LoadedKernelCount - loaded;
+                sw.Restart();
+                var warm = await encoder.EncodeAsync(clip, w, h, 24, 1, null, options);
+                double tWarm = sw.Elapsed.TotalSeconds;
+                EqualBytes(cold, warm, $"{codec}: the same clip encodes to the same file");
+                report.Add($"{codec} first {tCold:F2} s ({loaded} kernels), warm {tWarm:F2} s, {cold.Length} B");
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: video file, 2 frames {w}x{h}, first use: {string.Join("; ", report)}");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
