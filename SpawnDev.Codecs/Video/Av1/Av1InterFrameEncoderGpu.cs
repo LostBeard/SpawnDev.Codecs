@@ -866,10 +866,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int at = 0; at < blocks; at += wave)
         {
             _dropChoose(new Index1D(Math.Min(wave, blocks - at)), _tables.View, _prices!.View, _coefs!.View, _mi.View, _gains.View, _priceLevels!.View,
-                new Av1ResidualArgs(_p, at, _coefStride, -1, 0, 0, 0, 0, lambda));
+                new Av1ResidualArgs(_p, at, _coefStride, -1, 0, 0, 0, 0, lambda, 0));
             await pacer.LaunchedAsync();
         }
-        _dropApply(new Index1D(blocks * 3), _prediction.View, _frame.View, _coefs!.View, _mi.View, _gains.View, new Av1ResidualArgs(_p, 0, _coefStride, -1, 0, 0, 0, 0, lambda));
+        _dropApply(new Index1D(blocks * 3), _prediction.View, _frame.View, _coefs!.View, _mi.View, _gains.View, new Av1ResidualArgs(_p, 0, _coefStride, -1, 0, 0, 0, 0, lambda, 0));
     }
 
     /// <summary>The CDFs a frame starts from: those kept of the frame before, or the defaults for its quantizer; and where they start in their buffer.</summary>
