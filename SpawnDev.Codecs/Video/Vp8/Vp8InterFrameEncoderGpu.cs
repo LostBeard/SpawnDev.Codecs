@@ -81,7 +81,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private readonly Accelerator _acc;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<short>, int, int, int, int, int> _header;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int, int, int> _modes;
-    private readonly Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _firstPartition;
+    private readonly Action<Index1D, ArrayView<short>, ArrayView<int>> _countModes;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int> _modeProbs;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _firstPartition;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int> _frameHead;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int> _copyBytes;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int, int> _tokens;
@@ -167,6 +169,12 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     /// alt-ref the golden frame before it. Off: every macroblock on LAST, golden and alt-ref stay the key frame.
     /// </summary>
     internal bool GoldenReferences = true;
+
+    /// <summary>
+    /// Inter frames update the probabilities of their intra modes and motion vectors where that saves bits (on by default). Off: the defaults stay,
+    /// for the decoder and for the decisions' prices.
+    /// </summary>
+    internal bool ModeProbabilityUpdates = true;
 
     /// <summary>Inter frames from one golden refresh to the next (libvpx's one-pass default is 7).</summary>
     internal int GoldenInterval = 7;
@@ -256,7 +264,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             Vp8InterEncodeKernels.HeaderKernel);
         _modes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
             int, int, int>(Vp8InterEncodeKernels.ModesKernel);
-        _firstPartition = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(
+        _countModes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<int>>(Vp8InterEncodeKernels.CountModesKernel);
+        _modeProbs = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<short>, int>(Vp8InterEncodeKernels.ModeProbsKernel);
+        _firstPartition = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(
             Vp8InterEncodeKernels.FirstPartitionKernel);
         _frameHead = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(Vp8InterEncodeKernels.FrameHeadKernel);
         _copyBytes = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, int, int>(Vp8InterEncodeKernels.CopyBytesKernel);
@@ -323,7 +333,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         var cost = new int[256];
         for (int p = 1; p < 256; p++) cost[p] = (int)Math.Round(-Math.Log2(p / 256.0) * 256);
         _cost = accelerator.Allocate1D(cost);
-        _counts = accelerator.Allocate1D<int>(2112);
+        _counts = accelerator.Allocate1D<int>(Vp8InterEncodeKernels.CountsTotal);
         _countTokens = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int>(
             Vp8InterEncodeKernels.CountTokensKernel);
         _chooseProbs = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(
@@ -389,7 +399,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// The coefficient probabilities back to the defaults (the decoder's after a key frame): the base and the decisions' estimate, on the
+    /// The probabilities back to the defaults (the decoder's after a key frame): the coefficients' base and estimate, the modes' and vectors', on the
     /// accelerator, before any decision of the next frame reads them (so a stream never depends on what the encoder coded before).
     /// </summary>
     private void ResetProbabilities()
@@ -900,6 +910,12 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         int log2Parts = Log2Partitions(), partBytes = PartitionBytes(_mbCols, _mbRows, log2Parts);
         _header(new Index1D(1), _tables.View, _recs.View, _meta!.View, _decisions!.View, _mbCols, _mbRows, qIndex, keyFrame ? 1 : 0, log2Parts);
         _modes(new Index1D(_mbCols * _mbRows), _tables.View, _recs.View, _mvs!.View, _meta.View, _decisions.View, _mbCols, _mbRows, keyFrame ? 1 : 0);
+        if (!keyFrame)
+        {
+            // the modes' and vectors' probabilities from the decisions just made (ChooseProbabilities cleared the counts)
+            _countModes(new Index1D(_mbCols * _mbRows), _decisions.View, _counts.View);
+            _modeProbs(new Index1D(1), _tables.View, _counts.View, _cost.View, _decisions.View, ModeProbabilityUpdates ? 1 : 0);
+        }
         // the bool encoders, a thread each, so many macroblocks a launch
         var pacer = new LaunchPacer(_acc);
         int parts = 1 << log2Parts, mbs = _mbCols * _mbRows;
@@ -913,7 +929,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         int regions = MbsPerLaunchOverride ?? Vp8InterEncodeKernels.RegionsPerLaunch;
         for (int at = 0; at <= mbs; at += regions)
         {
-            _firstPartition(new Index1D(1), _decisions.View, _scratch!.View, _outLen.View, mbs, _p1At, at, regions, at + regions > mbs ? 1 : 0);
+            _firstPartition(new Index1D(1), _tables.View, _decisions.View, _scratch!.View, _outLen.View, mbs, _p1At, at, regions, at + regions > mbs ? 1 : 0);
             await pacer.LaunchedAsync();
         }
         _frameHead(new Index1D(1), output, _outLen.View, _meta.View, keyFrame ? 1 : 0, log2Parts);

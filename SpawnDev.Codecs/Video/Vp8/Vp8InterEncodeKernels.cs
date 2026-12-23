@@ -9,10 +9,10 @@
 //   partition 0    the header: colour space / clamping (key frames only), the segments' data and map probabilities where they are
 //                  sent, the loop filter level, the number of token partitions, the quantizer without deltas, golden refreshed by this
 //                  frame and copied to alt-ref or neither, sign biases 0, refresh_entropy_probs 1, refresh_last 1, the coefficient
-//                  probability updates (ChooseProbsKernel), mb_no_coeff_skip 1 and its probability, prob_intra / prob_last / prob_gf, no
-//                  luma / chroma mode or motion vector probability updates; then per macroblock in raster order: its segment (when
-//                  the map is sent), mb_skip_coeff, is_inter_mb, the reference, the mode (ZEROMV / NEARESTMV / NEARMV / NEWMV with
-//                  the vector relative to best_mv / SPLITMV), or an intra macroblock's modes
+//                  probability updates (ChooseProbsKernel), mb_no_coeff_skip 1 and its probability, prob_intra / prob_last / prob_gf, the
+//                  luma / chroma mode and motion vector probability updates (ModeProbsKernel); then per macroblock in raster order:
+//                  its segment (when the map is sent), mb_skip_coeff, is_inter_mb, the reference, the mode (ZEROMV / NEARESTMV /
+//                  NEARMV / NEWMV with the vector relative to best_mv / SPLITMV), or an intra macroblock's modes
 //   partitions 1+  the DCT tokens of the macroblocks with coefficients, on the frame's own probabilities (ChooseProbsKernel), 1 to 8
 //                  partitions of every n-th macroblock row (TokenKernel, a thread each)
 //
@@ -54,10 +54,20 @@ internal static class Vp8InterEncodeKernels
     /// tokens with (1056: the probabilities this frame's inter residual alone would choose). ChooseProbsKernel writes the last three.
     /// </summary>
     internal const int ProbsAt = Vp8FullTables.Total + Vp8CoefBlockEncoderGpu.ConstsTotalBytes, FlagsAt = ProbsAt + 1056, EstAt = FlagsAt + 1056,
-        TablesTotal = EstAt + 1056;
+        ModeProbsAt = EstAt + 1056, TablesTotal = ModeProbsAt + 48;
 
     /// <summary>
-    /// One thread, the first of three kernels that write a frame's first partition (then <see cref="ModesKernel"/>, <see cref="FirstPartitionKernel"/>): the frame's own
+    /// The adaptive probabilities of an inter frame's modes and vectors at <see cref="ModeProbsAt"/>, in the order of the decoder's context (Vp8FullContext from
+    /// YMode on): four of the luma mode tree, three of the chroma mode tree, nineteen for a vector's row and its column. They persist from frame to frame
+    /// like the coefficients'; the decisions are priced with the last frame's, <see cref="ModeProbsKernel"/> updates them.
+    /// </summary>
+    internal const int YModeSlot = 0, UvModeSlot = 4, MvSlot = 7, ModeSlots = MvSlot + 2 * Vp8FullContext.MvComponent;
+    /// <summary>The counts of their 0s and 1s, behind the coefficients' in the counts buffer.</summary>
+    internal const int ModeCountsAt = 2112, CountsTotal = ModeCountsAt + 2 * ModeSlots;
+
+    /// <summary>
+    /// One thread, the first of the kernels that write a frame's first partition (then <see cref="ModesKernel"/>, in inter frames <see cref="CountModesKernel"/> and
+    /// <see cref="ModeProbsKernel"/>, <see cref="FirstPartitionKernel"/>): the frame's own
     /// probabilities and counts from the records into <paramref name="meta"/>, and the header's decisions into <paramref name="list"/>
     /// (<see cref="Vp8DecisionList"/>). <paramref name="tables"/>: <see cref="Vp8FullTables"/> and the frame's coefficient probabilities
     /// (<see cref="ProbsAt"/>).
@@ -175,10 +185,7 @@ internal static class Vp8InterEncodeKernels
             Vp8DecisionList.PutValue(list, ref pos, probIntra, 8);
             Vp8DecisionList.PutValue(list, ref pos, probLast, 8);
             Vp8DecisionList.PutValue(list, ref pos, probGolden, 8);
-            // no intra_16x16 / intra_chroma probability updates, no motion vector probability updates
-            Vp8DecisionList.PutValue(list, ref pos, 0, 1);
-            Vp8DecisionList.PutValue(list, ref pos, 0, 1);
-            for (int k = 0; k < 2 * Vp8FullContext.MvComponent; k++) Vp8DecisionList.Put(list, ref pos, 0, tables[Vp8FullTables.MvUpdate + k]);
+            // the mode and vector probability updates end the header: ModeProbsKernel appends them, once the modes are counted
         }
         list[0] = (short)(pos - 1);
     }
@@ -205,6 +212,70 @@ internal static class Vp8InterEncodeKernels
         list[start] = (short)(pos - start - 1);
     }
 
+    /// <summary>Thread = one macroblock: the adaptive decisions of its region of <paramref name="list"/> added to <paramref name="counts"/> (at <see cref="ModeCountsAt"/>, cleared before).</summary>
+    public static void CountModesKernel(Index1D index, ArrayView<short> list, ArrayView<int> counts)
+    {
+        long start = Vp8DecisionList.At(index + 1);
+        int count = list[start];
+        for (int k = 1; k <= count; k++)
+        {
+            int decision = list[start + k], slot = (decision >> 1) - Vp8DecisionList.Adaptive;
+            if (slot >= 0) Atomic.Add(ref counts[ModeCountsAt + slot * 2 + (decision & 1)], 1);
+        }
+    }
+
+    /// <summary>
+    /// One thread: an inter frame's mode and vector probabilities from <paramref name="counts"/>, where the bits they save exceed the update's, into
+    /// <see cref="ModeProbsAt"/>, and their updates to the end of the header's region of <paramref name="list"/>: a flag and all four luma mode
+    /// probabilities, a flag and all three chroma ones, a flag for each of the 38 vector probabilities and its upper seven bits.
+    /// <paramref name="update"/> 0: none.
+    /// </summary>
+    public static void ModeProbsKernel(Index1D i, ArrayView<byte> tables, ArrayView<int> counts, ArrayView<int> cost, ArrayView<short> list, int update)
+    {
+        if (i != 0) return;
+        long pos = 1 + list[0];
+        for (int tree = 0; tree < 2; tree++)
+        {
+            int first = tree == 0 ? YModeSlot : UvModeSlot, end = tree == 0 ? UvModeSlot : MvSlot;
+            long saved = 0;
+            for (int s = first; s < end; s++)
+            {
+                int c0 = counts[ModeCountsAt + 2 * s], c1 = counts[ModeCountsAt + 2 * s + 1];
+                if (c0 + c1 > 0) saved += CountsCost(cost, c0, c1, tables[ModeProbsAt + s]) - CountsCost(cost, c0, c1, Probability(c0, c0 + c1));
+            }
+            int change = (update != 0) & (saved > (end - first) * 8 * 256) ? 1 : 0;
+            Vp8DecisionList.PutValue(list, ref pos, change, 1);
+            if (change != 0)
+                for (int s = first; s < end; s++)
+                {
+                    int c0 = counts[ModeCountsAt + 2 * s], c1 = counts[ModeCountsAt + 2 * s + 1];
+                    int p = c0 + c1 > 0 ? Probability(c0, c0 + c1) : tables[ModeProbsAt + s];
+                    tables[ModeProbsAt + s] = (byte)p;
+                    Vp8DecisionList.PutValue(list, ref pos, p, 8);
+                }
+        }
+        for (int s = MvSlot; s < ModeSlots; s++)
+        {
+            int c0 = counts[ModeCountsAt + 2 * s], c1 = counts[ModeCountsAt + 2 * s + 1], upd = tables[Vp8FullTables.MvUpdate + s - MvSlot];
+            // a 7-bit value x is the probability 2x (0: 1): the two next to the counts' own
+            int x = Probability(c0, c0 + c1) >> 1, y = x < 127 ? x + 1 : x;
+            long costX = CountsCost(cost, c0, c1, x != 0 ? 2 * x : 1), costY = CountsCost(cost, c0, c1, 2 * y);
+            if (costY < costX) { x = y; costX = costY; }
+            long saved = CountsCost(cost, c0, c1, tables[ModeProbsAt + s]) - costX, price = cost[256 - upd] - cost[upd] + 7 * 256;
+            int change = (update != 0) & (saved > price) ? 1 : 0;
+            Vp8DecisionList.Put(list, ref pos, change, upd);
+            if (change != 0)
+            {
+                tables[ModeProbsAt + s] = (byte)(x != 0 ? 2 * x : 1);
+                Vp8DecisionList.PutValue(list, ref pos, x, 7);
+            }
+        }
+        list[0] = (short)(pos - 1);
+    }
+
+    /// <summary>What <paramref name="zeros"/> 0s and <paramref name="ones"/> 1s cost in 1/256 bits on probability <paramref name="p"/> (of a 0).</summary>
+    private static long CountsCost(ArrayView<int> cost, int zeros, int ones, int p) => (long)zeros * cost[p] + (long)ones * cost[256 - p];
+
     /// <summary>
     /// A bool encoder is one thread, so its launches are bounded by work, not by the picture: the macroblocks a launch codes of each token
     /// partition, and the regions of the decision list a launch codes of the first one. A launch over a whole frame grows with the picture and
@@ -223,10 +294,11 @@ internal static class Vp8InterEncodeKernels
 
     /// <summary>
     /// One thread: <paramref name="regions"/> regions of <paramref name="list"/> from <paramref name="first"/> on (0 the header's decisions, then a
-    /// region per macroblock) through the bool encoder into the first partition, at 0 in <paramref name="scratch"/>.
+    /// region per macroblock) through the bool encoder into the first partition, at 0 in <paramref name="scratch"/>; the adaptive probabilities
+    /// from <paramref name="tables"/>.
     /// <paramref name="finish"/> != 0, the last launch: ends the partition, its length to outLen[0].
     /// </summary>
-    public static void FirstPartitionKernel(Index1D i, ArrayView<short> list, ArrayView<byte> scratch, ArrayView<int> outLen,
+    public static void FirstPartitionKernel(Index1D i, ArrayView<byte> tables, ArrayView<short> list, ArrayView<byte> scratch, ArrayView<int> outLen,
         int macroblocks, int p1At, int first, int regions, int finish)
     {
         if (i != 0) return;
@@ -241,8 +313,9 @@ internal static class Vp8InterEncodeKernels
             int count = list[start];
             for (int k = 1; k <= count; k++)
             {
-                int decision = list[start + k];
-                Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, decision & 1, decision >> 1);
+                int decision = list[start + k], p = decision >> 1;
+                if (p >= Vp8DecisionList.Adaptive) p = tables[ModeProbsAt + p - Vp8DecisionList.Adaptive];
+                Vp8BoolEncoderGpu.EncodeBool(ref bw, p0, decision & 1, p);
             }
         }
         if (finish != 0)
@@ -486,13 +559,14 @@ internal static class Vp8InterEncodeKernels
 
     /// <summary>
     /// One of the 1056 coefficient probabilities back to its default, in the base (ProbsAt) and the decisions' estimate (EstAt): the
-    /// decoder's state after a key frame (one dispatch for both regions).
+    /// decoder's state after a key frame (one dispatch for both regions); the first threads also reset a mode or vector probability each.
     /// </summary>
     public static void ResetProbsKernel(Index1D k, ArrayView<byte> tables)
     {
         byte d = tables[Vp8FullTables.DefaultCoef + k];
         tables[ProbsAt + k] = d;
         tables[EstAt + k] = d;
+        if (k < ModeSlots) tables[ModeProbsAt + k] = tables[k < MvSlot ? Vp8FullTables.DefaultYMode + k : Vp8FullTables.DefaultMv + k - MvSlot];
     }
 
     /// <summary>A header value that may be absent (0): the present flag, <paramref name="bits"/> bits of magnitude, the sign (Vp8BdOps.OptionalSigned's inverse).</summary>
@@ -532,25 +606,24 @@ internal static class Vp8InterEncodeKernels
         if (recs[rec + Vp8MbRecord.RefFrame] == 0)
         {
             // an intra macroblock: is_inter_mb 0, the 16x16 mode on vp8_ymode_tree {-DC, 2, 4, 6, -V, -H, -TM, -B_PRED} and the chroma
-            // mode on vp8_uv_mode_tree, with the inherited (here: default) inter-frame probabilities
+            // mode on vp8_uv_mode_tree, with the frame's own probabilities
             Vp8DecisionList.Put(list, ref pos, 0, probIntra);
             int y = recs[rec + Vp8MbRecord.YMode], uv = recs[rec + Vp8MbRecord.UvMode];
-            int py = Vp8FullTables.DefaultYMode, puv = Vp8FullTables.DefaultUvMode;
-            Vp8DecisionList.Put(list, ref pos, y == 0 ? 0 : 1, tables[py + 0]);
+            Vp8DecisionList.PutAdaptive(list, ref pos, y == 0 ? 0 : 1, YModeSlot + 0);
             if (y != 0)
             {
-                Vp8DecisionList.Put(list, ref pos, y <= 2 ? 0 : 1, tables[py + 1]);
-                if (y <= 2) Vp8DecisionList.Put(list, ref pos, y - 1, tables[py + 2]);   // V 0, H 1
-                else Vp8DecisionList.Put(list, ref pos, y - 3, tables[py + 3]);         // TM 0, B_PRED 1
+                Vp8DecisionList.PutAdaptive(list, ref pos, y <= 2 ? 0 : 1, YModeSlot + 1);
+                if (y <= 2) Vp8DecisionList.PutAdaptive(list, ref pos, y - 1, YModeSlot + 2);   // V 0, H 1
+                else Vp8DecisionList.PutAdaptive(list, ref pos, y - 3, YModeSlot + 3);         // TM 0, B_PRED 1
             }
             // B_PRED: the sixteen sub-block modes on vp8_bmode_tree with the fixed inter-frame vp8_bmode_prob
             if (y == Vp8MbRecord.BPred)
                 for (int k = 0; k < 16; k++) WriteBMode(list, ref pos, tables, Vp8FullTables.BMode, recs[rec + Vp8MbRecord.BModes + k]);
-            Vp8DecisionList.Put(list, ref pos, uv == 0 ? 0 : 1, tables[puv + 0]);
+            Vp8DecisionList.PutAdaptive(list, ref pos, uv == 0 ? 0 : 1, UvModeSlot + 0);
             if (uv != 0)
             {
-                Vp8DecisionList.Put(list, ref pos, uv == 1 ? 0 : 1, tables[puv + 1]);
-                if (uv != 1) Vp8DecisionList.Put(list, ref pos, uv - 2, tables[puv + 2]);   // H 0, TM 1
+                Vp8DecisionList.PutAdaptive(list, ref pos, uv == 1 ? 0 : 1, UvModeSlot + 1);
+                if (uv != 1) Vp8DecisionList.PutAdaptive(list, ref pos, uv - 2, UvModeSlot + 2);   // H 0, TM 1
             }
             return;
         }
@@ -576,7 +649,7 @@ internal static class Vp8InterEncodeKernels
             WriteSplit(list, ref pos, tables, recs, mvs, mbCols, mbRow, mbCol, near.Best);
             return;
         }
-        Vp8MvWriter.WriteMv(list, ref pos, tables, Vp8FullTables.DefaultMv, mvs[mvb + Vp8MvRecord.Mb], near.Best);
+        Vp8MvWriter.WriteMv(list, ref pos, MvSlot, mvs[mvb + Vp8MvRecord.Mb], near.Best);
     }
 
     /// <summary>
@@ -631,7 +704,7 @@ internal static class Vp8InterEncodeKernels
             {
                 c += BitCost(cost, tables[mc + near.NearCtx * 4 + 2], mode == Vp8MbRecord.NearMv ? 0 : 1);
                 if (mode != Vp8MbRecord.NearMv)
-                    c += BitCost(cost, tables[mc + near.SplitCtx * 4 + 3], 0) + Vp8MvWriter.MvCost(cost, tables, Vp8FullTables.DefaultMv, mv, near.Best);
+                    c += BitCost(cost, tables[mc + near.SplitCtx * 4 + 3], 0) + Vp8MvWriter.MvCost(cost, tables, ModeProbsAt + MvSlot, mv, near.Best);
             }
         }
         return c;
@@ -848,7 +921,7 @@ internal static class Vp8InterEncodeKernels
             if (mv != above)
             {
                 c += BitCost(cost, tables[pb + 2], mv == 0 ? 0 : 1);
-                if (mv != 0) c += Vp8MvWriter.MvCost(cost, tables, Vp8FullTables.DefaultMv, mv, best);
+                if (mv != 0) c += Vp8MvWriter.MvCost(cost, tables, ModeProbsAt + MvSlot, mv, best);
             }
         }
         return c;
@@ -952,7 +1025,7 @@ internal static class Vp8InterEncodeKernels
                 if (mv != above)
                 {
                     Vp8DecisionList.Put(list, ref pos, mv == 0 ? 0 : 1, tables[pb + 2]);
-                    if (mv != 0) Vp8MvWriter.WriteMv(list, ref pos, tables, Vp8FullTables.DefaultMv, mv, best);
+                    if (mv != 0) Vp8MvWriter.WriteMv(list, ref pos, MvSlot, mv, best);
                 }
             }
         }
@@ -1659,7 +1732,7 @@ internal static class Vp8InterEncodeKernels
     private static int BitCost(ArrayView<int> cost, int p, int bit) => cost[bit != 0 ? 256 - p : p];
 
     /// <summary>
-    /// A 16x16 luma mode's (or B_PRED's) cost in 1/256 bits: on vp8_ymode_tree with the default inter-frame probabilities
+    /// A 16x16 luma mode's (or B_PRED's) cost in 1/256 bits: on vp8_ymode_tree with the last frame's probabilities
     /// (WriteMacroblock's), or on a key frame's kf_ymode_tree (WriteKeyMacroblock's).
     /// </summary>
     private static int YModeCost(ArrayView<byte> tables, ArrayView<int> cost, int y, bool key)
@@ -1671,17 +1744,17 @@ internal static class Vp8InterEncodeKernels
             int k = BitCost(cost, tables[pk + 0], 1) + BitCost(cost, tables[pk + 1], y <= 1 ? 0 : 1);
             return k + (y <= 1 ? BitCost(cost, tables[pk + 2], y) : BitCost(cost, tables[pk + 3], y - 2));
         }
-        int py = Vp8FullTables.DefaultYMode;
+        int py = ModeProbsAt + YModeSlot;
         int c = BitCost(cost, tables[py + 0], y == 0 ? 0 : 1);
         if (y == 0) return c;
         c += BitCost(cost, tables[py + 1], y <= 2 ? 0 : 1);
         return c + (y <= 2 ? BitCost(cost, tables[py + 2], y - 1) : BitCost(cost, tables[py + 3], y - 3));
     }
 
-    /// <summary>A chroma mode's cost in 1/256 bits on vp8_uv_mode_tree with the default inter-frame or the key frame probabilities.</summary>
+    /// <summary>A chroma mode's cost in 1/256 bits on vp8_uv_mode_tree with the last frame's or the key frame probabilities.</summary>
     private static int UvModeCost(ArrayView<byte> tables, ArrayView<int> cost, int uv, bool key)
     {
-        int pu = key ? Vp8FullTables.KfUv : Vp8FullTables.DefaultUvMode;
+        int pu = key ? Vp8FullTables.KfUv : ModeProbsAt + UvModeSlot;
         int c = BitCost(cost, tables[pu + 0], uv == 0 ? 0 : 1);
         if (uv == 0) return c;
         c += BitCost(cost, tables[pu + 1], uv == 1 ? 0 : 1);

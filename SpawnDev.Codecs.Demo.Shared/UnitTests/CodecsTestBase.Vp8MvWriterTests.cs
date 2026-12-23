@@ -21,8 +21,8 @@ public abstract partial class CodecsTestBase
         if (i != 0) return;
         var bw = Vp8BoolEncoderGpu.Init();
         long decisions = 0;
-        for (int k = 0; k < count; k++) Vp8MvWriter.WriteComponent(list, ref decisions, probs, (k & 1) * Vp8FullContext.MvComponent, values[k]);
-        for (long k = 0; k < decisions; k++) Vp8BoolEncoderGpu.EncodeBool(ref bw, stream, list[k] & 1, list[k] >> 1);
+        for (int k = 0; k < count; k++) Vp8MvWriter.WriteComponent(list, ref decisions, (k & 1) * Vp8FullContext.MvComponent, values[k]);
+        for (long k = 0; k < decisions; k++) Vp8BoolEncoderGpu.EncodeBool(ref bw, stream, list[k] & 1, probs[(list[k] >> 1) - Vp8DecisionList.Adaptive]);
         Vp8BoolEncoderGpu.Stop(ref bw, stream);
         var bd = Vp8BdOps.Init(stream, 0, (int)bw.OutLen);
         for (int k = 0; k < count; k++) decoded[k] = Vp8FullModeKernel.ReadMvComponent(ref bd, stream, probs, (k & 1) * Vp8FullContext.MvComponent);

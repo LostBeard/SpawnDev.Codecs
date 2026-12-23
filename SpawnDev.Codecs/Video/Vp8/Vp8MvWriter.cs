@@ -14,42 +14,42 @@ internal static class Vp8MvWriter
     /// <summary>
     /// A NEWMV vector (<see cref="Vp8MvRecord"/> packing, eighth pixels: even) relative to <paramref name="best"/> (libvpx
     /// best_mv): the row difference, then the column difference, each halved (quarter pixels), with the component
-    /// probabilities at <paramref name="ctx"/>[<paramref name="mvAt"/> ..] (row) and [mvAt + <see cref="Vp8FullContext.MvComponent"/> ..] (column).
+    /// probabilities in the adaptive slots <paramref name="slot"/> .. (row) and slot + <see cref="Vp8FullContext.MvComponent"/> .. (column).
     /// </summary>
-    public static void WriteMv(ArrayView<short> list, ref long pos, ArrayView<byte> ctx, int mvAt, int mv, int best)
+    public static void WriteMv(ArrayView<short> list, ref long pos, int slot, int mv, int best)
     {
-        WriteComponent(list, ref pos, ctx, mvAt, (Vp8MvRecord.Row(mv) - Vp8MvRecord.Row(best)) >> 1);
-        WriteComponent(list, ref pos, ctx, mvAt + Vp8FullContext.MvComponent, (Vp8MvRecord.Col(mv) - Vp8MvRecord.Col(best)) >> 1);
+        WriteComponent(list, ref pos, slot, (Vp8MvRecord.Row(mv) - Vp8MvRecord.Row(best)) >> 1);
+        WriteComponent(list, ref pos, slot + Vp8FullContext.MvComponent, (Vp8MvRecord.Col(mv) - Vp8MvRecord.Col(best)) >> 1);
     }
 
     /// <summary>
-    /// One component <paramref name="v"/> (quarter pixels, |v| &lt; 1024) with its probabilities at <paramref name="pb"/>: short
+    /// One component <paramref name="v"/> (quarter pixels, |v| &lt; 1024) with its probabilities in the adaptive slots <paramref name="pb"/> .. (<see cref="Vp8DecisionList.PutAdaptive"/>): short
     /// (|v| &lt; 8) through vp8_small_mvtree, long as bits 0..2, 9..4, then bit 3 unless the others leave it implicit; the sign
     /// for a non-zero value.
     /// </summary>
-    public static void WriteComponent(ArrayView<short> list, ref long pos, ArrayView<byte> ctx, int pb, int v)
+    public static void WriteComponent(ArrayView<short> list, ref long pos, int pb, int v)
     {
         int x = v < 0 ? -v : v;
         if (x < 8)
         {
-            Vp8DecisionList.Put(list, ref pos, 0, ctx[pb + 0]);
+            Vp8DecisionList.PutAdaptive(list, ref pos, 0, pb + 0);
             // vp8_small_mvtree {2, 8, 4, 6, -0, -1, -2, -3, 10, 12, -4, -5, -6, -7} on the probabilities at pb + 2
             int p = pb + 2;
             int high = x >> 2, mid = (x >> 1) & 1, low = x & 1;
-            Vp8DecisionList.Put(list, ref pos, high, ctx[p + 0]);
-            Vp8DecisionList.Put(list, ref pos, mid, ctx[p + (high == 0 ? 1 : 4)]);
-            Vp8DecisionList.Put(list, ref pos, low, ctx[p + (high == 0 ? (mid == 0 ? 2 : 3) : (mid == 0 ? 5 : 6))]);
+            Vp8DecisionList.PutAdaptive(list, ref pos, high, p + 0);
+            Vp8DecisionList.PutAdaptive(list, ref pos, mid, p + (high == 0 ? 1 : 4));
+            Vp8DecisionList.PutAdaptive(list, ref pos, low, p + (high == 0 ? (mid == 0 ? 2 : 3) : (mid == 0 ? 5 : 6)));
             if (x == 0) return;   // no sign bit
         }
         else
         {
-            Vp8DecisionList.Put(list, ref pos, 1, ctx[pb + 0]);
-            for (int i = 0; i < 3; i++) Vp8DecisionList.Put(list, ref pos, (x >> i) & 1, ctx[pb + 9 + i]);
-            for (int i = 9; i > 3; i--) Vp8DecisionList.Put(list, ref pos, (x >> i) & 1, ctx[pb + 9 + i]);
+            Vp8DecisionList.PutAdaptive(list, ref pos, 1, pb + 0);
+            for (int i = 0; i < 3; i++) Vp8DecisionList.PutAdaptive(list, ref pos, (x >> i) & 1, pb + 9 + i);
+            for (int i = 9; i > 3; i--) Vp8DecisionList.PutAdaptive(list, ref pos, (x >> i) & 1, pb + 9 + i);
             // bit 3 is implicit (1) when no bit above it is set
-            if ((x & 0xFFF0) != 0) Vp8DecisionList.Put(list, ref pos, (x >> 3) & 1, ctx[pb + 9 + 3]);
+            if ((x & 0xFFF0) != 0) Vp8DecisionList.PutAdaptive(list, ref pos, (x >> 3) & 1, pb + 9 + 3);
         }
-        Vp8DecisionList.Put(list, ref pos, v < 0 ? 1 : 0, ctx[pb + 1]);
+        Vp8DecisionList.PutAdaptive(list, ref pos, v < 0 ? 1 : 0, pb + 1);
     }
 
     /// <summary>What <see cref="WriteMv"/> costs in 1/256 bits (<paramref name="cost"/>: a bool's by its probability of a 0, vp8_prob_cost).</summary>

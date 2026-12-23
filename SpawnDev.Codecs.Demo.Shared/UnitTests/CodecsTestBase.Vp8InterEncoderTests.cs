@@ -379,6 +379,96 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// The probabilities of modes and motion vectors, updated by the frames that need them: tiles that each move by their own vector, another one every
+    /// frame (new vectors everywhere), some with a new texture (intra macroblocks). With the updates the inter frames are smaller than on the default
+    /// probabilities at the same error; our decoder and ffmpeg show the encoder's reconstruction, also over a second key frame, which puts the
+    /// decoder's probabilities back to the defaults.
+    /// </summary>
+    [TestMethod(Timeout = 900000)]
+    public async Task Vp8InterFrameEncoder_ModeAndVectorProbabilities_CodeLess()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var inter = new Vp8InterFrameEncoderGpu(acc);
+            var failures = new List<string>();
+            const int Frames = 7, SecondKey = 4, Tile = 40;
+            foreach (var (w, h, q) in new[] { (352, 288, 30), (352, 288, 80), (834, 470, 60), (17, 33, 40) })
+            {
+                int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                byte[] Plane(int pw, int ph, int tile, int t, int phase)
+                {
+                    var p = new byte[pw * ph];
+                    for (int y = 0; y < ph; y++)
+                        for (int x = 0; x < pw; x++)
+                        {
+                            int n = y / tile * 31 + x / tile;
+                            // where the tile is after t steps of its own, uneven, walk (a step is up to 6 pixels, in quarters)
+                            double dx = 0, dy = 0;
+                            for (int s = 1; s <= t; s++)
+                            {
+                                uint r = (uint)(n * 7919 + s * 104729 + 12345) * 2654435761u;
+                                dx += ((int)(r >> 8 & 31) - 16) * 0.375;
+                                dy += ((int)(r >> 16 & 31) - 16) * 0.375;
+                            }
+                            double scale = tile / (double)Tile, u = (x - dx * scale) / scale, v = (y - dy * scale) / scale;
+                            int texture = n % 9 == t ? n + 5 * t : n;   // a new texture for this frame
+                            double val = 128 + 55 * Math.Sin(u * 0.31 + texture + phase) * Math.Cos(v * 0.27 - texture) + 25 * Math.Sin((u + v) * 0.17 + texture);
+                            p[y * pw + x] = (byte)Math.Clamp((int)Math.Round(val), 0, 255);
+                        }
+                    return p;
+                }
+                var planes = Enumerable.Range(0, Frames).Select(t => (Y: Plane(w, h, Tile, t, 0), U: Plane(cw, ch, Tile / 2, t, 1), V: Plane(cw, ch, Tile / 2, t, 2))).ToList();
+                string name = $"{w}x{h} q{q}";
+                var results = new List<(int Bytes, double Mae, int Intra)>();
+                foreach (bool updates in new[] { true, false })
+                {
+                    inter.ModeProbabilityUpdates = updates;
+                    string kind = $"{name}, updates {(updates ? "on" : "off")}";
+                    var frames = new List<byte[]>();
+                    var recons = new List<byte[]>();
+                    using var dec = new Vp8DecoderGpu(acc);
+                    int bytes = 0, intra = 0;
+                    double mae = 0;
+                    for (int t = 0; t < Frames; t++)
+                    {
+                        var (y, u, v) = planes[t];
+                        bool key = t is 0 or SecondKey;
+                        frames.Add(key ? await inter.EncodeKeyFrameAsync(y, u, v, w, h, q) : await inter.EncodeFrameAsync(y, u, v, w, h, q));
+                        recons.Add(await inter.ReadReconAsync());
+                        var pic = await DecodeOrFailAsync(dec, frames[t], failures, kind);
+                        if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recons[t])) failures.Add($"{kind}: our decoder shows another frame {t} than the encoder's reconstruction");
+                        if (key) continue;
+                        bytes += frames[t].Length;
+                        intra += inter.LastIntraMacroblocks;
+                        for (int k = 0; k < w * h; k++) mae += Math.Abs(recons[t][k] - y[k]) / (double)(w * h * (Frames - 2));
+                    }
+                    results.Add((bytes, mae, intra));
+                    if (FfmpegOracle.IsAvailable())
+                    {
+                        using var ms = new MemoryStream();
+                        var ivf = new IvfWriter(ms, "VP80", w, h);
+                        for (int f = 0; f < frames.Count; f++) ivf.WriteFrame(frames[f], f);
+                        ivf.Finish();
+                        var decoded = FfmpegOracle.DecodeVideoI420(ms.ToArray(), ".ivf", w, h);
+                        for (int f = 0; f < frames.Count; f++)
+                            if (decoded.Count != frames.Count || !decoded[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{kind}: ffmpeg differs from the encoder's reconstruction at frame {f}");
+                    }
+                }
+                inter.ModeProbabilityUpdates = true;
+                var (on, off) = (results[0], results[1]);
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, tiles with a new vector each frame, {Frames - 2} inter frames: mode and vector probability updates on {on.Bytes} B " +
+                    $"(luma MAE {on.Mae:F2}, {on.Intra} intra), off {off.Bytes} B ({off.Mae:F2}, {off.Intra} intra); ffmpeg {FfmpegVerdict(failures, name)}");
+                // a tiny picture has too few vectors to pay for an update
+                if (on.Bytes > off.Bytes || (w > 100 && on.Bytes == off.Bytes) || on.Mae > off.Mae + 0.03) failures.Add($"{name}: with the updates {on.Bytes} B at MAE {on.Mae:F2}, without {off.Bytes} B at {off.Mae:F2}");
+            }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// V4c golden and alt-ref: two pictures that take turns (a cut and back, as in a dialogue). The key frame shows A, frames 1 .. 3 B,
     /// then A and B alternate. With a golden refresh every third frame, golden is B's frame 3 and alt-ref the key frame's A when A
     /// returns: the returning picture is predicted from the reference that holds it, not coded again. Our decoder and ffmpeg must show
