@@ -35,6 +35,8 @@
   `OpusPacket.HasLbrr` says whether a packet has a copy. Also new: `Reset`, `PhaseInversionDisabled` and `LastPacketSamples`, and on `OpusDecoderGpu` `Bandwidth` and `GetPitchAsync`.
 - **FIXED: `OpusDecoderGpu.DecodeLostAsync` threw an ArgumentNullException if no packet had been decoded yet** (in every release since 1.0.0). It gives silence now, as
   libopus does.
+- **FIXED: a lost Opus packet could be concealed with noise from before a reset** (`OpusDecoderGpu`, in every release since 1.0.0): when SILK starts again after CELT frames, libopus
+  forgets the last excitation; here it stayed, and packets of 10 ms at 8 or 12 kHz do not overwrite all of it. Such a lost packet was not libopus's.
 - **FIXED: the loaders did not apply the output gain of an Opus header**, so a file that has one (RFC 7845; ffmpeg and opusenc leave it 0) loaded too loud or too soft.
 - **FIXED: Matroska tracks with packed frames** (`MatroskaContainer`): mkvmerge can leave out the bytes that every frame of a track starts with, or compress the frames with zlib.
   They were handed on as they are stored, which no decoder can read; they now come out whole. Encrypted tracks and those packed with bzlib or lzo1x are refused.

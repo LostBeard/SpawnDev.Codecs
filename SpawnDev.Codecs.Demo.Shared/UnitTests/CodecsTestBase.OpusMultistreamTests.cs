@@ -27,9 +27,9 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
     public Task OpusDecoderGpu_InbandFec_MatchesLibopus() => OpusCasesMatchLibopusAsync(9, name => name.StartsWith("fec_"));
 
-    /// <summary>Stereo bands with an inverted phase, which the decoder leaves out or not, and a reset in CELT and hybrid frames.</summary>
+    /// <summary>Stereo bands with an inverted phase, which the decoder leaves out or not, a reset in CELT and hybrid frames, and losses after SILK has started again behind CELT.</summary>
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
-    public Task OpusDecoderGpu_CeltPhaseInversionAndReset_MatchLibopus() => OpusCasesMatchLibopusAsync(3, name => IsOpusOptionCase(name) && !name.StartsWith("fec_"));
+    public Task OpusDecoderGpu_CeltPhaseInversionAndReset_MatchLibopus() => OpusCasesMatchLibopusAsync(4, name => IsOpusOptionCase(name) && !name.StartsWith("fec_"));
 
     private static bool IsOpusOptionCase(string name) => name.StartsWith("fec_") || name.StartsWith("phase_") || name.StartsWith("reset_");
 

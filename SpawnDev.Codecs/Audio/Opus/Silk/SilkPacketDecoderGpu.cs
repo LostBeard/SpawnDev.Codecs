@@ -767,6 +767,9 @@ public sealed class SilkPacketDecoderGpu : IDisposable
         work[Chan(c, CPrevSignalType)] = SilkConstants.TYPE_NO_VOICE_ACTIVITY;
         work[Chan(c, CFirstFrameAfterReset)] = 1;
         work[Chan(c, CLagPrev)] = 100;
+        // The last excitation too: concealment draws its noise from it, also past the end of a short frame.
+        int exc = c == 0 ? r.MidPlc.ExcAt : r.SidePlc.ExcAt;
+        for (int k = 0; k < SilkConstants.MAX_FRAME_LENGTH; k++) r.CoreInts[exc + k] = 0;
         SilkPlcGpu.Reset(c == 0 ? r.MidPlc : r.SidePlc, r.CoreShorts, r.CoreInts);
     }
 
