@@ -51,7 +51,8 @@ internal sealed class FlacMd5Gpu
         for (long first = 0; first < blocks; first += BlocksPerLaunch)
         {
             int count = (int)Math.Min(BlocksPerLaunch, blocks - first);
-            int data = (int)Math.Clamp(totalBytes - first * 64, 0, count * 64L);
+            // negative when the data ended in the launch before and only the length is left: that launch has the 0x80 already
+            int data = (int)Math.Min(totalBytes - first * 64, count * 64L);
             _words(new Index1D(count * 16), input, words.View, bytesPerSample, first * 64 / bytesPerSample, data, first + count == blocks ? count * 16 - 2 : -1, totalBytes * 8);
             await pacer.LaunchedAsync();
             _chain(new Index1D(1), words.View, md5, count);

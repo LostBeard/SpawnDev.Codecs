@@ -3,6 +3,7 @@
 // FlacMd5Gpu against the host's FlacMd5 (itself checked with RFC 1321's vectors): every number of bytes a sample can have, at the lengths where the padding
 // changes shape, and across the border between two launches.
 
+using SpawnDev.ILGPU;
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Audio.Flac;
