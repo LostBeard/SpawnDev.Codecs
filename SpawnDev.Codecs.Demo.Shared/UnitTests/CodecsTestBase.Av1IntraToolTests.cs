@@ -46,13 +46,13 @@ public abstract partial class CodecsTestBase
         => Av1IntraToolAsync("intra edge filter", EdgeFilterPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, IntraEdgeFilter = on },
             enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight" }, countsTheTool: false);
 
-    /// <summary>The modes at their real prices: fewer bytes, for at most a little more error.</summary>
+    /// <summary>The modes at their real prices: fewer bytes at the same quality. (Bytes times error: at a coarser quantizer one falls about as fast as the other grows.)</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_IntraPrices_CodesFewerBytes()
         => Av1IntraToolAsync("real prices of the intra modes", RestorationPicture,
             (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraEdgeFilter = true, IntraPrices = on },
             enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight" }, countsTheTool: false,
-            chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreBytes: 1.0, moreError: 1.02);
+            chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreOfBoth: 1.01);
 
     /// <summary>
     /// A screen: windows of 64x64 pixels with text-like dots, in two to eight colours of their own; every fourth window has a dithered slope of more colours.
@@ -116,11 +116,12 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// Encodes three frames of <paramref name="picture"/> with a tool off and on (<paramref name="make"/>). <paramref name="count"/>: the last frame's 4x4
     /// cells by <paramref name="kinds"/>, each of which must occur; <paramref name="countsTheTool"/>: with the tool off there must be none.
-    /// <paramref name="chroma"/>: the picture's colour (null: only a smooth one); <paramref name="moreBytes"/>, <paramref name="moreError"/>: what the tool may cost.
+    /// <paramref name="chroma"/>: the picture's colour (null: only a smooth one); <paramref name="moreBytes"/>, <paramref name="moreError"/>: what the tool may cost;
+    /// <paramref name="moreOfBoth"/>: instead of these two, what the bytes times the error may grow by.
     /// </summary>
     private async Task Av1IntraToolAsync(string tool, Func<int, int, byte> picture, Func<Accelerator, bool, Av1InterFrameEncoderGpu> make,
         Func<Av1InterFrameEncoderGpu, Task<int[]>> count, string[] kinds, bool countsTheTool, Func<int, int, byte>? chroma = null,
-        double moreBytes = 1.005, double moreError = 1.02)
+        double moreBytes = 1.005, double moreError = 1.02, double? moreOfBoth = null)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -192,7 +193,9 @@ public abstract partial class CodecsTestBase
                 foreach (int f in new[] { 0, 2 })
                     if (cells[1, f] == 0) failures.Add($"{name}, frame {f}: the {tool} was never used");
                 for (int f = 0; f < 3; f++)
-                    if (bytes[1, f] > bytes[0, f] * moreBytes + 8 || luma[1, f] > luma[0, f] * moreError + 0.01) failures.Add($"{name}, frame {f}: the {tool} makes it worse: {Part(f)}");
+                    bool worse = moreOfBoth is { } both ? (bytes[1, f] - 8) * (luma[1, f] - 0.01) > bytes[0, f] * luma[0, f] * both
+                        : bytes[1, f] > bytes[0, f] * moreBytes + 8 || luma[1, f] > luma[0, f] * moreError + 0.01;
+                    if (worse) failures.Add($"{name}, frame {f}: the {tool} makes it worse: {Part(f)}");
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: {tool}, how often: {string.Join(", ", kinds.Select((k, i) => $"{k} {chosen[i]}"))}");
             for (int k = 0; k < kinds.Length; k++)

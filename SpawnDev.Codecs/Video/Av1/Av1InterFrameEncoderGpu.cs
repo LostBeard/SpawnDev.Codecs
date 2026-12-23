@@ -113,14 +113,14 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// Measured on key frames against the DC-only Av1KeyframeEncoderGpu (Diag_Av1InterFrameEncoder_KeyFrameAblation, AV1_KF_LAMBDAS,
     /// 2026-12-20, CUDA, filters on): 32 is fewer bytes AND less error than DC on both pictures (352x288 q100 smooth 13132 B / MAE
     /// 1.060 vs 15279 / 1.070; q60 striped 19498 / 0.797 vs 23003 / 0.805); 16 had 2 % fewer bytes but more error than DC.
-    /// That fits the flat bits of a level; by real prices (<see cref="IntraPrices"/>) the slope of the error over the bits is about qAc^2 / 11 (three pictures,
-    /// single blocks, 2026-12-23). 0: the one that fits.
+    /// With real prices (<see cref="IntraPrices"/>) it is 32 too: the slope of a single block's error over its real bits is about qAc^2 / 11, but the frames predicted
+    /// from a block inherit its error. Two real clips of 8 frames, 8x8 blocks, bytes at equal PSNR against the flat prices without 8x8 blocks (2026-12-23):
+    /// 11: -8.6 / -3.6 %, 16: -9.0 / -4.4, 22: -8.6 / -4.9, 32: -9.0 / -5.4, flat prices -8.6 / -4.0; a key frame by itself is best at 22 (-9.9 / -4.7; 32: -8.8 / -4.0).
     /// </summary>
-    internal int IntraLambdaDivisor;
-    internal const int DefaultIntraLambdaDivisor = 32, PricedIntraLambdaDivisor = 11;
+    internal int IntraLambdaDivisor = DefaultIntraLambdaDivisor;
+    internal const int DefaultIntraLambdaDivisor = 32;
 
-    private int IntraLambda(int qAc) => (int)Math.Min(int.MaxValue, (long)qAc * qAc
-        / (IntraLambdaDivisor > 0 ? IntraLambdaDivisor : PricesIntra ? PricedIntraLambdaDivisor : DefaultIntraLambdaDivisor));
+    private int IntraLambda(int qAc) => (int)Math.Min(int.MaxValue, (long)qAc * qAc / IntraLambdaDivisor);
 
     private bool PricesIntra => IntraPrices | (Palette & IntraModes);
 
