@@ -116,8 +116,8 @@ internal static class Vp8FullIntTables
     public const int DcQ = 0;             // 128
     public const int AcQ = 128;           // 128
     public const int SixTap = 256;        // 8 x 6: vp8_sub_pel_filters
-    public const int Bilinear = 304;      // 8 x 2: vp8_bilinear_filters
-    public const int Total = 320;
+    public const int Bilinear = 304;      // 8 x 6: vp8_bilinear_filters as six taps, the outer four 0
+    public const int Total = 352;
 
     public static int[] Build()
     {
@@ -138,8 +138,8 @@ internal static class Vp8FullIntTables
         Array.Copy(six, 0, t, SixTap, 48);
         for (int i = 0; i < 8; i++)
         {
-            t[Bilinear + i * 2] = 128 - 16 * i;
-            t[Bilinear + i * 2 + 1] = 16 * i;
+            t[Bilinear + i * 6 + 2] = 128 - 16 * i;
+            t[Bilinear + i * 6 + 3] = 16 * i;
         }
         return t;
     }

@@ -18,12 +18,18 @@
   `KeyFrameInterval` frames and at scene cuts. The encoder uses quarter-pixel motion, one vector for a macroblock or its own for each
   half, quarter or sixteenth, the last, golden and alt-ref references, every intra mode including the ten 4x4 ones, probabilities
   chosen for each frame, the loop filter level closest to the source, and 1 to 8 token partitions by picture size; each choice by its
-  exact bits and error together. 12 frames of a 352x288 clip at q 30: 25776 bytes, with key frames only 92597, at a lower luma error
+  exact bits and error together. 12 frames of a 352x288 clip at q 30: 25760 bytes, with key frames only 92597, at a lower luma error
   (1.32 / 1.57). ffmpeg shows the encoder's own reconstruction in every test, also on a Radeon RX 590. No launch
   grows with the picture: the tokens are written 16 macroblocks at a time, and the search and filter passes are submitted in parts.
   CUDA, OpenCL, WebGPU and Wasm; not WebGL.
   Options: `VideoFileEncodeOptions.Vp8TokenPartitions` (1, 2, 4 or 8) and `Vp8Segments` (up to four segments of macroblocks with their
-  own quantizer and loop filter level: a region of interest with one map for the clip or one for each frame, or adaptive quantization).
+  own quantizer and loop filter level: a region of interest with one map for the clip or one for each frame, or adaptive quantization),
+  `Vp8Filter` (the simple filter, sharpness, and the level deltas by reference and by mode), `Vp8QuantizerDeltas` (the luma DC, second
+  order and chroma quantizers against the frame's) and `Vp8Version` (stream versions 0 to 3: bilinear motion compensation, the simple
+  filter, whole-pixel chroma vectors). `Vp8InterFrameEncoderGpu` has the same settings as properties.
+  Each frame also updates the probabilities of its intra modes and motion vectors where that costs fewer bits: five inter frames of a
+  picture whose tiles all get a new vector each frame, off / on: 40419 / 40096 bytes (352x288, q 30), 17313 / 17067 (q 80), 91557 / 90228
+  (834x470, q 60), at the same luma error.
 - **AV1 files: chroma from luma.** Intra blocks, in key frames and for new content in inter frames, can predict their colour from
   their own brightness (UV_CFL_PRED), where that codes better. 352x288 at q 60, off / on: a texture whose colour follows its
   brightness 45201 / 30136 bytes at a chroma error of 1.767 / 0.654; a smooth picture 16180 / 15242 bytes at 1.149 / 1.025; an inter

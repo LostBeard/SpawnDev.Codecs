@@ -18,7 +18,8 @@ namespace SpawnDev.Codecs.Video.Vp8;
 
 /// <summary>
 /// VP8 reconstruction-filter / loop-filter profile per the version field.
-/// RFC 6386 sec 9.1 table.
+/// RFC 6386 sec 9.1 table. The names are the table's; decoders (libvpx, ffmpeg, this one) take the loop filter from each frame's header instead, and
+/// predict with the bilinear filter in versions 1 to 3, in version 3 with chroma vectors at full pixels.
 /// </summary>
 public enum Vp8Version : byte
 {

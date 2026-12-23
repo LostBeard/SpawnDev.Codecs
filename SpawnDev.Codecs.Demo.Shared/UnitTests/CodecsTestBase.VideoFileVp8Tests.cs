@@ -118,12 +118,12 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
 
             async Task<(byte[] File, List<byte[]> Pictures, int[] Lengths, int[] Keys)> EncodeAsync(string name, int? partitions, Vp8Segments? segments,
-                Vp8FilterOptions? filter = null, Vp8QuantizerDeltas quantizer = default)
+                Vp8FilterOptions? filter = null, Vp8QuantizerDeltas quantizer = default, Vp8Version version = 0)
             {
                 byte[] file = await encoder.EncodeAsync(clip, w, h, 24, 1, null, new VideoFileEncodeOptions
                 {
                     Codec = VideoCodec.Vp8, Container = VideoContainer.WebM, QIndex = 45, FrameChannels = 1, Vp8TokenPartitions = partitions, Vp8Segments = segments,
-                    Vp8Filter = filter, Vp8QuantizerDeltas = quantizer,
+                    Vp8Filter = filter, Vp8QuantizerDeltas = quantizer, Vp8Version = version,
                 });
                 var pictures = new List<byte[]>();
                 using (var dec = new Vp8DecoderGpu(acc))
@@ -181,7 +181,8 @@ public abstract partial class CodecsTestBase
             var adaptive = await EncodeAsync("adaptive quantization", null, Vp8Segments.AdaptiveQuantization());
             if (adaptive.File.AsSpan().SequenceEqual(plain.File)) failures.Add("adaptive quantization changed nothing");
 
-            var settings = await EncodeAsync("filter and quantizer settings", null, null, new Vp8FilterOptions { Sharpness = 3, ModeDeltas = new[] { 4, -2, 2, 4 } }, new(UvDc: -8, UvAc: -8));
+            var settings = await EncodeAsync("filter, quantizer and version settings", null, null, new Vp8FilterOptions { Sharpness = 3, ModeDeltas = new[] { 4, -2, 2, 4 } }, new(UvDc: -8, UvAc: -8),
+                Vp8Version.BilinearSimpleLoopFilter);
             if (settings.File.AsSpan().SequenceEqual(plain.File)) failures.Add("the filter and quantizer settings changed nothing");
 
             var again = await EncodeAsync("default again", null, null);
@@ -192,6 +193,7 @@ public abstract partial class CodecsTestBase
             await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("quantizer 200", null, new Vp8Segments { Quantizer = new[] { 200, 0, 0, 0 } }), "a quantizer of 200");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("sharpness 8", null, null, new Vp8FilterOptions { Sharpness = 8 }), "a sharpness of 8");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("delta 16", null, null, null, new(Y2Ac: 16)), "a quantizer delta of 16");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("version 4", null, null, null, default, (Vp8Version)4), "version 4");
 
             Console.WriteLine($"[report] {acc.AcceleratorType}: VP8 file options, {frames} frames {w}x{h} q45: default {plain.File.Length} B (key frames {string.Join(",", plain.Keys)}), 8 partitions {eight.File.Length} B, " +
                 $"region of interest {region.File.Length} B (key frames {string.Join(",", region.Keys)}; luma error left/right by frame {errors}), one map {single.File.Length} B, " +

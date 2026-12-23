@@ -86,6 +86,11 @@ public sealed record VideoFileEncodeOptions
     /// <see cref="Vp8.Vp8Segments.AdaptiveQuantization"/>. Null: every macroblock takes <see cref="QIndex"/>.
     /// </summary>
     public Vp8Segments? Vp8Segments { get; init; }
+    /// <summary>
+    /// VP8: the stream's version. The default predicts between pixels with a six-tap filter; versions 1 to 3 with a bilinear one, 3 also with chroma vectors at
+    /// full pixels: faster to decode, larger files. 1 and 3 have the simple loop filter unless <see cref="Vp8Filter"/> is given.
+    /// </summary>
+    public Vp8Version Vp8Version { get; init; }
     /// <summary>VP8: the loop filter's type, sharpness and deltas (its level the encoder chooses for each frame). Null: the normal filter, sharpness 0, no deltas.</summary>
     public Vp8FilterOptions? Vp8Filter { get; init; }
     /// <summary>VP8: what is added to <see cref="QIndex"/> for each kind of coefficient, such as a finer chroma quantizer. The default: nothing.</summary>
@@ -357,7 +362,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 new OggOpusEncodeOptions { Bitrate = options.AudioBitrate });
 
         var layout = new DeviceFileLayout();
-        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, opus);
+        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, opus, (int)options.Vp8Version);
         else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, codec, opus, options.Container == VideoContainer.Mkv ? "matroska" : "webm");
         return layout;
     }
@@ -370,6 +375,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (options.Vp8TokenPartitions is not (null or 1 or 2 or 4 or 8)) throw new ArgumentOutOfRangeException(nameof(options), "VP8 frames have 1, 2, 4 or 8 token partitions.");
         options.Vp8Segments?.Check();
         options.Vp8Filter?.Check();
+        Vp8InterFrameEncoderGpu.CheckVersion(options.Vp8Version);
         options.Vp8QuantizerDeltas.Check();
         long mbs = Vp8Macroblocks(width, height);
         if (options.Vp8Segments?.Map is { } map && map.Length != mbs && map.Length != mbs * frameCount)
@@ -404,6 +410,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 _vp8 ??= new Vp8InterFrameEncoderGpu(_acc);
                 _vp8.TokenPartitions = vp8Options.Vp8TokenPartitions ?? 0;
                 _vp8.Segments = vp8Options.Vp8Segments;
+                _vp8.Version = vp8Options.Vp8Version;
                 _vp8.Filter = vp8Options.Vp8Filter;
                 _vp8.QuantizerDeltas = vp8Options.Vp8QuantizerDeltas;
                 _vp8.SegmentMapStart = 0;
@@ -621,13 +628,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// <summary>The first packet's whole sample, for the av1C record: AV1 packets carry the sequence header in their host prefix.</summary>
     private static byte[] Av1C(List<Packet> packets) => Av1Isobmff.BuildAv1C(packets[0].Prefix);
 
-    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, OpusPacketStream? opus)
+    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, OpusPacketStream? opus, int vp8Version)
     {
         using var w = new Mp4Writer(s, leaveOpen: true);
         int ts = Mp4Writer.VideoTimescale(fpsNum, fpsDen);
         int video = codec == VideoCodec.Av1
             ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1C(packets), Width = width, Height = height, Timescale = ts })
-            : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts, SampleEntry = codec == VideoCodec.Vp8 ? "vp08" : "vp09" });
+            : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts, SampleEntry = codec == VideoCodec.Vp8 ? "vp08" : "vp09",
+                Profile = codec == VideoCodec.Vp8 ? vp8Version : 0 });
         int audio = opus != null ? w.AddAudioTrack(new Mp4OpusTrack { OpusHead = opus.OpusHead }) : 0;
         for (int k = 0; k < packets.Count; k++)
         {

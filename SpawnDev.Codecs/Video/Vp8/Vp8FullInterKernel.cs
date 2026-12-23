@@ -75,7 +75,8 @@ internal static class Vp8FullInterKernel
 
         int refBase = refFrame == 1 ? lastBase : (refFrame == 2 ? goldenBase : altBase);
         int fullMask = meta[Vp8FullMeta.FullPixel] != 0 ? ~7 : ~0;
-        int v = PredictPixel(frames, itab, mvs, mvb, mode, clamp, refBase, mbCols, mbRows, mbc, mbr, plane, x, y, fullMask, meta[Vp8FullMeta.McFilter]);
+        int v = PredictPixel(frames, itab, mvs, mvb, mode, clamp, refBase, mbCols, mbRows, mbc, mbr, plane, x, y, fullMask,
+            meta[Vp8FullMeta.McFilter] != 0 ? Vp8FullIntTables.Bilinear : Vp8FullIntTables.SixTap);
         int dst = dstBase + (plane == 0 ? 0 : (int)(plane == 1 ? Vp8FrameLayout.UOffset(mbCols, mbRows) : Vp8FrameLayout.VOffset(mbCols, mbRows)));
         frames[dst + y * (plane == 0 ? w : cw) + x] = (byte)v;
     }
@@ -88,7 +89,7 @@ internal static class Vp8FullInterKernel
     /// (Vp8InterEncodeKernels), which predicts its candidates with it.
     /// </summary>
     internal static int PredictPixel(ArrayView<byte> frames, ArrayView<int> itab, ArrayView<int> mvs, long mvb, int mode, bool clamp, int refBase,
-        int mbCols, int mbRows, int mbc, int mbr, int plane, int x, int y, int fullMask, int bilinear)
+        int mbCols, int mbRows, int mbc, int mbr, int plane, int x, int y, int fullMask, int taps)
     {
         int toLeft = -((mbc * 16) << 3);
         int toRight = ((mbCols - 1 - mbc) * 16) << 3;
@@ -157,16 +158,17 @@ internal static class Vp8FullInterKernel
             src = refBase + (int)(plane == 1 ? Vp8FrameLayout.UOffset(mbCols, mbRows) : Vp8FrameLayout.VOffset(mbCols, mbRows));
         }
 
-        return Sample(frames, itab, src, pw, ph, x, y, row, col, bilinear);
+        return Sample(frames, itab, src, pw, ph, x, y, row, col, taps);
     }
 
     /// <summary>
     /// The predicted sample at (<paramref name="x"/>, <paramref name="y"/>) moved by the vector (<paramref name="row"/>, <paramref name="col"/>,
     /// eighth pixels) in the plane at <paramref name="src"/> (<paramref name="pw"/> x <paramref name="ph"/>, edges replicated): a copy at a
-    /// full-pixel position, else the six-tap filter (<paramref name="bilinear"/> 0: versions 0 and 4+) or the bilinear one (1..3). Shared
+    /// full-pixel position, else the filter whose eight fractions' taps start at itab[<paramref name="taps"/>]: Vp8FullIntTables.SixTap (versions 0 and
+    /// 4+) or Bilinear (1..3: the same two pixels and rounding as libvpx's two-tap passes, the other taps 0). Shared
     /// with the encoder (Vp8InterEncodeKernels), which scores its candidate vectors with exactly the decoder's prediction.
     /// </summary>
-    internal static int Sample(ArrayView<byte> frames, ArrayView<int> itab, int src, int pw, int ph, int x, int y, int row, int col, int bilinear)
+    internal static int Sample(ArrayView<byte> frames, ArrayView<int> itab, int src, int pw, int ph, int x, int y, int row, int col, int taps)
     {
         int px = x + (col >> 3);
         int py = y + (row >> 3);
@@ -177,10 +179,10 @@ internal static class Vp8FullInterKernel
         {
             v = Ref(frames, src, pw, ph, px, py);
         }
-        else if (bilinear == 0)
+        else
         {
-            int hf = Vp8FullIntTables.SixTap + fx * 6;
-            int vf = Vp8FullIntTables.SixTap + fy * 6;
+            int hf = taps + fx * 6;
+            int vf = taps + fy * 6;
             if (fy == 0)
             {
                 v = SixTapRow(frames, itab, hf, fx, src, pw, ph, px, py);
@@ -196,21 +198,13 @@ internal static class Vp8FullInterKernel
                 v = Clamp255(sum >> 7);
             }
         }
-        else
-        {
-            int b0 = itab[Vp8FullIntTables.Bilinear + fx * 2], b1 = itab[Vp8FullIntTables.Bilinear + fx * 2 + 1];
-            int r0 = (Ref(frames, src, pw, ph, px, py) * b0 + Ref(frames, src, pw, ph, px + 1, py) * b1 + 64) >> 7;
-            int r1 = (Ref(frames, src, pw, ph, px, py + 1) * b0 + Ref(frames, src, pw, ph, px + 1, py + 1) * b1 + 64) >> 7;
-            int c0 = itab[Vp8FullIntTables.Bilinear + fy * 2], c1 = itab[Vp8FullIntTables.Bilinear + fy * 2 + 1];
-            v = (r0 * c0 + r1 * c1 + 64) >> 7;
-        }
         return v;
     }
 
     /// <summary>A 16x16 macroblock's chroma vector component from its luma one: rounded away from zero, halved (C division), masked (full pixels in version 3).</summary>
     internal static int ChromaComponent(int c, int fullMask) => TruncDiv(c + (c < 0 ? -1 : 1), 2) & fullMask;
 
-    /// <summary>The first (horizontal) six-tap pass at one pixel, clamped; the zero fraction is the identity.</summary>
+    /// <summary>The first (horizontal) pass at one pixel, clamped; the zero fraction is the identity.</summary>
     private static int SixTapRow(ArrayView<byte> frames, ArrayView<int> itab, int hf, int fx, int src, int pw, int ph, int px, int py)
     {
         if (fx == 0) return Ref(frames, src, pw, ph, px, py);

@@ -50,7 +50,7 @@ public sealed record Mp4Vp9Track
     public required int Height { get; init; }
     /// <summary>Media timescale (ticks per second); <see cref="Mp4Writer.VideoTimescale"/> gives ffmpeg's choice.</summary>
     public required int Timescale { get; init; }
-    /// <summary>VP9 profile (0..3).</summary>
+    /// <summary>VP9 profile (0..3); for a VP8 track the stream's version (0..3).</summary>
     public int Profile { get; init; }
     /// <summary>The sample entry: "vp09", or "vp08" for a VP8 track (the same vpcC record: VP Codec ISO media file format binding).</summary>
     public string SampleEntry { get; init; } = "vp09";

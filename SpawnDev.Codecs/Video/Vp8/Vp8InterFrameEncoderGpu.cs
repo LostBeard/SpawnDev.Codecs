@@ -146,7 +146,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         int, int, int, int> _price;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         int, int, int, int> _commit;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _splitSearch;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int> _splitSearch;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
         int, int, int, int, int> _intraBlocks;
     private readonly Action<KernelConfig, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
@@ -159,7 +159,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int, int, int> _recon;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _zeroMv;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
-        int, int, int, int, int> _refine;
+        int, int, int, int, int, int> _refine;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int> _predict;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int> _downsample;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _fullPel;
@@ -250,6 +250,21 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     }
     private Vp8FilterOptions? _filter;
     private bool _filterRestart = true;   // the next frame sends the filter deltas: the decoder does not hold them
+
+    /// <summary>
+    /// The stream's version (0, the default, .. 3): the six-tap filter for vectors between pixels, or the bilinear one (1 .. 3), in version 3 with chroma
+    /// vectors at full pixels. Versions 1 and 3 have the simple loop filter unless <see cref="Filter"/> says otherwise (as libvpx sets them up). Set it before a key frame.
+    /// </summary>
+    internal Vp8Version Version
+    {
+        get => _version;
+        set { _version = CheckVersion(value); _metaQ = -1; }
+    }
+    private Vp8Version _version;
+    private int Taps => _version == 0 ? Vp8FullIntTables.SixTap : Vp8FullIntTables.Bilinear;
+
+    internal static Vp8Version CheckVersion(Vp8Version version)
+        => (int)version is >= 0 and <= 3 ? version : throw new ArgumentOutOfRangeException(nameof(version), "VP8 streams have version 0, 1, 2 or 3.");
 
     /// <summary>What is added to the quantizer index by kind of coefficient.</summary>
     internal Vp8QuantizerDeltas QuantizerDeltas
@@ -345,7 +360,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _activityMap = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<byte>, int>(Vp8InterEncodeKernels.ActivityMapKernel);
         _residual = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>,
             ArrayView<long>, ArrayView<int>, int, int, int>(Vp8InterEncodeKernels.ResidualKernel);
-        _splitSearch = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(
+        _splitSearch = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int>(
             Vp8InterEncodeKernels.SplitSearchKernel);
         _candidates = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CandidateKernel);
@@ -371,7 +386,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             ArrayView<int>, int, int, int>(Vp8FullReconKernel.ReconKernel);
         _zeroMv = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8InterEncodeKernels.ZeroMvKernel);
         _refine = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>,
-            ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.RefineKernel);
+            ArrayView<int>, int, int, int, int, int, int>(Vp8InterEncodeKernels.RefineKernel);
         _predict = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
             int, int, int, int>(Vp8FullInterKernel.InterPredictKernel);
         _downsample = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(
@@ -511,7 +526,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _quarterW = (_halfW + 1) >> 1; _quarterH = (_halfH + 1) >> 1;
         _half = _acc.Allocate1D<byte>(2L * _halfW * _halfH);
         _quarter = _acc.Allocate1D<byte>(2L * _quarterW * _quarterH);
-        // the prediction kernel's meta block: the macroblock grid, six-tap filter (version 0), no error
+        // the prediction kernel's meta block: the macroblock grid, no error (the rest: EnsureDequantizers)
         var meta = new int[Vp8FullMeta.Size];
         meta[Vp8FullMeta.MbCols] = _mbCols; meta[Vp8FullMeta.MbRows] = _mbRows;
         _meta = _acc.Allocate1D(meta);
@@ -588,7 +603,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _downsample(new Index1D(quarter), _half.View, _quarter!.View, half, _halfW, _halfW, _halfH, quarter, _quarterW);
         _fullPel(new Index1D(mbs), _quarter.View, _half.View, src, luma, _searchArgs!.View, _fullMvs!.View);
         await pacer.LaunchedAsync();
-        _refine(new Index1D(mbs), _frames.View, _itab.View, src, _fullMvs.View, _recs!.View, _mvs!.View, (int)at, _mbCols, _mbRows, lengthCost, reference);
+        _refine(new Index1D(mbs), _frames.View, _itab.View, src, _fullMvs.View, _recs!.View, _mvs!.View, (int)at, _mbCols, _mbRows, lengthCost, reference, Taps);
         await pacer.LaunchedAsync();
     }
 
@@ -615,7 +630,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             for (int sub = 0; sub < 2; sub++)   // the 8x8 quadrants, then the 4x4 sub-blocks from their vectors
             {
                 _splitSearch(new Index1D(_mbCols * _mbRows * (sub == 0 ? 4 : 16)), _frames!.View, _itab.View, src, _mvs!.View, (int)refAt, _mbCols, _mbRows,
-                    SadPerBit(qIndex), sub);
+                    SadPerBit(qIndex), sub, Taps);
                 await searchPacer.LaunchedAsync();
             }
 
@@ -925,7 +940,12 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         meta[Vp8FullMeta.MbCols] = _mbCols; meta[Vp8FullMeta.MbRows] = _mbRows;
         meta[Vp8InterEncodeKernels.MetaWidth] = _width; meta[Vp8InterEncodeKernels.MetaHeight] = _height;
         meta[Vp8FullMeta.SegAbs] = _segments is { Absolute: true } ? 1 : 0;
-        meta[Vp8FullMeta.FilterType] = _filter is { Simple: true } ? 1 : 0;
+        meta[Vp8InterEncodeKernels.MetaVersion] = (int)_version;
+        meta[Vp8FullMeta.McFilter] = _version == 0 ? 0 : 1;
+        meta[Vp8FullMeta.FullPixel] = (int)_version == 3 ? 1 : 0;
+        q[Vp8InterEncodeKernels.QArg.Taps] = Taps;
+        q[Vp8InterEncodeKernels.QArg.FullMask] = (int)_version == 3 ? ~7 : ~0;
+        meta[Vp8FullMeta.FilterType] = _filter?.Simple ?? (int)_version is 1 or 3 ? 1 : 0;
         meta[Vp8FullMeta.Sharpness] = _filter?.Sharpness ?? 0;
         meta[Vp8FullMeta.LfDeltaEnabled] = _filter is { HasDeltas: true } ? 1 : 0;
         for (int k = 0; k < 4; k++)

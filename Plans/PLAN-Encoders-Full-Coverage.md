@@ -214,13 +214,13 @@ prediction's SAD.
       neighbours' final levels, so no partition waits for another). By default 1 under 640x480, 4 from there, 8 from 1280x720.
       Tests of V4a-V4e (2026-12-22): the 9 Vp8InterFrameEncoder tests, the vector writer and the file encoder give the same 32 result
       lines on CUDA, WebGPU, Wasm (RTX 4070), OpenCL and Velocity (RX 590's PC), and ffmpeg agrees; six deliberate breaks were all caught.
-- [ ] After V4: the options in VideoFileEncodeOptions (segments, partitions): written 2026-12-23, test VideoFileEncoder_Vp8_SegmentsAndTokenPartitions
-      not run yet; a hidden alt-ref; probability updates for modes and vectors: written 2026-12-23 (ModesKernel's decisions name an adaptive
+- [ ] After V4: the options in VideoFileEncodeOptions (segments, partitions): DONE 2026-12-23, test VideoFileEncoder_Vp8_SegmentsAndTokenPartitions; a hidden alt-ref; probability updates for modes and vectors: DONE 2026-12-23 (ModesKernel's decisions name an adaptive
       probability's slot, CountModesKernel counts them, ModeProbsKernel updates, FirstPartitionKernel looks them up), test
-      Vp8InterFrameEncoder_ModeAndVectorProbabilities_CodeLess not run yet.
-      Loop filter settings (simple, sharpness, reference / mode deltas) and quantizer deltas: written 2026-12-23 (header bits and meta values: the
-      trials and the reconstruction use the decoder's own filter), test Vp8InterFrameEncoder_FilterAndQuantizerSettings_DecodeToTheEncodersReconstruction
-      not run yet. Still missing for every option of the syntax: versions 1-3 (bilinear and full-pixel prediction), sign bias, refresh / copy choices beyond
+      Vp8InterFrameEncoder_ModeAndVectorProbabilities_CodeLess: 0.8 - 1.5 % fewer bytes in inter frames whose tiles all get a new vector, at the same error.
+      Loop filter settings (simple, sharpness, reference / mode deltas), quantizer deltas, versions 1-3: DONE 2026-12-23 (header bits and meta values:
+      the trials and the reconstruction use the decoder's own filter; the bilinear filter is a second table of six taps, so decoder and encoder have one
+      code path for both), test Vp8InterFrameEncoder_FilterAndQuantizerSettings_DecodeToTheEncodersReconstruction.
+      Results the same on CUDA, OpenCL, WebGPU and Wasm (RTX 4070). Still missing for every option of the syntax: sign bias, refresh / copy choices beyond
       golden's, refresh_entropy_probs 0, SPLITMV on golden / alt-ref, a hidden alt-ref, scaling bits and colour space in the key frame header.
 - [ ] Rate-distortion yardstick: Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (CODECS_BENCH=1): BD-rate against libvpx on two natural
       clips, per tool. Not measured yet; the lambda sweep on real content follows from it.

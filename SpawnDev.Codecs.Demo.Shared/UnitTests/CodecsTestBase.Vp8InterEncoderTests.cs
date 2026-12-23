@@ -469,7 +469,8 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// The loop filter's settings (simple filter, sharpness, reference and mode deltas) and the quantizer deltas: each alone and all together, on a key frame,
+    /// The loop filter's settings (simple filter, sharpness, reference and mode deltas), the quantizer deltas and the versions 1 to 3 (bilinear prediction,
+    /// full-pixel chroma vectors): each alone and all together, on a key frame,
     /// inter frames and a repeated frame, with other deltas in the middle of the stream (which an inter frame then sends) and none at its end. Our decoder and
     /// ffmpeg show the encoder's reconstruction, each setting changes the pictures, a finer chroma quantizer gives a smaller chroma error.
     /// </summary>
@@ -501,22 +502,26 @@ public abstract partial class CodecsTestBase
             var clip = Enumerable.Range(0, Frames).Select(t => (Y: Plane(w, h, 1, t, 0), U: Plane(cw, ch, 2, t, 1), V: Plane(cw, ch, 2, t, 2))).ToList();
             // libvpx's own deltas
             int[] references = { 2, 0, -2, -2 }, modes = { 4, -2, 2, 4 };
-            var cases = new (string Name, Vp8FilterOptions? Filter, Vp8FilterOptions? Then, Vp8QuantizerDeltas Quantizer)[]
+            var cases = new (string Name, Vp8FilterOptions? Filter, Vp8FilterOptions? Then, Vp8QuantizerDeltas Quantizer, int Version)[]
             {
-                ("default", null, null, default),
-                ("simple filter", new() { Simple = true }, new() { Simple = true }, default),
-                ("sharpness 4", new() { Sharpness = 4 }, new() { Sharpness = 4 }, default),
-                ("sharpness 7", new() { Sharpness = 7 }, new() { Sharpness = 7 }, default),
-                ("deltas", new() { ReferenceDeltas = references, ModeDeltas = modes }, new() { ReferenceDeltas = new[] { -9, 0, 5, 20 }, ModeDeltas = new[] { 0, 12, -12, 0 } }, default),
-                ("finer chroma", null, null, new(UvDc: -15, UvAc: -15)),
-                ("other quantizers", null, null, new(Y1Dc: -7, Y2Dc: 5, Y2Ac: -11, UvDc: 3, UvAc: 15)),
-                ("everything", new() { Sharpness = 2, ModeDeltas = modes }, new() { Simple = true, Sharpness = 5, ReferenceDeltas = references }, new(15, -15, 9, -4, -8)),
+                ("default", null, null, default, 0),
+                ("simple filter", new() { Simple = true }, new() { Simple = true }, default, 0),
+                ("sharpness 4", new() { Sharpness = 4 }, new() { Sharpness = 4 }, default, 0),
+                ("sharpness 7", new() { Sharpness = 7 }, new() { Sharpness = 7 }, default, 0),
+                ("deltas", new() { ReferenceDeltas = references, ModeDeltas = modes }, new() { ReferenceDeltas = new[] { -9, 0, 5, 20 }, ModeDeltas = new[] { 0, 12, -12, 0 } }, default, 0),
+                ("finer chroma", null, null, new(UvDc: -15, UvAc: -15), 0),
+                ("other quantizers", null, null, new(Y1Dc: -7, Y2Dc: 5, Y2Ac: -11, UvDc: 3, UvAc: 15), 0),
+                ("version 1", null, null, default, 1),
+                ("version 2", null, null, default, 2),
+                ("version 3", null, null, default, 3),
+                ("everything", new() { Sharpness = 2, ModeDeltas = modes }, new() { Simple = true, Sharpness = 5, ReferenceDeltas = references }, new(15, -15, 9, -4, -8), 3),
             };
             var report = new List<string>();
             List<byte[]>? plain = null;
             double plainChroma = 0;
-            foreach (var (name, filter, then, quantizer) in cases)
+            foreach (var (name, filter, then, quantizer, version) in cases)
             {
+                inter.Version = (Vp8Version)version;
                 inter.Filter = filter;
                 inter.QuantizerDeltas = quantizer;
                 var frames = new List<byte[]>();
@@ -534,6 +539,7 @@ public abstract partial class CodecsTestBase
                         : await inter.EncodeFrameAsync(y, u, v, w, h, q));
                     recons.Add(await inter.ReadReconAsync());
                     if (t != Repeat) levels.Add(inter.LastFilterLevel);
+                    if ((frames[t][0] >> 1 & 7) != version) failures.Add($"{name}: frame {t} says version {frames[t][0] >> 1 & 7}");
                     var pic = await DecodeOrFailAsync(dec, frames[t], failures, name);
                     if (pic == null || !pic.Planes.AsSpan().SequenceEqual(recons[t])) failures.Add($"{name}: our decoder shows another frame {t} than the encoder's reconstruction");
                     if (t == Repeat) continue;
@@ -557,6 +563,7 @@ public abstract partial class CodecsTestBase
                 if (recons[1].AsSpan().SequenceEqual(plain[1])) failures.Add($"{name}: frame 1 is the default's");
                 if (name == "finer chroma" && !(chroma < plainChroma * 0.95)) failures.Add($"{name}: a chroma error of {chroma:F2}, {plainChroma:F2} without");
             }
+            inter.Version = 0;
             inter.Filter = null;
             inter.QuantizerDeltas = default;
             foreach (var bad in new Vp8FilterOptions[] { new() { Sharpness = 8 }, new() { ReferenceDeltas = new[] { 0, 0, 0 } }, new() { ModeDeltas = new[] { 0, 64, 0, 0 } } })
@@ -568,7 +575,10 @@ public abstract partial class CodecsTestBase
             bool refused = false;
             try { inter.QuantizerDeltas = new(UvAc: -16); } catch (ArgumentException) { refused = true; }
             if (!refused) failures.Add("a quantizer delta of -16 was accepted");
-            Console.WriteLine($"[report] {acc.AcceleratorType}: VP8 filter and quantizer settings, {Frames} frames {w}x{h} q{q}: {string.Join("; ", report)}; ffmpeg {FfmpegVerdict(failures, "")}");
+            refused = false;
+            try { inter.Version = (Vp8Version)4; } catch (ArgumentException) { refused = true; }
+            if (!refused) failures.Add("version 4 was accepted");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP8 filter, quantizer and version settings, {Frames} frames {w}x{h} q{q}: {string.Join("; ", report)}; ffmpeg {FfmpegVerdict(failures, "")}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
         }
         finally { ReleaseAccelerator(ctx, acc); }

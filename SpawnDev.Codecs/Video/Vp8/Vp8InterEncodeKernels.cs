@@ -5,7 +5,7 @@
 // the near vectors and mode contexts come from Vp8NearMvs, the vectors from Vp8MvWriter, the tables from Vp8FullTables.
 //
 // Frame (RFC 6386 sections 9, 19.2, 19.3; libvpx bitstream.c vp8_pack_bitstream, pack_inter_mode_mvs):
-//   frame tag      3 bytes: inter frame (bit 0 = 1), version 0, shown, first partition size
+//   frame tag      3 bytes: inter frame (bit 0 = 1), the version, shown, first partition size
 //   partition 0    the header: colour space / clamping (key frames only), the segments' data and map probabilities where they are
 //                  sent, the loop filter's settings, the number of token partitions, the quantizer and its deltas, golden refreshed by this
 //                  frame and copied to alt-ref or neither, sign biases 0, refresh_entropy_probs 1, refresh_last 1, the coefficient
@@ -28,7 +28,7 @@ namespace SpawnDev.Codecs.Video.Vp8;
 /// <summary>Kernels of <see cref="Vp8InterFrameEncoderGpu"/> (see the file header).</summary>
 internal static class Vp8InterEncodeKernels
 {
-    /// <summary>The meta block slot HeaderKernel writes the frame's intra macroblock count to (no decoder kernel uses 79 .. 127; the encoder 107 .. 127).</summary>
+    /// <summary>The meta block slot HeaderKernel writes the frame's intra macroblock count to (no decoder kernel uses 79 .. 127; the encoder 106 .. 127).</summary>
     internal const int MetaIntraCount = 120;
     /// <summary>The meta slot of its SPLITMV macroblock count.</summary>
     internal const int MetaSplitCount = 123;
@@ -46,6 +46,8 @@ internal static class Vp8InterEncodeKernels
     internal const int MetaProbs = 112;
     /// <summary>The meta slot (set by the host) of a frame that sends the loop filter's deltas, where it has some.</summary>
     internal const int MetaFilterRestart = 119;
+    /// <summary>The meta slot of the stream's version (0 .. 3), which every frame's tag states.</summary>
+    internal const int MetaVersion = 106;
     /// <summary>The meta slots of the five quantizer deltas in the header's order: Y1 DC, Y2 DC, Y2 AC, chroma DC, chroma AC.</summary>
     internal const int MetaQuantizerDeltas = 107;
     /// <summary>Meta slots of the picture's width and height (a key frame's header carries them).</summary>
@@ -359,9 +361,9 @@ internal static class Vp8InterEncodeKernels
     public static void FrameHeadKernel(Index1D i, ArrayView<byte> output, ArrayView<int> outLen, ArrayView<int> meta, int keyFrame, int log2Parts)
     {
         if (i != 0) return;
-        // frame tag (little endian): bit 0 = 0 key / 1 inter frame, bits 1..3 version 0, bit 4 shown, bits 5..23 the first
+        // frame tag (little endian): bit 0 = 0 key / 1 inter frame, bits 1..3 the version, bit 4 shown, bits 5..23 the first
         // partition's size; a key frame then the start code 9D 01 2A and the width and height (14 bits each, scale 0)
-        int first = outLen[0], tag = (keyFrame != 0 ? 0 : 1) | (1 << 4) | (first << 5);
+        int first = outLen[0], tag = (keyFrame != 0 ? 0 : 1) | (meta[MetaVersion] << 1) | (1 << 4) | (first << 5);
         output[0] = (byte)tag;
         output[1] = (byte)(tag >> 8);
         output[2] = (byte)(tag >> 16);
@@ -743,7 +745,7 @@ internal static class Vp8InterEncodeKernels
     /// score only (<see cref="ReferenceAt"/>), candidates of the inter choice (<see cref="Candidate"/>).
     /// </summary>
     public static void RefineKernel(Index1D index, ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, ArrayView<int> fullPel,
-        ArrayView<byte> recs, ArrayView<int> mvs, int refBase, int mbCols, int mbRows, int lengthCost, int reference)
+        ArrayView<byte> recs, ArrayView<int> mvs, int refBase, int mbCols, int mbRows, int lengthCost, int reference, int taps)
     {
         int mb = index;
         int mbRow = mb / mbCols, mbCol = mb - mbRow * mbCols;
@@ -755,8 +757,8 @@ internal static class Vp8InterEncodeKernels
         row = row < top ? top : row > bottom ? bottom : row;
         col = col < lo ? lo : col > hi ? hi : col;
         int bestRow = row, bestCol = col;
-        int best = Cost(frames, itab, src, refBase, w, h, mbRow, mbCol, row, col, lengthCost);
-        int zero = Cost(frames, itab, src, refBase, w, h, mbRow, mbCol, 0, 0, 0);
+        int best = Cost(frames, itab, src, refBase, w, h, mbRow, mbCol, row, col, lengthCost, taps);
+        int zero = Cost(frames, itab, src, refBase, w, h, mbRow, mbCol, 0, 0, 0, taps);
         if (zero <= best) { best = zero; bestRow = 0; bestCol = 0; }
         // half pixels (4 eighths), then quarter pixels (2) around the best so far
         for (int step = 4; step >= 2; step -= 2)
@@ -766,7 +768,7 @@ internal static class Vp8InterEncodeKernels
             {
                 int r = cRow + (k / 3 - 1) * step, c = cCol + (k % 3 - 1) * step;
                 if ((k == 4) | (r < top) | (r > bottom) | (c < lo) | (c > hi)) continue;
-                int cost = Cost(frames, itab, src, refBase, w, h, mbRow, mbCol, r, c, lengthCost);
+                int cost = Cost(frames, itab, src, refBase, w, h, mbRow, mbCol, r, c, lengthCost, taps);
                 if (cost < best) { best = cost; bestRow = r; bestCol = c; }
             }
         }
@@ -790,20 +792,20 @@ internal static class Vp8InterEncodeKernels
 
     /// <summary>The sum of absolute luma differences of a macroblock predicted with (row, col), plus the vector's length cost.</summary>
     private static int Cost(ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, int refBase, int w, int h,
-        int mbRow, int mbCol, int row, int col, int lengthCost)
+        int mbRow, int mbCol, int row, int col, int lengthCost, int taps)
     {
         int ar = row < 0 ? -row : row, ac = col < 0 ? -col : col;
-        return BlockSad(frames, itab, src, refBase, w, h, mbCol * 16, mbRow * 16, 16, row, col) + lengthCost * ((ar + ac) >> 1);
+        return BlockSad(frames, itab, src, refBase, w, h, mbCol * 16, mbRow * 16, 16, row, col, taps) + lengthCost * ((ar + ac) >> 1);
     }
 
     /// <summary>The sum of absolute luma differences of the n x n block at (x0, y0) predicted with (row, col) from the frame at <paramref name="refBase"/>.</summary>
-    private static int BlockSad(ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, int refBase, int w, int h, int x0, int y0, int n, int row, int col)
+    private static int BlockSad(ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, int refBase, int w, int h, int x0, int y0, int n, int row, int col, int taps)
     {
         int sad = 0;
         for (int k = 0; k < n * n; k++)
         {
             int y = y0 + k / n, x = x0 + k % n;
-            int d = src[y * w + x] - Vp8FullInterKernel.Sample(frames, itab, refBase, w, h, x, y, row, col, 0);
+            int d = src[y * w + x] - Vp8FullInterKernel.Sample(frames, itab, refBase, w, h, x, y, row, col, taps);
             sad += d < 0 ? -d : d;
         }
         return sad;
@@ -840,7 +842,7 @@ internal static class Vp8InterEncodeKernels
     /// the macroblock's costs (CandidateKernel settles them and PriceKernel compares them exactly).
     /// </summary>
     public static void SplitSearchKernel(Index1D index, ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, ArrayView<int> mvs,
-        int refBase, int mbCols, int mbRows, int sadPerBit, int subBlocks)
+        int refBase, int mbCols, int mbRows, int sadPerBit, int subBlocks, int taps)
     {
         bool quad = subBlocks == 0;
         int i = index, units = quad ? 4 : 16, mb = i / units, b = i - mb * units;
@@ -881,7 +883,7 @@ internal static class Vp8InterEncodeKernels
                 if (use)
                 {
                     int inside = ClampToFrame(mv, mbCols, mbRows, mbCol, mbRow);
-                    int cost = BlockSad(frames, itab, src, refBase, w, h, x0, y0, n, Vp8MvRecord.Row(inside), Vp8MvRecord.Col(inside));
+                    int cost = BlockSad(frames, itab, src, refBase, w, h, x0, y0, n, Vp8MvRecord.Row(inside), Vp8MvRecord.Col(inside), taps);
                     // a vector the block shares with its parent codes in a bit or two, another one in about ten
                     if (inside != start) cost += 8 * sadPerBit;
                     if (cost < best) { best = cost; bestMv = inside; }
@@ -987,7 +989,7 @@ internal static class Vp8InterEncodeKernels
     /// </summary>
     private static int SettleSplit(ArrayView<byte> frames, ArrayView<int> itab, ArrayView<byte> src, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<int> cands,
         long ownAt, ArrayView<byte> tables, ArrayView<int> cost, int refBase, int mbCols, int mbRows, int mbRow, int mbCol, int partitioning, long splits,
-        int bestMv, int sadPerBit)
+        int bestMv, int sadPerBit, int taps)
     {
         int w = mbCols * 16, h = mbRows * 16, bits = 0, parts = PartitionCount(partitioning);
         long from = splits + (partitioning == 3 ? 16 : 0);
@@ -1012,7 +1014,7 @@ internal static class Vp8InterEncodeKernels
                     else
                         for (int b = 0; b < 16; b++)
                             if (PartitionOf(partitioning, b) == j)
-                                sad += BlockSad(frames, itab, src, refBase, w, h, mbCol * 16 + (b & 3) * 4, mbRow * 16 + (b >> 2) * 4, 4, Vp8MvRecord.Row(mv), Vp8MvRecord.Col(mv));
+                                sad += BlockSad(frames, itab, src, refBase, w, h, mbCol * 16 + (b & 3) * 4, mbRow * 16 + (b >> 2) * 4, 4, Vp8MvRecord.Row(mv), Vp8MvRecord.Col(mv), taps);
                     long c = sad * 256 + (long)sadPerBit * b256;
                     if (c < least) { least = c; pick = mv; pickBits = b256; }
                 }
@@ -1134,7 +1136,9 @@ internal static class Vp8InterEncodeKernels
         // one value for each of the four segments: [name + segment]
         public const int Y1Ac = 0, Y1Dc = 4, Y2Dc = 8, Y2Ac = 12, UvDc = 16, UvAc = 20, Lambda = 24, SadPerBit = 28;
         // one value for the frame
-        public const int BPred = 32, KeyFrame = 33, CurBase = 34, RefBase = 35, Split = 36, GoldenBase = 37, AltBase = 38, Count = 39;
+        public const int BPred = 32, KeyFrame = 33, CurBase = 34, RefBase = 35, Split = 36, GoldenBase = 37, AltBase = 38;
+        // the stream version's prediction: where its filter's taps start in the int tables, what chroma vectors are masked with (~7: full pixels)
+        public const int Taps = 39, FullMask = 40, Count = 41;
     }
 
     /// <summary>
@@ -1229,7 +1233,7 @@ internal static class Vp8InterEncodeKernels
                 cands[at + Candidate.Partitioning] = partitioning;
                 cands[at + Candidate.Rate] = SplitModeCost(tables, cost, near, partitioning) + ReferenceCost(cost, 0)
                     + SettleSplit(frames, itab, src, recs, mvs, cands, own, tables, cost, q[QArg.RefBase], mbCols, mbRows, mbRow, mbCol, partitioning, splits,
-                        near.Best, q[QArg.SadPerBit + seg]);
+                        near.Best, q[QArg.SadPerBit + seg], q[QArg.Taps]);
                 cands[own + Vp8MvRecord.Mb] = cands[own + 15];   // the last sub-block's vector stands for the macroblock
             }
         }
@@ -1248,7 +1252,7 @@ internal static class Vp8InterEncodeKernels
 
     /// <summary>
     /// The inter choice, second launch: thread = (slot * <see cref="Candidate.Count"/> + candidate) * 24 + 4x4 block: the block predicted by the
-    /// decoder's rule (Vp8FullInterKernel.PredictPixel; the encoder's vectors stay inside the clamp bounds, six-tap filter), its
+    /// decoder's rule (Vp8FullInterKernel.PredictPixel; the encoder's vectors stay inside the clamp bounds), its
     /// residual transformed and quantized into the candidate's levels as <see cref="CodeLuma"/> / <see cref="CodeChroma"/> do, a luma
     /// block's DC left to PriceKernel's Walsh transform (SPLITMV: quantized here). Candidate 0 is coded already.
     /// </summary>
@@ -1262,14 +1266,14 @@ internal static class Vp8InterEncodeKernels
             int mbRow = rowLo + slot, mbCol = diag - Vp8FullMeta.WaveRowWeight * mbRow;
             int seg = recs[((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size + Vp8MbRecord.Segment];
             int mode = cands[cand + Candidate.Mode], reference = Candidate.Reference(k);
-            int refBase = reference == 0 ? q[QArg.RefBase] : q[QArg.GoldenBase + reference - 1];
+            int refBase = reference == 0 ? q[QArg.RefBase] : q[QArg.GoldenBase + reference - 1], fullMask = q[QArg.FullMask], taps = q[QArg.Taps];
             long at = Candidate.Levels(mbCols, mbRows, slot, k) + block * 16;
             BlockPlace(block, mbCols, mbRows, mbRow, mbCol, out int plane, out int x0, out int y0, out int planeAt, out int stride);
             for (int p = 0; p < 16; p++)
             {
                 int x = x0 + (p & 3), y = y0 + (p >> 2);
                 coeffs[at + p] = (short)(src[planeAt + y * stride + x]
-                    - Vp8FullInterKernel.PredictPixel(frames, itab, cands, cand + Candidate.Vectors, mode, false, refBase, mbCols, mbRows, mbCol, mbRow, plane, x, y, ~0, 0));
+                    - Vp8FullInterKernel.PredictPixel(frames, itab, cands, cand + Candidate.Vectors, mode, false, refBase, mbCols, mbRows, mbCol, mbRow, plane, x, y, fullMask, taps));
             }
             for (int r = 0; r < 4; r++)
             {
@@ -1364,12 +1368,13 @@ internal static class Vp8InterEncodeKernels
             if (block < 24)
             {
                 int refBase = reference == 0 ? q[QArg.RefBase] : q[QArg.GoldenBase + reference - 1], curBase = q[QArg.CurBase];
+                int fullMask = q[QArg.FullMask], taps = q[QArg.Taps];
                 BlockPlace(block, mbCols, mbRows, mbRow, mbCol, out int plane, out int x0, out int y0, out int planeAt, out int stride);
                 for (int p = 0; p < 16; p++)
                 {
                     int x = x0 + (p & 3), y = y0 + (p >> 2);
                     frames[curBase + planeAt + y * stride + x] =
-                        (byte)Vp8FullInterKernel.PredictPixel(frames, itab, cands, cand + Candidate.Vectors, mode, false, refBase, mbCols, mbRows, mbCol, mbRow, plane, x, y, ~0, 0);
+                        (byte)Vp8FullInterKernel.PredictPixel(frames, itab, cands, cand + Candidate.Vectors, mode, false, refBase, mbCols, mbRows, mbCol, mbRow, plane, x, y, fullMask, taps);
                 }
             }
         }
