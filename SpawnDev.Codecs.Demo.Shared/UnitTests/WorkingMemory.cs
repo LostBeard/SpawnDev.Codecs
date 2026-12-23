@@ -26,7 +26,18 @@ internal static class WorkingMemory
         return filled;
     }
 
-    private static void Visit(object o, string path, HashSet<object> seen, List<string> filled, int value, string[] keep)
+    /// <summary>Every buffer <see cref="FillAsync"/> would fill, by name.</summary>
+    public static List<(string Name, MemoryBuffer Buffer)> Buffers(object owner, params string[] keep)
+    {
+        var found = new List<(string, MemoryBuffer)>();
+        Visit(owner, owner.GetType().Name, new HashSet<object>(ReferenceEqualityComparer.Instance), new List<string>(), 0, keep, found);
+        return found;
+    }
+
+    /// <summary>Fills one buffer.</summary>
+    public static void FillOne(MemoryBuffer buffer, int value, string name) => Fill(buffer, value, name);
+
+    private static void Visit(object o, string path, HashSet<object> seen, List<string> filled, int value, string[] keep, List<(string, MemoryBuffer)>? list = null)
     {
         if (!seen.Add(o)) return;
         for (Type? type = o.GetType(); type != null && type != typeof(object); type = type.BaseType)
@@ -44,10 +55,12 @@ internal static class WorkingMemory
         {
             if (held is MemoryBuffer buffer)
             {
-                if (seen.Add(buffer) && Fill(buffer, value, name)) filled.Add(name);
+                if (!seen.Add(buffer)) return;
+                if (list != null) { if (buffer.Length > 0) list.Add((name, buffer)); }
+                else if (Fill(buffer, value, name)) filled.Add(name);
             }
             else if (held != null && held is not Delegate && held.GetType() is { IsClass: true } type && type.Namespace?.StartsWith("SpawnDev.Codecs", StringComparison.Ordinal) == true)
-                Visit(held, name, seen, filled, value, keep);
+                Visit(held, name, seen, filled, value, keep, list);
         }
     }
 
