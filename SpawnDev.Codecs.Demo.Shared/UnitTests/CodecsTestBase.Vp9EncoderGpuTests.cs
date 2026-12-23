@@ -340,8 +340,8 @@ public abstract partial class CodecsTestBase
                             break;
                         }
                         // The decoder's own state against the encoder's, after every frame: the four saved contexts
-                        // (the fifth slot is the frame's working copy, which a decoder may adapt and throw away) and, for inter frames, every symbol count. A
-                        // count nobody's probabilities depend on yet (the corner block's implied SPLIT) shows only here.
+                        // (the fifth slot is the frame's working copy, which a decoder may adapt and throw away) and, for inter frames that adapt, every symbol count
+                        // (error resilient ones are counted for their headers' changes only, which a decoder need not do). A count nobody's probabilities depend on yet (the corner block's implied SPLIT) shows only here.
                         var encCtx = await enc.ReadContextsAsync();
                         var decCtx = await dec.Pipeline.Contexts.ReadContextsAsync();
                         int ctxAt = -1;
@@ -356,7 +356,7 @@ public abstract partial class CodecsTestBase
                         var encCounts = await enc.ReadCountsAsync();
                         var decCounts = await dec.Pipeline.Parser.ReadCountsAsync();
                         int cntAt = -1;
-                        for (int i = 0; i < encCounts.Length && cntAt < 0; i++) if (encCounts[i] != decCounts[i]) cntAt = i;
+                        for (int i = 0; pass == 0 && i < encCounts.Length && cntAt < 0; i++) if (encCounts[i] != decCounts[i]) cntAt = i;
                         if (cntAt >= 0)
                         {
                             failures.Add($"{w}x{h} pass {pass} frame {n}: symbol counts differ at {cntAt}: encoder {encCounts[cntAt]}, decoder {decCounts[cntAt]} " +
