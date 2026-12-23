@@ -79,102 +79,110 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     // directly (desktop).
 
     private List<Action>? _recording;
+    /// <summary>Which method recorded each operation, while a test measures launches (<see cref="LaunchPacer.LaunchTimes"/>); else null.</summary>
+    private List<string>? _recordedBy;
+
+    private void Record(Action op)
+    {
+        _recording!.Add(op);
+        _recordedBy?.Add(LaunchPacer.Caller(nameof(Record), nameof(Op), nameof(D), nameof(Stage)));
+    }
 
     /// <summary>A loaded kernel that is recorded while an async entry point records, launched directly otherwise.</summary>
     private Action<T1, T2> D<T1, T2>(Action<T1, T2> k) => (a1, a2) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2));
+        if (_recording != null) Record(() => k(a1, a2));
         else k(a1, a2);
     };
 
     private Action<T1, T2, T3> D<T1, T2, T3>(Action<T1, T2, T3> k) => (a1, a2, a3) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3));
+        if (_recording != null) Record(() => k(a1, a2, a3));
         else k(a1, a2, a3);
     };
 
     private Action<T1, T2, T3, T4> D<T1, T2, T3, T4>(Action<T1, T2, T3, T4> k) => (a1, a2, a3, a4) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4));
         else k(a1, a2, a3, a4);
     };
 
     private Action<T1, T2, T3, T4, T5> D<T1, T2, T3, T4, T5>(Action<T1, T2, T3, T4, T5> k) => (a1, a2, a3, a4, a5) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5));
         else k(a1, a2, a3, a4, a5);
     };
 
     private Action<T1, T2, T3, T4, T5, T6> D<T1, T2, T3, T4, T5, T6>(Action<T1, T2, T3, T4, T5, T6> k) => (a1, a2, a3, a4, a5, a6) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6));
         else k(a1, a2, a3, a4, a5, a6);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7> D<T1, T2, T3, T4, T5, T6, T7>(Action<T1, T2, T3, T4, T5, T6, T7> k) => (a1, a2, a3, a4, a5, a6, a7) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7));
         else k(a1, a2, a3, a4, a5, a6, a7);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7, T8> D<T1, T2, T3, T4, T5, T6, T7, T8>(Action<T1, T2, T3, T4, T5, T6, T7, T8> k) => (a1, a2, a3, a4, a5, a6, a7, a8) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7, a8));
         else k(a1, a2, a3, a4, a5, a6, a7, a8);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9> D<T1, T2, T3, T4, T5, T6, T7, T8, T9>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9));
         else k(a1, a2, a3, a4, a5, a6, a7, a8, a9);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10));
         else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11));
         else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12));
         else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13));
         else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14));
         else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15));
         else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
     };
 
     private Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> D<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16>(Action<T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, T16> k) => (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16) =>
     {
-        if (_recording != null) _recording.Add(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16));
+        if (_recording != null) Record(() => k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16));
         else k(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16);
     };
 
     /// <summary>A host stream operation (upload, memset, device copy) in launch order: recorded or run.</summary>
     private void Op(Action a)
     {
-        if (_recording != null) _recording.Add(a);
+        if (_recording != null) Record(a);
         else a();
     }
 
@@ -201,6 +209,7 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     private void BeginRecording()
     {
         _recording = new List<Action>();
+        _recordedBy = LaunchPacer.LaunchTimes != null ? new List<string>() : null;
         _markers = ReplayProfiling ? new List<(int, string, bool)>() : null;
     }
 
@@ -244,10 +253,12 @@ internal sealed class Vp8lEncoderGpu : IDisposable
     {
         LastReplayOps = ops.Count;
         var pacer = new LaunchPacer(_acc, ReplayFlushEvery, ReplayWaitEvery);
-        foreach (var op in ops)
+        var owners = _recordedBy;
+        _recordedBy = null;
+        for (int i = 0; i < ops.Count; i++)
         {
-            op();
-            await pacer.LaunchedAsync();
+            ops[i]();
+            await pacer.LaunchedAsync(owners?[i]);
         }
     }
 
