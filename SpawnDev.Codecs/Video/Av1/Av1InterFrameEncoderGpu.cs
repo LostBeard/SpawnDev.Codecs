@@ -69,7 +69,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// The quantizer's dead zone (<see cref="Av1ForwardQuantizerGpu.DeadZone"/>) of inter and of intra blocks; here round to nearest, files have
-    /// 100 / 48 for inter blocks. Two real clips, with the block sizes below, bytes at the same luma PSNR against round to nearest's -8.9 and -4.1 %: inter 86 / 42
+    /// 80 / 48 for inter blocks, with <see cref="DropLambdaDivisor"/>. Two real clips, with the block sizes below, bytes at the same luma PSNR against round to nearest's -8.9 and -4.1 %: inter 86 / 42
     /// -11.8 and -10.6 %, 100 / 48 -11.4 and -10.9 %, 116 / 48 -8.2 and -9.5 %. Intra blocks lose with any: 80 / 50 -8.1 and -3.5 %, 100 / 48 -6.1 and -0.3 %.
     /// </summary>
     internal int InterDeadZone = Av1ForwardQuantizerGpu.RoundToNearest, IntraDeadZone = Av1ForwardQuantizerGpu.RoundToNearest;
@@ -79,7 +79,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// Inter blocks leave a transform block's coefficients out where they lower the error by less than their bits are worth, the AC step squared over this
-    /// a bit (transform units; libaom's own is about a tenth of it). 0: every coefficient that does not round to zero is coded. 0 until measured.
+    /// a bit (transform units; libaom's own is about a tenth of it). 0: every coefficient that does not round to zero is coded.
+    /// Files have 16. With the files' tools, two real clips, bytes at the same luma PSNR against the encoder's first tools (2026-12-23): neither -9.9 and -5.9 %; a dead
+    /// zone of 100 / 48 alone -12.5 and -12.7 %; 16 alone -14.4 and -10.8 %; 16 with 80 / 48 -16.9 and -14.0 %, with 86 / 42 -14.9 and -14.2 %, with 100 / 48 -13.2 and -13.6 %.
     /// </summary>
     internal int DropLambdaDivisor;
 

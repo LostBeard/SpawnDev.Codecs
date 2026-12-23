@@ -423,7 +423,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     {
         Cdef = true, FilterIntra = true, IntraEdgeFilter = true, Restoration = true, AdaptProbabilities = true, Palette = true, IntraPrices = true,
         SmallBlocks = true, LargeBlocks = true, LargeTransforms = true,
-        InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(100, 48),
+        InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 16,
     };
 
     /// <summary>

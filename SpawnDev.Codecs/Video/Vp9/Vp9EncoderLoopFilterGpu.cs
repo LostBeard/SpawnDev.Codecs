@@ -15,9 +15,10 @@ using SpawnDev.ILGPU;
 
 namespace SpawnDev.Codecs.Video.Vp9;
 
-/// <summary>Where the shown planes of a frame are in its buffer (<see cref="Vp9PlaneLayout"/> for kernels).</summary>
-internal struct Vp9PlanesParams
+/// <summary>Where the shown planes of a frame are in its buffer (<see cref="Vp9PlaneLayout"/> for kernels). Public: ILGPU makes its launchers in an assembly of their own.</summary>
+public struct Vp9PlanesParams
 {
+    /// <summary>The planes' shown sizes, their strides, and where U and V start.</summary>
     public int Width, Height, UvWidth, UvHeight, YStride, UvStride, UOffset, VOffset;
 }
 
