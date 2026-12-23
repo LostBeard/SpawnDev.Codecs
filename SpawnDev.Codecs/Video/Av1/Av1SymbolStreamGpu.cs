@@ -39,7 +39,8 @@ public static class Av1SymbolStreamGpu
     /// transform block (3, or 12 for four 8x8 leaves) txb_skip, tx_type, eob_pt, eob_extra and its bits: 5; per
     /// leaf at most 32 mode, reference and motion vector symbols; 7 partition symbols; 3 loop restoration units of 7
     /// (Av1InterEncodeKernels.SymbolizeRestoration): 3072 + 60 + 128 + 7 + 21 = 3288. Palettes (Av1PaletteKernels): 320 pixels of colour maps, and for
-    /// each of four leaves at most 30 entries of flags, sizes and colours: 440 more, 3728.
+    /// each of four leaves at most 30 entries of flags, sizes and colours: 440 more, 3728. Sixteen 4x4 blocks (no palettes) take less: 24 transform blocks of 5,
+    /// 5 mode symbols a block and 4 for the chroma of four, so 3072 + 120 + 96 + 7 + 21 = 3316.
     /// </summary>
     public const int SlotInts = 3776;
 
