@@ -121,7 +121,7 @@ internal static class Av1ReconKernels
 
     private static int MiAt(ArrayView<int> st, int miRow, int miCol) => (miRow * st[Av1FrameMeta.MiStride] + miCol) * Av1Mi.Stride;
 
-    private static bool IsSmooth(int mode) => mode >= 9 && mode <= 11;   // SMOOTH, SMOOTH_V, SMOOTH_H (Y and UV numbering)
+    internal static bool IsSmooth(int mode) => mode >= 9 && mode <= 11;   // SMOOTH, SMOOTH_V, SMOOTH_H (Y and UV numbering)
 
     /// <summary>
     /// Intra reconstruction of superblock row <paramref name="sbRow"/> of every tile (thread = tile): the tile's transform

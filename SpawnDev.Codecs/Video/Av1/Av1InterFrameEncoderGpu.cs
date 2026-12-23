@@ -82,6 +82,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool FilterIntra { get; init; }
 
+    /// <summary>The intra edge filter: directional modes predict from smoothed (small blocks: doubled) neighbours. For a stream as <see cref="FilterIntra"/>.</summary>
+    internal bool IntraEdgeFilter { get; init; }
+
+    private Av1IntraTools Tools => (FilterIntra ? Av1IntraTools.FilterIntra : 0) | (IntraEdgeFilter ? Av1IntraTools.EdgeFilter : 0);
+
     /// <summary>Tests only: the CDEF strengths of every frame; null: the encoder picks them.</summary>
     internal Av1CdefChoice? CdefStrengths;
 
@@ -323,7 +328,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 _xfByte!.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
-                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0), qDc, qAc, IntraLambda(qAc)));
+                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0), qDc, qAc, IntraLambda(qAc)));
             await pacer.LaunchedAsync();
         }
     }
@@ -403,7 +408,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         var key = (LastFilterLevels, LastCdef);
         if (_blobs.TryGetValue(key, out var framing)) return framing;
         byte[] blob = Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out int bOffset, out int bLen,
-            LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, FilterIntra);
+            LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools);
         return _blobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
     }
 
@@ -413,7 +418,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         var key = (LastFilterLevels, LastCdef, _frameRate);
         if (_keyBlobs.TryGetValue(key, out var framing)) return framing;
         byte[] blob = Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den,
-            out int bOffset, out int bLen, LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, FilterIntra);
+            out int bOffset, out int bLen, LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools);
         return _keyBlobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
     }
 
@@ -435,6 +440,21 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int n = 0;
         for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
             if (mi[m + Av1Mi.RefFrame] == 0 && mi[m + Av1Mi.UvMode] == 13) n++;
+        return n;
+    }
+
+    /// <summary>The 4x4 cells of the last frame whose luma is predicted from above, from both sides, straight (90 or 180 degrees), by angle (diagnostics).</summary>
+    internal async Task<int[]> CountDirectionalCellsAsync()
+    {
+        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        var n = new int[3];
+        for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
+        {
+            int mode = mi[m + Av1Mi.YMode];
+            if (mi[m + Av1Mi.RefFrame] != 0 || mode < 1 || mode > 8) continue;
+            int angle = Av1TableData.Data[Av1Tables.ModeToAngleMap + mode] + ((mi[m + Av1Mi.AngleDelta] & 15) - 3) * 3;
+            n[angle == 90 || angle == 180 ? 2 : angle < 90 ? 0 : 1]++;
+        }
         return n;
     }
 

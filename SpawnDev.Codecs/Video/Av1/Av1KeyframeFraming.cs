@@ -18,6 +18,18 @@ using SpawnDev.Codecs.EntropyCoders;
 
 namespace SpawnDev.Codecs.Video.Av1;
 
+/// <summary>The intra tools a sequence header enables for its whole stream.</summary>
+[Flags]
+internal enum Av1IntraTools
+{
+    /// <summary>None.</summary>
+    None = 0,
+    /// <summary>enable_filter_intra: every DC_PRED luma block then says whether one of the five recursive filters predicts it.</summary>
+    FilterIntra = 1,
+    /// <summary>enable_intra_edge_filter: directional modes smooth, or double, the row above and the column to the left before they predict from them.</summary>
+    EdgeFilter = 2,
+}
+
 /// <summary>AV1 keyframe framing bytes (TD + SH OBUs, uncompressed header) for the v1 keyframe bitstream.</summary>
 internal static class Av1KeyframeFraming
 {
@@ -39,12 +51,12 @@ internal static class Av1KeyframeFraming
     /// </remarks>
     internal static byte[] BuildFramingBlob(
         int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen,
-        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, bool filterIntra = false)
+        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, Av1IntraTools tools = Av1IntraTools.None)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
-        var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null, filterIntra);
-        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null, filterIntra));
+        var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null, tools);
+        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null, tools));
         byte[] uncompressedHeader = BuildUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
@@ -72,11 +84,11 @@ internal static class Av1KeyframeFraming
     /// there is one candidate without a size limit.
     /// </summary>
     internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen,
-        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, bool filterIntra = false)
+        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, Av1IntraTools tools = Av1IntraTools.None)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height,
-            BuildLevelCandidates(width, height, tiles, 30, 1, cdef != null, filterIntra)[0].Signal, cdef != null, filterIntra));
+            BuildLevelCandidates(width, height, tiles, 30, 1, cdef != null, tools)[0].Signal, cdef != null, tools));
         byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
         byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
@@ -122,7 +134,7 @@ internal static class Av1KeyframeFraming
     /// frames per second, can signal (<see cref="Av1Level.Signals"/>: in order of preference, the last one maximum
     /// parameters), each with its prefix bytes and its frame size limit.
     /// </summary>
-    internal static List<LevelCandidate> BuildLevelCandidates(int width, int height, Av1TileLayout tiles, int frameRateNum, int frameRateDen, bool cdef = false, bool filterIntra = false)
+    internal static List<LevelCandidate> BuildLevelCandidates(int width, int height, Av1TileLayout tiles, int frameRateNum, int frameRateDen, bool cdef = false, Av1IntraTools tools = Av1IntraTools.None)
     {
         var stream = new Av1LevelStream
         {
@@ -133,7 +145,7 @@ internal static class Av1KeyframeFraming
         var list = new List<LevelCandidate>();
         foreach (var signal in Av1Level.Signals(stream))
         {
-            byte[] shPayload = Av1SequenceHeaderWriter.EmitPayload(BuildSequenceHeaderConfig(width, height, signal, cdef, filterIntra));
+            byte[] shPayload = Av1SequenceHeaderWriter.EmitPayload(BuildSequenceHeaderConfig(width, height, signal, cdef, tools));
             byte[] shObu = Av1ObuWriter.EmitObu(Av1ObuType.SequenceHeader, shPayload, hasSizeField: true);
             var prefix = new byte[tdObu.Length + shObu.Length];
             Buffer.BlockCopy(tdObu, 0, prefix, 0, tdObu.Length);
@@ -156,8 +168,8 @@ internal static class Av1KeyframeFraming
     // ------------------------------------------------------------------
 
     /// <summary>The sequence header of this encoder's streams; <paramref name="cdef"/>: enable_cdef (every frame header then codes CDEF's parameters);
-    /// <paramref name="filterIntra"/>: enable_filter_intra (every DC_PRED block then says whether it filters).</summary>
-    internal static Av1SequenceHeaderConfig BuildSequenceHeaderConfig(int width, int height, Av1LevelSignal level, bool cdef = false, bool filterIntra = false)
+    /// <paramref name="tools"/>: its other switches.</summary>
+    internal static Av1SequenceHeaderConfig BuildSequenceHeaderConfig(int width, int height, Av1LevelSignal level, bool cdef = false, Av1IntraTools tools = Av1IntraTools.None)
     {
         return new Av1SequenceHeaderConfig
         {
@@ -172,8 +184,8 @@ internal static class Av1KeyframeFraming
             SubsamplingY = 1,
             ColorRangeFull = false,
             Use128x128Superblock = false,
-            EnableFilterIntra = filterIntra,
-            EnableIntraEdgeFilter = false,
+            EnableFilterIntra = (tools & Av1IntraTools.FilterIntra) != 0,
+            EnableIntraEdgeFilter = (tools & Av1IntraTools.EdgeFilter) != 0,
             EnableInterintraCompound = false,
             EnableMaskedCompound = false,
             EnableWarpedMotion = false,

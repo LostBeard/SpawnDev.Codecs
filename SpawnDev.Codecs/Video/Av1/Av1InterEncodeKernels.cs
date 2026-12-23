@@ -539,6 +539,8 @@ internal static class Av1InterEncodeKernels
         // the luma both chroma planes predict from (one call site): the block's own, whole inside the frame
         if (tryCfl | (plane == 2 & mode == UvCflPred))
             lumaAvg = Av1IntraPred.CflLuma(frame, scratch, sAt, miRow * 4 * p.ReconWidth + miCol * 4, p.ReconWidth, 2 * size, 2 * size, size, size, 1, 1);
+        bool edgeFilter = (modes & WithEdgeFilter) != 0;
+        int edgeType = edgeFilter ? EdgeType(mi, miRow, miCol, plane, p, frameP.FrameMiCols) : 0;
         for (int k = 0; k <= last; k++)
         {
             bool cfl = tryCfl & k == tries;   // the CFL candidate
@@ -557,7 +559,7 @@ internal static class Av1InterEncodeKernels
                 int x = luma ? miCol * 4 : miCol * 2, y = luma ? miRow * 4 : miRow * 2;
                 int stride = luma ? p.ReconWidth : p.ReconWidth >> 1;
                 int at = (luma ? 0 : pl == 1 ? p.ReconUOff : p.ReconVOff) + y * stride + x;
-                PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m == UvCflPred ? DcPred : m, directional ? dl * 3 : 0, fi, pl, size, miRow, miCol, p, frameP);
+                PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m == UvCflPred ? DcPred : m, directional ? dl * 3 : 0, fi, edgeFilter, edgeType, pl, size, miRow, miCol, p, frameP);
                 if (k == last)
                 {
                     // the choice, and CFL's second step over its DC prediction
@@ -767,27 +769,47 @@ internal static class Av1InterEncodeKernels
 
     private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13, FilterIntraModes = 5;
 
-    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, and filter intra (the sequence header enables it).</summary>
-    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4;
+    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra and the intra edge filter (<see cref="Av1IntraTools"/>).</summary>
+    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8;
 
     /// <summary>
     /// An intra transform block's prediction into <paramref name="frame"/> at <paramref name="at"/>: the decoder's
     /// Av1IntraPred.Predict with the geometry the decoder has for this encoder's blocks (a 16x16 or 8x8 block, PARTITION_NONE, one
-    /// transform block a plane, 64x64 superblocks, no intra edge filter). <paramref name="size"/> is the plane block's (and the
+    /// transform block a plane, 64x64 superblocks). <paramref name="size"/> is the plane block's (and the
     /// transform's) size. The wave order (<see cref="IntraWaveFirstRow"/>) has every pixel the decoder may read from above, the left
     /// and above right reconstructed; below left is never ready, so the caller leaves out every angle past 180 degrees (D203, and
     /// H_PRED with a positive angle delta). <paramref name="angleDelta"/> in degrees (angle_delta * 3). <paramref name="filter"/>: the filter intra
     /// mode (with DC_PRED), or -1.
     /// </summary>
     private static void PredictIntra(ArrayView<int> frame, int at, int stride, ArrayView<int> tab, ArrayView<int> scratch, int sAt,
-        int txSizeIdx, int mode, int angleDelta, int filter, int plane, int size, int miRow, int miCol, Av1FrameSeqEncodeParams tile, Av1FrameSeqEncodeParams frameP)
+        int txSizeIdx, int mode, int angleDelta, int filter, bool edgeFilter, int edgeType, int plane, int size, int miRow, int miCol, Av1FrameSeqEncodeParams tile, Av1FrameSeqEncodeParams frameP)
     {
         int ss = plane > 0 ? 1 : 0;
         int bw4 = (size << ss) >> 2;   // the block's width in luma 4x4 units
         Av1IntraPred.Predict(frame, at, stride, tab, scratch, sAt, txSizeIdx, mode, angleDelta, filter, plane, ss, ss, 8,
             size, size, 0, 0, (frameP.FrameMiCols - bw4 - miCol) * 32, (frameP.FrameMiRows - bw4 - miRow) * 32,
             miRow > tile.TileMiRowStart, miCol > tile.TileMiColStart, miRow, miCol, bw4 == 4 ? Block16x16 : Block8x8, PartitionNone,
-            Block64x64, tile.TileMiColEnd, tile.TileMiRowEnd, false, 0);
+            Block64x64, tile.TileMiColEnd, tile.TileMiRowEnd, edgeFilter, edgeType);
+    }
+
+    /// <summary>
+    /// The intra edge filter's type for a block's luma (<paramref name="plane"/> 0) or chroma: 1 where the block above or to the left predicts it
+    /// with a smooth mode, as the decoder has it (get_filt_type; an inter block has none).
+    /// </summary>
+    private static int EdgeType(ArrayView<int> mi, int miRow, int miCol, int plane, Av1FrameSeqEncodeParams tile, int cols)
+    {
+        int field = plane == 0 ? Av1Mi.YMode : Av1Mi.UvMode, type = 0;
+        if (miRow > tile.TileMiRowStart)
+        {
+            int at = ((miRow - 1) * cols + miCol) * Av1Mi.Stride;
+            if (mi[at + Av1Mi.RefFrame] == 0 && Av1ReconKernels.IsSmooth(mi[at + field])) type = 1;
+        }
+        if (miCol > tile.TileMiColStart)
+        {
+            int at = (miRow * cols + miCol - 1) * Av1Mi.Stride;
+            if (mi[at + Av1Mi.RefFrame] == 0 && Av1ReconKernels.IsSmooth(mi[at + field])) type = 1;
+        }
+        return type;
     }
 
     private const int Block64x64 = 12;
