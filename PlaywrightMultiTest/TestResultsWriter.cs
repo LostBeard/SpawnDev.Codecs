@@ -31,6 +31,11 @@ public static class TestResultsWriter
         TimestampedPath = Path.Combine(OutputDir, $"playwright-{timestamp}.json");
     }
 
+    /// <summary>
+    /// The longest error text kept. A conformance test names every file that differs, and at 500 characters only the first few were left.
+    /// </summary>
+    public const int MaxErrorLength = 8000;
+
     /// <summary>Record a test result. Called after each test completes.</summary>
     public static void RecordResult(string testName, string result, string? error, double durationMs, IReadOnlyList<string>? reports = null)
     {
@@ -40,7 +45,7 @@ public static class TestResultsWriter
             {
                 Name = testName,
                 Result = result,
-                Error = error?.Length > 500 ? error[..500] : error,
+                Error = error?.Length > MaxErrorLength ? error[..MaxErrorLength] : error,
                 DurationMs = double.IsNaN(durationMs) || double.IsInfinity(durationMs) ? -1 : Math.Round(durationMs, 1),
                 Timestamp = DateTime.Now.ToString("HH:mm:ss"),
                 Reports = reports is { Count: > 0 } ? reports.ToList() : null,

@@ -211,7 +211,7 @@ public abstract partial class CodecsTestBase
             if (n != want.Count && failures.Count == 0) failures.Add($"{v.Name}: {n} frames, libvpx {want.Count}");
         }
         Console.WriteLine($"{frames} frame headers compared");
-        True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+        NoFailures(failures);
     }
 
     /// <summary>MD5 (hex) of <paramref name="bytes"/>, on every platform (FlacMd5: System.Security.Cryptography.MD5 is not in WASM).</summary>
@@ -345,6 +345,7 @@ public abstract partial class CodecsTestBase
             int frames = 0, countsChecked = 0;
             foreach (var v in Vp9Vectors())
             {
+                int before = failures.Count;
                 if (!contextsRef.TryGetValue(v.Name, out var recs) || !modeInfoRef.TryGetValue(v.Name, out var want))
                 { failures.Add($"{v.Name}: no libvpx reference"); continue; }
                 var reader = new Vp9HeaderReader();
@@ -398,13 +399,13 @@ public abstract partial class CodecsTestBase
                         prevBuffer = h.NewBuffer;
                         decoded++;
                         frames++;
-                        if (failures.Count > 40) goto done;
+                        if (failures.Count - before > 3) goto nextFile;   // more would only follow from these; the other files are still checked
                     }
                 }
+            nextFile:;
             }
-        done:
             Console.WriteLine($"{acc.AcceleratorType}: {frames} frames parsed, {countsChecked} counts checked");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -451,6 +452,7 @@ public abstract partial class CodecsTestBase
             int index = -1;
             foreach (var v in Vp9Vectors())
             {
+                int before = failures.Count;
                 if (++index % parts != part) continue;
                 if (!modeInfoRef.TryGetValue(v.Name, out var want) || !outputRef.TryGetValue(v.Name, out var wantOut))
                 { failures.Add($"{v.Name}: no libvpx reference"); continue; }
@@ -489,7 +491,7 @@ public abstract partial class CodecsTestBase
                         if (h.ShowFrame) show = h.NewBuffer;
                         decoded++;
                         frames++;
-                        if (failures.Count > 40) goto done;
+                        if (failures.Count - before > 3) goto nextFile;   // more would only follow from these; the other files are still checked
                     }
                     if (show >= 0)
                     {
@@ -502,8 +504,8 @@ public abstract partial class CodecsTestBase
                 }
                 if (shown != wantOut.Count || wantOut.Count != v.FrameMd5.Length)
                     failures.Add($"{v.Name}: {shown} output frames, libvpx {wantOut.Count} (.md5 lists {v.FrameMd5.Length})");
+            nextFile:;
             }
-        done:
             Console.WriteLine($"{acc.AcceleratorType} part {part + 1} of {parts}: {files} files, {frames} frames decoded, {outputs} output frames == libvpx, {clock.Elapsed.TotalSeconds:F0} s");
             if (stageTimes != null)
             {
@@ -514,7 +516,7 @@ public abstract partial class CodecsTestBase
                 if (acc.GetType().GetProperty("TeamCountDecisions")?.GetValue(acc) is long decisions)
                     Console.WriteLine($"VP9_STAGE velocity team-count decisions: {decisions}");
             }
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -564,7 +566,7 @@ public abstract partial class CodecsTestBase
             }
             Console.WriteLine($"{acc.AcceleratorType}: {pictures} pictures == libvpx");
             True(pictures > 300, $"only {pictures} pictures");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -610,7 +612,7 @@ public abstract partial class CodecsTestBase
             }
             Console.WriteLine($"{acc.AcceleratorType}: {pictures} pictures == libvpx");
             True(only != null || names.Count == 11, $"{names.Count} profile 1..3 vectors embedded, expected 11");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -766,6 +768,7 @@ public abstract partial class CodecsTestBase
             int frames = 0, managedChecked = 0;
             foreach (var v in Vp9Vectors())
             {
+                int before = failures.Count;
                 if (!reference.TryGetValue(v.Name, out var recs)) { failures.Add($"{v.Name}: no libvpx context dump"); continue; }
                 var reader = new Vp9HeaderReader();
                 int rec = 0, n = 0;
@@ -807,15 +810,14 @@ public abstract partial class CodecsTestBase
                         reader.FinishFrame();
                         if (!h.ErrorResilient && !h.FrameParallel) adaptationFree = false;
                         frames++;
-                        if (failures.Count > 40) goto done;
+                        if (failures.Count - before > 3) goto nextFile;   // more would only follow from these; the other files are still checked
                     }
                 }
                 if (rec != recs.Count) failures.Add($"{v.Name}: {rec} of {recs.Count} context records used");
             nextFile:;
             }
-        done:
             Console.WriteLine($"{acc.AcceleratorType}: {frames} compressed headers compared, {managedChecked} loaded contexts checked");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

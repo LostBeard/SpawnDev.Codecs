@@ -326,6 +326,7 @@ public abstract partial class CodecsTestBase
             int compared = 0, intrabc = 0;
             foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
             {
+                int before = failures.Count;
                 if (!want.TryGetValue(v.Name, out var lines)) continue;
                 var parser = new Av1ObuParser();
                 int n = 0;
@@ -360,14 +361,14 @@ public abstract partial class CodecsTestBase
                                 n++;
                             }
                             Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
-                            if (failures.Count > 40) goto done;
+                            if (failures.Count - before > 3) goto nextFile;   // more would only follow from these; the other files are still checked
                         }
                 }
                 catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
+            nextFile:;
             }
-        done:
             Console.WriteLine($"AV1 intra parse: {compared} frames compared with libaom ({intrabc} of them intrabc)");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
             True(compared > 250, $"only {compared} intra frames compared");
         }
         finally { ReleaseAccelerator(ctx, acc); }
@@ -542,6 +543,7 @@ public abstract partial class CodecsTestBase
             }
             foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
             {
+                int before = failures.Count;
                 if (!want.TryGetValue(v.Name, out var lines)) continue;
                 var parser = new Av1ObuParser();
                 int n = 0, outIdx = 0;
@@ -622,16 +624,16 @@ public abstract partial class CodecsTestBase
                                 n++;
                             }
                             Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
-                            if (failures.Count > 40) goto done;
+                            if (failures.Count - before > 3) goto nextFile;   // more would only follow from these; the other files are still checked
                         }
                         if (lastShown >= 0) outIdx++;
                     }
                 }
                 catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
+            nextFile:;
             }
-        done:
             Console.WriteLine($"AV1 intra reconstruction: {compared} frames compared with libaom, {deblocked} deblocked, {cdefed} CDEF, {restored} restored, {superres} superres, {outputs} output MD5s ({intrabc} of them intrabc)");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
             True(compared > 250, $"only {compared} intra frames compared");
         }
         finally { ReleaseAccelerator(ctx, acc); }
@@ -671,6 +673,7 @@ public abstract partial class CodecsTestBase
             int intraOk = 0, interOk = 0, outputs = 0, intrabc = 0, unsupported = 0, existingSkipped = 0;
             foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
             {
+                int before = failures.Count;
                 if (!want.TryGetValue(v.Name, out var lines)) continue;
                 using var pipe = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecodePipelineGpu(acc);
                 async Task<string> FrameHash(int planes)
@@ -776,7 +779,7 @@ public abstract partial class CodecsTestBase
                                 n++;
                             }
                             Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
-                            if (failures.Count > 40) goto done;
+                            if (failures.Count - before > 3) goto nextFile;   // more would only follow from these; the other files are still checked
                         }
                         if (tuShown)
                         {
@@ -791,11 +794,11 @@ public abstract partial class CodecsTestBase
                     }
                 }
                 catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
+            nextFile:;
             }
-        done:
             Console.WriteLine($"AV1 reconstruction, all frames: intra {intraOk}, inter {interOk} equal through every stage; {outputs} output MD5s; " +
                 $"{unsupported} vectors stopped at a tool not yet decoded, {intrabc} intrabc, {existingSkipped} show-existing outputs not compared");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -818,7 +821,7 @@ public abstract partial class CodecsTestBase
             foreach (var v in Av1Vectors())
             {
                 using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
-                int i = 0;
+                int i = 0, before = failures.Count;
                 try
                 {
                     await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(Av1VectorPrefix + v.Name)))
@@ -830,15 +833,15 @@ public abstract partial class CodecsTestBase
                         else if (got != md5) failures.Add($"{v.Name} picture {i + 1}: MD5 differs");
                         i++;
                         pictures++;
+                        if (failures.Count - before > 3) break;   // the other files are still checked
                     }
                     if (i < v.Frames.Length && !failures.Any(f => f.StartsWith(v.Name))) failures.Add($"{v.Name}: {i} pictures, want {v.Frames.Length}");
                 }
                 catch (Exception ex) { failures.Add($"{v.Name} picture {i + 1}: {ex.GetType().Name}: {ex.Message}"); }
                 vectors++;
-                if (failures.Count > 40) break;
             }
             Console.WriteLine($"Av1DecoderGpu: {vectors} vectors, {pictures} pictures equal to the vectors' MD5s");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
             True(pictures > 500, $"only {pictures} pictures compared");
         }
         finally { ReleaseAccelerator(ctx, acc); }
@@ -873,7 +876,7 @@ public abstract partial class CodecsTestBase
                 if (i != want.Length) failures.Add($"{clip}: {i} pictures, want {want.Length}");
             }
             Console.WriteLine($"Av1DecoderGpu, SVT-AV1 MP4 clips: {pictures} pictures equal to aomdec's");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -955,6 +958,7 @@ public abstract partial class CodecsTestBase
             int intraOk = 0, interOk = 0, interCompared = 0, refMvFrames = 0, intrabc = 0;
             foreach (var v in Av1Vectors().Where(x => x.Name.EndsWith(".ivf", StringComparison.Ordinal)))
             {
+                int before = failures.Count;
                 if (!want.TryGetValue(v.Name, out var lines)) continue;
                 using var pipe = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecodePipelineGpu(acc);
                 var parser = new Av1ObuParser();
@@ -1028,14 +1032,14 @@ public abstract partial class CodecsTestBase
                                 n++;
                             }
                             Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, f.Header);
-                            if (failures.Count > 40) goto done;
+                            if (failures.Count - before > 3) goto nextFile;   // more would only follow from these; the other files are still checked
                         }
                 }
                 catch (Exception ex) { failures.Add($"{v.Name} frame {n + 1}: {ex.GetType().Name}: {ex.Message}"); }
+            nextFile:;
             }
-        done:
             Console.WriteLine($"AV1 parse, all frames: intra {intraOk} equal, inter {interOk} of {interCompared} equal; use_ref_frame_mvs frames {refMvFrames}; intrabc {intrabc}");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

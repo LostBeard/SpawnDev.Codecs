@@ -79,6 +79,14 @@ namespace PlaywrightMultiTest
         }
 
         /// <summary>
+        /// The limit of one desktop test's process: 300 s for every test, whatever its own [TestMethod(Timeout)] says. It does not move to
+        /// let slow code through (TJ, 2026-09-08): a test that cannot finish inside it is a finding. PMT_CONSOLE_TIMEOUT_MS replaces it for
+        /// one deliberate run that measures how long something needs, as in SpawnDev.ILGPU.ML's runner.
+        /// </summary>
+        private static int ConsoleTestTimeoutMs()
+            => int.TryParse(Environment.GetEnvironmentVariable("PMT_CONSOLE_TIMEOUT_MS"), out var ms) && ms > 0 ? ms : 300_000;
+
+        /// <summary>
         /// Runs dotnet and waits for it. A run is killed when it has printed NOTHING for <c>PMT_DOTNET_IDLE_SECONDS</c> (default 600: hung), or
         /// past <c>PMT_DOTNET_MAX_SECONDS</c> in all (default 3600). It used to be killed after a flat 300 s, which killed healthy work: a cold first
         /// publish of the demo in a fresh clone (restoring every package) ran past 300 s while still progressing, and PMT then refused the whole
@@ -523,7 +531,9 @@ namespace PlaywrightMultiTest
 
                         rowTest.TestFunc = async (page) =>
                         {
-                            var result = await ProcessRunner.Run(publishedBinary, rowTest.Name, timeout: 300_000).ConfigureAwait(false);
+                            int limitMs = ConsoleTestTimeoutMs();
+                            var running = System.Diagnostics.Stopwatch.StartNew();
+                            var result = await ProcessRunner.Run(publishedBinary, rowTest.Name, timeout: limitMs).ConfigureAwait(false);
                             var resultLines = result.Text.Split(new[] { '\n', '\r' }, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
                             // the test's measurements (see ProjectTest.Reports): dropped here before 11-22
                             foreach (var report in resultLines.Where(l => l.StartsWith("[report] ", StringComparison.Ordinal)).Take(50))
@@ -536,7 +546,11 @@ namespace PlaywrightMultiTest
                             var unitTest = testResltTest != null ? JsonSerializer.Deserialize<UnitTest>(testResltTest) : null;
                             if (unitTest == null)
                             {
-                                throw new Exception("Test run failed");
+                                // stopped at the limit or crashed: the two need opposite fixes, and both used to say "Test run failed"
+                                throw new Exception(running.ElapsedMilliseconds >= limitMs * 0.95
+                                    ? $"PMT stopped this test at its {limitMs / 1000} s limit for desktop tests: it did not crash, and had not finished. " +
+                                      "Find out why it needs longer (PMT_CONSOLE_TIMEOUT_MS measures how long, for one run)"
+                                    : $"The test's process ended without a result after {running.Elapsed.TotalSeconds:F0} s (exit code {result.ExitCode}): it crashed");
                             }
                             var stateMessage = unitTest.ResultText;
                             rowTest.Result = unitTest.Result;
@@ -553,7 +567,7 @@ namespace PlaywrightMultiTest
                                 // Include the actual error details from the test output
                                 var errorDetail = unitTest.Error;
                                 if (!string.IsNullOrWhiteSpace(errorDetail))
-                                    stateMessage = errorDetail.Length > 500 ? errorDetail[..500] : errorDetail;
+                                    stateMessage = errorDetail.Length > TestResultsWriter.MaxErrorLength ? errorDetail[..TestResultsWriter.MaxErrorLength] : errorDetail;
                                 else if (string.IsNullOrWhiteSpace(stateMessage))
                                     stateMessage = "Failed";
                                 rowTest.ResultMessage = stateMessage;

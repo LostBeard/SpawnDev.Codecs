@@ -81,7 +81,7 @@ public abstract partial class CodecsTestBase
                 if (shown != v.FrameMd5.Length) failures.Add($"{v.Name}: {shown} output frames, libvpx {v.FrameMd5.Length}");
             }
             Console.WriteLine($"{acc.AcceleratorType} VP8 part {part + 1} of {parts}: {files} files, {outputs} output frames, {clock.Elapsed.TotalSeconds:F0} s");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(60)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -139,7 +139,7 @@ public abstract partial class CodecsTestBase
             }
             True(outputs > 60, $"only {outputs} output frames were checked");
             Equal(1, hidden, "hidden frames (vp80-00-comprehensive-018 has one) return null");
-            True(failures.Count == 0, $"{failures.Count} mismatches:\n" + string.Join("\n", failures.Take(40)));
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

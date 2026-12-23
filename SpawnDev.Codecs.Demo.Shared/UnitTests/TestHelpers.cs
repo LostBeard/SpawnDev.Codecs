@@ -35,6 +35,18 @@ internal static class TestHelpers
         }
     }
 
+    /// <summary>
+    /// Fails when a decoder test found differences. Each entry starts with its file's name ("name frame 3: ..." or "name: ..."); the message has
+    /// the number of files, then each file's first difference, so a long list still shows every file.
+    /// </summary>
+    public static void NoFailures(List<string> failures)
+    {
+        if (failures.Count == 0) return;
+        var files = failures.GroupBy(f => f.Split(' ', ':')[0]).ToList();
+        throw new Exception($"{failures.Count} mismatches in {files.Count} files (a file is left after a few):\n"
+            + string.Join("\n", files.Select(f => f.Count() == 1 ? f.First() : $"{f.First()} (+{f.Count() - 1})")));
+    }
+
     public static void True(bool condition, string? message = null)
     {
         if (!condition) throw new Exception(message ?? "Expected true but was false");
