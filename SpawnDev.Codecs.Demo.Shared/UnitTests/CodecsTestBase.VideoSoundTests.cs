@@ -16,7 +16,7 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// Files with VP8 or VP9 video and Vorbis (1, 2, 6 and 8 channels), MP3, FLAC (one cut out of a longer stream) or PCM (8 to 64 bits, both byte orders) in WebM, Matroska and
-    /// MP4. Every picture is ffmpeg's; the sound has ffmpeg's rate, channels in ffmpeg's order and exactly as many samples, the same ones where the codec has no loss and within
+    /// MP4, one of them with packed tracks (zlib and header stripping, as mkvmerge can write them). Every picture is ffmpeg's; the sound has ffmpeg's rate, channels in ffmpeg's order and exactly as many samples, the same ones where the codec has no loss and within
     /// 1.2e-4 (Vorbis) or 5e-4 (MP3) where ffmpeg's decoder rounds in other places. AAC comes back undecoded, with its delay. One VP8 file has the header bit that ffmpeg takes for full range.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
@@ -94,7 +94,7 @@ public abstract partial class CodecsTestBase
                 if (!(most <= (name.Contains("mp3") ? 5e-4 : 1.2e-4))) failures.Add($"{name}: {most:E2} from ffmpeg's sound at sample {at / channels} of channel {at % channels}");
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: {files} files with VP8 and VP9, {exact} sounds without loss equal to ffmpeg's; the furthest from it{distances}; {failures.Count} failures");
-            True(files == 22 && exact == 12, $"{files} files, {exact} sounds without loss: the table has 22 and 12");
+            True(files == 23 && exact == 12, $"{files} files, {exact} sounds without loss: the table has 23 and 12");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(30)));
         }
         finally { ReleaseAccelerator(ctx, acc); }

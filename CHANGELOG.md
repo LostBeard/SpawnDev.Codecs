@@ -24,6 +24,8 @@
 - **NEW: the loaders take VP8 and more sound.** `VideoLoaderGpu` and `WebMVideoLoaderGpu` load VP8 (WebM, Matroska, MP4, IVF), and Vorbis (up to 8 channels), MP3, FLAC and
   PCM sound besides Opus, as many samples as ffmpeg plays. A Matroska file whose sound does not decode here (AAC) was refused; its packets now come back in
   `LoadedVideo.UndecodedAudio`, as from MP4, and so does Opus with more than two channels. `WebMVideoLoaderGpu` also takes AV1. `Vp8PictureFormat` has `FullRange`.
+- **FIXED: Matroska tracks with packed frames** (`MatroskaContainer`): mkvmerge can leave out the bytes that every frame of a track starts with, or compress the frames with zlib.
+  They were handed on as they are stored, which no decoder can read; they now come out whole. Encrypted tracks and those packed with bzlib or lzo1x are refused.
 - **FIXED: an IVF file that ffmpeg copied out of a WebM loaded with 1000 frames a second** (`VideoLoaderGpu`): the header of such a file has the clock of the frames' times,
   not their rate. The rate now comes from the times.
 - **NEW: VP8 files with inter frames: `VideoFileEncoderGpu` with `VideoCodec.Vp8`** (WebM, Matroska, MP4), key frames every

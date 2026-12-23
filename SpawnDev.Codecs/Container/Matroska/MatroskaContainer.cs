@@ -5,6 +5,7 @@
 // list, and per-track codec IDs. Block/SimpleBlock frame extraction is a
 // separate Phase 1b slice and will live alongside this class.
 
+using System.IO.Compression;
 using SpawnDev.EBML;
 using SpawnDev.EBML.Elements;
 using SpawnDev.EBML.Schemas;
@@ -100,6 +101,8 @@ public sealed class MatroskaContainer
                 // A TrackEntry without a codec ID is malformed - skip quietly.
                 if (trackNumber is null || trackType is null || codecId is null) continue;
                 var codecPrivate = entry.First<BinaryElement>("CodecPrivate");
+                var packing = PackingOf(entry);
+                bool readable = packing.All(p => p.Algorithm is DeflateAlgorithm or StrippedAlgorithm);   // the track is listed either way; its frames are refused
                 var video = entry.First<MasterElement>("Video");
                 var audio = entry.First<MasterElement>("Audio");
                 var colour = video?.First<MasterElement>("Colour");
@@ -108,7 +111,7 @@ public sealed class MatroskaContainer
                     TrackNumber = trackNumber.Value,
                     TrackType = trackType.Value,
                     CodecId = codecId,
-                    CodecPrivate = codecPrivate == null ? null : ReadBinary(codecPrivate),
+                    CodecPrivate = codecPrivate == null ? null : readable ? Unpack(ReadBinary(codecPrivate), packing, PrivateScope) : ReadBinary(codecPrivate),
                     DefaultDurationNs = entry.First<UintElement>("DefaultDuration")?.Data,
                     CodecDelayNs = entry.First<UintElement>("CodecDelay")?.Data,
                     SeekPreRollNs = entry.First<UintElement>("SeekPreRoll")?.Data,
@@ -140,12 +143,18 @@ public sealed class MatroskaContainer
     /// right codec. Units of the <see cref="MatroskaFrame.Timestamp"/>
     /// field are Matroska ticks - multiply by /Segment/Info/TimestampScale
     /// (ns per tick; 1_000_000 in most WebM files so ticks = ms) to get
-    /// nanoseconds.
+    /// nanoseconds. Frames that the file stores without their common first bytes or
+    /// compressed with zlib (ContentEncodings, as mkvmerge can write them) come out as they were.
     /// </remarks>
+    /// <exception cref="NotSupportedException">A track is encrypted, or compressed with bzlib or lzo1x.</exception>
     public IEnumerable<MatroskaFrame> Frames
     {
         get
         {
+            var packings = new Dictionary<ulong, List<Packing>>();
+            foreach (var entry in _doc.First<MasterElement>("/Segment/Tracks")?.Find<MasterElement>("TrackEntry") ?? [])
+                if (entry.First<UintElement>("TrackNumber")?.Data is { } number && PackingOf(entry) is { Count: > 0 } packing) packings[number] = packing;
+            MatroskaFrame Plain(MatroskaFrame f) => packings.TryGetValue(f.TrackNumber, out var p) ? f with { Data = Unpack(f.Data, p, FrameScope) } : f;
             foreach (var cluster in _doc.Find<MasterElement>("/Segment/Cluster"))
             {
                 long clusterTs = (long)(cluster.First<UintElement>("Timestamp")?.Data ?? 0UL);
@@ -158,7 +167,7 @@ public sealed class MatroskaContainer
                     if (child.Id == 0xA3UL && child is BinaryElement simple)
                     {
                         foreach (var f in ParseBlockElement(simple, clusterTs, isSimpleBlock: true))
-                            yield return f;
+                            yield return Plain(f);
                     }
                     else if (child.Id == 0xA0UL && child is MasterElement blockGroup)
                     {
@@ -175,11 +184,54 @@ public sealed class MatroskaContainer
                             }
                         long? discard = blockGroup.First<IntElement>("DiscardPadding")?.Data;
                         foreach (var f in ParseBlockElement(block, clusterTs, isSimpleBlock: false))
-                            yield return additional == null && discard == null ? f : f with { BlockAdditional = additional, DiscardPaddingNs = discard };
+                            yield return additional == null && discard == null ? Plain(f) : Plain(f) with { BlockAdditional = additional, DiscardPaddingNs = discard };
                     }
                 }
             }
         }
+    }
+
+    /// <summary>One way a track's data was packed (ContentEncoding): what of it, and ContentCompAlgo with its settings (<see cref="Encrypted"/>: not compressed but encrypted).</summary>
+    private readonly record struct Packing(ulong Scope, int Algorithm, byte[] Settings);
+    private const int DeflateAlgorithm = 0, StrippedAlgorithm = 3, Encrypted = -1;
+    private const ulong FrameScope = 1, PrivateScope = 2;
+
+    /// <summary>A TrackEntry's packings in the order to undo them, the highest ContentEncodingOrder first; empty for almost every file.</summary>
+    private static List<Packing> PackingOf(MasterElement entry)
+        => (entry.First<MasterElement>("ContentEncodings")?.Find<MasterElement>("ContentEncoding") ?? [])
+            .OrderByDescending(e => e.First<UintElement>("ContentEncodingOrder")?.Data ?? 0UL)
+            .Select(e =>
+            {
+                var compression = e.First<MasterElement>("ContentCompression");
+                var settings = compression?.First<BinaryElement>("ContentCompSettings");
+                bool encrypted = (e.First<UintElement>("ContentEncodingType")?.Data ?? 0UL) != 0;
+                return new Packing(e.First<UintElement>("ContentEncodingScope")?.Data ?? FrameScope,
+                    encrypted ? Encrypted : (int)(compression?.First<UintElement>("ContentCompAlgo")?.Data ?? 0UL), settings == null ? [] : ReadBinary(settings));
+            }).ToList();
+
+    /// <summary>The data as it was before <paramref name="packing"/>, for the packings that apply to <paramref name="scope"/>.</summary>
+    private static byte[] Unpack(byte[] data, List<Packing> packing, ulong scope)
+    {
+        foreach (var p in packing)
+        {
+            if ((p.Scope & scope) == 0) continue;
+            switch (p.Algorithm)
+            {
+                case StrippedAlgorithm:
+                    data = [.. p.Settings, .. data];
+                    break;
+                case DeflateAlgorithm:
+                {
+                    using var inflated = new MemoryStream();
+                    using (var zlib = new ZLibStream(new MemoryStream(data, writable: false), CompressionMode.Decompress)) zlib.CopyTo(inflated);
+                    data = inflated.ToArray();
+                    break;
+                }
+                default:
+                    throw new NotSupportedException(p.Algorithm == Encrypted ? "Matroska: the track is encrypted." : $"Matroska: ContentCompAlgo {p.Algorithm}: tracks packed with zlib or header stripping are read.");
+            }
+        }
+        return data;
     }
 
     /// <summary>All bytes of a binary element's body.</summary>

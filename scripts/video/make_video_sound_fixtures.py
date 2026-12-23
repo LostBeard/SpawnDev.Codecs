@@ -8,7 +8,7 @@ ffprobe's packets: count, encoder delay in samples, bytes in all.
 
 Usage: python make_video_sound_fixtures.py <repo root>
 """
-import gzip, hashlib, json, os, struct, subprocess, sys
+import gzip, hashlib, json, os, struct, subprocess, sys, zlib
 import numpy as np
 
 out = os.path.join(sys.argv[1], 'SpawnDev.Codecs.Demo.Shared', 'TestData', 'VideoSound')
@@ -45,6 +45,7 @@ files = [
     ('vp8_vorbis_7.1.mkv', VP8, 44100, 8, 5003, ['libvorbis', '-q:a', '5'], LOSSY, 0),
     ('vp8_vorbis_mono_8k.webm', VP8, 8000, 1, 3001, ['libvorbis', '-q:a', '5'], LOSSY, 0),
     ('vp8_mp3.mkv', VP8, 44100, 2, 9001, ['libmp3lame', '-b:a', '192k'], LOSSY, 0),
+    ('vp8_mp3_packed.mkv', VP8, 44100, 2, 4001, ['libmp3lame', '-b:a', '192k'], LOSSY, 0),
     ('vp9_mp3.mp4', VP9, 48000, 1, 9001, ['libmp3lame', '-b:a', '128k'], LOSSY, 0),
     ('vp8_flac_24.mkv', VP8, 48000, 2, 7001, ['flac', '-sample_fmt', 's32', '-bits_per_raw_sample', '24'], EXACT, 0),
     ('vp8_flac_cut.mkv', VP8, 44100, 2, 12001, ['flac', '-sample_fmt', 's16', '-frame_size', '1152'], EXACT, 0.1),
@@ -98,6 +99,50 @@ def clamping_type_1():
     return b'DKIF' + struct.pack('<HH4sHHIII', 0, 32, b'VP80', 32, 32, 24, 1, 1) + bytes(4) + struct.pack('<IQ', len(frame), 0) + frame
 
 
+def vint(d, at, keep_marker):
+    n = 1
+    while not d[at] >> (8 - n) & 1:
+        n += 1
+    v = int.from_bytes(d[at:at + n], 'big')
+    return v if keep_marker else v & (1 << 7 * n) - 1, n
+
+
+def element(id, body):
+    return id.to_bytes((id.bit_length() + 7) // 8, 'big') + (len(body) | 1 << 56).to_bytes(8, 'big') + body
+
+
+def packed(d, stripped):
+    """A Matroska file of ffmpeg's again with the frames of track 1 compressed (zlib) and those of track 2 without their first bytes, which are always `stripped`: ContentEncodings,
+    as mkvmerge writes them. The index and the seek head go: their positions would be wrong."""
+    def encodings(algorithm, settings):
+        return element(0x6D80, element(0x6240, element(0x5034, element(0x4254, bytes([algorithm])) + (element(0x4255, settings) if settings else b''))))
+    def walk(d):
+        out, at = b'', 0
+        while at < len(d):
+            id, n = vint(d, at, True)
+            size, m = vint(d, at + n, False)
+            body = d[at + n + m:at + n + m + size]
+            at += n + m + size
+            if id in (0x114D9B74, 0x1C53BB6B, 0xEC, 0xBF):   # SeekHead, Cues, Void, CRC-32
+                continue
+            if id in (0x18538067, 0x1654AE6B, 0x1F43B675, 0xA0):   # Segment, Tracks, Cluster, BlockGroup
+                body = walk(body)
+            elif id == 0xAE:   # TrackEntry: the number comes first
+                body += encodings(0, None) if body[:3] == b'\xD7\x81\x01' else encodings(3, stripped)
+            elif id in (0xA3, 0xA1):   # SimpleBlock, Block: track, time, flags, one frame
+                assert body[3] & 6 == 0
+                head, frame = body[:4], body[4:]
+                if head[0] == 0x81:
+                    frame = zlib.compress(frame, 9)
+                else:
+                    assert frame.startswith(stripped)
+                    frame = frame[len(stripped):]
+                body = head + frame
+            out += element(id, body)
+        return out
+    return walk(d)
+
+
 def pictures(path):
     st = probe(path, '-select_streams', 'v', '-show_entries', 'stream=width,height,avg_frame_rate:frame=color_space,color_range,color_transfer', '-read_intervals', '%+#1')
     s, f = st['streams'][0], st['frames'][0]
@@ -131,6 +176,9 @@ for name, vcodec, rate, channels, samples, encoder, kind, cut in files:
     ffmpeg('-f', 'f64le', '-ar', str(rate), '-channel_layout', layout, '-i', 'pipe:0', '-c:a', *encoder, *exact, whole, data=sound(rate, channels, samples).astype('<f8').tobytes())
     ffmpeg('-i', video, *(['-ss', str(cut)] if cut else []), '-i', whole, '-map', '0:v', '-map', '1:a', '-c', 'copy', *exact, path)
     os.remove(whole)
+    if name == 'vp8_mp3_packed.mkv':
+        d = packed(open(path, 'rb').read(), b'\xFF\xFB')
+        open(path, 'wb').write(d)
     row = [name, *pictures(path)]
     if kind == OTHER:
         p = probe(path, '-select_streams', 'a', '-show_packets', '-show_entries', 'stream=initial_padding:packet=size')
