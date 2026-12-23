@@ -14,11 +14,12 @@
 //
 //   SetupKernel    mode info record + grid + block table entry of each leaf (its MV from the MV buffer)
 //   [Vp9ReconKernels.InterPredictKernel: the prediction, into the new frame buffer]
-//   ForwardKernel  source - prediction, forward DCT, quantize: levels (the entropy coder's input), dequantized
-//                  coefficients and eobs (the decoder's layout), the leaf's skip flag
+//   ForwardKernel  source - prediction, the transform size by cost, forward DCT, quantize: levels (the entropy coder's input),
+//                  dequantized coefficients and eobs (the decoder's layout), the leaf's skip flag
 //   [Vp9ReconKernels.InterResidualKernel: the residual, added in place = the reconstruction]
 
 using ILGPU;
+using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 
 namespace SpawnDev.Codecs.Video.Vp9;
@@ -39,7 +40,11 @@ internal static class Vp9IArg
     public const int IntraZbinQ7 = SrcY + 9, IntraRoundQ7 = SrcY + 10, IntraLambda = SrcY + 11;
     /// <summary>1: a key frame, every block is an intra block.</summary>
     public const int Key = SrcY + 12;
-    public const int Count = SrcY + 13;
+    /// <summary>1: blocks choose their transform size (TX_MODE_SELECT); 0: each block's largest.</summary>
+    public const int TxSelect = SrcY + 13;
+    /// <summary>What a bit is worth in inter blocks, as <see cref="IntraLambda"/>; 0: levels are kept as the quantizer makes them.</summary>
+    public const int InterLambda = SrcY + 14;
+    public const int Count = SrcY + 15;
 }
 
 internal static class Vp9InterEncodeKernels
@@ -103,101 +108,112 @@ internal static class Vp9InterEncodeKernels
         sbBuf[e + Vp9PLayout.BlkRec] = rec;
         sbBuf[e + Vp9PLayout.BlkBwl] = wide;   // log2 of the width in 4x4 units: 16 pixels 2, 8 pixels 1
         sbBuf[e + Vp9PLayout.BlkBhl] = high;
-        // a leaf's coefficients: 256 luma, 64 per chroma plane; its eobs: up to 2 transforms per plane
+        // a leaf's coefficients: 256 luma, 64 per chroma plane; its eobs: down to 4x4 transforms
         sbBuf[e + Vp9PLayout.BlkDqY] = dqSb + slot * 256;
         sbBuf[e + Vp9PLayout.BlkDqU] = dqSb + a[Vp9RArg.DqU] + slot * 64;
         sbBuf[e + Vp9PLayout.BlkDqV] = dqSb + a[Vp9RArg.DqV] + slot * 64;
-        sbBuf[e + Vp9PLayout.BlkEobY] = slot * 4;
+        sbBuf[e + Vp9PLayout.BlkEobY] = slot * 16;
         sbBuf[e + Vp9PLayout.BlkEobU] = slot * 4;
         sbBuf[e + Vp9PLayout.BlkEobV] = slot * 4;
     }
 
     /// <summary>
-    /// One thread per 16x16 position inside the picture, after the prediction is in the new frame buffer: per transform
-    /// block of the leaf (the decoder's order: luma, U, V; two per plane for the 16X8 / 8X16 leaves) the residual
-    /// source - prediction, the forward DCT and the quantizer. Writes the levels (raster order, at the decoder's
-    /// coefficient positions) for the entropy coder, the dequantized coefficients and the eobs for
-    /// <see cref="Vp9ReconKernels.InterResidualKernel"/>, and the leaf's skip flag (no coefficient at all).
-    /// One call site per transform size (Chrome's D3D compiler inlines every call).
+    /// One thread per 16x16 position inside the picture, after the prediction is in the new frame buffer: the leaf's transform size by what its luma costs
+    /// (<see cref="Vp9EncodeCost.Levels"/>), then per transform block of every plane (the decoder's order) the residual source - prediction, the forward DCT and the
+    /// levels. Writes the levels (raster order, at the decoder's coefficient positions) for the entropy coder, the dequantized coefficients and the eobs for
+    /// <see cref="Vp9ReconKernels.InterResidualKernel"/>, and the leaf's skip flag (nothing to code, or not worth its bits).
+    /// <paramref name="t"/>: <see cref="Vp9EncT.Tables"/>; <paramref name="ctx"/>: the frame's probabilities. The blocks around a leaf are chosen at the same time, so
+    /// what depends on them (contexts of the outer transform blocks, of the size and of the skip flag) is taken as its middle case: for the prices only.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ForwardKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> mi,
-        ArrayView<int> sbBuf, ArrayView<int> dq, ArrayView<short> levels, ArrayView<ushort> scans)
+    public static void ForwardKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx,
+        ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> dq, ArrayView<short> levels)
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
         int cols16 = (miCols + 1) >> 1;
         int r16 = index / cols16, c16 = index - r16 * cols16;
         int miRow = r16 * 2, miCol = c16 * 2;
-        int shape = LeafShape(miRow, miCol, miRows, miCols);
         int rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
-        int sb = (miRow >> 3) * a[Vp9RArg.SbCols] + (miCol >> 3);
-        int tb = sb * Vp9PLayout.SbStride;
+        int tb = ((miRow >> 3) * a[Vp9RArg.SbCols] + (miCol >> 3)) * Vp9PLayout.SbStride;
         int e = tb + Vp9PLayout.SbBlocks + LeafSlot(miRow, miCol) * Vp9PLayout.BlkStride;
+        int bsize = mi[b + Vp9Mi.SbType], high4 = t[Vp9T.Num8x8BlocksHighLookup + bsize] * 2;
 
-        // 2560 bytes of function-scope arrays per thread: under the 4096 that SpawnDev.ILGPU's NVIDIA flush starts at
-        // (SpawnDev.ILGPU issue 10; the device is lost from 6608)
+        // 2688 bytes of function-scope arrays per thread: under the 4096 that SpawnDev.ILGPU's NVIDIA flush starts at
+        // (SpawnDev.ILGPU issue 10; the device is lost from 6608). The coefficients, then the transform's two work areas
         var residual = LocalMemory.Allocate<short>(256);
-        var coefs = LocalMemory.Allocate<int>(256);
-        var scratch = LocalMemory.Allocate<int>(256);
+        var coefs = LocalMemory.Allocate<int>(256 + 256 + 32);
 
-        bool two = shape == 1 | shape == 2;
-        int jobs = two ? 6 : 3;
-        int any = 0;
-        for (int j = 0; j < jobs; j++)
+        long lambda = a[Vp9IArg.InterLambda];
+        int zbin = a[Vp9IArg.ZbinQ7], round = a[Vp9IArg.RoundQ7];
+        int maxTx = t[Vp9T.MaxTxsizeLookup + bsize], bestTx = maxTx, any = 0;
+        bool select = a[Vp9IArg.TxSelect] != 0;
+        long best = long.MaxValue, coded = 0, skipped = 0;
+        for (int m = select ? maxTx : -1; m >= -1; m--)   // the largest size first: it costs the least to try
         {
-            int plane = two ? j >> 1 : j;
-            int half = two ? j & 1 : 0;
-            int across = shape == 1 ? half : 0, down = shape == 2 ? half : 0;
-            int s = plane == 0 ? 0 : 1;
-            int tx = (shape == 0 ? 2 : 1) - s;   // luma TX_16X16 / TX_8X8, chroma TX_8X8 / TX_4X4
-            int n = 4 << tx, count = n * n;
-            int stride = a[Vp9RArg.Cur + plane * 4 + 1];
-            int at = (((miRow * 8) >> s) + down * n) * stride + ((miCol * 8) >> s) + across * n;
-            int predAt = a[Vp9RArg.Cur + plane * 4] + at, srcAt = a[Vp9IArg.SrcY + plane] + at;
-            // Pixels past the picture's edge (the leaf reaches into the padding up to the 8 pixel grid) get no
-            // residual: no decoder shows them and none predicts from them (inter prediction repeats the cropped
-            // picture's edge), so whatever is cheapest is right. The zero padded source against the prediction was
-            // a full-height step there, coded again in every frame.
-            int insideW = ((a[Vp9MArg.Width] + s) >> s) - (((miCol * 8) >> s) + across * n);
-            int insideH = ((a[Vp9MArg.Height] + s) >> s) - (((miRow * 8) >> s) + down * n);
-            for (int r = 0; r < n; r++)
-                for (int c = 0; c < n; c++)
-                    residual[r * n + c] = r < insideH & c < insideW ? (short)(src[srcAt + r * stride + c] - pool[predAt + r * stride + c]) : (short)0;
-            int scanAt;
-            if (tx == 2)
+            bool keep = m < 0;   // the last round: every plane, with the best size
+            int blockTx = keep ? bestTx : m;
+            mi[b + Vp9Mi.TxSize] = blockTx;
+            long cost = 0;
+            if (select) cost = (lambda * Vp9EncodeCost.TxSize(t, ctx, maxTx, 1, blockTx)) >> 9;
+            for (int plane = 0; plane < (keep ? 3 : 1); plane++)
             {
-                Vp9ForwardDct16x16Gpu.Forward16x16(residual, 0, 16, coefs, 0, scratch);
-                scanAt = Vp9KeyframeConstantsGpu.Scan16x16Offset;
+                int s = plane == 0 ? 0 : 1;
+                int tx = Vp9BlockSymbols.PlaneTx(mi, t, b, plane, s, s), n = 4 << tx, count = n * n;
+                int bx4 = (miCol * 2) >> s, by4 = (miRow * 2) >> s;
+                int across = Vp9BlockSymbols.TxAcross(t, bsize, tx, s, bx4, (miCols * 2) >> s);
+                int blocks = across * (((high4 >> s) + (1 << tx) - 1) >> tx);   // a leaf ends inside the picture's 8 pixel grid
+                int dcQ = a[plane == 0 ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[plane == 0 ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
+                int stride = a[Vp9RArg.Cur + plane * 4 + 1], eobs = tb + Vp9PLayout.SbEobY + plane * 256 + sbBuf[e + Vp9PLayout.BlkEobY + plane];
+                for (int k = 0; k < blocks & cost < best; k++)
+                {
+                    int down = k / across, right = k - down * across;
+                    int x = (bx4 + (right << tx)) * 4, y = (by4 + (down << tx)) * 4, at = y * stride + x;
+                    int predAt = a[Vp9RArg.Cur + plane * 4] + at, srcAt = a[Vp9IArg.SrcY + plane] + at;
+                    // Pixels past the picture's edge (the leaf reaches into the padding up to the 8 pixel grid) get no
+                    // residual: no decoder shows them and none predicts from them (inter prediction repeats the cropped
+                    // picture's edge), so whatever is cheapest is right. The zero padded source against the prediction was
+                    // a full-height step there, coded again in every frame.
+                    int insideW = ((a[Vp9MArg.Width] + s) >> s) - x, insideH = ((a[Vp9MArg.Height] + s) >> s) - y;
+                    for (int r = 0; r < n; r++)
+                        for (int c = 0; c < n; c++)
+                            residual[r * n + c] = r < insideH & c < insideW ? (short)(src[srcAt + r * stride + c] - pool[predAt + r * stride + c]) : (short)0;
+                    Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, n, false, false);
+                    // the first coefficient's context: the leaf's own transform blocks above and left, else one of the two
+                    int above = 1, left = 0;
+                    if (down > 0) above = sbBuf[eobs + k - across] > 0 ? 1 : 0;
+                    if (right > 0) left = sbBuf[eobs + k - 1] > 0 ? 1 : 0;
+                    cost += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, 0), tx * 4 + s * 2 + 1, above + left, dcQ, acQ, zbin, round, lambda,
+                        out int eob, out long nothing);
+                    sbBuf[eobs + k] = eob;
+                    if (keep)
+                    {
+                        // the k-th transform of the plane: its coefficients follow the ones before it (count each)
+                        int dqAt = sbBuf[e + Vp9PLayout.BlkDqY + plane] + k * count;
+                        for (int i = 0; i < count; i++)
+                        {
+                            int level = coefs[i];
+                            levels[dqAt + i] = (short)level;
+                            // the decoder's dequantization (vp9_decode_block_tokens: (val * dqv) >> dq_shift, 0 below 32x32)
+                            dq[dqAt + i] = level * (i == 0 ? dcQ : acQ);
+                        }
+                        any |= eob;
+                        skipped += nothing;
+                    }
+                }
             }
-            else if (tx == 1)
+            if (keep) coded = cost;
+            else if (cost < best)
             {
-                Vp9ForwardDct8x8Gpu.Forward8x8(residual, 0, 8, coefs, 0, scratch);
-                scanAt = Vp9KeyframeConstantsGpu.Scan8x8Offset;
+                best = cost;
+                bestTx = blockTx;
             }
-            else
-            {
-                Vp9ForwardDct4x4Gpu.Transform(residual, 0, 4, coefs, 0, scratch, 0);
-                scanAt = Vp9KeyframeConstantsGpu.Scan4x4Offset;
-            }
-            int dcQ = a[plane == 0 ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[plane == 0 ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
-            Vp9ForwardQuantizerGpu.QuantizeBlockDeadZone(coefs, 0, count, dcQ, acQ, a[Vp9IArg.ZbinQ7], a[Vp9IArg.RoundQ7]);
-            // the half-th transform of the plane: its coefficients follow the first one's (16 << 2 tx = count each)
-            int dqAt = sbBuf[e + Vp9PLayout.BlkDqY + plane] + half * count;
-            for (int i = 0; i < count; i++)
-            {
-                int level = coefs[i];
-                levels[dqAt + i] = (short)level;
-                // the decoder's dequantization (vp9_decode_block_tokens: (val * dqv) >> dq_shift, 0 below 32x32)
-                dq[dqAt + i] = (short)(level * (i == 0 ? dcQ : acQ));
-            }
-            // eob = the tokens the entropy coder writes: up to the last nonzero level in scan order
-            int eob = 0;
-            for (int i = 0; i < count; i++)
-                if (coefs[(int)scans[scanAt + i]] != 0) eob = i + 1;
-            sbBuf[tb + Vp9PLayout.SbEobY + plane * 256 + sbBuf[e + Vp9PLayout.BlkEobY + plane] + half] = eob;
-            any |= eob;
+            if (m == 0) best = long.MaxValue;   // the last round is not cut short
         }
-        // libvpx: an inter block of 8x8 or more without coefficients is skipped (the skip flag, coded by the entropy pass)
-        mi[b + Vp9Mi.Skip] = any == 0 ? 1 : 0;
+        // libvpx: an inter block of 8x8 or more without coefficients is skipped (the skip flag, coded by the entropy pass); so is one whose coefficients
+        // are not worth their bits. Its transform size is not coded: decoders take the block's largest
+        int skipProb = ctx[Vp9Ctx.Skip + 1];
+        bool skip = any == 0 | skipped + ((lambda * Vp9EncodeCost.Bit(t, 1, skipProb)) >> 9) <= coded + ((lambda * Vp9EncodeCost.Bit(t, 0, skipProb)) >> 9);
+        mi[b + Vp9Mi.Skip] = skip ? 1 : 0;
+        if (skip) mi[b + Vp9Mi.TxSize] = maxTx;
     }
 }

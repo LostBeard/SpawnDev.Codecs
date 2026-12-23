@@ -93,8 +93,8 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// The clips, the quantizers' range and the method of Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (VP9_BENCH_CLIP, VP9_BENCH_FRAMES); BD-rate
-    /// against the encoder with DC prediction only in its key frames and against libvpx, of the clip and of its key frame alone. VP9_BENCH_FILTER=1: also without the
-    /// loop filter and with sharpness 3 and 7. VP9_BENCH_INTRA: a list of lambda divisor / dead zone / rounding of the intra blocks, such as 16/64/64.
+    /// against the encoder with DC prediction only in its key frames, one transform size and no dropped blocks, and against libvpx, of the clip and of its key frame alone. VP9_BENCH_FILTER=1: also without the
+    /// loop filter and with sharpness 3 and 7. VP9_BENCH_INTRA, VP9_BENCH_INTER: lists of lambda divisor / dead zone / rounding of the intra / inter blocks, such as 16/64/64.
     /// </summary>
     [TestMethod(Timeout = 1800000)]
     public async Task Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx()
@@ -123,7 +123,7 @@ public abstract partial class CodecsTestBase
                     Console.WriteLine($"[report] libvpx q {q}: {sizes.Sum()} B (key {sizes[0]}), luma PSNR {reference[^1].Psnr:F2} dB");
                 }
                 List<(double Bytes, double Psnr)>? first = null, firstKey = null;
-                var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames", e => e.IntraModes = false), ("as files have it", _ => { }) };
+                var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames, largest transforms", e => { e.IntraModes = false; e.TransformSizes = false; e.InterLambdaDivisor = 0; }), ("as files have it", _ => { }) };
                 if (Environment.GetEnvironmentVariable("VP9_BENCH_FILTER") == "1")
                 {
                     configs.Add(("no loop filter", e => e.LoopFilter = false));
@@ -134,6 +134,14 @@ public abstract partial class CodecsTestBase
                     int[] z = Array.ConvertAll(part.Split('/'), s => int.Parse(s, CultureInfo.InvariantCulture));
                     configs.Add(($"intra lambda divisor {z[0]}, dead zone {z[1]}/{z[2]}", e => { e.IntraLambdaDivisor = z[0]; e.IntraZbinQ7 = z[1]; e.IntraRoundQ7 = z[2]; }));
                 }
+                // inter blocks: lambda divisor / dead zone / rounding (VP9_BENCH_INTER), and what each new choice gives
+                foreach (string part in (Environment.GetEnvironmentVariable("VP9_BENCH_INTER") ?? "16/80/48,8/100/48,32/100/48").Split(',', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    int[] z = Array.ConvertAll(part.Split('/'), s => int.Parse(s, CultureInfo.InvariantCulture));
+                    configs.Add(($"inter lambda divisor {z[0]}, dead zone {z[1]}/{z[2]}", e => { e.InterLambdaDivisor = z[0]; e.InterZbinQ7 = z[1]; e.InterRoundQ7 = z[2]; }));
+                }
+                configs.Add(("no dropped inter blocks", e => { e.InterLambdaDivisor = 0; e.TransformSizes = false; }));
+                configs.Add(("each block's largest transform", e => e.TransformSizes = false));
                 foreach (var (config, set) in configs)
                 {
                     using var enc = new Vp9EncoderGpu(acc);
@@ -164,7 +172,7 @@ public abstract partial class CodecsTestBase
                     }
                     first ??= curve;
                     firstKey ??= keyCurve;
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(first, curve):+0.0;-0.0} % against DC key frames (the key frame alone {BdRate(firstKey, keyCurve):+0.0;-0.0} %), " +
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(first, curve):+0.0;-0.0} % against the first (the key frame alone {BdRate(firstKey, keyCurve):+0.0;-0.0} %), " +
                         $"{BdRate(reference, curve):+0.0;-0.0} % against libvpx (the key frame alone {BdRate(referenceKey, keyCurve):+0.0;-0.0} %){detail}");
                 }
             }

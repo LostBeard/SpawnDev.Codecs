@@ -124,7 +124,10 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   for good. No residual past the picture's edge (fixes the key frames' zero padding below). `IntraModes = false`: the old DC-only frames, to compare with.
   To measure: `IntraLambdaDivisor` (8; 16, 32), `IntraZbinQ7` / `IntraRoundQ7` (64 / 64; 80 / 48), Chrome's build time of the kernel (if it is
   too long: the choice and the final round as two kernels).
-- [ ] **S3, transform size per block** (TX_MODE_SELECT): 4x4 .. the block's size, for intra and inter blocks; the header's tx probabilities.
+- [~] **S3, transform size per block** (TX_MODE_SELECT): 4x4 .. the block's size, for intra blocks (every mode with every size) and inter blocks, by
+  `Vp9EncodeCost.Levels`: squared error + lambda * exact token prices. The same function drops a transform block's levels that are not worth their bits, and an inter block
+  is skipped when all of its are not. Inter blocks are chosen in parallel, so contexts from other blocks are their middle case (prices only). One compressed
+  header writer for all frames. `TransformSizes = false`: the old behaviour (the walker needs it). To measure: `InterLambdaDivisor` with the dead zone.
 - [ ] **S4, block sizes**: 8x8 and below by cost, 32x32 / 64x64 where the leaves agree (stage 3), 32x32 transforms. Then the walker and the old key
   frame path go.
 - [ ] **S5, probabilities**: forward updates in the compressed header from the frame's counts; key frames adapt and save theirs

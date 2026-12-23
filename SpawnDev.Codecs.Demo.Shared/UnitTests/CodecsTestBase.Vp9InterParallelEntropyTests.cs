@@ -3,7 +3,8 @@
 // symbol counts (backward adaptation reads them, so a wrong count changes the NEXT frame's probabilities: the frames
 // after the first inter frame check that too). Every motion field of Vp9EncoderGpu_InterFrames_* (zero, one MV, the
 // NEAREST / NEAR / ZERO / NEW mix with MVs outside the picture, skipped halves, a skipped checkerboard, the motion
-// search), every edge-leaf size, fine and coarse quantizers, and a production size.
+// search), every edge-leaf size, fine and coarse quantizers, and a production size. The walker knows one transform size per
+// block shape, so the blocks do not choose theirs here (Vp9EncoderGpu_TransformSizes_DecoderAgreesAndCostsLess checks that).
 
 using SpawnDev.Codecs.Video.Vp9;
 using SpawnDev.UnitTesting;
@@ -38,9 +39,9 @@ public abstract partial class CodecsTestBase
                     int[] mix = { 0, PackIntMv(-4, 6), PackIntMv(-4, 6), PackIntMv(4, -6), PackIntMv(250, -380), 0, PackIntMv(-130, 2), PackIntMv(-4, 6) };
                     for (int i = 0; i < mvs!.Length; i++) mvs[i] = field == 1 ? PackIntMv(-4, 6) : mix[(i * 5 + i / cols * 3) % mix.Length];
                 }
-                using var serial = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true, WalkerEntropy = true };
-                using var serialCoder = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true };
-                using var parallel = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = false };
+                using var serial = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true, WalkerEntropy = true, TransformSizes = false };
+                using var serialCoder = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = true, TransformSizes = false };
+                using var parallel = new Vp9EncoderGpu(acc) { DebugMvs = mvs, SerialEntropy = false, TransformSizes = false };
                 long total = 0;
                 for (int n = 0; n < frames; n++)
                 {
