@@ -188,6 +188,12 @@ reference_select = 0, every global motion type IDENTITY.
       adapts it as Av1SymbolGpu.ReadSymbol does. Splits at the picture's edge gather their two-symbol CDF from the adapted partition
       CDF there. Inter frames: error_resilient_mode 0, primary_ref_frame = LAST's slot, which keeps the CDFs of tile 0
       (context_update_tile_id 0) with their counters reset. Open: the mode decision's prices still are the default CDFs'.
+- [ ] M10 inter tools the frame header still leaves off (2026-12-23; files are 36 to 68 % larger than libaom's at equal PSNR, one pass, no frames ahead, clips 1410 and 015, 8 frames).
+      First what M7f's tiles are worth (bench runs with AV1_BENCH_TILE 2, 4, 16), then in this order, each measured by the bench before the next:
+      a. 1/8 pixel vectors (allow_high_precision_mv, for finer quantizers): one more RefineKernel step, the hp bit in the vector's symbols.
+      b. the interpolation filter: one of the three for the frame (header bits only), then one for each block (is_filter_switchable, its context from the neighbours).
+      c. a second reference (golden: an older frame, as VP8's V4c), then two at once (compound, reference_select).
+      d. overlapped prediction (OBMC) and warped motion; all sixteen transform types (reduced_tx_set = 0).
 
 ## Step 3: VP8 inter frames, intra modes, loop filter (designed 2026-12-20, during the 1.1.21 sweep)
 The AV1 recipe: a new internal `Vp8InterFrameEncoderGpu` that keeps a decoder-layout state and calls the DECODER's own kernels
