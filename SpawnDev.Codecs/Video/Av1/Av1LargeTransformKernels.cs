@@ -231,7 +231,7 @@ internal static class Av1LargeTransformKernels
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             int size = SizeOf(log2, plane);
             Coefficients<Av1SymbolPrice>(tab, coefs, at, log2 == 1, prices, 0, ref price, 0,
-                levels.SubView((long)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength), size, plane, skipContext, signContext);
+                levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength), size, plane, skipContext, signContext);
             if (part < 0)
             {
                 int tx = size == 64 ? 4 : size == 32 ? 3 : 2;
