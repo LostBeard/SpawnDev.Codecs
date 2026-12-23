@@ -142,7 +142,8 @@ internal static partial class Vp9ParseKernels
         return count;
     }
 
-    private static bool UseMvHp(int mv)
+    /// <summary>use_mv_hp: a vector is short enough (below 8 pixels both ways) for the difference of the one it predicts to have eighths of a pixel.</summary>
+    internal static bool UseMvHp(int mv)
     {
         int row = MvRow(mv), col = MvCol(mv);
         return (row < 0 ? -row : row) < 64 & (col < 0 ? -col : col) < 64;

@@ -414,7 +414,9 @@ public abstract partial class CodecsTestBase
     /// leaves for every leaf whose block and reference block are inside the picture must be exactly that motion.
     /// One motion per part of the search: a few whole pixels (full size level), far motions in both directions (only
     /// the 1/4 size level reaches them), half-pel, quarter-pel; and a still picture with different noise in every
-    /// frame, where every MV must stay zero (the merge pass: a noise fit is not worth an MV in the stream).
+    /// frame, where every MV must stay zero (the merge pass: a noise fit is not worth an MV in the stream). Then motions in
+    /// eighths of a pixel, with HighPrecisionVectors: most leaves have exactly that motion (which of two neighbours is nearer
+    /// to a coded picture, and whether it is worth its bits, can differ here and there).
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task Vp9EncoderGpu_MotionSearch_FindsTheMotion()
@@ -426,14 +428,15 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             var report = new List<string>();
             const int frames = 3, q = 20;
-            var cases = new (double Mx, double My, int Noise)[] { (3, 2, 0), (-29, 22, 0), (26, -30, 0), (2.5, -1.5, 0), (-0.75, 4.25, 0), (0, 0, 3) };
+            var cases = new (double Mx, double My, int Noise)[] { (3, 2, 0), (-29, 22, 0), (26, -30, 0), (2.5, -1.5, 0), (-0.75, 4.25, 0), (0, 0, 3), (0.375, -0.625, 0), (-1.125, 2.25, 0) };
             foreach (var (w, h) in new[] { (192, 128), (176, 100) })
                 foreach (var (mx, my, noise) in cases)
                 {
                     string tag = $"{w}x{h} motion ({mx}, {my}){(noise > 0 ? $" noise {noise}" : "")}";
                     int cw = (w + 1) / 2, ch = (h + 1) / 2, cols = (w + 15) / 16, rows = (h + 15) / 16;
                     int expected = PackIntMv((int)Math.Round(-my * 8), (int)Math.Round(-mx * 8));
-                    using var enc = new Vp9EncoderGpu(acc) { GoldenReferences = false };   // the vectors are those since the frame before
+                    bool eighths = (expected & 0x10001) != 0;
+                    using var enc = new Vp9EncoderGpu(acc) { GoldenReferences = false, HighPrecisionVectors = eighths };   // the vectors are those since the frame before
                     using var still = new Vp9EncoderGpu(acc) { MotionSearch = false };   // the noise case's yardstick: zero motion
                     using var dec = new Vp9DecoderGpu(acc);
                     int interior = 0, exact = 0, interBytes = 0, stillBytes = 0;
@@ -494,7 +497,7 @@ public abstract partial class CodecsTestBase
                         if (interBytes * 100 > stillBytes * 101) failures.Add($"{tag}: the search's inter frames are {interBytes} B, zero motion's {stillBytes} B: more than 1% over");
                         continue;
                     }
-                    if (exact != interior)
+                    if (eighths ? exact * 100 < interior * 80 : exact != interior)   // 80: an expectation, not measured yet
                         failures.Add($"{tag}: {exact} of {interior} leaves have the motion (row {(short)(expected & 0xFFFF)}, col {expected >> 16}) / 8{firstWrong}");
                 }
             Console.WriteLine($"{acc.AcceleratorType}: " + string.Join(" | ", report));

@@ -93,8 +93,10 @@ public sealed class Vp9EncoderGpu : IDisposable
     private int _dqStride;
 
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int> _setup = null!;
-    /// <summary>Loaded with the first inter frame that may choose references (<see cref="GoldenReferences"/>).</summary>
+    /// <summary>Loaded with the first inter frame that may choose references (<see cref="GoldenReferences"/>) or vectors with eighths of a pixel (<see cref="HighPrecisionVectors"/>).</summary>
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _referenceChoice;
+    /// <summary>Loaded with the first frame that may have such vectors.</summary>
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _vectorFlags;
     /// <summary>Loaded with the first frame whose blocks may have two references (<see cref="CompoundPrediction"/>).</summary>
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _compoundChoice;
     /// <summary>Loaded with the first inter frame that may choose filters (<see cref="SwitchableFilters"/>).</summary>
@@ -234,7 +236,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>
     /// Tests / diagnostics: the MV of every 16x16 position of the next inter frames instead of the motion search's,
     /// row-major over <c>((width + 15) / 16) x ((height + 15) / 16)</c> positions (libvpx int_mv: row in the low 16
-    /// bits, col in the high, in 1/8 pixel, even components).
+    /// bits, col in the high, in 1/8 pixel, even components: they are coded in quarters).
     /// </summary>
     internal int[]? DebugMvs { get; set; }
 
@@ -318,6 +320,15 @@ public sealed class Vp9EncoderGpu : IDisposable
     internal bool CompoundPrediction { get; set; } = true;
     /// <summary>The 16x16 positions of the last frame that took two references, before some of them became four blocks or intra blocks.</summary>
     internal int LastCompoundPositions { get; private set; }
+
+    /// <summary>
+    /// Vectors with eighths of a pixel (allow_high_precision_mv), where that costs less (the default); without them quarters are the finest. A stream can have them only next to
+    /// short vectors, so they are tried where everything around is slower than 8 pixels a frame (<see cref="Vp9MotionSearchKernels.VectorFlagsKernel"/>). Not from quantizer
+    /// <see cref="HighPrecisionLimit"/> on: what they save there is less than their bits (as libvpx has it; not measured here). One coding pass. Needs
+    /// <see cref="MotionSearch"/> and <see cref="InterLambdaDivisor"/>; <see cref="WalkerEntropy"/> needs it off. Blocks with two references keep quarters.
+    /// </summary>
+    internal bool HighPrecisionVectors { get; set; } = true;
+    private const int HighPrecisionLimit = 200;   // libvpx HIGH_PRECISION_MV_QTHRESH
 
     /// <summary>
     /// What the inter frames from the next one on do with the references and the probabilities, and whether they are shown. Null, the default: shown, the
@@ -541,7 +552,8 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => { if (IntraModes && LargeIntraBlocks) await LoadLargeIntraAsync(); },
             async () => { if (IntraBlocks) await LoadIntraTestAsync(); },
             async () => { if (SwitchableFilters) await LoadFilterChoiceAsync(); },
-            async () => { if (GoldenReferences) await LoadReferenceChoiceAsync(); },
+            async () => { if (GoldenReferences || HighPrecisionVectors) await LoadReferenceChoiceAsync(); },
+            async () => { if (HighPrecisionVectors) await LoadVectorFlagsAsync(); },
             async () => { if (Segments != null) await LoadSegmentsAsync(); },
             async () =>
             {
@@ -558,6 +570,9 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     private async Task LoadReferenceChoiceAsync() => _referenceChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>,
         ArrayView<int>, ArrayView<int>, int>(Vp9InterEncodeKernels.ReferenceKernel);
+
+    private async Task LoadVectorFlagsAsync() => _vectorFlags ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
+        Vp9MotionSearchKernels.VectorFlagsKernel);
 
     private async Task LoadCompoundAsync() => _compoundChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>,
         ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp9InterEncodeKernels.CompoundKernel);
@@ -728,7 +743,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _dqStride = 4096 + 2 * chromaCoefs;   // per superblock: 4096 luma, 1024 per chroma plane with 4:2:0
         _src = _acc.Allocate1D<byte>(layout.Bytes << shift);
         int leafCount = _leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
-        _mi = _acc.Allocate1D<int>((long)miCount * (Vp9Mi.Stride + 1) + 2L * leafCount);   // the records, the grid, two segment maps (SegmentMapAt)
+        _mi = _acc.Allocate1D<int>((long)miCount * (Vp9Mi.Stride + 1) + 2L * leafCount + 2L * sbCount);   // the records, the grid, two segment maps (SegmentMapAt), the vector flags
         _sb = _acc.Allocate1D<int>((long)sbCount * Vp9PLayout.SbStride);
         _dq = _acc.Allocate1D<int>((long)sbCount * _dqStride);
         _levels = _acc.Allocate1D<short>((long)sbCount * _dqStride);
@@ -943,8 +958,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         int width, int height, ArrayView1D<byte, Stride1D.Dense> output, int baseQIndex, Vp9PlaneLayout layout, int cur, bool intra, int stored,
         Vp9FrameOptions? options)
     {
-        if (WalkerEntropy && (TransformSizes || SmallBlocks || LargeBlocks || LargeIntraBlocks || IntraBlocks || SwitchableFilters || GoldenReferences))
-            throw new InvalidOperationException("WalkerEntropy codes one block, transform size, filter and reference per position: TransformSizes, SmallBlocks, LargeBlocks, LargeIntraBlocks, IntraBlocks, SwitchableFilters and GoldenReferences must be off.");
+        if (WalkerEntropy && (TransformSizes || SmallBlocks || LargeBlocks || LargeIntraBlocks || IntraBlocks || SwitchableFilters || GoldenReferences || HighPrecisionVectors))
+            throw new InvalidOperationException("WalkerEntropy codes one block, transform size, filter and reference per position: TransformSizes, SmallBlocks, LargeBlocks, LargeIntraBlocks, IntraBlocks, SwitchableFilters, GoldenReferences and HighPrecisionVectors must be off.");
         // Quantizer 0: the Walsh-Hadamard transform with exact levels, 4x4 only, no loop filter. The frames' choices then compare bits alone.
         bool lossless = baseQIndex == 0, txSelect = TransformSizes && !lossless;
         if (WalkerEntropy && lossless) throw new InvalidOperationException("WalkerEntropy knows one transform size per block size: no lossless frames (quantizer 0).");
@@ -1070,8 +1085,13 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9MArg.NewMvCost] = acStep * 3 / 2;
         bool search = !intra && MotionSearch && DebugMvs == null, filterSelect = search && SwitchableFilters && InterLambdaDivisor > 0;
         a[Vp9IArg.FilterSelect] = filterSelect ? 1 : 0;
+        bool eighths = search && HighPrecisionVectors && InterLambdaDivisor > 0 && baseQIndex < HighPrecisionLimit;
+        a[Vp9MArg.VectorFlags] = eighths ? _miCount * (Vp9Mi.Stride + 1) + 2 * _leafCount : 0;
         // The frame's probabilities: the saved context (or the defaults) for every choice's prices; the entropy pass changes them (WriteCompressedHeader)
-        var info = FrameInfo(intra, filterSelect, lossless, options);
+        var info = FrameInfo(intra, filterSelect, lossless, options, eighths);
+        // vp9_decode_frame: the previous frame's MVs are candidates when it was an inter frame of the same size, shown,
+        // and this frame is not error resilient (a new size starts with a key frame)
+        bool usesPrevious = !intra && !info.ErrorResilient && _lastFrameType == 1 && _lastShown;
         // Two references for a block: one is the same for all such blocks (vp9_setup_compound_reference_mode), the one whose sign bias no other has. The pairs worth a try are
         // those of two different frames, each once
         var pairedWith = new List<int>();
@@ -1248,6 +1268,30 @@ public sealed class Vp9EncoderGpu : IDisposable
                 Setup(Vp9InterEncodeKernels.SetupWhole);
             }
             else if (still) Setup(Vp9InterEncodeKernels.SetupWhole);   // as above
+            if (eighths)
+            {
+                await LoadVectorFlagsAsync();   // loaded already, unless HighPrecisionVectors changed since
+                await LoadReferenceChoiceAsync();
+                if (!costsKnown)
+                {
+                    await CodeAsync(0);
+                    costsKnown = true;
+                }
+                for (int phase = 0; phase < 2; phase++)
+                    _vectorFlags!(sbCols * sbRows, _args.View, _mi!.View, _maps!.View, usesPrevious ? _mapCur * _miCount * Vp9PLayout.MvStride : -1, phase);   // that frame's map: they change places below
+                // every position's neighbours in eighths, two passes of merging, then what costs less
+                void Refine(ArrayView<int> vectors, ArrayView<int> better, int mode) =>
+                    _refine(leaves, pool, src, _leafPred!.View, _args.View, _mi!.View, vectors, better, _scratch!.View, mode, 0);
+                Refine(_mvs!.View, _mvsB!.View, 3);
+                Refine(_mvsB.View, _mvsTried!.View, 2);
+                Refine(_mvsTried.View, _mvsB.View, 2);
+                await passes.LaunchedAsync();
+                await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: vectors in eighths");
+                SetupFrom(Vp9InterEncodeKernels.SetupWhole, chosen, _mvsB.View);
+                await CodeAsync(1);
+                _referenceChoice!(leaves, _args.View, _mi!.View, _leafCosts!.View, _mvs.View, _mvsB.View, _refChoices!.View, 0);
+                Setup(Vp9InterEncodeKernels.SetupWhole);
+            }
             bool small = search && SmallBlocks && InterLambdaDivisor > 0;
             if (small)
             {
@@ -1318,9 +1362,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         e[Vp9PArg.IntraOnly] = intra ? 1 : 0;
         e[Vp9PArg.Interp] = (int)info.InterpFilter;
         e[Vp9PArg.CountsOn] = !info.FrameParallel || ForwardUpdates ? 1 : 0;
-        // vp9_decode_frame: the previous frame's MVs are candidates when it was an inter frame of the same size, shown,
-        // and this frame is not error resilient (a new size starts with a key frame)
-        e[Vp9PArg.UsePrevMvs] = !intra && !info.ErrorResilient && _lastFrameType == 1 && _lastShown ? 1 : 0;
+        e[Vp9PArg.AllowHp] = eighths ? 1 : 0;
+        e[Vp9PArg.UsePrevMvs] = usesPrevious ? 1 : 0;
         for (int r = 0; r < 4; r++) e[Vp9PArg.SignBias + r] = info.SignBias[r];
         e[Vp9PArg.CurMvOffset] = _mapCur * _miCount * Vp9PLayout.MvStride;
         e[Vp9PArg.PrevMvOffset] = (1 - _mapCur) * _miCount * Vp9PLayout.MvStride;
@@ -1341,7 +1384,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             if (ForwardUpdates) _chooseProbs(Vp9Ctx.Bytes, _state.View, _contexts.Contexts, _tables.View, _probNodes.View, _probChoices.View);
             else _probChoices.View.MemSetToZero();
             _compressed(1, _compressedHeader.View, _compressedLen.View, _headerSegments.View, _probChoices.View, _tables.View, intra ? 1 : 0, lossless ? 0 : txSelect ? 4 : 3,
-                (filterSelect ? 1 : 0) | ((info.SignBias[2] | info.SignBias[3]) << 1) | (LastCompoundPositions > 0 ? 4 : 0));
+                (filterSelect ? 1 : 0) | ((info.SignBias[2] | info.SignBias[3]) << 1) | (LastCompoundPositions > 0 ? 4 : 0) | (eighths ? 8 : 0));
             _contexts.ReadCompressedHeader(_compressedHeader.View, 0, info);
         }
         if (WalkerEntropy && !intra)
@@ -1486,7 +1529,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// What the decoder's frame context class needs to know of a frame this encoder writes (the fields its
     /// BeginFrame / ReadCompressedHeader / Adapt / EndFrame read; the header kernels write the same choices).
     /// </summary>
-    private Vp9FrameInfo FrameInfo(bool intra, bool filterSelect = false, bool lossless = false, Vp9FrameOptions? options = null)
+    private Vp9FrameInfo FrameInfo(bool intra, bool filterSelect = false, bool lossless = false, Vp9FrameOptions? options = null, bool eighths = false)
     {
         bool intraOnly = options is { IntraOnly: true }, key = intra && !intraOnly, resilient = ErrorResilient && !key;
         // such frames start from the defaults or from context 0 (vp9_setup_past_independence), and decoders forget the sign biases
@@ -1508,7 +1551,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             ContextResetIdx = resets ? context : 0,
             ResetFrameContext = key || resilient ? 0 : reset switch { Vp9ContextReset.One => 2, Vp9ContextReset.All => 3, _ => 0 },
             InterpFilter = filterSelect ? Vp9Interp.Switchable : Vp9Interp.EightTap,
-            AllowHighPrecisionMv = false,
+            AllowHighPrecisionMv = eighths,
             Lossless = lossless,
             UncompressedHeaderBytes = 0,
             FirstPartitionSize = (int)_compressedHeader.Length,   // the reader's bound: the whole (zeroed) buffer
@@ -1599,6 +1642,21 @@ public sealed class Vp9EncoderGpu : IDisposable
         for (int rec = 0; rec < _miCount; rec++)
             if (mi[_miCount * Vp9Mi.Stride + rec] == rec) used[mi[rec * Vp9Mi.Stride + Vp9Mi.Ref0]]++;
         return used;
+    }
+
+    /// <summary>Tests: how many blocks of the last frame have a vector with eighths of a pixel, and how many of those code it (NEWMV).</summary>
+    internal async Task<(int Blocks, int New)> ReadEighthsAsync()
+    {
+        var mi = await _mi!.View.CopyToHostAsync();
+        int blocks = 0, coded = 0;
+        for (int rec = 0; rec < _miCount; rec++)
+        {
+            int b = rec * Vp9Mi.Stride;
+            if (mi[_miCount * Vp9Mi.Stride + rec] != rec || mi[b + Vp9Mi.Ref0] <= Vp9Mi.IntraFrame || (mi[b + Vp9Mi.Mv0] & 0x10001) == 0) continue;
+            blocks++;
+            if (mi[b + Vp9Mi.Mode] == Vp9ParseKernels.NewMv) coded++;
+        }
+        return (blocks, coded);
     }
 
     /// <summary>

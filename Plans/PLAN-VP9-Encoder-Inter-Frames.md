@@ -145,7 +145,11 @@ one symbol pass that writes whatever they say, and the choices made by prices.
 - [~] **S6, inter**: intra blocks in inter frames (`IntraBlocks`, `Vp9IntraEncodeKernels.IntraTestKernel`: chosen per 16x16 position in one launch, from the source's
   own neighbours; then the intra wave on the diagonals that have any) and scene cuts in files (`MaxIntraPercent`), both written, not measured;
   interpolation filters (`SwitchableFilters`, `FilterKernel`: each 16x16 position coded with every filter, the cheapest stays; written, not measured: two more passes a
-  frame). High-precision vectors need NEARESTMV before the prediction (an odd vector can only be coded next to a small one), which the mode pass knows after it.
+  frame). High-precision vectors (`HighPrecisionVectors`, `VectorFlagsKernel`; written, not built yet): an odd vector can only be coded where the vector a decoder predicts is
+  shorter than 8 pixels, and that one is known only after every block is chosen. But it comes from at most three 8x8 units above or left, or from the frame before at the same
+  place, so where all those are short in a superblock and the three before it, any vector is legal: two flags a superblock, and the passes after them keep what they say. Once
+  the references are chosen, each position's vector is refined to eighths and merged with its neighbours', coded once more, and the cheaper one stays; the 8x8 units search in
+  eighths too. Off from quantizer 200 on, as in libvpx. Test `Vp9EncoderGpu_HighPrecisionVectors_DecoderAgreesAndCostsLess`. Open: the limit 200, eighths for two references.
   Golden and altref (`GoldenReferences`, `ReferenceKernel`; written, not measured): golden is the key frame, then every `GoldenInterval`-th inter frame, altref the golden frame before it; each
   older frame gets a motion search and a coding pass, and every 16x16 position keeps the cheapest before it is split or gets a filter. A hidden
   altref of a later picture: S7. Two references for a block (`CompoundPrediction`, `CompoundKernel`; written, not built yet): only in frames whose references have different

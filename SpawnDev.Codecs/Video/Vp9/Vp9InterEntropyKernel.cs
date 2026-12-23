@@ -98,7 +98,9 @@ internal static class Vp9InterEntropy
     public const int TokenCounts = Counts + Vp9Cnt.Size;
     /// <summary>Coefficient contexts.</summary>
     public const int TokenCells = 4 * 2 * 2 * 6 * 6;
-    public const int StateInts = TokenCounts + TokenCells * 9;
+    /// <summary>The encoder's own counts: how many of the 1s counted as a vector component's last bit are not coded (a decoder takes it as 1): rows of class 0 and of the others, columns.</summary>
+    public const int ImpliedCounts = TokenCounts + TokenCells * 9;
+    public const int StateInts = ImpliedCounts + 4;
 
     private const int QueueLength = 80;
 

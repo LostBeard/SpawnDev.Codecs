@@ -282,6 +282,42 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// Motions in eighths of a pixel: on the left fine clean stripes, at the top right a soft picture; below that one that is slow and faster than 8 pixels a frame by turns, so
+    /// that the vectors around it, and those of the frame before, now allow eighths and now do not.
+    /// </summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9EighthsFrame(int w, int h, int n)
+    {
+        int cw = (w + 1) / 2, ch = (h + 1) / 2;
+        var y = new byte[w * h]; var u = new byte[cw * ch]; var v = new byte[cw * ch];
+        double turns = 11.125 * ((n + 1) / 2) + 0.375 * (n / 2);
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++)
+            {
+                double x0 = c - 0.375 * n, y0 = r + 0.625 * n;
+                double value = c < w / 2 ? 128 + 45 * Math.Sin(x0 * 1.7 + 0.3 * Math.Sin(y0 / 11)) + 35 * Math.Sin(y0 * 1.1 + x0 * 0.4)
+                    : r < h / 2 ? Vp9SmoothTexture(c + 1.125 * n, r - 0.875 * n, 5)
+                    : Vp9SmoothTexture(c - turns, r - 0.125 * n, 9);
+                y[r * w + c] = (byte)Math.Clamp(Math.Round(value), 0, 255);
+            }
+        for (int r = 0; r < ch; r++)
+            for (int c = 0; c < cw; c++)
+            {
+                double dx = c < cw / 2 ? 0.375 * n : r < ch / 2 ? -1.125 * n : turns, dy = c < cw / 2 ? -0.625 * n : r < ch / 2 ? 0.875 * n : 0.125 * n;
+                u[r * cw + c] = (byte)Math.Clamp(Math.Round(128 + 30 * Math.Sin((c - dx / 2) / 6.0)), 0, 255);
+                v[r * cw + c] = (byte)Math.Clamp(Math.Round(128 + 30 * Math.Sin((r - dy / 2) / 7.0)), 0, 255);
+            }
+        return (y, u, v);
+    }
+
+    /// <summary>
+    /// A decoder reads the last bit of a vector only where the vector it predicts is short, so one with eighths of a pixel in the wrong place becomes another one, and the picture
+    /// is not the encoder's. Where they are possible they are only taken where that costs less, so the limit is that they never cost more (not measured yet).
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_HighPrecisionVectors_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("eighths of a pixel in vectors", Vp9EighthsFrame, e => e.HighPrecisionVectors = false, Array.Empty<int>(), keyFrames: false, limit: 1, eighths: true);
+
+    /// <summary>
     /// The filters save what the residual would otherwise have to say: most in the middle. Measured on Velocity at 288x288: -0.03 % (q20: nearly all bits are residual either way),
     /// -4.6 % (q80), -1.1 % (q160), so the limit is only that they never cost more.
     /// </summary>
@@ -359,7 +395,8 @@ public abstract partial class CodecsTestBase
     /// bytes, blocks of every one of <paramref name="sizes"/> are used, and the choice makes the frames cost less, by the encoder's own measure.
     /// </summary>
     private async Task Vp9BlockChoiceTestAsync(string name, Func<int, int, int, (byte[] Y, byte[] U, byte[] V)> picture, Action<Vp9EncoderGpu> without, int[] sizes, bool keyFrames, double limit,
-        bool intraBlocks = false, bool filters = false, bool olderReferences = false, Action<Vp9EncoderGpu>? setup = null, bool interFrames = true)
+        bool intraBlocks = false, bool filters = false, bool olderReferences = false, Action<Vp9EncoderGpu>? setup = null, bool interFrames = true,
+        bool eighths = false)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
@@ -373,6 +410,7 @@ public abstract partial class CodecsTestBase
             var filtered = new long[3];   // inter blocks with the regular, smooth and sharp filter
             var referenced = new long[4];   // blocks of inter frames: intra, from LAST, GOLDEN, ALTREF
             long intra = 0, positions = 0;   // of inter frames: 16x16 positions with intra blocks, all of them
+            long fine = 0, fineNew = 0;   // of inter frames: blocks whose vector has eighths of a pixel, those that code it
             const int frames = 5;
             // sizes with every kind of block at the right and bottom edges; the last one with two tile columns and two tile rows
             foreach (var (w, h, tiles) in new[] { (288, 288, 0), (144, 72, 0), (72, 64, 0), (70, 50, 0), (200, 9, 0), (9, 200, 0), (520, 136, 1) })
@@ -407,7 +445,13 @@ public abstract partial class CodecsTestBase
                         intra += parallel.LastIntraPositions;
                         if (!key) filtered = filtered.Zip(await parallel.ReadFiltersAsync(), (sum, k) => sum + k).ToArray();
                         if (!key) referenced = referenced.Zip(await parallel.ReadReferencesAsync(), (sum, k) => sum + k).ToArray();
-                        if (!key) positions += (w + 15) / 16 * ((h + 15) / 16);
+                        if (!key)
+                        {
+                            var found = await parallel.ReadEighthsAsync();
+                            fine += found.Blocks;
+                            fineNew += found.New;
+                            positions += (w + 15) / 16 * ((h + 15) / 16);
+                        }
                         var (c, _) = await whole.EncodeFrameAsync(y, u, v, w, h, q);
                         byte[] source = y.Concat(u).Concat(v).ToArray();
                         bytes[kind] += b.Length;
@@ -424,13 +468,14 @@ public abstract partial class CodecsTestBase
                     }
                 }
             string Counts(int kind) => string.Join(" / ", Enumerable.Range(0, sizes.Length).Select(k => used[kind, k]));
-            string counts = $"{name}: {Counts(0)} in key frames, {Counts(1)} in inter frames, {largest[0]} intra blocks of key frames and {largest[1]} inter blocks with 32x32 transforms, intra blocks at {intra} of the inter frames' {positions} positions, filters regular / smooth / sharp {string.Join(" / ", filtered)}, blocks intra / from LAST / GOLDEN / ALTREF {string.Join(" / ", referenced)}";
+            string counts = $"{name}: {Counts(0)} in key frames, {Counts(1)} in inter frames, {largest[0]} intra blocks of key frames and {largest[1]} inter blocks with 32x32 transforms, intra blocks at {intra} of the inter frames' {positions} positions, filters regular / smooth / sharp {string.Join(" / ", filtered)}, blocks intra / from LAST / GOLDEN / ALTREF {string.Join(" / ", referenced)}, {fine} with eighths in their vectors, {fineNew} of them NEWMV";
             Console.WriteLine($"[report] {acc.AcceleratorType}: {counts}; " + string.Join(" | ", report));
             for (int kind = keyFrames ? 0 : 1; kind < kinds; kind++)
                 for (int k = 0; k < sizes.Length; k++)
                     if (used[kind, k] == 0) failures.Add($"a block size is never used: {counts}");
             if (olderReferences && (referenced[2] == 0 || referenced[3] == 0)) failures.Add($"a reference is never used: {counts}");
             if (filters && filtered.Any(k => k == 0)) failures.Add($"a filter is never used: {counts}");
+            if (eighths && (fineNew == 0 || fine == fineNew)) failures.Add($"no vector with eighths of a pixel is coded, or none is predicted: {counts}");
             if (intraBlocks && intra == 0) failures.Add($"no inter frame has an intra block: {counts}");
             if (sizes.Contains(9) && largest[keyFrames ? 0 : 1] == 0) failures.Add($"32x32 transforms are never used: {counts}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));

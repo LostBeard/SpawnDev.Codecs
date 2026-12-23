@@ -159,7 +159,7 @@ internal static class Vp9InterEncodeKernels
     /// <summary>
     /// One thread per 16x16 position inside the picture (launch <c>((miCols + 1) / 2) * ((miRows + 1) / 2)</c>): the
     /// leaf's blocks (<see cref="WriteBlock"/>), as <paramref name="phase"/> says. <paramref name="mvs"/>: one packed int_mv
-    /// per leaf, 1/8 pixel, even components; <paramref name="mvs8"/>: one per 8x8 unit of the picture. Key frames: intra blocks, whole.
+    /// per leaf, 1/8 pixel; <paramref name="mvs8"/>: one per 8x8 unit of the picture. Key frames: intra blocks, whole.
     /// <paramref name="reference"/>: the frame every inter block predicts from; 0: each leaf's own, in <paramref name="refs"/>, with a second one and its vector where the leaf has two (<see cref="CompoundKernel"/>): as one block; its four
     /// blocks have the first one only. Segments of still blocks have the zero vector.
     /// </summary>
@@ -214,6 +214,7 @@ internal static class Vp9InterEncodeKernels
     /// One thread per 16x16 position: the frame it predicts from, by tries, each with every position as one block from <paramref name="tried"/>. LAST is the first; its cost is
     /// <paramref name="costs"/>[2 * leaf]. Another one's is [2 * leaf + 1], its vector in <paramref name="mvsTried"/>. The better one stays: its cost in [2 * leaf], its vector in
     /// <paramref name="mvs"/>, itself in <paramref name="refs"/>. A segment with a reference of its own keeps that one, with the vector from the try of the same frame.
+    /// <paramref name="tried"/> 0: other vectors into each position's own reference, which stays.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ReferenceKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<long> costs, ArrayView<int> mvs, ArrayView<int> mvsTried, ArrayView<int> refs,
@@ -222,15 +223,15 @@ internal static class Vp9InterEncodeKernels
         int leaf = index, miCols = a[Vp9RArg.MiCols], cols16 = (miCols + 1) >> 1, r16 = leaf / cols16, c16 = leaf - r16 * cols16;
         int wanted = a[Vp9IArg.Of(mi, r16 * 2 * miCols + c16 * 2) + Vp9IArg.Reference], from = 0;
         if (wanted > Vp9Mi.IntraFrame) from = a[Vp9IArg.SameFrame + wanted];
-        bool first = tried == Vp9Mi.LastFrame, better = first;
-        if (from != 0) better = tried == from;
+        bool first = tried == Vp9Mi.LastFrame, own = tried == 0, better = first;
+        if (from != 0 & !own) better = tried == from;
         else if (!first) better = costs[leaf * 2 + 1] < costs[leaf * 2];
         if (better & !first)
         {
             costs[leaf * 2] = costs[leaf * 2 + 1];
             mvs[leaf] = mvsTried[leaf];
         }
-        if (better) refs[leaf] = from != 0 ? wanted : tried;
+        if (better & !own) refs[leaf] = from != 0 ? wanted : tried;
     }
 
     /// <summary>
@@ -438,7 +439,7 @@ internal static class Vp9InterEncodeKernels
                     if (miRow != 0) aboveRec = mi[grid + rec - miCols];
                     if (miCol != 0) leftRec = mi[grid + rec - 1];
                     leafCost += (skip ? skipped : coded) + ((lambda * (Vp9EncodeCost.InterMode(t, ctx, mi, mi[b + Vp9Mi.Ref0], mi[b + Vp9Mi.Ref1], Vp9EncodeCost.Pair(a, mi[b + Vp9Mi.Ref0], mi[b + Vp9Mi.Ref1]), variant == OtherReference,
-                            mi[b + Vp9Mi.Mv0], mi[b + Vp9Mi.Mv1], a[Vp9IArg.FilterSelect] != 0 ? mi[b + Vp9Mi.Interp] : -1, aboveRec, leftRec)
+                            mi[b + Vp9Mi.Mv0], mi[b + Vp9Mi.Mv1], a[Vp9IArg.FilterSelect] != 0 ? mi[b + Vp9Mi.Interp] : -1, aboveRec, leftRec, a[Vp9MArg.VectorFlags] != 0)
                         + Vp9EncodeCost.Partitions(t, ctx, mi, false, bsize, aboveRec, leftRec, miRow, miCol, miRows, miCols))) >> 9);
                 }
             }

@@ -75,7 +75,7 @@ internal static class Vp9LargeBlockKernels
                 else sides = price;
             }
             if (run) sides += (lambda * Vp9EncodeCost.InterMode(t, ctx, mi, reference, reference1, Vp9EncodeCost.Pair(a, reference, reference1), false, mv, mv1,
-                a[Vp9IArg.FilterSelect] != 0 ? filter : -1, above, left)) >> 9;
+                a[Vp9IArg.FilterSelect] != 0 ? filter : -1, above, left, a[Vp9MArg.VectorFlags] != 0)) >> 9;
             else
             {
                 costs[2 * first] = 0;

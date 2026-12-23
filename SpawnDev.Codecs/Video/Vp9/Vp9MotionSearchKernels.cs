@@ -11,6 +11,7 @@
 //                     (Vp9InterPred.PredictBlockPlane: the EIGHTTAP filter, the edge handling): the half-pel
 //                     neighbours, then the quarter-pel neighbours, then the neighbouring leaves' MVs and zero (a leaf
 //                     that takes a neighbour's MV is coded NEARESTMV / NEARMV instead of NEWMV + the MV)
+//   VectorFlagsKernel where vectors may have eighths of a pixel, per superblock; then RefineKernel tries them for each leaf's own reference
 //   SmallRefineKernel the same for every 8x8 unit, from the MVs of its leaf and the leaves around it: the MVs of a leaf split in four
 //
 // The search only chooses MVs. The prediction, and so the reference the encoder keeps, is made by the decoder's
@@ -33,7 +34,9 @@ internal static class Vp9MArg
     public const int LengthCost = Width + 9;
     /// <summary>Cost (in SAD units) of an MV that is none of the leaf's neighbours' and not zero: a NEWMV.</summary>
     public const int NewMvCost = Width + 10;
-    public const int Count = Width + 11;
+    /// <summary>Where the superblocks' vector flags start in the mode info buffer (<see cref="Vp9MotionSearchKernels.VectorFlagsKernel"/>); 0: no vector has eighths of a pixel.</summary>
+    public const int VectorFlags = Width + 11;
+    public const int Count = Width + 12;
 }
 
 internal static class Vp9MotionSearchKernels
@@ -174,8 +177,9 @@ internal static class Vp9MotionSearchKernels
     /// real prediction (<see cref="Vp9InterPred.PredictBlockPlane"/>, luma) is nearest to the source, into the leaf's
     /// mode info record and <paramref name="mvsOut"/>. The candidates start from the leaf's MV in <paramref name="mvsIn"/>:
     /// <paramref name="mode"/> 0 its 8 half-pel neighbours, 1 its 8 quarter-pel neighbours, 2 zero and the MVs of the
-    /// leaves to the left, above, right and below (from <paramref name="mvsIn"/>: every leaf reads the same snapshot).
-    /// One prediction call site, in the candidate loop. <paramref name="reference"/>: the frame searched (LAST 1, GOLDEN 2, ALTREF 3).
+    /// leaves to the left, above, right and below (from <paramref name="mvsIn"/>: every leaf reads the same snapshot), 3 its 8 neighbours an eighth of a pixel away.
+    /// One prediction call site, in the candidate loop. <paramref name="reference"/>: the frame searched (LAST 1, GOLDEN 2, ALTREF 3); 0: each leaf's own, in its record, and
+    /// only vectors that <see cref="VectorFlagsKernel"/>'s flags allow. Leaves with two references keep their vectors then.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
@@ -197,9 +201,19 @@ internal static class Vp9MotionSearchKernels
         int stride = a[Vp9MArg.Stride];
         int srcAt = a[Vp9MArg.SrcAt] + r16 * 16 * stride + c16 * 16;
         int tmpAt = index * LeafBytes;
-        var plane = Vp9ReconKernels.RefPlane(a, reference, 0);
+        bool own = reference == 0, small = false, even = false, alone = true;
+        int from = reference;
+        if (own)
+        {
+            int flags = a[Vp9MArg.VectorFlags] + 2 * ((miRow >> 3) * a[Vp9RArg.SbCols] + (miCol >> 3));
+            small = mi[flags] != 0;
+            even = mi[flags + 1] == 0;
+            from = mi[b + Vp9Mi.Ref0];
+            alone = mi[b + Vp9Mi.Ref1] <= Vp9Mi.IntraFrame;
+        }
+        var plane = Vp9ReconKernels.RefPlane(a, from, 0);
         int center = mvsIn[index];
-        int step = mode == 0 ? 4 : 2;   // half-pel, quarter-pel (1/8 pixel units)
+        int step = mode == 0 ? 4 : mode == 1 ? 2 : 1;   // half-pel, quarter-pel, eighths (1/8 pixel units)
         int newMvCost = a[Vp9MArg.NewMvCost];
 
         // merge pass: the leaf's own MV is free too when it is zero or a neighbouring leaf already has it
@@ -209,7 +223,11 @@ internal static class Vp9MotionSearchKernels
             {
                 int nr = r16 + (k == 1 ? -1 : k == 3 ? 1 : 0), nc = c16 + (k == 0 ? -1 : k == 2 ? 1 : 0);
                 if (nr >= 0 & nc >= 0 & nr < rows16 & nc < cols16)
-                    if (mvsIn[nr * cols16 + nc] == center) centerFree = true;
+                {
+                    int theirs = from;
+                    if (own) theirs = mi[(nr * miCols + nc) * 2 * Vp9Mi.Stride + Vp9Mi.Ref0];
+                    if (theirs == from & mvsIn[nr * cols16 + nc] == center) centerFree = true;
+                }
             }
 
         // score only the pixels inside the picture (an edge leaf reaches into the padding)
@@ -239,7 +257,11 @@ internal static class Vp9MotionSearchKernels
                     if (k == 4) nc = c16 + 1;
                     if (k == 5) nr = r16 + 1;
                     valid = nr >= 0 & nc >= 0 & nr < rows16 & nc < cols16;
-                    if (valid) cand = mvsIn[nr * cols16 + nc];
+                    if (valid)
+                    {
+                        cand = mvsIn[nr * cols16 + nc];
+                        if (own) valid = mi[(nr * miCols + nc) * 2 * Vp9Mi.Stride + Vp9Mi.Ref0] == from;   // a decoder predicts it only for the same reference
+                    }
                 }
                 if (k != 0) free = true;
                 if (cand == center & k != 0) valid = false;   // already scored
@@ -250,6 +272,7 @@ internal static class Vp9MotionSearchKernels
                 cand = Vp9ParseKernels.PackMv(Vp9ParseKernels.MvRow(center) + (j / 3 - 1) * step, Vp9ParseKernels.MvCol(center) + (j % 3 - 1) * step);
                 valid = true;
             }
+            if (k != 0) valid &= alone & Fits(cand, small, even);
             if (valid)
             {
                 mi[b + Vp9Mi.Mv0] = cand;
@@ -275,10 +298,56 @@ internal static class Vp9MotionSearchKernels
         mvsOut[index] = bestMv;
     }
 
+    /// <summary>Whether a superblock with the flags <paramref name="small"/> and <paramref name="even"/> (no eighths) can have the vector.</summary>
+    private static bool Fits(int mv, bool small, bool even) => (!small | Vp9ParseKernels.UseMvHp(mv)) & (!even | (mv & 0x10001) == 0);
+
+    /// <summary>
+    /// One thread per superblock: where vectors may have eighths of a pixel, as two flags at <see cref="Vp9MArg.VectorFlags"/> + 2 * superblock in <paramref name="mi"/>. A stream
+    /// can only have such a vector where the one a decoder predicts for the block is short (<see cref="Vp9ParseKernels.UseMvHp"/>), and it predicts from the blocks above and
+    /// left, at most three 8x8 units away (mv_ref_blocks), and from the frame before at the same place. <paramref name="phase"/> 0, the first flag: all vectors of this
+    /// superblock are short, those of its 16x16 positions (one block each, in their records) and those of the frame before (<paramref name="maps"/> from
+    /// <paramref name="previous"/> on; -1: decoders do not look at it). The passes after this one keep them short. 1, the second flag: that is so here and in the superblocks
+    /// left, above and between those two. Then every vector here may have eighths, whatever the modes and references are, and no block has to know what is predicted for it.
+    /// (Decoders also clamp what they predict to the block's surroundings, but no block here reaches past the picture's edge, and for those short vectors stay as they are.)
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void VectorFlagsKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<int> maps, int previous, int phase)
+    {
+        int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], sbCols = a[Vp9RArg.SbCols], flags = a[Vp9MArg.VectorFlags];
+        int sb = index, sbRow = sb / sbCols, sbCol = sb - sbRow * sbCols;
+        bool all = true;
+        if (phase == 0)
+        {
+            for (int k = 0; k < 64; k++)
+            {
+                int miRow = sbRow * 8 + (k >> 3), miCol = sbCol * 8 + (k & 7);
+                if (miRow < miRows & miCol < miCols)
+                {
+                    int rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride, at = previous + rec * Vp9PLayout.MvStride;
+                    for (int r = 0; r < 2; r++)
+                    {
+                        if ((k & 9) == 0)   // even row, even column: a position's record
+                            if (mi[b + Vp9Mi.Ref0 + r] > Vp9Mi.IntraFrame) all &= Vp9ParseKernels.UseMvHp(mi[b + Vp9Mi.Mv0 + r]);
+                        if (previous >= 0)
+                            if (maps[at + r] > Vp9Mi.IntraFrame) all &= Vp9ParseKernels.UseMvHp(maps[at + 2 + r]);
+                    }
+                }
+            }
+        }
+        else
+            for (int k = 0; k < 4; k++)
+            {
+                int row = sbRow - (k >> 1), col = sbCol - (k & 1);
+                if (row >= 0 & col >= 0) all &= mi[flags + 2 * (row * sbCols + col)] != 0;
+            }
+        mi[flags + 2 * sb + phase] = all ? 1 : 0;
+    }
+
     /// <summary>
     /// One thread per 8x8 unit of the picture (launch miCols x miRows): the vector it would have as a block of its own, to <paramref name="mvsOut"/>. Candidates: its
     /// leaf's, zero and those of the leaves around (<paramref name="mvs"/>), then twice the 8 full-pel neighbours of the best so far, its half-pel and its quarter-pel
-    /// neighbours. Uses the mode info record at the unit's position for the prediction: <see cref="Vp9InterEncodeKernels.SetupKernel"/> writes the records after it.
+    /// neighbours, and where <see cref="VectorFlagsKernel"/> allows them those an eighth of a pixel away.
+    /// Uses the mode info record at the unit's position for the prediction: <see cref="Vp9InterEncodeKernels.SetupKernel"/> writes the records after it.
     /// <paramref name="reference"/>: the frame searched; 0: the leaf's own (of two the first), in <paramref name="refs"/>.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
@@ -304,13 +373,22 @@ internal static class Vp9MotionSearchKernels
         int stride = a[Vp9MArg.Stride], srcAt = a[Vp9MArg.SrcAt] + miRow * 8 * stride + miCol * 8, tmpAt = index * 64;
         var plane = Vp9ReconKernels.RefPlane(a, from, 0);
         int newMvCost = a[Vp9MArg.NewMvCost];
+        int flags = a[Vp9MArg.VectorFlags], tries = 6 + 4 * 8;
+        bool small = false, even = false;
+        if (flags != 0)
+        {
+            flags += 2 * ((miRow >> 3) * a[Vp9RArg.SbCols] + (miCol >> 3));
+            small = mi[flags] != 0;
+            even = mi[flags + 1] == 0;
+            if (!even) tries += 8;
+        }
         // only the pixels inside the picture
         int w = a[Vp9MArg.Width] - miCol * 8, h = a[Vp9MArg.Height] - miRow * 8;
         if (w > 8) w = 8;
         if (h > 8) h = 8;
 
         int own = mvs[r16 * cols16 + c16], bestMv = own, centre = own, best = int.MaxValue;
-        for (int k = 0; k < 6 + 4 * 8; k++)
+        for (int k = 0; k < tries; k++)
         {
             int cand = own;
             bool valid = true, free = k < 6;   // free: a vector that is around already
@@ -326,10 +404,11 @@ internal static class Vp9MotionSearchKernels
                 int ring = (k - 6) >> 3, j = (k - 6) & 7;
                 if (j == 0) centre = bestMv;
                 if (j > 3) j++;   // 0..8 without the centre (4): a 3x3 neighbourhood
-                int step = ring < 2 ? 8 : ring == 2 ? 4 : 2;
+                int step = ring < 2 ? 8 : ring == 2 ? 4 : ring == 3 ? 2 : 1;
                 cand = Vp9ParseKernels.PackMv(Vp9ParseKernels.MvRow(centre) + (j / 3 - 1) * step, Vp9ParseKernels.MvCol(centre) + (j % 3 - 1) * step);
             }
             if (free & k > 0 & cand == own) valid = false;   // already scored
+            valid &= Fits(cand, small, even);
             if (valid)
             {
                 mi[b + Vp9Mi.Mv0] = cand;

@@ -44,9 +44,9 @@ internal static class Vp9BlockSymbols
     /// <summary>
     /// Most symbols the mode info of the block at one 8x8 position can take: the segment's prediction and its three bools, skip, is-inter, three reference bools, three transform
     /// size bools, then either five intra modes of at most 7 bools each, or 3 mode bools, 2 filter bools and two MV differences (3 joint bools and, for each component, sign,
-    /// 10 class bools, 10 integer bits, 3 fraction bools).
+    /// 10 class bools, 10 integer bits, 3 fraction bools and the bit for eighths of a pixel).
     /// </summary>
-    private const int MaxModeSymbols = 4 + 8 + 3 + 2 + 2 * (3 + 2 * 24);
+    private const int MaxModeSymbols = 4 + 8 + 3 + 2 + 2 * (3 + 2 * 25);
 
     /// <summary>
     /// Most symbols of one superblock with <paramref name="samples"/> samples of <paramref name="depth"/> bits in its three planes (4:2:0: 6144): 3 for each of the 85
@@ -109,12 +109,12 @@ internal static class Vp9BlockSymbols
         {
             var p = PositionOf(a, t, miRow, miCol, bsize);
             int modeProbs = Vp9Ctx.InterMode + ModeContext(mi, a, t, p, bsize) * 3;
-            bool zero = true, isNearest = true, isNear = true;
+            bool zero = true, isNearest = true, isNear = true, eighths = a[Vp9PArg.AllowHp] != 0;
             int refs = mi[b + Vp9Mi.Ref1] > Vp9Mi.IntraFrame ? 2 : 1;
             for (int r = 0; r < refs; r++)
             {
                 Vp9ParseKernels.FindMvRefs(mi, maps, a, t, p, bsize, Vp9ParseKernels.NearMv, mi[b + Vp9Mi.Ref0 + r], -1, out int l0, out int l1);
-                int nearest = Vp9ParseKernels.LowerMvPrecision(l0, false), near = Vp9ParseKernels.LowerMvPrecision(l1, false), mv = mi[b + Vp9Mi.Mv0 + r];
+                int nearest = Vp9ParseKernels.LowerMvPrecision(l0, eighths), near = Vp9ParseKernels.LowerMvPrecision(l1, eighths), mv = mi[b + Vp9Mi.Mv0 + r];
                 zero &= mv == 0;
                 isNearest &= mv == nearest;
                 isNear &= mv == near;
@@ -474,7 +474,7 @@ internal static class Vp9BlockSymbols
             Count(counts, cnt, Vp9Cnt.MvJoints + joint);
             for (int k = 0; k < 2; k++)
                 if ((joint & (2 >> k)) != 0)
-                    PutMvComponent(ref sink, window, ctx, t, a, counts, cnt, k, k == 0 ? dRow : dCol);
+                    PutMvComponent(ref sink, window, ctx, t, a, counts, cnt, k, k == 0 ? dRow : dCol, a[Vp9PArg.AllowHp] != 0 & Vp9ParseKernels.UseMvHp(nearest));
         }
     }
 
@@ -491,9 +491,12 @@ internal static class Vp9BlockSymbols
         return z >= 8192 ? 10 : c;
     }
 
-    /// <summary>read_mv_component without the high precision bit, written; vp9_inc_mv's counts of it.</summary>
+    /// <summary>
+    /// read_mv_component, written; vp9_inc_mv's counts of it. <paramref name="fine"/>: the last bit, for eighths of a pixel, is coded; else decoders take it as 1 (an even
+    /// difference), but count it.
+    /// </summary>
     private static void PutMvComponent(ref Vp8BoolSymbolSink sink, ArrayView<ushort> window, ArrayView<int> ctx, ArrayView<int> t, ArrayView<int> a,
-        ArrayView<int> counts, int cnt, int component, int v)
+        ArrayView<int> counts, int cnt, int component, int v, bool fine)
     {
         int comp = Vp9Ctx.MvComp + component * Vp9Ctx.MvCompStride, tally = Vp9Cnt.MvComp + component * Vp9Cnt.MvCompStride;
         int sign = v < 0 ? 1 : 0;
@@ -521,6 +524,8 @@ internal static class Vp9BlockSymbols
         int fp = comp + (c == 0 ? Vp9Ctx.MvClass0Fp + d * 3 : Vp9Ctx.MvFp);
         for (int k = 0; k < 3; k++)
             if (fr >= k) Vp8BoolSymbolSink.Put(ref sink, window, fr > k ? 1 : 0, ctx[fp + k]);
+        if (fine) Vp8BoolSymbolSink.Put(ref sink, window, o & 1, ctx[comp + (c == 0 ? Vp9Ctx.MvClass0Hp : Vp9Ctx.MvHp)]);
+        else Count(counts, cnt, Vp9InterEntropy.ImpliedCounts - Vp9InterEntropy.Counts + component * 2 + (c == 0 ? 0 : 1));
         Count(counts, cnt, tally + Vp9Cnt.MvSign + sign);
         Count(counts, cnt, tally + Vp9Cnt.MvClasses + c);
         Count(counts, cnt, tally + (c == 0 ? Vp9Cnt.MvClass0Fp + d * 4 : Vp9Cnt.MvFp) + fr);

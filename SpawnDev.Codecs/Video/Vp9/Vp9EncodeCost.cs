@@ -110,10 +110,10 @@ internal static class Vp9EncodeCost
     /// a decoder predicts is only known once every block is chosen; here those of the blocks above and left of it (records, -1: none), of the same reference first.
     /// <paramref name="tried"/>: every block has this reference for now, to see where it is good; the price is that among blocks of LAST. <paramref name="pair"/>
     /// (<see cref="Pair"/>) above 0: the block has the reference <paramref name="reference1"/> too, with the vector <paramref name="mv1"/>. What says so is priced in the
-    /// middle contexts.
+    /// middle contexts. <paramref name="eighths"/>: the frame's vectors can have eighths of a pixel (allow_high_precision_mv).
     /// </summary>
     public static int InterMode(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, int reference, int reference1, int pair, bool tried, int mv, int mv1, int filter,
-        int above, int left)
+        int above, int left, bool eighths)
     {
         int zeros = 0, inters = 0, lasts = 0, goldens = 0;
         for (int k = 0; k < 2; k++)
@@ -159,13 +159,13 @@ internal static class Vp9EncodeCost
             for (int k = 0; k < 3; k++)
                 if (joint >= k) price += Bit(t, joint > k ? 1 : 0, ctx[Vp9Ctx.MvJoints + k]);
             for (int k = 0; k < 2; k++)
-                if ((joint & (2 >> k)) != 0) price += VectorComponent(t, ctx, k, k == 0 ? dRow : dCol);
+                if ((joint & (2 >> k)) != 0) price += VectorComponent(t, ctx, k, k == 0 ? dRow : dCol, eighths & Vp9ParseKernels.UseMvHp(from));
         }
         return price;
     }
 
-    /// <summary>What <see cref="Vp9BlockSymbols"/> writes for a component (0 row, 1 column) of a vector difference that is not 0.</summary>
-    private static int VectorComponent(ArrayView<int> t, ArrayView<int> ctx, int component, int v)
+    /// <summary>What <see cref="Vp9BlockSymbols"/> writes for a component (0 row, 1 column) of a vector difference that is not 0, its last bit if it is <paramref name="fine"/>.</summary>
+    private static int VectorComponent(ArrayView<int> t, ArrayView<int> ctx, int component, int v, bool fine)
     {
         int comp = Vp9Ctx.MvComp + component * Vp9Ctx.MvCompStride, z = (v < 0 ? -v : v) - 1, c = Vp9BlockSymbols.MvClass(z);
         int o = z - (c != 0 ? 2 << (c + 2) : 0), d = o >> 3, fraction = (o >> 1) & 3;
@@ -181,6 +181,7 @@ internal static class Vp9EncodeCost
         int fp = comp + (c == 0 ? Vp9Ctx.MvClass0Fp + d * 3 : Vp9Ctx.MvFp);
         for (int k = 0; k < 3; k++)
             if (fraction >= k) price += Bit(t, fraction > k ? 1 : 0, ctx[fp + k]);
+        if (fine) price += Bit(t, o & 1, ctx[comp + (c == 0 ? Vp9Ctx.MvClass0Hp : Vp9Ctx.MvHp)]);
         return price;
     }
 

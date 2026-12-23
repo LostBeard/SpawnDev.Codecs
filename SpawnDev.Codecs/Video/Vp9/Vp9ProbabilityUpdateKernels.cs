@@ -83,8 +83,13 @@ internal static class Vp9ProbabilityUpdate
             for (int j = 0; j < 10; j++) Pair(p + Vp9Ctx.MvBits + j, c + Vp9Cnt.MvBits + j * 2);
             for (int j = 0; j < 2; j++) Tree(Vp9T.MvFpTree, 6, p + Vp9Ctx.MvClass0Fp + j * 3, c + Vp9Cnt.MvClass0Fp + j * 4);
             Tree(Vp9T.MvFpTree, 6, p + Vp9Ctx.MvFp, c + Vp9Cnt.MvFp);
-            Pair(p + Vp9Ctx.MvClass0Hp, c + Vp9Cnt.MvClass0Hp);
-            Pair(p + Vp9Ctx.MvHp, c + Vp9Cnt.MvHp);
+            for (int j = 0; j < 2; j++)
+            {
+                // decoders count a bit that is not coded as a 1: those cost nothing
+                int prob = p + (j == 0 ? Vp9Ctx.MvClass0Hp : Vp9Ctx.MvHp), count = c + (j == 0 ? Vp9Cnt.MvClass0Hp : Vp9Cnt.MvHp);
+                zeros[prob] = new[] { count + 1 };
+                ones[prob] = new[] { count + 2, -(Vp9InterEntropy.ImpliedCounts - Vp9InterEntropy.Counts + k * 2 + j + 1) };
+            }
         }
         var nodes = new List<int>(new int[Vp9Ctx.Bytes * NodeStride]);
         for (int p = 0; p < Vp9Ctx.Bytes; p++)
@@ -154,8 +159,8 @@ internal static class Vp9ProbabilityUpdate
     /// <summary>
     /// One thread: the compressed header with the changes in <paramref name="choices"/>; its length to <paramref name="outLen"/>[0]. <paramref name="key"/> 1: a key frame (nothing
     /// after the skip probabilities); <paramref name="txMode"/>: 4 TX_MODE_SELECT, 3 ALLOW_32X32, 0 ONLY_4X4 (a lossless frame: decoders know, nothing is coded); <paramref name="switches"/> 1: blocks have filters of
-    /// their own; 2: a reference has a sign bias, so blocks could have two references, and the header says whether they may; 4: they may (REFERENCE_MODE_SELECT). There are no
-    /// high-precision vectors, so nothing is coded for those.
+    /// their own; 2: a reference has a sign bias, so blocks could have two references, and the header says whether they may; 4: they may (REFERENCE_MODE_SELECT); 8: vectors can
+    /// have eighths of a pixel.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CompressedHeaderKernel(Index1D index, ArrayView<byte> outBuf, ArrayView<long> outLen, ArrayView<int> segments, ArrayView<int> choices,
@@ -172,6 +177,7 @@ internal static class Vp9ProbabilityUpdate
                 | (condition == Vp9CompressedHeaderKernels.CondTxSelect & txMode == 4)
                 | (condition == Vp9CompressedHeaderKernels.CondCoefUpdate & coefs)
                 | (condition == Vp9CompressedHeaderKernels.CondSwitchable & (switches & 1) != 0)
+                | (condition == Vp9CompressedHeaderKernels.CondAllowHp & (switches & 8) != 0)
                 | ((condition == Vp9CompressedHeaderKernels.CondRefSelect | condition == Vp9CompressedHeaderKernels.CondNotSingle) & (switches & 4) != 0)
                 | ((condition == Vp9CompressedHeaderKernels.CondInter | condition == Vp9CompressedHeaderKernels.CondNotCompoundOnly) & key == 0);
             bool changes = kind == Vp9CompressedHeaderKernels.SegDiff | kind == Vp9CompressedHeaderKernels.SegMv;
