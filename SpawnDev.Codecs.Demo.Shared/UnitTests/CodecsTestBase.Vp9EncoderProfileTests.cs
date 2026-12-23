@@ -8,6 +8,7 @@ using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Vp9;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
+using SpawnDev.ILGPU;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
