@@ -5,7 +5,8 @@
 // quantizers by each configuration, curves of bytes against luma PSNR, compared by BD-rate, against libaom and against this encoder with every tool.
 //
 // AV1_BENCH_CLIP: a video instead of the two clips (anything ffmpeg reads); AV1_BENCH_FRAMES: how many frames of it (default 12); AV1_BENCH_CONFIGS: only
-// configurations whose name contains one of these (separated by commas; "everything" always runs); AV1_BENCH_LAMBDAS: IntraLambdaDivisor values to add.
+// configurations whose name contains one of these (separated by commas; "everything" always runs); AV1_BENCH_LAMBDAS, AV1_BENCH_SPLITS,
+// AV1_BENCH_SPLITBITS: values of IntraLambdaDivisor, SplitSteps, IntraSplitBits to add, each a configuration (the last two with 8x8 blocks).
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -40,7 +41,22 @@ public abstract partial class CodecsTestBase
                 ("no edge filter", () => Make(edge: false)),
                 ("no CDEF", () => Make(cdef: false)),
                 ("none of the five", () => Make(false, false, false, false, false)),
+                ("with 8x8 blocks", () => Blocks(true, false)),
+                ("with large blocks", () => Blocks(false, true)),
+                ("with 8x8 and large blocks", () => Blocks(true, true)),
             };
+            // block sizes: off in "everything" until this bench says what they are worth
+            Av1InterFrameEncoderGpu Blocks(bool small, bool large) { var e = Make(); e.SmallBlocks = small; e.LargeBlocks = large; return e; }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SPLITS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                double steps = double.Parse(part, CultureInfo.InvariantCulture);
+                configs.Add((FormattableString.Invariant($"8x8 blocks, split steps {steps}"), () => { var e = Blocks(true, false); e.SplitSteps = steps; return e; }));
+            }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SPLITBITS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int bits = int.Parse(part, CultureInfo.InvariantCulture);
+                configs.Add(($"8x8 blocks, intra split bits {bits}", () => { var e = Blocks(true, false); e.IntraSplitBits = bits; return e; }));
+            }
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_LAMBDAS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
                 int divisor = int.Parse(part, CultureInfo.InvariantCulture);
