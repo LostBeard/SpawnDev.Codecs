@@ -505,14 +505,15 @@ internal static class Vp8lPredictorGpu
 
     /// <summary>
     /// GetBestPredictorsAndSubSampling's zigzag walk on ONE WORKGROUP (the walk serial, the work inside a tile parallel),
-    /// at most maxTiles tiles per launch; pw[SSearchDone] = 1 once every tile is done. Same results as SearchKernel:
+    /// at most maxPixels of tiles (4x4 to 64x64 pixels each; at least one) per launch, SearchLaunches launches in all;
+    /// pw[SSearchDone] = 1 once every tile is done. Same results as SearchKernel:
     /// threads 0..13 each build one mode's residual histograms (its own scratch); the 14 x 4 (mode, plane) costs
     /// (PredictionCostBias + CombinedShannonEntropy) one a thread into costs[]; thread 0 takes libwebp's first minimum;
     /// the accumulation, the next level's sums and the clears spread over the group. costs: 56 longs + 1.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
     public static void SearchGroupKernel(ArrayView<long> tables, ArrayView<int> argb, ArrayView<int> pw, ArrayView<long> costs,
-        ArrayView<int> job, int exact, int maxTiles)
+        ArrayView<int> job, int exact, int maxPixels)
     {
         int width = job[Vp8lJob.W], height = job[Vp8lJob.H], minBits = job[Vp8lJob.MinBits], maxBits = job[Vp8lJob.Bits];
         int maxQuantization = job[Vp8lJob.MaxQuant], usedSubtractGreen = job[Vp8lJob.Flags] & Vp8lJob.FlagSubGreen;
@@ -528,6 +529,7 @@ internal static class Vp8lPredictorGpu
         uint tileX = (uint)pw[STileX], tileY = (uint)pw[STileY];
         uint localTileX = (uint)pw[SLocalX], localTileY = (uint)pw[SLocalY];
         uint maxTileX = (uint)pw[SMaxTileX], maxTileY = (uint)pw[SMaxTileY];
+        int maxTiles = SearchTiles(maxPixels, minBits);
         for (int tt = 0; tt < maxTiles; tt++)
         {
             bool more = tileY < tilesPerCol;
@@ -719,6 +721,21 @@ internal static class Vp8lPredictorGpu
             pw[SMaxTileX] = (int)maxTileX; pw[SMaxTileY] = (int)maxTileY;
             if (tileY >= tilesPerCol) pw[SSearchDone] = 1;
         }
+    }
+
+    /// <summary>Tiles of 1 &lt;&lt; <paramref name="minBits"/> pixels a side that a launch of <see cref="SearchGroupKernel"/> does.</summary>
+    private static int SearchTiles(int maxPixels, int minBits) => (maxPixels >> (2 * minBits)) > 1 ? maxPixels >> (2 * minBits) : 1;
+
+    /// <summary>Launches of <see cref="SearchGroupKernel"/> that finish a picture of up to this size, whichever tile size its job has (<paramref name="maxBits"/>: the largest).</summary>
+    public static int SearchLaunches(int width, int height, int maxPixels, int maxBits)
+    {
+        int most = 1;
+        for (int bits = 2; bits <= maxBits; bits++)
+        {
+            int tiles = Vp8lStoreGpu.SubSampleSize(width, bits) * Vp8lStoreGpu.SubSampleSize(height, bits), each = SearchTiles(maxPixels, bits);
+            most = Math.Max(most, (tiles + each - 1) / each);
+        }
+        return most;
     }
 
     /// <summary>The search's start (one thread): the modes offsets, the zigzag walk at tile (0, 0); the histograms zeroed before.</summary>

@@ -1259,7 +1259,7 @@ public static class Vp8lGpuCheck
                                     for (int k = 0; k <= tiles / 13 + 1; k++)
                                         {
                                             if (serialSearch) searchSerialK(1, dTables.View, dArgb.View, dPw.View, dJob.View, exact ? 1 : 0, 13);
-                                            else searchK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dArgb.View, dPw.View, dCosts.View, dJob.View, exact ? 1 : 0, 13);
+                                            else searchK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dArgb.View, dPw.View, dCosts.View, dJob.View, exact ? 1 : 0, 13 << (2 * minB));
                                         }
                                     chooseK(1, dTables.View, dPw.View, dJob.View, dImg.View);
                                 }
