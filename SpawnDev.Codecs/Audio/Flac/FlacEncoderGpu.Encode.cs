@@ -27,7 +27,6 @@ using ILGPU.Runtime;
 using SpawnDev.ILGPU;
 using SpawnDev.SpawnJS.JSObjects;
 using K = SpawnDev.Codecs.Audio.Flac.FlacEncodeKernels;
-using W = SpawnDev.Codecs.Audio.Flac.FlacMd5Kernels;
 
 namespace SpawnDev.Codecs.Audio.Flac;
 
@@ -87,18 +86,14 @@ public sealed partial class FlacEncoderGpu
         public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int> WriteFrame = null!;
         public Action<Index1D, ArrayView<long>, ArrayView<uint>, ArrayView<byte>, int> Patch = null!;
         public Action<Index1D, ArrayView<byte>, ArrayView<byte>, long> Copy = null!;
-        public Action<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long, long, int> Md5Blocks = null!;
-        public Action<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long> Md5Final = null!;
+        public FlacMd5Gpu Md5 = null!;
         public readonly MemoryBuffer1D<int, Stride1D.Dense> Crc;
-        public readonly MemoryBuffer1D<uint, Stride1D.Dense> Md5Tables;
 
         /// <summary>Tables only; <see cref="LoadAsync"/> loads the kernels.</summary>
         public StreamKernels(Accelerator a)
         {
             Crc = a.Allocate1D<int>(512);
             Crc.View.CopyFromCPU(K.BuildCrcTables());
-            Md5Tables = a.Allocate1D<uint>(128);
-            Md5Tables.View.CopyFromCPU(W.BuildTables());
         }
 
         /// <summary>Load every kernel (awaited loads: each compile yields to the browser's event loop first).</summary>
@@ -121,14 +116,12 @@ public sealed partial class FlacEncoderGpu
                 async () => WriteFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int>(K.WriteFrameKernel),
                 async () => Patch = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<uint>, ArrayView<byte>, int>(K.PatchStreamInfoKernel),
                 async () => Copy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, long>(K.CopyBytesKernel),
-                async () => Md5Blocks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long, long, int>(W.Md5BlocksKernel),
-                async () => Md5Final = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long>(W.Md5FinalKernel));
+                async () => Md5 = await FlacMd5Gpu.CreateAsync(a));
         }
 
         public void Dispose()
         {
             Crc.Dispose();
-            Md5Tables.Dispose();
         }
     }
 
@@ -380,8 +373,7 @@ public sealed partial class FlacEncoderGpu
         using var frameInfo = a.Allocate1D<int>((long)fc * K.FrameInts);
         using var offsets = a.Allocate1D<long>(fc);
         using var win = a.Allocate1D<float>(maxLpc > 0 ? plan.Block + plan.LastN : 1);
-        using var md5 = a.Allocate1D<uint>(W.Md5Size);
-        md5.View.SubView(0, 4).CopyFromCPU(new uint[] { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 });
+        using var md5 = a.Allocate1D<uint>(FlacMd5Gpu.Size);
 
         DeviceTransfer.Upload(target, plan.Header);
         // an empty input still needs a bindable view (no kernel reads it: no frames, MD5 of zero bytes)
@@ -424,13 +416,7 @@ public sealed partial class FlacEncoderGpu
         // MD5 of the samples (little-endian, ceil(bits / 8) bytes each, interleaved)
         int bytesPerSample = (plan.Bps + 7) / 8;
         long totalBytes = plan.Samples * plan.Channels * bytesPerSample;
-        long blocks = totalBytes / 64;
-        for (long b = 0; b < blocks; b += W.Md5BlocksPerLaunch)
-        {
-            k.Md5Blocks(1, inView, md5.View, k.Md5Tables.View, bytesPerSample, totalBytes, b, (int)Math.Min(W.Md5BlocksPerLaunch, blocks - b));
-            await pacer.LaunchedAsync();
-        }
-        k.Md5Final(1, inView, md5.View, k.Md5Tables.View, bytesPerSample, totalBytes);
+        await k.Md5.RunAsync(inView, md5.View, bytesPerSample, totalBytes, pacer);
         k.Patch(1, meta.View, md5.View, target, plan.Frames);
         await a.SynchronizeAsync();
         var m = await meta.CopyToHostAsync();

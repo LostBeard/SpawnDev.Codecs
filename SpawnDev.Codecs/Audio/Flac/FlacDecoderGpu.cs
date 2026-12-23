@@ -14,7 +14,6 @@ using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.ILGPU;
 using K = SpawnDev.Codecs.Audio.Flac.FlacStreamDecodeKernels;
-using W = SpawnDev.Codecs.Audio.Flac.FlacMd5Kernels;
 
 namespace SpawnDev.Codecs.Audio.Flac;
 
@@ -64,12 +63,10 @@ public sealed class FlacDecoderGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>> _walk = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, int> _decodeFrame = null!;
     private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, long> _interleave = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long, long, int> _md5Blocks = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long> _md5Final = null!;
+    private FlacMd5Gpu _md5 = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<float>, int, long, int, long> _toFloat = null!;
     private Task? _kernelsLoad;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _crcTable;
-    private readonly MemoryBuffer1D<uint, Stride1D.Dense> _md5Tables;
 
     private const int ByteChunk = 1 << 22, FrameChunk = 4096, SampleChunk = 1 << 22;
 
@@ -88,8 +85,6 @@ public sealed class FlacDecoderGpu : IDisposable
             t[i] = c;
         }
         _crcTable.View.CopyFromCPU(t);
-        _md5Tables = a.Allocate1D<uint>(128);
-        _md5Tables.View.CopyFromCPU(W.BuildTables());
     }
 
     /// <summary>Load every kernel once (awaited loads: each compile yields to the browser's event loop first).</summary>
@@ -111,8 +106,7 @@ public sealed class FlacDecoderGpu : IDisposable
             async () => _walk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>>(K.WalkKernel),
             async () => _decodeFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, int>(K.DecodeFrameKernel),
             async () => _interleave = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, long>(K.InterleaveKernel),
-            async () => _md5Blocks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long, long, int>(W.Md5BlocksKernel),
-            async () => _md5Final = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, long>(W.Md5FinalKernel),
+            async () => _md5 = await FlacMd5Gpu.CreateAsync(a),
             async () => _toFloat = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, int, long, int, long>(ToFloatKernel));
     }
 
@@ -312,20 +306,12 @@ public sealed class FlacDecoderGpu : IDisposable
         bool md5Matches = false;
         if (md5Checked)
         {
-            using var md5 = a.Allocate1D<uint>(W.Md5Size);
-            md5.View.SubView(0, 4).CopyFromCPU(new uint[] { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 });
+            using var md5 = a.Allocate1D<uint>(FlacMd5Gpu.Size);
             int bytesPerSample = (bps + 7) / 8;
             long totalBytes = total * channels * bytesPerSample;
-            long blocks = totalBytes / 64;
             var outView = output.View.SubView(0, Math.Max(1, total * channels));
-            for (long b = 0; b < blocks; b += W.Md5BlocksPerLaunch)
-            {
-                _md5Blocks(1, outView, md5.View, _md5Tables.View, bytesPerSample, totalBytes, b, (int)Math.Min(W.Md5BlocksPerLaunch, blocks - b));
-                await pacer.LaunchedAsync();
-            }
-            _md5Final(1, outView, md5.View, _md5Tables.View, bytesPerSample, totalBytes);
-            await a.SynchronizeAsync();
-            var digest = await md5.View.SubView(W.Md5Digest, 16).CopyToHostAsync();
+            await _md5.RunAsync(outView, md5.View, bytesPerSample, totalBytes, pacer);
+            var digest = await md5.View.SubView(FlacMd5Gpu.Digest, 16).CopyToHostAsync();
             md5Matches = true;
             for (int i = 0; i < 16; i++) md5Matches &= digest[i] == si.Md5[i];
         }
@@ -384,7 +370,6 @@ public sealed class FlacDecoderGpu : IDisposable
     public void Dispose()
     {
         _crcTable.Dispose();
-        _md5Tables.Dispose();
     }
 }
 
