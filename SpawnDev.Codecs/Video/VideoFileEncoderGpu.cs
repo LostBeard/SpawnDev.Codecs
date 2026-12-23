@@ -3,7 +3,8 @@
 // One call from RGB frames (ComfyUI's IMAGE layout: float32 H x W x 3 per frame, values in [0, 1]; or grey / RGBA, see
 // VideoFileEncodeOptions.FrameChannels) + frame rate + optional audio to an MP4 or WebM file. Per frame on the
 // accelerator: float RGB -> RGBA8 (ComfyUI's save: x * 255 clamped and truncated), RGBA8 -> YUV 4:2:0 (WebPRgbaToYuvGpu,
-// BT.601 limited range), then the encoder (VP9 or AV1, any picture size). Audio: Opus packets (OggOpusEncoder's encode;
+// BT.601 limited range), then the encoder (VP9 or AV1, any picture size). VP9 with another chroma format, bit depth or colour space:
+// float RGB -> its planes in one kernel (RgbToYuvGpu). Audio: Opus packets (OggOpusEncoder's encode;
 // 8, 12, 16, 24 or 48 kHz input). Muxing: Mp4Writer or WebMWriter.
 //
 // The picture never leaves the accelerator, in or out. Each encoded packet is copied into a payload store on the
@@ -60,7 +61,8 @@ public sealed record VideoFileEncodeOptions
     public VideoCodec Codec { get; init; } = VideoCodec.Vp9;
     /// <summary>
     /// Base quantizer index (VP9 0..255, AV1 1..255, VP8 0..127; lower is better quality, bigger file). Null: 30 for VP8 and VP9, 32 for AV1. VP9's 0 is lossless: the decoded
-    /// YUV 4:2:0 pictures are those the RGB frames were converted to, every byte. It has no <see cref="VideoBitrate"/>.
+    /// YUV pictures are those the RGB frames were converted to, every byte; with <see cref="Vp9ColorSpace"/> Srgb those are the RGB pictures themselves. It has no
+    /// <see cref="VideoBitrate"/>.
     /// </summary>
     public int? QIndex { get; init; }
     /// <summary>
@@ -125,6 +127,22 @@ public sealed record VideoFileEncodeOptions
     /// <see cref="Vp9.Vp9Segments.AdaptiveQuantization"/>. Null: every block takes <see cref="QIndex"/>.
     /// </summary>
     public Vp9Segments? Vp9Segments { get; init; }
+    /// <summary>
+    /// VP9: how many colour samples the pictures have. The default, 4:2:0, is what every player shows, often in hardware; 4:4:4 keeps thin coloured lines and text sharp. Files with
+    /// the others are VP9 profile 1 (3 above 8 bits), which few hardware decoders and not every player show. MP4 has no code for 4:4:0, only WebM and MKV take it.
+    /// </summary>
+    public ChromaSampling Vp9Chroma { get; init; }
+    /// <summary>
+    /// VP9: the bits of a sample, 8, 10 or 12. 10 keep smooth gradients free of bands, and the frames' floats are then not cut to 8 bits first. Files with more than 8 are VP9
+    /// profile 2 (3 without 4:2:0).
+    /// </summary>
+    public int Vp9BitDepth { get; init; } = 8;
+    /// <summary>
+    /// VP9: the colour space the frames are converted to and the file names: Bt601 (the default), Bt709, Smpte170, Smpte240, Bt2020, or Srgb: no conversion, the pictures are the
+    /// frames' R, G and B in the full range, which needs <see cref="Vp9Chroma"/> 4:4:4. With <see cref="QIndex"/> 0 such a file is lossless RGB. Only the matrix changes: the
+    /// frames' values count as R, G, B of that colour space.
+    /// </summary>
+    public Vp9ColorSpace Vp9ColorSpace { get; init; } = Vp9ColorSpace.Bt601;
     /// <summary>VP9: a lost frame costs the frames after it no more than its picture (<see cref="Vp9EncoderGpu.ErrorResilient"/>), for larger files.</summary>
     public bool Vp9ErrorResilient { get; init; }
     /// <summary>VP9: decoders can work on several frames at once (<see cref="Vp9EncoderGpu.FrameParallel"/>), for slightly larger files.</summary>
@@ -160,6 +178,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
 {
     private readonly Accelerator _acc;
     private readonly WebPRgbaToYuvGpu _toYuv;
+    /// <summary>VP9 formats <see cref="_toYuv"/> does not have.</summary>
+    private readonly RgbToYuvGpu _toPlanes;
     private Vp9EncoderGpu? _vp9;
     private Vp8InterFrameEncoderGpu? _vp8;
     private Av1InterFrameEncoderGpu? _av1Inter;
@@ -181,6 +201,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     {
         _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
         _toYuv = new WebPRgbaToYuvGpu(accelerator);
+        _toPlanes = new RgbToYuvGpu(accelerator);
         _framing = new StageBuffer<byte>(accelerator);
         _file = new StageBuffer<byte>(accelerator);
         _segments = new StageBuffer<int>(accelerator);
@@ -421,6 +442,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             options.Vp9Filter?.Check();
             options.Vp9QuantizerDeltas.Check();
             options.Vp9Segments?.Check();
+            CheckVp9Format(options);
             CheckSegmentMap(options.Vp9Segments?.Map, width, height, frameCount);
             if (options.VideoBitrate != null && options.Vp9Segments is { Absolute: true })
                 throw new NotSupportedException("VideoBitrate changes the frames' quantizer: segments with absolute quantizers (Vp9Segments.Absolute) do not follow it.");
@@ -442,8 +464,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (options.VideoBitrate is { } bitrate)
         {
             double fps = (double)fpsNum / fpsDen;
-            long pixels = (long)width * height;
-            var steps = QuantizerSteps(codec);
+            // a guess of what a first frame takes starts from them: as many as a 4:2:0 picture of that many samples has
+            long pixels = (long)width * height * (codec == VideoCodec.Vp9 ? options.Vp9Chroma : ChromaSampling.Yuv420).MacroblockSamples() / ChromaSampling.Yuv420.MacroblockSamples();
+            var steps = QuantizerSteps(codec, options.Vp9BitDepth);
             int finest = options.QIndex ?? (codec == VideoCodec.Vp8 ? 0 : 1);
             if (options.VideoTwoPass)
             {
@@ -471,8 +494,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 new OggOpusEncodeOptions { Bitrate = options.AudioBitrate });
 
         var layout = new DeviceFileLayout();
-        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, opus, (int)options.Vp8Version);
-        else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, codec, opus, options.Container == VideoContainer.Mkv ? "matroska" : "webm");
+        var format = codec == VideoCodec.Vp9 ? Vp9Format.Of(options) : Vp9Format.Usual;
+        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, opus, (int)options.Vp8Version, format);
+        else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, codec, opus, options.Container == VideoContainer.Mkv ? "matroska" : "webm", format);
         return layout;
     }
 
@@ -491,12 +515,12 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// </summary>
     internal const int Av1TileSuperblocks = 4;
 
-    /// <summary>The AC quantizer step of each quantizer index.</summary>
-    private static int[] QuantizerSteps(VideoCodec codec) => codec switch
+    /// <summary>The AC quantizer step of each quantizer index, in steps of an 8-bit sample.</summary>
+    private static double[] QuantizerSteps(VideoCodec codec, int vp9BitDepth) => codec switch
     {
-        VideoCodec.Vp8 => Vp8Quantizer.AcQLookup,
-        VideoCodec.Av1 => System.Array.ConvertAll(Av1DequantTables.AcLookup8, s => (int)s),
-        _ => System.Array.ConvertAll(Vp9Dequantizer.AcQLookup8, s => (int)s),
+        VideoCodec.Vp8 => System.Array.ConvertAll(Vp8Quantizer.AcQLookup, s => (double)s),
+        VideoCodec.Av1 => System.Array.ConvertAll(Av1DequantTables.AcLookup8, s => (double)s),
+        _ => Enumerable.Range(0, 256).Select(q => (double)Vp9Dequantizer.AcQuant(q, 0, vp9BitDepth) / (1 << (vp9BitDepth - 8))).ToArray(),
     };
 
     /// <summary>
@@ -523,6 +547,58 @@ public sealed class VideoFileEncoderGpu : IDisposable
         CheckSegmentMap(options.Vp8Segments?.Map, width, height, frameCount);
     }
 
+    private static void CheckVp9Format(VideoFileEncodeOptions options)
+    {
+        if (options.Vp9Chroma is < ChromaSampling.Yuv420 or > ChromaSampling.Yuv444) throw new ArgumentOutOfRangeException(nameof(options), "Vp9Chroma is 4:2:0, 4:2:2, 4:4:0 or 4:4:4.");
+        if (options.Vp9BitDepth is not (8 or 10 or 12)) throw new ArgumentOutOfRangeException(nameof(options), "VP9 samples have 8, 10 or 12 bits.");
+        if (options.Vp9ColorSpace is not (>= Vp9ColorSpace.Bt601 and <= Vp9ColorSpace.Bt2020 or Vp9ColorSpace.Srgb))
+            throw new ArgumentOutOfRangeException(nameof(options), "Vp9ColorSpace is one the frames can be converted to: Bt601, Bt709, Smpte170, Smpte240, Bt2020 or Srgb.");
+        if (options.Vp9ColorSpace == Vp9ColorSpace.Srgb && options.Vp9Chroma != ChromaSampling.Yuv444)
+            throw new ArgumentException("VP9 has R, G and B (Vp9ColorSpace Srgb) as 4:4:4 only: set Vp9Chroma to Yuv444.", nameof(options));
+        if (options.Vp9Chroma == ChromaSampling.Yuv440 && options.Container == VideoContainer.Mp4)
+            throw new NotSupportedException("MP4 has no code for VP9 with 4:4:0 chroma: use WebM or MKV.");
+    }
+
+    /// <summary>What a file says of its VP9 pictures. H.273's codes: 2 is unspecified.</summary>
+    private readonly record struct Vp9Format(ChromaSampling Chroma, int BitDepth, int Primaries, int Transfer, int Matrix, bool FullRange)
+    {
+        /// <summary>The planes <see cref="WebPRgbaToYuvGpu"/> makes, and what files without the format options had: the containers name no colours, the frames name BT.601.</summary>
+        public static readonly Vp9Format Usual = new(ChromaSampling.Yuv420, 8, 2, 2, 2, false);
+
+        public static Vp9Format Of(VideoFileEncodeOptions options)
+        {
+            var (primaries, transfer, matrix) = options.Vp9ColorSpace switch
+            {
+                Vp9ColorSpace.Bt709 => (1, 1, 1),
+                Vp9ColorSpace.Smpte170 => (6, 6, 6),
+                Vp9ColorSpace.Smpte240 => (7, 7, 7),
+                Vp9ColorSpace.Bt2020 => (9, 2, 9),   // standard or high dynamic range: only the frames' maker knows
+                Vp9ColorSpace.Srgb => (1, 13, 0),
+                _ => (2, 2, 2),
+            };
+            return new(options.Vp9Chroma, options.Vp9BitDepth, primaries, transfer, matrix, options.Vp9ColorSpace == Vp9ColorSpace.Srgb);
+        }
+
+        public int Profile => (Chroma == ChromaSampling.Yuv420 ? 0 : 1) + (BitDepth > 8 ? 2 : 0);
+        /// <summary>The matrix the planes are made with.</summary>
+        public int PlaneMatrix => Matrix == 2 ? 6 : Matrix;
+        /// <summary>The containers' code for the chroma format, none for 4:4:0 (VP Codec ISO Media File Format Binding; the WebM guidelines have the same).</summary>
+        public int? ChromaCode => Chroma switch { ChromaSampling.Yuv420 => 1, ChromaSampling.Yuv422 => 2, ChromaSampling.Yuv444 => 3, _ => null };
+
+        /// <summary>WebM's CodecPrivate for VP9: profile, level, bit depth and chroma format, each as its number, a length of 1 and its value. Files with the usual format have none, as ffmpeg's.</summary>
+        public byte[]? CodecPrivate(int width, int height, double framesPerSecond)
+        {
+            if (Profile == 0) return null;
+            var features = new List<byte> { 1, 1, (byte)Profile, 2, 1, (byte)Mp4Writer.Vp9Level(width, height, framesPerSecond), 3, 1, (byte)BitDepth };
+            if (ChromaCode is { } code) features.AddRange(new byte[] { 4, 1, (byte)code });
+            return features.ToArray();
+        }
+
+        /// <summary>WebM's Colour element; null where nothing is known.</summary>
+        public WebMColour? Colour => Matrix == 2 ? null
+            : new() { MatrixCoefficients = Matrix, Range = FullRange ? 2 : 1, TransferCharacteristics = Transfer == 2 ? null : Transfer, Primaries = Primaries };
+    }
+
     private static void CheckSegmentMap(ArrayView1D<byte, Stride1D.Dense>? segments, int width, int height, int frameCount)
     {
         long mbs = Vp8Macroblocks(width, height);
@@ -537,13 +613,15 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int fpsNum, int fpsDen, VideoCodec codec, int q, int keyInterval, int av1LevelLimit, int channels, bool hostPackets,
         VideoFileEncodeOptions vp8Options, VideoRateControl? rate, bool measure)
     {
-        await EnsureKernelsAsync();
-        await _toYuv.EnsureKernelsAsync();
-        int pixels = width * height;
-        long chroma = WebPRgbaToYuvGpu.ChromaPlaneSize(width, height);
         bool av1 = codec == VideoCodec.Av1, vp8 = codec == VideoCodec.Vp8;
+        var format = av1 || vp8 ? Vp9Format.Usual : Vp9Format.Of(vp8Options);
+        bool usual = format == Vp9Format.Usual;
+        await EnsureKernelsAsync();
+        await (usual ? _toYuv.EnsureKernelsAsync() : _toPlanes.EnsureKernelsAsync());
+        int pixels = width * height;
+        var (luma, chroma) = RgbToYuvGpu.PlaneBytes(width, height, format.Chroma, format.BitDepth);
         int max = av1 ? Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height)
-            : vp8 ? Vp8InterFrameEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height);
+            : vp8 ? Vp8InterFrameEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height, format.Chroma, format.BitDepth);
         Av1TileLayout av1Tiles = default;
         if (av1)
         {
@@ -571,6 +649,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
             if (!vp8)
             {
                 _vp9!.Reset();
+                _vp9.Chroma = format.Chroma;
+                _vp9.BitDepth = format.BitDepth;
+                _vp9.ColorSpace = vp8Options.Vp9ColorSpace;
                 _vp9.KeyFrameInterval = 0;   // the key frames are chosen here
                 _vp9.Filter = vp8Options.Vp9Filter;
                 _vp9.QuantizerDeltas = vp8Options.Vp9QuantizerDeltas;
@@ -584,11 +665,11 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // separate buffers: WebGPU rejects two read_write bindings of one buffer that share a 4-byte word
         // one frame of floats to upload into: only for sources that are not on the accelerator
         using var stage = staged ? _acc.Allocate1D<float>((long)pixels * channels) : null;
-        using var rgba = _acc.Allocate1D<byte>((long)pixels * 4);
-        using var y = _acc.Allocate1D<byte>(pixels);
+        using var rgba = usual ? _acc.Allocate1D<byte>((long)pixels * 4) : null;
+        using var y = _acc.Allocate1D<byte>(luma);
         using var u = _acc.Allocate1D<byte>(chroma);
         using var v = _acc.Allocate1D<byte>(chroma);
-        using var alpha = _acc.Allocate1D<byte>(pixels);
+        using var alpha = usual ? _acc.Allocate1D<byte>(pixels) : null;
         using var output = _acc.Allocate1D<byte>(max);
         var packets = new List<Packet>(frameCount);
         var sequenceHeaders = new List<byte[]>(av1 ? frameCount : 0);
@@ -606,7 +687,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // with a bitrate: the last key frame's quantizer, to compare sizes at one quantizer
         int keyQ = q;
         // without one: the quantizer of the key frames and that of the others
-        var steps = QuantizerSteps(codec);
+        var steps = QuantizerSteps(codec, vp8Options.Vp9BitDepth);
         int interQ = q, fixedKeyQ = q;
         while (rate == null && fixedKeyQ > (vp8 ? 0 : 1) && steps[interQ] > steps[fixedKeyQ] * KeyStepRatio) fixedKeyQ--;
         int InterQuantizer() => rate?.Next(key: false) ?? interQ;
@@ -619,8 +700,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // source picture k as Y, U, V
         void Load(int k)
         {
-            _toRgba!(pixels, frame(k, stage != null ? stage.View : default), rgba.View, channels);
-            _toYuv.Convert(rgba.View, width, height, y.View, u.View, v.View, alpha.View);
+            var source = frame(k, stage != null ? stage.View : default);
+            if (usual)
+            {
+                _toRgba!(pixels, source, rgba!.View, channels);
+                _toYuv.Convert(rgba.View, width, height, y.View, u.View, v.View, alpha!.View);
+            }
+            else _toPlanes.Convert(source, channels, width, height, format.Chroma, format.BitDepth, format.PlaneMatrix, y.View, u.View, v.View);
             if (mapStep == 0) return;
             if (vp8) _vp8!.SegmentMapStart = checked(k * mapStep);
             else _vp9!.SegmentMapStart = checked(k * mapStep);
@@ -976,14 +1062,15 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// <summary>The first packet's whole sample, for the av1C record: AV1 packets carry the sequence header in their host prefix.</summary>
     private static byte[] Av1C(List<Packet> packets) => Av1Isobmff.BuildAv1C(packets[0].Prefix);
 
-    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, OpusPacketStream? opus, int vp8Version)
+    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, OpusPacketStream? opus, int vp8Version, Vp9Format format)
     {
         using var w = new Mp4Writer(s, leaveOpen: true);
         int ts = Mp4Writer.VideoTimescale(fpsNum, fpsDen);
         int video = codec == VideoCodec.Av1
             ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1C(packets), Width = width, Height = height, Timescale = ts })
             : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts, SampleEntry = codec == VideoCodec.Vp8 ? "vp08" : "vp09",
-                Profile = codec == VideoCodec.Vp8 ? vp8Version : 0 });
+                Profile = codec == VideoCodec.Vp8 ? vp8Version : format.Profile, BitDepth = format.BitDepth, ChromaSubsampling = format.ChromaCode!.Value, FullRange = format.FullRange,
+                ColourPrimaries = format.Primaries, TransferCharacteristics = format.Transfer, MatrixCoefficients = format.Matrix });
         int audio = opus != null ? w.AddAudioTrack(new Mp4OpusTrack { OpusHead = opus.OpusHead }) : 0;
         for (int k = 0; k < packets.Count; k++)
         {
@@ -997,15 +1084,15 @@ public sealed class VideoFileEncoderGpu : IDisposable
     }
 
     private static void WriteWebM(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, OpusPacketStream? opus,
-        string docType)
+        string docType, Vp9Format format)
     {
         using var w = new WebMWriter(s, new WebMWriterOptions { DocType = docType }, leaveOpen: true);
         long frameNs = 1_000_000_000L * fpsDen / fpsNum;
         int video = w.AddVideoTrack(new WebMVideoTrack
         {
             CodecId = codec == VideoCodec.Av1 ? "V_AV1" : codec == VideoCodec.Vp8 ? "V_VP8" : "V_VP9",
-            CodecPrivate = codec == VideoCodec.Av1 ? Av1C(packets) : null,
-            Width = width, Height = height, DefaultDurationNs = frameNs,
+            CodecPrivate = codec == VideoCodec.Av1 ? Av1C(packets) : format.CodecPrivate(width, height, (double)fpsNum / fpsDen),
+            Width = width, Height = height, DefaultDurationNs = frameNs, Colour = format.Colour,
         });
         int audio = opus != null ? w.AddAudioTrack(new WebMAudioTrack
         {

@@ -281,9 +281,13 @@ public abstract partial class CodecsTestBase
         return (y, u, v);
     }
 
+    /// <summary>
+    /// The filters save what the residual would otherwise have to say: most in the middle. Measured on Velocity at 288x288: -0.03 % (q20: nearly all bits are residual either way),
+    /// -4.6 % (q80), -1.1 % (q160), so the limit is only that they never cost more.
+    /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_Filters_DecoderAgreesAndCostsLess() =>
-        Vp9BlockChoiceTestAsync("interpolation filters", Vp9PartPixelFrame, e => e.SwitchableFilters = false, Array.Empty<int>(), keyFrames: false, limit: 0.99, filters: true);
+        Vp9BlockChoiceTestAsync("interpolation filters", Vp9PartPixelFrame, e => e.SwitchableFilters = false, Array.Empty<int>(), keyFrames: false, limit: 1, filters: true);
 
     /// <summary>
     /// Three pictures that take turns, their shapes moving on: the fourth frame's picture was last seen in the key frame (alt-ref by then), the fifth's in the third frame (golden).

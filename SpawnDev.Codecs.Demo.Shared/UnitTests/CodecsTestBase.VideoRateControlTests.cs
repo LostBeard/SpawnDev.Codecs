@@ -19,7 +19,7 @@ public abstract partial class CodecsTestBase
     {
         CpuOnlyTest();
         const int pixels = 352 * 288;
-        var steps = Av1DequantTables.AcLookup8.Select(s => (int)s).ToArray();
+        var steps = Av1DequantTables.AcLookup8.Select(s => (double)s).ToArray();
         var failures = new List<string>();
         // a frame's bytes: pixels * content / step^exponent, with noise; key frames `key` times an inter frame's content
         void Clip(string name, long bitrate, int frames, int interval, double exponent, double key, Func<int, double> content, double low = 0.95, double high = 1.05, int finest = 1, double? buffer = null)
@@ -86,7 +86,7 @@ public abstract partial class CodecsTestBase
     {
         CpuOnlyTest();
         const int pixels = 352 * 288;
-        var steps = Av1DequantTables.AcLookup8.Select(s => (int)s).ToArray();
+        var steps = Av1DequantTables.AcLookup8.Select(s => (double)s).ToArray();
         var failures = new List<string>();
         // one pass and two over the same simulated clip. gain: how much lower, in dB, the second's mean squared error must be, an error of step^1.6 for each frame
         void Clip(string name, long bitrate, int frames, int interval, double exponent, Func<int, double> content, double gain, double low = 0.98, double high = 1.02, double? buffer = null, int finest = 1, int hidden = 0)

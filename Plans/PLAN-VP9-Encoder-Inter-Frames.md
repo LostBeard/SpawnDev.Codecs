@@ -178,7 +178,10 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   stay as they were (precompiled for WebGPU), those for two-byte samples are loaded by the first frame that needs them. Ranges at 12 bits: coefficients (8 x orthonormal) below
   2^20, squares summed in three 32-bit parts, levels kept as shorts (a larger one is clamped and its error counted, so the choice falls on smaller transforms), level * step
   within 8 bits more than the samples, category 6 with 16 and 18 extra bits. Tests `Vp9EncoderGpu_HighBitDepth_`, `_SamePictureAtEveryBitDepth_`, `_FullScaleStepsAt12Bits_`.
-  Open: chroma formats and bit depths in files (`VideoFileEncoderGpu` converts to 4:2:0 with 8 bits only; the containers' codec strings).
+  In files (`VideoFileEncodeOptions.Vp9Chroma`, `Vp9BitDepth`, `Vp9ColorSpace`; written, not built yet): `RgbToYuvGpu` makes the planes from the float frames, in integers, so
+  that every backend gets the same; files without these options take the old way and stay byte for byte what they were. `vpcC` has the profile, bits, chroma code and
+  colours, WebM the VP9 CodecPrivate and a Colour element. MP4 has no code for 4:4:0. Rate control counts steps in 8-bit units. Open: our own loaders
+  (`WebMVideoLoaderGpu`, `VideoLoaderGpu`) turn only 4:2:0 back into RGB.
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 

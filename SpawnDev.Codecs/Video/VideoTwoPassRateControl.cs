@@ -39,9 +39,9 @@ internal sealed class VideoTwoPassRateControl : VideoRateControl
     private double _turn = 1;
     private int _at;
 
-    /// <inheritdoc cref="VideoRateControl(long, double, int, int, long, IEnumerable{int}, int, double?, double)"/>
+    /// <inheritdoc cref="VideoRateControl(long, double, int, int, long, IEnumerable{double}, int, double?, double)"/>
     /// <param name="first">The frames of the pass before this one, in coding order.</param>
-    public VideoTwoPassRateControl(long bitrate, double framesPerSecond, int frames, int keyInterval, long pixels, IEnumerable<int> steps, int finest,
+    public VideoTwoPassRateControl(long bitrate, double framesPerSecond, int frames, int keyInterval, long pixels, IEnumerable<double> steps, int finest,
         double? bufferSeconds, IReadOnlyList<CodedFrame> first, double exponent = UsualExponent)
         : base(bitrate, framesPerSecond, frames, keyInterval, pixels, steps, finest, bufferSeconds, exponent)
     {

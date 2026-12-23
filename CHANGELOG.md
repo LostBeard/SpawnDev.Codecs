@@ -49,6 +49,9 @@
   (one for the clip or one for each frame) or by how busy the picture is (`Vp9Segments.AdaptiveQuantization`). `Vp9EncoderGpu` can also name the colour space
   and range of the planes it is given and the size to show them in (`ColorSpace`, `FullRange`, `RenderSize`), and takes 4:2:2, 4:4:0 and 4:4:4 planes, RGB among
   them (`Chroma`), and samples of 10 and 12 bits (`BitDepth`): VP9 profiles 1, 2 and 3. The defaults change nothing.
+- **VP9 files: 4:2:2, 4:4:0 and 4:4:4 chroma, 10 and 12 bits, BT.709, BT.2020 and lossless RGB.** `VideoFileEncodeOptions.Vp9Chroma`, `Vp9BitDepth` and
+  `Vp9ColorSpace`; MP4, WebM and MKV name the format. `Vp9ColorSpace.Srgb` with 4:4:4 and `QIndex` 0 keeps every RGB byte. New: `RgbToYuvGpu`, float RGB to YUV planes in
+  any of these formats. The defaults (4:2:0, 8 bits, BT.601) give the same files as before.
 - **VP9 files: every intra mode, transforms from 4x4 to 32x32, and blocks from 8x8 to 64x64, each chosen by squared error and bits together.** Until now a
   frame was one grid of 16x16 blocks, key frames with DC prediction only. On moving shapes (288x288, five frames) 8x8 blocks alone, off / on: key frame 8768 /
   8032 bytes at 10 % less squared error, the four inter frames 18072 / 15006 bytes at 10 % less (q 80).

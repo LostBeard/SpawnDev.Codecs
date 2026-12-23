@@ -49,13 +49,13 @@ internal class VideoRateControl
     /// <param name="finest">The smallest quantizer index to use: content that needs fewer bytes than the bitrate allows gets no finer one.</param>
     /// <param name="bufferSeconds">The player's buffer in seconds of <paramref name="bitrate"/>. Null: none, only the average counts.</param>
     /// <param name="exponent">How fast a frame's bytes fall with its step.</param>
-    public VideoRateControl(long bitrate, double framesPerSecond, int frames, int keyInterval, long pixels, IEnumerable<int> steps, int finest, double? bufferSeconds = null,
+    public VideoRateControl(long bitrate, double framesPerSecond, int frames, int keyInterval, long pixels, IEnumerable<double> steps, int finest, double? bufferSeconds = null,
         double exponent = UsualExponent)
     {
         if (bufferSeconds is <= 0) throw new ArgumentOutOfRangeException(nameof(bufferSeconds), "The buffer must hold something.");
         if (bitrate < 1) throw new ArgumentOutOfRangeException(nameof(bitrate), "The bitrate must be positive.");
         Exponent = exponent;
-        _steps = steps.Select(s => (double)s).ToArray();
+        _steps = steps.ToArray();
         _finest = finest;
         _frames = frames;
         _interval = Math.Min(keyInterval, frames);

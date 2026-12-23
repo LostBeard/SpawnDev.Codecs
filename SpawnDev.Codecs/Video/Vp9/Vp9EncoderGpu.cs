@@ -365,7 +365,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Vp9ColorSpace _colorSpace = Vp9ColorSpace.Bt601;
 
     /// <summary>
-    /// How many samples the U and V planes have (4:2:0 by default). The others are profile 1 streams, which browsers play but few hardware decoders do. A change starts a new
+    /// How many samples the U and V planes have (4:2:0 by default). The others are profile 1 streams, which few hardware decoders and not every player show. A change starts a new
     /// sequence with a key frame.
     /// </summary>
     public ChromaSampling Chroma
