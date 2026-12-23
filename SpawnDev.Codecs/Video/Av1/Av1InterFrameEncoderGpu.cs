@@ -76,6 +76,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool Cdef { get; set; }
 
+    /// <summary>
+    /// Filter intra: DC_PRED luma blocks may predict with one of its five recursive filters. The stream's sequence header enables it (this encoder's key
+    /// frames do): leave it off for inter frames after a key frame of <see cref="Av1KeyframeEncoderGpu"/>, whose sequence header does not.
+    /// </summary>
+    internal bool FilterIntra { get; init; }
+
     /// <summary>Tests only: the CDEF strengths of every frame; null: the encoder picks them.</summary>
     internal Av1CdefChoice? CdefStrengths;
 
@@ -316,7 +322,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             _residual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source!.View, _frame!.View, _coefs!.View,
                 _xfByte!.View, _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
-                    !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0), qDc, qAc, IntraLambda(qAc)));
+                    !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
+                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0), qDc, qAc, IntraLambda(qAc)));
             await pacer.LaunchedAsync();
         }
     }
@@ -396,7 +403,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         var key = (LastFilterLevels, LastCdef);
         if (_blobs.TryGetValue(key, out var framing)) return framing;
         byte[] blob = Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out int bOffset, out int bLen,
-            LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef);
+            LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, FilterIntra);
         return _blobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
     }
 
@@ -406,7 +413,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         var key = (LastFilterLevels, LastCdef, _frameRate);
         if (_keyBlobs.TryGetValue(key, out var framing)) return framing;
         byte[] blob = Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den,
-            out int bOffset, out int bLen, LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef);
+            out int bOffset, out int bLen, LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, FilterIntra);
         return _keyBlobs[key] = (_acc.Allocate1D(blob), bOffset, bLen);
     }
 
@@ -428,6 +435,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int n = 0;
         for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
             if (mi[m + Av1Mi.RefFrame] == 0 && mi[m + Av1Mi.UvMode] == 13) n++;
+        return n;
+    }
+
+    /// <summary>The 4x4 cells of the last frame whose luma a filter intra mode predicts, by mode (FILTER_DC, V, H, D157, PAETH; diagnostics).</summary>
+    internal async Task<int[]> CountFilterIntraCellsAsync()
+    {
+        int[] mi = await (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
+        var n = new int[5];
+        for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
+            if (mi[m + Av1Mi.RefFrame] == 0 && mi[m + Av1Mi.YMode] == 0 && (mi[m + Av1Mi.FilterIntra] & 1) != 0) n[mi[m + Av1Mi.FilterIntra] >> 1]++;
         return n;
     }
 
@@ -509,6 +526,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _tileStride = Av1KeyframeEncoderGpu.TileCapacity(tiles);
         int tileCount = tiles.TileCount;
         int[] constants = Av1InterEncodeKernels.BuildConstants(_p);
+        constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
         _constants = _acc.Allocate1D(constants);
         _meta = _acc.Allocate1D(constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
         long samples = (long)_p.ReconWidth * _p.ReconHeight * 3 / 2;

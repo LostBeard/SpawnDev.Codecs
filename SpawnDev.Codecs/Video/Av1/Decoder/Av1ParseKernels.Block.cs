@@ -184,7 +184,7 @@ internal static partial class Av1ParseKernels
 
         // filter intra (av1_filter_intra_allowed)
         int filterIntra = 0;
-        if (rare && !useIntrabc && st[fm + Av1FrameMeta.EnableFilterIntra] != 0 && yMode == DcPred && (pal & 0xFF) == 0
+        if (!useIntrabc && st[fm + Av1FrameMeta.EnableFilterIntra] != 0 && yMode == DcPred && (pal & 0xFF) == 0
             && T(tab, Av1Tables.BlockSizeWide, bsize) <= 32 && T(tab, Av1Tables.BlockSizeHigh, bsize) <= 32)
         {
             if (Av1SymbolGpu.ReadBool(ref r, d, ctx, cx + Av1ContextLayout.FilterIntraCdfs + bsize * 3, upd) != 0)

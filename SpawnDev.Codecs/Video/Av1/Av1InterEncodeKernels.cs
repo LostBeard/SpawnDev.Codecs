@@ -504,7 +504,9 @@ internal static class Av1InterEncodeKernels
     /// of <paramref name="mi"/> (YMode, TxType), chroma's mode to UvMode; plane 2 is predicted in the uv mode. <paramref name="p"/>: the
     /// block's tile, <paramref name="frameP"/>: the frame's parameters; <paramref name="ints"/> / <paramref name="shorts"/>: the
     /// thread's transform lane, free until the block's residual. With <see cref="WithCfl"/> chroma also tries UV_CFL_PRED: the DC
-    /// prediction plus the block's reconstructed luma (complete: plane 0 is coded before plane 1) times an alpha per plane.
+    /// prediction plus the block's reconstructed luma (complete: plane 0 is coded before plane 1) times an alpha per plane. With
+    /// <see cref="WithFilterIntra"/> luma also tries the five filter intra modes, which the block codes as DC_PRED with a filter (FilterIntra in
+    /// <paramref name="mi"/>); their default transform type and its CDF are those of the mode each stands for (Av1Tables.FimodeToIntradir).
     /// </summary>
     /// <remarks>
     /// CFL's alphas: the one of the least squared error in closed form (alpha / 8 is the slope of the residual on the luma), and
@@ -527,23 +529,26 @@ internal static class Av1InterEncodeKernels
         int tries = plane < 2 && modes != 0 ? IntraModes * 7 : 0;
         // chroma from luma: one more candidate after the modes (plane 1, for U and V), and its alphas so far
         bool tryCfl = plane == 1 & (modes & WithCfl) != 0;
-        int last = tries + (tryCfl ? 1 : 0);
+        // filter intra: five more candidates after luma's modes
+        bool tryFilter = plane == 0 & (modes & WithFilterIntra) != 0;
+        int last = tries + (tryCfl ? 1 : tryFilter ? FilterIntraModes : 0);
         int cflU = 0, cflV = 0, lumaAvg = 0;
         long best = long.MaxValue;
         int ang = mi[cell + Av1Mi.AngleDelta];
-        int mode = plane == 2 ? mi[cell + Av1Mi.UvMode] : DcPred, txType = 0, delta = plane == 2 ? (ang >> 4) - 3 : 0;
+        int mode = plane == 2 ? mi[cell + Av1Mi.UvMode] : DcPred, txType = 0, delta = plane == 2 ? (ang >> 4) - 3 : 0, filter = -1;
         // the luma both chroma planes predict from (one call site): the block's own, whole inside the frame
         if (tryCfl | (plane == 2 & mode == UvCflPred))
             lumaAvg = Av1IntraPred.CflLuma(frame, scratch, sAt, miRow * 4 * p.ReconWidth + miCol * 4, p.ReconWidth, 2 * size, 2 * size, size, size, 1, 1);
         for (int k = 0; k <= last; k++)
         {
             bool cfl = tryCfl & k == tries;   // the CFL candidate
-            int m = k < tries ? k / 7 : cfl ? DcPred : mode, dl = k < tries ? k - k / 7 * 7 - 3 : cfl ? 0 : delta;
+            int fi = k < tries ? -1 : k == last ? filter : tryFilter ? k - tries : -1;   // the filter intra mode, -1: none
+            int m = k < tries ? k / 7 : cfl | fi >= 0 ? DcPred : mode, dl = k < tries ? k - k / 7 * 7 - 3 : cfl | fi >= 0 ? 0 : delta;
             bool directional = m >= VPred && m <= D67Pred;
             if (k < tries && (m == D203Pred || (!directional && dl != 0) || (directional && tab[Av1Tables.ModeToAngleMap + m] + dl * 3 > 180))) continue;
             int planes = k < last && plane == 1 ? 2 : 1;
             // luma: [0] the mode's default type, [1] DCT_DCT (only where the default is another); chroma: [0] the derived type, U + V
-            int defType = plane == 0 ? tab[Av1Tables.YModeToTxType + m] : 0;
+            int defType = plane == 0 ? tab[Av1Tables.YModeToTxType + (fi >= 0 ? tab[Av1Tables.FimodeToIntradir + fi] : m)] : 0;
             long cost0 = 0, cost1 = long.MaxValue;
             for (int sub = 0; sub < planes; sub++)
             {
@@ -552,7 +557,7 @@ internal static class Av1InterEncodeKernels
                 int x = luma ? miCol * 4 : miCol * 2, y = luma ? miRow * 4 : miRow * 2;
                 int stride = luma ? p.ReconWidth : p.ReconWidth >> 1;
                 int at = (luma ? 0 : pl == 1 ? p.ReconUOff : p.ReconVOff) + y * stride + x;
-                PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m == UvCflPred ? DcPred : m, directional ? dl * 3 : 0, pl, size, miRow, miCol, p, frameP);
+                PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m == UvCflPred ? DcPred : m, directional ? dl * 3 : 0, fi, pl, size, miRow, miCol, p, frameP);
                 if (k == last)
                 {
                     // the choice, and CFL's second step over its DC prediction
@@ -628,10 +633,13 @@ internal static class Av1InterEncodeKernels
             if (k == last) continue;
             // a mode other than DC: about 2 bits more to code; an angle delta other than 0 about 1 more; CFL's joint sign about 2 more
             long modeRate = (m == DcPred & !cfl ? 0 : 2 * lambda) + (dl != 0 ? lambda : 0) + (cfl ? 2 * lambda : 0);
+            // where filter intra is enabled a DC_PRED block says whether it filters: no costs 1.4 bits (16x16) or 2 (8x8), yes with its mode
+            // about 2 for FILTER_DC and FILTER_D157 and 4 for the others (default_filter_intra_cdfs, default_filter_intra_mode_cdf)
+            if (tryFilter & m == DcPred) modeRate += lambda * (fi < 0 ? (size == 16 ? 1 : 2) : fi == 0 | fi == 3 ? 2 : 4);
             // both alphas 0 is DC_PRED, and has no joint sign
             if (cfl & cflU == 0 & cflV == 0) continue;
-            if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = cfl ? UvCflPred : m; delta = dl; txType = defType; }
-            if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; delta = dl; txType = 0; }
+            if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = cfl ? UvCflPred : m; delta = dl; txType = defType; filter = fi; }
+            if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; delta = dl; txType = 0; filter = fi; }
         }
         if (plane == 2) return;
         // as the decoder keeps them (read_cfl_alphas): idx U << 4 | idx V, the joint sign << 8; signs 0 zero, 1 negative, 2 positive
@@ -645,7 +653,11 @@ internal static class Av1InterEncodeKernels
                 {
                     int at = ((miRow + r) * frameP.FrameMiCols + miCol + c) * Av1Mi.Stride;
                     // AngleDelta as the decoder keeps it: y + 3 | (uv + 3) << 4 (luma first: chroma's 0 until plane 1 sets it)
-                    if (plane == 0) { mi[at + Av1Mi.YMode] = mode; mi[at + Av1Mi.TxType] = txType; mi[at + Av1Mi.AngleDelta] = (delta + 3) | 3 << 4; }
+                    if (plane == 0)
+                    {
+                        mi[at + Av1Mi.YMode] = mode; mi[at + Av1Mi.TxType] = txType; mi[at + Av1Mi.AngleDelta] = (delta + 3) | 3 << 4;
+                        mi[at + Av1Mi.FilterIntra] = filter < 0 ? 0 : 1 | filter << 1;   // as the decoder keeps it
+                    }
                     else { mi[at + Av1Mi.UvMode] = mode; mi[at + Av1Mi.Cfl] = cflInfo; mi[at + Av1Mi.AngleDelta] = (mi[at + Av1Mi.AngleDelta] & 15) | (delta + 3) << 4; }
                 }
     }
@@ -753,10 +765,10 @@ internal static class Av1InterEncodeKernels
             for (int c = 0; c < size; c++) frame[at + r * stride + c] = xfByte[r * size + c];
     }
 
-    private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13;
+    private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13, FilterIntraModes = 5;
 
-    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, and chroma from luma.</summary>
-    public const int EveryMode = 1, WithCfl = 2;
+    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, and filter intra (the sequence header enables it).</summary>
+    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4;
 
     /// <summary>
     /// An intra transform block's prediction into <paramref name="frame"/> at <paramref name="at"/>: the decoder's
@@ -764,14 +776,15 @@ internal static class Av1InterEncodeKernels
     /// transform block a plane, 64x64 superblocks, no intra edge filter). <paramref name="size"/> is the plane block's (and the
     /// transform's) size. The wave order (<see cref="IntraWaveFirstRow"/>) has every pixel the decoder may read from above, the left
     /// and above right reconstructed; below left is never ready, so the caller leaves out every angle past 180 degrees (D203, and
-    /// H_PRED with a positive angle delta). <paramref name="angleDelta"/> in degrees (angle_delta * 3).
+    /// H_PRED with a positive angle delta). <paramref name="angleDelta"/> in degrees (angle_delta * 3). <paramref name="filter"/>: the filter intra
+    /// mode (with DC_PRED), or -1.
     /// </summary>
     private static void PredictIntra(ArrayView<int> frame, int at, int stride, ArrayView<int> tab, ArrayView<int> scratch, int sAt,
-        int txSizeIdx, int mode, int angleDelta, int plane, int size, int miRow, int miCol, Av1FrameSeqEncodeParams tile, Av1FrameSeqEncodeParams frameP)
+        int txSizeIdx, int mode, int angleDelta, int filter, int plane, int size, int miRow, int miCol, Av1FrameSeqEncodeParams tile, Av1FrameSeqEncodeParams frameP)
     {
         int ss = plane > 0 ? 1 : 0;
         int bw4 = (size << ss) >> 2;   // the block's width in luma 4x4 units
-        Av1IntraPred.Predict(frame, at, stride, tab, scratch, sAt, txSizeIdx, mode, angleDelta, -1, plane, ss, ss, 8,
+        Av1IntraPred.Predict(frame, at, stride, tab, scratch, sAt, txSizeIdx, mode, angleDelta, filter, plane, ss, ss, 8,
             size, size, 0, 0, (frameP.FrameMiCols - bw4 - miCol) * 32, (frameP.FrameMiRows - bw4 - miRow) * 32,
             miRow > tile.TileMiRowStart, miCol > tile.TileMiColStart, miRow, miCol, bw4 == 4 ? Block16x16 : Block8x8, PartitionNone,
             Block64x64, tile.TileMiColEnd, tile.TileMiRowEnd, false, 0);
@@ -858,7 +871,8 @@ internal static class Av1InterEncodeKernels
                     SymbolizeCoefficients(sym, slotBase, ref n, constsByte, constsUshort, coefs,
                         slot * Av1FrameSequentialEncodeKernel.SlotInts + (whole ? 0 : k * Av1FrameSequentialEncodeKernel.CoefsPerLeaf8),
                         levels, sbCols, miRow, miCol, whole, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] > 0, p,
-                        mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.YMode], mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType], constants);
+                        mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.YMode], mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.FilterIntra],
+                        mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType], constants);
             }
         }
     }
@@ -867,10 +881,11 @@ internal static class Av1InterEncodeKernels
     private static void SymbolizeCoefficients(
         ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort,
         ArrayView<int> coefs, int coefBase, ArrayView<byte> levels, int sbCols, int miRow, int miCol, bool whole, bool inter, Av1FrameSeqEncodeParams p,
-        int mode, int lumaType, ArrayView<int> constants)
+        int mode, int filterIntra, int lumaType, ArrayView<int> constants)
     {
         int size = whole ? 4 : 2;
-        int yMode = inter ? 0 : mode;   // an intra block's luma tx_type CDF is its mode's
+        // an intra block's luma tx_type CDF is its mode's, or that of the mode its filter stands for
+        int yMode = inter ? 0 : (filterIntra & 1) != 0 ? constants[TabAt + Av1Tables.FimodeToIntradir + (filterIntra >> 1)] : mode;
         // and its transform type IntraPlane's choice (mi TxType, the residual pass's): its symbol in the reduced intra set (DTT4_IDTX, 2)
         int txSym = 1;
         if (!inter)
@@ -892,7 +907,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode with their angles or CFL's alphas (palette and filter intra are off). A
+    /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode with their angles or CFL's alphas, the filter intra mode where it is enabled (palette is off). A
     /// block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv, then drl_mode and the vector
     /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode. Nothing else is coded: no segmentation, CDEF or delta q; TX_MODE_LARGEST; the frame's filter, SIMPLE motion.
     /// </summary>
@@ -937,6 +952,13 @@ internal static class Av1InterEncodeKernels
                 }
             }
             if (uvMode >= VPred && uvMode <= D67Pred) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.AngleDeltaCdf + (uvMode - VPred) * 8, angles >> 4, 7);
+            // read_filter_intra_mode_info: allowed for DC_PRED up to 32x32
+            if (yMode == DcPred && constants[MetaAt + Av1FrameMeta.EnableFilterIntra] != 0)
+            {
+                int filter = mi[own + Av1Mi.FilterIntra];
+                Bool(sym, slotBase, ref n, constants, Av1ContextLayout.FilterIntraCdfs + bsize * 3, filter & 1);
+                if ((filter & 1) != 0) Symbol(sym, slotBase, ref n, constants, Av1ContextLayout.FilterIntraModeCdf, filter >> 1, FilterIntraModes);
+            }
             return;
         }
 

@@ -39,12 +39,12 @@ internal static class Av1KeyframeFraming
     /// </remarks>
     internal static byte[] BuildFramingBlob(
         int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen,
-        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null)
+        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, bool filterIntra = false)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
-        var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null);
-        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null));
+        var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null, filterIntra);
+        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null, filterIntra));
         byte[] uncompressedHeader = BuildUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
@@ -72,11 +72,11 @@ internal static class Av1KeyframeFraming
     /// there is one candidate without a size limit.
     /// </summary>
     internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen,
-        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null)
+        int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, bool filterIntra = false)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height,
-            BuildLevelCandidates(width, height, tiles, 30, 1, cdef != null)[0].Signal, cdef != null));
+            BuildLevelCandidates(width, height, tiles, 30, 1, cdef != null, filterIntra)[0].Signal, cdef != null, filterIntra));
         byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
         byte[] header = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
@@ -122,7 +122,7 @@ internal static class Av1KeyframeFraming
     /// frames per second, can signal (<see cref="Av1Level.Signals"/>: in order of preference, the last one maximum
     /// parameters), each with its prefix bytes and its frame size limit.
     /// </summary>
-    internal static List<LevelCandidate> BuildLevelCandidates(int width, int height, Av1TileLayout tiles, int frameRateNum, int frameRateDen, bool cdef = false)
+    internal static List<LevelCandidate> BuildLevelCandidates(int width, int height, Av1TileLayout tiles, int frameRateNum, int frameRateDen, bool cdef = false, bool filterIntra = false)
     {
         var stream = new Av1LevelStream
         {
@@ -133,7 +133,7 @@ internal static class Av1KeyframeFraming
         var list = new List<LevelCandidate>();
         foreach (var signal in Av1Level.Signals(stream))
         {
-            byte[] shPayload = Av1SequenceHeaderWriter.EmitPayload(BuildSequenceHeaderConfig(width, height, signal, cdef));
+            byte[] shPayload = Av1SequenceHeaderWriter.EmitPayload(BuildSequenceHeaderConfig(width, height, signal, cdef, filterIntra));
             byte[] shObu = Av1ObuWriter.EmitObu(Av1ObuType.SequenceHeader, shPayload, hasSizeField: true);
             var prefix = new byte[tdObu.Length + shObu.Length];
             Buffer.BlockCopy(tdObu, 0, prefix, 0, tdObu.Length);
@@ -155,8 +155,9 @@ internal static class Av1KeyframeFraming
     // Sequence header
     // ------------------------------------------------------------------
 
-    /// <summary>The sequence header of this encoder's streams; <paramref name="cdef"/>: enable_cdef (every frame header then codes CDEF's parameters).</summary>
-    internal static Av1SequenceHeaderConfig BuildSequenceHeaderConfig(int width, int height, Av1LevelSignal level, bool cdef = false)
+    /// <summary>The sequence header of this encoder's streams; <paramref name="cdef"/>: enable_cdef (every frame header then codes CDEF's parameters);
+    /// <paramref name="filterIntra"/>: enable_filter_intra (every DC_PRED block then says whether it filters).</summary>
+    internal static Av1SequenceHeaderConfig BuildSequenceHeaderConfig(int width, int height, Av1LevelSignal level, bool cdef = false, bool filterIntra = false)
     {
         return new Av1SequenceHeaderConfig
         {
@@ -171,7 +172,7 @@ internal static class Av1KeyframeFraming
             SubsamplingY = 1,
             ColorRangeFull = false,
             Use128x128Superblock = false,
-            EnableFilterIntra = false,
+            EnableFilterIntra = filterIntra,
             EnableIntraEdgeFilter = false,
             EnableInterintraCompound = false,
             EnableMaskedCompound = false,
