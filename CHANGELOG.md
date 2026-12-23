@@ -8,7 +8,8 @@
   the one only computes. API: `FlacMd5Kernels` is gone.
 - **FIXED: writing an MP3 had launches as long as the music**: the bit reservoir's plan, the variable bit rate's frame layout and the frames' main data
   positions each walked every frame with one thread in one launch, and the audio's CRC a megabyte. A launch now does 512 frames, and the CRC is computed in
-  segments, side by side, and joined; the quantizers' launches are submitted one by one. The files are the same.
+  segments, side by side, and joined; the constant bit rate's quantizer does 8 of its up to 64 iterations a launch, and the quantizers' launches are
+  submitted one by one. The files are the same.
   API: `Mp3EncodeKernels`' kernels for these take other arguments.
 - **FIXED: the libwebp-exact lossless WebP encoder had launches of up to a second on a slow GPU** (RX 590: 951 ms, eight in a row 1988 ms, where Windows resets
   a GPU after about 2 s). Its launches are bounded by the work in them now, not by a count of tiles or iterations; copying, clearing and adding up the

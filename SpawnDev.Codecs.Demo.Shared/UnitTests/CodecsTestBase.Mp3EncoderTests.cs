@@ -327,13 +327,14 @@ public abstract partial class CodecsTestBase
             foreach (int? quality in new int?[] { null, 4 })
             {
                 byte[]? first = null;
-                foreach (var (perLaunch, segments) in new[] { (7, 3), (512, 4096), (1 << 20, 1 << 20) })
+                foreach (var (perLaunch, segments, iterations) in new[] { (7, 3, 1), (512, 4096, 8), (1 << 20, 1 << 20, 64) })
                 {
                     enc.FramesPerLaunch = perLaunch;
                     enc.CrcSegmentsPerLaunch = segments;
+                    enc.QuantizerIterations = iterations;
                     byte[] file = await enc.EncodeAsync(src, 1, rate, new Mp3EncodeOptions { BitrateKbps = 32, VbrQuality = quality, WriteId3 = false });
                     first ??= file;
-                    True(file.AsSpan().SequenceEqual(first), $"VBR {quality}: {perLaunch} frames and {segments} CRC segments a launch give another file");
+                    True(file.AsSpan().SequenceEqual(first), $"VBR {quality}: {perLaunch} frames, {segments} CRC segments and {iterations} iterations a launch give another file");
                 }
                 int x = 4 + 9, infoBytes = 72000 * new[] { 0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160 }[first![2] >> 4] / rate;   // MPEG-2.5 mono
                 frames = first[x + 8] << 24 | first[x + 9] << 16 | first[x + 10] << 8 | first[x + 11];

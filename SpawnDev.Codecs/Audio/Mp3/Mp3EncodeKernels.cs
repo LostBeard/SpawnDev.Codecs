@@ -47,8 +47,18 @@ public static class Mp3EncodeKernels
     /// <summary>The psychoacoustic model's scratch floats per unit: group energies (39), tonalities (39).</summary>
     public const int ScratchFloats = 78;
 
-    /// <summary>Ints of the quantizer's per-unit work view: group-over flags (39), best scalefactors (36).</summary>
-    public const int WorkInts = 75;
+    /// <summary>Ints of the quantizer's per-unit work view: group-over flags (39), best scalefactors (36), and what the next launch goes on with (7).</summary>
+    public const int WorkInts = 82;
+
+    // what a granule's outer loop goes on with in the next launch, after those 75
+    private const int WPhase = 75, WIter = 76, WGainMin = 77, WOver = 78, WOverDb = 79, WGain = 80, WScale = 81;
+    private const int Amplifying = 0, Choosing = 1, Finished = 2;
+
+    /// <summary>The most iterations of the outer loop.</summary>
+    private const int OuterIterations = 64;
+
+    /// <summary>Launches of <see cref="QuantizeKernel"/> that finish every granule: the outer loop's, and one for what follows it.</summary>
+    public static int QuantizeLaunches(int iterations) => (OuterIterations + iterations - 1) / iterations + 1;
 
     /// <summary>
     /// Largest scalefactor of a group: long bands 15 in 0..10, 7 in 11..20 (4 / 3 bits), none in band 21; short groups 15
@@ -952,9 +962,12 @@ public static class Mp3EncodeKernels
     /// switching to scalefac_scale 1 when a scalefactor would overflow, until no group is over or nothing can be
     /// amplified. The iteration with the fewest groups over (then the least noise above the masks) is kept; ix and the
     /// side info written.
+    /// An iteration quantizes the granule and counts its bits again and again, one value after another, and there may be 64. So a launch does at most
+    /// <paramref name="iterations"/>, and the next goes on (<see cref="QuantizeLaunches"/>; <paramref name="launch"/> 0 starts).
     /// </summary>
     public static void QuantizeKernel(Index1D i0, ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, ArrayView<int> ix,
-        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, ArrayView<int> work, int lsf, int requantOnly, int first)
+        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, ArrayView<int> work, int lsf, int requantOnly, int first,
+        int launch, int iterations)
     {
         int index = first + i0;
         long at = (long)index * 576;
@@ -965,22 +978,38 @@ public static class Mp3EncodeKernels
         int bt = side[s + SBlockType];
         int groups = Groups(bt), nScf = ScfCount(bt);
         int budget = XMath.Min(side[s + SBudget], 4095);
-        side[s + SScfScale] = 0;
-        for (int b = 0; b < 39; b++) side[s + SScf + b] = 0;
-        SetSubblockGains(xr, at, side, s, tables, xmin, xo);
-        int gMin = MinGain(xr, at);
-        if (gMin < 0 || budget <= 0)
+        if (launch == 0)
         {
-            ZeroGranule(ix, at, side, s);
-            return;
+            side[s + SScfScale] = 0;
+            for (int b = 0; b < 39; b++) side[s + SScf + b] = 0;
+            SetSubblockGains(xr, at, side, s, tables, xmin, xo);
+            int least = MinGain(xr, at);
+            if (least < 0 || budget <= 0)
+            {
+                ZeroGranule(ix, at, side, s);
+                work[wo + WPhase] = Finished;
+                return;
+            }
+            work[wo + WPhase] = Amplifying;
+            work[wo + WIter] = 0;
+            work[wo + WGainMin] = least;
+            work[wo + WOver] = int.MaxValue;
+            work[wo + WOverDb] = (int)Interop.FloatAsInt(float.MaxValue);
+            work[wo + WGain] = 255;
+            work[wo + WScale] = 0;
+            for (int b = 0; b < nScf; b++) work[wo + 39 + b] = 0;
         }
+        int phase = work[wo + WPhase];
+        if (phase == Finished) return;
 
         // best iteration so far: (groups over, noise above the masks in dB), its gain, scalefac_scale and scalefactors
-        int bestOver = int.MaxValue, bestGain = 255, bestScale = 0;
-        float bestOverDb = float.MaxValue;
-        for (int b = 0; b < nScf; b++) work[wo + 39 + b] = 0;
-        for (int iter = 0; iter < 64; iter++)
+        int gMin = work[wo + WGainMin], bestOver = work[wo + WOver], bestGain = work[wo + WGain], bestScale = work[wo + WScale];
+        float bestOverDb = Interop.IntAsFloat((uint)work[wo + WOverDb]);
+        int iter = work[wo + WIter], end = XMath.Min(iter + iterations, OuterIterations);
+        bool ended = false;   // left by a break: no iteration follows
+        for (; phase == Amplifying && iter < end; iter++)
         {
+            ended = true;
             int part2 = ScfBits(side, s, lsf, out _);
             if (part2 < 0) break;
             int g = InnerLoop(xr, xr34, ix, at, side, s, tables, gMin, budget - part2);
@@ -1033,7 +1062,19 @@ public static class Mp3EncodeKernels
                 side[s + SScfScale] = 1;
                 for (int b = 0; b < nScf; b++) side[s + SScf + b] = (side[s + SScf + b] + 1) >> 1;
             }
+            ended = false;
         }
+        if (phase == Amplifying)
+        {
+            work[wo + WPhase] = ended | iter >= OuterIterations ? Choosing : Amplifying;
+            work[wo + WIter] = iter;
+            work[wo + WOver] = bestOver;
+            work[wo + WOverDb] = (int)Interop.FloatAsInt(bestOverDb);
+            work[wo + WGain] = bestGain;
+            work[wo + WScale] = bestScale;
+            return;
+        }
+        work[wo + WPhase] = Finished;
         // the best iteration, then the best region split and tables
         side[s + SScfScale] = bestScale;
         for (int b = 0; b < nScf; b++) side[s + SScf + b] = work[wo + 39 + b];
