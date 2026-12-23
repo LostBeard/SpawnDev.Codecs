@@ -260,7 +260,8 @@ public sealed class OpusEncoderGpu : IDisposable
     /// <summary>The application the encoder was created for.</summary>
     public OpusEncoderApplication Application { get; }
 
-    /// <summary>Bits per second (OPUS_SET_BITRATE): 500..300000 for each channel, as libopus limits it,
+    /// <summary>Bits per second (OPUS_SET_BITRATE): 500..300000 for each channel, as libopus limits it (a variable rate goes no
+    /// higher than 260000),
     /// <see cref="BitrateAuto"/> (the default) or <see cref="BitrateMax"/>.</summary>
     public int Bitrate
     {
@@ -653,7 +654,7 @@ public sealed class OpusEncoderGpu : IDisposable
         if (Vbr)
         {
             _celtConstrainedVbr = VbrConstraint ? 1 : 0;
-            _celtBitrate = bitrate;
+            _celtBitrate = Math.Min(bitrate, 260000 * ChannelCount);                         // CELT's own limit (its OPUS_SET_BITRATE)
         }
         // libopus skips CELT when ec_tell (1 bit) exceeds the budget; the too-small-packet path above already took every
         // budget under 3 bytes, so CELT always runs here. CELT never writes past nbCompressedBytes, so libopus' "SILK

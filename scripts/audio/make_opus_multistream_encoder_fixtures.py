@@ -78,6 +78,7 @@ CASES = [
     ("stereo_streams_forced_mono", 48000, 4, "2 2 0,1,2,3", "Audio", 10000, 16, 7662, "0:Bitrate=64000 0:ForceChannels=1 8:ForceChannels=2", "two stereo streams coded in mono, then in stereo"),
     ("one_stream_stereo", 48000, 2, "family 1", "Audio", 20000, 12, 1500, "0:Bitrate=96000", "stereo: one stream, no surround sound"),
     ("one_stream_mono_over_the_limit", 48000, 1, "family 0", "Audio", 20000, 6, 4000, "0:Bitrate=510000 0:Vbr=0", "libopus takes 300 kb/s at most for a channel"),
+    ("one_stream_mono_variable_over_the_limit", 48000, 1, "family 0", "Audio", 20000, 10, 4000, "0:Bitrate=300000", "and CELT 260 at a variable rate"),
     ("projection_4", 48000, 4, "projection", "Audio", 20000, 14, 7662, "0:Bitrate=160000", "the first order through a matrix: two stereo streams"),
     ("projection_11_cbr", 48000, 11, "projection", "Audio", 20000, 6, 15000, "0:Bitrate=420000 0:Vbr=0", "the second order and a stereo pair through a matrix, constant rate"),
     ("projection_38_auto_rate", 24000, 38, "projection", "Audio", 20000, 2, 60000, "0:Complexity=1", "the fifth order and a stereo pair: 19 streams"),
