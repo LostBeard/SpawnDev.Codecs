@@ -42,6 +42,7 @@
   with a motion vector each, still areas one block of up to 64x64, with transforms as large where they pay. Intra blocks can have a palette of two to eight
   colours, for screens (a 352x288 screen's key frame: 69752 / 20519 bytes, off / on, at a luma error of 1.10 / 0.15). Intra modes are weighed by the bits they
   take with the frame's probabilities instead of a fixed guess. On two real clips the block sizes save 9.6 and 4.9 % at the same luma PSNR.
+  Inter blocks no longer code the weakest coefficients, which on the same clips takes the saving of 8x8 and large blocks from 8.9 and 4.1 % to 11.4 and 10.9 %.
 - **AV1 files: probabilities that adapt.** The entropy coder's probabilities follow the picture, block by block, and an inter frame goes on
   with those of the frame before it; before, every frame used the standard's fixed ones. The same pictures, fixed / adapting: a textured
   key frame 37235 / 35177 bytes, a smooth one 15242 / 13580, an inter frame with a new object 17766 / 16105 (352x288, q 60); at q 140

@@ -68,8 +68,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     internal bool SmallBlocks;
 
     /// <summary>
-    /// The quantizer's dead zone (<see cref="Av1ForwardQuantizerGpu.DeadZone"/>) of inter and of intra blocks. Round to nearest until measured; the VP9
-    /// encoder's inter frames have 100 and 48, which took a third off their bytes at the same luma PSNR.
+    /// The quantizer's dead zone (<see cref="Av1ForwardQuantizerGpu.DeadZone"/>) of inter and of intra blocks; here round to nearest, files have
+    /// 100 / 48 for inter blocks. Two real clips, with the block sizes below, bytes at the same luma PSNR against round to nearest's -8.9 and -4.1 %: inter 86 / 42
+    /// -11.8 and -10.6 %, 100 / 48 -11.4 and -10.9 %, 116 / 48 -8.2 and -9.5 %. Intra blocks lose with any: 80 / 50 -8.1 and -3.5 %, 100 / 48 -6.1 and -0.3 %.
     /// </summary>
     internal int InterDeadZone = Av1ForwardQuantizerGpu.RoundToNearest, IntraDeadZone = Av1ForwardQuantizerGpu.RoundToNearest;
 

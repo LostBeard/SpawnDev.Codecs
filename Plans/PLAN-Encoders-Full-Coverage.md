@@ -191,7 +191,9 @@ reference_select = 0, every global motion type IDENTITY.
 - [~] Defaults of AV1 files (`VideoFileEncoderGpu.NewAv1Encoder`), decided 2026-12-23 by the bench (Velocity, clips 015 / 1410, 8 frames, bytes at equal PSNR against the five filters and
       tools files had before): 8x8 blocks -8.6 / -4.0 %, with large blocks -8.9 / -4.1, with large transforms -9.6 / -4.9, real prices and palettes on top (see M7e-4). Without CDEF +5.3 / +6.2,
       restoration +5.0 / +2.8, adapting probabilities +3.3 / +2.0, edge filter +0.8 / +0.1, filter intra +0.5 / +0.1. Restoration units of 64 +0.7 / +0.2 and all sixteen sets +0.2 / -0.1: off.
-      Open: the quantizer's dead zones and `DropLambdaDivisor` (still round to nearest, nothing dropped; VP9 gained a third), Chrome's pipeline build time with all of them on.
+      The quantizer's dead zone, inter blocks (8x8 and large blocks, round to nearest -8.9 / -4.1): 86 / 42 -11.8 / -10.6, 100 / 48 -11.4 / -10.9 (taken), 116 / 48 -8.2 / -9.5.
+      Intra blocks keep round to nearest: 80 / 50 -8.1 / -3.5, 100 / 48 -6.1 / -0.3 (the key frame alone loses 2 to 9 points). Against libaom then +59.9 / +26.1 %.
+      Open: `DropLambdaDivisor`, Chrome's pipeline build time with all of them on.
 - [ ] M10 inter tools the frame header still leaves off (2026-12-23; files are 36 to 68 % larger than libaom's at equal PSNR, one pass, no frames ahead, clips 1410 and 015, 8 frames).
       First what M7f's tiles are worth (bench runs with AV1_BENCH_TILE 2, 4, 16), then in this order, each measured by the bench before the next:
       a. 1/8 pixel vectors (allow_high_precision_mv, for finer quantizers): one more RefineKernel step, the hp bit in the vector's symbols.
