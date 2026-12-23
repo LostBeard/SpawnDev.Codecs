@@ -38,6 +38,86 @@ internal static class Vp9EncodeCost
     }
 
     /// <summary>
+    /// The price of the partitions a block of a 16x16 position opens, that position's node and its own. The context is made from the blocks above and left of it
+    /// (<paramref name="above"/>, <paramref name="left"/>: their mode info records, -1: none).
+    /// </summary>
+    public static int Partitions(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, bool key, int bsize, int above, int left, int miRow, int miCol, int miRows, int miCols)
+    {
+        int own = Vp9BlockSymbols.PartitionOf(t, bsize, out int level), aboveSize = 0, leftSize = 0, price = 0;
+        if (above >= 0) aboveSize = t[Vp9T.PartitionContextLookup + mi[above * Vp9Mi.Stride + Vp9Mi.SbType] * 2];
+        if (left >= 0) leftSize = t[Vp9T.PartitionContextLookup + mi[left * Vp9Mi.Stride + Vp9Mi.SbType] * 2 + 1];
+        for (int k = 0; k < 6; k++)
+        {
+            int node = k < 3 ? 1 : 0, half = (1 << node) >> 1;   // 16x16, then 8x8
+            bool opens = node >= level & ((miRow | miCol) & ((1 << node) - 1)) == 0;
+            if (opens)
+            {
+                int at = (node * 4 + ((leftSize >> node) & 1) * 2 + ((aboveSize >> node) & 1)) * 3 + (k < 3 ? k : k - 3), p;
+                int bit = Vp9BlockSymbols.PartitionBit(node == level ? own : 3, k < 3 ? k : k - 3, miRow + half < miRows, miCol + half < miCols);
+                if (key) p = t[Vp9T.KfPartitionProbs + at];
+                else p = ctx[Vp9Ctx.Partition + at];
+                if (bit >= 0) price += Bit(t, bit, p);
+            }
+        }
+        return price;
+    }
+
+    /// <summary>
+    /// About what an inter block with the vector <paramref name="mv"/> costs besides partition, skip flag and coefficients: LAST, its mode, the vector. Which vectors
+    /// a decoder predicts is only known once every block is chosen; here those of the blocks above and left of it (records, -1: none).
+    /// </summary>
+    public static int InterMode(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, int mv, int above, int left)
+    {
+        int first = 0, second = 0, zeros = 0;
+        if (left >= 0)
+        {
+            first = mi[left * Vp9Mi.Stride + Vp9Mi.Mv0];
+            if (first == 0) zeros++;
+        }
+        if (above >= 0)
+        {
+            second = first;
+            first = mi[above * Vp9Mi.Stride + Vp9Mi.Mv0];
+            if (first == 0) zeros++;
+        }
+        // BOTH_PREDICTED 2, ZERO_PLUS_PREDICTED 1, BOTH_ZERO 0; the tree: ZERO 0, NEAREST 10, NEAR 110, NEW 111
+        int p = Vp9Ctx.InterMode + (2 - zeros) * 3, depth = mv == 0 ? 0 : mv == first ? 1 : mv == second ? 2 : 3;
+        int price = Bit(t, 1, ctx[Vp9Ctx.IntraInter]) + Bit(t, 0, ctx[Vp9Ctx.SingleRef + 4 * 2]);   // among other blocks of LAST
+        for (int k = 0; k < 3; k++)
+            if (depth >= k) price += Bit(t, depth > k ? 1 : 0, ctx[p + k]);
+        if (depth == 3)
+        {
+            int dRow = Vp9ParseKernels.MvRow(mv) - Vp9ParseKernels.MvRow(first), dCol = Vp9ParseKernels.MvCol(mv) - Vp9ParseKernels.MvCol(first);
+            int joint = (dRow != 0 ? 2 : 0) | (dCol != 0 ? 1 : 0);
+            for (int k = 0; k < 3; k++)
+                if (joint >= k) price += Bit(t, joint > k ? 1 : 0, ctx[Vp9Ctx.MvJoints + k]);
+            for (int k = 0; k < 2; k++)
+                if ((joint & (2 >> k)) != 0) price += VectorComponent(t, ctx, k, k == 0 ? dRow : dCol);
+        }
+        return price;
+    }
+
+    /// <summary>What <see cref="Vp9BlockSymbols"/> writes for a component (0 row, 1 column) of a vector difference that is not 0.</summary>
+    private static int VectorComponent(ArrayView<int> t, ArrayView<int> ctx, int component, int v)
+    {
+        int comp = Vp9Ctx.MvComp + component * Vp9Ctx.MvCompStride, z = (v < 0 ? -v : v) - 1, c = Vp9BlockSymbols.MvClass(z);
+        int o = z - (c != 0 ? 2 << (c + 2) : 0), d = o >> 3, fraction = (o >> 1) & 3;
+        int price = Bit(t, v < 0 ? 1 : 0, ctx[comp + Vp9Ctx.MvSign]);
+        int bits = t[Vp9EncT.ClassTok + c * 2], node = 0;
+        for (int i = t[Vp9EncT.ClassTok + c * 2 + 1] - 1; i >= 0; i--)
+        {
+            int bit = (bits >> i) & 1;
+            price += Bit(t, bit, ctx[comp + Vp9Ctx.MvClasses + (node >> 1)]);
+            node = t[Vp9T.MvClassTree + node + bit];
+        }
+        for (int i = 0; i < (c == 0 ? 1 : c); i++) price += Bit(t, (d >> i) & 1, ctx[comp + (c == 0 ? Vp9Ctx.MvClass0 : Vp9Ctx.MvBits + i)]);
+        int fp = comp + (c == 0 ? Vp9Ctx.MvClass0Fp + d * 3 : Vp9Ctx.MvFp);
+        for (int k = 0; k < 3; k++)
+            if (fraction >= k) price += Bit(t, fraction > k ? 1 : 0, ctx[fp + k]);
+        return price;
+    }
+
+    /// <summary>
     /// A transform block's coefficients (at the start of <paramref name="coefs"/>, raster order) to levels in place; returns what they cost. All of them become 0
     /// when that costs no more. <paramref name="model"/>: transform size * 4 + chroma * 2 + inter; <paramref name="start"/>: the first coefficient's context.
     /// </summary>

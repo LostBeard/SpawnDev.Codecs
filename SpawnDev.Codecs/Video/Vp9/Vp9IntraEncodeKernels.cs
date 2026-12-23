@@ -10,7 +10,8 @@
 //
 // The choice: for every transform size and mode the prediction, the forward transform of the residual with the mode's transform type
 // (DCT / ADST per direction; chroma always DCT), and the levels' cost (Vp9EncodeCost.Levels) + the price of mode and size. Then the
-// best one again, kept.
+// best one again, kept. With SmallBlocks a 16x16 position is coded as one block, then as four 8x8 blocks one after another, each with
+// modes and transform size of its own; when that costs more, as one block again.
 
 using ILGPU;
 using SpawnDev.Codecs.Video.Av1;
@@ -41,8 +42,8 @@ internal static class Vp9IntraEncodeKernels
         if (rMin < 0) rMin = 0;
         int leafRow = rMin + i, leafCol = diag - leafRow;
         bool live = leafRow < leafRows & leafCol >= 0;
-        int miRow = leafRow * 2, miCol = leafCol * 2, rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
-        if (live) live = mi[b + Vp9Mi.Ref0] == Vp9Mi.IntraFrame;
+        int first = (leafRow * 2 * miCols + leafCol * 2) * Vp9Mi.Stride;
+        if (live) live = mi[first + Vp9Mi.Ref0] == Vp9Mi.IntraFrame;
         if (!live) return;
 
         // 2688 bytes of function-scope arrays per thread (see Vp9InterEncodeKernels.ForwardKernel): the residual; the coefficients, then the
@@ -51,89 +52,126 @@ internal static class Vp9IntraEncodeKernels
         var coefs = LocalMemory.Allocate<int>(256 + 256 + 32);
 
         bool key = a[Vp9IArg.Key] != 0;
-        int bsize = mi[b + Vp9Mi.SbType], grid = a[Vp9RArg.GridOffset], sbCols = a[Vp9RArg.SbCols];
-        int wide = t[Vp9T.Num8x8BlocksWideLookup + bsize], high = t[Vp9T.Num8x8BlocksHighLookup + bsize];
-        int toTop = -(miRow * 64), toBottom = (miRows - high - miRow) * 64, toLeft = -(miCol * 64), toRight = (miCols - wide - miCol) * 64;
-        int tileMiCol = Vp9ReconKernels.TileColStart(miCol, miCols, a[Vp9RArg.Log2TileCols]);
-        int above = -1, left = -1;
-        if (miRow != 0) above = mi[grid + rec - miCols];
-        if (miCol > tileMiCol) left = mi[grid + rec - 1];
-        int tb = ((miRow >> 3) * sbCols + (miCol >> 3)) * Vp9PLayout.SbStride;
-        int e = tb + Vp9PLayout.SbBlocks + mi[b + Vp9Mi.TableSlot] * Vp9PLayout.BlkStride;
-        int bwl = sbBuf[e + Vp9PLayout.BlkBwl];   // log2 of the width in 4 pixel units
+        int grid = a[Vp9RArg.GridOffset], sbCols = a[Vp9RArg.SbCols];
         int scratchAt = i * ThreadInts, dqAt = scratchAt + Vp9RArg.Scratch;
         long lambda = a[Vp9IArg.IntraLambda];
         int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7];
-        mi[b + Vp9Mi.Skip] = 0;   // the second transform block of a plane takes its context from the first one's eob
-        int maxTx = t[Vp9T.MaxTxsizeLookup + bsize], sizes = a[Vp9IArg.TxSelect] != 0 ? maxTx + 1 : 1;
-        int txCtx = Vp9ParseContexts.TxSizeContext(mi, above, left, maxTx);
-        int any = 0;
-        for (int group = 0; group < 2; group++)   // luma with its transform size, then U and V with one mode (their size follows from luma's)
+        int leafSize = mi[first + Vp9Mi.SbType], leafWide = t[Vp9T.Num8x8BlocksWideLookup + leafSize], leafHigh = t[Vp9T.Num8x8BlocksHighLookup + leafSize];
+        bool choose = a[Vp9IArg.SmallBlocks] != 0 & leafSize > Vp9Mi.Block8x8;
+        long wholeCost = 0, splitCost = 0;
+        int wholeMode = 0, wholeUv = 0, wholeTx = 0;
+        for (int step = 0; step < (choose ? 6 : 1); step++)   // the whole position, its four quarters, the whole again
         {
-            bool luma = group == 0;
-            int sx = luma ? 0 : a[Vp9RArg.SsX], sy = luma ? 0 : a[Vp9RArg.SsY];
-            int bx4 = (miCol * 2) >> sx, by4 = (miRow * 2) >> sy, rows4 = (high * 2) >> sy;
-            if (rows4 > ((miRows * 2) >> sy) - by4) rows4 = ((miRows * 2) >> sy) - by4;
-            int dcQ = a[luma ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[luma ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
-            int modeProbs;
-            if (!luma) modeProbs = (key ? Vp9T.KfUvModeProb : Vp9Ctx.UvMode) + mi[b + Vp9Mi.Mode] * 9;
-            else if (key) modeProbs = Vp9ParseKernels.KfYModeProbs(mi, rec, above, left, 0);
-            else modeProbs = Vp9Ctx.YMode + t[Vp9T.SizeGroupLookup + bsize] * 9;
-
-            long best = long.MaxValue;
-            int bestMode = 0, bestTx = maxTx, rounds = luma ? Modes * sizes : Modes;
-            for (int m = 0; m <= rounds; m++)
+            bool again = step == 5, quarter = step > 0 & !again, run = step == 0;
+            int miRow = leafRow * 2, miCol = leafCol * 2, wide = leafWide, high = leafHigh;
+            if (quarter)
             {
-                bool keep = m == rounds;   // the last round: the best one's, for good
-                int size = m / Modes, mode = keep ? bestMode : m - size * Modes, blockTx = keep ? bestTx : maxTx - size;
-                if (luma) mi[b + Vp9Mi.TxSize] = blockTx;
-                int tx = Vp9BlockSymbols.PlaneTx(mi, t, b, group, sx, sy), n = 4 << tx, count = n * n;
-                int across = Vp9BlockSymbols.TxAcross(t, bsize, tx, sx, bx4, (miCols * 2) >> sx);
-                int blocks = across * ((rows4 + (1 << tx) - 1) >> tx), jobs = luma ? blocks : 2 * blocks;
-                int type = luma ? t[Vp9T.IntraModeToTxTypeLookup + mode] : 0;
-                int price = Vp9EncodeCost.Mode(t, ctx, modeProbs, key, mode);
-                if (luma & sizes > 1) price += Vp9EncodeCost.TxSize(t, ctx, maxTx, txCtx, blockTx);
-                long cost = (lambda * price) >> 9;
-                for (int job = 0; job < jobs & (keep | cost < best); job++)
+                miRow += (step - 1) >> 1;
+                miCol += (step - 1) & 1;
+                wide = 1;
+                high = 1;
+                run = miRow < miRows & miCol < miCols & splitCost < wholeCost;
+            }
+            if (again) run = splitCost >= wholeCost;
+            if (run)
+            {
+                int rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
+                if (step > 0) Vp9InterEncodeKernels.WriteBlock(a, mi, sbBuf, miRow, miCol, wide, high, true, 0);
+                int bsize = mi[b + Vp9Mi.SbType];
+                int toTop = -(miRow * 64), toBottom = (miRows - high - miRow) * 64, toLeft = -(miCol * 64), toRight = (miCols - wide - miCol) * 64;
+                int tileMiCol = Vp9ReconKernels.TileColStart(miCol, miCols, a[Vp9RArg.Log2TileCols]);
+                int above = -1, left = -1;
+                if (miRow != 0) above = mi[grid + rec - miCols];
+                if (miCol > tileMiCol) left = mi[grid + rec - 1];
+                int tb = ((miRow >> 3) * sbCols + (miCol >> 3)) * Vp9PLayout.SbStride;
+                int e = tb + Vp9PLayout.SbBlocks + mi[b + Vp9Mi.TableSlot] * Vp9PLayout.BlkStride;
+                int bwl = sbBuf[e + Vp9PLayout.BlkBwl];   // log2 of the width in 4 pixel units
+                mi[b + Vp9Mi.Skip] = 0;   // the second transform block of a plane takes its context from the first one's eob
+                int maxTx = t[Vp9T.MaxTxsizeLookup + bsize], sizes = a[Vp9IArg.TxSelect] != 0 ? maxTx + 1 : 1;
+                int txCtx = Vp9ParseContexts.TxSizeContext(mi, above, left, maxTx);
+                int any = 0, partitions = Vp9EncodeCost.Partitions(t, ctx, mi, key, bsize, above, left, miRow, miCol, miRows, miCols);
+                long coded = (lambda * partitions) >> 9, skipped = coded;   // the block's cost, with its coefficients and without any
+                for (int group = 0; group < 2; group++)   // luma with its transform size, then U and V with one mode (their size follows from luma's)
                 {
-                    int plane = luma ? 0 : job < blocks ? 1 : 2, k = job < blocks ? job : job - blocks;
-                    int down = k / across, x4 = bx4 + ((k - down * across) << tx), y4 = by4 + (down << tx);
-                    int stride = a[Vp9RArg.Cur + plane * 4 + 1], at = y4 * 4 * stride + x4 * 4;
-                    int dstAt = a[Vp9RArg.Cur + plane * 4] + at, srcAt = a[Vp9IArg.SrcY + plane] + at;
-                    Vp9IntraPred.Predict<Vp9Bits8>(bwl - sx, tx, mode, x4 - bx4, y4 - by4, miRow != 0, miCol > tileMiCol, toLeft, toTop, toRight, toBottom, sx, sy,
-                        a[Vp9RArg.Cur + plane * 4 + 2], a[Vp9RArg.Cur + plane * 4 + 3], pool, dstAt, stride, scratch, scratchAt, 8);
-                    // no residual past the picture's edge (as in the inter kernel): no decoder shows it
-                    int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - x4 * 4, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - y4 * 4;
-                    for (int r = 0; r < n; r++)
-                        for (int c = 0; c < n; c++)
-                            residual[r * n + c] = r < insideH & c < insideW ? (short)(src[srcAt + r * stride + c] - pool[dstAt + r * stride + c]) : (short)0;
-                    Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, n, (type & 1) != 0, type >= 2);
-                    int start = Vp9BlockSymbols.CoefContext(mi, sbBuf, t, plane, tx, x4, y4, sx, sy, miCols, miRows, sbCols, grid, tileMiCol);
-                    cost += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + (luma ? 0 : 2), start, dcQ, acQ, zbin, round, lambda,
-                        out int eob, out _);
-                    sbBuf[tb + Vp9PLayout.SbEobY + plane * 256 + sbBuf[e + Vp9PLayout.BlkEobY + plane] + k] = eob;
-                    if (keep)
+                    bool luma = group == 0;
+                    int sx = luma ? 0 : a[Vp9RArg.SsX], sy = luma ? 0 : a[Vp9RArg.SsY];
+                    int bx4 = (miCol * 2) >> sx, by4 = (miRow * 2) >> sy, rows4 = (high * 2) >> sy;
+                    if (rows4 > ((miRows * 2) >> sy) - by4) rows4 = ((miRows * 2) >> sy) - by4;
+                    int dcQ = a[luma ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[luma ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
+                    int modeProbs;
+                    if (!luma) modeProbs = (key ? Vp9T.KfUvModeProb : Vp9Ctx.UvMode) + mi[b + Vp9Mi.Mode] * 9;
+                    else if (key) modeProbs = Vp9ParseKernels.KfYModeProbs(mi, rec, above, left, 0);
+                    else modeProbs = Vp9Ctx.YMode + t[Vp9T.SizeGroupLookup + bsize] * 9;
+
+                    long best = long.MaxValue;
+                    int bestMode = luma ? wholeMode : wholeUv, bestTx = again ? wholeTx : maxTx, rounds = luma ? Modes * sizes : Modes;
+                    for (int m = again ? rounds : 0; m <= rounds; m++)
                     {
-                        int levelsAt = sbBuf[e + Vp9PLayout.BlkDqY + plane] + k * count;
-                        for (int j = 0; j < count; j++) levels[levelsAt + j] = (short)coefs[j];
-                        any |= eob;
+                        bool keep = m == rounds;   // the last round: the best one's, for good
+                        int size = m / Modes, mode = keep ? bestMode : m - size * Modes, blockTx = keep ? bestTx : maxTx - size;
+                        if (luma) mi[b + Vp9Mi.TxSize] = blockTx;
+                        int tx = Vp9BlockSymbols.PlaneTx(mi, t, b, group, sx, sy), n = 4 << tx, count = n * n;
+                        int across = Vp9BlockSymbols.TxAcross(t, bsize, tx, sx, bx4, (miCols * 2) >> sx);
+                        int blocks = across * ((rows4 + (1 << tx) - 1) >> tx), jobs = luma ? blocks : 2 * blocks;
+                        int type = luma ? t[Vp9T.IntraModeToTxTypeLookup + mode] : 0;
+                        int price = Vp9EncodeCost.Mode(t, ctx, modeProbs, key, mode);
+                        if (luma & sizes > 1) price += Vp9EncodeCost.TxSize(t, ctx, maxTx, txCtx, blockTx);
+                        long cost = (lambda * price) >> 9;
+                        if (keep) skipped += cost;
+                        for (int job = 0; job < jobs & (keep | cost < best); job++)
+                        {
+                            int plane = luma ? 0 : job < blocks ? 1 : 2, k = job < blocks ? job : job - blocks;
+                            int down = k / across, x4 = bx4 + ((k - down * across) << tx), y4 = by4 + (down << tx);
+                            int stride = a[Vp9RArg.Cur + plane * 4 + 1], at = y4 * 4 * stride + x4 * 4;
+                            int dstAt = a[Vp9RArg.Cur + plane * 4] + at, srcAt = a[Vp9IArg.SrcY + plane] + at;
+                            Vp9IntraPred.Predict<Vp9Bits8>(bwl - sx, tx, mode, x4 - bx4, y4 - by4, miRow != 0, miCol > tileMiCol, toLeft, toTop, toRight, toBottom, sx, sy,
+                                a[Vp9RArg.Cur + plane * 4 + 2], a[Vp9RArg.Cur + plane * 4 + 3], pool, dstAt, stride, scratch, scratchAt, 8);
+                            // no residual past the picture's edge (as in the inter kernel): no decoder shows it
+                            int insideW = ((a[Vp9MArg.Width] + sx) >> sx) - x4 * 4, insideH = ((a[Vp9MArg.Height] + sy) >> sy) - y4 * 4;
+                            for (int r = 0; r < n; r++)
+                                for (int c = 0; c < n; c++)
+                                    residual[r * n + c] = r < insideH & c < insideW ? (short)(src[srcAt + r * stride + c] - pool[dstAt + r * stride + c]) : (short)0;
+                            Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, n, (type & 1) != 0, type >= 2);
+                            int start = Vp9BlockSymbols.CoefContext(mi, sbBuf, t, plane, tx, x4, y4, sx, sy, miCols, miRows, sbCols, grid, tileMiCol);
+                            cost += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + (luma ? 0 : 2), start, dcQ, acQ, zbin, round, lambda,
+                                out int eob, out long nothing);
+                            sbBuf[tb + Vp9PLayout.SbEobY + plane * 256 + sbBuf[e + Vp9PLayout.BlkEobY + plane] + k] = eob;
+                            if (keep)
+                            {
+                                int levelsAt = sbBuf[e + Vp9PLayout.BlkDqY + plane] + k * count;
+                                for (int j = 0; j < count; j++) levels[levelsAt + j] = (short)coefs[j];
+                                any |= eob;
+                                skipped += nothing;
+                            }
+                            // the reconstruction: for good, or for the plane's next transform block to predict from
+                            if (eob > 0 & (keep | k + 1 < blocks))
+                            {
+                                for (int j = 0; j < count; j++) scratch[dqAt + j] = coefs[j] * (j == 0 ? dcQ : acQ);
+                                Vp9Itx.InverseTransformAdd(scratch, dqAt, tx, type, false, eob, pool, dstAt, stride, scratch, scratchAt);
+                            }
+                        }
+                        if (keep) coded += cost;
+                        else if (cost < best)
+                        {
+                            best = cost;
+                            bestMode = mode;
+                            bestTx = blockTx;
+                        }
                     }
-                    // the reconstruction: for good, or for the plane's next transform block to predict from
-                    if (eob > 0 & (keep | k + 1 < blocks))
-                    {
-                        for (int j = 0; j < count; j++) scratch[dqAt + j] = coefs[j] * (j == 0 ? dcQ : acQ);
-                        Vp9Itx.InverseTransformAdd(scratch, dqAt, tx, type, false, eob, pool, dstAt, stride, scratch, scratchAt);
-                    }
+                    mi[b + (luma ? Vp9Mi.Mode : Vp9Mi.UvMode)] = bestMode;
                 }
-                if (!keep & cost < best)
+                mi[b + Vp9Mi.Skip] = any == 0 ? 1 : 0;
+                long blockCost = any == 0 ? skipped : coded;
+                blockCost += (lambda * Vp9EncodeCost.Bit(t, any == 0 ? 1 : 0, ctx[Vp9Ctx.Skip + Vp9ParseContexts.SkipContext(mi, above, left)])) >> 9;
+                if (quarter) splitCost += blockCost;
+                else if (!again)
                 {
-                    best = cost;
-                    bestMode = mode;
-                    bestTx = blockTx;
+                    wholeCost = blockCost;
+                    wholeMode = mi[b + Vp9Mi.Mode];
+                    wholeUv = mi[b + Vp9Mi.UvMode];
+                    wholeTx = mi[b + Vp9Mi.TxSize];
                 }
             }
-            mi[b + (luma ? Vp9Mi.Mode : Vp9Mi.UvMode)] = bestMode;
         }
-        mi[b + Vp9Mi.Skip] = any == 0 ? 1 : 0;
     }
 }

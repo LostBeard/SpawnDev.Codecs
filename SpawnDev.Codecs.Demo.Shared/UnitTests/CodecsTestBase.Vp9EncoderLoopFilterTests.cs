@@ -93,7 +93,7 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// The clips, the quantizers' range and the method of Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (VP9_BENCH_CLIP, VP9_BENCH_FRAMES); BD-rate
-    /// against the encoder with DC prediction only in its key frames, one transform size and no dropped blocks, and against libvpx, of the clip and of its key frame alone. VP9_BENCH_FILTER=1: also without the
+    /// against the encoder with DC prediction only in its key frames, one block and transform size and no dropped blocks, and against libvpx, of the clip and of its key frame alone. VP9_BENCH_FILTER=1: also without the
     /// loop filter and with sharpness 3 and 7. VP9_BENCH_INTRA, VP9_BENCH_INTER: lists of lambda divisor / dead zone / rounding of the intra / inter blocks, such as 16/64/64.
     /// </summary>
     [TestMethod(Timeout = 1800000)]
@@ -123,7 +123,7 @@ public abstract partial class CodecsTestBase
                     Console.WriteLine($"[report] libvpx q {q}: {sizes.Sum()} B (key {sizes[0]}), luma PSNR {reference[^1].Psnr:F2} dB");
                 }
                 List<(double Bytes, double Psnr)>? first = null, firstKey = null;
-                var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames, largest transforms", e => { e.IntraModes = false; e.TransformSizes = false; e.InterLambdaDivisor = 0; }), ("as files have it", _ => { }) };
+                var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames, one block and transform size", e => { e.IntraModes = false; e.TransformSizes = false; e.SmallBlocks = false; e.InterLambdaDivisor = 0; }), ("as files have it", _ => { }) };
                 if (Environment.GetEnvironmentVariable("VP9_BENCH_FILTER") == "1")
                 {
                     configs.Add(("no loop filter", e => e.LoopFilter = false));
@@ -140,8 +140,10 @@ public abstract partial class CodecsTestBase
                     int[] z = Array.ConvertAll(part.Split('/'), s => int.Parse(s, CultureInfo.InvariantCulture));
                     configs.Add(($"inter lambda divisor {z[0]}, dead zone {z[1]}/{z[2]}", e => { e.InterLambdaDivisor = z[0]; e.InterZbinQ7 = z[1]; e.InterRoundQ7 = z[2]; }));
                 }
-                configs.Add(("no dropped inter blocks", e => { e.InterLambdaDivisor = 0; e.TransformSizes = false; }));
+                configs.Add(("no 8x8 blocks", e => e.SmallBlocks = false));
                 configs.Add(("each block's largest transform", e => e.TransformSizes = false));
+                configs.Add(("neither", e => { e.SmallBlocks = false; e.TransformSizes = false; }));
+                configs.Add(("neither, no dropped inter blocks", e => { e.SmallBlocks = false; e.TransformSizes = false; e.InterLambdaDivisor = 0; }));
                 foreach (var (config, set) in configs)
                 {
                     using var enc = new Vp9EncoderGpu(acc);

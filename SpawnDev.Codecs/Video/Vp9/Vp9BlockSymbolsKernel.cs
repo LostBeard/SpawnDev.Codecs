@@ -257,6 +257,27 @@ internal static class Vp9BlockSymbols
         if (sp.Write == 0) slotCounts[slot] = sink.Next;
     }
 
+    /// <summary>
+    /// The bool that a partition codes with the node's probability <paramref name="k"/>, -1: none. The tree: NONE 0, HORZ 10, VERT 110, SPLIT 111; past an edge
+    /// one bool: SPLIT or not (at the corner none).
+    /// </summary>
+    internal static int PartitionBit(int partition, int k, bool hasRows, bool hasCols)
+    {
+        bool whole = hasRows & hasCols;
+        bool coded = whole ? partition >= k : k == 1 ? hasCols & !hasRows : k == 2 & hasRows & !hasCols;
+        bool one = whole ? partition > k : partition == 3;
+        return coded ? (one ? 1 : 0) : -1;
+    }
+
+    /// <summary>The partition of a block of 8x8 or more at its own node (NONE 0, HORZ 1, VERT 2), and that node's level (0: 8x8 .. 3: 64x64).</summary>
+    internal static int PartitionOf(ArrayView<int> t, int bsize, out int level)
+    {
+        int wide = t[Vp9T.Num8x8BlocksWideLookup + bsize], high = t[Vp9T.Num8x8BlocksHighLookup + bsize];
+        int across = wide > high ? wide : high;
+        level = across == 8 ? 3 : across == 4 ? 2 : across == 2 ? 1 : 0;
+        return wide == high ? 0 : high < wide ? 1 : 2;
+    }
+
     /// <summary>The partitions of the nodes the block opens, then its mode info; returns its skip flag.</summary>
     private static int PutModeInfo(ref Vp8BoolSymbolSink sink, ArrayView<ushort> window, ArrayView<int> mi, ArrayView<int> a, ArrayView<int> ctx, ArrayView<int> t,
         ArrayView<int> counts, int cnt, ArrayView<int> nearestBuf, int miRow, int miCol, int miRows, int miCols, int rec, int tileMiCol)
@@ -269,9 +290,8 @@ internal static class Vp9BlockSymbols
         if (miCol > tileMiCol) left = mi[grid + rec - 1];
 
         // read_partition, from the 64x64 node down to the block's own: a node is coded by the block at its top left corner, SPLIT above the block's own node
-        int wide = t[Vp9T.Num8x8BlocksWideLookup + bsize], high = t[Vp9T.Num8x8BlocksHighLookup + bsize];
-        int across = wide > high ? wide : high;
-        int own = across == 8 ? 3 : across == 4 ? 2 : across == 2 ? 1 : 0;
+        int ownPartition = PartitionOf(t, bsize, out int own);
+        if (sub8) ownPartition = 3 - bsize;   // BLOCK_4X4 SPLIT, 4X8 VERT, 8X4 HORZ
         int aboveSize = 0, leftSize = 0;
         if (above >= 0) aboveSize = t[Vp9T.PartitionContextLookup + mi[above * Vp9Mi.Stride + Vp9Mi.SbType] * 2];
         if (left >= 0) leftSize = t[Vp9T.PartitionContextLookup + mi[left * Vp9Mi.Stride + Vp9Mi.SbType] * 2 + 1];
@@ -281,20 +301,14 @@ internal static class Vp9BlockSymbols
             if (((miRow | miCol) & (size - 1)) == 0)
             {
                 int partition = 3;
-                if (level == own) partition = sub8 ? 3 - bsize : wide == high ? 0 : high < wide ? 1 : 2;   // BLOCK_4X4 SPLIT, 4X8 VERT, 8X4 HORZ
+                if (level == own) partition = ownPartition;
                 bool hasRows = miRow + half < miRows, hasCols = miCol + half < miCols;
                 int pctx = level * 4 + ((leftSize >> level) & 1) * 2 + ((aboveSize >> level) & 1);
                 Count(counts, cnt, Vp9Cnt.Partition + pctx * 4 + partition);   // counted when implied too
                 for (int k = 0; k < 3; k++)
                 {
-                    // the partition tree: NONE 0, HORZ 10, VERT 110, SPLIT 111; past an edge one bool: SPLIT or not (at the corner none)
-                    bool whole = hasRows & hasCols;
-                    bool coded = whole ? partition >= k : k == 1 ? hasCols & !hasRows : k == 2 & hasRows & !hasCols;
-                    if (coded)
-                    {
-                        int prob = key ? t[Vp9T.KfPartitionProbs + pctx * 3 + k] : ctx[Vp9Ctx.Partition + pctx * 3 + k];
-                        Vp8BoolSymbolSink.Put(ref sink, window, (whole ? partition > k : partition == 3) ? 1 : 0, prob);
-                    }
+                    int bit = PartitionBit(partition, k, hasRows, hasCols);
+                    if (bit >= 0) Vp8BoolSymbolSink.Put(ref sink, window, bit, key ? t[Vp9T.KfPartitionProbs + pctx * 3 + k] : ctx[Vp9Ctx.Partition + pctx * 3 + k]);
                 }
             }
         }
@@ -401,6 +415,19 @@ internal static class Vp9BlockSymbols
         }
     }
 
+    /// <summary>vp9_get_mv_class: the class of a vector component's magnitude - 1.</summary>
+    internal static int MvClass(int z)
+    {
+        int c = 0, x = z >> 3;
+        for (int i = 0; i < 10; i++)
+            if (x > 1)
+            {
+                x >>= 1;
+                c++;
+            }
+        return z >= 8192 ? 10 : c;
+    }
+
     /// <summary>read_mv_component without the high precision bit, written; vp9_inc_mv's counts of it.</summary>
     private static void PutMvComponent(ref Vp8BoolSymbolSink sink, ArrayView<ushort> window, ArrayView<int> ctx, ArrayView<int> t, ArrayView<int> a,
         ArrayView<int> counts, int cnt, int component, int v)
@@ -409,14 +436,7 @@ internal static class Vp9BlockSymbols
         int sign = v < 0 ? 1 : 0;
         Vp8BoolSymbolSink.Put(ref sink, window, sign, ctx[comp + Vp9Ctx.MvSign]);
         int z = (v < 0 ? -v : v) - 1;
-        int c = 0, x = z >> 3;
-        for (int i = 0; i < 10; i++)
-            if (x > 1)
-            {
-                x >>= 1;
-                c++;
-            }
-        if (z >= 8192) c = 10;
+        int c = MvClass(z);
         int o = z - (c != 0 ? 2 << (c + 2) : 0);
         int d = o >> 3, fr = (o >> 1) & 3;
         int bits = a[Vp9EArg.ClassTok + c * 2];

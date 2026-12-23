@@ -62,14 +62,19 @@ public sealed class Vp9EncoderGpu : IDisposable
     private int _width = -1, _height = -1;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _src, _tile, _half, _quarter, _leafPred;
     private MemoryBuffer1D<int, Stride1D.Dense>? _mi, _sb, _dq, _scratch, _mvs, _mvsB;
+    /// <summary><see cref="SmallBlocks"/>: a vector per 8x8 unit, and what each 16x16 position costs as one block and as four.</summary>
+    private MemoryBuffer1D<int, Stride1D.Dense>? _mvs8;
+    private MemoryBuffer1D<long, Stride1D.Dense>? _leafCosts;
     private bool _mvsSet;
     private MemoryBuffer1D<short, Stride1D.Dense>? _levels;
     private int _dqStride;
 
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _setup = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> _setup = null!;
+    /// <summary>Loaded with the first inter frame that may split its blocks (<see cref="SmallBlocks"/>).</summary>
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>? _smallRefine;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _predict = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-        ArrayView<int>, ArrayView<short>> _forward = null!;
+        ArrayView<int>, ArrayView<short>, ArrayView<long>, int> _forward = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _residual = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, int, int, int> _entropy = null!;
@@ -174,6 +179,12 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// </summary>
     internal bool TransformSizes { get; set; } = true;
 
+    /// <summary>
+    /// A 16x16 position can be four 8x8 blocks, each with a vector or intra modes of its own, where that costs less (the default). Needs a lambda
+    /// (<see cref="InterLambdaDivisor"/>) in inter frames, and <see cref="IntraModes"/> in key frames; <see cref="WalkerEntropy"/> needs it off.
+    /// </summary>
+    internal bool SmallBlocks { get; set; } = true;
+
     /// <summary>Key frames choose each block's modes among all ten (the default). Off: DC prediction only (<see cref="Vp9KeyframeEncoderGpu"/>), to compare with.</summary>
     internal bool IntraModes { get; set; } = true;
 
@@ -266,7 +277,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => _predict = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
                 Vp9ReconKernels.InterPredictKernel<Vp9Bits8>),
             async () => _forward = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>>(Vp9InterEncodeKernels.ForwardKernel),
+                ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, int>(Vp9InterEncodeKernels.ForwardKernel),
             async () => _residual = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>>(Vp9ReconKernels.InterResidualKernel<Vp9Bits8>),
             async () => _downsample = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(
@@ -280,10 +291,14 @@ public sealed class Vp9EncoderGpu : IDisposable
             LoadFilterAsync,
             IntraModes ? _key.BuildHeaderPipelinesAsync : _key.BuildPipelinesAsync,
             async () => { if (IntraModes) await LoadIntraAsync(); },
+            async () => { if (SmallBlocks) await LoadSmallAsync(); },
             async () => _uncompressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int>(
                 Vp9InterHeaderKernels.UncompressedHeaderKernel),
             _contexts.LoadKernelsAsync);
     }
+
+    private async Task LoadSmallAsync() => _smallRefine ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp9MotionSearchKernels.SmallRefineKernel);
 
     private async Task LoadIntraAsync() => _intra ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
         ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, int>(Vp9IntraEncodeKernels.IntraWaveKernel);
@@ -352,7 +367,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (((width + 7) >> 3) > Vp9InterEntropy.MaxMiCols)
             throw new NotSupportedException($"VP9 encode: pictures wider than {Vp9InterEntropy.MaxMiCols * 8} pixels are not supported.");
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
-        _mvsB?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
+        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
         _width = width;
         _height = height;
         _refBuffer = -1;
@@ -373,11 +388,12 @@ public sealed class Vp9EncoderGpu : IDisposable
         _sb = _acc.Allocate1D<int>((long)sbCount * Vp9PLayout.SbStride);
         _dq = _acc.Allocate1D<int>((long)sbCount * _dqStride);
         _levels = _acc.Allocate1D<short>((long)sbCount * _dqStride);
-        // the decoder kernels' scratch: per prediction unit, per inter transform block (Vp9RArg.ResidualScratchAt); the intra wave's: per thread
+        // the decoder kernels' scratch: per prediction unit, per inter transform block (Vp9RArg.ResidualScratchAt); the intra wave's: per thread;
+        // the 8x8 units' vector search: per unit
         long predUnits = PredUnits(sbCols, sbRows);
         long intraThreads = Math.Min((miCols + 1) >> 1, (miRows + 1) >> 1);
         _scratch = _acc.Allocate1D<int>(Math.Max(Math.Max(predUnits * Vp9InterPred.RegionScratchInts, ((long)sbCount * _dqStride >> 2) * 5),
-            intraThreads * Vp9IntraEncodeKernels.ThreadInts));
+            Math.Max(intraThreads * Vp9IntraEncodeKernels.ThreadInts, (long)miCount * Vp9InterPred.ScratchInts)));
         // _tile: one slot per tile, allocated per frame for its grid (EncodeBlocksAsync)
         int leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
         _mvs = _acc.Allocate1D<int>(leafCount);
@@ -387,6 +403,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         // (each refinement pass reads one and writes the other), one 16x16 block of prediction per leaf
         int halfW = (width + 1) >> 1, halfH = (height + 1) >> 1;
         _mvsB = _acc.Allocate1D<int>(leafCount);
+        _mvs8 = _acc.Allocate1D<int>(miCount);
+        _leafCosts = _acc.Allocate1D<long>(2L * leafCount);
         _half = _acc.Allocate1D<byte>(2L * halfW * halfH);
         _quarter = _acc.Allocate1D<byte>(2L * ((halfW + 1) >> 1) * ((halfH + 1) >> 1));
         _leafPred = _acc.Allocate1D<byte>((long)leafCount * Vp9MotionSearchKernels.LeafBytes);
@@ -491,7 +509,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> yPlane, ArrayView1D<byte, Stride1D.Dense> uPlane, ArrayView1D<byte, Stride1D.Dense> vPlane,
         int width, int height, ArrayView1D<byte, Stride1D.Dense> output, int baseQIndex, Vp9PlaneLayout layout, int cur, bool key)
     {
-        if (WalkerEntropy && TransformSizes) throw new InvalidOperationException("WalkerEntropy codes one transform size per block shape: TransformSizes must be off.");
+        if (WalkerEntropy && (TransformSizes || SmallBlocks)) throw new InvalidOperationException("WalkerEntropy codes one block and transform size per position: TransformSizes and SmallBlocks must be off.");
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
         int sbCols = (miCols + 7) >> 3, sbRows = (miRows + 7) >> 3;
         var src = _src!.View;
@@ -568,6 +586,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9IArg.InterLambda] = InterLambdaDivisor == 0 ? 0 : Math.Max(1, a[Vp9IArg.DqYAc] * a[Vp9IArg.DqYAc] / InterLambdaDivisor);
         a[Vp9IArg.Key] = key ? 1 : 0;
         a[Vp9IArg.TxSelect] = TransformSizes ? 1 : 0;
+        a[Vp9IArg.SmallBlocks] = SmallBlocks ? 1 : 0;
         int hw = (width + 1) >> 1, hh = (height + 1) >> 1, qw = (hw + 1) >> 1, qh = (hh + 1) >> 1;
         a[Vp9MArg.Width] = width;
         a[Vp9MArg.Height] = height;
@@ -620,7 +639,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "frame context + compressed header");
         ArrayView<int> frameContext = _contexts.Contexts.SubView((long)Vp9Ctx.Current * Vp9Ctx.Bytes, Vp9Ctx.Bytes);
 
-        _setup(leaves, _args.View, _mi!.View, _sb!.View, _mvs!.View);
+        void Setup(int phase) => _setup(leaves, _args.View, _mi!.View, _sb!.View, _mvs!.View, _mvs8!.View, _leafCosts!.View, phase);
+        Setup(Vp9InterEncodeKernels.SetupWhole);
         if (key)
         {
             await LoadIntraAsync();   // loaded already, unless IntraModes changed since
@@ -645,10 +665,27 @@ public sealed class Vp9EncoderGpu : IDisposable
                 _refine(leaves, pool, src, _leafPred.View, _args.View, _mi!.View, _mvsB.View, _mvs!.View, _scratch.View, 2);
             }
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: setup + sub-pel refine + merge");
-            _predict(PredUnits(sbCols, sbRows), pool, _args.View, _mi!.View, _scratch!.View);
-            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: predict");
-            _forward(leaves, pool, src, _args.View, _tables.View, frameContext, _mi!.View, _sb!.View, _dq!.View, _levels!.View);
-            await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: forward transform + quantize");
+            // the prediction of the blocks as they are set up, then their transform sizes and levels (and what each position costs)
+            async Task CodeAsync(int variant)
+            {
+                _predict(PredUnits(sbCols, sbRows), pool, _args.View, _mi!.View, _scratch!.View);
+                await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: predict");
+                _forward(leaves, pool, src, _args.View, _tables.View, frameContext, _mi!.View, _sb!.View, _dq!.View, _levels!.View, _leafCosts!.View, variant);
+                await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: forward transform + quantize");
+            }
+            if (search && SmallBlocks && InterLambdaDivisor > 0)
+            {
+                // every position as one block and, where an 8x8 unit found a better vector than the position's, as four; then what costs less
+                await LoadSmallAsync();   // loaded already, unless SmallBlocks changed since
+                _smallRefine!(miCols * miRows, pool, src, _leafPred!.View, _args.View, _mi.View, _mvs!.View, _mvs8!.View, _scratch!.View);
+                await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: vectors of 8x8 units");
+                Setup(Vp9InterEncodeKernels.SetupWhole);   // that search used the records
+                await CodeAsync(0);
+                Setup(Vp9InterEncodeKernels.SetupSplit);
+                await CodeAsync(1);
+                Setup(Vp9InterEncodeKernels.SetupBest);
+            }
+            await CodeAsync(-1);
             _residual(residUnits, pool, _args.View, _tables.View, _mi!.View, _sb!.View, _dq.View, _scratch.View);
             await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: residual reconstruction");
         }
@@ -857,6 +894,16 @@ public sealed class Vp9EncoderGpu : IDisposable
         return used;
     }
 
+    /// <summary>Tests: how many blocks of the last frame have each size (BLOCK_4X4 0 .. BLOCK_64X64 12).</summary>
+    internal async Task<int[]> ReadBlockSizesAsync()
+    {
+        var mi = await _mi!.View.CopyToHostAsync();
+        var used = new int[13];
+        for (int rec = 0; rec < _miCount; rec++)
+            if (mi[_miCount * Vp9Mi.Stride + rec] == rec) used[mi[rec * Vp9Mi.Stride + Vp9Mi.SbType]]++;
+        return used;
+    }
+
     /// <summary>Tests: how many blocks of the last frame have each transform size (0 .. 3: 4x4 .. 32x32), intra blocks and at 4 .. 7 inter blocks that are not skipped.</summary>
     internal async Task<int[]> ReadTransformSizesAsync()
     {
@@ -889,7 +936,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _compressedHeader.Dispose(); _uncompressedHeader.Dispose();
         _compressedLen.Dispose(); _uncompressedLen.Dispose(); _tileLen.Dispose(); _frameLen.Dispose();
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
-        _mvsB?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
+        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
         _boolCoder?.Dispose();
         _serialCoder?.Dispose();
         _filter?.Dispose();

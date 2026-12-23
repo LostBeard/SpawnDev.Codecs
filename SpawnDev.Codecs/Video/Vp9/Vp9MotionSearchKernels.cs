@@ -11,6 +11,7 @@
 //                     (Vp9InterPred.PredictBlockPlane: the EIGHTTAP filter, the edge handling): the half-pel
 //                     neighbours, then the quarter-pel neighbours, then the neighbouring leaves' MVs and zero (a leaf
 //                     that takes a neighbour's MV is coded NEARESTMV / NEARMV instead of NEWMV + the MV)
+//   SmallRefineKernel the same for every 8x8 unit, from the MVs of its leaf and the leaves around it: the MVs of a leaf split in four
 //
 // The search only chooses MVs. The prediction, and so the reference the encoder keeps, is made by the decoder's
 // InterPredictKernel from the MVs in the mode info, whatever the search did.
@@ -251,6 +252,75 @@ internal static class Vp9MotionSearchKernels
             }
         }
         mi[b + Vp9Mi.Mv0] = bestMv;
+        mvsOut[index] = bestMv;
+    }
+
+    /// <summary>
+    /// One thread per 8x8 unit of the picture (launch miCols x miRows): the vector it would have as a block of its own, to <paramref name="mvsOut"/>. Candidates: its
+    /// leaf's, zero and those of the leaves around (<paramref name="mvs"/>), then twice the 8 full-pel neighbours of the best so far, its half-pel and its quarter-pel
+    /// neighbours. Uses the mode info record at the unit's position for the prediction: <see cref="Vp9InterEncodeKernels.SetupKernel"/> writes the records after it.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void SmallRefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
+        ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> mvsOut, ArrayView<int> scratch)
+    {
+        int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
+        int cols16 = (miCols + 1) >> 1, rows16 = (miRows + 1) >> 1;
+        int miRow = index / miCols, miCol = index - miRow * miCols, r16 = miRow >> 1, c16 = miCol >> 1;
+        int b = index * Vp9Mi.Stride;
+        for (int k = 0; k < Vp9Mi.Stride; k++) mi[b + k] = 0;
+        mi[b + Vp9Mi.SbType] = Vp9Mi.Block8x8;
+        mi[b + Vp9Mi.Ref0] = Vp9Mi.LastFrame;
+        mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
+        mi[b + Vp9Mi.Interp] = (int)Vp9Interp.EightTap;
+        int stride = a[Vp9MArg.Stride], srcAt = a[Vp9MArg.SrcAt] + miRow * 8 * stride + miCol * 8, tmpAt = index * 64;
+        var plane = Vp9ReconKernels.RefPlane(a, Vp9Mi.LastFrame, 0);
+        int newMvCost = a[Vp9MArg.NewMvCost];
+        // only the pixels inside the picture
+        int w = a[Vp9MArg.Width] - miCol * 8, h = a[Vp9MArg.Height] - miRow * 8;
+        if (w > 8) w = 8;
+        if (h > 8) h = 8;
+
+        int own = mvs[r16 * cols16 + c16], bestMv = own, centre = own, best = int.MaxValue;
+        for (int k = 0; k < 6 + 4 * 8; k++)
+        {
+            int cand = own;
+            bool valid = true, free = k < 6;   // free: a vector that is around already
+            if (k == 1) cand = 0;
+            else if (free & k > 1)
+            {
+                int nr = r16 + (k == 3 ? -1 : k == 5 ? 1 : 0), nc = c16 + (k == 2 ? -1 : k == 4 ? 1 : 0);
+                valid = nr >= 0 & nc >= 0 & nr < rows16 & nc < cols16;
+                if (valid) cand = mvs[nr * cols16 + nc];
+            }
+            else if (!free)
+            {
+                int ring = (k - 6) >> 3, j = (k - 6) & 7;
+                if (j == 0) centre = bestMv;
+                if (j > 3) j++;   // 0..8 without the centre (4): a 3x3 neighbourhood
+                int step = ring < 2 ? 8 : ring == 2 ? 4 : 2;
+                cand = Vp9ParseKernels.PackMv(Vp9ParseKernels.MvRow(centre) + (j / 3 - 1) * step, Vp9ParseKernels.MvCol(centre) + (j % 3 - 1) * step);
+            }
+            if (free & k > 0 & cand == own) valid = false;   // already scored
+            if (valid)
+            {
+                mi[b + Vp9Mi.Mv0] = cand;
+                Vp9InterPred.PredictBlockPlane<Vp9Bits8>(0, 0, miRow, miCol, miRows, miCols, mi, b, pool, plane, plane, tmp, tmpAt, 8,
+                    scratch, index * Vp9InterPred.ScratchInts);
+                int cost = free ? 0 : newMvCost;
+                for (int r = 0; r < h; r++)
+                    for (int c = 0; c < w; c++)
+                    {
+                        int d = src[srcAt + r * stride + c] - tmp[tmpAt + r * 8 + c];
+                        cost += d < 0 ? -d : d;
+                    }
+                if (cost < best)
+                {
+                    best = cost;
+                    bestMv = cand;
+                }
+            }
+        }
         mvsOut[index] = bestMv;
     }
 }
