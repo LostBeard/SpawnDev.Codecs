@@ -7,8 +7,8 @@
 // kernels on them (Vp9ReconKernels.InterPredictKernel, InterResidualKernel). The frame the encoder keeps as its
 // reference is therefore what any decoder reconstructs from the bitstream, through the same kernels.
 //
-// Every block of an inter frame here is an inter block, which reads only the reference frame: no block depends on
-// another, so nothing in this file needs a wavefront. One thread per 16x16 position of the picture (a "leaf": the
+// An inter block reads only the reference frame: no block depends on another, so nothing in this file needs a wavefront (an inter
+// frame's intra blocks: Vp9IntraEncodeKernels). One thread per 16x16 position of the picture (a "leaf": the
 // whole BLOCK_16X16, or at the picture's edge the part inside it, as the keyframe encoder codes it: the top
 // BLOCK_16X8, the left BLOCK_8X16, or the top-left BLOCK_8X8).
 //
@@ -36,7 +36,7 @@ internal static class Vp9IArg
     public const int DqYDc = SrcY + 3, DqYAc = SrcY + 4, DqUvDc = SrcY + 5, DqUvAc = SrcY + 6;
     /// <summary>The quantizer's dead zone and rounding, in 1/128 of a step (64, 64 = round to nearest).</summary>
     public const int ZbinQ7 = SrcY + 7, RoundQ7 = SrcY + 8;
-    /// <summary>The same for intra blocks, and what a bit is worth in their squared error (the transforms' scale: 64 times the pixels').</summary>
+    /// <summary>The same for intra blocks, and what a bit is worth in their squared error (the transforms' scale: 64 times the pixels'); in inter frames as <see cref="InterLambda"/>.</summary>
     public const int IntraZbinQ7 = SrcY + 9, IntraRoundQ7 = SrcY + 10, IntraLambda = SrcY + 11;
     /// <summary>1: a key frame, every block is an intra block.</summary>
     public const int Key = SrcY + 12;
@@ -44,7 +44,7 @@ internal static class Vp9IArg
     public const int TxSelect = SrcY + 13;
     /// <summary>What a bit is worth in inter blocks, as <see cref="IntraLambda"/>; 0: levels are kept as the quantizer makes them.</summary>
     public const int InterLambda = SrcY + 14;
-    /// <summary>1: a 16x16 position of a key frame can be four 8x8 blocks.</summary>
+    /// <summary>1: a 16x16 position with intra modes can be four 8x8 blocks.</summary>
     public const int SmallBlocks = SrcY + 15;
     public const int Count = SrcY + 16;
 }
@@ -114,6 +114,8 @@ internal static class Vp9InterEncodeKernels
     public const int SetupSplit = 1;
     /// <summary>What costs less of the two (<see cref="ForwardKernel"/>'s costs).</summary>
     public const int SetupBest = 2;
+    /// <summary>The leaves <see cref="Vp9IntraEncodeKernels.IntraTestKernel"/> chose, as one intra block each; the others stay as they are.</summary>
+    public const int SetupIntra = 3;
 
     /// <summary>
     /// One thread per 16x16 position inside the picture (launch <c>((miCols + 1) / 2) * ((miRows + 1) / 2)</c>): the
@@ -130,10 +132,12 @@ internal static class Vp9InterEncodeKernels
         int miRow = r16 * 2, miCol = c16 * 2;
         int shape = LeafShape(miRow, miCol, miRows, miCols);
         int wide = shape == 0 | shape == 1 ? 2 : 1, high = shape == 0 | shape == 2 ? 2 : 1;   // in mi (8 pixels)
-        bool key = a[Vp9IArg.Key] != 0, split = false;
+        bool intra = a[Vp9IArg.Key] != 0 | phase == SetupIntra, split = false, stays = false;
+        if (phase == SetupIntra) stays = costs[index * 2 + 1] == 0;
+        if (stays) return;
         int own = 0;
-        if (!key) own = mvs[index];
-        if (phase != SetupWhole)
+        if (!intra) own = mvs[index];
+        if (phase == SetupSplit | phase == SetupBest)
         {
             for (int y = 0; y < high; y++)
                 for (int x = 0; x < wide; x++)
@@ -145,7 +149,7 @@ internal static class Vp9InterEncodeKernels
         {
             int row = miRow + (split ? k / wide : 0), col = miCol + (split ? k % wide : 0), mv = own;
             if (split) mv = mvs8[row * miCols + col];
-            WriteBlock(a, mi, sbBuf, row, col, split ? 1 : wide, split ? 1 : high, key, mv);
+            WriteBlock(a, mi, sbBuf, row, col, split ? 1 : wide, split ? 1 : high, intra, mv);
         }
     }
 

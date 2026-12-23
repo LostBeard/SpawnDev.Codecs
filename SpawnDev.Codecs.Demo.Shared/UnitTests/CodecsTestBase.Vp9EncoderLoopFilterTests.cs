@@ -117,13 +117,13 @@ public abstract partial class CodecsTestBase
                         "-deadline", "good", "-cpu-used", "0", "-auto-alt-ref", "0", "-lag-in-frames", "0", "-g", "9999" });
                     var shown = FfmpegOracle.DecodeVideoI420(ivf, ".ivf", w, h);
                     if (shown.Count != clip.Count) throw new Exception($"libvpx coded {shown.Count} of {clip.Count} frames");
-                    var sizes = Vp8Packets.ReadFile(ivf).Select(p => p.Length).ToList();
+                    var sizes = Vp9Packets.ReadFile(ivf).Select(p => p.Length).ToList();
                     reference.Add((sizes.Sum(), LumaPsnr(clip, shown, w, h)));
                     referenceKey.Add((sizes[0], LumaPsnr(clip.Take(1).ToList(), shown.Take(1).ToList(), w, h)));
                     Console.WriteLine($"[report] libvpx q {q}: {sizes.Sum()} B (key {sizes[0]}), luma PSNR {reference[^1].Psnr:F2} dB");
                 }
                 List<(double Bytes, double Psnr)>? first = null, firstKey = null;
-                var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames, one block and transform size", e => { e.IntraModes = false; e.TransformSizes = false; e.SmallBlocks = false; e.LargeBlocks = false; e.ForwardUpdates = false; e.InterLambdaDivisor = 0; }), ("as files have it", _ => { }) };
+                var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames, one block and transform size", e => { e.IntraModes = false; e.TransformSizes = false; e.SmallBlocks = false; e.LargeBlocks = false; e.IntraBlocks = false; e.ForwardUpdates = false; e.InterLambdaDivisor = 0; }), ("as files have it", _ => { }) };
                 if (Environment.GetEnvironmentVariable("VP9_BENCH_FILTER") == "1")
                 {
                     configs.Add(("no loop filter", e => e.LoopFilter = false));
@@ -143,6 +143,7 @@ public abstract partial class CodecsTestBase
                 configs.Add(("no 8x8 blocks", e => e.SmallBlocks = false));
                 configs.Add(("no 32x32 and 64x64 blocks", e => e.LargeBlocks = false));
                 configs.Add(("each block's largest transform", e => e.TransformSizes = false));
+                configs.Add(("no intra blocks in inter frames", e => e.IntraBlocks = false));
                 configs.Add(("no probabilities in the headers", e => e.ForwardUpdates = false));
                 configs.Add(("none of these", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.TransformSizes = false; }));
                 configs.Add(("none of these, no dropped inter blocks", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.TransformSizes = false; e.InterLambdaDivisor = 0; }));

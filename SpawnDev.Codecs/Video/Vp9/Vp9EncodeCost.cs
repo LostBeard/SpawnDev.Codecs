@@ -73,20 +73,23 @@ internal static class Vp9EncodeCost
     /// </summary>
     public static int InterMode(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, int mv, int above, int left)
     {
-        int first = 0, second = 0, zeros = 0;
-        if (left >= 0)
+        int first = 0, second = 0, zeros = 0, intras = 0;
+        for (int k = 0; k < 2; k++)
         {
-            first = mi[left * Vp9Mi.Stride + Vp9Mi.Mv0];
-            if (first == 0) zeros++;
+            int block = k == 0 ? left : above;
+            if (block >= 0)
+            {
+                if (mi[block * Vp9Mi.Stride + Vp9Mi.Ref0] > Vp9Mi.IntraFrame)
+                {
+                    second = first;
+                    first = mi[block * Vp9Mi.Stride + Vp9Mi.Mv0];
+                    if (first == 0) zeros++;
+                }
+                else intras++;
+            }
         }
-        if (above >= 0)
-        {
-            second = first;
-            first = mi[above * Vp9Mi.Stride + Vp9Mi.Mv0];
-            if (first == 0) zeros++;
-        }
-        // BOTH_PREDICTED 2, ZERO_PLUS_PREDICTED 1, BOTH_ZERO 0; the tree: ZERO 0, NEAREST 10, NEAR 110, NEW 111
-        int p = Vp9Ctx.InterMode + (2 - zeros) * 3, depth = mv == 0 ? 0 : mv == first ? 1 : mv == second ? 2 : 3;
+        // BOTH_ZERO 0, ZERO_PLUS_PREDICTED 1, BOTH_PREDICTED 2, INTRA_PLUS_NON_INTRA 5, BOTH_INTRA 6; the tree: ZERO 0, NEAREST 10, NEAR 110, NEW 111
+        int p = Vp9Ctx.InterMode + (intras > 0 ? 4 + intras : 2 - zeros) * 3, depth = mv == 0 ? 0 : mv == first ? 1 : mv == second ? 2 : 3;
         int price = Bit(t, 1, ctx[Vp9Ctx.IntraInter]) + Bit(t, 0, ctx[Vp9Ctx.SingleRef + 4 * 2]);   // among other blocks of LAST
         for (int k = 0; k < 3; k++)
             if (depth >= k) price += Bit(t, depth > k ? 1 : 0, ctx[p + k]);

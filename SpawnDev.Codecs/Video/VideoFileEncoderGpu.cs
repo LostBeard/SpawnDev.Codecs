@@ -21,8 +21,8 @@
 // VP8 (Vp8InterFrameEncoderGpu): key and inter frames from one encoder, a key frame every KeyFrameInterval frames and at a scene cut.
 // VP9 (Vp9EncoderGpu): a key frame every VideoFileEncodeOptions.KeyFrameInterval frames, the frames between predicted
 // from the frame before (motion search); the containers mark only the key frames as sync samples. AV1 does the same
-// (Av1InterFrameEncoderGpu: key frames with every intra mode, inter frames), with a key frame also where an inter frame would be
-// larger than the last key frame (a scene cut).
+// (Av1InterFrameEncoderGpu: key frames with every intra mode, inter frames). Both have a key frame also where most of the picture is
+// new or an inter frame would be larger than the last key frame (a scene cut).
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -81,8 +81,8 @@ public sealed record VideoFileEncodeOptions
     public int? AudioBitrate { get; init; }
     /// <summary>
     /// A key frame at least every this many frames; the frames between are predicted from the frame before them (much smaller
-    /// files for moving pictures that change little from frame to frame). Null: 128. 1: every frame a key frame. AV1 also
-    /// codes a key frame where the picture changes so much that an inter frame would be larger than the last key frame.
+    /// files for moving pictures that change little from frame to frame). Null: 128. 1: every frame a key frame. A scene cut
+    /// starts with a key frame too: where most of the picture is new or an inter frame would be larger than the last key frame.
     /// </summary>
     public int? KeyFrameInterval { get; init; }
     /// <summary>
@@ -529,7 +529,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             if (!vp8)
             {
                 _vp9!.Reset();
-                _vp9.KeyFrameInterval = keyInterval;
+                _vp9.KeyFrameInterval = 0;   // the key frames are chosen here
                 Vp9Setup?.Invoke(_vp9);
             }
         }
@@ -641,17 +641,24 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 }
                 else
                 {
-                    // the encoder counts the frames between key frames itself, as here
-                    key = k % keyInterval == 0;
+                    key = planned ?? (k == 0 || sinceKey >= keyInterval);
+                    _vp9!.MaxIntraPercent = planned == null ? 50 : 100;
+                    async Task<int> Vp9FrameAsync(bool asKey, int at) =>
+                        (await _vp9!.EncodeFrameAsync(y.View, u.View, v.View, width, height, output.View, at, forceKeyFrame: asKey)).Length;
                     if (!key) q = InterQuantizer();
-                    async Task<int> EncodeAsync()
+                    n = key ? 0 : await Vp9FrameAsync(false, q);
+                    if (!key && planned == null && (n == 0 || n > KeyBytesAt(q))) key = true;   // a scene cut
+                    if (!key)
                     {
-                        var encoded = await _vp9!.EncodeFrameAsync(y.View, u.View, v.View, width, height, output.View, q, forceKeyFrame: key);
-                        key = encoded.IsKeyFrame;
-                        return encoded.Length;
+                        (n, q) = await FitAsync(n, q, at => Vp9FrameAsync(false, at), _vp9!.UndoFrame);
+                        key = n == 0;
                     }
-                    n = key ? await KeyFrameAsync(EncodeAsync) : await EncodeAsync();
-                    if (!key) (n, q) = await FitAsync(n, q, at => { q = at; return EncodeAsync(); }, _vp9!.UndoFrame);
+                    if (key)
+                    {
+                        n = keyBytes = await KeyFrameAsync(() => Vp9FrameAsync(true, q));
+                        sinceKey = 0;
+                    }
+                    sinceKey++;
                 }
             }
             rate?.Coded(key, q, n);

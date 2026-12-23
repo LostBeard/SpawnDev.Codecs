@@ -12,6 +12,9 @@
 // (DCT / ADST per direction; chroma always DCT), and the levels' cost (Vp9EncodeCost.Levels) + the price of mode and size. Then the
 // best one again, kept. With SmallBlocks a 16x16 position is coded as one block, then as four 8x8 blocks one after another, each with
 // modes and transform size of its own; when that costs more, as one block again.
+//
+// In inter frames a position becomes an intra block where IntraTestKernel expects that to cost less than its inter blocks: before any of it is reconstructed, from the
+// source's own pixels around it, so in one launch. The wave then codes those positions, after every inter block's reconstruction.
 
 using ILGPU;
 using SpawnDev.Codecs.Video.Av1;
@@ -26,6 +29,102 @@ internal static class Vp9IntraEncodeKernels
 
     /// <summary>The luma and chroma intra modes (PREDICTION_MODE 0 .. 9).</summary>
     private const int Modes = 10;
+
+    /// <summary>
+    /// One thread per 16x16 position of an inter frame, once its inter blocks have their levels: whether one intra block would cost less than they do
+    /// (<paramref name="costs"/>[2 * position]). Tried are DC, V, H and TM with the block's largest transform size, predicted from the source's pixels above and left (the
+    /// reconstruction's are not made yet). <paramref name="costs"/>[2 * position + 1]: 1 where it would, for <see cref="Vp9InterEncodeKernels.SetupIntra"/>;
+    /// <paramref name="found"/>: how many positions, then how many on each anti-diagonal (row + col).
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void IntraTestKernel(Index1D index, ArrayView<byte> src, ArrayView<int> a, ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi,
+        ArrayView<long> costs, ArrayView<int> found)
+    {
+        int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], grid = a[Vp9RArg.GridOffset];
+        int leaf = index, cols16 = (miCols + 1) >> 1, r16 = leaf / cols16, c16 = leaf - r16 * cols16;
+        int miRow = r16 * 2, miCol = c16 * 2, rec = miRow * miCols + miCol;
+        int shape = Vp9InterEncodeKernels.LeafShape(miRow, miCol, miRows, miCols), bsize = Vp9Mi.Block8x8 + 3 - shape;   // 16X16, 16X8, 8X16, 8X8
+        int wide = shape == 0 | shape == 1 ? 2 : 1, high = shape == 0 | shape == 2 ? 2 : 1, maxTx = shape == 0 ? 2 : 1;
+        int tileMiCol = Vp9ReconKernels.TileColStart(miCol, miCols, a[Vp9RArg.Log2TileCols]);
+        int above = -1, left = -1;
+        if (miRow != 0) above = mi[grid + rec - miCols];
+        if (miCol > tileMiCol) left = mi[grid + rec - 1];
+
+        // the residual; the coefficients, then the forward transform's two work areas (see IntraWaveKernel)
+        var residual = LocalMemory.Allocate<short>(256);
+        var coefs = LocalMemory.Allocate<int>(256 + 256 + 32);
+
+        long lambda = a[Vp9IArg.IntraLambda], inter = costs[leaf * 2];
+        int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7];
+        // what depends on the blocks around: its middle case, as the inter blocks' costs have it
+        int price = Vp9EncodeCost.Bit(t, 0, ctx[Vp9Ctx.IntraInter]) + Vp9EncodeCost.Bit(t, 0, ctx[Vp9Ctx.Skip + 1])
+            + Vp9EncodeCost.Partitions(t, ctx, mi, false, bsize, above, left, miRow, miCol, miRows, miCols);
+        if (a[Vp9IArg.TxSelect] != 0) price += Vp9EncodeCost.TxSize(t, ctx, maxTx, 1, maxTx);
+        long cost = (lambda * price) >> 9;
+        int lumaMode = 0;
+        for (int group = 0; group < 2 & cost < inter; group++)   // luma, then U and V with one mode; most positions of a still picture cost less than the syntax alone
+        {
+            bool luma = group == 0;
+            int s = group, tx = maxTx - group, n = 4 << tx;
+            int across = (wide * 8 >> s) / n, blocks = across * ((high * 8 >> s) / n), jobs = luma ? blocks : 2 * blocks;
+            int dcQ = a[luma ? Vp9IArg.DqYDc : Vp9IArg.DqUvDc], acQ = a[luma ? Vp9IArg.DqYAc : Vp9IArg.DqUvAc];
+            int modeProbs = luma ? Vp9Ctx.YMode + t[Vp9T.SizeGroupLookup + bsize] * 9 : Vp9Ctx.UvMode + lumaMode * 9;
+            long best = long.MaxValue;
+            for (int m = 0; m < 4; m++)
+            {
+                int mode = m == 3 ? 9 : m, type = luma ? t[Vp9T.IntraModeToTxTypeLookup + mode] : 0;   // DC_PRED 0, V_PRED 1, H_PRED 2, TM_PRED 9
+                long tried = (lambda * Vp9EncodeCost.Mode(t, ctx, modeProbs, false, mode)) >> 9;
+                for (int job = 0; job < jobs & tried < best; job++)
+                {
+                    int plane = luma ? 0 : job < blocks ? 1 : 2, k = job < blocks ? job : job - blocks;
+                    int down = k / across, x = (miCol * 8 >> s) + (k - down * across) * n, y = (miRow * 8 >> s) + down * n;
+                    int stride = a[Vp9RArg.Cur + plane * 4 + 1], at = a[Vp9IArg.SrcY + plane] + y * stride + x;
+                    // the picture's part of the block: at least a pixel each way, as the block starts inside the 8 pixel grid
+                    int insideW = ((a[Vp9MArg.Width] + s) >> s) - x, insideH = ((a[Vp9MArg.Height] + s) >> s) - y;
+                    bool up = y > 0, before = x > (tileMiCol * 8 >> s);
+                    int corner = 127, sum = 0, edge = (up ? n : 0) + (before ? n : 0), dc = 128;
+                    if (up) corner = 129;
+                    if (up & before) corner = src[at - stride - 1];
+                    for (int j = 0; j < n; j++)
+                    {
+                        if (up) sum += src[at - stride + (j < insideW ? j : insideW - 1)];
+                        if (before) sum += src[at - 1 + (j < insideH ? j : insideH - 1) * stride];
+                    }
+                    if (edge != 0) dc = (sum + (edge >> 1)) / edge;
+                    for (int r = 0; r < n; r++)
+                        for (int c = 0; c < n; c++)
+                        {
+                            int off = 0;
+                            if (r < insideH & c < insideW)
+                            {
+                                int top = 127, side = 129;
+                                if (up) top = src[at - stride + c];
+                                if (before) side = src[at - 1 + r * stride];
+                                int sloped = top + side - corner;
+                                sloped = sloped < 0 ? 0 : sloped > 255 ? 255 : sloped;
+                                off = src[at + r * stride + c] - (m == 0 ? dc : m == 1 ? top : m == 2 ? side : sloped);
+                            }
+                            residual[r * n + c] = (short)off;
+                        }
+                    Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, n, (type & 1) != 0, type >= 2);
+                    tried += Vp9EncodeCost.Levels(coefs, ctx, t, tx, Vp9PScan.Offset(tx, type), tx * 4 + (luma ? 0 : 2), 1, dcQ, acQ, zbin, round, lambda, out _, out _);
+                }
+                if (tried < best)
+                {
+                    best = tried;
+                    if (luma) lumaMode = mode;
+                }
+            }
+            cost += best;
+        }
+        bool intra = cost < inter;
+        costs[leaf * 2 + 1] = intra ? 1 : 0;
+        if (intra)
+        {
+            Atomic.Add(ref found[0], 1);
+            Atomic.Add(ref found[1 + r16 + c16], 1);
+        }
+    }
 
     /// <summary>
     /// Thread i: the i-th 16x16 position of anti-diagonal <paramref name="diag"/> (row + col = diag, rows from the top), when its block is an intra block. Writes

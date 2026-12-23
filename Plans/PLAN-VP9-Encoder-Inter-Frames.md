@@ -141,7 +141,8 @@ one symbol pass that writes whatever they say, and the choices made by prices.
 - [~] **S5, probabilities** (`ForwardUpdates`, `Vp9ProbabilityUpdate`): forward updates in the compressed header from the frame's counts (all tiles are counted before the
   header is written); key frames adapt and save theirs (refresh_frame_context = 1), so the first inter frame starts from them. Open: the choices' prices are those
   from before the update.
-- [ ] **S6, inter**: intra blocks in inter frames, scene cuts, high-precision vectors, switchable filters, golden and altref, compound prediction, scaled
+- [~] **S6, inter**: intra blocks in inter frames (`IntraBlocks`, `Vp9IntraEncodeKernels.IntraTestKernel`: chosen per 16x16 position in one launch, from the source's
+  own neighbours; then the intra wave on the diagonals that have any) and scene cuts in files (`MaxIntraPercent`), both written, not measured. Open: high-precision vectors, switchable filters, golden and altref, compound prediction, scaled
   references.
 - [ ] **S7, the frame's options**: segmentation, reference / mode deltas of the loop filter, lossless, hidden and repeated frames, intra-only frames, profiles 1 to 3.
 
