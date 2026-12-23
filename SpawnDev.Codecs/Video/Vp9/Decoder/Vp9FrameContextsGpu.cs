@@ -322,6 +322,9 @@ public sealed class Vp9FrameContextsGpu : IDisposable
         _copy(Vp9Ctx.Bytes, _ctx.View, _defaults.View, Vp9Ctx.Current, h.FrameContextIdx);
     }
 
+    /// <summary>Copies context slot <paramref name="from"/> to slot <paramref name="to"/> (an encoder that uses fewer slots than there are keeps one back).</summary>
+    internal void CopyContext(int to, int from) => _copy(Vp9Ctx.Bytes, _ctx.View, _defaults.View, to, from);
+
     /// <summary>Decode the compressed header of the frame in <paramref name="frame"/> into the current context.</summary>
     /// <param name="frame">The frame's bytes on the accelerator.</param>
     /// <param name="frameOffset">Where the frame starts in <paramref name="frame"/>.</param>

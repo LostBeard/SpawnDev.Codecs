@@ -121,8 +121,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _resetCounters = null!;
     // the tiles' probabilities, and those the last frame ended with (its first tile's), which the next inter frame may continue
     private MemoryBuffer1D<int, Stride1D.Dense>? _contexts;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _keptContext;
+    private MemoryBuffer1D<int, Stride1D.Dense> _keptContext, _keptBefore;   // the last frame's, the one before it (UndoFrame)
     private bool _contextKept;
+    // what UndoFrame goes back to: whether the last frame replaced the kept context, and whether there was one before; null: nothing to undo
+    private (bool Replaced, bool Kept)? _undo;
     private int _symbolizeGroup, _rangeCodeGroup;
     private readonly MemoryBuffer1D<ushort, Stride1D.Dense> _constsUshort;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
@@ -169,6 +171,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _constsByte = accelerator.Allocate1D(Av1KeyframeConstantsGpu.BuildByteConstsBuffer());
         _outLen = accelerator.Allocate1D<int>(1);
         _keptContext = accelerator.Allocate1D<int>(Av1ContextLayout.Size);
+        _keptBefore = accelerator.Allocate1D<int>(Av1ContextLayout.Size);
         _intraCount = accelerator.Allocate1D<int>(1);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
     }
@@ -249,6 +252,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (recon.Length != _reference!.Length) throw new ArgumentException("The reconstruction has another layout than this picture size.", nameof(recon));
         _toSamples(new Index1D(checked((int)recon.Length)), recon, _reference.View);
         _hasReference = true;
+        _undo = null;
         _contextKept = false;   // that encoder keeps no probabilities with its frames
     }
 
@@ -317,6 +321,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
 
         // where the picture is new: intra blocks
+        _undo = null;
+        bool kept = _contextKept;
         LastIntraPositions = 0;
         if (IntraBlocks)
         {
@@ -348,7 +354,21 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
         int length = await EncodeSymbolsAsync(width, height, tiles, output);
         (_reference, _frame) = (_frame, _reference);
+        _undo = (AdaptProbabilities, kept);
         return length;
+    }
+
+    /// <summary>
+    /// Forgets the last inter frame: the next one is coded from the reference and the probabilities that one was coded from. Once per frame; not for a
+    /// key frame, which can be coded again as it is.
+    /// </summary>
+    internal void UndoFrame()
+    {
+        if (_undo is not { } undo) throw new InvalidOperationException("No inter frame to undo.");
+        _undo = null;
+        (_reference, _frame) = (_frame, _reference);
+        if (undo.Replaced) (_keptContext, _keptBefore) = (_keptBefore, _keptContext);
+        _contextKept = undo.Kept;
     }
 
     /// <summary>The intra blocks, wave by wave (2 * row + column): each predicts from the blocks above, to its left and above right.</summary>
@@ -408,6 +428,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private async Task<int> EncodeKeySourceAsync(Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int frameRateNum, int frameRateDen)
     {
         _frameRate = (frameRateNum, frameRateDen);
+        _undo = null;
         _fill(new Index1D(checked((int)_mvs!.Length)), _mvs.View, Av1InterEncodeKernels.IntraBlock);
         LastIntraPositions = checked((int)_mvs.Length);
         await DecideModesAsync();   // every block intra (DC so far) and skipped so far
@@ -597,6 +618,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (AdaptProbabilities)
         {
             // context_update_tile_id 0, with every adaptation counter back at 0 (av1_reset_cdf_symbol_counters)
+            (_keptContext, _keptBefore) = (_keptBefore, _keptContext);
             _keptContext.View.CopyFrom(_contexts.View.SubView(0, Av1ContextLayout.Size));
             _resetCounters(new Index1D(Av1TableData.Data[Av1Tables.CdfCounters]), _keptContext.View, _tables.View);
             _contextKept = true;
@@ -706,6 +728,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _tile = _out = null;
         _tileLen = null;
         _contexts = null;
+        _undo = null;
         _contextKept = false;
         _reference?.Dispose(); _frame?.Dispose(); _meta?.Dispose(); _noMask?.Dispose(); _mvs?.Dispose(); _searchArgs?.Dispose();
         _mvsNext?.Dispose(); _costs?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
@@ -723,6 +746,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _keptContext.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _keptContext.Dispose(); _keptBefore.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

@@ -30,10 +30,11 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      and inter frames from the frames coded, what the file is ahead or behind paid back over two seconds). Written 2026-12-23, tests not run yet.
    - [ ] R2 the AV1 encoder takes a quantizer for each frame and keeps its reference (`Av1InterFrameEncoder_QuantizerOfEachFrame`). Written, not run yet.
    - [ ] R3 a largest size for a frame / a buffer model (constant bitrate, for streaming). R3a DONE in `VideoRateControl` (`bufferSeconds`, `Fits`, `Coarser`; simulated clips: no
-      frame larger than what the player holds, at most 5 % of the frames coded again), not reachable from the options yet. R3b open: each encoder must be able to
-      code its last inter frame again, then `VideoFileEncodeOptions` gets the buffer. Undo per encoder (read 2026-12-23): AV1 swaps `_reference` / `_frame` back (nothing
-      else lives on); VP9 `_refBuffer`, `_sinceKey`, `_lastFrameType` and the saved frame contexts (adapted in place: a copy before each frame); VP8 the slots, `_sinceGolden`,
-      `_segmentRestart` and the kept probabilities (a copy before each frame). A test for each: a frame coded, undone and coded again = the frame coded once. R4 two passes. R5 crf that gives libvpx's / libaom's quality.
+      frame larger than what the player holds, at most 5 % of the frames coded again), `VideoFileEncodeOptions.VideoBufferSeconds`. R3b written, not built: each encoder can
+      code its last inter frame again (`UndoFrame`). AV1 swaps `_reference` / `_frame` back and, with adapting probabilities, the kept
+      context (two buffers take turns); VP9 `_refBuffer`, `_sinceKey`, `_lastFrameType` and the saved frame contexts (adapted in place: a copy before each frame); VP8 the slots, `_sinceGolden`,
+      `_segmentRestart` and the kept probabilities (a copy before each frame). Tests: `Vp8 / Vp9 / Av1InterFrameEncoder_UndoneFrame_IsCodedAsNew`
+      (a frame coded coarser, undone and coded again = the frame coded once), `VideoFileEncoder_Vp8 / Vp9 / Av1_FitsThePlayersBuffer`. R4 two passes. R5 crf that gives libvpx's / libaom's quality.
 5. **VP9 profiles 1..3 encoding** (4:4:4, 10 / 12-bit: the decoder's IVp9Bits split shows the way).
 
 Each step gets its own section with checkboxes when it starts.

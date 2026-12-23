@@ -89,6 +89,10 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>The frame buffer (0 or 1) holding the last encoded frame's reconstruction; -1 before the first frame.</summary>
     private int _refBuffer = -1;
     private int _sinceKey;
+    /// <summary>Inter frames keep what <see cref="UndoFrame"/> needs (a copy of the saved probabilities before each); off by default.</summary>
+    internal bool KeepUndo { get; set; }
+    // the state before the last inter frame; null: nothing to undo. Its saved context is in slot 3: this encoder uses slot 0 only
+    private (int RefBuffer, int SinceKey, int LastFrameType, int MapCur)? _undo;
 
     /// <summary>
     /// A key frame at least every this many frames (the first frame always is one). 0 = only when asked for
@@ -187,7 +191,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     public static int GetMaxEncodedSize(int width, int height) => Vp9KeyframeEncoderGpu.GetMaxEncodedSize(width, height);
 
     /// <summary>The next frame starts a new sequence (a key frame).</summary>
-    public void Reset() => _refBuffer = -1;
+    public void Reset() { _refBuffer = -1; _undo = null; }
 
     private Task EnsureKernelsAsync()
     {
@@ -332,6 +336,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         int cur = _refBuffer < 0 ? 0 : 1 - _refBuffer;
         long curBase = _frames.Offset(cur);
         int length;
+        _undo = null;
         if (key)
         {
             // the key frame's reconstruction goes straight into frame buffer cur (same plane geometry)
@@ -346,11 +351,26 @@ public sealed class Vp9EncoderGpu : IDisposable
         }
         else
         {
+            (int, int, int, int)? before = KeepUndo ? (_refBuffer, _sinceKey, _lastFrameType, _mapCur) : null;
+            if (KeepUndo) _contexts.CopyContext(to: 3, from: 0);
             length = await EncodeInterAsync(yPlane, uPlane, vPlane, width, height, output, baseQIndex, layout, cur);
             _sinceKey++;
+            _undo = before;
         }
         _refBuffer = cur;
         return new Vp9EncodedFrame(length, key);
+    }
+
+    /// <summary>
+    /// Forgets the last inter frame (<see cref="KeepUndo"/>): the next one is coded from the reference, the vectors and the probabilities that one was
+    /// coded from. Once per frame; not for a key frame, which can be coded again as it is.
+    /// </summary>
+    internal void UndoFrame()
+    {
+        if (_undo is not { } undo) throw new InvalidOperationException("No inter frame to undo (KeepUndo).");
+        _undo = null;
+        (_refBuffer, _sinceKey, _lastFrameType, _mapCur) = undo;
+        _contexts.CopyContext(to: 0, from: 3);
     }
 
     private async Task<int> EncodeInterAsync(
