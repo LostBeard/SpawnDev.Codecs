@@ -12,7 +12,7 @@
 //        (ResidualKernel), the tokens, and the reconstruction by the decoder's own inter pass (Vp8FullReconKernel)
 //   V2a  intra macroblocks in inter frames: after the inter macroblocks' reconstruction, wavefront diagonal by diagonal,
 //        each macroblock's four 16x16 and four chroma modes are scored (D + lambda R of the quantized residual) against its
-//        inter cost; the cheaper is kept (IntraKernel), the decoder's intra pass reconstructs the diagonal
+//        inter cost; the cheaper is kept (IntraCommitKernel), the decoder's intra pass reconstructs the diagonal
 //   V2b  B_PRED: the sixteen 4x4 sub-blocks, each in the best of the ten modes, reconstructed in order on the frame (the
 //        decoder's BuildEdges / Predict4x4 / IdctAdd), against the best 16x16 mode
 //   V2c  EncodeKeyFrameAsync: key frames from this encoder (every macroblock intra by the same search, the key frame syntax)
@@ -99,8 +99,15 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         int, int, int, int> _commit;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _splitSearch;
-    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>,
-        ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _intra;
+    private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+        int, int, int, int, int> _intraBlocks;
+    private readonly Action<KernelConfig, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+        ArrayView<byte>, ArrayView<int>, int, int, int, int, int> _bPredSearch;
+    private readonly int _bPredLanes;
+    private readonly Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
+        int, int, int, int> _intraPrice;
+    private readonly Action<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+        int, int, int, int> _intraCommit;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<int>, int, int, int> _recon;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>> _zeroMv;
     private readonly Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>,
@@ -271,8 +278,18 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
             ArrayView<byte>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.PriceKernel);
         _commit = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>,
             ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.CommitKernel);
-        _intra = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
-            ArrayView<long>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.IntraKernel);
+        _intraBlocks = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<int>,
+            ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.IntraBlockKernel);
+        _bPredSearch = accelerator.LoadStreamKernel<ArrayView<byte>, ArrayView<byte>, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+            ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(Vp8InterEncodeKernels.BPredKernel);
+        // a power of two that holds a step's tries, side by side on a GPU. The CPU backends run whole groups on their threads: there one lane does
+        // every try without waiting for others (Wasm with 32 lanes: 1.2 to 1.5 times the encoder's time before the split)
+        _bPredLanes = accelerator.AcceleratorType is AcceleratorType.Wasm or AcceleratorType.CPU or AcceleratorType.Velocity ? 1 : 32;
+        while (_bPredLanes > accelerator.MaxNumThreadsPerGroup) _bPredLanes >>= 1;
+        _intraPrice = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>,
+            ArrayView<byte>, ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.IntraPriceKernel);
+        _intraCommit = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, ArrayView<int>,
+            ArrayView<int>, int, int, int, int>(Vp8InterEncodeKernels.IntraCommitKernel);
         _recon = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<short>,
             ArrayView<int>, int, int, int>(Vp8FullReconKernel.ReconKernel);
         _zeroMv = accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<int>>(Vp8InterEncodeKernels.ZeroMvKernel);
@@ -397,8 +414,9 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         // a diagonal has at most a row count of macroblocks. The frame's levels, the intra trials' for each of them, the inter candidates'
         const int candidates = Vp8InterEncodeKernels.Candidate.Count;
         _coeffs = _acc.Allocate1D<short>(((long)mbs + (long)_mbRows * candidates) * Vp8FullTokenKernel.CoeffsPerMb + (_mbRows + 1L) * Vp8InterEncodeKernels.IntraScratch);
-        _costs = _acc.Allocate1D<long>(mbs + (long)_mbRows * candidates);   // the macroblocks', then the candidates' of a diagonal
-        _cands = _acc.Allocate1D<int>((long)_mbRows * candidates * Vp8InterEncodeKernels.Candidate.Stride);
+        // the macroblocks' costs, then a diagonal's inter candidates', then its intra trials'; the same two in _cands
+        _costs = _acc.Allocate1D<long>(Vp8InterEncodeKernels.IntraTrial.LongsAt(_mbCols, _mbRows, _mbRows));
+        _cands = _acc.Allocate1D<int>(Vp8InterEncodeKernels.IntraTrial.IntsAt(_mbRows, _mbRows));
         _q = _acc.Allocate1D<int>(Vp8InterEncodeKernels.QArg.Count);
         _trial = _acc.Allocate1D<byte>(_frameBytes);
         _sums = _acc.Allocate1D<int>((long)FilterLevels.Length * SseRows);
@@ -580,7 +598,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// A key frame of the host planes (tight, I420): every macroblock intra, each in its best 16x16 or B_PRED and chroma mode by
-    /// rate-distortion on the decoder's own predictors (IntraKernel, every inter cost "infinite"), the loop filter, the key frame
+    /// rate-distortion on the decoder's own predictors (IntraCommitKernel, every inter cost "infinite"), the loop filter, the key frame
     /// syntax (start code, size, kf mode trees with the sub-block mode contexts). Its reconstruction is the next inter frame's
     /// reference: no Vp8KeyframeEncoderGpu needed.
     /// </summary>
@@ -652,7 +670,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// The macroblocks' decisions and reconstruction, diagonal by diagonal (each sees its left, above and above-right neighbours
-    /// finished): in an inter frame the inter choice (four launches: CandidateKernel ..), then IntraKernel's choice against its cost, then the decoder's inter and
+    /// finished): in an inter frame the inter choice (four launches: CandidateKernel ..), then the intra choice against its cost (IntraBlockKernel ..), then the decoder's inter and
     /// intra passes on that diagonal.
     /// </summary>
     private void WavePasses(ArrayView1D<byte, Stride1D.Dense> src, ArrayView1D<byte, Stride1D.Dense> cur, int curAt, bool inter)
@@ -674,7 +692,15 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
                 _commit(new Index1D(count * 25), _frames.View, _coeffs.View, _recs.View, _mvs.View, _costs.View, _cands.View, _q.View, _itab.View, _mbCols, _mbRows, d, rowLo);
             }
             if (!inter || IntraMacroblocks)
-                _intra(new Index1D(count), _frames!.View, src, _coeffs!.View, _recs!.View, _mvs!.View, _costs!.View, _q!.View, _tables.View, _cost.View, curAt, _mbCols, _mbRows, d, rowLo);
+            {
+                const int modes = Vp8InterEncodeKernels.IntraTrial.Modes;
+                _intraBlocks(new Index1D(count * modes * 24), _frames!.View, src, _coeffs!.View, _recs!.View, _cands!.View, _q!.View, curAt, _mbCols, _mbRows, d, rowLo);
+                if (BPredMacroblocks)
+                    _bPredSearch(new KernelConfig(count, _bPredLanes), _frames.View, src, _coeffs.View, _recs.View, _costs!.View, _cands.View, _q.View, _tables.View, _cost.View,
+                        curAt, _mbCols, _mbRows, d, rowLo);
+                _intraPrice(new Index1D(count * modes * 2), _coeffs.View, _recs.View, _costs!.View, _cands.View, _q.View, _tables.View, _cost.View, _mbCols, _mbRows, d, rowLo);
+                _intraCommit(new Index1D(count * 25), _coeffs.View, _recs.View, _mvs!.View, _costs.View, _cands.View, _q.View, _mbCols, _mbRows, d, rowLo);
+            }
             if (inter)
                 _recon(new Index1D(count), cur.SubView(0, lumaBytes), cur.SubView(uAt, chromaBytes), cur.SubView(vAt, chromaBytes),
                     _recs!.View, _coeffs!.View, _meta!.View, d, rowLo, 2);

@@ -188,7 +188,11 @@ prediction's SAD.
       diagonal: CandidateKernel (vectors and mode bits; settling a split stays serial, from differences the search measured), CodeCandidateKernel
       (a thread per 4x4 block of a candidate), PriceKernel (a thread per candidate), CommitKernel (the winner, a thread per block). The split
       search has a thread per block too. Verified 2026-12-22: the same numbers on CUDA and WebGPU. Next by the same measurement:
-      IntraKernel (0.65 s of GPU time; its split is written, not built yet).
+      IntraKernel (0.65 s of GPU time): a thread per macroblock coded 256 blocks one after another. Now IntraBlockKernel (a thread per
+      block and mode), BPredKernel (a group per macroblock: the ten modes at once, two sub-blocks where the order allows it: 10
+      steps), IntraPriceKernel (a thread per mode), IntraCommitKernel. Verified 2026-12-23: the same numbers as before on CUDA, WebGPU,
+      Wasm and an RX 590's OpenCL. Time of the encoder's 10 tests: WebGPU 168 -> 128 s, CUDA 133 -> 111 s, RX 590 OpenCL most tests 20
+      to 33 % less. Wasm got slower: 128 -> 145 s with one lane a group (180 s with 32), so the CPU backends and Wasm take one lane.
       Shader size (2026-12-22): FrameKernel called the bool encoder at about 100 places, each a copy in WebGPU: 63,000 lines, 39 s to
       generate on the RX 590's PC. HeaderKernel and ModesKernel (a thread per macroblock) now put the decisions into a list
       (Vp8DecisionList), FrameKernel writes them with one call.

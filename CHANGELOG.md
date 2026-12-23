@@ -6,7 +6,9 @@
   is in every release since 1.0.0): the coefficient tokens were not those of the picture, so the frame decoded to garbage and was far
   too large (834x470 at q 100: 852647 instead of 41027 bytes). CPU, CUDA, WebGPU and Wasm were right. The entropy kernel copied each
   block into a private array before coding it; it now reads the coefficients in place, from one buffer that holds all four planes, and
-  binds 9 storage buffers instead of 12. Why the copy went wrong on that card is not known yet.
+  binds 9 storage buffers instead of 12. The cause is the card's OpenCL compiler (AMD-APP 3584.0): the copy stood in four branches that
+  differed only in the plane they read, and the compiled kernel read the U plane in all four. The generated source gives the right
+  tokens on the CPU, from the same inputs.
   API: `Vp8FrameEntropyKernel.RunAsync` / `RunBatchAsync` take one `levels` view laid out by the new `Vp8LevelLayout` instead of four
   coefficient views, and `Vp8FrameEntropyBatchStrides` lost `Y4Stride`, `Y2Stride` and `UvStride`.
 - **NEW: VP8 files with inter frames: `VideoFileEncoderGpu` with `VideoCodec.Vp8`** (WebM, Matroska, MP4), key frames every
@@ -14,7 +16,8 @@
   half, quarter or sixteenth, the last, golden and alt-ref references, every intra mode including the ten 4x4 ones, probabilities
   chosen for each frame, the loop filter level closest to the source, and 1 to 8 token partitions by picture size; each choice by its
   exact bits and error together. 12 frames of a 352x288 clip at q 30: 25776 bytes, with key frames only 92597, at a lower luma error
-  (1.32 / 1.57). ffmpeg shows the encoder's own reconstruction in every test. CUDA, OpenCL, WebGPU and Wasm; not WebGL.
+  (1.32 / 1.57). ffmpeg shows the encoder's own reconstruction in every test, also on a Radeon RX 590. CUDA, OpenCL, WebGPU and Wasm;
+  not WebGL.
 - **AV1 files: chroma from luma.** Intra blocks, in key frames and for new content in inter frames, can predict their colour from
   their own brightness (UV_CFL_PRED), where that codes better. 352x288 at q 60, off / on: a texture whose colour follows its
   brightness 45201 / 30136 bytes at a chroma error of 1.767 / 0.654; a smooth picture 16180 / 15242 bytes at 1.149 / 1.025; an inter

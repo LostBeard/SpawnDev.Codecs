@@ -1144,16 +1144,24 @@ internal static class Vp8InterEncodeKernels
                 coeffs[o] = t0; coeffs[o + 1] = t1; coeffs[o + 2] = t2; coeffs[o + 3] = t3;
             }
             DctColumns(coeffs, at);
-            int any = 0, dc = coeffs[at];
-            long d = 0;
-            bool walsh = (plane == 0) & HasY2(mode);
-            if (walsh) coeffs[at] = 0;
-            else d = Quantize(coeffs, at, q[(plane == 0 ? QArg.Y1Dc : QArg.UvDc) + seg], ref any);
-            int ac = q[(plane == 0 ? QArg.Y1Ac : QArg.UvAc) + seg];
-            for (int n = 1; n < 16; n++) d += Quantize(coeffs, at + n, ac, ref any);
-            cands[cand + Candidate.Blocks + block * 2] = (int)d;   // 16 errors of at most half a step (157 at most): far inside an int
-            cands[cand + Candidate.Blocks + block * 2 + 1] = dc * 2 + any;
+            QuantizeBlock(coeffs, at, plane, (plane == 0) & HasY2(mode), q, seg, cands, cand + Candidate.Blocks + block * 2);
         }
+    }
+
+    /// <summary>
+    /// A transformed block's coefficients at coeffs[<paramref name="at"/> ..] quantized in place, its squared error into cands[<paramref name="result"/>],
+    /// DC * 2 + 1 if a level is not 0 after it. <paramref name="walsh"/>: the DC belongs to the Y2 block (left 0 here, not in the error).
+    /// </summary>
+    private static void QuantizeBlock(ArrayView<short> coeffs, long at, int plane, bool walsh, ArrayView<int> q, int seg, ArrayView<int> cands, long result)
+    {
+        int any = 0, dc = coeffs[at];
+        long d = 0;
+        if (walsh) coeffs[at] = 0;
+        else d = Quantize(coeffs, at, q[(plane == 0 ? QArg.Y1Dc : QArg.UvDc) + seg], ref any);
+        int ac = q[(plane == 0 ? QArg.Y1Ac : QArg.UvAc) + seg];
+        for (int n = 1; n < 16; n++) d += Quantize(coeffs, at + n, ac, ref any);
+        cands[result] = (int)d;   // 16 errors of at most half a step (157 at most): far inside an int
+        cands[result + 1] = dc * 2 + any;
     }
 
     /// <summary>
@@ -1199,7 +1207,7 @@ internal static class Vp8InterEncodeKernels
     /// <summary>
     /// The inter choice, last launch: thread = slot * 25 + block (24: Y2): the candidate of least D + lambda R, the first of equal ones, is what
     /// the macroblock is coded with: its levels, its prediction into the frame at q[CurBase], and (the Y2 thread) its record, vectors
-    /// and price (costs[mb], for IntraKernel). The decoder's recon pass (interPass 2) adds the residual once the intra decision is made.
+    /// and price (costs[mb], for IntraCommitKernel). The decoder's recon pass (interPass 2) adds the residual once the intra decision is made.
     /// </summary>
     public static void CommitKernel(Index1D index, ArrayView<byte> frames, ArrayView<short> coeffs, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<long> costs,
         ArrayView<int> cands, ArrayView<int> q, ArrayView<int> itab, int mbCols, int mbRows, int diag, int rowLo)
@@ -1253,136 +1261,230 @@ internal static class Vp8InterEncodeKernels
         => reference == 0 ? BitCost(cost, 200, 0) : BitCost(cost, 200, 1) + BitCost(cost, 128, reference - 1);
 
     /// <summary>
-    /// Thread = one macroblock of the wavefront diagonal <paramref name="diag"/> (rows from <paramref name="rowLo"/>): after the
-    /// macroblocks of earlier diagonals are reconstructed (this one's frame pixels: its inter prediction), the four 16x16 luma modes and the four
-    /// chroma modes, each scored as its quantized residual's D + lambda R (prediction from the reconstructed neighbours by the
-    /// decoder's rules, nothing written), against the macroblock's inter cost. Where intra is cheaper the macroblock becomes intra:
-    /// its prediction is made by the decoder's own predictor (Vp8FullReconKernel.PredictBlock) and its residual coded against it,
-    /// the record set (LAST -> intra, the modes, the vectors 0); the decoder's intra pass then reconstructs it. Trials use the
-    /// thread's 400 coefficients past the frame's in <paramref name="coeffs"/>. R is the choice's own bits: every candidate's tokens
-    /// (the inter one's too) with the contexts the bitstream will give them (<see cref="TokenRate"/>: the neighbours above and to the
-    /// left are final here), and its modes on the frame type's trees.
+    /// The intra choice's scratch for each macroblock of a diagonal (its slot): <see cref="Shorts"/> in the coefficient buffer past the frame's levels,
+    /// <see cref="Ints"/> in the candidates' buffer and <see cref="Longs"/> in the costs' buffer past the inter candidates'. A mode m (DC, V, H, TM) is
+    /// the 16x16 luma mode and the chroma mode of that number at once: their levels lie in one macroblock's 25 blocks, their choices are apart.
     /// </summary>
-    public static void IntraKernel(Index1D index, ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, ArrayView<byte> recs,
-        ArrayView<int> mvs, ArrayView<long> costs, ArrayView<int> q, ArrayView<byte> tables, ArrayView<int> cost, int curBase, int mbCols, int mbRows,
-        int diag, int rowLo)
+    internal static class IntraTrial
     {
-        int mbRow = rowLo + index, mbCol = diag - Vp8FullMeta.WaveRowWeight * mbRow;
-        int mb = mbRow * mbCols + mbCol;
-        // the thread's scratch: 16x16 trial levels (400), B_PRED's chosen levels (256), the saved luma (256), a sub-block's trial (16)
-        long scratch = (long)mbCols * mbRows * Vp8FullTokenKernel.CoeffsPerMb + (long)(int)index * IntraScratch;
-        long bp = scratch + 400, saved = scratch + 656, trial = scratch + 912;
-        int seg = recs[(long)mb * Vp8MbRecord.Size + Vp8MbRecord.Segment];
-        long lambda = q[QArg.Lambda + seg];
-        int w = mbCols * 16;
-        long lumaBytes = Vp8FrameLayout.LumaSize(mbCols, mbRows), chromaBytes = Vp8FrameLayout.ChromaSize(mbCols, mbRows);
-        var yPlane = frames.SubView(curBase, lumaBytes);
-        bool key = q[QArg.KeyFrame] != 0;
-        int ctx = NeighbourContexts(coeffs, recs, mbCols, mbRow, mbCol);
-        long inter = costs[mb];   // the inter choice's D + lambda R; a key frame: "infinite"
-        // luma: the best 16x16 mode; the tokens' part of its cost apart (not coded when the whole macroblock has no coefficients)
-        long bestY = long.MaxValue, tokensY = 0;
-        int yMode = 0, anyY = 0;
-        for (int m = 0; m < 4; m++)
-        {
-            int any = 0;
-            long d = CodeLuma(frames, src, coeffs, scratch, curBase, mbCols, mbRow, mbCol, m, Dc(frames, curBase, w, mbRow, mbCol, 16), true, q, seg, ref any);
-            long tokens = (lambda * TokenRate(tables, cost, coeffs, scratch, true, ctx, 0, 17)) >> 8;
-            long j = d + tokens + ((lambda * YModeCost(tables, cost, m, key)) >> 8);
-            if (j < bestY) { bestY = j; yMode = m; tokensY = tokens; anyY = any; }
-        }
-        // B_PRED: sixteen 4x4 sub-blocks in order, each in the best of the ten modes (the decoder's BuildEdges / Predict4x4 on
-        // the frame, which holds the sub-blocks before it reconstructed by the decoder's IdctAdd); the luma before it is saved
-        for (int k = 0; k < 256; k++) coeffs[saved + k] = yPlane[(mbRow * 16 + (k >> 4)) * w + mbCol * 16 + (k & 15)];
-        var s = LocalMemory.Allocate<int>(64);
-        int y1Dc = q[QArg.Y1Dc + seg], y1Ac = q[QArg.Y1Ac + seg];
-        long bModes = 0;
-        long bestB = (lambda * YModeCost(tables, cost, Vp8MbRecord.BPred, key)) >> 8, tokensB = 0;   // B_PRED on the ymode tree
-        int bCtx = ctx, anyB = 0;
-        for (int i = 0; i < (q[QArg.BPred] != 0 ? 16 : 0); i++)
-        {
-            int sr = i >> 2, sc = i & 3, x = mbCol * 16 + sc * 4, y = mbRow * 16 + sr * 4;
-            Vp8FullReconKernel.BuildEdges(yPlane, w, mbCols, mbRow, mbCol, sr, sc, s);
-            // the sub-block modes' probabilities: fixed in inter frames, by the modes above and to the left in key frames
-            int modeProbs = key ? KeyBModeProbs(recs, mbCols, mbRow, mbCol, sr, sc, bModes) : Vp8FullTables.BMode;
-            int blockCtx = ((bCtx >> sc) & 1) + ((bCtx >> (LeftCtx + sr)) & 1);
-            long bestSub = long.MaxValue, bestTokens = 0;
-            int bm = 0, coded4 = 0;
-            for (int m = 0; m < 10; m++)
-            {
-                Vp8FullReconKernel.Predict4x4(s, m);
-                int nonZero = 0;
-                long d = CodeSubBlock(src, s, coeffs, trial, x, y, w, y1Dc, y1Ac);
-                long tokens = (lambda * CostBlock(tables, cost, EstAt + 3 * 264, blockCtx, 0, coeffs, trial, ref nonZero)) >> 8;
-                long j = d + tokens + ((lambda * BModeCost(tables, cost, modeProbs, m)) >> 8);
-                if (j < bestSub) { bestSub = j; bm = m; bestTokens = tokens; coded4 = nonZero; }
-            }
-            Vp8FullReconKernel.Predict4x4(s, bm);
-            long at = bp + i * 16;
-            CodeSubBlock(src, s, coeffs, at, x, y, w, y1Dc, y1Ac);
-            for (int k = 0; k < 16; k++) yPlane[(y + (k >> 2)) * w + x + (k & 3)] = (byte)s[Vp8FullReconKernel.ScPred + k];
-            Vp8FullReconKernel.IdctAdd(coeffs, at, (short)(coeffs[at] * y1Dc), y1Ac, s, yPlane, y * w + x, w);
-            bModes |= (long)bm << (4 * i);
-            bestB += bestSub;
-            tokensB += bestTokens;
-            anyB |= coded4;
-            bCtx = SetContext(bCtx, sc, sr, coded4);
-        }
-        bool bPred = (q[QArg.BPred] != 0) & (bestB < bestY);
-        if (bPred) { bestY = bestB; tokensY = tokensB; anyY = anyB; }
+        public const int Modes = 4;
+        /// <summary>B_PRED's tries in a step: two sub-blocks, ten modes each.</summary>
+        public const int Tries = 20;
+        // shorts: each mode's levels, B_PRED's chosen ones, the luma its trial writes over, its tries' levels
+        public const int BLevels = Modes * Vp8FullTokenKernel.CoeffsPerMb, Saved = BLevels + 256, TryLevels = Saved + 256, Shorts = TryLevels + Tries * 16;
+        // ints: each mode's 24 blocks (error, DC * 2 + 1 if a level is not 0); if a level is not 0 for each luma, then each chroma mode; the same for B_PRED,
+        // for its sub-blocks and for its tries; its sub-blocks' modes
+        public const int Blocks = 0, Any = Modes * 48, BAny = Any + 2 * Modes, BNonZero = BAny + 1, TryNonZero = BNonZero + 16, BMode = TryNonZero + Tries,
+            Ints = BMode + 16;
+        // longs: D + lambda R of each luma, then each chroma mode, the tokens' part of each; B_PRED's two, its sub-blocks' and its tries'
+        public const int Price = 0, Tokens = 2 * Modes, BPrice = 4 * Modes, BTokens = BPrice + 1, SubPrice = BTokens + 1, SubTokens = SubPrice + 16,
+            TryPrice = SubTokens + 16, TryTokens = TryPrice + Tries, Longs = TryTokens + Tries;
 
-        long bestUv = long.MaxValue, tokensUv = 0;
-        int uvMode = 0, anyUv = 0;
-        for (int m = 0; m < 4; m++)
-        {
-            int any = 0;
-            long d = CodeChroma(frames, src, coeffs, scratch, curBase, mbCols, mbRows, mbRow, mbCol, m, q, seg, ref any);
-            long tokens = (lambda * TokenRate(tables, cost, coeffs, scratch, true, ctx, 17, 25)) >> 8;
-            long j = d + tokens + ((lambda * UvModeCost(tables, cost, m, key)) >> 8);
-            if (j < bestUv) { bestUv = j; uvMode = m; tokensUv = tokens; anyUv = any; }
-        }
-        long intra = bestY + bestUv;
-        if ((anyY | anyUv) == 0) intra -= tokensY + tokensUv;   // mb_skip_coeff: no tokens at all
-        if (intra + 4 * lambda >= inter)
-        {
-            // inter stays: put back its prediction, which the B_PRED trial wrote over
-            for (int k = 0; k < 256; k++) yPlane[(mbRow * 16 + (k >> 4)) * w + mbCol * 16 + (k & 15)] = (byte)coeffs[saved + k];
-            return;
-        }
-
-        // intra: the decoder's predictions into the frame, the residual against them into the macroblock's coefficients
-        int uOff = (int)Vp8FrameLayout.UOffset(mbCols, mbRows), vOff = (int)Vp8FrameLayout.VOffset(mbCols, mbRows);
-        long cBase = (long)mb * Vp8FullTokenKernel.CoeffsPerMb;
-        int coded = 0;
-        if (bPred)
-        {
-            // the sub-blocks' levels as chosen (each with its own DC, no Y2 block); the frame already holds their reconstruction
-            for (int k = 0; k < 256; k++) { short l = coeffs[bp + k]; coeffs[cBase + k] = l; coded |= l != 0 ? 1 : 0; }
-            for (int k = 0; k < 16; k++) coeffs[cBase + 24 * 16 + k] = 0;
-        }
-        else
-        {
-            Vp8FullReconKernel.PredictBlock(yPlane, w, mbRow, mbCol, 16, yMode);
-            CodeLuma(frames, src, coeffs, cBase, curBase, mbCols, mbRow, mbCol, -1, 0, true, q, seg, ref coded);
-        }
-        Vp8FullReconKernel.PredictBlock(frames.SubView(curBase + uOff, chromaBytes), mbCols * 8, mbRow, mbCol, 8, uvMode);
-        Vp8FullReconKernel.PredictBlock(frames.SubView(curBase + vOff, chromaBytes), mbCols * 8, mbRow, mbCol, 8, uvMode);
-        CodeChroma(frames, src, coeffs, cBase, curBase, mbCols, mbRows, mbRow, mbCol, -1, q, seg, ref coded);
-        long rec = (long)mb * Vp8MbRecord.Size;
-        recs[rec + Vp8MbRecord.RefFrame] = 0;
-        recs[rec + Vp8MbRecord.YMode] = (byte)(bPred ? Vp8MbRecord.BPred : yMode);
-        recs[rec + Vp8MbRecord.UvMode] = (byte)uvMode;
-        recs[rec + Vp8MbRecord.HasCoef] = (byte)(coded != 0 ? 1 : 0);
-        recs[rec + Vp8MbRecord.Skip] = (byte)(coded != 0 ? 0 : 1);
-        // B_PRED: the chosen sub-block modes; a 16x16 mode: the ones it implies (libvpx: DC -> B_DC, V -> B_VE, H -> B_HE, TM -> B_TM)
-        int implied = yMode == 1 ? 2 : yMode == 2 ? 3 : yMode == 3 ? 1 : 0;
-        for (int k = 0; k < 16; k++) recs[rec + Vp8MbRecord.BModes + k] = (byte)(bPred ? (int)((bModes >> (4 * k)) & 15) : implied);
-        long mvb = (long)mb * Vp8MvRecord.Stride;
-        for (int k = 0; k < Vp8MvRecord.Stride; k++) mvs[mvb + k] = 0;
+        public static long ShortsAt(int mbCols, int mbRows, int slot) => (long)mbCols * mbRows * Vp8FullTokenKernel.CoeffsPerMb + (long)slot * Shorts;
+        public static long LevelsAt(int mbCols, int mbRows, int slot, int mode) => ShortsAt(mbCols, mbRows, slot) + mode * Vp8FullTokenKernel.CoeffsPerMb;
+        public static long IntsAt(int mbRows, int slot) => (long)mbRows * Candidate.Count * Candidate.Stride + (long)slot * Ints;
+        public static long LongsAt(int mbCols, int mbRows, int slot) => Candidate.Price(mbCols, mbRows, mbRows, 0) + (long)slot * Longs;
     }
 
-    /// <summary>Shorts of a thread's intra scratch past the frame's levels in the coefficient buffer.</summary>
-    internal const int IntraScratch = 1024;
+    /// <summary>Shorts of a macroblock's intra scratch past the frame's levels in the coefficient buffer.</summary>
+    internal const int IntraScratch = IntraTrial.Shorts;
+
+    /// <summary>
+    /// The intra choice of the wavefront diagonal <paramref name="diag"/> (rows from <paramref name="rowLo"/>), first of four launches (then
+    /// BPredKernel, IntraPriceKernel, IntraCommitKernel), after the macroblocks of earlier diagonals are reconstructed. Thread = (slot * 4 + mode) * 24 +
+    /// 4x4 block: the block predicted in a 16x16 luma or 8x8 chroma mode from the reconstructed neighbours by the decoder's rules (<see cref="Pred"/>),
+    /// its residual transformed and quantized into the mode's levels, a luma block's DC left to IntraPriceKernel's Walsh transform.
+    /// </summary>
+    public static void IntraBlockKernel(Index1D index, ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, ArrayView<byte> recs,
+        ArrayView<int> cands, ArrayView<int> q, int curBase, int mbCols, int mbRows, int diag, int rowLo)
+    {
+        int i = index, c = i / 24, block = i - c * 24, slot = c / IntraTrial.Modes, mode = c - slot * IntraTrial.Modes;
+        int mbRow = rowLo + slot, mbCol = diag - Vp8FullMeta.WaveRowWeight * mbRow;
+        int seg = recs[((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size + Vp8MbRecord.Segment];
+        BlockPlace(block, mbCols, mbRows, mbRow, mbCol, out int plane, out int x0, out int y0, out int planeAt, out int stride);
+        int n = plane == 0 ? 16 : 8;
+        long at = IntraTrial.LevelsAt(mbCols, mbRows, slot, mode) + block * 16;
+        int dc = mode == 0 ? Dc(frames, curBase + planeAt, stride, mbRow, mbCol, n) : 0;
+        Forward(frames, src, coeffs, at, curBase + planeAt, planeAt, stride, x0, y0, mode, dc, mbRow, mbCol, n);
+        QuantizeBlock(coeffs, at, plane, plane == 0, q, seg, cands, IntraTrial.IntsAt(mbRows, slot) + IntraTrial.Blocks + (mode * 24 + block) * 2);
+    }
+
+    /// <summary>
+    /// The intra choice, second launch (where q[BPred]; explicitly grouped, any number of lanes, <see cref="IntraTrial.Tries"/> of them busy): group = the
+    /// macroblock's slot. B_PRED: the sixteen 4x4 sub-blocks, each in the best of the ten modes (the decoder's BuildEdges / Predict4x4) on the frame,
+    /// which holds the sub-blocks before it reconstructed by the decoder's IdctAdd; the luma it writes over is put back at the end. A sub-block needs
+    /// the ones to its left, above and above right, so the ones of equal column + 2 row, two at most, are searched at once: ten steps of two
+    /// passes, a try for each sub-block and mode, then the best one's reconstruction. Each choice is priced with the bitstream's contexts.
+    /// </summary>
+    public static void BPredKernel(ArrayView<byte> frames, ArrayView<byte> src, ArrayView<short> coeffs, ArrayView<byte> recs, ArrayView<long> costs,
+        ArrayView<int> cands, ArrayView<int> q, ArrayView<byte> tables, ArrayView<int> cost, int curBase, int mbCols, int mbRows, int diag, int rowLo)
+    {
+        int slot = Grid.IdxX, lane = Group.IdxX, lanes = Group.DimX;
+        int mbRow = rowLo + slot, mbCol = diag - Vp8FullMeta.WaveRowWeight * mbRow, w = mbCols * 16;
+        int seg = recs[((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size + Vp8MbRecord.Segment];
+        int y1Dc = q[QArg.Y1Dc + seg], y1Ac = q[QArg.Y1Ac + seg];
+        long lambda = q[QArg.Lambda + seg];
+        bool key = q[QArg.KeyFrame] != 0;
+        long shorts = IntraTrial.ShortsAt(mbCols, mbRows, slot), ints = IntraTrial.IntsAt(mbRows, slot), longs = IntraTrial.LongsAt(mbCols, mbRows, slot);
+        var yPlane = frames.SubView(curBase, Vp8FrameLayout.LumaSize(mbCols, mbRows));
+        for (int k = lane; k < 256; k += lanes) coeffs[shorts + IntraTrial.Saved + k] = yPlane[(mbRow * 16 + (k >> 4)) * w + mbCol * 16 + (k & 15)];
+        var s = LocalMemory.Allocate<int>(64);
+        // every lane keeps the macroblock's state from the sub-blocks' results: the modes (4 bits each), the contexts, the sums
+        long bModes = 0, price = (lambda * YModeCost(tables, cost, Vp8MbRecord.BPred, key)) >> 8, tokensSum = 0;
+        int ctx = NeighbourContexts(coeffs, recs, mbCols, mbRow, mbCol), any = 0;
+        // the barriers sit at loop level: WGSL wants them in uniform control flow
+        for (int pass = 0; pass < 20; pass++)
+        {
+            int step = pass >> 1, settle = pass & 1;
+            int first = step < 3 ? 0 : (step - 2) >> 1, last = step >= 6 ? 3 : step >> 1, blocks = last - first + 1;
+            for (int t = lane; t < (settle != 0 ? blocks : blocks * 10); t += lanes)
+            {
+                int n = settle != 0 ? t : t / 10, sr = first + n, sc = step - 2 * sr, i = sr * 4 + sc, x = mbCol * 16 + sc * 4, y = mbRow * 16 + sr * 4;
+                int mode = t - n * 10;
+                if (settle != 0)
+                {
+                    // the mode of least D + lambda R, the first of equal ones
+                    mode = 0;
+                    long least = costs[longs + IntraTrial.TryPrice + n * 10];
+                    for (int m = 1; m < 10; m++)
+                    {
+                        long j = costs[longs + IntraTrial.TryPrice + n * 10 + m];
+                        if (j < least) { least = j; mode = m; }
+                    }
+                }
+                int tried = n * 10 + mode;
+                long at = shorts + IntraTrial.TryLevels + tried * 16;
+                Vp8FullReconKernel.BuildEdges(yPlane, w, mbCols, mbRow, mbCol, sr, sc, s);
+                Vp8FullReconKernel.Predict4x4(s, mode);
+                if (settle == 0)
+                {
+                    // the sub-block modes' probabilities: fixed in inter frames, by the modes above and to the left in key frames
+                    int modeProbs = key ? KeyBModeProbs(recs, mbCols, mbRow, mbCol, sr, sc, bModes) : Vp8FullTables.BMode;
+                    int nonZero = 0;
+                    long d = CodeSubBlock(src, s, coeffs, at, x, y, w, y1Dc, y1Ac);
+                    long tokens = (lambda * CostBlock(tables, cost, EstAt + 3 * 264, ((ctx >> sc) & 1) + ((ctx >> (LeftCtx + sr)) & 1), 0, coeffs, at, ref nonZero)) >> 8;
+                    costs[longs + IntraTrial.TryPrice + tried] = d + tokens + ((lambda * BModeCost(tables, cost, modeProbs, mode)) >> 8);
+                    costs[longs + IntraTrial.TryTokens + tried] = tokens;
+                    cands[ints + IntraTrial.TryNonZero + tried] = nonZero;
+                }
+                else
+                {
+                    for (int k = 0; k < 16; k++) yPlane[(y + (k >> 2)) * w + x + (k & 3)] = (byte)s[Vp8FullReconKernel.ScPred + k];
+                    Vp8FullReconKernel.IdctAdd(coeffs, at, (short)(coeffs[at] * y1Dc), y1Ac, s, yPlane, y * w + x, w);
+                    for (int k = 0; k < 16; k++) coeffs[shorts + IntraTrial.BLevels + i * 16 + k] = coeffs[at + k];
+                    costs[longs + IntraTrial.SubPrice + i] = costs[longs + IntraTrial.TryPrice + tried];
+                    costs[longs + IntraTrial.SubTokens + i] = costs[longs + IntraTrial.TryTokens + tried];
+                    cands[ints + IntraTrial.BNonZero + i] = cands[ints + IntraTrial.TryNonZero + tried];
+                    cands[ints + IntraTrial.BMode + i] = mode;
+                }
+            }
+            Group.Barrier();
+            for (int n = 0; n < (settle != 0 ? blocks : 0); n++)
+            {
+                int sr = first + n, sc = step - 2 * sr, i = sr * 4 + sc, nonZero = cands[ints + IntraTrial.BNonZero + i];
+                bModes |= (long)cands[ints + IntraTrial.BMode + i] << (4 * i);
+                price += costs[longs + IntraTrial.SubPrice + i];
+                tokensSum += costs[longs + IntraTrial.SubTokens + i];
+                any |= nonZero;
+                ctx = SetContext(ctx, sc, sr, nonZero);
+            }
+        }
+        for (int k = lane; k < 256; k += lanes) yPlane[(mbRow * 16 + (k >> 4)) * w + mbCol * 16 + (k & 15)] = (byte)coeffs[shorts + IntraTrial.Saved + k];
+        if (lane == 0)
+        {
+            costs[longs + IntraTrial.BPrice] = price;
+            costs[longs + IntraTrial.BTokens] = tokensSum;
+            cands[ints + IntraTrial.BAny] = any;
+        }
+    }
+
+    /// <summary>
+    /// The intra choice, third launch: thread = slot * 8 + mode (+ 4: chroma): the mode's D + lambda R and the tokens' part of it, with the
+    /// contexts the bitstream will give them (<see cref="TokenRate"/>: the neighbours above and to the left are final here), a luma mode's Y2 block first.
+    /// </summary>
+    public static void IntraPriceKernel(Index1D index, ArrayView<short> coeffs, ArrayView<byte> recs, ArrayView<long> costs, ArrayView<int> cands, ArrayView<int> q,
+        ArrayView<byte> tables, ArrayView<int> cost, int mbCols, int mbRows, int diag, int rowLo)
+    {
+        int i = index, slot = i >> 3, part = i & 7, mode = part & 3;
+        bool chroma = part >= 4, key = q[QArg.KeyFrame] != 0;
+        int mbRow = rowLo + slot, mbCol = diag - Vp8FullMeta.WaveRowWeight * mbRow;
+        int seg = recs[((long)mbRow * mbCols + mbCol) * Vp8MbRecord.Size + Vp8MbRecord.Segment];
+        long lambda = q[QArg.Lambda + seg], levels = IntraTrial.LevelsAt(mbCols, mbRows, slot, mode), y2 = levels + 24 * 16;
+        long ints = IntraTrial.IntsAt(mbRows, slot), longs = IntraTrial.LongsAt(mbCols, mbRows, slot), d = 0;
+        int any = 0;
+        for (int b = chroma ? 16 : 0; b < (chroma ? 24 : 16); b++)
+        {
+            long result = ints + IntraTrial.Blocks + (mode * 24 + b) * 2;
+            d += cands[result];
+            int dcAny = cands[result + 1];
+            any |= dcAny & 1;
+            if (!chroma) coeffs[y2 + b] = (short)(dcAny >> 1);
+        }
+        if (!chroma) d += CodeY2(coeffs, y2, q, seg, ref any);
+        int ctx = NeighbourContexts(coeffs, recs, mbCols, mbRow, mbCol);
+        long tokens = (lambda * TokenRate(tables, cost, coeffs, levels, true, ctx, chroma ? 17 : 0, chroma ? 25 : 17)) >> 8;
+        int bits = chroma ? UvModeCost(tables, cost, mode, key) : YModeCost(tables, cost, mode, key);
+        costs[longs + IntraTrial.Price + part] = d + tokens + ((lambda * bits) >> 8);
+        costs[longs + IntraTrial.Tokens + part] = tokens;
+        cands[ints + IntraTrial.Any + part] = any;
+    }
+
+    /// <summary>
+    /// The intra choice, last launch: thread = slot * 25 + block (24: Y2): the best luma mode (B_PRED among them) and the best chroma mode against the macroblock's
+    /// inter cost (costs[mb]; a key frame: "infinite"). Where intra is cheaper the macroblock becomes intra: the modes' levels, and (the Y2 thread) its
+    /// record (LAST -> intra, the modes, the vectors 0); the decoder's intra pass then predicts and reconstructs it.
+    /// </summary>
+    public static void IntraCommitKernel(Index1D index, ArrayView<short> coeffs, ArrayView<byte> recs, ArrayView<int> mvs, ArrayView<long> costs,
+        ArrayView<int> cands, ArrayView<int> q, int mbCols, int mbRows, int diag, int rowLo)
+    {
+        int i = index, slot = i / 25, block = i - slot * 25;
+        int mbRow = rowLo + slot, mbCol = diag - Vp8FullMeta.WaveRowWeight * mbRow, mb = mbRow * mbCols + mbCol;
+        long rec = (long)mb * Vp8MbRecord.Size, lambda = q[QArg.Lambda + recs[rec + Vp8MbRecord.Segment]];
+        long ints = IntraTrial.IntsAt(mbRows, slot), longs = IntraTrial.LongsAt(mbCols, mbRows, slot);
+        int yMode = 0, uvMode = 0;
+        long bestY = costs[longs + IntraTrial.Price], bestUv = costs[longs + IntraTrial.Price + IntraTrial.Modes];
+        for (int m = 1; m < IntraTrial.Modes; m++)
+        {
+            long y = costs[longs + IntraTrial.Price + m], uv = costs[longs + IntraTrial.Price + IntraTrial.Modes + m];
+            if (y < bestY) { bestY = y; yMode = m; }
+            if (uv < bestUv) { bestUv = uv; uvMode = m; }
+        }
+        // the tokens' part of the cost apart: they are not coded when the whole macroblock has no coefficients
+        long tokens = costs[longs + IntraTrial.Tokens + yMode];
+        int anyY = cands[ints + IntraTrial.Any + yMode];
+        bool bPred = q[QArg.BPred] != 0;
+        if (bPred) bPred = costs[longs + IntraTrial.BPrice] < bestY;
+        if (bPred)
+        {
+            bestY = costs[longs + IntraTrial.BPrice];
+            tokens = costs[longs + IntraTrial.BTokens];
+            anyY = cands[ints + IntraTrial.BAny];
+        }
+        tokens += costs[longs + IntraTrial.Tokens + IntraTrial.Modes + uvMode];
+        int coded = anyY | cands[ints + IntraTrial.Any + IntraTrial.Modes + uvMode];
+        long intra = bestY + bestUv;
+        if (coded == 0) intra -= tokens;   // mb_skip_coeff: no tokens at all
+        if (intra + 4 * lambda >= costs[mb]) return;   // inter stays
+
+        long to = (long)mb * Vp8FullTokenKernel.CoeffsPerMb + block * 16;
+        bool subBlock = bPred & (block < 16), none = bPred & (block == 24);   // B_PRED: each sub-block with its own DC, no Y2 block
+        long from = subBlock ? IntraTrial.ShortsAt(mbCols, mbRows, slot) + IntraTrial.BLevels
+            : IntraTrial.LevelsAt(mbCols, mbRows, slot, (block >= 16) & (block < 24) ? uvMode : yMode);
+        for (int k = 0; k < 16; k++) coeffs[to + k] = none ? (short)0 : coeffs[from + block * 16 + k];
+        if (block == 24)
+        {
+            recs[rec + Vp8MbRecord.RefFrame] = 0;
+            recs[rec + Vp8MbRecord.YMode] = (byte)(bPred ? Vp8MbRecord.BPred : yMode);
+            recs[rec + Vp8MbRecord.UvMode] = (byte)uvMode;
+            recs[rec + Vp8MbRecord.HasCoef] = (byte)(coded != 0 ? 1 : 0);
+            recs[rec + Vp8MbRecord.Skip] = (byte)(coded != 0 ? 0 : 1);
+            // B_PRED: the chosen sub-block modes; a 16x16 mode: the ones it implies (libvpx: DC -> B_DC, V -> B_VE, H -> B_HE, TM -> B_TM)
+            int implied = yMode == 1 ? 2 : yMode == 2 ? 3 : yMode == 3 ? 1 : 0;
+            for (int k = 0; k < 16; k++) recs[rec + Vp8MbRecord.BModes + k] = (byte)(bPred ? cands[ints + IntraTrial.BMode + k] : implied);
+            long mvb = (long)mb * Vp8MvRecord.Stride;
+            for (int k = 0; k < Vp8MvRecord.Stride; k++) mvs[mvb + k] = 0;
+        }
+    }
 
     /// <summary>The second pass of the forward 4x4 DCT at coeffs[<paramref name="at"/> ..], in place.</summary>
     private static void DctColumns(ArrayView<short> coeffs, long at)
