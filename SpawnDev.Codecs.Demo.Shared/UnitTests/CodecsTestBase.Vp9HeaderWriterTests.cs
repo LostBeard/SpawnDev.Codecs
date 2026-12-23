@@ -240,7 +240,7 @@ public abstract partial class CodecsTestBase
                     if (whole && (shown == null || !shown.Planes.AsSpan().SequenceEqual(recon))) { failures.Add($"{name} frame {n}: decoder != encoder reconstruction"); whole = false; }
                     if (q == 0 && !recon.AsSpan().SequenceEqual(y.Concat(u).Concat(v).ToArray())) failures.Add($"{name} frame {n}: lossless, but not the source");
                     bytesWithout += (await without.EncodeFrameAsync(y, u, v, w, h, q)).Bytes.Length;
-                    if (!recon.AsSpan().SequenceEqual(await without.ReadReconAsync())) changed++;
+                    if (!(await without.ReadReconAsync()).AsSpan().SequenceEqual(recon)) changed++;
                     expected.Add(recon);
                     packets.Add((bytes, key));
                 }
@@ -300,7 +300,7 @@ public abstract partial class CodecsTestBase
                 var (bytes, _) = await enc.EncodeFrameAsync(y, u, v, w, h, 80);
                 packets.Add(bytes);
                 var recon = await enc.ReadReconAsync();
-                if (!recon.AsSpan().SequenceEqual(await plain.ReadReconAsync())) failures.Add($"frame {n}: other pixels than without the settings");
+                if (!(await plain.ReadReconAsync()).AsSpan().SequenceEqual(recon)) failures.Add($"frame {n}: other pixels than without the settings");
                 var read = reader.ReadFrame(bytes);
                 if ((read.ColorSpace, read.ColorRange) != ((int)Vp9ColorSpace.Bt709, 1)) failures.Add($"frame {n}: colour space {read.ColorSpace}, range {read.ColorRange}");
                 if ((read.Width, read.Height, read.RenderWidth, read.RenderHeight) != (w, h, 1920, 1080)) failures.Add($"frame {n}: {read.Width}x{read.Height} to show as {read.RenderWidth}x{read.RenderHeight}");
