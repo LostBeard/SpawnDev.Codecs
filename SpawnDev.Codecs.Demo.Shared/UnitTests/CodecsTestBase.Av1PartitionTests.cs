@@ -50,6 +50,66 @@ public abstract partial class CodecsTestBase
             (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, LargeBlocks = true, LargeTransforms = on },
             enc => enc.CountCodedBlocksAsync(), new[] { "coded 8x8", "16x16", "32x32", "64x64" }, new[] { 2, 3 }, keyBytes: 1, interBytes: 1);
 
+    /// <summary>
+    /// What the choice of large transforms promises, against what the frame then has: the first inter frame is coded from the same reference with them and without, so
+    /// its bits and its squared error differ only by them. The choice lowers squared error + lambda * bits, so that sum has to fall (without the filters, which
+    /// change the error after the choice; with them it is reported).
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_LargeTransforms_CostWhatTheChoiceSays()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var key = new Av1KeyframeEncoderGpu(acc);   // its tile layout only
+            var failures = new List<string>();
+            foreach (var (w, h, q) in new[] { (352, 288, 60), (352, 288, 140), (834, 470, 100) })
+                foreach (bool filters in new[] { false, true })
+                {
+                    int cw = (w + 1) / 2, ch = (h + 1) / 2;
+                    var tiles = key.GetTileLayout(w, h);
+                    var bits = new long[2];
+                    var error = new long[2];
+                    var choices = new List<int[]>();
+                    for (int on = 0; on < 2; on++)
+                    {
+                        using var enc = new Av1InterFrameEncoderGpu(acc)
+                        {
+                            Cdef = filters, LoopFilterLevel = filters ? null : 0, AdaptProbabilities = true, SmallBlocks = true, DropLambdaDivisor = 16, LargeBlocks = true,
+                            LargeTransforms = on != 0,
+                        };
+                        for (int f = 0; f < 2; f++)
+                        {
+                            byte[] y = Av1MovingSquares(w, h, 1, f, 200, false), u = Av1MovingSquares(cw, ch, 2, f, 200, false), v = Av1SmoothPan(cw, ch, 2, f + 40);
+                            if (f == 0)
+                            {
+                                await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles);
+                                continue;
+                            }
+                            if (on != 0) enc.LargeChoices = choices;
+                            bits[on] = 8L * (await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles)).Length;
+                            byte[] recon = await enc.ReadReconAsync(), source = y.Concat(u).Concat(v).ToArray();
+                            for (int i = 0; i < source.Length; i++) error[on] += (source[i] - recon[i]) * (source[i] - recon[i]);
+                        }
+                    }
+                    int step = Av1DequantTables.AcLookup8[q];
+                    double lambda = Math.Max(1, step * step / 16) / 64.0;   // a sample's squared error a bit
+                    double saidBits = choices.Sum(c => (c[0] - c[1]) / 512.0), saidError = choices.Sum(c => (double)(c[3] - c[2]));
+                    double realBits = bits[1] - bits[0], realError = error[1] - error[0];
+                    double said = saidError + lambda * saidBits, real = realError + lambda * realBits;
+                    string name = $"{w}x{h} q{q}, filters {filters}";
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 large transforms, {name}, first inter frame, {choices.Count} blocks chosen, lambda {lambda:F1}: "
+                        + $"off {bits[0]} bits, squared error {error[0]}; with them, said {saidBits:+0;-0;0} bits, error {saidError:+0;-0;0}, cost {said:+0;-0;0}; "
+                        + $"real {realBits:+0;-0;0} bits, error {realError:+0;-0;0}, cost {real:+0;-0;0}");
+                    if (choices.Count == 0) failures.Add($"{name}: no block was chosen, the test needs some");
+                    if (!filters && real > 0) failures.Add($"{name}: squared error + {lambda:F1} a bit rises by {real:F0} with large transforms, the choice said {said:F0}");
+                }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_EveryPredictor_CodesLess()
         => Av1BlockSizesAsync("every vector predictor", every: 56, still: false,   // as many vectors as the small blocks' clip has

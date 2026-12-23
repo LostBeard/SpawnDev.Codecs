@@ -92,6 +92,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool LargeTransforms;
 
+    /// <summary>Tests only: while set, every block that <see cref="LargeTransforms"/> chooses adds what the choice weighed (<see cref="Av1LargeTransformKernels.Choice"/>).</summary>
+    internal List<int[]>? LargeChoices;
+
     /// <summary>With <see cref="SmallBlocks"/>: how much closer, in quantizer steps (the AC step) of luma difference, four blocks have to be than one.</summary>
     internal double SplitSteps = 2;
 
@@ -813,6 +816,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             }
             _choose(new Index1D(blocks), _source.View, _prediction.View, _frame!.View, _largeBlocks.View, _largeWork.View, a);
             await pacer.LaunchedAsync();
+            if (LargeChoices != null)
+            {
+                int[] weighed = await _largeBlocks.View.CopyToHostAsync();
+                for (int block = 0; block < units * 4; block += log2 == 3 ? 4 : 1)
+                    if (Av1LargeTransformKernels.Choice(weighed, block) is { } choice) LargeChoices.Add(choice);
+            }
             _quantize(samples, _coefs.View, _largeBlocks.View, _largeWork.View, a);
             _records(new Index1D(records), _largeBlocks.View, _largeRecords!.View, a);
             _inverse(new Index1D(Math.Min(records, Av1ReconKernels.ItxThreads)), _largeRecords.View, _largeWork.View, _tables.View, _inverseScratch!.View, records, 8);

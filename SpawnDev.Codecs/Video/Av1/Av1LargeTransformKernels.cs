@@ -51,14 +51,15 @@ internal static class Av1LargeTransformKernels
 
     /// <summary>Ints of a block's record: its <see cref="Candidate"/> / <see cref="Chosen"/> state, then the entropy context of each plane (0: no coefficient), then
     /// the prices (<see cref="PriceKernel"/>). Four records a 64x64 unit; a 64x64 block has the first.</summary>
-    public const int BlockInts = 4 + PricedPlanes + 3 + 2;
+    public const int BlockInts = 4 + PricedPlanes + 3 + 2 + 2;
 
     /// <summary>
     /// Planes with a price in a block's record: the block's three, then those of its quarters (a quarter's first with what else the quarter costs); after them
-    /// the block's planes without a coefficient, then what else the block costs, with coefficients and without any.
+    /// the block's planes without a coefficient, then what else the block costs, with coefficients and without any; then the squared error (a sample's units) that
+    /// the block's coefficients take off, and the quarters' (<see cref="Choice"/>).
     /// </summary>
     public const int PricedPlanes = 5 * 3;
-    private const int WithoutAt = 4 + PricedPlanes, CodedAt = WithoutAt + 3, SkippedAt = CodedAt + 1;
+    private const int WithoutAt = 4 + PricedPlanes, CodedAt = WithoutAt + 3, SkippedAt = CodedAt + 1, GainAt = SkippedAt + 1;
 
     /// <summary>Ints of the prices' buffer: the CDFs (Av1ContextLayout), then what a symbol of probability i / 512 costs, 512 a bit.</summary>
     public const int PricesLength = Av1ContextLayout.Size + 513;
@@ -293,7 +294,7 @@ internal static class Av1LargeTransformKernels
         int block = BlockOf(i, a, out int miRow, out int miCol), record = block * BlockInts;
         if (blocks[record] == 0) return;
         int samples = BlockAt(block, a.Log2);
-        long whole = 0;
+        long whole = 0, off = 0;
         int taken = 0;   // the quarters': at most 6144 * 255^2
         bool any = false;
         for (int plane = 0; plane < 3; plane++)
@@ -319,6 +320,7 @@ internal static class Av1LargeTransformKernels
             long value = gain - Worth(a, blocks[record + 4 + plane]), none = -Worth(a, blocks[record + WithoutAt + plane]);
             bool coded = sum != 0 & value > none;
             whole += coded ? value : none;
+            if (coded) off += gain;
             any |= coded;
             blocks[record + 1 + plane] = coded ? Av1TxbCommonGpu.SetDcSign(sum < Av1TxbCommonGpu.CoeffContextMask ? sum : Av1TxbCommonGpu.CoeffContextMask, dc) : 0;
         }
@@ -327,11 +329,33 @@ internal static class Av1LargeTransformKernels
         if (!any | skipped >= whole)
         {
             whole = skipped;   // its skip flag says so
+            off = 0;
             for (int plane = 0; plane < 3; plane++) blocks[record + 1 + plane] = 0;
         }
         int price = 0;
         for (int k = 3; k < PricedPlanes; k++) price += blocks[record + 4 + k];
+        blocks[record + GainAt] = (int)(off >> 6);
+        blocks[record + GainAt + 1] = taken;
         if (whole >= 64L * taken - Worth(a, price)) blocks[record] = Chosen;
+    }
+
+    /// <summary>
+    /// What <see cref="ChooseKernel"/> weighed for a block it chose, from a copy of its records (diagnostics): the block's price and its quarters' (512ths of a
+    /// bit), the squared error the block's coefficients take off and the quarters'. Null: not chosen.
+    /// </summary>
+    internal static int[]? Choice(int[] blocks, int block)
+    {
+        int record = block * BlockInts, price = 0, quarters = 0;
+        if (blocks[record] != Chosen) return null;
+        bool any = false;
+        for (int plane = 0; plane < 3; plane++)
+        {
+            bool coded = blocks[record + 1 + plane] != 0;
+            price += blocks[record + (coded ? 4 : WithoutAt) + plane];
+            any |= coded;
+        }
+        for (int k = 3; k < PricedPlanes; k++) quarters += blocks[record + 4 + k];
+        return new[] { any ? price + blocks[record + CodedAt] : blocks[record + SkippedAt], quarters, blocks[record + GainAt], blocks[record + GainAt + 1] };
     }
 
     /// <summary>The squared error that symbols of <paramref name="price"/> have to be worth.</summary>
