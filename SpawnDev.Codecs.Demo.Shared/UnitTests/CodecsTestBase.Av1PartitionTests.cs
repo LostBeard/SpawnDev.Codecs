@@ -126,7 +126,10 @@ public abstract partial class CodecsTestBase
                 {
                     string frame = kind == 0 ? "key frame" : "inter frames";
                     if (bytes[1, kind] > bytes[0, kind] * (kind == 0 ? keyBytes : interBytes)) failures.Add($"{name}, {frame}: {bytes[1, kind]} bytes with {option}, {bytes[0, kind]} without");
-                    if (error[1, kind] > error[0, kind] * 1.02) failures.Add($"{name}, {frame}: a luma error of {error[1, kind]:F3} with {option}, {error[0, kind]:F3} without");
+                    // more error only for bytes that a coarser quantizer would not save as cheaply: from q60 to q140 the 352x288 clip's error grows as its bytes fall
+                    // (bytes ^ -1.06), so an option that is worth it lowers their product
+                    if (error[1, kind] > error[0, kind] * 1.02 && error[1, kind] * bytes[1, kind] > error[0, kind] * bytes[0, kind])
+                        failures.Add($"{name}, {frame}: a luma error of {error[1, kind]:F3} with {option}, {error[0, kind]:F3} without");
                 }
             }
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
