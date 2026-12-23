@@ -346,13 +346,13 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         LastFilterLevels = LoopFilterLevel is int level ? (level, level)
             : await _filter.PickAsync(_frame!.View, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame);
-        _filter.Apply(_frame!.View, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels.Luma, LastFilterLevels.Chroma);
+        await _filter.ApplyAsync(_frame!.View, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels.Luma, LastFilterLevels.Chroma);
         LastCdef = null;
         if (!Cdef) return;
         _cdef ??= new Av1CdefGpu(_acc);
         _cdef.MarkUnits(_mi.View, _p, keyFrame: false);
         LastCdef = CdefStrengths ?? await _cdef.PickAsync(_frame.View, _source!.View, _mi.View, _meta.View, _p);
-        _cdef.Apply(_frame.View, _mi.View, _meta.View, _p, LastCdef.Value);
+        await _cdef.ApplyAsync(_frame.View, _mi.View, _meta.View, _p, LastCdef.Value);
     }
 
     /// <summary>The framing blob of a frame with the levels <see cref="LastFilterLevels"/> and CDEF's <see cref="LastCdef"/>.</summary>
