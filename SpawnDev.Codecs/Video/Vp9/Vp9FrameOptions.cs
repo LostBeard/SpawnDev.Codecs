@@ -30,7 +30,7 @@ internal sealed class Vp9FrameOptions
 
     /// <summary>
     /// Vectors into GOLDEN point the other way in time than those into LAST (GOLDEN is a later picture): a neighbour's vector is turned round before it predicts
-    /// one into a reference of another sign bias.
+    /// one into a reference of another sign bias. Error resilient frames have no sign biases, whatever is asked here.
     /// </summary>
     public bool GoldenSignBias { get; init; }
 

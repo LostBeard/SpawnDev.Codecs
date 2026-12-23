@@ -1168,7 +1168,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         FrameType = key ? 0 : 1,
         LastFrameType = _lastFrameType == 0 ? 0 : 1,
         ShowFrame = options?.Show ?? true,
-        SignBias = new[] { 0, 0, options is { GoldenSignBias: true } ? 1 : 0, options is { AltRefSignBias: true } ? 1 : 0 },   // intra, LAST, GOLDEN, ALTREF
+        // intra, LAST, GOLDEN, ALTREF; decoders forget them in error resilient frames (vp9_setup_past_independence)
+        SignBias = new[] { 0, 0, adapt && options is { GoldenSignBias: true } ? 1 : 0, adapt && options is { AltRefSignBias: true } ? 1 : 0 },
         ErrorResilient = !key && !adapt,
         FrameParallel = !key && !adapt,
         RefreshFrameContext = adapt && options is not { KeepProbabilities: false },
