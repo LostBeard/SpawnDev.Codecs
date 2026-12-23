@@ -1,7 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Vp9EncoderGpu.Frame and ShowReference: hidden frames, frames that show a stored picture again, which references a frame becomes, sign biases, probabilities a frame
-// keeps to itself. The files' part of it (VideoFileEncodeOptions.AltRefInterval) is in CodecsTestBase.VideoFileVp8Tests.cs, together with VP8's.
+// Vp9EncoderGpu.Frame and ShowReference: hidden and intra-only frames, frames that show a stored picture again, which references a frame becomes, sign biases, the saved
+// probabilities a frame starts from, and those it keeps to itself. The files' part of it (VideoFileEncodeOptions.AltRefInterval) is in CodecsTestBase.VideoFileVp8Tests.cs, together with VP8's.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -68,12 +68,46 @@ public abstract partial class CodecsTestBase
     };
 
     /// <summary>
-    /// The script above, in several sizes, lossless, and with frames that are independent of each other's probabilities: both bool coders write the same bytes, our
+    /// The four saved sets of probabilities in turn, and intra-only frames: hidden, starting from set 0 with none, one or all of the sets back at the defaults, some of them the reference
+    /// of the frames after them.
+    /// </summary>
+    private static readonly (int Picture, Vp9FrameOptions? Options, Vp9Reference? Shows)[] Vp9ContextScript =
+    {
+        (0, null, null),
+        (1, new() { Context = 1 }, null),
+        (2, new() { Context = 2, RefreshGolden = true }, null),
+        (3, new() { Context = 1 }, null),
+        (4, new() { KeepProbabilities = false }, null),
+        (6, new() { IntraOnly = true, Show = false, RefreshLast = false, RefreshAltRef = true }, null),        // starts from set 0 as it is
+        (5, new() { Context = 2, AltRefSignBias = true }, null),
+        (6, null, Vp9Reference.AltRef),
+        (7, new() { Context = 1 }, null),
+        (9, new() { IntraOnly = true, Show = false, Context = 1, ResetContexts = Vp9ContextReset.One }, null), // becomes LAST itself: the next frame predicts from it
+        (9, new() { Context = 1 }, null),
+        (10, new() { Context = 2 }, null),
+        (12, new() { IntraOnly = true, Show = false, RefreshLast = false, RefreshGolden = true, KeepProbabilities = false, ResetContexts = Vp9ContextReset.All }, null),
+        (11, new() { Context = 2, GoldenSignBias = true }, null),
+        (12, null, Vp9Reference.Golden),
+        (13, new() { Context = 3 }, null),
+        (14, null, null),
+        (15, null, null),
+    };
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_FrameOptions_DecodersShowWhatTheEncoderKeeps() => Vp9FrameScriptAsync("frame options", Vp9FrameScript,
+        new[] { (288, 288, 80, 0, false, false), (288, 288, 0, 0, false, false), (144, 72, 40, 0, true, false), (70, 50, 30, 0, false, false), (520, 136, 100, 1, false, false) });
+
+    /// <summary>Intra-only frames and the saved contexts, also in frame parallel mode (whose decoders adapt nothing) and error resilient (whose frames all start from the defaults).</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_IntraOnlyFramesAndContexts_DecodersShowWhatTheEncoderKeeps() => Vp9FrameScriptAsync("intra-only frames and contexts", Vp9ContextScript,
+        new[] { (288, 288, 80, 0, false, false), (288, 288, 60, 0, false, true), (144, 72, 40, 0, true, false), (70, 50, 0, 0, false, false), (70, 50, 120, 0, false, true) });
+
+    /// <summary>
+    /// A script, in several sizes, lossless, and with frames that are independent of each other's probabilities: both bool coders write the same bytes, our
     /// decoder and ffmpeg show the encoder's reconstruction of every shown frame, a frame that shows a reference is one byte, a hidden frame shares the packet of the next one, and blocks
     /// next to a hidden later picture predict from it.
     /// </summary>
-    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
-    public async Task Vp9EncoderGpu_FrameOptions_DecodersShowWhatTheEncoderKeeps()
+    private async Task Vp9FrameScriptAsync(string title, (int Picture, Vp9FrameOptions? Options, Vp9Reference? Shows)[] script, (int W, int H, int Q, int Tiles, bool Resilient, bool Parallel)[] cases)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
@@ -81,11 +115,11 @@ public abstract partial class CodecsTestBase
         {
             var failures = new List<string>();
             var report = new List<string>();
-            foreach (var (w, h, q, tiles, adapt) in new[] { (288, 288, 80, 0, true), (288, 288, 0, 0, true), (144, 72, 40, 0, false), (70, 50, 30, 0, true), (520, 136, 100, 1, true) })
+            foreach (var (w, h, q, tiles, resilient, frameParallel) in cases)
             {
-                string tag = $"{w}x{h} q{q}{(adapt ? "" : ", error resilient")}";
-                using var serial = new Vp9EncoderGpu(acc) { SerialEntropy = true, TileColumnsLog2 = tiles, TileRowsLog2 = tiles, BackwardAdaptation = adapt, GoldenInterval = 2 };
-                using var parallel = new Vp9EncoderGpu(acc) { SerialEntropy = false, TileColumnsLog2 = tiles, TileRowsLog2 = tiles, BackwardAdaptation = adapt, GoldenInterval = 2 };
+                string tag = $"{w}x{h} q{q}{(resilient ? ", error resilient" : "")}{(frameParallel ? ", frame parallel" : "")}";
+                using var serial = new Vp9EncoderGpu(acc) { SerialEntropy = true, TileColumnsLog2 = tiles, TileRowsLog2 = tiles, ErrorResilient = resilient, FrameParallel = frameParallel, GoldenInterval = 2 };
+                using var parallel = new Vp9EncoderGpu(acc) { SerialEntropy = false, TileColumnsLog2 = tiles, TileRowsLog2 = tiles, ErrorResilient = resilient, FrameParallel = frameParallel, GoldenInterval = 2 };
                 using var dec = new Vp9DecoderGpu(acc);
                 using var oneByte = acc.Allocate1D<byte>(16);
                 var kept = new byte[3][];   // what LAST, GOLDEN and ALTREF have to be
@@ -95,9 +129,9 @@ public abstract partial class CodecsTestBase
                 var sizes = new List<string>();
                 long later = 0, blocks = 0;   // blocks of frames with a later picture as a reference: from that one, all of them
                 bool whole = true;
-                for (int n = 0; n < Vp9FrameScript.Length && whole; n++)
+                for (int n = 0; n < script.Length && whole; n++)
                 {
-                    var (picture, options, shows) = Vp9FrameScript[n];
+                    var (picture, options, shows) = script[n];
                     string f = $"{tag} frame {n}";
                     byte[] bytes, recon;
                     bool key = false;
@@ -126,6 +160,7 @@ public abstract partial class CodecsTestBase
                             if (options.RefreshLast) kept[0] = recon;
                             if (options.RefreshGolden) kept[1] = recon;
                             if (options.RefreshAltRef) kept[2] = recon;
+                            if (options.IntraOnly && (await parallel.ReadReferencesAsync())[1..].Any(b => b != 0)) failures.Add($"{f}: an intra-only frame with inter blocks");
                             if (options.AltRefSignBias || options.GoldenSignBias)
                             {
                                 var from = await parallel.ReadReferencesAsync();   // intra, LAST, GOLDEN, ALTREF
@@ -134,7 +169,7 @@ public abstract partial class CodecsTestBase
                             }
                         }
                     }
-                    sizes.Add($"{(options is { Show: false } ? "hidden " : shows != null ? "shows " : "")}{bytes.Length}");
+                    sizes.Add($"{(options is { Show: false } ? options.IntraOnly ? "hidden intra " : "hidden " : shows != null ? "shows " : "")}{bytes.Length}");
                     if (options is { Show: false })
                     {
                         hidden = bytes;
@@ -176,8 +211,12 @@ public abstract partial class CodecsTestBase
                 await ThrowsAsync<InvalidOperationException>(() => enc.EncodeFrameAsync(y, u, v, 64, 64, 60), "a hidden frame without one before it");
                 using var output = acc.Allocate1D<byte>(16);
                 await ThrowsAsync<InvalidOperationException>(() => Task.FromResult(enc.EncodeRepeatFrame(output.View)), "nothing to show again");
+                enc.Frame = null;
+                await enc.EncodeFrameAsync(y, u, v, 64, 64, 60);
+                enc.Frame = new() { IntraOnly = true };
+                await ThrowsAsync<InvalidOperationException>(() => enc.EncodeFrameAsync(y, u, v, 64, 64, 60), "an intra-only frame that is shown");
             }
-            Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 frame options, {Vp9FrameScript.Length} frames: " + string.Join(" | ", report));
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 {title}, {script.Length} frames: " + string.Join(" | ", report));
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));
         }
         finally { ReleaseAccelerator(ctx, acc); }

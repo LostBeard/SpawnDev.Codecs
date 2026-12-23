@@ -283,7 +283,7 @@ public abstract partial class CodecsTestBase
     private const double DeadZoneMaxLossDb = 3.0;
 
     /// <summary>
-    /// Backward adaptation (Vp9EncoderGpu.BackwardAdaptation, the default) against error resilient frames (every
+    /// Backward adaptation (the default) against error resilient frames (every
     /// frame coded with the default probabilities) on a clip long enough for the probabilities to settle: a moving,
     /// noisy picture, 12 frames; once with the encoder's choices off, once with all of them. Both streams decode to the encoder's reconstruction on every frame (a wrong count or
     /// probability anywhere desynchronizes the decoder within a frame); the inter frames' first byte says which
@@ -308,7 +308,7 @@ public abstract partial class CodecsTestBase
                 var recons = new List<byte[]>[] { new(), new() };
                 for (int pass = 0; pass < 2; pass++)
                 {
-                    using var enc = new Vp9EncoderGpu(acc) { BackwardAdaptation = pass == 0 };
+                    using var enc = new Vp9EncoderGpu(acc) { ErrorResilient = pass == 1 };
                     if (!tools)
                     {
                         enc.TransformSizes = enc.SmallBlocks = enc.LargeBlocks = enc.LargeIntraBlocks = enc.ForwardUpdates = false;

@@ -326,8 +326,20 @@ public sealed class Vp9FrameContextsGpu : IDisposable
         _copy(Vp9Ctx.Bytes, _ctx.View, _defaults.View, Vp9Ctx.Current, h.FrameContextIdx);
     }
 
-    /// <summary>Copies context slot <paramref name="from"/> to slot <paramref name="to"/> (an encoder that uses fewer slots than there are keeps one back).</summary>
-    internal void CopyContext(int to, int from) => _copy(Vp9Ctx.Bytes, _ctx.View, _defaults.View, to, from);
+    /// <summary>Encoders: puts a copy of the four saved contexts aside, for <see cref="RestoreSaved"/>.</summary>
+    internal void KeepSaved()
+    {
+        _aside ??= _acc.Allocate1D<int>(4 * Vp9Ctx.Bytes);
+        _aside.View.AsContiguous().CopyFrom(_ctx.View.AsContiguous().SubView(0, _aside.Length));
+    }
+
+    /// <summary>Encoders: the four saved contexts as they were at the last <see cref="KeepSaved"/>.</summary>
+    internal void RestoreSaved()
+    {
+        if (_aside == null) throw new InvalidOperationException("No contexts were put aside (KeepSaved).");
+        _ctx.View.AsContiguous().SubView(0, _aside.Length).CopyFrom(_aside.View.AsContiguous());
+    }
+    private MemoryBuffer1D<int, Stride1D.Dense>? _aside;
 
     /// <summary>Decode the compressed header of the frame in <paramref name="frame"/> into the current context.</summary>
     /// <param name="frame">The frame's bytes on the accelerator.</param>
@@ -379,5 +391,6 @@ public sealed class Vp9FrameContextsGpu : IDisposable
         _sum.Dispose();
         _totals.Dispose();
         _adaptArgs.Dispose();
+        _aside?.Dispose();
     }
 }

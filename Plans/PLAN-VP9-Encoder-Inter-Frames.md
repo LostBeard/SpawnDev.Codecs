@@ -92,7 +92,7 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
      probabilities too: `Vp9BlockCoefEncoderGpu.EncodeBlockAdaptive`) and counts every symbol in the decoder's
      FRAME_COUNTS layout (kept in the pass's state buffer: no extra binding), Adapt + EndFrame after the tiles;
      the entropy pass writes the frame's MV map and `FindMvRefs` reads the previous frame's.
-     `Vp9EncoderGpu.BackwardAdaptation` (internal, default on; off = the error resilient frames of before).
+     `Vp9EncoderGpu.ErrorResilient` (default off; on = the error resilient frames of before).
      Key frames are unchanged (refresh_frame_context = 0: the first inter frame starts from the defaults).
    - [x] CPU accelerator: `Vp9EncoderGpu_BackwardAdaptation_SmallerAndDecodes` (12 frames, 192x128 and 70x50, both
      modes): decoder == encoder reconstruction on every frame, the encoder's symbol counts and four saved contexts
@@ -158,9 +158,11 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   The uncompressed header is written on the host from the decoder's description of a frame (`Vp9HeaderWriter`, `Vp9FrameInfo`), every field of it, in all profiles; the
   accelerator puts the compressed header's length in. Loop filter deltas by reference and mode with the sharpness (`Vp9FilterOptions`), quantizer deltas (`Vp9QuantizerDeltas`),
   both in files too (written, not built yet). The filter now runs after the entropy pass: with mode deltas it has to know which mode a block is coded with (a zero vector can
-  be NEARESTMV's). Tests `Vp9HeaderWriter_EveryField_IsReadBackByTheDecoder`, `Vp9EncoderGpu_FilterAndQuantizerDeltas_DecodersAgree`, `VideoFileEncoder_Vp9_FilterAndQuantizerSettings`.
-  Open: segmentation, intra-only frames, the other saved contexts (frame_context_idx: only 0 is used), frame_parallel_decoding_mode, colour space and range, render size,
-  profiles 1 to 3 (the header writer knows them all).
+  be NEARESTMV's). Tests `Vp9HeaderWriter_EveryField_IsReadBackByTheDecoder`, `Vp9EncoderGpu_FilterAndQuantizerDeltas_DecodersAgree`, `VideoFileEncoder_Vp9_Settings`.
+  Intra-only frames, all four saved contexts and their resets (`Vp9FrameOptions.IntraOnly`, `Context`, `ResetContexts`), `Vp9EncoderGpu.FrameParallel` and `ErrorResilient` (both in
+  files too), `ColorSpace`, `FullRange`, `RenderSize` (written, not built yet). Tests `Vp9EncoderGpu_IntraOnlyFramesAndContexts_DecodersShowWhatTheEncoderKeeps`,
+  `Vp9EncoderGpu_ColoursAndRenderSize_AreInTheHeaders`. Files stay BT.601: another colour space there needs the RGB conversion for it (VP8, VP9 and AV1 alike).
+  Open: segmentation, profiles 1 to 3 (the header writer knows them).
 
 ## Entropy speed and tiles (2026-11-13, Geordi)
 

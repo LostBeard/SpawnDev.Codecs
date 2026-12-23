@@ -119,6 +119,10 @@ public sealed record VideoFileEncodeOptions
     public Vp9FilterOptions? Vp9Filter { get; init; }
     /// <summary>VP9: what is added to <see cref="QIndex"/> for luma DC and for chroma, such as a finer chroma quantizer. The default: nothing.</summary>
     public Vp9QuantizerDeltas Vp9QuantizerDeltas { get; init; }
+    /// <summary>VP9: a lost frame costs the frames after it no more than its picture (<see cref="Vp9EncoderGpu.ErrorResilient"/>), for larger files.</summary>
+    public bool Vp9ErrorResilient { get; init; }
+    /// <summary>VP9: decoders can work on several frames at once (<see cref="Vp9EncoderGpu.FrameParallel"/>), for slightly larger files.</summary>
+    public bool Vp9FrameParallel { get; init; }
     /// <summary>
     /// VP8 and VP9: every this many frames (at least 2) the picture that many frames ahead is coded first, as a hidden frame that no player shows; the frames up to
     /// it are predicted from it too (alt-ref), not only from those before them. Null: no hidden frames. In VP8 that picture is coded again when its time comes, and
@@ -555,6 +559,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 _vp9.KeyFrameInterval = 0;   // the key frames are chosen here
                 _vp9.Filter = vp8Options.Vp9Filter;
                 _vp9.QuantizerDeltas = vp8Options.Vp9QuantizerDeltas;
+                _vp9.ErrorResilient = vp8Options.Vp9ErrorResilient;
+                _vp9.FrameParallel = vp8Options.Vp9FrameParallel;
                 Vp9Setup?.Invoke(_vp9);
             }
         }

@@ -212,8 +212,8 @@ public abstract partial class CodecsTestBase
             };
             foreach (var (name, w, h, q, level, adapt, intraModes, filter, quantizer) in cases)
             {
-                using var enc = new Vp9EncoderGpu(acc) { LoopFilterLevel = level, BackwardAdaptation = adapt, IntraModes = intraModes, GoldenInterval = 2 };
-                using var without = new Vp9EncoderGpu(acc) { LoopFilterLevel = level, BackwardAdaptation = adapt, IntraModes = intraModes, GoldenInterval = 2 };
+                using var enc = new Vp9EncoderGpu(acc) { LoopFilterLevel = level, ErrorResilient = !adapt, IntraModes = intraModes, GoldenInterval = 2 };
+                using var without = new Vp9EncoderGpu(acc) { LoopFilterLevel = level, ErrorResilient = !adapt, IntraModes = intraModes, GoldenInterval = 2 };
                 using var dec = new Vp9DecoderGpu(acc);
                 var expected = new List<byte[]>();
                 var packets = new List<(byte[] Bytes, bool Key)>();
@@ -278,9 +278,47 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
-    /// <summary>A VP9 file's filter and quantizer settings: ffmpeg shows what our decoder does, and the next file knows nothing of them.</summary>
+    /// <summary>What key frames say of the colours and the size to show, inter frames too of the latter: our decoder's reader reads it, and the pictures are the same.</summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL,GiantShader")]
+    public async Task Vp9EncoderGpu_ColoursAndRenderSize_AreInTheHeaders()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, AtomicKernels);
+        try
+        {
+            const int w = 70, h = 50, frames = 3;
+            var failures = new List<string>();
+            using var plain = new Vp9EncoderGpu(acc);
+            using var enc = new Vp9EncoderGpu(acc) { ColorSpace = Vp9ColorSpace.Bt709, FullRange = true, RenderSize = (1920, 1080) };
+            using var dec = new Vp9DecoderGpu(acc);
+            var reader = new Vp9HeaderReader();
+            var packets = new List<byte[]>();
+            for (int n = 0; n < frames; n++)
+            {
+                var (y, u, v) = Vp9AppearingPatchesFrame(w, h, n);
+                await plain.EncodeFrameAsync(y, u, v, w, h, 80);
+                var (bytes, _) = await enc.EncodeFrameAsync(y, u, v, w, h, 80);
+                packets.Add(bytes);
+                var recon = await enc.ReadReconAsync();
+                if (!recon.AsSpan().SequenceEqual(await plain.ReadReconAsync())) failures.Add($"frame {n}: other pixels than without the settings");
+                var read = reader.ReadFrame(bytes);
+                if ((read.ColorSpace, read.ColorRange) != ((int)Vp9ColorSpace.Bt709, 1)) failures.Add($"frame {n}: colour space {read.ColorSpace}, range {read.ColorRange}");
+                if ((read.Width, read.Height, read.RenderWidth, read.RenderHeight) != (w, h, 1920, 1080)) failures.Add($"frame {n}: {read.Width}x{read.Height} to show as {read.RenderWidth}x{read.RenderHeight}");
+                reader.FinishFrame();
+                var shown = await dec.DecodePacketAsync(bytes);
+                if (shown == null || !shown.Planes.AsSpan().SequenceEqual(recon)) failures.Add($"frame {n}: decoder != encoder reconstruction");
+            }
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => { enc.ColorSpace = Vp9ColorSpace.Srgb; return Task.CompletedTask; }, "sRGB with 4:2:0 planes");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => { enc.RenderSize = (0, 10); return Task.CompletedTask; }, "a render width of 0");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 colours and render size: {string.Join(" ", packets.Select(p => p.Length))} B");
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>A VP9 file's filter, quantizer and probability settings: ffmpeg shows what our decoder does, and the next file knows nothing of them.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
-    public async Task VideoFileEncoder_Vp9_FilterAndQuantizerSettings()
+    public async Task VideoFileEncoder_Vp9_Settings()
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
@@ -290,10 +328,11 @@ public abstract partial class CodecsTestBase
             var clip = Enumerable.Range(0, frames).Select(n => Vp9AppearingPatchesFrame(w, h, n).Y.Select(p => p / 255f).ToArray()).ToList();
             using var encoder = new VideoFileEncoderGpu(acc);
             var failures = new List<string>();
-            async Task<byte[]> EncodeAsync(string name, Vp9FilterOptions? filter = null, Vp9QuantizerDeltas quantizer = default)
+            async Task<byte[]> EncodeAsync(string name, Vp9FilterOptions? filter = null, Vp9QuantizerDeltas quantizer = default, bool resilient = false, bool parallel = false)
             {
                 byte[] file = await encoder.EncodeAsync(clip, w, h, 24, 1, null, new VideoFileEncodeOptions
-                    { Codec = VideoCodec.Vp9, Container = VideoContainer.WebM, QIndex = 90, FrameChannels = 1, Vp9Filter = filter, Vp9QuantizerDeltas = quantizer });
+                    { Codec = VideoCodec.Vp9, Container = VideoContainer.WebM, QIndex = 90, FrameChannels = 1, Vp9Filter = filter, Vp9QuantizerDeltas = quantizer,
+                      Vp9ErrorResilient = resilient, Vp9FrameParallel = parallel });
                 var pictures = new List<byte[]>();
                 using (var dec = new Vp9DecoderGpu(acc))
                     await foreach (var f in dec.DecodeFileAsync(file)) pictures.Add(f.Planes);
@@ -310,14 +349,17 @@ public abstract partial class CodecsTestBase
             byte[] plain = await EncodeAsync("default");
             byte[] filtered = await EncodeAsync("filter settings", new() { Sharpness = 3, ReferenceDeltas = new[] { 12, 0, -10, -10 }, ModeDeltas = new[] { -12, 12 } });
             byte[] finer = await EncodeAsync("a finer DC", null, new(YDc: -15, UvDc: -15));
+            byte[] resilient = await EncodeAsync("error resilient", resilient: true);
+            byte[] parallel = await EncodeAsync("frame parallel", parallel: true);
             byte[] again = await EncodeAsync("default again");
             if (filtered.AsSpan().SequenceEqual(plain)) failures.Add("the filter settings changed nothing");
             if (finer.AsSpan().SequenceEqual(plain)) failures.Add("the quantizer deltas changed nothing");
+            if (resilient.AsSpan().SequenceEqual(plain) || parallel.AsSpan().SequenceEqual(plain) || resilient.AsSpan().SequenceEqual(parallel)) failures.Add("error resilient or frame parallel mode changed nothing");
             if (!again.AsSpan().SequenceEqual(plain)) failures.Add("the file after those with settings differs from the first one: the encoder kept something");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("sharpness 8", new() { Sharpness = 8 }), "a sharpness of 8");
             await ThrowsAsync<ArgumentException>(() => EncodeAsync("three deltas", new() { ReferenceDeltas = new int[3] }), "three reference deltas");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => EncodeAsync("delta 16", null, new(UvAc: 16)), "a quantizer delta of 16");
-            Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 file settings, {frames} frames {w}x{h} q90: default {plain.Length} B, filter settings {filtered.Length} B, a finer DC {finer.Length} B; ffmpeg {FfmpegVerdict(failures, "")}");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 file settings, {frames} frames {w}x{h} q90: default {plain.Length} B, filter settings {filtered.Length} B, a finer DC {finer.Length} B, error resilient {resilient.Length} B, frame parallel {parallel.Length} B; ffmpeg {FfmpegVerdict(failures, "")}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));
         }
         finally { ReleaseAccelerator(ctx, acc); }

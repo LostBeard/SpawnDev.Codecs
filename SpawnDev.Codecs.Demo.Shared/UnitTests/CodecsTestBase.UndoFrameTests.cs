@@ -7,6 +7,7 @@ using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Vp8;
 using SpawnDev.Codecs.Video.Vp9;
+using SpawnDev.Codecs.Video.Vp9.Decoder;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
@@ -93,11 +94,13 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             // golden frames among the undone ones; then hidden frames, frames that keep their probabilities to themselves, one that becomes no reference, and loop filter
             // deltas that change: a decoder holds those of the frame before, not those of the undone one
-            Vp9FrameOptions? Options(int f) => f % 3 == 1 ? new() { Show = false, RefreshLast = false, RefreshAltRef = true, KeepProbabilities = f != 4 }
-                : new() { AltRefSignBias = f % 3 == 2, RefreshGolden = f == 3, RefreshLast = f != 5, KeepProbabilities = f != 2 };
+            // (they use all four saved sets, and the intra-only one puts two of them back to the defaults: an undone frame may have changed any)
+            Vp9FrameOptions? Options(int f) => f == 4 ? new() { Show = false, IntraOnly = true, RefreshLast = false, RefreshAltRef = true, Context = 1, ResetContexts = Vp9ContextReset.One }
+                : f % 3 == 1 ? new() { Show = false, RefreshLast = false, RefreshAltRef = true, Context = f % 4 }
+                : new() { AltRefSignBias = f % 3 == 2, RefreshGolden = f == 3, RefreshLast = f != 5, KeepProbabilities = f != 2, Context = f == 5 ? 1 : f % 4 };
             foreach (var (adapt, script) in new[] { (true, false), (false, false), (true, true) })
             {
-                using var enc = new Vp9EncoderGpu(acc) { KeepUndo = true, BackwardAdaptation = adapt, GoldenInterval = 3 };
+                using var enc = new Vp9EncoderGpu(acc) { KeepUndo = true, ErrorResilient = !adapt, GoldenInterval = 3 };
                 string line = await UndoneFramesAsync($"adapting {adapt}, frame options {script}", 7, 60, 150, failures, async (f, q) =>
                 {
                     enc.Frame = script && f > 0 ? Options(f) : null;

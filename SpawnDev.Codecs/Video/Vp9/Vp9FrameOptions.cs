@@ -52,7 +52,7 @@ internal enum Vp9Reference
     AltRef = 2,
 }
 
-/// <summary>What an inter frame does besides showing its picture (<see cref="Vp9EncoderGpu.Frame"/>). A key frame is always shown and becomes every reference.</summary>
+/// <summary>What a frame that is no key frame does besides showing its picture (<see cref="Vp9EncoderGpu.Frame"/>). A key frame is always shown and becomes every reference.</summary>
 internal sealed class Vp9FrameOptions
 {
     /// <summary>False: a decoder shows nothing for this frame; later frames can predict from it, and <see cref="Vp9EncoderGpu.ShowReference"/> shows it when its time comes.</summary>
@@ -78,4 +78,24 @@ internal sealed class Vp9FrameOptions
 
     /// <summary>False: what this frame's symbols change in the probabilities is its own; the next frame starts from those before it.</summary>
     public bool KeepProbabilities { get; init; } = true;
+
+    /// <summary>
+    /// Which of the four saved sets of probabilities (0 .. 3) the frame starts from and leaves its own in: frames of different kinds need not spoil each other's. A key frame sets
+    /// all four to the defaults. Intra-only and error resilient frames have set 0, whatever is asked here; see <see cref="ResetContexts"/>.
+    /// </summary>
+    public int Context
+    {
+        get => _context;
+        init => _context = value is >= 0 and <= 3 ? value : throw new ArgumentOutOfRangeException(nameof(value), "There are four saved contexts, 0 .. 3.");
+    }
+    private readonly int _context;
+
+    /// <summary>
+    /// Every block is an intra block, as in a key frame, but the references it does not become stay as they are. Only for hidden frames (<see cref="Show"/> false), by the standard:
+    /// <see cref="Vp9EncoderGpu.ShowReference"/> shows it. It names no colour space: from here to the next key frame decoders report BT.601 in the studio range, as the standard says.
+    /// </summary>
+    public bool IntraOnly { get; init; }
+
+    /// <summary>Intra-only frames: which saved probabilities go back to the defaults before the frame starts from set 0: none, that of <see cref="Context"/>, or all four.</summary>
+    public Vp9ContextReset ResetContexts { get; init; }
 }
