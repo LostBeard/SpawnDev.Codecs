@@ -1782,8 +1782,8 @@ internal sealed class Vp8lEncoderGpu : IDisposable
                         _prSearchStart(1, pw.View, predJob.View);
                         Heavy(() =>
                         {
-                            for (int k = Vp8lPredictorGpu.SearchLaunches(width, height, S(208), MaxTransformBits); k > 0; k--)
-                                _prSearch(new KernelConfig(1, WideGroup), _tables.View, argb.View, pw.View, costs.View, predJob.View, exact ? 1 : 0, S(208));
+                            for (int k = Vp8lPredictorGpu.SearchLaunches(width, height, S(520), MaxTransformBits); k > 0; k--)
+                                _prSearch(new KernelConfig(1, WideGroup), _tables.View, argb.View, pw.View, costs.View, predJob.View, exact ? 1 : 0, S(520));
                         });
                         _prChoose(1, _tables.View, pw.View, predJob.View, image.View);
                     }
