@@ -404,7 +404,7 @@ internal static class Av1LargeTransformKernels
         frame[at] = Sample(prediction[at] + (blocks[block * BlockInts + 1 + plane] != 0 ? work[i] : 0));
     }
 
-    /// <summary>The grid: thread = mode-info cell. A chosen block's size and skip flag, and its entropy contexts to every 8x8 unit's place in the slots.</summary>
+    /// <summary>The grid: thread = mode-info cell. A chosen block's size and skip flag, and its entropy contexts to every unit's place in the slots.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void PlaceKernel(Index1D i, ArrayView<int> mi, ArrayView<int> coefs, ArrayView<int> blocks, Av1LargeTransformArgs a)
     {
@@ -419,10 +419,11 @@ internal static class Av1LargeTransformKernels
         mi[m + Av1Mi.InterTxSize] = a.Log2 + 1;
         mi[m + Av1Mi.Origin] = ((row & mask) << 16) | (col & mask);
         mi[m + Av1Mi.Skip] = (y | u | v) == 0 ? 1 : 0;
-        if (((row | col) & 1) != 0) return;
         Av1InterEncodeKernels.SlotOf(p, row, col, a.CoefStride, out _, out int slotBase);
-        int at = slotBase + Av1FrameSequentialEncodeKernel.CoefsPerSlot + (((row >> 1) & 1) * 2 + ((col >> 1) & 1)) * 3;
-        coefs[at] = y; coefs[at + 1] = u; coefs[at + 2] = v;
+        coefs[Av1FrameSequentialEncodeKernel.ContextAt(slotBase, 0, row, col)] = y;
+        if (((row | col) & 1) != 0) return;   // chroma has a context for each 8x8 luma unit
+        coefs[Av1FrameSequentialEncodeKernel.ContextAt(slotBase, 1, row, col)] = u;
+        coefs[Av1FrameSequentialEncodeKernel.ContextAt(slotBase, 2, row, col)] = v;
     }
 
     /// <summary>

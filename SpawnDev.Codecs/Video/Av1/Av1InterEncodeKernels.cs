@@ -545,16 +545,18 @@ internal static class Av1InterEncodeKernels
             int r = miRow + (k >> 1) * 2, c = miCol + (k & 1) * 2;
             // the intra blocks (reference frame INTRA_FRAME: 0) are IntraResidualKernel's
             if ((r < p.FrameMiRows) & (c < p.FrameMiCols) && mi[(r * p.FrameMiCols + c) * Av1Mi.Stride + Av1Mi.RefFrame] != 0)
+            {
                 for (int plane = 0; plane < 3; plane++)
                 {
-                    int size = PlaneSize(whole, plane), at = PlaneCoefs(slotBase, whole, k, plane), ctx = PlaneContext(slotBase, whole, k, plane);
+                    int size = PlaneSize(whole, plane), at = PlaneCoefs(slotBase, whole, k, plane), ctx = Av1FrameSequentialEncodeKernel.ContextAt(slotBase, plane, r, c);
                     // one call site per transform size, the size a constant (as the key frame's TransformLeaf)
                     if (size == 16) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 16, 2, tile, args.DeadZone);
                     else if (size == 8) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 8, 1, tile, args.DeadZone);
                     else ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 4, 0, tile, args.DeadZone);
                 }
+                Av1FrameSequentialEncodeKernel.SpreadContexts(coefs, slotBase, r, c, whole ? 4 : 2);
+            }
         }
-        if (whole) Av1FrameSequentialEncodeKernel.SpreadContexts(coefs, slotBase);
     }
 
     /// <summary>
@@ -600,19 +602,21 @@ internal static class Av1InterEncodeKernels
             {
                 int r = miRow + (k >> 1) * 2, c = miCol + (k & 1) * 2;
                 if ((r < p.FrameMiRows) & (c < p.FrameMiCols) && mi[(r * p.FrameMiCols + c) * Av1Mi.Stride + Av1Mi.RefFrame] == 0)
+                {
                     for (int plane = 0; plane < 3; plane++)
                     {
                         int size = PlaneSize(whole, plane), cell = (r * p.FrameMiCols + c) * Av1Mi.Stride;
                         cost += IntraPlane(src, frame, args.QDc, args.QAc, args.Lambda, r, c, plane, size, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts, args.DeadZone, args.PricesAt);
                         // the transform type: luma's is IntraPlane's choice, which the block codes; chroma's what the decoder derives from the uv mode
                         int type = plane == 0 ? mi[cell + Av1Mi.TxType] : tab[Av1Tables.UvModeToTxType + mi[cell + Av1Mi.UvMode]];
-                        TypedResidual(src, frame, coefs, PlaneCoefs(slotBase, whole, k, plane), PlaneContext(slotBase, whole, k, plane), args.QDc, args.QAc, ints, shorts,
+                        TypedResidual(src, frame, coefs, PlaneCoefs(slotBase, whole, k, plane), Av1FrameSequentialEncodeKernel.ContextAt(slotBase, plane, r, c), args.QDc, args.QAc, ints, shorts,
                             r, c, plane, size, type, tile, xfInt, sAt, tab, args.DeadZone);
                     }
+                    Av1FrameSequentialEncodeKernel.SpreadContexts(coefs, slotBase, r, c, whole ? 4 : 2);
+                }
             }
             if (pass == 0) wholeCost = cost;
             else splitCost += cost;
-            if (whole && mi[own + Av1Mi.RefFrame] == 0) Av1FrameSequentialEncodeKernel.SpreadContexts(coefs, slotBase);
         }
         if (choose && wholeCost <= splitCost)
             CopyPosition(frame, coefs, slotBase, xfInt, sAt + Av1IntraPred.ScratchInts, mi, miRow, miCol, p, keep: false);
@@ -676,10 +680,6 @@ internal static class Av1InterEncodeKernels
     /// <summary>Where the coefficients of a plane of the position's block <paramref name="k"/> start.</summary>
     internal static int PlaneCoefs(int slotBase, bool whole, int k, int plane)
         => slotBase + (whole ? 0 : k * Av1FrameSequentialEncodeKernel.CoefsPerLeaf8) + (plane == 0 ? 0 : whole ? 256 + (plane - 1) * 64 : 64 + (plane - 1) * 16);
-
-    /// <summary>The entropy context of a plane of the position's block <paramref name="k"/>.</summary>
-    internal static int PlaneContext(int slotBase, bool whole, int k, int plane)
-        => slotBase + Av1FrameSequentialEncodeKernel.CoefsPerSlot + (whole ? 0 : k * 3) + plane;
 
     /// <summary>
     /// An intra block's prediction of one plane into <paramref name="frame"/>, from the decoder's intra predictor, in the mode (luma:
@@ -1106,8 +1106,9 @@ internal static class Av1InterEncodeKernels
     {
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols;
         SlotOf(p, row, col, coefStride, out _, out int slotBase);
-        int at = slotBase + Av1FrameSequentialEncodeKernel.CoefsPerSlot + (((row >> 1) & 1) * 2 + ((col >> 1) & 1)) * 3;
-        mi[i * Av1Mi.Stride + Av1Mi.Skip] = (coefs[at] | coefs[at + 1] | coefs[at + 2]) == 0 ? 1 : 0;
+        int any = 0;
+        for (int plane = 0; plane < 3; plane++) any |= coefs[Av1FrameSequentialEncodeKernel.ContextAt(slotBase, plane, row, col)];
+        mi[i * Av1Mi.Stride + Av1Mi.Skip] = any == 0 ? 1 : 0;
     }
 
     /// <summary>

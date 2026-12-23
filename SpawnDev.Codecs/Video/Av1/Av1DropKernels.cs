@@ -98,13 +98,14 @@ internal static class Av1DropKernels
         if (!Locate(mi, p, block, out int miRow, out int miCol, out bool whole) || ((gains[block * 3] >> plane) & 1) != 0) return;
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out _, out int slotBase);
         int size = Av1InterEncodeKernels.PlaneSize(whole, plane), at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
-        int from = Av1InterEncodeKernels.PlaneCoefs(slotBase, whole, block & 3, plane), context = Av1InterEncodeKernels.PlaneContext(slotBase, whole, block & 3, plane);
+        int from = Av1InterEncodeKernels.PlaneCoefs(slotBase, whole, block & 3, plane);
         for (int k = 0; k < size * size; k++)
         {
             int r = k / size, pixel = at + r * stride + (k - r * size);
             coefs[from + k] = 0;
             frame[pixel] = prediction[pixel];
         }
-        for (int k = 0; k < (whole ? 4 : 1); k++) coefs[context + k * 3] = 0;   // a 16x16 block's are there for each 8x8 unit
+        coefs[Av1FrameSequentialEncodeKernel.ContextAt(slotBase, plane, miRow, miCol)] = 0;
+        Av1FrameSequentialEncodeKernel.SpreadContext(coefs, slotBase, plane, miRow, miCol, whole ? 4 : 2);
     }
 }
