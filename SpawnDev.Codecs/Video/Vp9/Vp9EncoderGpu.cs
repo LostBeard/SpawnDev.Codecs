@@ -67,6 +67,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary><see cref="SmallBlocks"/>: a vector per 8x8 unit, and what each 16x16 position costs as one block and as four.</summary>
     private MemoryBuffer1D<int, Stride1D.Dense>? _mvs8;
     private MemoryBuffer1D<long, Stride1D.Dense>? _leafCosts;
+    /// <summary><see cref="SwitchableFilters"/>: the filter of each 16x16 position.</summary>
+    private MemoryBuffer1D<int, Stride1D.Dense>? _filters;
     /// <summary><see cref="IntraBlocks"/>: how many positions of an inter frame are intra blocks, then how many on each anti-diagonal.</summary>
     private MemoryBuffer1D<int, Stride1D.Dense>? _intraFound;
     private bool _mvsSet;
@@ -74,6 +76,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     private int _dqStride;
 
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> _setup = null!;
+    /// <summary>Loaded with the first inter frame that may choose filters (<see cref="SwitchableFilters"/>).</summary>
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>? _filterChoice;
     /// <summary>Loaded with the first inter frame that may split its blocks (<see cref="SmallBlocks"/>).</summary>
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>? _smallRefine;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _predict = null!;
@@ -93,7 +97,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         ArrayView<int>, int> _refine = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _chooseProbs = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _compressed = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _compressed = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int> _uncompressed = null!;
     /// <summary>Loaded with the first inter frame that may join its blocks (<see cref="LargeBlocks"/>).</summary>
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
@@ -203,6 +207,12 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     /// <summary>Key frames choose each block's modes among all ten (the default). Off: DC prediction only (<see cref="Vp9KeyframeEncoderGpu"/>), to compare with.</summary>
     internal bool IntraModes { get; set; } = true;
+
+    /// <summary>
+    /// The blocks of each 16x16 position of an inter frame choose their interpolation filter, regular, smooth or sharp, by what they cost with it (the default). Needs
+    /// <see cref="MotionSearch"/> and <see cref="InterLambdaDivisor"/>; <see cref="WalkerEntropy"/> needs it off. Off: the regular one (EIGHTTAP) for every block.
+    /// </summary>
+    internal bool SwitchableFilters { get; set; } = true;
 
     /// <summary>
     /// Inter frames have intra blocks where the picture is new and that costs less (the default). Needs <see cref="InterLambdaDivisor"/>;
@@ -327,7 +337,7 @@ public sealed class Vp9EncoderGpu : IDisposable
                 ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp9MotionSearchKernels.RefineKernel),
             async () => _chooseProbs = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(
                 Vp9ProbabilityUpdate.ChooseKernel),
-            async () => _compressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
+            async () => _compressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(
                 Vp9ProbabilityUpdate.CompressedHeaderKernel),
             LoadEntropyAsync,
             LoadFilterAsync,
@@ -336,6 +346,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => { if (SmallBlocks) await LoadSmallAsync(); },
             async () => { if (LargeBlocks) await LoadLargeAsync(); },
             async () => { if (IntraBlocks) await LoadIntraTestAsync(); },
+            async () => { if (SwitchableFilters) await LoadFilterChoiceAsync(); },
             async () => _uncompressed = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<long>, int, int, int, int, int>(
                 Vp9InterHeaderKernels.UncompressedHeaderKernel),
             _contexts.LoadKernelsAsync);
@@ -346,6 +357,9 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     private async Task LoadLargeAsync() => _large ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
         ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int>(Vp9LargeBlockKernels.LargeKernel);
+
+    private async Task LoadFilterChoiceAsync() => _filterChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>,
+        ArrayView<int>, int, int>(Vp9InterEncodeKernels.FilterKernel);
 
     private async Task LoadIntraTestAsync() => _intraTest ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
         ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>>(Vp9IntraEncodeKernels.IntraTestKernel);
@@ -417,7 +431,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         if (((width + 7) >> 3) > Vp9InterEntropy.MaxMiCols)
             throw new NotSupportedException($"VP9 encode: pictures wider than {Vp9InterEntropy.MaxMiCols * 8} pixels are not supported.");
         _src?.Dispose(); _tile?.Dispose(); _mi?.Dispose(); _sb?.Dispose(); _dq?.Dispose(); _scratch?.Dispose(); _levels?.Dispose(); _mvs?.Dispose();
-        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
+        _mvsB?.Dispose(); _mvs8?.Dispose(); _leafCosts?.Dispose(); _intraFound?.Dispose(); _filters?.Dispose(); _half?.Dispose(); _quarter?.Dispose(); _leafPred?.Dispose(); _nearest?.Dispose(); _slotCounts?.Dispose();
         _width = width;
         _height = height;
         _refBuffer = -1;
@@ -455,6 +469,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _mvsB = _acc.Allocate1D<int>(leafCount);
         _mvs8 = _acc.Allocate1D<int>(miCount);
         _leafCosts = _acc.Allocate1D<long>(2L * leafCount);
+        _filters = _acc.Allocate1D<int>(leafCount);
         _intraFound = _acc.Allocate1D<int>(((miCols + 1) >> 1) + ((miRows + 1) >> 1));
         _half = _acc.Allocate1D<byte>(2L * halfW * halfH);
         _quarter = _acc.Allocate1D<byte>(2L * ((halfW + 1) >> 1) * ((halfH + 1) >> 1));
@@ -565,8 +580,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> yPlane, ArrayView1D<byte, Stride1D.Dense> uPlane, ArrayView1D<byte, Stride1D.Dense> vPlane,
         int width, int height, ArrayView1D<byte, Stride1D.Dense> output, int baseQIndex, Vp9PlaneLayout layout, int cur, bool key)
     {
-        if (WalkerEntropy && (TransformSizes || SmallBlocks || LargeBlocks || IntraBlocks))
-            throw new InvalidOperationException("WalkerEntropy codes one inter block and transform size per position: TransformSizes, SmallBlocks, LargeBlocks and IntraBlocks must be off.");
+        if (WalkerEntropy && (TransformSizes || SmallBlocks || LargeBlocks || IntraBlocks || SwitchableFilters))
+            throw new InvalidOperationException("WalkerEntropy codes one inter block, transform size and filter per position: TransformSizes, SmallBlocks, LargeBlocks, IntraBlocks and SwitchableFilters must be off.");
         if (WalkerEntropy && ForwardUpdates) throw new InvalidOperationException("WalkerEntropy counts the symbols while it codes them: ForwardUpdates must be off.");
         int miCols = (width + 7) >> 3, miRows = (height + 7) >> 3;
         int sbCols = (miCols + 7) >> 3, sbRows = (miRows + 7) >> 3;
@@ -660,6 +675,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         int acStep = a[Vp9IArg.DqYAc];
         a[Vp9MArg.LengthCost] = 1 + acStep / 32;
         a[Vp9MArg.NewMvCost] = acStep * 3 / 2;
+        bool search = !key && MotionSearch && DebugMvs == null, filterSelect = search && SwitchableFilters && InterLambdaDivisor > 0;
+        a[Vp9IArg.FilterSelect] = filterSelect ? 1 : 0;
         _args.View.CopyFromCPU(a);   // frame metadata scalars
 
         int leaves = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
@@ -676,7 +693,6 @@ public sealed class Vp9EncoderGpu : IDisposable
         }
         int residUnits = miCols * 2 * (miRows * 2) + 2 * ((miCols * 2) >> 1) * ((miRows * 2) >> 1);
         var pool = _frames.Pool;
-        bool search = !key && MotionSearch && DebugMvs == null;
         if (search)
         {
             // the pyramid of the source and of the reference, then every leaf's full-pel MV
@@ -690,7 +706,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         }
         // The frame's probabilities: the saved context (or the defaults) for every choice's prices; the entropy pass changes them (WriteCompressedHeader)
         bool adapt = BackwardAdaptation;
-        var info = FrameInfo(key, adapt);
+        var info = FrameInfo(key, adapt, filterSelect);
         _contexts.BeginFrame(info);
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "frame context");
         ArrayView<int> frameContext = _contexts.Contexts.SubView((long)Vp9Ctx.Current * Vp9Ctx.Bytes, Vp9Ctx.Bytes);
@@ -732,7 +748,8 @@ public sealed class Vp9EncoderGpu : IDisposable
                 _forward(leaves, pool, src, _args.View, _tables.View, frameContext, _mi!.View, _sb!.View, _dq!.View, _levels!.View, _leafCosts!.View, variant);
                 await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: forward transform + quantize");
             }
-            if (search && SmallBlocks && InterLambdaDivisor > 0)
+            bool small = search && SmallBlocks && InterLambdaDivisor > 0;
+            if (small)
             {
                 // every position as one block and, where an 8x8 unit found a better vector than the position's, as four; then what costs less
                 await LoadSmallAsync();   // loaded already, unless SmallBlocks changed since
@@ -743,6 +760,18 @@ public sealed class Vp9EncoderGpu : IDisposable
                 Setup(Vp9InterEncodeKernels.SetupSplit);
                 await CodeAsync(1);
                 Setup(Vp9InterEncodeKernels.SetupBest);
+            }
+            if (filterSelect)
+            {
+                await LoadFilterChoiceAsync();   // loaded already, unless SwitchableFilters changed since
+                void Filters(int tried, int next) => _filterChoice!(leaves, _args.View, _mi!.View, _leafCosts!.View, _filters!.View, tried, next);
+                if (!small) await CodeAsync(0);   // what each position costs with the regular filter
+                for (int filter = (int)Vp9Interp.EightTapSmooth; filter <= (int)Vp9Interp.EightTapSharp; filter++)
+                {
+                    Filters(filter - 1, filter);
+                    await CodeAsync(1);
+                }
+                Filters((int)Vp9Interp.EightTapSharp, 0);
             }
             bool large = LargeBlocks && InterLambdaDivisor > 0;
             bool intraBlocks = IntraBlocks && InterLambdaDivisor > 0 && DebugMvs == null;
@@ -780,6 +809,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         var e = _entropyArgsHost;
         if (!key) _mapCur ^= 1;
         e[Vp9PArg.IntraOnly] = key ? 1 : 0;
+        e[Vp9PArg.Interp] = (int)info.InterpFilter;
         e[Vp9PArg.CountsOn] = adapt || ForwardUpdates ? 1 : 0;
         // vp9_decode_frame: the previous frame's MVs are candidates when it was an inter frame of the same size, shown,
         // and this frame is not error resilient (every frame here is shown, a new size starts with a key frame)
@@ -797,7 +827,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         {
             if (ForwardUpdates) _chooseProbs(Vp9Ctx.Bytes, _state.View, _contexts.Contexts, _tables.View, _probNodes.View, _probChoices.View);
             else _probChoices.View.MemSetToZero();
-            _compressed(1, _compressedHeader.View, _compressedLen.View, _headerSegments.View, _probChoices.View, _tables.View, key ? 1 : 0, TransformSizes ? 1 : 0);
+            _compressed(1, _compressedHeader.View, _compressedLen.View, _headerSegments.View, _probChoices.View, _tables.View, key ? 1 : 0, TransformSizes ? 1 : 0,
+                filterSelect ? 1 : 0);
             _contexts.ReadCompressedHeader(_compressedHeader.View, 0, info);
         }
         if (WalkerEntropy && !key)
@@ -844,7 +875,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _lastFrameType = key ? 0 : 1;
         await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "adaptation + save");
         if (key) _key.UncompressedHeader.Run(_uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, height, baseQIndex, grid.HeaderArg, filterField, adapt ? 1 : 0);
-        else _uncompressed(1, _uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, baseQIndex, adapt ? 0 : 1, grid.HeaderArg, filterField);
+        else _uncompressed(1, _uncompressedHeader.View, _uncompressedLen.View, _compressedLen.View, width, baseQIndex, (adapt ? 0 : 1) | (filterSelect ? 2 : 0), grid.HeaderArg, filterField);
         _assemble.RunTiles(_uncompressedHeader.View, _compressedHeader.View, _tile.View, tileStride, _tileLen.View, grid.Count,
             output, _frameLen.View, _uncompressedLen.View, _compressedLen.View);
         await _acc.SynchronizeAsync();
@@ -927,7 +958,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// What the decoder's frame context class needs to know of a frame this encoder writes (the fields its
     /// BeginFrame / ReadCompressedHeader / Adapt / EndFrame read; the header kernels write the same choices).
     /// </summary>
-    private Vp9FrameInfo FrameInfo(bool key, bool adapt) => new()
+    private Vp9FrameInfo FrameInfo(bool key, bool adapt, bool filterSelect = false) => new()
     {
         FrameType = key ? 0 : 1,
         LastFrameType = _lastFrameType == 0 ? 0 : 1,
@@ -938,7 +969,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         FrameContextIdx = 0,
         // key frames and error resilient frames reset every saved context (vp9_setup_past_independence)
         ContextReset = key || !adapt ? Vp9ContextReset.All : Vp9ContextReset.None,
-        InterpFilter = Vp9Interp.EightTap,
+        InterpFilter = filterSelect ? Vp9Interp.Switchable : Vp9Interp.EightTap,
         AllowHighPrecisionMv = false,
         UncompressedHeaderBytes = 0,
         FirstPartitionSize = (int)_compressedHeader.Length,   // the reader's bound: the whole (zeroed) buffer
@@ -1016,6 +1047,16 @@ public sealed class Vp9EncoderGpu : IDisposable
         var used = new int[13];
         for (int rec = 0; rec < _miCount; rec++)
             if (mi[_miCount * Vp9Mi.Stride + rec] == rec) used[mi[rec * Vp9Mi.Stride + Vp9Mi.SbType]]++;
+        return used;
+    }
+
+    /// <summary>Tests: how many inter blocks of the last frame have each interpolation filter (<see cref="Vp9Interp"/> 0 .. 2).</summary>
+    internal async Task<int[]> ReadFiltersAsync()
+    {
+        var mi = await _mi!.View.CopyToHostAsync();
+        var used = new int[3];
+        for (int rec = 0; rec < _miCount; rec++)
+            if (mi[_miCount * Vp9Mi.Stride + rec] == rec && mi[rec * Vp9Mi.Stride + Vp9Mi.Ref0] > Vp9Mi.IntraFrame) used[mi[rec * Vp9Mi.Stride + Vp9Mi.Interp]]++;
         return used;
     }
 

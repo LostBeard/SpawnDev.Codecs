@@ -142,8 +142,10 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   header is written); key frames adapt and save theirs (refresh_frame_context = 1), so the first inter frame starts from them. Open: the choices' prices are those
   from before the update.
 - [~] **S6, inter**: intra blocks in inter frames (`IntraBlocks`, `Vp9IntraEncodeKernels.IntraTestKernel`: chosen per 16x16 position in one launch, from the source's
-  own neighbours; then the intra wave on the diagonals that have any) and scene cuts in files (`MaxIntraPercent`), both written, not measured. Open: high-precision vectors, switchable filters, golden and altref, compound prediction, scaled
-  references.
+  own neighbours; then the intra wave on the diagonals that have any) and scene cuts in files (`MaxIntraPercent`), both written, not measured;
+  interpolation filters (`SwitchableFilters`, `FilterKernel`: each 16x16 position coded with every filter, the cheapest stays; written, not measured: two more passes a
+  frame). High-precision vectors need NEARESTMV before the prediction (an odd vector can only be coded next to a small one), which the mode pass knows after it. Open:
+  golden and altref, compound prediction, scaled references.
 - [ ] **S7, the frame's options**: segmentation, reference / mode deltas of the loop filter, lossless, hidden and repeated frames, intra-only frames, profiles 1 to 3.
 
 ## Entropy speed and tiles (2026-11-13, Geordi)

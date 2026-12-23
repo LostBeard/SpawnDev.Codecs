@@ -143,6 +143,7 @@ public abstract partial class CodecsTestBase
                 configs.Add(("no 8x8 blocks", e => e.SmallBlocks = false));
                 configs.Add(("no 32x32 and 64x64 blocks", e => e.LargeBlocks = false));
                 configs.Add(("each block's largest transform", e => e.TransformSizes = false));
+                configs.Add(("one interpolation filter", e => e.SwitchableFilters = false));
                 configs.Add(("no intra blocks in inter frames", e => e.IntraBlocks = false));
                 configs.Add(("no probabilities in the headers", e => e.ForwardUpdates = false));
                 configs.Add(("none of these", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.TransformSizes = false; }));

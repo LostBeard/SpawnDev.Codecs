@@ -14,6 +14,7 @@
 //
 //   SetupKernel    mode info record + grid + block table entry of each leaf (its MV from the MV buffer), or of its four 8x8 blocks
 //   [Vp9ReconKernels.InterPredictKernel: the prediction, into the new frame buffer]
+//   FilterKernel   between codings with one filter and another: which one each leaf keeps
 //   ForwardKernel  source - prediction, the transform size by cost, forward DCT, quantize: levels (the entropy coder's input),
 //                  dequantized coefficients and eobs (the decoder's layout), the leaf's skip flag
 //   [Vp9ReconKernels.InterResidualKernel: the residual, added in place = the reconstruction]
@@ -46,7 +47,9 @@ internal static class Vp9IArg
     public const int InterLambda = SrcY + 14;
     /// <summary>1: a 16x16 position with intra modes can be four 8x8 blocks.</summary>
     public const int SmallBlocks = SrcY + 15;
-    public const int Count = SrcY + 16;
+    /// <summary>1: every inter block says which interpolation filter it has.</summary>
+    public const int FilterSelect = SrcY + 16;
+    public const int Count = SrcY + 17;
 }
 
 internal static class Vp9InterEncodeKernels
@@ -70,11 +73,12 @@ internal static class Vp9InterEncodeKernels
         ((((miRow >> 2) & 1) * 2 + ((miCol >> 2) & 1)) << 2) + ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1);
 
     /// <summary>
-    /// A block of <paramref name="wide"/> x <paramref name="high"/> 8x8 units (1, 2, 4 or 8 each, one at most twice the other): its mode info record (intra: DC prediction so far; inter: LAST, EIGHTTAP,
+    /// A block of <paramref name="wide"/> x <paramref name="high"/> 8x8 units (1, 2, 4 or 8 each, one at most twice the other): its mode info record (intra: DC prediction so far; inter: LAST, <paramref name="filter"/>,
     /// <paramref name="mv"/>), its grid entries and its block table entry. The table's slots are fixed (the z-order index of its first 8x8 unit), not packed in
     /// parse order: every reader here finds a block's entry by the slot in its record.
     /// </summary>
-    internal static void WriteBlock(ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, int miRow, int miCol, int wide, int high, bool intra, int mv)
+    internal static void WriteBlock(ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, int miRow, int miCol, int wide, int high, bool intra, int mv,
+        int filter = (int)Vp9Interp.EightTap)
     {
         int miCols = a[Vp9RArg.MiCols], rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
         int grid = a[Vp9RArg.GridOffset];
@@ -88,7 +92,7 @@ internal static class Vp9InterEncodeKernels
         mi[b + Vp9Mi.TxSize] = log2 < 2 ? log2 + 1 : 3;     // the largest: TX_8X8 .. TX_32X32
         mi[b + Vp9Mi.Ref0] = intra ? Vp9Mi.IntraFrame : Vp9Mi.LastFrame;
         mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
-        mi[b + Vp9Mi.Interp] = (int)Vp9Interp.EightTap;
+        mi[b + Vp9Mi.Interp] = intra ? Vp9Mi.SwitchableFilters : filter;   // an intra block: none, for the contexts of the blocks after it
         mi[b + Vp9Mi.Mv0] = mv;
         int slot = LeafSlot(miRow, miCol) * 4 + (miRow & 1) * 2 + (miCol & 1);
         mi[b + Vp9Mi.TableSlot] = slot;
@@ -142,7 +146,11 @@ internal static class Vp9InterEncodeKernels
             for (int y = 0; y < high; y++)
                 for (int x = 0; x < wide; x++)
                     if (mvs8[(miRow + y) * miCols + miCol + x] != own) split = true;
-            if (phase == SetupBest & split) split = costs[index * 2 + 1] < costs[index * 2];
+            if (phase == SetupBest & split)
+            {
+                split = costs[index * 2 + 1] < costs[index * 2];
+                if (split) costs[index * 2] = costs[index * 2 + 1];   // what the leaf costs as it is now
+            }
         }
         int blocks = split ? wide * high : 1;
         for (int k = 0; k < blocks; k++)
@@ -150,6 +158,41 @@ internal static class Vp9InterEncodeKernels
             int row = miRow + (split ? k / wide : 0), col = miCol + (split ? k % wide : 0), mv = own;
             if (split) mv = mvs8[row * miCols + col];
             WriteBlock(a, mi, sbBuf, row, col, split ? 1 : wide, split ? 1 : high, intra, mv);
+        }
+    }
+
+    /// <summary>
+    /// One thread per 16x16 position: the interpolation filter of its blocks, by tries. <paramref name="tried"/> 1 or 2: the filter its blocks had in the last coding, which
+    /// costs <paramref name="costs"/>[2 * leaf + 1]; the better one stays in <paramref name="filters"/>, its cost in [2 * leaf]. 0: there was none yet, that cost is EIGHTTAP's.
+    /// Then the blocks get the filter <paramref name="next"/>, with 0 the one that stays. A vector of whole pixels in luma and chroma needs none: always EIGHTTAP.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void FilterKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<long> costs, ArrayView<int> filters, int tried, int next)
+    {
+        int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], grid = a[Vp9RArg.GridOffset];
+        int leaf = index, cols16 = (miCols + 1) >> 1, r16 = leaf / cols16, c16 = leaf - r16 * cols16;
+        int kept = tried == 0 ? (int)Vp9Interp.EightTap : filters[leaf];
+        if (tried != 0)
+        {
+            long cost = costs[leaf * 2 + 1];
+            if (cost < costs[leaf * 2])
+            {
+                costs[leaf * 2] = cost;
+                kept = tried;
+            }
+        }
+        filters[leaf] = kept;
+        for (int q = 0; q < 4; q++)
+        {
+            int miRow = r16 * 2 + (q >> 1), miCol = c16 * 2 + (q & 1), rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
+            bool starts = false;
+            if (miRow < miRows & miCol < miCols) starts = mi[grid + rec] == rec;
+            if (starts)
+            {
+                // in 1/8 luma pixels: chroma has half as many, so 16 is its whole pixel
+                int mv = mi[b + Vp9Mi.Mv0], part = (Vp9ParseKernels.MvRow(mv) | Vp9ParseKernels.MvCol(mv)) & 15;
+                mi[b + Vp9Mi.Interp] = part == 0 ? (int)Vp9Interp.EightTap : next != 0 ? next : kept;
+            }
         }
     }
 
@@ -266,7 +309,7 @@ internal static class Vp9InterEncodeKernels
                     int aboveRec = -1, leftRec = -1;
                     if (miRow != 0) aboveRec = mi[grid + rec - miCols];
                     if (miCol != 0) leftRec = mi[grid + rec - 1];
-                    leafCost += (skip ? skipped : coded) + ((lambda * (Vp9EncodeCost.InterMode(t, ctx, mi, mi[b + Vp9Mi.Mv0], aboveRec, leftRec)
+                    leafCost += (skip ? skipped : coded) + ((lambda * (Vp9EncodeCost.InterMode(t, ctx, mi, mi[b + Vp9Mi.Mv0], a[Vp9IArg.FilterSelect] != 0 ? mi[b + Vp9Mi.Interp] : -1, aboveRec, leftRec)
                         + Vp9EncodeCost.Partitions(t, ctx, mi, false, bsize, aboveRec, leftRec, miRow, miCol, miRows, miCols))) >> 9);
                 }
             }

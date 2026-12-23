@@ -2,7 +2,7 @@
 //
 // VP9 encoder, inter blocks of 32x32 and 64x64 (Plans/PLAN-VP9-Encoder-Inter-Frames.md, S4 b): after the 16x16 positions have their
 // blocks, levels and costs, and before the residual is added (the frame buffer still holds the prediction). Four 16x16 blocks with one
-// vector become a 32x32 block, four of those a 64x64 block, where that costs less: one block's syntax, transforms of 32x32 or 16x16.
+// vector and filter become a 32x32 block, four of those a 64x64 block, where that costs less: one block's syntax, transforms of 32x32 or 16x16.
 //
 // Two launches a size. The first only reads what other blocks have (their vectors and sizes, for the prices) and decides; the second
 // writes the chosen blocks: records, grid, table, levels, eobs. In one launch a block would read a neighbour that is just being written.
@@ -22,7 +22,7 @@ internal static class Vp9LargeBlockKernels
 
     /// <summary>
     /// Thread = a block of 8 &lt;&lt; <paramref name="log2"/> pixels (2: 32x32, 3: 64x64; launch ((miCols - 1) >> log2) + 1 across, rows likewise), when it lies inside the
-    /// picture's 8 pixel grid and its quarters are one inter block each, all of one vector. <paramref name="apply"/> 0: decide; 1: write what was decided.
+    /// picture's 8 pixel grid and its quarters are one inter block each, all of one vector and filter. <paramref name="apply"/> 0: decide; 1: write what was decided.
     /// <paramref name="costs"/>, two a 16x16 position: in, at log2 2, [2 * position] what its blocks cost; between the launches [2 * the first position] the decision
     /// (0: stays, else the transform size + 1); [2 * the first position + 1] what a 32x32 area costs, for log2 3.
     /// </summary>
@@ -36,7 +36,7 @@ internal static class Vp9LargeBlockKernels
         bool inside = miRow + side <= miRows & miCol + side <= miCols;
         if (!inside) return;
         int first = (miRow >> 1) * cols16 + (miCol >> 1), rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
-        int bsize = 3 + 3 * log2, mv = mi[b + Vp9Mi.Mv0], bestTx = 3;   // BLOCK_32X32 9, BLOCK_64X64 12
+        int bsize = 3 + 3 * log2, mv = mi[b + Vp9Mi.Mv0], filter = mi[b + Vp9Mi.Interp], bestTx = 3;   // BLOCK_32X32 9, BLOCK_64X64 12
         long lambda = a[Vp9IArg.InterLambda], quarters = 0, sides = 0;
         bool write = apply != 0, select = a[Vp9IArg.TxSelect] != 0, run;
         if (write)
@@ -51,7 +51,8 @@ internal static class Vp9LargeBlockKernels
             for (int q = 0; q < 4; q++)
             {
                 int row = miRow + (q >> 1) * (side >> 1), col = miCol + (q & 1) * (side >> 1), part = row * miCols + col, pb = part * Vp9Mi.Stride;
-                run &= mi[grid + part] == part & mi[pb + Vp9Mi.SbType] == bsize - 3 & mi[pb + Vp9Mi.Ref0] == Vp9Mi.LastFrame & mi[pb + Vp9Mi.Mv0] == mv;
+                run &= mi[grid + part] == part & mi[pb + Vp9Mi.SbType] == bsize - 3 & mi[pb + Vp9Mi.Ref0] == Vp9Mi.LastFrame & mi[pb + Vp9Mi.Mv0] == mv
+                    & mi[pb + Vp9Mi.Interp] == filter;
                 quarters += costs[2 * ((row >> 1) * cols16 + (col >> 1)) + (log2 == 2 ? 0 : 1)];
             }
             int above = -1, left = -1;
@@ -63,7 +64,7 @@ internal static class Vp9LargeBlockKernels
                 if (k == 0) quarters += price;
                 else sides = price;
             }
-            if (run) sides += (lambda * Vp9EncodeCost.InterMode(t, ctx, mi, mv, above, left)) >> 9;
+            if (run) sides += (lambda * Vp9EncodeCost.InterMode(t, ctx, mi, mv, a[Vp9IArg.FilterSelect] != 0 ? filter : -1, above, left)) >> 9;
             else
             {
                 costs[2 * first] = 0;
@@ -75,7 +76,7 @@ internal static class Vp9LargeBlockKernels
         int tb = ((miRow >> 3) * a[Vp9RArg.SbCols] + (miCol >> 3)) * Vp9PLayout.SbStride, e = 0;
         if (write)
         {
-            Vp9InterEncodeKernels.WriteBlock(a, mi, sbBuf, miRow, miCol, side, side, false, mv);
+            Vp9InterEncodeKernels.WriteBlock(a, mi, sbBuf, miRow, miCol, side, side, false, mv, filter);
             e = tb + Vp9PLayout.SbBlocks + mi[b + Vp9Mi.TableSlot] * Vp9PLayout.BlkStride;
         }
         int zbin = a[Vp9IArg.ZbinQ7], round = a[Vp9IArg.RoundQ7];

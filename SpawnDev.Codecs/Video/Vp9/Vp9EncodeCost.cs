@@ -68,10 +68,11 @@ internal static class Vp9EncodeCost
     }
 
     /// <summary>
-    /// About what an inter block with the vector <paramref name="mv"/> costs besides partition, skip flag and coefficients: LAST, its mode, the vector. Which vectors
+    /// About what an inter block with the vector <paramref name="mv"/> costs besides partition, skip flag and coefficients: LAST, its mode, its <paramref name="filter"/>
+    /// (-1: the frame has one filter; its context as if the blocks around had different ones), the vector. Which vectors
     /// a decoder predicts is only known once every block is chosen; here those of the blocks above and left of it (records, -1: none).
     /// </summary>
-    public static int InterMode(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, int mv, int above, int left)
+    public static int InterMode(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, int mv, int filter, int above, int left)
     {
         int first = 0, second = 0, zeros = 0, intras = 0;
         for (int k = 0; k < 2; k++)
@@ -93,6 +94,8 @@ internal static class Vp9EncodeCost
         int price = Bit(t, 1, ctx[Vp9Ctx.IntraInter]) + Bit(t, 0, ctx[Vp9Ctx.SingleRef + 4 * 2]);   // among other blocks of LAST
         for (int k = 0; k < 3; k++)
             if (depth >= k) price += Bit(t, depth > k ? 1 : 0, ctx[p + k]);
+        for (int k = 0; k < 2; k++)   // EIGHTTAP 0, SMOOTH 10, SHARP 11
+            if (filter >= k) price += Bit(t, filter > k ? 1 : 0, ctx[Vp9Ctx.SwitchableInterp + Vp9Mi.SwitchableFilters * 2 + k]);
         if (depth == 3)
         {
             int dRow = Vp9ParseKernels.MvRow(mv) - Vp9ParseKernels.MvRow(first), dCol = Vp9ParseKernels.MvCol(mv) - Vp9ParseKernels.MvCol(first);

@@ -153,12 +153,12 @@ internal static class Vp9ProbabilityUpdate
 
     /// <summary>
     /// One thread: the compressed header with the changes in <paramref name="choices"/>; its length to <paramref name="outLen"/>[0]. <paramref name="key"/> 1: a key frame (nothing
-    /// after the skip probabilities); <paramref name="txSelect"/> 1: TX_MODE_SELECT, else ALLOW_32X32. Other frames have single references without sign bias, a fixed
-    /// filter and no high-precision vectors, so nothing is coded for those.
+    /// after the skip probabilities); <paramref name="txSelect"/> 1: TX_MODE_SELECT, else ALLOW_32X32; <paramref name="filterSelect"/> 1: blocks have filters of
+    /// their own. Other frames have single references without sign bias and no high-precision vectors, so nothing is coded for those.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void CompressedHeaderKernel(Index1D index, ArrayView<byte> outBuf, ArrayView<long> outLen, ArrayView<int> segments, ArrayView<int> choices,
-        ArrayView<int> t, int key, int txSelect)
+        ArrayView<int> t, int key, int txSelect, int filterSelect)
     {
         var state = Vp8BoolEncoderGpu.Init();
         Vp8BoolEncoderGpu.EncodeBool(ref state, outBuf, 0, 128);   // marker bit
@@ -170,6 +170,7 @@ internal static class Vp9ProbabilityUpdate
             bool on = condition == Vp9CompressedHeaderKernels.CondAlways
                 | (condition == Vp9CompressedHeaderKernels.CondTxSelect & txSelect != 0)
                 | (condition == Vp9CompressedHeaderKernels.CondCoefUpdate & coefs)
+                | (condition == Vp9CompressedHeaderKernels.CondSwitchable & filterSelect != 0)
                 | ((condition == Vp9CompressedHeaderKernels.CondInter | condition == Vp9CompressedHeaderKernels.CondNotCompoundOnly) & key == 0);
             bool changes = kind == Vp9CompressedHeaderKernels.SegDiff | kind == Vp9CompressedHeaderKernels.SegMv;
             if (!changes) items = kind == Vp9CompressedHeaderKernels.SegRefMode ? 0 : 1;   // compound prediction is not allowed: no reference mode bits

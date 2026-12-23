@@ -6,7 +6,7 @@
 // The frames this encoder writes: non-key, shown, error_resilient_mode = 1 (so: every probability at libvpx's
 // defaults, no backward adaptation, no previous-frame MV candidates), every reference slot refreshed, the three
 // references all slot 0 without sign bias (single reference LAST), the frame size taken from the reference, quarter-pel
-// MVs, the EIGHTTAP filter for every block, no segmentation.
+// MVs, the EIGHTTAP filter for every block or a filter of each block's own, no segmentation.
 
 using ILGPU;
 using SpawnDev.Codecs.Video.Vp8;
@@ -19,11 +19,13 @@ internal static class Vp9InterHeaderKernels
     /// One thread: the uncompressed header of an inter frame; <paramref name="firstPartitionSize"/>[0] = the compressed
     /// header's length (on the accelerator, from <see cref="Vp9ProbabilityUpdate.CompressedHeaderKernel"/>). Its length to
     /// <paramref name="outLen"/>[0]. <paramref name="loopFilter"/>: the level (0: off) + 64 * the sharpness.
+    /// <paramref name="switches"/>: 1 error_resilient_mode, 2 every block says its interpolation filter.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void UncompressedHeaderKernel(Index1D index, ArrayView<byte> outBuf, ArrayView<long> outLen, ArrayView<long> firstPartitionSize,
-        int width, int baseQIndex, int errorResilient, int tileLog2, int loopFilter)
+        int width, int baseQIndex, int switches, int tileLog2, int loopFilter)
     {
+        int errorResilient = switches & 1, filterSelect = switches >> 1;
         var bw = Vp9BitWriterGpu.Init();
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0b10u, 2);   // frame_marker
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 2);      // profile 0 (low bit, high bit)
@@ -42,8 +44,8 @@ internal static class Vp9InterHeaderKernels
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 1u, 1);
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 1);
         Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 1);      // allow_high_precision_mv
-        Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0u, 1);      // is_filter_switchable
-        Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 1u, 2);      // raw_interpolation_filter: 1 = EIGHTTAP
+        Vp9BitWriterGpu.WriteBits(ref bw, outBuf, (uint)filterSelect, 1);   // is_filter_switchable
+        if (filterSelect == 0) Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 1u, 2);   // raw_interpolation_filter: 1 = EIGHTTAP
         // not error resilient: refresh_frame_context = 1 (the adapted context is saved), frame_parallel_decoding_mode
         // = 0 (the decoder counts and adapts); error resilient: neither bit is coded
         if (errorResilient == 0) Vp9BitWriterGpu.WriteBits(ref bw, outBuf, 0b10u, 2);
