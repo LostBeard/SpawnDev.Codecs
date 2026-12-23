@@ -85,6 +85,23 @@ public sealed class OpusMultistreamDecoderGpu : IDisposable
         set { foreach (var s in _streams) s.OutputGainQ8 = value; }
     }
 
+    /// <summary>Whether every stream leaves the phase inversion of its bands out (<see cref="OpusDecoderGpu.PhaseInversionDisabled"/>). Unless it is set, only the mono streams do; it
+    /// reads as the first stream's.</summary>
+    public bool PhaseInversionDisabled
+    {
+        get => _streams[0].PhaseInversionDisabled;
+        set { foreach (var s in _streams) s.PhaseInversionDisabled = value; }
+    }
+
+    /// <summary>Samples per channel of the last packet decoded or concealed, 0 before the first one.</summary>
+    public int LastPacketSamples => _streams[0].LastPacketSamples;
+
+    /// <summary>Forget the sound (<see cref="OpusDecoderGpu.Reset"/>): the next packet decodes as the first one of a new decoder does.</summary>
+    public void Reset()
+    {
+        foreach (var s in _streams) s.Reset();
+    }
+
     /// <summary>What an int16 sample is multiplied with for the output: 1 / 32768, times a gain that may go past full scale (<see cref="OutputGainQ8"/> is libopus's, which clips).</summary>
     internal float Scale { get; set; } = 1f / 32768f;
 
@@ -190,6 +207,53 @@ public sealed class OpusMultistreamDecoderGpu : IDisposable
         await EnsureKernelsAsync();
         for (int s = 0; s < _streams.Length; s++) Place(s, await _streams[s].ConcealToPcm16Async(samplesPerChannel), pcmOut, 0);
         return samplesPerChannel;
+    }
+
+    /// <summary>
+    /// Make the samples of a lost packet with the help of the packet after it, each stream as <see cref="OpusDecoderGpu.DecodeLostAsync(int, ReadOnlyMemory{byte})"/>. libopus
+    /// refuses a next packet that lasts longer than <paramref name="samplesPerChannel"/>; here a stream whose frames do is concealed.
+    /// </summary>
+    public async Task<float[]> DecodeLostAsync(int samplesPerChannel, ReadOnlyMemory<byte> nextPacket)
+    {
+        var bytes = nextPacket.ToArray();
+        var packets = Split(bytes, 0, bytes.Length);
+        var device = _packet.Ensure(bytes.Length);
+        DeviceTransfer.Upload(device, bytes);
+        var pcm = _pcm.Ensure(MaxSamplesPerPacket);
+        await RecoverAsync(samplesPerChannel, packets, bytes, device, pcm);
+        return await pcm.SubView(0, (long)samplesPerChannel * ChannelCount).CopyToHostAsync();
+    }
+
+    /// <summary>As <see cref="DecodeLostAsync(int, ReadOnlyMemory{byte})"/>, with the next packet already on the accelerator and the samples into a caller-owned view (at least
+    /// <see cref="MaxSamplesPerPacket"/> floats). Returns the samples per channel written.</summary>
+    public async Task<int> DecodeLostAsync(int samplesPerChannel, ArrayView1D<byte, Stride1D.Dense> nextPacket, int packetLength, ArrayView1D<float, Stride1D.Dense> pcmOut)
+    {
+        if (packetLength <= 0 || packetLength > nextPacket.Length) throw new ArgumentOutOfRangeException(nameof(packetLength));
+        if (pcmOut.Length < MaxSamplesPerPacket) throw new ArgumentException($"pcmOut must hold {MaxSamplesPerPacket} floats (MaxSamplesPerPacket).", nameof(pcmOut));
+        var bytes = await nextPacket.SubView(0, packetLength).CopyToHostAsync();
+        await RecoverAsync(samplesPerChannel, Split(bytes, 0, packetLength), bytes, nextPacket, pcmOut);
+        return samplesPerChannel;
+    }
+
+    /// <summary>As <see cref="DecodeLostAsync(int, ReadOnlyMemory{byte})"/>, with the next packet in a JS typed array (browser accelerators only); the samples come back as a JS
+    /// <see cref="Float32Array"/> the caller disposes.</summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<Float32Array> DecodeLostAsync(int samplesPerChannel, TypedArray nextPacket)
+    {
+        ArgumentNullException.ThrowIfNull(nextPacket);
+        int length = (int)nextPacket.ByteLength;
+        if (length == 0) throw new ArgumentException("Empty Opus packet.", nameof(nextPacket));
+        var device = _packet.Ensure(length);
+        DeviceTransfer.Upload(device, nextPacket);
+        var pcm = _pcm.Ensure(MaxSamplesPerPacket);
+        int samples = await DecodeLostAsync(samplesPerChannel, device, length, pcm);
+        return await DeviceTransfer.DownloadFloat32ArrayAsync(pcm, (long)samples * ChannelCount);
+    }
+
+    private async Task RecoverAsync(int samplesPerChannel, OpusPacket[] next, byte[] bytes, ArrayView1D<byte, Stride1D.Dense> device, ArrayView<float> pcmOut)
+    {
+        await EnsureKernelsAsync();
+        for (int s = 0; s < _streams.Length; s++) Place(s, await _streams[s].RecoverToPcm16Async(samplesPerChannel, next[s], bytes, device), pcmOut, 0);
     }
 
     /// <summary>The final ranges of all streams, exclusive-or'ed (libopus OPUS_GET_FINAL_RANGE).</summary>

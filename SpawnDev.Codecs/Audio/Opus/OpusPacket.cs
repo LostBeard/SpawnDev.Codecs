@@ -44,6 +44,20 @@ public sealed record OpusPacket
     /// <summary>Samples per frame at the given output sample rate.</summary>
     public int GetSamplesPerFrame(int sampleRateHz) => Toc.GetSamplesPerFrame(sampleRateHz);
 
+    /// <summary>
+    /// Whether the packet has a copy of the frame before it at a lower rate (in-band FEC, RFC 6716 section 2.1.7; libopus opus_packet_has_lbrr), which
+    /// <see cref="OpusDecoderGpu.DecodeLostAsync(int, ReadOnlyMemory{byte})"/> makes up for a lost packet with. For a sound of several streams it is asked of each stream's packet.
+    /// </summary>
+    public bool HasLbrr
+    {
+        get
+        {
+            if (Toc.Mode == OpusMode.Celt || Frames.Count == 0 || Frames[0].Length == 0) return false;
+            int silkFrames = Math.Max(1, GetSamplesPerFrame(48000) / 960), first = Frames[0].Span[0];
+            return (first >> 7 - silkFrames & 1) != 0 || Toc.IsStereo && (first >> 6 - 2 * silkFrames & 1) != 0;
+        }
+    }
+
     /// <summary>Total audio samples carried by this packet at the given output sample rate.</summary>
     public int GetTotalSamples(int sampleRateHz) => GetSamplesPerFrame(sampleRateHz) * FrameCount;
 }

@@ -24,7 +24,7 @@ namespace SpawnDev.Codecs.Audio.Opus;
 
 /// <summary>
 /// Opus decoder whose decode runs on the accelerator: SILK, hybrid and CELT frames, the mode transitions (redundancy
-/// frames, the transition concealment and fades, CELT resets), packet-loss concealment and DTX. One instance per stream
+/// frames, the transition concealment and fades, CELT resets), packet-loss concealment, in-band FEC and DTX. One instance per stream
 /// (it keeps the inter-frame state on the accelerator). Output is interleaved float PCM at <see cref="SampleRateHz"/>
 /// with <see cref="ChannelCount"/> channels, equal to a fixed-point libopus 1.5.2's int16 output / 32768.
 /// </summary>
@@ -65,7 +65,7 @@ public sealed class OpusDecoderGpu : IDisposable
     private Task? _kernelsLoad;
 
     // libopus decoder state the dispatch needs (st->...).
-    private int _mode, _bandwidth, _frameSize, _streamChannels;   // the current packet's TOC (st->mode etc.)
+    private int _mode, _bandwidth, _frameSize, _streamChannels;   // the last packet's TOC (st->mode etc.)
     private int _prevMode;
     private bool _prevRedundancy;
     private int _celtStart, _celtEnd = 21;                         // CELT st->start / st->end (CELT_SET_*_BAND persist)
@@ -85,6 +85,8 @@ public sealed class OpusDecoderGpu : IDisposable
         _accelerator = accelerator;
         SampleRateHz = sampleRateHz;
         ChannelCount = channelCount;
+        _phaseInversionDisabled = channelCount == 1;
+        ResetPacketState();
         _silk = new SilkPacketDecoderGpu(accelerator, sampleRateHz, channelCount);
         _dPacket = new StageBuffer<byte>(accelerator);
         _dPcm = accelerator.Allocate1D<float>(MaxSamplesPerPacket);
@@ -138,7 +140,7 @@ public sealed class OpusDecoderGpu : IDisposable
     /// loaded (awaited).</summary>
     private async ValueTask<CeltDecoderGpu> GetCeltAsync()
     {
-        var celt = _celt ??= new CeltDecoderGpu(_accelerator, SampleRateHz, ChannelCount);
+        var celt = _celt ??= new CeltDecoderGpu(_accelerator, SampleRateHz, ChannelCount) { PhaseInversionDisabled = _phaseInversionDisabled };
         await celt.WarmUpAsync();
         return celt;
     }
@@ -164,6 +166,50 @@ public sealed class OpusDecoderGpu : IDisposable
         }
     }
     private int _outputGain, _gain = 65536;
+
+    /// <summary>
+    /// Whether the phase inversion that stereo CELT bands can carry is left out (libopus OPUS_SET_PHASE_INVERSION_DISABLED), for a stereo sound that is mixed down to mono later:
+    /// inverted bands would cancel out. False for a stereo decoder and true for a mono one, unless it is set. It holds from the next packet on.
+    /// </summary>
+    public bool PhaseInversionDisabled
+    {
+        get => _phaseInversionDisabled;
+        set
+        {
+            _phaseInversionDisabled = value;
+            if (_celt != null) _celt.PhaseInversionDisabled = value;
+        }
+    }
+    private bool _phaseInversionDisabled;
+
+    /// <summary>The bandwidth of the last packet decoded (libopus OPUS_GET_BANDWIDTH), null before the first one.</summary>
+    public OpusBandwidth? Bandwidth { get; private set; }
+
+    /// <summary>Samples per channel of the last packet decoded or concealed (libopus OPUS_GET_LAST_PACKET_DURATION), 0 before the first one.</summary>
+    public int LastPacketSamples { get; private set; }
+
+    /// <summary>
+    /// Forget the stream (libopus OPUS_RESET_STATE), for the first packet of another one or after a seek: the next packet decodes as the first one of a new decoder does. The
+    /// kernels, <see cref="OutputGainQ8"/> and <see cref="PhaseInversionDisabled"/> stay.
+    /// </summary>
+    public void Reset()
+    {
+        ResetPacketState();
+        _celt?.ResetState();
+        _silk.ResetDecoder();
+    }
+
+    private void ResetPacketState()
+    {
+        _mode = _bandwidth = _prevMode = _rangeSource = LastPacketSamples = 0;
+        _prevRedundancy = false;
+        Bandwidth = null;
+        _streamChannels = ChannelCount;
+        _frameSize = SampleRateHz / 400;   // what a loss before the first packet goes forward by
+    }
+
+    /// <summary>The pitch period of the last frame in samples at 48 kHz, 0 if it has none (libopus OPUS_GET_PITCH).</summary>
+    public Task<int> GetPitchAsync() => _prevMode == ModeCelt && _celt != null ? _celt.GetPitchAsync() : _silk.GetPitchAsync();
 
     /// <summary>The factor of a gain, 1.0 = 65536 (libopus opus_decode_frame's decode_gain with the fixed-point celt_exp2).</summary>
     internal static int GainQ16(int gainQ8)
@@ -192,6 +238,15 @@ public sealed class OpusDecoderGpu : IDisposable
         if (packetLength <= 0 || packetLength > packet.Length) throw new ArgumentOutOfRangeException(nameof(packetLength));
         if (pcmOut.Length < MaxSamplesPerPacket)
             throw new ArgumentException($"pcmOut must hold {MaxSamplesPerPacket} floats (MaxSamplesPerPacket).", nameof(pcmOut));
+        var (parsed, layoutBytes) = await ParseAsync(packet, packetLength);
+        int samples = await DecodeParsedAsync(parsed, layoutBytes, packet);
+        _toFloatKernel(samples * ChannelCount, _pcm16.View, pcmOut);
+        return samples;
+    }
+
+    /// <summary>The layout of a packet that only the accelerator has: its first bytes come back. The bytes after them are zero in the copy that the frames are views of.</summary>
+    private static async Task<(OpusPacket Packet, byte[] LayoutBytes)> ParseAsync(ArrayView1D<byte, Stride1D.Dense> packet, int packetLength)
+    {
         int head = Math.Min(packetLength, HeaderReadback);
         var layoutBytes = new byte[packetLength];
         (await packet.SubView(0, head).CopyToHostAsync()).AsSpan(0, head).CopyTo(layoutBytes);
@@ -202,9 +257,7 @@ public sealed class OpusDecoderGpu : IDisposable
             layoutBytes = await packet.SubView(0, packetLength).CopyToHostAsync();
             parsed = Parse(layoutBytes);
         }
-        int samples = await DecodeParsedAsync(parsed, layoutBytes, packet);
-        _toFloatKernel(samples * ChannelCount, _pcm16.View, pcmOut);
-        return samples;
+        return (parsed, layoutBytes);
     }
 
     /// <summary>Decode one packet. Returns the interleaved float PCM. A terminal CPU sink; in a browser prefer the
@@ -256,7 +309,52 @@ public sealed class OpusDecoderGpu : IDisposable
         return samplesPerChannel;
     }
 
-    /// <summary>The int16 samples of the last packet (<see cref="DecodeToPcm16Async"/>, <see cref="ConcealToPcm16Async"/>), interleaved.</summary>
+    /// <summary>
+    /// Make the samples of a lost packet with the help of the packet after it, which may hold a copy of it at a lower rate (in-band FEC, <see cref="OpusPacket.HasLbrr"/>; libopus
+    /// opus_decode with decode_fec). <paramref name="samplesPerChannel"/> is what was lost, a multiple of 2.5 ms: the copy gives the last samples of it, as many as a frame of
+    /// <paramref name="nextPacket"/> has, and those before are concealed. All of them are if there is no copy (CELT packets never have one). Afterwards decode
+    /// <paramref name="nextPacket"/> as usual.
+    /// </summary>
+    public async Task<float[]> DecodeLostAsync(int samplesPerChannel, ReadOnlyMemory<byte> nextPacket)
+    {
+        if (nextPacket.Length == 0) throw new ArgumentException("Empty Opus packet.", nameof(nextPacket));
+        var bytes = nextPacket.ToArray();
+        var parsed = Parse(bytes);
+        var dPacket = _dPacket.Ensure(bytes.Length);
+        DeviceTransfer.Upload(dPacket, bytes);
+        await RecoverToPcm16Async(samplesPerChannel, parsed, bytes, dPacket);
+        _toFloatKernel(samplesPerChannel * ChannelCount, _pcm16.View, _dPcm.View);
+        return await _dPcm.View.SubView(0, (long)samplesPerChannel * ChannelCount).CopyToHostAsync();
+    }
+
+    /// <summary>As <see cref="DecodeLostAsync(int, ReadOnlyMemory{byte})"/>, with the next packet already on the accelerator and the samples into a caller-owned view (at least
+    /// <see cref="MaxSamplesPerPacket"/> floats). Returns the samples per channel written.</summary>
+    public async Task<int> DecodeLostAsync(int samplesPerChannel, ArrayView1D<byte, Stride1D.Dense> nextPacket, int packetLength, ArrayView1D<float, Stride1D.Dense> pcmOut)
+    {
+        if (packetLength <= 0 || packetLength > nextPacket.Length) throw new ArgumentOutOfRangeException(nameof(packetLength));
+        if (pcmOut.Length < MaxSamplesPerPacket)
+            throw new ArgumentException($"pcmOut must hold {MaxSamplesPerPacket} floats (MaxSamplesPerPacket).", nameof(pcmOut));
+        var (parsed, layoutBytes) = await ParseAsync(nextPacket, packetLength);
+        await RecoverToPcm16Async(samplesPerChannel, parsed, layoutBytes, nextPacket);
+        _toFloatKernel(samplesPerChannel * ChannelCount, _pcm16.View, pcmOut);
+        return samplesPerChannel;
+    }
+
+    /// <summary>As <see cref="DecodeLostAsync(int, ReadOnlyMemory{byte})"/>, with the next packet in a JS typed array (browser accelerators only); the samples come back as a JS
+    /// <see cref="Float32Array"/> the caller disposes.</summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<Float32Array> DecodeLostAsync(int samplesPerChannel, TypedArray nextPacket)
+    {
+        ArgumentNullException.ThrowIfNull(nextPacket);
+        int length = (int)nextPacket.ByteLength;
+        if (length == 0) throw new ArgumentException("Empty Opus packet.", nameof(nextPacket));
+        var dPacket = _dPacket.Ensure(length);
+        DeviceTransfer.Upload(dPacket, nextPacket);
+        int samples = await DecodeLostAsync(samplesPerChannel, dPacket, length, _dPcm.View);
+        return await DeviceTransfer.DownloadFloat32ArrayAsync(_dPcm.View, (long)samples * ChannelCount);
+    }
+
+    /// <summary>The int16 samples of the last packet (<see cref="DecodeToPcm16Async"/>, <see cref="ConcealToPcm16Async"/>, <see cref="RecoverToPcm16Async"/>), interleaved.</summary>
     internal ArrayView<short> Pcm16 => _pcm16.View;
 
     /// <summary>Decode a parsed packet, whose frames are views of <paramref name="bytes"/>, all of which <paramref name="device"/> has too, into <see cref="Pcm16"/>. Returns the samples per channel.</summary>
@@ -265,8 +363,7 @@ public sealed class OpusDecoderGpu : IDisposable
     /// <summary>Conceal a lost packet into <see cref="Pcm16"/>. Returns <paramref name="samplesPerChannel"/>.</summary>
     internal async Task<int> ConcealToPcm16Async(int samplesPerChannel)
     {
-        if (samplesPerChannel <= 0 || samplesPerChannel > MaxSamplesPerChannel || samplesPerChannel % (SampleRateHz / 400) != 0)
-            throw new ArgumentOutOfRangeException(nameof(samplesPerChannel), "A multiple of 2.5 ms, at most 120 ms.");
+        CheckLost(samplesPerChannel);
         await EnsureKernelsAsync();
         // opus_decode_native with data == NULL.
         int count = 0;
@@ -275,6 +372,29 @@ public sealed class OpusDecoderGpu : IDisposable
             count += await DecodeFrameAsync(false, default, 0, 0, _pcm16.View, count * ChannelCount, samplesPerChannel - count);
         }
         while (count < samplesPerChannel);
+        LastPacketSamples = samplesPerChannel;
+        return samplesPerChannel;
+    }
+
+    private void CheckLost(int samplesPerChannel)
+    {
+        if (samplesPerChannel <= 0 || samplesPerChannel > MaxSamplesPerChannel || samplesPerChannel % (SampleRateHz / 400) != 0)
+            throw new ArgumentOutOfRangeException(nameof(samplesPerChannel), "A multiple of 2.5 ms, at most 120 ms.");
+    }
+
+    /// <summary>A lost packet from the copy in the parsed packet after it (opus_decode_native with decode_fec) into <see cref="Pcm16"/>. The other arguments are
+    /// <see cref="DecodeToPcm16Async"/>'s. Returns <paramref name="samplesPerChannel"/>.</summary>
+    internal async Task<int> RecoverToPcm16Async(int samplesPerChannel, OpusPacket next, byte[] bytes, ArrayView1D<byte, Stride1D.Dense> device)
+    {
+        CheckLost(samplesPerChannel);
+        int copy = next.GetSamplesPerFrame(SampleRateHz), before = samplesPerChannel - copy;
+        if (before < 0 || next.Toc.Mode == OpusMode.Celt || _mode == ModeCelt) return await ConcealToPcm16Async(samplesPerChannel);
+        await EnsureKernelsAsync();
+        if (before > 0) await ConcealToPcm16Async(before);
+        SetToc(next.Toc);
+        var frame = FrameOf(next, 0, bytes);
+        await DecodeFrameAsync(true, device, frame.Offset, frame.Count, _pcm16.View, before * ChannelCount, copy, fec: true);
+        LastPacketSamples = samplesPerChannel;
         return samplesPerChannel;
     }
 
@@ -300,7 +420,21 @@ public sealed class OpusDecoderGpu : IDisposable
     private async Task<int> DecodeParsedAsync(OpusPacket packet, byte[] layoutBytes, ArrayView1D<byte, Stride1D.Dense> dPacket)
     {
         await EnsureKernelsAsync();
-        var toc = packet.Toc;
+        SetToc(packet.Toc);
+        int nbSamples = 0;
+        for (int f = 0; f < packet.FrameCount; f++)
+        {
+            var frame = FrameOf(packet, f, layoutBytes);
+            nbSamples += await DecodeFrameAsync(true, dPacket, frame.Offset, frame.Count, _pcm16.View, nbSamples * ChannelCount,
+                MaxSamplesPerChannel - nbSamples);
+        }
+        LastPacketSamples = nbSamples;
+        return nbSamples;
+    }
+
+    private void SetToc(OpusTocByte toc)
+    {
+        Bandwidth = toc.Bandwidth;
         _mode = toc.Mode switch { OpusMode.Silk => ModeSilk, OpusMode.Hybrid => ModeHybrid, _ => ModeCelt };
         _bandwidth = toc.Bandwidth switch
         {
@@ -309,20 +443,20 @@ public sealed class OpusDecoderGpu : IDisposable
         };
         _frameSize = toc.GetSamplesPerFrame(SampleRateHz);
         _streamChannels = toc.IsStereo ? 2 : 1;
-        int nbSamples = 0;
-        for (int f = 0; f < packet.FrameCount; f++)
-        {
-            if (!MemoryMarshal.TryGetArray(packet.Frames[f], out var seg) || !ReferenceEquals(seg.Array, layoutBytes))
-                throw new InvalidOperationException("Opus frame slice is not a view of the packet bytes.");
-            nbSamples += await DecodeFrameAsync(true, dPacket, seg.Offset, seg.Count, _pcm16.View, nbSamples * ChannelCount,
-                MaxSamplesPerChannel - nbSamples);
-        }
-        return nbSamples;
     }
 
-    // libopus opus_decode_frame (fixed point; decode_fec = 0). Writes int16 PCM at pcm[pcmAt]; returns the samples per
-    // channel. hasData false = concealment (data == NULL).
-    private async Task<int> DecodeFrameAsync(bool hasData, ArrayView<byte> data, int dataStart, int len, ArrayView<short> pcm, int pcmAt, int frameSize)
+    // Where frame f lies in the packet's bytes.
+    private static ArraySegment<byte> FrameOf(OpusPacket packet, int f, byte[] bytes)
+    {
+        if (!MemoryMarshal.TryGetArray(packet.Frames[f], out var seg) || !ReferenceEquals(seg.Array, bytes))
+            throw new InvalidOperationException("Opus frame slice is not a view of the packet bytes.");
+        return seg;
+    }
+
+    // libopus opus_decode_frame (fixed point). Writes int16 PCM at pcm[pcmAt]; returns the samples per channel. hasData
+    // false = concealment (data == NULL); fec = decode_fec: the frame's copy of the one before it (SILK has one, CELT conceals).
+    private async Task<int> DecodeFrameAsync(bool hasData, ArrayView<byte> data, int dataStart, int len, ArrayView<short> pcm, int pcmAt, int frameSize,
+        bool fec = false)
     {
         int ch = ChannelCount;
         int f20 = SampleRateHz / 50, f10 = f20 >> 1, f5 = f10 >> 1, f2_5 = f5 >> 1;
@@ -388,7 +522,7 @@ public sealed class OpusDecoderGpu : IDisposable
                 _silkKHz = mode == ModeSilk ? _bandwidth switch { 1101 => 8, 1102 => 12, _ => 16 } : 16;
                 (int silkMs, int silkCount) = payloadMs switch { 10 => (10, 1), 20 => (20, 1), 40 => (20, 2), 60 => (20, 3), _ => (0, 0) };
                 if (silkCount == 0) throw new ArgumentException($"SILK frame duration {payloadMs} ms is not an Opus SILK duration.");
-                _silk.Decode(data, dataStart, len, _silkKHz, silkMs, silkCount, _streamChannels, silkOut, silkAt);
+                _silk.Decode(data, dataStart, len, _silkKHz, silkMs, silkCount, _streamChannels, silkOut, silkAt, fec);
             }
             else
             {
@@ -401,7 +535,7 @@ public sealed class OpusDecoderGpu : IDisposable
         int startBand = 0;
         bool redundancy = false, celtToSilk = false;
         int redundancyBytes = 0;
-        if (mode != ModeCelt && hasData)
+        if (mode != ModeCelt && hasData && !fec)
         {
             _redundancyKernel(1, data, _silk.RangeDecoder, _info.View, dataStart, len, mode == ModeHybrid ? 1 : 0);
             var d = await _info.View.SubView(0, 4).CopyToHostAsync();
@@ -432,7 +566,7 @@ public sealed class OpusDecoderGpu : IDisposable
             var celt = await GetCeltAsync();
             int celtFrameSize = Math.Min(f20, frameSize);
             if (mode != _prevMode && _prevMode > 0 && !_prevRedundancy) celt.ResetState();
-            if (hasData)
+            if (hasData && !fec)
                 celt.Decode(data, dataStart, len, mode == ModeHybrid ? _silk.RangeDecoder : null, startBand, _celtEnd,
                     celtChannels, celtFrameSize, celtAccum, pcm, pcmAt);
             else

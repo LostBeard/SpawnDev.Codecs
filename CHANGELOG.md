@@ -26,6 +26,10 @@
   `LoadedVideo.UndecodedAudio`, as from MP4. `WebMVideoLoaderGpu` also takes AV1. `Vp8PictureFormat` has `FullRange`.
 - **NEW: `OpusMultistreamDecoderGpu`**: Opus with up to 255 channels (surround sound, ambisonics, separate channels), equal to libopus's multistream decoder. The loaders use
   it: such a WebM or Matroska file was refused, and from MP4 the sound came back undecoded. `OutputGainQ8` (libopus OPUS_SET_GAIN) on both Opus decoders.
+- **NEW: a lost Opus packet from the copy in the next one** (in-band FEC): `DecodeLostAsync(samples, nextPacket)` on both Opus decoders is libopus's `decode_fec`, and
+  `OpusPacket.HasLbrr` says whether a packet has a copy. Also new: `Reset`, `PhaseInversionDisabled` and `LastPacketSamples`, and on `OpusDecoderGpu` `Bandwidth` and `GetPitchAsync`.
+- **FIXED: `OpusDecoderGpu.DecodeLostAsync` threw an ArgumentNullException if no packet had been decoded yet** (in every release since 1.0.0). It gives silence now, as
+  libopus does.
 - **FIXED: the loaders did not apply the output gain of an Opus header**, so a file that has one (RFC 7845; ffmpeg and opusenc leave it 0) loaded too loud or too soft.
 - **FIXED: Matroska tracks with packed frames** (`MatroskaContainer`): mkvmerge can leave out the bytes that every frame of a track starts with, or compress the frames with zlib.
   They were handed on as they are stored, which no decoder can read; they now come out whole. Encrypted tracks and those packed with bzlib or lzo1x are refused.

@@ -87,6 +87,18 @@ using var surround = new OpusMultistreamDecoderGpu(accelerator, 48000, 6, 4, 2, 
 float[] pcm = await surround.DecodePacketAsync(packet);
 ```
 
+A lost packet: `DecodeLostAsync(samples)` conceals it. A SILK or hybrid packet can hold a copy of the packet before it at a lower rate
+(in-band FEC; `OpusPacket.HasLbrr` tells), so once the next packet is there, `DecodeLostAsync(samples, nextPacket)` decodes the copy,
+and conceals what it leaves out (libopus's `decode_fec`). Then decode the next packet as usual.
+
+```csharp
+float[] lost = await decoder.DecodeLostAsync(960, nextPacket);   // the 20 ms before nextPacket
+float[] next = await decoder.DecodePacketAsync(nextPacket);
+```
+
+Both decoders also have `Reset` (another stream, or a seek), `PhaseInversionDisabled` (for stereo that is mixed down to mono later) and
+`LastPacketSamples`; `OpusDecoderGpu` has `Bandwidth` and `GetPitchAsync` as well.
+
 `OggOpusEncoder.EncodeAsync` encodes interleaved int16 or float PCM (8, 12, 16, 24 or 48 kHz, 1 or 2 channels) to a
 whole Ogg Opus file or into a `Stream` (managed, JS typed array and `ArrayView1D` overloads): application Audio,
 unconstrained VBR, 20 ms packets, 64000 b/s mono or 96000 b/s stereo unless `OggOpusEncodeOptions.Bitrate` says
