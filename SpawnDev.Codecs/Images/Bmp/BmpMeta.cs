@@ -106,4 +106,12 @@ public static class BmpMeta
     public const int EffMaskB = 41;
     /// <summary>Effective alpha mask (0 = none).</summary>
     public const int EffMaskA = 42;
+    /// <summary>RLE, between two launches: the file offset of the next instruction (the host sets it to <see cref="OffBits"/>).</summary>
+    public const int RlePos = 43;
+    /// <summary>RLE, between two launches: the column of the next pixel.</summary>
+    public const int RleX = 44;
+    /// <summary>RLE, between two launches: the file row (0 = the bottom one) of the next pixel.</summary>
+    public const int RleY = 45;
+    /// <summary>RLE: 1 when the stream is decoded, or has an error.</summary>
+    public const int RleDone = 46;
 }

@@ -265,6 +265,43 @@ public abstract partial class CodecsTestBase
         await AssertBmpRejectedAsync(bmp, "not contiguous", "red mask 0xF0F0");
     }
 
+    /// <summary>
+    /// The RLE decoder stops after so many pixels and instructions and goes on in the next launch: every RLE file with a stop after each
+    /// instruction, and after every few, shows the pixels it shows by default.
+    /// </summary>
+    [TestMethod(Category = "NotOnWebGL")]
+    public async Task BmpDecoderGpu_RleLaunchSizes_ShowTheSamePixels()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var dec = new BmpDecoderGpu(acc);
+            var failures = new List<string>();
+            int files = 0;
+            foreach (var name in GifBmpFixtureNames(BmpFixturePrefix, ".bmp").Where(n => n.StartsWith("rle", StringComparison.Ordinal)))
+            {
+                byte[] bmp = ReadEmbedded(BmpFixturePrefix + name + ".bmp"), expected = ReadEmbedded(BmpFixturePrefix + name + ".rgba8");
+                files++;
+                foreach (int work in new[] { 1, 20 })
+                {
+                    BmpKernels.RleWorkPerLaunchOverride = work;
+                    try
+                    {
+                        var image = await dec.DecodeAsync(bmp);
+                        var diff = ComparePixels(expected, image.Pixels, 4, image.Info.Width);
+                        if (diff != null) failures.Add($"{name}, {work} a launch: {diff}");
+                    }
+                    catch (ImageDecodeException e) { failures.Add($"{name}, {work} a launch: {e.Message}"); }
+                    finally { BmpKernels.RleWorkPerLaunchOverride = null; }
+                }
+            }
+            True(files > 0, "no RLE file among the fixtures");
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     [TestMethod(Category = "NotOnWebGL")]
     public async Task BmpDecoderGpu_RleOutOfBounds_IsRejected()
     {

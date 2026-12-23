@@ -72,6 +72,7 @@ public sealed class BmpDecoderGpu : IDisposable
     {
         public int Width, Height, Bpp, Compression, HeaderSize;
         public bool TopDown, IsRle, HasAlphaChannel;
+        public int StreamBytes;   // RLE: from the pixel data's offset to the end of the file
         public readonly int[] HostSlots = new int[BmpMeta.Size - BmpMeta.HostWrittenStart];
 
         public ImageInfo ToInfo() => new(
@@ -209,6 +210,11 @@ public sealed class BmpDecoderGpu : IDisposable
                     $"file is truncated (pixel data needs {needed} bytes at offset {offBits}, file is {fileLength} bytes)");
             SetSlot(l, BmpMeta.Stride, (int)stride);
         }
+        else
+        {
+            l.StreamBytes = (int)(fileLength - offBits);
+            SetSlot(l, BmpMeta.RlePos, (int)offBits);   // the RLE kernel's state: its first instruction, column 0 of the bottom row
+        }
         SetSlot(l, BmpMeta.TopDown, l.TopDown ? 1 : 0);
         SetSlot(l, BmpMeta.PaletteCount, palCount);
         SetSlot(l, BmpMeta.EntrySize, entrySize);
@@ -324,7 +330,7 @@ public sealed class BmpDecoderGpu : IDisposable
                     $"RLE-compressed BMP decoding needs scatter stores, which the {_accelerator.AcceleratorType} accelerator does not have.");
             // Pixels the stream never covers stay transparent black.
             canvas.SubView(0, (long)pixels * 4).MemSetToZero();
-            _kernels.Rle(file, canvas, _meta.View);
+            await _kernels.RleAsync(file, canvas, _meta.View, layout.StreamBytes, pixels);
         }
         else
         {

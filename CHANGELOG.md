@@ -2,6 +2,9 @@
 
 ## 1.1.21 (unreleased)
 
+- **FIXED: a large RLE-compressed BMP was unpacked by one thread in one launch**, however long its data; Windows resets a GPU that works
+  about 2 s on one submission. A launch now does a fixed amount of work (16384 bytes and pixels) and the next one goes on from there.
+  API: `BmpKernels.Rle` is now `RleAsync`.
 - **FIXED: VP8 key frames were wrong on an AMD Radeon RX 590 with OpenCL** (`Vp8KeyframeEncoderGpu`; measured on 1.1.20's code, which
   is in every release since 1.0.0): the coefficient tokens were not those of the picture, so the frame decoded to garbage and was far
   too large (834x470 at q 100: 852647 instead of 41027 bytes). CPU, CUDA, WebGPU and Wasm were right. The entropy kernel copied each

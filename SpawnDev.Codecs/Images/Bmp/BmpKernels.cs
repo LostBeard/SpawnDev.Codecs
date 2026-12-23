@@ -12,8 +12,9 @@
 //                                            own buffer; each thread stores its own slot.)
 //   3. ConvertKernel   (1 thread per pixel)  1/4/8-bit palette, 16/24/32-bit, BITFIELDS masks -> RGBA8, flips
 //                                            bottom-up files, skips the row padding.
-//      RleKernel       (1 thread)            RLE4 / RLE8 are sequential run streams: one thread decodes the whole
-//                                            stream straight to RGBA8 (palette lookup inline).
+//      RleKernel       (1 thread)            RLE4 / RLE8 are sequential run streams: one thread decodes them straight to
+//                                            RGBA8 (palette lookup inline), RleWorkPerLaunch pixels and instructions a launch:
+//                                            a launch over a whole file could hold a slow GPU longer than the OS allows.
 // Encode:
 //   EncodeKernel       (1 thread per output byte)  header, palette and padded bottom-up rows from RGBA8.
 //
@@ -38,7 +39,7 @@ public sealed class BmpKernels : IDisposable
 
     /// <summary>Pixels (then partial flags) one alpha-scan thread folds.</summary>
     public const int AlphaGroup = 1024;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>> _rle = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int> _rle = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _encode = null!;
 
     /// <summary>Bind to <paramref name="accelerator"/>. Compiles nothing: await <see cref="EnsureKernelsAsync"/> before the first launch.</summary>
@@ -62,7 +63,7 @@ public sealed class BmpKernels : IDisposable
         _alphaScan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(AlphaScanKernel);
         _alphaFold = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(AlphaFoldKernel);
         _convert = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(ConvertKernel);
-        _rle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(RleKernel);
+        _rle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(RleKernel);
         _encode = await a.LoadAutoGroupedStreamKernelAsync<
             Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(EncodeKernel);
     }
@@ -106,10 +107,27 @@ public sealed class BmpKernels : IDisposable
         _convert(pixelCount, file, canvas, meta, alphaSeen);
     }
 
-    /// <summary>Decode an RLE4 / RLE8 stream to RGBA8 in <paramref name="canvas"/> (pre-cleared to 0: uncovered pixels stay transparent).</summary>
-    public void Rle(ArrayView<byte> file, ArrayView<byte> canvas, ArrayView<int> meta)
+    /// <summary>The pixels and instructions of an RLE stream one launch decodes (it ends with the instruction that reaches this).</summary>
+    public const int RleWorkPerLaunch = 16384;
+
+    /// <summary>Tests only: replaces <see cref="RleWorkPerLaunch"/>.</summary>
+    internal static int? RleWorkPerLaunchOverride;
+
+    /// <summary>
+    /// Decode an RLE4 / RLE8 stream to RGBA8 in <paramref name="canvas"/> (pre-cleared to 0: uncovered pixels stay transparent).
+    /// <paramref name="streamBytes"/>: from the pixel data's offset to the end of the file; <paramref name="pixelCount"/>: the image's.
+    /// </summary>
+    public async Task RleAsync(ArrayView<byte> file, ArrayView<byte> canvas, ArrayView<int> meta, int streamBytes, int pixelCount)
     {
-        _rle(1, file, canvas, meta);
+        // An instruction is two bytes or more, and no pixel is drawn twice (a stream moves only to the right and up): this many launches are enough.
+        int work = RleWorkPerLaunchOverride ?? RleWorkPerLaunch;
+        long launches = ((streamBytes + 1L) / 2 + pixelCount) / work + 1;
+        var pacer = new LaunchPacer(_accelerator);
+        for (long k = 0; k < launches; k++)
+        {
+            _rle(1, file, canvas, meta, work);
+            await pacer.LaunchedAsync();
+        }
     }
 
     /// <summary>
@@ -407,21 +425,23 @@ public sealed class BmpKernels : IDisposable
         canvas[o + 3] = 255;
     }
 
-    private static void RleKernel(Index1D _, ArrayView<byte> file, ArrayView<byte> canvas, ArrayView<int> meta)
+    private static void RleKernel(Index1D _, ArrayView<byte> file, ArrayView<byte> canvas, ArrayView<int> meta, int workPerLaunch)
     {
         int w = meta[BmpMeta.Width];
         int h = meta[BmpMeta.AbsHeight];
         int end = meta[BmpMeta.FileLength];
         bool rle4 = meta[BmpMeta.Compression] == 2;
-        int pos = meta[BmpMeta.OffBits];
-        int x = 0;
-        int y = 0;
+        int pos = meta[BmpMeta.RlePos];
+        int x = meta[BmpMeta.RleX];
+        int y = meta[BmpMeta.RleY];
         int err = 0;
-        bool done = false;
+        int work = 0;
+        bool done = meta[BmpMeta.RleDone] != 0;
         // Loop condition as a bool local built with non-short-circuit operators (WebGPU hangs on `a && b`).
-        bool go = true;
+        bool go = !done;
         while (go)
         {
+            work++;
             if (pos >= end)
             {
                 // The stream may end without an end-of-bitmap code.
@@ -439,6 +459,7 @@ public sealed class BmpKernels : IDisposable
                 if (n > 0)
                 {
                     // Encoded run: n pixels of v (RLE8) or n pixels alternating v's two nibbles (RLE4).
+                    work += n;
                     for (int k = 0; k < n; k++)
                     {
                         int idx = v;
@@ -487,6 +508,7 @@ public sealed class BmpKernels : IDisposable
                 else
                 {
                     // Absolute run: v literal pixels, padded to a 16-bit boundary.
+                    work += v;
                     int nbytes = v;
                     if (rle4) nbytes = (v + 1) >> 1;
                     if (pos + nbytes > end)
@@ -526,8 +548,13 @@ public sealed class BmpKernels : IDisposable
                     }
                 }
             }
-            go = (!done) & (err == 0);
+            done = done | (err != 0);
+            go = (!done) & (work < workPerLaunch);
         }
+        meta[BmpMeta.RlePos] = pos;
+        meta[BmpMeta.RleX] = x;
+        meta[BmpMeta.RleY] = y;
+        meta[BmpMeta.RleDone] = done ? 1 : 0;
         if (err != 0) meta[BmpMeta.Error] = err;
     }
 
