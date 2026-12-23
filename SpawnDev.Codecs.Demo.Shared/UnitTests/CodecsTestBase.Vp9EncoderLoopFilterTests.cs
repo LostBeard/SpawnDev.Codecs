@@ -94,7 +94,8 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// The clips, the quantizers' range and the method of Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (VP9_BENCH_CLIP, VP9_BENCH_FRAMES); BD-rate
     /// against the encoder with DC prediction only in its key frames, one block and transform size and no dropped blocks, and against libvpx, of the clip and of its key frame alone. VP9_BENCH_FILTER=1: also without the
-    /// loop filter and with sharpness 3 and 7. VP9_BENCH_INTRA, VP9_BENCH_INTER: lists of lambda divisor / dead zone / rounding of the intra / inter blocks, such as 16/64/64.
+    /// loop filter and with sharpness 3 and 7. VP9_BENCH_ONLY: parts of configurations' names, such as golden,reference: besides the first two only those (for more
+    /// frames in the time). VP9_BENCH_INTRA, VP9_BENCH_INTER: lists of lambda divisor / dead zone / rounding of the intra / inter blocks, such as 16/64/64.
     /// </summary>
     [TestMethod(Timeout = 1800000)]
     public async Task Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx()
@@ -150,6 +151,8 @@ public abstract partial class CodecsTestBase
                 configs.Add(("no probabilities in the headers", e => e.ForwardUpdates = false));
                 configs.Add(("none of these", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.TransformSizes = false; }));
                 configs.Add(("none of these, no dropped inter blocks", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.TransformSizes = false; e.InterLambdaDivisor = 0; }));
+                if (Environment.GetEnvironmentVariable("VP9_BENCH_ONLY") is { Length: > 0 } only)
+                    configs = configs.Where((c, i) => i < 2 || only.Split(',', StringSplitOptions.RemoveEmptyEntries).Any(part => c.Item1.Contains(part))).ToList();
                 foreach (var (config, set) in configs)
                 {
                     using var enc = new Vp9EncoderGpu(acc);
