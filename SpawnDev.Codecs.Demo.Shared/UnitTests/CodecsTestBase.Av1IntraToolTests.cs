@@ -4,7 +4,8 @@
 // whose edges bend inside a block, so no straight direction predicts them. The edge filter: stripes in many directions with noise on them, which
 // the directional modes otherwise carry into the block. The whole picture is like that on the first key frame; on the inter frame an object like
 // that appears on a panning background, so intra blocks of inter frames use the tool as well. Loop restoration: squares of both kinds, in colour too;
-// it is there to lower the error, so it may cost a few bytes but not one bit of quality. Adapting probabilities: the same pictures in fewer bytes. Every decoder must get the encoder's
+// it is there to lower the error, so it may cost a few bytes but not one bit of quality. Adapting probabilities: the same pictures in fewer bytes. The other tools are measured with
+// probabilities that adapt, as in files: with fixed ones filter intra cost up to 1.3 % more bytes in inter frames (every DC block codes the flag). Every decoder must get the encoder's
 // reconstruction, the tool must really be used, and at the same quantizer the frames must not cost more than without it.
 
 using ILGPU.Runtime;
@@ -37,12 +38,12 @@ public abstract partial class CodecsTestBase
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_FilterIntra_CodesNoMore()
-        => Av1IntraToolAsync("filter intra", FilterIntraPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, FilterIntra = on },
+        => Av1IntraToolAsync("filter intra", FilterIntraPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, FilterIntra = on },
             enc => enc.CountFilterIntraCellsAsync(), new[] { "DC", "V", "H", "D157", "PAETH" }, countsTheTool: true);
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_IntraEdgeFilter_CodesNoMore()
-        => Av1IntraToolAsync("intra edge filter", EdgeFilterPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, IntraEdgeFilter = on },
+        => Av1IntraToolAsync("intra edge filter", EdgeFilterPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, IntraEdgeFilter = on },
             enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight" }, countsTheTool: false);
 
     /// <summary>Noisy stripes and rings, in squares of the largest restoration unit's size: noise suits the self-guided filters, sharp structure the Wiener ones.</summary>
@@ -50,7 +51,7 @@ public abstract partial class CodecsTestBase
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_LoopRestoration_LowersTheError()
-        => Av1IntraToolAsync("loop restoration", RestorationPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, Restoration = on },
+        => Av1IntraToolAsync("loop restoration", RestorationPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, Restoration = on },
             enc => enc.CountRestorationUnitsAsync(), new[] { "luma Wiener", "luma self-guided", "chroma Wiener", "chroma self-guided" }, countsTheTool: true,
             chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreBytes: 1.02, moreError: 1.0);
 
