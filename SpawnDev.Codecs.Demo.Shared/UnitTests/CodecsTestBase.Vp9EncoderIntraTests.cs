@@ -190,7 +190,10 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>Squares and discs of a few pixels to 40, each moving its own way over a still, softly striped ground: blocks at their edges need two vectors.</summary>
-    private static (byte[] Y, byte[] U, byte[] V) Vp9MovingShapesFrame(int w, int h, int n)
+    private static (byte[] Y, byte[] U, byte[] V) Vp9MovingShapesFrame(int w, int h, int n) => Vp9ShapesFrame(w, h, n, 2500);
+
+    /// <param name="area">Pixels of picture for each shape.</param>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9ShapesFrame(int w, int h, int n, int area)
     {
         int cw = (w + 1) / 2, ch = (h + 1) / 2;
         var y = new byte[w * h]; var u = new byte[cw * ch]; var v = new byte[cw * ch];
@@ -199,7 +202,7 @@ public abstract partial class CodecsTestBase
         Array.Fill(u, (byte)120);
         Array.Fill(v, (byte)135);
         var random = new Random(4711);
-        for (int k = 0; k < 3 + w * h / 2500; k++)
+        for (int k = 0; k < 3 + w * h / area; k++)
         {
             int size = 6 + random.Next(35), x0 = random.Next(w), y0 = random.Next(h), dx = random.Next(-5, 6), dy = random.Next(-5, 6), shade = random.Next(30, 226), tint = random.Next(-50, 51);
             bool disc = random.Next(2) == 0;
@@ -217,8 +220,31 @@ public abstract partial class CodecsTestBase
         return (y, u, v);
     }
 
+    /// <summary>
+    /// Few such shapes, and in the left half a brightness that changes slowly over the picture and from frame to frame: still areas without a coefficient, and wide smooth
+    /// differences for the largest transforms.
+    /// </summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9ChangingLightFrame(int w, int h, int n)
+    {
+        var (y, u, v) = Vp9ShapesFrame(w, h, n, 12000);
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w / 2; c++) y[r * w + c] = (byte)Math.Clamp(y[r * w + c] + 14 * Math.Sin(c / 33.0 + r / 41.0 + 0.9 * n), 0, 255);
+        return (y, u, v);
+    }
+
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
-    public async Task Vp9EncoderGpu_SmallBlocks_DecoderAgreesAndCostsLess()
+    public Task Vp9EncoderGpu_SmallBlocks_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("8x8 blocks", Vp9MovingShapesFrame, e => e.SmallBlocks = false, new[] { 3 }, keyFrames: true, limit: 0.99);
+
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_LargeBlocks_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("32x32 and 64x64 blocks", Vp9ChangingLightFrame, e => e.LargeBlocks = false, new[] { 9, 12 }, keyFrames: false, limit: 0.99);
+
+    /// <summary>
+    /// Clips coded with a choice of the encoder and without it (<paramref name="without"/>): a decoder shows the encoder's reconstruction, both bool coders write the same
+    /// bytes, blocks of every one of <paramref name="sizes"/> are used, and the choice makes the frames cost less, by the encoder's own measure.
+    /// </summary>
+    private async Task Vp9BlockChoiceTestAsync(string name, Func<int, int, int, (byte[] Y, byte[] U, byte[] V)> picture, Action<Vp9EncoderGpu> without, int[] sizes, bool keyFrames, double limit)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
@@ -226,7 +252,8 @@ public abstract partial class CodecsTestBase
         {
             var failures = new List<string>();
             var report = new List<string>();
-            var used = new long[2];   // 8x8 blocks of key frames, of inter frames
+            var used = new long[2, sizes.Length];   // of key frames, of inter frames
+            long largest = 0;   // inter blocks with 32x32 transforms
             const int frames = 5;
             // sizes with every kind of block at the right and bottom edges; the last one with two tile columns and two tile rows
             foreach (var (w, h, tiles) in new[] { (288, 288, 0), (144, 72, 0), (72, 64, 0), (70, 50, 0), (200, 9, 0), (9, 200, 0), (520, 136, 1) })
@@ -236,14 +263,15 @@ public abstract partial class CodecsTestBase
                     string tag = $"{w}x{h} q{q}";
                     using var serial = new Vp9EncoderGpu(acc) { SerialEntropy = true, TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
                     using var parallel = new Vp9EncoderGpu(acc) { SerialEntropy = false, TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
-                    using var whole = new Vp9EncoderGpu(acc) { SmallBlocks = false, TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
+                    using var whole = new Vp9EncoderGpu(acc) { TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
+                    without(whole);
                     using var dec = new Vp9DecoderGpu(acc);
                     double step = Vp9Dequantizer.AcQuant(q, 0);
                     var bytes = new long[2]; var error = new long[2]; var wholeBytes = new long[2]; var wholeError = new long[2];   // key, inter
                     for (int n = 0; n < frames; n++)
                     {
                         string f = $"{tag} frame {n}";
-                        var (y, u, v) = Vp9MovingShapesFrame(w, h, n);
+                        var (y, u, v) = picture(w, h, n);
                         var (a, _) = await serial.EncodeFrameAsync(y, u, v, w, h, q);
                         var (b, key) = await parallel.EncodeFrameAsync(y, u, v, w, h, q);
                         if (!a.AsSpan().SequenceEqual(b)) { failures.Add($"{f}: {b.Length} bytes from the parallel coder, {a.Length} from the serial one, not the same"); break; }
@@ -253,7 +281,9 @@ public abstract partial class CodecsTestBase
                         catch (Exception ex) { failures.Add($"{f}: the decoder threw {ex.GetType().Name}: {ex.Message}"); break; }
                         if (shown == null || !shown.Planes.AsSpan().SequenceEqual(recon)) { failures.Add($"{f}: decoder != encoder reconstruction"); break; }
                         int kind = key ? 0 : 1;
-                        used[kind] += (await parallel.ReadBlockSizesAsync())[3];
+                        var blocks = await parallel.ReadBlockSizesAsync();
+                        for (int k = 0; k < sizes.Length; k++) used[kind, k] += blocks[sizes[k]];
+                        largest += (await parallel.ReadTransformSizesAsync())[7];
                         var (c, _) = await whole.EncodeFrameAsync(y, u, v, w, h, q);
                         byte[] source = y.Concat(u).Concat(v).ToArray();
                         bytes[kind] += b.Length;
@@ -261,16 +291,21 @@ public abstract partial class CodecsTestBase
                         wholeBytes[kind] += c.Length;
                         wholeError[kind] += SquaredError(source, await whole.ReadReconAsync());
                     }
-                    for (int kind = 0; kind < 2; kind++)
+                    for (int kind = keyFrames ? 0 : 1; kind < 2; kind++)
                     {
                         double worth = step * step / (kind == 0 ? 8 : 16) / 64;   // as the encoder decides: IntraLambdaDivisor, InterLambdaDivisor
                         double cost = error[kind] + 8 * worth * bytes[kind], wholeCost = wholeError[kind] + 8 * worth * wholeBytes[kind];
-                        report.Add($"{tag} {(kind == 0 ? "key" : "inter")}: {bytes[kind]} B, squared error {error[kind]}, 16x16 only {wholeBytes[kind]} B, {wholeError[kind]}, cost {100 * (cost / wholeCost - 1):+0.0;-0.0} %");
-                        if (w == 288 && cost > wholeCost * 0.99) failures.Add($"{tag} {(kind == 0 ? "key" : "inter")}: cost {cost:0}, with 16x16 blocks only {wholeCost:0}");
+                        report.Add($"{tag} {(kind == 0 ? "key" : "inter")}: {bytes[kind]} B, squared error {error[kind]}, without {wholeBytes[kind]} B, {wholeError[kind]}, cost {100 * (cost / wholeCost - 1):+0.0;-0.0} %");
+                        if (w == 288 && cost > wholeCost * limit) failures.Add($"{tag} {(kind == 0 ? "key" : "inter")}: cost {cost:0}, without {name} {wholeCost:0}");
                     }
                 }
-            Console.WriteLine($"[report] {acc.AcceleratorType}: 8x8 blocks: {used[0]} in key frames, {used[1]} in inter frames; " + string.Join(" | ", report));
-            if (used.Any(m => m == 0)) failures.Add($"no 8x8 blocks: {used[0]} in key frames, {used[1]} in inter frames");
+            string Counts(int kind) => string.Join(" / ", Enumerable.Range(0, sizes.Length).Select(k => used[kind, k]));
+            string counts = $"{name}: {Counts(0)} in key frames, {Counts(1)} in inter frames, {largest} inter blocks with 32x32 transforms";
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {counts}; " + string.Join(" | ", report));
+            for (int kind = keyFrames ? 0 : 1; kind < 2; kind++)
+                for (int k = 0; k < sizes.Length; k++)
+                    if (used[kind, k] == 0) failures.Add($"a block size is never used: {counts}");
+            if (sizes.Contains(9) && largest == 0) failures.Add($"32x32 transforms are never used: {counts}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));
         }
         finally { ReleaseAccelerator(ctx, acc); }

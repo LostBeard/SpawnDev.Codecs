@@ -70,7 +70,7 @@ internal static class Vp9InterEncodeKernels
         ((((miRow >> 2) & 1) * 2 + ((miCol >> 2) & 1)) << 2) + ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1);
 
     /// <summary>
-    /// A block of <paramref name="wide"/> x <paramref name="high"/> 8x8 units (1 or 2 each): its mode info record (intra: DC prediction so far; inter: LAST, EIGHTTAP,
+    /// A block of <paramref name="wide"/> x <paramref name="high"/> 8x8 units (1, 2, 4 or 8 each, one at most twice the other): its mode info record (intra: DC prediction so far; inter: LAST, EIGHTTAP,
     /// <paramref name="mv"/>), its grid entries and its block table entry. The table's slots are fixed (the z-order index of its first 8x8 unit), not packed in
     /// parse order: every reader here finds a block's entry by the slot in its record.
     /// </summary>
@@ -81,10 +81,11 @@ internal static class Vp9InterEncodeKernels
         for (int y = 0; y < high; y++)
             for (int x = 0; x < wide; x++) mi[grid + rec + y * miCols + x] = rec;
         for (int k = 0; k < Vp9Mi.Stride; k++) mi[b + k] = 0;
-        // BLOCK_8X8 3, 8X16 4, 16X8 5, 16X16 6
-        mi[b + Vp9Mi.SbType] = 3 + (high - 1) + 2 * (wide - 1);
+        int log2W = wide == 8 ? 3 : wide >> 1, log2H = high == 8 ? 3 : high >> 1, log2 = log2W < log2H ? log2W : log2H;
+        // BLOCK_8X8 3, 8X16 4, 16X8 5, 16X16 6 .. 64X64 12
+        mi[b + Vp9Mi.SbType] = 3 + 3 * log2 + (log2H > log2W ? 1 : log2W > log2H ? 2 : 0);
         mi[b + Vp9Mi.Mode] = intra ? Vp9ParseKernels.DcPred : Vp9ParseKernels.ZeroMv;   // chosen by the intra wave; by the symbol pass from the vector
-        mi[b + Vp9Mi.TxSize] = wide + high == 4 ? 2 : 1;     // the largest: TX_16X16, else TX_8X8
+        mi[b + Vp9Mi.TxSize] = log2 < 2 ? log2 + 1 : 3;     // the largest: TX_8X8 .. TX_32X32
         mi[b + Vp9Mi.Ref0] = intra ? Vp9Mi.IntraFrame : Vp9Mi.LastFrame;
         mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
         mi[b + Vp9Mi.Interp] = (int)Vp9Interp.EightTap;
@@ -96,8 +97,8 @@ internal static class Vp9InterEncodeKernels
         int e = sb * Vp9PLayout.SbStride + Vp9PLayout.SbBlocks + slot * Vp9PLayout.BlkStride;
         int dqSb = sb * a[Vp9RArg.DqStride];
         sbBuf[e + Vp9PLayout.BlkRec] = rec;
-        sbBuf[e + Vp9PLayout.BlkBwl] = wide;   // log2 of the width in 4x4 units: 16 pixels 2, 8 pixels 1
-        sbBuf[e + Vp9PLayout.BlkBhl] = high;
+        sbBuf[e + Vp9PLayout.BlkBwl] = log2W + 1;   // log2 of the width in 4x4 units: 16 pixels 2, 8 pixels 1
+        sbBuf[e + Vp9PLayout.BlkBhl] = log2H + 1;
         // an 8x8 unit's coefficients: 64 luma, 16 per chroma plane; its eobs: down to 4x4 transforms
         sbBuf[e + Vp9PLayout.BlkDqY] = dqSb + slot * 64;
         sbBuf[e + Vp9PLayout.BlkDqU] = dqSb + a[Vp9RArg.DqU] + slot * 16;

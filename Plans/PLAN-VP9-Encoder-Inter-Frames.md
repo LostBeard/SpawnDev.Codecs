@@ -133,7 +133,8 @@ one symbol pass that writes whatever they say, and the choices made by prices.
     one block and as four, and keeps what costs less (`SetupKernel` phases, `ForwardKernel` costs: squared error + lambda * bits with the prices of partitions, modes and
     vectors). Key frames: `IntraWaveKernel` codes the position whole, then its quarters, then the whole again when that is cheaper. To measure: the time of
     the three prediction + transform passes.
-  - [ ] b. 32x32 / 64x64 inter blocks where the leaves agree (stage 3), with TX_32X32.
+  - [~] b. 32x32 / 64x64 inter blocks where the leaves agree (`LargeBlocks`, `Vp9LargeBlockKernels`), with TX_32X32 or TX_16X16: after the 16x16 positions are coded, four
+    blocks of one vector are coded as one and joined where that costs less; first 32x32, then 64x64. Two launches a size (decide, write), then the prediction once more.
   - [ ] c. 32x32 and 64x64 intra blocks with TX_32X32 on key frames.
   - [ ] d. below 8x8: 4x4, 4x8, 8x4, intra and inter. Rectangular blocks above 8x8.
   - [ ] e. then the walker and the old key frame path go.

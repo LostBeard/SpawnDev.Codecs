@@ -43,21 +43,26 @@ internal static class Vp9EncodeCost
     /// </summary>
     public static int Partitions(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, bool key, int bsize, int above, int left, int miRow, int miCol, int miRows, int miCols)
     {
-        int own = Vp9BlockSymbols.PartitionOf(t, bsize, out int level), aboveSize = 0, leftSize = 0, price = 0;
+        int own = Vp9BlockSymbols.PartitionOf(t, bsize, out int level), price = 0;
+        for (int node = 1; node >= level; node--)
+            if (((miRow | miCol) & ((1 << node) - 1)) == 0) price += Partition(t, ctx, mi, key, node, node == level ? own : 3, above, left, miRow, miCol, miRows, miCols);
+        return price;
+    }
+
+    /// <summary>The price of a <paramref name="partition"/> (NONE 0, HORZ 1, VERT 2, SPLIT 3) of the node of 8 &lt;&lt; <paramref name="node"/> pixels at the position.</summary>
+    public static int Partition(ArrayView<int> t, ArrayView<int> ctx, ArrayView<int> mi, bool key, int node, int partition, int above, int left, int miRow, int miCol,
+        int miRows, int miCols)
+    {
+        int aboveSize = 0, leftSize = 0, price = 0, half = (1 << node) >> 1;
         if (above >= 0) aboveSize = t[Vp9T.PartitionContextLookup + mi[above * Vp9Mi.Stride + Vp9Mi.SbType] * 2];
         if (left >= 0) leftSize = t[Vp9T.PartitionContextLookup + mi[left * Vp9Mi.Stride + Vp9Mi.SbType] * 2 + 1];
-        for (int k = 0; k < 6; k++)
+        for (int k = 0; k < 3; k++)
         {
-            int node = k < 3 ? 1 : 0, half = (1 << node) >> 1;   // 16x16, then 8x8
-            bool opens = node >= level & ((miRow | miCol) & ((1 << node) - 1)) == 0;
-            if (opens)
-            {
-                int at = (node * 4 + ((leftSize >> node) & 1) * 2 + ((aboveSize >> node) & 1)) * 3 + (k < 3 ? k : k - 3), p;
-                int bit = Vp9BlockSymbols.PartitionBit(node == level ? own : 3, k < 3 ? k : k - 3, miRow + half < miRows, miCol + half < miCols);
-                if (key) p = t[Vp9T.KfPartitionProbs + at];
-                else p = ctx[Vp9Ctx.Partition + at];
-                if (bit >= 0) price += Bit(t, bit, p);
-            }
+            int at = (node * 4 + ((leftSize >> node) & 1) * 2 + ((aboveSize >> node) & 1)) * 3 + k, p;
+            int bit = Vp9BlockSymbols.PartitionBit(partition, k, miRow + half < miRows, miCol + half < miCols);
+            if (key) p = t[Vp9T.KfPartitionProbs + at];
+            else p = ctx[Vp9Ctx.Partition + at];
+            if (bit >= 0) price += Bit(t, bit, p);
         }
         return price;
     }
@@ -119,22 +124,23 @@ internal static class Vp9EncodeCost
 
     /// <summary>
     /// A transform block's coefficients (at the start of <paramref name="coefs"/>, raster order) to levels in place; returns what they cost. All of them become 0
-    /// when that costs no more. <paramref name="model"/>: transform size * 4 + chroma * 2 + inter; <paramref name="start"/>: the first coefficient's context.
+    /// when that costs no more. The coefficients are 8 times the orthonormal transform's at every size, also at 32x32, where VP9's are half of that and a level stands for
+    /// half of level * step: the same level. <paramref name="model"/>: transform size * 4 + chroma * 2 + inter; <paramref name="start"/>: the first coefficient's context.
     /// </summary>
     /// <param name="eob">The tokens to code: up to the last nonzero level in scan order.</param>
     /// <param name="nothing">The squared error with every level 0.</param>
     public static long Levels(ArrayView<int> coefs, ArrayView<int> ctx, ArrayView<int> t, int tx, int scan, int model, int start, int dcQ, int acQ,
         int zbinQ7, int roundQ7, long lambda, out int eob, out long nothing)
     {
-        int count = 16 << (2 * tx);
+        int count = 16 << (2 * tx), limit = tx == 3 ? 65535 : 32767;
         long error = 0, zero = 0;
         for (int j = 0; j < count; j++)
         {
             int q = j == 0 ? dcQ : acQ, v = coefs[j], magnitude = v < 0 ? -v : v;
-            int level = Vp9ForwardQuantizerGpu.LevelOf(magnitude, q, zbinQ7, roundQ7);
-            int off = magnitude - level * q;   // at most 32768: the squares fit an int
-            error += off * off;
-            zero += magnitude * magnitude;
+            int level = Vp9ForwardQuantizerGpu.LevelOf(magnitude, q, zbinQ7, roundQ7, limit);
+            int off = magnitude - level * q;   // below 65536: the squares fit 32 bits without a sign
+            error += (uint)(off * off);
+            zero += (uint)(magnitude * magnitude);
             coefs[j] = v < 0 ? -level : level;
         }
         int end = 0;

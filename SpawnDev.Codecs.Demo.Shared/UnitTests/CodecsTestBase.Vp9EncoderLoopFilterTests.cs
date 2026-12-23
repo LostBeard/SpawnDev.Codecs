@@ -123,7 +123,7 @@ public abstract partial class CodecsTestBase
                     Console.WriteLine($"[report] libvpx q {q}: {sizes.Sum()} B (key {sizes[0]}), luma PSNR {reference[^1].Psnr:F2} dB");
                 }
                 List<(double Bytes, double Psnr)>? first = null, firstKey = null;
-                var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames, one block and transform size", e => { e.IntraModes = false; e.TransformSizes = false; e.SmallBlocks = false; e.InterLambdaDivisor = 0; }), ("as files have it", _ => { }) };
+                var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames, one block and transform size", e => { e.IntraModes = false; e.TransformSizes = false; e.SmallBlocks = false; e.LargeBlocks = false; e.InterLambdaDivisor = 0; }), ("as files have it", _ => { }) };
                 if (Environment.GetEnvironmentVariable("VP9_BENCH_FILTER") == "1")
                 {
                     configs.Add(("no loop filter", e => e.LoopFilter = false));
@@ -141,9 +141,10 @@ public abstract partial class CodecsTestBase
                     configs.Add(($"inter lambda divisor {z[0]}, dead zone {z[1]}/{z[2]}", e => { e.InterLambdaDivisor = z[0]; e.InterZbinQ7 = z[1]; e.InterRoundQ7 = z[2]; }));
                 }
                 configs.Add(("no 8x8 blocks", e => e.SmallBlocks = false));
+                configs.Add(("no 32x32 and 64x64 blocks", e => e.LargeBlocks = false));
                 configs.Add(("each block's largest transform", e => e.TransformSizes = false));
-                configs.Add(("neither", e => { e.SmallBlocks = false; e.TransformSizes = false; }));
-                configs.Add(("neither, no dropped inter blocks", e => { e.SmallBlocks = false; e.TransformSizes = false; e.InterLambdaDivisor = 0; }));
+                configs.Add(("none of these", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.TransformSizes = false; }));
+                configs.Add(("none of these, no dropped inter blocks", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.TransformSizes = false; e.InterLambdaDivisor = 0; }));
                 foreach (var (config, set) in configs)
                 {
                     using var enc = new Vp9EncoderGpu(acc);

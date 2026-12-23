@@ -22,7 +22,9 @@ internal static class Vp9EncT
     public const int MaxMagnitude = 67 + (1 << 14) - 1;
     /// <summary>vp9_mv_class_tree tokens, per class (11), as <see cref="ModeTok"/>.</summary>
     public const int ClassTok = ValueCost + MaxMagnitude + 1;
-    public const int TotalInts = ClassTok + 22;
+    /// <summary>16384 cos(m pi / 64), m = 0 .. 127 (<see cref="Vp9LargeBlockKernels"/>).</summary>
+    public const int Cosine = ClassTok + 22;
+    public const int TotalInts = Cosine + 128;
 
     /// <summary>The whole table (built once).</summary>
     public static readonly int[] Tables = Build();
@@ -33,6 +35,7 @@ internal static class Vp9EncT
         Array.Copy(Vp9PScan.Tables, all, Vp9PScan.TotalInts);
         Vp9EArg.BuildTokens(all, Vp9T.IntraModeTree, ModeTok);
         Vp9EArg.BuildTokens(all, Vp9T.MvClassTree, ClassTok);
+        for (int m = 0; m < 128; m++) all[Cosine + m] = (int)Math.Round(16384 * Math.Cos(m * Math.PI / 64));
         for (int p = 0; p <= 256; p++) all[BitCost + p] = (int)Math.Round(-512 * Math.Log2(Math.Max(1, p) / 256.0));
         int Bit(int bit, int prob) => all[BitCost + (bit != 0 ? 256 - prob : prob)];
         void Walk(int pivot, int node, int cost)
