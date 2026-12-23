@@ -46,6 +46,14 @@ public abstract partial class CodecsTestBase
         => Av1IntraToolAsync("intra edge filter", EdgeFilterPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, IntraEdgeFilter = on },
             enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight" }, countsTheTool: false);
 
+    /// <summary>The modes at their real prices: fewer bytes, for at most a little more error.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_IntraPrices_CodesFewerBytes()
+        => Av1IntraToolAsync("real prices of the intra modes", RestorationPicture,
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraEdgeFilter = true, IntraPrices = on },
+            enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight" }, countsTheTool: false,
+            chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreBytes: 1.0, moreError: 1.02);
+
     /// <summary>
     /// A screen: windows of 64x64 pixels with text-like dots, in two to eight colours of their own; every fourth window has a dithered slope of more colours.
     /// </summary>
@@ -72,7 +80,7 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_Palette_CodesNoMore()
         => Av1IntraToolAsync("palettes", PalettePicture,
-            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, Palette = on },
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraPrices = true, Palette = on },
             enc => enc.CountPalettesAsync(),
             new[] { "2 colours", "3", "4", "5", "6", "7", "8", "chroma", "16x16 blocks", "8x8 blocks", "with a neighbour's colour" }, countsTheTool: true, chroma: PaletteColors);
 

@@ -149,6 +149,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool Palette { get; init; }
 
+    /// <summary>
+    /// The intra modes, their angles, filters and transform types at their real prices, from the probabilities the frame starts with, instead of about 2 bits for
+    /// every mode but DC. Palettes always have it. Off until its gain is measured.
+    /// </summary>
+    internal bool IntraPrices { get; init; }
+
     /// <summary>With <see cref="Restoration"/>: a luma unit's width and height, 64, 128 or 256 pixels. 0: 128, 256 above 640x480, until measured.</summary>
     internal int RestorationUnitSize { get; init; }
 
@@ -218,6 +224,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<ushort, Stride1D.Dense> _constsUshort;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _intraTables;   // those tables, then _prices: one binding for the intra pass, which has no more to spare
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
     // per picture size and tile grid
@@ -268,6 +275,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _keptBefore = accelerator.Allocate1D<int>(Av1ContextLayout.Size);
         _intraCount = accelerator.Allocate1D<int>(1);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
+        var intraTables = new int[Av1TableData.Data.Length + Av1LargeTransformKernels.PricesLength];
+        Av1TableData.Data.CopyTo(intraTables, 0);
+        _intraTables = accelerator.Allocate1D(intraTables);
     }
 
     private Task? _kernelsLoad;
@@ -538,10 +548,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The intra blocks, wave by wave (2 * row + column): each predicts from the blocks above, to its left and above right.</summary>
-    private async Task ReconstructIntraAsync(LaunchPacer pacer, int qDc, int qAc)
+    private async Task ReconstructIntraAsync(LaunchPacer pacer, int qDc, int qAc, bool keyFrame = false)
     {
         int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = checked((int)_mvs!.Length) / cols16;
-        bool palettes = Palette & IntraModes;
+        bool palettes = Palette & IntraModes, prices = IntraPrices | palettes;
+        if (prices) _intraTables.View.SubView(Av1TableData.Data.Length, _prices!.Length).CopyFrom(_prices.View);
         if (palettes)
         {
             // every block's best palettes, before the waves: they need no neighbour
@@ -556,11 +567,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int d = 0; d < 2 * (rows16 - 1) + cols16; d++)
         {
             _intraResidual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source!.View, _frame!.View, _coefs!.View,
-                _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
+                _xfInt!.View, _xfShort!.View, _intraTables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
                         | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
-                        | (palettes ? Av1InterEncodeKernels.WithPalette : 0), qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0));
+                        | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0),
+                    qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, Av1TableData.Data.Length));
             await pacer.LaunchedAsync();
         }
     }
@@ -611,9 +623,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _fill(new Index1D(checked((int)_mvs!.Length)), _mvs.View, Av1InterEncodeKernels.IntraBlock);
         LastIntraPositions = checked((int)_mvs.Length);
         PlaceBlocks();   // every block intra (DC so far) and skipped so far
-        if (Palette) StartPrices(keyFrame: true);
+        if (Palette | IntraPrices) StartPrices(keyFrame: true);
         var pacer = new LaunchPacer(_acc);
-        await ReconstructIntraAsync(pacer, Av1DequantTables.DcLookup8[_p.BaseQIndex], Av1DequantTables.AcLookup8[_p.BaseQIndex]);
+        await ReconstructIntraAsync(pacer, Av1DequantTables.DcLookup8[_p.BaseQIndex], Av1DequantTables.AcLookup8[_p.BaseQIndex], keyFrame: true);
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _coefs!.View, _p, _coefStride);
         await FilterAsync(keyFrame: true);
         int length = await EncodeSymbolsAsync(_p.Width, _p.Height, tiles, output, keyFrame: true);
@@ -1172,6 +1184,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _keptContext.Dispose(); _keptBefore.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContext.Dispose(); _keptBefore.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

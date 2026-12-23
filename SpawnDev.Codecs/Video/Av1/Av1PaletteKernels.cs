@@ -236,6 +236,18 @@ internal static class Av1PaletteKernels
         }
     }
 
+    /// <summary>
+    /// has_palette_y (<paramref name="value"/> 0 or 1), in the context of the neighbours (their cells in the tile, or -1) that have one, or has_palette_uv, in that
+    /// of the block's own luma (<paramref name="sizes"/>: its PaletteSize).
+    /// </summary>
+    public static int FlagEntry(ArrayView<int> mi, int above, int left, int plane, int sizes, int bsize, int value)
+    {
+        int neighbours = (above >= 0 && (mi[above + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0) + (left >= 0 && (mi[left + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0);
+        int cdf = plane == 0 ? Av1ContextLayout.PaletteYModeCdf + ((bsize == Av1InterEncodeKernels.Block16x16 ? 6 : 0) + neighbours) * 3
+            : Av1ContextLayout.PaletteUvModeCdf + ((sizes & 255) != 0 ? 3 : 0);
+        return Av1SymbolStreamGpu.NamedEntry(value, cdf, 2);
+    }
+
     /// <summary>palette_size_y_minus_2 / palette_size_uv_minus_2.</summary>
     private static int SizeEntry(int n, int plane, int sizeCtx)
         => Av1SymbolStreamGpu.NamedEntry(n - 2, (plane == 0 ? Av1ContextLayout.PaletteYSizeCdf : Av1ContextLayout.PaletteUvSizeCdf) + sizeCtx * 8, 7);
@@ -252,9 +264,7 @@ internal static class Av1PaletteKernels
         for (int plane = first; plane < end; plane++)
         {
             int size = (sizes >> (plane * 8)) & 255;
-            int neighbours = (above >= 0 && (mi[above + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0) + (left >= 0 && (mi[left + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0);
-            int cdf = plane == 0 ? Av1ContextLayout.PaletteYModeCdf + (sizeCtx * 3 + neighbours) * 3 : Av1ContextLayout.PaletteUvModeCdf + ((sizes & 255) != 0 ? 3 : 0);
-            default(Av1EverySymbol).Put(sym, slotBase, ref n, 0, Av1SymbolStreamGpu.NamedEntry(size != 0 ? 1 : 0, cdf, 2));
+            default(Av1EverySymbol).Put(sym, slotBase, ref n, 0, FlagEntry(mi, above, left, plane, sizes, bsize, size != 0 ? 1 : 0));
             if (size != 0)
             {
                 default(Av1EverySymbol).Put(sym, slotBase, ref n, 0, SizeEntry(size, plane, sizeCtx));

@@ -64,12 +64,14 @@ public struct Av1ResidualArgs
     public int SplitBits;
     /// <summary>The quantizer's dead zone (<see cref="Av1ForwardQuantizerGpu.DeadZone"/>).</summary>
     public int DeadZone;
+    /// <summary>IntraResidualKernel: where the frame's prices (Av1LargeTransformKernels.PricesLength) are behind its tables.</summary>
+    public int PricesAt;
 
     /// <summary>The arguments of one launch.</summary>
-    public Av1ResidualArgs(Av1FrameSeqEncodeParams p, int start, int coefStride, int diagonal, int scratchStart, int modes, int qDc, int qAc, int lambda, int deadZone, int splitBits = 0)
+    public Av1ResidualArgs(Av1FrameSeqEncodeParams p, int start, int coefStride, int diagonal, int scratchStart, int modes, int qDc, int qAc, int lambda, int deadZone, int splitBits = 0, int pricesAt = 0)
     {
         P = p; Start = start; CoefStride = coefStride; Diagonal = diagonal; ScratchStart = scratchStart; Modes = modes; QDc = qDc; QAc = qAc;
-        Lambda = lambda; DeadZone = deadZone; SplitBits = splitBits;
+        Lambda = lambda; DeadZone = deadZone; SplitBits = splitBits; PricesAt = pricesAt;
     }
 }
 
@@ -601,7 +603,7 @@ internal static class Av1InterEncodeKernels
                     for (int plane = 0; plane < 3; plane++)
                     {
                         int size = PlaneSize(whole, plane), cell = (r * p.FrameMiCols + c) * Av1Mi.Stride;
-                        cost += IntraPlane(src, frame, args.QDc, args.QAc, args.Lambda, r, c, plane, size, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts, args.DeadZone);
+                        cost += IntraPlane(src, frame, args.QDc, args.QAc, args.Lambda, r, c, plane, size, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts, args.DeadZone, args.PricesAt);
                         // the transform type: luma's is IntraPlane's choice, which the block codes; chroma's what the decoder derives from the uv mode
                         int type = plane == 0 ? mi[cell + Av1Mi.TxType] : tab[Av1Tables.UvModeToTxType + mi[cell + Av1Mi.UvMode]];
                         TypedResidual(src, frame, coefs, PlaneCoefs(slotBase, whole, k, plane), PlaneContext(slotBase, whole, k, plane), args.QDc, args.QAc, ints, shorts,
@@ -702,7 +704,7 @@ internal static class Av1InterEncodeKernels
     /// </remarks>
     private static long IntraPlane(ArrayView<byte> src, ArrayView<int> frame, int qDc, int qAc, int lambdaArg, int miRow, int miCol, int plane, int size,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, ArrayView<int> mi, int modes, Av1FrameSeqEncodeParams frameP,
-        ArrayView<int> ints, ArrayView<short> shorts, int deadZone)
+        ArrayView<int> ints, ArrayView<short> shorts, int deadZone, int pricesAt)
     {
         int txSizeIdx = size == 16 ? 2 : size == 8 ? 1 : 0;
         int cell = (miRow * frameP.FrameMiCols + miCol) * Av1Mi.Stride;
@@ -726,25 +728,14 @@ internal static class Av1InterEncodeKernels
             lumaAvg = Av1IntraPred.CflLuma(frame, scratch, sAt, miRow * 4 * p.ReconWidth + miCol * 4, p.ReconWidth, 2 * size, 2 * size, size, size, 1, 1);
         bool edgeFilter = (modes & WithEdgeFilter) != 0;
         int edgeType = edgeFilter ? EdgeType(mi, miRow, miCol, plane, p, frameP.FrameMiCols) : 0;
-        // palettes: how many colours the block's has, and the bits that a DC_PRED block pays for having one or none. Luma's by the neighbours that have
-        // one (none, one, both: default_palette_y_mode_cdf), chroma's by the block's luma (default_palette_uv_mode_cdf)
-        int palette = 0, choice = 0, yes = 0, no = 0;
+        // the neighbours in the tile, whose modes and palettes decide what the block's cost
+        bool priced = (modes & WithPrices) != 0;
+        int above = miRow > p.TileMiRowStart ? cell - frameP.FrameMiCols * Av1Mi.Stride : -1, left = miCol > p.TileMiColStart ? cell - Av1Mi.Stride : -1;
+        // how many colours the block's palette has, 0: none
+        int palette = 0, choice = 0;
         if ((modes & WithPalette) != 0)
         {
             choice = Av1PaletteKernels.ChoiceOf(mi, frameP, cell);
-            if (plane == 0)
-            {
-                int having = (miRow > p.TileMiRowStart && (mi[cell - frameP.FrameMiCols * Av1Mi.Stride + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0)
-                    + (miCol > p.TileMiColStart && (mi[cell - Av1Mi.Stride + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0);
-                yes = having == 0 ? 5 : 0;
-                no = having == 0 ? 0 : having == 1 ? 3 : 5;
-            }
-            else
-            {
-                bool luma = (mi[cell + Av1Mi.PaletteSize] & 255) != 0;
-                yes = luma ? 2 : 7;
-                no = luma ? 1 : 0;
-            }
             palette = plane == 2 ? mi[cell + Av1Mi.PaletteSize] >> 8 : Av1PaletteKernels.SizeOf(mi, choice, plane);
         }
         for (int k = 0; k <= last; k++)
@@ -821,7 +812,17 @@ internal static class Av1InterEncodeKernels
                         }
                     int tt = t == 0 | cfl ? ty : 0;
                     Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, size, tt == 1 || tt == 3, tt == 2 || tt == 3);
-                    long j = RdCost(ints, n, qDc, qAc, lambda, deadZone);
+                    // luma's transform type is coded where the block has coefficients
+                    int typePrice = 0;
+                    if (priced & luma)
+                    {
+                        int symbol = 0;
+                        for (int s = 1; s < 5; s++)
+                            if (tab[Av1Tables.ExtTxInv + 2 * 16 + s] == tt) symbol = s;
+                        typePrice = Av1SymbolPrice.Of(tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength), Av1SymbolStreamGpu.NamedEntry(symbol,
+                            Av1ContextLayout.IntraExtTxCdf + ((2 * 4 + txSizeIdx) * 13 + (fi >= 0 ? tab[Av1Tables.FimodeToIntradir + fi] : m)) * 17, 5));
+                    }
+                    long j = RdCost(ints, n, qDc, qAc, lambda, deadZone, typePrice);
                     if (cfl)
                     {
                         // an alpha's index: 1 to 9 bits, about one more for each step (default_cfl_alpha_cdf)
@@ -844,15 +845,17 @@ internal static class Av1InterEncodeKernels
             // where filter intra is enabled a DC_PRED block says whether it filters: no costs 1.4 bits (16x16) or 2 (8x8), yes with its mode
             // about 2 for FILTER_DC and FILTER_D157 and 4 for the others (default_filter_intra_cdfs, default_filter_intra_mode_cdf)
             if (tryFilter & m == DcPred) modeRate += lambda * (fi < 0 ? (size == 16 ? 1 : 2) : fi == 0 | fi == 3 ? 2 : 4);
-            if (m == DcPred & !cfl) modeRate += lambda * no;
             // both alphas 0 is DC_PRED, and has no joint sign
             if (cfl & cflU == 0 & cflV == 0) continue;
+            if (priced)
+                modeRate = lambda * ModePrice(tab, pricesAt, mi, cell, above, left, plane, size, modes, cfl ? UvCflPred : m, dl, fi,
+                    (cflU == 0 ? 0 : cflU < 0 ? 3 : 6) + (cflV == 0 ? 0 : cflV < 0 ? 1 : 2) - 1, 0) >> 9;
             if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = cfl ? UvCflPred : m; delta = dl; txType = defType; filter = fi; }
             if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; delta = dl; txType = 0; filter = fi; }
         }
         if (plane < 2 & palette != 0)
         {
-            long cost = Av1PaletteKernels.CostOf(mi, choice, plane) + lambda * yes;
+            long cost = Av1PaletteKernels.CostOf(mi, choice, plane) + (lambda * ModePrice(tab, pricesAt, mi, cell, above, left, plane, size, modes, DcPred, 0, -1, 0, 1) >> 9);
             if (cost < best) { best = cost; mode = DcPred; delta = 0; txType = 0; filter = -1; }
             else palette = 0;
         }
@@ -885,11 +888,54 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
+    /// What luma's (<paramref name="plane"/> 0) or chroma's mode costs, 512 a bit, with the probabilities the frame starts from: the mode, its angle, for luma
+    /// whether and how it filters (<paramref name="filter"/>, -1: not), for chroma from luma the joint sign (<paramref name="joint"/>; the alphas are counted with
+    /// their residuals), and for DC whether it has a palette (<paramref name="palette"/> 1). As <see cref="SymbolizeInterBlock"/> codes them.
+    /// </summary>
+    private static int ModePrice(ArrayView<int> tab, int pricesAt, ArrayView<int> mi, int cell, int above, int left, int plane, int size, int modes,
+        int mode, int delta, int filter, int joint, int palette)
+    {
+        var prices = tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength);
+        int bsize = size << plane == 16 ? Block16x16 : Block8x8, price = 0;
+        bool luma = plane == 0, dc = mode == DcPred;
+        for (int e = 0; e < 5; e++)
+        {
+            int entry = 0;
+            if (e == 0)
+            {
+                if (luma)
+                {
+                    int aCtx = tab[Av1Tables.IntraModeContext + (above >= 0 ? mi[above + Av1Mi.YMode] : DcPred)], lCtx = tab[Av1Tables.IntraModeContext + (left >= 0 ? mi[left + Av1Mi.YMode] : DcPred)];
+                    entry = Av1SymbolStreamGpu.NamedEntry(mode, (modes & KeyFrame) != 0 ? Av1ContextLayout.KfYCdf + (aCtx * 5 + lCtx) * 14
+                        : Av1ContextLayout.YModeCdf + tab[Av1Tables.SizeGroupLookup + bsize] * 14, 13);
+                }
+                else entry = Av1SymbolStreamGpu.NamedEntry(mode, Av1ContextLayout.UvModeCdf + (13 + mi[cell + Av1Mi.YMode]) * 15, 14);
+            }
+            else if (e == 1)
+            {
+                if (mode >= VPred & mode <= D67Pred) entry = Av1SymbolStreamGpu.NamedEntry(delta + 3, Av1ContextLayout.AngleDeltaCdf + (mode - VPred) * 8, 7);
+            }
+            else if (e == 2)
+            {
+                if (luma) { if (dc & palette == 0 & (modes & WithFilterIntra) != 0) entry = Av1SymbolStreamGpu.NamedEntry(filter < 0 ? 0 : 1, Av1ContextLayout.FilterIntraCdfs + bsize * 3, 2); }
+                else if (mode == UvCflPred) entry = Av1SymbolStreamGpu.NamedEntry(joint, Av1ContextLayout.CflSignCdf, 8);
+            }
+            else if (e == 3)
+            {
+                if (filter >= 0) entry = Av1SymbolStreamGpu.NamedEntry(filter, Av1ContextLayout.FilterIntraModeCdf, FilterIntraModes);
+            }
+            else if (dc & (modes & WithPalette) != 0) entry = Av1PaletteKernels.FlagEntry(mi, above, left, plane, luma ? 0 : mi[cell + Av1Mi.PaletteSize], bsize, palette);
+            if (entry != 0) price += Av1SymbolPrice.Of(prices, entry);
+        }
+        return price;
+    }
+
+    /// <summary>
     /// The rate-distortion cost of a candidate's forward transform (<paramref name="c"/>[0 .. <paramref name="n"/>), the transform's
     /// units: 8x orthonormal at every square size): D + <paramref name="lambda"/> R with D the quantizer's squared error (with
-    /// its dead zone) and R about 4 + 2 log2 |level| bits per non-zero level.
+    /// its dead zone) and R about 4 + 2 log2 |level| bits per non-zero level, and <paramref name="once"/> (512 a bit) if there is one.
     /// </summary>
-    internal static long RdCost(ArrayView<int> c, int n, int qDc, int qAc, long lambda, int deadZone)
+    internal static long RdCost(ArrayView<int> c, int n, int qDc, int qAc, long lambda, int deadZone, int once = 0)
     {
         long d = 0;
         int r = 0;
@@ -905,7 +951,7 @@ internal static class Av1InterEncodeKernels
                 for (int t = level; t > 1; t >>= 1) r += 2;
             }
         }
-        return d + lambda * r;
+        return d + lambda * r + (r > 0 ? lambda * once >> 9 : 0);
     }
 
     /// <summary>
@@ -996,8 +1042,9 @@ internal static class Av1InterEncodeKernels
 
     private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13, FilterIntraModes = 5;
 
-    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra, the intra edge filter and palettes (<see cref="Av1SequenceTools"/>).</summary>
-    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8, WithPalette = 16;
+    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra, the intra edge filter and palettes (<see cref="Av1SequenceTools"/>);
+    /// the syntax at its real price instead of about 2 bits a mode (palettes need that); a key frame, whose luma modes have other probabilities.</summary>
+    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8, WithPalette = 16, WithPrices = 32, KeyFrame = 64;
 
     /// <summary>
     /// An intra transform block's prediction into <paramref name="frame"/> at <paramref name="at"/>: the decoder's
