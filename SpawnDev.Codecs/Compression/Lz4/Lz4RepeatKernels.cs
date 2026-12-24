@@ -10,8 +10,10 @@
 // compares such bytes again for each candidate, which one thread of an accelerator could not do in reasonable time. With the repeats a comparison jumps over
 // them: when a - b is a multiple of the repeat's distance and all the bytes between are in it, the bytes at a and b are equal to its end.
 //
-// All arrays have the 65536 positions before the wave in front, for blocks that refer to those before them.
+// All arrays have the 65536 positions before the wave in front, for blocks that refer to those before them. A dictionary is put there as well, so that it ends where
+// the block begins; with blocks of their own it is in front of each of them: positions before the block's start (the origin) are the dictionary's then.
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using ILGPU.Runtime;
 using M = SpawnDev.Codecs.Compression.Lz4.Lz4Meta;
@@ -31,6 +33,51 @@ internal static class Lz4RepeatKernels
 
     public static uint Read32(ArrayView<byte> d, int at) => (uint)d[at] | ((uint)d[at + 1] << 8) | ((uint)d[at + 2] << 16) | ((uint)d[at + 3] << 24);
 
+    // Kernels come in two forms, without and with a dictionary: "with" is a constant, so the first ones have nothing of it left.
+
+    /// <summary>The byte at a position; those before <paramref name="origin"/> are the dictionary's (64 KB, which end there).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int ByteAt(ArrayView<byte> data, ArrayView<byte> dictionary, int p, int origin, bool with)
+    {
+        int v;
+        if (with)
+        {
+            if (p < origin) v = dictionary[Segment + p - origin];
+            else v = data[p];
+        }
+        else v = data[p];
+        return v;
+    }
+
+    /// <summary>The four bytes at a position; never some of the dictionary's and some of the data's.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static uint Read32At(ArrayView<byte> data, ArrayView<byte> dictionary, int p, int origin, bool with)
+    {
+        uint v;
+        if (with)
+        {
+            if (p < origin) v = Read32(dictionary, Segment + p - origin);
+            else v = Read32(data, p);
+        }
+        else v = Read32(data, p);
+        return v;
+    }
+
+    /// <summary>Where the links and runs of a position are.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int LinkIndex(int p, int origin, int linkAt, bool with)
+    {
+        int at = linkAt + p;
+        if (with)
+        {
+            if (p < origin) at = Segment + p - origin;
+        }
+        return at;
+    }
+
+    /// <summary>Bits that are all 0 in a position in front of which the dictionary is: at the start of every block, or of the first one only.</summary>
+    private static int OriginMask(ArrayView<int> meta) => meta[M.Linked] != 0 ? -1 : (1 << meta[M.BlockShift]) - 1;
+
     /// <summary>LZ4's hash of four bytes.</summary>
     public static int Hash(ArrayView<byte> d, int at, int bits) => (int)((Read32(d, at) * 2654435761u) >> (32 - bits));
 
@@ -46,7 +93,7 @@ internal static class Lz4RepeatKernels
         int from = wave + segment * Segment;
         int length = meta[M.Length];
         int to = length - from < Segment ? length : from + Segment;
-        int headAt = (segment + 1) << HashBits;
+        int headAt = (segment + 1) << HashBits, first = meta[M.First];
         int linkAt = Segment - wave;
         int c = from;
         bool going = Group.BarrierOr(c < to);
@@ -55,7 +102,7 @@ internal static class Lz4RepeatKernels
             int p = c + lane;
             bool has = p < to;
             // the input's last three positions have no four bytes
-            bool enters = p < to & p < length - 3;
+            bool enters = p < to & p < length - 3 & p >= first;
             int h = -1;
             if (enters) h = Hash(data, p, HashBits);
             hashes[lane] = h;
@@ -86,7 +133,7 @@ internal static class Lz4RepeatKernels
         }
     }
 
-    /// <summary>A thread for each position of the wave: those without a predecessor find it in the segment before.</summary>
+    /// <summary>A thread for each position of the wave: those without a predecessor find it in the segment before, or in the dictionary.</summary>
     public static void LinkKernel(Index1D i, ArrayView<byte> data, ArrayView<int> links, ArrayView<int> heads, ArrayView<int> meta, int wave)
     {
         int p = wave + i.X;
@@ -94,10 +141,21 @@ internal static class Lz4RepeatKernels
         {
             if (links[Segment + i.X] == 0)
             {
-                int before = heads[((i.X / Segment) << HashBits) + Hash(data, p, HashBits)];
-                if (before >= 0)
+                int slot = i.X / Segment, origin = 0;
+                int start = wave + slot * Segment;
+                if (meta[M.Dictionary] != 0)
                 {
-                    int distance = p - before;
+                    if ((start & OriginMask(meta)) == 0)
+                    {
+                        // the dictionary's positions count from its end
+                        slot = 0;
+                        origin = start;
+                    }
+                }
+                int before = heads[(slot << HashBits) + Hash(data, p, HashBits)];
+                if (before != -1)
+                {
+                    int distance = p - origin - before;
                     if (distance <= M.MaxDistance) links[Segment + i.X] = distance;
                 }
             }
@@ -109,6 +167,16 @@ internal static class Lz4RepeatKernels
     /// the distance of the position's chain, if the byte there is equal.
     /// </summary>
     public static void ScanKernel(Index1D i, ArrayView<byte> data, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> edges, ArrayView<int> meta, int wave)
+        => Scan(i, data, data, links, runs, edges, meta, wave, false);
+
+    /// <inheritdoc cref="ScanKernel"/>
+    public static void ScanDictionaryKernel(Index1D i, ArrayView<byte> data, ArrayView<byte> dictionary, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> edges, ArrayView<int> meta,
+        int wave)
+        => Scan(i, data, dictionary, links, runs, edges, meta, wave, true);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Scan(Index1D i, ArrayView<byte> data, ArrayView<byte> dictionary, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> edges, ArrayView<int> meta, int wave,
+        bool with)
     {
         int from = wave + i.X * Chunk;
         int length = meta[M.Length];
@@ -116,17 +184,28 @@ internal static class Lz4RepeatKernels
         int at = Segment - wave;
         int p = from - Before;
         if (p < 0) p = 0;
-        int distance = 0, start = from, firstDistance = 0, firstEnd = from;
+        int distance = 0, start = from, firstDistance = 0, firstEnd = from, origin = 0;
+        if (with)
+        {
+            int mask = OriginMask(meta);
+            origin = from & ~mask;
+            if (from == origin)
+            {
+                // the first chunk goes on with the repeat at the dictionary's end
+                p = from;
+                distance = runs[Segment - 1] & 0xFFFF;
+            }
+        }
         while (p < to)
         {
             bool goes = false;
-            if (distance != 0) goes = data[p] == data[p - distance];
+            if (distance != 0) goes = data[p] == ByteAt(data, dictionary, p - distance, origin, with);
             if (!goes)
             {
                 distance = links[at + p] & 0xFFFF;
                 if (distance != 0)
                 {
-                    if (data[p] != data[p - distance]) distance = 0;
+                    if (data[p] != ByteAt(data, dictionary, p - distance, origin, with)) distance = 0;
                 }
                 start = p;
             }
@@ -146,14 +225,16 @@ internal static class Lz4RepeatKernels
     }
 
     /// <summary>One thread, over the wave's <paramref name="chunks"/>: how far the repeats at their edges go in the chunks behind and before them.</summary>
-    public static void JoinKernel(Index1D _, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> edges, int wave, int chunks)
+    public static void JoinKernel(Index1D _, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> edges, ArrayView<int> meta, int wave, int chunks)
     {
-        // the position before the wave
+        bool dictionary = meta[M.Dictionary] != 0;
+        int mask = OriginMask(meta);
+        // the position before the wave, or the dictionary's last one
         edges[0] = 0;
         edges[1] = 0;
         edges[2] = 0;
         edges[3] = 0;
-        if (wave > 0)
+        if ((wave > 0) | dictionary)
         {
             edges[2] = runs[Segment - 1] & 0xFFFF;
             edges[3] = wave - 1 - (int)((uint)links[Segment - 1] >> 16);
@@ -176,10 +257,14 @@ internal static class Lz4RepeatKernels
         for (int c = 1; c <= chunks; c++)
         {
             int e = c * EdgeInts;
-            int distance = edges[e + 2];
-            if ((distance != 0) & (edges[e + 3] == wave + (c - 1) * Chunk))
+            int distance = edges[e + 2], from = wave + (c - 1) * Chunk;
+            if ((distance != 0) & (edges[e + 3] == from))
             {
-                if (edges[e - EdgeInts + 2] == distance) edges[e + 3] = edges[e - EdgeInts + 3];
+                if (dictionary & ((from & mask) == 0))
+                {
+                    if (edges[2] == distance) edges[e + 3] = from - wave + edges[3];
+                }
+                else if (edges[e - EdgeInts + 2] == distance) edges[e + 3] = edges[e - EdgeInts + 3];
             }
         }
     }
@@ -193,6 +278,14 @@ internal static class Lz4RepeatKernels
         int at = Segment - wave;
         int e = i.X * EdgeInts;
         int last = edges[e + 2], start = edges[e + 3];
+        if (meta[M.Dictionary] != 0)
+        {
+            if ((from & OriginMask(meta)) == 0)
+            {
+                last = edges[2];
+                start = from - wave + edges[3];
+            }
+        }
         for (int p = from; p < to; p++)
         {
             int distance = runs[at + p];
@@ -230,4 +323,35 @@ internal static class Lz4RepeatKernels
 
     /// <summary>A thread for each hash: so do its last positions.</summary>
     public static void KeepHeadsKernel(Index1D i, ArrayView<int> heads, int segments) => heads[i.X] = heads[(segments << HashBits) + i.X];
+
+    /// <summary>Ints that are kept of a dictionary: links, runs, and the last position of each hash, counted from the dictionary's end (-1: none).</summary>
+    public const int DictionaryInts = 2 * Segment + (1 << HashBits);
+
+    /// <summary>A thread for each position of the dictionary, whose chains and repeats have been made as those of a first wave.</summary>
+    public static void KeepDictionaryKernel(Index1D i, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> heads, ArrayView<int> kept)
+    {
+        int link = links[Segment + i.X];
+        // The last three positions are in no chain. LZ4 has a distance of 0 there, which never leads further back than another.
+        if (i.X >= Segment - 3) link = (link & ~0xFFFF) | 1;
+        kept[i.X] = link;
+        kept[Segment + i.X] = runs[Segment + i.X];
+        if (i.X < 1 << HashBits)
+        {
+            int head = heads[(1 << HashBits) + i.X];
+            kept[2 * Segment + i.X] = head < 0 ? -1 : head - Segment;
+        }
+    }
+
+    /// <summary>A thread for each position of the dictionary: it comes before the first wave.</summary>
+    public static void LoadDictionaryKernel(Index1D i, ArrayView<int> kept, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> heads, int headsAt)
+    {
+        links[i.X] = kept[i.X];
+        runs[i.X] = kept[Segment + i.X];
+        if (i.X < 1 << HashBits)
+        {
+            int head = kept[2 * Segment + i.X];
+            heads[i.X] = head;
+            links[headsAt + i.X] = head;
+        }
+    }
 }

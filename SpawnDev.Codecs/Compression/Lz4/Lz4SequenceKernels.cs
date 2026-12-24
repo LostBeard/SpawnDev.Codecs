@@ -9,6 +9,9 @@
 //   blocks      4 ints for each: bytes of its data in the frame (0: it is stored as it is), its bytes before the last literals, where those begin in the input,
 //               its place in the frame
 // A block's sequences are never spread over blocks, so its first segment's first sequence is its own first one.
+//
+// A block without a frame has as many waves as it needs. All that a wave can write is what its sequences cover, from where the wave before has stopped: for these
+// kernels (their "wave") the wave and the only block begin there. What comes behind the last sequence is up to the waves that follow.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -57,23 +60,23 @@ internal static class Lz4SequenceKernels
         return anchor;
     }
 
-    private static int BytesOf(ArrayView<int> sequences, int k, int blockMask)
+    private static int BytesOf(ArrayView<int> sequences, int k, int blockMask, int written)
     {
         int start = sequences[k * SequenceInts + StartOf];
-        int literals = start - AnchorOf(sequences, k, start & blockMask);
+        int literals = start - AnchorOf(sequences, k, Math.Max(start & blockMask, written));
         return 3 + literals + MoreBytes(literals) + MoreBytes(sequences[k * SequenceInts + LengthOf] - M.MinMatch);
     }
 
     /// <summary>A thread for so many sequences: their bytes.</summary>
     public static void SizesKernel(Index1D i, ArrayView<int> sequences, ArrayView<int> sums, ArrayView<int> meta, int count)
     {
-        int mask = ~((1 << meta[M.BlockShift]) - 1);
+        int mask = ~((1 << meta[M.BlockShift]) - 1), written = meta[M.Written];
         int k = i.X * Chunk;
         int to = count - k < Chunk ? count : k + Chunk;
         int sum = 0;
         while (k < to)
         {
-            sum += BytesOf(sequences, k, mask);
+            sum += BytesOf(sequences, k, mask, written);
             k++;
         }
         sums[i.X] = sum;
@@ -95,14 +98,14 @@ internal static class Lz4SequenceKernels
     /// <summary>A thread for so many sequences: the bytes before each.</summary>
     public static void PlacesKernel(Index1D i, ArrayView<int> sequences, ArrayView<int> sums, ArrayView<int> meta, int count)
     {
-        int mask = ~((1 << meta[M.BlockShift]) - 1);
+        int mask = ~((1 << meta[M.BlockShift]) - 1), written = meta[M.Written];
         int k = i.X * Chunk;
         int to = count - k < Chunk ? count : k + Chunk;
         int sum = sums[i.X];
         while (k < to)
         {
             sequences[k * SequenceInts + BytesBefore] = sum;
-            sum += BytesOf(sequences, k, mask);
+            sum += BytesOf(sequences, k, mask, written);
             k++;
         }
     }
@@ -144,6 +147,7 @@ internal static class Lz4SequenceKernels
         if (to > first) anchor = sequences[(to - 1) * SequenceInts + StartOf] + sequences[(to - 1) * SequenceInts + LengthOf];
         int literals = blockStart + size - anchor;
         bool stored = (stops[i.X] != int.MaxValue) | (op + 1 + (literals + 240) / 255 + literals > size - 1);
+        if (meta[M.Plain] != 0) stored = false;
         blocks[i.X * BlockInts + Coded] = stored ? 0 : op + 1 + MoreBytes(literals) + literals;
         blocks[i.X * BlockInts + LastToken] = op;
         blocks[i.X * BlockInts + LastAnchor] = anchor;
@@ -169,6 +173,27 @@ internal static class Lz4SequenceKernels
             position += around + bytes;
         }
         meta[M.Position] = position;
+    }
+
+    /// <summary>One thread, for a block without a frame: where this wave's part of it goes, and how far it takes the input; all of it with the <paramref name="last"/> wave.</summary>
+    public static void LayoutPlainKernel(Index1D _, ArrayView<int> blocks, ArrayView<int> meta, ArrayView<int> signals, int last)
+    {
+        int position = meta[M.Position], written = blocks[LastAnchor];
+        // there is no size in front of it
+        blocks[Place] = position - 4;
+        meta[M.Position] = position + (last != 0 ? blocks[Coded] : blocks[LastToken]);
+        meta[M.Written] = written;
+        meta[M.Until] = last != 0 ? meta[M.Length] : written;
+        signals[M.WrittenTo] = written;
+    }
+
+    /// <summary>A thread for each byte of the last token and the length behind it, for a block without a frame: so many <paramref name="literals"/> follow.</summary>
+    public static void EndPlainKernel(Index1D i, ArrayView<int> blocks, ArrayView<byte> output, int literals)
+    {
+        int value = 255;
+        if (i.X == 0) value = (literals < 15 ? literals : 15) << 4;
+        else if (i.X == 1 + (literals - 15) / 255) value = (literals - 15) % 255;
+        output[blocks[Place] + 4 + blocks[LastToken] + i.X] = (byte)value;
     }
 
     /// <summary>What a token does not hold of <paramref name="n"/>, from <paramref name="at"/> on.</summary>
@@ -209,7 +234,8 @@ internal static class Lz4SequenceKernels
         int segments)
     {
         int p = wave + i.X * Chunk;
-        int to = meta[M.Length] - p < Chunk ? meta[M.Length] : p + Chunk;
+        int until = meta[M.Until];
+        int to = until - p < Chunk ? until : p + Chunk;
         int shift = meta[M.BlockShift];
         int block = (p - wave) >> shift;
         int blockStart = wave + (block << shift);

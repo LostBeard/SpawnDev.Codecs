@@ -15,7 +15,7 @@ public enum Lz4BlockSize
     Max4MB = 7,
 }
 
-/// <summary>Options of <see cref="Lz4FrameCompressorGpu"/>: everything liblz4 1.10 lets a frame's writer choose.</summary>
+/// <summary>Options of <see cref="Lz4FrameCompressorGpu"/>'s frames: everything liblz4 1.10 lets a frame's writer choose.</summary>
 public sealed record Lz4FrameOptions
 {
     /// <summary>
@@ -39,6 +39,13 @@ public sealed record Lz4FrameOptions
     public bool BlockChecksum { get; init; }
     /// <summary>XXH32 of the whole input after the end mark (a serial pass over the input).</summary>
     public bool ContentChecksum { get; init; }
+    /// <summary>
+    /// Data that the blocks may refer to, as if they came before each of them (of linked blocks: before the first one). It makes small inputs that have much in common with it much
+    /// smaller; a decoder needs the same. The last 64 KB count. As liblz4 with an LZ4F_CDict.
+    /// </summary>
+    public ReadOnlyMemory<byte> Dictionary { get; init; }
+    /// <summary>A number for the dictionary that goes into the frame header, so that a decoder knows which one it needs. 0: none.</summary>
+    public uint DictionaryId { get; init; }
 
     /// <summary>Throws for a setting that is out of range.</summary>
     internal void Validate()
@@ -48,11 +55,37 @@ public sealed record Lz4FrameOptions
         if (!Enum.IsDefined(MaxBlockSize)) throw new ArgumentOutOfRangeException(nameof(MaxBlockSize), MaxBlockSize, "Not a block size of the LZ4 frame format.");
     }
 
+    /// <summary>1 &lt;&lt; this many bytes: the size of the "block" of input without a frame.</summary>
+    internal const int PlainShift = 30;
+
     /// <summary>The block size's number for <paramref name="length"/> bytes: the smallest that holds them all, or the largest allowed one.</summary>
     internal int BlockSizeId(int length)
     {
         int id = (int)Lz4BlockSize.Max64KB;
         while (id < (int)MaxBlockSize && length > 1 << (8 + 2 * id)) id++;
         return id;
+    }
+}
+
+/// <summary>Options of <see cref="Lz4FrameCompressorGpu"/>'s blocks without a frame.</summary>
+public sealed record Lz4BlockOptions
+{
+    /// <inheritdoc cref="Lz4FrameOptions.Level"/>
+    public int Level { get; init; }
+    /// <inheritdoc cref="Lz4FrameOptions.Acceleration"/>
+    public int Acceleration { get; init; } = 1;
+    /// <inheritdoc cref="Lz4FrameOptions.FavorDecompressionSpeed"/>
+    public bool FavorDecompressionSpeed { get; init; }
+    /// <summary>
+    /// Data that the block may refer to, as if they came before it; a decoder needs the same. The last 64 KB count. As liblz4 after LZ4_loadDictSlow (levels 0 and 1) or LZ4_loadDictHC.
+    /// </summary>
+    public ReadOnlyMemory<byte> Dictionary { get; init; }
+
+    /// <summary>The same settings as those of a frame, checked.</summary>
+    internal Lz4FrameOptions Checked()
+    {
+        var o = new Lz4FrameOptions { Level = Level, Acceleration = Acceleration, FavorDecompressionSpeed = FavorDecompressionSpeed, Dictionary = Dictionary };
+        o.Validate();
+        return o;
     }
 }

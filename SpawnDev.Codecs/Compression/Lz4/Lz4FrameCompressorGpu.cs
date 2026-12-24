@@ -2,8 +2,9 @@
 //
 // LZ4 frame compressor on the accelerator, byte-identical with liblz4 1.10.0 (LZ4F_compressFrame) at every level, with every block size and with blocks of
 // their own or linked: the frame header (optional content size), each block as liblz4 writes it or stored raw when it does not shrink, optional block
-// checksums, the end mark, an optional content checksum. Any LZ4 decoder reads it. Lz4BlockEncoder writes the blocks - except for INDEPENDENT 64 KB blocks at
-// the fast levels (0 and 1, any acceleration; the same as liblz4 1.9.4), the fastest configuration, which this file's own kernels do:
+// checksums, the end mark, an optional content checksum; with a dictionary as LZ4F_compressFrame_usingCDict. Any LZ4 decoder reads it. CompressBlockAsync writes
+// one block without a frame, as LZ4_compress_fast and LZ4_compress_HC do. Lz4BlockEncoder writes the blocks - except for INDEPENDENT 64 KB blocks without a
+// dictionary at the fast levels (0 and 1, any acceleration; the same as liblz4 1.9.4), the fastest configuration, which this file's own kernels do:
 //
 // Why exactly this configuration: a 64 KB block takes liblz4's byU16 path (input < LZ4_64Klimit), and before every
 // independent block LZ4_prepareTable clears the hash table (currentOffset + size >= 0xFFFF after a full block, or the
@@ -30,7 +31,7 @@ using SpawnDev.SpawnJS.JSObjects;
 
 namespace SpawnDev.Codecs.Compression.Lz4;
 
-/// <summary>LZ4 frame compressor on the accelerator, byte-identical with liblz4 1.10.0 with the same settings.</summary>
+/// <summary>LZ4 compressor on the accelerator, for frames and for blocks without one: byte-identical with liblz4 1.10.0 with the same settings.</summary>
 public sealed class Lz4FrameCompressorGpu : IDisposable
 {
     /// <summary>The block size of the fast levels' own kernel, and the default (block size ID 4).</summary>
@@ -115,7 +116,14 @@ public sealed class Lz4FrameCompressorGpu : IDisposable
     {
         ArgumentNullException.ThrowIfNull(options);
         options.Validate();
-        return EnsureKernelsAsync(options, options.Level < 2, Lz4BlockEncoder.Writes(options, int.MaxValue));
+        return EnsureKernelsAsync(options, options.Level < 2 && options.Dictionary.IsEmpty, Lz4BlockEncoder.Writes(options, int.MaxValue));
+    }
+
+    /// <summary>Compiles the kernels that <see cref="CompressBlockAsync(ReadOnlyMemory{byte}, Lz4BlockOptions?)"/> needs with these options.</summary>
+    public Task WarmUpAsync(Lz4BlockOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return _blockEncoder.EnsureKernelsAsync(options.Checked(), plain: true);
     }
 
     private Task EnsureKernelsAsync(Lz4FrameOptions options, bool own, bool others)
@@ -136,7 +144,7 @@ public sealed class Lz4FrameCompressorGpu : IDisposable
                 async () => _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(LayoutKernel),
                 async () => _copy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(CopyKernel),
                 async () => _blockHeaders = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(BlockHeaderKernel)));
-        if (others) loads.Add(() => _blockEncoder.EnsureKernelsAsync(options));
+        if (others) loads.Add(() => _blockEncoder.EnsureKernelsAsync(options, plain: false));
         return KernelLoadBatch.TogetherAsync(a, loads.ToArray());
     }
 
@@ -144,8 +152,14 @@ public sealed class Lz4FrameCompressorGpu : IDisposable
     public static long GetMaxCompressedSize(long length)
     {
         long blocks = (length + BlockSize - 1) / BlockSize;
-        return 4 + 2 + 8 + 1 + blocks * (4 + BlockSize + 4) + 4 + 4;
+        return 4 + 2 + 8 + 4 + 1 + blocks * (4 + BlockSize + 4) + 4 + 4;
     }
+
+    /// <summary>The most bytes that <see cref="CompressBlockAsync(ReadOnlyMemory{byte}, Lz4BlockOptions?)"/> takes.</summary>
+    public const int MaxBlockLength = 1 << Lz4FrameOptions.PlainShift;
+
+    /// <summary>Largest block without a frame that <paramref name="length"/> input bytes can produce (LZ4_compressBound).</summary>
+    public static long GetMaxCompressedBlockSize(long length) => length + length / 255 + 16;
 
     // ------------------------------------------------------------------
     // Overloads
@@ -168,15 +182,15 @@ public sealed class Lz4FrameCompressorGpu : IDisposable
         await EnsureKernelsAsync(options, length > 0 && !others, others);
         int flags = (options.StoreContentSize && length > 0 ? FlagContentSize : 0)
                   | (options.BlockChecksum ? FlagBlockChecksum : 0)
-                  | (options.ContentChecksum ? FlagContentChecksum : 0);
+                  | (options.ContentChecksum ? FlagContentChecksum : 0)
+                  | (options.DictionaryId != 0 ? Lz4Meta.FlagDictionaryId : 0);
         var prm = new int[PrmInts];
-        Lz4BlockEncoder.Describe(prm, options, length);
+        _blockEncoder.Describe(prm, options, length, plain: false);
         int blocks = (int)((length + (1L << prm[Lz4Meta.BlockShift]) - 1) >> prm[Lz4Meta.BlockShift]);
         if (prm[Lz4Meta.Linked] != 0) flags |= Lz4Meta.FlagLinked;
-        prm[PLength] = length;
         prm[PBlocks] = blocks;
         prm[PFlags] = flags;
-        prm[PAccel] = options.Acceleration;
+        prm[Lz4Meta.DictionaryId] = unchecked((int)options.DictionaryId);
         _prm.View.CopyFromCPU(prm);
 
         // The kernels read the input's length from this view (the copy kernel bounds the last block with it).
@@ -244,6 +258,61 @@ public sealed class Lz4FrameCompressorGpu : IDisposable
         var dst = _stageOut.Ensure(GetMaxCompressedSize(length));
         if (length > 0) DeviceTransfer.Upload(src, data);
         int n = await CompressAsync(src, length, dst, options);
+        return await DeviceTransfer.DownloadUint8ArrayAsync(dst, n);
+    }
+
+    // ------------------------------------------------------------------
+    // Blocks without a frame
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Compresses the first <paramref name="length"/> bytes of <paramref name="input"/> (at most <see cref="MaxBlockLength"/>) into one block without a frame at the start of
+    /// <paramref name="output"/> (at least <see cref="GetMaxCompressedBlockSize"/> bytes); returns the block's length. It is what LZ4_compress_fast (levels 0 and 1) and LZ4_compress_HC
+    /// write when there is room enough. Such a block says neither how long it is nor how much it holds: the reader has to know. Data that do not shrink become a little larger.
+    /// </summary>
+    public async Task<int> CompressBlockAsync(ArrayView1D<byte, Stride1D.Dense> input, int length, ArrayView1D<byte, Stride1D.Dense> output, Lz4BlockOptions? options = null)
+    {
+        var o = (options ?? new Lz4BlockOptions()).Checked();
+        if (length < 0 || length > input.Length) throw new ArgumentOutOfRangeException(nameof(length), $"{length} bytes; the input holds {input.Length}.");
+        if (length > MaxBlockLength) throw new ArgumentOutOfRangeException(nameof(length), $"A block holds {MaxBlockLength} bytes at most.");
+        long cap = GetMaxCompressedBlockSize(length);
+        if (output.Length < cap) throw new ArgumentException($"The output holds {output.Length} bytes; {cap} are needed (GetMaxCompressedBlockSize).", nameof(output));
+        if (length == 0)
+        {
+            // a token without literals and without a match
+            DeviceTransfer.Upload(output.SubView(0, 1), new byte[1]);
+            return 1;
+        }
+        await _blockEncoder.EnsureKernelsAsync(o, plain: true);
+        var prm = new int[PrmInts];
+        _blockEncoder.Describe(prm, o, length, plain: true);
+        _prm.View.CopyFromCPU(prm);
+        await _blockEncoder.EncodeAsync(input.SubView(0, length), length, output, _prm.View, prm, o);
+        await _accelerator.SynchronizeAsync();
+        return (await _prm.View.SubView(PPos, 1).CopyToHostAsync())[0];
+    }
+
+    /// <summary>Compresses <paramref name="data"/> into a new block without a frame; see <see cref="CompressBlockAsync(ArrayView1D{byte, Stride1D.Dense}, int, ArrayView1D{byte, Stride1D.Dense}, Lz4BlockOptions?)"/>.</summary>
+    public async Task<byte[]> CompressBlockAsync(ReadOnlyMemory<byte> data, Lz4BlockOptions? options = null)
+    {
+        var src = _stageIn.Ensure(Math.Max(1, data.Length));
+        var dst = _stageOut.Ensure(GetMaxCompressedBlockSize(data.Length));
+        if (data.Length > 0) DeviceTransfer.Upload(src, data.Span);
+        int n = await CompressBlockAsync(src, data.Length, dst, options);
+        return await DeviceTransfer.DownloadAsync(dst, n);
+    }
+
+    /// <summary>Compresses the bytes of <paramref name="data"/> into a new block without a frame (the bytes never enter the .NET heap); the caller disposes the result.</summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<Uint8Array> CompressBlockAsync(TypedArray data, Lz4BlockOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        if (data.ByteLength > MaxBlockLength) throw new ArgumentOutOfRangeException(nameof(data), $"A block holds {MaxBlockLength} bytes at most.");
+        int length = (int)data.ByteLength;
+        var src = _stageIn.Ensure(Math.Max(1, length));
+        var dst = _stageOut.Ensure(GetMaxCompressedBlockSize(length));
+        if (length > 0) DeviceTransfer.Upload(src, data);
+        int n = await CompressBlockAsync(src, length, dst, options);
         return await DeviceTransfer.DownloadUint8ArrayAsync(dst, n);
     }
 
@@ -560,6 +629,7 @@ public sealed class Lz4FrameCompressorGpu : IDisposable
         if ((flags & FlagBlockChecksum) != 0) flg |= 0x10;
         if ((flags & FlagContentSize) != 0) flg |= 0x08;
         if ((flags & FlagContentChecksum) != 0) flg |= 0x04;
+        if ((flags & Lz4Meta.FlagDictionaryId) != 0) flg |= 0x01;
         output[4] = (byte)flg;
         output[5] = (byte)(prm[Lz4Meta.BlockId] << 4);
         int p = 6;
@@ -575,6 +645,15 @@ public sealed class Lz4FrameCompressorGpu : IDisposable
             output[12] = 0;
             output[13] = 0;
             p = 14;
+        }
+        if ((flags & Lz4Meta.FlagDictionaryId) != 0)
+        {
+            int id = prm[Lz4Meta.DictionaryId];
+            output[p] = (byte)id;
+            output[p + 1] = (byte)(id >> 8);
+            output[p + 2] = (byte)(id >> 16);
+            output[p + 3] = (byte)(id >> 24);
+            p += 4;
         }
         output[p] = (byte)(Xxh32Gpu.Hash(output, 4, p - 4, 0) >> 8);
         p++;

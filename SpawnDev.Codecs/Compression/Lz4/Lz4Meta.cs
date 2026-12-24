@@ -16,6 +16,8 @@ internal static class Lz4Meta
     public const int Checksum = 8;
     /// <summary>The block size's number in the header.</summary>
     public const int BlockId = 13;
+    /// <summary>Positions before this one are in no chain (a dictionary that is shorter than 64 KB); 1 = one block without a frame, which goes on from wave to wave.</summary>
+    public const int First = 14, Plain = 15;
 
     /// <summary>A block has 1 &lt;&lt; this many bytes; a segment (what one thread takes on) as well.</summary>
     public const int BlockShift = 16, SegmentShift = 17;
@@ -30,12 +32,26 @@ internal static class Lz4Meta
     /// <summary>Entries of a segment's table (levels 0 to 2); 1 = level 2; 1 = the fast levels' rule for when a block does not shrink.</summary>
     public const int TableSize = 25, Middle = 26, FastRule = 27;
 
-    public const int Size = 32;
+    /// <summary>
+    /// Bytes of the dictionary (0: none); 1 = it is used as in a frame, where LZ4 looks into a dictionary of its own for blocks of up to <see cref="SmallBlock"/> bytes; where the last
+    /// positions of the dictionary's hashes are behind the wave's links; its number for the header.
+    /// </summary>
+    public const int Dictionary = 28, Context = 29, DictionaryHeads = 31, DictionaryId = 32;
+    /// <summary>A block without a frame: the input up to here is written already (0 in a frame). And the literals of this wave end here.</summary>
+    public const int Written = 30, Until = 33;
 
-    public const int FlagContentSize = 1, FlagBlockChecksum = 2, FlagContentChecksum = 4, FlagLinked = 8;
+    public const int Size = 36;
 
-    /// <summary>Signals: the last round in which a segment was not finished; the last pass that changed where LZ4 gives a block up; the wave's first stored block; its sequences.</summary>
-    public const int Active = 0, Changed = 1, FirstStored = 2, Sequences = 3, SignalInts = 4;
+    public const int FlagContentSize = 1, FlagBlockChecksum = 2, FlagContentChecksum = 4, FlagLinked = 8, FlagDictionaryId = 16;
+
+    /// <summary>
+    /// Signals: the last round in which a segment was not finished; the last pass that changed where LZ4 gives a block up; the wave's first stored block; its sequences;
+    /// the new <see cref="Written"/>.
+    /// </summary>
+    public const int Active = 0, Changed = 1, FirstStored = 2, Sequences = 3, WrittenTo = 4, SignalInts = 5;
+
+    /// <summary>Bytes of a block for which LZ4 leaves the dictionary where it is, instead of taking it into the block's own tables.</summary>
+    public const int SmallBlock = 4096;
 
     /// <summary>The farthest match, and LZ4's limits at the end of a block.</summary>
     public const int MaxDistance = 65535, LastLiterals = 5, MatchFindLimit = 12, MinMatch = 4;

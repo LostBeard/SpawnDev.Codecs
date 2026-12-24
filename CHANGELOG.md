@@ -46,6 +46,8 @@
   frames are liblz4 1.10.0's, byte for byte. The compressor takes its working memory with the first call now, not when it is made.
 - **NEW: LZ4 dictionaries and blocks without a frame are read** (`Lz4DecodeOptions.Dictionary`, `Lz4FrameDecompressorGpu.DecompressBlockAsync`); `ReadFrameInfo` tells what a frame's
   header says, above all which dictionary it needs. API: `Lz4Error.DictionaryNotSupported` is now `DictionaryMissing`, and there is `WrongDictionary`.
+- **NEW: LZ4 dictionaries and blocks without a frame are written** (`Lz4FrameOptions.Dictionary` and `DictionaryId`, `Lz4FrameCompressorGpu.CompressBlockAsync` with `Lz4BlockOptions`), at
+  every level. They are liblz4 1.10.0's, byte for byte.
 - **NEW: Photoshop files can be read** (`PsdDecoderGpu`, and through `ImageDecoderGpu`): PSD and PSB, 1 to 32 bits a sample, every colour mode and compression; the merged picture,
   every layer with its facts (name, place, blend mode, opacity, group, masks), any single channel, and the metadata. `PsdBlendMode` has `Dissolve`, `DarkerColor`, `LighterColor` and
   `PassThrough` (for groups) now.

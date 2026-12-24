@@ -12,10 +12,14 @@
 // With linked blocks there is one thing more: LZ4 gives a block up at the sequence where it finds that the block does not shrink, and the next block begins with
 // the table as it is then. So once the sequences are known, the segment where that happens is told to stop there, and what follows starts again.
 //
+// A dictionary is a table that the blocks begin with, and the positions before their start (the origin). Level 2 has two ways: in a frame it looks into the chains of
+// levels 3 to 12 (Lz4RepeatKernels), for up to two candidates, where it finds nothing in the block; for a block without a frame it has a table like the others.
+//
 //   tables   two for each segment, one more pair in front for the segment before the wave: positions, as LZ4 has them (fast: from the block's start on, 0 where
-//            there was none; level 2: absolute, -1)
+//            there was none, and with a dictionary from 64 KB before it; level 2: absolute, -1)
 //   lists    a segment's sequences: start, length, offset
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using ILGPU.Runtime;
 using M = SpawnDev.Codecs.Compression.Lz4.Lz4Meta;
@@ -43,11 +47,11 @@ internal static class Lz4TableKernels
     /// <summary>The sequence at which LZ4 gives the block up (-1: none here); 1 = start again; 1 = the segment has started in this round.</summary>
     private const int StopAt = 11, Again = 12, Fresh = 13;
     private const int Run = 14;
-    private const int Count = 5, MatchAt = 6, From = 7, Compared = 8, Length = 9, Return = 10, RunInts = 11;
+    private const int Count = 5, MatchAt = 6, From = 7, Compared = 8, Length = 9, Return = 10, Attempts = 11, RunInts = 12;
     public const int StateInts = Run + RunInts;
 
     // The other phases; the first ones are the labels.
-    private const int PBack = 5, PCompare = 6, PWrite = 7, PLong = 8, PShort = 9, PNext = 10, PDone = 15;
+    private const int PBack = 5, PCompare = 6, PWrite = 7, PLong = 8, PShort = 9, PNext = 10, PDictionary = 11, PDone = 15;
 
     private static uint MulHigh(uint a, uint b)
     {
@@ -81,7 +85,12 @@ internal static class Lz4TableKernels
 
     private static int ShortHash(ArrayView<byte> d, int p) => Lz4RepeatKernels.Hash(d, p, 14);
 
-    /// <summary>A thread for each segment of the wave: it begins at the block's start, or as if a match had just ended before it.</summary>
+    /// <summary>The position that a table of the fast levels counts from.</summary>
+    private static int Basis(ArrayView<int> meta, int origin) => meta[M.Dictionary] != 0 ? origin - Segment : origin;
+
+    /// <summary>
+    /// A thread for each segment of the wave: it begins at the block's start, or as if a match had just ended before it; at the start of a wave within a block, from the last wave's exit.
+    /// </summary>
     public static void InitKernel(Index1D i, ArrayView<int> state, ArrayView<int> meta, int wave)
     {
         int at = (i.X + 1) * StateInts;
@@ -97,6 +106,10 @@ internal static class Lz4TableKernels
             state[at + Entry + Stride] = 1;
             state[at + Entry + Searches] = meta[M.Acceleration] << 6;
         }
+        if ((i.X == 0) & !first)
+        {
+            for (int k = 0; k < EntryInts; k++) state[at + Entry + k] = state[Exit + k];
+        }
         state[at + StopAt] = -1;
         for (int k = 0; k < EntryInts; k++) state[at + Run + k] = state[at + Entry + k];
         // the segment before the wave is finished
@@ -109,13 +122,17 @@ internal static class Lz4TableKernels
 
     private static int Remembered(int entry, int least, int none) => entry < least ? none : entry;
 
-    /// <summary>A thread for so many entries of the wave's tables: they are empty, but the first segment begins with what the wave before has left if blocks are linked.</summary>
+    /// <summary>
+    /// A thread for so many entries of the wave's tables: they are empty, but the first segment begins with what the wave before has left if blocks are linked or its block goes on.
+    /// </summary>
     public static void ClearKernel(Index1D i, ArrayView<int> entering, ArrayView<int> leaving, ArrayView<int> state, ArrayView<int> meta, int wave)
     {
         int size = meta[M.TableSize];
-        int none = meta[M.Middle] != 0 ? -1 : 0;
-        bool goesOn = (i.X < size / Chunk) & (wave > 0) & (meta[M.Linked] != 0);
+        bool middle = meta[M.Middle] != 0;
+        int none = middle ? -1 : 0;
+        bool goesOn = (i.X < size / Chunk) & (wave > 0) & ((meta[M.Linked] != 0) | ((wave & ((1 << meta[M.BlockShift]) - 1)) != 0));
         int least = state[LeftAt] - M.MaxDistance;
+        if (!middle) least -= Basis(meta, 0);
         int at = size + i.X * Chunk;
         for (int k = 0; k < Chunk; k++)
         {
@@ -140,7 +157,7 @@ internal static class Lz4TableKernels
         bool middle = meta[M.Middle] != 0;
         int none = middle ? -1 : 0;
         int least = state[s * StateInts + LeftAt] - M.MaxDistance;
-        if (!middle & !linked) least -= blockStart;
+        if (!middle) least -= Basis(meta, linked ? 0 : blockStart);
         int from = i.X * Chunk;
         bool changed = false;
         for (int k = 0; k < Chunk; k++)
@@ -216,6 +233,16 @@ internal static class Lz4TableKernels
 
     /// <summary>A thread for each segment, for about <paramref name="budget"/> steps of the fast levels.</summary>
     public static void FastKernel(Index1D i, ArrayView<byte> data, ArrayView<int> tables, ArrayView<int> lists, ArrayView<int> state, ArrayView<int> meta, int wave, int budget)
+        => Fast(i, data, data, tables, lists, state, meta, wave, budget, false);
+
+    /// <inheritdoc cref="FastKernel"/>
+    public static void FastDictionaryKernel(Index1D i, ArrayView<byte> data, ArrayView<byte> dictionary, ArrayView<int> tables, ArrayView<int> lists, ArrayView<int> state, ArrayView<int> meta,
+        int wave, int budget)
+        => Fast(i, data, dictionary, tables, lists, state, meta, wave, budget, true);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Fast(Index1D i, ArrayView<byte> data, ArrayView<byte> dictionary, ArrayView<int> tables, ArrayView<int> lists, ArrayView<int> state, ArrayView<int> meta, int wave,
+        int budget, bool with)
     {
         int s = i.X;
         int at = (s + 1) * StateInts;
@@ -230,9 +257,14 @@ internal static class Lz4TableKernels
         int blockEnd = length - blockStart < block ? length : blockStart + block;
         int end = blockEnd - start < Segment ? blockEnd : start + Segment;
         bool linked = meta[M.Linked] != 0;
-        int basis = linked ? 0 : blockStart;
+        int origin = linked ? 0 : blockStart, basis = origin, dictionaryStart = origin;
+        if (with)
+        {
+            basis = origin - Segment;
+            dictionaryStart = origin - meta[M.Dictionary];
+        }
         // LZ4_64Klimit: smaller blocks of their own have a finer table
-        bool wide = linked | (blockEnd - blockStart >= 65536 + 11);
+        bool wide = linked | with | (blockEnd - blockStart >= 65536 + 11);
         int searchEnd = blockEnd - M.MatchFindLimit + 1, matchEnd = blockEnd - M.LastLiterals;
         int table = (s + 1) * FastTable, list = s * MaxSequences * ListInts;
         int stopAt = state[at + StopAt];
@@ -259,7 +291,7 @@ internal static class Lz4TableKernels
                         int entry = tables[h];
                         tables[h] = ip - basis;
                         bool same = entry + M.MaxDistance >= ip - basis;
-                        if (same) same = Lz4RepeatKernels.Read32(data, basis + entry) == Lz4RepeatKernels.Read32(data, ip);
+                        if (same) same = Lz4RepeatKernels.Read32At(data, dictionary, basis + entry, origin, with) == Lz4RepeatKernels.Read32(data, ip);
                         if (same)
                         {
                             matchAt = ip;
@@ -273,17 +305,18 @@ internal static class Lz4TableKernels
             else if (phase == PBack)
             {
                 bool same = true;
-                while (same & (matchAt > anchor) & (from > basis) & (work < budget))
+                int floor = from < origin ? dictionaryStart : origin;
+                while (same & (matchAt > anchor) & (from > floor) & (work < budget))
                 {
                     work++;
-                    if (data[matchAt - 1] == data[from - 1])
+                    if (data[matchAt - 1] == Lz4RepeatKernels.ByteAt(data, dictionary, from - 1, origin, with))
                     {
                         matchAt--;
                         from--;
                     }
                     else same = false;
                 }
-                if (!same | (matchAt <= anchor) | (from <= basis))
+                if (!same | (matchAt <= anchor) | (from <= floor))
                 {
                     n = M.MinMatch;
                     phase = PCompare;
@@ -295,7 +328,7 @@ internal static class Lz4TableKernels
                 while (same & (matchAt + n < matchEnd) & (work < budget))
                 {
                     work++;
-                    if (data[matchAt + n] == data[from + n]) n++;
+                    if (data[matchAt + n] == Lz4RepeatKernels.ByteAt(data, dictionary, from + n, origin, with)) n++;
                     else same = false;
                 }
                 if (!same | (matchAt + n >= matchEnd)) phase = PWrite;
@@ -326,7 +359,7 @@ internal static class Lz4TableKernels
                     int entry = tables[h];
                     tables[h] = ip - basis;
                     bool same = entry + M.MaxDistance >= ip - basis;
-                    if (same) same = Lz4RepeatKernels.Read32(data, basis + entry) == Lz4RepeatKernels.Read32(data, ip);
+                    if (same) same = Lz4RepeatKernels.Read32At(data, dictionary, basis + entry, origin, with) == Lz4RepeatKernels.Read32(data, ip);
                     if (same)
                     {
                         matchAt = ip;
@@ -375,6 +408,16 @@ internal static class Lz4TableKernels
 
     /// <summary>A thread for each segment, for about <paramref name="budget"/> steps of level 2.</summary>
     public static void MiddleKernel(Index1D i, ArrayView<byte> data, ArrayView<int> tables, ArrayView<int> lists, ArrayView<int> state, ArrayView<int> meta, int wave, int budget)
+        => Middle(i, data, data, meta, tables, lists, state, meta, wave, budget, false);
+
+    /// <inheritdoc cref="MiddleKernel"/>
+    public static void MiddleDictionaryKernel(Index1D i, ArrayView<byte> data, ArrayView<byte> dictionary, ArrayView<int> kept, ArrayView<int> tables, ArrayView<int> lists, ArrayView<int> state,
+        ArrayView<int> meta, int wave, int budget)
+        => Middle(i, data, dictionary, kept, tables, lists, state, meta, wave, budget, true);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Middle(Index1D i, ArrayView<byte> data, ArrayView<byte> dictionary, ArrayView<int> kept, ArrayView<int> tables, ArrayView<int> lists, ArrayView<int> state,
+        ArrayView<int> meta, int wave, int budget, bool with)
     {
         int s = i.X;
         int at = (s + 1) * StateInts;
@@ -383,7 +426,7 @@ internal static class Lz4TableKernels
         // foundAt: the position the match was looked for at; found: its length so far; n bytes of ip + ahead against from are equal
         int ip = state[at + Run + Ip], anchor = state[at + Run + Anchor], ahead = state[at + Run + Stride], distance = state[at + Run + Searches];
         int count = state[at + Run + Count], foundAt = state[at + Run + MatchAt], from = state[at + Run + From], n = state[at + Run + Compared];
-        int found = state[at + Run + Length], ret = state[at + Run + Return];
+        int found = state[at + Run + Length], ret = state[at + Run + Return], attempts = state[at + Run + Attempts];
 
         int block = 1 << meta[M.BlockShift], length = meta[M.Length];
         int start = wave + (s << SegmentBits);
@@ -414,20 +457,25 @@ internal static class Lz4TableKernels
                     n = 0;
                     ahead = 0;
                     ret = PLong;
-                    phase = (from >= 0) & (ip - from <= M.MaxDistance) ? PCompare : PLong;
+                    phase = (from != -1) & (ip - from <= M.MaxDistance) ? PCompare : PLong;
                 }
             }
             else if (phase == PCompare)
             {
-                int here = ip + ahead;
+                int here = ip + ahead, stop = matchEnd;
+                if (with)
+                {
+                    // matches end with the dictionary
+                    if (from < prefix) stop = Math.Min(matchEnd, here + prefix - from);
+                }
                 bool same = true;
-                while (same & (here + n < matchEnd) & (work < budget))
+                while (same & (here + n < stop) & (work < budget))
                 {
                     work++;
-                    if (data[here + n] == data[from + n]) n++;
+                    if (data[here + n] == Lz4RepeatKernels.ByteAt(data, dictionary, from + n, prefix, with)) n++;
                     else same = false;
                 }
-                if (!same | (here + n >= matchEnd)) phase = ret;
+                if (!same | (here + n >= stop)) phase = ret;
             }
             else if (phase == PLong)
             {
@@ -444,15 +492,33 @@ internal static class Lz4TableKernels
                     tables[h] = ip;
                     n = 0;
                     ret = PShort;
-                    phase = (from >= 0) & (ip - from <= M.MaxDistance) ? PCompare : PShort;
+                    phase = (from != -1) & (ip - from <= M.MaxDistance) ? PCompare : PShort;
                 }
             }
             else if (phase == PShort)
             {
                 if (n < M.MinMatch)
                 {
-                    ip += 1 + ((ip - anchor) >> 9);
-                    phase = Search;
+                    bool looks = false;
+                    if (with)
+                    {
+                        looks = (meta[M.Context] != 0) & (ip - prefix < M.MaxDistance - 8);
+                        if (looks)
+                        {
+                            found = M.MinMatch - 1;
+                            attempts = 0;
+                            from = kept[2 * Segment + Lz4RepeatKernels.Hash(data, ip, Lz4RepeatKernels.HashBits)];
+                            from = from == -1 ? ip - 2 * Segment : prefix + from;
+                            n = 0;
+                            ret = PDictionary;
+                            phase = ip - from <= M.MaxDistance ? PCompare : PDictionary;
+                        }
+                    }
+                    if (!looks)
+                    {
+                        ip += 1 + ((ip - anchor) >> 9);
+                        phase = Search;
+                    }
                 }
                 else
                 {
@@ -460,14 +526,40 @@ internal static class Lz4TableKernels
                     distance = ip - from;
                     phase = PBack;
                     // perhaps the next position has a longer one
+                    bool looks = ip < lastSearch;
+                    if (with) looks = looks & (from >= prefix);
                     from = tables[table + LongHash(data, ip + 1)];
-                    if ((from >= 0) & (ip + 1 - from <= M.MaxDistance) & (ip < lastSearch))
+                    if (with) looks = looks & (from >= prefix);
+                    if ((from != -1) & (ip + 1 - from <= M.MaxDistance) & looks)
                     {
                         n = 0;
                         ahead = 1;
                         ret = PNext;
                         phase = PCompare;
                     }
+                }
+            }
+            else if (with & (phase == PDictionary))
+            {
+                // one of up to two candidates in the dictionary's chain
+                if (n > found)
+                {
+                    found = n;
+                    distance = ip - from;
+                }
+                attempts++;
+                n = 0;
+                if (ip - from <= M.MaxDistance)
+                {
+                    int link = kept[Segment + from - prefix] & 0xFFFF;
+                    from -= link == 0 ? Segment : link;
+                }
+                if ((attempts < 2) & (ip - from <= M.MaxDistance)) phase = PCompare;
+                else if (found >= M.MinMatch) phase = PBack;
+                else
+                {
+                    ip += 1 + ((ip - anchor) >> 9);
+                    phase = Search;
                 }
             }
             else if (phase == PNext)
@@ -540,6 +632,7 @@ internal static class Lz4TableKernels
         state[at + Run + Compared] = n;
         state[at + Run + Length] = found;
         state[at + Run + Return] = ret;
+        state[at + Run + Attempts] = attempts;
     }
 
     /// <summary>A thread for each segment: its sequences.</summary>
@@ -586,10 +679,77 @@ internal static class Lz4TableKernels
         if (changed) Atomic.Max(ref signals[M.Changed], pass);
     }
 
-    /// <summary>A thread for each entry of a table: what the wave's last segment has left is what the next wave begins with.</summary>
+    /// <summary>A thread for each entry of a table: what the wave's last segment has left, and where, is what the next wave begins with.</summary>
     public static void KeepKernel(Index1D i, ArrayView<int> leaving, ArrayView<int> state, ArrayView<int> meta, int segments)
     {
         leaving[i.X] = leaving[segments * meta[M.TableSize] + i.X];
-        if (i.X == 0) state[LeftAt] = state[segments * StateInts + LeftAt];
+        if (i.X == 0)
+        {
+            for (int k = 0; k < StateInts; k++) state[k] = state[segments * StateInts + k];
+        }
+    }
+
+    /// <summary>
+    /// A thread for each position of the dictionary (64 KB, which end with it): the positions that LZ4 has in its table. Which one of a hash's positions it is, is decided by the largest number.
+    /// </summary>
+    public static void DictionaryKernel(Index1D i, ArrayView<byte> dictionary, ArrayView<int> table, ArrayView<int> meta)
+    {
+        int size = meta[M.Dictionary];
+        int p = i.X, first = Segment - size, last = Segment - 8;
+        if ((p < first) | (p > last)) return;
+        int order = (p - first) % 3;
+        if (meta[M.Middle] == 0)
+        {
+            // LZ4_loadDictSlow: of every third position the last one; where there is none, the first one of all. Position 0 is none.
+            int key = Segment - p;
+            if (order == 0) key = Segment + p;
+            if (p > 0) Atomic.Max(ref table[FastHash(dictionary, p, true)], key);
+        }
+        else
+        {
+            // LZ4MID_fillHTable: for four bytes the last one of every third position; for seven the last one of the last 32 KB, or of the ones behind those
+            if ((order == 0) & (p < last)) Atomic.Max(ref table[ShortHash(dictionary, p)], p + 1);
+            int from = size > 32768 + 8 ? last - 32768 : first;
+            int key = 0;
+            if (order == 1) key = p + 1;
+            if ((p >= from) & (p < last)) key = 2 * Segment + p + 1;
+            if (key != 0) Atomic.Max(ref table[LongHash(dictionary, p)], key);
+        }
+    }
+
+    /// <summary>A thread for each entry of the dictionary's table: from those numbers to positions as the kernels have them.</summary>
+    public static void DictionaryEntriesKernel(Index1D i, ArrayView<int> table, ArrayView<int> meta)
+    {
+        int key = table[i.X];
+        int entry;
+        if (meta[M.Middle] == 0)
+        {
+            entry = key;
+            if (key > Segment) entry = key - Segment;
+            else if (key > 0) entry = Segment - key;
+        }
+        else
+        {
+            if (key > 2 * Segment) key -= 2 * Segment;
+            entry = key == 0 ? -1 : key - 1 - Segment;
+        }
+        table[i.X] = entry;
+    }
+
+    /// <summary>A thread for so many entries of the wave's tables: segments at the start of a block, in front of which the dictionary is, begin with its table.</summary>
+    public static void OpenDictionaryKernel(Index1D i, ArrayView<int> table, ArrayView<int> entering, ArrayView<int> leaving, ArrayView<int> meta, int wave)
+    {
+        int size = meta[M.TableSize];
+        int s = i.X / (size / Chunk);
+        int start = wave + (s << SegmentBits);
+        int mask = meta[M.Linked] != 0 ? -1 : (1 << meta[M.BlockShift]) - 1;
+        if ((start & mask) != 0) return;
+        int at = size + i.X * Chunk, from = (i.X - s * (size / Chunk)) * Chunk;
+        for (int k = 0; k < Chunk; k++)
+        {
+            int entry = table[from + k];
+            entering[at + k] = entry;
+            leaving[at + k] = entry;
+        }
     }
 }
