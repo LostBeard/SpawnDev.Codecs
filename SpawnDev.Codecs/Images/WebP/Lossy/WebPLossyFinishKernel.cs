@@ -154,11 +154,12 @@ internal static class WebPLossyFinishKernel
 
     // The end of VP8EncTokenLoop and VP8EncWrite runs as a chain of launches (each one thread, each bounded):
     //   FinishProbasKernel (FinalizeTokenProbas, the token writer) -> FinishTokensKernel x ceil(tokens / TokensPerLaunch)
-    //   -> FinishHeaderKernel (end of the token partition, VP8AdjustFilterStrength, partition 0 up to the intra modes)
+    //   (-> NextPartitionKernel -> FinishTokensKernel ... for each further token partition)
+    //   -> FinishHeaderKernel (end of the last token partition, VP8AdjustFilterStrength, partition 0 up to the intra modes)
     //   -> FinishModesKernel x ceil(macroblocks / MbsPerLaunch) -> FinishEndKernel (end of partition 0, sizes).
     // The two bool writers and the cursors live in meta[Step ..] between launches. All buffers are the same for every
     // launch: mbRecs, work (preds at 0), state (coeffs / stats via meta offsets), meta, tables, tokens, scratch (partition 0
-    // at 0, token partition after it).
+    // at 0, the token partitions after it).
 
     /// <summary>FinalizeTokenProbas and the token partition writer.</summary>
     public static void FinishProbasKernel(
@@ -168,57 +169,83 @@ internal static class WebPLossyFinishKernel
         if (meta[M.Error] != 0) return;
         var coeffs = state.SubView(meta[M.StCoeffsOff], WebPLossySetupKernel.ProbaCount);
         var stats = state.SubView(meta[M.StStatsOff], WebPLossySetupKernel.ProbaCount);
-        if (meta[M.Method] <= 2)
-        {
-            // VP8EncLoop's StatLoop (RD_OPT_NONE): ModeScore.H is never set, so size_p0 is the segment header's cost alone;
-            // when that is 0 (one segment) OneStatPass returns 0 and StatLoop returns before FinalizeSkipProba /
-            // FinalizeTokenProbas: the default probabilities stay and there is no skip probability (libwebp, ported as is)
-            if (meta[M.SegmentHdrSize] != 0)
-            {
-                // FinalizeSkipProba: the skips counted over the sampled macroblocks, against ALL macroblocks
-                int total = meta[M.MbW] * meta[M.MbH];
-                int sampled = meta[M.StatsEnd];
-                int nbSkip = 0;
-                for (int k = 0; k < sampled; ++k) nbSkip += mbRecs[k * M.MbStride + M.MbSkip] != 0 ? 1 : 0;
-                int skipProba = (int)((long)(total - nbSkip) * 255 / total);   // CalcSkipProba
-                meta[M.NbSkip] = nbSkip;
-                meta[M.SkipProba] = skipProba;
-                meta[M.UseSkipProba] = skipProba < 250 ? 1 : 0;   // SKIP_PROBA_THRESHOLD
-                WebPLossyEncodeRowKernel.FinalizeTokenProbas(coeffs, stats, t, meta);
-            }
-        }
-        else WebPLossyEncodeRowKernel.FinalizeTokenProbas(coeffs, stats, t, meta);
+        int left = meta[M.FinalProbabilities];
+        // VP8EncLoop's StatLoop with RD_OPT_NONE: ModeScore.H is never set, so size_p0 is the segment header's cost alone;
+        // when that is 0 (one segment) OneStatPass returns 0 and StatLoop returns before FinalizeSkipProba /
+        // FinalizeTokenProbas: the default probabilities stay and there is no skip probability (libwebp, ported as is)
+        bool statLoop = (left == (int)WebPLossyFinalProbas.StatLoop) & (meta[M.SegmentHdrSize] != 0);
+        if (statLoop) WebPLossyPassKernels.FinalizeSkipProba(mbRecs, meta, t);
+        if (statLoop | (left == (int)WebPLossyFinalProbas.Tokens)) WebPLossyEncodeRowKernel.FinalizeTokenProbas(coeffs, stats, t, meta);
+        StartPartition(meta, meta[M.Partition0Capacity], meta[M.Token1Capacity]);
+    }
+
+    private static void StartPartition(ArrayView<int> meta, int baseOff, int cap)
+    {
         var tw = new WebPBoolWriter();
-        tw.Init(meta[M.Partition0Capacity], meta[M.Token1Capacity]);
+        tw.Init(baseOff, cap);
         SaveWriter(meta, M.TokWriter, ref tw);
         meta[M.TokNext] = 0;
     }
 
     /// <summary>
-    /// Methods 0..2 (VP8EncLoop): a skipped macroblock codes no residuals when the skip probability is used. Its tokens were
-    /// recorded like every macroblock's (the contexts after a skip are those after all-zero blocks, so the other macroblocks'
-    /// tokens are right either way); this pass places each macroblock's tokens in the stream without the skipped ones'
-    /// (one thread, raster order), and sets the token count.
+    /// The tokens as the partitions want them. VP8EncLoop codes no residuals for a skipped macroblock when the skip probability
+    /// is used; its tokens were recorded like every macroblock's (the contexts after a skip are those after all-zero blocks,
+    /// so the other macroblocks' tokens are right either way). And row y goes to partition y mod parts. One thread: each
+    /// macroblock's place in the stream without the skipped ones, partition after partition (each starts at a multiple of
+    /// <see cref="PartitionAlign"/>), and the partitions' token counts.
     /// </summary>
     public static void CompactPlanKernel(Index1D _, ArrayView<int> mbRecs, ArrayView<int> meta)
     {
         if (meta[M.Error] != 0) return;
-        int total = meta[M.MbW] * meta[M.MbH];
+        int mbW = meta[M.MbW], mbH = meta[M.MbH], total = mbW * mbH, parts = meta[M.Partitions];
         bool drop = meta[M.UseSkipProba] != 0;
         int src = 0, dst = 0;
         for (int k = 0; k < total; ++k)
         {
             int r = k * M.MbStride;
-            int n = mbRecs[r + M.MbTokens];
             mbRecs[r + M.MbTokSrc] = src;
-            mbRecs[r + M.MbTokDst] = dst;
-            src += n;
-            if (!(drop & (mbRecs[r + M.MbSkip] != 0))) dst += n;
+            src += mbRecs[r + M.MbTokens];
         }
-        meta[M.TokenCount] = dst;
+        for (int p = 0; p < parts; ++p)
+        {
+            int start = dst;
+            for (int y = p; y < mbH; y += parts)
+                for (int x = 0; x < mbW; ++x)
+                {
+                    int r = (y * mbW + x) * M.MbStride;
+                    mbRecs[r + M.MbTokDst] = dst;
+                    if (!(drop & (mbRecs[r + M.MbSkip] != 0))) dst += mbRecs[r + M.MbTokens];
+                }
+            meta[M.PartTokStart + p] = start;
+            meta[M.PartTokens + p] = dst - start;
+            dst = (dst + PartitionAlign - 1) / PartitionAlign * PartitionAlign;
+        }
+        meta[M.TokenCount] = meta[M.PartTokens];
     }
 
-    /// <summary>Methods 0..2: macroblock <paramref name="mb"/>'s tokens to their place in <paramref name="outTokens"/> (none when skipped).</summary>
+    /// <summary>A partition's tokens start at a multiple of this (a WebGPU binding starts at a multiple of 256 bytes).</summary>
+    public const int PartitionAlign = 64;
+
+    /// <summary>One thread: ends partition <paramref name="p"/> - 1 (VP8BitWriterFinish) and starts partition p at scratch[baseOff], at most cap bytes.</summary>
+    public static void NextPartitionKernel(Index1D _, ArrayView<int> meta, ArrayView<int> t, ArrayView<byte> scratch, int p, int baseOff, int cap)
+    {
+        if (meta[M.Error] != 0) return;
+        EndPartition(meta, t, scratch, p - 1);
+        if (meta[M.PartSize + p - 1] >= 1 << 24) meta[M.Error] = (int)WebPLossyEncError.PartitionTooBig;   // VP8_MAX_PARTITION_SIZE
+        meta[M.TokenCount] = meta[M.PartTokens + p];
+        StartPartition(meta, baseOff, cap);
+    }
+
+    private static void EndPartition(ArrayView<int> meta, ArrayView<int> t, ArrayView<byte> scratch, int p)
+    {
+        var tw = LoadWriter(meta, M.TokWriter);
+        Finish(scratch, ref tw, t);
+        if ((tw.Overflow != 0) | (tw.Pos > tw.Cap)) meta[M.Error] = (int)WebPLossyEncError.TokenScratchTooSmall;
+        meta[M.PartSize + p] = tw.Pos;
+        meta[M.PartBase + p] = tw.Base;
+    }
+
+    /// <summary>Macroblock <paramref name="mb"/>'s tokens to their place in <paramref name="outTokens"/> (none when skipped).</summary>
     public static void CompactCopyKernel(Index1D mb, ArrayView<int> mbRecs, ArrayView<int> meta, ArrayView<int> tokens, ArrayView<int> outTokens)
     {
         if (meta[M.Error] != 0) return;
@@ -228,7 +255,7 @@ internal static class WebPLossyFinishKernel
         for (int i = 0; i < n; ++i) outTokens[dst + i] = tokens[src + i];
     }
 
-    /// <summary>VP8EmitTokens(parts[0]): the next <see cref="TokensPerLaunch"/> tokens.</summary>
+    /// <summary>VP8EmitTokens of one partition: the next <see cref="TokensPerLaunch"/> tokens.</summary>
     public static void FinishTokensKernel(
         Index1D _, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state, ArrayView<int> meta,
         ArrayView<int> t, ArrayView<int> tokens, ArrayView<byte> scratch)
@@ -252,7 +279,7 @@ internal static class WebPLossyFinishKernel
         meta[M.TokNext] = end;
     }
 
-    /// <summary>VP8BitWriterFinish of the token partition, VP8AdjustFilterStrength, partition 0 up to the intra modes.</summary>
+    /// <summary>VP8BitWriterFinish of the last token partition, VP8AdjustFilterStrength, partition 0 up to the intra modes.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FinishHeaderKernel(
         Index1D _, ArrayView<int> mbRecs, ArrayView<byte> work, ArrayView<int> state, ArrayView<int> meta,
@@ -260,12 +287,10 @@ internal static class WebPLossyFinishKernel
     {
         if (meta[M.Error] != 0) return;
         var coeffs = state.SubView(meta[M.StCoeffsOff], WebPLossySetupKernel.ProbaCount);
-        var tw = LoadWriter(meta, M.TokWriter);
-        Finish(scratch, ref tw, t);
-        SaveWriter(meta, M.TokWriter, ref tw);
+        EndPartition(meta, t, scratch, meta[M.Partitions] - 1);
 
-        // ---- VP8AdjustFilterStrength (filter_strength > 0, no autofilter)
-        if (meta[M.FilterStrength] > 0)
+        // ---- VP8AdjustFilterStrength (with autofilter: WebPLossyFilterSearchKernels.ChooseKernel)
+        if ((meta[M.FilterStrength] > 0) & (meta[M.AutoFilter] == 0))
         {
             int maxLevel = 0;
             for (int s = 0; s < 4; ++s)
@@ -307,7 +332,8 @@ internal static class WebPLossyFinishKernel
         PutBits(scratch, ref bw, t, meta[M.FilterLevel], 6);
         PutBits(scratch, ref bw, t, meta[M.FilterSharpness], 3);
         PutBitUniform(scratch, ref bw, t, 0);    // use_lf_delta (i4x4_lf_delta == 0)
-        PutBits(scratch, ref bw, t, 0, 2);       // one token partition
+        int parts = meta[M.Partitions];
+        PutBits(scratch, ref bw, t, parts == 8 ? 3 : parts == 4 ? 2 : parts == 2 ? 1 : 0, 2);
         PutBits(scratch, ref bw, t, meta[M.BaseQuant], 7);
         PutSignedBits(scratch, ref bw, t, meta[M.DqY1Dc], 4);
         PutSignedBits(scratch, ref bw, t, meta[M.DqY2Dc], 4);
@@ -397,25 +423,23 @@ internal static class WebPLossyFinishKernel
     {
         if (meta[M.Error] != 0) return;
         int p0Cap = meta[M.Partition0Capacity];
-        int t1Cap = meta[M.Token1Capacity];
         var bw = LoadWriter(meta, M.P0Writer);
         Finish(scratch, ref bw, t);
-        var tw = LoadWriter(meta, M.TokWriter);
 
         if ((bw.Overflow != 0) | (bw.Pos > p0Cap)) { meta[M.Error] = (int)WebPLossyEncError.Partition0ScratchTooSmall; return; }
-        if ((tw.Overflow != 0) | (tw.Pos > t1Cap)) { meta[M.Error] = (int)WebPLossyEncError.TokenScratchTooSmall; return; }
         int size0 = bw.Pos;
         if (size0 >= (1 << 19)) { meta[M.Error] = (int)WebPLossyEncError.Partition0TooBig; return; }
         meta[M.Partition0Size] = size0;
-        meta[M.Token1Size] = tw.Pos;
-        int vp8Size = 10 + size0 + tw.Pos;
+        int parts = meta[M.Partitions];
+        int vp8Size = 10 + size0 + 3 * (parts - 1);
+        for (int p = 0; p < parts; ++p) vp8Size += meta[M.PartSize + p];
         vp8Size += vp8Size & 1;
         meta[M.OutLength] = 8 + 4 + 8 + vp8Size;
     }
 
     /// <summary>
     /// VP8EncWrite's byte layout, ONE THREAD PER OUTPUT BYTE: "RIFF" size "WEBP" "VP8 " size, the 10-byte frame tag, partition 0,
-    /// the token partition, and the pad byte that makes the chunk even (libwebp counts it in the chunk size).
+    /// the sizes of the token partitions but the last (3 bytes each), the token partitions, and the pad byte that makes the chunk even (libwebp counts it in the chunk size).
     /// </summary>
     public static void AssembleKernel(Index1D index, ArrayView<int> meta, ArrayView<byte> scratch, ArrayView<byte> output)
     {
@@ -471,11 +495,9 @@ internal static class WebPLossyFinishKernel
     private static byte SimpleFileByte(ArrayView<int> meta, ArrayView<byte> scratch, int i)
     {
         int size0 = meta[M.Partition0Size];
-        int size1 = meta[M.Token1Size];
         int total = meta[M.OutLength];
         int vp8Size = total - 20;
         int riffSize = total - 8;
-        int p0Cap = meta[M.Partition0Capacity];
         int v;
         if (i < 20)
         {
@@ -502,8 +524,24 @@ internal static class WebPLossyFinishKernel
             else v = (height >> 8) & 0xff;
         }
         else if (i < 30 + size0) v = scratch[i - 30];
-        else if (i < 30 + size0 + size1) v = scratch[p0Cap + i - 30 - size0];
-        else v = 0;   // pad
+        else
+        {
+            int parts = meta[M.Partitions];
+            int j = i - 30 - size0, sizes = 3 * (parts - 1);
+            if (j < sizes) v = (meta[M.PartSize + j / 3] >> (8 * (j % 3))) & 0xff;
+            else
+            {
+                j -= sizes;
+                int at = -1;
+                for (int p = 0; p < parts; ++p)
+                {
+                    int size = meta[M.PartSize + p];
+                    if ((at < 0) & (j < size)) at = meta[M.PartBase + p] + j;
+                    j -= size;
+                }
+                v = at >= 0 ? scratch[at] : 0;   // (0: the pad byte)
+            }
+        }
         return (byte)v;
     }
 }

@@ -7,7 +7,8 @@
 //
 //   WebPRgbaToYuvGpu          RGBA -> YUV 4:2:0 + alpha, libwebp's import + transparent-area cleanup (unless Exact)
 //   WebPLossyAnalysisKernel   one thread per macroblock: susceptibility histogram, I16 / UV mode guesses
-//   WebPLossySetupKernel      one thread: k-means segmentation, quantizers / matrices / lambdas, segment probabilities
+//   WebPLossySetupKernel      one thread: k-means segmentation; before each pass quantizers / matrices / lambdas, segment
+//                             probabilities, level costs
 //   WebPLossyEncodeRowKernel  the RD token loop as five stage kernels (prepare, I16, I4, UV, record; each fits a browser
 //                             shader compiler), launched once per diagonal x + 2y of each probability window with a
 //                             work-group per macroblock (the wavefront), plus the refresh and window passes
@@ -30,7 +31,10 @@
 // adds SimpleQuantizeStage after the UV stage. 0..2 (RD_OPT_NONE, libwebp's VP8EncLoop) replace the three RD stages by
 // RefineStage (distortion-only decisions, WebPLossyEncodeRowKernel.Refine.cs), count the token statistics of StatLoop's
 // sample only (and in VP8RecordCoeffs' slots), and may code skip flags (the skipped macroblocks' tokens are dropped).
-// Not yet: multiple token partitions (libwebp's default is one).
+//
+// Settings: every field of WebPConfig (WebPLossyEncodeOptions.cs). Passes, target size and PSNR, the low-memory loop, several token
+// partitions and the search of the filter strength are in WebPLossyEncoderGpu.Passes.cs, WebPLossyPassKernels.cs and
+// WebPLossyFilterSearchKernels.cs.
 
 using System.Runtime.Versioning;
 using ILGPU;
@@ -42,51 +46,6 @@ using M = SpawnDev.Codecs.Images.WebP.Lossy.WebPLossyEncMeta;
 
 namespace SpawnDev.Codecs.Images.WebP.Lossy;
 
-/// <summary>Settings of the lossy encoder (libwebp WebPConfig fields; the rest keep WebPConfigInit's defaults).</summary>
-public sealed record WebPLossyEncodeOptions
-{
-    /// <summary>0..100 (libwebp's default 75; Pillow passes 80 unless told otherwise).</summary>
-    public float Quality { get; init; } = 75f;
-
-    /// <summary>
-    /// libwebp method 0..6: 0..2 distortion-only decisions (fastest: 0), 3 and 4 (the default) rate-distortion decisions, 5
-    /// trellis quantization of the chosen modes, 6 trellis quantization in every mode decision (slowest). Byte-identical
-    /// with libwebp 1.6.0 for every method.
-    /// </summary>
-    public int Method { get; init; } = 4;
-
-    /// <summary>
-    /// libwebp `filter_strength` 0..100 (default 60): strength of the in-loop deblocking filter the decoder applies. 0 turns
-    /// the filter off and writes VP8 profile 2, as libwebp does (WebPAnimEncoder uses 0 for frames it blends onto the canvas).
-    /// </summary>
-    public int FilterStrength { get; init; } = 60;
-
-    /// <summary>Keep the RGB under fully transparent pixels (libwebp `exact`); false runs libwebp's transparent-area cleanup.</summary>
-    public bool Exact { get; init; }
-
-    /// <summary>
-    /// How the ALPH chunk of a picture with transparency is coded (filter, compression, effort of the lossless coder). The
-    /// alpha is always kept exactly (libwebp's alpha_quality 100). Null = <see cref="WebPAlphaEncodeOptions"/> defaults: the
-    /// exact four-filter trial at effort 75, the smallest ALPH measured (2026-12-08: the WebP animation fixtures and
-    /// SpawnGen's LTX clip, against libwebp's filter choice at effort 8 x method and at 75). For speed over size, pass
-    /// <c>new WebPAlphaEncodeOptions { Filter = WebPAlphaFilter.Fast, FilterEffort = Method }</c> (libwebp's choice: one
-    /// encode, at most two; with <c>Quality = 8 * Method</c> libwebp's effort too).
-    /// </summary>
-    public WebPAlphaEncodeOptions? Alpha { get; init; }
-
-    /// <summary>ICC profile written as an ICCP chunk (null = none). Still images only.</summary>
-    public byte[]? IccProfile { get; init; }
-
-    /// <summary>
-    /// EXIF chunk payload, written verbatim (null = none). Still images only. Pillow's still save strips an "Exif\0\0"
-    /// prefix before libwebp sees the bytes: pass the stripped bytes for Pillow's file.
-    /// </summary>
-    public byte[]? Exif { get; init; }
-
-    /// <summary>XMP packet written as an XMP chunk (null = none). Still images only.</summary>
-    public byte[]? Xmp { get; init; }
-}
-
 /// <summary>Lossy (VP8) WebP encoder running on an ILGPU accelerator, byte-identical with libwebp.</summary>
 /// <remarks>Not thread-safe: one in-flight encode per instance.</remarks>
 public sealed partial class WebPLossyEncoderGpu : IDisposable
@@ -95,7 +54,8 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     private readonly WebPRgbaToYuvGpu _toYuv;
     // Loaded lazily (EnsureKernelsAsync, awaited by every encode): the constructor compiles nothing.
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>> _analysis = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _setup = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _setup = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _pass = null!;   // before each pass
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>[] _stages = null!;
     // the Intra4 stage: one explicit group, a lane per mode (WebPLossyEncodeRowKernel.I4Lanes)
     private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _intra4 = null!, _intra4Trellis = null!;
@@ -208,13 +168,13 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>>
         _finishProbas = null!, _finishTokens = null!, _finishHeader = null!, _finishModes = null!, _finishEnd = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<byte>> _assemble = null!;
-    // methods 0..2 (RD_OPT_NONE, VP8EncLoop): the distortion-only decision, the row-buffer reset between the statistics sample
-    // and the rest, the token stream without skipped macroblocks. Loaded on the first such encode (EnsureRdNoneKernelsAsync).
+    // methods 0..2 (RD_OPT_NONE): the distortion-only decision, the row-buffer reset between the statistics sample and the rest.
+    // VP8EncLoop (these methods and LowMemory): the token stream without skipped macroblocks. Loaded on the first such encode.
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _refine = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _clearRows = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>> _compactPlan = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _compactCopy = null!;
-    private Task? _rdNoneLoad;
+    private Task? _rdNoneLoad, _sortLoad;
     // method 5 (RD_OPT_TRELLIS): SimpleQuantize with the trellis after the RD stages; loaded on the first method 5 encode
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _simpleQuantize = null!;
     private Task? _trellisLoad;
@@ -256,6 +216,9 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         _rowTokens = new StageBuffer<int>(accelerator);
         _tp = new StageBuffer<int>(accelerator);
         _tokensKept = new StageBuffer<int>(accelerator);
+        _recon = new StageBuffer<byte>(accelerator);
+        _filterScores = new StageBuffer<double>(accelerator);
+        _filterSums = new StageBuffer<double>(accelerator);
     }
 
     /// <summary>Load every kernel this encoder uses, once (awaited loads: each compile yields to the browser's event loop first).</summary>
@@ -265,16 +228,13 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         return _kernelsLoad;
     }
 
-    private Task EnsureRdNoneKernelsAsync()
-    {
-        if (_rdNoneLoad == null || _rdNoneLoad.IsFaulted || _rdNoneLoad.IsCanceled)
-            _rdNoneLoad = KernelLoadBatch.TogetherAsync(_accelerator,   // started together: the browser builds their pipelines side by side
-                async () => _refine = await LoadStage(_accelerator, WebPLossyEncodeRowKernel.RefineStage),
-                async () => _clearRows = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(WebPLossyEncodeRowKernel.ClearRowTokensKernel),
-                async () => _compactPlan = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(WebPLossyFinishKernel.CompactPlanKernel),
-                async () => _compactCopy = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossyFinishKernel.CompactCopyKernel));
-        return _rdNoneLoad;
-    }
+    private Task EnsureRdNoneKernelsAsync() => KernelLoadBatch.Once(ref _rdNoneLoad, _accelerator,
+        async () => _refine = await LoadStage(_accelerator, WebPLossyEncodeRowKernel.RefineStage),
+        async () => _clearRows = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(WebPLossyEncodeRowKernel.ClearRowTokensKernel));
+
+    private Task EnsureSortKernelsAsync() => KernelLoadBatch.Once(ref _sortLoad, _accelerator,
+        async () => _compactPlan = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(WebPLossyFinishKernel.CompactPlanKernel),
+        async () => _compactCopy = await _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossyFinishKernel.CompactCopyKernel));
 
     private Task EnsureTrellisAllKernelsAsync()
     {
@@ -295,17 +255,6 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         return _trellisLoad;
     }
 
-    /// <summary>
-    /// The statistics sample of VP8EncLoop's StatLoop (methods 0..2): method 0 probes the first quarter of the macroblocks (50
-    /// on pictures of at most 200), methods 1 and 2 all of them. Methods 3+ (the token loop) count every macroblock.
-    /// </summary>
-    private static int StatsEnd(int method, int mbCount)
-    {
-        if (method != 0) return mbCount;
-        int nb = mbCount > 200 ? mbCount >> 2 : 50;
-        return Math.Min(nb, mbCount);
-    }
-
     private async Task LoadKernelsAsync()
     {
         var a = _accelerator;
@@ -313,7 +262,8 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         await KernelLoadBatch.TogetherAsync(a,
             _toYuv.EnsureKernelsAsync,
             async () => _analysis = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(WebPLossyAnalysisKernel.AnalysisKernel),
-            async () => _setup = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossySetupKernel.SetupKernel),
+            async () => _setup = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossySetupKernel.SetupKernel),
+            async () => _pass = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WebPLossySetupKernel.PassKernel),
             // the RD loop, one macroblock at a time as five stage kernels (each small enough for a browser shader compiler)
             async () => _stages = new[]
             {
@@ -446,29 +396,31 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         l.StScratch = AlignInts(l.StWin + 2 * WebPLossySetupKernel.ProbaCount);
         l.StateSize = l.StScratch + l.MbH * WebPLossyEncodeRowKernel.IntScratchSize;   // a scratch per macroblock row
         l.P0Cap = 4096 + l.MbCount * 64;
-        // A token codes at most one bit; at worst a bit costs 8 bits (probability 1/256): tokens bytes + slack.
-        l.T1Cap = (int)Math.Min(int.MaxValue / 2, tokenCapacity + 1024);
+        // A token codes at most one bit; at worst a bit costs 8 bits (probability 1/256): tokens bytes + slack for each partition.
+        l.T1Cap = (int)Math.Min(int.MaxValue / 2, tokenCapacity + 8 * 1024 + 64);
         return l;
     }
 
-    private int[] HostMeta(Layout l, WebPLossyEncodeOptions o, long tokenCapacity, int maxI4HeaderBits)
+    /// <summary>What the kernels know of the picture and the settings (libwebp: InitVP8Encoder, MapConfigToTools).</summary>
+    private static int[] HostMeta(Layout l, WebPLossyEncodeOptions o, long tokenCapacity)
     {
         var m = new int[M.Size];
         m[M.Width] = l.Width; m[M.Height] = l.Height; m[M.MbW] = l.MbW; m[M.MbH] = l.MbH;
         m[M.Method] = o.Method;
-        m[M.StatsEnd] = StatsEnd(o.Method, l.MbCount);
         m[M.QualityX100] = (int)(o.Quality * 100f);
-        m[M.SnsStrength] = 50; m[M.FilterStrength] = o.FilterStrength; m[M.FilterSharpnessCfg] = 0; m[M.FilterType] = 1; m[M.SegmentsCfg] = 4;
-        m[M.ErrorDiffusion] = o.Quality <= 98f ? 1 : 0;
-        m[M.MaxI4HeaderBits] = 256 * 16 * 16;
-        m[M.PassMaxI4HeaderBits] = maxI4HeaderBits;
+        m[M.SnsStrength] = o.SnsStrength; m[M.SegmentsCfg] = o.Segments; m[M.SmoothSegments] = o.SmoothSegments ? 1 : 0;
+        m[M.FilterStrength] = o.FilterStrength; m[M.FilterSharpnessCfg] = o.FilterSharpness; m[M.FilterType] = o.StrongFilter ? 1 : 0;
+        m[M.AutoFilter] = o.AutoFilter ? 1 : 0;
+        m[M.EmulateJpegSize] = o.EmulateJpegSize ? 1 : 0;
+        m[M.Partitions] = o.WrittenPartitions;
+        m[M.ErrorDiffusion] = o.Quality <= 98f || o.Passes > 1 ? 1 : 0;   // ERROR_DIFFUSION_QUALITY
         long mbHeaderLimit = (long)256 * 510 * 8 * 1024 / l.MbCount;
         m[M.MbHeaderLimitLo] = (int)mbHeaderLimit; m[M.MbHeaderLimitHi] = (int)(mbHeaderLimit >> 32);
         m[M.TokenCapacity] = (int)tokenCapacity;
         m[M.Partition0Capacity] = l.P0Cap;
         m[M.Token1Capacity] = l.T1Cap;
-        // InitVP8Encoder: use_filter = filter_strength > 0 || autofilter (always 0 here); filter_type 1 -> profile 0, no filter -> 2
-        m[M.Profile] = o.FilterStrength > 0 ? 0 : 2;
+        // InitVP8Encoder: use_filter = filter_strength > 0 || autofilter; the strong filter is profile 0, the simple one 1, none 2
+        m[M.Profile] = o.FilterStrength > 0 || o.AutoFilter ? (o.StrongFilter ? 0 : 1) : 2;
         int maxCount = l.MbCount >> 3;
         if (maxCount < 96) maxCount = 96;
         m[M.MaxCount] = maxCount;
@@ -485,9 +437,7 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
     {
         if (width <= 0 || width > 16383) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0 || height > 16383) throw new ArgumentOutOfRangeException(nameof(height));
-        if (o.Quality < 0 || o.Quality > 100) throw new ArgumentOutOfRangeException(nameof(o), "Quality must be 0..100.");
-        if (o.FilterStrength < 0 || o.FilterStrength > 100) throw new ArgumentOutOfRangeException(nameof(o), "FilterStrength must be 0..100.");
-        if (o.Method < 0 || o.Method > 6) throw new ArgumentOutOfRangeException(nameof(o), "Method must be 0..6.");
+        o.Validate();
     }
 
     /// <summary>
@@ -544,7 +494,6 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         _work.Ensure(l0.WorkSize);
         _mbRecs.Ensure((long)l0.MbCount * M.MbStride);
         _state.Ensure(l0.StateSize);
-        _qTable.View.CopyFromCPU(WebPLossyEncTables.BuildQuantTable(o.Quality, 50));
         return l0;
     }
 
@@ -558,8 +507,8 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         await EnsureKernelsAsync();
         var l0 = PrepareBuffers(width, height, o);
         var yuv = _yuv.View;
-        _toYuv.Convert(rgba, width, height, yuv.SubView(0, (long)width * height), yuv.SubView(l0.YuvU, (long)l0.Cw * l0.Ch),
-            yuv.SubView(l0.YuvV, (long)l0.Cw * l0.Ch), yuv.SubView(l0.YuvA, (long)width * height), cleanupTransparent: !o.Exact);
+        await _toYuv.ConvertAsync(rgba, width, height, yuv.SubView(0, (long)width * height), yuv.SubView(l0.YuvU, (long)l0.Cw * l0.Ch),
+            yuv.SubView(l0.YuvV, (long)l0.Cw * l0.Ch), yuv.SubView(l0.YuvA, (long)width * height), cleanupTransparent: !o.Exact, o.DitheringAmplitude, o.SharpYuv);
         var (simpleLength, hasAlpha) = await EncodePlanesToScratchAsync(width, height, o, alphaPlanePresent: true);
         var alphaClock = System.Diagnostics.Stopwatch.StartNew();
         int alphaLength = hasAlpha ? await EncodeAlphaPlaneAsync(width, height, o) : -1;
@@ -585,210 +534,6 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         _assemble(length, _meta.View, _scratch.View, _stageOut.View);
         await _accelerator.SynchronizeAsync();
         return await DeviceTransfer.DownloadAsync(_stageOut.View, length);
-    }
-
-    private async Task<(int Length, bool HasAlpha)> EncodePlanesToScratchAsync(int width, int height, WebPLossyEncodeOptions o, bool alphaPlanePresent)
-    {
-        // Every encode reaches its launches through here or EncodeToScratchAsync (both await the kernels first).
-        await EnsureKernelsAsync();
-        LastPhases.Clear(); PhaseClock.Restart();
-        bool rdNone = o.Method <= 2;   // RD_OPT_NONE: libwebp's VP8EncLoop
-        if (rdNone) await EnsureRdNoneKernelsAsync();
-        if (o.Method == 5) await EnsureSimpleQuantizeKernelAsync();
-        if (o.Method >= 6) await EnsureTrellisAllKernelsAsync();
-        var yuv = _yuv.View;
-        int maxI4 = 256 * 16 * 16;
-        while (true)
-        {
-            var l = MakeLayout(width, height, _tokenCapacity);
-            _dumpLayout = l;
-            _tokens.Ensure(_tokenCapacity);
-            if (_rowTokenCapacity < l.MbW * RowTokensPerMacroblock) _rowTokenCapacity = l.MbW * RowTokensPerMacroblock;
-            _rowTokens.Ensure((long)l.MbH * _rowTokenCapacity);
-            _scratch.Ensure((long)l.P0Cap + l.T1Cap);
-            var hostMeta = HostMeta(l, o, _tokenCapacity, maxI4);
-            hostMeta[M.AlphaPlanePresent] = alphaPlanePresent ? 1 : 0;
-            hostMeta[M.RowTokenCap] = _rowTokenCapacity;
-            hostMeta[M.WinReplayAll] = ReplayAllStatistics ? 1 : 0;
-            _meta.View.CopyFromCPU(hostMeta);
-            var state = _state.View;
-            if (PoisonScratch is byte poison)
-            {
-                // tests only: every byte of the working buffers is garbage before the encode writes them, so a stage that
-                // reads what this encode never wrote gives different bytes for different garbage (the RX 590 in Chrome
-                // WebGPU wrote a different file every encode, 2026-11-23)
-                _work.View.MemSet(poison); state.MemSet(poison); _mbRecs.View.MemSet(poison);
-                _tokens.View.MemSet(poison); _rowTokens.View.MemSet(poison); _scratch.View.MemSet(poison);
-            }
-            // ResetBoundaryPredictions: the border row / column of the 4x4 mode map is B_DC_PRED (0); the analysis writes the rest.
-            _work.View.SubView(0, l.PredsSize).MemSetToZero();
-            state.SubView(l.StWin, 2 * WebPLossySetupKernel.ProbaCount).MemSetToZero();   // the window statistics (WindowApplyKernel re-zeroes them)
-            _analysis(l.MbCount, yuv.SubView(0, (long)width * height), yuv.SubView(l.YuvU, (long)l.Cw * l.Ch), yuv.SubView(l.YuvV, (long)l.Cw * l.Ch),
-                yuv.SubView(l.YuvA, (long)width * height), _mbRecs.View, _work.View, _meta.View);
-            _setup(1, _mbRecs.View, _meta.View, _tables.View, _qTable.View,
-                state.SubView(l.StCoeffs, WebPLossySetupKernel.ProbaCount), state.SubView(l.StStats, WebPLossySetupKernel.ProbaCount),
-                state.SubView(l.StLevelCost, WebPLossySetupKernel.LevelCostCount));
-            Action<string>? trace = Trace ?? (StageDump != null ? new Action<string>(_ => { }) : null);
-            if (trace != null) { await _accelerator.SynchronizeAsync(); trace("analysis + setup"); if (StageDump != null) await StageDump(this, "analysis + setup"); }
-            // the RD loop's launches are tiny (one macroblock diagonal of one stage, tens of us): a wait every 256 of them
-            // still bounds the work in flight to a few tens of ms (8 / 32 cost ~17% of a 512x352 frame in Chrome WebGPU)
-            var pacer = new LaunchPacer(_accelerator, RdFlushEvery, RdWaitEvery);
-            // RD_OPT_TRELLIS_ALL (method 6): trellis quantization in every I16 / I4 scoring, its own entry points (the
-            // method 3 / 4 shaders carry no trellis code)
-            var intra16 = o.Method >= 6 ? _intra16Trellis : _intra16;
-            var intra4 = o.Method >= 6 ? _intra4Trellis : _intra4;
-            var rowTokens = _rowTokens.View;
-            // The RD loop as a wavefront inside each probability window (WebPLossyEncodeRowKernel.Stages.cs): VP8EncTokenLoop
-            // refreshes the probabilities before macroblock maxCount, then every maxCount + 1 macroblocks (`if (--cnt < 0)`,
-            // cnt starting at maxCount). Each stage runs once per diagonal d = x + 2y of the window, a group per macroblock.
-            int maxCount = hostMeta[M.MaxCount];
-            int lastDiagonal = (l.MbW - 1) + 2 * (l.MbH - 1);
-            // methods 0..2 (VP8EncLoop): no probability refresh; the windows are StatLoop's sample and the rest (the
-            // probabilities only code, they decide nothing), the sample's tokens alone counted in the statistics
-            int statsEnd = hostMeta[M.StatsEnd];
-            Phase("pre-RD queued");
-            var rdClock = System.Diagnostics.Stopwatch.StartNew();
-            for (int first = 0, end = rdNone ? statsEnd : Math.Min(maxCount, l.MbCount); first < l.MbCount;
-                first = end, end = rdNone ? l.MbCount : Math.Min(end + maxCount + 1, l.MbCount))
-            {
-                if (rdNone & (first > 0))
-                {
-                    _clearRows(l.MbH, state, _meta.View);
-                    await pacer.LaunchedAsync();
-                }
-                else if (first > 0)
-                {
-                    _refresh(new KernelConfig(1, WebPLossyEncodeRowKernel.PrepareLanes), state, _meta.View, _tables.View);
-                    if (trace != null) { await _accelerator.SynchronizeAsync(); trace("refresh"); if (StageDump != null) await StageDump(this, "refresh"); }
-                    else await pacer.LaunchedAsync();
-                }
-                int y0 = first / l.MbW, x0 = first % l.MbW, y1 = (end - 1) / l.MbW, x1 = (end - 1) % l.MbW;
-                for (int d = 2 * y0; d <= lastDiagonal; d++)   // (a window that starts inside a row has lower diagonals in the next rows)
-                {
-                    // the window's macroblocks on diagonal d: rows lo..hi (consecutive), x = d - 2y
-                    int lo = Math.Max(y0, (d - (l.MbW - 1) + 1) >> 1), hi = Math.Min(y1, d >> 1);
-                    if (lo == y0 && d - 2 * y0 < x0) lo++;
-                    if (hi == y1 && d - 2 * y1 > x1) hi--;
-                    if (lo > hi) continue;
-                    int count = hi - lo + 1, x = d - 2 * lo;
-                    int step = SerialWavefront ? 1 : count;
-                    for (int g0 = 0; g0 < count; g0 += step)
-                    for (int s = 0; s < _stages.Length; s++)
-                    {
-                        if (((RdStageMask >> s) & 1) == 0) continue;
-                        int n = step, row = lo + g0, xg = x - 2 * g0;
-                        if (rdNone & (s >= 1) & (s <= 3))
-                        {
-                            // RefineUsingDistortion in place of the three RD stages
-                            if (s != 1) continue;
-                            _refine(n, yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
-                        }
-                        else if (s == 0) _prepare(new KernelConfig(n, WebPLossyEncodeRowKernel.PrepareLanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
-                        else if (s == 1) intra16(new KernelConfig(n, WebPLossyEncodeRowKernel.I16Lanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
-                        else if (s == 3)
-                        {
-                            _uv(new KernelConfig(n, WebPLossyEncodeRowKernel.UVLanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
-                            // RD_OPT_TRELLIS (method 5): finish off with trellis-optim now
-                            if (o.Method == 5) _simpleQuantize(n, yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
-                        }
-                        else if (s == 2) intra4(new KernelConfig(n, WebPLossyEncodeRowKernel.I4Lanes), yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
-                        else _stages[s](n, yuv, _mbRecs.View, _work.View, state, _meta.View, _tables.View, rowTokens, row, xg);
-                        if (trace != null) { await _accelerator.SynchronizeAsync(); trace(StageNames[s]); if (StageDump != null) await StageDump(this, StageNames[s]); }
-                        else await pacer.LaunchedAsync();
-                    }
-                }
-                _window(new KernelConfig(y1 - y0 + 1, WebPLossyEncodeRowKernel.WindowLanes), _mbRecs.View, state, _meta.View, rowTokens, _tokens.View, first, end);
-                _windowApply(WebPLossySetupKernel.ProbaCount, _mbRecs.View, state, _meta.View, rowTokens, _tokens.View, first, end);
-                if (trace != null) { await _accelerator.SynchronizeAsync(); trace("window"); if (StageDump != null) await StageDump(this, "window"); }
-                else await pacer.LaunchedAsync();
-            }
-            LastRdLoopHostMs = rdClock.Elapsed.TotalMilliseconds;
-            rdClock.Restart();
-            await _accelerator.SynchronizeAsync();
-            LastRdLoopDrainMs = rdClock.Elapsed.TotalMilliseconds;
-            Phase("RD loop + drain");
-            var m = await _meta.View.CopyToHostAsync();
-            Phase("meta readback");
-            var err = (WebPLossyEncError)m[M.Error];
-            if (err == WebPLossyEncError.TokenBufferTooSmall)
-            {
-                _tokenCapacity = (long)(m[M.TokenCount] * 1.25) + 1024;
-                continue;
-            }
-            if (err == WebPLossyEncError.RowTokenBufferTooSmall)
-            {
-                _rowTokenCapacity *= 2;
-                continue;
-            }
-            if (err != WebPLossyEncError.None) throw new InvalidOperationException($"lossy WebP encode failed: {err}");
-            bool hasAlpha = alphaPlanePresent && m[M.HasAlpha] != 0;
-            // VP8EncTokenLoop: size_p0 (the macroblocks' header bits) + segment_hdr.size, against PARTITION0_SIZE_LIMIT
-            ulong sizeP0 = (((ulong)(uint)m[M.SizeP0Hi] << 32) | (uint)m[M.SizeP0Lo]) + (ulong)(uint)m[M.SegmentHdrSize];
-            if (maxI4 > 0 && sizeP0 > Partition0SizeLimit)
-            {
-                maxI4 >>= 1;   // VP8EncTokenLoop: strengthen the header bit limitation and start over
-                continue;
-            }
-            _finishProbas(1, _mbRecs.View, _work.View, state, _meta.View, _tables.View, _tokens.View, _scratch.View);
-            int tokenCount = m[M.TokenCount];
-            var tokenView = _tokens.View;
-            if (rdNone)
-            {
-                // VP8EncLoop codes no residuals for a skipped macroblock when the skip probability is used (decided by
-                // FinishProbasKernel): the stream without those macroblocks' tokens
-                tokenView = _tokensKept.Ensure(Math.Max(1, tokenCount));
-                _compactPlan(1, _mbRecs.View, _meta.View);
-                _compactCopy(l.MbCount, _mbRecs.View, _meta.View, _tokens.View, tokenView);
-                await _accelerator.SynchronizeAsync();
-                Phase("probas + compact + sync");
-                tokenCount = (await _meta.View.SubView(M.TokenCount, 1).CopyToHostAsync())[0];
-                Phase("token count readback");
-            }
-            if (SerialTokenPartition)
-            {
-                int tokenSteps = Math.Max(1, (tokenCount + WebPLossyFinishKernel.TokensPerLaunch - 1) / WebPLossyFinishKernel.TokensPerLaunch);
-                for (int i = 0; i < tokenSteps; i++)
-                {
-                    _finishTokens(1, _mbRecs.View, _work.View, state, _meta.View, _tables.View, tokenView, _scratch.View);
-                    await pacer.LaunchedAsync();
-                }
-            }
-            else
-            {
-                // VP8EmitTokens as one big number (WebPLossyTokenPartitionKernels): the range maps per chunk, their
-                // composition, the additions, the digits, the writer rebuilt for VP8BitWriterFinish
-                var tp = _tp.Ensure(WebPLossyTokenPartitionKernels.BufferInts(tokenCount));
-                int chunks = WebPLossyTokenPartitionKernels.Chunks(tokenCount);
-                if (chunks > 0)
-                {
-                    tp.SubView(WebPLossyTokenPartitionKernels.NumberOff(chunks), WebPLossyTokenPartitionKernels.NumberWords(tokenCount)).MemSetToZero();
-                    _tpMap(chunks * 128, state, _meta.View, _tables.View, tokenView, tp);
-                    _tpCompose(1, state, _meta.View, _tables.View, tokenView, tp);
-                    _tpAdd(chunks, state, _meta.View, _tables.View, tokenView, tp);
-                    _tpDigits((int)((7L * tokenCount + 16) / 8), state, _meta.View, _tables.View, tokenView, tp, _scratch.View, l.P0Cap, l.T1Cap);
-                }
-                _tpTail(1, state, _meta.View, _tables.View, tokenView, tp, _scratch.View, l.P0Cap, l.T1Cap);
-                if (trace != null) { await _accelerator.SynchronizeAsync(); trace("token partition"); if (StageDump != null) await StageDump(this, "token partition"); }
-                else await pacer.LaunchedAsync();
-            }
-            _finishHeader(1, _mbRecs.View, _work.View, state, _meta.View, _tables.View, tokenView, _scratch.View);
-            int modeSteps = (l.MbCount + WebPLossyFinishKernel.MbsPerLaunch - 1) / WebPLossyFinishKernel.MbsPerLaunch;
-            for (int i = 0; i < modeSteps; i++)
-            {
-                _finishModes(1, _mbRecs.View, _work.View, state, _meta.View, _tables.View, tokenView, _scratch.View);
-                await pacer.LaunchedAsync();
-            }
-            _finishEnd(1, _mbRecs.View, _work.View, state, _meta.View, _tables.View, tokenView, _scratch.View);
-            Phase("finish queued");
-            await _accelerator.SynchronizeAsync();
-            Phase("finish drain");
-            trace?.Invoke("finish");
-            var f = await _meta.View.SubView(0, M.Seg).CopyToHostAsync();
-            Phase("final readback");
-            var ferr = (WebPLossyEncError)f[M.Error];
-            if (ferr != WebPLossyEncError.None) throw new InvalidOperationException($"lossy WebP encode failed: {ferr}");
-            return (f[M.OutLength], hasAlpha);
-        }
     }
 
     /// <summary>Encode managed RGBA8; returns the file (a terminal CPU sink; in a browser prefer the TypedArray overload).</summary>
@@ -835,7 +580,8 @@ public sealed partial class WebPLossyEncoderGpu : IDisposable
         _toYuv.Dispose();
         _tables.Dispose(); _meta.Dispose(); _qTable.Dispose();
         _yuv.Dispose(); _work.Dispose(); _scratch.Dispose(); _stageIn.Dispose(); _stageOut.Dispose();
-        _mbRecs.Dispose(); _state.Dispose(); _tokens.Dispose(); _rowTokens.Dispose(); _tp.Dispose();
+        _mbRecs.Dispose(); _state.Dispose(); _tokens.Dispose(); _rowTokens.Dispose(); _tp.Dispose(); _tokensKept.Dispose();
+        _recon.Dispose(); _filterScores.Dispose(); _filterSums.Dispose();
         _alphaEncoder?.Dispose(); _alphaPayload.Dispose();
         _animEncoder?.Dispose();
     }

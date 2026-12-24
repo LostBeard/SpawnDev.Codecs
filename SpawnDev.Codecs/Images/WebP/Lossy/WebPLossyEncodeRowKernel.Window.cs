@@ -60,7 +60,7 @@ internal static partial class WebPLossyEncodeRowKernel
         int cap = meta[M.RowTokenCap];
         int y0 = first / mbW, y1 = (end - 1) / mbW, y = y0 + Grid.IdxX;
         var win = state.SubView(meta[M.StWinOff], 2 * WebPLossySetupKernel.ProbaCount);
-        bool ownSlot = meta[M.Method] <= 2;
+        bool ownSlot = meta[M.OwnSlot] != 0;
         int baseN = meta[M.TokenCount];
         int before = 0, total = 0;
         for (int r = y0; r <= y1; ++r)
@@ -104,12 +104,12 @@ internal static partial class WebPLossyEncodeRowKernel
         int y0 = first / mbW, y1 = (end - 1) / mbW;
         var stats = state.SubView(meta[M.StStatsOff], WebPLossySetupKernel.ProbaCount);
         var win = state.SubView(meta[M.StWinOff], 2 * WebPLossySetupKernel.ProbaCount);
-        bool ownSlot = meta[M.Method] <= 2;
+        bool ownSlot = meta[M.OwnSlot] != 0;
         int n = win[i], ones = win[WebPLossySetupKernel.ProbaCount + i];
         uint p = (uint)stats[i];
         if (first >= meta[M.StatsEnd])
         {
-            // past the statistics sample (methods 0..2: StatLoop counts its first macroblocks only)
+            // no statistics: past StatLoop's sample, or a pass that only codes
         }
         else if (((p >> 16) + (uint)n <= 0xfffeu) & (meta[M.WinReplayAll] == 0))
         {
@@ -136,11 +136,19 @@ internal static partial class WebPLossyEncodeRowKernel
         {
             int total = 0;
             for (int r = y0; r <= y1; ++r) total += RowInts(state, meta, r)[IRowTokens];
-            long sizeP0 = ((long)meta[M.SizeP0Hi] << 32) | (uint)meta[M.SizeP0Lo];
-            for (int k = first; k < end; ++k) sizeP0 += mbRecs[k * M.MbStride + M.MbP0Bits];
-            meta[M.SizeP0Lo] = (int)sizeP0;
-            meta[M.SizeP0Hi] = (int)(sizeP0 >> 32);
+            AddSum(mbRecs, meta, first, end, M.MbP0Bits, M.SizeP0Lo);
+            AddSum(mbRecs, meta, first, end, M.MbDisto, M.DistoLo);
+            AddSum(mbRecs, meta, first, end, M.MbRate, M.RateLo);
             meta[M.TokenCount] = meta[M.TokenCount] + total;
         }
+    }
+
+    // a field of the macroblocks [first, end) added to the 64-bit sum at meta[lo], meta[lo + 1]
+    private static void AddSum(ArrayView<int> mbRecs, ArrayView<int> meta, int first, int end, int field, int lo)
+    {
+        long sum = ((long)meta[lo + 1] << 32) | (uint)meta[lo];
+        for (int k = first; k < end; ++k) sum += mbRecs[k * M.MbStride + field];
+        meta[lo] = (int)sum;
+        meta[lo + 1] = (int)(sum >> 32);
     }
 }

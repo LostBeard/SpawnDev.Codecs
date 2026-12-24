@@ -1,8 +1,9 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// RGBA8 -> YUV 4:2:0 (+ alpha plane) exactly as libwebp's lossy encoder imports a picture by default
-// (libwebp 1.6.0 src/enc/picture_csp_enc.c ImportYUVAFromRGBA, no dithering, no sharp YUV), followed by
-// WebPCleanupTransparentArea (src/enc/picture_tools_enc.c, YUV path), which libwebp runs unless config->exact.
+// RGBA8 -> YUV 4:2:0 (+ alpha plane) exactly as libwebp's lossy encoder imports a picture
+// (libwebp 1.6.0 src/enc/picture_csp_enc.c ImportYUVAFromRGBA), followed by WebPCleanupTransparentArea
+// (src/enc/picture_tools_enc.c, YUV path), which libwebp runs unless config->exact. This file has the default conversion; the one
+// with noise (`preprocessing` 2) is in WebPRgbaToYuvGpu.Dither.cs, the sharp one (`use_sharp_yuv`) in WebPRgbaToYuvGpu.Sharp.cs.
 //
 //   Y = (16839 r + 33059 g + 6420 b + 2^15 + (16 << 16)) >> 16                         (VP8RGBToY, no clip)
 //   U, V from the 2x2 block averaged in a gamma-linear space: GammaToLinear table (gamma 0.80, 12-bit) summed over the
@@ -24,11 +25,12 @@
 
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.ILGPU;
 
 namespace SpawnDev.Codecs.Images.Yuv;
 
 /// <summary>Converts RGBA8 on the accelerator to YUV 4:2:0 + alpha exactly like libwebp's lossy encoder input.</summary>
-public sealed class WebPRgbaToYuvGpu : IDisposable
+public sealed partial class WebPRgbaToYuvGpu : IDisposable
 {
     // Table layout in one int buffer.
     private const int GammaToLinearBase = 0;       // 256 entries
@@ -43,7 +45,7 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int> _cleanupLuma = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int> _cleanupChroma = null!;
     private readonly Accelerator _accelerator;
-    private MemoryBuffer1D<int, Stride1D.Dense>? _stats, _runs;
+    private readonly StageBuffer<int> _stats, _runs;
     // The kernels above load lazily (EnsureKernelsAsync, awaited loads): the constructor compiles nothing.
     private Task? _kernelsLoad;
 
@@ -54,6 +56,12 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
         _accelerator = accelerator;
         _tables = accelerator.Allocate1D<int>(TableSize);
         _tables.View.CopyFromCPU(BuildTables());
+        _stats = new StageBuffer<int>(accelerator);
+        _runs = new StageBuffer<int>(accelerator);
+        _random = new StageBuffer<int>(accelerator);
+        _sharpW = new StageBuffer<int>(accelerator);
+        _sharpChroma = new StageBuffer<int>(accelerator);
+        _sharpSums = new StageBuffer<int>(accelerator);
     }
 
     /// <summary>Load the kernels once (awaited loads: each compile yields to the browser's event loop first).</summary>
@@ -107,6 +115,39 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
         ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane, ArrayView<byte> alpha,
         bool cleanupTransparent = true)
     {
+        Check(rgba, width, height, yPlane, uPlane, vPlane, alpha);
+        int cw = (width + 1) >> 1;
+        _convert((int)ChromaPlaneSize(width, height), rgba, yPlane, uPlane, vPlane, alpha, _tables.View, width, height, cw);
+        if (cleanupTransparent) Cleanup(width, height, yPlane, uPlane, vPlane, alpha);
+    }
+
+    /// <summary>
+    /// The same with libwebp's two other conversions; loads what they need on first use, then queues like <see cref="Convert"/>
+    /// (both need an accelerator whose threads may store anywhere: not WebGL).
+    /// </summary>
+    /// <param name="dithering">0 (none) to 1: how much noise replaces the rounding (WebPPictureARGBToYUVADithered).</param>
+    /// <param name="sharp">The conversion that keeps thin coloured lines sharp (WebPPictureSharpARGBToYUVA), without noise; pictures
+    /// under 4 pixels in one direction are converted as usual.</param>
+    public async Task ConvertAsync(
+        ArrayView<byte> rgba, int width, int height,
+        ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane, ArrayView<byte> alpha,
+        bool cleanupTransparent = true, float dithering = 0f, bool sharp = false)
+    {
+        Check(rgba, width, height, yPlane, uPlane, vPlane, alpha);
+        await EnsureKernelsAsync();
+        if (sharp && width >= SharpMinSize && height >= SharpMinSize) await ConvertSharpAsync(rgba, width, height, yPlane, uPlane, vPlane, alpha);
+        else if (!sharp && dithering > 0f) await ConvertDitheredAsync(rgba, width, height, yPlane, uPlane, vPlane, alpha, dithering);
+        else
+        {
+            Convert(rgba, width, height, yPlane, uPlane, vPlane, alpha, cleanupTransparent);
+            return;
+        }
+        if (cleanupTransparent) Cleanup(width, height, yPlane, uPlane, vPlane, alpha);
+    }
+
+    private static void Check(ArrayView<byte> rgba, int width, int height,
+        ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane, ArrayView<byte> alpha)
+    {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         long pixels = (long)width * height;
@@ -117,23 +158,18 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
         if (uPlane.Length < chroma) throw new ArgumentException("uPlane too short.", nameof(uPlane));
         if (vPlane.Length < chroma) throw new ArgumentException("vPlane too short.", nameof(vPlane));
         if (alpha.Length < pixels) throw new ArgumentException("alpha too short.", nameof(alpha));
+    }
 
-        int cw = (width + 1) >> 1;
-        _convert((int)chroma, rgba, yPlane, uPlane, vPlane, alpha, _tables.View, width, height, cw);
-        if (!cleanupTransparent) return;
-        int bw = (width + 7) >> 3, bh = (height + 7) >> 3;
-        int blocks = bw * bh;
-        if (_stats == null || _stats.Length < blocks)
-        {
-            _stats?.Dispose();
-            _runs?.Dispose();
-            _stats = _accelerator.Allocate1D<int>(blocks);
-            _runs = _accelerator.Allocate1D<int>(blocks);
-        }
-        _blockStats(blocks, alpha, yPlane, _stats.View, width, height);
-        _runStarts(blocks, _stats.View, _runs!.View, width, height);
-        _cleanupLuma((int)pixels, alpha, yPlane, _stats.View, _runs.View, width, height);
-        _cleanupChroma((int)chroma, uPlane, vPlane, _runs.View, width, height);
+    /// <summary>WebPCleanupTransparentArea of the planes.</summary>
+    private void Cleanup(int width, int height, ArrayView<byte> yPlane, ArrayView<byte> uPlane, ArrayView<byte> vPlane, ArrayView<byte> alpha)
+    {
+        int blocks = ((width + 7) >> 3) * ((height + 7) >> 3);
+        var stats = _stats.EnsureQueued(blocks);
+        var runs = _runs.EnsureQueued(blocks);
+        _blockStats(blocks, alpha, yPlane, stats, width, height);
+        _runStarts(blocks, stats, runs, width, height);
+        _cleanupLuma(width * height, alpha, yPlane, stats, runs, width, height);
+        _cleanupChroma((int)ChromaPlaneSize(width, height), uPlane, vPlane, runs, width, height);
     }
 
     // ------------------------------------------------------------------
@@ -151,9 +187,9 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
         return (y + 64) >> 7;           // kGammaTabRounder, GAMMA_TAB_FIX
     }
 
-    private static int ClipUV(int uv)
+    private static int ClipUV(int uv, int rounding)
     {
-        int s = (uv + (1 << 17) + (128 << 18)) >> 18;   // rounding YUV_HALF << 2, YUV_FIX + 2
+        int s = (uv + rounding + (128 << 18)) >> 18;   // YUV_FIX + 2
         bool inRange = (s & ~0xff) == 0;
         int clamped = s < 0 ? 0 : 255;
         return inRange ? s : clamped;
@@ -182,18 +218,27 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
         int x0 = cx * 2, y0 = cy * 2;
         bool hasX1 = x0 + 1 < width;
         bool hasY1 = y0 + 1 < height;
-        int x1 = hasX1 ? x0 + 1 : x0;
-        int y1 = hasY1 ? y0 + 1 : y0;
+        int i00 = y0 * width + x0;
 
+        // Luma and alpha of the (up to) four pixels this block owns, rounded with YUV_HALF.
+        WriteLumaAlpha(rgba, yPlane, alpha, i00 * 4, i00, 1 << 15);
+        if (hasX1) WriteLumaAlpha(rgba, yPlane, alpha, (i00 + 1) * 4, i00 + 1, 1 << 15);
+        if (hasY1) WriteLumaAlpha(rgba, yPlane, alpha, (i00 + width) * 4, i00 + width, 1 << 15);
+        bool both = hasX1 & hasY1;
+        if (both) WriteLumaAlpha(rgba, yPlane, alpha, (i00 + width + 1) * 4, i00 + width + 1, 1 << 15);
+
+        WriteChroma(rgba, uPlane, vPlane, t, width, height, cx, cy, index, 1 << 17, 1 << 17);
+    }
+
+    /// <summary>U and V of the 2x2 block (<paramref name="cx"/>, <paramref name="cy"/>); an odd last column / row repeats its sample.</summary>
+    private static void WriteChroma(ArrayView<byte> rgba, ArrayView<byte> uPlane, ArrayView<byte> vPlane, ArrayView<int> t,
+        int width, int height, int cx, int cy, int index, int roundingU, int roundingV)
+    {
+        int x0 = cx * 2, y0 = cy * 2;
+        int x1 = x0 + 1 < width ? x0 + 1 : x0;
+        int y1 = y0 + 1 < height ? y0 + 1 : y0;
         int p00 = (y0 * width + x0) * 4, p01 = (y0 * width + x1) * 4;
         int p10 = (y1 * width + x0) * 4, p11 = (y1 * width + x1) * 4;
-
-        // Luma and alpha of the (up to) four pixels this block owns.
-        WriteLumaAlpha(rgba, yPlane, alpha, p00, y0 * width + x0);
-        if (hasX1) WriteLumaAlpha(rgba, yPlane, alpha, p01, y0 * width + x1);
-        if (hasY1) WriteLumaAlpha(rgba, yPlane, alpha, p10, y1 * width + x0);
-        bool both = hasX1 & hasY1;
-        if (both) WriteLumaAlpha(rgba, yPlane, alpha, p11, y1 * width + x1);
 
         int a00 = rgba[p00 + 3], a01 = rgba[p01 + 3], a10 = rgba[p10 + 3], a11 = rgba[p11 + 3];
         int aSum = a00 + a01 + a10 + a11;
@@ -203,14 +248,14 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
         int g = Channel(t, rgba[p00 + 1], rgba[p01 + 1], rgba[p10 + 1], rgba[p11 + 1], a00, a01, a10, a11, aSum, weighted);
         int b = Channel(t, rgba[p00 + 2], rgba[p01 + 2], rgba[p10 + 2], rgba[p11 + 2], a00, a01, a10, a11, aSum, weighted);
 
-        uPlane[index] = (byte)ClipUV(-9719 * r - 19081 * g + 28800 * b);
-        vPlane[index] = (byte)ClipUV(28800 * r - 24116 * g - 4684 * b);
+        uPlane[index] = (byte)ClipUV(-9719 * r - 19081 * g + 28800 * b, roundingU);
+        vPlane[index] = (byte)ClipUV(28800 * r - 24116 * g - 4684 * b, roundingV);
     }
 
-    private static void WriteLumaAlpha(ArrayView<byte> rgba, ArrayView<byte> yPlane, ArrayView<byte> alpha, int p, int i)
+    private static void WriteLumaAlpha(ArrayView<byte> rgba, ArrayView<byte> yPlane, ArrayView<byte> alpha, int p, int i, int rounding)
     {
         int luma = 16839 * rgba[p] + 33059 * rgba[p + 1] + 6420 * rgba[p + 2];
-        yPlane[i] = (byte)((luma + (1 << 15) + (16 << 16)) >> 16);
+        yPlane[i] = (byte)((luma + rounding + (16 << 16)) >> 16);
         alpha[i] = rgba[p + 3];
     }
 
@@ -308,11 +353,13 @@ public sealed class WebPRgbaToYuvGpu : IDisposable
         }
     }
 
-    /// <summary>Release the table and cleanup buffers.</summary>
+    /// <summary>Release the tables and the working buffers.</summary>
     public void Dispose()
     {
         _tables.Dispose();
-        _stats?.Dispose();
-        _runs?.Dispose();
+        _stats.Dispose();
+        _runs.Dispose();
+        _random.Dispose(); _randomTable?.Dispose();
+        _sharpW.Dispose(); _sharpChroma.Dispose(); _sharpSums.Dispose(); _sharpState?.Dispose(); _sharpTable?.Dispose();
     }
 }

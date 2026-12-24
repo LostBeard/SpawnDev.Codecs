@@ -84,6 +84,8 @@
 		<EmbeddedResource Include="TestData\WebPLossy\*" />
 		<EmbeddedResource Include="TestData\WebPRgbToYuv\*" />
 		<EmbeddedResource Include="TestData\WebPLossyEnc\*" />
+		<!-- every setting of the lossy encoder: scripts/images/make_webp_lossy_option_fixtures.py, make_webp_import_fixtures.py -->
+		<EmbeddedResource Include="TestData\WebPLossyOptions\*" />
 		<EmbeddedResource Include="TestData\WebPLossyAlpha\*" />
 		<EmbeddedResource Include="TestData\WebPAnimLossy\*" />
 		<EmbeddedResource Include="TestData\WebPAlphLibwebp\*" />
