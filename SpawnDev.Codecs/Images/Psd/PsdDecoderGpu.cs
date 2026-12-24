@@ -218,6 +218,7 @@ public sealed class PsdDecoderGpu : IDisposable
         /// <summary>One more zlib stream; where its bytes will be.</summary>
         public long Stream(long at, long length, long size)
         {
+            if (size > 1032 * length) throw PsdFile.Damaged(TooShort);   // (the most DEFLATE gives)
             long to = Unzipped;
             Unzipped += size + 3 & ~3L;
             if (Unzipped > int.MaxValue) throw PsdFile.Damaged("a zlib stream of more than 2 GB");
@@ -318,12 +319,19 @@ public sealed class PsdDecoderGpu : IDisposable
         return w;
     }
 
+    /// <summary>The rows and ints of all planes; a picture whose numbers do not fit the kernels' is refused.</summary>
+    private static (long Rows, long Ints) CheckSize(Work w, PixelFormat? format)
+    {
+        long rows = (long)w.Planes * w.Height, ints = rows * w.Job[PsdJob.RowInts];
+        if (rows >= int.MaxValue || ints > int.MaxValue || (long)w.Width * w.Height * (format == PixelFormat.Rgba16 ? 8 : 4) > int.MaxValue) throw PsdFile.Damaged($"a picture of {w.Width}x{w.Height} is too large");
+        return (rows, ints);
+    }
+
     /// <summary>Make the planes, then RGBA of them (<paramref name="format"/>) or, without a format, the first one's samples.</summary>
     private async Task RunAsync(Source source, Work w, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat? format)
     {
         RequireScatter();
-        long rows = (long)w.Planes * w.Height, ints = rows * w.Job[PsdJob.RowInts];
-        if (rows >= int.MaxValue || ints > int.MaxValue || (long)w.Width * w.Height * (format == PixelFormat.Rgba16 ? 8 : 4) > int.MaxValue) throw PsdFile.Damaged($"a picture of {w.Width}x{w.Height} is too large");
+        var (rows, ints) = CheckSize(w, format);
         var (file, zero) = source.Stage(w.From, w.To);
         w.Move(zero);
         w.Job[PsdJob.Wide] = format == PixelFormat.Rgba16 ? 1 : 0;
@@ -360,7 +368,8 @@ public sealed class PsdDecoderGpu : IDisposable
         if (output.Length < bytes) throw new ArgumentException($"output must hold {bytes} bytes for {what}.", nameof(output));
     }
 
-    private Task PictureAsync(Source source, PsdFile f, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format)
+    /// <param name="output">Asked for when the file has been found to hold the picture.</param>
+    private Task PictureAsync(Source source, PsdFile f, Func<ArrayView1D<byte, Stride1D.Dense>> output, PixelFormat format)
     {
         var channels = Enumerable.Range(0, f.Colours).ToList();
         if (f.Transparency >= 0) channels.Add(f.Transparency);
@@ -368,7 +377,8 @@ public sealed class PsdDecoderGpu : IDisposable
         w.Job[PsdJob.Alpha] = f.Transparency >= 0 ? f.Colours : -1;
         w.Job[PsdJob.Matted] = f.Matted ? 1 : 0;
         w.Job[PsdJob.Transparent] = f.TransparentEntry;
-        return RunAsync(source, w, output, format);
+        CheckSize(w, format);
+        return RunAsync(source, w, output(), format);
     }
 
     private static PsdLayerInfo LayerOf(PsdFile f, int index)
@@ -379,14 +389,15 @@ public sealed class PsdDecoderGpu : IDisposable
 
     private static ImageInfo InfoOf(PsdFile f, PsdLayerInfo layer) => new(ImageFormat.Psd, layer.Width, layer.Height, layer.HasAlpha, f.Depth);
 
-    private Task LayerAsync(Source source, PsdFile f, PsdLayerInfo layer, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format)
+    private Task LayerAsync(Source source, PsdFile f, PsdLayerInfo layer, Func<ArrayView1D<byte, Stride1D.Dense>> output, PixelFormat format)
     {
         if (!layer.HasPixels) throw new ImageDecodeException(ImageFormat.Psd, $"layer {layer.Index} (\"{layer.Name}\") has no pixels (PsdLayerInfo.HasPixels)");
         var ids = Enumerable.Range(0, f.Colours).ToList();
         if (layer.HasAlpha) ids.Add(-1);
         var w = Of(f, layer, ids);
         w.Job[PsdJob.Alpha] = layer.HasAlpha ? f.Colours : -1;
-        return RunAsync(source, w, output, format);
+        CheckSize(w, format);
+        return RunAsync(source, w, output(), format);
     }
 
     /// <summary>The planes of one channel, and its size.</summary>
@@ -435,7 +446,7 @@ public sealed class PsdDecoderGpu : IDisposable
         var source = From(file, fileLength);
         var f = await OpenAsync(source);
         RequireRoom(output, f.Info.GetPixelBufferSize(format), $"{f.Width}x{f.Height} {format}");
-        await PictureAsync(source, f, output, format);
+        await PictureAsync(source, f, () => output, format);
         return f.Info;
     }
 
@@ -454,7 +465,7 @@ public sealed class PsdDecoderGpu : IDisposable
         var f = await OpenAsync(source);
         var layer = LayerOf(f, index);
         RequireRoom(output, layer.GetPixelBufferSize(format), $"{layer.Width}x{layer.Height} {format}");
-        await LayerAsync(source, f, layer, output, format);
+        await LayerAsync(source, f, layer, () => output, format);
         return layer;
     }
 
@@ -479,7 +490,7 @@ public sealed class PsdDecoderGpu : IDisposable
         {
             cancellationToken.ThrowIfCancellationRequested();
             RequireRoom(output, layer.GetPixelBufferSize(format), $"{layer.Width}x{layer.Height} {format}");
-            await LayerAsync(source, f, layer, output, format);
+            await LayerAsync(source, f, layer, () => output, format);
             await onLayer(layer);
         }
         return f.Facts;
@@ -528,7 +539,7 @@ public sealed class PsdDecoderGpu : IDisposable
         var source = From(file);
         var f = await OpenAsync(source);
         long bytes = f.Info.GetPixelBufferSize(format);
-        await PictureAsync(source, f, _stageOut.Ensure(bytes), format);
+        await PictureAsync(source, f, () => _stageOut.Ensure(bytes), format);
         return new DecodedImage(f.Info, await DeviceTransfer.DownloadAsync(_stageOut.View, bytes), format);
     }
 
@@ -544,7 +555,7 @@ public sealed class PsdDecoderGpu : IDisposable
     private async Task<DecodedImage> ManagedLayerAsync(Source source, PsdFile f, PsdLayerInfo layer, PixelFormat format)
     {
         long bytes = layer.GetPixelBufferSize(format);
-        await LayerAsync(source, f, layer, _stageOut.Ensure(Math.Max(4, bytes)), format);
+        await LayerAsync(source, f, layer, () => _stageOut.Ensure(Math.Max(4, bytes)), format);
         return new DecodedImage(InfoOf(f, layer), await DeviceTransfer.DownloadAsync(_stageOut.View, bytes), format);
     }
 
@@ -579,6 +590,7 @@ public sealed class PsdDecoderGpu : IDisposable
         var w = ChannelOf(f, file.Length, layerIndex, channel);
         int each = f.Facts.BytesPerSample;
         long bytes = (long)w.Width * w.Height * each;
+        CheckSize(w, null);
         await RunAsync(source, w, _stageOut.Ensure(Math.Max(4, bytes)), null);
         return new PsdChannel(w.Width, w.Height, each, await DeviceTransfer.DownloadAsync(_stageOut.View, bytes));
     }
@@ -622,7 +634,7 @@ public sealed class PsdDecoderGpu : IDisposable
         var source = new ScriptSource(this, bytes);
         var f = await OpenAsync(source);
         long size = f.Info.GetPixelBufferSize(format);
-        await PictureAsync(source, f, _stageOut.Ensure(size), format);
+        await PictureAsync(source, f, () => _stageOut.Ensure(size), format);
         return new DecodedImageJS(f.Info, await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, size), format);
     }
 
@@ -641,7 +653,7 @@ public sealed class PsdDecoderGpu : IDisposable
     private async Task<DecodedImageJS> ScriptLayerAsync(Source source, PsdFile f, PsdLayerInfo layer, PixelFormat format)
     {
         long size = layer.GetPixelBufferSize(format);
-        await LayerAsync(source, f, layer, _stageOut.Ensure(Math.Max(4, size)), format);
+        await LayerAsync(source, f, layer, () => _stageOut.Ensure(Math.Max(4, size)), format);
         return new DecodedImageJS(InfoOf(f, layer), await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, size), format);
     }
 

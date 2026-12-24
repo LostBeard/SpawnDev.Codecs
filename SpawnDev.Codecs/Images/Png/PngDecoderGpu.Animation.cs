@@ -100,11 +100,14 @@ public sealed partial class PngDecoderGpu
         var info = picture.ToInfo();
         int declared = picture.ApngFrames;
         if (declared <= 0)
+        {
+            CheckData(picture, picture.IdatTotal, "image data");
             return new FrameList
             {
                 Meta = meta, Picture = picture, Canvas = info,
                 Frames = new[] { new ImageFrameInfo(0, 0, 0, info.Width, info.Height, 0, FrameDispose.None, FrameBlend.Source) },
             };
+        }
 
         if (meta[PngMeta.BadFrameCrcChunk] != 0)
             throw new ImageDecodeException(ImageFormat.Png, $"animation chunk #{meta[PngMeta.BadFrameCrcChunk]} has a bad CRC");
@@ -147,7 +150,9 @@ public sealed partial class PngDecoderGpu
             if (frames[k].Dispose == FrameDispose.Background || (k == 0 && frames[k].Dispose == FrameDispose.Previous)) covered = false;
             else if (frames[k].Dispose == FrameDispose.Previous) covered = before;
         }
-        return new FrameList { Meta = meta, Picture = picture, Table = records, Frames = frames, Canvas = info with { HasAlpha = !opaque } };
+        var list = new FrameList { Meta = meta, Picture = picture, Table = records, Frames = frames, Canvas = info with { HasAlpha = !opaque } };
+        for (int k = 0; k < found; k++) CheckData(list.LayoutOf(k, PixelFormat.Rgba8), list.Field(k, ApngFrame.Bytes), $"frame {k} of the animation");
+        return list;
     }
 
     /// <summary>

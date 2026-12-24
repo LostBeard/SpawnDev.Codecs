@@ -282,6 +282,7 @@ public sealed partial class PngDecoderGpu : IDisposable
     {
         var meta = await ScanAsync(file, fileLength);
         var layout = ComputeLayout(meta, format);
+        CheckData(layout, layout.IdatTotal, "image data");
         var info = layout.ToInfo();
         long outBytes = info.GetPixelBufferSize(format);
         if (output.Length < outBytes)
@@ -298,6 +299,7 @@ public sealed partial class PngDecoderGpu : IDisposable
     {
         var meta = await ScanAsync(_stageIn.View, fileLength);
         var layout = ComputeLayout(meta, format);
+        CheckData(layout, layout.IdatTotal, "image data");
         var info = layout.ToInfo();
         _stageOut.Ensure(info.GetPixelBufferSize(format));
         await DecodePictureAsync(_stageIn.View, layout, _stageOut.View);
@@ -309,6 +311,13 @@ public sealed partial class PngDecoderGpu : IDisposable
     /// with the stage's name, so the caller can attribute the time since its previous call. Null in normal decoding.
     /// </summary>
     internal static Action<string>? Trace;
+
+    /// <summary>Refuse a picture that so many compressed bytes cannot hold (DEFLATE gives 1032 for one at most), before memory is taken for it.</summary>
+    private static void CheckData(Layout layout, long bytes, string what)
+    {
+        if (layout.RawSize > 1032 * bytes)
+            throw new ImageDecodeException(ImageFormat.Png, $"{what}: {bytes} bytes cannot hold {layout.Width}x{layout.Height} pixels of {layout.BitsPerPixel} bits");
+    }
 
     /// <summary>The file's own picture: its IDAT chunks.</summary>
     private Task DecodePictureAsync(ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> output)

@@ -246,6 +246,9 @@ public sealed class FlacDecoderGpu : IDisposable
         mHost = await meta.CopyToHostAsync();
         int frames = mHost[K.MFrames];
         long walked = (await frameSamples.View.SubView(frames, 1).CopyToHostAsync())[0];
+        // A file that was cut off is filled up with silence to the length it says. That length must be possible: a frame has at most 65535 samples and at least 10 bytes and one a channel.
+        long most = (length / (10L + channels) + 1) * 65535;
+        if (si.TotalSamplesPerChannel > most) throw new InvalidDataException($"FLAC: the header says {si.TotalSamplesPerChannel} samples, {length} bytes of frames hold {most} at most.");
         long total = Math.Max(walked, si.TotalSamplesPerChannel);
 
         // 5. frames -> channel-major regions

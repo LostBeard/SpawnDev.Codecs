@@ -14,6 +14,8 @@
 - **FIXED: GDeflate streams of 2 GB and more** (`GDeflateDecompressorGpu`; since 1.0.0) are refused now (`GDeflateError.TooLarge`), before memory is taken.
 - **FIXED: a damaged MP4 file could take all memory** (`Mp4Demuxer`, and with it `VideoLoaderGpu`, `AudioLoaderGpu` and AVIF animations; `Av1Packets`; since 1.1.18) **or end the program**
   (`Mp4BoxReader`; since 1.0.0).
+- **Files whose data cannot hold what their headers say are refused before memory is taken**: PNG, PSD, lossy WebP, FLAC, Vorbis and WeightPack. AVIF takes its output when the first picture
+  has been decoded, and refuses grids with cells outside of the picture. Lossy WebP and animated PNG of this kind are refused already when their facts are read.
 - **NEW: AV1 files with 10 and 12 bits a sample, with named colours and without colour**: `VideoFileEncodeOptions.Av1BitDepth`, `Av1Colors` (`VideoColors.Bt709`, `Bt2020`, `Bt2020Pq` and
   `Bt2020Hlg` for high dynamic range, or any codes of H.273 with a matrix of BT.601, BT.709, SMPTE 240M or BT.2020) and `Av1Monochrome`. The frames' floats become samples of that depth
   directly. The stream and the container (MP4's `colr` box, Matroska's Colour element) name the colours; ffmpeg and `VideoLoaderGpu` show the same pictures. Files with 8 bits and no named

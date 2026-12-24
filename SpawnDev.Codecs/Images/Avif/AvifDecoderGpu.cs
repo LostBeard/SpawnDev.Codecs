@@ -201,6 +201,8 @@ public sealed class AvifDecoderGpu : IDisposable
             {
                 whole = format with { Width = width, Height = height };
                 if ((long)size.Width * columns < width || (long)size.Height * rows < height) throw AvifFile.Damaged("a grid larger than its cells");
+                // (each may be decoded for nothing otherwise, and each may be as large as AV1 allows)
+                if ((long)size.Width * (columns - 1) >= width || (long)size.Height * (rows - 1) >= height) throw AvifFile.Damaged("a grid with cells outside of its picture");
                 if (whole.PlanarBytes > int.MaxValue) throw AvifFile.Damaged("a grid that is too large");
                 planes = (alpha ? _gridAlpha : _gridColour).Ensure(whole.PlanarBytes);
             }
@@ -328,13 +330,14 @@ public sealed class AvifDecoderGpu : IDisposable
     }
 
     /// <summary>Decode the wanted frames; <paramref name="output"/> has one while <paramref name="onFrame"/> runs.</summary>
-    private async Task<ImageInfo> DecodeFramesCoreAsync(AvifFile file, ArrayView1D<byte, Stride1D.Dense> output, Func<ImageFrameInfo, Task>? onFrame, Func<int, bool>? want,
+    /// <param name="given">The caller's output; without one the stage buffer, which is taken when the first picture has been decoded: AV1 has no least size for a frame, but damaged data show there.</param>
+    private async Task<ImageInfo> DecodeFramesCoreAsync(AvifFile file, ArrayView1D<byte, Stride1D.Dense>? given, Func<ImageFrameInfo, Task>? onFrame, Func<int, bool>? want,
         PixelFormat format, AvifDecodeOptions? options, CancellationToken cancellationToken)
     {
         options?.Validate();
         var info = InfoOf(file, options);
         long bytes = info.GetPixelBufferSize(format);
-        if (output.Length < bytes) throw new ArgumentException($"output must hold {bytes} bytes for {info.Width}x{info.Height} {format}.", nameof(output));
+        if (given is { } room && room.Length < bytes) throw new ArgumentException($"output must hold {bytes} bytes for {info.Width}x{info.Height} {format}.", "output");
         var (width, height) = file.Size;
         if ((long)width * height * ImageInfo.BytesPerPixel(format) > int.MaxValue) throw AvifFile.Damaged($"a picture of {width}x{height} is too large");
         bool transform = options?.ApplyTransforms == true && (file.Orientation != 1 || file.CleanAperture is { } part && part != (0, 0, width, height));
@@ -357,7 +360,7 @@ public sealed class AvifDecoderGpu : IDisposable
             var colour = await DecodeItemAsync(file, shown.Item, alpha: false, options?.Layer);
             (Av1PictureFormat, ArrayView<byte>)? alpha = shown.Alpha == null ? null : await DecodeItemAsync(file, shown.Alpha, alpha: true, options?.Layer);
             await EnsureMatrixAsync(file.Nclx, colour.Format);
-            Convert(file, colour, alpha, shown.Premultiplied, output, format, transform, options, map);
+            Convert(file, colour, alpha, shown.Premultiplied, given ?? _stageOut.Ensure(bytes), format, transform, options, map);
             await _accelerator.SynchronizeAsync();
             if (onFrame != null) await onFrame(frames[0]);
             return info;
@@ -386,7 +389,7 @@ public sealed class AvifDecoderGpu : IDisposable
                 if (colour is not { } c || alphaDecoder != null && alpha is null) throw AvifFile.Damaged($"frame {k} shows no picture");
                 if (c.Format.Width != width || c.Format.Height != height) throw AvifFile.Damaged($"frame {k} is {c.Format.Width}x{c.Format.Height}, the track {width}x{height}");
                 await EnsureMatrixAsync(file.Nclx, c.Format);
-                Convert(file, (c.Format, c.Planes), alpha is { } a ? (a.Format, a.Planes) : null, file.Premultiplied, output, format, transform, options, default);
+                Convert(file, (c.Format, c.Planes), alpha is { } a ? (a.Format, a.Planes) : null, file.Premultiplied, given ?? _stageOut.Ensure(bytes), format, transform, options, default);
                 await _accelerator.SynchronizeAsync();
                 if (onFrame != null) await onFrame(frames[k]);
             }
@@ -414,8 +417,7 @@ public sealed class AvifDecoderGpu : IDisposable
     private async Task<ImageInfo> DecodeToStageAsync(AvifFile file, int frameIndex, PixelFormat format, AvifDecodeOptions? options)
     {
         CheckFrame(file, frameIndex);
-        _stageOut.Ensure(InfoOf(file, options).GetPixelBufferSize(format));
-        return await DecodeFramesCoreAsync(file, _stageOut.View, null, k => k == frameIndex, format, options, default);
+        return await DecodeFramesCoreAsync(file, null, null, k => k == frameIndex, format, options, default);
     }
 
     // ------------------------------------------------------------------
@@ -543,8 +545,7 @@ public sealed class AvifDecoderGpu : IDisposable
         var avif = Open(file);
         var info = InfoOf(avif, options);
         long bytes = info.GetPixelBufferSize(format);
-        _stageOut.Ensure(bytes);
-        return await DecodeFramesCoreAsync(avif, _stageOut.View, async frame => await onFrame(frame, new DecodedImage(info, await DeviceTransfer.DownloadAsync(_stageOut.View, bytes), format)),
+        return await DecodeFramesCoreAsync(avif, null, async frame => await onFrame(frame, new DecodedImage(info, await DeviceTransfer.DownloadAsync(_stageOut.View, bytes), format)),
             want, format, options, cancellationToken);
     }
 
@@ -612,8 +613,7 @@ public sealed class AvifDecoderGpu : IDisposable
         var avif = Open(file);
         var info = InfoOf(avif, options);
         long bytes = info.GetPixelBufferSize(format);
-        _stageOut.Ensure(bytes);
-        return await DecodeFramesCoreAsync(avif, _stageOut.View, async frame => await onFrame(frame, new DecodedImageJS(info, await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, bytes), format)),
+        return await DecodeFramesCoreAsync(avif, null, async frame => await onFrame(frame, new DecodedImageJS(info, await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, bytes), format)),
             want, format, options, cancellationToken);
     }
 

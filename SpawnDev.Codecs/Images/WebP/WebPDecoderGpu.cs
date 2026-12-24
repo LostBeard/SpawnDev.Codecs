@@ -200,6 +200,9 @@ public sealed class WebPDecoderGpu : IDisposable
         var layout = new Layout { Meta = meta };
         if (layout.Animated)
             layout.Frames = await _frames.View.SubView(0, (long)layout.FrameCount * WebPMeta.FrameStride).CopyToHostAsync();
+        if (!layout.Animated && layout.StillKind is 2 or 3) CheckLossy(layout.Width, layout.Height, meta[WebPMeta.ImageLength]);
+        for (int k = 0; layout.Animated && k < layout.FrameCount; k++)
+            if (layout.FrameField(k, WebPMeta.FrKind) is 2 or 3) CheckLossy(layout.FrameField(k, WebPMeta.FrW), layout.FrameField(k, WebPMeta.FrH), layout.FrameField(k, WebPMeta.FrLength));
         return layout;
     }
 
@@ -354,6 +357,16 @@ public sealed class WebPDecoderGpu : IDisposable
         if (format == PixelFormat.Rgba16) _pixel.Widen(canvas, output, layout.Width * layout.Height * 4);
         await _accelerator.SynchronizeAsync();
         return info;
+    }
+
+    /// <summary>
+    /// Refuse a VP8 picture that so many bytes cannot hold, before memory is taken for it. Each macroblock says how it is predicted, with probabilities that are fixed in a key frame (RFC 6386,
+    /// 11.2): 0.82 bits at least for luma (145 of 256) and 0.85 for chroma (142 of 256). One and a half are asked for.
+    /// </summary>
+    private static void CheckLossy(int width, int height, int bytes)
+    {
+        long blocks = (long)((width + 15) >> 4) * ((height + 15) >> 4);
+        if (3 * blocks > 2 * (8L * bytes + 16)) throw new ImageDecodeException(ImageFormat.WebP, $"{bytes} bytes of VP8 data cannot hold {width}x{height} pixels");
     }
 
     /// <summary>Grow the working buffers for images up to the given sizes (called at the START of a public call).</summary>
