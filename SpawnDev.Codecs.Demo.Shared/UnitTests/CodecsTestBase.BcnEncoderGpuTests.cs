@@ -127,7 +127,7 @@ public abstract partial class CodecsTestBase
                 True(worst <= 24, $"{f}: worst channel error {worst} on a smooth gradient (edge blocks repeat the edge pixels)");
             }
             await ThrowsAsync<ArgumentException>(() => enc.EncodeAsync(rgba.AsMemory(0, 16), w, h, BcnFormat.Bc1), "short rgba");
-            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(rgba, w, h, (BcnFormat)2), "no such format");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(rgba, w, h, (BcnFormat)8), "no such format");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(rgba, 0, h, BcnFormat.Bc1), "zero width");
         }
         finally { ReleaseAccelerator(ctx, acc); }

@@ -1,13 +1,16 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// BCn texture block decoder on the accelerator: BC1, BC3, BC4, BC5 and BC7 blocks to RGBA8, exactly as the reference
-// decoders read them (texture2ddecoder and Pillow, cross-checked by scripts/texture/make_bcn_fixtures.py):
+// BCn texture block decoder on the accelerator: BC1, BC2, BC3, BC4, BC5 and BC7 blocks to RGBA8, exactly as the reference
+// decoders read them (texture2ddecoder and Pillow, cross-checked by scripts/texture/make_bcn_fixtures.py; BC2 and the signed
+// formats: DirectXTex and Pillow, scripts/texture/make_bc6h_fixtures.py). BC6H decodes to 16-bit floats, in BcnDecoderGpu.Half.cs:
 //   BC1  RGB 5:6:5 endpoints; c0 > c1: 4 colours (2 c0 + c1) / 3, (c0 + 2 c1) / 3; else 3 colours (c0 + c1) / 2 and
 //        index 3 = transparent black. 5:6:5 expands by bit replication.
+//   BC2  16 alphas of 4 bits (times 17) + a BC1 colour block read in 4-colour mode.
 //   BC3  BC4-style alpha block + a BC1 colour block read in 4-colour mode whatever c0 vs c1 (the D3D spec).
 //   BC4  one channel: a0 > a1: 8 values ((7 - i) a0 + i a1) / 7; else 6 values ((5 - i) a0 + i a1) / 5, then 0, 255.
-//        Output (r, 0, 0, 255).
-//   BC5  two BC4 blocks (red, green). Output (r, g, 0, 255).
+//        Output (r, 0, 0, 255). Signed: the ends are bytes from -127 to 127 (-128 counts as -127), the values between them
+//        rounded to the nearest, the last two -127 and 127; output (r, 0, 0, 127), every byte signed, as R8G8B8A8_SNORM.
+//   BC5  two BC4 blocks (red, green). Output (r, g, 0, 255), signed (r, g, 0, 127).
 //   BC7  the BPTC modes 0-7 (subsets, partitions from Bc7Tables, p-bits, rotation, index selection); interpolation
 //        ((64 - w) e0 + w e1 + 32) >> 6; the reserved mode (no mode bit) decodes to (0, 0, 0, 0).
 // One thread per output pixel (gather form: a thread reads its block and decodes only what its pixel needs and writes
@@ -26,18 +29,30 @@ public enum BcnFormat
 {
     /// <summary>BC1 (DXT1): RGB + 1-bit alpha, 8 bytes per 4x4 block.</summary>
     Bc1 = 1,
+    /// <summary>BC2 (DXT3): RGBA with 4 bits of alpha a pixel, 16 bytes per block.</summary>
+    Bc2 = 2,
     /// <summary>BC3 (DXT5): RGBA, 16 bytes per block.</summary>
     Bc3 = 3,
     /// <summary>BC4: one channel, 8 bytes per block (decoded to red).</summary>
     Bc4 = 4,
     /// <summary>BC5: two channels, 16 bytes per block (decoded to red and green).</summary>
     Bc5 = 5,
+    /// <summary>BC6H (BPTC) for 16-bit floats from 0 up: RGB, 16 bytes per block. Its pixels are RGBA16F: <see cref="BcnDecoderGpu.DecodeHalf"/>, <see cref="BcnEncoderGpu.EncodeHalf"/>.</summary>
+    Bc6hUnsigned = 6,
     /// <summary>BC7 (BPTC): RGBA, 16 bytes per block.</summary>
     Bc7 = 7,
+    /// <summary>BC1 with transparent pixels (DXT1a): encoding makes the pixels of an alpha below 128 transparent black; decoding is that of <see cref="Bc1"/>.</summary>
+    Bc1Alpha = 11,
+    /// <summary>BC4 of signed bytes: one channel from -1 to 1 (as DXGI's BC4_SNORM). Pixels are signed bytes too.</summary>
+    Bc4Signed = 14,
+    /// <summary>BC5 of signed bytes: two channels from -1 to 1, as of normal maps (as DXGI's BC5_SNORM). Pixels are signed bytes too.</summary>
+    Bc5Signed = 15,
+    /// <summary>BC6H for 16-bit floats of either sign: RGB, 16 bytes per block. Its pixels are RGBA16F, as those of <see cref="Bc6hUnsigned"/>.</summary>
+    Bc6hSigned = 16,
 }
 
-/// <summary>Decodes BCn texture blocks to RGBA8 on an ILGPU accelerator.</summary>
-public sealed class BcnDecoderGpu : IDisposable
+/// <summary>Decodes BCn texture blocks to RGBA8 (BC6H: to RGBA16F) on an ILGPU accelerator.</summary>
+public sealed partial class BcnDecoderGpu : IDisposable
 {
     // Table layout (ints): BC7 partitions and anchors, then the interpolation weights.
     private const int P2Base = 0, A2Base = P2Base + 1024, P3Base = A2Base + 64, A3bBase = P3Base + 1024, A3cBase = A3bBase + 64;
@@ -100,7 +115,7 @@ public sealed class BcnDecoderGpu : IDisposable
     }
 
     /// <summary>Bytes of one 4x4 block of <paramref name="format"/>.</summary>
-    public static int BlockBytes(BcnFormat format) => format is BcnFormat.Bc1 or BcnFormat.Bc4 ? 8 : 16;
+    public static int BlockBytes(BcnFormat format) => format is BcnFormat.Bc1 or BcnFormat.Bc1Alpha or BcnFormat.Bc4 or BcnFormat.Bc4Signed ? 8 : 16;
 
     /// <summary>Bytes of the blocks of a <paramref name="width"/> x <paramref name="height"/> picture (whole 4x4 blocks).</summary>
     public static long BlocksSize(BcnFormat format, int width, int height) =>
@@ -108,7 +123,8 @@ public sealed class BcnDecoderGpu : IDisposable
 
     /// <summary>
     /// Queue the decode of <paramref name="blocks"/> (row-major 4x4 blocks) into <paramref name="rgba"/>: width x height
-    /// pixels of 4 bytes (R, G, B, A), tightly packed. Synchronize before reading it.
+    /// pixels of 4 bytes (R, G, B, A), tightly packed; signed bytes from the signed formats. BC6H: <see cref="DecodeHalf"/>.
+    /// Synchronize before reading it.
     /// </summary>
     public void Decode(ArrayView1D<byte, Stride1D.Dense> blocks, BcnFormat format, int width, int height, ArrayView1D<byte, Stride1D.Dense> rgba)
     {
@@ -149,8 +165,9 @@ public sealed class BcnDecoderGpu : IDisposable
 
     private static void Validate(BcnFormat format, int width, int height)
     {
-        if (format is not (BcnFormat.Bc1 or BcnFormat.Bc3 or BcnFormat.Bc4 or BcnFormat.Bc5 or BcnFormat.Bc7))
-            throw new ArgumentOutOfRangeException(nameof(format));
+        if (format is BcnFormat.Bc6hUnsigned or BcnFormat.Bc6hSigned)
+            throw new ArgumentOutOfRangeException(nameof(format), "BC6H decodes to 16-bit floats: DecodeHalf.");
+        if (!Enum.IsDefined(format)) throw new ArgumentOutOfRangeException(nameof(format));
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         if ((long)width * height > int.MaxValue / 4) throw new ArgumentOutOfRangeException(nameof(width), "picture too large");
@@ -166,27 +183,36 @@ public sealed class BcnDecoderGpu : IDisposable
         int bw = (width + 3) >> 2;
         int block = (y >> 2) * bw + (x >> 2);
         int p = ((y & 3) << 2) | (x & 3);
+        bool one = (format == (int)BcnFormat.Bc4) | (format == (int)BcnFormat.Bc4Signed);
+        bool two = (format == (int)BcnFormat.Bc5) | (format == (int)BcnFormat.Bc5Signed);
+        bool signed = (format == (int)BcnFormat.Bc4Signed) | (format == (int)BcnFormat.Bc5Signed);
+        bool bc1 = (format == (int)BcnFormat.Bc1) | (format == (int)BcnFormat.Bc1Alpha);
         uint px;
-        if (format == (int)BcnFormat.Bc1)
-            px = Bc1Colour(Word(blocks, block * 8), Word(blocks, block * 8 + 4), p, false);
-        else if (format == (int)BcnFormat.Bc3)
-        {
-            int at = block * 16;
-            uint rgb = Bc1Colour(Word(blocks, at + 8), Word(blocks, at + 12), p, true) & 0x00FFFFFFu;
-            px = rgb | ((uint)Bc4Value(Word(blocks, at), Word(blocks, at + 4), p) << 24);
-        }
-        else if (format == (int)BcnFormat.Bc4)
-            px = (uint)Bc4Value(Word(blocks, block * 8), Word(blocks, block * 8 + 4), p) | 0xFF000000u;
-        else if (format == (int)BcnFormat.Bc5)
-        {
-            int at = block * 16;
-            px = (uint)Bc4Value(Word(blocks, at), Word(blocks, at + 4), p)
-                | ((uint)Bc4Value(Word(blocks, at + 8), Word(blocks, at + 12), p) << 8) | 0xFF000000u;
-        }
-        else
+        if (format == (int)BcnFormat.Bc7)
         {
             int at = block * 16;
             px = Bc7Pixel(Word(blocks, at), Word(blocks, at + 4), Word(blocks, at + 8), Word(blocks, at + 12), p, t);
+        }
+        else
+        {
+            // Up to two halves of 8 bytes: BC1's colours or a channel's values; BC2 and BC3 have the alphas first.
+            bool small = bc1 | one;
+            int at = block * (small ? 8 : 16);
+            uint a0 = Word(blocks, at), a1 = Word(blocks, at + 4);
+            uint b0 = small ? 0u : Word(blocks, at + 8), b1 = small ? 0u : Word(blocks, at + 12);
+            if (one | two)
+            {
+                px = signed ? 0x7F000000u : 0xFF000000u;
+                int channels = two ? 2 : 1;
+                for (int c = 0; c < channels; c++)
+                    px |= (uint)(Bc4Value(c == 0 ? a0 : b0, c == 0 ? a1 : b1, p, signed) & 0xFF) << (8 * c);
+            }
+            else
+            {
+                px = Bc1Colour(bc1 ? a0 : b0, bc1 ? a1 : b1, p, !bc1);
+                if (format == (int)BcnFormat.Bc2) px = (px & 0x00FFFFFFu) | (((p < 8 ? a0 : a1) >> (4 * (p & 7))) & 15u) * 17u << 24;
+                else if (format == (int)BcnFormat.Bc3) px = (px & 0x00FFFFFFu) | (uint)Bc4Value(a0, a1, p, false) << 24;
+            }
         }
         int o = index * 4;
         rgba[o] = (byte)px;
@@ -199,7 +225,7 @@ public sealed class BcnDecoderGpu : IDisposable
     private static uint Word(ArrayView<byte> d, int at) =>
         d[at] | ((uint)d[at + 1] << 8) | ((uint)d[at + 2] << 16) | ((uint)d[at + 3] << 24);
 
-    /// <summary>BC1 colour of pixel <paramref name="p"/> (packed RGBA); <paramref name="fourColour"/> forces 4-colour mode (BC3).</summary>
+    /// <summary>BC1 colour of pixel <paramref name="p"/> (packed RGBA); <paramref name="fourColour"/> forces 4-colour mode (BC2, BC3).</summary>
     private static uint Bc1Colour(uint ends, uint indices, int p, bool fourColour)
     {
         uint c0 = ends & 0xFFFFu, c1 = ends >> 16;
@@ -223,10 +249,20 @@ public sealed class BcnDecoderGpu : IDisposable
     private static int Expand5(int v) => (v << 3) | (v >> 2);
     private static int Expand6(int v) => (v << 2) | (v >> 4);
 
-    /// <summary>BC4 value of pixel <paramref name="p"/> from the block's two words (a0, a1, then 16 3-bit indices).</summary>
-    private static int Bc4Value(uint lo, uint hi, int p)
+    /// <summary>BC4 value of pixel <paramref name="p"/> from the block's two words (a0, a1, then 16 3-bit indices); signed: from -127 to 127.</summary>
+    private static int Bc4Value(uint lo, uint hi, int p, bool signed)
     {
         int a0 = (int)(lo & 0xFFu), a1 = (int)((lo >> 8) & 0xFFu);
+        if (signed)
+        {
+            a0 = (sbyte)a0;
+            a1 = (sbyte)a1;
+        }
+        // The two ends are compared as they are stored; -128 and -127 then mean the same.
+        bool eight = a0 > a1;
+        int least = signed ? -127 : 0, most = signed ? 127 : 255;
+        a0 = a0 < least ? least : a0;
+        a1 = a1 < least ? least : a1;
         // Index bits start at bit 16 of the 64-bit block: 3 bits per pixel, possibly straddling the two words.
         int bit = 16 + 3 * p;
         uint idxBits;
@@ -234,17 +270,16 @@ public sealed class BcnDecoderGpu : IDisposable
         else if (bit >= 32) idxBits = hi >> (bit - 32);
         else idxBits = (lo >> bit) | (hi << (32 - bit));
         int i = (int)(idxBits & 7u);
-        int v;
-        if (i == 0) v = a0;
-        else if (i == 1) v = a1;
-        else if (a0 > a1) v = ((8 - i) * a0 + (i - 1) * a1) / 7;
-        else if (i == 6) v = 0;
-        else if (i == 7) v = 255;
-        else v = ((6 - i) * a0 + (i - 1) * a1) / 5;
-        return v;
+        if (i == 0) return a0;
+        if (i == 1) return a1;
+        if (!eight & (i >= 6)) return i == 6 ? least : most;
+        int parts = eight ? 7 : 5, sum = (parts + 1 - i) * a0 + (i - 1) * a1;
+        // Unsigned values are cut, as the reference decoders do; signed ones go to the nearest (7 and 5 leave no halves).
+        if (signed) sum += sum < 0 ? -(parts >> 1) : parts >> 1;
+        return sum / parts;
     }
 
-    /// <summary><paramref name="count"/> (at most 8) bits of the 128-bit block at <paramref name="bit"/>.</summary>
+    /// <summary><paramref name="count"/> (0 to 31) bits of the 128-bit block at <paramref name="bit"/>.</summary>
     private static int Bits(uint w0, uint w1, uint w2, uint w3, int bit, int count)
     {
         int wi = bit >> 5, sh = bit & 31;
@@ -373,5 +408,7 @@ public sealed class BcnDecoderGpu : IDisposable
         _tables.Dispose();
         _stageIn.Dispose();
         _stageOut.Dispose();
+        _halfTable?.Dispose();
+        _stageHalf?.Dispose();
     }
 }

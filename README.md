@@ -32,7 +32,7 @@ and reads back the finished file or picture. The same library and the same kerne
 
 - **Image codecs, checked against the reference libraries.** PNG (still and animated, Adam7, 16-bit,
   text chunks), JPEG (baseline and progressive), WebP (lossless, lossy, alpha, animation), GIF and BMP, encode and
-  decode, layered PSD (write), plus one `ImageDecoderGpu` that recognizes the format. BC1, BC3, BC4, BC5 and BC7 texture blocks and the byte compressors
+  decode, layered PSD (write), plus one `ImageDecoderGpu` that recognizes the format. All BCn texture blocks (BC1 to BC7, BC6H included) and the byte compressors
   (zlib / deflate, LZ4, Snappy, GDeflate, shuffle filters) run on the accelerator too.
 - **Byte-identical with the reference encoders where the format allows it:** WebP lossy encode matches libwebp 1.6.0
   for every method 0-6 (stills and animations; with libwebp's own alpha coding, `WebPAlphaEncodeOptions.Method`, files
@@ -191,7 +191,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **FLAC** | `FlacEncoderGpu` (levels 0..8: fixed and LPC prediction, Rice coding, stereo decorrelation, MD5; any rate, 1..8 channels, 4..24 bits) | `FlacDecoderGpu` (any conforming stream, 4..32 bits, MD5 check) |
 | **MP3** | `Mp3EncoderGpu` (MPEG-1 / 2 / 2.5 Layer III, CBR or VBR, short blocks, bit reservoir, mid / side, Info frame; written from ISO 11172-3 / 13818-3) | `Mp3DecoderGpu` (MPEG-1 / 2 / 2.5 Layer III, free format, intensity and mid / side stereo, gapless; bit-exact with minimp3) |
 | **Opus** | `OpusEncoderGpu` (SILK, CELT and hybrid, chosen as libopus does: 2.5 .. 120 ms, CBR / VBR / constrained VBR, complexity 0..10 with the speech and music analysis, in-band FEC, DTX, 8 .. 48 kHz; byte-identical with libopus 1.5.2), `OpusMultistreamEncoderGpu` (surround sound, ambisonics, up to 255 channels); `OggOpusEncoder` (a whole `.opus` file, also with surround sound) | `OpusDecoderGpu` (SILK, CELT, hybrid, mode switches, redundancy, loss concealment, in-band FEC, DTX; equal to libopus 1.5.2), `OpusMultistreamDecoderGpu` (surround sound and up to 255 channels) |
-| **Textures** | `BcnEncoderGpu` (BC1, BC3, BC4, BC5), `Bc7EncoderGpu` | `BcnDecoderGpu` (BC1, BC3, BC4, BC5, BC7) |
+| **Textures** | `BcnEncoderGpu` (BC1 to BC7, BC6H from RGBA16F) | `BcnDecoderGpu` (BC1 to BC7, BC6H to RGBA16F) |
 | **Compression** | `ZlibCompressorGpu`, `DeflateGpu`, `Lz4FrameCompressorGpu`, `SnappyCompressorGpu`, `GDeflateCompressorGpu`; `ShuffleFilterGpu` and `WeightPackGpu` (lossless tensor packing) | `InflateGpu`, `Lz4FrameDecompressorGpu`, `SnappyDecompressorGpu`, `GDeflateDecompressorGpu` |
 | **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP8, VP9 or AV1 video and Opus, Vorbis, FLAC or MP3 audio) | `VideoLoaderGpu` (VP8 / VP9 / AV1 in WebM, Matroska, MP4 or IVF to RGB frames, frame rate and Opus, Vorbis, MP3, FLAC or PCM audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (one WebM or Matroska file), `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU and the sound of WebM, Matroska and MP4) |
 | **Containers** | Ogg (`OggOpusWriter`, `OggVorbisWriter`, `FlacEncoderGpu.EncodeOggAsync`), IVF, `WebMWriter` (WebM and MKV), `Mp4Writer` (AV1 or VP9 video, Opus, FLAC or MP3 audio) | Ogg, IVF, Matroska / WebM, an MP4 box reader |
@@ -325,7 +325,7 @@ what you build with it help.
 - [**SpawnDev.SpawnJS**](https://github.com/LostBeard/SpawnDev.SpawnJS), typed C# access to the browser's APIs.
 - **Ported from** (permissive licences, attribution in [NOTICE.md](NOTICE.md)): libwebp, libvpx (the VP9 decoder), libaom
   (the AV1 decoder), libjpeg-turbo (JPEG's arithmetic coding), libopus and Concentus, minimp3 and PDMP3 (MP3 tables), etcpak and
-  bc7enc (BCn).
+  bc7enc (BCn), DirectXTex (the tables of BC6H).
 - **Checked against** (run as black-box oracles): libjpeg-turbo, libwebp, libvpx, libaom / dav1d,
   libvorbis, libopus, libFLAC, ffmpeg and Pillow. The code that had been ported from FFmpeg (LGPL) was removed on
   2026-11-08; the Ogg Opus writer and encoder, the WebM writer and the FLAC encoder were rewritten clean-room from the

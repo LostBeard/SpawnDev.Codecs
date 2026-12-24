@@ -28,7 +28,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 | GIF | complete | interlaced output: unknown |
 | BMP | BI_JPEG / BI_PNG rejected; RLE refused on WebGL | no RLE, no 1/4/16-bit output |
 | PSD | no reader | v1 RGB 8-bit RLE only: no PSB, 16/32-bit, CMYK, masks |
-| BCn | BC2, BC6H missing | BC2, BC6H missing; bc7enc default settings only; ETC2/ASTC later |
+| BCn | complete (part100) | every format (part100); bc7enc's default settings only, BC1 / BC3 at etcpak's quality only; ETC2/ASTC later |
 
 ## Audio
 
@@ -56,7 +56,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 3. ~~VP9 decoder profiles 1-3~~ DONE.
 4. Video encoders: VP8 and VP9 have their tools (VP9's to be run in the browsers), AV1's are in work; of the rate control the crf is open (R5).
 5. Opus SILK/hybrid encoder (done); Vorbis encoder (done); MP3 encoder features.
-6. JPEG decode modes; PNG quantizing; WebP lossy partitions + options; BCn BC2/BC6H; PSD; compression levels.
+6. JPEG decode modes; PNG quantizing; WebP lossy partitions + options; BCn BC2/BC6H (done, part100); PSD; compression levels.
 
 Test coverage note: the VP8, VP9 and AV1 decoders run their references' conformance vectors. Every item above lands with the
 reference's own vectors or a byte-exact oracle comparison, not a round trip through our own code.

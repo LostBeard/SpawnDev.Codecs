@@ -244,7 +244,7 @@ public abstract partial class CodecsTestBase
                 ("PngDecoderGpu", pngDec.WarmUpAsync), ("PngEncoderGpu", pngEnc.WarmUpAsync),
                 ("WebPDecoderGpu", webpDec.WarmUpAsync), ("WebPLosslessEncoderGpu", webpLossless.WarmUpAsync),
                 ("WebPLossyEncoderGpu", webpLossy.WarmUpAsync),
-                ("BcnEncoderGpu", () => bcnEnc.WarmUpAsync()), ("BcnDecoderGpu", bcnDec.WarmUpAsync),
+                ("BcnEncoderGpu", () => bcnEnc.WarmUpAsync()), ("BcnDecoderGpu", bcnDec.WarmUpAsync), ("BcnDecoderGpu (BC6H)", bcnDec.WarmUpHalfAsync),
             };
             // Each warm-up loads at least one kernel no earlier one shares (the shared ones are cache hits, not counted).
             foreach (var (name, warmUp) in imageWarmUps)
@@ -294,6 +294,9 @@ public abstract partial class CodecsTestBase
                 await Step($"BcnEncoderGpu.EncodeAsync ({format})", async () => blocks = await bcnEnc.EncodeAsync(rgba, w, h, format));
                 await Step($"BcnDecoderGpu.DecodeAsync ({format})", async () => await bcnDec.DecodeAsync(blocks, format, w, h));
             }
+            byte[] floats = new byte[w * h * 8], half = null!;
+            await Step("BcnEncoderGpu.EncodeHalfAsync", async () => half = await bcnEnc.EncodeHalfAsync(floats, w, h, BcnFormat.Bc6hUnsigned));
+            await Step("BcnDecoderGpu.DecodeHalfAsync", async () => await bcnDec.DecodeHalfAsync(half, BcnFormat.Bc6hUnsigned, w, h));
             True(imageSteps.Count == 0, $"{acc.AcceleratorType}: kernels loaded by image work after the warm-ups: " + string.Join(", ", imageSteps));
 
         }

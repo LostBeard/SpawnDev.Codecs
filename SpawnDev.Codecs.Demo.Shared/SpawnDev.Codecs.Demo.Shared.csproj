@@ -125,6 +125,8 @@
 		<!-- BCn texture blocks + the reference decoders' RGBA (scripts/texture/make_bcn_fixtures.py). -->
 		<EmbeddedResource Include="TestData\Bcn\*" />
 		<EmbeddedResource Include="TestData\BcnEnc\*" />
+		<!-- BC6H, BC2, signed BC4 / BC5: scripts/texture/make_bc6h_fixtures.py -->
+		<EmbeddedResource Include="TestData\BcnHalf\*" />
 		<EmbeddedResource Include="TestData\Vorbis\*" />
 		<EmbeddedResource Include="TestData\Gif\*" />
 		<EmbeddedResource Include="TestData\GifEnc\*" />

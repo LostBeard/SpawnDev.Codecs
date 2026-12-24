@@ -299,14 +299,33 @@ in the wrong channel order. Not on WebGL (scatter stores).
 
 ## BCn textures
 
-`BcnDecoderGpu` decodes BC1, BC3, BC4, BC5 and BC7 blocks to RGBA8 and `BcnEncoderGpu` encodes RGBA8 to BC1, BC3, BC4 and
-BC5 (`BcnFormat`); `Bc7EncoderGpu` encodes BC7. `EncodeAsync(rgba, width, height, format)` and
+`BcnDecoderGpu` decodes and `BcnEncoderGpu` encodes every BCn format:
+
+| `BcnFormat` | Holds | Pixels |
+|-------------|-------|--------|
+| `Bc1`, `Bc1Alpha` | colour in 4 bits a pixel; `Bc1Alpha` also transparent pixels (alpha below 128, written as black) | RGBA8 |
+| `Bc2`, `Bc3` | colour as BC1, and alpha: 4 bits a pixel (BC2), or 8 steps between two values (BC3) | RGBA8 |
+| `Bc4`, `Bc5` | one or two channels | RGBA8 (red, green) |
+| `Bc4Signed`, `Bc5Signed` | the same from -1 to 1, for example normal maps | RGBA8, signed bytes |
+| `Bc7` | colour and alpha in 8 bits a pixel, the best for RGBA8 | RGBA8 |
+| `Bc6hUnsigned`, `Bc6hSigned` | 16-bit float colour without alpha in 8 bits a pixel (HDR) | RGBA16F |
+
+BC6H has functions of its own, because its pixels are 16-bit floats, 8 bytes each: `EncodeHalfAsync(rgba16f, width, height, format)`,
+`DecodeHalfAsync(blocks, format, width, height)`, and the launchers `EncodeHalf` / `DecodeHalf` with two `uint` a pixel. An array of `Half` goes
+in through `MemoryMarshal.AsBytes`. Infinity is stored as the largest 16-bit float, and the unsigned format stores 0 for what is below it.
+
+For the others `EncodeAsync(rgba, width, height, format)` and
 `DecodeAsync(blocks, format, width, height)` have managed and `TypedArray` overloads; `Encode` / `Decode` take
 `ArrayView1D` buffers and are synchronous launchers. Sizes that are not a multiple of 4 repeat the edge pixels.
 The decoder is bit-exact with texture2ddecoder (29 fixtures). The BC1, BC3, BC4 and BC5 encoder is byte-identical with
 etcpak 0.9.15 (19 fixtures); the BC7 encoder is a port of bc7enc at its default settings (CPU, Velocity and Wasm are
 byte-identical with bc7enc on every block; CUDA, OpenCL and WebGPU are 94.5 to 99 % identical block for block, with the
 PSNR never more than 0.01 dB lower).
+
+BC6H, BC2 and the signed formats decode as Microsoft's DirectXTex does, bit for bit (every BC6H mode and the reserved ones; only the colours
+of BC2 are cut, as in BC1 and BC3, where DirectXTex rounds them). The BC6H encoder tries all 14 modes with the four likeliest partitions; on
+six pictures (HDR photos, ramps, negative values) it is 0.4 to 1.6 dB closer than DirectXTex's encoder, by DirectXTex's own measure (squared
+differences of the floats' bit patterns). A block of one colour is stored without loss.
 
 ## Byte compression
 

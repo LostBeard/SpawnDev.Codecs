@@ -46,6 +46,9 @@
 - **`JpegEncoderGpu` codes scans with many threads**, with or without restart markers, sequential and progressive ones with their refinement scans: until now one GPU thread coded each
   stretch between two markers, at some 5 microseconds a block (0.3 s for a 4:2:0 file of 3 megapixels, several times that for a progressive one). The files are the same, byte for byte.
 - Fixed: the AV1 encoder failed on Velocity for pictures up to 16 pixels wide and more than 16 high (a launch over no blocks).
+- **NEW: the rest of the BCn texture formats.** `BcnFormat` has BC2, BC6H (unsigned and signed), signed BC4 and BC5, and BC1 with transparent pixels (`Bc1Alpha`), encode and decode.
+  BC6H holds 16-bit floats: `BcnEncoderGpu.EncodeHalf` / `EncodeHalfAsync` take RGBA16F and `BcnDecoderGpu.DecodeHalf` / `DecodeHalfAsync` return it. The decoder reads all 14 modes
+  as DirectXTex does, bit for bit; the encoder tries all of them and comes 0.4 to 1.6 dB closer than DirectXTex's on six test pictures. The enum's numbers of the older formats stay.
 - **NEW: the loaders take every format.** VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 and without chroma, with 8, 10 or 12 bits, by BT.601, BT.709, SMPTE 240M, BT.2020 or
   FCC in either range, and lossless RGB, which loads as the very frames it was made from. Before, everything but 4:2:0 was refused, and VP9 above 8 bits. Pictures larger than
   4096x2304 load too. New: `YuvToRgbGpu`, the conversion behind it; every float is that of ffmpeg's bilinear swscale, which ComfyUI's LoadVideo uses.

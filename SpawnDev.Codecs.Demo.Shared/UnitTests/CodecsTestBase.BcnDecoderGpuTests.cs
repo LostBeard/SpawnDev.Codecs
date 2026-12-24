@@ -116,7 +116,7 @@ public abstract partial class CodecsTestBase
             Equal(16L * 10 * 6, BcnDecoderGpu.BlocksSize(BcnFormat.Bc7, 37, 21), "BC7 blocks of 37x21");
             await ThrowsAsync<ArgumentException>(() => dec.DecodeAsync(blocks.AsMemory(0, 16), BcnFormat.Bc7, c.Width, c.Height), "short blocks");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => dec.DecodeAsync(blocks, BcnFormat.Bc7, 0, 4), "zero width");
-            await ThrowsAsync<ArgumentOutOfRangeException>(() => dec.DecodeAsync(blocks, (BcnFormat)2, 4, 4), "BC2 is not supported");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => dec.DecodeAsync(blocks, (BcnFormat)8, 4, 4), "no such format");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

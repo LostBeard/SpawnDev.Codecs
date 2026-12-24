@@ -18,7 +18,7 @@ TypedArray / ArrayView1D), no bulk bytes on the .NET heap, a reference oracle fo
 3. **Encoder BC7** (modes 1 / 6 first, then the partitioned modes and alpha modes; bc7enc's search). Encoders are not
    unique: the gate is that the reference decoders read our blocks and the PSNR is within a stated bound of the
    reference encoder at comparable settings, logged with the losses.
-4. Later: BC6H, ETC2 / EAC, ASTC (the same oracles cover them).
+4. BC6H, BC2, signed BC4 / BC5, BC1 with transparency (done 12-24). Later: ETC2 / EAC, ASTC; a better BC1 / BC3 (cluster fit).
 
 ## Done
 
@@ -39,6 +39,12 @@ TypedArray / ArrayView1D), no bulk bytes on the .NET heap, a reference oracle fo
   The etcpak wheel's SIMD modules are tagged cp37 and do not load on Python 3.13+, so the oracle runs `_etcpak_none`
   (portable code); the fixture script asserts it.
 
+- 12-24 **BC6H, BC2, signed BC4 / BC5, BC1 with transparency**, both ways. Tables from DirectXTex (`extract_bc6h_tables.py`), decoder equal to texconv on
+  random blocks of every mode. Encoder (`Bc6hEncoderGpu`): the best four of the 32 partitions by what is left beside the principal axes, then per mode four
+  rounds of nearest steps, least squares and a search of the ends by one, then one more pass over the winner's ends. By DirectXTex's measure (dB,
+  DirectXTex / ours, from the kernels' port to Python): venice 52.98 / 54.18, sun 68.91 / 69.33, sky 67.45 / 68.12, ramps 60.97 / 61.54, details
+  (signed) 27.55 / 28.86, waves (signed) 38.29 / 39.93. The last pass is worth 0.03 to 0.12 dB.
+
 ## Oracles (Python, oracle venv)
 
 - `etcpak` (K0lb3's bindings of etcpak; BC7 through bc7enc): `compress_bc1/3/4/5/7`. Its `decompress_*` are broken in
@@ -48,6 +54,10 @@ TypedArray / ArrayView1D), no bulk bytes on the .NET heap, a reference oracle fo
 - Fixtures: `scripts/texture/make_bcn_fixtures.py` writes blocks made by the reference encoders over real pictures
   (TestData photos, alpha pictures) plus synthetic blocks that hit every BC7 mode / partition / rotation, and the RGBA
   both reference decoders produce for them.
+
+- DirectXTex's `texconv` (Microsoft, MIT; its CPU paths with `-nogpu`): every format both ways, the truth for BC6H and the signed ones. Pillow
+  12.1.1 is the second decoder; its signed BC6H is wrong in the modes with differences (it does not extend the sign of base + difference).
+- Fixtures of these: `scripts/texture/make_bc6h_fixtures.py`.
 
 ## Gates
 
