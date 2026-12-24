@@ -1,17 +1,20 @@
-"""Fixtures for the Opus ENCODER's SILK and hybrid modes: the packets LIBOPUS 1.5.2 (fixed point) makes from a real voice, and its final range after each.
+"""Fixtures for the Opus ENCODER's SILK and hybrid modes: the packets LIBOPUS 1.5.2 (fixed point) makes from a real voice and, at complexity 10,
+from music, and its final range after each.
 
-Usage: python make_opus_speech_encoder_fixtures.py <opus.dll> <voice.wav> [case name prefix [tap folder]]
+Usage: python make_opus_speech_encoder_fixtures.py <opus.dll> <voice.wav> <music.s16> [case name prefix [tap folder]]
 
 With a tap folder (and a libopus that exports opus_dbg_silk_open) the fixtures stay as they are, and <tap folder>/<name>.tap gets the values after each stage of the SILK encoder, for the
 test OpusEncoderGpu_SpeechStages_MatchLibopus (CODECS_SILK_TAP=<tap folder>): it tells the first stage and value that differ.
 
   voice16.s16   the voice: 4 s, 16 kHz, mono, int16 (a LibriVox recording, public domain).
+  music48.s16   the music: 4 s, 48 kHz, mono, int16 (from second 14 of a 30 s trailer of Big Buck Bunny, (c) 2008 Blender Foundation, www.bigbuckbunny.org, CC BY 3.0):
+                ffmpeg -ss 14 -t 4 -i BigBuckBunny-30.mp4 -ac 1 -ar 48000 -f s16le music48.s16
   cases.tsv     name, rate, channels, application, sound, packets, settings, changes.
                 settings: key=value, separated by commas. changes: "packet:key=value,...", separated by "|", made before that packet is encoded.
   <name>.pkt    per packet: uint16 length, uint32 final range, the bytes (little endian).
 
-What the encoder gets is not stored: both sides make it from the voice with integers (sound() here, OpusSpeechSound in the test).
-libopus is 1.5.2 built with OPUS_FIXED_POINT, OPUS_BUILD_SHARED_LIBRARY and without intrinsics; BSD. Complexity is 9 at most: the tonality analysis (10) is not ported.
+What the encoder gets is not stored: both sides make it from the voice and the music with integers (sound() here, OpusSpeechSound in the test).
+libopus is 1.5.2 built with OPUS_FIXED_POINT, OPUS_BUILD_SHARED_LIBRARY and without intrinsics; BSD. The cases analysis_ are complexity 10, the tonality analysis.
 Not in here, for our encoder differs on purpose: a hybrid frame that leaves CELT more than 32768 b/s (libopus's 16-bit gain overflows), and what follows a packet of several frames that goes from
 stereo to mono (libopus then stays in mono for good; this script sets the forced channels anew before every packet, which undoes that).
 """
@@ -31,24 +34,26 @@ OPUS_RESET_STATE, OPUS_GET_FINAL_RANGE = 4028, 4031
 DEFAULTS = "us=20000,max=1500,bitrate=auto,vbr=1,cvbr=1,cx=9,bw=auto,maxbw=fb,fec=0,loss=0,dtx=0,fc=auto,signal=auto,pred=0,mode=auto"
 
 
-def sound(voice, kind, rate, channels, first, count):
-    """count samples of each channel from `first` on, interleaved. kind: voice; pauses: 1.2 s of every 4 are silent; hiss: the same, with +-2 of noise there."""
-    n = len(voice)
+def sound(sources, kind, rate, channels, first, count):
+    """count samples of each channel from `first` on, interleaved. kind: voice; pauses: 1.2 s of every 4 are silent; hiss: the same, with +-2 of noise there; music; turns: 3 s of voice,
+    then 3 of music."""
+    voice, music = sources
 
-    def at(i):  # the voice at sample i of the wanted rate, between two samples of its own
-        p = i * 16000
+    def at(i):  # the source at sample i of the wanted rate, between two samples of its own
+        source, of = (music, 48000) if kind == "music" or (kind == "turns" and i // rate % 6 >= 3) else (voice, 16000)
+        n, p = len(source), i * of
         k, f = p // rate, p % rate
-        return (voice[k % n] * (rate - f) + voice[(k + 1) % n] * f) // rate
+        return (source[k % n] * (rate - f) + source[(k + 1) % n] * f) // rate
 
     out = []
     for i in range(first, first + count):
         seed = (i * 1103515245 + 12345) & 0xFFFFFFFF
         seed = ((seed ^ seed >> 15) * 2246822519) & 0xFFFFFFFF
         noise = (seed >> 16) - 32768
-        silent = kind != "voice" and rate <= i % (4 * rate) < rate * 11 // 5
+        silent = kind in ("pauses", "hiss") and rate <= i % (4 * rate) < rate * 11 // 5
         for c in range(channels):
             v = at(i) if channels == 1 else (at(i) * 3 + at(i + rate)) // 4 if c == 0 else (at(i + rate // 2000) * 2 + at(i + 2 * rate) * 2) // 4
-            if rate > 16000:
+            if rate > 16000 and kind != "music":
                 v += v * noise >> 18  # something above 8 kHz
             if silent:
                 v = 0 if kind == "pauses" else (noise >> 13) // 2
@@ -165,6 +170,42 @@ case("auto_dtx_voip", "bitrate=20000,cx=5,dtx=1", 200, rate=16000, app="voip", k
 case("auto_defaults", "", 100, rate=48000, ch=2)
 case("auto_too_small", "bitrate=5000,cx=5,us=10000", 60, rate=48000, changes="20:max=2|40:max=1500")
 
+# complexity 10: the analysis says what the sound is, and CELT, the choice of the coder and of the bandwidth, and DTX go by it
+def analysis(name, settings, packets, **more):
+    case(f"analysis_{name}", f"cx=10,{settings}", packets, **more)
+
+
+analysis("voice_16k", "bitrate=24000", 100)
+analysis("voice_24k", "bitrate=24000", 80, rate=24000)
+analysis("voice_48k_stereo", "bitrate=36000", 100, rate=48000, ch=2)
+analysis("music", "bitrate=32000", 100, rate=48000, kind="music")
+analysis("music_16k", "bitrate=24000", 80, kind="music")
+analysis("music_24k", "bitrate=28000", 80, rate=24000, kind="music")
+analysis("music_stereo", "bitrate=64000", 100, rate=48000, ch=2, kind="music")
+analysis("music_low", "bitrate=14000", 80, rate=48000, kind="music")
+analysis("turns", "bitrate=28000", 450, rate=48000, kind="turns")
+analysis("turns_stereo", "bitrate=44000", 320, rate=48000, ch=2, kind="turns")
+analysis("turns_60ms", "bitrate=28000,us=60000", 150, rate=48000, kind="turns")
+analysis("signal", "bitrate=30000,signal=voice", 100, rate=48000, kind="turns", changes="25:signal=music|50:signal=auto|75:signal=voice")
+analysis("celt_vbr", "mode=celt,bitrate=96000,cvbr=0", 80, rate=48000, ch=2, kind="music")
+analysis("celt_cbr", "mode=celt,bitrate=64000,vbr=0", 80, rate=48000, kind="music")
+analysis("celt_rates", "mode=celt,bitrate=16000", 100, rate=48000, kind="music", changes="20:bitrate=24000|40:bitrate=40000|60:bitrate=56000|80:bitrate=90000")
+analysis("celt_voice", "mode=celt,bitrate=40000", 80, rate=48000)
+analysis("celt_lowdelay", "bitrate=80000,us=10000", 150, rate=48000, ch=2, app="lowdelay", kind="music")
+analysis("celt_durations", "mode=celt,bitrate=64000,us=2500", 120, rate=48000, kind="music", changes="30:us=5000|50:us=10000|70:us=20000|85:us=40000|95:us=60000|105:us=100000|113:us=2500")
+analysis("durations", "bitrate=24000", 60, rate=48000, changes="10:us=10000|22:us=40000|30:us=120000|36:us=5000|44:us=80000|52:us=20000")
+analysis("hybrid", "mode=silk,bw=fb,bitrate=34000", 60, rate=48000)
+analysis("hybrid_stereo_cbr", "mode=silk,bw=fb,bitrate=48000,vbr=0", 50, rate=48000, ch=2)
+analysis("fec", "bitrate=30000,fec=1,loss=12", 100, rate=48000, kind="turns")
+analysis("dtx", "bitrate=24000,dtx=1", 200, rate=48000, kind="pauses")
+analysis("dtx_hiss", "bitrate=24000,dtx=1", 200, kind="hiss")
+analysis("dtx_celt", "mode=celt,bitrate=48000,dtx=1", 200, rate=48000, ch=2, kind="pauses")
+analysis("dtx_celt_cbr_60ms", "mode=celt,bitrate=48000,dtx=1,vbr=0,us=60000", 70, rate=48000, kind="pauses")
+analysis("dtx_silk_10ms", "mode=silk,bw=wb,bitrate=20000,dtx=1,us=10000", 400, kind="pauses")
+analysis("reset", "bitrate=26000", 80, rate=48000, kind="turns", changes="40:reset=1")
+analysis("onoff", "bitrate=26000", 90, rate=48000, kind="music", changes="30:cx=5|50:cx=10")
+analysis("8k", "bitrate=12000", 40, rate=8000)
+
 
 class Encoder:
     def __init__(self, dll):
@@ -178,7 +219,7 @@ class Encoder:
         if r != 0:
             raise RuntimeError(f"opus_encoder_ctl({request}) = {r}")
 
-    def encode(self, c, voice):
+    def encode(self, c, sources):
         err = ctypes.c_int(0)
         enc = self.lib.opus_encoder_create(ctypes.c_int(c["rate"]), ctypes.c_int(c["ch"]), ctypes.c_int(APP[c["app"]]), ctypes.byref(err))
         if err.value != 0:
@@ -194,7 +235,7 @@ class Encoder:
             for k, request in CTL.items():
                 self.ctl(enc, request, ctypes.c_int(wanted[k]))
             n = c["rate"] * wanted["us"] // 1_000_000
-            pcm = sound(voice, c["kind"], c["rate"], c["ch"], at, n)
+            pcm = sound(sources, c["kind"], c["rate"], c["ch"], at, n)
             at += n
             out = ctypes.create_string_buffer(1500)
             size = self.lib.opus_encode(ctypes.c_void_p(enc), (ctypes.c_short * len(pcm))(*pcm), ctypes.c_int(n), out, ctypes.c_int(wanted["max"]))
@@ -208,15 +249,18 @@ class Encoder:
 
 
 def main():
-    if len(sys.argv) not in (3, 4, 5):
+    if len(sys.argv) not in (4, 5, 6):
         print(__doc__)
         sys.exit(2)
     opus = Encoder(sys.argv[1])
     with wave.open(sys.argv[2]) as w:
         assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2)
         voice = array.array("h", w.readframes(64000))
-    only = sys.argv[3] if len(sys.argv) > 3 else ""
-    tap = sys.argv[4] if len(sys.argv) > 4 else None
+    with open(sys.argv[3], "rb") as f:
+        music = array.array("h", f.read(4 * 48000 * 2))
+    sources = voice, music
+    only = sys.argv[4] if len(sys.argv) > 4 else ""
+    tap = sys.argv[5] if len(sys.argv) > 5 else None
     if tap:
         os.makedirs(tap, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
@@ -228,10 +272,10 @@ def main():
             continue
         if tap:
             opus.lib.opus_dbg_silk_open(os.path.join(tap, c["name"] + ".tap").encode())
-            opus.encode(c, voice)
+            opus.encode(c, sources)
             opus.lib.opus_dbg_silk_open(None)
             continue
-        packets = opus.encode(c, voice)
+        packets = opus.encode(c, sources)
         with open(os.path.join(OUT, c["name"] + ".pkt"), "wb") as f:
             for data, rng in packets:
                 f.write(struct.pack("<HI", len(data), rng) + data)
@@ -249,6 +293,8 @@ def main():
     if not only and not tap:
         with open(os.path.join(OUT, "voice16.s16"), "wb") as f:
             f.write(voice.tobytes())
+        with open(os.path.join(OUT, "music48.s16"), "wb") as f:
+            f.write(music.tobytes())
         with open(os.path.join(OUT, "cases.tsv"), "w", newline="\n") as f:
             f.write("\n".join(lines) + "\n")
     print(len(CASES), "cases,", total, "bytes")

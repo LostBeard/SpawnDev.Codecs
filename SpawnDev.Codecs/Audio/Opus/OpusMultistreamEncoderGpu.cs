@@ -253,7 +253,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     /// <summary>Constrained VBR of every stream (<see cref="OpusEncoderGpu.VbrConstraint"/>).</summary>
     public bool VbrConstraint { get => _streams[0].VbrConstraint; set => Set(s => s.VbrConstraint = value); }
 
-    /// <summary>Complexity of every stream, 0..9 (<see cref="OpusEncoderGpu.Complexity"/>).</summary>
+    /// <summary>Complexity of every stream, 0..10 (<see cref="OpusEncoderGpu.Complexity"/>).</summary>
     public int Complexity { get => _streams[0].Complexity; set => Set(s => s.Complexity = value); }
 
     /// <summary>The coded bandwidth of every stream (<see cref="OpusEncoderGpu.Bandwidth"/>), or null for automatic. Surround sound has its own by the bitrate, whatever is set here.</summary>
@@ -455,7 +455,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
             if (_mixing == null) _takeKernel!(frameSize * width, pcm, input, ChannelCount, width, _order[left], _order[right]);
             else _mixKernel!(frameSize * width, pcm, input, _mixing.View, ChannelCount, width, left, right);
             if (_kind == Kind.Surround) _maskToStreamKernel!(Nb * width, _bandLogE!.View, enc.CeltWork, left, right);
-            var frames = await enc.EncodeFramesAsync(input, frameSize, limit);
+            var frames = await enc.EncodeFramesAsync(input, frameSize, limit, _mixing == null ? null : new OpusEncoderGpu.HeardInput(pcm, ChannelCount, left, width == 2 ? right : left));
             enc.Append(frames, packet, _length.View, maxBytes, s == 0, last);
 
             int header = frames.Count <= 2 ? 1 : 2, bytes = frames.FrameBytes;

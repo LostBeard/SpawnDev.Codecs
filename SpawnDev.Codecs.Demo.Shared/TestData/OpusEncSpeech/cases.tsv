@@ -136,3 +136,33 @@ auto_fec	48000	2	audio	voice	60	bitrate=64000,cx=5,fec=1,loss=20,vbr=0	20:fec=2|
 auto_dtx_voip	16000	1	voip	pauses	200	bitrate=20000,cx=5,dtx=1	
 auto_defaults	48000	2	audio	voice	100		
 auto_too_small	48000	1	audio	voice	60	bitrate=5000,cx=5,us=10000	20:max=2|40:max=1500
+analysis_voice_16k	16000	1	audio	voice	100	cx=10,bitrate=24000	
+analysis_voice_24k	24000	1	audio	voice	80	cx=10,bitrate=24000	
+analysis_voice_48k_stereo	48000	2	audio	voice	100	cx=10,bitrate=36000	
+analysis_music	48000	1	audio	music	100	cx=10,bitrate=32000	
+analysis_music_16k	16000	1	audio	music	80	cx=10,bitrate=24000	
+analysis_music_24k	24000	1	audio	music	80	cx=10,bitrate=28000	
+analysis_music_stereo	48000	2	audio	music	100	cx=10,bitrate=64000	
+analysis_music_low	48000	1	audio	music	80	cx=10,bitrate=14000	
+analysis_turns	48000	1	audio	turns	450	cx=10,bitrate=28000	
+analysis_turns_stereo	48000	2	audio	turns	320	cx=10,bitrate=44000	
+analysis_turns_60ms	48000	1	audio	turns	150	cx=10,bitrate=28000,us=60000	
+analysis_signal	48000	1	audio	turns	100	cx=10,bitrate=30000,signal=voice	25:signal=music|50:signal=auto|75:signal=voice
+analysis_celt_vbr	48000	2	audio	music	80	cx=10,mode=celt,bitrate=96000,cvbr=0	
+analysis_celt_cbr	48000	1	audio	music	80	cx=10,mode=celt,bitrate=64000,vbr=0	
+analysis_celt_rates	48000	1	audio	music	100	cx=10,mode=celt,bitrate=16000	20:bitrate=24000|40:bitrate=40000|60:bitrate=56000|80:bitrate=90000
+analysis_celt_voice	48000	1	audio	voice	80	cx=10,mode=celt,bitrate=40000	
+analysis_celt_lowdelay	48000	2	lowdelay	music	150	cx=10,bitrate=80000,us=10000	
+analysis_celt_durations	48000	1	audio	music	120	cx=10,mode=celt,bitrate=64000,us=2500	30:us=5000|50:us=10000|70:us=20000|85:us=40000|95:us=60000|105:us=100000|113:us=2500
+analysis_durations	48000	1	audio	voice	60	cx=10,bitrate=24000	10:us=10000|22:us=40000|30:us=120000|36:us=5000|44:us=80000|52:us=20000
+analysis_hybrid	48000	1	audio	voice	60	cx=10,mode=silk,bw=fb,bitrate=34000	
+analysis_hybrid_stereo_cbr	48000	2	audio	voice	50	cx=10,mode=silk,bw=fb,bitrate=48000,vbr=0	
+analysis_fec	48000	1	audio	turns	100	cx=10,bitrate=30000,fec=1,loss=12	
+analysis_dtx	48000	1	audio	pauses	200	cx=10,bitrate=24000,dtx=1	
+analysis_dtx_hiss	16000	1	audio	hiss	200	cx=10,bitrate=24000,dtx=1	
+analysis_dtx_celt	48000	2	audio	pauses	200	cx=10,mode=celt,bitrate=48000,dtx=1	
+analysis_dtx_celt_cbr_60ms	48000	1	audio	pauses	70	cx=10,mode=celt,bitrate=48000,dtx=1,vbr=0,us=60000	
+analysis_dtx_silk_10ms	16000	1	audio	pauses	400	cx=10,mode=silk,bw=wb,bitrate=20000,dtx=1,us=10000	
+analysis_reset	48000	1	audio	turns	80	cx=10,bitrate=26000	40:reset=1
+analysis_onoff	48000	1	audio	music	90	cx=10,bitrate=26000	30:cx=5|50:cx=10
+analysis_8k	8000	1	audio	voice	40	cx=10,bitrate=12000	

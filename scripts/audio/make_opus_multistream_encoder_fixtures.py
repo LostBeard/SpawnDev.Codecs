@@ -1,6 +1,6 @@
 """Fixtures for OpusMultistreamEncoderGpu: what LIBOPUS's multistream and projection encoders make of one input.
 
-libopus is the 1.5.2 of make_opus_fixtures.py (FIXED POINT, intrinsics off). All streams are CELT (OPUS_SET_FORCE_MODE, or the application of low delay), complexity 9 at most.
+libopus is the 1.5.2 of make_opus_fixtures.py (FIXED POINT, intrinsics off). All streams are CELT (OPUS_SET_FORCE_MODE, or the application of low delay); the cases analysis_ are complexity 10.
 
 input.pcm16.gz    8 columns of int16 samples, interleaved. Channel c of a case is column c % 8, from sample 1237 * (c // 8) on and round; every case starts at the first sample.
 cases.tsv         name, samples a second, channels, layout ("family n", "projection", or "streams stereo mapping"), application, samples a packet, most bytes a packet, the settings
@@ -82,6 +82,11 @@ CASES = [
     ("projection_4", 48000, 4, "projection", "Audio", 20000, 14, 7662, "0:Bitrate=160000", "the first order through a matrix: two stereo streams"),
     ("projection_11_cbr", 48000, 11, "projection", "Audio", 20000, 6, 15000, "0:Bitrate=420000 0:Vbr=0", "the second order and a stereo pair through a matrix, constant rate"),
     ("projection_38_auto_rate", 24000, 38, "projection", "Audio", 20000, 2, 60000, "0:Complexity=1", "the fifth order and a stereo pair: 19 streams"),
+    ("analysis_surround_5.1", 48000, 6, "family 1", "Audio", 20000, 20, 7662, "0:Bitrate=200000 0:Complexity=10", "every stream has an analysis of its own"),
+    ("analysis_surround_7.1_60ms", 48000, 8, "family 1", "Audio", 60000, 6, 7662, "0:Bitrate=300000 0:Complexity=10 0:VbrConstraint=0", "three frames a packet"),
+    ("analysis_ambisonics_4", 48000, 4, "family 2", "Audio", 20000, 20, 7662, "0:Bitrate=160000 0:Complexity=10", "mono streams"),
+    ("analysis_projection_4", 48000, 4, "projection", "Audio", 20000, 20, 7662, "0:Bitrate=160000 0:Complexity=10", "the analysis hears the input as it is before the matrix"),
+    ("analysis_projection_11", 48000, 11, "projection", "Audio", 20000, 12, 15000, "0:Bitrate=420000 0:Complexity=10 0:Vbr=0", "the same with a mono stream: 11 channels are 5 pairs and one"),
 ]
 
 

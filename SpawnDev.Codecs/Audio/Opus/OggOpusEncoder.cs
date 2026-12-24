@@ -39,7 +39,7 @@ public sealed record OggOpusEncodeOptions
     /// (FFmpeg's libopus default).</summary>
     public int? Bitrate { get; init; }
 
-    /// <summary>Complexity 0..9 (OPUS_SET_COMPLEXITY).</summary>
+    /// <summary>Complexity 0..10 (OPUS_SET_COMPLEXITY).</summary>
     public int Complexity { get; init; } = 9;
 
     /// <summary>Variable bitrate (OPUS_SET_VBR).</summary>

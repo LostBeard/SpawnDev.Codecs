@@ -37,8 +37,16 @@ public static class CeltEncoderGpu
         /// <summary>SILK's kind of signal and quantization offset for a hybrid frame (CELT_SET_SILK_INFO); 0 after a reset.</summary>
         SilkSignal, SilkOffset,
         RangeCoder,
+        /// <summary>1: the tonality analysis has something to say about the frame (CELT_SET_ANALYSIS), and the following are set.</summary>
+        Analysis = RangeCoder + 10,
+        /// <summary>Floats as their bits: a factor for the pitch filter's gain, the tonality over its average, and how far the activity is below 0.4.</summary>
+        PitchRatio, Tonal, Idle,
+        /// <summary>1: tonal enough for a change of the pitch to take more bits. What the tonality's slope takes from the trim (Q8). The band up to which there is a signal.</summary>
+        PitchCounts, TonalTrim, SignalBandwidth,
+        /// <summary>For each of 19 bands, how much its neighbours leak into it, in 1/64.</summary>
+        LeakBoost,
         /// <summary>Ints in the CTL view.</summary>
-        Count = RangeCoder + 10
+        Count = LeakBoost + 19
     }
 
     // state layout (ints)
@@ -68,7 +76,7 @@ public static class CeltEncoderGpu
     private const int VEnc = 0, VStorage = 10, VNb = 11, VNbAvail = 12, VTotalBits = 13, VEffBytes = 14, VVbrRate = 15, VEquivRate = 16,
         VLM = 17, VSilence = 18, VPitch = 19, VGain1 = 20, VTapset = 21, VPfOn = 22, VTransient = 23, VShortBlocks = 24, VTfEstimate = 25,
         VTransDisabled = 26, VTemporalVbr = 27, VMaxDepth = 28, VTotBoost = 29, VTfSelect = 30, VDual = 31, VIntensity = 32, VCoded = 33,
-        VBalance = 34, VAntiCollapseRsv = 35, VValid = 36, VSurroundMasking = 37, VSurroundTrim = 38, VTell0 = 39;
+        VBalance = 34, VAntiCollapseRsv = 35, VValid = 36, VSurroundMasking = 37, VSurroundTrim = 38, VTell0 = 39, VPitchChange = 40;
 
     private static void SaveEnc(ArrayView<int> w, int at, ref OpusRangeEncoderGpuState e)
     {
@@ -129,15 +137,19 @@ public static class CeltEncoderGpu
         st[stAt + STonalAverage] = 256;
     }
 
-    /// <summary>libopus compute_vbr without tonality analysis: the VBR target (1/8 bits).</summary>
+    /// <summary>libopus compute_vbr: the VBR target (1/8 bits).</summary>
     internal static int ComputeVbr(CeltModeGpu m, int base_target, int LM, int bitrate, int lastCodedBands, int C, int intensity,
         int constrained_vbr, int stereo_saving, int tot_boost, int tf_estimate, int maxDepth, int lfe, int has_mask,
-        int surround_masking, int temporal_vbr)
+        int surround_masking, int temporal_vbr, ArrayView<int> ctl, int ctlAt, int pitch_change)
     {
         int coded_bands = lastCodedBands != 0 ? lastCodedBands : Nb;
         int coded_bins = m.EBandsOf(coded_bands) << LM;
         if (C == 2) coded_bins += m.EBandsOf(IMIN(intensity, coded_bands)) << LM;
         int target = base_target;
+        int analysis = ctl[ctlAt + (int)Ctl.Analysis];
+        var bins8 = SoftFloat.From(coded_bins << BITRES);
+        // a frame without much in it needs less
+        if (analysis != 0) target -= (bins8 * new SoftFloat(ctl[ctlAt + (int)Ctl.Idle])).Truncated();
         // Stereo savings
         if (C == 2)
         {
@@ -152,6 +164,12 @@ public static class CeltEncoderGpu
         target += tot_boost - (19 << LM);
         // Apply transient boost, compensating for average boost.
         target += SHL32(MULT16_32_Q15(tf_estimate - 721, target), 1);   // QCONST16(0.044f, 14)
+        // Tonal sounds need more (compensating for the average)
+        if (analysis != 0 && lfe == 0)
+        {
+            target += (bins8 * 1.2f * new SoftFloat(ctl[ctlAt + (int)Ctl.Tonal])).Truncated();
+            if (pitch_change != 0) target += (bins8 * .8f).Truncated();
+        }
         if (has_mask != 0 && lfe == 0)
             target = IMAX(target / 4, target + (surround_masking * (coded_bins << BITRES) >> DB_SHIFT));
         {
@@ -282,10 +300,11 @@ public static class CeltEncoderGpu
             int prefilterPeriod = st[s + SPfPeriod];
             int prevGain = st[s + SPfGain];
             pf_on = CeltPrefilterGpu.RunPrefilter(mode, w, inAt, st, s + PrefilterMemAt, s + InMemAt, CC, N, prefilter_tapset, ref pitch_index,
-                ref gain1, ref qg, enabled, nbAvailableBytes, ref prefilterPeriod, prevGain, st[s + SPfTapset], loss_rate, w, scr);
+                ref gain1, ref qg, enabled, nbAvailableBytes, ref prefilterPeriod, prevGain, st[s + SPfTapset], loss_rate, w, scr,
+                ctl[ctlAt + (int)Ctl.Analysis], ctl[ctlAt + (int)Ctl.PitchRatio]);
             st[s + SPfPeriod] = prefilterPeriod;
-            if ((gain1 > 13107 || prevGain > 13107)
-                && ((double)pitch_index > 1.26 * prefilterPeriod || (double)pitch_index < .79 * prefilterPeriod))
+            if ((gain1 > 13107 || prevGain > 13107) && ctl[ctlAt + (int)Ctl.PitchCounts] != 0
+                && (100 * pitch_index > 126 * prefilterPeriod || 100 * pitch_index < 79 * prefilterPeriod))
                 pitch_change = 1;
             if (pf_on == 0)
             {
@@ -398,7 +417,8 @@ public static class CeltEncoderGpu
         w[V + VSurroundMasking] = surround_masking; w[V + VSurroundTrim] = surround_trim;
         int tot_boost = 0;
         int maxDepth = CeltEncoderAnalysisGpu.DynallocAnalysis(mode, w, bandLogE, w, bandLogE2, st, s + OldBandEAt, start, end, C, w, offsets,
-            lsb_depth, isTransient, vbr, constrained_vbr, LM, effectiveBytes, ref tot_boost, lfe, w, importance, w, spread_weight, surround, w, scr);
+            lsb_depth, isTransient, vbr, constrained_vbr, LM, effectiveBytes, ref tot_boost, lfe, w, importance, w, spread_weight, surround, w, scr,
+            ctl, ctlAt + (int)Ctl.LeakBoost, ctl[ctlAt + (int)Ctl.Analysis] != 0 ? 19 : 0);
         w[R + RMaxDepth] = maxDepth; w[R + RTotBoost] = tot_boost;
         int tf_select;
         // Disable variable tf resolution for hybrid and at very low bitrate
@@ -423,7 +443,8 @@ public static class CeltEncoderGpu
         w[V + VSilence] = silence; w[V + VPitch] = pitch_index; w[V + VGain1] = gain1; w[V + VTapset] = prefilter_tapset; w[V + VPfOn] = pf_on;
         w[V + VTransient] = isTransient; w[V + VShortBlocks] = shortBlocks; w[V + VTfEstimate] = tf_estimate;
         w[V + VTransDisabled] = transient_got_disabled; w[V + VTemporalVbr] = temporal_vbr; w[V + VMaxDepth] = maxDepth;
-        w[V + VTotBoost] = tot_boost; w[V + VTfSelect] = tf_select; w[V + VTell0] = tell0_frac; w[V + VValid] = 1;
+        w[V + VTotBoost] = tot_boost; w[V + VTfSelect] = tf_select; w[V + VTell0] = tell0_frac; w[V + VPitchChange] = pitch_change;
+        w[V + VValid] = 1;
     }
 
     /// <summary>Stage 2: coarse energy, tf, spreading, dynalloc boosts, stereo decisions, trim, VBR, the allocation and fine energy.</summary>
@@ -543,7 +564,7 @@ public static class CeltEncoderGpu
             {
                 int stereo_saving = st[s + SStereoSaving];
                 alloc_trim = CeltEncoderAnalysisGpu.AllocTrimAnalysis(mode, w, X, w, bandLogE, end, LM, C, N, ref stereo_saving, tf_estimate,
-                    st[s + SIntensity], w[V + VSurroundTrim], equiv_rate);
+                    st[s + SIntensity], w[V + VSurroundTrim], equiv_rate, ctl[ctlAt + (int)Ctl.Analysis] != 0 ? ctl[ctlAt + (int)Ctl.TonalTrim] : 0);
                 st[s + SStereoSaving] = stereo_saving;
             }
             CeltEnergyEncGpu.EncodeIcdfMode(ref enc, outv, outAt, storage, alloc_trim, mode, mode.TrimIcdfAt, 7);
@@ -562,7 +583,8 @@ public static class CeltEncoderGpu
             int target = base_target;
             if (hybrid == 0)
                 target = ComputeVbr(mode, base_target, LM, equiv_rate, st[s + SLastCodedBands], C, st[s + SIntensity], constrained_vbr,
-                    st[s + SStereoSaving], tot_boost, tf_estimate, maxDepth, lfe, ctl[ctlAt + (int)Ctl.HasMask], w[V + VSurroundMasking], temporal_vbr);
+                    st[s + SStereoSaving], tot_boost, tf_estimate, maxDepth, lfe, ctl[ctlAt + (int)Ctl.HasMask], w[V + VSurroundMasking], temporal_vbr,
+                    ctl, ctlAt, w[V + VPitchChange]);
             else
             {
                 // Tonal frames (offset < 100) need more bits than noisy ones (offset > 100)
@@ -626,6 +648,11 @@ public static class CeltEncoderGpu
         int anti_collapse_rsv = isTransient != 0 && LM >= 2 && bits >= (LM + 2) << BITRES ? 1 << BITRES : 0;
         bits -= anti_collapse_rsv;
         int signalBandwidth = end - 1;
+        if (ctl[ctlAt + (int)Ctl.Analysis] != 0)
+        {
+            int least = equiv_rate < 32000 * C ? 13 : equiv_rate < 48000 * C ? 16 : equiv_rate < 60000 * C ? 18 : equiv_rate < 80000 * C ? 19 : 20;
+            signalBandwidth = IMAX(ctl[ctlAt + (int)Ctl.SignalBandwidth], least);
+        }
         if (lfe != 0) signalBandwidth = 1;
         w[R + RBits] = bits;
         int intensity = st[s + SIntensity];

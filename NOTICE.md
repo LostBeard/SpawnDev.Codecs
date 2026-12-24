@@ -156,6 +156,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Test data: libvpx's VP9 conformance vectors (WebM Project test data) in
 `SpawnDev.Codecs.Demo.Shared/TestData/Vp9Conformance*` are test fixtures only, not part of the package.
 
+Test data: Big Buck Bunny, (c) copyright 2008, Blender Foundation / www.bigbuckbunny.org, Creative Commons Attribution 3.0
+(https://creativecommons.org/licenses/by/3.0/): `Big_Buck_Bunny_180_10s.webm`, the `bbb_*` files made from it, and the four seconds of its
+music in `OpusEncSpeech/music48.s16` (all in `SpawnDev.Codecs.Demo.Shared/TestData`; cut and converted, not part of the package).
+
 ---
 
 ## libwebp - WebP reference implementation

@@ -1,5 +1,5 @@
 // OpusEncoderGpu's SILK and hybrid modes against LIBOPUS 1.5.2 (fixed point): every packet byte for byte, and the final range after it (TestData/OpusEncSpeech,
-// scripts/audio/make_opus_speech_encoder_fixtures.py). The input is a real voice; what a case needs of it - another rate, stereo, something above 8 kHz, pauses - both sides
+// scripts/audio/make_opus_speech_encoder_fixtures.py). The input is a real voice, or music; what a case needs of it - another rate, stereo, something above 8 kHz, pauses - both sides
 // make from it with integers. A case ends at its first difference, and a test tells the first difference of each of its cases: together they say what is wrong.
 
 using System.Text;
@@ -20,24 +20,28 @@ public abstract partial class CodecsTestBase
 
     private const string SpeechComplexities = @"^silk_c\d$", SpeechRates = @"_from\d+$", SpeechDurations = @"^silk_(\d+ms|durations)$", SpeechBitrates = @"^silk_(cbr_|vbr_|cvbr_|tight|max$)",
         SpeechStereo = "^silk_stereo", SpeechFec = "^silk_fec", SpeechDtx = "^silk_dtx", SpeechOptions = "^silk_(voip|nopred|reset|maxbw)", SpeechBandwidths = "^silk_bandwidths",
-        HybridLayouts = "^hybrid_(swb|fb)_", HybridComplexities = @"^hybrid_c\d$", HybridOptions = @"^hybrid_(?!swb_|fb_|c\d$)", SpeechModes = "^modes_", SpeechAuto = "^auto_";
+        HybridLayouts = "^hybrid_(swb|fb)_", HybridComplexities = @"^hybrid_c\d$", HybridOptions = @"^hybrid_(?!swb_|fb_|c\d$)", SpeechModes = "^modes_", SpeechAuto = "^auto_",
+        AnalysedSpeech = "^analysis_(voice|hybrid|fec|8k)", AnalysedMusic = "^analysis_(music|onoff)", AnalysedTurns = "^analysis_(turns|signal|reset|durations)",
+        AnalysedCelt = "^analysis_celt", AnalysedDtx = "^analysis_dtx";
 
     private static readonly string[] SpeechGroups =
     {
         SpeechComplexities, SpeechRates, SpeechDurations, SpeechBitrates, SpeechStereo, SpeechFec, SpeechDtx, SpeechOptions, SpeechBandwidths, HybridLayouts, HybridComplexities, HybridOptions,
-        SpeechModes, SpeechAuto,
+        SpeechModes, SpeechAuto, AnalysedSpeech, AnalysedMusic, AnalysedTurns, AnalysedCelt, AnalysedDtx,
     };
 
     private sealed record OpusSpeechCase(string Name, int Rate, int Channels, string Application, string Sound, int Packets, string Settings, string Changes);
 
     // sound() of the script: count samples of each channel from the first on, interleaved
-    private static short[] OpusSpeechSound(short[] voice, string kind, int rate, int channels, long first, int count)
+    private static short[] OpusSpeechSound((short[] Voice, short[] Music) sources, string kind, int rate, int channels, long first, int count)
     {
         static long Floor(long a, long b) => a >= 0 ? a / b : -((-a + b - 1) / b);
         long At(long i)
         {
-            long p = i * 16000, k = p / rate, f = p % rate;
-            return Floor(voice[(int)(k % voice.Length)] * (rate - f) + voice[(int)((k + 1) % voice.Length)] * f, rate);
+            bool music = kind == "music" || (kind == "turns" && i / rate % 6 >= 3);
+            var source = music ? sources.Music : sources.Voice;
+            long p = i * (music ? 48000 : 16000), k = p / rate, f = p % rate;
+            return Floor(source[(int)(k % source.Length)] * (rate - f) + source[(int)((k + 1) % source.Length)] * f, rate);
         }
         var sound = new short[count * channels];
         for (int s = 0; s < count; s++)
@@ -46,11 +50,11 @@ public abstract partial class CodecsTestBase
             uint seed = unchecked((uint)(i * 1103515245 + 12345));
             seed = unchecked((seed ^ (seed >> 15)) * 2246822519u);
             long noise = (long)(seed >> 16) - 32768;
-            bool silent = kind != "voice" && beat >= rate && beat < rate * 11L / 5;
+            bool silent = kind is "pauses" or "hiss" && beat >= rate && beat < rate * 11L / 5;
             for (int c = 0; c < channels; c++)
             {
                 long v = channels == 1 ? At(i) : c == 0 ? (At(i) * 3 + At(i + rate)) >> 2 : (At(i + rate / 2000) * 2 + At(i + 2 * rate) * 2) >> 2;
-                if (rate > 16000) v += (v * noise) >> 18;
+                if (rate > 16000 && kind != "music") v += (v * noise) >> 18;
                 if (silent) v = kind == "pauses" ? 0 : (noise >> 13) >> 1;
                 sound[s * channels + c] = (short)Math.Clamp(v, short.MinValue, short.MaxValue);
             }
@@ -73,7 +77,7 @@ public abstract partial class CodecsTestBase
     }
 
     // Null: all packets are libopus's. Otherwise the first difference.
-    private static async Task<string?> RunOpusSpeechCaseAsync(Accelerator acc, OpusSpeechCase c, short[] voice, Func<int, OpusEncoderGpu, string?>? stages = null)
+    private static async Task<string?> RunOpusSpeechCaseAsync(Accelerator acc, OpusSpeechCase c, (short[] Voice, short[] Music) sources, Func<int, OpusEncoderGpu, string?>? stages = null)
     {
         var expected = new List<(byte[] Data, uint Range)>();
         byte[] file = ReadEmbedded(OpusSpeechPrefix + c.Name + ".pkt");
@@ -111,7 +115,7 @@ public abstract partial class CodecsTestBase
             enc.PredictionDisabled = now["pred"] != 0;
             enc.Mode = now["mode"] switch { 1000 => OpusEncoderMode.Silk, 1002 => OpusEncoderMode.Celt, _ => OpusEncoderMode.Auto };
             int frame = (int)((long)c.Rate * now["us"] / 1_000_000);
-            var pcm = OpusSpeechSound(voice, c.Sound, c.Rate, c.Channels, at, frame);
+            var pcm = OpusSpeechSound(sources, c.Sound, c.Rate, c.Channels, at, frame);
             at += frame;
             var got = await enc.EncodeAsync(pcm, frame, now["max"]);
             if (stages?.Invoke(p, enc) is { } stage) return stage;
@@ -131,12 +135,16 @@ public abstract partial class CodecsTestBase
         => Encoding.UTF8.GetString(ReadEmbedded(OpusSpeechPrefix + "cases.tsv")).Split('\n').Where(l => l.Length > 0).Skip(2).Select(l => l.TrimEnd('\r').Split('\t'))
             .Select(f => new OpusSpeechCase(f[0], int.Parse(f[1]), int.Parse(f[2]), f[3], f[4], int.Parse(f[5]), f[6], f[7])).ToList();
 
-    private static short[] OpusSpeechVoice()
+    private static (short[] Voice, short[] Music) OpusSpeechSources()
     {
-        byte[] raw = ReadEmbedded(OpusSpeechPrefix + "voice16.s16");
-        var voice = new short[raw.Length / 2];
-        Buffer.BlockCopy(raw, 0, voice, 0, raw.Length);
-        return voice;
+        static short[] Read(string name)
+        {
+            byte[] raw = ReadEmbedded(OpusSpeechPrefix + name);
+            var sound = new short[raw.Length / 2];
+            Buffer.BlockCopy(raw, 0, sound, 0, raw.Length);
+            return sound;
+        }
+        return (Read("voice16.s16"), Read("music48.s16"));
     }
 
     private async Task RunOpusSpeechAsync(string group)
@@ -145,14 +153,14 @@ public abstract partial class CodecsTestBase
         foreach (var c in cases) Equal(1, SpeechGroups.Count(g => Regex.IsMatch(c.Name, g)), $"tests that have {c.Name}");
         cases.RemoveAll(c => !Regex.IsMatch(c.Name, group));
         True(cases.Count > 0, "there are cases");
-        var voice = OpusSpeechVoice();
+        var sources = OpusSpeechSources();
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try
         {
             var wrong = new List<string>();
             foreach (var c in cases)
-                if (await RunOpusSpeechCaseAsync(acc, c, voice) is { } difference) wrong.Add($"{c.Name}: {difference}");
+                if (await RunOpusSpeechCaseAsync(acc, c, sources) is { } difference) wrong.Add($"{c.Name}: {difference}");
             foreach (var line in wrong) Console.WriteLine("[report] " + line);
             if (wrong.Count > 0) throw new Exception($"{wrong.Count} of {cases.Count} cases differ from libopus. {string.Join("; ", wrong)}");
         }
@@ -198,7 +206,7 @@ public abstract partial class CodecsTestBase
         string only = Environment.GetEnvironmentVariable("CODECS_SILK_CASES") ?? "";
         var cases = OpusSpeechCases().Where(c => Regex.IsMatch(c.Name, only) && File.Exists(Path.Combine(folder, c.Name + ".tap"))).ToList();
         True(cases.Count > 0, "there are cases with a tap");
-        var voice = OpusSpeechVoice();
+        var sources = OpusSpeechSources();
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try
@@ -240,7 +248,7 @@ public abstract partial class CodecsTestBase
                         }
                     }
                 }
-                string? packets = await RunOpusSpeechCaseAsync(acc, c, voice, (p, enc) =>
+                string? packets = await RunOpusSpeechCaseAsync(acc, c, sources, (p, enc) =>
                 {
                     packet = p;
                     enc.SilkStageDone = Compare;
@@ -295,4 +303,19 @@ public abstract partial class CodecsTestBase
 
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task OpusEncoderGpu_Speech_AutomaticMode() => await RunOpusSpeechAsync(SpeechAuto);
+
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task OpusEncoderGpu_Analysis_Voice() => await RunOpusSpeechAsync(AnalysedSpeech);
+
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task OpusEncoderGpu_Analysis_Music() => await RunOpusSpeechAsync(AnalysedMusic);
+
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task OpusEncoderGpu_Analysis_Turns() => await RunOpusSpeechAsync(AnalysedTurns);
+
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task OpusEncoderGpu_Analysis_Celt() => await RunOpusSpeechAsync(AnalysedCelt);
+
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task OpusEncoderGpu_Analysis_Dtx() => await RunOpusSpeechAsync(AnalysedDtx);
 }

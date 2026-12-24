@@ -25,7 +25,11 @@ public abstract partial class CodecsTestBase
 
     /// <summary>Ambisonics with and without a matrix, separate channels, a layout with a shared and a silent channel, stereo streams coded in mono, and one stream alone.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task OpusMultistreamEncoderGpu_OtherLayouts_MatchLibopus() => OpusMultistreamEncoderMatchesAsync(11, name => !name.StartsWith("surround_"));
+    public Task OpusMultistreamEncoderGpu_OtherLayouts_MatchLibopus() => OpusMultistreamEncoderMatchesAsync(11, name => !name.StartsWith("surround_") && !name.StartsWith("analysis_"));
+
+    /// <summary>Complexity 10: the tonality analysis of every stream; with a matrix it is the input's before it.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task OpusMultistreamEncoderGpu_Analysis_MatchesLibopus() => OpusMultistreamEncoderMatchesAsync(5, name => name.StartsWith("analysis_"));
 
     private async Task OpusMultistreamEncoderMatchesAsync(int expected, Func<string, bool> take)
     {

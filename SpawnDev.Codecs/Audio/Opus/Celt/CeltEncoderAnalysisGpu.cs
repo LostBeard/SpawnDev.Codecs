@@ -429,12 +429,13 @@ public static class CeltEncoderAnalysisGpu
     }
 
     /// <summary>
-    /// libopus alloc_trim_analysis without tonality analysis (analysis->valid is 0 below complexity 10): the allocation trim
+    /// libopus alloc_trim_analysis: the allocation trim
     /// (0..10) from the bitrate, the inter-channel correlation (stereo; updates <paramref name="stereo_saving"/>, Q8), the
-    /// spectral tilt, the tilt of the surround mask (<paramref name="surround_trim"/>, 0 without one) and the tf estimate.
+    /// spectral tilt, the tilt of the surround mask (<paramref name="surround_trim"/>, 0 without one), the tf estimate and
+    /// the slope of the tonality (<paramref name="tonal_trim"/>, 0 without an analysis).
     /// </summary>
     public static int AllocTrimAnalysis(CeltModeGpu m, ArrayView<int> X, int xAt, ArrayView<int> bandLogE, int logAt, int end, int LM, int C,
-        int N0, ref int stereo_saving, int tf_estimate, int intensity, int surround_trim, int equiv_rate)
+        int N0, ref int stereo_saving, int tf_estimate, int intensity, int surround_trim, int equiv_rate, int tonal_trim)
     {
         int nb = CeltModeTables.NbEBands;
         int trim = 1280;   // QCONST16(5.f, 8)
@@ -479,6 +480,7 @@ public static class CeltEncoderAnalysisGpu
         trim = S16(trim - IMAX(-512, IMIN(512, ((diff + 1024) >> (DB_SHIFT - 8)) / 6)));
         trim = S16(trim - (surround_trim >> (DB_SHIFT - 8)));
         trim = S16(trim - 2 * SHR16(tf_estimate, 14 - 8));
+        trim = S16(trim - tonal_trim);
         int trim_index = PSHR32(trim, 8);
         return IMAX(0, IMIN(10, trim_index));
     }
@@ -585,12 +587,13 @@ public static class CeltEncoderAnalysisGpu
     /// (<paramref name="offsets"/>, in quanta), their total (<paramref name="tot_boost"/>, 1/8 bits), the importance of each band
     /// (for tf_analysis), the spread weights (for spreading_decision); returns maxDepth. <paramref name="surroundAt"/> has the
     /// least dynalloc of each band that a surround mask asks for (0 without one), <paramref name="scratchAt"/> holds 6 * NbEBands
-    /// ints; both are in <paramref name="v"/>.
+    /// ints; both are in <paramref name="v"/>. The first <paramref name="leakBands"/> bands get more by what their neighbours
+    /// leak into them (<paramref name="leak"/>, in 1/64).
     /// </summary>
     public static int DynallocAnalysis(CeltModeGpu m, ArrayView<int> bandLogE, int logAt, ArrayView<int> bandLogE2, int log2At,
         ArrayView<int> oldBandE, int oldAt, int start, int end, int C, ArrayView<int> offsets, int offAt, int lsb_depth, int isTransient,
         int vbr, int constrained_vbr, int LM, int effectiveBytes, ref int tot_boost_, int lfe, ArrayView<int> importance, int impAt,
-        ArrayView<int> spread_weight, int swAt, int surroundAt, ArrayView<int> v, int scratchAt)
+        ArrayView<int> spread_weight, int swAt, int surroundAt, ArrayView<int> v, int scratchAt, ArrayView<int> leak, int leakAt, int leakBands)
     {
         int nb = CeltModeTables.NbEBands;
         int followerAt = scratchAt, floorAt = scratchAt + 2 * nb, e3At = scratchAt + 3 * nb, maskAt = scratchAt + 4 * nb, sigAt = scratchAt + 5 * nb;
@@ -694,6 +697,8 @@ public static class CeltEncoderAnalysisGpu
                 if (i < 8) v[followerAt + i] = S16(v[followerAt + i] * 2);
                 if (i >= 12) v[followerAt + i] = HALF16(v[followerAt + i]);
             }
+            for (int i = start; i < IMIN(leakBands, end); i++)
+                v[followerAt + i] = S16(v[followerAt + i] + 16 * leak[leakAt + i]);   // QCONST16(1.f/64.f, DB_SHIFT)
             for (int i = start; i < end; i++)
             {
                 v[followerAt + i] = IMIN(v[followerAt + i], 4096);

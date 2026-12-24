@@ -13,10 +13,10 @@ namespace SpawnDev.Codecs.Audio.Opus.Silk;
 /// <summary>A SILK encoder on an accelerator (libopus silk_encoder with silk_Encode).</summary>
 internal sealed class SilkEncoderStages : IDisposable
 {
-    /// <summary>A call of silk_Encode: silk_EncControlStruct's inputs and the arguments. Rates in Hz.</summary>
+    /// <summary>A call of silk_Encode: silk_EncControlStruct's inputs and the arguments. Rates in Hz; Activity: 1, 0 for a frame without anything in it, -1 if SILK decides.</summary>
     internal struct Call
     {
-        public int PcmAt, Samples, Prefill, ChannelsApi, ChannelsInternal, MaxRate, MinRate, DesiredRate, BitRate, LossPercent, Complexity, MaxBits, OutAt, Storage;
+        public int PcmAt, Samples, Prefill, ChannelsApi, ChannelsInternal, MaxRate, MinRate, DesiredRate, BitRate, LossPercent, Complexity, MaxBits, OutAt, Storage, Activity;
         public bool LbrrCoded, Dtx, Cbr, ToMono, OpusCanSwitch, ReducedDependency;
     }
 
@@ -124,7 +124,7 @@ internal sealed class SilkEncoderStages : IDisposable
         void Set(SilkEncoderGpu.Ctl at, int value) => _ctlHost[(int)at] = value;
         Set(SilkEncoderGpu.Ctl.PcmAt, call.PcmAt);
         Set(SilkEncoderGpu.Ctl.Prefill, call.Prefill);
-        Set(SilkEncoderGpu.Ctl.Activity, -1);
+        Set(SilkEncoderGpu.Ctl.Activity, call.Activity);
         Set(SilkEncoderGpu.Ctl.ApiRate, _apiRate);
         Set(SilkEncoderGpu.Ctl.ChannelsApi, call.ChannelsApi);
         Set(SilkEncoderGpu.Ctl.ChannelsInternal, call.ChannelsInternal);

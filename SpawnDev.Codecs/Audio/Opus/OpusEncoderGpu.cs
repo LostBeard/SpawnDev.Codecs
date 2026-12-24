@@ -7,8 +7,8 @@
 // work on the samples and the bytes: the delay-compensation buffer, the DC reject (or VOIP high-pass), the low-rate
 // stereo width fade, the frame encode, and the packet assembly (TOC, code 1 / 3 framing, CBR padding).
 //
-// What only SILK and hybrid frames need is in OpusEncoderGpu.Speech.cs. libopus' tonality analysis runs only at
-// complexity 10 and is not ported, so complexity is 0..9 (libopus' default is 9); without it DTX is SILK's alone.
+// What only SILK and hybrid frames need is in OpusEncoderGpu.Speech.cs, what the tonality analysis (complexity 10) says
+// about the sound in OpusEncoderGpu.Analysis.cs; without the analysis DTX is SILK's alone.
 //
 // Upstream: libopus src/opus_encoder.c, src/repacketizer.c, silk/biquad_alt.c. BSD 3-Clause, NOTICE.md.
 
@@ -46,7 +46,7 @@ public enum OpusEncoderSignal
 
 /// <summary>
 /// Opus encoder whose encode runs on the accelerator. Byte-identical to a fixed-point libopus 1.5.2 encoder at the same settings, complexity
-/// 0..9; <see cref="Mode"/> is libopus' OPUS_SET_FORCE_MODE, and CELT-only unless set. One instance per stream (it keeps the inter-frame state on the accelerator). Input is interleaved int16 PCM at
+/// 0..10; <see cref="Mode"/> is libopus' OPUS_SET_FORCE_MODE, and CELT-only unless set. One instance per stream (it keeps the inter-frame state on the accelerator). Input is interleaved int16 PCM at
 /// <see cref="SampleRateHz"/> with <see cref="ChannelCount"/> channels, 2.5 .. 120 ms per call.
 /// </summary>
 public sealed partial class OpusEncoderGpu : IDisposable
@@ -267,12 +267,12 @@ public sealed partial class OpusEncoderGpu : IDisposable
     /// <summary>Constrained VBR (OPUS_SET_VBR_CONSTRAINT); libopus' default is on.</summary>
     public bool VbrConstraint { get; set; } = true;
 
-    /// <summary>Complexity 0..9 (OPUS_SET_COMPLEXITY; libopus' default 9). Complexity 10 needs libopus' tonality
-    /// analysis, which is not ported.</summary>
+    /// <summary>Complexity 0..10 (OPUS_SET_COMPLEXITY; libopus' default 9). At 10, for input of 16 kHz and more, every packet is analysed first: whether it is speech or music, and
+    /// how much bandwidth it has. The encoder then waits for the accelerator once a packet.</summary>
     public int Complexity
     {
         get => _complexity;
-        set => _complexity = value is >= 0 and <= 9 ? value : throw new ArgumentOutOfRangeException(nameof(value), "0..9");
+        set => _complexity = value is >= 0 and <= 10 ? value : throw new ArgumentOutOfRangeException(nameof(value), "0..10");
     }
     private int _complexity = 9;
 
@@ -323,6 +323,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
         _autoBandwidth = 0;
         _rangeFrom = RangeFrom.None;
         ResetSpeech();
+        ResetAnalysis();
         _delay.MemSetToZero();
         _hpMem.MemSetToZero();
         _celtResetPending = true;   // the CELT state resets before the next frame
@@ -432,6 +433,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
         Set(CeltEncoderGpu.Ctl.Continue, behindSilk != null ? 1 : 0);
         Set(CeltEncoderGpu.Ctl.SilkSignal, _celtSignal);
         Set(CeltEncoderGpu.Ctl.SilkOffset, _celtOffset);
+        TellCelt(c);
         _celtCtl.View.CopyFromCPU(c);
         if (behindSilk is { } junction) _speech!.Junction(1, _silk!.Work, _celtCtl.View, output, _frameLengths.View, junction);
         foreach (var stage in _celtStageKernels)
@@ -439,11 +441,12 @@ public sealed partial class OpusEncoderGpu : IDisposable
         return Task.CompletedTask;
     }
 
-    // OPUS_RESET_STATE of the CELT encoder; SILK's information and the energy mask are part of the state it clears
+    // OPUS_RESET_STATE of the CELT encoder; SILK's information, the analysis and the energy mask are part of the state it clears
     private void ResetCelt()
     {
         _celtResetKernel(1, _celtState.View);
         _celtSignal = _celtOffset = 0;
+        _celtSound = default;
         _celtMask = false;
     }
 
@@ -528,7 +531,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
     /// opus_encode_native up to the coded frames: the packet around them is the caller's (<see cref="EncodeDeviceAsync"/>, <see cref="Append"/>). It returns before the
     /// accelerator has done the work, and for CELT frames it reads nothing back.
     /// </summary>
-    internal async Task<PacketFrames> EncodeFramesAsync(ArrayView<short> pcm, int frameSize, int outDataBytes)
+    internal async Task<PacketFrames> EncodeFramesAsync(ArrayView<short> pcm, int frameSize, int outDataBytes, HeardInput? heard = null)
     {
         int fs = SampleRateHz, ch = ChannelCount;
         if (!ValidFrameSize(frameSize)) throw new ArgumentOutOfRangeException(nameof(frameSize), "2.5, 5, 10, 20, 40, 60, 80, 100 or 120 ms.");
@@ -542,6 +545,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
             _celtResetPending = false;
         }
         _celtMask = HasEnergyMask;
+        await AnalyseAsync(pcm, frameSize, heard);
         if (SpeechPossible) await EnsureSpeechAsync();
         bool widthCounts = SpeechPossible && Mode == OpusEncoderMode.Auto && ch == 2 && _forceChannels != 1;
         if (widthCounts) _speech!.StereoWidth(1, pcm, _widthMem!.View, frameSize, fs / frameSize);
@@ -561,7 +565,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
             return EncodeTooSmall(frameRate, maxDataBytes, outDataBytes);
 
         int equivRate = ComputeEquivRate(bitrate, ch, frameRate, Vbr, 0);
-        int voiceEst = Signal == OpusEncoderSignal.Voice ? 127 : Signal == OpusEncoderSignal.Music ? 0 : Application == OpusEncoderApplication.Voip ? 115 : 48;
+        int voiceEst = VoiceEstimate();
         if (_forceChannels is int forced && ch == 2)
             _streamChannels = forced;
         else if (ch == 2)
@@ -628,6 +632,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
         if (fs <= 16000 && _bandwidth > BwWide) _bandwidth = BwWide;
         if (fs <= 12000 && _bandwidth > BwMedium) _bandwidth = BwMedium;
         if (fs <= 8000 && _bandwidth > BwNarrow) _bandwidth = BwNarrow;
+        LimitToDetectedBandwidth(equivRate);
         _lbrrCoded = DecideFec(equivRate);
         if (_mode == ModeCelt && _bandwidth == BwMedium) _bandwidth = BwWide;     // CELT has no mediumband
         if (Lfe) _bandwidth = BwNarrow;
@@ -648,8 +653,12 @@ public sealed partial class OpusEncoderGpu : IDisposable
             bool toMono = _toMono;
             _toMono = false;
             int silent = 0, bytes = 0, bandwidth = _bandwidth;
+            bool analysed = _packetEnergy != null;
+            _packetEnergy = null;                                              // every frame has its own
+            if (analysed) _analysis!.Position = _packetStart;
             for (int i = 0; i < nbFrames; i++)
             {
+                if (analysed) _sound = _analysis!.Next(encFrameSize);
                 bool last = i == nbFrames - 1, frameToCelt = toCelt && last;
                 var f = await EncodeFrameAsync(pcm.SubView((long)i * ch * encFrameSize), encFrameSize, currMax, bitrate, equivRate, slots, i * currMax, i,
                     redundancy && (frameToCelt || (!toCelt && i == 0)), celtToSilk, prefill, frameToCelt, !last);
@@ -703,7 +712,8 @@ public sealed partial class OpusEncoderGpu : IDisposable
         int ch = ChannelCount, fs = SampleRateHz, frameRate = fs / frameSize, payload = maxDataBytes - 1;
         int totalBuffer = Application == OpusEncoderApplication.RestrictedLowDelay ? 0 : _delayCompensation;
         bool hybrid = _mode == ModeHybrid, speech = _mode != ModeCelt;
-        var s = new SpeechFrame { Redundancy = redundancy && speech, CeltToSilk = celtToSilk, Prefill = prefill, HbGain = 32767, Bandwidth = _bandwidth, Sent = true };
+        int activity = speech || Dtx ? await ActivityAsync(pcm, frameSize) : -1;
+        var s = new SpeechFrame { Activity = activity, Redundancy = redundancy && speech, CeltToSilk = celtToSilk, Prefill = prefill, HbGain = 32767, Bandwidth = _bandwidth, Sent = true };
         if (_silkBwSwitch)
         {
             // SILK's rate changes here; the last frame had the redundant one before the change, this one has it after
@@ -785,6 +795,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
         junction.RedundancyBytes = s.RedundancyBytes;
         bool busted = speech && s.Coder.Tell > 8 * payload;                    // SILK took more than there is: the frame is given up
         junction.Busted = busted ? 1 : 0;
+        if (s.Redundancy || _mode != ModeSilk) _celtSound = _sound;
         if (hybrid)
         {
             _celtSignal = s.Signal;
@@ -849,6 +860,12 @@ public sealed partial class OpusEncoderGpu : IDisposable
         _prevMode = toCelt ? ModeCelt : _mode;
         _prevChannels = _streamChannels;
         _first = false;
+        if (LeaveOut(activity, 2000 * frameSize / fs))
+        {
+            _frameLengths.View.SubView(frame, 1).MemSetToZero();
+            _rangeFrom = RangeFrom.None;
+            return new FrameResult(0, s.Bandwidth);
+        }
         return new FrameResult(busted ? 1 : Vbr || _mode == ModeSilk ? -1 : Math.Min(1275, payload), s.Bandwidth);
     }
 
@@ -1187,6 +1204,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
         _pvqU.Dispose();
         _celtState.Dispose();
         _celtWork.Dispose();
+        _analysis?.Dispose();
         _celtCtl.Dispose();
         _silk?.Dispose();
         _widthMem?.Dispose();

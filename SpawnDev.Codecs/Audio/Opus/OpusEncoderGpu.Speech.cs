@@ -64,7 +64,8 @@ public sealed partial class OpusEncoderGpu
     /// <summary>Redundant frames against packet loss (OPUS_SET_INBAND_FEC); only SILK has them.</summary>
     public OpusInbandFec InbandFec { get; set; }
 
-    /// <summary>Discontinuous transmission (OPUS_SET_DTX): during silence SILK sends a packet of one or two bytes for most frames, and a decoder makes the noise itself.</summary>
+    /// <summary>Discontinuous transmission (OPUS_SET_DTX): during silence SILK sends a packet of one or two bytes for most frames, and a decoder makes the noise itself. At
+    /// <see cref="Complexity"/> 10 CELT does too.</summary>
     public bool Dtx { get; set; }
 
     // The kernels between SILK and CELT; an encoder that is CELT only does not load them.
@@ -160,7 +161,7 @@ public sealed partial class OpusEncoderGpu
         if (Mode == OpusEncoderMode.Silk) return ModeSilk;
         if (maxDataBytes < (frameRate > 50 ? 9000 : 6000) * frameSize / (SampleRateHz * 8)) return ModeCelt;
         if (InbandFec != OpusInbandFec.Off && _lossPercent > (128 - voiceEst) >> 4 && (InbandFec != OpusInbandFec.KeepMusic || voiceEst > 25)) return ModeSilk;
-        if (Dtx && voiceEst > 100) return ModeSilk;
+        if (SilkDtx && voiceEst > 100) return ModeSilk;
         int Threshold(int width)
         {
             int voice = CeltOps.MULT16_32_Q15(32767 - width, ModeVoiceMono) + CeltOps.MULT16_32_Q15(width, ModeVoiceStereo);
@@ -257,7 +258,7 @@ public sealed partial class OpusEncoderGpu
     private struct SpeechFrame
     {
         public bool Redundancy, CeltToSilk, Sent;
-        public int RedundancyBytes, Prefill, SilkRate, HbGain, StereoWidthQ14, Bandwidth, Signal, OffsetQ10;
+        public int RedundancyBytes, Prefill, SilkRate, HbGain, StereoWidthQ14, Bandwidth, Signal, OffsetQ10, Activity;
         public SpeechCoder Coder;
     }
 
@@ -301,7 +302,8 @@ public sealed partial class OpusEncoderGpu
         var call = new SilkEncoderStages.Call
         {
             PcmAt = totalBuffer * ch, Samples = frameSize, ChannelsApi = ch, ChannelsInternal = _streamChannels, MaxRate = most, MinRate = hybrid ? 16000 : 8000, DesiredRate = desired,
-            BitRate = f.SilkRate, LossPercent = _lossPercent, Complexity = _complexity, MaxBits = maxBits, OutAt = slotAt, Storage = maxDataBytes - 1, LbrrCoded = _lbrrCoded, Dtx = Dtx,
+            BitRate = f.SilkRate, LossPercent = _lossPercent, Complexity = _complexity, MaxBits = maxBits, OutAt = slotAt, Storage = maxDataBytes - 1, LbrrCoded = _lbrrCoded, Dtx = SilkDtx,
+            Activity = f.Activity,
             Cbr = !Vbr && !hybrid, ToMono = _toMono, OpusCanSwitch = _opusCanSwitch, ReducedDependency = PredictionDisabled,
         };
         if (f.Prefill != 0)
