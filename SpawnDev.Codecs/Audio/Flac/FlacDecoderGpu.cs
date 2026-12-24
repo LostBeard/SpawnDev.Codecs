@@ -49,6 +49,8 @@ public sealed record FlacDecodeResult
     public string? Vendor { get; init; }
     /// <summary>The VORBIS_COMMENT fields, in order ("KEY", "value"), or empty.</summary>
     public IReadOnlyList<KeyValuePair<string, string>> Tags { get; init; } = Array.Empty<KeyValuePair<string, string>>();
+    /// <summary>Everything that stands before the sound: seek table, pictures, cue sheet, applications' blocks, ...</summary>
+    public required FlacMetadata Metadata { get; init; }
 }
 
 /// <summary>FLAC decoder on the accelerator (see the file header).</summary>
@@ -112,72 +114,12 @@ public sealed class FlacDecoderGpu : IDisposable
             async () => _toFloat = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, int, long, int, long>(ToFloatKernel));
     }
 
-    private sealed record StreamInfo(int MinBlock, int MaxBlock, int MaxFrame, int Rate, int Channels, int Bps, long Total,
-        byte[] Md5, int AudioStart, string? Vendor, List<KeyValuePair<string, string>> Tags);
-
-    /// <summary>The metadata blocks: STREAMINFO and VORBIS_COMMENT; where the frames start.</summary>
-    private static StreamInfo ParseMetadata(ReadOnlySpan<byte> f)
+    /// <summary>The metadata of a file whose sound this decoder can decode.</summary>
+    private static FlacMetadata ParseMetadata(ReadOnlySpan<byte> f)
     {
-        int pos = 0;
-        // an ID3v2 tag before the stream (libFLAC skips it too)
-        if (f.Length >= 10 && f[0] == 'I' && f[1] == 'D' && f[2] == '3')
-        {
-            int size = (f[6] & 0x7F) << 21 | (f[7] & 0x7F) << 14 | (f[8] & 0x7F) << 7 | (f[9] & 0x7F);
-            pos = 10 + size + ((f[5] & 0x10) != 0 ? 10 : 0);
-        }
-        if (f.Length < pos + 4 + 38 || f[pos] != 'f' || f[pos + 1] != 'L' || f[pos + 2] != 'a' || f[pos + 3] != 'C')
-            throw new InvalidDataException("Not a FLAC stream (no fLaC marker).");
-        pos += 4;
-        StreamInfo? si = null;
-        string? vendor = null;
-        var tags = new List<KeyValuePair<string, string>>();
-        while (true)
-        {
-            if (pos + 4 > f.Length) throw new InvalidDataException("FLAC metadata runs past the end of the file.");
-            bool last = (f[pos] & 0x80) != 0;
-            int type = f[pos] & 0x7F;
-            int len = f[pos + 1] << 16 | f[pos + 2] << 8 | f[pos + 3];
-            pos += 4;
-            if (pos + len > f.Length) throw new InvalidDataException("FLAC metadata block runs past the end of the file.");
-            var b = f.Slice(pos, len);
-            if (type == 0 && len >= 34)
-            {
-                int minBlock = b[0] << 8 | b[1], maxBlock = b[2] << 8 | b[3];
-                int maxFrame = b[7] << 16 | b[8] << 8 | b[9];
-                int rate = b[10] << 12 | b[11] << 4 | b[12] >> 4;
-                int channels = ((b[12] >> 1) & 7) + 1;
-                int bps = ((b[12] & 1) << 4 | b[13] >> 4) + 1;
-                long total = (long)(b[13] & 15) << 32 | (long)b[14] << 24 | (long)b[15] << 16 | (long)b[16] << 8 | b[17];
-                si = new StreamInfo(minBlock, maxBlock, maxFrame, rate, channels, bps, total, b.Slice(18, 16).ToArray(), 0, null, tags);
-            }
-            else if (type == 4 && len >= 8)
-            {
-                // Vorbis comment: little-endian lengths
-                int p = 0;
-                int vl = BitConverter.ToInt32(b.Slice(p, 4)); p += 4;
-                if (vl >= 0 && p + vl <= len)
-                {
-                    vendor = System.Text.Encoding.UTF8.GetString(b.Slice(p, vl)); p += vl;
-                    if (p + 4 <= len)
-                    {
-                        int n = BitConverter.ToInt32(b.Slice(p, 4)); p += 4;
-                        for (int i = 0; i < n && p + 4 <= len; i++)
-                        {
-                            int l = BitConverter.ToInt32(b.Slice(p, 4)); p += 4;
-                            if (l < 0 || p + l > len) break;
-                            string field = System.Text.Encoding.UTF8.GetString(b.Slice(p, l)); p += l;
-                            int eq = field.IndexOf('=');
-                            tags.Add(eq < 0 ? new(field, "") : new(field[..eq], field[(eq + 1)..]));
-                        }
-                    }
-                }
-            }
-            pos += len;
-            if (last) break;
-        }
-        if (si is null) throw new InvalidDataException("FLAC stream without STREAMINFO.");
-        if (si.Bps < 4 || si.Bps > 32) throw new InvalidDataException($"FLAC bits per sample {si.Bps} is outside 4..32.");
-        return si with { AudioStart = pos, Vendor = vendor };
+        var m = FlacMetadata.Read(f);
+        if (m.BitsPerSample is < 4 or > 32) throw new InvalidDataException($"FLAC bits per sample {m.BitsPerSample} is outside 4..32.");
+        return m;
     }
 
     /// <summary>A 64-sample stereo 16-bit FLAC file (one LPC frame, FFmpeg level 5, metadata trimmed) for <see cref="WarmUpAsync"/>.</summary>
@@ -248,7 +190,7 @@ public sealed class FlacDecoderGpu : IDisposable
     {
         var si = ParseMetadata(file.Span);
         await EnsureKernelsAsync();
-        int channels = si.Channels, bps = si.Bps;
+        int channels = si.Channels, bps = si.BitsPerSample;
         var audio = file[si.AudioStart..];
         long length = audio.Length;
         var a = _accelerator;
@@ -259,9 +201,9 @@ public sealed class FlacDecoderGpu : IDisposable
         using var meta = a.Allocate1D<int>(K.MetaSize);
         int syncBlocks = (int)Math.Max(1, (length + K.SyncBlock - 1) / K.SyncBlock);
         var m0 = new int[K.MetaSize];
-        m0[K.MChannels] = channels; m0[K.MBps] = bps; m0[K.MRate] = si.Rate; m0[K.MMaxFrame] = si.MaxFrame;
+        m0[K.MChannels] = channels; m0[K.MBps] = bps; m0[K.MRate] = si.SampleRateHz; m0[K.MMaxFrame] = si.MaxFrameBytes;
         m0[K.MSyncBlocks] = syncBlocks;
-        m0[K.MBlockSize] = si.MinBlock == si.MaxBlock ? si.MinBlock : 0;
+        m0[K.MBlockSize] = si.MinBlockSize == si.MaxBlockSize ? si.MinBlockSize : 0;
         m0[K.MFromFirst] = track ? 1 : 0;
         meta.View.CopyFromCPU(m0);
 
@@ -304,7 +246,7 @@ public sealed class FlacDecoderGpu : IDisposable
         mHost = await meta.CopyToHostAsync();
         int frames = mHost[K.MFrames];
         long walked = (await frameSamples.View.SubView(frames, 1).CopyToHostAsync())[0];
-        long total = Math.Max(walked, si.Total);
+        long total = Math.Max(walked, si.TotalSamplesPerChannel);
 
         // 5. frames -> channel-major regions
         using var buf = a.Allocate1D<int>(Math.Max(1, walked * channels));
@@ -359,7 +301,7 @@ public sealed class FlacDecoderGpu : IDisposable
         else if (total > 0) samples = await output.View.SubView(0, total * channels).CopyToHostAsync();
         return new FlacDecodeResult
         {
-            SampleRateHz = si.Rate,
+            SampleRateHz = si.SampleRateHz,
             Channels = channels,
             BitsPerSample = bps,
             TotalSamplesPerChannel = total,
@@ -373,6 +315,7 @@ public sealed class FlacDecoderGpu : IDisposable
             LostSamples = mHost[K.MGapSamples] + (total - walked),
             Vendor = si.Vendor,
             Tags = si.Tags,
+            Metadata = si,
         };
     }
 
@@ -386,7 +329,7 @@ public sealed class FlacDecoderGpu : IDisposable
             SampleRateHz = r.SampleRateHz,
             Channels = r.Channels,
             BitsPerSample = r.BitsPerSample,
-            BlockSize = ParseMetadata(flacBytes).MaxBlock,
+            BlockSize = ParseMetadata(flacBytes).MaxBlockSize,
             TotalSamplesPerChannel = (int)r.TotalSamplesPerChannel,
             InterleavedSamples = r.InterleavedSamples,
         };

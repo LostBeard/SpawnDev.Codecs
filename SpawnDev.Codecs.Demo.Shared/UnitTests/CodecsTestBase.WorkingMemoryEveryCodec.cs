@@ -233,7 +233,10 @@ public abstract partial class CodecsTestBase
         int[] pcm = WorkingMemoryPcm(20_000, 2, 44100).Select(x => (int)(x * 32000)).ToArray();
         byte[] file = System.Array.Empty<byte>();
         using var enc = new FlacEncoderGpu(acc);
-        await AssertWorkingMemoryIsWrittenFirstAsync(acc, enc, async () => file = await enc.EncodeAsync(pcm, 2, 44100, 16));
+        // every window, a seek table with places to spare and the longest predictors, then the defaults
+        var most = new FlacEncodeOptions { CompressionLevel = 8, Windows = FlacWindow.Parse(FlacAllWindows), MaxLpcOrder = 32, SeekPointInterval = 3000, SeekPlaceholders = 2, LimitMinBitrate = true };
+        foreach (var options in new[] { most, null })
+            await AssertWorkingMemoryIsWrittenFirstAsync(acc, enc, async () => file = await enc.EncodeAsync(pcm, 2, 44100, 16, options));
         using var dec = new FlacDecoderGpu(acc);
         await AssertWorkingMemoryIsWrittenFirstAsync(acc, dec, async () => AsBytes((await dec.DecodeAsync(file)).InterleavedSamples));
     });

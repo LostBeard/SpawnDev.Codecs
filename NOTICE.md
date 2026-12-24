@@ -443,6 +443,7 @@ Alliance for Open Media Patent License 1.0
 **License:** BSD 3-Clause
 **Source:** https://gitlab.xiph.org/xiph/flac - https://gitlab.xiph.org/xiph/vorbis
 
+`Audio/Flac/FlacWindow.cs` has the window shapes of libFLAC 1.5.0 (`window.c`) and the notation of its encoder's option for them.
 `Audio/Vorbis/Encoder` is a port of libvorbis 1.3.7's encoder: its setup templates, codebooks and masking curves (copied by `scripts/audio/make_vorbis_encoder_tables.py` into
 `VorbisEncoderTables.bin.gz`), the way a setting chooses among them, and its algorithms.
 

@@ -5,12 +5,16 @@
 // error feedback) and Rice / Golomb coding. Every stage that touches samples or bits runs here; the host only uploads,
 // dispatches and reads back. A chunk of frames goes through:
 //   * Prep: one thread per (frame, candidate channel): constant detection, wasted low bits, sample range check;
-//   * Window + Autocorr: Tukey(0.5) window (one thread per sample), autocorrelation lags (one thread per lag);
-//   * Lpc: one thread per subframe: Levinson-Durbin up to the level's order, every order quantized (15-bit precision);
+//   * Windowed + Autocorr: the samples under each window (one thread per sample), autocorrelation lags (one thread per
+//     lag), both in integers, so exact and the same on every backend;
+//   * Lpc: one thread per (subframe, window): Levinson-Durbin up to the highest order, the estimated bits of every order;
+//   * Quant: one thread per LPC predictor (a window's best orders by that estimate): its coefficients, quantized to the
+//     precision whose estimated bits (coefficients and residual) are fewest;
 //   * PartSum: one thread per (subframe, predictor, finest Rice partition): sum of zigzag-mapped residuals;
 //   * PredCost: one thread per (subframe, predictor): the cheapest partition order by estimated Rice bits;
-//   * Subframe: one thread per subframe: the cheapest predictor, exact Rice parameters and bits per partition (or an
-//     escape-coded partition of raw residuals when that is smaller, e.g. 0 bits for an all-zero run), verbatim fallback;
+//   * Choose: one thread per subframe: the cheapest predictor; Residual: one thread per sample: its residuals;
+//   * Rice: one thread per (subframe, partition): the exact Rice parameter and bits (or an escape-coded partition of raw
+//     residuals when that is smaller, e.g. 0 bits for an all-zero run); Subframe: their sum, verbatim when that is smaller;
 //   * FrameSize: one thread per frame: the stereo decorrelation (independent / left-side / right-side / mid-side) with
 //     the fewest bits, the frame's byte count; Offsets: one thread, where each frame of the chunk starts;
 //   * WriteFrame: one thread per frame: header (CRC-8), subframes, padding, CRC-16, written at the frame's offset.
@@ -19,6 +23,7 @@
 
 using ILGPU;
 using ILGPU.Algorithms;
+using ILGPU.Runtime;
 
 namespace SpawnDev.Codecs.Audio.Flac;
 
@@ -27,15 +32,17 @@ public static class FlacEncodeKernels
 {
     /// <summary>Parameter ints (the prm view).</summary>
     public const int PChannels = 0, PBps = 1, PCands = 2, PBlock = 3, PLastN = 4, PFrames = 5, PMaxFixed = 6, PMaxLpc = 7,
-        PMaxPo = 8, PPrecision = 9, PRateCode = 10, PRate = 11, PBpsCode = 12, PStereo = 13, PHeaderLen = 14, PPreds = 15,
-        PrmInts = 16;
+        PMaxPo = 8, PMinPo = 9, PRateCode = 10, PRate = 11, PBpsCode = 12, PStereo = 13, PHeaderLen = 14, PPreds = 15,
+        PMinPrecision = 16, PMaxPrecision = 17, PRows = 18, PPerRow = 19, PParts = 20, PLimit = 21, PrmInts = 22;
 
-    /// <summary>Limits: candidates per frame, LPC order, predictors (fixed 0..4 then LPC 1..12), Rice partition order.</summary>
-    public const int MaxCands = 8, MaxLpcOrder = 12, MaxPreds = 5 + MaxLpcOrder, MaxPo = 8, MaxParts = 1 << MaxPo, Lags = MaxLpcOrder + 1;
+    /// <summary>Candidates per frame; fixed predictors (orders 0..4), which come before the LPC predictors.</summary>
+    public const int MaxCands = 8, Fixed = 5;
 
-    /// <summary>Subframe record ints: constant flag and value, wasted bits, the coding chosen, LPC coefficients, Rice parameters.</summary>
-    public const int SConst = 0, SConstValue = 1, SWasted = 2, SType = 3, SOrder = 4, SPo = 5, SMethod = 6, SShift = 7,
-        SCoef = 8, SK = SCoef + MaxLpcOrder, SubInts = SK + MaxParts;
+    /// <summary>
+    /// Subframe record ints: constant flag, wasted bits, the coding chosen, LPC coefficients (as many as the highest order),
+    /// then the Rice parameters (<see cref="KAt"/>).
+    /// </summary>
+    public const int SConst = 0, SWasted = 1, SType = 2, SOrder = 3, SPo = 4, SMethod = 5, SShift = 6, SPrecision = 7, SCoef = 8;
 
     /// <summary>Subframe types (SType).</summary>
     public const int TConstant = 0, TVerbatim = 1, TFixed = 2, TLpc = 3;
@@ -46,8 +53,33 @@ public static class FlacEncodeKernels
     /// <summary>Meta longs: running byte offset, smallest and largest frame, out-of-range sample flag.</summary>
     public const int MRun = 0, MMinFrame = 1, MMaxFrame = 2, MRangeError = 3, MetaLongs = 4;
 
-    /// <summary>Quantized LPC ints per subframe: for each order, MaxLpcOrder coefficients then the shift (-1: unusable).</summary>
-    public const int LpcStride = MaxLpcOrder + 1, LpcInts = MaxLpcOrder * LpcStride;
+    /// <summary>
+    /// Window rows, ints per row: the kind; for a difference the two rows whose autocorrelations are subtracted; then for a full block and
+    /// again for the last one the range where the window is not zero and its two pieces (start, end, samples of each taper).
+    /// The rows that are not differences are listed again behind them.
+    /// </summary>
+    public const int RKind = 0, RA = 1, RB = 2, RBlock = 3, RLast = 11, RowInts = 19, RangeStart = 0, RangeEnd = 1, Piece0 = 2, Piece1 = 5;
+
+    /// <summary>Kinds of window rows: pieces with cosine tapers, a formula (<see cref="ShapeKernel"/>), the difference of two rows.</summary>
+    public const int KTaper = 0, KShape = 1, KDifference = 2;
+
+    /// <summary>Doubles of a window formula: cosine terms 0..4, factors of u and u^2, the offset of the grid, the form (0 plain, 1 squared, 2 e^(u^2 term)).</summary>
+    public const int HCos = 0, HLinear = 5, HSquare = 6, HOffset = 7, HForm = 8, ShapeDoubles = 9;
+
+    /// <summary>One in the window's integers, as a shift.</summary>
+    public const int WindowBits = 16;
+
+    /// <summary>Behind the coefficients of a quantized LPC predictor: its order (0: none), shift, precision.</summary>
+    public const int QOrder = 0, QShift = 1, QPrecision = 2, QExtra = 3;
+
+    /// <summary>The precision taken for the coefficients while a window's orders are compared.</summary>
+    private const int TypicalPrecision = 13;
+
+    /// <summary>Where the Rice parameters start in a subframe record.</summary>
+    private static int KAt(ArrayView<int> prm) => SCoef + prm[PMaxLpc];
+
+    /// <summary>Ints of a subframe record.</summary>
+    private static int SubInts(ArrayView<int> prm) => SCoef + prm[PMaxLpc] + prm[PParts];
 
     /// <summary>The CRC tables view: CRC-16 (polynomial 0x8005) at [0, 256), CRC-8 (polynomial 0x07) at [256, 512).</summary>
     public static int[] BuildCrcTables()
@@ -111,30 +143,41 @@ public static class FlacEncodeKernels
     }
 
     /// <summary>
-    /// Residual of sample <paramref name="i"/> (>= order) under predictor <paramref name="pred"/>: fixed polynomial
-    /// orders 0..4 (pred 0..4) or the quantized LPC of order pred - 4 whose coefficients start at coefs[coefBase].
+    /// Residual of sample <paramref name="i"/> (>= order) under the fixed polynomial predictor of <paramref name="order"/>
+    /// 0..4, or (<paramref name="lpc"/> not 0) the quantized LPC of that order whose coefficients start at coefs[coefBase].
     /// </summary>
     private static long Residual(ArrayView<int> input, int channels, int stereo, long frameStart, int cand, int wasted, int i,
-        int pred, ArrayView<int> coefs, long coefBase, int shift)
+        int order, int lpc, ArrayView<int> coefs, long coefBase, int shift)
     {
         long x0 = Cand(input, channels, stereo, frameStart, i, cand) >> wasted;
-        if (pred == 0) return x0;
-        if (pred < 5)
-        {
-            long x1 = Cand(input, channels, stereo, frameStart, i - 1, cand) >> wasted;
-            if (pred == 1) return x0 - x1;
-            long x2 = Cand(input, channels, stereo, frameStart, i - 2, cand) >> wasted;
-            if (pred == 2) return x0 - 2 * x1 + x2;
-            long x3 = Cand(input, channels, stereo, frameStart, i - 3, cand) >> wasted;
-            if (pred == 3) return x0 - 3 * x1 + 3 * x2 - x3;
-            long x4 = Cand(input, channels, stereo, frameStart, i - 4, cand) >> wasted;
-            return x0 - 4 * x1 + 6 * x2 - 4 * x3 + x4;
-        }
-        int order = pred - 4;
         long sum = 0;
         for (int j = 0; j < order; j++)
-            sum += coefs[coefBase + j] * (Cand(input, channels, stereo, frameStart, i - 1 - j, cand) >> wasted);
+        {
+            int c;
+            if (lpc != 0) c = coefs[coefBase + j];
+            else c = FixedCoefficient(order, j);
+            sum += c * (Cand(input, channels, stereo, frameStart, i - 1 - j, cand) >> wasted);
+        }
         return x0 - (sum >> shift);
+    }
+
+    /// <summary>Coefficient <paramref name="j"/> of the fixed predictor of <paramref name="order"/> 1..4 (RFC 9639 section 9.2.5).</summary>
+    private static int FixedCoefficient(int order, int j)
+    {
+        int c = order;                          // 1; 2, -1; 3, -3, 1; 4, -6, 4, -1
+        if (j == 1)
+        {
+            c = -1;
+            if (order == 3) c = -3;
+            if (order == 4) c = -6;
+        }
+        if (j == 2)
+        {
+            c = 1;
+            if (order == 4) c = 4;
+        }
+        if (j == 3) c = -1;
+        return c;
     }
 
     private static long ZigZag(long e)
@@ -178,65 +221,154 @@ public static class FlacEncodeKernels
         return best;
     }
 
-    /// <summary>Order of predictor <paramref name="pred"/> (fixed 0..4, then LPC 1..).</summary>
-    private static int PredOrder(int pred)
+    /// <summary>Order of predictor <paramref name="pred"/> of a subframe whose LPC predictors start at lpcQ[qBase]; -1 when it may not code <paramref name="n"/> samples.</summary>
+    private static int PredOrder(ArrayView<int> prm, ArrayView<int> lpcQ, long qBase, int pred, int n)
     {
         int order = pred;
-        if (pred >= 5) order = pred - 4;
-        return order;
-    }
-
-    /// <summary>Whether predictor <paramref name="pred"/> may code a subframe of <paramref name="n"/> samples at this level.</summary>
-    private static bool PredUsable(ArrayView<int> prm, ArrayView<int> lpcQ, long qBase, int pred, int n)
-    {
-        int order = PredOrder(pred);
-        bool ok = order < n;
-        if (pred < 5)
+        if (pred < Fixed)
         {
-            if (pred > prm[PMaxFixed]) ok = false;
+            if (pred > prm[PMaxFixed]) order = -1;
         }
         else
         {
-            if (order > prm[PMaxLpc]) ok = false;
-            else if (lpcQ[qBase + (order - 1) * LpcStride + MaxLpcOrder] < 0) ok = false;
+            order = lpcQ[qBase + prm[PMaxLpc] + QOrder];
+            if (order == 0) order = -1;
         }
-        return ok;
+        if (order >= n) order = -1;
+        return order;
     }
 
-    /// <summary>Header bits of a subframe beyond its residual: type byte, wasted bits, warm-up, LPC precision/shift/coefficients, residual method + order.</summary>
-    private static long Overhead(int pred, int wasted, int ebps, int precision)
+    /// <summary>Where the quantized LPC of predictor <paramref name="pred"/> starts (0 for a fixed one, which has none).</summary>
+    private static long QuantAt(ArrayView<int> prm, long sc, int pred)
     {
-        int order = PredOrder(pred);
+        long at = 0;
+        if (pred >= Fixed) at = (sc * (prm[PPreds] - Fixed) + (pred - Fixed)) * (prm[PMaxLpc] + QExtra);
+        return at;
+    }
+
+    /// <summary>Header bits of a subframe beyond its residual: type byte, wasted bits, warm-up, LPC precision/shift/coefficients (precision 0: a fixed predictor), residual method + order.</summary>
+    private static long Overhead(int order, int wasted, int ebps, int precision)
+    {
         long bits = 8 + wasted + (long)order * ebps + 6;
-        if (pred >= 5) bits += 4 + 5 + (long)order * precision;
+        if (precision > 0) bits += 4 + 5 + (long)order * precision;
         return bits;
+    }
+
+    /// <summary>log2 of a positive value in 1/4096, by integers from the float's bits, so equal on every backend.</summary>
+    private static long Log2(double value)
+    {
+        double v = value;
+        if (v < 1e-30) v = 1e-30;
+        uint bits = Interop.FloatAsInt((float)v);
+        int log = ((int)(bits >> 23) - 127) << 12;
+        uint x = ((bits & 0x7FFFFF) | 0x800000) >> 8;      // 1 to 2, in 1/32768
+        for (int b = 11; b >= 0; b--)
+        {
+            x = (x * x) >> 15;
+            if (x >= 65536)
+            {
+                x >>= 1;
+                log += 1 << b;
+            }
+        }
+        return log;
     }
 
     // ------------------------------------------------------------------ analysis
 
-    /// <summary>One thread per window sample: Tukey(0.5) over the block size at [0, block), over the last block at [block, ...).</summary>
-    public static void WindowKernel(Index1D index, ArrayView<float> win, ArrayView<int> prm)
+    /// <summary>
+    /// One thread per (window row, sample): the rows made of pieces with cosine tapers, over the block size at [0, block) of
+    /// the row, over the last block behind it.
+    /// </summary>
+    public static void WindowKernel(Index1D index, ArrayView<int> win, ArrayView<int> prm, ArrayView<int> rows)
     {
         int block = prm[PBlock];
-        int i = index;
-        int n = block;
-        if (i >= block) { n = prm[PLastN]; i -= block; }
-        double w = 1.0;
-        double half = 0.25 * (n - 1);     // alpha (N - 1) / 2 with alpha = 0.5
-        if (half > 0)
+        int per = block + prm[PLastN];
+        int row = index / per;
+        int i = index - row * per;
+        long at = (long)row * RowInts;
+        if (rows[at + RKind] != KTaper) return;
+        at += RBlock;
+        if (i >= block)
         {
-            if (i < half) w = 0.5 * (1.0 - CosZeroToPi(Math.PI * i / half));
-            else if (i > (n - 1) - half) w = 0.5 * (1.0 - CosZeroToPi(Math.PI * ((n - 1) - i) / half));
+            i -= block;
+            at += RLast - RBlock;
         }
-        win[index] = (float)w;
+        if (i >= rows[at + Piece1]) at += Piece1 - Piece0;
+        int start = rows[at + Piece0], end = rows[at + Piece0 + 1], taper = rows[at + Piece0 + 2];
+        int w = 0;
+        if (Inside(i, start, end))
+        {
+            w = 1 << WindowBits;
+            int edge = IntrinsicMath.Min(i - start, end - 1 - i);
+            if (edge < taper) w = (int)((0.5 - 0.5 * CosZeroToPi(Math.PI * (2 * edge + 1) / (2 * taper))) * (1 << WindowBits) + 0.5);
+        }
+        win[index] = w;
     }
+
+    private static bool Inside(int i, int start, int end)
+    {
+        bool inside = i >= start;
+        if (i >= end) inside = false;
+        return inside;
+    }
+
+    /// <summary>
+    /// One thread per (window row, sample): the rows given by a formula. With t from 0 to 1 over the block and u = |t - 1/2|:
+    /// a sum of cosines of multiples of 2 pi t, a term in u and one in u^2.
+    /// </summary>
+    public static void ShapeKernel(Index1D index, ArrayView<int> win, ArrayView<int> prm, ArrayView<int> rows, ArrayView<double> shapes)
+    {
+        int block = prm[PBlock];
+        int per = block + prm[PLastN];
+        int row = index / per;
+        int i = index - row * per;
+        if (rows[(long)row * RowInts + RKind] != KShape) return;
+        int n = block;
+        if (i >= block)
+        {
+            i -= block;
+            n = prm[PLastN];
+        }
+        long at = (long)row * ShapeDoubles;
+        double u = 0;
+        double span = n - 1 + 2 * shapes[at + HOffset];
+        if (span > 0) u = XMath.Abs((i + shapes[at + HOffset]) / span - 0.5);
+        double square = shapes[at + HSquare] * u * u;
+        double form = shapes[at + HForm];
+        double w;
+        if (form > 1) w = ExpOfNegative(square);
+        else
+        {
+            double c1 = CosZeroToPi(Math.PI * (1 - 2 * u));     // cos(2 pi t)
+            double c2 = 2 * c1 * c1 - 1;
+            double c3 = 2 * c1 * c2 - c1;
+            double c4 = 2 * c2 * c2 - 1;
+            w = shapes[at] + shapes[at + 1] * c1 + shapes[at + 2] * c2 + shapes[at + 3] * c3 + shapes[at + 4] * c4 + shapes[at + HLinear] * u + square;
+            if (form > 0) w *= w;
+        }
+        win[index] = (int)XMath.Floor(w * (1 << WindowBits) + 0.5);
+    }
+
+    /// <summary>e^x for x of 0 and below, from IEEE-754 double + - * only: the Taylor series of e^(x / 64), squared six times.</summary>
+    private static double ExpOfNegative(double x)
+    {
+        if (x < -40) return 0;
+        double y = x * (1.0 / 64);
+        double r = 1.0;
+        for (int k = 13; k >= 1; k--) r = 1.0 + r * y * Reciprocal(k);
+        for (int k = 0; k < 6; k++) r *= r;
+        return r;
+    }
+
+    private static double Reciprocal(int k) => 1.0 / k;
 
     /// <summary>
     /// cos(x) for x in [0, pi] from IEEE-754 double + - * only, so every backend computes the same bits: hardware and
     /// library cos differ in the last ulps between backends (CUDA cos.approx, .NET MathF.Cos, browser libm) and between
     /// platforms, and a window ulp can change the LPC coefficients the encoder picks (a different, still lossless, file).
     /// Folds x to [0, pi/2] (cos(x) = -cos(pi - x)), then the Taylor series to x^20 by Horner: truncation below 2e-17,
-    /// far under the float the window is stored as.
+    /// far under the 1/65536 the window is stored in.
     /// </summary>
     private static double CosZeroToPi(double x)
     {
@@ -293,143 +425,296 @@ public static class FlacEncodeKernels
                 go = wasted < 32 && ((or >> wasted) & 1) == 0;
             }
         }
-        long sb = (long)index.X * SubInts;
+        long sb = (long)index.X * SubInts(prm);
         sub[sb + SConst] = same ? 1 : 0;
-        sub[sb + SConstValue] = (int)first;
         sub[sb + SWasted] = wasted;
     }
 
-    /// <summary>One thread per (frame, candidate, lag): autocorrelation of the windowed signal (lags above the level's order: 0).</summary>
-    public static void AutocorrKernel(Index1D index, ArrayView<int> input, ArrayView<int> prm, ArrayView<int> sub, ArrayView<float> win,
-        ArrayView<double> acf, int firstFrame)
+    /// <summary>One thread per (window row, 0: a full block, 1: the last block): the sum of the window's squares.</summary>
+    public static void WindowEnergyKernel(Index1D index, ArrayView<int> win, ArrayView<int> prm, ArrayView<long> energy)
     {
-        int cands = prm[PCands];
-        int lag = index % Lags;
-        int sc = index / Lags;
+        int block = prm[PBlock], lastN = prm[PLastN];
+        int row = index / 2;
+        bool last = index - row * 2 == 1;
+        long at = (long)row * (block + lastN);
+        int n = block;
+        if (last)
+        {
+            at += block;
+            n = lastN;
+        }
+        long sum = 0;
+        for (int i = 0; i < n; i++) sum += (long)win[at + i] * win[at + i];
+        energy[index] = sum;
+    }
+
+    /// <summary>By how many bits <see cref="WindowedKernel"/> shifts a windowed sample down.</summary>
+    private static int WindowedShift(ArrayView<int> prm, int cand, int wasted) => IntrinsicMath.Max(0, CandBps(prm, cand) - wasted - 8);
+
+    /// <summary>
+    /// One thread per (frame, candidate, window, sample): the sample under the window, scaled to at most 23 bits and a sign
+    /// so that the autocorrelation of the longest block fits 64 bits. <paramref name="firstWindow"/>: the first of the
+    /// <paramref name="windows"/> windows of this pass, counted without the differences.
+    /// </summary>
+    public static void WindowedKernel(Index1D index, ArrayView<int> input, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> win, ArrayView<int> rows,
+        ArrayView<int> windowed, int firstFrame, int firstWindow, int windows)
+    {
+        int cands = prm[PCands], block = prm[PBlock];
+        int t = index / block;
+        int i = index - t * block;
+        int sc = t / windows;
+        int row = rows[(long)prm[PRows] * RowInts + firstWindow + (t - sc * windows)];
         int lf = sc / cands;
         int cand = sc - lf * cands;
         int f = firstFrame + lf;
         int n = FrameN(prm, f);
-        long sb = (long)sc * SubInts;
-        double sum = 0;
-        if (sub[sb + SConst] == 0 && lag <= prm[PMaxLpc])
+        long sb = (long)sc * SubInts(prm);
+        int y = 0;
+        bool inside = i < n;
+        if (sub[sb + SConst] != 0) inside = false;
+        if (inside)
         {
-            int channels = prm[PChannels], stereo = prm[PStereo];
             int wasted = sub[sb + SWasted];
-            long frameStart = (long)f * prm[PBlock];
-            int wb = 0;
-            if (f == prm[PFrames] - 1) wb = prm[PBlock];
-            for (int i = lag; i < n; i++)
-            {
-                double a = win[wb + i] * (double)(Cand(input, channels, stereo, frameStart, i, cand) >> wasted);
-                double b = win[wb + i - lag] * (double)(Cand(input, channels, stereo, frameStart, i - lag, cand) >> wasted);
-                sum += a * b;
-            }
+            long wb = (long)row * (block + prm[PLastN]);
+            if (f == prm[PFrames] - 1) wb += block;
+            int shift = WindowedShift(prm, cand, wasted);
+            long v = (Cand(input, prm[PChannels], prm[PStereo], (long)f * block, i, cand) >> wasted) * win[wb + i];
+            y = (int)((v + ((1L << shift) >> 1)) >> shift);
         }
-        acf[index] = sum;
+        windowed[index] = y;
     }
 
-    /// <summary>
-    /// One thread per (frame, candidate): Levinson-Durbin recursion on the autocorrelation up to the level's LPC order;
-    /// the predictor of every order quantized to the precision with the largest shift (at most 15) that fits, rounding with
-    /// error feedback. scratch holds 2 * Lags doubles per subframe.
-    /// </summary>
-    public static void LpcKernel(Index1D index, ArrayView<int> prm, ArrayView<int> sub, ArrayView<double> acf, ArrayView<double> scratch,
-        ArrayView<int> lpcQ)
+    /// <summary>One thread per (frame, candidate, window, lag): autocorrelation of the windowed samples, exact.</summary>
+    public static void AutocorrKernel(Index1D index, ArrayView<int> prm, ArrayView<int> rows, ArrayView<int> windowed, ArrayView<long> acf, int firstFrame,
+        int firstWindow, int windows)
     {
-        long qb = (long)index.X * LpcInts;
-        for (int o = 0; o < MaxLpcOrder; o++) lpcQ[qb + o * LpcStride + MaxLpcOrder] = -1;
-        long sb = (long)index.X * SubInts;
+        int lags = prm[PMaxLpc] + 1;
+        int t = index / lags;
+        int lag = index - t * lags;
+        int sc = t / windows;
+        int row = rows[(long)prm[PRows] * RowInts + firstWindow + (t - sc * windows)];
+        long range = (long)row * RowInts + RBlock;
+        if (firstFrame + sc / prm[PCands] == prm[PFrames] - 1) range += RLast - RBlock;
+        long at = (long)t * prm[PBlock];
+        int end = rows[range + RangeEnd];
+        long sum = 0;
+        for (int i = rows[range + RangeStart] + lag; i < end; i++) sum += (long)windowed[at + i] * windowed[at + i - lag];
+        acf[((long)sc * prm[PRows] + row) * lags + lag] = sum;
+    }
+
+    /// <summary>The autocorrelation of a window row at a lag: its own, or the difference of the two rows it is made of.</summary>
+    private static double Lag(ArrayView<long> acf, ArrayView<int> rows, long rowAt, long subAt, int lags, int lag)
+    {
+        long r = acf[(subAt + rows[rowAt + RA]) * lags + lag];
+        if (rows[rowAt + RKind] == KDifference) r -= acf[(subAt + rows[rowAt + RB]) * lags + lag];
+        return r;
+    }
+
+    /// <summary>The recursion's step to order <paramref name="m"/>: the coefficients a[0 .. m - 1) of the order below and the reflection coefficient k give the new ones.</summary>
+    private static void StepUp(ArrayView<double> work, long a, int m, double k)
+    {
+        for (int j = 0; j < m / 2; j++)
+        {
+            double x = work[a + j], y = work[a + m - 2 - j];
+            work[a + j] = x - k * y;
+            if (j != m - 2 - j) work[a + m - 2 - j] = y - k * x;
+        }
+        work[a + m - 1] = k;
+    }
+
+    /// <summary>The power of two above every one of <paramref name="order"/> coefficients: |a| &lt; 2^top.</summary>
+    private static int CoefficientTop(ArrayView<double> work, long a, int order)
+    {
+        double most = 1e-9;
+        for (int j = 0; j < order; j++) most = XMath.Max(most, XMath.Abs(work[a + j]));
+        return (int)(Interop.FloatAsInt((float)most) >> 23) - 126;
+    }
+
+    /// <summary>The largest shift (at most 15) at which coefficients below 2^<paramref name="top"/> fit <paramref name="precision"/> bits; below 0: none.</summary>
+    private static int CoefficientShift(int precision, int top) => IntrinsicMath.Min(15, precision - 1 - top);
+
+    /// <summary>
+    /// One thread per (frame, candidate, window): Levinson-Durbin recursion on the autocorrelation up to the highest order;
+    /// for every order its reflection coefficient and the estimated bits of the subframe (long.MaxValue: not usable). Two
+    /// things keep the bits of very regular sounds from falling with the error: rounding the coefficients adds to it (an even
+    /// spread of 1 / 12 of a unit's square per coefficient), and FLAC rounds a prediction down, so that the residuals of even a
+    /// perfect predictor are 0 and 1 by turns, two bits each in a Rice code. With 3 / 4 added to the error's mean square, half
+    /// its logarithm follows the bits of the best Rice code to within 0.1 at every error.
+    /// reflection holds that part, in the autocorrelation's scale, behind the highest order's coefficient.
+    /// work holds (highest order + 1) doubles per thread here.
+    /// </summary>
+    public static void LpcKernel(Index1D index, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> rows, ArrayView<long> energy, ArrayView<long> acf,
+        ArrayView<double> work, ArrayView<double> reflection, ArrayView<long> estimate, int firstFrame)
+    {
+        int maxLpc = prm[PMaxLpc], rowCount = prm[PRows], cands = prm[PCands];
+        long at = (long)index.X * maxLpc, reflectionAt = (long)index.X * (maxLpc + 1);
+        for (int o = 0; o < maxLpc; o++) estimate[at + o] = long.MaxValue;
+        int sc = index / rowCount;
+        long rowAt = (index.X - (long)sc * rowCount) * RowInts;
+        long subAt = (long)sc * rowCount;
+        long sb = (long)sc * SubInts(prm);
         if (sub[sb + SConst] != 0) return;
-        long ab = (long)index.X * Lags;
-        double r0 = acf[ab];
+        int lags = maxLpc + 1;
+        double r0 = Lag(acf, rows, rowAt, subAt, lags, 0);
         if (!(r0 > 0)) return;
-        int maxLpc = prm[PMaxLpc];
-        int precision = prm[PPrecision];
-        long a = (long)index.X * 2 * Lags;     // a[1..order]
-        long tmp = a + Lags;
+        int lf = sc / cands;
+        int n = FrameN(prm, firstFrame + lf);
+        int last = firstFrame + lf == prm[PFrames] - 1 ? 1 : 0;
+        long squares = energy[(long)rows[rowAt + RA] * 2 + last];
+        if (rows[rowAt + RKind] == KDifference) squares -= energy[(long)rows[rowAt + RB] * 2 + last];
+        double sample = 1.0 / (1 << WindowedShift(prm, sc - lf * cands, sub[sb + SWasted]));
+        double floor = squares * sample * sample * 0.75;
+        reflection[reflectionAt + maxLpc] = floor;
+        long perOrder = ((long)CandBps(prm, sc - lf * cands) - sub[sb + SWasted] + IntrinsicMath.Min(TypicalPrecision, prm[PMaxPrecision])) << 12;
+        long all = Log2(r0);
+        long a = (long)index.X * lags;
         double err = r0;
         int m = 1;
-        bool go = m <= maxLpc;
+        int top = maxLpc;
+        if (top > n - 1) top = n - 1;
+        bool go = m <= top;
         while (go)
         {
-            double acc = acf[ab + m];
-            for (int j = 1; j < m; j++) acc -= scratch[a + j] * acf[ab + m - j];
+            double acc = Lag(acf, rows, rowAt, subAt, lags, m);
+            for (int j = 0; j < m - 1; j++) acc -= work[a + j] * Lag(acf, rows, rowAt, subAt, lags, m - 1 - j);
             double k = acc / err;
-            for (int j = 1; j < m; j++) scratch[tmp + j] = scratch[a + j] - k * scratch[a + m - j];
-            for (int j = 1; j < m; j++) scratch[a + j] = scratch[tmp + j];
-            scratch[a + m] = k;
+            StepUp(work, a, m, k);
             err *= 1.0 - k * k;
-
-            // quantize this order: |q| < 2^(precision - 1)
-            double cmax = 0;
-            for (int j = 1; j <= m; j++) cmax = XMath.Max(cmax, XMath.Abs(scratch[a + j]));
-            int shift = 15;
-            if (cmax > 0)
-            {
-                // e: 2^(e - 1) <= cmax < 2^e
-                int e = 0;
-                double p2 = 1.0;
-                bool up = p2 <= cmax;
-                while (up) { p2 *= 2.0; e++; up = p2 <= cmax; }
-                bool down = p2 * 0.5 > cmax;
-                while (down) { p2 *= 0.5; e--; down = p2 * 0.5 > cmax; }
-                shift = precision - 1 - e;
-                if (shift > 15) shift = 15;
-            }
-            long ob = qb + (m - 1) * LpcStride;
+            reflection[reflectionAt + m - 1] = k;
+            int shift = CoefficientShift(prm[PMaxPrecision], CoefficientTop(work, a, m));
             if (shift >= 0)
             {
-                double scale = 1 << shift;
-                long qmax = (1L << (precision - 1)) - 1, qmin = -(1L << (precision - 1));
-                double fb = 0;
-                for (int j = 1; j <= m; j++)
-                {
-                    double v = scratch[a + j] * scale + fb;
-                    long q = (long)XMath.Floor(v + 0.5);
-                    if (q > qmax) q = qmax;
-                    if (q < qmin) q = qmin;
-                    fb = v - q;
-                    lpcQ[ob + j - 1] = (int)q;
-                }
-                lpcQ[ob + MaxLpcOrder] = shift;
+                double unit = 1.0 / (1 << shift);
+                estimate[at + m - 1] = (((n - m) * (Log2(err + floor + r0 * m * unit * unit * (1.0 / 12)) - all)) >> 1) + m * perOrder;
             }
             m++;
             // stop once the prediction error vanishes or the recursion leaves the stable region
-            go = m <= maxLpc && err > 0 && XMath.Abs(k) < 1.0;
+            go = m <= top && err > 0 && XMath.Abs(k) < 1.0;
+        }
+    }
+
+    /// <summary>
+    /// One thread per LPC predictor (frame, candidate, window, rank): the window's order with that rank by estimated bits, its coefficients
+    /// quantized with the largest shift (at most 15) that fits, rounding with error feedback, to the precision with the
+    /// fewest estimated bits. The error of the quantized predictor over the windowed samples is that of the exact one plus
+    /// d'Rd, d what the rounding changed and R the autocorrelation matrix; the floor is <see cref="LpcKernel"/>'s. work holds 3 * (highest order + 1) doubles per thread.
+    /// </summary>
+    public static void QuantKernel(Index1D index, ArrayView<int> prm, ArrayView<int> rows, ArrayView<long> acf, ArrayView<double> work, ArrayView<double> reflection,
+        ArrayView<long> estimate, ArrayView<int> lpcQ, int firstFrame)
+    {
+        int maxLpc = prm[PMaxLpc], rowCount = prm[PRows], perRow = prm[PPerRow];
+        int lags = maxLpc + 1;
+        int t = index / perRow;
+        int rank = index - t * perRow;
+        int sc = t / rowCount;
+        long at = (long)t * maxLpc;
+        long q = (long)index.X * (maxLpc + QExtra);
+        int order = 0;
+        for (int o = 0; o < maxLpc; o++)
+        {
+            long e = estimate[at + o];
+            int before = 0;
+            for (int j = 0; j < maxLpc; j++)
+            {
+                long other = estimate[at + j];
+                if (other < e) before++;
+                else if (other == e && j < o) before++;
+            }
+            if (before == rank && e != long.MaxValue) order = o + 1;
+        }
+        lpcQ[q + maxLpc + QOrder] = 0;
+        lpcQ[q + maxLpc + QShift] = 0;
+        lpcQ[q + maxLpc + QPrecision] = 0;
+        if (order == 0) return;
+
+        long a = (long)index.X * 3 * lags;
+        long d = a + lags, r = d + lags;
+        long rowAt = (long)(t - sc * rowCount) * RowInts;
+        long subAt = (long)sc * rowCount;
+        for (int j = 0; j <= order; j++) work[r + j] = Lag(acf, rows, rowAt, subAt, lags, j);
+        double err = work[r];
+        for (int m = 1; m <= order; m++)
+        {
+            double k = reflection[(long)t * lags + m - 1];
+            StepUp(work, a, m, k);
+            err *= 1.0 - k * k;
+        }
+        if (!(err > 0)) err = 0;
+        err += reflection[(long)t * lags + maxLpc];
+        int top = CoefficientTop(work, a, order);
+        int n = FrameN(prm, firstFrame + sc / prm[PCands]);
+        int lowest = prm[PMinPrecision];
+        int tries = prm[PMaxPrecision] - lowest + 1;
+        long best = long.MaxValue;
+        int bestPrecision = 0;
+        // each precision, then the best one again, whose coefficients stay
+        for (int p = 0; p <= tries; p++)
+        {
+            int precision = lowest + p;
+            if (p == tries) precision = bestPrecision;
+            int shift = CoefficientShift(precision, top);
+            if (shift >= 0 && precision > 0)
+            {
+                double scale = 1 << shift, unit = 1.0 / (1 << shift);
+                double hi = (1 << (precision - 1)) - 1, lo = -(1 << (precision - 1));
+                double carry = 0, total = err;
+                for (int j = 0; j < order; j++)
+                {
+                    double v = work[a + j] * scale + carry;
+                    double c = XMath.Floor(v + 0.5);
+                    if (c > hi) c = hi;
+                    if (c < lo) c = lo;
+                    carry = v - c;
+                    lpcQ[q + j] = (int)c;
+                    double off = work[a + j] - c * unit;
+                    work[d + j] = off;
+                    double cross = 0;
+                    for (int i = 0; i < j; i++) cross += work[d + i] * work[r + j - i];
+                    total += off * (off * work[r] + 2 * cross);
+                }
+                long bits = (((n - order) * Log2(total)) >> 1) + (((long)order * precision) << 12);
+                if (bits < best)
+                {
+                    best = bits;
+                    bestPrecision = precision;
+                }
+                lpcQ[q + maxLpc + QOrder] = order;
+                lpcQ[q + maxLpc + QShift] = shift;
+                lpcQ[q + maxLpc + QPrecision] = precision;
+            }
         }
     }
 
     /// <summary>
     /// One thread per (frame, candidate, predictor, finest partition): the sum of the zigzag-mapped residuals of the
     /// partition (samples below the predictor order excluded); -1 when the predictor cannot code the subframe (not allowed
-    /// at this level, order too high, or a residual outside the 32-bit range RFC 9639 allows).
+    /// at these settings, order too high, or a residual outside the 32-bit range RFC 9639 allows).
+    /// <paramref name="firstPred"/>: the first of the <paramref name="preds"/> predictors of this pass.
     /// </summary>
     public static void PartSumKernel(Index1D index, ArrayView<int> input, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> lpcQ,
-        ArrayView<long> sums, int firstFrame)
+        ArrayView<long> sums, int firstFrame, int firstPred, int preds)
     {
-        int cands = prm[PCands], preds = prm[PPreds];
-        int part = index % MaxParts;
-        int t = index / MaxParts;
-        int pred = t % preds;
+        int cands = prm[PCands], maxParts = prm[PParts];
+        int t = index / maxParts;
+        int part = index - t * maxParts;
         int sc = t / preds;
+        int pred = firstPred + (t - sc * preds);
         int lf = sc / cands;
         int cand = sc - lf * cands;
         int f = firstFrame + lf;
         int n = FrameN(prm, f);
         int poF = FinestPo(n, prm[PMaxPo]);
         if (part >= (1 << poF)) return;
-        long sb = (long)sc * SubInts;
+        long sb = (long)sc * SubInts(prm);
         if (sub[sb + SConst] != 0) { sums[index] = 0; return; }
-        long qb = (long)sc * LpcInts;
-        if (!PredUsable(prm, lpcQ, qb, pred, n)) { sums[index] = -1; return; }
-        int order = PredOrder(pred);
-        long coefBase = qb;
-        int shift = 0;
-        if (pred >= 5)
+        long coefBase = QuantAt(prm, sc, pred);
+        int order = PredOrder(prm, lpcQ, coefBase, pred, n);
+        if (order < 0) { sums[index] = -1; return; }
+        int lpc = 0, shift = 0;
+        if (pred >= Fixed)
         {
-            coefBase = qb + (order - 1) * LpcStride;
-            shift = lpcQ[coefBase + MaxLpcOrder];
+            lpc = 1;
+            shift = lpcQ[coefBase + prm[PMaxLpc] + QShift];
         }
         int channels = prm[PChannels], stereo = prm[PStereo];
         int wasted = sub[sb + SWasted];
@@ -442,7 +727,7 @@ public static class FlacEncodeKernels
         bool overflow = false;
         for (int i = start; i < end; i++)
         {
-            long e = Residual(input, channels, stereo, frameStart, cand, wasted, i, pred, lpcQ, coefBase, shift);
+            long e = Residual(input, channels, stereo, frameStart, cand, wasted, i, order, lpc, lpcQ, coefBase, shift);
             if (e >= 2147483647L) overflow = true;
             if (e <= -2147483647L) overflow = true;
             sum += ZigZag(e);
@@ -453,89 +738,83 @@ public static class FlacEncodeKernels
 
     /// <summary>
     /// One thread per (frame, candidate, predictor): the partition order with the fewest estimated bits and that bit
-    /// count (overhead included); long.MaxValue when the predictor is unusable.
+    /// count (overhead included); long.MaxValue when the predictor is unusable. <paramref name="sums"/> holds the pass's
+    /// predictors, <paramref name="cost"/> and <paramref name="costPo"/> all.
     /// </summary>
-    public static void PredCostKernel(Index1D index, ArrayView<int> prm, ArrayView<int> sub, ArrayView<long> sums, ArrayView<long> cost,
-        ArrayView<int> costPo, int firstFrame)
+    public static void PredCostKernel(Index1D index, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> lpcQ, ArrayView<long> sums, ArrayView<long> cost,
+        ArrayView<int> costPo, int firstFrame, int firstPred, int preds)
     {
-        int cands = prm[PCands], preds = prm[PPreds];
-        int pred = index % preds;
+        int cands = prm[PCands], maxParts = prm[PParts];
         int sc = index / preds;
+        int pred = firstPred + (index - sc * preds);
         int lf = sc / cands;
         int cand = sc - lf * cands;
-        int f = firstFrame + lf;
-        int n = FrameN(prm, f);
-        long sb = (long)sc * SubInts;
-        cost[index] = long.MaxValue;
-        costPo[index] = 0;
+        int n = FrameN(prm, firstFrame + lf);
+        long sb = (long)sc * SubInts(prm);
+        long cb = (long)sc * prm[PPreds] + pred;
+        cost[cb] = long.MaxValue;
+        costPo[cb] = 0;
         if (sub[sb + SConst] != 0) return;
         int poF = FinestPo(n, prm[PMaxPo]);
         int fine = 1 << poF;
-        long pb = (long)index.X * MaxParts;
+        long pb = (long)index.X * maxParts;
         bool usable = true;
         for (int p = 0; p < fine; p++)
             if (sums[pb + p] < 0) usable = false;
         if (!usable) return;
-        int order = PredOrder(pred);
+        long qb = QuantAt(prm, sc, pred);
+        int order = PredOrder(prm, lpcQ, qb, pred, n);
+        int precision = 0;
+        if (pred >= Fixed) precision = lpcQ[qb + prm[PMaxLpc] + QPrecision];
         int wasted = sub[sb + SWasted];
         int ebps = CandBps(prm, cand) - wasted;
+        int minPo = prm[PMinPo], limit = prm[PLimit];
         long best = long.MaxValue;
         int bestPo = 0;
         for (int po = poF; po >= 0; po--)
         {
-            if ((n >> po) <= order) continue;
-            int parts = 1 << po;
-            int per = 1 << (poF - po);
-            long bits = 0;
-            bool wide = false;
-            for (int p = 0; p < parts; p++)
+            bool allowed = (n >> po) > order;
+            // an order below the least one only where the block or the predictor allows no other
+            if (po < minPo && best != long.MaxValue) allowed = false;
+            if (allowed)
             {
-                long s = 0;
-                for (int q = 0; q < per; q++) s += sums[pb + p * per + q];
-                long m = n >> po;
-                if (p == 0) m -= order;
-                int k = EstK(s, m);
-                long eb = EstBits(s, m, k);
-                // an all-zero partition: escape code + a 5-bit width of 0, no residual bits
-                if (s == 0 && eb > 5) eb = 5;
-                else if (k > 14) wide = true;
-                bits += eb;
+                int parts = 1 << po;
+                int per = 1 << (poF - po);
+                long bits = 0;
+                bool wide = false;
+                for (int p = 0; p < parts; p++)
+                {
+                    long s = 0;
+                    for (int q = 0; q < per; q++) s += sums[pb + p * per + q];
+                    long m = n >> po;
+                    if (p == 0) m -= order;
+                    int k = EstK(s, m);
+                    long eb = EstBits(s, m, k);
+                    // an all-zero partition: escape code + a 5-bit width of 0, no residual bits
+                    if (s == 0 && eb > 5 && limit == 0) eb = 5;
+                    else if (k > 14) wide = true;
+                    bits += eb;
+                }
+                int paramBits = 4;
+                if (wide) paramBits = 5;
+                bits += (long)parts * paramBits;
+                if (bits < best) { best = bits; bestPo = po; }
             }
-            int paramBits = 4;
-            if (wide) paramBits = 5;
-            bits += (long)parts * paramBits;
-            if (bits < best) { best = bits; bestPo = po; }
         }
         if (best == long.MaxValue) return;
-        cost[index] = best + Overhead(pred, wasted, ebps, prm[PPrecision]);
-        costPo[index] = bestPo;
+        cost[cb] = best + Overhead(order, wasted, ebps, precision);
+        costPo[cb] = bestPo;
     }
 
     /// <summary>
-    /// One thread per (frame, candidate): the predictor with the fewest estimated bits, its Rice parameters chosen
-    /// exactly (around the estimate) per partition, the exact subframe bits; verbatim when that is smaller, constant when
-    /// every sample is equal. Fills the subframe record and subBits.
+    /// One thread per (frame, candidate): the predictor with the fewest estimated bits into the subframe record (constant
+    /// when every sample is equal, verbatim when no predictor can code it).
     /// </summary>
-    public static void SubframeKernel(Index1D index, ArrayView<int> input, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> lpcQ,
-        ArrayView<long> cost, ArrayView<int> costPo, ArrayView<long> subBits, int firstFrame)
+    public static void ChooseKernel(Index1D index, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> lpcQ, ArrayView<long> cost, ArrayView<int> costPo, int firstFrame)
     {
-        int cands = prm[PCands], preds = prm[PPreds];
-        int lf = index / cands;
-        int cand = index - lf * cands;
-        int f = firstFrame + lf;
-        int n = FrameN(prm, f);
-        long sb = (long)index.X * SubInts;
-        int sbps = CandBps(prm, cand);
-        if (sub[sb + SConst] != 0)
-        {
-            sub[sb + SType] = TConstant;
-            sub[sb + SWasted] = 0;
-            subBits[index] = 8 + sbps;
-            return;
-        }
-        int wasted = sub[sb + SWasted];
-        int ebps = sbps - wasted;
-        long verbatim = 8 + wasted + (long)n * ebps;
+        int preds = prm[PPreds], maxLpc = prm[PMaxLpc];
+        int n = FrameN(prm, firstFrame + index / prm[PCands]);
+        long sb = (long)index.X * SubInts(prm);
         long cb = (long)index.X * preds;
         int bestPred = -1;
         long bestCost = long.MaxValue;
@@ -544,103 +823,164 @@ public static class FlacEncodeKernels
             long c = cost[cb + p];
             if (c < bestCost) { bestCost = c; bestPred = p; }
         }
-        sub[sb + SType] = TVerbatim;
-        subBits[index] = verbatim;
-        if (bestPred < 0) return;
-
-        int order = PredOrder(bestPred);
-        int po = costPo[cb + bestPred];
-        long qb = (long)index.X * LpcInts;
-        long coefBase = qb;
-        int shift = 0;
-        if (bestPred >= 5)
+        int type = TVerbatim;
+        if (sub[sb + SConst] != 0) type = TConstant;
+        else if (bestPred >= Fixed) type = TLpc;
+        else if (bestPred >= 0) type = TFixed;
+        sub[sb + SType] = type;
+        int order = 0, po = 0;
+        long qb = QuantAt(prm, index.X, bestPred);
+        if (type >= TFixed)
         {
-            coefBase = qb + (order - 1) * LpcStride;
-            shift = lpcQ[coefBase + MaxLpcOrder];
+            order = PredOrder(prm, lpcQ, qb, bestPred, n);
+            po = costPo[cb + bestPred];
         }
-        int channels = prm[PChannels], stereo = prm[PStereo];
-        long frameStart = (long)f * prm[PBlock];
-        int parts = 1 << po;
-        int len = n >> po;
-        long bits = 0;
-        bool wide = false;
-        for (int p = 0; p < parts; p++)
-        {
-            int start = p * len;
-            if (p == 0) start = order;
-            int end = (p + 1) * len;
-            long m = end - start;
-            long s = 0, lo = 0, hi = 0;
-            for (int i = start; i < end; i++)
-            {
-                long e = Residual(input, channels, stereo, frameStart, cand, wasted, i, bestPred, lpcQ, coefBase, shift);
-                s += ZigZag(e);
-                if (e < lo) lo = e;
-                if (e > hi) hi = e;
-            }
-            int k0 = EstK(s, m);
-            // exact bits for k0 - 1, k0, k0 + 1
-            int kLo = k0 - 1;
-            if (kLo < 0) kLo = 0;
-            int kHi = k0 + 1;
-            if (kHi > 30) kHi = 30;
-            long q0 = 0, q1 = 0, q2 = 0;
-            for (int i = start; i < end; i++)
-            {
-                long u = ZigZag(Residual(input, channels, stereo, frameStart, cand, wasted, i, bestPred, lpcQ, coefBase, shift));
-                q0 += u >> kLo;
-                q1 += u >> (kLo + 1);
-                q2 += u >> (kLo + 2);
-            }
-            int k = kLo;
-            long kb = q0 + m * (kLo + 1);
-            if (kLo + 1 <= kHi)
-            {
-                long b1 = q1 + m * (kLo + 2);
-                if (b1 < kb) { kb = b1; k = kLo + 1; }
-            }
-            if (kLo + 2 <= kHi)
-            {
-                long b2 = q2 + m * (kLo + 3);
-                if (b2 < kb) { kb = b2; k = kLo + 2; }
-            }
-            // escape-coded partition (RFC 9639 section 9.2.7.1): a 5-bit width w, then each residual as a w-bit signed
-            // value (w = 0: all zero); stored as SK = -1 - w
-            int w = 0;
-            bool fits = hi > 0 || lo < 0;
-            while (fits)
-            {
-                w++;
-                fits = w < 32 && (lo < -(1L << (w - 1)) || hi > (1L << (w - 1)) - 1);
-            }
-            long escBits = 5 + m * w;
-            if (w <= 31 && escBits < kb)
-            {
-                sub[sb + SK + p] = -1 - w;
-                bits += escBits;
-            }
-            else
-            {
-                if (k > 14) wide = true;
-                sub[sb + SK + p] = k;
-                bits += kb;
-            }
-        }
-        int paramBits = 4;
-        if (wide) paramBits = 5;
-        bits += (long)parts * paramBits + Overhead(bestPred, wasted, ebps, prm[PPrecision]);
-        if (bits >= verbatim) return;
         sub[sb + SOrder] = order;
         sub[sb + SPo] = po;
-        sub[sb + SMethod] = wide ? 1 : 0;
-        if (bestPred >= 5)
+        int shift = 0, precision = 0;
+        if (type == TLpc)
         {
-            sub[sb + SType] = TLpc;
-            sub[sb + SShift] = shift;
-            for (int j = 0; j < order; j++) sub[sb + SCoef + j] = lpcQ[coefBase + j];
+            shift = lpcQ[qb + maxLpc + QShift];
+            precision = lpcQ[qb + maxLpc + QPrecision];
+            for (int j = 0; j < order; j++) sub[sb + SCoef + j] = lpcQ[qb + j];
         }
-        else sub[sb + SType] = TFixed;
-        subBits[index] = bits;
+        sub[sb + SShift] = shift;
+        sub[sb + SPrecision] = precision;
+    }
+
+    /// <summary>One thread per (frame, candidate, sample): the residual of the subframe's predictor (0 for the samples stored as they are).</summary>
+    public static void ResidualKernel(Index1D index, ArrayView<int> input, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> residual, int firstFrame)
+    {
+        int cands = prm[PCands], block = prm[PBlock];
+        int sc = index / block;
+        int i = index - sc * block;
+        int lf = sc / cands;
+        int f = firstFrame + lf;
+        long sb = (long)sc * SubInts(prm);
+        int type = sub[sb + SType], order = sub[sb + SOrder];
+        int e = 0;
+        bool coded = i >= order;
+        if (i >= FrameN(prm, f)) coded = false;
+        if (type < TFixed) coded = false;
+        if (coded)
+        {
+            int lpc = 0;
+            if (type == TLpc) lpc = 1;
+            e = (int)Residual(input, prm[PChannels], prm[PStereo], (long)f * block, sc - lf * cands, sub[sb + SWasted], i, order, lpc, sub, sb + SCoef, sub[sb + SShift]);
+        }
+        residual[index] = e;
+    }
+
+    /// <summary>
+    /// One thread per (frame, candidate, partition): the exact Rice parameter (around the estimate) and the partition's bits
+    /// without the parameter's own.
+    /// </summary>
+    public static void RiceKernel(Index1D index, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> residual, ArrayView<long> partBits, int firstFrame)
+    {
+        int maxParts = prm[PParts];
+        int sc = index / maxParts;
+        int p = index - sc * maxParts;
+        long sb = (long)sc * SubInts(prm);
+        partBits[index] = 0;
+        int po = sub[sb + SPo];
+        if (sub[sb + SType] < TFixed) return;
+        if (p >= (1 << po)) return;
+        int n = FrameN(prm, firstFrame + sc / prm[PCands]);
+        int len = n >> po;
+        int start = p * len;
+        int end = start + len;
+        if (p == 0) start = sub[sb + SOrder];
+        long at = (long)sc * prm[PBlock];
+        long m = end - start;
+        long s = 0;
+        int lo = 0, hi = 0;
+        for (int i = start; i < end; i++)
+        {
+            int e = residual[at + i];
+            s += ZigZag(e);
+            if (e < lo) lo = e;
+            if (e > hi) hi = e;
+        }
+        int k0 = EstK(s, m);
+        // exact bits for k0 - 1, k0, k0 + 1
+        int kLo = k0 - 1;
+        if (kLo < 0) kLo = 0;
+        int kHi = k0 + 1;
+        if (kHi > 30) kHi = 30;
+        long q0 = 0, q1 = 0, q2 = 0;
+        for (int i = start; i < end; i++)
+        {
+            long u = ZigZag(residual[at + i]);
+            q0 += u >> kLo;
+            q1 += u >> (kLo + 1);
+            q2 += u >> (kLo + 2);
+        }
+        int k = kLo;
+        long kb = q0 + m * (kLo + 1);
+        if (kLo + 1 <= kHi)
+        {
+            long b1 = q1 + m * (kLo + 2);
+            if (b1 < kb) { kb = b1; k = kLo + 1; }
+        }
+        if (kLo + 2 <= kHi)
+        {
+            long b2 = q2 + m * (kLo + 3);
+            if (b2 < kb) { kb = b2; k = kLo + 2; }
+        }
+        // escape-coded partition (RFC 9639 section 9.2.7.1): a 5-bit width w, then each residual as a w-bit signed
+        // value (w = 0: all zero); stored as -1 - w
+        int w = 0;
+        bool fits = hi > 0 || lo < 0;
+        while (fits)
+        {
+            w++;
+            fits = w < 32 && (lo < -(1L << (w - 1)) || hi > (1L << (w - 1)) - 1);
+        }
+        long escBits = 5 + m * w;
+        if (w <= 31 && escBits < kb && prm[PLimit] == 0)
+        {
+            k = -1 - w;
+            kb = escBits;
+        }
+        sub[sb + KAt(prm) + p] = k;
+        partBits[index] = kb;
+    }
+
+    /// <summary>One thread per (frame, candidate): the subframe's exact bits; verbatim when that is smaller. Completes the subframe record.</summary>
+    public static void SubframeKernel(Index1D index, ArrayView<int> prm, ArrayView<int> sub, ArrayView<long> partBits, ArrayView<long> subBits, int firstFrame)
+    {
+        int cands = prm[PCands];
+        int lf = index / cands;
+        int n = FrameN(prm, firstFrame + lf);
+        int sbps = CandBps(prm, index - lf * cands);
+        long sb = (long)index.X * SubInts(prm);
+        int type = sub[sb + SType];
+        if (type == TConstant)
+        {
+            subBits[index] = 8 + sbps;
+            return;
+        }
+        int wasted = sub[sb + SWasted];
+        int ebps = sbps - wasted;
+        long best = 8 + wasted + (long)n * ebps;
+        if (type != TVerbatim)
+        {
+            int parts = 1 << sub[sb + SPo];
+            long at = (long)index.X * prm[PParts];
+            int ks = KAt(prm);
+            long bits = 0;
+            int method = 0;
+            for (int p = 0; p < parts; p++)
+            {
+                bits += partBits[at + p];
+                if (sub[sb + ks + p] > 14) method = 1;
+            }
+            bits += (long)parts * (4 + method) + Overhead(sub[sb + SOrder], wasted, ebps, sub[sb + SPrecision]);
+            sub[sb + SMethod] = method;
+            if (bits < best) best = bits;
+            else sub[sb + SType] = TVerbatim;
+        }
+        subBits[index] = best;
     }
 
     // ------------------------------------------------------------------ frame layout and writing
@@ -695,9 +1035,10 @@ public static class FlacEncodeKernels
 
     /// <summary>
     /// One thread per frame: the channel assignment (for stereo the decorrelation with the fewest bits, or the one the
-    /// options force) and the frame's byte count.
+    /// options force) and the frame's byte count. With a least bit rate asked for, a frame of constant subframes only gets
+    /// its last one coded with the fixed predictor of order 1, a bit a sample.
     /// </summary>
-    public static void FrameSizeKernel(Index1D index, ArrayView<int> prm, ArrayView<long> subBits, ArrayView<int> frameInfo, int firstFrame)
+    public static void FrameSizeKernel(Index1D index, ArrayView<int> prm, ArrayView<int> sub, ArrayView<long> subBits, ArrayView<int> frameInfo, int firstFrame)
     {
         int lf = index;
         int f = firstFrame + lf;
@@ -737,6 +1078,28 @@ public static class FlacEncodeKernels
             frameInfo[fb + FCand] = c0;
             frameInfo[fb + FCand + 1] = c1;
         }
+        if (prm[PLimit] != 0)
+        {
+            bool constant = true;
+            long at = 0;
+            int subInts = SubInts(prm);
+            for (int c = 0; c < channels; c++)
+            {
+                at = (sb + frameInfo[fb + FCand + c]) * subInts;
+                if (sub[at + SType] != TConstant) constant = false;
+            }
+            if (constant)
+            {
+                int type = TFixed;
+                if (n == 1) type = TVerbatim;
+                else bits += 6 + 4 + n - 1;
+                sub[at + SType] = type;
+                sub[at + SOrder] = 1;
+                sub[at + SPo] = 0;
+                sub[at + SMethod] = 0;
+                sub[at + KAt(prm)] = 0;
+            }
+        }
         bits += HeaderBits(prm, f, n);
         frameInfo[fb + FCode] = code;
         frameInfo[fb + FBytes] = (int)((bits + 7) / 8 + 2);
@@ -769,7 +1132,7 @@ public static class FlacEncodeKernels
         public int Crc16;
     }
 
-    /// <summary>Append the low <paramref name="n"/> (0..32) bits of <paramref name="value"/>, MSB first.</summary>
+    /// <summary>Append the low <paramref name="n"/> (0..33) bits of <paramref name="value"/>, MSB first.</summary>
     private static void Put(ArrayView<byte> output, ArrayView<int> crc, ref BitSink s, long value, int n)
     {
         ulong mask = (1UL << n) - 1;
@@ -802,7 +1165,7 @@ public static class FlacEncodeKernels
     }
 
     /// <summary>One thread per frame: the frame's bytes at its offset (see the file header).</summary>
-    public static void WriteFrameKernel(Index1D index, ArrayView<int> input, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> frameInfo,
+    public static void WriteFrameKernel(Index1D index, ArrayView<int> input, ArrayView<int> prm, ArrayView<int> sub, ArrayView<int> residual, ArrayView<int> frameInfo,
         ArrayView<long> offsets, ArrayView<int> crc, ArrayView<byte> output, int firstFrame)
     {
         int lf = index;
@@ -839,11 +1202,13 @@ public static class FlacEncodeKernels
         if (rc == 14) Put(output, crc, ref s, rate / 10, 16);
         Put(output, crc, ref s, s.Crc8, 8);
 
-        int precision = prm[PPrecision];
+        int subInts = SubInts(prm), ks = KAt(prm);
         for (int c = 0; c < channels; c++)
         {
             int cand = frameInfo[fb + FCand + c];
-            long sb = ((long)lf * cands + cand) * SubInts;
+            long sc = (long)lf * cands + cand;
+            long sb = sc * subInts;
+            long at = sc * prm[PBlock];
             int type = sub[sb + SType];
             int sbps = CandBps(prm, cand);
             int wasted = sub[sb + SWasted];
@@ -863,7 +1228,7 @@ public static class FlacEncodeKernels
             else Put(output, crc, ref s, 0, 1);
             if (type == TConstant)
             {
-                Put(output, crc, ref s, sub[sb + SConstValue], sbps);
+                Put(output, crc, ref s, Cand(input, channels, stereo, frameStart, 0, cand), sbps);
                 continue;
             }
             int warm = n;
@@ -871,14 +1236,11 @@ public static class FlacEncodeKernels
             for (int i = 0; i < warm; i++)
                 Put(output, crc, ref s, Cand(input, channels, stereo, frameStart, i, cand) >> wasted, ebps);
             if (type == TVerbatim) continue;
-            int pred = order;
-            int shift = 0;
             if (type == TLpc)
             {
-                pred = order + 4;
-                shift = sub[sb + SShift];
+                int precision = sub[sb + SPrecision];
                 Put(output, crc, ref s, precision - 1, 4);
-                Put(output, crc, ref s, shift, 5);
+                Put(output, crc, ref s, sub[sb + SShift], 5);
                 for (int j = 0; j < order; j++) Put(output, crc, ref s, sub[sb + SCoef + j], precision);
             }
             int method = sub[sb + SMethod];
@@ -889,7 +1251,7 @@ public static class FlacEncodeKernels
             int len = n >> po;
             for (int p = 0; p < (1 << po); p++)
             {
-                int k = sub[sb + SK + p];
+                int k = sub[sb + ks + p];
                 int start = p * len;
                 if (p == 0) start = order;
                 int end = (p + 1) * len;
@@ -901,13 +1263,13 @@ public static class FlacEncodeKernels
                     Put(output, crc, ref s, width, 5);
                     if (width > 0)
                         for (int i = start; i < end; i++)
-                            Put(output, crc, ref s, Residual(input, channels, stereo, frameStart, cand, wasted, i, pred, sub, sb + SCoef, shift), width);
+                            Put(output, crc, ref s, residual[at + i], width);
                     continue;
                 }
                 Put(output, crc, ref s, k, paramBits);
                 for (int i = start; i < end; i++)
                 {
-                    long u = ZigZag(Residual(input, channels, stereo, frameStart, cand, wasted, i, pred, sub, sb + SCoef, shift));
+                    long u = ZigZag(residual[at + i]);
                     PutZeros(output, crc, ref s, u >> k);
                     Put(output, crc, ref s, 1, 1);
                     Put(output, crc, ref s, u, k);
@@ -930,6 +1292,31 @@ public static class FlacEncodeKernels
             output[15 + i] = (byte)((mx >> (16 - 8 * i)) & 0xFF);
         }
         for (int i = 0; i < 16; i++) output[26 + i] = (byte)md5[FlacMd5Gpu.Digest + i];
+    }
+
+    /// <summary>
+    /// One thread per byte of the seek points whose frames this chunk holds (18 a point, RFC 9639 section 8.5.1): the frame's
+    /// first sample, its place behind the first frame's start, its samples. <paramref name="points"/>: the frame of each point.
+    /// </summary>
+    public static void SeekPointsKernel(Index1D index, ArrayView<int> prm, ArrayView<int> points, ArrayView<long> offsets, ArrayView<byte> output, int firstFrame,
+        int firstPoint, long table)
+    {
+        int point = index / 18;
+        int b = index - point * 18;
+        int f = points[firstPoint + point];
+        long value = (long)f * prm[PBlock];
+        int shift = 56 - 8 * b;
+        if (b >= 8)
+        {
+            value = offsets[f - firstFrame];
+            shift += 64;
+        }
+        if (b >= 16)
+        {
+            value = FrameN(prm, f);
+            shift = 8 * (17 - b);
+        }
+        output[table + (long)firstPoint * 18 + index] = (byte)((value >> shift) & 0xFF);
     }
 
     /// <summary>One thread per byte: dst[first + i] = src[first + i].</summary>

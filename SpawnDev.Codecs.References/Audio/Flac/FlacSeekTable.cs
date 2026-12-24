@@ -6,22 +6,6 @@
 
 namespace SpawnDev.Codecs.Audio.Flac;
 
-/// <summary>
-/// One entry in a FLAC SEEKTABLE. <c>SampleNumber</c> is the first sample in
-/// the target frame (or <see cref="PlaceholderSampleNumber"/> for an unused
-/// entry); <c>StreamOffset</c> is the frame's byte offset from the start of
-/// audio data (not from the file start); <c>FrameSamples</c> is the number of
-/// samples per channel in that frame.
-/// </summary>
-public readonly record struct FlacSeekPoint(ulong SampleNumber, ulong StreamOffset, ushort FrameSamples)
-{
-    /// <summary>Well-known placeholder value used for unused seek points.</summary>
-    public static readonly ulong PlaceholderSampleNumber = ulong.MaxValue;
-
-    /// <summary>True when this entry is a placeholder rather than a real seek point.</summary>
-    public bool IsPlaceholder => SampleNumber == PlaceholderSampleNumber;
-}
-
 /// <summary>Parsed FLAC SEEKTABLE metadata block.</summary>
 public sealed record FlacSeekTable
 {

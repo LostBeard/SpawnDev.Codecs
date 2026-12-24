@@ -1,23 +1,25 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// FLAC stream encoder on the accelerator (RFC 9639): any sample rate FLAC can carry, 1..8 channels, 4..24 bits per
-// sample, any length, compression levels 0..8. Written from the RFC and the textbook linear prediction / Rice coding
+// FLAC stream encoder on the accelerator (RFC 9639): any sample rate FLAC can carry, 1..8 channels, 4..32 bits per
+// sample, any length, compression levels 0..8 and every setting of libFLAC's encoder. Written from the RFC and the textbook linear prediction / Rice coding
 // literature; the kernels are in FlacEncodeKernels (see its header for the stages).
 //
 // Levels: 0..2 code each subframe with the best fixed polynomial predictor (orders up to 3, 4, 4) in blocks of about
-// 27 ms; 3..8 add LPC (windowed autocorrelation, Levinson-Durbin, 15-bit coefficients; orders up to 6, 8, 8, 10, 12, 12)
-// in blocks of about 105 ms, with more Rice partition orders searched as the level rises. Every level picks per
-// subframe the cheapest of constant / verbatim / fixed / LPC by bit count and, for stereo, the cheapest of independent /
-// left-side / right-side / mid-side coding per frame. The block size is the largest of FLAC's header-coded sizes (192,
+// 27 ms; 3..8 add LPC (windowed autocorrelation, Levinson-Durbin, coefficients of 5 to 15 bits; orders up to 6, 8, 8, 10,
+// 12, 12) in blocks of about 105 ms: from the whole block up to level 5, also from its halves at 6 and 7, also from its
+// thirds and from two thirds at 8; per window the best one to four orders by an estimate are tried out. More Rice partition
+// orders are searched as the level rises. Every level picks per subframe the cheapest of constant / verbatim / fixed / LPC
+// by bit count and, for stereo, the cheapest of independent / left-side / right-side / mid-side coding per frame. The block size is the largest of FLAC's header-coded sizes (192,
 // 576 * 2^k, 256 * 2^k) not above that duration, at most 4608 up to 48 kHz and 16384 above (the streamable subset).
 //
 // The stream: "fLaC", STREAMINFO (block sizes, smallest / largest frame, rate, channels, bits, sample count, MD5 of the
-// samples), VORBIS_COMMENT (vendor, the tags in order, then WAVEFORMATEXTENSIBLE_CHANNEL_MASK when the options give a
-// channel mask other than FLAC's default layout for the channel count), PADDING (Options.Padding zero bytes; none when
-// 0), then the frames (fixed block size, frame numbers).
+// samples), SEEKTABLE when the options ask for seek points, VORBIS_COMMENT (vendor, the tags in order, then
+// WAVEFORMATEXTENSIBLE_CHANNEL_MASK when the options give a channel mask other than FLAC's default layout for the channel
+// count), PICTURE, CUESHEET and APPLICATION blocks from the options, PADDING (Options.Padding zero bytes; none when 0),
+// then the frames (fixed block size, frame numbers).
 //
-// Host work (pure coordinator): validate, build the metadata blocks (strings and stream parameters; the frame sizes and
-// the MD5 are patched in by a kernel), upload the samples, dispatch the kernels chunk by chunk (bounded launches through
+// Host work (pure coordinator): validate, build the metadata blocks (strings and stream parameters; the frame sizes, the
+// seek points and the MD5 are patched in by kernels), upload the samples, dispatch the kernels chunk by chunk (bounded launches through
 // LaunchPacer), read back the length (and the file for the managed / TypedArray overloads).
 
 using System.Runtime.InteropServices;
@@ -52,6 +54,30 @@ public sealed record FlacEncodeOptions
     public int CompressionLevel { get; init; } = 5;
     /// <summary>Samples per channel per frame (16..65535); null: the level's duration at the sample rate.</summary>
     public int? BlockSize { get; init; }
+    /// <summary>Highest order of linear prediction (0..32; 0: only the fixed predictors); null: the level's (0, 0, 0, 6, 8, 8, 10, 12, 12).</summary>
+    public int? MaxLpcOrder { get; init; }
+    /// <summary>Bits of a predictor's coefficients (5..15); null: for each predictor what takes the fewest bits by an estimate.</summary>
+    public int? CoefficientPrecision { get; init; }
+    /// <summary>
+    /// The windows a block is analysed under, each of which gives predictors of its own to choose from; null: the level's (Tukey 0.5 up to level 5, subdivided into up to 2 parts at 6 and 7, 3 at 8).
+    /// <see cref="FlacWindow.Parse"/> reads the flac tool's notation.
+    /// </summary>
+    public IReadOnlyList<FlacWindow>? Windows { get; init; }
+    /// <summary>How many orders of each window are tried out, the best ones by an estimate (1..32; from the highest order on: all); null: the level's (1 at 3 and 4, 2 at 6, 3 at 7, 4 at 5 and 8).</summary>
+    public int? OrdersPerWindow { get; init; }
+    /// <summary>Least Rice partition order (0..15), as far as the block size and the predictor allow; null: 0.</summary>
+    public int? MinPartitionOrder { get; init; }
+    /// <summary>Highest Rice partition order (0..15), as far as the block size allows: up to 2^order parameters per channel and frame; null: the level's (4, 4, 6, 6, 6, 8, 8, 8, 8).</summary>
+    public int? MaxPartitionOrder { get; init; }
+    /// <summary>At least one bit a sample in every frame, also in silence, which else takes a few bytes: for streams whose players expect data all the time.</summary>
+    public bool LimitMinBitrate { get; init; }
+    /// <summary>
+    /// Refuse settings outside FLAC's streamable subset (RFC 9639, section 7): blocks of at most 16384 samples, up to 48 kHz at most 4608 and orders up to 12, partition orders up to 8, a sample
+    /// rate and bits per sample that a frame's header can state, no unusual channel layout. The levels stay inside it.
+    /// </summary>
+    public bool StreamableSubset { get; init; }
+    /// <summary>Decode the file again and compare the MD5 of the samples; a difference throws <see cref="InvalidOperationException"/>.</summary>
+    public bool Verify { get; init; }
     /// <summary>Stereo decorrelation (two channels only).</summary>
     public FlacChannelMode ChannelMode { get; init; } = FlacChannelMode.Auto;
     /// <summary>Bytes of the PADDING block (0: no PADDING block).</summary>
@@ -65,6 +91,18 @@ public sealed record FlacEncodeOptions
     /// it is recorded as the WAVEFORMATEXTENSIBLE_CHANNEL_MASK tag (after <see cref="Tags"/>).
     /// </summary>
     public int? ChannelMask { get; init; }
+    /// <summary>Samples (per channel) between the points of a seek table, from the start on; null: none. The points are the frames that hold these samples. The flac tool puts one every ten seconds.</summary>
+    public long? SeekPointInterval { get; init; }
+    /// <summary>Samples (per channel, from 0) that get a point in the seek table, in any order, together with <see cref="SeekPointInterval"/>'s.</summary>
+    public IReadOnlyList<long>? SeekPoints { get; init; }
+    /// <summary>Unused entries at the end of the seek table, room for points added later.</summary>
+    public int SeekPlaceholders { get; init; }
+    /// <summary>Pictures to put into the file.</summary>
+    public IReadOnlyList<FlacPicture>? Pictures { get; init; }
+    /// <summary>A cue sheet to put into the file.</summary>
+    public FlacCueSheet? CueSheet { get; init; }
+    /// <summary>Applications' own blocks to put into the file.</summary>
+    public IReadOnlyList<FlacApplication>? Applications { get; init; }
 }
 
 public sealed partial class FlacEncoderGpu
@@ -74,17 +112,24 @@ public sealed partial class FlacEncoderGpu
     /// <summary>The stream encoder's kernels and tables, loaded on first use.</summary>
     private sealed class StreamKernels : IDisposable
     {
-        public Action<Index1D, ArrayView<float>, ArrayView<int>> Window = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> Window = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>> WindowEnergy = null!;
         public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> Prep = null!;
-        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<double>, int> Autocorr = null!;
-        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<double>, ArrayView<double>, ArrayView<int>> Lpc = null!;
-        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> PartSum = null!;
-        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, ArrayView<int>, int> PredCost = null!;
-        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, int> Subframe = null!;
-        public Action<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, int> FrameSize = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> Windowed = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int> Autocorr = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, ArrayView<double>, ArrayView<double>, ArrayView<long>, int> Lpc = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<double>, ArrayView<double>, ArrayView<long>, ArrayView<int>, int> Quant = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int> PartSum = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, ArrayView<int>, int, int, int> PredCost = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int> Choose = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> Residual = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> Rice = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, int> Subframe = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int> FrameSize = null!;
         public Action<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<long>, int> Offsets = null!;
-        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int> WriteFrame = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int> WriteFrame = null!;
         public Action<Index1D, ArrayView<long>, ArrayView<uint>, ArrayView<byte>, int> Patch = null!;
+        public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<byte>, int, int, long> SeekPoints = null!;
         public Action<Index1D, ArrayView<byte>, ArrayView<byte>, long> Copy = null!;
         public FlacMd5Gpu Md5 = null!;
         public readonly MemoryBuffer1D<int, Stride1D.Dense> Crc;
@@ -99,22 +144,29 @@ public sealed partial class FlacEncoderGpu
         /// <summary>Load every kernel (awaited loads: each compile yields to the browser's event loop first).</summary>
         public async Task LoadAsync(Accelerator a)
         {
-            // The window, autocorrelation and LPC analysis compute in double and must round as IEEE-754 binary64 to pick
-            // the same coefficients (so the same file) on every backend. WebGPU / WebGL emulate f64: these three compile
-            // with ILGPU's bit-exact Ieee emulation. The loads run together, so each of the three opens the scope inside its
-            // own load (the scope follows the async flow; the others never see it; native-f64 backends ignore it).
+            // The window and LPC analysis compute in double and must round as IEEE-754 binary64 to pick the same coefficients
+            // (so the same file) on every backend. WebGPU / WebGL emulate f64: these kernels compile with ILGPU's bit-exact
+            // Ieee emulation. The loads run together, so each opens the scope inside its own load (the scope follows the
+            // async flow; the others never see it; native-f64 backends ignore it).
             await KernelLoadBatch.TogetherAsync(a,
-                async () => { using (F64EmulationScope.Use(F64EmulationMode.Ieee)) Window = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>>(K.WindowKernel); },
-                async () => { using (F64EmulationScope.Use(F64EmulationMode.Ieee)) Autocorr = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, ArrayView<double>, int>(K.AutocorrKernel); },
-                async () => { using (F64EmulationScope.Use(F64EmulationMode.Ieee)) Lpc = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<double>, ArrayView<double>, ArrayView<int>>(K.LpcKernel); },
+                async () => { using (F64EmulationScope.Use(F64EmulationMode.Ieee)) Window = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(K.WindowKernel); },
+                async () => { using (F64EmulationScope.Use(F64EmulationMode.Ieee)) Lpc = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, ArrayView<double>, ArrayView<double>, ArrayView<long>, int>(K.LpcKernel); },
+                async () => { using (F64EmulationScope.Use(F64EmulationMode.Ieee)) Quant = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<double>, ArrayView<double>, ArrayView<long>, ArrayView<int>, int>(K.QuantKernel); },
+                async () => WindowEnergy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>>(K.WindowEnergyKernel),
                 async () => Prep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(K.PrepKernel),
-                async () => PartSum = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(K.PartSumKernel),
-                async () => PredCost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, ArrayView<int>, int>(K.PredCostKernel),
-                async () => Subframe = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, int>(K.SubframeKernel),
-                async () => FrameSize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, int>(K.FrameSizeKernel),
+                async () => Windowed = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(K.WindowedKernel),
+                async () => Autocorr = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int>(K.AutocorrKernel),
+                async () => PartSum = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int, int, int>(K.PartSumKernel),
+                async () => PredCost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, ArrayView<int>, int, int, int>(K.PredCostKernel),
+                async () => Choose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int>(K.ChooseKernel),
+                async () => Residual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(K.ResidualKernel),
+                async () => Rice = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(K.RiceKernel),
+                async () => Subframe = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, int>(K.SubframeKernel),
+                async () => FrameSize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int>(K.FrameSizeKernel),
                 async () => Offsets = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<long>, int>(K.OffsetsKernel),
-                async () => WriteFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int>(K.WriteFrameKernel),
+                async () => WriteFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<byte>, int>(K.WriteFrameKernel),
                 async () => Patch = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<uint>, ArrayView<byte>, int>(K.PatchStreamInfoKernel),
+                async () => SeekPoints = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<byte>, int, int, long>(K.SeekPointsKernel),
                 async () => Copy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, long>(K.CopyBytesKernel),
                 async () => Md5 = await FlacMd5Gpu.CreateAsync(a));
         }
@@ -142,17 +194,14 @@ public sealed partial class FlacEncoderGpu
         return _stream = k;
     }
 
-    /// <summary>Per level: block duration (ms), highest fixed order, highest LPC order (0: none), highest Rice partition order.</summary>
-    private static readonly (int Ms, int Fixed, int Lpc, int Po)[] Levels =
+    /// <summary>Per level: block duration (ms), highest fixed order, highest LPC order (0: none), highest Rice partition order, parts of the subdivided window, orders tried out per window.</summary>
+    private static readonly (int Ms, int Fixed, int Lpc, int Po, int Parts, int Orders)[] Levels =
     {
-        (27, 3, 0, 4), (27, 4, 0, 4), (27, 4, 0, 6),
-        (105, 4, 6, 6), (105, 4, 8, 6), (105, 4, 8, 8), (105, 4, 10, 8), (105, 4, 12, 8), (105, 4, 12, 8),
+        (27, 3, 0, 4, 1, 1), (27, 4, 0, 4, 1, 1), (27, 4, 0, 6, 1, 1),
+        (105, 4, 6, 6, 1, 1), (105, 4, 8, 6, 1, 1), (105, 4, 8, 8, 1, 4), (105, 4, 10, 8, 2, 2), (105, 4, 12, 8, 2, 3), (105, 4, 12, 8, 3, 4),
     };
 
     private static readonly int[] HeaderBlockSizes = { 192, 256, 512, 576, 1024, 1152, 2048, 2304, 4096, 4608, 8192, 16384, 32768 };
-
-    /// <summary>FLAC's default channel layout per channel count (WAVEFORMATEXTENSIBLE masks), index = channels.</summary>
-    private static readonly int[] DefaultChannelMasks = { 0, 0x4, 0x3, 0x7, 0x33, 0x607, 0x60F, 0x70F, 0x63F };
 
     /// <summary>The block size a level uses at a sample rate (see the file header).</summary>
     public static int LevelBlockSize(int compressionLevel, int sampleRate)
@@ -176,26 +225,57 @@ public sealed partial class FlacEncoderGpu
         _ => 0,
     };
 
-    private static int BpsCode(int bps) => bps switch { 8 => 1, 12 => 2, 16 => 4, 20 => 5, 24 => 6, _ => 0 };
+    private static int BpsCode(int bps) => bps switch { 8 => 1, 12 => 2, 16 => 4, 20 => 5, 24 => 6, 32 => 7, _ => 0 };
 
-    /// <summary>The validated encode parameters and the metadata blocks.</summary>
-    private sealed record Plan(int Channels, int Rate, int Bps, long Samples, int Block, int Frames, int LastN, int Level,
-        int Stereo, int Cands, byte[] Header, long Bound);
+    /// <summary>The validated encode parameters, the metadata blocks and the frames of the seek table's points.</summary>
+    private sealed record Plan(int Channels, int Rate, int Bps, long Samples, int Block, int Frames, int LastN, FlacEncodeOptions Options,
+        int Stereo, int Cands, int MaxFixed, int MaxLpc, int MinPo, int MaxPo, List<FlacWindow.Row> Windows, int PerWindow,
+        List<(int Type, byte[] Contents)> Blocks, byte[] Header, int[] SeekFrames, long Bound)
+    {
+        /// <summary>Where the seek table's points start in the file (it is the first block behind STREAMINFO).</summary>
+        public const int SeekTableAt = 4 + 4 + 34 + 4;
+    }
 
     private static Plan MakePlan(long interleavedLength, int channels, int sampleRate, int bitsPerSample, FlacEncodeOptions? options)
     {
         var o = options ?? new FlacEncodeOptions();
+        ArgumentOutOfRangeException Out(string what) => new(nameof(options), what);
         if (channels is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(channels), "FLAC carries 1..8 channels.");
         if (sampleRate is < 1 or > 1048575) throw new ArgumentOutOfRangeException(nameof(sampleRate), "FLAC sample rates are 1..1048575 Hz.");
-        if (bitsPerSample is < 4 or > 24) throw new ArgumentOutOfRangeException(nameof(bitsPerSample), "This encoder takes 4..24 bits per sample.");
-        if (o.CompressionLevel is < 0 or > 8) throw new ArgumentOutOfRangeException(nameof(options), "FLAC compression levels are 0..8.");
-        if (o.BlockSize is { } bsz && (bsz < 16 || bsz > 65535)) throw new ArgumentOutOfRangeException(nameof(options), "FLAC block sizes are 16..65535.");
-        if (o.Padding is < 0 or > 0xFFFFFF) throw new ArgumentOutOfRangeException(nameof(options), "Padding is 0..16777215 bytes.");
+        if (bitsPerSample is < 4 or > 32) throw new ArgumentOutOfRangeException(nameof(bitsPerSample), "FLAC carries 4..32 bits per sample.");
+        if (o.CompressionLevel is < 0 or > 8) throw Out("FLAC compression levels are 0..8.");
+        if (o.BlockSize is < 16 or > 65535) throw Out("FLAC block sizes are 16..65535.");
+        if (o.MaxLpcOrder is < 0 or > 32) throw Out("FLAC's orders of linear prediction are 0..32.");
+        if (o.CoefficientPrecision is < 5 or > 15) throw Out("The coefficients' precision is 5..15 bits.");
+        if (o.OrdersPerWindow is < 1 or > 32) throw Out("The orders to try out per window are 1..32.");
+        if (o.MinPartitionOrder is < 0 or > 15 || o.MaxPartitionOrder is < 0 or > 15) throw Out("FLAC's Rice partition orders are 0..15.");
+        if (o.Padding is < 0 or > FlacBlocks.MaxLength) throw Out("Padding is 0..16777215 bytes.");
+        if (o.SeekPlaceholders is < 0 or > FlacBlocks.MaxLength / 18) throw Out($"A seek table holds up to {FlacBlocks.MaxLength / 18} points.");
+        if (o.SeekPointInterval is < 1) throw Out("The distance between seek points is at least one sample.");
         if (interleavedLength % channels != 0)
             throw new ArgumentException($"{interleavedLength} interleaved samples is not a multiple of {channels} channels.");
         long samples = interleavedLength / channels;
         if (samples >= 1L << 36) throw new ArgumentException("FLAC streams hold fewer than 2^36 samples per channel.");
+        var level = Levels[o.CompressionLevel];
         int block = o.BlockSize ?? LevelBlockSize(o.CompressionLevel, sampleRate);
+        int maxLpc = o.MaxLpcOrder ?? level.Lpc;
+        int maxPo = o.MaxPartitionOrder ?? Math.Max(level.Po, o.MinPartitionOrder ?? 0);
+        int minPo = o.MinPartitionOrder ?? 0;
+        if (minPo > maxPo) throw Out($"The least partition order ({minPo}) is above the highest ({maxPo}).");
+        if (o.StreamableSubset)
+        {
+            string? outside = null;
+            if (RateCode(sampleRate) == 0) outside = $"a frame's header cannot state {sampleRate} Hz";
+            else if (BpsCode(bitsPerSample) == 0) outside = $"a frame's header cannot state {bitsPerSample} bits per sample";
+            else if (block > (sampleRate <= 48000 ? 4608 : 16384)) outside = $"blocks of {block} samples at {sampleRate} Hz";
+            else if (sampleRate <= 48000 && maxLpc > 12) outside = $"linear prediction of order {maxLpc} at {sampleRate} Hz";
+            else if (maxPo > 8) outside = $"partition order {maxPo}";
+            else if (FlacBlocks.NeedsMask(channels, o.ChannelMask)) outside = $"channel mask 0x{o.ChannelMask:x} for {channels} channels";
+            if (outside != null) throw new ArgumentException($"Outside FLAC's streamable subset: {outside}.");
+        }
+        var windows = FlacWindow.Rows(o.Windows ?? [FlacWindow.SubdivideTukey(level.Parts)]);
+        // where LPC comes in only by the option, the levels without it try the best order
+        int perWindow = Math.Min(o.OrdersPerWindow ?? level.Orders, Math.Max(1, maxLpc));
         long frames64 = (samples + block - 1) / block;
         if (frames64 > int.MaxValue) throw new ArgumentException("Too many frames.");
         int frames = (int)frames64;
@@ -210,47 +290,43 @@ public sealed partial class FlacEncoderGpu
         int cands = stereo >= 0 ? 4 : channels;
 
         // metadata blocks (RFC 9639 section 8)
-        var h = new List<byte>(64 + o.Padding);
-        h.AddRange("fLaC"u8.ToArray());
-        bool hasPadding = o.Padding > 0;
+        int[] seekFrames = SeekFrames(o, samples, block);
+        var blocks = FlacBlocks.Of(o, channels, seekFrames.Length);
         // STREAMINFO: frame sizes (bytes 12..17 of the file) and MD5 (26..41) are patched by PatchStreamInfoKernel
-        h.Add(0x00); h.Add(0x00); h.Add(0x00); h.Add(34);
-        h.Add((byte)(block >> 8)); h.Add((byte)block);
-        h.Add((byte)(block >> 8)); h.Add((byte)block);
-        for (int i = 0; i < 6; i++) h.Add(0);
+        var info = new List<byte>(34) { (byte)(block >> 8), (byte)block, (byte)(block >> 8), (byte)block, 0, 0, 0, 0, 0, 0 };
         ulong packed = ((ulong)sampleRate << 44) | ((ulong)(channels - 1) << 41) | ((ulong)(bitsPerSample - 1) << 36) | (ulong)samples;
-        for (int i = 7; i >= 0; i--) h.Add((byte)(packed >> (8 * i)));
-        for (int i = 0; i < 16; i++) h.Add(0);
-        // VORBIS_COMMENT
-        var fields = new List<byte[]>();
-        if (o.Tags != null)
-            foreach (var t in o.Tags) fields.Add(System.Text.Encoding.UTF8.GetBytes(t.Key + "=" + t.Value));
-        if (o.ChannelMask is { } mask && mask != DefaultChannelMasks[channels])
-            fields.Add(System.Text.Encoding.UTF8.GetBytes("WAVEFORMATEXTENSIBLE_CHANNEL_MASK=0x" + mask.ToString("x")));
-        var vendor = System.Text.Encoding.UTF8.GetBytes(o.Vendor ?? "");
-        int vcLength = 4 + vendor.Length + 4;
-        foreach (var fld in fields) vcLength += 4 + fld.Length;
-        if (vcLength > 0xFFFFFF) throw new ArgumentException("The vendor string and tags exceed a metadata block (16 MiB).");
-        h.Add((byte)(hasPadding ? 0x04 : 0x84));
-        h.Add((byte)(vcLength >> 16)); h.Add((byte)(vcLength >> 8)); h.Add((byte)vcLength);
-        void Le32(int v) { h.Add((byte)v); h.Add((byte)(v >> 8)); h.Add((byte)(v >> 16)); h.Add((byte)(v >> 24)); }
-        Le32(vendor.Length);
-        h.AddRange(vendor);
-        Le32(fields.Count);
-        foreach (var fld in fields) { Le32(fld.Length); h.AddRange(fld); }
-        if (hasPadding)
-        {
-            h.Add(0x81);
-            h.Add((byte)(o.Padding >> 16)); h.Add((byte)(o.Padding >> 8)); h.Add((byte)o.Padding);
-            h.AddRange(new byte[o.Padding]);
-        }
-        var header = h.ToArray();
+        for (int i = 7; i >= 0; i--) info.Add((byte)(packed >> (8 * i)));
+        info.AddRange(new byte[16]);
+        var header = new List<byte>("fLaC"u8.ToArray());
+        FlacBlocks.Append(header, FlacBlocks.StreamInfo, last: false, info.ToArray());
+        for (int b = 0; b < blocks.Count; b++) FlacBlocks.Append(header, blocks[b].Type, last: b == blocks.Count - 1, blocks[b].Contents);
 
         // the frames can never be larger than this: every subframe is at most its verbatim coding
         long FrameBound(long n) => 16 + 2 + 1 + (channels * (8 + n * (bitsPerSample + 1)) + 7) / 8;
-        long bound = header.Length;
-        if (frames > 0) bound += (frames - 1) * FrameBound(block) + FrameBound(lastN);
-        return new Plan(channels, sampleRate, bitsPerSample, samples, block, frames, lastN, o.CompressionLevel, stereo, cands, header, bound);
+        long bound = header.Count;
+        // a constant subframe that has to take a bit a sample can be larger than its verbatim coding only below 4 samples
+        if (frames > 0) bound += (frames - 1) * FrameBound(block) + FrameBound(lastN) + 8;
+        return new Plan(channels, sampleRate, bitsPerSample, samples, block, frames, lastN, o, stereo, cands, level.Fixed, maxLpc, minPo, maxPo, windows, perWindow,
+            blocks, header.ToArray(), seekFrames, bound);
+    }
+
+    /// <summary>The frames that get a seek point, ascending, each once.</summary>
+    private static int[] SeekFrames(FlacEncodeOptions o, long samples, int block)
+    {
+        var frames = new SortedSet<int>();
+        foreach (long s in o.SeekPoints ?? [])
+        {
+            if (s < 0) throw new ArgumentException($"A seek point at sample {s}.");
+            if (s < samples) frames.Add((int)(s / block));    // points behind the end are left out, as in libFLAC
+        }
+        if (o.SeekPointInterval is { } step)
+        {
+            // an interval below the block size: every frame
+            step = Math.Max(step, block);
+            if (samples / step >= FlacBlocks.MaxLength / 18) throw new ArgumentException($"Seek points every {step} samples are more than a seek table holds.");
+            for (long s = 0; s < samples; s += step) frames.Add((int)(s / block));
+        }
+        return frames.ToArray();
     }
 
     /// <summary>
@@ -287,7 +363,7 @@ public sealed partial class FlacEncoderGpu
         if (interleaved.Length > 0)
             input.View.SubView(0, interleaved.Length).CopyFromCPU(ref MemoryMarshal.GetReference(interleaved.Span), interleaved.Length);
         using var output = _accelerator.Allocate1D<byte>(plan.Bound);
-        long length = await EncodeCoreAsync(input.View, plan, options ?? new FlacEncodeOptions(), output.View);
+        long length = await EncodeCoreAsync(input.View, plan, output.View);
         return await DeviceTransfer.DownloadAsync(output.View, length);
     }
 
@@ -305,7 +381,7 @@ public sealed partial class FlacEncoderGpu
         using var input = _accelerator.Allocate1D<int>(Math.Max(1, count));
         if (count > 0) DeviceTransfer.Upload(input.View, interleaved);
         using var output = _accelerator.Allocate1D<byte>(plan.Bound);
-        long length = await EncodeCoreAsync(input.View, plan, options ?? new FlacEncodeOptions(), output.View);
+        long length = await EncodeCoreAsync(input.View, plan, output.View);
         return await DeviceTransfer.DownloadUint8ArrayAsync(output.View, length);
     }
 
@@ -319,12 +395,11 @@ public sealed partial class FlacEncoderGpu
         ArrayView1D<byte, Stride1D.Dense> output, FlacEncodeOptions? options = null)
     {
         var plan = MakePlan(interleaved.Length, channels, sampleRate, bitsPerSample, options);
-        var o = options ?? new FlacEncodeOptions();
         if (output.Length >= plan.Bound)
-            return checked((int)await EncodeCoreAsync(interleaved, plan, o, output));
+            return checked((int)await EncodeCoreAsync(interleaved, plan, output));
         // the file's size is known only once the frames are coded: code into a buffer that always fits, then copy
         using var work = _accelerator.Allocate1D<byte>(plan.Bound);
-        long length = await EncodeCoreAsync(interleaved, plan, o, work.View);
+        long length = await EncodeCoreAsync(interleaved, plan, work.View);
         if (length > output.Length)
             throw new ArgumentException($"The FLAC file is {length} bytes; the output view holds {output.Length}.", nameof(output));
         var k = await KernelsAsync();
@@ -341,39 +416,62 @@ public sealed partial class FlacEncoderGpu
 
     /// <summary>Encode into <paramref name="target"/> (at least plan.Bound bytes); returns the file length. <paramref name="starts"/>: gets where each frame starts, counted from
     /// the first one.</summary>
-    private async Task<long> EncodeCoreAsync(ArrayView1D<int, Stride1D.Dense> input, Plan plan, FlacEncodeOptions o,
+    private async Task<long> EncodeCoreAsync(ArrayView1D<int, Stride1D.Dense> input, Plan plan,
         ArrayView1D<byte, Stride1D.Dense> target, ArrayView1D<long, Stride1D.Dense>? starts = null)
     {
         var a = _accelerator;
         var k = await KernelsAsync();
-        var lv = Levels[plan.Level];
-        int maxLpc = lv.Lpc;
-        int preds = 5 + maxLpc;
-        int cands = plan.Cands;
-        int fc = Math.Clamp((1 << 17) / plan.Block, 1, 1024);
+        int maxLpc = plan.Frames > 0 ? plan.MaxLpc : 0;
+        int rowCount = maxLpc > 0 ? plan.Windows.Count : 0;
+        int slots = rowCount * plan.PerWindow;
+        int preds = K.Fixed + slots;
+        int cands = plan.Cands, block = plan.Block;
+        int lags = maxLpc + 1;
+        int maxParts = 1 << Math.Max(FinestPo(block, plan.MaxPo), FinestPo(plan.LastN, plan.MaxPo));
+        int subInts = K.SCoef + maxLpc + maxParts;
+        // frames per chunk, so that no launch is long; with many predictors to try, fewer
+        long perFrame = (long)cands * preds * (maxLpc + K.QExtra);
+        int fc = (int)Math.Clamp(Math.Min((1 << 17) / block, WorkEntries / perFrame), 1, 1024);
         fc = Math.Max(1, Math.Min(fc, plan.Frames));
 
         var p = new int[K.PrmInts];
-        p[K.PChannels] = plan.Channels; p[K.PBps] = plan.Bps; p[K.PCands] = cands; p[K.PBlock] = plan.Block;
-        p[K.PLastN] = plan.LastN; p[K.PFrames] = plan.Frames; p[K.PMaxFixed] = lv.Fixed; p[K.PMaxLpc] = maxLpc;
-        p[K.PMaxPo] = lv.Po; p[K.PPrecision] = 15; p[K.PRateCode] = RateCode(plan.Rate); p[K.PRate] = plan.Rate;
+        p[K.PChannels] = plan.Channels; p[K.PBps] = plan.Bps; p[K.PCands] = cands; p[K.PBlock] = block;
+        p[K.PLastN] = plan.LastN; p[K.PFrames] = plan.Frames; p[K.PMaxFixed] = plan.MaxFixed; p[K.PMaxLpc] = maxLpc;
+        p[K.PMaxPo] = plan.MaxPo; p[K.PMinPo] = plan.MinPo; p[K.PRateCode] = RateCode(plan.Rate); p[K.PRate] = plan.Rate;
         p[K.PBpsCode] = BpsCode(plan.Bps); p[K.PStereo] = plan.Stereo; p[K.PHeaderLen] = plan.Header.Length; p[K.PPreds] = preds;
+        p[K.PMinPrecision] = plan.Options.CoefficientPrecision ?? 5; p[K.PMaxPrecision] = plan.Options.CoefficientPrecision ?? 15;
+        p[K.PRows] = rowCount; p[K.PPerRow] = plan.PerWindow; p[K.PParts] = maxParts; p[K.PLimit] = plan.Options.LimitMinBitrate ? 1 : 0;
+
+        // windows and predictors are gone through in passes that fit the working memory
+        int subsMax = fc * cands;
+        var (rowInts, shapes, direct) = FlacWindow.Tables(plan.Windows, block, plan.LastN);
+        int windowPass = (int)Math.Clamp(WorkEntries / ((long)subsMax * block), 1, direct);
+        int predPass = (int)Math.Clamp(WorkEntries / ((long)subsMax * maxParts), 1, preds);
 
         using var prm = a.Allocate1D<int>(K.PrmInts);
         prm.View.CopyFromCPU(p);
         using var meta = a.Allocate1D<long>(K.MetaLongs);
         meta.View.CopyFromCPU(new long[] { 0, long.MaxValue, 0, 0 });
-        using var sub = a.Allocate1D<int>((long)fc * cands * K.SubInts);
-        using var acf = a.Allocate1D<double>((long)fc * cands * K.Lags);
-        using var scratch = a.Allocate1D<double>((long)fc * cands * 2 * K.Lags);
-        using var lpcQ = a.Allocate1D<int>((long)fc * cands * K.LpcInts);
-        using var sums = a.Allocate1D<long>((long)fc * cands * preds * K.MaxParts);
-        using var cost = a.Allocate1D<long>((long)fc * cands * preds);
-        using var costPo = a.Allocate1D<int>((long)fc * cands * preds);
-        using var subBits = a.Allocate1D<long>((long)fc * cands);
+        using var sub = a.Allocate1D<int>((long)subsMax * subInts);
+        using var lpcQ = a.Allocate1D<int>(Math.Max(1, (long)subsMax * slots * (maxLpc + K.QExtra)));
+        using var sums = a.Allocate1D<long>((long)subsMax * predPass * maxParts);
+        using var cost = a.Allocate1D<long>((long)subsMax * preds);
+        using var costPo = a.Allocate1D<int>((long)subsMax * preds);
+        using var residual = a.Allocate1D<int>((long)subsMax * block);
+        using var partBits = a.Allocate1D<long>((long)subsMax * maxParts);
+        using var subBits = a.Allocate1D<long>(subsMax);
         using var frameInfo = a.Allocate1D<int>((long)fc * K.FrameInts);
         using var offsets = a.Allocate1D<long>(fc);
-        using var win = a.Allocate1D<float>(maxLpc > 0 ? plan.Block + plan.LastN : 1);
+        using var seekFrames = a.Allocate1D<int>(Math.Max(1, plan.SeekFrames.Length));
+        if (plan.SeekFrames.Length > 0) seekFrames.View.CopyFromCPU(plan.SeekFrames);
+        // of the linear prediction only
+        using var rows = maxLpc > 0 ? a.Allocate1D<int>(rowInts.Length) : null;
+        using var win = maxLpc > 0 ? a.Allocate1D<int>((long)rowCount * (block + plan.LastN)) : null;
+        using var windowed = maxLpc > 0 ? a.Allocate1D<int>((long)subsMax * windowPass * block) : null;
+        using var acf = maxLpc > 0 ? a.Allocate1D<long>((long)subsMax * rowCount * lags) : null;
+        using var work = maxLpc > 0 ? a.Allocate1D<double>((long)subsMax * slots * 3 * lags) : null;
+        using var reflection = maxLpc > 0 ? a.Allocate1D<double>((long)subsMax * rowCount * (maxLpc + 1)) : null;
+        using var estimate = maxLpc > 0 ? a.Allocate1D<long>((long)subsMax * rowCount * maxLpc) : null;
         using var md5 = a.Allocate1D<uint>(FlacMd5Gpu.Size);
 
         DeviceTransfer.Upload(target, plan.Header);
@@ -381,11 +479,28 @@ public sealed partial class FlacEncoderGpu
         using var empty = input.Length == 0 ? a.Allocate1D<int>(1) : null;
         var inView = empty != null ? empty.View : input;
         var pacer = new LaunchPacer(a);
-        if (maxLpc > 0 && plan.Frames > 0)
+        using var energy = maxLpc > 0 ? a.Allocate1D<long>(rowCount * 2) : null;
+        using var shape = maxLpc > 0 && plan.Windows.Any(w => w.Kind == K.KShape) ? a.Allocate1D(shapes) : null;
+        if (maxLpc > 0)
         {
-            k.Window(plan.Block + plan.LastN, win.View, prm.View);
+            rows!.View.CopyFromCPU(rowInts);
+            int values = rowCount * (block + plan.LastN);
+            k.Window(values, win!.View, prm.View, rows.View);
+            await pacer.LaunchedAsync();
+            if (shape != null)
+            {
+                var formulas = KernelLoadBatch.Keep(a, "FlacEncoder.Shape", await KernelLoadBatch.RunAsync(a, async () =>
+                {
+                    using (F64EmulationScope.Use(F64EmulationMode.Ieee))
+                        return await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<double>>(K.ShapeKernel);
+                }));
+                formulas(values, win.View, prm.View, rows.View, shape.View);
+                await pacer.LaunchedAsync();
+            }
+            k.WindowEnergy(rowCount * 2, win.View, prm.View, energy!.View);
             await pacer.LaunchedAsync();
         }
+        int seekDone = 0;
         for (int first = 0; first < plan.Frames; first += fc)
         {
             int count = Math.Min(fc, plan.Frames - first);
@@ -394,25 +509,51 @@ public sealed partial class FlacEncoderGpu
             await pacer.LaunchedAsync();
             if (maxLpc > 0)
             {
-                k.Autocorr(subs * K.Lags, inView, prm.View, sub.View, win.View, acf.View, first);
+                for (int w = 0; w < direct; w += windowPass)
+                {
+                    int windows = Math.Min(windowPass, direct - w);
+                    k.Windowed(subs * windows * block, inView, prm.View, sub.View, win!.View, rows!.View, windowed!.View, first, w, windows);
+                    await pacer.LaunchedAsync();
+                    k.Autocorr(subs * windows * lags, prm.View, rows.View, windowed.View, acf!.View, first, w, windows);
+                    await pacer.LaunchedAsync();
+                }
+                k.Lpc(subs * rowCount, prm.View, sub.View, rows!.View, energy!.View, acf!.View, work!.View, reflection!.View, estimate!.View, first);
                 await pacer.LaunchedAsync();
-                k.Lpc(subs, prm.View, sub.View, acf.View, scratch.View, lpcQ.View);
+                k.Quant(subs * slots, prm.View, rows.View, acf.View, work.View, reflection.View, estimate.View, lpcQ.View, first);
                 await pacer.LaunchedAsync();
             }
-            // without LPC (levels 0..2) preds is 5: only the fixed predictors, which never read lpcQ
-            k.PartSum(subs * preds * K.MaxParts, inView, prm.View, sub.View, lpcQ.View, sums.View, first);
+            // without LPC (levels 0..2) only the fixed predictors, which never read lpcQ
+            for (int pred = 0; pred < preds; pred += predPass)
+            {
+                int tried = Math.Min(predPass, preds - pred);
+                k.PartSum(subs * tried * maxParts, inView, prm.View, sub.View, lpcQ.View, sums.View, first, pred, tried);
+                await pacer.LaunchedAsync();
+                k.PredCost(subs * tried, prm.View, sub.View, lpcQ.View, sums.View, cost.View, costPo.View, first, pred, tried);
+                await pacer.LaunchedAsync();
+            }
+            k.Choose(subs, prm.View, sub.View, lpcQ.View, cost.View, costPo.View, first);
             await pacer.LaunchedAsync();
-            k.PredCost(subs * preds, prm.View, sub.View, sums.View, cost.View, costPo.View, first);
+            k.Residual(subs * block, inView, prm.View, sub.View, residual.View, first);
             await pacer.LaunchedAsync();
-            k.Subframe(subs, inView, prm.View, sub.View, lpcQ.View, cost.View, costPo.View, subBits.View, first);
+            k.Rice(subs * maxParts, prm.View, sub.View, residual.View, partBits.View, first);
             await pacer.LaunchedAsync();
-            k.FrameSize(count, prm.View, subBits.View, frameInfo.View, first);
+            k.Subframe(subs, prm.View, sub.View, partBits.View, subBits.View, first);
+            await pacer.LaunchedAsync();
+            k.FrameSize(count, prm.View, sub.View, subBits.View, frameInfo.View, first);
             await pacer.LaunchedAsync();
             k.Offsets(1, frameInfo.View, offsets.View, meta.View, count);
             await pacer.LaunchedAsync();
             if (starts is { } all) all.SubView(first, count).CopyFrom(offsets.View.SubView(0, count));
-            k.WriteFrame(count, inView, prm.View, sub.View, frameInfo.View, offsets.View, k.Crc.View, target, first);
+            k.WriteFrame(count, inView, prm.View, sub.View, residual.View, frameInfo.View, offsets.View, k.Crc.View, target, first);
             await pacer.LaunchedAsync();
+            int points = 0;
+            while (seekDone + points < plan.SeekFrames.Length && plan.SeekFrames[seekDone + points] < first + count) points++;
+            if (points > 0)
+            {
+                k.SeekPoints(points * 18, prm.View, seekFrames.View, offsets.View, target, first, seekDone, Plan.SeekTableAt);
+                await pacer.LaunchedAsync();
+                seekDone += points;
+            }
         }
 
         // MD5 of the samples (little-endian, ceil(bits / 8) bytes each, interleaved)
@@ -424,6 +565,20 @@ public sealed partial class FlacEncoderGpu
         var m = await meta.CopyToHostAsync();
         if (m[K.MRangeError] != 0)
             throw new ArgumentException($"A sample is outside the signed {plan.Bps}-bit range.");
-        return plan.Header.Length + m[K.MRun];
+        long length = plan.Header.Length + m[K.MRun];
+        if (plan.Options.Verify && plan.Samples > 0)
+        {
+            using var decoder = new FlacDecoderGpu(a);
+            var back = await decoder.DecodeAsync(await DeviceTransfer.DownloadAsync(target, length));
+            if (!back.Md5Matches || back.BadFrames != 0 || back.LostSamples != 0 || back.TotalSamplesPerChannel != plan.Samples)
+                throw new InvalidOperationException($"The FLAC file does not decode to its source ({back.BadFrames} damaged frames, {back.LostSamples} samples lost, MD5 {(back.Md5Matches ? "right" : "wrong")}).");
+        }
+        return length;
     }
+
+    /// <summary>Entries of the largest working buffers: the passes over windows and predictors are cut to it.</summary>
+    private const long WorkEntries = 1 << 22;
+
+    /// <summary>The finest Rice partition order for a block of <paramref name="n"/> samples (n divisible by 2^order).</summary>
+    private static int FinestPo(int n, int maxPo) => Math.Min(maxPo, System.Numerics.BitOperations.TrailingZeroCount(n));
 }

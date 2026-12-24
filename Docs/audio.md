@@ -136,18 +136,50 @@ block size); it is obsolete.
 
 ## FLAC
 
-`FlacEncoderGpu.EncodeAsync` encodes interleaved integer PCM (any rate FLAC carries, 1..8 channels, 4..24 bits, any
-length) to a complete FLAC file at compression levels 0..8 (`FlacEncodeOptions`: level, block size, stereo mode,
-padding, vendor, tags, channel mask). Levels 0..2 use the fixed polynomial predictors, 3..8 add LPC (windowed
-autocorrelation, Levinson-Durbin, 15-bit coefficients, orders up to 12); every subframe takes the cheapest of constant /
-verbatim / fixed / LPC with exact Rice parameters (escape-coded partitions included), every stereo frame the cheapest of
-independent / left-side / right-side / mid-side. STREAMINFO carries the frame sizes and the MD5 of the samples. All of it
-runs on the accelerator; on the test fixtures the files are lossless (our decoder and libFLAC), carry the same metadata
-blocks as FFmpeg's and their frames are 0.80 to 1.00 times the size of FFmpeg's at the same level (0.989 over all
-fixtures together). The encoder is written from RFC 9639 and the linear prediction and Rice coding literature (no FFmpeg
-or libFLAC code). Overloads: managed (integers, or floats that become integers of 4..24 bits), JS `Int32Array`, and
+`FlacEncoderGpu.EncodeAsync` encodes interleaved integer PCM (any rate FLAC carries, 1..8 channels, 4..32 bits, any
+length) to a complete FLAC file at compression levels 0..8. Levels 0..2 use the fixed polynomial predictors, 3..8 add LPC
+(windowed autocorrelation, Levinson-Durbin, orders up to 12, the coefficients' precision chosen per predictor); every subframe
+takes the cheapest of constant / verbatim / fixed / LPC with exact Rice parameters (escape-coded partitions included), every
+stereo frame the cheapest of independent / left-side / right-side / mid-side. STREAMINFO carries the frame sizes and the MD5 of
+the samples. All of it runs on the accelerator; the files are lossless (our decoder and libFLAC) and carry the same
+metadata blocks as FFmpeg's and libFLAC's. Sizes of three pieces of music (20 s each, 16-bit stereo) together, in bytes:
+
+| Level | This encoder | libFLAC 1.5.0 |
+| --- | --- | --- |
+| 5 | 3,215,355 | 3,258,044 |
+| 8 | 3,141,057 | 3,161,744 (with `-e -p`: 3,141,877) |
+
+`FlacEncodeOptions` sets one by one what a level stands for, and what else a file can hold:
+
+| Options | |
+| --- | --- |
+| `BlockSize` | 16 to 65535 samples |
+| `ChannelMode` | each stereo coding, or the best per frame |
+| `MaxLpcOrder`, `OrdersPerWindow` | orders up to 32, and how many of each window are tried out |
+| `Windows` | every window libFLAC knows (`FlacWindow`; `FlacWindow.Parse("subdivide_tukey(3);welch")` reads the notation of its `-A` option) |
+| `CoefficientPrecision` | 5 to 15 bits, or the best |
+| `MinPartitionOrder`, `MaxPartitionOrder` | 0 to 15 |
+| `StreamableSubset` | refuses settings outside the format's streamable subset |
+| `LimitMinBitrate` | at least 1 bit a sample also in silence, for players that stall otherwise |
+| `Verify` | decodes the file and compares it before returning it |
+| `SeekPointInterval`, `SeekPoints`, `SeekPlaceholders` | a seek table |
+| `Vendor`, `Tags`, `ChannelMask`, `Pictures`, `CueSheet`, `Applications`, `Padding` | the other metadata blocks, checked by the rules of RFC 9639 |
+
+```csharp
+byte[] file = await encoder.EncodeAsync(pcm, channels: 2, sampleRateHz: 44100, bitsPerSample: 16, new FlacEncodeOptions
+{
+    CompressionLevel = 8,
+    Tags = [new("TITLE", "Song"), new("ARTIST", "Band")],
+    Pictures = [new FlacPicture { Type = FlacPictureType.FrontCover, MediaType = "image/jpeg", Data = jpeg }],
+    SeekPointInterval = 441000,
+});
+FlacMetadata metadata = FlacMetadata.Read(file);     // rate, tags, pictures, cue sheet, seek points, ... of any FLAC file
+```
+
+The encoder is written from RFC 9639 and the linear prediction and Rice coding literature; the windows' shapes and names are
+libFLAC's. Overloads: managed (integers, or floats that become integers of 4..32 bits), JS `Int32Array`, and
 `ArrayView1D` in and out; `WarmUpAsync` compiles the kernels ahead of time. `EncodeOggAsync` writes the same frames into an
-Ogg file (`.oga`; RFC 9639, section 10.1). The v1 `EncodeStreamAsync` (VERBATIM
+Ogg file (`.oga`; RFC 9639, section 10.1), with every metadata block but seek table and padding, which have no use there. The v1 `EncodeStreamAsync` (VERBATIM
 subframes, 4096-sample blocks) is kept. The file does not depend on the backend: the analysis window is a series in
 IEEE double arithmetic and the LPC kernels load with strict IEEE double emulation on WebGPU and WebGL (checked on the CPU
 accelerator, CUDA and OpenCL by `FlacEncoderGpu_SameFileOnEveryBackend`).
@@ -155,7 +187,7 @@ accelerator, CUDA and OpenCL by `FlacEncoderGpu_SameFileOnEveryBackend`).
 `FlacDecoderGpu.DecodeAsync` decodes any conforming FLAC stream (RFC 9639) on the accelerator: fixed or variable block
 size, 4..32 bits, 1..8 channels, every subframe type, Rice / Rice2 with escapes, wasted bits, every stereo mode, MD5
 check; `DecodeFloatAsync` gives float32 planar samples as ComfyUI's Load Audio sees them. `FlacDecodeResult` carries the
-rate, channels, bit depth, samples, the VORBIS_COMMENT vendor and tags and the MD5 check; a damaged frame decodes to
+rate, channels, bit depth, samples, every metadata block (`Metadata`) and the MD5 check; a damaged frame decodes to
 silence of its length and the samples after it keep their time, as libFLAC does.
 
 ## Opus
