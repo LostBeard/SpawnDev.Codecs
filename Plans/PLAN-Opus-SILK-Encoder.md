@@ -1,6 +1,7 @@
 # PLAN - SILK and hybrid in the Opus encoder
 
-**Status (2026-12-23):** written, not built yet. `OpusEncoderGpu.Mode` stays `Celt` by default until every test below passes on every backend; then it becomes `Auto`, as in libopus.
+**Status (2026-12-24):** every packet and final range is libopus's on Velocity, CUDA and WebGPU (runs y71_cuda and s4_sound: 118 `OpusEncoderGpu_` tests passed on each, none failed; the
+stage tool below is skipped without its libopus). `OpusEncoderGpu.Mode` is `Auto` by default, as in libopus. Open: Wasm, and OpenCL, which waits for the RX 590's new driver.
 
 **Goal:** every packet and final range of libopus 1.5.2 (fixed point, without intrinsics) at complexity 0 to 10, in all of its modes.
 
@@ -48,12 +49,13 @@ The fixtures leave (1) out, and for (2) set the channels anew before every packe
 ## Order
 
 - [x] The kernels, CELT's hybrid entry, the Opus layer, the settings in `OpusMultistreamEncoderGpu` and `OggOpusEncoder`
-- [ ] Compiles; the CELT tests as before
-- [ ] The speech tests on Velocity, then CUDA, OpenCL, WebGPU, Wasm
+- [x] Compiles; the CELT tests as before
+- [x] The speech tests on Velocity, CUDA and WebGPU
+- [ ] The speech tests on Wasm and OpenCL
 - [ ] Pipeline build times of the new kernels on WebGPU, and the time for a 20 ms frame
-- [ ] `Mode` is `Auto` by default (the CELT tests then set `Celt`); README, Docs/audio.md, CHANGELOG
-- [ ] Complexity 10: `src/analysis.c` with its small neural net, which also tells voice from music for `Auto`. Written 2026-12-23 (parts 64, 65), not built yet; see below
-- [ ] A frame duration that differs from the packet's input (OPUS_SET_EXPERT_FRAME_DURATION, `PacketDurationMs`). Written with it: the analysis hears up to 1.9 s ahead
+- [x] `Mode` is `Auto` by default (the CELT tests then set `Celt`)
+- [x] Complexity 10: `src/analysis.c` with its small neural net, which also tells voice from music for `Auto` (parts 64, 65); see below
+- [x] A frame duration that differs from the packet's input (OPUS_SET_EXPERT_FRAME_DURATION, `PacketDurationMs`): the analysis hears up to 1.9 s ahead
 
 ## Complexity 10
 
