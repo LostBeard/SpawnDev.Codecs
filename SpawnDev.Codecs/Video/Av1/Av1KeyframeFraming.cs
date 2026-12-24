@@ -43,6 +43,11 @@ internal enum Av1SequenceTools
 /// <param name="Color">The colour primaries, transfer characteristics and matrix coefficients (ITU-T H.273); null: not named.</param>
 internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool StillPicture = false, bool FullRange = false, (int Primaries, int Transfer, int Matrix)? Color = null);
 
+/// <summary>What an inter frame's header says of its vectors.</summary>
+/// <param name="HighPrecision">They have eighths of a pixel (allow_high_precision_mv).</param>
+/// <param name="Filter">interpolation_filter: 0 to 2 the one of every block, <see cref="Av1InterEncodeKernels.SwitchableFilter"/>: each says its own.</param>
+internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0);
+
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
 {
@@ -112,12 +117,13 @@ internal static class Av1KeyframeFraming
     /// </summary>
     internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen,
         int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
-        Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default)
+        Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default,
+        Av1InterSyntax syntax = default)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, new Av1LevelSignal(Av1Level.MaximumParameters, 0), cdef != null, tools, format));
         byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
-        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities);
+        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities, syntax);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
         bLen = header.Length;
@@ -456,11 +462,11 @@ internal static class Av1KeyframeFraming
     /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, force_integer_mv = 0 with
     /// screen content tools or without): shown, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
     /// the frame's disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01),
-    /// single reference, quarter-pel MVs, EIGHTTAP for every block, SIMPLE motion mode, identity global motion.
+    /// single reference, vectors and interpolation filters as <paramref name="syntax"/> says, SIMPLE motion mode, identity global motion.
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
-        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed)
+        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1InterSyntax syntax = default)
     {
         var bw = new Av1BitWriter();
         bw.WriteFlag(false);                            // show_existing_frame
@@ -477,9 +483,10 @@ internal static class Av1KeyframeFraming
         for (int i = 0; i < 7; i++) bw.WriteBits(0, 3); // ref_frame_idx[LAST .. ALTREF] = slot 0
         // error resilient: frame_size() (no override, no superres bits) and render_size()
         bw.WriteFlag(false);                            // render_and_frame_size_different
-        bw.WriteFlag(false);                            // allow_high_precision_mv
-        bw.WriteFlag(false);                            // is_filter_switchable
-        bw.WriteBits(0, 2);                             // interpolation_filter = EIGHTTAP
+        bw.WriteFlag(syntax.HighPrecision);             // allow_high_precision_mv
+        bool everyBlocks = syntax.Filter == Av1InterEncodeKernels.SwitchableFilter;
+        bw.WriteFlag(everyBlocks);                      // is_filter_switchable
+        if (!everyBlocks) bw.WriteBits(syntax.Filter, 2);   // interpolation_filter
         bw.WriteFlag(false);                            // is_motion_mode_switchable
         // no order hints: use_ref_frame_mvs = 0 (no bit)
         if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf

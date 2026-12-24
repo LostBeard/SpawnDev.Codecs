@@ -202,10 +202,12 @@ reference_select = 0, every global motion type IDENTITY.
       dead zone / divisor): 64/64/0 -9.9 / -5.9, 100/48/0 -12.5 / -12.7, 64/64/16 -14.4 / -10.8, 86/42/16 -14.9 / -14.2, 100/48/16 -13.2 / -13.6, **80/48/16 -16.9 / -14.0 (taken;
       +52.4 / +22.2 against libaom, before the larger tiles)**.
       Open: that, and Chrome's pipeline build time with all of them on.
-- [ ] M10 inter tools the frame header still leaves off (2026-12-23; files are 36 to 68 % larger than libaom's at equal PSNR, one pass, no frames ahead, clips 1410 and 015, 8 frames).
+- [~] M10 inter tools the frame header still leaves off (2026-12-23; files are 36 to 68 % larger than libaom's at equal PSNR, one pass, no frames ahead, clips 1410 and 015, 8 frames).
       First what M7f's tiles are worth (bench runs with AV1_BENCH_TILE 2, 4, 16), then in this order, each measured by the bench before the next:
-      a. 1/8 pixel vectors (allow_high_precision_mv, for finer quantizers): one more RefineKernel step, the hp bit in the vector's symbols.
-      b. the interpolation filter: one of the three for the frame (header bits only), then one for each block (is_filter_switchable, its context from the neighbours).
+      a. WRITTEN 2026-12-24, not run: 1/8 pixel vectors (allow_high_precision_mv, `HighPrecisionVectors`, below quantizer index 128 as libaom): one more RefineKernel step, the hp bit in
+         the vector's symbols. Off in files until the bench says what they are worth.
+      b. WRITTEN 2026-12-24, not run: the interpolation filter of each block (`InterpolationFilters`: the difference to the source of all planes and the symbol's price, three passes over the
+         neighbours' choices), in the header where the whole frame has one; `FrameFilter` for tests, bilinear too. Off in files until measured. Open: a filter for each direction (enable_dual_filter).
       c. a second reference (golden: an older frame, as VP8's V4c), then two at once (compound, reference_select).
       d. overlapped prediction (OBMC) and warped motion; all sixteen transform types (reduced_tx_set = 0).
 

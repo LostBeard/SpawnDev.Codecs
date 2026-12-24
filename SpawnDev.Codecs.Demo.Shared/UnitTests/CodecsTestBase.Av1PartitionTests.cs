@@ -239,10 +239,11 @@ public abstract partial class CodecsTestBase
     /// <paramref name="kinds"/>, all of which must occur with it in one of the clips, and those of <paramref name="optional"/> not without it. <paramref name="keyBytes"/>,
     /// <paramref name="interBytes"/>: the most the frames may take of what they take without it. <paramref name="lambdaDivisor"/>: for an option that weighs squared
     /// error against bits (lambda the squared AC step over this, as DropLambdaDivisor): inter frames may take more where that sum still falls. 0: never.
+    /// <paramref name="moreBytes"/>: <paramref name="interBytes"/> of the clips <paramref name="more"/>, if it is not 0.
     /// </summary>
     private async Task Av1BlockSizesAsync(string option, int every, bool still, Func<Accelerator, bool, Av1InterFrameEncoderGpu> make,
         Func<Av1InterFrameEncoderGpu, Task<int[]>> count, string[] kinds, int[] optional, double keyBytes, double interBytes, int lambdaDivisor = 0,
-        (int W, int H, int Q, string Name, Func<int, int, int, (byte[] Y, byte[] U, byte[] V)> Picture)[]? more = null)
+        (int W, int H, int Q, string Name, Func<int, int, int, (byte[] Y, byte[] U, byte[] V)> Picture)[]? more = null, double moreBytes = 0)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -321,7 +322,7 @@ public abstract partial class CodecsTestBase
                 {
                     string what = kind == 0 ? "key frame" : "inter frames";
                     // each frame's choice is its own, and prices coefficients about 8 bits a block too low (2026-12-23): the sum over the frames may rise by 0.1 %
-                    if (lambdaDivisor != 0 ? cost[1, kind] > cost[0, kind] * 1.001 : bytes[1, kind] > bytes[0, kind] * (kind == 0 ? keyBytes : interBytes))
+                    if (lambdaDivisor != 0 ? cost[1, kind] > cost[0, kind] * 1.001 : bytes[1, kind] > bytes[0, kind] * (kind == 0 ? keyBytes : picture != "" & moreBytes != 0 ? moreBytes : interBytes))
                         failures.Add($"{name}, {what}: {bytes[1, kind]} bytes with {option}, {bytes[0, kind]} without" + (lambdaDivisor == 0 ? "" : $", error and bits cost {cost[1, kind]:F0} / {cost[0, kind]:F0}"));
                     // more error only for bytes that a coarser quantizer would not save as cheaply: from q60 to q140 the 352x288 clip's error grows as its bytes fall
                     // (bytes ^ -1.06), so an option that is worth it lowers their product

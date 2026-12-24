@@ -11,7 +11,8 @@
 // "with 8x8 blocks"); AV1_BENCH_DEADZONES, AV1_BENCH_INTRADEADZONES: dead zones in 1/128 of a step to add,
 // such as 100/48, of inter and of intra blocks (with 8x8 and large blocks); AV1_BENCH_FILES: what files have, with this inter dead zone and
 // DropLambdaDivisor, such as 100/48/16 (64/64/0 rounds to nearest and drops nothing); AV1_BENCH_TILE: superblocks a tile is wide and high (default: what files have; the runs of 2026-12-23 had 1 where
-// they name no other).
+// they name no other); AV1_BENCH_EIGHTHS, AV1_BENCH_FILTERCOSTS: what files have, with vectors of eighths of a pixel below these quantizer indexes (HighPrecisionLimit), and
+// with a filter for each block at these values of FilterCostDivisor.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -42,6 +43,9 @@ public abstract partial class CodecsTestBase
             {
                 ("everything", () => Make()),
                 ("as files have it", () => VideoFileEncoderGpu.NewAv1Encoder(acc)),
+                ("files with eighths of a pixel", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.HighPrecisionVectors = true; e.InterpolationFilters = false; return e; }),
+                ("files with block filters", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.InterpolationFilters = true; e.HighPrecisionVectors = false; return e; }),
+                ("files with block filters and eighths", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.InterpolationFilters = e.HighPrecisionVectors = true; return e; }),
                 ("fixed probabilities", () => Make(adapt: false)),
                 ("no restoration", () => Make(restore: false)),
                 ("restoration units of 64", () => Make(unit: 64)),
@@ -92,6 +96,16 @@ public abstract partial class CodecsTestBase
                     e.DropLambdaDivisor = z[2];
                     return e;
                 }));
+            }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_EIGHTHS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int limit = int.Parse(part, CultureInfo.InvariantCulture);
+                configs.Add(($"files, eighths of a pixel below {limit}", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.HighPrecisionVectors = true; e.HighPrecisionLimit = limit; return e; }));
+            }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_FILTERCOSTS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                double divisor = double.Parse(part, CultureInfo.InvariantCulture);
+                configs.Add((FormattableString.Invariant($"files, filter cost divisor {divisor}"), () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.InterpolationFilters = true; e.FilterCostDivisor = divisor; return e; }));
             }
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SPLITBITS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             {

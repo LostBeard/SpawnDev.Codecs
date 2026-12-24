@@ -132,12 +132,13 @@ internal static class Av1LargeTransformKernels
         int state = 0;
         if ((miRow + size4 <= p.FrameMiRows) & (miCol + size4 <= p.FrameMiCols))
         {
-            int vector = mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Mv0];
+            int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, vector = mi[first + Av1Mi.Mv0], filter = mi[first + Av1Mi.InterpFilter];
             bool same = true, coded = false;
             for (int k = 0; k < 4; k++)
             {
                 int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
-                same &= mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.SquareBlock(a.Log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Mv0] == vector;
+                same &= mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.SquareBlock(a.Log2 - 1) & mi[m + Av1Mi.RefFrame] > 0
+                    & mi[m + Av1Mi.Mv0] == vector & mi[m + Av1Mi.InterpFilter] == filter;
                 coded |= mi[m + Av1Mi.Skip] == 0;
             }
             if (same & coded) state = Candidate;

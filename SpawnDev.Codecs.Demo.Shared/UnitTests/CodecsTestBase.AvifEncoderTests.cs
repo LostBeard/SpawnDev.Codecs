@@ -70,9 +70,9 @@ public abstract partial class CodecsTestBase
         folder = Path.Combine(folder, "avif");
         Directory.CreateDirectory(folder);
         string at = Path.Combine(folder, $"{string.Concat(name.Select(c => char.IsLetterOrDigit(c) ? c : '_'))}_{w}x{h}");
-        File.WriteAllBytes(at + ".avif", file);
-        File.WriteAllBytes(at + ".source.rgba", source);
-        File.WriteAllBytes(at + ".shown.rgba", shown);
+        System.IO.File.WriteAllBytes(at + ".avif", file);
+        System.IO.File.WriteAllBytes(at + ".source.rgba", source);
+        System.IO.File.WriteAllBytes(at + ".shown.rgba", shown);
     }
 
     /// <summary>ffmpeg's luma of a stream's pictures, as they are stored.</summary>
@@ -115,7 +115,7 @@ public abstract partial class CodecsTestBase
                     dec.Reset();
                     for (int f = 0; f < frames; f++)
                     {
-                        byte[] y = Av1SmoothPan(w, h, 1, f), u = format.Monochrome ? Array.Empty<byte>() : Av1SmoothPan(cw, ch, 2, f), v = format.Monochrome ? u : Av1SmoothPan(cw, ch, 2, f + 40);
+                        byte[] y = Av1SmoothPan(w, h, 1, f), u = format.Monochrome ? System.Array.Empty<byte>() : Av1SmoothPan(cw, ch, 2, f), v = format.Monochrome ? u : Av1SmoothPan(cw, ch, 2, f + 40);
                         units.Add(f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, 60, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, 90, tiles));
                         recons.Add(await enc.ReadReconAsync());
                         double error = LumaMae(recons[f], y, w, h);
@@ -271,7 +271,7 @@ public abstract partial class CodecsTestBase
                     void Same(byte[]? want, byte[]? got, string what)
                     {
                         if (want == null) True(got == null, $"{what} out of nothing");
-                        else EqualBytes(want, got ?? Array.Empty<byte>(), what);
+                        else EqualBytes(want, got ?? System.Array.Empty<byte>(), what);
                     }
                     Same(o.IccProfile, metadata.IccProfile, "ICC");
                     Same(o.Exif is { } x && x.AsSpan().StartsWith("Exif"u8) ? x[6..] : o.Exif, metadata.Exif, "EXIF");

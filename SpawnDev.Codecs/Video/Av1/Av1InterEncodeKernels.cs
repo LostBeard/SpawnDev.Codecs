@@ -2,15 +2,16 @@
 // AV1 Patent License 1.0).
 //
 // AV1 inter frame encoding, milestone M4 (Plans/PLAN-Encoders-Full-Coverage.md, step 1): a block is inter on
-// LAST_FRAME with a quarter-pixel motion vector: NEARESTMV / NEARMV where a neighbour's vector from the decoder's MV stack is
+// LAST_FRAME with a motion vector of quarter or eighth pixels: NEARESTMV / NEARMV where a neighbour's vector from the decoder's MV stack is
 // its own, GLOBALMV (identity global motion) for a zero vector, else NEWMV; with a DCT_DCT residual of its largest transforms,
 // or skipped where nothing is left to code; or intra (DC_PRED) where its neighbours predict it better than the last frame.
 //
 // Passes:
 //   0. Motion vectors, one per 16x16 position: the VP9 encoder's full-pel pyramid search (Vp9MotionSearchKernels; the units
-//      and the packing are the same), then refined at half and quarter pixels on the decoder's own prediction, and merged with
+//      and the packing are the same), then refined at half, quarter and eighth pixels on the decoder's own prediction, and merged with
 //      the neighbours' vectors (RefineKernel). Then the positions whose picture is new become intra (IntraKernel): the vector
-//      buffer holds IntraBlock for them.
+//      buffer holds IntraBlock for them. After pass 1 the inter blocks may choose their interpolation filter (FilterErrorKernel,
+//      ChooseFilterKernel, ApplyFilterKernel).
 //   1. Mode info (one thread per 4x4 cell): the frame's mode-info grid, in the DECODER's layout (Av1Mi). The frame's
 //      prediction is then the decoder's own kernel on it (Av1InterPred.InterPredKernel), so both reconstruct the same.
 //      The block's mode comes from the MV stack, which depends on the neighbours' vectors but not on their modes, so every block
@@ -132,8 +133,8 @@ internal static class Av1InterEncodeKernels
             c[MetaAt + Av1FrameMeta.RefScaleX + rf] = 1 << 14; c[MetaAt + Av1FrameMeta.RefScaleY + rf] = 1 << 14;
             c[MetaAt + Av1FrameMeta.RefStepX + rf] = 1024; c[MetaAt + Av1FrameMeta.RefStepY + rf] = 1024;
         }
-        // zero = what the inter header signals: no order hints, no ref-frame MVs, IDENTITY global motion, no high precision,
-        // no integer MVs, no reference sign bias
+        // zero = what the inter header signals: no order hints, no ref-frame MVs, IDENTITY global motion, no integer MVs, no reference
+        // sign bias; and what it signals until Av1InterFrameEncoderGpu says otherwise: no high precision, the EIGHTTAP filter
         int row = Av1DefaultContext.QContext(p.BaseQIndex) * Av1ContextLayout.Size;
         var cdfs = Av1DefaultContext.All;
         for (int i = 0; i < Av1ContextLayout.Size; i++) c[CtxAt + i] = cdfs[row + i];
@@ -220,6 +221,15 @@ internal static class Av1InterEncodeKernels
     /// <summary>A pass over the 8 whole-pixel neighbours (the 8x8 blocks', which start from the 16x16 positions' vectors).</summary>
     public const int RefineWhole = RefinePasses;
 
+    /// <summary>A pass over the 8 neighbours at an eighth of a pixel, for a frame that allows them (<see cref="Av1InterSyntax.HighPrecision"/>).</summary>
+    public const int RefineEighth = RefinePasses + 1;
+
+    /// <summary>interpolation_filter = SWITCHABLE: every block says its own.</summary>
+    internal const int SwitchableFilter = 4;
+
+    /// <summary>EIGHTTAP, EIGHTTAP_SMOOTH and EIGHTTAP_SHARP, what a block can have.</summary>
+    internal const int BlockFilters = 3;
+
     /// <summary>
     /// One thread per 16x16 position, or per 8x8 unit (<paramref name="size"/>: 16 or 8; the buffers have a value per thread): of its vector in <paramref name="mvsIn"/> and this pass's candidates, the one with the least
     /// cost: the luma difference between the source and the decoder's own prediction (Av1InterPred.PredictTranslation: EIGHTTAP,
@@ -249,7 +259,7 @@ internal static class Av1InterEncodeKernels
                 if (nr >= 0 & nc >= 0 & nr < rows & nc < cols)
                     if (mvsIn[nr * cols + nc] == centre) centreFree = true;
             }
-        int step = pass == RefineWhole ? 8 : pass == RefineHalf ? 4 : 2;
+        int step = pass == RefineWhole ? 8 : pass == RefineHalf ? 4 : pass == RefineQuarter ? 2 : 1;
         int best = int.MaxValue, bestMv = centre;
         int candidates = merge ? 6 : 9;   // a runtime bound: one prediction call site
         for (int k = 0; k < candidates; k++)
@@ -324,6 +334,81 @@ internal static class Av1InterEncodeKernels
             mvs[i] = SplitBlock;
             costs[i] = cost;
         }
+    }
+
+    /// <summary>
+    /// What each interpolation filter leaves of the inter blocks: thread = 8x8 unit (raster) of filter i / units. The unit that starts a block writes the
+    /// difference between the source and the decoder's own prediction with that filter, of every plane; 0 where all are the same, at whole pixels in every plane.
+    /// After <see cref="ModeInfoKernel"/>: the blocks are 16x16 and 8x8.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void FilterErrorKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<byte> src,
+        ArrayView<int> mi, ArrayView<int> errors, Av1FrameSeqEncodeParams p)
+    {
+        int cols = p.FrameMiCols >> 1, units = cols * (p.FrameMiRows >> 1);
+        int filter = i / units, unit = i - filter * units;
+        int miRow = unit / cols * 2, miCol = (unit - unit / cols * cols) * 2;
+        int m = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, mv = mi[m + Av1Mi.Mv0];
+        bool starts = mi[m + Av1Mi.Origin] == ((miRow << 16) | miCol) & mi[m + Av1Mi.RefFrame] > 0;
+        int planes = starts & ((Av1Mv.Row(mv) | Av1Mv.Col(mv)) & 15) != 0 ? Planes(p) : 0;
+        int log2 = BlockLog2(mi, m), size4 = 2 << log2;
+        int toLeft = -(miCol * 32), toRight = (p.FrameMiCols - size4 - miCol) * 32, toTop = -(miRow * 32), toBottom = (p.FrameMiRows - size4 - miRow) * 32;
+        int error = 0;
+        for (int plane = 0; plane < planes; plane++)
+        {
+            int half = plane == 0 ? 0 : 1, size = 8 << log2 >> half, x = miCol * 4 >> half, y = miRow * 4 >> half;
+            int width = plane == 0 ? p.Width : p.ChromaWidth, height = plane == 0 ? p.Height : p.ChromaHeight;
+            int w = width - x < size ? width - x : size, h = height - y < size ? height - y : size;
+            int at = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
+            for (int dy = 0; dy < h; dy++)
+                for (int dx = 0; dx < w; dx++)
+                {
+                    int d = src[at + (y + dy) * width + x + dx] - Av1InterPred.PredictTranslation(reference, meta, tables, LastFrame, plane, half, half,
+                        mv, filter * 0x10001, size, size, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, 8);
+                    error += d < 0 ? -d : d;
+                }
+        }
+        errors[i] = error;
+    }
+
+    /// <summary>
+    /// One pass of the filters' choice: thread = 8x8 unit; its block's filter to <paramref name="chosen"/>, the one with the least of its difference (<paramref name="errors"/>,
+    /// <see cref="FilterErrorKernel"/>) and its symbol's price, <paramref name="bitCost"/> / 512 a bit, with the probabilities the frame starts from and the filters that the last
+    /// pass gave the blocks above and to the left (<paramref name="filters"/>; 3 before the first). Every pass starts from one snapshot, and any choice is valid. A block that does not
+    /// move has the first filter: as GLOBALMV it codes none.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void ChooseFilterKernel(Index1D i, ArrayView<int> errors, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> filters, ArrayView<int> chosen,
+        Av1FrameSeqEncodeParams p, int bitCost)
+    {
+        int cols = p.FrameMiCols >> 1, units = cols * (p.FrameMiRows >> 1), row = i / cols, col = i - row * cols;
+        int m = (row * 2 * p.FrameMiCols + col * 2) * Av1Mi.Stride, origin = mi[m + Av1Mi.Origin], miRow = origin >> 16, miCol = origin & 0xFFFF;
+        int filter = 0;
+        if (mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Mv0] != 0)
+        {
+            SlotOf(p, miRow, miCol, 0, out var tile, out _);
+            int above = 3, left = 3, unit = (miRow >> 1) * cols + (miCol >> 1);
+            if (miRow > tile.TileMiRowStart)
+                if (mi[((miRow - 1) * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] > 0) above = filters[unit - cols];
+            if (miCol > tile.TileMiColStart)
+                if (mi[(miRow * p.FrameMiCols + miCol - 1) * Av1Mi.Stride + Av1Mi.RefFrame] > 0) left = filters[unit - 1];
+            int cdf = Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpTypes(left, above) * 4, best = int.MaxValue;
+            for (int k = 0; k < BlockFilters; k++)
+            {
+                int cost = (errors[k * units + unit] << 9) + (Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(k, cdf, BlockFilters)) * bitCost >> 9);
+                if (cost < best) { best = cost; filter = k; }
+            }
+        }
+        chosen[i] = filter;
+    }
+
+    /// <summary>One thread per mode-info cell: its block's filter, for both directions; <paramref name="count"/> gets the blocks that move by the filter they have.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void ApplyFilterKernel(Index1D i, ArrayView<int> mi, ArrayView<int> filters, ArrayView<int> count, Av1FrameSeqEncodeParams p)
+    {
+        int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, m = i * Av1Mi.Stride, filter = filters[(row >> 1) * (p.FrameMiCols >> 1) + (col >> 1)];
+        mi[m + Av1Mi.InterpFilter] = filter * 0x10001;
+        if (mi[m + Av1Mi.Origin] == ((row << 16) | col) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Mv0] != 0) Atomic.Add(ref count[filter], 1);
     }
 
     /// <summary>
@@ -1243,7 +1328,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// Merge pass, after the skip pass, for <paramref name="log2"/> 1, 2, 3: thread = one position of a 16x16, 32x32, 64x64 block that lies inside the picture
     /// (raster; the picture's width in such blocks, rounded down, a row). Its four quarters become that block where each is one block, all four are predicted
-    /// with the same vector and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
+    /// with the same vector and filter and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void MergeKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int log2)
@@ -1255,7 +1340,8 @@ internal static class Av1InterEncodeKernels
         for (int k = 0; k < 4; k++)
         {
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
-            same &= mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0];
+            same &= mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]
+                & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter];
         }
         if (!same) return;
         for (int r = 0; r < size4; r++)
@@ -1544,7 +1630,8 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode with their angles or CFL's alphas, its palettes and the filter intra mode where they are enabled. A
     /// block on LAST_FRAME: skip, is_inter, single_ref_p1 / p3 / p4, new_mv, then drl_mode and the vector
-    /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode. Nothing else is coded: no segmentation, CDEF or delta q; TX_MODE_LARGEST; the frame's filter, SIMPLE motion.
+    /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode; its filter, where every block has one of its own. Nothing else is coded: no segmentation, CDEF or delta q;
+    /// TX_MODE_LARGEST; SIMPLE motion.
     /// </summary>
     private static void SymbolizeInterBlock(
         ArrayView<int> sym, long slotBase, ref int n,
@@ -1616,15 +1703,19 @@ internal static class Av1InterEncodeKernels
 
         // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, size4, p, out int modeCtx);
-        InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0]);
+        InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
+        // read_mb_interp_filter: not for GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
+        if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter & mi[own + Av1Mi.YMode] != GlobalMvMode)
+            Symbol(sym, slotBase, ref n, Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, LastFrame, NoneFrame, 0) * 4, mi[own + Av1Mi.InterpFilter] & 0xFFFF, BlockFilters);
     }
 
     /// <summary>
     /// An inter block's mode and vector, read_inter_mode, read_drl_idx and read_mv inverted, with the vector stack in <paramref name="loc"/> (<paramref name="count"/>
     /// entries). NEWMV codes its vector against entry <paramref name="refMvIdx"/> (0 to 2), NEARMV takes entry 1 + <paramref name="refMvIdx"/>; without a
-    /// stack both have the two-entry list. <typeparamref name="TSink"/> writes the symbols or adds up their prices.
+    /// stack both have the two-entry list. <paramref name="highPrecision"/>: the frame's vectors have eighths of a pixel. <typeparamref name="TSink"/> writes the
+    /// symbols or adds up their prices.
     /// </summary>
-    private static void InterMode<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> loc, int count, int modeContext, int mode, int refMvIdx, int mv)
+    private static void InterMode<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> loc, int count, int modeContext, int mode, int refMvIdx, int mv, bool highPrecision)
         where TSink : struct, IAv1CoefficientSink
     {
         int ctx = Av1MvRef.ModeContextAnalyzer(modeContext, NoneFrame);
@@ -1647,8 +1738,8 @@ internal static class Av1InterEncodeKernels
             }
         if (isNew)
         {
-            int refMv = count > 1 ? loc[Av1MvRef.SThis + refMvIdx] : Av1Mv.Lower(loc[Av1MvRef.SCompList], false, false);
-            MvDifference<TSink>(to, at, ref n, Av1Mv.Row(mv) - Av1Mv.Row(refMv), Av1Mv.Col(mv) - Av1Mv.Col(refMv));
+            int refMv = count > 1 ? loc[Av1MvRef.SThis + refMvIdx] : Av1Mv.Lower(loc[Av1MvRef.SCompList], highPrecision, false);
+            MvDifference<TSink>(to, at, ref n, Av1Mv.Row(mv) - Av1Mv.Row(refMv), Av1Mv.Col(mv) - Av1Mv.Col(refMv), highPrecision);
         }
     }
 
@@ -1688,7 +1779,15 @@ internal static class Av1InterEncodeKernels
         int log2 = BlockLog2(mi, own);
         int count = FindStack(constants, mi, loc, miRow, miCol, SquareBlock(log2), 2 << log2, tile, out int modeContext);
         int mv = mi[own + Av1Mi.Mv0];
-        int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], false, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], false, false);
+        bool highPrecision = constants[MetaAt + Av1FrameMeta.AllowHp] != 0;
+        int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], highPrecision, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], highPrecision, false);
+        int filterPrice = 0;   // of every mode but GLOBALMV
+        if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter)
+        {
+            int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;
+            filterPrice = Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(mi[own + Av1Mi.InterpFilter] & 0xFFFF,
+                Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, LastFrame, NoneFrame, 0) * 4, BlockFilters));
+        }
         int best = int.MaxValue;
         // NEARESTMV, GLOBALMV, then NEARMV and NEWMV with each entry; one call site, for the size of the shader
         for (int candidate = 0; candidate < 2 + 2 * predictors; candidate++)
@@ -1699,8 +1798,8 @@ internal static class Av1InterEncodeKernels
             int vector = mode == NearestMvMode ? nearest : mode == GlobalMvMode ? 0 : mode == NewMvMode ? mv : index == 0 ? near : loc[Av1MvRef.SThis + entry];
             if (vector == mv & (index == 0 | count > entry))
             {
-                int price = 0;
-                InterMode<Av1SymbolPrice>(prices, 0, ref price, loc, count, modeContext, mode, index, mv);
+                int price = mode == GlobalMvMode ? 0 : filterPrice;
+                InterMode<Av1SymbolPrice>(prices, 0, ref price, loc, count, modeContext, mode, index, mv, highPrecision);
                 if (price < best) { best = price; modes[unit] = mode | index << 8; }
             }
         }
@@ -1718,11 +1817,11 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// read_mv inverted: the joint, then per nonzero component (row, then column) the sign, class, integer bits and the
-    /// quarter-pel fraction. Differences are even (1/8 pel units without high precision), so the high precision bit, which is
-    /// not coded, is the 1 the decoder assumes.
+    /// read_mv inverted: the joint, then per nonzero component (row, then column) the sign, class, integer bits, the
+    /// quarter-pel fraction and, with <paramref name="highPrecision"/>, the bit of the eighths. Without it differences are even, and that bit is the 1 the
+    /// decoder assumes.
     /// </summary>
-    private static void MvDifference<TSink>(ArrayView<int> to, long at, ref int n, int diffRow, int diffCol) where TSink : struct, IAv1CoefficientSink
+    private static void MvDifference<TSink>(ArrayView<int> to, long at, ref int n, int diffRow, int diffCol, bool highPrecision) where TSink : struct, IAv1CoefficientSink
     {
         int joint = (diffCol != 0 ? 1 : 0) | (diffRow != 0 ? 2 : 0);
         default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(joint, Av1ContextLayout.NmvcJointsCdf, 4));
@@ -1742,6 +1841,8 @@ internal static class Av1InterEncodeKernels
                 for (int i = 0; i < mvClass; i++)
                     default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry((integer >> i) & 1, Av1ContextLayout.NmvcC0BitsCdf + b + i * 3, 2));
             default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(fraction, b + (mvClass == 0 ? Av1ContextLayout.NmvcC0Class0FpCdf + integer * 5 : Av1ContextLayout.NmvcC0FpCdf), 4));
+            if (highPrecision)
+                default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(d & 1, b + (mvClass == 0 ? Av1ContextLayout.NmvcC0Class0HpCdf : Av1ContextLayout.NmvcC0HpCdf), 2));
         }
     }
 

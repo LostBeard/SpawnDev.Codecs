@@ -3,7 +3,7 @@
 // AV1 inter frame encoder, host side (pure coordinator): allocation, constant uploads, dispatch order, one read back of the
 // temporal unit. The work is in the VP9 encoder's motion search, Av1InterEncodeKernels (mode info, residual, symbols), the
 // decoder's inter prediction kernel and the key frame encoder's residual coding, range coder pass and OBU assembly. Milestone
-// M4 (Plans/PLAN-Encoders-Full-Coverage.md): quarter-pixel motion, the neighbours' vectors, the residual, intra blocks. Used by
+// M4 (Plans/PLAN-Encoders-Full-Coverage.md): sub-pixel motion, the neighbours' vectors, the residual, intra blocks. Used by
 // VideoFileEncoderGpu, which places the key frames.
 
 using ILGPU;
@@ -47,9 +47,33 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _split = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _mode = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _filterErrors = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _chooseFilter = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyFilter = null!;
 
     /// <summary>Tests only: false leaves the motion at whole pixels (what sub-pixel motion gains is measured against it).</summary>
     internal bool SubPixelMotion = true;
+
+    /// <summary>Motion vectors with eighths of a pixel (allow_high_precision_mv) in frames of a quantizer index below <see cref="HighPrecisionLimit"/>.</summary>
+    internal bool HighPrecisionVectors { get; set; }
+
+    /// <summary>With <see cref="HighPrecisionVectors"/>: the quantizer index from which vectors have quarters again. 128 is libaom's.</summary>
+    internal int HighPrecisionLimit = 128;
+
+    /// <summary>
+    /// Every inter block has the interpolation filter that costs least, the usual one, a smoother or a sharper one (is_filter_switchable), by the difference it leaves to the
+    /// source and its symbol's price. A frame whose blocks all have the same says so in its header. Set it before the first inter frame.
+    /// </summary>
+    internal bool InterpolationFilters { get; set; }
+
+    /// <summary>Tests only: the interpolation filter of every block, in the frame's header: 0 the usual one, 1 smooth, 2 sharp, 3 bilinear. null: as <see cref="InterpolationFilters"/> says.</summary>
+    internal int? FrameFilter { get; init; }
+
+    /// <summary>With <see cref="InterpolationFilters"/>: a bit is worth the AC step over this of difference (samples).</summary>
+    internal double FilterCostDivisor = 16;
+
+    /// <summary>What the last inter frame's header says of its vectors (diagnostics); the frame meta in <c>_constants</c> has the same.</summary>
+    internal Av1InterSyntax LastSyntax { get; private set; }
 
     /// <summary>Tests only: false codes new picture content as inter blocks with a residual (what intra blocks gain is measured against it).</summary>
     internal bool IntraBlocks = true;
@@ -252,7 +276,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private const int PriceWave = 8192;
     private readonly MemoryBuffer1D<ushort, Stride1D.Dense> _constsUshort;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount, _filterCount;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _intraTables;   // those tables, then _prices: one binding for the intra pass, which has no more to spare
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
@@ -275,6 +299,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private MemoryBuffer1D<int, Stride1D.Dense>? _meta, _noMask, _mvs, _mvsNext, _costs, _searchArgs, _modes, _modeScratch;
     // a value per 8x8 unit (SmallBlocks)
     private MemoryBuffer1D<int, Stride1D.Dense>? _mvs8, _mvs8Next, _costs8;
+    // InterpolationFilters: a value per 8x8 unit; of the errors, one for each filter
+    private MemoryBuffer1D<int, Stride1D.Dense>? _filters, _filtersNext, _filterDifferences;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _source, _referenceLuma, _half, _quarter;
     private int _halfW, _halfH, _quarterW, _quarterH;
     // the residual pass: coefficients and contexts per tile (the key frame transform pass's layout), and a wave's scratch
@@ -304,6 +330,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _keptContext = accelerator.Allocate1D<int>(Av1ContextLayout.Size);
         _keptBefore = accelerator.Allocate1D<int>(Av1ContextLayout.Size);
         _intraCount = accelerator.Allocate1D<int>(1);
+        _filterCount = accelerator.Allocate1D<int>(Av1InterEncodeKernels.SwitchableFilter);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
         var intraTables = new int[Av1TableData.Data.Length + Av1LargeTransformKernels.PricesLength];
         Av1TableData.Data.CopyTo(intraTables, 0);
@@ -397,7 +424,19 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1InterEncodeKernels.RefineKernel),
             async () => _mode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.ModeKernel),
-            async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel);
+            async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel),
+            async () => { if (InterpolationFilters | FrameFilter != null) await LoadFiltersAsync(); });
+    }
+
+    private Task LoadFiltersAsync()
+    {
+        var a = _acc;
+        return KernelLoadBatch.TogetherAsync(a,
+            async () => _filterErrors = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.FilterErrorKernel),
+            async () => _chooseFilter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.ChooseFilterKernel),
+            async () => _applyFilter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyFilterKernel));
     }
 
     private Task LoadDropAsync()
@@ -457,7 +496,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// The temporal unit (Temporal Delimiter + Frame OBU) of an inter frame: a quarter-pixel motion vector per 16x16 block, found on
+    /// The temporal unit (Temporal Delimiter + Frame OBU) of an inter frame: a sub-pixel motion vector per 16x16 or 8x8 block, found on
     /// the luma, and the residual. The planes are 8-bit 4:2:0, tightly packed. The frame's reconstruction becomes the next
     /// frame's reference.
     /// </summary>
@@ -502,24 +541,19 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _downsample(new Index1D(quarter), _half.View, _quarter.View, half, _halfW, _halfW, _halfH, quarter, _quarterW);
         _fullPel(new Index1D(checked((int)_mvs!.Length)), _quarter.View, _half.View, _source.View, _referenceLuma.View, _searchArgs!.View, _mvs.View);
 
-        // half pixels, quarter pixels, then the neighbours' vectors, each pass from the last one's result
+        // half pixels, quarter pixels and eighths, then the neighbours' vectors, each pass from the last one's result
+        SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0)));
         int newMvCost = Av1DequantTables.AcLookup8[baseQIndex] * 3 / 2;   // as the VP9 encoder's cost of a coded vector
-        for (int pass = SubPixelMotion ? Av1InterEncodeKernels.RefineHalf : Av1InterEncodeKernels.RefineMerge; pass < Av1InterEncodeKernels.RefinePasses; pass++)
-        {
-            _refine(new Index1D(checked((int)_mvs.Length)), _reference.View, _meta!.View, _tables.View, _source.View, _mvs.View, _mvsNext!.View,
-                _costs!.View, _p, pass, newMvCost, 16);
-            (_mvs, _mvsNext) = (_mvsNext, _mvs);
-        }
+        foreach (int pass in SubPixelPasses()) RefinePositions(pass, newMvCost);
+        for (int pass = Av1InterEncodeKernels.RefineMerge; pass < Av1InterEncodeKernels.RefinePasses; pass++) RefinePositions(pass, newMvCost);
         if (SmallBlocks)
         {
-            // the 8x8 units' own vectors: from the positions around, then whole, half and quarter pixels, then the units around
-            var units = new Index1D(checked((int)_mvs8!.Length));
-            _unitMotion(units, _mvs.View, _mvs8.View, _p);
-            foreach (int pass in SubPixelMotion ? UnitPasses : WholePixelUnitPasses)
-            {
-                _refine(units, _reference.View, _meta!.View, _tables.View, _source.View, _mvs8.View, _mvs8Next!.View, _costs8!.View, _p, pass, newMvCost, 8);
-                (_mvs8, _mvs8Next) = (_mvs8Next, _mvs8);
-            }
+            // the 8x8 units' own vectors: from the positions around (a distance of two units), then whole pixels and their parts, then the units around
+            _unitMotion(new Index1D(checked((int)_mvs8!.Length)), _mvs.View, _mvs8.View, _p);
+            RefineUnits(Av1InterEncodeKernels.RefineMerge + 1, newMvCost);
+            RefineUnits(Av1InterEncodeKernels.RefineWhole, newMvCost);
+            foreach (int pass in SubPixelPasses()) RefineUnits(pass, newMvCost);
+            RefineUnits(Av1InterEncodeKernels.RefineMerge + 2, newMvCost);
             _split(new Index1D(checked((int)_mvs.Length)), _mvs.View, _costs!.View, _costs8!.View, _p, (int)(Av1DequantTables.AcLookup8[baseQIndex] * SplitSteps));
         }
 
@@ -537,6 +571,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
         // the decoder's own prediction of every inter block, then the residual on it: this frame's reconstruction
         PlaceBlocks();
+        StartPrices();
+        // the quantizer's steps (8-bit tables, the frame's base_q_idx: a frame parameter, as the key frame encoder's)
+        int qDc = Av1DequantTables.DcLookup8[baseQIndex], qAc = Av1DequantTables.AcLookup8[baseQIndex];
+        var filtersUsed = InterpolationFilters | FrameFilter != null ? ChooseFilters(qAc) : null;
         for (int plane = 0; plane < 3; plane++)
             _predict(new Index1D((_p.ReconWidth >> (plane > 0 ? 1 : 0)) * (_p.ReconHeight >> (plane > 0 ? 1 : 0))),
                 _frame!.View, _reference.View, _meta!.View, _mi!.View, _tables.View, _noMask!.View, plane);
@@ -544,8 +582,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (LargeTransforms | drop) (_prediction ??= _acc.Allocate1D<int>(_frame!.Length)).View.CopyFrom(_frame!.View);
         int positions = checked((int)_mvs.Length), wave = checked((int)(_xfByte!.Length / Av1InterEncodeKernels.PredictBytes));
         var pacer = new LaunchPacer(_acc);
-        // the quantizer's steps (8-bit tables, the frame's base_q_idx: a frame parameter, as the key frame encoder's)
-        int qDc = Av1DequantTables.DcLookup8[baseQIndex], qAc = Av1DequantTables.AcLookup8[baseQIndex];
         for (int at = 0; at < positions; at += wave)
         {
             _residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
@@ -553,18 +589,79 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, 0, InterDeadZone));
             await pacer.LaunchedAsync();
         }
-        StartPrices();
         if (drop) await DropResidualsAsync(pacer, qAc);
         if (LargeTransforms) await CodeLargeBlocksAsync(pacer, qDc, qAc);   // before the intra blocks, which predict from this
         if (LastIntraPositions > 0) await ReconstructIntraAsync(pacer, qDc, qAc);
         _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi.View, _coefs!.View, _p, _coefStride);
         await DecideModesAsync();   // before the filter, which knows the blocks' sizes
         await FilterAsync();
+        if (filtersUsed != null & FrameFilter == null)
+        {
+            // one filter in the whole frame: its header says it, and no block
+            int[] used = await filtersUsed!;
+            if (used.Count(n => n != 0) < 2) SetSyntax(LastSyntax with { Filter = Math.Max(0, Array.FindIndex(used, n => n != 0)) });
+        }
 
         int length = await EncodeSymbolsAsync(width, height, tiles, output);
         (_reference, _frame) = (_frame, _reference);
         _undo = (AdaptProbabilities, kept);
         return length;
+    }
+
+    /// <summary>What the frame's header says of its vectors, also for the kernels that choose, price and code them.</summary>
+    private void SetSyntax(Av1InterSyntax syntax)
+    {
+        if (syntax.HighPrecision != LastSyntax.HighPrecision)
+            _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowHp, 1), syntax.HighPrecision ? 1 : 0);
+        if (syntax.Filter != LastSyntax.Filter)
+            _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.InterpFilterFrame, 1), syntax.Filter);
+        LastSyntax = syntax;
+    }
+
+    /// <summary>The passes of <see cref="Av1InterEncodeKernels.RefineKernel"/> below whole pixels.</summary>
+    private IEnumerable<int> SubPixelPasses()
+    {
+        if (!SubPixelMotion) yield break;
+        yield return Av1InterEncodeKernels.RefineHalf;
+        yield return Av1InterEncodeKernels.RefineQuarter;
+        if (LastSyntax.HighPrecision) yield return Av1InterEncodeKernels.RefineEighth;
+    }
+
+    /// <summary>A refinement pass over the 16x16 positions' vectors.</summary>
+    private void RefinePositions(int pass, int newMvCost)
+    {
+        _refine(new Index1D(checked((int)_mvs!.Length)), _reference!.View, _meta!.View, _tables.View, _source!.View, _mvs.View, _mvsNext!.View, _costs!.View, _p, pass, newMvCost, 16);
+        (_mvs, _mvsNext) = (_mvsNext, _mvs);
+    }
+
+    /// <summary>A refinement pass over the 8x8 units' vectors.</summary>
+    private void RefineUnits(int pass, int newMvCost)
+    {
+        _refine(new Index1D(checked((int)_mvs8!.Length)), _reference!.View, _meta!.View, _tables.View, _source!.View, _mvs8.View, _mvs8Next!.View, _costs8!.View, _p, pass, newMvCost, 8);
+        (_mvs8, _mvs8Next) = (_mvs8Next, _mvs8);
+    }
+
+    /// <summary>The inter blocks' interpolation filters to the mode info; the task has how many blocks that move have each. After <see cref="StartPrices"/>.</summary>
+    private Task<int[]> ChooseFilters(int qAc)
+    {
+        int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4;
+        _filters ??= _acc.Allocate1D<int>(units);
+        _fill(new Index1D(units), _filters.View, FrameFilter ?? Av1InterEncodeKernels.BlockFilters);   // the latter: none has one yet
+        if (FrameFilter == null)
+        {
+            _filtersNext ??= _acc.Allocate1D<int>(units);
+            _filterDifferences ??= _acc.Allocate1D<int>((long)units * Av1InterEncodeKernels.BlockFilters);
+            _filterErrors(new Index1D(checked(units * Av1InterEncodeKernels.BlockFilters)), _reference!.View, _meta!.View, _tables.View, _source!.View, _mi!.View, _filterDifferences.View, _p);
+            int bitCost = Math.Max(1, (int)(qAc * 512 / FilterCostDivisor));
+            for (int pass = 0; pass < 3; pass++)
+            {
+                _chooseFilter(new Index1D(units), _filterDifferences.View, _prices!.View, _mi.View, _filters!.View, _filtersNext!.View, _p, bitCost);
+                (_filters, _filtersNext) = (_filtersNext, _filters);
+            }
+        }
+        _filterCount.View.MemSetToZero();
+        _applyFilter(new Index1D(cells), _mi!.View, _filters!.View, _filterCount.View, _p);
+        return _filterCount.CopyToHostAsync();
     }
 
     /// <summary>
@@ -696,7 +793,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             ? Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
                 LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format)
             : Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
-                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format);
+                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax);
         if (_blob == null || _blob.Length < framing.Length)
         {
             _blob?.Dispose();
@@ -780,6 +877,25 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             if (mi[m + Av1Mi.RefFrame] > 0 && mi[m + Av1Mi.YMode] is Av1InterEncodeKernels.NearMvMode or Av1InterEncodeKernels.NewMvMode
                 && mi[m + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
                 n[mi[m + Av1Mi.RefMvIdx]]++;
+        }
+        return n;
+    }
+
+    /// <summary>
+    /// The blocks of the last frame that move, by the interpolation filter they have (the usual one, smooth, sharp, bilinear), then those whose vector has an eighth of a
+    /// pixel and those with a filter of their own in the stream (diagnostics).
+    /// </summary>
+    internal async Task<int[]> CountFiltersAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[6];
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+        {
+            int m = cell * Av1Mi.Stride, mv = mi[m + Av1Mi.Mv0];
+            if (mi[m + Av1Mi.RefFrame] <= 0 || mv == 0 || mi[m + Av1Mi.Origin] != ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols)) continue;
+            n[mi[m + Av1Mi.InterpFilter] & 0xFFFF]++;
+            if (((Av1Mv.Row(mv) | Av1Mv.Col(mv)) & 1) != 0) n[4]++;
+            if (LastSyntax.Filter == Av1InterEncodeKernels.SwitchableFilter) n[5]++;
         }
         return n;
     }
@@ -897,14 +1013,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
-    // a distance of two units: the 16x16 positions around
-    private static readonly int[] WholePixelUnitPasses = { Av1InterEncodeKernels.RefineMerge + 1, Av1InterEncodeKernels.RefineWhole, Av1InterEncodeKernels.RefineMerge + 2 };
-    private static readonly int[] UnitPasses =
-    {
-        Av1InterEncodeKernels.RefineMerge + 1, Av1InterEncodeKernels.RefineWhole, Av1InterEncodeKernels.RefineHalf, Av1InterEncodeKernels.RefineQuarter,
-        Av1InterEncodeKernels.RefineMerge + 2,
-    };
-
     /// <summary>
     /// The last frame's motion vectors, one per 16x16 position in raster order (Av1InterEncodeKernels.IntraBlock: intra; SplitBlock: 8x8 blocks with their
     /// own; diagnostics).
@@ -921,6 +1029,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (KeyFramesOnly) throw new InvalidOperationException("This encoder is for key frames only.");
         await StartAsync(width, height, baseQIndex, tiles);
         _mvs!.View.MemSetToZero();
+        SetSyntax(default);
         PlaceBlocks();   // every block skipped
         StartPrices();
         await DecideModesAsync();
@@ -1165,6 +1274,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowScreenContentTools] = Palette ? 1 : 0;
         if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p, Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize));
         _constants = _acc.Allocate1D(constants);
+        LastSyntax = default;   // what they say
         _meta = _acc.Allocate1D(constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
         long samples = (long)_p.ReconWidth * _p.ReconHeight * 3 / 2;
         _reference = _acc.Allocate1D<int>(samples);
@@ -1268,6 +1378,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _mvsNext?.Dispose(); _costs?.Dispose(); _mvs8?.Dispose(); _mvs8Next?.Dispose(); _costs8?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
         _source?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
         _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _mvs8 = _mvs8Next = _costs8 = _searchArgs = _modes = _modeScratch = null;
+        _filters?.Dispose(); _filtersNext?.Dispose(); _filterDifferences?.Dispose();
+        _filters = _filtersNext = _filterDifferences = null;
         _coefs?.Dispose(); _xfInt?.Dispose(); _xfByte?.Dispose(); _xfShort?.Dispose();
         _prediction?.Dispose(); _largeWork?.Dispose(); _largeBlocks?.Dispose(); _largeRecords?.Dispose(); _inverseScratch?.Dispose(); _priceLevels?.Dispose(); _gains?.Dispose(); _paletteScratch?.Dispose();
         _priceLevels = null;
@@ -1284,6 +1396,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContext.Dispose(); _keptBefore.Dispose(); _intraCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContext.Dispose(); _keptBefore.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }
