@@ -393,6 +393,28 @@ public abstract partial class CodecsTestBase
         Vp9BlockChoiceTestAsync("16x8 and 8x16 intra blocks", (w, h, n) => Vp9StripesFrame(w, h, n, 24), e => e.RectangularBlocks = false, new[] { 4, 5 }, keyFrames: true, limit: 1,
             interFrames: false);
 
+    /// <summary>Intra blocks of 32x32 and 64x64 where an inter frame shows something new. The limit is an expectation, not measured.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_LargeIntraBlocksOfInterFrames_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("32x32 and 64x64 intra blocks", Vp9NewSkyFrame, e => e.LargeIntraBlocks = false, new[] { 9, 12 }, keyFrames: false, limit: 1, intraBlocks: true,
+            onlyIntraSizes: true);
+
+    /// <summary>Shapes that move over a still ground, and in every frame a soft slope of 136x136 pixels at another place that was not there before.</summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9NewSkyFrame(int w, int h, int n)
+    {
+        var (y, u, v) = Vp9ShapesFrame(w, h, n, 2500);
+        int cw = (w + 1) / 2, left = n * 72 % 144, top = n * 40 % 120;
+        for (int r = top; r < Math.Min(h, top + 136); r++)
+            for (int c = left; c < Math.Min(w, left + 136); c++)
+            {
+                double along = Math.Cos(n) * (c - left) + Math.Sin(n) * (r - top);
+                y[r * w + c] = (byte)Math.Clamp(Math.Round(40 + 38 * n + along * 0.4), 0, 255);
+                u[r / 2 * cw + c / 2] = (byte)(90 + 15 * n);
+                v[r / 2 * cw + c / 2] = (byte)(170 - 17 * n);
+            }
+        return (y, u, v);
+    }
+
     /// <summary>Areas of 32x32 and 64x64 as two halves with an intra mode each. The limit is an expectation, not measured.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_LargeRectangularIntraBlocks_DecoderAgreesAndCostsLess() =>
@@ -540,7 +562,7 @@ public abstract partial class CodecsTestBase
     /// </summary>
     private async Task Vp9BlockChoiceTestAsync(string name, Func<int, int, int, (byte[] Y, byte[] U, byte[] V)> picture, Action<Vp9EncoderGpu> without, int[] sizes, bool keyFrames, double limit,
         bool intraBlocks = false, bool filters = false, bool olderReferences = false, Action<Vp9EncoderGpu>? setup = null, bool interFrames = true,
-        bool eighths = false)
+        bool eighths = false, bool onlyIntraSizes = false)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
@@ -583,7 +605,7 @@ public abstract partial class CodecsTestBase
                         catch (Exception ex) { failures.Add($"{f}: the decoder threw {ex.GetType().Name}: {ex.Message}"); break; }
                         if (shown == null || !shown.Planes.AsSpan().SequenceEqual(recon)) { failures.Add($"{f}: decoder != encoder reconstruction"); break; }
                         int kind = key ? 0 : 1;
-                        var blocks = await parallel.ReadBlockSizesAsync();
+                        var blocks = await parallel.ReadBlockSizesAsync(onlyIntraSizes);
                         for (int k = 0; k < sizes.Length; k++) used[kind, k] += blocks[sizes[k]];
                         largest[kind] += (await parallel.ReadTransformSizesAsync())[key ? 3 : 7];
                         intra += parallel.LastIntraPositions;

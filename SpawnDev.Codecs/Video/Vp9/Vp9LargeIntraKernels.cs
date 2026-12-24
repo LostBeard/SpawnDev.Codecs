@@ -135,7 +135,8 @@ internal static class Vp9LargeIntraKernels
                     if (pass == 0)
                     {
                         coded = 0;
-                        skipped = 0;
+                        if (!key) coded = (lambda * Vp9EncodeCost.Bit(t, 0, ctx[Vp9Ctx.IntraInter + Vp9ParseContexts.IntraInterContext(mi, above, left)])) >> 9;
+                        skipped = coded;
                         any = 0;
                         limit = least - total + slack;
                     }

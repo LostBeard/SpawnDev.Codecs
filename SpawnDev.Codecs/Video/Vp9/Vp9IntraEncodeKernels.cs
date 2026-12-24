@@ -291,6 +291,7 @@ internal static class Vp9IntraEncodeKernels
                 int maxTx = lossless ? 0 : t[Vp9T.MaxTxsizeLookup + bsize], sizes = a[Vp9IArg.TxSelect] != 0 ? maxTx + 1 : 1;
                 int txCtx = Vp9ParseContexts.TxSizeContext(mi, above, left, maxTx);
                 int any = 0, partitions = Vp9EncodeCost.Partitions(t, ctx, mi, key, bsize, above, left, miRow, miCol, miRows, miCols);
+                if (!key) partitions += Vp9EncodeCost.Bit(t, 0, ctx[Vp9Ctx.IntraInter + Vp9ParseContexts.IntraInterContext(mi, above, left)]);   // each block of an inter frame says that it is intra
                 long coded = (lambda * partitions) >> 9, skipped = coded;   // the block's cost, with its coefficients and without any
                 // luma with its transform size (below 8x8 each quarter with its own mode), then U and V with one mode (their size follows from luma's)
                 int groups = divided ? 5 : 2, twinsAcross = 0, twinsDown = 0;

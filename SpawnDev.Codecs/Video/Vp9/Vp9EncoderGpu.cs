@@ -137,7 +137,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>Loaded with the first frame that chooses intra modes (<see cref="IntraModes"/>, <see cref="IntraBlocks"/>).</summary>
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
         ArrayView<long>, ArrayView<int>, int, int>? _intra;
-    /// <summary>Loaded with the first key frame that may join its blocks (<see cref="LargeIntraBlocks"/>).</summary>
+    /// <summary>Loaded with the first frame that may join intra blocks (<see cref="LargeIntraBlocks"/>).</summary>
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>,
         ArrayView<long>, ArrayView<int>, int, int, int>? _largeIntra;
     /// <summary>Loaded with the first frame that filters (<see cref="LoopFilter"/>).</summary>
@@ -309,8 +309,9 @@ public sealed class Vp9EncoderGpu : IDisposable
     internal bool LargeBlocks { get; set; } = true;
 
     /// <summary>
-    /// Key frames code areas of 32x32 and 64x64 as one intra block where that costs less than its quarters (the default; <see cref="Vp9LargeIntraKernels"/>). Needs
-    /// <see cref="IntraModes"/>; <see cref="WalkerEntropy"/> needs it off.
+    /// Areas of 32x32 and 64x64 whose 16x16 positions all have intra modes (in key frames all of them) are coded as one intra block, or as two halves
+    /// (<see cref="RectangularBlocks"/>), where that costs less than the quarters (the default; <see cref="Vp9LargeIntraKernels"/>). Needs <see cref="IntraModes"/> in key frames and
+    /// <see cref="IntraBlocks"/> in inter frames; <see cref="WalkerEntropy"/> needs it off.
     /// </summary>
     internal bool LargeIntraBlocks { get; set; } = true;
 
@@ -571,7 +572,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => { if (SmallBlocks) await LoadSmallAsync(); },
             async () => { if (SmallBlocks && TinyBlocks) await LoadTinyAsync(); },
             async () => { if (LargeBlocks) await LoadLargeAsync(); },
-            async () => { if (IntraModes && LargeIntraBlocks) await LoadLargeIntraAsync(); },
+            async () => { if ((IntraModes || IntraBlocks) && LargeIntraBlocks) await LoadLargeIntraAsync(); },
             async () => { if (IntraBlocks) await LoadIntraTestAsync(); },
             async () => { if (SwitchableFilters) await LoadFilterChoiceAsync(); },
             async () => { if (GoldenReferences || HighPrecisionVectors) await LoadReferenceChoiceAsync(); },
@@ -1216,6 +1217,17 @@ public sealed class Vp9EncoderGpu : IDisposable
             await LoadIntraAsync();   // loaded already, unless IntraModes or IntraBlocks changed since
             int leafCols = (miCols + 1) >> 1, leafRows = (miRows + 1) >> 1;
             var waves = new LaunchPacer(_acc);
+            // whether an area of 8 << log2 pixels on their anti-diagonal d can have intra modes throughout: as many positions on each anti-diagonal of its 16x16 ones
+            bool Covered(int log2, int d)
+            {
+                int side = 1 << (log2 - 1);
+                for (int k = 0; k < 2 * side - 1; k++)
+                {
+                    int at = side * d + k;
+                    if (found != null && (at > leafRows + leafCols - 2 || found[2 + at] < Math.Min(k + 1, 2 * side - 1 - k))) return false;
+                }
+                return true;
+            }
             async Task PositionsAsync(int d, int rows)
             {
                 if (d > leafRows + leafCols - 2 || found != null && found[2 + d] == 0) return;
@@ -1224,12 +1236,12 @@ public sealed class Vp9EncoderGpu : IDisposable
             }
             async Task AreasAsync(int log2, int d, int rows)
             {
-                if (d > ((miRows - 1) >> log2) + ((miCols - 1) >> log2)) return;
+                if (d > ((miRows - 1) >> log2) + ((miCols - 1) >> log2) || !Covered(log2, d)) return;
                 _largeIntra!(DiagonalUnits(miCols, miRows, log2), pool, src, _args.View, _tables.View, frameContext, _mi!.View, _sb!.View, _levels!.View, _leafCosts!.View,
                     _scratch!.View, d, rows, log2);
                 await waves.LaunchedAsync();
             }
-            if (intra && LargeIntraBlocks)
+            if (LargeIntraBlocks && Enumerable.Range(0, (leafRows + leafCols) >> 1).Any(d => Covered(2, d)))
             {
                 await LoadLargeIntraAsync();   // loaded already, unless LargeIntraBlocks changed since
                 // The areas of 64x64 by their anti-diagonals, of each the quarters in coding order, by theirs: the first (in even rows), the second and third (neither needs the
@@ -1707,12 +1719,12 @@ public sealed class Vp9EncoderGpu : IDisposable
     }
 
     /// <summary>Tests: how many blocks of the last frame have each size (BLOCK_4X4 0 .. BLOCK_64X64 12).</summary>
-    internal async Task<int[]> ReadBlockSizesAsync()
+    internal async Task<int[]> ReadBlockSizesAsync(bool onlyIntra = false)
     {
         var mi = await _mi!.View.CopyToHostAsync();
         var used = new int[13];
         for (int rec = 0; rec < _miCount; rec++)
-            if (mi[_miCount * Vp9Mi.Stride + rec] == rec) used[mi[rec * Vp9Mi.Stride + Vp9Mi.SbType]]++;
+            if (mi[_miCount * Vp9Mi.Stride + rec] == rec && (!onlyIntra || mi[rec * Vp9Mi.Stride + Vp9Mi.Ref0] == Vp9Mi.IntraFrame)) used[mi[rec * Vp9Mi.Stride + Vp9Mi.SbType]]++;
         return used;
     }
 

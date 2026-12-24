@@ -151,7 +151,8 @@ one symbol pass that writes whatever they say, and the choices made by prices.
     it 8x4 or 4x8.
     16x8 and 8x16 intra blocks (written, not built yet): both halves of a 16x16 position with the modes that the whole and their quarters got; what costs least is coded again.
     32x16 to 64x32 intra blocks (written, not built yet): the large intra kernel tries an area as one block and as both kinds of halves and writes only what costs least.
-  - [ ] Open: large intra blocks in inter frames.
+    Large intra blocks in inter frames (written, not built yet): the same kernel, where all positions of an area have intra modes; the waves take the order of key frames only when
+    the counts of the intra test allow such an area.
   - [ ] e. then the walker and the old key frame path go.
 - [~] **S5, probabilities** (`ForwardUpdates`, `Vp9ProbabilityUpdate`): forward updates in the compressed header from the frame's counts (all tiles are counted before the
   header is written); key frames adapt and save theirs (refresh_frame_context = 1), so the first inter frame starts from them. Open: the choices' prices are those
