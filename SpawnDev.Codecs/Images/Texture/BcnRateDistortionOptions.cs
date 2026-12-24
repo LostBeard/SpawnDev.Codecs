@@ -10,7 +10,7 @@ public sealed record BcnRateDistortionOptions
 {
     /// <summary>
     /// What a bit saved is worth, 1/1000 to 1000: a block changes if its mean squared error (more of it in smooth blocks) grows by less than this for each bit. Higher makes files smaller
-    /// and pictures worse; 0.1 to 4 are common.
+    /// and pictures worse; 0.1 to 4 are common. The same value costs BC7 far more than BC1 (on a film frame, 2 took 0.9 dB from BC1 and 8.9 dB from BC7), so begin lower for BC7.
     /// </summary>
     public float Lambda { get; init; } = 1;
 

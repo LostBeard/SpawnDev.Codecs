@@ -511,7 +511,7 @@ For BC1, `BcnRateDistortionOptions.For(encodeOptions, lambda)` takes over what t
 
 | `BcnRateDistortionOptions` | Default | |
 |---|---|---|
-| `Lambda` | 1 | what a saved bit is worth in squared error: higher means smaller files and worse pictures; 0.1 to 4 are common |
+| `Lambda` | 1 | what a saved bit is worth in squared error: higher means smaller files and worse pictures; 0.1 to 4 are common. The same value costs BC7 far more than BC1 (on a film frame 2 took 0.9 dB from BC1 and 8.9 dB from BC7): begin lower for BC7, at 0.25 or 0.5 |
 | `LookBackBytes` | 128 | how far back a block looks; more is slower in proportion |
 | `TwoRuns`, `MovedRuns` | on, off | a block may take over two runs; a run may move to another place in the block (many times slower) |
 | `ProtectFlatAreas` | on | keep large areas without detail, such as a sky, nearly as they are |

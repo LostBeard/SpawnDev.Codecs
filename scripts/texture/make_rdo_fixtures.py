@@ -91,7 +91,7 @@ def cases():
         for k, lamb in enumerate((.25, 1.0, 5.0)):
             for kind in ("film", "flat"):
                 yield (*whole, kind, form, dict(part=128 >> k, lamb=lamb, level=0 if form == "bc7" else 10))
-        yield (*part, "film", form, dict(lamb=2.0))
+        yield (*part, "film", form, dict(lamb=2.0, level=1 if form == "bc7" else 10))
         yield (*tiny, "mixed", form, dict(lamb=.5, level=5 if form != "bc7" else 1))
     one = [dict(two=0), dict(moved=1), dict(flat=0), dict(look=1), dict(look=40), dict(look=1024), dict(look=4096, two=0), dict(scale=0.0), dict(scale=70.0), dict(deviation=4.0),
            dict(deviation=90.0), dict(lamb=.001), dict(lamb=1000.0)]
