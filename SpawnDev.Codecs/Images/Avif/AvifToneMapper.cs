@@ -222,25 +222,7 @@ internal sealed class AvifToneMapper : IDisposable
             g = g1;
         }
         int red = Stored(tables, a.BeginAt, r, a.Max), green = Stored(tables, a.BeginAt, g, a.Max), blue = Stored(tables, a.BeginAt, b, a.Max), alpha = Value(picture, p + 6);
-        if (a.Max == 255)
-        {
-            int o = 4 * i;
-            output[o] = (byte)red;
-            output[o + 1] = (byte)green;
-            output[o + 2] = (byte)blue;
-            output[o + 3] = (byte)((alpha + 128) / 257);
-        }
-        else
-        {
-            output[p] = (byte)red;
-            output[p + 1] = (byte)(red >> 8);
-            output[p + 2] = (byte)green;
-            output[p + 3] = (byte)(green >> 8);
-            output[p + 4] = (byte)blue;
-            output[p + 5] = (byte)(blue >> 8);
-            output[p + 6] = (byte)alpha;
-            output[p + 7] = (byte)(alpha >> 8);
-        }
+        AvifPixelKernels.Write(output, i, red, green, blue, a.Max == 255 ? (alpha + 128) / 257 : alpha, a.Max);
     }
 
     public void Dispose()

@@ -271,7 +271,8 @@ AvifMetadata blocks = await avif.ReadMetadataAsync(fileBytes);               // 
 - Sequences: `ReadFramesAsync`, `ReadLoopCountAsync` (0 = without end, -1 = the file does not say), `DecodeFrameAsync` (from the last key frame before it) and
   `DecodeFramesAsync` in one pass.
 - The compressed file is read by the host in every overload, like AV1 packets; the pixels stay on the accelerator, or in JS with the `TypedArray` overloads.
-- Not decoded: constant luminance and ICtCp matrices, and items of other codecs (`NotSupportedException`).
+- Constant luminance (matrices 10 and 13) and ICtCp (14) go through the transfer curve and back; where a file names the matrix but no curve, BT.2020's, sRGB's and PQ are taken.
+- Not decoded: the matrices 11 (Y'D'zD'x) and 15 (IPT-C2), and items of other codecs (`NotSupportedException`).
 
 A file with a gain map (`AvifFileInfo.HasGainMap`) holds two pictures in one: the base, mostly for SDR displays, and what makes the picture for brighter ones of it. Say which display it is for:
 

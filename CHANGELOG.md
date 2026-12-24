@@ -134,7 +134,7 @@
   8-bit RGB documents keep their layers and pixels as they were, and have a resolution (72 dpi) now. `PsdBlendMode.PassThrough` is refused on a layer that is no group.
 - **NEW: AVIF pictures and animations** (`AvifDecoderGpu`, and through `ImageDecoderGpu`): every chroma format and none, 8, 10 and 12 bits (`PixelFormat.Rgba16` keeps them),
   alpha of any kind, multiplied colours, grids (chroma is interpolated across the seams), layers, clean aperture, rotation and mirroring (`AvifDecodeOptions.ApplyTransforms`),
-  colour profiles, EXIF and XMP. Colours are converted exactly by the matrix, range and primaries the file names. Animations have the functions of the other formats.
+  colour profiles, EXIF and XMP. Colours are converted exactly by the matrix (also constant luminance and ICtCp), range and primaries the file names. Animations have the functions of the other formats.
   Also new: `Av1DecoderGpu.Reset`, `Av1PictureFormat.ColorPrimaries`, `Mp4Track.References`, `Duration` and `EditListRepeats`, `Mp4Sample.IsSync`.
 - **NEW: gain maps in AVIF files are applied** (ISO 21496-1): `AvifDecodeOptions.DisplayHeadroom` says how much brighter than SDR white a display shows, and the picture for it comes out,
   with the curve and primaries of the file or those the caller wants. `DecodeGainMapAsync` and `ReadGainMapInfoAsync` give the map itself. Without a display the base picture comes out.

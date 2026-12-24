@@ -134,7 +134,7 @@ internal sealed class AvifPixelKernels
         _ => null,
     };
 
-    /// <summary>The kernel's numbers for a picture; null when the matrix is not one that can be undone from Y, U and V alone (constant luminance, ICtCp).</summary>
+    /// <summary>The kernel's numbers for a picture; null for a matrix that is not known. (For those of <see cref="AvifCurvedKernel"/> all but the factors.)</summary>
     /// <param name="format">The planes.</param>
     /// <param name="matrix">H.273's matrix code, the container's before the stream's.</param>
     /// <param name="primaries">H.273's primaries code (matrix 12 needs it).</param>
@@ -189,7 +189,7 @@ internal sealed class AvifPixelKernels
                 gu = -bu * w.Blue / green;
                 gv = -rv * w.Red / green;
             }
-            else return null;
+            else if (!AvifCurvedKernel.Takes(matrix)) return null;
             double each = arg.Max / (16 * chromaRange);   // (the kernel's chroma counts in sixteenths)
             (arg.RuHigh, arg.RuLow) = Split(ru * each);
             (arg.RvHigh, arg.RvLow) = Split(rv * each);
@@ -239,18 +239,59 @@ internal sealed class AvifPixelKernels
         return divisor == 0 ? 0 : (int)(((uint)c * (uint)max + (divisor >> 1)) / divisor);
     }
 
-    private static void ConvertKernel(Index1D index, ArrayView<byte> planes, ArrayView<byte> alpha, ArrayView<byte> rgba, AvifConvertArg a)
+    /// <summary>Luma of pixel <paramref name="i"/>, and 16 times its chroma, interpolated.</summary>
+    internal static void Samples(int i, ArrayView<byte> planes, AvifConvertArg a, out int y, out int u, out int v)
     {
-        int i = index.X;
         int py = i / a.Width, px = i - py * a.Width;
         int cx = px >> a.SubsamplingX, cy = py >> a.SubsamplingY;
         int farX = Beside(cx, px, a.SubsamplingX, a.ChromaWidth), farY = Beside(cy, py, a.SubsamplingY, a.ChromaHeight);
         int uPlane = a.Width * a.Height, vPlane = uPlane + a.ChromaWidth * a.ChromaHeight;
         int near = cy * a.ChromaWidth, far = farY * a.ChromaWidth;
-        int y = Sample(planes, i, a.Wide);
-        int u = Chroma(planes, uPlane + near, uPlane + far, cx, farX, a.Wide);
-        int v = Chroma(planes, vPlane + near, vPlane + far, cx, farX, a.Wide);
+        y = Sample(planes, i, a.Wide);
+        u = Chroma(planes, uPlane + near, uPlane + far, cx, farX, a.Wide);
+        v = Chroma(planes, vPlane + near, vPlane + far, cx, farX, a.Wide);
+    }
 
+    /// <summary>The alpha picture's value for pixel <paramref name="i"/>, 0 to <see cref="AvifConvertArg.Max"/>; that when there is none.</summary>
+    internal static int Opaque(int i, ArrayView<byte> alpha, AvifConvertArg a)
+    {
+        int opaque = a.Max;
+        if (a.Alpha != 0)
+        {
+            int s = Sample(alpha, i, a.AlphaWide) - a.AlphaBlack;
+            opaque = IntrinsicMath.Min((IntrinsicMath.Max(s, 0) * (2 * a.Max) + a.AlphaRange) / (2 * a.AlphaRange), a.Max);
+        }
+        return opaque;
+    }
+
+    internal static void Write(ArrayView<byte> rgba, int i, int r, int g, int b, int opaque, int max)
+    {
+        if (max == 255)
+        {
+            int o = i * 4;
+            rgba[o] = (byte)r;
+            rgba[o + 1] = (byte)g;
+            rgba[o + 2] = (byte)b;
+            rgba[o + 3] = (byte)opaque;
+        }
+        else
+        {
+            int o = i * 8;
+            rgba[o] = (byte)r;
+            rgba[o + 1] = (byte)(r >> 8);
+            rgba[o + 2] = (byte)g;
+            rgba[o + 3] = (byte)(g >> 8);
+            rgba[o + 4] = (byte)b;
+            rgba[o + 5] = (byte)(b >> 8);
+            rgba[o + 6] = (byte)opaque;
+            rgba[o + 7] = (byte)(opaque >> 8);
+        }
+    }
+
+    private static void ConvertKernel(Index1D index, ArrayView<byte> planes, ArrayView<byte> alpha, ArrayView<byte> rgba, AvifConvertArg a)
+    {
+        int i = index.X;
+        Samples(i, planes, a, out int y, out int u, out int v);
         int r, g, b;
         if (a.Mode == 0)
         {
@@ -276,12 +317,7 @@ internal sealed class AvifPixelKernels
             b = (IntrinsicMath.Clamp(blue, 0, a.RgbMax) * scale + a.RgbMax) / (2 * a.RgbMax);
         }
 
-        int opaque = a.Max;
-        if (a.Alpha != 0)
-        {
-            int s = Sample(alpha, i, a.AlphaWide) - a.AlphaBlack;
-            opaque = IntrinsicMath.Min((IntrinsicMath.Max(s, 0) * (2 * a.Max) + a.AlphaRange) / (2 * a.AlphaRange), a.Max);
-        }
+        int opaque = Opaque(i, alpha, a);
         if (a.Alpha == 2)
         {
             r = Divide(r, opaque, a.Max, a.Extra);
@@ -289,26 +325,7 @@ internal sealed class AvifPixelKernels
             b = Divide(b, opaque, a.Max, a.Extra);
         }
 
-        if (a.Max == 255)
-        {
-            int o = i * 4;
-            rgba[o] = (byte)r;
-            rgba[o + 1] = (byte)g;
-            rgba[o + 2] = (byte)b;
-            rgba[o + 3] = (byte)opaque;
-        }
-        else
-        {
-            int o = i * 8;
-            rgba[o] = (byte)r;
-            rgba[o + 1] = (byte)(r >> 8);
-            rgba[o + 2] = (byte)g;
-            rgba[o + 3] = (byte)(g >> 8);
-            rgba[o + 4] = (byte)b;
-            rgba[o + 5] = (byte)(b >> 8);
-            rgba[o + 6] = (byte)opaque;
-            rgba[o + 7] = (byte)(opaque >> 8);
-        }
+        Write(rgba, i, r, g, b, opaque, a.Max);
     }
 
     // ------------------------------------------------------------------

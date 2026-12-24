@@ -37,6 +37,18 @@ internal static class AvifCurves
         }
     }
 
+    /// <summary>The value (0 to 1) whose <see cref="Signal"/> a light is.</summary>
+    public static double Stored(int transfer, double light)
+    {
+        double low = 0, high = 1;
+        for (int k = 0; k < 60; k++)
+        {
+            double middle = (low + high) / 2;
+            if (Signal(transfer, middle) <= light) low = middle; else high = middle;
+        }
+        return low;
+    }
+
     /// <summary>The light on the display, white of an SDR picture = 1 (203 nits, ITU-R BT.2408): PQ to 10000 nits, HLG on a display of 1000 nits (BT.2100, colour by colour).</summary>
     public static double? Light(int transfer, double v) => Signal(transfer, v) is not { } light ? null : transfer switch
     {
