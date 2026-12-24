@@ -97,18 +97,30 @@ public abstract partial class CodecsTestBase
     public Task Vp9EncoderGpu_FrameOptions_DecodersShowWhatTheEncoderKeeps() => Vp9FrameScriptAsync("frame options", Vp9FrameScript,
         new[] { (288, 288, 80, 0, false, false), (288, 288, 0, 0, false, false), (144, 72, 40, 0, true, false), (70, 50, 30, 0, false, false), (520, 136, 100, 1, false, false) });
 
-    /// <summary>Intra-only frames and the saved contexts, also in frame parallel mode (whose decoders adapt nothing) and error resilient (whose frames all start from the defaults).</summary>
+    /// <summary>
+    /// Intra-only frames and the saved contexts, also in frame parallel mode (whose decoders adapt nothing) and error resilient (whose frames all start from the defaults). libvpx
+    /// judges every picture; ffmpeg's own decoder only the eight before the intra-only frame that resets set 1: after such a frame it shows other pictures than libvpx
+    /// (<see cref="Vp9FrameOptions.ResetContexts"/>). <see cref="Vp9EncoderGpu_IntraOnlyFramesResettingSetZero_DecodersShowWhatTheEncoderKeeps"/>: every picture, without that.
+    /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_IntraOnlyFramesAndContexts_DecodersShowWhatTheEncoderKeeps() => Vp9FrameScriptAsync("intra-only frames and contexts", Vp9ContextScript,
-        new[] { (288, 288, 80, 0, false, false), (288, 288, 60, 0, false, true), (144, 72, 40, 0, true, false), (70, 50, 0, 0, false, false), (70, 50, 120, 0, false, true) });
+        new[] { (288, 288, 80, 0, false, false), (288, 288, 60, 0, false, true), (144, 72, 40, 0, true, false), (70, 50, 0, 0, false, false), (70, 50, 120, 0, false, true) }, judged: 8);
+
+    /// <summary>The same frames, but the one that resets one set resets set 0, which it starts from itself: ffmpeg's own decoder shows the encoder's pictures too, all of them.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_IntraOnlyFramesResettingSetZero_DecodersShowWhatTheEncoderKeeps() => Vp9FrameScriptAsync("intra-only frames that reset set 0",
+        Vp9ContextScript.Select(f => f.Options is { ResetContexts: Vp9ContextReset.One } 
+            ? (f.Picture, new Vp9FrameOptions { IntraOnly = true, Show = false, ResetContexts = Vp9ContextReset.One }, f.Shows) : f).ToArray(),
+        new[] { (144, 72, 80, 0, false, false), (70, 50, 120, 0, false, true) });
 
     /// <summary>
     /// A script, in several sizes, lossless, and with frames that are independent of each other's probabilities: both bool coders write the same bytes, our
     /// decoder and ffmpeg show the encoder's reconstruction of every shown frame, a frame that shows a reference is one byte, a hidden frame shares the packet of the next one, and blocks
-    /// next to a hidden later picture predict from it. <paramref name="setup"/>: what else changes before frame n.
+    /// next to a hidden later picture predict from it. <paramref name="setup"/>: what else changes before frame n. <paramref name="judged"/>: how many pictures ffmpeg's own decoder
+    /// has to show like that, from the first one on; what it does with the others is reported. libvpx has to show all.
     /// </summary>
     private async Task Vp9FrameScriptAsync(string title, (int Picture, Vp9FrameOptions? Options, Vp9Reference? Shows)[] script, (int W, int H, int Q, int Tiles, bool Resilient, bool Parallel)[] cases,
-        Action<Vp9EncoderGpu, int>? setup = null)
+        Action<Vp9EncoderGpu, int>? setup = null, int judged = int.MaxValue)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
@@ -206,7 +218,7 @@ public abstract partial class CodecsTestBase
                         if (theirs.Count != expected.Count) failures.Add($"{tag}: {decoder} shows {theirs.Count} pictures of {expected.Count}");
                         var others = Enumerable.Range(0, Math.Min(theirs.Count, expected.Count)).Where(n => !theirs[n].AsSpan().SequenceEqual(expected[n])).ToList();
                         ffmpeg = $"{(decoder == "vp9" ? ffmpeg + ", " : "")}{decoder} {theirs.Count} pictures{(others.Count > 0 ? $", not the encoder's: {string.Join(" ", others)}" : "")}";
-                        if (others.Count > 0) failures.Add($"{tag}: {decoder}'s pictures {string.Join(" ", others)} are not the encoder's reconstruction");
+                        if (others.Any(n => resilient || decoder != "vp9" || n < judged)) failures.Add($"{tag}: {decoder}'s pictures {string.Join(" ", others)} are not the encoder's reconstruction");
                     }
                 }
                 report.Add($"{tag}: {string.Join(", ", sizes)} B; next to a later picture {later} of {blocks} blocks predict from it; ffmpeg {ffmpeg}");

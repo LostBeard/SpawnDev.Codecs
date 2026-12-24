@@ -208,5 +208,6 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_SegmentsWithFrameOptions_DecodersShowWhatTheEncoderKeeps() => Vp9FrameScriptAsync("frame options with segments", Vp9ContextScript,
         new[] { (288, 288, 80, 0, false, false), (144, 72, 40, 0, true, false), (70, 50, 120, 0, false, true) },
-        (enc, n) => enc.Segments = n % 6 == 4 ? null : new() { Quantizer = new int?[] { -30, -20, -10, null, 10, 20 }, Reference = n % 6 == 3 ? new Vp9SegmentReference?[] { Vp9SegmentReference.Golden } : new Vp9SegmentReference?[0] });
+        (enc, n) => enc.Segments = n % 6 == 4 ? null : new() { Quantizer = new int?[] { -30, -20, -10, null, 10, 20 }, Reference = n % 6 == 3 ? new Vp9SegmentReference?[] { Vp9SegmentReference.Golden } : new Vp9SegmentReference?[0] },
+        judged: 8);   // see Vp9EncoderGpu_IntraOnlyFramesAndContexts_
 }

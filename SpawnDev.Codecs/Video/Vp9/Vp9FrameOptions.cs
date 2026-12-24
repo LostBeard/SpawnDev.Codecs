@@ -97,6 +97,10 @@ internal sealed class Vp9FrameOptions
     /// </summary>
     public bool IntraOnly { get; init; }
 
-    /// <summary>Intra-only frames: which saved probabilities go back to the defaults before the frame starts from set 0: none, that of <see cref="Context"/>, or all four.</summary>
+    /// <summary>
+    /// Intra-only frames: which saved probabilities go back to the defaults before the frame starts from set 0: none, that of <see cref="Context"/>, or all four. ffmpeg's own VP9
+    /// decoder (8.1) shows other pictures than libvpx, the reference decoder, after a frame that resets one set with a <see cref="Context"/> other than 0: use 0 or all four where it
+    /// may be the player's.
+    /// </summary>
     public Vp9ContextReset ResetContexts { get; init; }
 }
