@@ -31,11 +31,11 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
 
 | Codec | Decoder | Encoder |
 |---|---|---|
-| Opus | Every option of libopus 1.5.2 without its neural nets (deep PLC, DRED, OSCE; off unless it is built with them): in-band FEC (`decode_fec`), phase inversion off, reset and the projection decoder (family 3) are of 2026-12-23, not built yet | CELT only: no SILK / hybrid, no FEC, no DTX, no complexity-10 analysis. The multistream encoder (surround, ambisonics, matrix, any layout) and files with more than two channels (Ogg, MP4, WebM) are of 2026-12-23, not built yet |
+| Opus | Every option of libopus 1.5.2 without its neural nets (deep PLC, DRED, OSCE; off unless it is built with them): in-band FEC (`decode_fec`), phase inversion off, reset and the projection decoder (family 3) are of 2026-12-23 and pass on the CPU (Velocity), other backends to come | CELT only in what passes. SILK, hybrid, FEC and DTX are written, not built yet (`PLAN-Opus-SILK-Encoder.md`). Missing: the complexity-10 analysis. The multistream encoder (surround, ambisonics, matrix, any layout) and files with more than two channels (Ogg, MP4, WebM) are of 2026-12-23 and pass on the CPU (Velocity), other backends to come |
 | Vorbis | floor type 0 unsupported | mono only, fixed block size, minimal floor/residue: far from libvorbis |
 | FLAC | complete | 4-24 bit only; not byte-identical with libFLAC |
 | MP3 | Layer III only; files >= 2 GB rejected | no mixed blocks, intensity stereo, scfsi, preflag, VBR reservoir (PLAN-MP3.md, check current) |
-| Sound files | `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU, WebM, Matroska, MP4) is of 2026-12-23, not built yet. Missing: ADPCM (IMA, Microsoft), CAF, raw AAC (ADTS), FLAC in Ogg from before 1.1.1 | `OggOpusEncoder`, `Mp3EncoderGpu`, `FlacEncoderGpu` write whole files; WAV and AIFF only host-side in References; no Vorbis or FLAC into Ogg |
+| Sound files | `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU, WebM, Matroska, MP4) is of 2026-12-23 and passes on the CPU (Velocity), other backends to come. Missing: ADPCM (IMA, Microsoft), CAF, raw AAC (ADTS), FLAC in Ogg from before 1.1.1 | `OggOpusEncoder`, `Mp3EncoderGpu`, `FlacEncoderGpu` write whole files; WAV and AIFF only host-side in References; no Vorbis or FLAC into Ogg |
 
 ## Compression
 

@@ -121,8 +121,8 @@ float[] pcm = await surround.DecodePacketAsync(packet);
 
 `OpusMultistreamEncoderGpu` makes such packets, CELT only like `OpusEncoderGpu`: `CreateSurround` for the channel mapping families
 (1: 3 to 8 channels, whose bits follow how much the channels mask each other; 2: ambisonics; 255: separate channels), `CreateProjection`
-for ambisonics with a matrix (family 3, first to fifth order), the constructor for any other layout. The packets are meant to be those of libopus
-1.5.2 byte for byte, and 28 streams of its own are there to check them. Set a `Bitrate`: without one libopus codes surround sound narrowband, and
+for ambisonics with a matrix (family 3, first to fifth order), the constructor for any other layout. The packets are those of libopus
+1.5.2 byte for byte, checked with 28 streams of its own. Set a `Bitrate`: without one libopus codes surround sound narrowband, and
 so does this. `GetOpusHead` has the header for a container.
 
 ```csharp
