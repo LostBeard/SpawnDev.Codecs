@@ -703,7 +703,9 @@ public static class Mp3EncodeKernels
         long unit = ((long)first + (int)i0) * 2, l = unit * 576, s = (unit + 1) * SideInts, xl = unit * XStride, xr0 = xl + XStride;
         int bt = Kind(side, s), count = ScfCount(tables, bt), step = HasShort(bt) ? 3 : 1, longs = tables[IMixedLong];
         int from = bt == 2 ? 3 * fromShort : (bt == MixedShort ? (fromShort >= 3 ? longs + 3 * (fromShort - 3) : XMath.Min(fromLong, longs)) : fromLong);
-        side[s + SHold] = (lsf != 0 ? 4 : 3) * count;
+        int hold = 0;
+        for (int b = 0; b < count; b++) hold += lsf == 0 ? 3 : (NoneMayBeIn(LsfPart(Directed, bt, b), bt, from) ? 5 : 4);
+        side[s + SHold] = hold;
         for (int b = from; b < count; b++)
         {
             int parts = b + step >= count ? 2 : 1;   // with the group that has no scalefactor
@@ -738,6 +740,10 @@ public static class Mp3EncodeKernels
             }
         }
     }
+
+    /// <summary>MPEG-2: whether a part of the lengths that go up to 5 bits (the second and the third) begins with a group below <paramref name="from"/>, which may have to say that it has no direction.</summary>
+    private static bool NoneMayBeIn(int part, int bt, int from) =>
+        (part == 1 & from > (bt == 2 ? 12 : (bt == MixedShort ? 6 : 7))) | (part == 2 & from > (bt == 2 ? 24 : (bt == MixedShort ? 21 : 14)));
 
     /// <summary>MPEG-1's direction for the energies of left and right: 0 (right) to 6 (left), left / right = tan(direction pi / 12).</summary>
     private static int Angle(float el, float er) =>
@@ -1196,19 +1202,30 @@ public static class Mp3EncodeKernels
         int bt = Kind(side, s), from = bt == MixedShort ? tables[IMixedLong] : 0;   // a mixed granule's long bands have no window
         for (int w = 0; w < 3; w++) side[s + SSubGain + w] = 0;
         if (!HasShort(bt)) return;
-        float n0 = float.MaxValue, n1 = float.MaxValue, n2 = float.MaxValue;
+        float n0 = float.MaxValue, n1 = float.MaxValue, n2 = float.MaxValue, most0 = 0, most1 = 0, most2 = 0;
         for (int q = from; q < Groups(tables, bt); q++)
         {
             int lo = GroupLo(tables, bt, q), hi = GroupLo(tables, bt, q + 1);
-            float e = 0;
-            for (int i = lo; i < hi; i++) e += xr[at + i] * xr[at + i];
+            float e = 0, max = 0;
+            for (int i = lo; i < hi; i++)
+            {
+                e += xr[at + i] * xr[at + i];
+                max = XMath.Max(max, XMath.Abs(xr[at + i]));
+            }
+            int w = (q - from) % 3;
+            if (w == 0) most0 = XMath.Max(most0, max);
+            else if (w == 1) most1 = XMath.Max(most1, max);
+            else most2 = XMath.Max(most2, max);
             if (e <= xmin[xo + q]) continue;
             float perLine = xmin[xo + q] / (hi - lo);
-            int w = (q - from) % 3;
             if (w == 0) n0 = XMath.Min(n0, perLine);
             else if (w == 1) n1 = XMath.Min(n1, perLine);
             else n2 = XMath.Min(n2, perLine);
         }
+        // no window can have a finer step than the one that makes its largest value LargestValue; a group that needs it finer has its scalefactor for that
+        if (n0 < float.MaxValue) n0 = XMath.Max(n0, FinestNoise(most0));
+        if (n1 < float.MaxValue) n1 = XMath.Max(n1, FinestNoise(most1));
+        if (n2 < float.MaxValue) n2 = XMath.Max(n2, FinestNoise(most2));
         // the coarsest need among the windows that have one
         float top = 0;
         if (n0 < float.MaxValue) top = XMath.Max(top, n0);
@@ -1218,6 +1235,13 @@ public static class Mp3EncodeKernels
         side[s + SSubGain + 0] = SubblockGain(top, n0);
         side[s + SSubGain + 1] = SubblockGain(top, n1);
         side[s + SSubGain + 2] = SubblockGain(top, n2);
+    }
+
+    /// <summary>A value's noise at the finest step it can have: there it is <see cref="LargestValue"/>, and a step 4/3 of its share in that.</summary>
+    private static float FinestNoise(float value)
+    {
+        float step = value * (4f / 3f / LargestValue);
+        return step * step * (1f / 12f);
     }
 
     /// <summary>floor(log2(top / need) / 4) in 0..7; 0 for a window with no group to code.</summary>
@@ -1418,7 +1442,8 @@ public static class Mp3EncodeKernels
 
     /// <summary>
     /// What a unit's scalefactors amplify, in steps of 2^(1/2), into its work view: -1 for a band whose values are all 0, where any scalefactor will do.
-    /// With intensity stereo a decoder takes every scalefactor above the right channel's last value (in each window) for a direction: those groups get theirs, or <paramref name="none"/>.
+    /// With intensity stereo a decoder takes every scalefactor above the right channel's last value (in each window) for a direction: those groups get theirs, or <paramref name="none"/>, or -1 where
+    /// the left channel (the unit before) has no value either.
     /// </summary>
     private static void Amplifications(ArrayView<int> ix, ArrayView<int> side, ArrayView<int> tables, ArrayView<int> work, int unit, int none)
     {
@@ -1438,8 +1463,9 @@ public static class Mp3EncodeKernels
         }
         for (int b = 0; b < (side[s + SHold] != 0 ? ScfCount(tables, bt) : 0); b++)
         {
-            int direction = side[s + SPos + b] - 1;
-            if (b > (b % 3 == 0 ? last0 : (b % 3 == 1 ? last1 : last2))) work[w + b] = direction >= 0 ? -8 - direction : none;
+            int direction = side[s + SPos + b] - 1, any = 0;
+            for (int i = GroupLo(tables, bt, b); i < GroupLo(tables, bt, b + 1); i++) any |= ix[at - 576 + i];
+            if (b > (b % 3 == 0 ? last0 : (b % 3 == 1 ? last1 : last2))) work[w + b] = direction >= 0 ? -8 - direction : (any != 0 ? none : -1);
         }
     }
 
@@ -1574,9 +1600,9 @@ public static class Mp3EncodeKernels
             {
                 int v = Written(work, w, tables, b, scale, pre), part = LsfPart(way, bt, b);
                 fits &= v != -2;
-                // all ones are no direction, so a direction has a length that gives it a 0
+                // all ones are no direction, so a direction has a length that gives it a 0. FFmpeg takes all ones for a direction unless they are 5 bits, which the first part cannot have.
                 if (work[w + b] <= -8) v++;
-                else if (work[w + b] == NoDirection) v = 1;
+                else if (work[w + b] == NoDirection) v = part == 0 ? 1 : 16;
                 if (part == 0) m1 = XMath.Max(m1, v);
                 else if (part == 1) m2 = XMath.Max(m2, v);
                 else if (part == 2) m3 = XMath.Max(m3, v);
@@ -1604,6 +1630,27 @@ public static class Mp3EncodeKernels
 
     // ------------------------------------------------------------------ variable bit rate
 
+    /// <summary>The largest value a table codes: 15 and 13 bits more.</summary>
+    private const int LargestValue = 8206;
+
+    /// <summary>
+    /// The smallest global gain with which no group has a value over <see cref="LargestValue"/> before its scalefactor amplifies it; -1 for a silent granule. Unlike <see cref="MinGain"/> with
+    /// the subblock gains, which multiply a window by up to 2^14.
+    /// </summary>
+    private static int MinGainOfGroups(ArrayView<float> xr, long at, ArrayView<int> side, long s, ArrayView<int> tables)
+    {
+        int bt = Kind(side, s);
+        float most = 0;
+        for (int b = 0; b < Groups(tables, bt); b++)
+        {
+            float max = 0;
+            for (int i = GroupLo(tables, bt, b); i < GroupLo(tables, bt, b + 1); i++) max = XMath.Max(max, XMath.Abs(xr[at + i]));
+            most = XMath.Max(most, max * XMath.Exp2(WindowGain(side, s, tables, bt, b)));
+        }
+        if (most < 1e-20f) return -1;
+        return XMath.Clamp((int)XMath.Ceiling(210 + 4f * XMath.Log2(most / PowP(LargestValue, 4f / 3f))), 0, 255);   // half a value away from rounding up to the next
+    }
+
     /// <summary>Noise of a group at gain g with amplification amp; float.MaxValue when a value leaves the escape range.</summary>
     private static float BandNoise(ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, long at, int lo, int hi, float kLog2)
     {
@@ -1613,7 +1660,7 @@ public static class Mp3EncodeKernels
         for (int i = lo; i < hi; i++)
         {
             int q = Quant34(xr34[at + i], k34);
-            if (q > 8206) return float.MaxValue;
+            if (q > LargestValue) return float.MaxValue;
             float d = XMath.Abs(xr[at + i]) - consts[FPow43 + q] * back;
             noise += d * d;
         }
@@ -1622,7 +1669,7 @@ public static class Mp3EncodeKernels
 
     /// <summary>
     /// At gain g: the smallest scalefactor of each group whose noise is within its mask (written to side), and whether
-    /// every group found one.
+    /// every group found one. Where the mask asks for more than <see cref="LargestValue"/> steps, the largest scalefactor that keeps the values in that range is as good as it gets, at any gain.
     /// </summary>
     private static bool FitScalefactors(ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, long at, ArrayView<int> side,
         long s, ArrayView<int> tables, ArrayView<float> xmin, long xo, int g, bool commitBest)
@@ -1638,7 +1685,9 @@ public static class Mp3EncodeKernels
             int chosen = -1;
             for (int sf = 0; sf <= max; sf++)
             {
-                if (BandNoise(xr, xr34, consts, at, lo, hi, stepInvLog2 + 0.5f * sf + sub) <= xmin[xo + b]) { chosen = sf; break; }
+                float noise = BandNoise(xr, xr34, consts, at, lo, hi, stepInvLog2 + 0.5f * sf + sub);
+                if (noise >= float.MaxValue) { chosen = XMath.Max(sf - 1, 0); break; }
+                if (noise <= xmin[xo + b]) { chosen = sf; break; }
             }
             if (chosen < 0) { all = false; chosen = max; }
             if (b < ScfCount(tables, bt) && commitBest) side[s + SScf + b] = chosen;
@@ -1665,7 +1714,7 @@ public static class Mp3EncodeKernels
         side[s + SShare] = 0;
         for (int b = 0; b < 39; b++) side[s + SScf + b] = 0;
         SetSubblockGains(xr, at, side, s, tables, xmin, xo);
-        int gMin = MinGain(xr, at);
+        int gMin = MinGainOfGroups(xr, at, side, s, tables);
         if (gMin < 0)
         {
             ZeroGranule(ix, at, side, s);

@@ -55,10 +55,13 @@ public abstract partial class CodecsTestBase
     private static readonly Dictionary<string, string[]> WorkingMemoryTables = new()
     {
         ["PngEncoderGpu"] = ["_crcTable"], ["PngDecoderGpu"] = ["_crcTable"],
+        // in the helper that computes the checksums (StreamChecksumGpu): uploaded for the first gzip stream
+        ["DeflateEncoderGpu"] = ["_crcTable"], ["DeflateDecoderGpu"] = ["_crcTable"],
         ["JpegDecoderGpu"] = ["_consts"],
-        ["BcnEncoderGpu"] = ["_tables", "_ti", "_tf"], ["BcnDecoderGpu"] = ["_tables"],
+        ["BcnEncoderGpu"] = ["_tables", "_ti", "_tf"], ["BcnDecoderGpu"] = ["_tables"], ["BcnRateDistortionGpu"] = ["_table"],
         ["WebPLosslessEncoderGpu"] = ["_tables"], ["WebPDecoderGpu"] = ["_tables", "_itab"],   // also its VP8 decoder's
-        ["WebPLossyEncoderGpu"] = ["_tables"],   // also its converter's and its alpha encoder's
+        // _tables: also its converter's and its alpha encoder's; _sharpTable, _randomTable: the converter's for SharpYuv and Dithering, uploaded where they are made
+        ["WebPLossyEncoderGpu"] = ["_tables", "_sharpTable", "_randomTable"],
         ["FlacEncoderGpu"] = ["Crc"], ["FlacDecoderGpu"] = ["_crcTable"],
         ["Mp3EncoderGpu"] = ["_consts", "_crcTable", "_crcShift"], ["Mp3DecoderGpu"] = ["_ints", "_floats"],
         ["OpusEncoderGpu"] = ["_celtModeBuffer", "_pvqU"],

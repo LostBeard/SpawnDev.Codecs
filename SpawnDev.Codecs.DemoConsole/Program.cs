@@ -84,7 +84,7 @@ if (args.Length > 0 && args[0] == "vp8l-gpu-check")
 if (args.Length > 0 && (args[0] == "dump-ptx" || args[0] == "dump-glsl" || args[0] == "dump-wgsl"))
     return DumpPtx.Run(args);
 
-// count-bindings [filter]: the WebGPU storage buffers each kernel binds (at most 10 on a Mac)
+// count-bindings [filter] [folder]: the WebGPU storage buffers each kernel binds (at most 10 on a Mac); writes the shaders into the folder
 if (args.Length > 0 && args[0] == "count-bindings")
     return CountBindings.Run(args);
 

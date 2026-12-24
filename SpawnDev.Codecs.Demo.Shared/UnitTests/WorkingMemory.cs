@@ -78,6 +78,7 @@ internal static class WorkingMemory
             case MemoryBuffer1D<long, Stride1D.Dense> b: Fill(b.View, (long)value); break;
             case MemoryBuffer1D<ulong, Stride1D.Dense> b: Fill(b.View, (ulong)value); break;
             case MemoryBuffer1D<float, Stride1D.Dense> b: Fill(b.View, (float)value); break;
+            case MemoryBuffer1D<double, Stride1D.Dense> b: Fill(b.View, (double)value); break;
             default: throw new NotSupportedException($"WorkingMemory: {name} is a {buffer.GetType()}: add its element type.");
         }
         return true;

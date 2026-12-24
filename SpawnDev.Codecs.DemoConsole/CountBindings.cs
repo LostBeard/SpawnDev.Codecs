@@ -30,6 +30,9 @@ internal static class CountBindings
     public static int Run(string[] args)
     {
         string filter = args.Length > 1 ? args[1] : "";
+        // a folder for the shaders, one file a kernel: for scripts that look at all of them
+        string? folder = args.Length > 2 ? args[2] : null;
+        if (folder != null) System.IO.Directory.CreateDirectory(folder);
         const BindingFlags all = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
         var methods = typeof(VideoLoaderGpu).Assembly.GetTypes().SelectMany(t => t.GetMethods(all)).Where(IsKernel)
             .Where(m => $"{m.DeclaringType!.Name}.{m.Name}".Contains(filter, StringComparison.OrdinalIgnoreCase))
@@ -44,6 +47,7 @@ internal static class CountBindings
                 // the VP9 reconstruction kernels are generic over the sample type: the 8-bit one (the parameters are the same)
                 var method = m.IsGenericMethodDefinition ? m.MakeGenericMethod(typeof(SpawnDev.Codecs.Video.Vp9.Decoder.Vp9Bits8)) : m;
                 var gen = ShaderCompiler.Generate(method, CapabilityProfiles.WebGPUBaseline, null, explicitlyGrouped: !IsIndex(m.GetParameters()[0].ParameterType));
+                if (folder != null) System.IO.File.WriteAllText(System.IO.Path.Combine(folder, $"{name}{(methods.Count(o => o.DeclaringType!.Name == m.DeclaringType.Name && o.Name == m.Name) > 1 ? "_" + m.MetadataToken : "")}.wgsl"), gen.Source ?? "");
                 counts.Add((name, (gen.Source ?? "").Split("var<storage").Length - 1));
             }
             catch (Exception ex) { notGenerated.Add($"{name}: {(ex.InnerException ?? ex).Message.Split('\n')[0]}"); }

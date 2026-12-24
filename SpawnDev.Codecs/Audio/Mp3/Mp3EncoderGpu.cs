@@ -469,7 +469,7 @@ public sealed class Mp3EncoderGpu : IDisposable
         if (free && infoBytes < infoNeed) infoBytes = 0;   // all frames of a free format have one size
         long num = (long)coeff * (vbr ? 0 : o.BitrateKbps);   // CBR bytes per frame = num / rate
         // the directions of a granule of short blocks need up to 144 bits (MPEG-1: 108): a frame has to have twice as many
-        bool intensity = channels == 2 && o.IntensityStereoFrom is not null && (vbr || (num / sampleRate - 4 - sideBytes) * 8 >= 2 * granulesPerFrame * (lsf ? 144 : 108));
+        bool intensity = channels == 2 && o.IntensityStereoFrom is not null && (vbr || (num / sampleRate - 4 - sideBytes) * 8 >= 2 * granulesPerFrame * (lsf ? 168 : 108));
         var a = _accelerator;
         // the kernels this encode needs (each group compiles on its first use), started together
         var groups = new List<Func<Task>> { EnsureCoreKernelsAsync, lsf ? EnsurePackLsfKernelsAsync : EnsurePackKernelsAsync };
