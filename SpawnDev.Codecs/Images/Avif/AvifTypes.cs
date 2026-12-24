@@ -12,6 +12,24 @@ public sealed record AvifDecodeOptions
     /// the result and orientation 1. Default false: the pixels as stored, <see cref="ImageInfo.Orientation"/> says how to turn them.
     /// </summary>
     public bool ApplyTransforms { get; init; }
+
+    /// <summary>
+    /// Apply the file's gain map for a display that shows this much brighter than SDR white, as log2: 0 for an SDR display, 2 for one with four times SDR white. It is taken to the
+    /// nearest the file has (<see cref="AvifFileInfo.AppliedHeadroom"/>). Null, the default: the base picture as it is. Files without a gain map give the base picture.
+    /// </summary>
+    public double? DisplayHeadroom { get; init; }
+
+    /// <summary>With <see cref="DisplayHeadroom"/>: convert the result to these primaries (H.273's code). Null: the base picture's when the result is that, else those the file has for the other one.</summary>
+    public int? OutputPrimaries { get; init; }
+
+    /// <summary>With <see cref="DisplayHeadroom"/>: give the result this transfer curve (H.273's code: 13 sRGB, 16 PQ, 18 HLG). Null: as for <see cref="OutputPrimaries"/>. Light the curve cannot hold is cut off.</summary>
+    public int? OutputTransfer { get; init; }
+
+    internal void Validate()
+    {
+        if (DisplayHeadroom is { } h && !(h >= 0 && double.IsFinite(h))) throw new ArgumentOutOfRangeException(nameof(DisplayHeadroom), h, "0 or more, and finite.");
+        if (DisplayHeadroom == null && (OutputPrimaries ?? OutputTransfer) != null) throw new ArgumentException($"{nameof(OutputPrimaries)} and {nameof(OutputTransfer)} need a {nameof(DisplayHeadroom)}.");
+    }
 }
 
 /// <summary>Options of <see cref="AvifEncoderGpu"/>.</summary>
@@ -69,10 +87,13 @@ public sealed record AvifEncodeOptions
 /// <param name="GridColumns">The picture is put together of so many coded ones across (1: it is one).</param>
 /// <param name="GridRows">And down.</param>
 /// <param name="CleanAperture">The part to show (clap), or null for all of it.</param>
-/// <param name="HasGainMap">There is a gain map for bright displays too; what is decoded is the base picture.</param>
+/// <param name="HasGainMap">There is a gain map that can be used, for displays that are brighter (or less bright) than the base picture is made for. What is decoded is the base picture,
+/// unless <see cref="AvifDecodeOptions.DisplayHeadroom"/> says for which display.</param>
+/// <param name="AppliedHeadroom">Of the facts for options with <see cref="AvifDecodeOptions.DisplayHeadroom"/>: the headroom the gain map is applied for, which lies in what the file has;
+/// null when none is applied. <paramref name="ColorPrimaries"/> and <paramref name="TransferCharacteristics"/> are the result's then.</param>
 public sealed record AvifFileInfo(
     ImageInfo Info, ChromaSampling Chroma, bool Monochrome, bool Premultiplied, int ColorPrimaries, int TransferCharacteristics, int MatrixCoefficients, bool FullRange,
-    bool IsSequence, int GridColumns, int GridRows, (int X, int Y, int Width, int Height)? CleanAperture, bool HasGainMap);
+    bool IsSequence, int GridColumns, int GridRows, (int X, int Y, int Width, int Height)? CleanAperture, bool HasGainMap, double? AppliedHeadroom = null);
 
 /// <summary>The metadata blocks of an AVIF file, null where there is none.</summary>
 /// <param name="IccProfile">The colour profile (it is not applied to the pixels).</param>

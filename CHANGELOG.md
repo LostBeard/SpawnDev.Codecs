@@ -134,6 +134,8 @@
   alpha of any kind, multiplied colours, grids (chroma is interpolated across the seams), layers, clean aperture, rotation and mirroring (`AvifDecodeOptions.ApplyTransforms`),
   colour profiles, EXIF and XMP. Colours are converted exactly by the matrix, range and primaries the file names. Animations have the functions of the other formats.
   Also new: `Av1DecoderGpu.Reset`, `Av1PictureFormat.ColorPrimaries`, `Mp4Track.References`, `Duration` and `EditListRepeats`, `Mp4Sample.IsSync`.
+- **NEW: gain maps in AVIF files are applied** (ISO 21496-1): `AvifDecodeOptions.DisplayHeadroom` says how much brighter than SDR white a display shows, and the picture for it comes out,
+  with the curve and primaries of the file or those the caller wants. `DecodeGainMapAsync` and `ReadGainMapInfoAsync` give the map itself. Without a display the base picture comes out.
 - **NEW: AVIF writing** (`AvifEncoderGpu`): stills and animations from RGBA, with alpha, quality for colour and alpha, orientation, colour description, ICC, EXIF and XMP.
   Grey pictures are written without chroma, animations with inter frames, repetitions and a time for each frame.
 - **NEW: `JpegDecoderGpu` reads the rest of JPEG that libjpeg-turbo reads**, and more: arithmetic coding (sequential and progressive), 12 bits a sample, lossless files (SOF3: 2 to 16

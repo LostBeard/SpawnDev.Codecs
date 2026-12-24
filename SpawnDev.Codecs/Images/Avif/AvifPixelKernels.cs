@@ -110,27 +110,29 @@ internal sealed class AvifPixelKernels
     /// <summary>The luma weights that follow from the primaries' and the white point's chromaticities (H.273, equations 39 to 44).</summary>
     private static (double Red, double Blue)? WeightsOf(int primaries)
     {
-        (double X, double Y)[]? c = primaries switch
-        {
-            1 or 2 => new[] { (0.640, 0.330), (0.300, 0.600), (0.150, 0.060), (0.3127, 0.3290) },
-            4 => new[] { (0.67, 0.33), (0.21, 0.71), (0.14, 0.08), (0.310, 0.316) },
-            5 => new[] { (0.64, 0.33), (0.29, 0.60), (0.15, 0.06), (0.3127, 0.3290) },
-            6 or 7 => new[] { (0.630, 0.340), (0.310, 0.595), (0.155, 0.070), (0.3127, 0.3290) },
-            8 => new[] { (0.681, 0.319), (0.243, 0.692), (0.145, 0.049), (0.310, 0.316) },
-            9 => new[] { (0.708, 0.292), (0.170, 0.797), (0.131, 0.046), (0.3127, 0.3290) },
-            10 => new[] { (1.0, 0.0), (0.0, 1.0), (0.0, 0.0), (1.0 / 3, 1.0 / 3) },
-            11 => new[] { (0.680, 0.320), (0.265, 0.690), (0.150, 0.060), (0.314, 0.351) },
-            12 => new[] { (0.680, 0.320), (0.265, 0.690), (0.150, 0.060), (0.3127, 0.3290) },
-            22 => new[] { (0.630, 0.340), (0.295, 0.605), (0.155, 0.077), (0.3127, 0.3290) },
-            _ => null,
-        };
-        if (c == null) return null;
+        if (Chromaticities(primaries) is not { } c) return null;
         // the colours' amounts that make white: R + G + B = W for x, y and z = 1 - x - y; a colour's luma weight is its amount times its y over white's
         double Det(int a, int b, int d) => c[a].X * (c[b].Y - c[d].Y) + c[b].X * (c[d].Y - c[a].Y) + c[d].X * (c[a].Y - c[b].Y);
         double all = Det(0, 1, 2);
         double red = Det(3, 1, 2) / all * c[0].Y / c[3].Y, blue = Det(0, 1, 3) / all * c[2].Y / c[3].Y;
         return (red, blue);
     }
+
+    /// <summary>The chromaticities of red, green, blue and white of H.273's primaries, or null.</summary>
+    internal static (double X, double Y)[]? Chromaticities(int primaries) => primaries switch
+    {
+        1 or 2 => new[] { (0.640, 0.330), (0.300, 0.600), (0.150, 0.060), (0.3127, 0.3290) },
+        4 => new[] { (0.67, 0.33), (0.21, 0.71), (0.14, 0.08), (0.310, 0.316) },
+        5 => new[] { (0.64, 0.33), (0.29, 0.60), (0.15, 0.06), (0.3127, 0.3290) },
+        6 or 7 => new[] { (0.630, 0.340), (0.310, 0.595), (0.155, 0.070), (0.3127, 0.3290) },
+        8 => new[] { (0.681, 0.319), (0.243, 0.692), (0.145, 0.049), (0.310, 0.316) },
+        9 => new[] { (0.708, 0.292), (0.170, 0.797), (0.131, 0.046), (0.3127, 0.3290) },
+        10 => new[] { (1.0, 0.0), (0.0, 1.0), (0.0, 0.0), (1.0 / 3, 1.0 / 3) },
+        11 => new[] { (0.680, 0.320), (0.265, 0.690), (0.150, 0.060), (0.314, 0.351) },
+        12 => new[] { (0.680, 0.320), (0.265, 0.690), (0.150, 0.060), (0.3127, 0.3290) },
+        22 => new[] { (0.630, 0.340), (0.295, 0.605), (0.155, 0.077), (0.3127, 0.3290) },
+        _ => null,
+    };
 
     /// <summary>The kernel's numbers for a picture; null when the matrix is not one that can be undone from Y, U and V alone (constant luminance, ICtCp).</summary>
     /// <param name="format">The planes.</param>

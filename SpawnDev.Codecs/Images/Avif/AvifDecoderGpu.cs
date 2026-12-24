@@ -27,7 +27,8 @@ public sealed class AvifDecoderGpu : IDisposable
     private readonly Accelerator _accelerator;
     private readonly AvifPixelKernels _kernels;
     private Av1DecoderGpu? _colour, _alpha;
-    private readonly StageBuffer<byte> _stageOut, _rgba, _gridColour, _gridAlpha, _noAlpha;
+    private readonly StageBuffer<byte> _stageOut, _rgba, _gridColour, _gridAlpha, _noAlpha, _deep, _map;
+    private readonly AvifToneMapper _tone;
 
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public AvifDecoderGpu(Accelerator accelerator)
@@ -40,16 +41,20 @@ public sealed class AvifDecoderGpu : IDisposable
         _gridColour = new StageBuffer<byte>(accelerator);
         _gridAlpha = new StageBuffer<byte>(accelerator);
         _noAlpha = new StageBuffer<byte>(accelerator);
+        _deep = new StageBuffer<byte>(accelerator);
+        _map = new StageBuffer<byte>(accelerator);
+        _tone = new AvifToneMapper(accelerator);
     }
 
     /// <summary>
     /// Compile and load the kernels common files use, so the first decode does not wait for them (in a browser the AV1 decoder's take tens of seconds the first time).
-    /// With <paramref name="everyTool"/> also the AV1 parser for rare tools (palettes among them, which files made of drawings and screenshots use).
+    /// With <paramref name="everyTool"/> also the AV1 parser for rare tools (palettes among them, which files made of drawings and screenshots use), and what applies gain maps.
     /// </summary>
     public async Task WarmUpAsync(bool everyTool = false)
     {
         using var kernelLoads = KernelLoadBatch.Scope(_accelerator);   // one release for the whole warm-up
         await _kernels.EnsureKernelsAsync();
+        if (everyTool) await _tone.EnsureKernelsAsync();
         await (_colour ??= new Av1DecoderGpu(_accelerator)).WarmUpAsync(everyTool);
     }
 
@@ -77,9 +82,43 @@ public sealed class AvifDecoderGpu : IDisposable
         byte flags = file.Configuration[2];
         var nclx = file.Nclx ?? new AvifNclx(2, 2, 2, false);
         var (columns, rows, _) = file.Animated ? (1, 1, null!) : file.Cells(file.Primary!);
+        options?.Validate();
+        double? applied = null;
+        if (options?.DisplayHeadroom is { } display && file.HasGainMap)
+        {
+            var goal = GoalOf(file, file.ToneMap, display, (nclx.Primaries, nclx.Transfer), options);
+            applied = goal.Headroom;
+            nclx = nclx with { Primaries = goal.Primaries, Transfer = goal.Transfer };
+        }
+        else if (options?.DisplayHeadroom != null) nclx = nclx with { Primaries = options.OutputPrimaries ?? nclx.Primaries, Transfer = options.OutputTransfer ?? nclx.Transfer };
         return new AvifFileInfo(InfoOf(file, options), ChromaSamplingExtensions.From(flags >> 3 & 1, flags >> 2 & 1), (flags & 0x10) != 0, file.Premultiplied,
-            nclx.Primaries, nclx.Transfer, nclx.Matrix, nclx.FullRange, file.Animated, columns, rows, file.CleanAperture, file.HasGainMap);
+            nclx.Primaries, nclx.Transfer, nclx.Matrix, nclx.FullRange, file.Animated, columns, rows, file.CleanAperture, file.HasGainMap, applied);
     }
+
+    private static AvifToneGoal GoalOf(AvifFile file, in AvifToneMap tone, double display, (int Primaries, int Transfer) ofBase, AvifDecodeOptions options)
+    {
+        var alternate = AvifFile.NclxOf(file.ToneMapped!.Properties.Where(p => p.Type == "colr").Select(p => p.Data)) ?? new AvifNclx(2, 2, 2, false);
+        return AvifToneMapper.Goal(tone, display, ofBase, (alternate.Primaries, alternate.Transfer), options.OutputPrimaries, options.OutputTransfer);
+    }
+
+    private static AvifGainMapInfo? GainMapOf(AvifFile file)
+    {
+        if (!file.HasGainMap) return null;
+        var tone = file.ToneMap;
+        var (columns, rows, _) = file.Cells(file.GainMap!);
+        var (width, height) = file.GainMap!.Size;
+        byte flags = file.ConfigurationOf(file.GainMap)[2];
+        var colours = file.ToneMapped!.Properties.Where(p => p.Type == "colr").Select(p => p.Data).ToList();
+        var alternate = AvifFile.NclxOf(colours) ?? new AvifNclx(2, 2, 2, false);
+        static (double, double, double) Three(double[] v) => (v[0], v[1], v[2]);
+        return new AvifGainMapInfo(width, height, (flags & 0x40) == 0 ? 8 : (flags & 0x20) != 0 ? 12 : 10, ChromaSamplingExtensions.From(flags >> 3 & 1, flags >> 2 & 1), (flags & 0x10) != 0, columns, rows,
+            tone.BaseHeadroom, tone.AlternateHeadroom, Three(tone.Minimum), Three(tone.Maximum), Three(tone.Gamma), Three(tone.BaseOffset), Three(tone.AlternateOffset), tone.UsesBasePrimaries,
+            alternate.Primaries, alternate.Transfer, AvifFile.IccOf(colours));
+    }
+
+    private static AvifGainMapInfo NeededGainMapOf(AvifFile file) => GainMapOf(file) ?? throw new InvalidOperationException("The file has no gain map (AvifFileInfo.HasGainMap says so).");
+
+    private static ImageInfo PictureOf(AvifGainMapInfo map) => new(ImageFormat.Avif, map.Width, map.Height, false, map.BitDepth, 1);
 
     private static AvifMetadata MetadataOf(AvifFile file) => new(file.IccProfile, file.Exif, file.Xmp);
 
@@ -159,29 +198,74 @@ public sealed class AvifDecoderGpu : IDisposable
 
     /// <summary>Queue everything between the planes and the caller's pixels.</summary>
     private void Convert(AvifFile file, (Av1PictureFormat Format, ArrayView<byte> Planes) colour, (Av1PictureFormat Format, ArrayView<byte> Planes)? alpha,
-        ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format, bool transform)
+        ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format, bool transform, AvifDecodeOptions? options, (int Width, int Height) map)
     {
         var picture = colour.Format;
         if (alpha is { } a && (a.Format.Width != picture.Width || a.Format.Height != picture.Height))
             throw AvifFile.Damaged($"alpha is {a.Format.Width}x{a.Format.Height}, the picture {picture.Width}x{picture.Height}");
         var nclx = file.Nclx;
         int matrix = nclx?.Matrix ?? picture.MatrixCoefficients;
-        var arg = AvifPixelKernels.Arguments(picture, matrix, nclx?.Primaries ?? picture.ColorPrimaries, nclx?.FullRange ?? picture.FullRange, alpha?.Format, file.Premultiplied, format)
+        var ofBase = (Primaries: nclx?.Primaries ?? picture.ColorPrimaries, Transfer: nclx?.Transfer ?? picture.TransferCharacteristics);
+        AvifToneMap tone = map.Width > 0 ? file.ToneMap : AvifToneMap.None;
+        AvifToneGoal? goal = options?.DisplayHeadroom is not { } display ? null
+            : map.Width > 0 ? GoalOf(file, tone, display, ofBase, options) : new AvifToneGoal(0, 0, options.OutputPrimaries ?? ofBase.Primaries, options.OutputTransfer ?? ofBase.Transfer);
+        if (goal is { Weight: 0 } same && (same.Primaries, same.Transfer) == ofBase) goal = null;   // the base picture as it is
+        if (goal != null && nclx == null && file.IccProfile != null) throw new NotSupportedException("AVIF: the colours are described by an ICC profile only, which is not applied here; a gain map needs them.");
+        var arg = AvifPixelKernels.Arguments(picture, matrix, ofBase.Primaries, nclx?.FullRange ?? picture.FullRange, alpha?.Format, file.Premultiplied, goal == null ? format : PixelFormat.Rgba16)
             ?? throw new NotSupportedException($"AVIF: the matrix {matrix} of H.273 with this chroma format and range has no conversion to RGB here.");
         var none = _noAlpha.Ensure(4);
         ArrayView<byte> opaque = alpha?.Planes ?? none;
-        if (!transform) { _kernels.Convert(colour.Planes, opaque, output, arg); return; }
         int bytes = ImageInfo.BytesPerPixel(format);
-        var rgba = _rgba.Ensure((long)picture.Width * picture.Height * bytes);
-        _kernels.Convert(colour.Planes, opaque, rgba, arg);
+        long pixels = (long)picture.Width * picture.Height;
+        ArrayView<byte> rgba = transform ? _rgba.Ensure(pixels * bytes) : output;
+        if (goal is not { } wanted) _kernels.Convert(colour.Planes, opaque, rgba, arg);
+        else
+        {
+            var deep = _deep.Ensure(pixels * 8);
+            _kernels.Convert(colour.Planes, opaque, deep, arg);
+            int alternate = map.Width > 0 ? AvifFile.NclxOf(file.ToneMapped!.Properties.Where(p => p.Type == "colr").Select(p => p.Data))?.Primaries ?? 2 : 2;
+            _tone.Apply(deep, picture.Width, picture.Height, ofBase, _map.Ensure(8), Math.Max(map.Width, 1), Math.Max(map.Height, 1), tone, alternate, wanted, rgba, format);
+        }
+        if (!transform) return;
         var (x, y, w, h) = file.CleanAperture ?? (0, 0, picture.Width, picture.Height);
         _kernels.Place(rgba, picture.Width, x, y, w, h, file.Orientation, output, bytes);
+    }
+
+    /// <summary>Decode the gain map's picture to RGBA, as it is stored.</summary>
+    private async Task<(int Width, int Height)> DecodeMapAsync(AvifFile file, Func<long, ArrayView<byte>> output, PixelFormat format)
+    {
+        var item = file.GainMap!;
+        var (picture, planes) = await DecodeItemAsync(file, item, alpha: false);
+        var nclx = AvifFile.NclxOf(file.ColoursOf(item));
+        int matrix = nclx?.Matrix ?? picture.MatrixCoefficients;
+        var arg = AvifPixelKernels.Arguments(picture, matrix, nclx?.Primaries ?? picture.ColorPrimaries, nclx?.FullRange ?? picture.FullRange, null, false, format)
+            ?? throw new NotSupportedException($"AVIF: the gain map's matrix {matrix} of H.273 with its chroma format and range has no conversion to RGB here.");
+        _kernels.Convert(planes, _noAlpha.Ensure(4), output((long)picture.Width * picture.Height * ImageInfo.BytesPerPixel(format)), arg);
+        await _accelerator.SynchronizeAsync();   // (the picture's own decode takes the planes' place)
+        return (picture.Width, picture.Height);
+    }
+
+    private async Task<AvifGainMapInfo> DecodeMapIntoAsync(AvifFile file, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format)
+    {
+        var map = NeededGainMapOf(file);
+        long bytes = PictureOf(map).GetPixelBufferSize(format);
+        if (output.Length < bytes) throw new ArgumentException($"output must hold {bytes} bytes for a gain map of {map.Width}x{map.Height} {format}.", nameof(output));
+        await _kernels.EnsureKernelsAsync();
+        await DecodeMapAsync(file, _ => output, format);
+        return map;
+    }
+
+    private async Task<AvifGainMapInfo> DecodeMapToStageAsync(AvifFile file, PixelFormat format)
+    {
+        _stageOut.Ensure(PictureOf(NeededGainMapOf(file)).GetPixelBufferSize(format));
+        return await DecodeMapIntoAsync(file, _stageOut.View, format);
     }
 
     /// <summary>Decode the wanted frames; <paramref name="output"/> has one while <paramref name="onFrame"/> runs.</summary>
     private async Task<ImageInfo> DecodeFramesCoreAsync(AvifFile file, ArrayView1D<byte, Stride1D.Dense> output, Func<ImageFrameInfo, Task>? onFrame, Func<int, bool>? want,
         PixelFormat format, AvifDecodeOptions? options, CancellationToken cancellationToken)
     {
+        options?.Validate();
         var info = InfoOf(file, options);
         long bytes = info.GetPixelBufferSize(format);
         if (output.Length < bytes) throw new ArgumentException($"output must hold {bytes} bytes for {info.Width}x{info.Height} {format}.", nameof(output));
@@ -189,15 +273,23 @@ public sealed class AvifDecoderGpu : IDisposable
         if ((long)width * height * ImageInfo.BytesPerPixel(format) > int.MaxValue) throw AvifFile.Damaged($"a picture of {width}x{height} is too large");
         bool transform = options?.ApplyTransforms == true && (file.Orientation != 1 || file.CleanAperture is { } part && part != (0, 0, width, height));
         await _kernels.EnsureKernelsAsync();
+        if (options?.DisplayHeadroom != null)
+        {
+            if ((long)width * height * 8 > int.MaxValue) throw new NotSupportedException($"AVIF: a gain map is not applied to a picture of {width}x{height} here.");
+            await _tone.EnsureKernelsAsync();
+        }
         var frames = file.Frames();
 
         if (!file.Animated)
         {
             if (want != null && !want(0)) return info;
             cancellationToken.ThrowIfCancellationRequested();
+            (int, int) map = default;
+            if (options?.DisplayHeadroom is { } display && file.HasGainMap && file.ToneMap is var numbers && AvifToneMapper.Goal(numbers, display, default, default, null, null).Weight != 0)
+                map = await DecodeMapAsync(file, size => _map.Ensure(size), PixelFormat.Rgba16);
             var colour = await DecodeItemAsync(file, file.Primary!, alpha: false);
             (Av1PictureFormat, ArrayView<byte>)? alpha = file.Alpha == null ? null : await DecodeItemAsync(file, file.Alpha, alpha: true);
-            Convert(file, colour, alpha, output, format, transform);
+            Convert(file, colour, alpha, output, format, transform, options, map);
             await _accelerator.SynchronizeAsync();
             if (onFrame != null) await onFrame(frames[0]);
             return info;
@@ -225,7 +317,7 @@ public sealed class AvifDecoderGpu : IDisposable
                 if (j < k) continue;
                 if (colour is not { } c || alphaDecoder != null && alpha is null) throw AvifFile.Damaged($"frame {k} shows no picture");
                 if (c.Format.Width != width || c.Format.Height != height) throw AvifFile.Damaged($"frame {k} is {c.Format.Width}x{c.Format.Height}, the track {width}x{height}");
-                Convert(file, (c.Format, c.Planes), alpha is { } a ? (a.Format, a.Planes) : null, output, format, transform);
+                Convert(file, (c.Format, c.Planes), alpha is { } a ? (a.Format, a.Planes) : null, output, format, transform, options, default);
                 await _accelerator.SynchronizeAsync();
                 if (onFrame != null) await onFrame(frames[k]);
             }
@@ -264,8 +356,20 @@ public sealed class AvifDecoderGpu : IDisposable
     /// <summary>The facts about an AVIF file that is on the accelerator (nothing is decoded). They give the size of the output view for the decoding functions.</summary>
     public async Task<ImageInfo> ReadInfoAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength, AvifDecodeOptions? options = null) => InfoOf(await OpenAsync(file, fileLength), options);
 
-    /// <summary>Everything the container says about an AVIF file that is on the accelerator.</summary>
-    public async Task<AvifFileInfo> ReadFileInfoAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength) => FactsOf(await OpenAsync(file, fileLength), null);
+    /// <summary>Everything the container says about an AVIF file that is on the accelerator; with <paramref name="options"/>, about what decoding with them gives.</summary>
+    public async Task<AvifFileInfo> ReadFileInfoAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength, AvifDecodeOptions? options = null) => FactsOf(await OpenAsync(file, fileLength), options);
+
+    /// <summary>The numbers of the gain map of an AVIF file that is on the accelerator; null when it has none.</summary>
+    public async Task<AvifGainMapInfo?> ReadGainMapInfoAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength) => GainMapOf(await OpenAsync(file, fileLength));
+
+    /// <summary>
+    /// Decode the gain map itself, as it is stored, of an AVIF file that is on the accelerator. <paramref name="output"/> receives its RGBA pixels: width * height * 4 bytes of the size
+    /// <see cref="ReadGainMapInfoAsync(ArrayView1D{byte, Stride1D.Dense}, int)"/> gives, twice that for <see cref="PixelFormat.Rgba16"/>. To have it applied, decode with
+    /// <see cref="AvifDecodeOptions.DisplayHeadroom"/>.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">The file has no gain map.</exception>
+    public async Task<AvifGainMapInfo> DecodeGainMapAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format = PixelFormat.Rgba8)
+        => await DecodeMapIntoAsync(await OpenAsync(file, fileLength), output, format);
 
     /// <summary>The colour profile, EXIF and XMP of an AVIF file that is on the accelerator.</summary>
     public async Task<AvifMetadata> ReadMetadataAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength) => MetadataOf(await OpenAsync(file, fileLength));
@@ -327,8 +431,19 @@ public sealed class AvifDecoderGpu : IDisposable
     /// <summary>The facts about a managed AVIF file (nothing is decoded).</summary>
     public Task<ImageInfo> ReadInfoAsync(ReadOnlyMemory<byte> file, AvifDecodeOptions? options = null) => Task.FromResult(InfoOf(Open(file), options));
 
-    /// <summary>Everything the container says about a managed AVIF file.</summary>
-    public Task<AvifFileInfo> ReadFileInfoAsync(ReadOnlyMemory<byte> file) => Task.FromResult(FactsOf(Open(file), null));
+    /// <summary>Everything the container says about a managed AVIF file; with <paramref name="options"/>, about what decoding with them gives.</summary>
+    public Task<AvifFileInfo> ReadFileInfoAsync(ReadOnlyMemory<byte> file, AvifDecodeOptions? options = null) => Task.FromResult(FactsOf(Open(file), options));
+
+    /// <summary>The numbers of a managed AVIF file's gain map; null when it has none.</summary>
+    public Task<AvifGainMapInfo?> ReadGainMapInfoAsync(ReadOnlyMemory<byte> file) => Task.FromResult(GainMapOf(Open(file)));
+
+    /// <summary>Decode the gain map itself of a managed AVIF file, as it is stored.</summary>
+    /// <exception cref="InvalidOperationException">The file has no gain map.</exception>
+    public async Task<DecodedImage> DecodeGainMapAsync(ReadOnlyMemory<byte> file, PixelFormat format = PixelFormat.Rgba8)
+    {
+        var info = PictureOf(await DecodeMapToStageAsync(Open(file), format));
+        return new DecodedImage(info, await DeviceTransfer.DownloadAsync(_stageOut.View, info.GetPixelBufferSize(format)), format);
+    }
 
     /// <summary>The colour profile, EXIF and XMP of a managed AVIF file.</summary>
     public Task<AvifMetadata> ReadMetadataAsync(ReadOnlyMemory<byte> file) => Task.FromResult(MetadataOf(Open(file)));
@@ -372,9 +487,22 @@ public sealed class AvifDecoderGpu : IDisposable
     [SupportedOSPlatform("browser")]
     public Task<ImageInfo> ReadInfoAsync(TypedArray file, AvifDecodeOptions? options = null) => Task.FromResult(InfoOf(Open(file), options));
 
-    /// <summary>Everything the container says about an AVIF file held in a JS typed array.</summary>
+    /// <summary>Everything the container says about an AVIF file held in a JS typed array; with <paramref name="options"/>, about what decoding with them gives.</summary>
     [SupportedOSPlatform("browser")]
-    public Task<AvifFileInfo> ReadFileInfoAsync(TypedArray file) => Task.FromResult(FactsOf(Open(file), null));
+    public Task<AvifFileInfo> ReadFileInfoAsync(TypedArray file, AvifDecodeOptions? options = null) => Task.FromResult(FactsOf(Open(file), options));
+
+    /// <summary>The numbers of the gain map of an AVIF file held in a JS typed array; null when it has none.</summary>
+    [SupportedOSPlatform("browser")]
+    public Task<AvifGainMapInfo?> ReadGainMapInfoAsync(TypedArray file) => Task.FromResult(GainMapOf(Open(file)));
+
+    /// <summary>Decode the gain map itself of an AVIF file held in a JS typed array, as it is stored (browser accelerators only). The caller disposes the result.</summary>
+    /// <exception cref="InvalidOperationException">The file has no gain map.</exception>
+    [SupportedOSPlatform("browser")]
+    public async Task<DecodedImageJS> DecodeGainMapAsync(TypedArray file, PixelFormat format = PixelFormat.Rgba8)
+    {
+        var info = PictureOf(await DecodeMapToStageAsync(Open(file), format));
+        return new DecodedImageJS(info, await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, info.GetPixelBufferSize(format)), format);
+    }
 
     /// <summary>The colour profile, EXIF and XMP of an AVIF file held in a JS typed array.</summary>
     [SupportedOSPlatform("browser")]
@@ -430,5 +558,8 @@ public sealed class AvifDecoderGpu : IDisposable
         _gridColour.Dispose();
         _gridAlpha.Dispose();
         _noAlpha.Dispose();
+        _deep.Dispose();
+        _map.Dispose();
+        _tone.Dispose();
     }
 }

@@ -61,6 +61,7 @@
 		<EmbeddedResource Include="TestData\Quant\*" />
 		<!-- AVIF: scripts/images/make_avif_fixtures.py -->
 		<EmbeddedResource Include="TestData\Avif\*" />
+		<EmbeddedResource Include="TestData\AvifGainMap\*" />
 		<EmbeddedResource Include="TestData\Psd\*" />
 		<EmbeddedResource Include="TestData\PngPhoto\*" />
 		<EmbeddedResource Include="TestData\Jpeg\*" />

@@ -56,6 +56,10 @@ internal sealed class AvifFile
 
     private readonly byte[] _data;
     private readonly Dictionary<uint, AvifItem> _items = new();
+    /// <summary>The file names the brand 'tmap', which one with a gain map has to.</summary>
+    private bool _saysGainMap;
+    /// <summary>The groups of items that stand for each other ('altr'), the preferred one first.</summary>
+    private readonly List<uint[]> _alternatives = new();
     private (int Start, int Length) _idat;
     private uint _primary;
 
@@ -70,8 +74,10 @@ internal sealed class AvifFile
     public Mp4Track? ColorTrack, AlphaTrack;
     /// <summary>The colours are already multiplied with alpha.</summary>
     public bool Premultiplied { get; private set; }
-    /// <summary>The file also has a gain map (a tmap item): the base picture is what is decoded.</summary>
-    public bool HasGainMap { get; private set; }
+    /// <summary>The tmap item that makes another picture of the primary with a gain map, and the map; null when there is none that counts (<see cref="FindGainMap"/>).</summary>
+    public AvifItem? ToneMapped, GainMap;
+    /// <summary>The file also has a gain map: the base picture is what is decoded, unless the caller asks for more.</summary>
+    public bool HasGainMap => GainMap != null && !Animated;
 
     private AvifFile(byte[] data) => _data = data;
 
@@ -152,6 +158,7 @@ internal sealed class AvifFile
         var brands = new List<string>();
         for (int p = top[0].Start; p + 4 <= top[0].End; p += 4) if (p != top[0].Start + 4) brands.Add(Text(p, 4));
         MajorBrand = brands[0];
+        _saysGainMap = brands.Contains("tmap");
         if (!brands.Contains("avif") && !brands.Contains("avis")) throw new InvalidDataException($"brand '{MajorBrand}' without 'avif' or 'avis'");
 
         foreach (var box in top)
@@ -214,6 +221,18 @@ internal sealed class AvifFile
                         for (int i = 0; i < count; i++) to.Add(Id(ref q, version != 0));
                     }
                     break;
+                case "grpl":
+                    foreach (var g in Boxes(box.Start, box.End))
+                    {
+                        if (g.Type != "altr") continue;
+                        int q = g.Start + 8;   // version and flags, the group's number
+                        uint entities = U32(q);
+                        if (entities > (g.End - q - 4) / 4) throw new InvalidDataException("a group with fewer items than it says");
+                        var ids = new uint[entities];
+                        for (int i = 0; i < ids.Length; i++) ids[i] = U32(q + 4 + 4 * i);
+                        _alternatives.Add(ids);
+                    }
+                    break;
                 case "iprp":
                     foreach (var b in Boxes(box.Start, box.End))
                         if (b.Type == "ipco") properties = Boxes(b.Start, b.End).Select(x => (x.Type, _data.AsSpan(x.Start, x.Length).ToArray())).ToList();
@@ -260,7 +279,42 @@ internal sealed class AvifFile
             }
         }
         if (Alpha != null) Premultiplied = primary.RefersTo("prem", Alpha.Id);
-        HasGainMap = _items.Values.Any(i => i.Type == "tmap");
+        FindGainMap();
+    }
+
+    /// <summary>
+    /// The gain map, by libavif's rules: the file has the brand tmap, and a tmap item made of the primary and one other item, of a version that is known here, in a group of
+    /// alternatives that names it before the primary. Others are left alone, as the format asks of readers that do not know them. Whether the numbers make sense is seen when somebody
+    /// wants them.
+    /// </summary>
+    private void FindGainMap()
+    {
+        if (!_saysGainMap) return;
+        foreach (var item in _items.Values)
+        {
+            if (item.Type != "tmap" || !item.References.TryGetValue("dimg", out var from) || from.Count != 2 || from[0] != _primary || from[1] == _primary) continue;
+            bool preferred = _alternatives.Any(g => Array.IndexOf(g, item.Id) is >= 0 and var at && Array.IndexOf(g, _primary) > at);
+            if (!preferred || !_items.TryGetValue(from[1], out var map) || map.Type is not ("av01" or "grid") || item.Extents.Count == 0) continue;
+            byte[] data;
+            try { data = Data(item); }
+            catch (ImageDecodeException) { continue; }
+            if (!AvifToneMap.IsKnown(data)) continue;
+            (ToneMapped, GainMap) = (item, map);
+            return;
+        }
+    }
+
+    /// <summary>The numbers of the gain map (call it only when there is one).</summary>
+    public AvifToneMap ToneMap
+    {
+        get
+        {
+            var tone = ToneMapped!;
+            if (tone.Size != Primary!.Size) throw Damaged($"the picture with the gain map is {tone.Size.Width}x{tone.Size.Height}, the base {Primary.Size.Width}x{Primary.Size.Height}");
+            foreach (string turn in new[] { "clap", "irot", "imir", "pasp" })
+                if (tone.Property(turn) != null) throw Damaged($"'{turn}' belongs to the base picture and its gain map, not to the item made of them");
+            return AvifToneMap.Read(Data(tone));
+        }
     }
 
     private void ReadLocations(int p, int version)
@@ -397,20 +451,36 @@ internal sealed class AvifFile
     {
         get
         {
-            foreach (byte[] d in Colours)
-                if (d.Length >= 11 && Encoding.Latin1.GetString(d, 0, 4) == "nclx")
-                    return new AvifNclx(d[4] << 8 | d[5], d[6] << 8 | d[7], d[8] << 8 | d[9], (d[10] & 0x80) != 0);
-            return null;
+            return NclxOf(Colours);
         }
     }
+
+    public static AvifNclx? NclxOf(IEnumerable<byte[]> colours)
+    {
+        foreach (byte[] d in colours)
+            if (d.Length >= 11 && Encoding.Latin1.GetString(d, 0, 4) == "nclx")
+                return new AvifNclx(d[4] << 8 | d[5], d[6] << 8 | d[7], d[8] << 8 | d[9], (d[10] & 0x80) != 0);
+        return null;
+    }
+
+    public static byte[]? IccOf(IEnumerable<byte[]> colours)
+    {
+        foreach (byte[] d in colours)
+            if (d.Length > 4 && Encoding.Latin1.GetString(d, 0, 4) is "prof" or "rICC") return d.AsSpan(4).ToArray();
+        return null;
+    }
+
+    /// <summary>The colr boxes of an item, then those of what it is made of.</summary>
+    public IEnumerable<byte[]> ColoursOf(AvifItem item) => item.Properties.Concat(Coded(item).Properties).Where(p => p.Type == "colr").Select(p => p.Data);
+
+    /// <summary>The av1C box of an item's first coded picture.</summary>
+    public byte[] ConfigurationOf(AvifItem item) => Coded(item).Property("av1C") is { Length: >= 4 } av1C ? av1C : throw Damaged($"item {item.Id} has no AV1 configuration (av1C)");
 
     public byte[]? IccProfile
     {
         get
         {
-            foreach (byte[] d in Colours)
-                if (d.Length > 4 && Encoding.Latin1.GetString(d, 0, 4) is "prof" or "rICC") return d.AsSpan(4).ToArray();
-            return null;
+            return IccOf(Colours);
         }
     }
 

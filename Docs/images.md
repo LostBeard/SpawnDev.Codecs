@@ -267,11 +267,28 @@ AvifMetadata blocks = await avif.ReadMetadataAsync(fileBytes);               // 
   count in AVIF), and `AvifFileInfo.CleanAperture` which part is to be shown. `AvifDecodeOptions { ApplyTransforms = true }` does all that on the accelerator.
 - Colours are converted with the matrix, range and primaries of the file's colr box, or else of the AV1 stream, chroma interpolated linearly, each value rounded to the
   nearest. libavif converts in 8 bits and is a few steps away from that. Profiles and transfer curves are not applied: a PQ or HLG picture stays one
-  (`AvifFileInfo.TransferCharacteristics` 16 or 18). Of a file with a gain map the base picture is decoded.
+  (`AvifFileInfo.TransferCharacteristics` 16 or 18), unless a display or a curve is asked for (below).
 - Sequences: `ReadFramesAsync`, `ReadLoopCountAsync` (0 = without end, -1 = the file does not say), `DecodeFrameAsync` (from the last key frame before it) and
   `DecodeFramesAsync` in one pass.
 - The compressed file is read by the host in every overload, like AV1 packets; the pixels stay on the accelerator, or in JS with the `TypedArray` overloads.
 - Not decoded: constant luminance and ICtCp matrices, and items of other codecs (`NotSupportedException`).
+
+A file with a gain map (`AvifFileInfo.HasGainMap`) holds two pictures in one: the base, mostly for SDR displays, and what makes the picture for brighter ones of it. Say which display it is for:
+
+```csharp
+// a display that shows four times SDR white (log2 = 2); PQ in BT.2020, 16 bits
+var options = new AvifDecodeOptions { DisplayHeadroom = 2, OutputPrimaries = 9, OutputTransfer = 16 };
+DecodedImage bright = await avif.DecodeAsync(fileBytes, PixelFormat.Rgba16, options);
+double? applied = (await avif.ReadFileInfoAsync(fileBytes, options)).AppliedHeadroom;   // 2, or the most the file has
+AvifGainMapInfo? map = await avif.ReadGainMapInfoAsync(fileBytes);                       // its numbers; DecodeGainMapAsync: its picture
+```
+
+- Without `DisplayHeadroom` the base picture comes out as it is stored. With it and without `OutputPrimaries` and `OutputTransfer`, the result has the base picture's colours when it is that one,
+  else those the file has for the other; `ReadFileInfoAsync` with the same options says which. Light a curve cannot hold is cut off: ask for PQ (16) or HLG (18) to keep what is above SDR white.
+- Files without a gain map take the options too: `DisplayHeadroom = 0, OutputTransfer = 13` makes sRGB of a PQ picture, cut off at SDR white, without tone mapping.
+- Each value is the nearest to the exact one, white of an SDR picture being 203 nits as in libavif, which computes in floats and is a step beside it here and there, in 16 bits more for a dark
+  colour beside a bright one. A map smaller than the picture is interpolated between the middles of its samples, where libavif pins its corners to the picture's: along strong edges the two
+  differ. A picture whose colours only an ICC profile describes cannot have its gain map applied (`NotSupportedException`).
 
 `AvifEncoderGpu` writes stills and animations from RGBA8 with straight alpha, by the AV1 encoder that makes this library's AV1 videos:
 
