@@ -10,6 +10,12 @@
 - **FIXED: MP3 files with a variable bit rate could be damaged, or end the program, at a hard hit that comes out of near silence** (`Mp3EncoderGpu` with `VbrQuality`; since 1.1.0).
   A short window's gain multiplies its values by up to 16384, and that was left out where the finest step was worked out: the granule got values far over the 8206 that MP3 can hold, and its
   bits ran into its neighbour's.
+- **FIXED: a PNG or WebP file of under 100 bytes could end the program** (`WebPDecoderGpu` since 1.0.0, `PngDecoderGpu` since 1.1.4, and all that load pictures through them):
+  an offset near 2^31 in the EXIF block passed the check against the block's length, and the orientation was read about 2 GB away from the file.
+- **NEW: AV1 files with 10 and 12 bits a sample, with named colours and without colour**: `VideoFileEncodeOptions.Av1BitDepth`, `Av1Colors` (`VideoColors.Bt709`, `Bt2020`, `Bt2020Pq` and
+  `Bt2020Hlg` for high dynamic range, or any codes of H.273 with a matrix of BT.601, BT.709, SMPTE 240M or BT.2020) and `Av1Monochrome`. The frames' floats become samples of that depth
+  directly. The stream and the container (MP4's `colr` box, Matroska's Colour element) name the colours; ffmpeg and `VideoLoaderGpu` show the same pictures. Files with 8 bits and no named
+  colours stay the default.
 - **NEW: the FLAC encoder has every setting libFLAC has** (`FlacEncodeOptions`): 4 to 32 bits a sample (24 at most so far), orders of linear prediction up to 32, all of
   libFLAC's windows (`FlacWindow`, also in the notation of its tool), the coefficients' precision, partition orders up to 15, a least bit rate for silence, the streamable subset, verifying,
   and every metadata block: seek table, pictures, cue sheet, applications. `FlacMetadata.Read` reads them from any FLAC file, `FlacDecodeResult.Metadata` has them after decoding.

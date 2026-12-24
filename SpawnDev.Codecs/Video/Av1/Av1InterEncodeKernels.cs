@@ -323,7 +323,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// One thread per 16x16 position: it becomes <see cref="SplitBlock"/> where its 8x8 units with vectors of their own (whose
     /// costs are <paramref name="costs8"/>) cost less than its one vector by more than <paramref name="bias"/>, what three more blocks take to code. Four units of one
-    /// vector are a block of it, if that costs less than the block's own. At the picture's edge it is 8x8 blocks either way. <paramref name="costs"/> gets the cost of what the position is now.
+    /// vector, chosen the same way, are one block of it: its chroma is then predicted as a 16x16 block's. At the picture's edge it is 8x8 blocks either way. <paramref name="costs"/> gets the cost of what the position is now.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SplitKernel(Index1D i, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> mvs8, ArrayView<int> costs8, Av1FrameSeqEncodeParams p, int bias)
@@ -331,7 +331,7 @@ internal static class Av1InterEncodeKernels
         int cols = Cols16(p), row = i / cols, col = i - row * cols;
         int cols8 = p.FrameMiCols >> 1, rows8 = p.FrameMiRows >> 1;
         bool whole = Whole16(p, row * 4, col * 4), one = whole;
-        int cost = 0, vector = mvs8[row * 2 * cols8 + col * 2];
+        int cost = whole ? bias : 0, vector = mvs8[row * 2 * cols8 + col * 2];
         for (int k = 0; k < 4; k++)
         {
             int r = row * 2 + (k >> 1), c = col * 2 + (k & 1);
@@ -341,7 +341,6 @@ internal static class Av1InterEncodeKernels
                 one &= mvs8[r * cols8 + c] == vector;
             }
         }
-        if (whole & !one) cost += bias;
         if (!whole | cost < costs[i])
         {
             mvs[i] = one ? vector : SplitBlock;

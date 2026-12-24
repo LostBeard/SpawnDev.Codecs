@@ -1018,7 +1018,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // inter frames carry no sequence header: the one the longest of them would need takes part in the choice
             if (longestInter > 0)
                 units.Add(Av1Isobmff.ToSample(Av1KeyframeFraming.SelectLevelCandidate(
-                    Av1KeyframeFraming.BuildLevelCandidates(width, height, av1Tiles, fpsNum, fpsDen, cdef: true, _av1Inter!.Tools), longestInter).Prefix));
+                    Av1KeyframeFraming.BuildLevelCandidates(width, height, av1Tiles, fpsNum, fpsDen, cdef: true, _av1Inter!.Tools, _av1Inter.Format), longestInter).Prefix));
             Av1Isobmff.UnifySequenceHeaders(units);
             for (int k = 0; k < packets.Count; k++) packets[k] = packets[k] with { Prefix = units[k] };
         }
