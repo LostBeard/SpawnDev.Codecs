@@ -302,12 +302,12 @@ public sealed partial class PsdEncoderGpu
             var records = new BigEndian(shape.Large);
             for (int k = 0; k < layers; k++) Record(records, document.Layers[k], shape.Channels[k], lengths);
             long info = 2 + records.Length + shape.ChannelBytes(lengths);
-            int pad = (int)(-info & (boxed ? 3 : 1));
-            info += pad;
+            // (a multiple of 4 bytes, as in Photoshop's files: the length of the list counts the zeros at its end, the length of a block does not)
+            int pad = (int)(-info & 3);
             if (boxed)
             {
                 // a list of its own, behind an empty one
-                w.Size(size + 4 + 8 + size + info + blocks.Length);
+                w.Size(size + 4 + 8 + size + info + pad + blocks.Length);
                 w.Size(0);
                 w.I32(0);
                 w.BlockHead(shape.Depth == 16 ? "Lr16" : "Lr32", info);
@@ -315,8 +315,8 @@ public sealed partial class PsdEncoderGpu
             }
             else
             {
-                w.Size(size + info + 4 + blocks.Length);
-                w.Size(info);
+                w.Size(size + info + pad + 4 + blocks.Length);
+                w.Size(info + pad);
                 // the count is negative when the first channel behind the colours is the merged picture's transparency
                 w.U16(transparent ? -layers : layers);
             }

@@ -7,7 +7,7 @@ CODECS_DUMP_DIR set: every file with a list of lines that say what the document 
 from the file, without a warning, and has to write the file's structure again byte for byte."""
 import hashlib, io, logging, os, sys, warnings
 
-sys.path.insert(0, sys.argv[1])
+sys.path[:0] = [sys.argv[1], os.path.dirname(os.path.abspath(__file__))]
 import numpy as np
 import psd_reference as R
 from psd_tools import PSDImage
@@ -61,8 +61,9 @@ def read(data):
     alpha = R.merged_alpha(mode, head.channels, info.layer_count if info else 0, keys, get(1053), 1077 in resources)
     dpi, digest = get(1005), lambda n: '-' if n not in resources else sha(raw(resources[n].data))
     names = list(get(1045) or ())
+    assert all(n.endswith('\0') for n in names), 'a channel name without the closing zero that Photoshop writes'
     lines = [f'version {head.version} mode {mode} depth {depth} {w}x{h} channels {head.channels} transparency {alpha}', f'dpi {number(dpi.horizontal / 65536)}',
-             f'icc {digest(1039)} exif {digest(1058)} xmp {digest(1060)}', 'channel names ' + '|'.join(names)]
+             f'icc {digest(1039)} exif {digest(1058)} xmp {digest(1060)}', 'channel names ' + '|'.join(n[:-1] for n in names)]
     # what is said about the channels beyond the colours is as long as there are such channels
     beyond = head.channels - colours
     for n in (1006, 1045, 1053):
@@ -134,4 +135,4 @@ for name in files:
         bad += 1
         print(f'{name}: {wrong}')
 print(f'{len(files)} files, {bad} bad; {len(files) - len(other)} written again byte for byte by psd-tools' + (f', not {", ".join(other[:8])}' if other else ''))
-sys.exit(bad > 0 or not files)
+sys.exit(bad > 0 or len(other) > 0 or not files)
