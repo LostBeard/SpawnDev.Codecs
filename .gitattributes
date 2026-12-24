@@ -79,3 +79,5 @@ SpawnDev.Codecs.Demo.Shared/TestData/Vp8Lossy/*.yuv -text
 *.native binary
 *.yuv binary
 *.jpg binary
+*.psd binary
+*.z binary
