@@ -31,9 +31,12 @@ internal static class Av1DropKernels
         return !(whole & k != 0) && mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] != 0;
     }
 
+    /// <summary>Gains are kept in ints: those of 12-bit samples without their last bits.</summary>
+    public static int GainShift(Av1FrameSeqEncodeParams p) => p.BitDepth > 10 ? 4 : 0;
+
     /// <summary>Gains: thread = a plane of a block (<see cref="Locate"/>; a 16x16 block is its position's first). Pixels past the picture count for nothing.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void GainsKernel(Index1D i, ArrayView<byte> src, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> mi, ArrayView<int> gains,
+    public static void GainsKernel(Index1D i, ArrayView<int> src, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> mi, ArrayView<int> gains,
         Av1FrameSeqEncodeParams p)
     {
         int block = i / 3, plane = i - block * 3;
@@ -42,17 +45,20 @@ internal static class Av1DropKernels
         int x = plane == 0 ? miCol * 4 : miCol * 2, y = plane == 0 ? miRow * 4 : miRow * 2;
         int srcW = plane == 0 ? p.Width : p.ChromaWidth, srcH = plane == 0 ? p.Height : p.ChromaHeight;
         int srcAt = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
-        int gain = 0;   // at most 256 * 255^2
-        for (int k = 0; k < size * size; k++)
+        long gain = 0;   // at most 256 * 4095^2
+        int inside = srcW - x < size ? srcW - x : size;
+        for (int r = 0; r < size; r++)
         {
-            int r = k / size, c = k - r * size;
-            if (y + r < srcH & x + c < srcW)
-            {
-                int s = src[srcAt + (y + r) * srcW + x + c], before = s - prediction[at + r * stride + c], after = s - frame[at + r * stride + c];
-                gain += before * before - after * after;
-            }
+            int row = 0;
+            if (y + r < srcH)
+                for (int c = 0; c < inside; c++)
+                {
+                    int s = src[srcAt + (y + r) * srcW + x + c], before = s - prediction[at + r * stride + c], after = s - frame[at + r * stride + c];
+                    row += before * before - after * after;
+                }
+            gain += row;
         }
-        gains[i] = gain;
+        gains[i] = (int)(gain >> GainShift(p));
     }
 
     /// <summary>
@@ -79,7 +85,7 @@ internal static class Av1DropKernels
             int price = 0;
             Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.PlaneCoefs(slotBase, whole, block & 3, plane), true, prices, 0, ref price, 0,
                 scratch, size, plane, skipContext, signContext);
-            long with = 64L * gains[block * 3 + plane] - Av1LargeTransformKernels.Worth(args.Lambda, price);
+            long with = ((long)gains[block * 3 + plane] << (6 + GainShift(p))) - Av1LargeTransformKernels.Worth(args.Lambda, price);
             long without = -Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
                 Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (tx * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2)));
             bool keep = with > without;   // never where it has none: the same price, and no gain

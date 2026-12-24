@@ -29,6 +29,8 @@ public sealed record Mp4Av1Track
 {
     /// <summary>The AV1CodecConfigurationRecord (av1C body: marker / version byte onwards, config OBUs included).</summary>
     public required byte[] Av1C { get; init; }
+    /// <summary>The colours to name in the sample entry (a colr box; studio range), as the stream itself may. Null: none.</summary>
+    public SpawnDev.Codecs.Video.VideoColors? Colors { get; init; }
     /// <summary>Picture width.</summary>
     public required int Width { get; init; }
     /// <summary>Picture height.</summary>
@@ -496,6 +498,8 @@ public sealed class Mp4Writer : IDisposable
                     U32(e, 0x00480000); U32(e, 0x00480000); U32(e, 0); U16(e, 1);
                     Zero(e, 32); U16(e, 0x0018); U16(e, 0xFFFF);
                     Box(e, "av1C", c => c.Write(v.Av1C));
+                    if (v.Colors is { } colors)
+                        Box(e, "colr", c => { c.Write("nclx"u8); U16(c, (ushort)colors.Primaries); U16(c, (ushort)colors.Transfer); U16(c, (ushort)colors.Matrix); c.WriteByte(0); });
                     Box(e, "pasp", c => { U32(c, (uint)v.PixelAspect.H); U32(c, (uint)v.PixelAspect.V); });
                     Btrt(e, bitrate);
                 });

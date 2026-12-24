@@ -20,7 +20,7 @@ internal sealed class Av1LoopFilterGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _deblock = null!;
     private Action<Index1D, ArrayView<int>, int, int> _filterLevels = null!;
     private readonly LaunchPacer _pacer;   // every candidate is seven launches over the whole picture
-    private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum = null!;
     private readonly MemoryBuffer1D<long, Stride1D.Dense> _errors;   // per candidate the luma and the chroma error
     private MemoryBuffer1D<int, Stride1D.Dense>? _trial, _rowErrors;
@@ -41,7 +41,7 @@ internal sealed class Av1LoopFilterGpu : IDisposable
             await KernelLoadBatch.TogetherAsync(accelerator,
                 async () => filter._deblock = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Av1Deblock.DeblockKernel),
                 async () => filter._filterLevels = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Av1InterEncodeKernels.FilterLevelsKernel),
-                async () => filter._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel),
+                async () => filter._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel),
                 async () => filter._errorSum = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel));
             return filter;
         }
@@ -53,7 +53,7 @@ internal sealed class Av1LoopFilterGpu : IDisposable
     /// closest to <paramref name="source"/> (Y, U, V, tightly packed). <paramref name="frame"/> (int samples in the layout of
     /// <paramref name="p"/>) is only read; <paramref name="mi"/>, <paramref name="meta"/>, <paramref name="tables"/>: as the decoder's kernel takes them.
     /// </summary>
-    public async Task<(int Luma, int Chroma)> PickAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<byte, Stride1D.Dense> source,
+    public async Task<(int Luma, int Chroma)> PickAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> source,
         ArrayView1D<int, Stride1D.Dense> mi, ArrayView1D<int, Stride1D.Dense> meta, ArrayView1D<int, Stride1D.Dense> tables,
         Av1FrameSeqEncodeParams p, bool keyFrame)
     {
@@ -64,9 +64,11 @@ internal sealed class Av1LoopFilterGpu : IDisposable
             _trial = _acc.Allocate1D<int>(frame.Length);
             _rowErrors = _acc.Allocate1D<int>(rows);
         }
-        // libaom av1_pick_filter_level, LPF_PICK_FROM_Q, 8 bits
-        long q = Av1DequantTables.AcLookup8[p.BaseQIndex];
-        int guess = Math.Clamp((int)(((keyFrame ? q * 17563 - 421574 : q * 6017 + 650707) + (1 << 17)) >> 18), keyFrame ? 2 : 1, 63);
+        // libaom av1_pick_filter_level, LPF_PICK_FROM_Q
+        long q = Av1DequantTables.AcQuantQtx(p.BaseQIndex, 0, p.BitDepth);
+        int wanted = p.BitDepth == 8 ? (int)(((keyFrame ? q * 17563 - 421574 : q * 6017 + 650707) + (1 << 17)) >> 18)
+            : (int)(p.BitDepth == 10 ? (q * 20723 + 4060632 + (1 << 19)) >> 20 : (q * 20723 + 16242526 + (1 << 21)) >> 22) - (keyFrame ? 4 : 0);
+        int guess = Math.Clamp(wanted, keyFrame ? 2 : 1, 63);
         var levels = keyFrame ? new[] { 0, guess / 2, guess, guess * 2, guess * 4 } : new[] { 0, guess, guess * 2, guess * 4, guess * 8 };
         for (int k = 0; k < Candidates; k++)
         {
@@ -138,7 +140,7 @@ internal sealed class Av1CdefGpu : IDisposable
     private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int> _units = null!;
     private readonly LaunchPacer _pacer;   // every candidate is a few launches over the whole picture
     private Action<Index1D, ArrayView<int>, int, int, int, int, int> _strengths = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum = null!;
     private readonly MemoryBuffer1D<long, Stride1D.Dense> _errors;   // per candidate the luma and the chroma error
     private MemoryBuffer1D<int, Stride1D.Dense>? _trial, _src, _scratch, _rowErrors;
@@ -160,7 +162,7 @@ internal sealed class Av1CdefGpu : IDisposable
                 async () => cdef._cdef = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Av1Cdef.CdefKernel),
                 async () => cdef._units = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.CdefUnitsKernel),
                 async () => cdef._strengths = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, int, int>(Av1InterEncodeKernels.CdefStrengthsKernel),
-                async () => cdef._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel),
+                async () => cdef._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel),
                 async () => cdef._errorSum = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel));
             return cdef;
         }
@@ -191,7 +193,7 @@ internal sealed class Av1CdefGpu : IDisposable
     /// The strengths whose result is closest to <paramref name="source"/> (Y, U, V, tightly packed); <see cref="MarkUnits"/> first.
     /// <paramref name="frame"/> (int samples in the layout of <paramref name="p"/>) is only read.
     /// </summary>
-    public async Task<Av1CdefChoice> PickAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<byte, Stride1D.Dense> source,
+    public async Task<Av1CdefChoice> PickAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> source,
         ArrayView1D<int, Stride1D.Dense> mi, ArrayView1D<int, Stride1D.Dense> meta, Av1FrameSeqEncodeParams p)
     {
         EnsureBuffers(frame.Length, p);
@@ -222,7 +224,7 @@ internal sealed class Av1CdefGpu : IDisposable
     }
 
     /// <summary>One candidate's filtered frame (in the trial buffer) and its errors, to slot <paramref name="slot"/>.</summary>
-    private async Task TrialAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<byte, Stride1D.Dense> source, ArrayView1D<int, Stride1D.Dense> mi,
+    private async Task TrialAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> source, ArrayView1D<int, Stride1D.Dense> mi,
         ArrayView1D<int, Stride1D.Dense> meta, Av1FrameSeqEncodeParams p, Av1CdefChoice c, int slot)
     {
         _trial!.View.CopyFrom(frame);
@@ -268,7 +270,7 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _modeInfo = null!;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;
     private (int, int) _size;
-    private MemoryBuffer1D<int, Stride1D.Dense>? _frame, _mi, _meta;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _frame, _mi, _meta, _source;
 
     private Av1KeyFrameFilterGpu(Accelerator accelerator)
     {
@@ -297,12 +299,14 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
     /// Returns what its header must signal: the loop filter levels (0, 0: not filtered) and CDEF's parameters (null: CDEF off).
     /// </summary>
     public async Task<((int Luma, int Chroma) Levels, Av1CdefChoice? Cdef)> RunAsync(ArrayView1D<byte, Stride1D.Dense> recon,
-        ArrayView1D<byte, Stride1D.Dense> source, Av1FrameSeqEncodeParams p, bool deblock, bool cdef)
+        ArrayView1D<byte, Stride1D.Dense> sourceBytes, Av1FrameSeqEncodeParams p, bool deblock, bool cdef)
     {
+        int sourceLength = p.Width * p.Height + 2 * p.ChromaWidth * p.ChromaHeight;
         if (_size != (p.Width, p.Height))
         {
             DisposeFrameBuffers();
             _frame = _acc.Allocate1D<int>(recon.Length);
+            _source = _acc.Allocate1D<int>(sourceLength);
             _mi = _acc.Allocate1D<int>((long)p.FrameMiCols * p.FrameMiRows * Av1Mi.Stride);
             _meta = _acc.Allocate1D(Av1InterEncodeKernels.BuildConstants(p).AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
             var intra = new int[Av1InterEncodeKernels.Cols16(p) * ((p.FrameMiRows + 3) >> 2)];
@@ -314,6 +318,8 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
             _size = (p.Width, p.Height);
         }
         _toSamples(new Index1D(checked((int)recon.Length)), recon, _frame!.View);
+        _toSamples(new Index1D(sourceLength), sourceBytes, _source!.View);
+        var source = _source.View;
         (int Luma, int Chroma) levels = deblock ? await _filter.PickAsync(_frame.View, source, _mi!.View, _meta!.View, _tables.View, p, keyFrame: true) : (0, 0);
         await _filter.ApplyAsync(_frame.View, _mi!.View, _meta!.View, _tables.View, p, levels.Luma, levels.Chroma);
         Av1CdefChoice? strengths = null;
@@ -331,8 +337,8 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
 
     private void DisposeFrameBuffers()
     {
-        _frame?.Dispose(); _mi?.Dispose(); _meta?.Dispose();
-        _frame = _mi = _meta = null;
+        _frame?.Dispose(); _mi?.Dispose(); _meta?.Dispose(); _source?.Dispose();
+        _frame = _mi = _meta = _source = null;
         _size = default;
     }
 

@@ -126,6 +126,9 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>1: the stream has no chroma. The chroma planes are there and neutral, and no block predicts, codes or prices them (Av1InterEncodeKernels).</summary>
     public int Monochrome;
 
+    /// <summary>Bits a sample: 8, 10 or 12 (above 8 in Av1InterFrameEncoderGpu's streams alone).</summary>
+    public int BitDepth;
+
     /// <summary>Tile columns of the frame (<see cref="Av1TileLayout"/>).</summary>
     public int TileCols;
     /// <summary>Tile rows of the frame.</summary>

@@ -299,6 +299,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
             Width = width,
             Height = height,
             BaseQIndex = baseQIndex,
+            BitDepth = 8,
             YPlaneOff = 0,
             UPlaneOff = yLen,
             VPlaneOff = yLen + uvLen,

@@ -111,11 +111,11 @@ internal static class Av1InterEncodeKernels
         c[MetaAt + Av1FrameMeta.MiRows] = p.FrameMiRows;
         c[MetaAt + Av1FrameMeta.MiStride] = p.FrameMiCols;
         c[MetaAt + Av1FrameMeta.MibSizeLog2] = 4;        // 64x64 superblocks
-        // what the prediction reads: 8-bit 4:2:0, the planes as the key frame encoder's reconstruction has them (the same layout
+        // what the prediction reads: 4:2:0, the planes as the key frame encoder's reconstruction has them (the same layout
         // for the frame and its one reference, unscaled, which is read inside the picture: samples past it repeat its edge)
         c[MetaAt + Av1FrameMeta.NumPlanes] = 3;
         c[MetaAt + Av1FrameMeta.SsX] = 1; c[MetaAt + Av1FrameMeta.SsY] = 1;
-        c[MetaAt + Av1FrameMeta.BitDepth] = 8;
+        c[MetaAt + Av1FrameMeta.BitDepth] = p.BitDepth;
         c[MetaAt + Av1FrameMeta.FrameWidth] = p.Width; c[MetaAt + Av1FrameMeta.FrameHeight] = p.Height;   // the loop filter's bounds
         for (int plane = 0; plane < 3; plane++)
         {
@@ -183,32 +183,40 @@ internal static class Av1InterEncodeKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ToSamplesKernel(Index1D i, ArrayView<byte> src, ArrayView<int> dst) => dst[i] = src[i];
 
+    /// <summary>One thread per sample: a source plane as int samples, to <paramref name="dst"/> from <paramref name="at"/> on. <paramref name="most"/> above 255: two bytes a sample, the low one first.</summary>
+    public static void SourceKernel(Index1D i, ArrayView<byte> plane, ArrayView<int> dst, int at, int most)
+    {
+        int v = plane[most > 255 ? 2 * i.X : i.X];
+        if (most > 255) v |= plane[2 * i.X + 1] << 8;
+        dst[at + i] = v < most ? v : most;
+    }
+
     /// <summary>One thread per sample: the way back, samples (0 .. 255) as bytes.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ToBytesKernel(Index1D i, ArrayView<int> src, ArrayView<byte> dst) => dst[i] = (byte)src[i];
 
-    /// <summary>One thread per pixel of the picture's luma: the reference's, tightly packed (the motion search reads bytes).</summary>
+    /// <summary>One thread per pixel of the picture's luma: the reference's (or the source's), tightly packed, its upper eight bits (the motion search reads bytes).</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void LumaKernel(Index1D i, ArrayView<int> samples, ArrayView<byte> luma, int width, int stride)
+    public static void LumaKernel(Index1D i, ArrayView<int> samples, ArrayView<byte> luma, int width, int stride, int shift)
     {
         int y = i / width;
-        luma[i] = (byte)samples[y * stride + (i - y * width)];
+        luma[i] = (byte)(samples[y * stride + (i - y * width)] >> shift);
     }
 
-    /// <summary>One thread per output byte: the picture's planes (Y, U, V, cropped, tightly packed) of a frame's samples.</summary>
+    /// <summary>One thread per output byte: the picture's planes (Y, U, V, cropped, tightly packed) of a frame's samples; above 8 bits two bytes a sample, the low one first.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void PackKernel(Index1D i, ArrayView<int> samples, ArrayView<byte> dst, Av1FrameSeqEncodeParams p)
     {
-        int yLen = p.Width * p.Height, uvLen = p.ChromaWidth * p.ChromaHeight;
-        int k = i, at = 0, w = p.Width, stride = p.ReconWidth;
-        if (i >= yLen)
+        int yLen = p.Width * p.Height, uvLen = p.ChromaWidth * p.ChromaHeight, wide = p.BitDepth > 8 ? 1 : 0;
+        int k = i >> wide, at = 0, w = p.Width, stride = p.ReconWidth;
+        if (k >= yLen)
         {
             w = p.ChromaWidth; stride = p.ReconWidth >> 1;
-            k = i - yLen; at = p.ReconUOff;
+            k -= yLen; at = p.ReconUOff;
             if (k >= uvLen) { k -= uvLen; at = p.ReconVOff; }
         }
         int y = k / w;
-        dst[i] = (byte)samples[at + y * stride + (k - y * w)];
+        dst[i] = (byte)(samples[at + y * stride + (k - y * w)] >> (8 * (i & wide)));
     }
 
     /// <summary>
@@ -238,7 +246,7 @@ internal static class Av1InterEncodeKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RefineKernel(
-        Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<byte> src,
+        Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src,
         ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> costs, Av1FrameSeqEncodeParams p, int pass, int newMvCost, int size)
     {
         int size4 = size >> 2;
@@ -294,7 +302,7 @@ internal static class Av1InterEncodeKernels
                     for (int dx = 0; dx < w; dx++)
                     {
                         int d = src[p.YPlaneOff + (y + dy) * p.Width + x + dx] - Av1InterPred.PredictTranslation(reference, meta, tables, LastFrame, 0, 0, 0,
-                            mv, 0, size, size, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, 8);
+                            mv, 0, size, size, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, p.BitDepth);
                         cost += d < 0 ? -d : d;
                     }
                 if (cost < best) { best = cost; bestMv = mv; }
@@ -314,24 +322,29 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>
     /// One thread per 16x16 position: it becomes <see cref="SplitBlock"/> where its 8x8 units with vectors of their own (whose
-    /// costs are <paramref name="costs8"/>) cost less than its one vector by more than <paramref name="bias"/>, what three more blocks take to code. At the
-    /// picture's edge it is 8x8 blocks either way. <paramref name="costs"/> gets the cost of what the position is now.
+    /// costs are <paramref name="costs8"/>) cost less than its one vector by more than <paramref name="bias"/>, what three more blocks take to code. Four units of one
+    /// vector are a block of it, if that costs less than the block's own. At the picture's edge it is 8x8 blocks either way. <paramref name="costs"/> gets the cost of what the position is now.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void SplitKernel(Index1D i, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> costs8, Av1FrameSeqEncodeParams p, int bias)
+    public static void SplitKernel(Index1D i, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> mvs8, ArrayView<int> costs8, Av1FrameSeqEncodeParams p, int bias)
     {
         int cols = Cols16(p), row = i / cols, col = i - row * cols;
         int cols8 = p.FrameMiCols >> 1, rows8 = p.FrameMiRows >> 1;
-        bool whole = Whole16(p, row * 4, col * 4);
-        int cost = whole ? bias : 0;
+        bool whole = Whole16(p, row * 4, col * 4), one = whole;
+        int cost = 0, vector = mvs8[row * 2 * cols8 + col * 2];
         for (int k = 0; k < 4; k++)
         {
             int r = row * 2 + (k >> 1), c = col * 2 + (k & 1);
-            if (r < rows8 & c < cols8) cost += costs8[r * cols8 + c];
+            if (r < rows8 & c < cols8)
+            {
+                cost += costs8[r * cols8 + c];
+                one &= mvs8[r * cols8 + c] == vector;
+            }
         }
+        if (whole & !one) cost += bias;
         if (!whole | cost < costs[i])
         {
-            mvs[i] = SplitBlock;
+            mvs[i] = one ? vector : SplitBlock;
             costs[i] = cost;
         }
     }
@@ -342,7 +355,7 @@ internal static class Av1InterEncodeKernels
     /// After <see cref="ModeInfoKernel"/>: the blocks are 16x16 and 8x8.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void FilterErrorKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<byte> src,
+    public static void FilterErrorKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src,
         ArrayView<int> mi, ArrayView<int> errors, Av1FrameSeqEncodeParams p)
     {
         int cols = p.FrameMiCols >> 1, units = cols * (p.FrameMiRows >> 1);
@@ -364,7 +377,7 @@ internal static class Av1InterEncodeKernels
                 for (int dx = 0; dx < w; dx++)
                 {
                     int d = src[at + (y + dy) * width + x + dx] - Av1InterPred.PredictTranslation(reference, meta, tables, LastFrame, plane, half, half,
-                        mv, filter * 0x10001, size, size, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, 8);
+                        mv, filter * 0x10001, size, size, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, p.BitDepth);
                     error += d < 0 ? -d : d;
                 }
         }
@@ -395,7 +408,7 @@ internal static class Av1InterEncodeKernels
             int cdf = Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpTypes(left, above) * 4, best = int.MaxValue;
             for (int k = 0; k < BlockFilters; k++)
             {
-                int cost = (errors[k * units + unit] << 9) + (Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(k, cdf, BlockFilters)) * bitCost >> 9);
+                int cost = (errors[k * units + unit] << 9) + (int)((long)Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(k, cdf, BlockFilters)) * bitCost >> 9);
                 if (cost < best) { best = cost; filter = k; }
             }
         }
@@ -420,7 +433,7 @@ internal static class Av1InterEncodeKernels
     /// counts the intra positions.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void IntraKernel(Index1D i, ArrayView<byte> src, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> count,
+    public static void IntraKernel(Index1D i, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> count,
         Av1FrameSeqEncodeParams p, int bias, int modes)
     {
         int cols = Cols16(p), r16 = i / cols, c16 = i - r16 * cols;
@@ -442,7 +455,7 @@ internal static class Av1InterEncodeKernels
             for (int k = 0; k < h; k++) sum += src[at - 1 + k * p.Width];
             n += h;
         }
-        int dc = n == 0 ? 128 : (sum + (n >> 1)) / n;
+        int dc = n == 0 ? 1 << (p.BitDepth - 1) : (sum + (n >> 1)) / n;
         int limit = costs[i], best = limit;
         int tries = modes != 0 ? 5 : 1;   // DC, V, H, D45, D135
         for (int m = 0; m < tries; m++)
@@ -485,10 +498,10 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>
     /// One thread per picture row (luma, then U, then V): the squared error of the frame's row against the source, to
-    /// <paramref name="rows"/>. At most 65536 pixels * 255 * 255 does not fit an int, so rows count in units of 16 (rounded down).
+    /// <paramref name="rows"/>. At most 65536 pixels * 255 * 255 does not fit an int, so rows count in units of 16 (rounded down); of more bits a sample in as many more.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void RowErrorKernel(Index1D i, ArrayView<int> frame, ArrayView<byte> src, ArrayView<int> rows, Av1FrameSeqEncodeParams p)
+    public static void RowErrorKernel(Index1D i, ArrayView<int> frame, ArrayView<int> src, ArrayView<int> rows, Av1FrameSeqEncodeParams p)
     {
         int y = i, plane = 0;
         if (y >= p.Height) { y -= p.Height; plane = 1; }
@@ -496,13 +509,13 @@ internal static class Av1InterEncodeKernels
         int width = plane == 0 ? p.Width : p.ChromaWidth, stride = plane == 0 ? p.ReconWidth : p.ReconWidth >> 1;
         int at = (plane == 0 ? 0 : plane == 1 ? p.ReconUOff : p.ReconVOff) + y * stride;
         int srcAt = (plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff) + y * width;
-        int sum = 0, part = 0;
+        int sum = 0, part = 0, unit = 4 + 2 * (p.BitDepth - 8);
         for (int x = 0; x < width; x++)
         {
             int d = frame[at + x] - src[srcAt + x];
             part += d * d;
-            sum += part >> 4;
-            part &= 15;
+            sum += part >> unit;
+            part &= (1 << unit) - 1;
         }
         rows[i] = sum;
     }
@@ -591,9 +604,6 @@ internal static class Av1InterEncodeKernels
 
     internal static int SbCols(Av1FrameSeqEncodeParams tile) => (tile.TileMiColEnd - tile.TileMiColStart + 15) >> 4;
 
-    /// <summary>Bytes of scratch per residual thread: the prediction of a transform block, which its coding overwrites.</summary>
-    public const int PredictBytes = 256;
-
     /// <summary>
     /// The first position row of the intra wave <paramref name="wave"/>: the positions with 2 * row + column == wave, so each
     /// comes after the positions above, to its left and above right of it (the decoder may predict from all three; the one below
@@ -616,8 +626,8 @@ internal static class Av1InterEncodeKernels
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ResidualKernel(
-        Index1D i, ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs,
-        ArrayView<byte> xfByte, ArrayView<int> xfInt, ArrayView<short> xfShort, ArrayView<int> mi, Av1ResidualArgs args)
+        Index1D i, ArrayView<int> src, ArrayView<int> frame, ArrayView<int> coefs,
+        ArrayView<int> xfInt, ArrayView<short> xfShort, ArrayView<int> tab, ArrayView<int> mi, Av1ResidualArgs args)
     {
         var p = args.P;
         int cols = Cols16(p), pos = args.Start + i;
@@ -625,7 +635,6 @@ internal static class Av1InterEncodeKernels
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
         SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
         int qDc = args.QDc, qAc = args.QAc;
-        var bytes = xfByte.SubView((long)(int)i * PredictBytes, PredictBytes);
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         bool whole = IsWhole(mi, p, miRow, miCol);
@@ -639,10 +648,8 @@ internal static class Av1InterEncodeKernels
                 for (int plane = 0; plane < planes; plane++)
                 {
                     int size = PlaneSize(whole, plane), at = PlaneCoefs(slotBase, whole, k, plane), ctx = Av1FrameSequentialEncodeKernel.ContextAt(slotBase, plane, r, c);
-                    // one call site per transform size, the size a constant (as the key frame's TransformLeaf)
-                    if (size == 16) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 16, 2, tile, args.DeadZone);
-                    else if (size == 8) ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 8, 1, tile, args.DeadZone);
-                    else ResidualPlane(src, frame, coefs, at, ctx, qDc, qAc, bytes, ints, shorts, r, c, plane, 4, 0, tile, args.DeadZone);
+                    // DCT_DCT; the inverse transform's scratch is behind the coefficients of the largest block, twice
+                    TypedResidual(src, frame, coefs, at, ctx, qDc, qAc, ints, shorts, r, c, plane, size, 0, tile, ints, 512, tab, args.DeadZone);
                 }
                 Av1FrameSequentialEncodeKernel.SpreadContexts(coefs, slotBase, r, c, whole ? 4 : 2);
             }
@@ -661,7 +668,7 @@ internal static class Av1InterEncodeKernels
     /// Every transform type goes one way here (<see cref="TypedResidual"/>, DCT_DCT too: the same forward transforms, and the decoder's inverse).</remarks>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraResidualKernel(
-        Index1D i, ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs,
+        Index1D i, ArrayView<int> src, ArrayView<int> frame, ArrayView<int> coefs,
         ArrayView<int> xfInt, ArrayView<short> xfShort, ArrayView<int> tab, ArrayView<int> mi, Av1ResidualArgs args)
     {
         var p = args.P;
@@ -913,7 +920,7 @@ internal static class Av1InterEncodeKernels
     /// differences of the prediction chose modes that leave many coefficients near the quantizer step, and key frames came out 22 %
     /// larger at 50 % more error than DC alone (352x288 q100, 2026-12-20 ablation, Diag_Av1InterFrameEncoder_KeyFrameAblation).</para>
     /// </remarks>
-    private static long IntraPlane(ArrayView<byte> src, ArrayView<int> frame, int qDc, int qAc, int lambdaArg, int miRow, int miCol, int plane, int size, int bsize,
+    private static long IntraPlane(ArrayView<int> src, ArrayView<int> frame, int qDc, int qAc, int lambdaArg, int miRow, int miCol, int plane, int size, int bsize,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, ArrayView<int> mi, int modes, Av1FrameSeqEncodeParams frameP,
         ArrayView<int> ints, ArrayView<short> shorts, int deadZone, int pricesAt)
     {
@@ -976,7 +983,7 @@ internal static class Av1InterEncodeKernels
                     // the choice, and CFL's second step over its DC prediction
                     if (m == UvCflPred)
                         Av1IntraPred.CflApply(frame, at, stride, scratch, sAt, lumaAvg, size, size,
-                            plane == 1 ? cflU : Av1IntraPred.CflAlpha(mi[cell + Av1Mi.Cfl], 2), 8);
+                            plane == 1 ? cflU : Av1IntraPred.CflAlpha(mi[cell + Av1Mi.Cfl], 2), p.BitDepth);
                     continue;
                 }
                 // the residual the block would code (pixels past the picture repeat its last column / row, as the residual pass's)
@@ -984,8 +991,9 @@ internal static class Av1InterEncodeKernels
                 int srcAt = luma ? frameP.YPlaneOff : pl == 1 ? frameP.UPlaneOff : frameP.VPlaneOff;
                 // CFL: the residual's products with the luma, whose quotient is the best alpha: 64 * sum(residual * ac) / sum(ac^2)
                 // (ints: the luma's differences to its average are within 1020 on average, so 64 * |num| < 2^30 and den < 2^27.
-                // That holds for chroma blocks up to 8x8, all this encoder has: a larger one needs longs or a scaled-down luma here)
-                int num = 0, den = 0;
+                // That holds for chroma blocks up to 8x8, all this encoder has: a larger one needs longs or a scaled-down luma here. Samples
+                // of more bits count without those: the alphas next to this one are tried too)
+                int num = 0, den = 0, extra = p.BitDepth - 8;
                 for (int r = 0; r < size; r++)
                 {
                     int sy = y + r < srcH ? y + r : srcH - 1;
@@ -994,8 +1002,8 @@ internal static class Av1InterEncodeKernels
                         int sx = x + c < srcW ? x + c : srcW - 1;
                         int v = src[srcAt + sy * srcW + sx] - frame[at + r * stride + c];
                         shorts[r * size + c] = (short)v;
-                        int ac = cfl ? Av1IntraPred.CflQ3(scratch, sAt, r, c) - lumaAvg : 0;
-                        num += v * ac;
+                        int ac = cfl ? (Av1IntraPred.CflQ3(scratch, sAt, r, c) - lumaAvg) >> extra : 0;
+                        num += (v >> extra) * ac;
                         den += ac * ac;
                     }
                 }
@@ -1021,7 +1029,7 @@ internal static class Av1InterEncodeKernels
                             {
                                 int sx = x + c < srcW ? x + c : srcW - 1;
                                 shorts[r * size + c] = (short)(src[srcAt + sy * srcW + sx]
-                                    - Av1IntraPred.CflPixel(frame[at + r * stride + c], Av1IntraPred.CflQ3(scratch, sAt, r, c) - lumaAvg, al, 8));
+                                    - Av1IntraPred.CflPixel(frame[at + r * stride + c], Av1IntraPred.CflQ3(scratch, sAt, r, c) - lumaAvg, al, p.BitDepth));
                             }
                         }
                     int tt = t == 0 | cfl ? ty : 0;
@@ -1069,7 +1077,7 @@ internal static class Av1InterEncodeKernels
         }
         if (plane < 2 & palette != 0)
         {
-            long cost = Av1PaletteKernels.CostOf(mi, choice, plane) + (lambda * ModePrice(tab, pricesAt, mi, cell, above, left, plane, bsize, modes, DcPred, 0, -1, 0, 1) >> 9);
+            long cost = Av1PaletteKernels.CostOf(mi, choice, plane, p.BitDepth) + (lambda * ModePrice(tab, pricesAt, mi, cell, above, left, plane, bsize, modes, DcPred, 0, -1, 0, 1) >> 9);
             if (cost < best) { best = cost; mode = DcPred; delta = 0; txType = 0; filter = -1; }
             else palette = 0;
         }
@@ -1187,7 +1195,7 @@ internal static class Av1InterEncodeKernels
     /// the decoder makes it: read_coeffs_txb's dequantization and its inverse transform (Av1Itx.Inverse2d, scratch at
     /// <paramref name="sAt"/>), the residual added and clipped. <paramref name="p"/>: the block's tile.
     /// </summary>
-    private static void TypedResidual(ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex,
+    private static void TypedResidual(ArrayView<int> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex,
         int qDc, int qAc, ArrayView<int> ints, ArrayView<short> shorts, int miRow, int miCol, int plane, int size, int type,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, int deadZone)
     {
@@ -1210,53 +1218,31 @@ internal static class Av1InterEncodeKernels
         // ADST_DCT (1): vertical ADST; DCT_ADST (2): horizontal; ADST_ADST (3): both
         Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, size, type == 1 || type == 3, type == 2 || type == 3);
         Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, n, qDc, qAc, deadZone);
-        int any = 0;
+        int any = 0, largest = (1 << (7 + p.BitDepth)) - 1;
         for (int i = 0; i < n; i++)
         {
             int level = ints[i];
             coefs[coefBase + i] = level;
             any |= level;
-            // read_coeffs_txb's dequantization (8 bits, no quantizer matrix, no scale up to 16x16), into [n, 2n) in the decoder's
+            // read_coeffs_txb's dequantization (no quantizer matrix, no scale up to 16x16), into [n, 2n) in the decoder's
             // layout: coefficient (row r, column c) of this order at c * size + r
             int a = level < 0 ? -level : level;
             int dq = (int)(((long)a * (i == 0 ? qDc : qAc)) & 0xFFFFFF);
             dq = level < 0 ? -dq : dq;
             int row = i / size;
-            ints[n + (i - row * size) * size + row] = dq > 32767 ? 32767 : dq < -32768 ? -32768 : dq;
+            ints[n + (i - row * size) * size + row] = dq > largest ? largest : dq < -largest - 1 ? -largest - 1 : dq;
         }
         coefs[ctxIndex] = Av1CoefEncoderGpu.ContextOf(ints, 0, n);
         if (any != 0)
-            Av1Itx.Inverse2d(ints, n, size == 16 ? 2 : size == 8 ? 1 : 0, size, size, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], 8, scratch, sAt, 16);
+            Av1Itx.Inverse2d(ints, n, size == 16 ? 2 : size == 8 ? 1 : 0, size, size, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], p.BitDepth, scratch, sAt, 16);
+        int white = (1 << p.BitDepth) - 1;
         // the residual is column-major (col * size + row)
         for (int r = 0; r < size; r++)
             for (int c = 0; c < size; c++)
             {
                 int v = frame[at + r * stride + c] + (any != 0 ? ints[n + c * size + r] : 0);
-                frame[at + r * stride + c] = v < 0 ? 0 : v > 255 ? 255 : v;
+                frame[at + r * stride + c] = v < 0 ? 0 : v > white ? white : v;
             }
-    }
-
-    /// <summary>
-    /// One transform block: its prediction (in the frame: an inter block's from the motion compensation, an intra block's from
-    /// <see cref="IntraPlane"/>), the shared residual coding, the reconstruction back. <paramref name="p"/>: the block's tile.
-    /// </summary>
-    private static void ResidualPlane(
-        ArrayView<byte> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex, int qDc, int qAc,
-        ArrayView<byte> xfByte, ArrayView<int> xfInt, ArrayView<short> xfShort,
-        int miRow, int miCol, int plane, int size, int txSizeIdx, Av1FrameSeqEncodeParams p, int deadZone)
-    {
-        bool luma = plane == 0;
-        int x = luma ? miCol * 4 : miCol * 2, y = luma ? miRow * 4 : miRow * 2;
-        int stride = luma ? p.ReconWidth : p.ReconWidth >> 1;
-        int at = (luma ? 0 : plane == 1 ? p.ReconUOff : p.ReconVOff) + y * stride + x;
-        for (int r = 0; r < size; r++)
-            for (int c = 0; c < size; c++) xfByte[r * size + c] = (byte)frame[at + r * stride + c];
-        Av1FrameSequentialEncodeKernel.CodeResidual(
-            src, luma ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff,
-            luma ? p.Width : p.ChromaWidth, luma ? p.Width : p.ChromaWidth, luma ? p.Height : p.ChromaHeight,
-            xfByte, 0, size, coefs, coefBase, ctxIndex, qDc, qAc, xfByte, 0, xfInt, xfShort, x, y, size, size, txSizeIdx, deadZone);
-        for (int r = 0; r < size; r++)
-            for (int c = 0; c < size; c++) frame[at + r * stride + c] = xfByte[r * size + c];
     }
 
     /// <summary>Where a block's plane starts in the frame, and the plane's stride.</summary>
@@ -1287,7 +1273,7 @@ internal static class Av1InterEncodeKernels
         int ss = plane > 0 ? 1 : 0;
         int bw4 = 1 << (bsize / 3);   // the block's width in luma 4x4 units
         int up = plane > 0 ? miRow & ~1 : miRow, before = plane > 0 ? miCol & ~1 : miCol;   // the chroma of four 4x4 blocks starts with the first
-        Av1IntraPred.Predict(frame, at, stride, tab, scratch, sAt, txSizeIdx, mode, angleDelta, filter, plane, ss, ss, 8,
+        Av1IntraPred.Predict(frame, at, stride, tab, scratch, sAt, txSizeIdx, mode, angleDelta, filter, plane, ss, ss, frameP.BitDepth,
             size, size, 0, 0, (frameP.FrameMiCols - bw4 - miCol) * 32, (frameP.FrameMiRows - bw4 - miRow) * 32,
             up > tile.TileMiRowStart, before > tile.TileMiColStart, miRow, miCol, bsize, PartitionNone,
             Block64x64, tile.TileMiColEnd, tile.TileMiRowEnd, edgeFilter, edgeType);
@@ -1329,6 +1315,7 @@ internal static class Av1InterEncodeKernels
     /// Merge pass, after the skip pass, for <paramref name="log2"/> 1, 2, 3: thread = one position of a 16x16, 32x32, 64x64 block that lies inside the picture
     /// (raster; the picture's width in such blocks, rounded down, a row). Its four quarters become that block where each is one block, all four are predicted
     /// with the same vector and filter and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
+    /// 8x8 blocks have chroma of 4x4, whose filters are of four taps where a 16x16 block's are of eight: they are merged where the vector ends on whole chroma samples.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void MergeKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int log2)
@@ -1336,7 +1323,7 @@ internal static class Av1InterEncodeKernels
         int size4 = 2 << log2, half = size4 >> 1, cols = p.FrameMiCols / size4;
         int miRow = i / cols * size4, miCol = (i - i / cols * cols) * size4;
         int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
-        bool same = true;
+        bool same = log2 > 1 | p.Monochrome != 0 | (mi[first + Av1Mi.Mv0] & 0x000F000F) == 0;   // (a sixteenth of a chroma sample a step)
         for (int k = 0; k < 4; k++)
         {
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;

@@ -148,7 +148,7 @@ internal static class Av1RestorationEncodeKernels
     /// their 3 products with the error (samples in eighths).
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void WienerRowKernel(Index1D i, ArrayView<int> src, ArrayView<int> deb, ArrayView<byte> source, ArrayView<int> st, ArrayView<int> cand,
+    public static void WienerRowKernel(Index1D i, ArrayView<int> src, ArrayView<int> deb, ArrayView<int> source, ArrayView<int> st, ArrayView<int> cand,
         ArrayView<long> sums, Av1FrameSeqEncodeParams p, int pass)
     {
         var r = RowOf(st, i, p);
@@ -156,6 +156,7 @@ internal static class Av1RestorationEncodeKernels
         int f = r.Unit * CandidateStride + (across ? Av1LrUnit.V0 : Av1LrUnit.H0);
         int f0 = cand[f], f1 = cand[f + 1], f2 = cand[f + 2], f3 = 128 - 2 * (f0 + f1 + f2);
         long a00 = 0, a01 = 0, a02 = 0, a11 = 0, a12 = 0, a22 = 0, b0 = 0, b1 = 0, b2 = 0;
+        int less = p.BitDepth > 10 ? 2 : 0;   // 12 bits: samples in halves, so that the products fit
         for (int x = r.X0; x < r.X1; x++)
         {
             int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
@@ -167,7 +168,7 @@ internal static class Av1RestorationEncodeKernels
                     int far = k < 0 ? -k : k, tap = far == 3 ? f0 : far == 2 ? f1 : far == 1 ? f2 : f3;
                     sum += tap * Av1LoopRestoration.S(src, deb, r.At, r.Stride, r.Width, r.Height, r.Top, r.Bottom, x + (across ? j : k), r.Y + (across ? k : j));
                 }
-                int t = (sum + 8) >> 4, out3 = j < 0 ? -j : j;
+                int t = (sum + (1 << (3 + less))) >> (4 + less), out3 = j < 0 ? -j : j;
                 s0 += out3 == 3 ? t : 0;
                 s1 += out3 == 2 ? t : 0;
                 s2 += out3 == 1 ? t : 0;
@@ -175,7 +176,7 @@ internal static class Av1RestorationEncodeKernels
             }
             // a tap adds its two samples and takes them from the middle one (the taps' sum stays 1)
             s0 -= 2 * s3; s1 -= 2 * s3; s2 -= 2 * s3;
-            int e = (source[r.SourceAt + x] << 3) - s3;
+            int e = (source[r.SourceAt + x] << (3 - less)) - s3;
             a00 += s0 * s0; a01 += s0 * s1; a02 += s0 * s2;
             a11 += s1 * s1; a12 += s1 * s2; a22 += s2 * s2;
             b0 += s0 * e; b1 += s1 * e; b2 += s2 * e;
@@ -238,15 +239,18 @@ internal static class Av1RestorationEncodeKernels
     /// (<see cref="Av1LoopRestoration.SgrFilters"/>), 3, and theirs with the source's difference, 2 (samples in sixteenths).
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void SelfGuidedRowKernel(Index1D i, ArrayView<int> src, ArrayView<int> deb, ArrayView<byte> source, ArrayView<int> st, ArrayView<int> tab,
+    public static void SelfGuidedRowKernel(Index1D i, ArrayView<int> src, ArrayView<int> deb, ArrayView<int> source, ArrayView<int> st, ArrayView<int> tab,
         ArrayView<long> sums, Av1FrameSeqEncodeParams p, int ep)
     {
         var r = RowOf(st, i, p);
         long h00 = 0, h01 = 0, h11 = 0, c0 = 0, c1 = 0;
+        int less = p.BitDepth > 10 ? 2 : 0;   // 12 bits: samples in quarters, so that the products fit
         for (int x = r.X0; x < r.X1; x++)
         {
-            int u = Av1LoopRestoration.SgrFilters(src, deb, r.At, r.Stride, r.Width, r.Height, r.Top, r.Bottom, x, r.Y, tab, ep, 8, out int f0, out int f1);
-            int e = (source[r.SourceAt + x] << 4) - u;
+            int u = Av1LoopRestoration.SgrFilters(src, deb, r.At, r.Stride, r.Width, r.Height, r.Top, r.Bottom, x, r.Y, tab, ep, p.BitDepth, out int f0, out int f1);
+            int e = ((source[r.SourceAt + x] << 4) - u) >> less;
+            f0 >>= less;
+            f1 >>= less;
             h00 += f0 * f0; h01 += f0 * f1; h11 += f1 * f1;
             c0 += f0 * e; c1 += f1 * e;
         }
@@ -308,10 +312,10 @@ internal static class Av1RestorationEncodeKernels
 
     /// <summary>The squared error of a row in a unit.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ErrorRowKernel(Index1D i, ArrayView<int> frame, ArrayView<byte> source, ArrayView<int> st, ArrayView<long> sums, Av1FrameSeqEncodeParams p)
+    public static void ErrorRowKernel(Index1D i, ArrayView<int> frame, ArrayView<int> source, ArrayView<int> st, ArrayView<long> sums, Av1FrameSeqEncodeParams p)
     {
         var r = RowOf(st, i, p);
-        int sum = 0;   // at most 384 pixels of 255^2
+        long sum = 0;   // at most 384 pixels of 4095^2
         for (int x = r.X0; x < r.X1; x++)
         {
             int d = frame[r.At + r.Y * r.Stride + x] - source[r.SourceAt + x];

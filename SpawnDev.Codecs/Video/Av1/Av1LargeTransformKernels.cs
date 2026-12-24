@@ -148,7 +148,7 @@ internal static class Av1LargeTransformKernels
 
     /// <summary>Residual: thread = sample; the source's last row and column go on past the picture.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ResidualKernel(Index1D i, ArrayView<byte> src, ArrayView<int> prediction, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
+    public static void ResidualKernel(Index1D i, ArrayView<int> src, ArrayView<int> prediction, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
     {
         int block = Locate(i, a.Log2, out int plane, out _, out _, out int col, out int row);
         if (blocks[block * BlockInts] == 0) return;
@@ -157,7 +157,7 @@ internal static class Av1LargeTransformKernels
         work[i] = Source(src, a.P, plane, miRow, miCol, col, row) - prediction[at + row * stride + col];
     }
 
-    private static int Source(ArrayView<byte> src, Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, int col, int row)
+    private static int Source(ArrayView<int> src, Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, int col, int row)
     {
         int w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
         int x = (plane == 0 ? miCol * 4 : miCol * 2) + col, y = (plane == 0 ? miRow * 4 : miRow * 2) + row;
@@ -177,8 +177,8 @@ internal static class Av1LargeTransformKernels
         if (blocks[block * BlockInts] == 0) return;
         int from = (pass == 0 ? 0 : a.Half) + start + line * n, to = (pass == 0 ? a.Half : 0) + i;
         int step = 64 / n * frequency;
-        // the rows' inputs have 20 bits: their products are summed in two parts of 10, so that each sum fits 32
-        int split = pass == 0 ? 0 : 10, mask = (1 << split) - 1;
+        // the rows' inputs have 20 bits: their products are summed in two parts of 10, so that each sum fits 32; the columns' those above 8 apart
+        int extra = a.P.BitDepth - 8, split = pass == 0 ? extra : 10, mask = (1 << split) - 1;
         int high = 0, low = 0;
         if (frequency < 32)
             for (int k = 0; k < n; k++)
@@ -187,8 +187,8 @@ internal static class Av1LargeTransformKernels
                 high += (v >> split) * c;
                 low += (v & mask) * c;
             }
-        // six fraction bits after the columns; after the rows the scale of the size (Scale): 1, 1/4, 1/16 of the plain sums at 16, 32, 64
-        int shift = pass == 0 ? 8 : 10 + 2 * Scale(n);
+        // six fraction bits after the columns, less those above 8; after the rows the scale of the size (Scale): 1, 1/4, 1/16 of the plain sums at 16, 32, 64
+        int shift = pass == 0 ? 8 : 10 + 2 * Scale(n) - extra;
         work[to] = (high + (low >> split) + (1 << (shift - 1))) >> shift;
     }
 
@@ -204,9 +204,9 @@ internal static class Av1LargeTransformKernels
         int block = Locate(i, a.Log2, out _, out int n, out int start, out _, out _);
         if (blocks[block * BlockInts] == 0) return;
         int c = work[i], q = i == start ? a.QDc : a.QAc, scale = Scale(n), level = Av1ForwardQuantizerGpu.LevelOf(Abs(c) << scale, q, a.DeadZone);
-        int value = ((level * q) & 0xFFFFFF) >> scale;   // read_coeffs_txb's, 8 bits a sample
+        int value = ((level * q) & 0xFFFFFF) >> scale, most = 1 << (7 + a.P.BitDepth);   // read_coeffs_txb's
         coefs[a.LevelsAt + a.Half + i] = c < 0 ? -level : level;
-        work[i] = c < 0 ? (value > 32768 ? -32768 : -value) : value > 32767 ? 32767 : value;
+        work[i] = c < 0 ? (value > most ? -most : -value) : value >= most ? most - 1 : value;
     }
 
     /// <summary>
@@ -305,7 +305,7 @@ internal static class Av1LargeTransformKernels
     /// cost a block of few coefficients a good part of what its transform promises.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ChooseKernel(Index1D i, ArrayView<byte> src, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> coefs, ArrayView<int> blocks,
+    public static void ChooseKernel(Index1D i, ArrayView<int> src, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> coefs, ArrayView<int> blocks,
         ArrayView<int> work, Av1LargeTransformArgs a)
     {
         var p = a.P;
@@ -313,23 +313,30 @@ internal static class Av1LargeTransformKernels
         if (blocks[record] == 0) return;
         int samples = BlockAt(block, a.Log2);
         long whole = 0;
-        int taken = 0, off = 0;   // the quarters' and the block's: at most 6144 * 255^2
+        long taken = 0, off = 0;   // the quarters' and the block's
         bool any = false;
         for (int plane = 0; plane < 3; plane++)
         {
             int n = SizeOf(a.Log2, plane), from = samples + PlaneOffset(a.Log2, plane);
             int at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
-            int gain = 0, sum = 0, dc = coefs[a.LevelsAt + a.Half + from];
-            for (int k = 0; k < n * n; k++)
+            long gain = 0;
+            int sum = 0, dc = coefs[a.LevelsAt + a.Half + from];
+            for (int col = 0; col < n; col++)
             {
-                int col = k / n, row = k - col * n;
-                sum += Abs(coefs[a.LevelsAt + a.Half + from + k]);
-                int s = Source(src, p, plane, miRow, miCol, col, row), pixel = at + row * stride + col, predicted = prediction[pixel];
-                int before = s - predicted, after = s - frame[pixel], own = s - Sample(predicted + work[from + k]);
-                taken += before * before - after * after;
-                gain += before * before - own * own;
+                int quarters = 0, whole1 = 0;   // of a column: at most 64 * 4095^2
+                for (int row = 0; row < n; row++)
+                {
+                    int k = col * n + row;
+                    sum += Abs(coefs[a.LevelsAt + a.Half + from + k]);
+                    int s = Source(src, p, plane, miRow, miCol, col, row), pixel = at + row * stride + col, predicted = prediction[pixel];
+                    int before = s - predicted, after = s - frame[pixel], own = s - Sample(predicted + work[from + k], p);
+                    quarters += before * before - after * after;
+                    whole1 += before * before - own * own;
+                }
+                taken += quarters;
+                gain += whole1;
             }
-            long value = 64L * gain - Worth(a, blocks[record + 4 + plane]), none = -Worth(a, blocks[record + WithoutAt + plane]);
+            long value = 64 * gain - Worth(a, blocks[record + 4 + plane]), none = -Worth(a, blocks[record + WithoutAt + plane]);
             bool coded = sum != 0 & value > none;
             whole += coded ? value : none;
             if (coded) off += gain;
@@ -346,9 +353,9 @@ internal static class Av1LargeTransformKernels
         }
         int price = 0;
         for (int k = 3; k < PricedPlanes; k++) price += blocks[record + 4 + k];
-        blocks[record + GainAt] = off;
-        blocks[record + GainAt + 1] = taken;
-        if (whole >= 64L * taken - Worth(a, price)) blocks[record] = Chosen;
+        blocks[record + GainAt] = (int)(off >> (2 * (p.BitDepth - 8)));   // diagnostics, in 8 bits' units
+        blocks[record + GainAt + 1] = (int)(taken >> (2 * (p.BitDepth - 8)));
+        if (whole >= 64 * taken - Worth(a, price)) blocks[record] = Chosen;
     }
 
     /// <summary>
@@ -387,7 +394,11 @@ internal static class Av1LargeTransformKernels
         coefs[a.LevelsAt + i] = blocks[block * BlockInts + 1 + plane] != 0 ? coefs[a.LevelsAt + a.Half + i] : 0;
     }
 
-    private static int Sample(int v) => v < 0 ? 0 : v > 255 ? 255 : v;
+    private static int Sample(int v, Av1FrameSeqEncodeParams p)
+    {
+        int white = (1 << p.BitDepth) - 1;
+        return v < 0 ? 0 : v > white ? white : v;
+    }
 
     /// <summary>The decoder's transform records (<see cref="Av1TxRec"/>) of the candidates: thread = a plane of a block.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
@@ -408,7 +419,7 @@ internal static class Av1LargeTransformKernels
         if (blocks[block * BlockInts] != Chosen) return;
         BlockOf(a.Log2 == 3 ? block >> 2 : block, a, out int miRow, out int miCol);
         int at = Av1InterEncodeKernels.PlaneAt(a.P, plane, miRow, miCol, out int stride) + row * stride + col;
-        frame[at] = Sample(prediction[at] + (blocks[block * BlockInts + 1 + plane] != 0 ? work[i] : 0));
+        frame[at] = Sample(prediction[at] + (blocks[block * BlockInts + 1 + plane] != 0 ? work[i] : 0), a.P);
     }
 
     /// <summary>The grid: thread = mode-info cell. A chosen block's size and skip flag, and its entropy contexts to every unit's place in the slots.</summary>

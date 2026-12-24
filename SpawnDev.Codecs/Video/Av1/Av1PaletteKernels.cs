@@ -69,7 +69,10 @@ internal static class Av1PaletteKernels
     public static int SizeOf(ArrayView<int> mi, int choice, int plane) => (mi[choice + SizesAt] >> (plane * 8)) & 255;
 
     /// <summary>What that palette costs, without the flag that says there is one.</summary>
-    public static int CostOf(ArrayView<int> mi, int choice, int plane) => mi[choice + CostAt + plane];
+    public static long CostOf(ArrayView<int> mi, int choice, int plane, int bitDepth) => (long)mi[choice + CostAt + plane] << CostShift(bitDepth);
+
+    /// <summary>Costs grow with the square of the samples: those of more than 8 bits are kept without the bits that adds.</summary>
+    private static int CostShift(int bitDepth) => 2 * (bitDepth - 8);
 
     /// <summary>A block's prediction from its palette: <paramref name="size"/> x <paramref name="size"/> pixels of plane 0 to 2 at <paramref name="at"/>.</summary>
     public static void Paint(ArrayView<int> mi, int choice, int plane, int size, ArrayView<int> frame, int at, int stride)
@@ -85,7 +88,7 @@ internal static class Av1PaletteKernels
     /// <see cref="ScratchInts"/> and Av1FrameSequentialEncodeKernel.XfShortLength a thread.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ChooseKernel(Index1D i, ArrayView<byte> src, ArrayView<int> mi, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> scratch,
+    public static void ChooseKernel(Index1D i, ArrayView<int> src, ArrayView<int> mi, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> scratch,
         ArrayView<short> shorts, Av1ResidualArgs args)
     {
         var p = args.P;
@@ -111,7 +114,7 @@ internal static class Av1PaletteKernels
     }
 
     /// <summary>A source pixel of plane 0 to 2; past the picture its last column or row, as the residual passes take it.</summary>
-    private static int Source(ArrayView<byte> src, Av1FrameSeqEncodeParams p, int plane, int x, int y)
+    private static int Source(ArrayView<int> src, Av1FrameSeqEncodeParams p, int plane, int x, int y)
     {
         int w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
         int at = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
@@ -130,7 +133,7 @@ internal static class Av1PaletteKernels
         return best;
     }
 
-    private static void ChoosePlane(ArrayView<byte> src, ArrayView<int> mi, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> io, ArrayView<short> residual,
+    private static void ChoosePlane(ArrayView<int> src, ArrayView<int> mi, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> io, ArrayView<short> residual,
         Av1ResidualArgs args, int choice, int miRow, int miCol, int plane, int size)
     {
         var p = args.P;
@@ -140,9 +143,9 @@ internal static class Av1PaletteKernels
         for (int k = 0; k < pixels & distinct <= MostDistinct; k++)
         {
             int a = Source(src, p, plane, x + k % size, y + k / size), b = plane == 0 ? 0 : Source(src, p, 2, x + k % size, y + k / size);
-            int key = a << 8 | b, at = 0;
-            while (at < distinct && (io[DistinctAt + at * 3] << 8 | io[DistinctAt + at * 3 + 1]) < key) at++;
-            bool known = at < distinct && (io[DistinctAt + at * 3] << 8 | io[DistinctAt + at * 3 + 1]) == key;
+            int key = a << 16 | b, at = 0;
+            while (at < distinct && (io[DistinctAt + at * 3] << 16 | io[DistinctAt + at * 3 + 1]) < key) at++;
+            bool known = at < distinct && (io[DistinctAt + at * 3] << 16 | io[DistinctAt + at * 3 + 1]) == key;
             if (known) io[DistinctAt + at * 3 + 2]++;
             else
             {
@@ -159,7 +162,7 @@ internal static class Av1PaletteKernels
         if (distinct < 2 | distinct > MostDistinct) return;
 
         int most = distinct < MostColors ? distinct : MostColors, planes = plane + 1, sizeCtx = size << plane == 16 ? 2 : 0;
-        long best = int.MaxValue;   // costs are kept in ints: a dearer palette is none
+        long best = int.MaxValue;   // costs are kept in ints (CostShift): a dearer palette is none
         for (int n = 2; n <= most; n++)
         {
             for (int c = 0; c < n; c++)
@@ -194,7 +197,7 @@ internal static class Av1PaletteKernels
             }
             // ascending in Y or U, as they are coded; two of the same are a smaller palette, which had its turn
             for (int c = 1; c < n; c++)
-                for (int e = c; e > 0 && (io[CentersAt + e] << 8 | io[CentersAt + 8 + e]) < (io[CentersAt + e - 1] << 8 | io[CentersAt + 7 + e]); e--)
+                for (int e = c; e > 0 && (io[CentersAt + e] << 16 | io[CentersAt + 8 + e]) < (io[CentersAt + e - 1] << 16 | io[CentersAt + 7 + e]); e--)
                     for (int row = 0; row < 16; row += 8)
                     {
                         int v = io[CentersAt + row + e];
@@ -208,7 +211,7 @@ internal static class Av1PaletteKernels
                 for (int k = 0; k < pixels; k++)
                     io[PixelsAt + k] = Nearest(io, n, Source(src, p, plane, x + k % size, y + k / size), plane == 0 ? 0 : Source(src, p, 2, x + k % size, y + k / size));
                 int price = Av1SymbolPrice.Of(prices, SizeEntry(n, plane, sizeCtx));
-                Colors<Av1SymbolPrice>(prices, 0, ref price, io, CentersAt, n, plane, io, 0, 0);
+                Colors<Av1SymbolPrice>(prices, 0, ref price, io, CentersAt, n, plane, io, 0, 0, p.BitDepth);
                 Map<Av1SymbolPrice>(prices, 0, ref price, io, PixelsAt, io.SubView(OrderAt, 16), tab, n, plane, size);
                 long cost = (long)args.Lambda * price >> 9;
                 for (int sub = 0; sub < planes; sub++)
@@ -218,6 +221,7 @@ internal static class Av1PaletteKernels
                     Av1ForwardTypedGpu.Forward2d(residual, io, 0, pixels, 2 * pixels, size, false, false);
                     cost += Av1InterEncodeKernels.RdCost(io, pixels, args.QDc, args.QAc, args.Lambda, args.DeadZone, true);
                 }
+                cost >>= CostShift(p.BitDepth);
                 if (cost < best)
                 {
                     best = cost;
@@ -273,7 +277,7 @@ internal static class Av1PaletteKernels
                 int leftN = left >= 0 ? (mi[left + Av1Mi.PaletteSize] >> (plane * 8)) & 255 : 0;
                 int aboveAt = aboveN > 0 ? ChoiceOf(mi, p, above) + ColorsAt + plane * 8 : 0, leftAt = leftN > 0 ? ChoiceOf(mi, p, left) + ColorsAt + plane * 8 : 0;
                 int cached = Av1ParseKernels.MergePalettes(mi, aboveAt, aboveN, leftAt, leftN, loc, LocCache);
-                Colors<Av1EverySymbol>(sym, slotBase, ref n, mi, choice + ColorsAt + plane * 8, size, plane, loc, LocCache, cached);
+                Colors<Av1EverySymbol>(sym, slotBase, ref n, mi, choice + ColorsAt + plane * 8, size, plane, loc, LocCache, cached, p.BitDepth);
             }
         }
     }
@@ -298,7 +302,7 @@ internal static class Av1PaletteKernels
     /// write_palette_colors_y / _uv: the <paramref name="size"/> colours at <paramref name="at"/> of <paramref name="colors"/> (Y, or U and 8 ints behind them V).
     /// A bit for each colour of the cache (<paramref name="cached"/> of them) until all are found, the others by their differences; V in differences or whole.
     /// </summary>
-    private static void Colors<TSink>(ArrayView<int> to, long toAt, ref int n, ArrayView<int> colors, int at, int size, int plane, ArrayView<int> cache, int cacheAt, int cached)
+    private static void Colors<TSink>(ArrayView<int> to, long toAt, ref int n, ArrayView<int> colors, int at, int size, int plane, ArrayView<int> cache, int cacheAt, int cached, int bitDepth)
         where TSink : struct, IAv1CoefficientSink
     {
         int flags = 0, asked = 0, used = 0, found = 0;
@@ -321,21 +325,21 @@ internal static class Av1PaletteKernels
                 previous = v;
             }
         int bits = Av1ParseKernels.CeilLog2(most + 1 - least), range = 0;
-        if (bits < 5) bits = 5;
+        if (bits < bitDepth - 3) bits = bitDepth - 3;
         previous = -1;
-        // V: by differences modulo 256 where that takes fewer bits
-        int mostV = 0, same = 0;
+        // V: by differences modulo 256 (of 8 bits) where that takes fewer bits
+        int mostV = 0, same = 0, all = 1 << bitDepth;
         for (int c = 1; c < size & plane == 1; c++)
         {
             int d = colors[at + 8 + c] - colors[at + 7 + c];
             d = d < 0 ? -d : d;
-            d = 256 - d < d ? 256 - d : d;
+            d = all - d < d ? all - d : d;
             if (d > mostV) mostV = d;
             if (d == 0) same++;
         }
         int bitsV = Av1ParseKernels.CeilLog2(mostV + 1);
-        if (bitsV < 4) bitsV = 4;
-        bool differences = 10 + (bitsV + 1) * (size - 1) - same < 8 * size;
+        if (bitsV < bitDepth - 4) bitsV = bitDepth - 4;
+        bool differences = 2 + bitDepth + (bitsV + 1) * (size - 1) - same < bitDepth * size;
 
         // one place that writes: [0] the cache's flags, then Y's or U's colours, then V's
         int end = 1 + size * (plane + 1);
@@ -352,9 +356,9 @@ internal static class Av1PaletteKernels
                     {
                         // the first whole, and where more follow how many bits their differences have
                         bool more = size - found > 1;
-                        value = more ? v << 2 | (bits - 5) : v;
-                        count = more ? 10 : 8;
-                        range = 256 - v - least;
+                        value = more ? v << 2 | (bits - bitDepth + 3) : v;
+                        count = more ? bitDepth + 2 : bitDepth;
+                        range = all - v - least;
                     }
                     else
                     {
@@ -372,21 +376,21 @@ internal static class Av1PaletteKernels
                 int c = e - 1 - size, v = colors[at + 8 + c];
                 if (c == 0)
                 {
-                    value = differences ? (4 | (bitsV - 4)) << 8 | v : v;
-                    count = differences ? 11 : 9;
+                    value = differences ? (4 | (bitsV - bitDepth + 4)) << bitDepth | v : v;
+                    count = bitDepth + (differences ? 3 : 1);
                 }
                 else if (differences)
                 {
                     int d = v - colors[at + 7 + c], negative = d < 0 ? 1 : 0;
                     d = d < 0 ? -d : d;
-                    if (256 - d < d) { d = 256 - d; negative = 1 - negative; }
+                    if (all - d < d) { d = all - d; negative = 1 - negative; }
                     value = d == 0 ? 0 : d << 1 | negative;
                     count = d == 0 ? bitsV : bitsV + 1;
                 }
                 else
                 {
                     value = v;
-                    count = 8;
+                    count = bitDepth;
                 }
             }
             if (count > 0) default(TSink).Put(to, toAt, ref n, 0, Av1SymbolStreamGpu.BitsEntry(value, count));

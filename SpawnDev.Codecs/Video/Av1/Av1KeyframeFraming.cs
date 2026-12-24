@@ -41,7 +41,15 @@ internal enum Av1SequenceTools
 /// <param name="StillPicture">The stream is one picture.</param>
 /// <param name="FullRange">Samples from 0 to 255 instead of studio range.</param>
 /// <param name="Color">The colour primaries, transfer characteristics and matrix coefficients (ITU-T H.273); null: not named.</param>
-internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool StillPicture = false, bool FullRange = false, (int Primaries, int Transfer, int Matrix)? Color = null);
+/// <param name="ExtraBits">Bits a sample above 8: 0, 2 or 4.</param>
+internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool StillPicture = false, bool FullRange = false, (int Primaries, int Transfer, int Matrix)? Color = null, int ExtraBits = 0)
+{
+    /// <summary>Bits a sample.</summary>
+    public int BitDepth => 8 + ExtraBits;
+
+    /// <summary>seq_profile: 12 bits are of the professional one.</summary>
+    public int Profile => ExtraBits > 2 ? 2 : 0;
+}
 
 /// <summary>What an inter frame's header says of its vectors.</summary>
 /// <param name="HighPrecision">They have eighths of a pixel (allow_high_precision_mv).</param>
@@ -216,12 +224,12 @@ internal static class Av1KeyframeFraming
     {
         return new Av1SequenceHeaderConfig
         {
-            SeqProfile = 0,
+            SeqProfile = format.Profile,
             SeqLevelIdx0 = level.SeqLevelIdx,
             SeqTier0 = level.SeqTier,
             MaxFrameWidth = width,
             MaxFrameHeight = height,
-            BitDepth = 8,
+            BitDepth = format.BitDepth,
             Monochrome = format.Monochrome,
             StillPicture = format.StillPicture,
             SubsamplingX = 1,

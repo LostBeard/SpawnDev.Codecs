@@ -132,6 +132,19 @@ public sealed record VideoFileEncodeOptions
     /// </summary>
     public int? Av1LevelLimit { get; init; }
     /// <summary>
+    /// AV1: the bits of a sample, 8, 10 or 12. 10 keep smooth gradients free of bands, also at small sizes, and the frames' floats are then not cut to 8 bits first; every AV1
+    /// decoder shows them (the Main profile). 12 are of the Professional profile, which hardware decoders do not have.
+    /// </summary>
+    public int Av1BitDepth { get; init; } = 8;
+    /// <summary>
+    /// AV1: the colours the file names and whose matrix the frames are converted with, such as <see cref="VideoColors.Bt709"/> or, for high dynamic range,
+    /// <see cref="VideoColors.Bt2020Pq"/>. The frames' values count as R, G, B of those colours, by that curve: nothing but the matrix is applied. Null: BT.601's matrix, and the
+    /// file names no colours.
+    /// </summary>
+    public VideoColors? Av1Colors { get; init; }
+    /// <summary>AV1: a film without colour: only the frames' luma is coded.</summary>
+    public bool Av1Monochrome { get; init; }
+    /// <summary>
     /// VP8: the token partitions of a frame, 1, 2, 4 or 8: a decoder can read each with its own thread; every one past the first costs a frame
     /// about seven bytes. The pictures are the same. Null: 1, from 640x480 on 4, from 1280x720 on 8.
     /// </summary>
@@ -472,6 +485,11 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (options.VideoTwoPass && options.VideoBitrate == null) throw new ArgumentException("VideoTwoPass divides the bytes of VideoBitrate, which it needs.", nameof(options));
         if (options.DisplaySize is { } show && (show.Width is < 1 or > 65535 || show.Height is < 1 or > 65535))
             throw new ArgumentOutOfRangeException(nameof(options), "A display size is 1 .. 65535 each way.");
+        if (av1)
+        {
+            if (options.Av1BitDepth is not (8 or 10 or 12)) throw new ArgumentOutOfRangeException(nameof(options), "AV1 samples have 8, 10 or 12 bits.");
+            options.Av1Colors?.Check(nameof(options));
+        }
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
         if (codec == VideoCodec.Vp9)
         {
@@ -505,7 +523,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             double fps = (double)fpsNum / fpsDen;
             // a guess of what a first frame takes starts from them: as many as a 4:2:0 picture of that many samples has
             long pixels = (long)width * height * (codec == VideoCodec.Vp9 ? options.Vp9Chroma : ChromaSampling.Yuv420).MacroblockSamples() / ChromaSampling.Yuv420.MacroblockSamples();
-            var steps = QuantizerSteps(codec, options.Vp9BitDepth);
+            var steps = QuantizerSteps(codec, PlaneFormat.Of(codec, options).BitDepth);
             int finest = options.QIndex ?? (codec == VideoCodec.Vp8 ? 0 : 1);
             if (options.VideoTwoPass)
             {
@@ -530,7 +548,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         var sound = hasSound ? await SoundTrackEncoder.EncodeAsync(_acc, audio!, options) : null;
 
         var layout = new DeviceFileLayout();
-        var format = codec == VideoCodec.Vp9 ? Vp9Format.Of(options) : Vp9Format.Usual;
+        var format = PlaneFormat.Of(codec, options);
         if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, sound, (int)options.Vp8Version, format, options.DisplaySize == (width, height) ? null : options.DisplaySize);
         else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, codec, sound, options.Container == VideoContainer.Mkv ? "matroska" : "webm", format, options.DisplaySize == (width, height) ? null : options.DisplaySize);
         return layout;
@@ -552,12 +570,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
     internal const int Av1TileSuperblocks = 4;
 
     /// <summary>The AC quantizer step of each quantizer index, in steps of an 8-bit sample.</summary>
-    private static double[] QuantizerSteps(VideoCodec codec, int vp9BitDepth) => codec switch
-    {
-        VideoCodec.Vp8 => System.Array.ConvertAll(Vp8Quantizer.AcQLookup, s => (double)s),
-        VideoCodec.Av1 => System.Array.ConvertAll(Av1DequantTables.AcLookup8, s => (double)s),
-        _ => Enumerable.Range(0, 256).Select(q => (double)Vp9Dequantizer.AcQuant(q, 0, vp9BitDepth) / (1 << (vp9BitDepth - 8))).ToArray(),
-    };
+    private static double[] QuantizerSteps(VideoCodec codec, int bitDepth) => codec == VideoCodec.Vp8 ? System.Array.ConvertAll(Vp8Quantizer.AcQLookup, s => (double)s)
+        : Enumerable.Range(0, 256).Select(q => (double)(codec == VideoCodec.Av1 ? Av1DequantTables.AcQuantQtx(q, 0, bitDepth) : Vp9Dequantizer.AcQuant(q, 0, bitDepth)) / (1 << (bitDepth - 8))).ToArray();
 
     /// <summary>
     /// Without a bitrate: how many times finer a key frame's quantizer step is than that of the frames predicted from it. 1: the same quantizer index for every
@@ -595,14 +609,20 @@ public sealed class VideoFileEncoderGpu : IDisposable
             throw new NotSupportedException("MP4 has no code for VP9 with 4:4:0 chroma: use WebM or MKV.");
     }
 
-    /// <summary>What a file says of its VP9 pictures. H.273's codes: 2 is unspecified.</summary>
-    private readonly record struct Vp9Format(ChromaSampling Chroma, int BitDepth, int Primaries, int Transfer, int Matrix, bool FullRange)
+    /// <summary>What the planes of a file's pictures are, and what it says of them. H.273's codes: 2 is unspecified.</summary>
+    private readonly record struct PlaneFormat(ChromaSampling Chroma, int BitDepth, int Primaries, int Transfer, int Matrix, bool FullRange)
     {
         /// <summary>The planes <see cref="WebPRgbaToYuvGpu"/> makes, and what files without the format options had: the containers name no colours, the frames name BT.601.</summary>
-        public static readonly Vp9Format Usual = new(ChromaSampling.Yuv420, 8, 2, 2, 2, false);
+        public static readonly PlaneFormat Usual = new(ChromaSampling.Yuv420, 8, 2, 2, 2, false);
 
-        public static Vp9Format Of(VideoFileEncodeOptions options)
+        public static PlaneFormat Of(VideoCodec codec, VideoFileEncodeOptions options)
         {
+            if (codec == VideoCodec.Vp8) return Usual;
+            if (codec == VideoCodec.Av1)
+            {
+                var (p, t, m) = options.Av1Colors ?? new(2, 2, 2);
+                return Usual with { BitDepth = options.Av1BitDepth, Primaries = p, Transfer = t, Matrix = m };
+            }
             var (primaries, transfer, matrix) = options.Vp9ColorSpace switch
             {
                 Vp9ColorSpace.Bt709 => (1, 1, 1),
@@ -615,6 +635,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             return new(options.Vp9Chroma, options.Vp9BitDepth, primaries, transfer, matrix, options.Vp9ColorSpace == Vp9ColorSpace.Srgb);
         }
 
+        /// <summary>VP9's profile.</summary>
         public int Profile => (Chroma == ChromaSampling.Yuv420 ? 0 : 1) + (BitDepth > 8 ? 2 : 0);
         /// <summary>The matrix the planes are made with.</summary>
         public int PlaneMatrix => Matrix == 2 ? 6 : Matrix;
@@ -650,8 +671,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         VideoFileEncodeOptions vp8Options, VideoRateControl? rate, bool measure)
     {
         bool av1 = codec == VideoCodec.Av1, vp8 = codec == VideoCodec.Vp8;
-        var format = av1 || vp8 ? Vp9Format.Usual : Vp9Format.Of(vp8Options);
-        bool usual = format == Vp9Format.Usual;
+        var format = PlaneFormat.Of(codec, vp8Options);
+        bool usual = format == PlaneFormat.Usual;
         await EnsureKernelsAsync();
         await (usual ? _toYuv.EnsureKernelsAsync() : _toPlanes.EnsureKernelsAsync());
         int pixels = width * height;
@@ -666,6 +687,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
             av1Tiles = Av1Level.TileLayout(width, height, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
             _av1Inter ??= NewAv1Encoder(_acc);
+            _av1Inter.Format = new Av1StreamFormat(Monochrome: vp8Options.Av1Monochrome, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8);
         }
         else
         {
@@ -727,7 +749,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // with a bitrate: the last key frame's quantizer, to compare sizes at one quantizer
         int keyQ = q;
         // without one: the quantizer of the key frames and that of the others
-        var steps = QuantizerSteps(codec, vp8Options.Vp9BitDepth);
+        var steps = QuantizerSteps(codec, format.BitDepth);
         int interQ = q, fixedKeyQ = q;
         while (rate == null && fixedKeyQ > (vp8 ? 0 : 1) && steps[interQ] > steps[fixedKeyQ] * KeyStepRatio) fixedKeyQ--;
         int InterQuantizer() => rate?.Next(key: false) ?? interQ;
@@ -1124,14 +1146,15 @@ public sealed class VideoFileEncoderGpu : IDisposable
         return ((int)a, (int)b);
     }
 
-    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, SoundPacketStream? sound, int vp8Version, Vp9Format format,
+    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, SoundPacketStream? sound, int vp8Version, PlaneFormat format,
         (int Width, int Height)? display)
     {
         var aspect = PixelAspect(width, height, display);
         using var w = new Mp4Writer(s, leaveOpen: true);
         int ts = Mp4Writer.VideoTimescale(fpsNum, fpsDen);
         int video = codec == VideoCodec.Av1
-            ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1C(packets), Width = width, Height = height, Timescale = ts, PixelAspect = aspect, DisplaySize = display })
+            ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1C(packets), Width = width, Height = height, Timescale = ts, PixelAspect = aspect, DisplaySize = display,
+                Colors = format.Matrix == 2 ? null : new VideoColors(format.Primaries, format.Transfer, format.Matrix) })
             : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts, PixelAspect = aspect, DisplaySize = display, SampleEntry = codec == VideoCodec.Vp8 ? "vp08" : "vp09",
                 Profile = codec == VideoCodec.Vp8 ? vp8Version : format.Profile, BitDepth = format.BitDepth, ChromaSubsampling = format.ChromaCode!.Value, FullRange = format.FullRange,
                 ColourPrimaries = format.Primaries, TransferCharacteristics = format.Transfer, MatrixCoefficients = format.Matrix });
@@ -1154,7 +1177,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     }
 
     private static void WriteWebM(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, SoundPacketStream? sound,
-        string docType, Vp9Format format, (int Width, int Height)? display)
+        string docType, PlaneFormat format, (int Width, int Height)? display)
     {
         using var w = new WebMWriter(s, new WebMWriterOptions { DocType = docType }, leaveOpen: true);
         long frameNs = 1_000_000_000L * fpsDen / fpsNum;

@@ -38,11 +38,11 @@ internal sealed class Av1RestorationGpu : IDisposable
     private readonly LaunchPacer _pacer;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _types;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _filter = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>, Av1FrameSeqEncodeParams, int> _wienerRow = null!, _guidedRow = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, Av1FrameSeqEncodeParams, int> _wienerRow = null!, _guidedRow = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> _wienerSolve = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, int, int> _guidedSolve = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _take = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, Av1FrameSeqEncodeParams> _errorRow = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, Av1FrameSeqEncodeParams> _errorRow = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<long>, int> _errorUnit = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, int> _decide = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _references = null!;
@@ -66,15 +66,15 @@ internal sealed class Av1RestorationGpu : IDisposable
         {
             await KernelLoadBatch.TogetherAsync(a,
                 async () => r._filter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Av1LoopRestoration.LrKernel),
-                async () => r._wienerRow = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>,
+                async () => r._wienerRow = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>,
                     Av1FrameSeqEncodeParams, int>(Av1RestorationEncodeKernels.WienerRowKernel),
                 async () => r._wienerSolve = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Av1RestorationEncodeKernels.WienerSolveKernel),
-                async () => r._guidedRow = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>,
+                async () => r._guidedRow = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>,
                     Av1FrameSeqEncodeParams, int>(Av1RestorationEncodeKernels.SelfGuidedRowKernel),
                 async () => r._guidedSolve = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<long>, int, int>(
                     Av1RestorationEncodeKernels.SelfGuidedSolveKernel),
                 async () => r._take = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Av1RestorationEncodeKernels.TakeKernel),
-                async () => r._errorRow = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<int>, ArrayView<long>, Av1FrameSeqEncodeParams>(
+                async () => r._errorRow = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, Av1FrameSeqEncodeParams>(
                     Av1RestorationEncodeKernels.ErrorRowKernel),
                 async () => r._errorUnit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<long>, int>(Av1RestorationEncodeKernels.ErrorUnitKernel),
                 async () => r._decide = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, int>(Av1RestorationEncodeKernels.DecideKernel),
@@ -107,7 +107,7 @@ internal sealed class Av1RestorationGpu : IDisposable
     /// and leaves its units' filters in <paramref name="constants"/> (Av1RestorationEncodeKernels.AddUnits, for the same <paramref name="unitSize"/>).
     /// <paramref name="everySet"/>: the self-guided filter tries all sixteen parameter sets, not <see cref="ParameterSets"/>.
     /// </summary>
-    public async Task<Av1RestorationChoice> RunAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<byte, Stride1D.Dense> source,
+    public async Task<Av1RestorationChoice> RunAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> source,
         ArrayView1D<int, Stride1D.Dense> constants, ArrayView1D<int, Stride1D.Dense> tables, Av1FrameSeqEncodeParams p, int qAc, int unitSize, bool everySet)
     {
         var (units, rows) = Av1RestorationEncodeKernels.Counts(p, unitSize);
@@ -164,7 +164,7 @@ internal sealed class Av1RestorationGpu : IDisposable
     }
 
     /// <summary>Every unit's squared error of <paramref name="frame"/>, to its slot <paramref name="slot"/>.</summary>
-    private async Task ErrorsAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<byte, Stride1D.Dense> source, ArrayView1D<int, Stride1D.Dense> constants,
+    private async Task ErrorsAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> source, ArrayView1D<int, Stride1D.Dense> constants,
         ArrayView1D<long, Stride1D.Dense> sums, ArrayView1D<long, Stride1D.Dense> errors, Av1FrameSeqEncodeParams p, int rows, int units, int slot)
     {
         _errorRow(new Index1D(rows), frame, source, constants, sums, p);
