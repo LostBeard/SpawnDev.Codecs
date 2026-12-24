@@ -136,7 +136,7 @@ public sealed class ImageDecodeException : Exception
 public static class ImageFormatDetector
 {
     /// <summary>Minimum number of leading bytes needed to recognise every supported format.</summary>
-    public const int SniffLength = 32;
+    public const int SniffLength = 64;
 
     /// <summary>Returns the format whose magic number <paramref name="head"/> starts with, or <see cref="ImageFormat.Unknown"/>.</summary>
     public static ImageFormat Detect(ReadOnlySpan<byte> head)
@@ -155,15 +155,16 @@ public static class ImageFormatDetector
         if (head.Length >= 2 && head[0] == 'B' && head[1] == 'M')
             return ImageFormat.Bmp;
         if (head.Length >= 12 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'
-            && IsAvifBrand(head.Slice(8)))
+            && IsAvifBrand(head.Slice(8, Math.Max(0, Math.Min(head.Length, head[0] == 0 && head[1] == 0 ? head[2] << 8 | head[3] : 0) - 8))))
             return ImageFormat.Avif;
         return ImageFormat.Unknown;
     }
 
     private static bool IsAvifBrand(ReadOnlySpan<byte> brandAndCompat)
     {
-        // Major brand "avif" / "avis"; compatible brands are scanned by the AVIF decoder itself.
-        return brandAndCompat.Length >= 4 && brandAndCompat[0] == 'a' && brandAndCompat[1] == 'v'
-            && brandAndCompat[2] == 'i' && (brandAndCompat[3] == 'f' || brandAndCompat[3] == 's');
+        // The major brand is "avif" or "avis", or it is a general one ("mif1", "miaf" ...) and a compatible brand says it (the minor version is between them).
+        for (int i = 0; i + 4 <= brandAndCompat.Length; i += i == 0 ? 8 : 4)
+            if (brandAndCompat[i] == 'a' && brandAndCompat[i + 1] == 'v' && brandAndCompat[i + 2] == 'i' && (brandAndCompat[i + 3] == 'f' || brandAndCompat[i + 3] == 's')) return true;
+        return false;
     }
 }

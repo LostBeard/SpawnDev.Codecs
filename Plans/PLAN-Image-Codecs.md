@@ -13,7 +13,7 @@ today leans on a browser canvas or a native library.
 | WebP | VP8L lossless, VP8 lossy (+ALPH), VP8X container, animation | VP8L lossless, VP8 lossy (reuses `Vp8KeyframeEncoderGpu` bitstream) | EXIF/XMP/ICCP chunks |
 | GIF | LZW, interlace, transparency, animation | LZW, palette quantization (on the accelerator), animation | |
 | BMP | 1/4/8/16/24/32 bpp, RLE4/RLE8, bitfields | 24/32 bpp | |
-| AVIF | needs a spec-complete AV1 intra decoder (CDEF, loop restoration, all intra tools) | via `Av1KeyframeEncoderGpu` | LAST; depends on the AV1 decoder work |
+| AVIF | `AvifDecoderGpu` (written 2026-12-23, not run yet): stills, grids, layers, sequences, alpha, 8 to 12 bits, every chroma format; exact conversion | open: needs monochrome and full-range key frames, 4:4:4 and 10 bits in the AV1 encoder | encoder next |
 | HEIC/HEIF (HEVC) | **out of scope** | **out of scope** | patent-encumbered, same as H.264/H.265 |
 
 ## The rules (non-negotiable; see AGENTS.md and this repo's CLAUDE.md)

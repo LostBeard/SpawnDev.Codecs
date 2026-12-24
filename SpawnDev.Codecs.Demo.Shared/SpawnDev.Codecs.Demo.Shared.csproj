@@ -57,6 +57,8 @@
 		<EmbeddedResource Include="TestData\Png\*" />
 		<!-- animated PNG: scripts/images/make_apng_fixtures.py -->
 		<EmbeddedResource Include="TestData\Apng\*" />
+		<!-- AVIF: scripts/images/make_avif_fixtures.py -->
+		<EmbeddedResource Include="TestData\Avif\*" />
 		<EmbeddedResource Include="TestData\PngPhoto\*" />
 		<EmbeddedResource Include="TestData\Jpeg\*" />
 		<EmbeddedResource Include="TestData\Opus\*" />

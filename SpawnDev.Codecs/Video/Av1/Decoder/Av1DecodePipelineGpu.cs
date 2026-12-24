@@ -529,6 +529,9 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         if (refStamp >= 0) Project(2, 2);
     }
 
+    /// <summary>A new stream begins: no slot holds a frame any more.</summary>
+    internal void ForgetReferences() => Array.Fill(_slotEntry, -1);
+
     /// <summary>
     /// show_existing_frame: the frame a slot holds back in the frame buffer (one device copy), so <see cref="FilmGrainAsync"/>,
     /// <see cref="OutputFrame"/> and <see cref="Plane"/> give its output picture.

@@ -1,6 +1,6 @@
 # Image codecs
 
-Namespace `SpawnDev.Codecs.Images` (and `.Png`, `.Jpeg`, `.WebP`, `.WebP.Lossy`, `.Gif`, `.Bmp`). Every class takes the
+Namespace `SpawnDev.Codecs.Images` (and `.Png`, `.Jpeg`, `.WebP`, `.WebP.Lossy`, `.Avif`, `.Gif`, `.Bmp`). Every class takes the
 `Accelerator` in its constructor, compiles nothing there, loads its kernels once on its first async call (or in
 `WarmUpAsync`, which every image codec has) and is reused across calls (one call at a time per instance). Every entry point has the three overloads described in [api.md](api.md); the examples below use the managed
 one for brevity.
@@ -16,11 +16,11 @@ ImageInfo info = await images.ReadInfoAsync(fileBytes);         // format, size,
 DecodedImage picture = await images.DecodeAsync(fileBytes);      // picture.Pixels = RGBA8
 ```
 
-The format is recognized on the device from the file's signature (PNG, JPEG, WebP, GIF, BMP) and the call goes to the
-matching decoder (`images.Png`, `images.Jpeg`, `images.WebP`, `images.Gif`, `images.Bmp` expose them for
+The format is recognized on the device from the file's signature (PNG, JPEG, WebP, AVIF, GIF, BMP) and the call goes to the
+matching decoder (`images.Png`, `images.Jpeg`, `images.WebP`, `images.Avif`, `images.Gif`, `images.Bmp` expose them for
 format-specific calls). Unrecognized bytes throw `ImageDecodeException`.
 
-Animated files (GIF, PNG, WebP) have the same functions here and on their own decoders:
+Animated files (GIF, PNG, WebP, AVIF) have the same functions here and on their own decoders:
 
 ```csharp
 ImageFrameInfo[] frames = await images.ReadFramesAsync(fileBytes);   // rectangle, duration, disposal, blending of each
@@ -169,6 +169,31 @@ thread group per macroblock with a lane per mode, and one lane keeps libwebp's c
 512x352 q80 frames (CUDA, RTX 4070) the Intra4 stage went from 334 to 87 ms per frame, Intra16 from 238 to 89 ms and UV
 from 103 to 41 ms.
 
+## AVIF
+
+`AvifDecoderGpu` decodes AVIF stills and image sequences: the AV1 pictures by `Av1DecoderGpu` (every profile: 4:0:0, 4:2:0, 4:2:2, 4:4:4 with 8, 10 or 12 bits, film grain),
+alpha pictures of their own depth and range, colours that were multiplied with alpha (they come out straight), grids of up to 256 cells, layered pictures (the operating point
+and the layer the file names).
+
+```csharp
+using var avif = new AvifDecoderGpu(accelerator);
+await avif.WarmUpAsync();                                                    // optional: in a browser the AV1 kernels take tens of seconds the first time
+DecodedImage picture = await avif.DecodeAsync(fileBytes);                    // RGBA8
+DecodedImage deep = await avif.DecodeAsync(fileBytes, PixelFormat.Rgba16);   // keeps 10 and 12 bits
+AvifFileInfo facts = await avif.ReadFileInfoAsync(fileBytes);                // chroma format, colour description, grid, clean aperture, gain map ...
+AvifMetadata blocks = await avif.ReadMetadataAsync(fileBytes);               // ICC, EXIF, XMP
+```
+
+- The pixels are those stored. `ImageInfo.Orientation` says how the file wants them turned (its irot and imir boxes as an EXIF orientation; the EXIF block's own does not
+  count in AVIF), and `AvifFileInfo.CleanAperture` which part is to be shown. `AvifDecodeOptions { ApplyTransforms = true }` does all that on the accelerator.
+- Colours are converted with the matrix, range and primaries of the file's colr box, or else of the AV1 stream, chroma interpolated linearly, each value rounded to the
+  nearest. libavif converts in 8 bits and is a few steps away from that. Profiles and transfer curves are not applied: a PQ or HLG picture stays one
+  (`AvifFileInfo.TransferCharacteristics` 16 or 18). Of a file with a gain map the base picture is decoded.
+- Sequences: `ReadFramesAsync`, `ReadLoopCountAsync` (0 = without end, -1 = the file does not say), `DecodeFrameAsync` (from the last key frame before it) and
+  `DecodeFramesAsync` in one pass.
+- The compressed file is read by the host in every overload, like AV1 packets; the pixels stay on the accelerator, or in JS with the `TypedArray` overloads.
+- Not decoded: constant luminance and ICtCp matrices, and items of other codecs (`NotSupportedException`).
+
 ## GIF
 
 `GifDecoderGpu` decodes 87a / 89a files: LZW on the accelerator (frames in parallel, in memory-bounded batches),
@@ -229,5 +254,5 @@ Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray
 
 - Browser lanes: see [status.md](status.md). Lossless WebP encode and GIF are correct on WebGPU but slow there (many
   short launches with host waits); that is being reduced.
-- Not implemented: AVIF (planned on top of the AV1 encoder), JPEG arithmetic coding and lossless
+- Not implemented: writing AVIF (planned on top of the AV1 encoder), JPEG arithmetic coding and lossless
   JPEG, HEIC (patent-encumbered, out of scope).

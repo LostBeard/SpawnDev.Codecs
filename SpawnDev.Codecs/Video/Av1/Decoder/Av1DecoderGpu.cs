@@ -32,6 +32,8 @@ namespace SpawnDev.Codecs.Video.Av1.Decoder;
 public readonly record struct Av1PictureFormat(int Width, int Height, int SubsamplingX, int SubsamplingY, int BitDepth, bool Monochrome,
     int MatrixCoefficients = 2, bool FullRange = false, int TransferCharacteristics = 2)
 {
+    /// <summary>The sequence header's color_primaries (ISO 23091-2: 1 BT.709, 2 unspecified, 9 BT.2020, 12 Display P3 ...).</summary>
+    public int ColorPrimaries { get; init; } = 2;
     /// <summary>Chroma plane width ((Width + SubsamplingX) &gt;&gt; SubsamplingX).</summary>
     public int ChromaWidth => (Width + SubsamplingX) >> SubsamplingX;
     /// <summary>Chroma plane height.</summary>
@@ -71,7 +73,7 @@ public sealed class Av1DecoderGpu : IDisposable
 {
     private readonly Accelerator _acc;
     private readonly Av1DecodePipelineGpu _pipe;
-    private readonly Av1ObuParser _parser = new();
+    private Av1ObuParser _parser = new();
     private MemoryBuffer1D<byte, Stride1D.Dense>? _out;
 
     /// <summary>A decoder on <paramref name="accelerator"/>. Compiles no kernels: they load (awaited) with the first packet.</summary>
@@ -80,6 +82,18 @@ public sealed class Av1DecoderGpu : IDisposable
         _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
         _pipe = new Av1DecodePipelineGpu(_acc);
     }
+
+    /// <summary>
+    /// Forget the stream: the next packet starts a new one (it needs a sequence header and a key frame). The kernels and buffers stay. Also after a packet that threw.
+    /// </summary>
+    public void Reset()
+    {
+        _parser = new Av1ObuParser();
+        _pipe.ForgetReferences();
+    }
+
+    /// <summary>Which layers of a scalable stream are decoded: AVIF's a1op and lsel properties.</summary>
+    internal void SelectLayers(int operatingPoint, int maxSpatialLayer) => (_parser.OperatingPoint, _parser.MaxSpatialLayer) = (operatingPoint, maxSpatialLayer);
 
     /// <summary>
     /// Compile and load the kernels common streams use (not the parser for rare tools: <see cref="WarmUpAsync(bool)"/>), so the
@@ -203,7 +217,7 @@ public sealed class Av1DecoderGpu : IDisposable
     {
         var (_, _, w, h) = _pipe.Plane(0);
         var format = new Av1PictureFormat(w, h, sh.SubsamplingX, sh.SubsamplingY, sh.BitDepth, sh.NumPlanes == 1,
-            sh.MatrixCoefficients, sh.ColorRangeFull, sh.TransferCharacteristics);
+            sh.MatrixCoefficients, sh.ColorRangeFull, sh.TransferCharacteristics) { ColorPrimaries = sh.ColorPrimaries };
         if (_out == null || _out.Length < format.PlanarBytes)
         {
             _out?.Dispose();

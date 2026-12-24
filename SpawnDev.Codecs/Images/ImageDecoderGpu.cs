@@ -7,6 +7,7 @@
 using System.Runtime.Versioning;
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Images.Avif;
 using SpawnDev.Codecs.Images.Bmp;
 using SpawnDev.Codecs.Images.Gif;
 using SpawnDev.Codecs.Images.Jpeg;
@@ -27,6 +28,7 @@ public sealed class ImageDecoderGpu : IDisposable
     private GifDecoderGpu? _gif;
     private BmpDecoderGpu? _bmp;
     private WebPDecoderGpu? _webp;
+    private AvifDecoderGpu? _avif;
     private readonly StageBuffer<byte> _stageIn;
 
     /// <summary>Create a decoder; format decoders are compiled on first use.</summary>
@@ -55,6 +57,12 @@ public sealed class ImageDecoderGpu : IDisposable
     /// <summary>The WebP decoder (compiled on first access) for WebP-specific calls such as frames, metadata and the alpha plane.</summary>
     public WebPDecoderGpu WebP => _webp ??= new WebPDecoderGpu(_accelerator);
 
+    /// <summary>
+    /// The AVIF decoder (compiled on first access) for AVIF-specific calls such as metadata and <see cref="AvifDecodeOptions"/>. It holds AV1 decoders, whose kernels
+    /// take long to build the first time, above all in browsers: <see cref="AvifDecoderGpu.WarmUpAsync"/> does it early.
+    /// </summary>
+    public AvifDecoderGpu Avif => _avif ??= new AvifDecoderGpu(_accelerator);
+
     private static Exception NotSupported(ImageFormat format) => format == ImageFormat.Unknown
         ? new ImageDecodeException(ImageFormat.Unknown, "unrecognised image format")
         : new NotSupportedException($"Decoding {format} is not available in this build yet.");
@@ -70,6 +78,8 @@ public sealed class ImageDecoderGpu : IDisposable
     // The formats count differently: a GIF says how often it repeats after the first time (and nothing if it plays once), PNG and WebP how often it plays.
     private static int GifPlays(int loopCount) => loopCount < 0 ? 1 : loopCount == 0 ? 0 : loopCount + 1;
     private static int PngPlays(int loopCount) => loopCount < 0 ? 1 : loopCount;
+    // (a sequence that does not say it plays without end, as browsers have it)
+    private static int AvifPlays(AvifFileInfo file, int loopCount) => file.IsSequence ? Math.Max(loopCount, 0) : 1;
     private static int WebPPlays(WebPFileInfo file) => file.Info.FrameCount == 1 ? 1 : file.LoopCount;
 
     // ------------------------------------------------------------------
@@ -95,6 +105,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Gif: return await Gif.ReadInfoAsync(file, fileLength);
             case ImageFormat.Bmp: return await Bmp.ReadInfoAsync(file, fileLength);
             case ImageFormat.WebP: return await WebP.ReadInfoAsync(file, fileLength);
+            case ImageFormat.Avif: return await Avif.ReadInfoAsync(file, fileLength);
             default: throw NotSupported(format);
         }
     }
@@ -112,12 +123,13 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Gif: return await Gif.DecodeAsync(file, fileLength, output, format);
             case ImageFormat.Bmp: return await Bmp.DecodeAsync(file, fileLength, output, format);
             case ImageFormat.WebP: return await WebP.DecodeAsync(file, fileLength, output, format);
+            case ImageFormat.Avif: return await Avif.DecodeAsync(file, fileLength, output, format);
             default: throw NotSupported(detected);
         }
     }
 
     /// <summary>
-    /// The frames of an image file that is on the accelerator: rectangle, duration, disposal and blending of each. An animated GIF, PNG or WebP has several,
+    /// The frames of an image file that is on the accelerator: rectangle, duration, disposal and blending of each. An animated GIF, PNG, WebP or AVIF has several,
     /// anything else one that covers the picture.
     /// </summary>
     public async Task<ImageFrameInfo[]> ReadFramesAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength)
@@ -128,6 +140,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Png: return await Png.ReadFramesAsync(file, fileLength);
             case ImageFormat.Gif: return await Gif.ReadFramesAsync(file, fileLength);
             case ImageFormat.WebP: return await WebP.ReadFramesAsync(file, fileLength);
+            case ImageFormat.Avif: return await Avif.ReadFramesAsync(file, fileLength);
             case ImageFormat.Jpeg: return new[] { StillFrame(await Jpeg.ReadInfoAsync(file, fileLength)) };
             case ImageFormat.Bmp: return new[] { StillFrame(await Bmp.ReadInfoAsync(file, fileLength)) };
             default: throw NotSupported(detected);
@@ -145,6 +158,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Png: return PngPlays(await Png.ReadLoopCountAsync(file, fileLength));
             case ImageFormat.Gif: return GifPlays(await Gif.ReadLoopCountAsync(file, fileLength));
             case ImageFormat.WebP: return WebPPlays(await WebP.ReadFileInfoAsync(file, fileLength));
+            case ImageFormat.Avif: return AvifPlays(await Avif.ReadFileInfoAsync(file, fileLength), await Avif.ReadLoopCountAsync(file, fileLength));
             case ImageFormat.Jpeg or ImageFormat.Bmp: return 1;
             default: throw NotSupported(detected);
         }
@@ -165,6 +179,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Png: return await Png.DecodeFrameAsync(file, fileLength, frameIndex, output, format);
             case ImageFormat.Gif: return await Gif.DecodeFrameAsync(file, fileLength, frameIndex, output, format);
             case ImageFormat.WebP: return await WebP.DecodeFrameAsync(file, fileLength, frameIndex, output, format);
+            case ImageFormat.Avif: return await Avif.DecodeFrameAsync(file, fileLength, frameIndex, output, format);
             case ImageFormat.Jpeg: RequireFirstFrame(frameIndex); return await Jpeg.DecodeAsync(file, fileLength, output, format);
             case ImageFormat.Bmp: RequireFirstFrame(frameIndex); return await Bmp.DecodeAsync(file, fileLength, output, format);
             default: throw NotSupported(detected);
@@ -196,6 +211,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Png: return await Png.DecodeFramesAsync(file, fileLength, canvas, onFrame, want, format, cancellationToken);
             case ImageFormat.Gif: return await Gif.DecodeFramesAsync(file, fileLength, canvas, onFrame, want, format, cancellationToken);
             case ImageFormat.WebP: return await WebP.DecodeFramesAsync(file, fileLength, canvas, onFrame, want, format, cancellationToken);
+            case ImageFormat.Avif: return await Avif.DecodeFramesAsync(file, fileLength, canvas, onFrame, want, format, null, cancellationToken);
             case ImageFormat.Jpeg or ImageFormat.Bmp: break;
             default: throw NotSupported(detected);
         }
@@ -229,6 +245,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Gif: return await Gif.ReadInfoAsync(file);
             case ImageFormat.Bmp: return await Bmp.ReadInfoAsync(file);
             case ImageFormat.WebP: return await WebP.ReadInfoAsync(file);
+            case ImageFormat.Avif: return await Avif.ReadInfoAsync(file);
             default: throw NotSupported(format);
         }
     }
@@ -244,6 +261,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Gif: return await Gif.DecodeAsync(file, format);
             case ImageFormat.Bmp: return await Bmp.DecodeAsync(file, format);
             case ImageFormat.WebP: return await WebP.DecodeAsync(file, format);
+            case ImageFormat.Avif: return await Avif.DecodeAsync(file, format);
             default: throw NotSupported(detected);
         }
     }
@@ -274,6 +292,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Png: return await Png.DecodeFrameAsync(file, frameIndex, format);
             case ImageFormat.Gif: return await Gif.DecodeFrameAsync(file, frameIndex, format);
             case ImageFormat.WebP: return await WebP.DecodeFrameAsync(file, frameIndex, format);
+            case ImageFormat.Avif: return await Avif.DecodeFrameAsync(file, frameIndex, format);
             case ImageFormat.Jpeg: RequireFirstFrame(frameIndex); return await Jpeg.DecodeAsync(file, format);
             case ImageFormat.Bmp: RequireFirstFrame(frameIndex); return await Bmp.DecodeAsync(file, format);
             default: throw NotSupported(detected);
@@ -295,6 +314,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Png: return await Png.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
             case ImageFormat.Gif: return await Gif.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
             case ImageFormat.WebP: return await WebP.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
+            case ImageFormat.Avif: return await Avif.DecodeFramesAsync(file, onFrame, want, format, null, cancellationToken);
             case ImageFormat.Jpeg or ImageFormat.Bmp: break;
             default: throw NotSupported(detected);
         }
@@ -335,6 +355,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Gif: return await Gif.DecodeAsync(file, format);
             case ImageFormat.Bmp: return await Bmp.DecodeAsync(file, format);
             case ImageFormat.WebP: return await WebP.DecodeAsync(file, format);
+            case ImageFormat.Avif: return await Avif.DecodeAsync(file, format);
             default: throw NotSupported(head);
         }
     }
@@ -374,6 +395,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Png: return await Png.DecodeFrameAsync(file, frameIndex, format);
             case ImageFormat.Gif: return await Gif.DecodeFrameAsync(file, frameIndex, format);
             case ImageFormat.WebP: return await WebP.DecodeFrameAsync(file, frameIndex, format);
+            case ImageFormat.Avif: return await Avif.DecodeFrameAsync(file, frameIndex, format);
             case ImageFormat.Jpeg: RequireFirstFrame(frameIndex); return await Jpeg.DecodeAsync(file, format);
             case ImageFormat.Bmp: RequireFirstFrame(frameIndex); return await Bmp.DecodeAsync(file, format);
             default: throw NotSupported(detected);
@@ -396,6 +418,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Png: return await Png.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
             case ImageFormat.Gif: return await Gif.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
             case ImageFormat.WebP: return await WebP.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
+            case ImageFormat.Avif: return await Avif.DecodeFramesAsync(file, onFrame, want, format, null, cancellationToken);
             case ImageFormat.Jpeg or ImageFormat.Bmp: break;
             default: throw NotSupported(detected);
         }
@@ -424,6 +447,7 @@ public sealed class ImageDecoderGpu : IDisposable
         _gif?.Dispose();
         _bmp?.Dispose();
         _webp?.Dispose();
+        _avif?.Dispose();
         _stageIn.Dispose();
     }
 }

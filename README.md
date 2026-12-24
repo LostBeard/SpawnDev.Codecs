@@ -182,7 +182,8 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **GIF** | `GifEncoderGpu`: quantization, LZW, animations | `GifDecoderGpu`: LZW, interlace, transparency, disposal, animations |
 | **BMP** | `BmpEncoderGpu` | `BmpDecoderGpu` |
 | **PSD** (layered, write) | `PsdEncoderGpu`: PSD version 1, RGB 8-bit, RLE; layers (position, opacity, 26 blend modes, visibility, Unicode names), merged image with or without alpha | n/a |
-| **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, GIF and BMP on the device and dispatches |
+| **AVIF** | n/a | `AvifDecoderGpu`: 4:0:0 to 4:4:4, 8 to 12 bits, alpha, grids, layers, image sequences, clean aperture, rotation and mirroring, ICC / EXIF / XMP |
+| **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, AVIF, GIF and BMP on the device and dispatches |
 | **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames) | `Vp8DecoderGpu` (key and inter frames, bit-exact with libvpx on its 62 conformance vectors); `Vp8FullKeyframeDecoderGpu` (one key frame) |
 | **VP9** | `Vp9EncoderGpu` (key frames, then inter frames with motion search; parallel entropy coding; fixed quantizer) and `Vp9KeyframeEncoderGpu` (keyframes, batches) | `Vp9DecoderGpu` (profiles 0..3, every libvpx feature, WebM alpha); `Vp9KeyframeDecoderGpu` is obsolete |
 | **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device) | `Av1DecoderGpu` (every AV1 tool: intra, inter with compound / scaled / OBMC / warped / inter-intra, intra block copy, palette, all loop filters, superres, film grain; 8 and 10-bit; IVF, WebM and MP4; bit-exact with libaom on its 242 conformance vectors); `Av1KeyframeDecoderGpu` is obsolete |
@@ -239,6 +240,7 @@ Correctness is checked against the reference implementations, never against this
 |-------|--------|-----|
 | WebP lossy encode | libwebp 1.6.0 (through Pillow) | byte-identical files (methods 0-6; with transparency when `Alpha.Method` selects libwebp's alpha coding) |
 | WebP lossy / lossless decode | libwebp | identical pixels |
+| AVIF decode | dav1d's planes, converted by ITU-T H.273 in double precision | the nearest value (up to 1 in 500 samples 1 off); libavif opens the same files and is within its own rounding |
 | WebP lossless encode with `Method` (and ALPH with `Method` / `AlphaQuality`) | libwebp 1.6.0 (cwebp) | byte-identical files (1,039) and ALPH payloads (1,016) |
 | WebP lossless encode (default coder), PNG, GIF, BMP encode | libwebp / Pillow and our decoders | exact round trip; Pillow decodes our files to the same pixels |
 | JPEG encode / decode | libjpeg-turbo (through Pillow) | byte-identical files / identical pixels |
