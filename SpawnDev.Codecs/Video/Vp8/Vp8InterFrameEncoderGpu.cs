@@ -192,6 +192,21 @@ internal sealed class Vp8KeyFrameHeader
     /// <summary>The clamping type: true promises a decoder that no value of the pictures ever needs clamping to 0 .. 255. This encoder does not check that.</summary>
     public bool NoClampingNeeded { get; init; }
 
+    private static readonly (int Coded, int Shown)[] Scales = [(1, 1), (4, 5), (3, 5), (1, 2)];
+
+    /// <summary>The size to show <paramref name="coded"/> pixels at with a scale (0 .. 3).</summary>
+    internal static int Shown(int coded, int scale) => (int)((long)coded * Scales[scale].Shown / Scales[scale].Coded);
+
+    /// <summary>The header that asks for <paramref name="shown"/> of pictures of <paramref name="width"/> x <paramref name="height"/>, coded as large as libvpx's scaling modes make them;
+    /// null: they are as large, or VP8 has no such scale.</summary>
+    internal static Vp8KeyFrameHeader? For(int width, int height, (int Width, int Height)? shown)
+    {
+        static int Of(int coded, int full) => System.Array.FindIndex(Scales, s => ((long)full * s.Coded + s.Shown - 1) / s.Shown == coded);
+        if (shown is not var (w, h)) return null;
+        int across = Of(width, w), down = Of(height, h);
+        return across < 0 || down < 0 || across + down == 0 ? null : new() { HorizontalScale = across, VerticalScale = down };
+    }
+
     internal void Check()
     {
         if (HorizontalScale is < 0 or > 3 || VerticalScale is < 0 or > 3) throw new ArgumentOutOfRangeException(nameof(HorizontalScale), "A VP8 key frame's scales are 0 .. 3.");

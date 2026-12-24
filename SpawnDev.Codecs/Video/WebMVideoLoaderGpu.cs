@@ -73,6 +73,15 @@ public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadO
     /// </summary>
     public int TransferCharacteristics { get; init; } = 2;
 
+    /// <summary>
+    /// The size a player shows the pictures at, before <see cref="Rotation"/>: other than <see cref="Width"/> x <see cref="Height"/> when their pixels are not square, or when they were coded
+    /// smaller. The frames have the coded size.
+    /// </summary>
+    public (int Width, int Height) DisplaySize { get; init; } = (Width, Height);
+
+    /// <summary>The degrees a player turns the pictures clockwise: 0, 90, 180 or 270 (a phone held upright writes 90). The frames are as they are coded.</summary>
+    public int Rotation { get; init; }
+
     /// <summary>Where the load's time went.</summary>
     public LoadTimings? Timings { get; init; }
 }

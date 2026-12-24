@@ -80,6 +80,7 @@
 		<EmbeddedResource Include="TestData\OpusMultistreamEnc\*" />
 		<EmbeddedResource Include="TestData\VorbisEnc\*" />
 		<EmbeddedResource Include="TestData\LoadVideo\*" />
+		<EmbeddedResource Include="TestData\LoadVideoDisplay\*" />
 		<EmbeddedResource Include="TestData\Mp4Mux\*" />
 		<EmbeddedResource Include="TestData\WebPLossy\*" />
 		<EmbeddedResource Include="TestData\WebPRgbToYuv\*" />

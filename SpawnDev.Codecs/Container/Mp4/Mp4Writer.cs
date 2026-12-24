@@ -37,6 +37,8 @@ public sealed record Mp4Av1Track
     public required int Timescale { get; init; }
     /// <summary>Pixel aspect ratio (pasp: horizontal spacing, vertical spacing).</summary>
     public (int H, int V) PixelAspect { get; init; } = (1, 1);
+    /// <summary>The size to show the picture at, for the track header (tkhd): needed when it is not just the picture's height and the width by <see cref="PixelAspect"/> (null: that).</summary>
+    public (int Width, int Height)? DisplaySize { get; init; }
 }
 
 /// <summary>
@@ -69,6 +71,10 @@ public sealed record Mp4Vp9Track
     public int TransferCharacteristics { get; init; } = 2;
     /// <summary>ISO/IEC 23091-2 matrix coefficients (2 = unspecified).</summary>
     public int MatrixCoefficients { get; init; } = 2;
+    /// <summary>Pixel aspect ratio (horizontal spacing, vertical spacing): a pasp box when it is not 1:1.</summary>
+    public (int H, int V) PixelAspect { get; init; } = (1, 1);
+    /// <summary>The size to show the picture at, for the track header (tkhd): needed when it is not just the picture's height and the width by <see cref="PixelAspect"/> (null: that).</summary>
+    public (int Width, int Height)? DisplaySize { get; init; }
 }
 
 /// <summary>An Opus audio track for <see cref="Mp4Writer"/> (timescale 48000).</summary>
@@ -106,6 +112,8 @@ public sealed class Mp4Writer : IDisposable
         public Mp4Mp3Track? Mp3;
         public bool IsVideo => Video != null || Vp9 != null;
         public int Width => Video?.Width ?? Vp9!.Width;
+        public (int H, int V) PixelAspect => Video?.PixelAspect ?? Vp9!.PixelAspect;
+        public (int Width, int Height)? DisplaySize => Video != null ? Video.DisplaySize : Vp9!.DisplaySize;
         public int Height => Video?.Height ?? Vp9!.Height;
         public int Timescale;
         public readonly Queue<(byte[] Data, long ExtSource, int ExtLength, long Dts, long Duration, bool Key)> Pending = new();
@@ -423,7 +431,10 @@ public sealed class Mp4Writer : IDisposable
                 U32(b, 0); U32(b, 0); U32(b, (uint)(index + 1)); U32(b, 0); U32(b, (uint)durationMs);
                 Zero(b, 8); U16(b, 0); U16(b, video ? (ushort)0 : (ushort)1); U16(b, video ? (ushort)0 : (ushort)0x0100); U16(b, 0);
                 Matrix(b);
-                U32(b, video ? (uint)t.Width << 16 : 0); U32(b, video ? (uint)t.Height << 16 : 0);
+                // the size to show: the width with the pixels' shape in it, as ffmpeg writes it
+                if (!video) { U32(b, 0); U32(b, 0); }
+                else if (t.DisplaySize is var (showWidth, showHeight)) { U32(b, (uint)showWidth << 16); U32(b, (uint)showHeight << 16); }
+                else { U32(b, (uint)(((long)t.Width * t.PixelAspect.H * 131072 / t.PixelAspect.V + 1) >> 1)); U32(b, (uint)t.Height << 16); }
             });
             Box(k, "edts", e => Full(e, "elst", 0, 0, b =>
             {
@@ -472,6 +483,7 @@ public sealed class Mp4Writer : IDisposable
                         c.WriteByte((byte)p.ColourPrimaries); c.WriteByte((byte)p.TransferCharacteristics); c.WriteByte((byte)p.MatrixCoefficients);
                         U16(c, 0);
                     });
+                    if (p.PixelAspect != (1, 1)) Box(e, "pasp", c => { U32(c, (uint)p.PixelAspect.H); U32(c, (uint)p.PixelAspect.V); });
                     Btrt(e, bitrate);
                 });
             }

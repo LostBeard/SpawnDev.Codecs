@@ -18,6 +18,8 @@
 - **NEW: `BmpDecoderGpu` reads the rarer BMP files too**: OS/2 2.x headers, OS/2's RLE24, Huffman coding and arrays of bitmaps, 2 and 64 bits a pixel, JPEG and PNG files inside a BMP, a
   missing colour channel, palettes with a wrong count. `ReadMetadataAsync` returns the colour profile and the resolution. With `PixelFormat.Rgba16`, channels of more than 8 bits keep them
   (10-10-10-2 files, for example, came out with 8 so far), and `ImageInfo.BitDepth` says how many there are.
+- **NEW: the size and the way a film is to be shown**: `VideoFileEncodeOptions.DisplaySize` writes it (MP4, WebM, MKV, VP8's and VP9's frames), `LoadedVideo.DisplaySize` and
+  `LoadedVideo.Rotation` read it, also from ffmpeg's and telephones' files. The frames themselves are not scaled or turned.
 - **Smaller FLAC files at levels 5 to 8**: level 8 analyses a block also in halves and thirds and tries out four orders for each. Three pieces of music come out 0.7 % smaller than
   libFLAC's at level 8 and 1.3 % at level 5. The files at levels 3 to 8 differ from those of 1.1.20; they are lossless as before.
 - **NEW: Vorbis files of 2000 and 2001 play** (`VorbisAudioDecoderGpu`, and with it every loader): their floors have type 0, which Xiph's encoders wrote up to 1.0 beta 4 and which was

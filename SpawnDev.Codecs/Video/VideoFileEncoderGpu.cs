@@ -120,6 +120,11 @@ public sealed record VideoFileEncodeOptions
     /// </summary>
     public int? KeyFrameInterval { get; init; }
     /// <summary>
+    /// The size a player is to show the film at, 1 .. 65535 each way: for pictures whose pixels are not square, or that were made smaller than they are to be seen. It goes into the container,
+    /// into VP9's frames (its render size), and into VP8's key frames when it is 5/4, 5/3 or 2 times the pictures' size. Null: their own size.
+    /// </summary>
+    public (int Width, int Height)? DisplaySize { get; init; }
+    /// <summary>
     /// AV1: keeps the tile grid inside an AV1 level (a seq_level_idx such as <see cref="Av1.Av1Level.Level5_1"/>;
     /// <see cref="Av1.Av1KeyframeEncoderGpu.LevelLimit"/>): slower to encode, and a file every decoder of that level
     /// must decode. Null: no limit, the fastest grid (one superblock per tile). Either way the file signals the level
@@ -465,6 +470,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (options.VideoBufferSeconds is { } buffer && (options.VideoBitrate == null || !(buffer > 0) || double.IsInfinity(buffer)))
             throw new ArgumentOutOfRangeException(nameof(options), "VideoBufferSeconds is a positive number of seconds of VideoBitrate, which it needs.");
         if (options.VideoTwoPass && options.VideoBitrate == null) throw new ArgumentException("VideoTwoPass divides the bytes of VideoBitrate, which it needs.", nameof(options));
+        if (options.DisplaySize is { } show && (show.Width is < 1 or > 65535 || show.Height is < 1 or > 65535))
+            throw new ArgumentOutOfRangeException(nameof(options), "A display size is 1 .. 65535 each way.");
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
         if (codec == VideoCodec.Vp9)
         {
@@ -524,8 +531,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
 
         var layout = new DeviceFileLayout();
         var format = codec == VideoCodec.Vp9 ? Vp9Format.Of(options) : Vp9Format.Usual;
-        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, sound, (int)options.Vp8Version, format);
-        else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, codec, sound, options.Container == VideoContainer.Mkv ? "matroska" : "webm", format);
+        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, sound, (int)options.Vp8Version, format, options.DisplaySize == (width, height) ? null : options.DisplaySize);
+        else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, codec, sound, options.Container == VideoContainer.Mkv ? "matroska" : "webm", format, options.DisplaySize == (width, height) ? null : options.DisplaySize);
         return layout;
     }
 
@@ -671,6 +678,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 _vp8.Version = vp8Options.Vp8Version;
                 _vp8.Filter = vp8Options.Vp8Filter;
                 _vp8.QuantizerDeltas = vp8Options.Vp8QuantizerDeltas;
+                _vp8.KeyFrameHeader = Vp8KeyFrameHeader.For(width, height, vp8Options.DisplaySize);
                 _vp8.SegmentMapStart = 0;
                 _vp8.Frame = null;
             }
@@ -688,6 +696,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 _vp9.SegmentMapStart = 0;
                 _vp9.ErrorResilient = vp8Options.Vp9ErrorResilient;
                 _vp9.FrameParallel = vp8Options.Vp9FrameParallel;
+                _vp9.RenderSize = vp8Options.DisplaySize;
                 Vp9Setup?.Invoke(_vp9);
             }
         }
@@ -1104,13 +1113,26 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// <summary>The first packet's whole sample, for the av1C record: AV1 packets carry the sequence header in their host prefix.</summary>
     private static byte[] Av1C(List<Packet> packets) => Av1Isobmff.BuildAv1C(packets[0].Prefix);
 
-    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, SoundPacketStream? sound, int vp8Version, Vp9Format format)
+    /// <summary>The shape of a pixel (horizontal, vertical) that makes pictures of <paramref name="width"/> x <paramref name="height"/> look like <paramref name="display"/>.</summary>
+    private static (int H, int V) PixelAspect(int width, int height, (int Width, int Height)? display)
     {
+        if (display is not var (w, h)) return (1, 1);
+        long a = (long)w * height, b = (long)h * width, gcd = (long)System.Numerics.BigInteger.GreatestCommonDivisor(a, b);
+        a /= gcd;
+        b /= gcd;
+        for (; a > int.MaxValue || b > int.MaxValue; a = Math.Max(1, a >> 1)) b = Math.Max(1, b >> 1);
+        return ((int)a, (int)b);
+    }
+
+    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, SoundPacketStream? sound, int vp8Version, Vp9Format format,
+        (int Width, int Height)? display)
+    {
+        var aspect = PixelAspect(width, height, display);
         using var w = new Mp4Writer(s, leaveOpen: true);
         int ts = Mp4Writer.VideoTimescale(fpsNum, fpsDen);
         int video = codec == VideoCodec.Av1
-            ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1C(packets), Width = width, Height = height, Timescale = ts })
-            : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts, SampleEntry = codec == VideoCodec.Vp8 ? "vp08" : "vp09",
+            ? w.AddVideoTrack(new Mp4Av1Track { Av1C = Av1C(packets), Width = width, Height = height, Timescale = ts, PixelAspect = aspect, DisplaySize = display })
+            : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts, PixelAspect = aspect, DisplaySize = display, SampleEntry = codec == VideoCodec.Vp8 ? "vp08" : "vp09",
                 Profile = codec == VideoCodec.Vp8 ? vp8Version : format.Profile, BitDepth = format.BitDepth, ChromaSubsampling = format.ChromaCode!.Value, FullRange = format.FullRange,
                 ColourPrimaries = format.Primaries, TransferCharacteristics = format.Transfer, MatrixCoefficients = format.Matrix });
         int audio = sound?.Codec switch
@@ -1132,7 +1154,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     }
 
     private static void WriteWebM(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, SoundPacketStream? sound,
-        string docType, Vp9Format format)
+        string docType, Vp9Format format, (int Width, int Height)? display)
     {
         using var w = new WebMWriter(s, new WebMWriterOptions { DocType = docType }, leaveOpen: true);
         long frameNs = 1_000_000_000L * fpsDen / fpsNum;
@@ -1140,7 +1162,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         {
             CodecId = codec == VideoCodec.Av1 ? "V_AV1" : codec == VideoCodec.Vp8 ? "V_VP8" : "V_VP9",
             CodecPrivate = codec == VideoCodec.Av1 ? Av1C(packets) : format.CodecPrivate(width, height, (double)fpsNum / fpsDen),
-            Width = width, Height = height, DefaultDurationNs = frameNs, Colour = format.Colour,
+            Width = width, Height = height, DefaultDurationNs = frameNs, Colour = format.Colour, DisplaySize = display,
         });
         int rate = sound?.SampleRate ?? 0;
         int audio = sound != null ? w.AddAudioTrack(new WebMAudioTrack

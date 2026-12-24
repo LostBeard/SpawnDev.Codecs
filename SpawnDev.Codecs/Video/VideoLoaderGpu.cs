@@ -102,7 +102,21 @@ public sealed class VideoLoaderGpu : IDisposable
     /// <param name="Transfer">The transfer characteristics the container names, else 2: they count for a codec that has none of its own.</param>
     /// <param name="Sound">The first sound track when it decodes here.</param>
     /// <param name="Undecoded">The first sound track when it does not.</param>
-    private sealed record Source(Codec Codec, IReadOnlyList<byte[]> Packets, double FrameRate, int Transfer = 2, SoundTrack? Sound = null, UndecodedAudio? Undecoded = null);
+    private sealed record Source(Codec Codec, IReadOnlyList<byte[]> Packets, double FrameRate, int Transfer = 2, SoundTrack? Sound = null, UndecodedAudio? Undecoded = null)
+    {
+        /// <summary>The size to show the pictures at when the file names one, and the degrees to turn them clockwise.</summary>
+        public (int Width, int Height)? Display { get; init; }
+        public int Rotation { get; init; }
+    }
+
+    /// <summary>The size the file asks for; for VP8, whose key frames have hints of their own, those when the file has none or only the coded size.</summary>
+    private static (int Width, int Height) DisplayOf(Source source, int width, int height)
+    {
+        if (source.Display is { Width: > 0, Height: > 0 } said && said != (width, height)) return said;
+        if (source.Codec != Codec.Vp8 || source.Packets.Count == 0 || source.Packets[0].Length < 10) return (width, height);
+        var tag = Vp8.Vp8FrameTagParser.Parse(source.Packets[0]);
+        return tag.IsKeyFrame ? (Vp8.Vp8KeyFrameHeader.Shown(width, tag.HorizontalScale ?? 0), Vp8.Vp8KeyFrameHeader.Shown(height, tag.VerticalScale ?? 0)) : (width, height);
+    }
 
     /// <summary>Decode <paramref name="file"/>: frames as H x W x 3 floats in [0, 1], the frame rate, the first audio track.</summary>
     public async Task<LoadedVideo> LoadAsync(byte[] file)
@@ -129,6 +143,8 @@ public sealed class VideoLoaderGpu : IDisposable
         return new LoadedVideo(pictures.Width, pictures.Height, source.FrameRate, pictures.Frames, sound)
         {
             UndecodedAudio = source.Undecoded,
+            DisplaySize = DisplayOf(source, pictures.Width, pictures.Height),
+            Rotation = source.Rotation,
             BitDepth = pictures.BitDepth,
             TransferCharacteristics = pictures.TransferCharacteristics ?? source.Transfer,
             Timings = new LoadTimings(kernels, frameMs, soundKernels, soundMs, demux, total.Elapsed.TotalMilliseconds),
@@ -218,7 +234,21 @@ public sealed class VideoLoaderGpu : IDisposable
         var audio = tracks.FirstOrDefault(t => t.IsAudio);
         var (sound, undecoded) = audio == null ? default : SoundTrack.FromMatroska(audio, frames.Where(f => f.TrackNumber == audio.TrackNumber).ToList(), scaleNs);
         // VP8 and VP9 carry no transfer characteristics: ffmpeg (ComfyUI's color_space) takes the container's Colour tag
-        return new Source(codec, packets, fps, video.ColourTransferCharacteristics is { } tc and <= 255 ? (int)tc : 2, sound, undecoded);
+        return new Source(codec, packets, fps, video.ColourTransferCharacteristics is { } tc and <= 255 ? (int)tc : 2, sound, undecoded)
+        {
+            Display = MatroskaDisplay(video),
+            // (degrees counterclockwise there)
+            Rotation = video.PoseRoll is { } roll && double.IsFinite(roll) && roll % 90 == 0 ? (int)((360 - roll % 360) % 360) : 0,
+        };
+    }
+
+    /// <summary>In pixels as the file has it; of an aspect ratio, or centimetres and inches, the shape at the picture's height.</summary>
+    private static (int, int)? MatroskaDisplay(MatroskaTrack video)
+    {
+        double w = video.DisplayWidth ?? video.PixelWidth ?? 0, h = video.DisplayHeight ?? video.PixelHeight ?? 0;
+        if (w <= 0 || h <= 0 || w > int.MaxValue || h > int.MaxValue) return null;
+        if ((video.DisplayUnit ?? 0) == 0 || video.PixelHeight is not { } height) return ((int)w, (int)h);
+        return ((int)Math.Clamp(Math.Round(w * height / h), 1, int.MaxValue), (int)height);
     }
 
     private static Source OpenMp4(byte[] file)
@@ -241,7 +271,16 @@ public sealed class VideoLoaderGpu : IDisposable
         int transfer = video.SampleEntryBoxes.TryGetValue("vpcC", out var vpcC) && vpcC.Length > 8 && vpcC[0] == 1 ? vpcC[8] : 2;
         var audio = tracks.FirstOrDefault(t => t.Handler == "soun");
         var (sound, undecoded) = audio == null ? default : SoundTrack.FromMp4(audio);
-        return new Source(codec, packets, fps, transfer, sound, undecoded);
+        // the track header's size, unless the pixels' shape (pasp) says something else: that wins, as in ffmpeg
+        var size = video.DisplaySize;
+        (int, int)? display = size is { Width: > 0, Height: > 0 } ? ((int)Math.Max(1, Math.Round(size.Width)), (int)Math.Max(1, Math.Round(size.Height))) : null;
+        if (video.SampleEntryBoxes.TryGetValue("pasp", out var pasp) && pasp.Length >= 8)
+        {
+            double ratio = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(pasp) / (double)System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(pasp.AsSpan(4));
+            double header = size.Width * video.Height / (size.Height * video.Width);
+            if (double.IsFinite(ratio) && ratio > 0 && !(Math.Abs(header - ratio) <= 0.01 * ratio)) display = ((int)Math.Clamp(Math.Round(video.Width * ratio), 1, int.MaxValue), video.Height);
+        }
+        return new Source(codec, packets, fps, transfer, sound, undecoded) { Display = display, Rotation = video.Rotation };
     }
 
     private static Source OpenIvf(byte[] file)

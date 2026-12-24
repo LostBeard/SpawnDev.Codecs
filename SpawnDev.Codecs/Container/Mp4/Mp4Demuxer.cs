@@ -42,6 +42,10 @@ public sealed record Mp4Track(uint TrackId, string Handler, string SampleEntry, 
     public long Duration { get; init; }
     /// <summary>The edit list is repeated until <see cref="Duration"/> is over (its flag 1).</summary>
     public bool EditListRepeats { get; init; }
+    /// <summary>The size a player shows the picture at before it turns it (tkhd), in pixels; (0, 0): not said.</summary>
+    public (double Width, double Height) DisplaySize { get; init; }
+    /// <summary>The degrees a player turns the picture clockwise, 0, 90, 180 or 270 (tkhd's matrix; one that also mirrors, or turns by another angle, counts as 0).</summary>
+    public int Rotation { get; init; }
     /// <summary>The tracks this one refers to, by the kind of reference (tref).</summary>
     public IReadOnlyDictionary<string, uint[]> References { get; init; } = new Dictionary<string, uint[]>();
     /// <summary>Every colr box of the sample description (<see cref="SampleEntryBoxes"/> has one).</summary>
@@ -153,6 +157,18 @@ public static class Mp4Demuxer
                     }
                 }
             }
+            var show = tkhd.Value.Start + (longHeader ? 52 : 40);   // the matrix (nine numbers), then width and height
+            (double Width, double Height) display = default;
+            int rotation = 0;
+            if (show + 44 <= tkhd.Value.End)
+            {
+                display = (U32(d, show + 36) / 65536.0, U32(d, show + 40) / 65536.0);
+                const int one = 0x10000;
+                rotation = ((int)U32(d, show), (int)U32(d, show + 4), (int)U32(d, show + 12), (int)U32(d, show + 16)) switch
+                {
+                    (0, one, -one, 0) => 90, (-one, 0, 0, -one) => 180, (0, -one, one, 0) => 270, _ => 0,
+                };
+            }
             var references = new Dictionary<string, uint[]>();
             if (Child(d, trak, "tref") is { } tref)
                 foreach (var r in Boxes(d, tref.Start, tref.End))
@@ -182,6 +198,7 @@ public static class Mp4Demuxer
             tracks.Add(new Mp4Track(trackId, handler, entryType, entryBoxes, timescale, width, height, channels, rate, edits, samples)
             {
                 MovieTimescale = movieTimescale, Duration = duration, EditListRepeats = repeats, References = references, ColourBoxes = colours,
+                DisplaySize = display, Rotation = rotation,
             });
         }
         return tracks;
