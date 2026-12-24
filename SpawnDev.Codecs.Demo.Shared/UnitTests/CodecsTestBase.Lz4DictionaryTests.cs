@@ -95,7 +95,7 @@ public abstract partial class CodecsTestBase
             Equal(Lz4FrameDecompressorGpu.Lz4Error.BadOffset, await Lz4ReasonAsync(() => dec.DecompressBlockAsync(block.File, 10000)), "a block whose dictionary is missing");
             Equal(Lz4FrameDecompressorGpu.Lz4Error.OutputTooSmall, await Lz4ReasonAsync(() => dec.DecompressBlockAsync(plain.File, raw.Length - 1)), "a byte too little room");
             Equal(Lz4FrameDecompressorGpu.Lz4Error.BadSequence, await Lz4ReasonAsync(() => dec.DecompressBlockAsync(plain.File.AsMemory(0, plain.File.Length - 1), raw.Length)), "a cut block");
-            Equal(Lz4FrameDecompressorGpu.Lz4Error.Empty, await Lz4ReasonAsync(() => dec.DecompressBlockAsync(default, raw.Length)), "no block");
+            Equal(Lz4FrameDecompressorGpu.Lz4Error.Empty, await Lz4ReasonAsync(() => dec.DecompressBlockAsync(ReadOnlyMemory<byte>.Empty, raw.Length)), "no block");
             EqualBytes(raw, await dec.DecompressBlockAsync(plain.File, raw.Length + 100000), "more room than needed");
             // lengths beyond 32 bits: a run of 4 million bytes of 255 means a literal or a match of a gigabyte
             var bomb = new byte[4 << 20];
