@@ -9,7 +9,7 @@ today leans on a browser canvas or a native library.
 | Format | Decode | Encode | Notes |
 |---|---|---|---|
 | PNG / APNG | done (frames since 2026-12-23) | PNG encode (deflate compressor on the accelerator) | tEXt/iTXt/zTXt/eXIf metadata read + write; APNG frames |
-| JPEG | baseline + extended sequential + progressive + lossless, Huffman and arithmetic, 8 / 12 (lossless 2 to 16) bits, all samplings, restart markers, Adobe CMYK/YCCK | baseline (+ optional progressive) | EXIF orientation reported, optionally applied |
+| JPEG | baseline + extended sequential + progressive + lossless, Huffman and arithmetic, 8 / 12 (lossless 2 to 16) bits, all samplings, restart markers, Adobe CMYK/YCCK | the same (hierarchical and lossless-arithmetic files excepted) | EXIF orientation reported, optionally applied |
 | WebP | VP8L lossless, VP8 lossy (+ALPH), VP8X container, animation | VP8L lossless, VP8 lossy (reuses `Vp8KeyframeEncoderGpu` bitstream) | EXIF/XMP/ICCP chunks |
 | GIF | LZW, interlace, transparency, animation | LZW, palette quantization (on the accelerator), animation | |
 | BMP | 1/4/8/16/24/32 bpp, RLE4/RLE8, bitfields | 24/32 bpp | |

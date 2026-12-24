@@ -35,6 +35,9 @@
   bits, all seven predictors, point transform, subsampling), files whose height only a DNL marker gives, and files without Huffman tables (Motion JPEG frames). `PixelFormat.Rgba16`
   keeps all bits; `JpegDecodeOptions.NativeSamples` returns the file's own numbers, `HighPrecision` decodes 8-bit files with 12 bits. `ImageInfo.BitDepth` is the file's.
   Not supported: hierarchical files, and lossless ones with arithmetic coding.
+- **NEW: `JpegEncoderGpu` writes everything libjpeg-turbo's encoder writes**: arithmetic coding (with any conditioning), 12 bits, lossless files (2 to 16 bits, seven predictors, point
+  transform), every sampling, scan scripts, own quantization tables, smoothing, RGB, CMYK and YCCK files, restart markers by rows; input of 16 bits a channel, CMYK, YCbCr or YCCK;
+  EXIF, XMP, ICC profile, comments, density. `WarmUpAsync(options)` loads the kernels these options need. `JpegEncodeOptions` is a record now, so `with` works on it.
 - **NEW: the loaders take every format.** VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 and without chroma, with 8, 10 or 12 bits, by BT.601, BT.709, SMPTE 240M, BT.2020 or
   FCC in either range, and lossless RGB, which loads as the very frames it was made from. Before, everything but 4:2:0 was refused, and VP9 above 8 bits. Pictures larger than
   4096x2304 load too. New: `YuvToRgbGpu`, the conversion behind it; every float is that of ffmpeg's bilinear swscale, which ComfyUI's LoadVideo uses.

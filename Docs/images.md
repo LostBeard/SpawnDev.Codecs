@@ -105,12 +105,31 @@ Annex K Huffman tables), so its files are **byte-identical** with libjpeg-turbo 
 
 | `JpegEncodeOptions` | Default | |
 |---|---|---|
-| `Quality` | 90 | 1 to 100 (libjpeg's quality scaling) |
-| `Subsampling` | `Yuv420` | `Yuv444`, `Yuv422`, `Yuv420` |
-| `Progressive` | false | progressive scan script |
+| `Quality`, `ChromaQuality` | 90, the same | 1 to 100 (libjpeg's quality scaling) |
+| `Subsampling` | `Yuv420` | `Yuv444`, `Yuv422`, `Yuv420`, `Yuv440`, `Yuv411`, `Yuv441`, `Yuv410`, `Gray` |
+| `SamplingFactors` | null | 1 to 4 across and down for each component, in place of `Subsampling` |
+| `Progressive` | false | libjpeg's progressive scan script |
 | `OptimizeHuffman` | false | per-image Huffman tables |
-| `RestartInterval` | 0 | MCUs between restart markers |
+| `Scans` | null | a scan script of your own (cjpeg's `-scans`) |
+| `RestartInterval`, `RestartRows` | 0 | MCUs, or rows of MCUs, between restart markers; the segments are encoded in parallel |
+| `Arithmetic` | false | arithmetic coding (SOF9, SOF10): smaller files that browsers do not read; `LuminanceConditioning`, `ChrominanceConditioning` |
+| `Precision` | 8 | 12 bits, or 2 to 16 in lossless files |
+| `Lossless` | false | SOF3: every sample comes back; `Predictor` 1 to 7, `PointTransform` |
+| `InputFormat`, `InputColors`, `NativeSamples` | `Rgba8`, `Rgb`, false | 16 bits a channel; CMYK, YCbCr or YCCK; samples of the file's own depth |
+| `Colors` | `Auto` | store RGB, YCbCr, gray, CMYK or YCCK |
+| `QuantTables`, `QuantSlots` | null | one to four tables of your own (`JpegQuantTables` has the standard ones and libjpeg's scaling), and which component uses which |
+| `BaselineQuantTables` | true | false: steps above 255 at the lowest qualities (extended files) |
+| `Smoothing` | 0 | 1 to 100, for dithered pictures (cjpeg's `-smooth`) |
 | `ExifOrientation` | 1 | written as an EXIF APP1 segment when not 1 |
+| `Exif`, `Xmp`, `IccProfile`, `Comments`, `ExtraSegments` | null | metadata |
+| `Density`, `DensityUnit`, `JfifHeader`, `AdobeMarker` | 1:1, none, as libjpeg | the JFIF header and the Adobe marker |
+
+Everything but the first four kinds of subsampling, `Progressive`, `OptimizeHuffman`, `RestartInterval` and `ExifOrientation` was written on 2026-12-24 and has not run
+yet; 147 files of libjpeg-turbo 3.2.2 are there to be matched byte for byte. The transform is libjpeg's accurate integer one; its two older ones (`-dct fast`,
+`-dct float`) are left out, they are less exact and no faster here.
+
+A lossless file is coded all at once: the place of every code follows from the lengths of those before it. The other kinds are one GPU thread for each restart
+segment, so restart markers (`RestartRows = 1`) are what lets a large picture be coded in parallel.
 
 ## WebP
 
@@ -290,4 +309,4 @@ Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray
 
 - Browser lanes: see [status.md](status.md). Lossless WebP encode and GIF are correct on WebGPU but slow there (many
   short launches with host waits); that is being reduced.
-- Not implemented: hierarchical JPEG, writing JPEG with arithmetic coding or without loss, HEIC (patent-encumbered, out of scope).
+- Not implemented: hierarchical JPEG and lossless JPEG with arithmetic coding (libjpeg-turbo has neither), HEIC (patent-encumbered, out of scope).

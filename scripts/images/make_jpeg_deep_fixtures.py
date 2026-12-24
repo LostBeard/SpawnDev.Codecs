@@ -114,7 +114,8 @@ class Turbo:
                     f.write(scans)
                 cmd += ["-scans", os.path.join(t, "scans.txt")]
             r = subprocess.run(cmd + [src], capture_output=True)
-            if r.returncode != 0 or r.stderr:
+            notes = (b"Smoothing not supported with nonstandard", b"Caution: quantization tables are too coarse for baseline")
+            if r.returncode != 0 or (r.stderr and not any(n in r.stderr for n in notes)):
                 raise RuntimeError(f"cjpeg {args}: {r.stderr.decode()}")
             return r.stdout
 

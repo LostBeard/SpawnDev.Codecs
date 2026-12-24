@@ -481,7 +481,8 @@ This software is based in part on the work of the Independent JPEG Group.
 The JPEG decoder and encoder follow libjpeg-turbo's arithmetic so that pixels and files are the same: the integer transforms, the
 upsampling filters, the colour conversion, the scaling of the quantization tables and the scan scripts. `JpegArithmeticKernels.cs` is
 derived from `jdarith.c` and `jaricom.c` (Guido Vollbeding), changed to C# kernels that decode the restart segments side by side
-and stop after a bounded number of blocks. The Group's README with its copyright and no-warranty notice is unaltered in
+and stop after a bounded number of blocks. `JpegArithmeticEncoderKernels.cs`, `JpegWideEncoderKernels.cs` and `JpegLosslessEncoderKernels.cs` do in kernels what
+`jcarith.c`, `jccolor.c`, `jcsample.c`, `jcprepct.c`, `jfdctint.c`, `jcdctmgr.c`, `jclossls.c` and `jclhuff.c` do. The Group's README with its copyright and no-warranty notice is unaltered in
 `ThirdPartyLicenses/libjpeg-turbo-README-IJG.txt`.
 
 ---

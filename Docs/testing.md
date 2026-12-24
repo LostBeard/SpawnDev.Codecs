@@ -62,6 +62,7 @@ assembly):
 |--------|--------|----------|
 | `scripts/images/make_png_fixtures.py` | hand-written PNG writer, truth = the source samples | `TestData/Png` |
 | `scripts/images/make_jpeg_fixtures.py` | Pillow (libjpeg-turbo) | `TestData/Jpeg` |
+| `scripts/images/make_jpeg_deep_fixtures.py`, `make_jpeg_encoder_fixtures.py` | libjpeg-turbo 3.2.2 (TurboJPEG, cjpeg) | `TestData/Jpeg/deep_*`, `TestData/JpegEnc` |
 | `scripts/images/make_webp_fixtures.py`, `make_webp_lossy_decode_fixtures.py` | libwebp (Pillow) | `TestData/WebP`, `TestData/WebPLossy` |
 | `scripts/images/make_webp_lossy_encode_fixtures.py`, `make_webp_lossy_alpha_fixtures.py` | libwebp's own imported planes and files | `TestData/WebPLossyEnc`, `TestData/WebPLossyAlpha` |
 | `scripts/images/make_vp8_lossy_fixtures.py` | ffmpeg / libvpx | `TestData/Vp8Lossy` |
