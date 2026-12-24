@@ -416,6 +416,7 @@ public abstract partial class CodecsTestBase
                 ("seven colours", new[] { 0xFF102030u, 0xFFFF0000u, 0xFF00FF00u, 0x80FFFFFFu, 0u, 0xFF000000u, 0x20304050u }, 3, 4),
                 ("black and white", new[] { 0xFF000000u, 0xFFFFFFFFu }, 0, 1),
                 ("three colours", new[] { 0xFF000001u, 0xFFFFFFFFu, 0xFF800000u }, 3, 2),
+                ("twenty colours", Enumerable.Range(0, 20).Select(i => 0xFF000000u | (uint)(i * 0x0C0A07)).ToArray(), 3, 8),
             })
                 foreach (bool interlaced in new[] { false, true })
                 {
@@ -427,7 +428,7 @@ public abstract partial class CodecsTestBase
                         for (int k = 0; k < count; k++)
                         {
                             if (k > 0) System.Array.Copy(pictures, (k - 1) * size, pictures, k * size, size);
-                            byte[] other = RgbaBytes(PictureOfColours(w, h, colours.Skip(k * colours.Length / count).Take(2).ToArray(), 60 + k), PixelFormat.Rgba8);
+                            byte[] other = RgbaBytes(PictureOfColours(w, h, colours.Skip(k * colours.Length / count).Take(colours.Length / count + 1).ToArray(), 60 + k), PixelFormat.Rgba8);
                             int x0 = k * 5, y0 = k * 3, x1 = k == 0 ? w : x0 + 11, y1 = k == 0 ? h : y0 + 9;
                             for (int y = y0; y < y1; y++) System.Array.Copy(other, (y * w + x0) * 4, pictures, k * size + (y * w + x0) * 4, (x1 - x0) * 4);
                         }
@@ -444,11 +445,13 @@ public abstract partial class CodecsTestBase
                             return Task.CompletedTask;
                         });
                         Equal(count, frames, $"{what}: frames");
-                        if (ffmpeg && depth > 1)   // (it does not do frames of 1 bit)
+                        // ffmpeg puts partial frames of fewer than 8 bits a pixel together wrongly, also in files of another writer (Pillow
+                        // shows those right); it refuses grey of 1 bit
+                        if (ffmpeg && depth > 1)
                         {
                             var shown = FfmpegOracle.DecodeVideo(file, ".png", "rgba", size);
                             Equal(count, shown.Count, $"{what}: ffmpeg's frames");
-                            for (int k = 0; k < count; k++)
+                            for (int k = 0; k < (depth < 8 ? 1 : count); k++)
                                 if (ComparePixels(pictures.AsSpan(k * size, size).ToArray(), shown[k], 4, w) is { } diff) failures.Add($"{what}: ffmpeg, frame {k}: {diff}");
                         }
                     }

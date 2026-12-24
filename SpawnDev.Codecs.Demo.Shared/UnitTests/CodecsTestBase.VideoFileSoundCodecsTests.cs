@@ -45,7 +45,7 @@ public abstract partial class CodecsTestBase
             using var enc = new VideoFileEncoderGpu(acc);
             using var loader = new VideoLoaderGpu(acc);
             var failures = new List<string>();
-            // the least signal to noise ratio is an expectation, not measured; without one (FLAC) every sample has to be the same
+            // the least signal to noise ratio (dB); without one (FLAC) every sample has to be the same
             foreach (var (container, codec, channels, rate, samples, options, least) in new (VideoContainer, AudioCodec, int, int, int, VideoFileEncodeOptions, double)[]
             {
                 (VideoContainer.WebM, AudioCodec.Vorbis, 2, 44100, 15000, new(), 15),
@@ -70,6 +70,9 @@ public abstract partial class CodecsTestBase
                 string played = "nothing";
                 void Judge(string who, float[] sound)
                 {
+                    // ffmpeg does not cut the end of MP3 in MP4, not in the files it writes itself either: up to two frames more
+                    if (who == "ffmpeg" && codec == AudioCodec.Mp3 && container == VideoContainer.Mp4 && sound.Length > pcm.Length && sound.Length <= pcm.Length + 2 * 1152 * channels)
+                        sound = sound[..pcm.Length];
                     if (sound.Length != pcm.Length) { failures.Add($"{name}: {who} plays {sound.Length} samples, not {pcm.Length}"); return; }
                     var snr = ChannelSnr(pcm, sound, channels, 0);
                     if (who != "ffmpeg") played = InDb(snr) + " dB";
@@ -78,7 +81,8 @@ public abstract partial class CodecsTestBase
                         int first = Enumerable.Range(0, pcm.Length).FirstOrDefault(i => sound[i] != pcm[i] / 32768f, -1);
                         if (first >= 0) failures.Add($"{name}: {who} plays {sound[first] * 32768f} at {first}, not {pcm[first]}");
                     }
-                    else if (snr.Min() < least) failures.Add($"{name}: {who} plays with {InDb(snr)} dB, at least {least} expected");
+                    // Vorbis' bass channel (5.1) has a low pass and few bits: libvorbis' own files give 14 dB for a tone of 61 Hz and nothing for one of 458 Hz
+                    else if (snr.Where((_, c) => channels != 6 || c != 3).Min() < least || (channels == 6 && snr[3] < 10)) failures.Add($"{name}: {who} plays with {InDb(snr)} dB, at least {least} expected");
                 }
                 var audio = (await loader.LoadAsync(file)).Audio;
                 if (audio == null) failures.Add($"{name}: no sound");

@@ -30,7 +30,7 @@ public readonly record struct Mp4Edit(long SegmentDuration, long MediaTime);
 /// <param name="Width">Visual sample entry width (0 for audio).</param>
 /// <param name="Height">Visual sample entry height.</param>
 /// <param name="Channels">Audio sample entry channel count (0 for video).</param>
-/// <param name="SampleRate">Audio sample entry rate (16.16 integer part; 0 for video).</param>
+/// <param name="SampleRate">Audio sampling rate: of the srat box, else of the sample entry (which has 16 bits: writers halve a higher rate there; 0 for video).</param>
 /// <param name="Edits">The edit list (empty when there is none).</param>
 /// <param name="Samples">The samples in decode order.</param>
 public sealed record Mp4Track(uint TrackId, string Handler, string SampleEntry, IReadOnlyDictionary<string, byte[]> SampleEntryBoxes,
@@ -149,6 +149,7 @@ public static class Mp4Demuxer
                     {
                         entryBoxes[c.Type] = d.Slice((int)c.Start, (int)(c.End - c.Start)).ToArray();
                         if (c.Type == "colr") colours.Add(entryBoxes[c.Type]);
+                        if (c.Type == "srat" && c.End - c.Start >= 8) rate = (int)Math.Min(int.MaxValue, U32(d, c.Start + 4));   // (behind version and flags)
                     }
                 }
             }

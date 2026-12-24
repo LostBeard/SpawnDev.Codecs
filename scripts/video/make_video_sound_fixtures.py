@@ -59,6 +59,9 @@ files = [
     ('vp8_pcm_f64.mkv', VP8, 48000, 1, 4001, ['pcm_f64le'], EXACT, 0),
     ('vp9_pcm_s24be.mp4', VP9, 48000, 2, 2001, ['pcm_s24be'], EXACT, 0),
     ('vp9_pcm_f32.mp4', VP9, 44100, 1, 4001, ['pcm_f32le'], EXACT, 0),
+    # more than 65535 Hz: the sample entry has half (a quarter) of the rate, the true one is in the srat box, FLAC's in its STREAMINFO
+    ('vp9_pcm_s16_96k.mp4', VP9, 96000, 1, 5001, ['pcm_s16le'], EXACT, 0),
+    ('vp9_flac_192k.mp4', VP9, 192000, 2, 6001, ['flac', '-sample_fmt', 's16'], EXACT, 0),
     ('vp8_opus_5.1.mkv', VP8, 48000, 6, 6007, ['libopus', '-b:a', '256k'], LOSSY, 0),
     ('vp9_opus_7.1.mp4', VP9, 48000, 8, 4801, ['libopus', '-b:a', '300k'], LOSSY, 0),
     ('vp8_opus_10_channels.mkv', VP8, 48000, 10, 3001, ['libopus', '-b:a', '320k', '-mapping_family', '255'], LOSSY, 0),
@@ -183,6 +186,8 @@ def pictures(path):
         md5s.append(hashlib.md5((np.stack([r, g, b], axis=2).astype(np.float32) * K).astype('<f4').tobytes()).hexdigest())
     print(f'  {len(md5s)} pictures {w}x{h}', f)
     a, b = (int(x) for x in s['avg_frame_rate'].split('/'))
+    if path.endswith('.ivf'):
+        a, b = 24, 1   # the pictures are at 0, 42, 83 and 125 ms; ffprobe guesses 289/12 from the whole milliseconds
     return [w, h, 24 if b == 0 else a // b if a % b == 0 else a / b, {None: 2, 'bt709': 1}[f.get('color_transfer')], ','.join(md5s)]
 
 

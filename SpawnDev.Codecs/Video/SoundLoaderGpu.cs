@@ -134,10 +134,12 @@ internal sealed record SoundTrack(SoundCodec Codec, byte[]? Config, IReadOnlyLis
         if (codec is { } known)
         {
             int rate = track.SampleRate;
+            byte[]? stream = known == SoundCodec.Flac ? FlacStreamInfo(boxes["dfLa"], 4) : null;
+            if (stream != null) rate = stream[10] << 12 | stream[11] << 4 | stream[12] >> 4;   // the sample entry has no room for more than 65535 Hz
             long unit = Math.Max(1, track.Timescale), start = priming * rate / unit, end = track.Samples.Sum(s => s.Duration) * rate / unit;
             var pcm = known == SoundCodec.Pcm
                 ? new PcmSampleFormat { Bytes = boxes["pcmC"][5] / 8, IsFloat = track.SampleEntry == "fpcm" ? 1 : 0, BigEndian = 1 - (boxes["pcmC"][4] & 1) } : default;
-            return (new SoundTrack(known, known == SoundCodec.Flac ? FlacStreamInfo(boxes["dfLa"], 4) : null, packets, rate, track.Channels)
+            return (new SoundTrack(known, stream, packets, rate, track.Channels)
             {
                 Start = start,
                 Length = end > start ? end - start : -1,
