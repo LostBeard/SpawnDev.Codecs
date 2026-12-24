@@ -59,6 +59,12 @@ internal sealed class SilkEncoderStages : IDisposable
     /// <summary>The work view: <see cref="SilkEncoderGpu.Info"/> at its start and the range coder at <see cref="SilkEncoderGpu.RangeCoderAt"/> after a call.</summary>
     public ArrayView1D<int, Stride1D.Dense> Work => _work.View;
 
+    /// <summary>The state view, for tests.</summary>
+    internal ArrayView1D<int, Stride1D.Dense> State => _state.View;
+
+    /// <summary>Tests hang in here what is to happen after a stage: its name, the block and the channel (-1: all). The stage's values are in <see cref="State"/> and <see cref="Work"/>.</summary>
+    internal Action<string, int, int>? StageDone { get; set; }
+
     /// <summary>Load what calls of this complexity need; <paramref name="redundant"/>: with redundant frames (in-band FEC).</summary>
     public async Task EnsureKernelsAsync(int complexity, bool redundant)
     {
@@ -147,14 +153,20 @@ internal sealed class SilkEncoderStages : IDisposable
             _k.Input(1, ctl, pcm, st, w, tab, b);
             if (b == 0 && !prefill && _redundancy) _k.Redundancy(1, ctl, st, w, tab, output);
             _k.Decide(1, ctl, st, w, tab, output, b);
+            StageDone?.Invoke("Decide", b, -1);
             for (int n = 0; n < call.ChannelsInternal; n++)
             {
                 _k.Pitch(1, ctl, st, w, tab, b, n);
                 if (prefill) continue;
+                StageDone?.Invoke("Pitch", b, n);
                 _k.Shape(1, st, w, tab, n);
+                StageDone?.Invoke("Shape", b, n);
                 _k.Predict(1, st, w, tab, n);
+                StageDone?.Invoke("Predict", b, n);
                 _k.Filter(1, st, w, tab, n);
+                StageDone?.Invoke("Filter", b, n);
                 (call.Complexity < 2 ? _k.Quantize : _k.QuantizeDelayed)(1, ctl, st, w, tab, output, b, n);
+                StageDone?.Invoke("Quantize", b, n);
             }
         }
         _k.End(1, ctl, st, w, output);

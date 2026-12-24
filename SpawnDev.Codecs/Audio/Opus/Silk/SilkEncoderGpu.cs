@@ -50,10 +50,10 @@ internal static partial class SilkEncoderGpu
 
     private const int NoActivity = 0, Unvoiced = 1, Voiced = 2;                               // TYPE_*
     private const int CodeIndependently = 0, CodeIndependentlyNoLtpScaling = 1, CodeConditionally = 2;
-    private const int MaxFrame = 320, MaxSubframe = 80, MaxLpc = 16, MaxShapeOrder = 24;
+    internal const int MaxFrame = 320, MaxSubframe = 80, MaxLpc = 16, MaxShapeOrder = 24;
 
     // ---- the state view: silk_encoder's own fields, then two channels ----
-    private const int EBitsUsedLbrr = 0, EBitsExceeded = 1, EChannelsApi = 2, EChannelsInternal = 3, EPrevChannelsInternal = 4, ETimeSinceSwitch = 5, EAllowSwitch = 6,
+    internal const int EBitsUsedLbrr = 0, EBitsExceeded = 1, EChannelsApi = 2, EChannelsInternal = 3, EPrevChannelsInternal = 4, ETimeSinceSwitch = 5, EAllowSwitch = 6,
         EPrevOnlyMiddle = 7,
         // stereo_enc_state
         EPredPrev = 8, EMidTail = 10, ESideTail = 12, EMidSideAmp = 14, ESmoothWidth = 18, EWidthPrev = 19, ESilentSide = 20, EPredIx = 21, EMidOnly = 39,
@@ -65,18 +65,18 @@ internal static partial class SilkEncoderGpu
         RsDelay = 97, RsCoefs = 98, RsInts = 100;
 
     // SideInfoIndices
-    private const int IxGains = 0, IxLtp = 4, IxNlsf = 8, IxLag = 25, IxContour = 26, IxSignal = 27, IxOffset = 28, IxInterp = 29, IxPer = 30, IxLtpScale = 31,
+    internal const int IxGains = 0, IxLtp = 4, IxNlsf = 8, IxLag = 25, IxContour = 26, IxSignal = 27, IxOffset = 28, IxInterp = 29, IxPer = 30, IxLtpScale = 31,
         IxSeed = 32, IxInts = 36;
 
     // silk_nsq_state
-    private const int NXq = 0, NShp = NXq + 2 * MaxFrame, NLpc = NShp + 2 * MaxFrame, NAr = NLpc + MaxSubframe + MaxLpc, NLfAr = NAr + MaxShapeOrder, NDiff = NLfAr + 1,
+    internal const int NXq = 0, NShp = NXq + 2 * MaxFrame, NLpc = NShp + 2 * MaxFrame, NAr = NLpc + MaxSubframe + MaxLpc, NLfAr = NAr + MaxShapeOrder, NDiff = NLfAr + 1,
         NLagPrev = NDiff + 1, NLtpIdx = NLagPrev + 1, NShpIdx = NLtpIdx + 1, NSeed = NShpIdx + 1, NPrevGain = NSeed + 1, NRewhite = NPrevGain + 1, NInts = NRewhite + 1;
 
     // silk_VAD_state, at CVad
-    private const int VaAna = 0, VaXnrg = 6, VaRatio = 10, VaHp = 14, VaNl = 15, VaInvNl = 19, VaBias = 23, VaCounter = 27;
+    internal const int VaAna = 0, VaXnrg = 6, VaRatio = 10, VaHp = 14, VaNl = 15, VaInvNl = 19, VaBias = 23, VaCounter = 27;
 
     // silk_encoder_state_FIX
-    private const int CHpSmooth = 0, CLpState = 1, CLpFrame = 3, CLpMode = 4, CLpSavedFs = 5, CVad = 8, CSpeechActivity = 36, CLbrrPrevGain = 37, CPrevSignal = 38,
+    internal const int CHpSmooth = 0, CLpState = 1, CLpFrame = 3, CLpMode = 4, CLpSavedFs = 5, CVad = 8, CSpeechActivity = 36, CLbrrPrevGain = 37, CPrevSignal = 38,
         CPrevLag = 39, CPitchWin = 40, CMaxLag = 41, CPrevApiRate = 42, CFs = 43, CNbSubfr = 44, CFrame = 45, CSubfr = 46, CLtpMem = 47, CLaPitch = 48, CLaShape = 49,
         CShapeWin = 50, CPacketMs = 51, CLossPercent = 52, CFrameCounter = 53, CStates = 54, CInterpolate = 55, CShapeOrder = 56, CLpcOrder = 57, CPitchComplexity = 58,
         CPitchOrder = 59, CPitchThreshold = 60, CSumLogGain = 61, CSurvivors = 62, CFirstFrame = 63, CWarping = 64, CPrefill = 65, CQuality = 66, CTilt = 70, CSnr = 71,
@@ -91,19 +91,19 @@ internal static partial class SilkEncoderGpu
     public const int StateInts = EInts + 2 * CInts;
 
     // ---- the work view ----
-    private const int VMaxBits = 0, VSwitchReady = 1, VLbrrDone = 2, VLbrrBits = 3, VTargetRate = 4, VRates = 5, VBytes = 7, VActive = 8, VChannelMaxBits = 9, VChannelCbr = 10,
+    internal const int VMaxBits = 0, VSwitchReady = 1, VLbrrDone = 2, VLbrrBits = 3, VTargetRate = 4, VRates = 5, VBytes = 7, VActive = 8, VChannelMaxBits = 9, VChannelCbr = 10,
         VCond = 11;
     // silk_encoder_control_FIX, at WCtrl
-    private const int KGains = 0, KPred = 4, KLtp = KPred + 2 * MaxLpc, KLtpScale = KLtp + 20, KPitch = KLtpScale + 1, KAr = KPitch + 4, KLf = KAr + 4 * MaxShapeOrder,
+    internal const int KGains = 0, KPred = 4, KLtp = KPred + 2 * MaxLpc, KLtpScale = KLtp + 20, KPitch = KLtpScale + 1, KAr = KPitch + 4, KLf = KAr + 4 * MaxShapeOrder,
         KTilt = KLf + 4, KHarm = KTilt + 4, KLambda = KHarm + 4, KInputQuality = KLambda + 1, KCodingQuality = KInputQuality + 1, KPredGain = KCodingQuality + 1,
         KLtpGain = KPredGain + 1, KResNrg = KLtpGain + 1, KResNrgQ = KResNrg + 4, KGainsUnq = KResNrgQ + 4, KLastGainPrev = KGainsUnq + 4, KInts = KLastGainPrev + 1;
-    private const int WEnc = 16, WVars = 32, WCtrl = 48, WResPitch = WCtrl + KInts, WNsq = WResPitch + 2 * MaxFrame + 32, WNsqLower = WNsq + NInts, WBytes = WNsqLower + NInts,
+    internal const int WEnc = 16, WVars = 32, WCtrl = 48, WResPitch = WCtrl + KInts, WNsq = WResPitch + 2 * MaxFrame + 32, WNsqLower = WNsq + NInts, WBytes = WNsqLower + NInts,
         WScr = WBytes + 1280;
     /// <summary>Ints of the work view: nothing in it lasts from one call to the next.</summary>
     public const int WorkInts = WScr + 8192;
 
     /// <summary>First int of a channel's state.</summary>
-    private static int Channel(int n) => EInts + n * CInts;
+    internal static int Channel(int n) => EInts + n * CInts;
 
     // the range coder in the work view: the packet's own at WEnc, and one that the search for the gains goes back to
     internal static void SaveEnc(ArrayView<int> w, int at, ref OpusRangeEncoderGpuState e)

@@ -1,6 +1,9 @@
 """Fixtures for the Opus ENCODER's SILK and hybrid modes: the packets LIBOPUS 1.5.2 (fixed point) makes from a real voice, and its final range after each.
 
-Usage: python make_opus_speech_encoder_fixtures.py <opus.dll> <voice.wav> [case name prefix]
+Usage: python make_opus_speech_encoder_fixtures.py <opus.dll> <voice.wav> [case name prefix [tap folder]]
+
+With a tap folder (and a libopus that exports opus_dbg_silk_open) the fixtures stay as they are, and <tap folder>/<name>.tap gets the values after each stage of the SILK encoder, for the
+test OpusEncoderGpu_SpeechStages_MatchLibopus (CODECS_SILK_TAP=<tap folder>): it tells the first stage and value that differ.
 
   voice16.s16   the voice: 4 s, 16 kHz, mono, int16 (a LibriVox recording, public domain).
   cases.tsv     name, rate, channels, application, sound, packets, settings, changes.
@@ -205,21 +208,28 @@ class Encoder:
 
 
 def main():
-    if len(sys.argv) not in (3, 4):
+    if len(sys.argv) not in (3, 4, 5):
         print(__doc__)
         sys.exit(2)
     opus = Encoder(sys.argv[1])
     with wave.open(sys.argv[2]) as w:
         assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (16000, 1, 2)
         voice = array.array("h", w.readframes(64000))
-    only = sys.argv[3] if len(sys.argv) == 4 else ""
-    dbg = getattr(opus.lib, "opus_dbg_celt_open", None)
+    only = sys.argv[3] if len(sys.argv) > 3 else ""
+    tap = sys.argv[4] if len(sys.argv) > 4 else None
+    if tap:
+        os.makedirs(tap, exist_ok=True)
     os.makedirs(OUT, exist_ok=True)
     lines = [f"# {opus.lib.opus_get_version_string().decode()}, fixed point, intrinsics off", "name\trate\tchannels\tapplication\tsound\tpackets\tsettings\tchanges"]
     total = 0
     for c in CASES:
         lines.append("\t".join(str(c[k]) for k in ("name", "rate", "ch", "app", "kind", "packets", "settings", "changes")))
         if not c["name"].startswith(only):
+            continue
+        if tap:
+            opus.lib.opus_dbg_silk_open(os.path.join(tap, c["name"] + ".tap").encode())
+            opus.encode(c, voice)
+            opus.lib.opus_dbg_silk_open(None)
             continue
         packets = opus.encode(c, voice)
         with open(os.path.join(OUT, c["name"] + ".pkt"), "wb") as f:
@@ -236,7 +246,7 @@ def main():
         size = sum(len(d) for d, _ in packets)
         total += size
         print(f"{c['name']}: {size} bytes, {sum(len(d) <= 2 for d, _ in packets)} empty, {' '.join(runs)}")
-    if not only:
+    if not only and not tap:
         with open(os.path.join(OUT, "voice16.s16"), "wb") as f:
             f.write(voice.tobytes())
         with open(os.path.join(OUT, "cases.tsv"), "w", newline="\n") as f:

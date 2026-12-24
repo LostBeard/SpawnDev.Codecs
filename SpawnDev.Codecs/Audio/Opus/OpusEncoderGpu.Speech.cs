@@ -123,9 +123,13 @@ public sealed partial class OpusEncoderGpu
         _ranges = _accelerator.Allocate1D<int>(2);
     }
 
+    /// <summary><see cref="SilkEncoderStages.StageDone"/> of this encoder's SILK encoder, for tests.</summary>
+    internal Action<SilkEncoderStages, string, int, int>? SilkStageDone { get; set; }
+
     private async Task<SilkEncoderStages> EnsureSilkAsync()
     {
         _silk ??= new SilkEncoderStages(_accelerator, SampleRateHz);
+        _silk.StageDone = SilkStageDone is { } done ? (stage, block, channel) => done(_silk, stage, block, channel) : null;
         await _silk.EnsureKernelsAsync(_complexity, _lbrrCoded);
         if (_silkResetPending) _silk.Reset();
         _silkResetPending = false;

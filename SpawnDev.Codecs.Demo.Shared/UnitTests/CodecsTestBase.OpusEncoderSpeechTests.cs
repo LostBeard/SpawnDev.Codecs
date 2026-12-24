@@ -7,7 +7,9 @@ using System.Text.RegularExpressions;
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Audio.Opus;
+using SpawnDev.Codecs.Audio.Opus.Silk;
 using SpawnDev.UnitTesting;
+using static SpawnDev.Codecs.Audio.Opus.Silk.SilkEncoderGpu;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
 namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
@@ -71,7 +73,7 @@ public abstract partial class CodecsTestBase
     }
 
     // Null: all packets are libopus's. Otherwise the first difference.
-    private static async Task<string?> RunOpusSpeechCaseAsync(Accelerator acc, OpusSpeechCase c, short[] voice)
+    private static async Task<string?> RunOpusSpeechCaseAsync(Accelerator acc, OpusSpeechCase c, short[] voice, Func<int, OpusEncoderGpu, string?>? stages = null)
     {
         var expected = new List<(byte[] Data, uint Range)>();
         byte[] file = ReadEmbedded(OpusSpeechPrefix + c.Name + ".pkt");
@@ -94,6 +96,7 @@ public abstract partial class CodecsTestBase
             if (changes.TryGetValue(p, out var change)) OpusSpeechSettings(now, change);
             if (now["reset"] != 0) enc.Reset();
             now["reset"] = 0;
+            if (stages?.Invoke(p, enc) is { } found) return found;
             enc.Bitrate = now["bitrate"];
             enc.Vbr = now["vbr"] != 0;
             enc.VbrConstraint = now["cvbr"] != 0;
@@ -111,6 +114,7 @@ public abstract partial class CodecsTestBase
             var pcm = OpusSpeechSound(voice, c.Sound, c.Rate, c.Channels, at, frame);
             at += frame;
             var got = await enc.EncodeAsync(pcm, frame, now["max"]);
+            if (stages?.Invoke(p, enc) is { } stage) return stage;
             var want = expected[p];
             int same = 0;
             while (same < got.Length && same < want.Data.Length && got[same] == want.Data[same]) same++;
@@ -123,16 +127,25 @@ public abstract partial class CodecsTestBase
         return null;
     }
 
-    private async Task RunOpusSpeechAsync(string group)
-    {
-        var cases = Encoding.UTF8.GetString(ReadEmbedded(OpusSpeechPrefix + "cases.tsv")).Split('\n').Where(l => l.Length > 0).Skip(2).Select(l => l.TrimEnd('\r').Split('\t'))
+    private static List<OpusSpeechCase> OpusSpeechCases()
+        => Encoding.UTF8.GetString(ReadEmbedded(OpusSpeechPrefix + "cases.tsv")).Split('\n').Where(l => l.Length > 0).Skip(2).Select(l => l.TrimEnd('\r').Split('\t'))
             .Select(f => new OpusSpeechCase(f[0], int.Parse(f[1]), int.Parse(f[2]), f[3], f[4], int.Parse(f[5]), f[6], f[7])).ToList();
-        foreach (var c in cases) Equal(1, SpeechGroups.Count(g => Regex.IsMatch(c.Name, g)), $"tests that have {c.Name}");
-        cases.RemoveAll(c => !Regex.IsMatch(c.Name, group));
-        True(cases.Count > 0, "there are cases");
+
+    private static short[] OpusSpeechVoice()
+    {
         byte[] raw = ReadEmbedded(OpusSpeechPrefix + "voice16.s16");
         var voice = new short[raw.Length / 2];
         Buffer.BlockCopy(raw, 0, voice, 0, raw.Length);
+        return voice;
+    }
+
+    private async Task RunOpusSpeechAsync(string group)
+    {
+        var cases = OpusSpeechCases();
+        foreach (var c in cases) Equal(1, SpeechGroups.Count(g => Regex.IsMatch(c.Name, g)), $"tests that have {c.Name}");
+        cases.RemoveAll(c => !Regex.IsMatch(c.Name, group));
+        True(cases.Count > 0, "there are cases");
+        var voice = OpusSpeechVoice();
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try
@@ -142,6 +155,101 @@ public abstract partial class CodecsTestBase
                 if (await RunOpusSpeechCaseAsync(acc, c, voice) is { } difference) wrong.Add($"{c.Name}: {difference}");
             foreach (var line in wrong) Console.WriteLine("[report] " + line);
             if (wrong.Count > 0) throw new Exception($"{wrong.Count} of {cases.Count} cases differ from libopus. {string.Join("; ", wrong)}");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    // Where a value of the tap is: in the encoder's state (of a channel, or its own) or in the work view
+    private static (bool Work, int At) SilkField(string stage, string field, int ch)
+    {
+        int c = Channel(ch), ix = c + CIndices, q = c + CNsq;
+        return field switch
+        {
+            "Fs" => (false, c + CFs), "Input" => (false, c + CInput), "LpState" => (false, c + CLpState), "LpFrame" => (false, c + CLpFrame), "LpMode" => (false, c + CLpMode),
+            "VadNl" => (false, c + CVad + VaNl), "Speech" => (false, c + CSpeechActivity), "Quality" => (false, c + CQuality), "Tilt" => (false, c + CTilt), "Signal" => (false, ix + IxSignal),
+            "NoSpeech" => (false, c + CNoSpeech), "InDtx" => (false, c + CInDtx), "LbrrEnabled" => (false, c + CLbrrEnabled), "Rate" => (true, WVars + VRates + ch),
+            "HpSmooth" => (false, c + CHpSmooth), "BitsUsedLbrr" => (false, EBitsUsedLbrr), "BitsExceeded" => (false, EBitsExceeded), "TargetRate" => (true, WVars + VTargetRate),
+            "Width" => (false, ESmoothWidth), "MidSideAmp" => (false, EMidSideAmp), "BitsTotal" => (true, WEnc + 4), "Rng" => (true, WEnc + 5),
+            "Snr" => (false, c + CSnr), "XBuf" => (false, c + CXBuf), "Residual" => (true, WResPitch), "PredGain" => (true, WCtrl + KPredGain), "LtpCorr" => (false, c + CLtpCorr),
+            "Lags" => (true, WCtrl + KPitch), "LagIndex" => (false, ix + IxLag), "Contour" => (false, ix + IxContour),
+            "InputQuality" => (true, WCtrl + KInputQuality), "CodingQuality" => (true, WCtrl + KCodingQuality), "Offset" => (false, ix + IxOffset),
+            "Ar0" or "Ar1" or "Ar2" or "Ar3" => (true, WCtrl + KAr + (field[2] - '0') * MaxShapeOrder), "Gains" => (true, WCtrl + KGains), "Lf" => (true, WCtrl + KLf),
+            "Tilts" => (true, WCtrl + KTilt), "Harm" => (true, WCtrl + KHarm),
+            "Ltp" => (true, WCtrl + KLtp), "LtpIndex" => (false, ix + IxLtp), "Per" => (false, ix + IxPer), "LtpScale" => (true, WCtrl + KLtpScale), "LtpGain" => (true, WCtrl + KLtpGain),
+            "SumLogGain" => (false, c + CSumLogGain), "Interp" => (false, ix + IxInterp),
+            "Nlsf" => (false, ix + IxNlsf), "PrevNlsf" => (false, c + CPrevNlsf), "Pred0" => (true, WCtrl + KPred), "Pred1" => (true, WCtrl + KPred + MaxLpc), "ResNrg" => (true, WCtrl + KResNrg),
+            "ResNrgQ" => (true, WCtrl + KResNrgQ), "GainsUnq" => (true, WCtrl + KGainsUnq), "GainIndex" => (false, ix + IxGains), "LastGain" => (false, c + CLastGain),
+            "LastGainPrev" => (true, WCtrl + KLastGainPrev), "Lambda" => (true, WCtrl + KLambda),
+            "Seed" => (false, ix + IxSeed), "Pulses" => (false, c + CPulses), "Xq" => (false, q + NXq), "Shp" => (false, q + NShp), "Lpc" => (false, q + NLpc), "Ar" => (false, q + NAr),
+            "LfAr" => (false, q + NLfAr), "Diff" => (false, q + NDiff), "LagPrev" => (false, q + NLagPrev), "PrevGain" => (false, q + NPrevGain),
+            _ => throw new Exception($"the tap has a field {field} after {stage} that this test does not know"),
+        };
+    }
+
+    /// <summary>
+    /// A tool for when a packet differs: the values after each stage of the SILK encoder against a libopus that writes them down (CODECS_SILK_TAP: the folder of
+    /// make_opus_speech_encoder_fixtures.py's .tap files; CODECS_SILK_CASES: a pattern for the cases). It tells the first value that differs in each case.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task OpusEncoderGpu_SpeechStages_MatchLibopus()
+    {
+        string? folder = OperatingSystem.IsBrowser() ? null : Environment.GetEnvironmentVariable("CODECS_SILK_TAP");
+        if (folder == null) throw new UnsupportedTestException("CODECS_SILK_TAP names no folder with libopus's values.");
+        string only = Environment.GetEnvironmentVariable("CODECS_SILK_CASES") ?? "";
+        var cases = OpusSpeechCases().Where(c => Regex.IsMatch(c.Name, only) && File.Exists(Path.Combine(folder, c.Name + ".tap"))).ToList();
+        True(cases.Count > 0, "there are cases with a tap");
+        var voice = OpusSpeechVoice();
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            int wrong = 0;
+            foreach (var c in cases)
+            {
+                // call block channel stage field values
+                var tap = File.ReadLines(Path.Combine(folder, c.Name + ".tap")).Select(l => l.Split(' '))
+                    .GroupBy(l => (int.Parse(l[0]), int.Parse(l[1]), l[3] == "Decide" ? -1 : int.Parse(l[2]), l[3])).ToDictionary(g => g.Key, g => g.ToList());
+                int call = -1, packet = 0;
+                string? difference = null;
+                long values = 0;
+                void Compare(SilkEncoderStages silk, string stage, int block, int channel)
+                {
+                    if (stage == "Decide" && block == 0) call++;
+                    if (difference != null || !tap.TryGetValue((call, block, channel, stage), out var lines)) return;
+                    var state = new int[silk.State.Length];
+                    var work = new int[silk.Work.Length];
+                    silk.State.CopyToCPU(state);
+                    silk.Work.CopyToCPU(work);
+                    foreach (var line in lines)
+                    {
+                        int ch = int.Parse(line[2]);
+                        for (int k = 0; k < line.Length - 5; k++)
+                        {
+                            int want = int.Parse(line[5 + k]), got;
+                            if (line[4] == "PredIx") got = state[EPredIx + block * 6 + k];
+                            else if (line[4] == "MidOnly") got = state[EMidOnly + block];
+                            else
+                            {
+                                var (inWork, at) = SilkField(stage, line[4], ch);
+                                got = (inWork ? work : state)[at + k];
+                            }
+                            values++;
+                            if (got == want) continue;
+                            difference = $"packet {packet}, call {call}, frame {block}, channel {ch}: after {stage} {line[4]}[{k}] of {line.Length - 5} is {got}, not {want}";
+                            return;
+                        }
+                    }
+                }
+                string? packets = await RunOpusSpeechCaseAsync(acc, c, voice, (p, enc) =>
+                {
+                    packet = p;
+                    enc.SilkStageDone = Compare;
+                    return difference;
+                });
+                if (packets != null) wrong++;
+                Console.WriteLine($"[report] {c.Name}: {packets ?? "all packets agree"} ({values} values agree)");
+            }
+            Equal(0, wrong, $"cases of {cases.Count} that differ");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
