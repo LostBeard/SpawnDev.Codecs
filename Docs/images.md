@@ -24,7 +24,8 @@ format-specific calls). Unrecognized bytes throw `ImageDecodeException`.
 
 `PngDecoderGpu` decodes every colour type and bit depth (1 to 16 bits, palette, grey, grey + alpha, RGB, RGBA), tRNS,
 Adam7 interlacing, and checks critical-chunk CRCs and the zlib Adler-32. Inflate runs on the accelerator
-(`InflateGpu`). `ReadTextAsync` returns the tEXt / iTXt (and zTXt) chunks.
+(`InflateGpu`). `ReadTextAsync` returns the tEXt / iTXt (and zTXt) chunks, `ReadMetadataAsync` the ICC profile, EXIF, XMP and pixel density, `ReadChunksAsync` any
+chunk by its type. Samples are given as stored: gamma and colour profiles are not applied.
 
 Animated PNG (APNG): `DecodeAsync` gives the default image, which every program shows, and `ImageInfo.FrameCount` the number of frames. `ReadFramesAsync` lists
 them (rectangle, duration, disposal, blending), `ReadLoopCountAsync` says how often they play (0 = forever, -1 = not an animation), `DecodeFrameAsync(k)` gives
@@ -37,11 +38,15 @@ end). Options:
 
 | `PngEncodeOptions` | Default | |
 |---|---|---|
-| `CompressionLevel` | 2 | effort of the match finder |
-| `ColorMode` | `Auto` | `Rgba`, `Rgb`, `Gray`, `GrayAlpha` (`Auto` picks the smallest exact one) |
+| `CompressionLevel` | 2 | effort of the match finder, 0 (stored) to 3; 4 = Huffman codes only |
+| `ColorMode` | `Auto` | `Rgba`, `Rgb`, `Gray`, `GrayAlpha` (`Auto` picks the smallest exact one of these), `Palette` (up to 256 colours, alpha included), `Smallest` (the smallest exact type of all: palettes, gray of 1 to 4 bits, one transparent colour, 8 bits for 16-bit input that needs no more) |
+| `BitDepth` | 0 | bits a sample; 0 = the input's, or the fewest for `Palette` and `Smallest`; 1, 2, 4 for `Gray` and `Palette`, 8, 16; rounded to the nearest level |
+| `Interlaced` | false | Adam7 |
 | `Filter` | `Adaptive` | per-row filter choice, or a fixed filter |
 | `InputFormat` | `Rgba8` | `Rgba16` writes 16-bit samples |
 | `TextChunks` | null | key / value pairs written as tEXt (Latin-1) or iTXt (UTF-8) |
+| `IccProfile`, `Exif`, `Xmp`, `DotsPerInch` | none | metadata chunks |
+| `ExtraChunks` | null | any other chunks (gAMA, sRGB, cICP, tIME, private ones ...) as type and data |
 | `BlockSize` | `ZlibCompressorGpu.DefaultBlockSize` | bytes per independent deflate block |
 
 `EncodeAnimationAsync(pictures, width, height, count, options)` writes an animated PNG from pictures stored one after the other. They are the frames as they are

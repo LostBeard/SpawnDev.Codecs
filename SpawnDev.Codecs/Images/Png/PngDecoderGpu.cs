@@ -26,6 +26,12 @@ using SpawnDev.SpawnJS.JSObjects;
 
 namespace SpawnDev.Codecs.Images.Png;
 
+/// <summary>
+/// What a PNG file says beside its pixels: colour profile, EXIF (TIFF structure), XMP packet (small host blobs; null when absent) and pixels per inch (0 when the file
+/// does not say).
+/// </summary>
+public sealed record PngMetadata(byte[]? IccProfile, byte[]? Exif, byte[]? Xmp, double DotsPerInchX, double DotsPerInchY);
+
 /// <summary>PNG decoder running on an ILGPU accelerator.</summary>
 /// <remarks>
 /// Not thread-safe: one in-flight decode per instance (the metadata block, chunk tables and staging
@@ -351,6 +357,7 @@ public sealed partial class PngDecoderGpu : IDisposable
     // ------------------------------------------------------------------
 
     private const uint TypeTExt = 0x74455874;   // tEXt
+    private const uint TypeIccp = 0x69434350, TypeExif = 0x65584966, TypePhys = 0x70485973;
     private const uint TypeZTxt = 0x7A545874;   // zTXt
     private const uint TypeITxt = 0x69545874;   // iTXt
 
@@ -361,25 +368,106 @@ public sealed partial class PngDecoderGpu : IDisposable
     /// </summary>
     public async Task<IReadOnlyDictionary<string, string>> ReadTextAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength)
     {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (type, data) in await ReadChunksCoreAsync(file, fileLength, t => t is TypeTExt or TypeZTxt or TypeITxt))
+            if (TryParseTextChunk(type, data, out var key, out var value, out bool utf8)) result[key] = (utf8 ? System.Text.Encoding.UTF8 : System.Text.Encoding.Latin1).GetString(value);
+        return result;
+    }
+
+    /// <summary>The payloads of the chunks <paramref name="want"/> accepts by type, in the file's order (small blobs read back from the accelerator).</summary>
+    private async Task<List<(uint Type, byte[] Data)>> ReadChunksCoreAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength, Func<uint, bool> want)
+    {
         var meta = await ScanAsync(file, fileLength);
         var err = (PngError)meta[PngMeta.Error];
         // A file without image data still has readable metadata chunks; structural damage does not.
         if (err != PngError.None && err != PngError.NoImageData)
             throw new ImageDecodeException(ImageFormat.Png, DescribeScanError(err));
         int count = meta[PngMeta.ChunkCount];
-        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        var result = new List<(uint, byte[])>();
         if (count == 0) return result;
         int[] table = await _chunkTable.View.SubView(0, (long)count * 4).CopyToHostAsync();
         for (int i = 0; i < count; i++)
         {
             uint type = (uint)table[i * 4];
-            if (type != TypeTExt && type != TypeZTxt && type != TypeITxt) continue;
+            if (!want(type)) continue;
             int offset = table[i * 4 + 1];
             int length = table[i * 4 + 2];
-            byte[] data = length == 0 ? System.Array.Empty<byte>() : await DeviceTransfer.DownloadAsync(file.SubView(offset, length), length);
-            if (TryParseTextChunk(type, data, out var key, out var value)) result[key] = value;
+            result.Add((type, length == 0 ? System.Array.Empty<byte>() : await DeviceTransfer.DownloadAsync(file.SubView(offset, length), length)));
         }
         return result;
+    }
+
+    /// <summary>
+    /// The chunks of a PNG on the accelerator by type and payload, in the file's order: those of <paramref name="types"/> (four letters each), or all but the pictures'
+    /// data (IDAT, fdAT) when it is null. Their CRCs are only checked for critical chunks and an animation's.
+    /// </summary>
+    public async Task<IReadOnlyList<(string Type, byte[] Data)>> ReadChunksAsync(
+        ArrayView1D<byte, Stride1D.Dense> file, int fileLength, IReadOnlyCollection<string>? types = null)
+    {
+        static string Name(uint t) => new(new[] { (char)(t >> 24), (char)((t >> 16) & 0xFF), (char)((t >> 8) & 0xFF), (char)(t & 0xFF) });
+        var chunks = await ReadChunksCoreAsync(file, fileLength, t => types is null ? t is not (PngKernels.TypeIdat or PngKernels.TypeFdat) : types.Contains(Name(t)));
+        return chunks.Select(c => (Name(c.Type), c.Data)).ToList();
+    }
+
+    /// <summary>The chunks of a managed PNG file by type and payload.</summary>
+    public async Task<IReadOnlyList<(string Type, byte[] Data)>> ReadChunksAsync(ReadOnlyMemory<byte> file, IReadOnlyCollection<string>? types = null)
+    {
+        StageManaged(file);
+        return await ReadChunksAsync(_stageIn.View, file.Length, types);
+    }
+
+    /// <summary>The chunks of a PNG held in a JS typed array by type and payload (browser accelerators only; the payloads are small host arrays).</summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<IReadOnlyList<(string Type, byte[] Data)>> ReadChunksAsync(TypedArray file, IReadOnlyCollection<string>? types = null)
+    {
+        int length = StageTyped(file);
+        return await ReadChunksAsync(_stageIn.View, length, types);
+    }
+
+    /// <summary>
+    /// The colour profile (iCCP), EXIF (eXIf), XMP (iTXt) and pixel density (pHYs) of a PNG on the accelerator: small blobs, null or 0 when absent. The first of each
+    /// kind counts.
+    /// </summary>
+    public async Task<PngMetadata> ReadMetadataAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength)
+    {
+        byte[]? icc = null, exif = null, xmp = null;
+        double dpiX = 0, dpiY = 0;
+        bool density = false;
+        foreach (var (type, data) in await ReadChunksCoreAsync(file, fileLength, t => t is TypeIccp or TypeExif or TypePhys or TypeITxt))
+        {
+            if (type == TypeIccp && icc is null)
+            {
+                int nul = System.Array.IndexOf(data, (byte)0);
+                if (nul <= 0 || nul > 79 || nul + 2 > data.Length || data[nul + 1] != 0) continue;
+                try { icc = InflateMetadata(data, nul + 2); }
+                catch (InvalidDataException) { }   // a damaged profile is no profile; the picture is there all the same
+            }
+            else if (type == TypeExif) exif ??= data;
+            else if (type == TypePhys && !density && data.Length == 9)
+            {
+                density = true;
+                if (data[8] != 1) continue;   // no unit: only the pixels' shape
+                dpiX = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(data) * 0.0254;
+                dpiY = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(4)) * 0.0254;
+            }
+            else if (type == TypeITxt && xmp is null && TryParseTextChunk(type, data, out var key, out var value, out _) && key == PngChunkWriter.XmpKeyword) xmp = value;
+        }
+        return new PngMetadata(icc, exif, xmp, dpiX, dpiY);
+    }
+
+    /// <summary>The colour profile, EXIF, XMP and pixel density of a managed PNG file.</summary>
+    public async Task<PngMetadata> ReadMetadataAsync(ReadOnlyMemory<byte> file)
+    {
+        StageManaged(file);
+        return await ReadMetadataAsync(_stageIn.View, file.Length);
+    }
+
+    /// <summary>The colour profile, EXIF, XMP and pixel density of a PNG held in a JS typed array (browser accelerators only).</summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<PngMetadata> ReadMetadataAsync(TypedArray file)
+    {
+        int length = StageTyped(file);
+        return await ReadMetadataAsync(_stageIn.View, length);
     }
 
     /// <summary>Read the text chunks of a managed PNG file.</summary>
@@ -397,22 +485,25 @@ public sealed partial class PngDecoderGpu : IDisposable
         return await ReadTextAsync(_stageIn.View, length);
     }
 
-    private static bool TryParseTextChunk(uint type, byte[] data, out string key, out string value)
+    /// <summary>A tEXt, zTXt or iTXt chunk: its keyword, and the text's bytes in Latin-1 or UTF-8.</summary>
+    private static bool TryParseTextChunk(uint type, byte[] data, out string key, out byte[] value, out bool utf8)
     {
-        key = value = "";
+        key = "";
+        value = System.Array.Empty<byte>();
+        utf8 = type == TypeITxt;
         int nul = System.Array.IndexOf(data, (byte)0);
         if (nul <= 0 || nul > 79) return false;
         key = System.Text.Encoding.Latin1.GetString(data, 0, nul);
         int p = nul + 1;
         if (type == TypeTExt)
         {
-            value = System.Text.Encoding.Latin1.GetString(data, p, data.Length - p);
+            value = data.AsSpan(p).ToArray();
             return true;
         }
         if (type == TypeZTxt)
         {
             if (p >= data.Length || data[p] != 0) return false;   // compression method must be 0 (zlib)
-            value = System.Text.Encoding.Latin1.GetString(InflateMetadata(data, p + 1));
+            value = InflateMetadata(data, p + 1);
             return true;
         }
         // iTXt: flag, method, language tag \0, translated keyword \0, text (UTF-8, optionally zlib).
@@ -424,9 +515,7 @@ public sealed partial class PngDecoderGpu : IDisposable
         int transEnd = System.Array.IndexOf(data, (byte)0, langEnd + 1);
         if (transEnd < 0) return false;
         p = transEnd + 1;
-        value = compressed
-            ? System.Text.Encoding.UTF8.GetString(InflateMetadata(data, p))
-            : System.Text.Encoding.UTF8.GetString(data, p, data.Length - p);
+        value = compressed ? InflateMetadata(data, p) : data.AsSpan(p).ToArray();
         return true;
     }
 

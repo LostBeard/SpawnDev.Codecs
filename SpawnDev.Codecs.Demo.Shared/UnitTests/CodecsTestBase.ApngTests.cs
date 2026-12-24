@@ -381,7 +381,7 @@ public abstract partial class CodecsTestBase
                     DeviceTransfer.Upload(input.View, pictures);
                     using var output = acc.Allocate1D<byte>(PngEncoderGpu.GetMaxEncodedSize(w, h, count, options));
                     int length = await enc.EncodeAnimationAsync(input.View, w, h, count, output.View, options);
-                    if (!file.AsSpan().SequenceEqual(await DeviceTransfer.DownloadAsync(output.View, length))) failures.Add($"{name}: the view overload writes another file");
+                    if (!(await DeviceTransfer.DownloadAsync(output.View, length)).AsSpan().SequenceEqual(file)) failures.Add($"{name}: the view overload writes another file");
 
                     if (ffmpeg)
                     {

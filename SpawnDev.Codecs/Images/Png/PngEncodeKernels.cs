@@ -29,11 +29,11 @@ namespace SpawnDev.Codecs.Images.Png;
 /// <summary>Slots of the small encoder metadata block.</summary>
 internal static class PngEncMeta
 {
-    public const int Size = 24;
+    public const int Size = 64;           // 256 bytes: an interlaced picture has one such block per pass, and WebGPU binds views at multiples of that
     public const int Opaque = 0;          // 1 until a pixel with alpha != max is found
     public const int Gray = 1;            // 1 until a pixel with r != g or g != b is found
     public const int ColorType = 2;
-    public const int BitDepth = 3;        // 8 or 16
+    public const int BitDepth = 3;
     public const int Channels = 4;
     public const int RowBytes = 5;
     public const int InputBytesPerPixel = 6;   // 4 (Rgba8) or 8 (Rgba16)
@@ -49,6 +49,13 @@ internal static class PngEncMeta
     public const int Start = 16;          // where in the output the header blob goes
     public const int Sequence = 17;       // -1: IDAT chunks; else fdAT chunks, numbered from here
     public const int Last = 18;           // 1: IEND follows
+    public const int RawStart = 19;       // where in the scanline data the pass begins (Width, Height, RowBytes are the pass's)
+    public const int PassX = 20;          // the pass's first pixel, and the pixels from one to the next
+    public const int PassY = 21;
+    public const int PassDx = 22;
+    public const int PassDy = 23;
+    public const int FilterBpp = 24;      // bytes from a byte to the one its filter compares it with
+    public const int PaletteCount = 25;
 }
 
 /// <summary>Loads and launches the PNG encode kernels.</summary>
@@ -133,10 +140,11 @@ internal sealed class PngEncodeKernels : IDisposable
     public void Changed(ArrayView<byte> pair, ArrayView<int> boxes, int first, int pixels, int width, int bytesPerPixel, int at)
         => _changed!(pixels, pair, boxes, first, pixels, width, bytesPerPixel, at);
 
+    /// <summary>The scanlines of a picture or of one pass of it, in the input's bit depth (<see cref="PngSampleKernels.Pack"/> has the other types).</summary>
     public void Pack(ArrayView<byte> rgba, ArrayView<byte> raw, ArrayView<int> meta, int pixels) => _pack(pixels, rgba, raw, meta);
 
     /// <summary>
-    /// Filters <paramref name="rows"/> scanlines of <paramref name="rowBytes"/> bytes from <paramref name="raw"/> into
+    /// Filters the <paramref name="rows"/> scanlines of a picture or pass, <paramref name="rowBytes"/> bytes each, from <paramref name="raw"/> into
     /// <paramref name="filtered"/>: per-segment filter costs into <paramref name="costs"/> (adaptive mode only; at least
     /// rows * <see cref="FilterSegments"/> * 5 ints), the choice per row, the filtered bytes.
     /// </summary>
@@ -227,8 +235,10 @@ internal sealed class PngEncodeKernels : IDisposable
         int i = idx.X;
         int y = i / width;
         int x = i - y * width;
-        int src = (meta[PngEncMeta.SourceFirst] + y * meta[PngEncMeta.SourceStride] + x) * inBpp;
-        int rowStart = y * (rowBytes + 1);
+        int row = meta[PngEncMeta.PassY] + y * meta[PngEncMeta.PassDy];
+        int column = meta[PngEncMeta.PassX] + x * meta[PngEncMeta.PassDx];
+        int src = (meta[PngEncMeta.SourceFirst] + row * meta[PngEncMeta.SourceStride] + column) * inBpp;
+        int rowStart = meta[PngEncMeta.RawStart] + y * (rowBytes + 1);
         if (x == 0) raw[rowStart] = 0;
         int dst = rowStart + 1 + x * channels * (depth >> 3);
 
@@ -300,12 +310,12 @@ internal sealed class PngEncodeKernels : IDisposable
     private static void FilterCostKernel(Index1D idx, ArrayView<byte> raw, ArrayView<int> costs, ArrayView<int> meta)
     {
         int rowBytes = meta[PngEncMeta.RowBytes];
-        int bpp = meta[PngEncMeta.Channels] * (meta[PngEncMeta.BitDepth] >> 3);
+        int bpp = meta[PngEncMeta.FilterBpp];
         int segs = meta[PngEncMeta.FilterSegments];
         int y = idx.X / segs;
         int seg = idx.X - y * segs;
         int stride = rowBytes + 1;
-        int cur = y * stride + 1;
+        int cur = meta[PngEncMeta.RawStart] + y * stride + 1;
         int prev = cur - stride;
         int i0 = seg * FilterSegment;
         int i1 = i0 + FilterSegment;
@@ -370,22 +380,22 @@ internal sealed class PngEncodeKernels : IDisposable
         {
             best = mode - 1;
         }
-        filtered[y * (rowBytes + 1)] = (byte)best;
+        filtered[meta[PngEncMeta.RawStart] + y * (rowBytes + 1)] = (byte)best;
     }
 
     /// <summary>Thread per byte of the filtered scanlines: applies its row's filter (the filter bytes are already written).</summary>
     private static void FilterApplyKernel(Index1D idx, ArrayView<byte> raw, ArrayView<byte> filtered, ArrayView<int> meta)
     {
         int rowBytes = meta[PngEncMeta.RowBytes];
-        int bpp = meta[PngEncMeta.Channels] * (meta[PngEncMeta.BitDepth] >> 3);
+        int bpp = meta[PngEncMeta.FilterBpp];
         int stride = rowBytes + 1;
         int y = idx.X / stride;
         int col = idx.X - y * stride;
         if (col == 0) return;
         int i = col - 1;
-        int cur = y * stride + 1;
+        int cur = meta[PngEncMeta.RawStart] + y * stride + 1;
         int prev = cur - stride;
-        int type = filtered[y * stride];
+        int type = filtered[cur - 1];
         int x = raw[cur + i];
         int a = 0;
         int c = 0;

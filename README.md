@@ -176,7 +176,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 
 | Area | Encode | Decode |
 |------|--------|--------|
-| **PNG** | `PngEncoderGpu`: deflate on the accelerator (independent blocks), adaptive filters, RGBA / RGB / grey / grey + alpha, 8 and 16-bit, tEXt / iTXt, animations (APNG) | `PngDecoderGpu`: all colour types and depths, Adam7, tRNS, CRC and Adler-32 checks, animations (every frame, or the default image), `ReadTextAsync` |
+| **PNG** | `PngEncoderGpu`: deflate on the accelerator (independent blocks), adaptive filters, every colour type and depth (palettes, 1 to 16 bits), Adam7, tEXt / iTXt, ICC, EXIF, XMP, animations (APNG) | `PngDecoderGpu`: all colour types and depths, Adam7, tRNS, CRC and Adler-32 checks, animations (every frame, or the default image), text and metadata |
 | **JPEG** | `JpegEncoderGpu`: baseline and progressive, 4:4:4 / 4:2:2 / 4:2:0, optimized Huffman tables, restart markers, EXIF orientation; byte-identical with libjpeg-turbo | `JpegDecoderGpu`: baseline, extended and progressive, grey / YCbCr (all common subsamplings) / CMYK / YCCK, restart markers, EXIF orientation; bit-exact with libjpeg-turbo |
 | **WebP** | `WebPLosslessEncoderGpu` (VP8L, alpha planes, metadata, animation); `WebPLossyEncoderGpu` (VP8, byte-identical with libwebp, alpha via ALPH, ICC / EXIF / XMP, animation the WebPAnimEncoder way) | `WebPDecoderGpu`: lossless, lossy, ALPH, animations (lossy, lossless and mixed), ICC / EXIF / XMP |
 | **GIF** | `GifEncoderGpu`: quantization, LZW, animations | `GifDecoderGpu`: LZW, interlace, transparency, disposal, animations |

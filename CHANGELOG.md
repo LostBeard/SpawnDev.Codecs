@@ -35,6 +35,9 @@
 - **NEW: animated PNG (APNG), decode and encode.** `PngDecoderGpu` has `ReadFramesAsync`, `ReadLoopCountAsync`, `DecodeFrameAsync` and `DecodeFramesAsync` (one pass over all
   frames), in 8 and 16 bits, by the PNG specification's formulas; until now it gave the default image only. `PngEncoderGpu.EncodeAnimationAsync` takes the pictures as they are shown and writes
   of each the rectangle that changed; delays, repetitions, disposal, blending and a separate default image by `PngEncodeOptions`.
+- **NEW: `PngEncoderGpu` writes every PNG type**: palettes (`PngColorMode.Palette`), the smallest exact type of all (`PngColorMode.Smallest`: palettes, gray of 1 to 4 bits, one transparent
+  colour, 8 bits for 16-bit input that needs no more), any depth (`BitDepth`), interlaced files (`Interlaced`), Huffman-only compression (level 4), and metadata: `IccProfile`, `Exif`, `Xmp`,
+  `DotsPerInch`, `ExtraChunks`. `PngDecoderGpu` has `ReadMetadataAsync` and `ReadChunksAsync`. Files with the default options are the same as before.
   API: `PngKernels.GatherIdat` is now `GatherData`, and the slots of `PngMeta` that the host writes begin at 32.
 - **NEW: `AudioLoaderGpu`: sound files to samples.** Ogg with Opus, Vorbis or FLAC (also chained, cut off or damaged), MP3, FLAC, WAV (also RIFX, RF64 and Wave64; 8 to 64 bits,
   floating point, A-law, mu-law, MP3), AIFF, AU, and the sound of WebM, Matroska and MP4 files, to interleaved floats: as many samples as the file says play, with the channels in

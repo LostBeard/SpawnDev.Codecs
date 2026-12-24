@@ -35,7 +35,7 @@ public sealed partial class PngEncoderGpu
         if (pictureCount <= 0) throw new ArgumentOutOfRangeException(nameof(pictureCount));
         // a still picture, and for each picture the frame control and the sequence numbers of its chunks
         long picture = GetMaxEncodedSize(width, height, options);
-        long filtered = (long)height * ((long)width * InputBytes(options) + 1);
+        long filtered = MaxFilteredLength(width, height, options);
         long blocks = DeflateBlockRunner.BlocksFor((int)Math.Min(filtered, int.MaxValue), options.BlockSize);
         return AnimationControlBytes + pictureCount * (picture + FrameControlBytes + blocks * PngEncodeKernels.SequenceBytes);
     }
@@ -96,11 +96,12 @@ public sealed partial class PngEncoderGpu
         ArrayView1D<byte, Stride1D.Dense> pictures, int width, int height, int count, ArrayView1D<byte, Stride1D.Dense> output, PngEncodeOptions o, Func<int, Task>? onPart)
     {
         await _kernels.EnsureKernelsAsync();
-        int inBpp = InputBytes(o), depth = inBpp * 2;
+        int inBpp = InputBytes(o);
         long bytes = (long)width * height * inBpp;
         int apart = o.SeparateDefaultImage ? 1 : 0;
         bool drawn = o.FrameDisposals is not null || o.FrameBlends is not null;
-        var (channels, colorType) = await ChooseTypeAsync(pictures, width, height, count, o);
+        var type = await ChooseTypeAsync(pictures, width, height, count, o);
+        if (!IsPlain(type, o)) await Samples.EnsureKernelsAsync();
         var rects = drawn ? null : await ChangedRectsAsync(pictures, width, height, count, apart, inBpp);
 
         int start = 0, sequence = 0;
@@ -108,15 +109,19 @@ public sealed partial class PngEncoderGpu
         {
             var (x, y, w, h) = rects is null ? (0, 0, width, height) : rects[k];
             var header = new List<byte>();
-            if (k == 0) header.AddRange(PngChunkWriter.BuildHeader(width, height, depth, colorType, o.TextChunks, count - apart, o.LoopCount));
+            if (k == 0) header.AddRange(PngChunkWriter.BuildHeader(width, height, type, o, count - apart));
             int frame = k - apart;
             if (frame >= 0)
                 header.AddRange(PngChunkWriter.FrameControl(sequence++, w, h, x, y, o.FrameDelaysMs?[frame] ?? o.FrameDelayMs,
                     o.FrameDisposals?[frame] ?? FrameDispose.None, o.FrameBlends?[frame] ?? FrameBlend.Source));
             var (view, first) = PicturesFrom(pictures, k, 1, bytes, inBpp);
-            int end = await EncodePictureAsync(view, first + y * width + x, width, w, h, channels, colorType, o, header.ToArray(), output, start,
+            int end = await EncodePictureAsync(view, first + y * width + x, width, w, h, type, o, header.ToArray(), output, start,
                 k == 0 ? -1 : sequence, last: k == count - 1);
-            if (k > 0) sequence += DeflateBlockRunner.BlocksFor(h * (w * channels * (depth / 8) + 1), o.BlockSize);
+            if (k > 0)
+            {
+                PassesOf(w, h, type.BitsPerPixel, o.Interlaced, out long filtered);
+                sequence += DeflateBlockRunner.BlocksFor((int)filtered, o.BlockSize);
+            }
             if (onPart is null) start = end;
             else await onPart(end);
         }
