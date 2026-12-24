@@ -39,8 +39,10 @@ internal enum Av1SequenceTools
 /// <summary>When an inter frame is shown, counted in frames from its key frame on, and when those in the eight slots are, for a stream with <see cref="Av1SequenceTools.OrderHints"/>.</summary>
 internal readonly record struct Av1OrderHints(int Own, int[] Slots)
 {
-    /// <summary>OrderHintBits: distances of less than 64 frames.</summary>
+    /// <summary>OrderHintBits.</summary>
     public const int Bits = 7;
+    /// <summary>A frame and its references are less than this apart: a decoder takes a larger distance for one in the other direction.</summary>
+    public const int Reach = 1 << (Bits - 1);
     /// <summary>What a header says of a count.</summary>
     public static int Coded(int hint) => hint & ((1 << Bits) - 1);
 }

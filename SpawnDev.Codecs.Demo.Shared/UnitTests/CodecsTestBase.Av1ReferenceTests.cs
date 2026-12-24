@@ -287,6 +287,82 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// Order hints count less than 64 frames either way. Files whose hidden frames are 63 and 70 pictures ahead both play, the second without order hints; and 70 repeated frames, which leave the
+    /// older reference farther back than that, are followed by frames that decode to the encoder's reconstruction.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1OrderHints_FarReferences_Decode()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 96, h = 80, frames = 72, repeats = 70;
+            var failures = new List<string>();
+            float[] Grey(int t)
+            {
+                var f = new float[w * h];
+                for (int k = 0; k < f.Length; k++) f[k] = (float)((128 + 60 * Math.Sin((k % w + t * 0.5) * 0.21) + 40 * Math.Cos((k / w + t * 0.25) * 0.17)) / 255);
+                return f;
+            }
+            var clip = Enumerable.Range(0, frames).Select(Grey).ToList();
+            using var encoder = new VideoFileEncoderGpu(acc);
+            foreach (var (interval, expected) in new[] { (63, new[] { 63, 71 }), (70, new[] { 70 }) })
+            {
+                byte[] file = await encoder.EncodeAsync(clip, w, h, 25, 1, null, new() { Codec = VideoCodec.Av1, FrameChannels = 1, QIndex = 90, AltRefInterval = interval });
+                if (!encoder.LastFramesAhead.SequenceEqual(expected)) failures.Add($"every {interval}: pictures {string.Join(" ", encoder.LastFramesAhead)} were coded ahead, expected {string.Join(" ", expected)}");
+                using var dec = new Av1DecoderGpu(acc);
+                var pictures = new List<byte[]>();
+                await foreach (var f in dec.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                if (pictures.Count != frames) failures.Add($"every {interval}: {pictures.Count} pictures decoded, {frames} encoded");
+                for (int f = 0; f < Math.Min(pictures.Count, frames); f++)
+                {
+                    double off = 0;
+                    for (int k = 0; k < w * h; k++) off += Math.Abs(pictures[f][k] - (16 + 219 * (double)clip[f][k])) / (w * h);
+                    if (off > 12) failures.Add($"every {interval}: picture {f} is another one (luma off by {off:F1})");
+                }
+                if (!FfmpegOracle.IsAvailable()) continue;
+                var theirs = FfmpegOracle.DecodeVideoI420(file, ".mp4", w, h);
+                if (theirs.Count != pictures.Count) failures.Add($"every {interval}: ffmpeg decoded {theirs.Count} pictures");
+                for (int f = 0; f < Math.Min(theirs.Count, pictures.Count); f++)
+                    if (!theirs[f].AsSpan().SequenceEqual(pictures[f])) failures.Add($"every {interval}, picture {f}: ffmpeg's differs from ours");
+            }
+
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
+            var tiles = layouts.GetTileLayout(w, h);
+            using var enc = VideoFileEncoderGpu.NewAv1Encoder(acc);
+            enc.FramesAhead = 1;
+            enc.OlderReference = enc.CompoundPrediction = true;
+            var units = new List<byte[]>();
+            var recons = new List<byte[]>();
+            async Task CodeAsync(int f)
+            {
+                var (y, u, v) = Av1ReferencePicture(Av1NoisySample, w, h, f, default);
+                units.Add(f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, 90, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, 90, tiles));
+                recons.Add(await enc.ReadReconAsync());
+            }
+            for (int f = 0; f < 3; f++) await CodeAsync(f);
+            for (int f = 0; f < repeats; f++) { units.Add(await enc.EncodeRepeatFrameAsync(w, h, 90, tiles)); recons.Add(recons[^1]); }
+            for (int f = 3; f < 6; f++) await CodeAsync(f);
+            using var ours = new Av1DecoderGpu(acc);
+            for (int f = 0; f < units.Count; f++)
+            {
+                var decoded = await ours.DecodePacketAsync(units[f]);
+                if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"repeated frames, frame {f}: decodes to {(decoded == null ? "nothing" : "another picture than the encoder's reconstruction")}");
+            }
+            if (FfmpegOracle.IsAvailable())
+            {
+                var theirs = FfmpegOracle.DecodeVideo(units.SelectMany(x => x).ToArray(), ".obu", "yuv420p", recons[0].Length);
+                if (theirs.Count != recons.Count) failures.Add($"repeated frames: ffmpeg decoded {theirs.Count} pictures of {recons.Count}");
+                for (int f = 0; f < Math.Min(theirs.Count, recons.Count); f++)
+                    if (!theirs[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"repeated frames, frame {f}: ffmpeg's differs from the reconstruction");
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// With and without an option (<paramref name="set"/>), in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in
     /// ffmpeg's; blocks use it (<paramref name="kind"/>: where CountReferencesAsync has them) in the frames that can, and only there; the inter frames have less than
     /// <paramref name="limit"/> of the bytes; and a frame that is taken back is coded again as it was.

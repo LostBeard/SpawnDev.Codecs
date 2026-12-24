@@ -751,13 +751,13 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int half = _halfW * _halfH, quarter = _quarterW * _quarterH;
         _downsample(new Index1D(half), _sourceLuma.View, _half!.View, 0, width, width, height, 0, _halfW);
         _downsample(new Index1D(quarter), _half.View, _quarter!.View, 0, _halfW, _halfW, _halfH, 0, _quarterW);
-        var known = _references;
+        _hint = _references.Next + (CodeAhead ?? 0);
+        var known = InReach(_references, _hint);
         bool older = known.Older != known.Last, ahead = known.Ahead.Length > 0, pairs = (older | ahead) & CompoundPrediction, hidden = CodeAhead != null;
         if (hidden && known.Ahead.Length >= _mostAhead) throw new InvalidOperationException("As many frames as FramesAhead wait to be shown.");
         int target = FreeSlot(known);
-        _hint = known.Next + (CodeAhead ?? 0);
-        if (_hints && Math.Max(_hint - Math.Min(known.Hints[known.Last], known.Hints[known.Older]), ahead ? known.Hints[known.Ahead[^1]] - _hint : 0) >= 1 << (Av1OrderHints.Bits - 1))
-            throw new InvalidOperationException($"Frame {_hint} and a reference are {1 << (Av1OrderHints.Bits - 1)} frames or more apart: OlderInterval or CodeAhead is too large.");
+        if (_hints && Math.Max(_hint - known.Hints[known.Last], ahead ? known.Hints[known.Ahead[^1]] - _hint : 0) >= Av1OrderHints.Reach)
+            throw new InvalidOperationException($"With OrderHints a frame is coded less than {Av1OrderHints.Reach} frames ahead (CodeAhead).");
         PlaceReferences(known);
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
             SlotsOf(known, target, hidden), pairs, TransformTypes & baseQIndex > 0,
@@ -887,6 +887,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         bool becomesOlder = !_keepsOlder | at.SinceOlder + 1 >= OlderInterval;
         _references = at with { Last = slot, Older = becomesOlder ? slot : at.Older, SinceOlder = becomesOlder ? 0 : at.SinceOlder + 1, Context = context, Open = false };
     }
+
+    /// <summary>
+    /// <paramref name="at"/> for the frame shown at <paramref name="hint"/>: without the older reference where order hints cannot say how far back it is (repeated frames count, but do not
+    /// renew it). The next shown frame leaves a new one.
+    /// </summary>
+    private References InReach(References at, int hint) => _hints && hint - at.Hints[at.Older] >= Av1OrderHints.Reach ? at with { Older = at.Last } : at;
 
     /// <summary>A slot that is no reference: the only one, or one of <c>_slotCount</c>, which has one more than there can be references.</summary>
     private int FreeSlot(References at)
@@ -1537,8 +1543,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (KeyFramesOnly) throw new InvalidOperationException("This encoder is for key frames only.");
         await StartAsync(width, height, baseQIndex, tiles);
         _mvs!.View.MemSetToZero();
-        SetSyntax(new(Slots: SlotsOf(_references, _references.Last, hidden: false)));
         _hint = _references.Next;
+        _references = InReach(_references, _hint);
+        SetSyntax(new(Slots: SlotsOf(_references, _references.Last, hidden: false)));
         PlaceReferences(_references);
         PlaceBlocks();   // every block skipped
         StartPrices();
