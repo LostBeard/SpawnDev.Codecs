@@ -14,6 +14,8 @@
 - **FIXED: GDeflate streams of 2 GB and more** (`GDeflateDecompressorGpu`; since 1.0.0) are refused now (`GDeflateError.TooLarge`), before memory is taken.
 - **FIXED: a damaged MP4 file could take all memory** (`Mp4Demuxer`, and with it `VideoLoaderGpu`, `AudioLoaderGpu` and AVIF animations; `Av1Packets`; since 1.1.18) **or end the program**
   (`Mp4BoxReader`; since 1.0.0).
+- **FIXED: a damaged WebM or MKV file could take all memory** (`MatroskaContainer`, and with it `VideoLoaderGpu` and `AudioLoaderGpu`; since 1.0.0). Every error of a damaged file is an
+  `InvalidDataException` there now, with the first error inside.
 - **NEW: `DecodeLimits`**: how much a decoder may make of a file, as the property `Limits` of every picture, film, sound and archive decoder and of the loaders. By default a picture or frame may have
   268,435,456 pixels (16384 x 16384), an archive may give 2 GB and a sound 8 GB; `DecodeLimits.None` lifts that. Above a limit there is a `DecodeLimitException`, before
   memory is taken; `DeflateDecodeOptions.MaxOutputBytes` throws it too. Until now only the formats themselves were a bound: pictures up to 2 GB of RGBA.
