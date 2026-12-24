@@ -37,16 +37,55 @@ public sealed class MatroskaContainer
     {
         ArgumentNullException.ThrowIfNull(stream);
         parser ??= new EBMLParser();
-        var doc = parser.ParseDocument(stream)
-            ?? throw new InvalidDataException("Stream is not a valid EBML document.");
-        _doc = doc;
+        _length = stream.Length;
+        _doc = Read(() => parser.ParseDocument(stream)) ?? throw new InvalidDataException("Stream is not a valid EBML document.");
+    }
+
+    private readonly long _length;
+
+    // ------------------------------------------------------------------
+    // Damaged files: one kind of error, whatever the element tree throws (it has several, for sizes that go beyond the file)
+    // ------------------------------------------------------------------
+
+    private static bool SaysDamage(Exception e) => e is not (InvalidDataException or NotSupportedException or OperationCanceledException or OutOfMemoryException or ObjectDisposedException);
+
+    private static InvalidDataException Damaged(Exception e) => new("Matroska: the file is damaged: " + e.Message, e);
+
+    private static T Read<T>(Func<T> read)
+    {
+        try { return read(); }
+        catch (Exception e) when (SaysDamage(e)) { throw Damaged(e); }
+    }
+
+    /// <summary>The items of a walk through the elements, which is done while they are taken.</summary>
+    private static IEnumerable<T> Walk<T>(IEnumerable<T> items)
+    {
+        using var walk = items.GetEnumerator();
+        while (true)
+        {
+            T item;
+            try
+            {
+                if (!walk.MoveNext()) yield break;
+                item = walk.Current;
+            }
+            catch (Exception e) when (SaysDamage(e)) { throw Damaged(e); }
+            yield return item;
+        }
+    }
+
+    /// <summary>A size is what the element says; the file must have so many bytes behind its header before memory is taken for them.</summary>
+    private void CheckSize(BinaryElement element)
+    {
+        if (element.DataSize < 0 || element.DataSize > _length - element.DataOffset)
+            throw new InvalidDataException($"Matroska: an element ({element.Name}) says {element.DataSize} bytes, the file ends after {Math.Max(0, _length - element.DataOffset)}.");
     }
 
     /// <summary>Underlying EBML document (for callers that need path-based access).</summary>
     public EBMLDocument Document => _doc;
 
     /// <summary>Document type string as declared in /EBML/DocType ("webm" or "matroska").</summary>
-    public string? DocType => _doc.DocType;
+    public string? DocType => Read(() => _doc.DocType);
 
     /// <summary>True when the document's DocType is exactly "webm".</summary>
     public bool IsWebM => string.Equals(DocType, "webm", StringComparison.Ordinal);
@@ -59,7 +98,9 @@ public sealed class MatroskaContainer
     /// absent; <see cref="MatroskaSegmentInfo.TimestampScaleNs"/> falls back
     /// to the Matroska spec default of 1,000,000 ns/tick (= 1 ms/tick).
     /// </summary>
-    public MatroskaSegmentInfo SegmentInfo
+    public MatroskaSegmentInfo SegmentInfo => Read(() => InfoOfFile);
+
+    private MatroskaSegmentInfo InfoOfFile
     {
         get
         {
@@ -82,7 +123,9 @@ public sealed class MatroskaContainer
     /// TrackNumber + TrackType + CodecID. Consumers route frames to the
     /// matching codec by <see cref="MatroskaTrack.CodecId"/>.
     /// </summary>
-    public IEnumerable<MatroskaTrack> Tracks
+    public IEnumerable<MatroskaTrack> Tracks => Walk(TracksOfFile);
+
+    private IEnumerable<MatroskaTrack> TracksOfFile
     {
         get
         {
@@ -142,7 +185,9 @@ public sealed class MatroskaContainer
     /// (ns per tick; 1_000_000 in most WebM files so ticks = ms) to get
     /// nanoseconds.
     /// </remarks>
-    public IEnumerable<MatroskaFrame> Frames
+    public IEnumerable<MatroskaFrame> Frames => Walk(FramesOfFile);
+
+    private IEnumerable<MatroskaFrame> FramesOfFile
     {
         get
         {
@@ -183,8 +228,9 @@ public sealed class MatroskaContainer
     }
 
     /// <summary>All bytes of a binary element's body.</summary>
-    private static byte[] ReadBinary(BinaryElement element)
+    private byte[] ReadBinary(BinaryElement element)
     {
+        CheckSize(element);
         var s = element.Data;
         var buf = new byte[s.Length];
         s.Position = 0;
@@ -199,9 +245,10 @@ public sealed class MatroskaContainer
     }
 
     /// <summary>Read the binary element's bytes and hand them to the parser.</summary>
-    private static IEnumerable<MatroskaFrame> ParseBlockElement(
+    private IEnumerable<MatroskaFrame> ParseBlockElement(
         BinaryElement element, long clusterTimestamp, bool isSimpleBlock)
     {
+        CheckSize(element);
         // BinaryElement.Data is a PatchStream positioned at 0; ToArray
         // reads the full element body (without the ID+size VINT header).
         var dataStream = element.Data;

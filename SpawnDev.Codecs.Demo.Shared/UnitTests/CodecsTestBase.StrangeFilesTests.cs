@@ -3,6 +3,7 @@
 // Files that say what is not so: they must be read as far as they make sense, or be refused, never make a decoder read outside of them.
 
 using SpawnDev.Codecs.Compression.GDeflate;
+using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.Codecs.Images;
 using SpawnDev.Codecs.Images.Png;
@@ -147,5 +148,61 @@ public abstract partial class CodecsTestBase
         await ThrowsAsync<InvalidDataException>(() => { Mp4BoxReader.ReadAll(file); return Task.CompletedTask; }, "200000 boxes in each other");
         // as deep as real files are, and more
         Equal(1, Mp4BoxReader.ReadAll(AvifBox("moov", AvifBox("trak", AvifBox("mdia", AvifBox("minf", AvifBox("stbl", AvifBox("sinf", AvifBox("schi", AvifBox("meta", AvifBox("udta")))))))))).Count, "nine boxes in each other");
+    }
+
+    /// <summary>
+    /// WebM elements that claim a gigabyte in files of about 100 bytes: every element that is read whole, in clusters and segments of known and of unknown size. Each is an
+    /// <see cref="InvalidDataException"/>, and no memory is taken for what is not there; with their true sizes the same files are read.
+    /// </summary>
+    [TestMethod(Category = "CpuOnly", Timeout = 60000)]
+    public async Task StrangeFiles_MatroskaElementsThatClaimMore()
+    {
+        CpuOnlyTest();
+        await Task.Yield();
+        const long claim = 1_000_000_000, unknown = 0xFFFFFFFFFFFFFF;
+        static byte[] Element(string id, long size, params byte[][] content) => Convert.FromHexString(id).Append((byte)1).Concat(BigEndian(7, size)).Concat(content.SelectMany(c => c)).ToArray();
+        static byte[] Whole(string id, params byte[][] content) => Element(id, content.Sum(c => c.Length), content);
+        byte[] webm = "webm"u8.ToArray(), name = "V_VP8"u8.ToArray(), one = { 1 }, setup = new byte[4], block = { 0x81, 0, 0, 0x80, 1, 2, 3 };
+        byte[] number = Whole("D7", one), type = Whole("83", one), codec = Whole("86", name);
+        string Tracks(MatroskaContainer m) => string.Join(";", m.Tracks.Select(t => $"{t.TrackNumber} {t.CodecId} {t.CodecPrivate?.Length ?? -1}"));
+        string Frames(MatroskaContainer m) => string.Join(";", m.Frames.Select(f => $"{f.Data.Length} {f.BlockAdditional?.Length ?? -1}"));
+        var failures = new List<string>();
+        int read = 0;
+        foreach (bool open in new[] { false, true })
+            foreach (long wrong in new[] { 0, claim, 1 })
+            {
+                // (0: the true size; 1: one byte more than the file has left, as the element is its last)
+                byte[] Claims(string id, byte[] content) => wrong == 0 ? Whole(id, content) : Element(id, wrong == 1 ? content.Length + 1 : wrong, content);
+                byte[] Around(string id, params byte[][] content) => open ? Element(id, unknown, content) : Whole(id, content);
+                byte[] File(params byte[][] content) => Whole("1A45DFA3", Whole("4282", webm)).Concat(Around("18538067", content)).ToArray();
+                byte[] Track(params byte[][] entry) => File(Whole("1654AE6B", Whole("AE", entry)));
+                foreach (var (what, file, read1, want) in new (string, byte[], Func<MatroskaContainer, string>, string)[]
+                {
+                    ("the document type", Whole("1A45DFA3", Claims("4282", webm)), m => m.DocType ?? "", "webm"),
+                    ("a codec's name", Track(number, type, Claims("86", name)), Tracks, "1 V_VP8 -1"),
+                    ("a codec's set-up data", Track(number, type, codec, Claims("63A2", setup)), Tracks, "1 V_VP8 4"),
+                    ("a track's number", Track(type, codec, Claims("D7", one)), Tracks, "1 V_VP8 -1"),
+                    ("a simple block", File(Around("1F43B675", Whole("E7", new byte[1]), Claims("A3", block))), Frames, "3 -1"),
+                    ("a block in a group", File(Around("1F43B675", Whole("E7", new byte[1]), Whole("A0", Claims("A1", block)))), Frames, "3 -1"),
+                    ("what a block has besides", File(Around("1F43B675", Whole("E7", new byte[1]), Whole("A0", Whole("A1", block), Whole("75A1", Whole("A6", Claims("A5", setup)))))), Frames, "3 4"),
+                })
+                {
+                    string how = $"{what}, {(open ? "unknown" : "known")} sizes around it, {(wrong == 0 ? "its true size" : wrong == 1 ? "a byte too many" : "1 GB")}";
+                    long before = GC.GetAllocatedBytesForCurrentThread();
+                    try
+                    {
+                        string got = read1(new MatroskaContainer(new MemoryStream(file, writable: false)));
+                        if (wrong != 0) failures.Add($"{how}: is read as \"{got}\"");
+                        else if (got != want) failures.Add($"{how}: \"{got}\", not \"{want}\"");
+                        read++;
+                    }
+                    catch (InvalidDataException) when (wrong != 0) { }
+                    catch (Exception e) { failures.Add($"{how}: {Cause(e)}"); }
+                    long more = GC.GetAllocatedBytesForCurrentThread() - before >> 20;
+                    if (more > 20) failures.Add($"{how}: {more} MB");
+                }
+            }
+        Console.WriteLine($"[report] WebM elements that claim more: {read} files read, {failures.Count} failures");
+        NoFailures(failures);
     }
 }
