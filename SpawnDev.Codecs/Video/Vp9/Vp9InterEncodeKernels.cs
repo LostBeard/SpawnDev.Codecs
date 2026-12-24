@@ -75,7 +75,9 @@ internal static class Vp9IArg
     public const int TinyBlocks = Areas + 1;
     /// <summary>Where the 8x8 units' costs start in the costs, two for each: as one block, in parts.</summary>
     public const int UnitCosts = Areas + 2;
-    public const int Count = Areas + 3;
+    /// <summary>1: a 16x16 position with intra modes that is four 8x8 blocks can divide each of them, down to 4x4.</summary>
+    public const int TinyIntra = Areas + 3;
+    public const int Count = Areas + 4;
 
     /// <summary>Where the values of the segment of the block with record <paramref name="rec"/> start.</summary>
     public static int Of(ArrayView<int> mi, int rec) => Segments + mi[rec * Vp9Mi.Stride + Vp9Mi.SegmentId] * SegmentStride;

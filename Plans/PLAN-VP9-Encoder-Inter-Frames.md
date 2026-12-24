@@ -147,7 +147,9 @@ one symbol pass that writes whatever they say, and the choices made by prices.
     and 32x64 from their quarters' vectors like b.
     Below 8x8 (`TinyBlocks`; written, not built yet): each 8x8 unit's quarters and halves search vectors (`TinyRefineKernel`), the best of 8x4, 4x8 and 4x4 by its error is coded in
     one more pass, and each unit keeps what costs less. The symbol pass gives each part its mode (`PartCandidates`, append_sub8x8_mvs_for_idx).
-  - [ ] Open: intra blocks below 8x8; rectangular intra blocks; large intra blocks in inter frames.
+    Intra blocks below 8x8 (written, not built yet): the intra wave codes each 8x8 quarter also as four 4x4 with a mode each; equal modes side by side or one above the other make
+    it 8x4 or 4x8.
+  - [ ] Open: rectangular intra blocks above 8x8; large intra blocks in inter frames.
   - [ ] e. then the walker and the old key frame path go.
 - [~] **S5, probabilities** (`ForwardUpdates`, `Vp9ProbabilityUpdate`): forward updates in the compressed header from the frame's counts (all tiles are counted before the
   header is written); key frames adapt and save theirs (refresh_frame_context = 1), so the first inter frame starts from them. Open: the choices' prices are those

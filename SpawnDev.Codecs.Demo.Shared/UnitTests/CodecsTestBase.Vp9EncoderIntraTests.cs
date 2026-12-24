@@ -358,10 +358,10 @@ public abstract partial class CodecsTestBase
     public Task Vp9EncoderGpu_SmallBlocks_DecoderAgreesAndCostsLess() =>
         Vp9BlockChoiceTestAsync("8x8 blocks", Vp9MovingShapesFrame, e => e.SmallBlocks = false, new[] { 3 }, keyFrames: true, limit: 0.99);
 
-    /// <summary>Parts of an 8x8 block with vectors of their own. The limit is an expectation, not measured.</summary>
+    /// <summary>Parts of an 8x8 block with vectors or intra modes of their own. The limit is an expectation, not measured.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_TinyBlocks_DecoderAgreesAndCostsLess() =>
-        Vp9BlockChoiceTestAsync("4x4, 4x8 and 8x4 blocks", Vp9MovingTilesFrame, e => e.TinyBlocks = false, new[] { 0, 1, 2 }, keyFrames: false, limit: 1);
+        Vp9BlockChoiceTestAsync("4x4, 4x8 and 8x4 blocks", Vp9MovingTilesFrame, e => e.TinyBlocks = false, new[] { 0, 1, 2 }, keyFrames: true, limit: 1);
 
     /// <summary>Tiles of 12x12 pixels, each with a texture that moves in its own direction: every other edge and every fourth corner lies in the middle of 8x8 blocks.</summary>
     private static (byte[] Y, byte[] U, byte[] V) Vp9MovingTilesFrame(int w, int h, int n)

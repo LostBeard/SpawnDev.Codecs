@@ -184,25 +184,42 @@ internal static class Vp9IntraEncodeKernels
         int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7], depth = a[Vp9RArg.BitDepth];
         int leafSize = mi[first + Vp9Mi.SbType], leafWide = t[Vp9T.Num8x8BlocksWideLookup + leafSize], leafHigh = t[Vp9T.Num8x8BlocksHighLookup + leafSize];
         bool choose = a[Vp9IArg.SmallBlocks] != 0 & leafSize > Vp9Mi.Block8x8;
-        long wholeCost = 0, splitCost = 0;
-        int wholeMode = 0, wholeUv = 0, wholeTx = 0;
-        for (int step = 0; step < (choose ? 6 : 1); step++)   // the whole position, its four quarters, the whole again
+        long wholeCost = 0, splitCost = 0, unitCost = 0;
+        int wholeMode = 0, wholeUv = 0, wholeTx = 0, unitMode = 0, unitUv = 0, unitTx = 0;
+        bool unitTried = false, unitStays = false;
+        // The whole position; each of its four quarters as a block of 8x8, in four parts of 4x4 with a mode each, as a block of 8x8 again where that cost less; the whole again
+        // where that did
+        const int Last = 13;
+        for (int step = 0; step < (choose ? Last + 1 : 1); step++)
         {
-            bool again = step == 5, quarter = step > 0 & !again, run = step == 0;
+            int turn = step == 0 | step == Last ? -1 : (step - 1) % 3;
+            bool quarter = turn >= 0, divided = turn == 1, again = step == Last | turn == 2, run = step == 0;
             int miRow = leafRow * 2, miCol = leafCol * 2, wide = leafWide, high = leafHigh;
             if (quarter)
             {
-                miRow += (step - 1) >> 1;
-                miCol += (step - 1) & 1;
+                miRow += (step - 1) / 6;
+                miCol += (step - 1) / 3 & 1;
                 wide = 1;
                 high = 1;
-                run = miRow < miRows & miCol < miCols & splitCost < wholeCost;
+                if (turn == 0)
+                {
+                    run = miRow < miRows & miCol < miCols & splitCost < wholeCost;
+                    unitTried = run;
+                    unitStays = false;
+                }
+                else if (divided) run = unitTried & a[Vp9IArg.TinyIntra] != 0 & splitCost - unitCost < wholeCost;
+                else run = unitStays;
             }
-            if (again) run = splitCost >= wholeCost;
+            else if (again) run = splitCost >= wholeCost;
             if (run)
             {
                 int rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
                 if (step > 0) Vp9InterEncodeKernels.WriteBlock(a, mi, sbBuf, miRow, miCol, wide, high, Vp9Mi.IntraFrame, 0);
+                if (divided)
+                {
+                    mi[b + Vp9Mi.SbType] = 0;   // BLOCK_4X4 for now
+                    mi[b + Vp9Mi.TxSize] = 0;
+                }
                 int bsize = mi[b + Vp9Mi.SbType];
                 int toTop = -(miRow * 64), toBottom = (miRows - high - miRow) * 64, toLeft = -(miCol * 64), toRight = (miCols - wide - miCol) * 64;
                 int tileMiCol = Vp9ReconKernels.TileColStart(miCol, miCols, a[Vp9RArg.Log2TileCols]);
@@ -217,34 +234,42 @@ internal static class Vp9IntraEncodeKernels
                 int txCtx = Vp9ParseContexts.TxSizeContext(mi, above, left, maxTx);
                 int any = 0, partitions = Vp9EncodeCost.Partitions(t, ctx, mi, key, bsize, above, left, miRow, miCol, miRows, miCols);
                 long coded = (lambda * partitions) >> 9, skipped = coded;   // the block's cost, with its coefficients and without any
-                for (int group = 0; group < 2; group++)   // luma with its transform size, then U and V with one mode (their size follows from luma's)
+                // luma with its transform size (below 8x8 each quarter with its own mode), then U and V with one mode (their size follows from luma's)
+                int groups = divided ? 5 : 2, twinsAcross = 0, twinsDown = 0;
+                for (int group = 0; group < groups; group++)
                 {
-                    bool luma = group == 0;
+                    bool luma = group < groups - 1, part = luma & divided;
                     int sx = luma ? 0 : a[Vp9RArg.SsX], sy = luma ? 0 : a[Vp9RArg.SsY];
                     int bx4 = (miCol * 2) >> sx, by4 = (miRow * 2) >> sy, rows4 = (high * 2) >> sy;
                     if (rows4 > ((miRows * 2) >> sy) - by4) rows4 = ((miRows * 2) >> sy) - by4;
                     int dcQ = a[own + (luma ? Vp9IArg.YDc : Vp9IArg.UvDc)], acQ = a[own + (luma ? Vp9IArg.YAc : Vp9IArg.UvAc)];
                     int modeProbs;
                     if (!luma) modeProbs = (key ? Vp9T.KfUvModeProb : Vp9Ctx.UvMode) + mi[b + Vp9Mi.Mode] * 9;
-                    else if (key) modeProbs = Vp9ParseKernels.KfYModeProbs(mi, rec, above, left, 0);
+                    else if (key) modeProbs = Vp9ParseKernels.KfYModeProbs(mi, rec, above, left, group);
                     else modeProbs = Vp9Ctx.YMode + t[Vp9T.SizeGroupLookup + bsize] * 9;
 
                     long best = long.MaxValue;
-                    int bestMode = luma ? wholeMode : wholeUv, bestTx = again ? wholeTx : maxTx, rounds = luma ? Modes * sizes : Modes;
+                    int bestMode = quarter ? (luma ? unitMode : unitUv) : luma ? wholeMode : wholeUv, bestTx = !again ? maxTx : quarter ? unitTx : wholeTx;
+                    int rounds = luma ? Modes * sizes : Modes;
                     for (int m = again ? rounds : 0; m <= rounds; m++)
                     {
                         bool keep = m == rounds;   // the last round: the best one's, for good
                         int size = m / Modes, mode = keep ? bestMode : m - size * Modes, blockTx = keep ? bestTx : maxTx - size;
                         if (luma) mi[b + Vp9Mi.TxSize] = blockTx;
-                        int tx = Vp9BlockSymbols.PlaneTx(mi, t, b, group, sx, sy), n = 4 << tx, count = n * n;
+                        int tx = Vp9BlockSymbols.PlaneTx(mi, t, b, luma ? 0 : 1, sx, sy), n = 4 << tx, count = n * n;
                         int across = Vp9BlockSymbols.TxAcross(t, bsize, tx, sx, bx4, (miCols * 2) >> sx);
-                        int blocks = across * ((rows4 + (1 << tx) - 1) >> tx), jobs = luma ? blocks : 2 * blocks;
+                        int blocks = across * ((rows4 + (1 << tx) - 1) >> tx), jobs = part ? group + 1 : luma ? blocks : 2 * blocks;
                         int type = luma & !lossless ? t[Vp9T.IntraModeToTxTypeLookup + mode] : 0;
                         int price = Vp9EncodeCost.Mode(t, ctx, modeProbs, key, mode);
                         if (luma & sizes > 1) price += Vp9EncodeCost.TxSize(t, ctx, maxTx, txCtx, blockTx);
                         long cost = (lambda * price) >> 9;
-                        if (keep) skipped += cost;
-                        for (int job = 0; job < jobs & (keep | cost < best); job++)
+                        if (keep)
+                        {
+                            skipped += cost;
+                            if (part & (group & 1) != 0) twinsAcross += price;
+                            if (part & group > 1) twinsDown += price;
+                        }
+                        for (int job = part ? group : 0; job < jobs & (keep | cost < best); job++)
                         {
                             int plane = luma ? 0 : job < blocks ? 1 : 2, k = job < blocks ? job : job - blocks;
                             int down = k / across, x4 = bx4 + ((k - down * across) << tx), y4 = by4 + (down << tx);
@@ -270,7 +295,7 @@ internal static class Vp9IntraEncodeKernels
                                 skipped += nothing;
                             }
                             // the reconstruction: for good, or for the plane's next transform block to predict from
-                            if (eob > 0 & (keep | k + 1 < blocks))
+                            if (eob > 0 & (keep | (!part & k + 1 < blocks)))
                             {
                                 for (int j = 0; j < count; j++) scratch[dqAt + j] = coefs[j] * (j == 0 ? dcQ : acQ);
                                 default(TB).ItxAdd(scratch, dqAt, tx, type, lossless, eob, pool, dstAt, stride, scratch, scratchAt, depth);
@@ -284,13 +309,45 @@ internal static class Vp9IntraEncodeKernels
                             bestTx = blockTx;
                         }
                     }
-                    mi[b + (luma ? Vp9Mi.Mode : Vp9Mi.UvMode)] = bestMode;
+                    if (part) mi[b + Vp9Mi.BmiMode + group] = bestMode;
+                    mi[b + (luma ? Vp9Mi.Mode : Vp9Mi.UvMode)] = bestMode;   // below 8x8 the last quarter's
+                }
+                if (divided)
+                {
+                    // quarters of one mode side by side or one above the other: 8x4 or 4x8 say the same with two modes less
+                    int modes = b + Vp9Mi.BmiMode, split4 = 0, saved = 0;
+                    for (int p = 3; p > 0; p--)
+                    {
+                        int price = Vp9EncodeCost.Partition(t, ctx, mi, key, 0, p, above, left, miRow, miCol, miRows, miCols);
+                        bool same = p == 1 ? mi[modes] == mi[modes + 1] & mi[modes + 2] == mi[modes + 3] : mi[modes] == mi[modes + 2] & mi[modes + 1] == mi[modes + 3];
+                        if (p == 3) split4 = price;
+                        else if (same & split4 - price + (p == 1 ? twinsAcross : twinsDown) > saved)
+                        {
+                            saved = split4 - price + (p == 1 ? twinsAcross : twinsDown);
+                            mi[b + Vp9Mi.SbType] = 3 - p;   // BLOCK_4X8 1, 8X4 2
+                        }
+                    }
+                    long less = (lambda * saved) >> 9;
+                    coded -= less;
+                    skipped -= less;
                 }
                 mi[b + Vp9Mi.Skip] = any == 0 ? 1 : 0;
                 long blockCost = any == 0 ? skipped : coded;
                 blockCost += (lambda * Vp9EncodeCost.Bit(t, any == 0 ? 1 : 0, ctx[Vp9Ctx.Skip + Vp9ParseContexts.SkipContext(mi, above, left)])) >> 9;
-                if (quarter) splitCost += blockCost;
-                else if (!again)
+                if (divided)
+                {
+                    unitStays = blockCost >= unitCost;
+                    if (!unitStays) splitCost += blockCost - unitCost;
+                }
+                else if (turn == 0)
+                {
+                    splitCost += blockCost;
+                    unitCost = blockCost;
+                    unitMode = mi[b + Vp9Mi.Mode];
+                    unitUv = mi[b + Vp9Mi.UvMode];
+                    unitTx = mi[b + Vp9Mi.TxSize];
+                }
+                else if (step == 0)
                 {
                     wholeCost = blockCost;
                     wholeMode = mi[b + Vp9Mi.Mode];

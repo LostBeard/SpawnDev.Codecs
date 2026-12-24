@@ -291,7 +291,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     internal bool SmallBlocks { get; set; } = true;
 
     /// <summary>
-    /// In inter frames a block of 8x8 can be two blocks of 8x4 or of 4x8 or four of 4x4, each with a vector of its own, where that costs less (the default). Needs
+    /// A block of 8x8 can be two blocks of 8x4 or of 4x8 or four of 4x4, each with a vector or an intra mode of its own, where that costs less (the default). Needs
     /// <see cref="SmallBlocks"/>.
     /// </summary>
     internal bool TinyBlocks { get; set; } = true;
@@ -1113,6 +1113,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9IArg.UnitCosts] = _unitCostsAt;
         bool tiny = !intra && MotionSearch && DebugMvs == null && InterLambdaDivisor > 0 && SmallBlocks && TinyBlocks;
         a[Vp9IArg.TinyBlocks] = tiny ? 1 : 0;
+        a[Vp9IArg.TinyIntra] = SmallBlocks && TinyBlocks ? 1 : 0;
         int hw = (width + 1) >> 1, hh = (height + 1) >> 1, qw = (hw + 1) >> 1, qh = (hh + 1) >> 1;
         a[Vp9MArg.Width] = width;
         a[Vp9MArg.Height] = height;
