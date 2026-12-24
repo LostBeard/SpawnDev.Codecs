@@ -38,7 +38,7 @@ public abstract partial class CodecsTestBase
                 ("four layers, alpha", 175, 143, AvifLook.SoftEdge, new() { LayerQualities = new[] { 5, 25, 50 }, Quality = 80 }, 45),
                 ("grey", 200, 120, AvifLook.Grey, new() { LayerQualities = new[] { 10, 40 } }, 46),
                 ("4 4 4, 10 bits", 130, 97, AvifLook.CutOut, new() { LayerQualities = new[] { 30 }, Chroma = full, BitDepth = 10 }, 40),
-                ("4 2 2", 98, 77, AvifLook.Colour, new() { LayerQualities = new[] { 30 }, Chroma = ChromaSampling.Yuv422 }, 30),
+                ("4 2 2", 98, 77, AvifLook.Colour, new() { LayerQualities = new[] { 30 }, Chroma = ChromaSampling.Yuv422 }, 43),
                 ("lossless in the end", 98, 51, AvifLook.SoftEdge, new() { LayerQualities = new[] { 10, 60 }, Lossless = true }, 99),
                 ("grid", 270, 200, AvifLook.SoftEdge, new() { LayerQualities = new[] { 15, 45 }, GridColumns = 2, GridRows = 2, Orientation = 6 }, 43),
                 ("one pixel", 1, 1, AvifLook.Colour, new() { LayerQualities = new[] { 30 } }, 32),

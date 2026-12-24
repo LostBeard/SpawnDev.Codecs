@@ -214,7 +214,8 @@ reference_select = 0, every global motion type IDENTITY.
       d. WRITTEN 2026-12-24, not measured, off in files: all sixteen transform types of inter blocks (`TransformTypes`, reduced_tx_set 0; AV1_BENCH_TYPES), inter blocks of 16x8 and 8x16
          (`RectangularBlocks`; AV1_BENCH_HALVES), overlapped blocks (`OverlappedBlocks`, OBMC; AV1_BENCH_OVERLAP). Open: 32x16, 16x32 and the narrow shapes; warped motion (a block's model
          comes from its neighbours' vectors AND sizes, so no neighbour may be merged after the choice; a warped block codes no filter); V_DCT, H_DCT and IDTX for intra blocks.
-- [ ] M11 frames coded ahead (design 2026-12-24). The largest gain still open: a later picture is coded first, at a finer quantizer and hidden, and those before it predict from both sides.
+- [~] M11 frames coded ahead (design 2026-12-24; steps 1 to 4 WRITTEN the same day, not compiled or measured: `Av1FrameSlots`, `Av1FramesAhead`, `FramesAhead` / `CodeAhead` / `ShowAhead`,
+      `VideoFileEncodeOptions.AltRefInterval` and `AltRefLevels`; bench AV1_BENCH_AHEAD, with AV1_BENCH_LAG for libaom's own). The largest gain still open: a later picture is coded first, at a finer quantizer and hidden, and those before it predict from both sides.
       What makes it cheap here: none of it needs order hints. Hidden frames (show_frame 0), show_existing_frame, seven reference names over eight slots and pairs of LAST with ALTREF are all
       there without them (the decoder then takes every sign bias as 0). A temporal unit holds the hidden frames and the shown one after them, so containers see one packet a picture,
       in order, and no file format changes (VP8's hidden frames needed WebM, because there each is a packet of its own).
@@ -226,6 +227,9 @@ reference_select = 0, every global motion type IDENTITY.
       3. The choice of each block: the search runs once per reference (as M10 c), then the best single one, then pairs of it with ALTREF.
       4. The order: `VideoFileEncodeOptions.AltRefInterval` (VP8 and VP9 have it, with its queue of pictures) = the group's length N: picture N hidden, then 1 to N - 1, then N shown. Then
          levels: the middle of each half hidden too. Quantizer by level, measured. A new scene inside a group ends it before that picture.
+         As written: no key frame while a hidden frame waits (a flash inside a group is coded as intra blocks); the quantizer steps of each level are `Av1AheadSteps` / `Av1BetweenSteps`, all 1
+         until measured. Open: the search in more than the nearest frame ahead; which frame the older reference should be when hidden ones are the best pictures; the level's header rate
+         (MaxHeaderRate counts every show_existing_frame too: above 100 frames a second in small pictures a pyramid may need the next level).
       5. Order hints after that, for what only they allow: skip_mode, distance weights (compound_idx), vectors of the reference frames (use_ref_frame_mvs), sign biases.
       6. The hidden picture filtered over its neighbours in time (libaom's and libvpx's do that): clean-room from the papers, or libaom's own (BSD 2-Clause).
       Judges as always: our decoder and ffmpeg against the reconstruction, every shown picture in its place, BD-rate against libaom with its own frames ahead (the bench now runs it without).
