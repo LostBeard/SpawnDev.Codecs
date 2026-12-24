@@ -355,8 +355,11 @@ internal sealed class PsdFile
             }
             else if (key is "lsct" or "lsdk" && size >= 4 && layer.Kind == PsdLayerKind.Layer)
             {
-                int kind = I32(await r.TakeAsync(4), 0);
+                var section = await r.TakeAsync(Math.Min(size, 12));
+                int kind = I32(section, 0);
                 if (kind is >= 1 and <= 3) layer = layer with { Kind = (PsdLayerKind)kind };
+                // a group's blend mode is here: for "pass through" the layer record says "normal"
+                if (kind is 1 or 2 && section.Length == 12 && Key(section, 4) == "8BIM") layer = layer with { BlendKey = Key(section, 8), Blend = PsdFormat.BlendMode(Key(section, 8)) };
             }
             else if (key == "iOpa" && size >= 1) layer = layer with { FillOpacity = (await r.TakeAsync(1))[0] };
             else if (key == "lyid" && size >= 4) layer = layer with { Id = I32(await r.TakeAsync(4), 0) };

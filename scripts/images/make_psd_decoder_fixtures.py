@@ -179,7 +179,7 @@ def made():
         layers.append(layer((k - 9, 20 - k, k - 9 + w, 20 - k + h), full if k % 5 else full[1:], 'Ebene %d \u00e4\u4e2d\U0001f642' % k if k % 3 else 'Layer %d' % k, key, 255 - 9 * k, k % 2,
                             8 | (2 if k % 4 == 1 else 0) | (1 if k % 6 == 2 else 0), blocks=[block(b'iOpa', bytes((200 - k, 0, 0, 0))), block(b'lyid', struct.pack('>I', 100 + k))]))
         if k in (6, 14, 20):
-            layers.append(layer((0, 0, 0, 0), empty, 'Group %d' % k, b'pass', flags=0x18, blocks=[section(1 if k == 6 else 2)]))
+            layers.append(layer((0, 0, 0, 0), empty, 'Group %d' % k, b'norm', flags=0x18, blocks=[section(1 if k == 6 else 2)]))
     # names: MacRoman only, and longer than the short one
     layers.append(layer((2, 2, 5, 5), [channel(rng, n, 3, 3, 8, 1, 1) for n in (0, 1, 2)], pascal=bytes(range(0x80, 0x100)), unicode=False))
     layers.append(layer((2, 2, 5, 5), [channel(rng, n, 3, 3, 8, 1, 1) for n in (0, 1, 2)], 'long ' * 70, pascal=b'long ' * 51))
@@ -262,9 +262,12 @@ def facts(data):
     walk(image, -1)
     for i, (r, chs) in enumerate(zip(records, info.channel_image_data if info else [])):
         block_of = {word(k): v for k, v in r.tagged_blocks.items()}
-        kind = next((int(block_of[k].data.kind) for k in ('lsct', 'lsdk') if k in block_of), 0)
+        setting = next((block_of[k].data for k in ('lsct', 'lsdk') if k in block_of), None)
+        kind = int(setting.kind) if setting else 0
+        # (a group's blend mode is in its setting: for "pass through" the record says "normal")
+        blend = setting.blend_mode if kind in (1, 2) and setting.blend_mode is not None else r.blend_mode
         name = block_of['luni'].data.value if 'luni' in block_of else r.name
-        entry = dict(name=name, left=r.left, top=r.top, width=r.width, height=r.height, blend=word(r.blend_mode), opacity=r.opacity, clipped=int(r.clipping), visible=r.flags.visible,
+        entry = dict(name=name, left=r.left, top=r.top, width=r.width, height=r.height, blend=word(blend), opacity=r.opacity, clipped=int(r.clipping), visible=r.flags.visible,
                      protected=r.flags.transparency_protected, kind=kind, group=parent.get(id(r)), blocks=list(block_of), channels=[], masks=[],
                      fill=int(block_of['iOpa'].data.value) if 'iOpa' in block_of else 255, id=int(block_of['lyid'].data.value) if 'lyid' in block_of else -1)
         m = r.mask_data
