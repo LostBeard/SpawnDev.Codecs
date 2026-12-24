@@ -63,7 +63,7 @@ public abstract partial class CodecsTestBase
                             if (!seen.SequenceEqual(expected)) failures.Add($"{name} {mode}, {what}: got frames {string.Join(",", seen)}");
                         }
                     }
-                    catch (Exception e) { failures.Add($"{name} {mode}: {e.GetType().Name}: {e.Message}"); }
+                    catch (Exception e) { failures.Add($"{name} {mode}: {Cause(e)}"); }
                 }
             Console.WriteLine($"[report] {acc.AcceleratorType}: GIF in one pass, {canvases} canvases, {animations} animations, {failures.Count} failures");
             True(animations >= 60, $"only {animations} animations");
@@ -276,7 +276,7 @@ public abstract partial class CodecsTestBase
                     Equal(frames, facts.FrameCount, "facts without a frame");
                     await ThrowsAsync<ArgumentOutOfRangeException>(() => dec.DecodeFrameAsync(file, frames), "a frame behind the last");
                 }
-                catch (Exception e) { failures.Add($"{name}: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { failures.Add($"{name}: {Cause(e)}"); }
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }

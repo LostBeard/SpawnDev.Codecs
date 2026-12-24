@@ -96,7 +96,7 @@ public abstract partial class CodecsTestBase
                 var want = Mp3DecReference(c.Name);
                 Mp3DecodeResult r;
                 try { r = await dec.DecodeAsync(file); }
-                catch (Exception e) { failures.Add($"{c.Name}: {e.GetType().Name}: {e.Message}"); continue; }
+                catch (Exception e) { failures.Add($"{c.Name}: {Cause(e)}"); continue; }
                 if (r.SampleRateHz != c.Rate || r.Channels != c.Channels)
                 {
                     failures.Add($"{c.Name}: {r.SampleRateHz} Hz {r.Channels} ch, want {c.Rate} / {c.Channels}");

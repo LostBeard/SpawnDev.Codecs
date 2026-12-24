@@ -252,7 +252,7 @@ public abstract partial class CodecsTestBase
                             if ((png.ColorType, png.Depth, png.Colours) != (3, want, used)) failures.Add($"{what}: palette of {png.Colours} with {png.Depth} bits, want {used} with {want}");
                             if (CompareSamples(picture, png.Rgba, w) is { } d) failures.Add($"{what}: palette: {d}");
                         }
-                        catch (Exception e) { failures.Add($"{what}: {e.GetType().Name}: {e.Message}"); }
+                        catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
                     }
                 }
             }
@@ -315,7 +315,7 @@ public abstract partial class CodecsTestBase
                             if (ffmpeg && w == 37 && ComparePixels(RgbaBytes(want, format), FfmpegOracle.DecodeVideo(file, ".png", depth == 16 ? "rgba64le" : "rgba", size)[0], size / (w * h), w) is { } c)
                                 failures.Add($"{what}: ffmpeg: {c}");
                         }
-                        catch (Exception e) { failures.Add($"{what}: {e.GetType().Name}: {e.Message}"); }
+                        catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
                     }
 
             async Task Refused(string what, PngEncodeOptions options)
@@ -455,7 +455,7 @@ public abstract partial class CodecsTestBase
                                 if (ComparePixels(pictures.AsSpan(k * size, size).ToArray(), shown[k], 4, w) is { } diff) failures.Add($"{what}: ffmpeg, frame {k}: {diff}");
                         }
                     }
-                    catch (Exception e) { failures.Add($"{what}: {e.GetType().Name}: {e.Message}"); }
+                    catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
                 }
             NoFailures(failures);
         }

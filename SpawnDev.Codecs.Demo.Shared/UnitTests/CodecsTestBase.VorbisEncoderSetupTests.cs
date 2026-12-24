@@ -42,7 +42,7 @@ public abstract partial class CodecsTestBase
                 string? wrong = Differs("identification", got.IdentificationPacket(), identification) ?? Differs("setup", got.SetupPacket(), setup);
                 if (wrong != null) failures.Add($"{line}: {wrong}");
             }
-            catch (Exception e) { failures.Add($"{line}: {e.GetType().Name}: {e.Message}"); }
+            catch (Exception e) { failures.Add($"{line}: {Cause(e)}"); }
         }
         Console.WriteLine($"[report] {cases} settings of the Vorbis encoder against libvorbis, {failures.Count} failures");
         True(cases == 346, $"{cases} settings");

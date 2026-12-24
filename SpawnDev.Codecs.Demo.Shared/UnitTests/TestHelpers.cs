@@ -47,6 +47,17 @@ internal static class TestHelpers
             + string.Join("\n", files.Select(f => f.Count() == 1 ? f.First() : $"{f.First()} (+{f.Count() - 1})")));
     }
 
+    /// <summary>
+    /// An exception for such a list: the innermost one, because what a kernel throws arrives wrapped, with the place in the library it came from (else the topmost place).
+    /// </summary>
+    public static string Cause(Exception e)
+    {
+        while (e.InnerException is { } inner) e = inner;
+        string[] places = e.StackTrace?.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) ?? System.Array.Empty<string>();
+        string? place = places.FirstOrDefault(p => p.Contains("SpawnDev.Codecs.") && !p.Contains(".UnitTests.")) ?? places.FirstOrDefault();
+        return $"{e.GetType().Name}: {e.Message} {place}".TrimEnd();
+    }
+
     public static void True(bool condition, string? message = null)
     {
         if (!condition) throw new Exception(message ?? "Expected true but was false");

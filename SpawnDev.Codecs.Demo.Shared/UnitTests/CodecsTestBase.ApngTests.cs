@@ -125,7 +125,7 @@ public abstract partial class CodecsTestBase
                         True(seen.SequenceEqual(a == b ? new[] { a } : new[] { a, b }), $"{x.Name}: wanted {a} and {b}, got {string.Join(", ", seen)}");
                     }
                 }
-                catch (Exception e) { failures.Add($"{x.Name}: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { failures.Add($"{x.Name}: {Cause(e)}"); }
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: animated PNG, {canvases} canvases of {files} files, {failures.Count} failures");
             NoFailures(failures);
@@ -180,7 +180,7 @@ public abstract partial class CodecsTestBase
                 {
                     try { await run(); failures.Add($"{what}: {how} did not throw"); }
                     catch (ImageDecodeException e) when (e.Message.Contains(message)) { }
-                    catch (Exception e) { failures.Add($"{what}: {how} threw {e.GetType().Name}: {e.Message}, want \"{message}\""); }
+                    catch (Exception e) { failures.Add($"{what}: {how} threw {Cause(e)}, want \"{message}\""); }
                 }
                 try { await dec.DecodeAsync(png); }
                 catch (Exception e) { failures.Add($"{what}: the default image does not decode: {e.Message}"); }
@@ -394,7 +394,7 @@ public abstract partial class CodecsTestBase
                     }
                     report.Add($"{name} {file.Length} B, {frames.Sum(f => f.Png.IdatCount)} data chunks");
                 }
-                catch (Exception e) { failures.Add($"{name}: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { failures.Add($"{name}: {Cause(e)}"); }
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: animated PNG written, {count} frames of {w}x{h}{(ffmpeg ? ", ffmpeg agrees" : "")}: {string.Join(" | ", report)}; {failures.Count} failures");
             NoFailures(failures);

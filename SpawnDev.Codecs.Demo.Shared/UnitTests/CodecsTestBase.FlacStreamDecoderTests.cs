@@ -53,7 +53,7 @@ public abstract partial class CodecsTestBase
                 if (!sources.TryGetValue(c.Source, out var src)) sources[c.Source] = src = FlacDecSource(c.Source);
                 FlacDecodeResult r;
                 try { r = await dec.DecodeAsync(ReadEmbedded(FlacDecPrefix + c.Name + ".flac")); }
-                catch (Exception e) { failures.Add($"{c.Name}: {e.GetType().Name}: {e.Message}"); continue; }
+                catch (Exception e) { failures.Add($"{c.Name}: {Cause(e)}"); continue; }
                 if (r.SampleRateHz != c.Rate || r.Channels != c.Channels || r.BitsPerSample != c.Bits || r.TotalSamplesPerChannel != c.Samples)
                 {
                     failures.Add($"{c.Name}: {r.SampleRateHz} Hz {r.Channels} ch {r.BitsPerSample} bit {r.TotalSamplesPerChannel} samples, " +

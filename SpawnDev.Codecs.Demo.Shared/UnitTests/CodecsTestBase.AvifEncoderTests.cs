@@ -81,7 +81,8 @@ public abstract partial class CodecsTestBase
 
     /// <summary>ffmpeg's luma of a stream's pictures, as they are stored.</summary>
     [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
-    private static List<byte[]> FfmpegLuma(byte[] file, string extension, int w, int h, string? map = null) => FfmpegOracle.DecodeVideo(file, extension, "gray", w * h, "setrange=pc", map);
+    /// <summary>The luma of the pictures ffmpeg shows. (A second for each: its output counts in 1/25 s and complains of pictures that are closer together.)</summary>
+    private static List<byte[]> FfmpegLuma(byte[] file, string extension, int w, int h, string? map = null) => FfmpegOracle.DecodeVideo(file, extension, "gray", w * h, "setrange=pc,setpts=N/TB", map);
 
     /// <summary>
     /// Streams without chroma, still pictures, the full range and named colours: our decoder and ffmpeg show the encoder's reconstruction, the headers say what was asked
@@ -325,7 +326,7 @@ public abstract partial class CodecsTestBase
                     using var other = new AvifEncoderGpu(acc);
                     EqualBytes(file, await other.EncodeAsync(source, w, h, o), "file of a new encoder");
                 }
-                catch (Exception e) { failures.Add($"{name}: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { failures.Add($"{name}: {Cause(e)}"); }
             if (failures.Count == 0) True(lengths["coarsest"] < lengths["middle"] && lengths["middle"] < lengths["finest"], $"bytes by quality: {lengths["coarsest"]}, {lengths["middle"]}, {lengths["finest"]}");
 
             byte[] small = AvifPicture(8, 8, 0, AvifLook.Colour);
@@ -408,7 +409,7 @@ public abstract partial class CodecsTestBase
                     Equal(file.Length, await enc.EncodeAnimationAsync(input.View, w, h, frames, output.View, o), "length through views");
                     EqualBytes(file, await DeviceTransfer.DownloadAsync(output.View, file.Length), "file through views");
                 }
-                catch (Exception e) { failures.Add($"{name}: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { failures.Add($"{name}: {Cause(e)}"); }
 
             byte[] two = new byte[2 * 8 * 8 * 4];
             await ThrowsAsync<ArgumentException>(() => enc.EncodeAnimationAsync(two, 8, 8, 3), "too few pictures");

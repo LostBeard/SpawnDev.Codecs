@@ -88,7 +88,7 @@ public abstract partial class CodecsTestBase
                     if (packetShows) shown++;
                 }
             }
-            catch (Exception e) { failures.Add($"{v.Name}: {e.GetType().Name}: {e.Message}"); continue; }
+            catch (Exception e) { failures.Add($"{v.Name}: {Cause(e)}"); continue; }
             if (shown != v.FrameMd5.Length) failures.Add($"{v.Name}: {shown} shown frames, libvpx outputs {v.FrameMd5.Length}");
         }
         Console.WriteLine($"{vectors} files, {frames} frames, {superframes} superframes");
@@ -207,7 +207,7 @@ public abstract partial class CodecsTestBase
                         frames++;
                     }
             }
-            catch (Exception e) { failures.Add($"{v.Name} frame {n + 1}: {e.GetType().Name}: {e.Message}"); }
+            catch (Exception e) { failures.Add($"{v.Name} frame {n + 1}: {Cause(e)}"); }
             if (n != want.Count && failures.Count == 0) failures.Add($"{v.Name}: {n} frames, libvpx {want.Count}");
         }
         Console.WriteLine($"{frames} frame headers compared");
@@ -608,7 +608,7 @@ public abstract partial class CodecsTestBase
                     }
                     if (n != md5.Length) failures.Add($"{name}: {n} pictures, libvpx {md5.Length}");
                 }
-                catch (Exception e) { failures.Add($"{name} picture {n + 1}: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { failures.Add($"{name} picture {n + 1}: {Cause(e)}"); }
             }
             Console.WriteLine($"{acc.AcceleratorType}: {pictures} pictures == libvpx");
             True(only != null || names.Count == 11, $"{names.Count} profile 1..3 vectors embedded, expected 11");

@@ -108,7 +108,7 @@ public abstract partial class CodecsTestBase
                     }
                     else True(metadata.IccProfile == null && metadata.Xmp == null, "metadata out of nothing");
                 }
-                catch (Exception e) { failures.Add($"{x.Name}: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { failures.Add($"{x.Name}: {Cause(e)}"); }
 
             // damage: each file cut at many places, and with single bytes changed
             var random = new Random(91);
@@ -131,7 +131,7 @@ public abstract partial class CodecsTestBase
                     }
                     catch (ImageDecodeException) { refused++; }
                     catch (NotSupportedException) { refused++; }
-                    catch (Exception e) { failures.Add($"{x.Name}, damage {k}: {e.GetType().Name}: {e.Message}"); }
+                    catch (Exception e) { failures.Add($"{x.Name}, damage {k}: {Cause(e)}"); }
                 }
             }
             Console.WriteLine($"[report] AVIF containers: {refused} damaged files refused, {read} still readable, {failures.Count} failures");
@@ -173,7 +173,7 @@ public abstract partial class CodecsTestBase
                     Equal((x.ShownWidth, x.ShownHeight), (shown.Info.Width, shown.Info.Height), "size as shown");
                     if (AvifDifference(x.Shown, shown.Pixels, PixelFormat.Rgba8, x.ShownWidth, false) is { } diff) failures.Add($"{x.Name} as shown: {diff}");
                 }
-                catch (Exception e) { failures.Add($"{x.Name}: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { failures.Add($"{x.Name}: {Cause(e)}"); }
             Console.WriteLine($"[report] {acc.AcceleratorType}: AVIF, {pictures} pictures, {failures.Count} failures");
             NoFailures(failures);
         }
@@ -261,7 +261,7 @@ public abstract partial class CodecsTestBase
                     try { await dec.DecodeFramesAsync(bad, (_, _) => Task.CompletedTask); }
                     catch (ImageDecodeException) { refused++; }
                     catch (NotSupportedException) { refused++; }
-                    catch (Exception e) { failures.Add($"{name}, damage {k}: {e.GetType().Name}: {e.Message}"); }
+                    catch (Exception e) { failures.Add($"{name}, damage {k}: {Cause(e)}"); }
                     if (k % 4 != 3) continue;
                     byte[] again = (await dec.DecodeAsync(good.File)).Pixels;
                     if (AvifDifference(good.Truth(PixelFormat.Rgba8), again, PixelFormat.Rgba8, good.Width, false) is { } after)

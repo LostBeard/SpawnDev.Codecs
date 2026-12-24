@@ -128,7 +128,7 @@ public abstract partial class CodecsTestBase
                 try { got = await VorbisEncodeAsync(acc, encoder, VorbisEncoderSound(sources, c.Sound, c.Rate, c.Channels, c.Samples), c.Channels); }
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {
-                    wrong.Add($"{c.Name}: {e.GetType().Name}: {e.Message}");
+                    wrong.Add($"{c.Name}: {Cause(e)}");
                     continue;
                 }
                 int equal = 0, first = -1;

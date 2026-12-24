@@ -161,7 +161,7 @@ public abstract partial class CodecsTestBase
                     int length = await enc.EncodeAsync(dIn.View, k.Width, k.Height, dOut.View, options);
                     if (length != file.Length || CompareBytes(file, await DeviceTransfer.DownloadAsync(dOut.View, length)) is not null) failures.Add($"{k.Name}: another file through views");
                 }
-                catch (Exception e) { failures.Add($"{k.Name}: {e.GetType().Name}: {e.Message}"); }
+                catch (Exception e) { failures.Add($"{k.Name}: {Cause(e)}"); }
             }
             True(cases.Count >= atLeast, $"only {cases.Count} cases");
             Console.WriteLine($"[report] {acc.AcceleratorType}: JPEG encoder, {what}: {cases.Count - failures.Count} of {cases.Count} files are libjpeg-turbo's");
@@ -374,7 +374,7 @@ public abstract partial class CodecsTestBase
                             if (diff != null) failures.Add($"{what}: other pixels than the sequential file's: {diff}");
                             report.Add($"{what} {file.Length} of {most}");
                         }
-                        catch (Exception e) { failures.Add($"{what}: {e.GetType().Name}: {e.Message}"); }
+                        catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
                     }
                 }
             Console.WriteLine($"[report] {acc.AcceleratorType}: JPEG encoder, largest files: {string.Join("; ", report)}");

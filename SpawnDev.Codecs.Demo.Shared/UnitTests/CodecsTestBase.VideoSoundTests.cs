@@ -94,7 +94,7 @@ public abstract partial class CodecsTestBase
                 if (!(most <= (name.Contains("mp3") ? 5e-4 : name.Contains("opus") ? 2.5e-4 : 1.2e-4))) failures.Add($"{name}: {most:E2} from ffmpeg's sound at sample {at / channels} of channel {at % channels}");
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: {files} files with VP8 and VP9, {exact} sounds without loss equal to ffmpeg's; the furthest from it{distances}; {failures.Count} failures");
-            True(files == 28 && exact == 12, $"{files} files, {exact} sounds without loss: the table has 28 and 12");
+            True(files == 30 && exact == 14, $"{files} files, {exact} sounds without loss: the table has 30 and 14");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(30)));
         }
         finally { ReleaseAccelerator(ctx, acc); }
