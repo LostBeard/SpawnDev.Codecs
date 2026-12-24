@@ -1,6 +1,7 @@
 # PLAN - a Vorbis encoder with all of libvorbis
 
-**Status (2026-12-23):** the setup and the headers are written (part 69), the kernels follow. `VorbisAudioEncoderGpu` (mono, one block size, no psychoacoustics) stays until `VorbisEncoderGpu` works.
+**Status (2026-12-23):** written, and on Velocity every packet of 88 sounds and settings is libvorbis's, byte for byte. The other backends, the demo pages and the documentation follow, and then
+`VorbisAudioEncoderGpu` (mono, one block size, no psychoacoustics) goes.
 
 **Goal:** the packets of libvorbis 1.3.7 for every setting it has: quality -1 to 10, held bitrates (average, highest, lowest, reservoir), 8 to 200 kHz, 1 to 255 channels, coupling, lowpass, impulse
 noise. Equal byte for byte where the backend computes like a CPU (Velocity, CPU, and Wasm if it does not fuse), very near on the others: a GPU may fuse a multiplication with an addition, and then
@@ -12,10 +13,10 @@ a value on the edge of a decision falls on the other side.
 |---|---|---|
 | `VorbisEncoderTables.cs`, `.bin.gz` | lib/modes, lib/books, masking.h | 824 codebooks, 17 setup templates, masking curves; `scripts/audio/make_vorbis_encoder_tables.py` |
 | `VorbisEncoderSetup.cs` | vorbisenc.c, info.c | a setting -> floors, residues, mappings, psychoacoustics; the three header packets |
-| `VorbisEncoderLook.cs` | *_look, _vp_psy_init, vorbis_book_init_encode | what follows from the setup, as one int and one float table for the kernels |
+| `VorbisEncoderTab.cs` | *_look, _vp_psy_init, vorbis_book_init_encode | what follows from the setup, as one int and one float table for the kernels |
 | `VorbisEncoderKernels*.cs` | block.c, envelope.c, psy.c, floor1.c, res0.c, mapping0.c, bitrate.c | the kernels |
 | `VorbisEncoderGpu.cs` | vorbis_analysis_* | the buffers, the order of the kernels, packets in and out |
-| `OggVorbisEncoder.cs` | | sound -> an Ogg Vorbis file |
+| `OggVorbisEncoder.cs`, `Container/Ogg/OggVorbisWriter.cs` | | sound -> an Ogg Vorbis file, with the pages of FFmpeg |
 
 ## A segment at a time
 
@@ -28,7 +29,7 @@ EnvelopeSpectrum -> NearDc -> EnvelopeBands -> Triggers -> Cut            one re
 Transform -> Peaks -> Noise -> Tone -> Mix -> Fit                         per block and channel
 Posts -> Quantize -> Classify -> Write                                    per block and variant
 [Choose, then Posts to Write once more]                                   only for a held bitrate
-Gather                                                                    one read-back: the packets
+Place -> Gather                                                                  one read-back: the packets
 ```
 
 | Kernel | Threads | What it does |
@@ -48,6 +49,7 @@ Gather                                                                    one re
 | Classify | blocks | _01class, _2class |
 | Write | blocks | the packet: mode, floors, residues; or only its size |
 | Choose | 1 | vorbis_bitrate_addblock |
+| Place, Gather | 1, words | the packets of all blocks one after another |
 
 - **A held bitrate** takes the 15 variants of a packet one after the other in the same memory, only to know their sizes. Choose takes one for each block, and this one is made again and written.
 - **Bindings:** one float view with everything there is of a block, one int view, the tables, the samples: at most eight.
@@ -58,9 +60,15 @@ Gather                                                                    one re
 
 ## Tests
 
-- [ ] `VorbisEncoderSetup_Headers_AreLibvorbiss`: 346 settings against ffmpeg's libvorbis 1.3.7
-- [ ] Packets against a libvorbis 1.3.7 built with strict floating point (ffmpeg's build may not be) and a stable qsort, driven by ctypes: qualities, rates, channels, held bitrates, silence, clicks, very
+- [x] `VorbisEncoderSetup_Headers_AreLibvorbiss`: 346 settings against ffmpeg's libvorbis 1.3.7
+- [x] (Velocity) Packets against a libvorbis 1.3.7 built with strict floating point (ffmpeg's build may not be) and a stable qsort, driven by ctypes: qualities, rates, channels, held bitrates, silence, clicks, very
   short sounds, one sample
-- [ ] Every stage against taps of that build
+- [x] Every stage against taps of that build (`VorbisEncoderGpu_Stages_AreLibvorbiss`, with `CODECS_VORBIS_TAP`)
 - [ ] Decoded by `VorbisAudioDecoderGpu` and by ffmpeg: the right length, the noise as with libvorbis
 - [ ] CUDA, OpenCL, WebGPU, WebGL, Wasm: sizes and noise next to libvorbis's
+
+## What the comparison has taught
+
+- libvorbis's `psych_44.h` has a missing comma (`-7  -3` in the tone adjustments of the settings 4 and 5): C subtracts, and the values after it move up by one band. All its files sound that way, so
+  ours do too.
+- Microsoft's `math.h` has no `M_PI` unless it is asked for; libvorbis then takes `3.1415926536f`, and its MDCT differs in the last bits. A build for Windows is no reference without `_USE_MATH_DEFINES`.

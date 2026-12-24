@@ -354,13 +354,14 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     {
         var a = _accelerator;
         if (_mixing == null)
-            _takeKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int>(TakeKernel);
+            _takeKernel = KernelLoadBatch.Keep(a, "OpusMultistreamEncoder.Take", await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, int, int, int, int>(TakeKernel));
         else
-            _mixKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, ArrayView<int>, int, int, int, int>(MixKernel);
+            _mixKernel = KernelLoadBatch.Keep(a, "OpusMultistreamEncoder.Mix", await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, ArrayView<int>, int, int, int, int>(MixKernel));
         if (_kind != Kind.Surround) return;
-        _analysisKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, CeltModeGpu, int, int, int, int>(SurroundAnalysisKernel);
-        _maskKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int>(SurroundMaskKernel);
-        _maskToStreamKernel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(MaskToStreamKernel);
+        _analysisKernel = KernelLoadBatch.Keep(a, "OpusMultistreamEncoder.SurroundAnalysis",
+            await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, CeltModeGpu, int, int, int, int>(SurroundAnalysisKernel));
+        _maskKernel = KernelLoadBatch.Keep(a, "OpusMultistreamEncoder.SurroundMask", await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int>(SurroundMaskKernel));
+        _maskToStreamKernel = KernelLoadBatch.Keep(a, "OpusMultistreamEncoder.MaskToStream", await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(MaskToStreamKernel));
     }
 
     /// <summary>

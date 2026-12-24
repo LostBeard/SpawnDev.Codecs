@@ -68,6 +68,7 @@
 		<EmbeddedResource Include="TestData\SoundFiles\*" />
 		<EmbeddedResource Include="TestData\OpusMultistream\*" />
 		<EmbeddedResource Include="TestData\OpusMultistreamEnc\*" />
+		<EmbeddedResource Include="TestData\VorbisEnc\*" />
 		<EmbeddedResource Include="TestData\LoadVideo\*" />
 		<EmbeddedResource Include="TestData\Mp4Mux\*" />
 		<EmbeddedResource Include="TestData\WebPLossy\*" />

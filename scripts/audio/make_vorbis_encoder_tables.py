@@ -45,7 +45,13 @@ def initializer(text, at):
             return None, at
         return Name(name), at
     if number is not None:
-        return (float(number) if re.search(r"[.eE]", number) else int(number)), at
+        value = float(number) if re.search(r"[.eE]", number) else int(number)
+        # a missing comma makes a subtraction of two values, and moves up what follows: _psy_tone_adj_other and _psy_tone_adj_long have "-7  -3" for their settings 4 and 5
+        m = TOKEN.match(text, at)
+        if m.group(2) and m.group(2)[0] in "+-":
+            rest, at = initializer(text, at)
+            value += rest
+        return value, at
     if other == "&":
         return initializer(text, at)
     if other == "(":                    # a cast
@@ -82,6 +88,8 @@ def read(root):
             value, end = initializer(text, m.end())
             assert text[end:].lstrip().startswith(";"), (path, m.group(2))
             assert m.group(2) not in found, m.group(2)
+            if m.group(1) == "vp_adjblock":                 # int block[P_BANDS]: C fills up with 0
+                value = [[band + [0] * (17 - len(band)) for band in block] for block in value]
             found[m.group(2)] = (m.group(1), m.group(3), value)
     return found
 

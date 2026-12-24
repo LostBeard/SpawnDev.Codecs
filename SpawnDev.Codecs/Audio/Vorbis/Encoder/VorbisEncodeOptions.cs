@@ -47,4 +47,10 @@ public sealed record VorbisEncodeOptions
 
     /// <summary>The vendor string of the comment header, or null for this library's.</summary>
     public string? Vendor { get; init; }
+
+    /// <summary>The serial number of the Ogg stream (<see cref="OggVorbisEncoder"/>).</summary>
+    public uint Serial { get; init; }
+
+    /// <summary>The sound in an Ogg page in microseconds (FFmpeg's -page_duration, one second); 0: as much as fits.</summary>
+    public long PageDurationUs { get; init; } = 1_000_000;
 }

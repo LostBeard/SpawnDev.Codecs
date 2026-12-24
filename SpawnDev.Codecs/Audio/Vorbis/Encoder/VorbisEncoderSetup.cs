@@ -76,6 +76,8 @@ internal sealed class VorbisEncoderSetup
 
     // highlevel_encode_setup and vorbis_info
     public readonly bool Managed;
+    /// <summary>Whether the encoder chooses among the variants of a packet: a held bitrate without a reservoir is set up as one, but then it is not held (vorbis_bitrate_init).</summary>
+    public bool HoldsBitrate => Managed && ReservoirBits > 0;
     public readonly int BitrateMin, BitrateAverage, BitrateMax, BitrateNominal, ReservoirBits;
     public readonly double ReservoirBias, AverageDamping, LowpassKHz, BaseSetting;
 

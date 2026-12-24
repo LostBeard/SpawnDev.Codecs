@@ -44,6 +44,18 @@ internal static class KernelLoadBatch
     }
 
     private static readonly ConditionalWeakTable<Context, Batch> Batches = new();
+    private static readonly ConditionalWeakTable<Accelerator, Dictionary<string, Delegate>> KeptKernels = new();
+
+    /// <summary>
+    /// Keeps <paramref name="kernel"/> for as long as <paramref name="accelerator"/> lives. The accelerator's own cache holds what it has compiled only weakly: the kernels of an encoder that
+    /// is made for one file would be collected with it, and compiled again for the next file. <paramref name="name"/> is the kernel's, with its class.
+    /// </summary>
+    internal static T Keep<T>(Accelerator accelerator, string name, T kernel) where T : Delegate
+    {
+        var kept = KeptKernels.GetValue(accelerator, static _ => new Dictionary<string, Delegate>());
+        lock (kept) kept[name] = kernel;
+        return kernel;
+    }
 
     /// <summary>
     /// <paramref name="kernel"/>, loaded by <paramref name="load"/> the first time it is asked for: for a kernel only some callers need, so that the

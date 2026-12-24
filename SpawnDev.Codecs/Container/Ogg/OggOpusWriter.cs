@@ -4,19 +4,11 @@
 // OpusHead / OpusTags headers and granule positions, RFC 6716 packets). It runs on the host because it only frames bytes
 // that are already encoded into the caller's Stream (the same role as IvfWriter); it never reads or changes a sample.
 //
-// Page layout (chosen to match the files FFmpeg 8.1's ogg muxer writes, worked out by running the ffmpeg binary and
-// reading its output pages; see Plans/PLAN-CleanRoom-Rewrite.md, Component A):
-//   * OpusHead alone on the first page (beginning-of-stream flag), OpusTags on the page(s) after it, both granule 0. A
-//     header packet larger than a page continues on the next page; a page on which no packet ends has granule -1.
-//   * Audio packets are packed into pages. Before a packet is added, the open page is written out when
-//       - the page's body bytes plus the packet's bytes exceed 65025 (255 segments of 255 bytes), or
-//       - PageDurationUs > 0 and the packet starts at least PageDurationUs after the page's start, measured in
-//         microseconds rounded to nearest (halves up). A page starts at the pts of the first packet with data on it (a
-//         continued packet included); the first audio page starts PreSkip samples before the first packet's pts.
-//   * A packet that does not fit in the open page's 255 lacing values continues on the next page (continued-packet flag).
+// The pages are laid out as in the files that FFmpeg 8.1's ogg muxer writes (OggPager; see Plans/PLAN-CleanRoom-Rewrite.md, Component A):
+//   * OpusHead alone on the first page, OpusTags on the page(s) after it.
+//   * The first audio page starts PreSkip samples before the first packet's pts.
 //   * A page's granule position is pts + duration + PreSkip of the last packet that ends on it (RFC 7845 section 4).
 //   * Finish() writes the open page with the end-of-stream flag; a stream with no audio packets ends after OpusTags.
-//   * CRC-32 per RFC 3533 (polynomial 0x04C11DB7, no reflection, initial value 0).
 
 using System.Buffers.Binary;
 using System.Text;
@@ -64,22 +56,11 @@ public sealed record OggOpusWriterOptions
 /// </summary>
 public sealed class OggOpusWriter : IDisposable
 {
-    private const int MaxSegments = 255;
-    private const int MaxBody = 255 * 255;
-
     private readonly Stream _stream;
     private readonly bool _leaveOpen;
-    private readonly OggOpusWriterOptions _options;
-
-    // The open page.
-    private readonly byte[] _page = new byte[27 + MaxSegments + MaxBody];
-    private readonly byte[] _segments = new byte[MaxSegments];
-    private int _segmentCount, _bodyLength;
-    private bool _pageOpen, _pageContinued;
-    private long _pageGranule = -1, _pageStart;
-
-    private uint _sequence;
-    private bool _bos = true, _audioStarted, _finished, _disposed;
+    private readonly int _preSkip;
+    private readonly OggPager _pages;
+    private bool _finished, _disposed;
 
     /// <summary>Start an Ogg Opus stream on <paramref name="stream"/> and write its OpusHead and OpusTags pages.</summary>
     public OggOpusWriter(Stream stream, OggOpusWriterOptions options, bool leaveOpen = false)
@@ -100,10 +81,10 @@ public sealed class OggOpusWriter : IDisposable
         ArgumentNullException.ThrowIfNull(options.Vendor);
         _stream = stream;
         _leaveOpen = leaveOpen;
-        _options = options;
-
-        WriteHeaderPacket(options.OpusHead ?? BuildOpusHead(options));
-        WriteHeaderPacket(BuildOpusTags(options));
+        _preSkip = options.PreSkip;
+        _pages = new OggPager(stream, options.Serial, 48000, options.PageDurationUs);
+        _pages.WriteHeaders(options.OpusHead ?? BuildOpusHead(options));
+        _pages.WriteHeaders(BuildOpusTags(options));
     }
 
     /// <summary>The OpusHead packet (RFC 7845 section 5.1), channel mapping family 0.</summary>
@@ -147,14 +128,6 @@ public sealed class OggOpusWriter : IDisposable
         return t;
     }
 
-    // A header packet: on its own page(s), granule 0, written out at once.
-    private void WriteHeaderPacket(ReadOnlySpan<byte> packet)
-    {
-        OpenPage(continued: false, start: 0);
-        AppendPacket(packet, granule: 0, start: 0);
-        WritePage(eos: false);
-    }
-
     /// <summary>
     /// Add one audio packet. <paramref name="pts"/> is its first sample in 48 kHz samples (the first packet at -PreSkip);
     /// <paramref name="duration"/> is how many 48 kHz samples it covers (the last packet: up to the stream's end).
@@ -164,85 +137,7 @@ public sealed class OggOpusWriter : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_finished) throw new InvalidOperationException("The stream is finished.");
         if (duration < 0) throw new ArgumentOutOfRangeException(nameof(duration));
-        if (!_audioStarted)
-        {
-            _audioStarted = true;
-            OpenPage(continued: false, start: pts - _options.PreSkip);
-        }
-        else if (_pageOpen && _segmentCount > 0 && (_bodyLength + (long)packet.Length > MaxBody || PageDurationReached(pts)))
-            WritePage(eos: false);
-        if (!_pageOpen) OpenPage(continued: false, start: pts);
-        AppendPacket(packet, pts + duration + _options.PreSkip, pts);
-    }
-
-    private bool PageDurationReached(long pts)
-    {
-        long limit = _options.PageDurationUs;
-        if (limit <= 0) return false;
-        // (pts - start) 48 kHz samples in microseconds, rounded to nearest with halves away from zero.
-        Int128 num = (Int128)(pts - _pageStart) * 1_000_000;
-        Int128 us = num >= 0 ? (num + 24000) / 48000 : -((-num + 24000) / 48000);
-        return us >= limit;
-    }
-
-    private void OpenPage(bool continued, long start)
-    {
-        _pageOpen = true;
-        _pageContinued = continued;
-        _pageStart = start;
-        _pageGranule = -1;
-        _segmentCount = 0;
-        _bodyLength = 0;
-    }
-
-    // Lace one packet into the open page, continuing on new pages while it does not fit.
-    private void AppendPacket(ReadOnlySpan<byte> packet, long granule, long start)
-    {
-        int at = 0;
-        while (true)
-        {
-            if (_segmentCount == MaxSegments)
-            {
-                // The page is full: write it out. The next page continues this packet unless none of it is laced yet.
-                WritePage(eos: false);
-                OpenPage(continued: at > 0, start);
-            }
-            int lace = Math.Min(255, packet.Length - at);
-            packet.Slice(at, lace).CopyTo(_page.AsSpan(27 + MaxSegments + _bodyLength));
-            _segments[_segmentCount++] = (byte)lace;
-            _bodyLength += lace;
-            at += lace;
-            if (lace < 255)
-            {
-                _pageGranule = granule;                                         // the packet ends on this page
-                return;
-            }
-        }
-    }
-
-    // Write the open page: header, lacing values, body, CRC.
-    private void WritePage(bool eos)
-    {
-        int headerLength = 27 + _segmentCount;
-        var page = _page.AsSpan();
-        // The body was laced in after a full-size segment table; move it up behind the actual one.
-        if (_segmentCount < MaxSegments)
-            page.Slice(27 + MaxSegments, _bodyLength).CopyTo(page.Slice(headerLength));
-        "OggS"u8.CopyTo(page);
-        page[4] = 0;                                                            // stream structure version
-        page[5] = (byte)((_pageContinued ? 1 : 0) | (_bos ? 2 : 0) | (eos ? 4 : 0));
-        BinaryPrimitives.WriteInt64LittleEndian(page.Slice(6), _pageGranule);
-        BinaryPrimitives.WriteUInt32LittleEndian(page.Slice(14), _options.Serial);
-        BinaryPrimitives.WriteUInt32LittleEndian(page.Slice(18), _sequence);
-        BinaryPrimitives.WriteUInt32LittleEndian(page.Slice(22), 0);
-        page[26] = (byte)_segmentCount;
-        _segments.AsSpan(0, _segmentCount).CopyTo(page.Slice(27));
-        var bytes = page.Slice(0, headerLength + _bodyLength);
-        BinaryPrimitives.WriteUInt32LittleEndian(page.Slice(22), OggCrc32.Compute(bytes));
-        _stream.Write(bytes);
-        _sequence++;
-        _bos = false;
-        _pageOpen = false;
+        _pages.Write(packet, pts + duration + _preSkip, pts, _preSkip);
     }
 
     /// <summary>Write the last page (end-of-stream flag) and flush the stream. Further packets are refused.</summary>
@@ -251,8 +146,7 @@ public sealed class OggOpusWriter : IDisposable
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_finished) return;
         _finished = true;
-        if (_pageOpen) WritePage(eos: true);
-        _stream.Flush();
+        _pages.Finish();
     }
 
     /// <summary>Finish the stream (if not finished) and close it unless leaveOpen was set.</summary>

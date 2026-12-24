@@ -125,8 +125,8 @@ public sealed partial class OpusEncoderGpu
     // compute_stereo_width: every packet's part in it, for a later one may ask (ChooseModeAsync)
     private async Task MeasureWidthAsync(ArrayView<short> pcm, int frameSize)
     {
-        _stereoWidthKernel ??= await KernelLoadTrace.Timed("StereoWidthKernel",
-            _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, int, int>(StereoWidthKernel));
+        _stereoWidthKernel ??= KernelLoadBatch.Keep(_accelerator, "OpusEncoder.StereoWidth", await KernelLoadTrace.Timed("StereoWidthKernel",
+            _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, int, int>(StereoWidthKernel)));
         if (_widthMem == null)
         {
             _widthMem = _accelerator.Allocate1D<int>(6);
