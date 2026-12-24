@@ -70,6 +70,10 @@ public sealed class WebPDecoderGpu : IDisposable
     private readonly StageBuffer<byte> _planeV;
     private readonly StageBuffer<byte> _alphaPlane;
 
+    // Rgba16 output: the 8-bit canvas, and the kernel that widens it.
+    private readonly ImagePixelKernels _pixel;
+    private readonly StageBuffer<byte> _canvas8;
+
     /// <summary>Upload the constant tables. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     /// <param name="accelerator">The accelerator to decode on.</param>
     /// <param name="initialPoolInts">
@@ -101,6 +105,8 @@ public sealed class WebPDecoderGpu : IDisposable
         _planeU = new StageBuffer<byte>(accelerator);
         _planeV = new StageBuffer<byte>(accelerator);
         _alphaPlane = new StageBuffer<byte>(accelerator);
+        _pixel = new ImagePixelKernels(accelerator);
+        _canvas8 = new StageBuffer<byte>(accelerator);
     }
 
     // ------------------------------------------------------------------
@@ -162,12 +168,6 @@ public sealed class WebPDecoderGpu : IDisposable
 
     private static ImageDecodeException Error(WebPError error) => new(ImageFormat.WebP, DescribeError(error));
 
-    private static void RequireRgba8(PixelFormat format)
-    {
-        if (format != PixelFormat.Rgba8)
-            throw new ArgumentException("WebP is an 8-bit format: only PixelFormat.Rgba8 is supported.", nameof(format));
-    }
-
     /// <summary>
     /// Compile and load every kernel the decoder uses (lossless, lossy and alpha paths), so the first decode does not wait
     /// for them. The loads start together (a browser builds their pipelines side by side) and yield to the browser's event
@@ -181,6 +181,7 @@ public sealed class WebPDecoderGpu : IDisposable
         _yuv ??= new WebPYuvToRgbaGpu(_accelerator);
         await _vp8.EnsureKernelsAsync();
         await _yuv.EnsureKernelsAsync();
+        await _pixel.EnsureKernelsAsync();
     }
 
     /// <summary>Container scan + readback of the metadata block (and the frame table of an animation).</summary>
@@ -277,17 +278,16 @@ public sealed class WebPDecoderGpu : IDisposable
     /// </summary>
     /// <param name="file">The WebP file bytes (may be longer than <paramref name="fileLength"/>).</param>
     /// <param name="fileLength">Number of valid bytes in <paramref name="file"/>.</param>
-    /// <param name="output">Receives the tightly packed RGBA8 pixels; at least <see cref="ImageInfo.GetPixelBufferSize"/> bytes.</param>
-    /// <param name="format">Pixel layout; only <see cref="PixelFormat.Rgba8"/>.</param>
+    /// <param name="output">Receives the tightly packed pixels; at least <see cref="ImageInfo.GetPixelBufferSize"/> bytes.</param>
+    /// <param name="format">Pixel layout (Rgba16 widens each 8-bit sample v to v * 257).</param>
     /// <returns>The facts about the image.</returns>
-    /// <exception cref="ImageDecodeException">The file is corrupt, truncated, lossy or uses an unsupported feature.</exception>
+    /// <exception cref="ImageDecodeException">The file is corrupt, truncated or uses an unsupported feature.</exception>
     public async Task<ImageInfo> DecodeAsync(
         ArrayView1D<byte, Stride1D.Dense> file, int fileLength,
         ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format = PixelFormat.Rgba8)
     {
-        RequireRgba8(format);
         var layout = await ScanAsync(file, fileLength);
-        return await DecodeFrameCoreAsync(file, layout, 0, output);
+        return await DecodeFrameCoreAsync(file, layout, 0, output, format);
     }
 
     /// <summary>
@@ -300,20 +300,28 @@ public sealed class WebPDecoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> file, int fileLength, int frameIndex,
         ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format = PixelFormat.Rgba8)
     {
-        RequireRgba8(format);
         var layout = await ScanAsync(file, fileLength);
         if (frameIndex < 0 || frameIndex >= Math.Max(1, layout.FrameCount))
             throw new ArgumentOutOfRangeException(nameof(frameIndex), $"The file has {Math.Max(1, layout.FrameCount)} frame(s).");
-        return await DecodeFrameCoreAsync(file, layout, frameIndex, output);
+        return await DecodeFrameCoreAsync(file, layout, frameIndex, output, format);
+    }
+
+    /// <summary>Where the 8-bit canvas is drawn: <paramref name="output"/> itself, or a buffer that <see cref="ImagePixelKernels.Widen"/> reads.</summary>
+    private async Task<ArrayView1D<byte, Stride1D.Dense>> CanvasForAsync(ArrayView1D<byte, Stride1D.Dense> output, ImageInfo info, PixelFormat format)
+    {
+        if (format == PixelFormat.Rgba8) return output;
+        await _pixel.EnsureKernelsAsync();
+        return _canvas8.Ensure(info.GetPixelBufferSize(PixelFormat.Rgba8));
     }
 
     private async Task<ImageInfo> DecodeFrameCoreAsync(
-        ArrayView1D<byte, Stride1D.Dense> file, Layout layout, int frameIndex, ArrayView1D<byte, Stride1D.Dense> output)
+        ArrayView1D<byte, Stride1D.Dense> file, Layout layout, int frameIndex, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format)
     {
         var info = layout.ToInfo();
-        long outBytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
+        long outBytes = info.GetPixelBufferSize(format);
         if (output.Length < outBytes)
-            throw new ArgumentException($"output must hold {outBytes} bytes for {info.Width}x{info.Height} Rgba8.", nameof(output));
+            throw new ArgumentException($"output must hold {outBytes} bytes for {info.Width}x{info.Height} {format}.", nameof(output));
+        var canvas = await CanvasForAsync(output, info, format);
 
         if (!layout.Animated)
         {
@@ -323,7 +331,7 @@ public sealed class WebPDecoderGpu : IDisposable
             {
                 EnsureDecodeBuffers(layout.Width, layout.Height, layout.Width, layout.Height);
                 await DecodeVp8lAsync(file, layout.Meta[WebPMeta.ImageOffset], layout.Meta[WebPMeta.ImageLength],
-                    layout.Width, layout.Height, output);
+                    layout.Width, layout.Height, canvas);
             }
             else
             {
@@ -332,7 +340,7 @@ public sealed class WebPDecoderGpu : IDisposable
                 EnsureLossyBuffers((long)layout.Width * layout.Height,
                     WebPYuvToRgbaGpu.ChromaPlaneSize(layout.Width, layout.Height), kind == 3);
                 await DecodeLossyAsync(file, layout, 0, layout.Meta[WebPMeta.ImageOffset], layout.Meta[WebPMeta.ImageLength],
-                    layout.Width, layout.Height, kind == 3, output);
+                    layout.Width, layout.Height, kind == 3, canvas);
             }
         }
         else
@@ -341,8 +349,9 @@ public sealed class WebPDecoderGpu : IDisposable
             for (int k = 0; k <= frameIndex; k++)
                 if (layout.FrameField(k, WebPMeta.FrKind) is < 1 or > 3) throw Error(WebPError.NoImageData);
             EnsureAnimationBuffers(layout, frameIndex);
-            await CompositeFramesAsync(file, layout, frameIndex, output);
+            await CompositeFramesAsync(file, layout, frameIndex, canvas);
         }
+        if (format == PixelFormat.Rgba16) _pixel.Widen(canvas, output, layout.Width * layout.Height * 4);
         await _accelerator.SynchronizeAsync();
         return info;
     }
@@ -524,34 +533,44 @@ public sealed class WebPDecoderGpu : IDisposable
     /// <param name="cancellationToken">Checked before each frame.</param>
     /// <returns>The facts about the image.</returns>
     /// <exception cref="ImageDecodeException">The file is corrupt, truncated or uses an unsupported feature.</exception>
-    public async Task<ImageInfo> DecodeFramesAsync(
+    public Task<ImageInfo> DecodeFramesAsync(
         ArrayView1D<byte, Stride1D.Dense> file, int fileLength, ArrayView1D<byte, Stride1D.Dense> canvas,
         Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want = null, CancellationToken cancellationToken = default)
+        => DecodeFramesAsync(file, fileLength, canvas, onFrame, want, PixelFormat.Rgba8, cancellationToken);
+
+    /// <summary>
+    /// <see cref="DecodeFramesAsync(ArrayView1D{byte, Stride1D.Dense}, int, ArrayView1D{byte, Stride1D.Dense}, Func{ImageFrameInfo, Task}, Func{int, bool}?, CancellationToken)"/>
+    /// with a choice of the pixel layout (Rgba16 widens each 8-bit sample v to v * 257).
+    /// </summary>
+    public async Task<ImageInfo> DecodeFramesAsync(
+        ArrayView1D<byte, Stride1D.Dense> file, int fileLength, ArrayView1D<byte, Stride1D.Dense> canvas,
+        Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want, PixelFormat format, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(onFrame);
         var layout = await ScanAsync(file, fileLength);
-        return await DecodeFramesCoreAsync(file, layout, canvas, onFrame, want, cancellationToken);
+        return await DecodeFramesCoreAsync(file, layout, canvas, onFrame, want, format, cancellationToken);
     }
 
     private async Task<ImageInfo> DecodeFramesCoreAsync(
-        ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> canvas,
-        Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want, CancellationToken cancellationToken)
+        ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> output,
+        Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want, PixelFormat format, CancellationToken cancellationToken)
     {
         var info = layout.ToInfo();
-        long outBytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
-        if (canvas.Length < outBytes)
-            throw new ArgumentException($"canvas must hold {outBytes} bytes for {info.Width}x{info.Height} Rgba8.", nameof(canvas));
+        long outBytes = info.GetPixelBufferSize(format);
+        if (output.Length < outBytes)
+            throw new ArgumentException($"canvas must hold {outBytes} bytes for {info.Width}x{info.Height} {format}.", "canvas");
         var frames = ToFrameInfos(layout);
 
         if (!layout.Animated)
         {
             if (want is not null && !want(0)) return info;
             cancellationToken.ThrowIfCancellationRequested();
-            await DecodeFrameCoreAsync(file, layout, 0, canvas);   // synchronizes
+            await DecodeFrameCoreAsync(file, layout, 0, output, format);   // synchronizes
             await onFrame(frames[0]);
             return info;
         }
 
+        var canvas = await CanvasForAsync(output, info, format);
         int count = layout.FrameCount;
         // Check every frame before dispatching anything, and size the buffers once for the largest frame.
         for (int k = 0; k < count; k++)
@@ -574,6 +593,7 @@ public sealed class WebPDecoderGpu : IDisposable
             prevWasKey = await CompositeFrameAsync(file, layout, k, prevWasKey, canvas);
             if (want is null || want(k))
             {
+                if (format == PixelFormat.Rgba16) _pixel.Widen(canvas, output, layout.Width * layout.Height * 4);
                 await _accelerator.SynchronizeAsync();
                 await onFrame(frames[k]);
             }
@@ -795,12 +815,11 @@ public sealed class WebPDecoderGpu : IDisposable
 
     private async Task<ImageInfo> DecodeToStageAsync(int fileLength, int frameIndex, PixelFormat format)
     {
-        RequireRgba8(format);
         var layout = await ScanAsync(_stageIn.View, fileLength);
         if (frameIndex < 0 || frameIndex >= Math.Max(1, layout.FrameCount))
             throw new ArgumentOutOfRangeException(nameof(frameIndex), $"The file has {Math.Max(1, layout.FrameCount)} frame(s).");
-        _stageOut.Ensure(layout.ToInfo().GetPixelBufferSize(PixelFormat.Rgba8));
-        return await DecodeFrameCoreAsync(_stageIn.View, layout, frameIndex, _stageOut.View);
+        _stageOut.Ensure(layout.ToInfo().GetPixelBufferSize(format));
+        return await DecodeFrameCoreAsync(_stageIn.View, layout, frameIndex, _stageOut.View, format);
     }
 
     /// <summary>
@@ -815,8 +834,8 @@ public sealed class WebPDecoderGpu : IDisposable
     {
         StageManaged(file);
         var info = await DecodeToStageAsync(file.Length, frameIndex, format);
-        var pixels = await DeviceTransfer.DownloadAsync(_stageOut.View, info.GetPixelBufferSize(PixelFormat.Rgba8));
-        return new DecodedImage(info, pixels, PixelFormat.Rgba8);
+        var pixels = await DeviceTransfer.DownloadAsync(_stageOut.View, info.GetPixelBufferSize(format));
+        return new DecodedImage(info, pixels, format);
     }
 
     /// <summary>
@@ -825,21 +844,27 @@ public sealed class WebPDecoderGpu : IDisposable
     /// each wanted frame's full canvas comes to <paramref name="onFrame"/> as a managed array (a terminal CPU sink; one
     /// readback per wanted frame). In a browser prefer the <see cref="TypedArray"/> overload.
     /// </summary>
-    public async Task<ImageInfo> DecodeFramesAsync(
+    public Task<ImageInfo> DecodeFramesAsync(
         ReadOnlyMemory<byte> file, Func<ImageFrameInfo, DecodedImage, Task> onFrame,
         Func<int, bool>? want = null, CancellationToken cancellationToken = default)
+        => DecodeFramesAsync(file, onFrame, want, PixelFormat.Rgba8, cancellationToken);
+
+    /// <summary>Decode the frames of a managed WebP file in one pass, in the pixel layout <paramref name="format"/>.</summary>
+    public async Task<ImageInfo> DecodeFramesAsync(
+        ReadOnlyMemory<byte> file, Func<ImageFrameInfo, DecodedImage, Task> onFrame,
+        Func<int, bool>? want, PixelFormat format, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(onFrame);
         StageManaged(file);
         var layout = await ScanAsync(_stageIn.View, file.Length);
         var info = layout.ToInfo();
-        long bytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
+        long bytes = info.GetPixelBufferSize(format);
         _stageOut.Ensure(bytes);
         return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>
         {
             var pixels = await DeviceTransfer.DownloadAsync(_stageOut.View, bytes);
-            await onFrame(frame, new DecodedImage(info, pixels, PixelFormat.Rgba8));
-        }, want, cancellationToken);
+            await onFrame(frame, new DecodedImage(info, pixels, format));
+        }, want, format, cancellationToken);
     }
 
     /// <summary>
@@ -944,8 +969,8 @@ public sealed class WebPDecoderGpu : IDisposable
     {
         int length = StageTyped(file);
         var info = await DecodeToStageAsync(length, frameIndex, format);
-        var pixels = await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, info.GetPixelBufferSize(PixelFormat.Rgba8));
-        return new DecodedImageJS(info, pixels, PixelFormat.Rgba8);
+        var pixels = await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, info.GetPixelBufferSize(format));
+        return new DecodedImageJS(info, pixels, format);
     }
 
     /// <summary>
@@ -955,21 +980,28 @@ public sealed class WebPDecoderGpu : IDisposable
     /// the .NET heap. The callback owns (disposes) each <see cref="DecodedImageJS"/>.
     /// </summary>
     [SupportedOSPlatform("browser")]
-    public async Task<ImageInfo> DecodeFramesAsync(
+    public Task<ImageInfo> DecodeFramesAsync(
         TypedArray file, Func<ImageFrameInfo, DecodedImageJS, Task> onFrame,
         Func<int, bool>? want = null, CancellationToken cancellationToken = default)
+        => DecodeFramesAsync(file, onFrame, want, PixelFormat.Rgba8, cancellationToken);
+
+    /// <summary>Decode the frames of a WebP held in a JS typed array in one pass, in the pixel layout <paramref name="format"/> (browser accelerators only).</summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<ImageInfo> DecodeFramesAsync(
+        TypedArray file, Func<ImageFrameInfo, DecodedImageJS, Task> onFrame,
+        Func<int, bool>? want, PixelFormat format, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(onFrame);
         int length = StageTyped(file);
         var layout = await ScanAsync(_stageIn.View, length);
         var info = layout.ToInfo();
-        long bytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
+        long bytes = info.GetPixelBufferSize(format);
         _stageOut.Ensure(bytes);
         return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>
         {
             var pixels = await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, bytes);
-            await onFrame(frame, new DecodedImageJS(info, pixels, PixelFormat.Rgba8));
-        }, want, cancellationToken);
+            await onFrame(frame, new DecodedImageJS(info, pixels, format));
+        }, want, format, cancellationToken);
     }
 
     /// <summary>Release kernel resources and buffers.</summary>
@@ -990,6 +1022,8 @@ public sealed class WebPDecoderGpu : IDisposable
         _planeU.Dispose();
         _planeV.Dispose();
         _alphaPlane.Dispose();
+        _pixel.Dispose();
+        _canvas8.Dispose();
         _vp8?.Dispose();
     }
 }

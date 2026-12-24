@@ -35,6 +35,8 @@
 - **NEW: animated PNG (APNG), decode and encode.** `PngDecoderGpu` has `ReadFramesAsync`, `ReadLoopCountAsync`, `DecodeFrameAsync` and `DecodeFramesAsync` (one pass over all
   frames), in 8 and 16 bits, by the PNG specification's formulas; until now it gave the default image only. `PngEncoderGpu.EncodeAnimationAsync` takes the pictures as they are shown and writes
   of each the rectangle that changed; delays, repetitions, disposal, blending and a separate default image by `PngEncodeOptions`.
+- **NEW: animations of any format through `ImageDecoderGpu`**: `ReadFramesAsync`, `ReadPlayCountAsync`, `DecodeFrameAsync`, `DecodeFramesAsync` (GIF, PNG, WebP; other files are one
+  frame). `GifDecoderGpu.DecodeFramesAsync` is new: every canvas in one pass. `WebPDecoderGpu` gives `Rgba16` like the other decoders, it was refused before.
 - **NEW: `PngEncoderGpu` writes every PNG type**: palettes (`PngColorMode.Palette`), the smallest exact type of all (`PngColorMode.Smallest`: palettes, gray of 1 to 4 bits, one transparent
   colour, 8 bits for 16-bit input that needs no more), any depth (`BitDepth`), interlaced files (`Interlaced`), Huffman-only compression (level 4), and metadata: `IccProfile`, `Exif`, `Xmp`,
   `DotsPerInch`, `ExtraChunks`. `PngDecoderGpu` has `ReadMetadataAsync` and `ReadChunksAsync`. Files with the default options are the same as before.

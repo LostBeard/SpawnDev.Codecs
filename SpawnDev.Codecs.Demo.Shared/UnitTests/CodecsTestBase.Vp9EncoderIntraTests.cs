@@ -178,8 +178,9 @@ public abstract partial class CodecsTestBase
                     double step = Vp9Dequantizer.AcQuant(q, 0), worth = step * step / 16 / 64;
                     double cost = error + 8 * worth * bytes, largestCost = largestError + 8 * worth * largestBytes;
                     report.Add($"{tag}: {bytes} B, squared error {error}, largest only {largestBytes} B, {largestError}, cost {100 * (cost / largestCost - 1):+0.0;-0.0} %");
-                    // measured on Velocity: -22.7, -37.7, -36.8 %; at q220 nearly every block takes its largest size and pays for saying so: +0.2 %
-                    if (w == 288 && cost > largestCost * (q == 220 ? 1.005 : 0.85)) failures.Add($"{tag}: cost {cost:0}, with the largest transforms {largestCost:0}");
+                    // measured on Velocity: -12.3, -21.1, -21.3, -0.7 % (-22.7, -37.7, -36.8, +0.2 % when blocks had fewer sizes: they now do a part of the work in
+                    // both encoders, which take less than before)
+                    if (w == 288 && cost > largestCost * (q == 220 ? 1.005 : q == 1 ? 0.9 : 0.82)) failures.Add($"{tag}: cost {cost:0}, with the largest transforms {largestCost:0}");
                 }
             string counts = $"intra 4x4 / 8x8 / 16x16 {string.Join(' ', used.Take(3))}, inter {string.Join(' ', used.Skip(4).Take(3))}";
             Console.WriteLine($"[report] {acc.AcceleratorType}: {counts}; " + string.Join(" | ", report));

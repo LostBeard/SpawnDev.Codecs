@@ -20,6 +20,20 @@ The format is recognized on the device from the file's signature (PNG, JPEG, Web
 matching decoder (`images.Png`, `images.Jpeg`, `images.WebP`, `images.Gif`, `images.Bmp` expose them for
 format-specific calls). Unrecognized bytes throw `ImageDecodeException`.
 
+Animated files (GIF, PNG, WebP) have the same functions here and on their own decoders:
+
+```csharp
+ImageFrameInfo[] frames = await images.ReadFramesAsync(fileBytes);   // rectangle, duration, disposal, blending of each
+int plays = await images.ReadPlayCountAsync(fileBytes);              // 0 = without end
+await images.DecodeFramesAsync(fileBytes, async (frame, picture) =>
+{
+    // picture.Pixels = the full canvas while this frame is displayed for frame.DurationMs
+}, want: k => k % 2 == 0);                                           // optional: which frames
+DecodedImage tenth = await images.DecodeFrameAsync(fileBytes, 9);    // one frame alone
+```
+
+`DecodeFramesAsync` goes through the animation once; the overload for accelerator memory leaves each canvas there. Any other file is an animation of one frame.
+
 ## PNG
 
 `PngDecoderGpu` decodes every colour type and bit depth (1 to 16 bits, palette, grey, grey + alpha, RGB, RGBA), tRNS,
@@ -159,7 +173,7 @@ from 103 to 41 ms.
 
 `GifDecoderGpu` decodes 87a / 89a files: LZW on the accelerator (frames in parallel, in memory-bounded batches),
 interlaced frames, transparency, disposal methods, and the NETSCAPE loop count. `DecodeFrameAsync(k)` returns the full
-canvas while frame k is displayed; `ReadFramesAsync` lists the frames.
+canvas while frame k is displayed, `DecodeFramesAsync` every canvas in one pass; `ReadFramesAsync` lists the frames.
 
 `GifEncoderGpu` quantizes (median-cut style palette, optional dithering, alpha threshold) and LZW-encodes stills and
 animations. `GifEncodeOptions`: `MaxColors` (256), `Dither`, `AlphaThreshold` (128), `LoopCount` (0 = forever),
