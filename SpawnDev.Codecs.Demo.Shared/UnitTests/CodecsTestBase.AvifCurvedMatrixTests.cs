@@ -66,6 +66,13 @@ public abstract partial class CodecsTestBase
     /// <summary>Red, green and blue as they are stored (0 to 1), and how far an error of floats in the light may move each.</summary>
     private static (double[] Rgb, double[] Slack) CurvedTruth(int matrix, int primaries, int transfer, double y, double u, double v)
     {
+        static double Within(double x) => Math.Clamp(x, 0, 1);
+        if (matrix is 1 or 2 or 9)
+        {
+            var (wr, wb) = matrix switch { 1 => (0.2126, 0.0722), 9 => (0.2627, 0.0593), _ => (0.299, 0.114) };
+            double red2 = y + 2 * (1 - wr) * v, blue2 = y + 2 * (1 - wb) * u;
+            return (new[] { Within(red2), Within((y - wr * red2 - wb * blue2) / (1 - wr - wb)), Within(blue2) }, new[] { 5e-7, 5e-7, 5e-7 });
+        }
         const double floats = 4e-6;   // of the brightest light: a dark colour beside a bright one is the difference of large numbers
         static double Inside(double x) => Math.Clamp(x, 0, 1);
         double Moved(double light, double error) => Inside(SceneStored(transfer, light + error)) - Inside(SceneStored(transfer, light - error));
@@ -96,11 +103,27 @@ public abstract partial class CodecsTestBase
             double fx = sx - x0, fy = sy - y0;
             return (((At(x0, y0) * (1 - fx) + At(x0 + 1, y0) * fx) * (1 - fy) + (At(x0, y0 + 1) * (1 - fx) + At(x0 + 1, y0 + 1) * fx) * fy) - (1 << d - 1)) / chroma;
         }
+        // (those with matrices 0, 8, 16 and 17 have a chroma sample for each pixel; their formulas are H.273's for the integers)
+        (double[] Rgb, double[] Slack) Pixel(int x, int y)
+        {
+            int i = y * w + x, s = Sample(i), u = f.SubsamplingX != 0 ? 1 << d - 1 : Sample(w * h + i), v = f.SubsamplingX != 0 ? 1 << d - 1 : Sample(2 * w * h + i), middle = 1 << d - 1;
+            double[] Parts(double r, double g, double b, double most) => new[] { Math.Clamp(r / most, 0, 1), Math.Clamp(g / most, 0, 1), Math.Clamp(b / most, 0, 1) };
+            double[] rounding = { 5e-7, 5e-7, 5e-7 };
+            if (f.Monochrome) return (Parts(s - black, s - black, s - black, luma), rounding);
+            if (matrix == 0) return (Parts(v - black, s - black, u - black, luma), rounding);
+            if (matrix == 8) return (Parts(s - black - (u - middle) + (v - middle), s - black + (u - middle), s - black - (u - middle) - (v - middle), luma), rounding);
+            if (matrix is 16 or 17)
+            {
+                int cg = u - middle, co = v - middle, t = s - (cg >> 1), b = t - (co >> 1);
+                return (Parts(b + co, t + cg, b, (1 << d - (matrix == 16 ? 2 : 1)) - 1), rounding);
+            }
+            return CurvedTruth(matrix, primaries, transfer, (s - black) / luma, Chroma(0, x, y), Chroma(1, x, y));
+        }
         for (int y = 0; y < h; y++)
             for (int x = 0; x < w; x++)
             {
                 int i = y * w + x;
-                var (rgb, slack) = CurvedTruth(matrix, primaries, transfer, (Sample(i) - black) / luma, Chroma(0, x, y), Chroma(1, x, y));
+                var (rgb, slack) = Pixel(x, y);
                 double opaque = alpha == null ? 1 : Math.Round(Math.Clamp(alpha[i], 0, 1) * max, MidpointRounding.AwayFromZero) / max;
                 for (int c = 0; c < 4; c++)
                 {

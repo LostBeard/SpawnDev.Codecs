@@ -14,6 +14,12 @@ public sealed record AvifDecodeOptions
     public bool ApplyTransforms { get; init; }
 
     /// <summary>
+    /// Decode the file's primary item, though the file prefers a picture that is computed from it and others (a 'sato' item: how AVIF files hold 16 bits a sample). That costs the decoding of one
+    /// picture instead of two or more, and gives 8 to 12 bits. Files without such an item are not concerned.
+    /// </summary>
+    public bool PrimaryItemOnly { get; init; }
+
+    /// <summary>
     /// Apply the file's gain map for a display that shows this much brighter than SDR white, as log2: 0 for an SDR display, 2 for one with four times SDR white. It is taken to the
     /// nearest the file has (<see cref="AvifFileInfo.AppliedHeadroom"/>). Null, the default: the base picture as it is. Files without a gain map give the base picture.
     /// </summary>
@@ -89,11 +95,13 @@ public sealed record AvifEncodeOptions
 /// <param name="CleanAperture">The part to show (clap), or null for all of it.</param>
 /// <param name="HasGainMap">There is a gain map that can be used, for displays that are brighter (or less bright) than the base picture is made for. What is decoded is the base picture,
 /// unless <see cref="AvifDecodeOptions.DisplayHeadroom"/> says for which display.</param>
+/// <param name="IsComputed">The picture is computed from two or more coded ones (a 'sato' item), as those with 16 bits a sample are; <see cref="AvifDecodeOptions.PrimaryItemOnly"/> takes the
+/// primary item instead.</param>
 /// <param name="AppliedHeadroom">Of the facts for options with <see cref="AvifDecodeOptions.DisplayHeadroom"/>: the headroom the gain map is applied for, which lies in what the file has;
 /// null when none is applied. <paramref name="ColorPrimaries"/> and <paramref name="TransferCharacteristics"/> are the result's then.</param>
 public sealed record AvifFileInfo(
     ImageInfo Info, ChromaSampling Chroma, bool Monochrome, bool Premultiplied, int ColorPrimaries, int TransferCharacteristics, int MatrixCoefficients, bool FullRange,
-    bool IsSequence, int GridColumns, int GridRows, (int X, int Y, int Width, int Height)? CleanAperture, bool HasGainMap, double? AppliedHeadroom = null);
+    bool IsSequence, int GridColumns, int GridRows, (int X, int Y, int Width, int Height)? CleanAperture, bool HasGainMap, double? AppliedHeadroom = null, bool IsComputed = false);
 
 /// <summary>The metadata blocks of an AVIF file, null where there is none.</summary>
 /// <param name="IccProfile">The colour profile (it is not applied to the pixels).</param>

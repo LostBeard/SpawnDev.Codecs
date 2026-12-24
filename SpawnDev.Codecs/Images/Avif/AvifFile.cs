@@ -23,6 +23,8 @@ internal sealed class AvifItem
     public readonly List<AvifProperty> Properties = new();
     /// <summary>The items this one refers to, by the kind of reference.</summary>
     public readonly Dictionary<string, List<uint>> References = new();
+    /// <summary>For an item that is not in the file but follows from others (the alpha of a sample transform): what it is made of.</summary>
+    public AvifItem[]? Parts;
 
     public byte[]? Property(string type)
     {
@@ -265,22 +267,29 @@ internal sealed class AvifFile
         if (!found) return;
         if (!_items.TryGetValue(_primary, out var primary) || primary.Type.Length == 0) throw new InvalidDataException($"the primary item {_primary} is not there");
         Primary = primary;
-        Alpha = _items.Values.FirstOrDefault(i => i.RefersTo("auxl", _primary) && IsAlpha(i.Property("auxC")));
-        // a grid whose cells have alpha each, instead of one alpha grid
-        if (Alpha == null && primary.Type == "grid" && primary.References.TryGetValue("dimg", out var cells))
-        {
-            var alphas = cells.Select(c => _items.Values.FirstOrDefault(i => i.RefersTo("auxl", c) && IsAlpha(i.Property("auxC")))).ToList();
-            if (alphas.Count > 0 && alphas.All(a => a != null))
-            {
-                Alpha = new AvifItem { Id = 0, Type = "grid", Construction = primary.Construction };
-                Alpha.Extents.AddRange(primary.Extents);
-                Alpha.References["dimg"] = alphas.Select(a => a!.Id).ToList();
-                Alpha.Properties.AddRange(primary.Properties.Where(p => p.Type == "ispe"));
-            }
-        }
+        Alpha = AlphaOf(primary);
         if (Alpha != null) Premultiplied = primary.RefersTo("prem", Alpha.Id);
         FindGainMap();
+        FindSampleTransform();
     }
+
+    /// <summary>The item with another one's alpha, or null.</summary>
+    private AvifItem? AlphaOf(AvifItem item)
+    {
+        if (_items.Values.FirstOrDefault(i => i.RefersTo("auxl", item.Id) && IsAlpha(i.Property("auxC"))) is { } own) return own;
+        // a grid whose cells have alpha each, instead of one alpha grid
+        if (item.Type != "grid" || !item.References.TryGetValue("dimg", out var cells)) return null;
+        var alphas = cells.Select(c => _items.Values.FirstOrDefault(i => i.RefersTo("auxl", c) && IsAlpha(i.Property("auxC")))).ToList();
+        if (alphas.Count == 0 || alphas.Any(a => a == null)) return null;
+        var grid = new AvifItem { Id = 0, Type = "grid", Construction = item.Construction };
+        grid.Extents.AddRange(item.Extents);
+        grid.References["dimg"] = alphas.Select(a => a!.Id).ToList();
+        grid.Properties.AddRange(item.Properties.Where(p => p.Type == "ispe"));
+        return grid;
+    }
+
+    /// <summary>Whether a group of alternatives names an item before the primary one.</summary>
+    private bool IsPreferred(AvifItem item) => _alternatives.Any(g => Array.IndexOf(g, item.Id) is >= 0 and var at && Array.IndexOf(g, _primary) > at);
 
     /// <summary>
     /// The gain map, by libavif's rules: the file has the brand tmap, and a tmap item made of the primary and one other item, of a version that is known here, in a group of
@@ -293,8 +302,7 @@ internal sealed class AvifFile
         foreach (var item in _items.Values)
         {
             if (item.Type != "tmap" || !item.References.TryGetValue("dimg", out var from) || from.Count != 2 || from[0] != _primary || from[1] == _primary) continue;
-            bool preferred = _alternatives.Any(g => Array.IndexOf(g, item.Id) is >= 0 and var at && Array.IndexOf(g, _primary) > at);
-            if (!preferred || !_items.TryGetValue(from[1], out var map) || map.Type is not ("av01" or "grid") || item.Extents.Count == 0) continue;
+            if (!IsPreferred(item) || !_items.TryGetValue(from[1], out var map) || map.Type is not ("av01" or "grid") || item.Extents.Count == 0) continue;
             byte[] data;
             try { data = Data(item); }
             catch (ImageDecodeException) { continue; }
@@ -302,6 +310,87 @@ internal sealed class AvifFile
             (ToneMapped, GainMap) = (item, map);
             return;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Sample transforms
+    // ------------------------------------------------------------------
+
+    /// <summary>The sato item to show instead of the primary one (or the primary itself), and what is wrong with it, if anything is.</summary>
+    private AvifItem? _transformed;
+    private ImageDecodeException? _transformedWrong;
+
+    /// <summary>
+    /// A sato item that a group of alternatives names before the primary: a reader takes the first entry it can show. One that cannot be computed here (another version, an unknown operator,
+    /// inputs of another codec) is passed over like by a reader that does not know sato at all; one of the known form with damaged data is an error for who wants to see it.
+    /// </summary>
+    private void FindSampleTransform()
+    {
+        foreach (var item in _items.Values)
+        {
+            if (item.Type != "sato" || item.Id != _primary && !IsPreferred(item)) continue;
+            try { TransformOf(item); }
+            catch (NotSupportedException) { continue; }
+            catch (ImageDecodeException e) { _transformedWrong = e; }
+            _transformed = item;
+            return;
+        }
+    }
+
+    /// <summary>The item to show, its alpha, and whether the colours are multiplied with it. (For still pictures.)</summary>
+    /// <param name="primaryOnly">Not the one that is computed from others, though the file prefers it.</param>
+    public (AvifItem Item, AvifItem? Alpha, bool Premultiplied) Shown(bool primaryOnly)
+    {
+        if (_transformed == null || primaryOnly && _transformed != Primary) return (Primary!, Alpha, Premultiplied);
+        if (_transformedWrong != null) throw _transformedWrong;
+        if (_transformed.Size != Primary!.Size) throw Damaged($"the picture that is computed is {_transformed.Size.Width}x{_transformed.Size.Height}, the primary {Primary.Size.Width}x{Primary.Size.Height}");
+        if (AlphaOf(_transformed) is { } own) return (_transformed, own, _transformed.RefersTo("prem", own.Id));
+        // its inputs' alpha pictures, computed in the same way
+        var inputs = TransformOf(_transformed).Inputs;
+        var alphas = inputs.Select(AlphaOf).ToArray();
+        if (alphas.All(a => a == null)) return (_transformed, Alpha, Premultiplied);
+        if (alphas.Any(a => a == null)) throw Damaged("a sample transform of pictures with alpha and without");
+        var alpha = new AvifItem { Id = 0, Type = "sato", Construction = _transformed.Construction, Parts = alphas! };
+        alpha.Extents.AddRange(_transformed.Extents);
+        alpha.Properties.AddRange(_transformed.Properties.Where(p => p.Type is "ispe" or "pixi"));
+        return (_transformed, alpha, inputs[0].RefersTo("prem", alphas[0]!.Id));
+    }
+
+    /// <summary>What a sato item computes from what. What is not known here is a <see cref="NotSupportedException"/>, what is wrong an <see cref="ImageDecodeException"/>.</summary>
+    public AvifSampleTransform TransformOf(AvifItem item)
+    {
+        CheckEssential(item);
+        byte[] data = Data(item);
+        if (!AvifExpression.IsKnown(data)) throw new NotSupportedException("AVIF: a sample transform of another version, or not in 32 bits, is not computed here.");
+        AvifItem[] inputs;
+        if (item.Parts != null) inputs = item.Parts;
+        else
+        {
+            if (!item.References.TryGetValue("dimg", out var ids) || ids.Count is 0 or > 32) throw Damaged("a sample transform without inputs, or with more than 32");
+            inputs = ids.Select(id => _items.TryGetValue(id, out var input) ? input : throw Damaged($"input {id} of a sample transform is not there")).ToArray();
+        }
+        foreach (var input in inputs)
+        {
+            if (input.Type is not ("av01" or "grid")) throw new NotSupportedException($"AVIF: a sample transform of items of type '{input.Type}' is not computed here.");
+            CheckEssential(input);
+            if (input.Size != item.Size) throw Damaged($"input {input.Id} of a sample transform is {input.Size.Width}x{input.Size.Height}, the result {item.Size.Width}x{item.Size.Height}");
+        }
+        // pixi: version and flags, how many channels, the bits of each
+        if (item.Property("pixi") is not { Length: >= 6 } pixi || pixi[4] == 0 || pixi.Length < 5 + pixi[4]) throw Damaged("a sample transform that does not say its depth (pixi)");
+        int depth = pixi[5];
+        if (pixi.AsSpan(5, pixi[4]).IndexOfAnyExcept((byte)depth) >= 0) throw Damaged("a sample transform with channels of different depths");
+        if (depth is not (8 or 10 or 12 or 16)) throw new NotSupportedException($"AVIF: a sample transform to {depth} bits is not computed here.");
+        return new AvifSampleTransform(AvifExpression.Read(data, inputs.Length), inputs, depth);
+    }
+
+    /// <summary>The first picture an item is computed from, or the item: what says the chroma format, and what is divided into cells.</summary>
+    private AvifItem Plain(AvifItem item) => item.Type != "sato" ? item : item.Parts?[0] ?? (item.References.TryGetValue("dimg", out var ids) && ids.Count > 0 && _items.TryGetValue(ids[0], out var input) ? input : item);
+
+    /// <summary>The cells the shown picture, or the first one it is computed from, is coded in.</summary>
+    public (int Columns, int Rows) Grid(AvifItem shown)
+    {
+        var (columns, rows, _) = Cells(Plain(shown));
+        return (columns, rows);
     }
 
     /// <summary>The numbers of the gain map (call it only when there is one).</summary>
@@ -426,7 +515,11 @@ internal sealed class AvifFile
     }
 
     /// <summary>The first item with an av1C box that <paramref name="item"/> is made of: a grid's own properties may lack what its cells say.</summary>
-    private AvifItem Coded(AvifItem item) => item.Type == "grid" && item.References.TryGetValue("dimg", out var ids) && ids.Count > 0 && _items.TryGetValue(ids[0], out var cell) ? cell : item;
+    private AvifItem Coded(AvifItem item)
+    {
+        item = Plain(item);
+        return item.Type == "grid" && item.References.TryGetValue("dimg", out var ids) && ids.Count > 0 && _items.TryGetValue(ids[0], out var cell) ? cell : item;
+    }
 
     /// <summary>The av1C box of the picture that is shown.</summary>
     public byte[] Configuration => (Animated ? ColorTrack!.SampleEntryBoxes.GetValueOrDefault("av1C") : Coded(Primary!).Property("av1C"))

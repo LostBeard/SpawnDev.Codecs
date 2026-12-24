@@ -271,6 +271,9 @@ AvifMetadata blocks = await avif.ReadMetadataAsync(fileBytes);               // 
 - Sequences: `ReadFramesAsync`, `ReadLoopCountAsync` (0 = without end, -1 = the file does not say), `DecodeFrameAsync` (from the last key frame before it) and
   `DecodeFramesAsync` in one pass.
 - The compressed file is read by the host in every overload, like AV1 packets; the pixels stay on the accelerator, or in JS with the `TypedArray` overloads.
+- Files with 16 bits a sample hold two or more pictures and an expression that makes one of them (a 'sato' item): it is computed when the file prefers it, `ImageInfo.BitDepth` is 16 then, and
+  `PixelFormat.Rgba16` has all the bits. That costs as many AV1 decodes as there are pictures; `AvifDecodeOptions { PrimaryItemOnly = true }` takes the plain one, with 8 to 12 bits. An expression
+  that is not known here (another version, an unknown operator, an input of another codec) is passed over for the plain picture.
 - Constant luminance (matrices 10 and 13) and ICtCp (14) go through the transfer curve and back; where a file names the matrix but no curve, BT.2020's, sRGB's and PQ are taken.
 - Not decoded: the matrices 11 (Y'D'zD'x) and 15 (IPT-C2), and items of other codecs (`NotSupportedException`).
 

@@ -162,34 +162,20 @@ internal sealed class AvifPixelKernels
         (arg.YHigh, arg.YLow) = Split(arg.Max / lumaRange);
         if (!format.Monochrome)
         {
-            // what U and V, as parts of 1 around 0, add to each colour
-            double ru = 0, rv = 0, gu = 0, gv = 0, bu = 0, bv = 0;
             if (matrix == 0)
             {
                 if ((format.SubsamplingX | format.SubsamplingY) != 0) return null;
                 arg.Mode = 1;
             }
-            else if (matrix == 8)
-            {
-                // YCgCo is made of the RGB integers, so its differences have their scale, also in the limited range
-                (ru, rv, gu, bu, bv) = (-1, 1, 1, -1, -1);
-                chromaRange = lumaRange;
-            }
+            else if (matrix == 8) chromaRange = lumaRange;   // (YCgCo is made of the RGB integers, so its differences have their scale, also in the limited range)
             else if (matrix is 16 or 17)
             {
                 if ((format.SubsamplingX | format.SubsamplingY) != 0 || !fullRange) return null;
                 arg.Mode = 2;
                 arg.RgbMax = (1 << (d - (matrix == 16 ? 2 : 1))) - 1;
             }
-            else if (LumaWeights(matrix, primaries) is { } w)
-            {
-                double green = 1 - w.Red - w.Blue;
-                rv = 2 * (1 - w.Red);
-                bu = 2 * (1 - w.Blue);
-                gu = -bu * w.Blue / green;
-                gv = -rv * w.Red / green;
-            }
-            else if (!AvifCurvedKernel.Takes(matrix)) return null;
+            else if (LumaWeights(matrix, primaries) == null && !AvifCurvedKernel.Takes(matrix)) return null;
+            var (ru, rv, gu, gv, bu, bv) = Factors(matrix, primaries);
             double each = arg.Max / (16 * chromaRange);   // (the kernel's chroma counts in sixteenths)
             (arg.RuHigh, arg.RuLow) = Split(ru * each);
             (arg.RvHigh, arg.RvLow) = Split(rv * each);
@@ -207,6 +193,15 @@ internal sealed class AvifPixelKernels
             arg.AlphaRange = a.FullRange ? (1 << a.BitDepth) - 1 : 219 << (a.BitDepth - 8);
         }
         return arg;
+    }
+
+    /// <summary>What U and V, as parts of 1 around 0, add to each colour; zeros for matrices that are not made of such factors.</summary>
+    internal static (double Ru, double Rv, double Gu, double Gv, double Bu, double Bv) Factors(int matrix, int primaries)
+    {
+        if (matrix == 8) return (-1, 1, 1, 0, -1, -1);
+        if (LumaWeights(matrix, primaries) is not { } w) return default;
+        double green = 1 - w.Red - w.Blue, rv = 2 * (1 - w.Red), bu = 2 * (1 - w.Blue);
+        return (0, rv, -bu * w.Blue / green, -rv * w.Red / green, bu, 0);
     }
 
     private static int Sample(ArrayView<byte> planes, int at, int wide) => wide == 0 ? planes[at] : planes[2 * at] | planes[2 * at + 1] << 8;
@@ -259,7 +254,7 @@ internal sealed class AvifPixelKernels
         if (a.Alpha != 0)
         {
             int s = Sample(alpha, i, a.AlphaWide) - a.AlphaBlack;
-            opaque = IntrinsicMath.Min((IntrinsicMath.Max(s, 0) * (2 * a.Max) + a.AlphaRange) / (2 * a.AlphaRange), a.Max);
+            opaque = (int)(((uint)IntrinsicMath.Clamp(s, 0, a.AlphaRange) * (uint)a.Max + (uint)(a.AlphaRange >> 1)) / (uint)a.AlphaRange);   // (16 bits times 16 bits, and a half of them, are below 2^32)
         }
         return opaque;
     }

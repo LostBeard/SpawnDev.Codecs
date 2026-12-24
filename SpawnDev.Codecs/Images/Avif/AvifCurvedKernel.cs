@@ -7,6 +7,8 @@
 // As with gain maps no kernel computes a power or a logarithm (see AvifToneMapper): the host makes a table of the light for 65536 values of the curve, between which the kernel goes on a
 // line, and one of the light each output value begins at. Products and sums are rounded one by one, so that every backend writes the same picture.
 //
+// Pictures of 16 bits a sample (which sample transforms make) go through here with every matrix, without the curves: the integers of the usual kernel hold 12 bits.
+//
 // Values outside of 0 to 1, for which the curves are not defined, are cut off before a curve is used. For HLG the light is the scene's, as BT.2100 and H.273 have it (zimg takes the
 // display's there, and BT.709's curve for constant luminance whatever the file says).
 
@@ -19,8 +21,8 @@ namespace SpawnDev.Codecs.Images.Avif;
 /// <summary>What the Curved kernel needs to know beyond the planes.</summary>
 public struct AvifCurvedArg
 {
-    /// <summary>1: ICtCp, 0: constant luminance.</summary>
-    public int Ictcp;
+    /// <summary>0: constant luminance, 1: ICtCp, 2: factors of U and V, 3: YCgCo-R, whose integers are taken apart exactly.</summary>
+    public int Kind;
     /// <summary>Where the table of the light output values begin at starts, and the largest of them: 65535 also for 8 bits when alpha is divided out.</summary>
     public int BeginAt, Top;
     /// <summary>One step of luma, and of sixteenths of chroma, as parts of 1.</summary>
@@ -29,7 +31,7 @@ public struct AvifCurvedArg
     public float BlueBelow, BlueAbove, RedBelow, RedAbove, GreenOfLuma, GreenOfRed, GreenOfBlue;
     /// <summary>ICtCp: L, M and S from Ct and Cp (and all of I).</summary>
     public float Lt, Lp, Mt, Mp, St, Sp;
-    /// <summary>The light of red, green and blue from those of L, M and S.</summary>
+    /// <summary>The light of red, green and blue from those of L, M and S; with <see cref="Kind"/> 2 the factors of U and V in the last two of each row.</summary>
     public float Rl, Rm, Rs, Gl, Gm, Gs, Bl, Bm, Bs;
 }
 
@@ -51,6 +53,9 @@ internal sealed class AvifCurvedKernel : IDisposable
     /// <summary>Whether a matrix needs the curves.</summary>
     public static bool Takes(int matrix) => matrix is 10 or 13 or 14;
 
+    /// <summary>Whether a picture is converted here: for its matrix, or for its 16 bits. (Without chroma, and with planes that are red, green and blue, the usual kernel does it.)</summary>
+    public static bool Takes(int matrix, Video.Av1.Decoder.Av1PictureFormat picture) => !picture.Monochrome && matrix != 0 && (Takes(matrix) || picture.BitDepth > 12);
+
     public Task EnsureKernelsAsync()
     {
         if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled)
@@ -69,20 +74,27 @@ internal sealed class AvifCurvedKernel : IDisposable
     /// <param name="arg">What <see cref="AvifPixelKernels.Arguments"/> gives.</param>
     /// <param name="format">The planes.</param>
     /// <param name="fullRange">Black is 0.</param>
-    /// <param name="matrix">10, 13 or 14.</param>
+    /// <param name="matrix">H.273's matrix, not 0.</param>
     /// <param name="primaries">H.273's primaries.</param>
     /// <param name="transfer">H.273's transfer curve.</param>
     public void Convert(ArrayView<byte> planes, ArrayView<byte> alpha, ArrayView<byte> rgba, AvifConvertArg arg, Video.Av1.Decoder.Av1PictureFormat format, bool fullRange, int matrix, int primaries, int transfer)
     {
         int curve = CurveOf(matrix, transfer);
-        if (AvifCurves.Signal(curve, 1) is null) throw new NotSupportedException($"AVIF: the transfer curve {curve} of H.273 is not known here, and the matrix {matrix} needs it.");
+        if (Takes(matrix) && AvifCurves.Signal(curve, 1) is null) throw new NotSupportedException($"AVIF: the transfer curve {curve} of H.273 is not known here, and the matrix {matrix} needs it.");
         int d = format.BitDepth, top = (1 << d) - 1;
         var c = new AvifCurvedArg
         {
-            Ictcp = matrix == 14 ? 1 : 0, BeginAt = Values, Top = arg.Alpha == 2 ? 65535 : arg.Max,
+            Kind = matrix == 14 ? 1 : matrix is 10 or 13 ? 0 : matrix is 16 or 17 ? 3 : 2, BeginAt = Values, Top = arg.Alpha == 2 ? 65535 : arg.Max,
             Luma = (float)(1.0 / (fullRange ? top : 219 << (d - 8))), Chroma = (float)(1.0 / (16.0 * (fullRange ? top : 224 << (d - 8)))),
         };
-        if (matrix == 14)
+        if (matrix == 8) c.Chroma = c.Luma / 16;
+        if (c.Kind == 2)
+        {
+            var (ru, rv, gu, gv, bu, bv) = AvifPixelKernels.Factors(matrix, primaries);
+            (c.Rm, c.Rs, c.Gm, c.Gs, c.Bm, c.Bs) = ((float)ru, (float)rv, (float)gu, (float)gv, (float)bu, (float)bv);
+        }
+        else if (c.Kind == 3) c.Luma = (float)(1.0 / arg.RgbMax);
+        else if (matrix == 14)
         {
             // H.273, equations for MatrixCoefficients 14 (BT.2100, tables 6 and 7), over 4096
             double[] m = AvifCurves.Inverse(curve == 18 ? new double[] { 2048, 2048, 0, 3625, -7465, 3840, 9500, -9212, -288 } : new double[] { 2048, 2048, 0, 6610, -13613, 7003, 17933, -17390, -543 });
@@ -104,7 +116,8 @@ internal sealed class AvifCurvedKernel : IDisposable
             double green = 1 - red - blue;
             (c.GreenOfLuma, c.GreenOfRed, c.GreenOfBlue) = ((float)(1 / green), (float)(-red / green), (float)(-blue / green));
         }
-        if (_tablesOf != (curve, c.Top))
+        if (!Takes(matrix)) _tables.Ensure(1);
+        else if (_tablesOf != (curve, c.Top))
         {
             _tablesOf = default;
             var host = new float[2 * Values];
@@ -142,7 +155,20 @@ internal sealed class AvifCurvedKernel : IDisposable
         AvifPixelKernels.Samples(i, planes, a, out int y, out int u, out int v);
         float luma = ExactFloat.Mul(y - a.Black, c.Luma, zero), cu = ExactFloat.Mul(u - 16 * a.Middle, c.Chroma, zero), cv = ExactFloat.Mul(v - 16 * a.Middle, c.Chroma, zero);
         int r, g, b;
-        if (c.Ictcp != 0)
+        if (c.Kind == 2)
+        {
+            r = Rounded(Inside(AvifToneMapper.Row(1f, c.Rm, c.Rs, luma, cu, cv, zero)), c.Top, zero);
+            g = Rounded(Inside(AvifToneMapper.Row(1f, c.Gm, c.Gs, luma, cu, cv, zero)), c.Top, zero);
+            b = Rounded(Inside(AvifToneMapper.Row(1f, c.Bm, c.Bs, luma, cu, cv, zero)), c.Top, zero);
+        }
+        else if (c.Kind == 3)
+        {
+            int cg = (u >> 4) - a.Middle, co = (v >> 4) - a.Middle, t = y - (cg >> 1), low = t - (co >> 1);
+            r = Rounded(Inside(ExactFloat.Mul(low + co, c.Luma, zero)), c.Top, zero);
+            g = Rounded(Inside(ExactFloat.Mul(t + cg, c.Luma, zero)), c.Top, zero);
+            b = Rounded(Inside(ExactFloat.Mul(low, c.Luma, zero)), c.Top, zero);
+        }
+        else if (c.Kind == 1)
         {
             float l = Light(tables, Inside(AvifToneMapper.Row(1f, c.Lt, c.Lp, luma, cu, cv, zero)), zero);
             float m = Light(tables, Inside(AvifToneMapper.Row(1f, c.Mt, c.Mp, luma, cu, cv, zero)), zero);

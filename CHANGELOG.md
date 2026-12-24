@@ -138,6 +138,8 @@
   Also new: `Av1DecoderGpu.Reset`, `Av1PictureFormat.ColorPrimaries`, `Mp4Track.References`, `Duration` and `EditListRepeats`, `Mp4Sample.IsSync`.
 - **NEW: gain maps in AVIF files are applied** (ISO 21496-1): `AvifDecodeOptions.DisplayHeadroom` says how much brighter than SDR white a display shows, and the picture for it comes out,
   with the curve and primaries of the file or those the caller wants. `DecodeGainMapAsync` and `ReadGainMapInfoAsync` give the map itself. Without a display the base picture comes out.
+- **NEW: AVIF files with 16 bits a sample** (sample transforms, 'sato' items, which compute a picture from two or more coded ones): `ImageInfo.BitDepth` is 16 and `PixelFormat.Rgba16` has all of
+  them. `AvifDecodeOptions.PrimaryItemOnly` takes the plain picture of 8 to 12 bits instead, which costs one decode. `AvifFileInfo.IsComputed` says which files are such ones.
 - **NEW: AVIF writing** (`AvifEncoderGpu`): stills and animations from RGBA, with alpha, quality for colour and alpha, orientation, colour description, ICC, EXIF and XMP.
   Grey pictures are written without chroma, animations with inter frames, repetitions and a time for each frame.
 - **NEW: `JpegDecoderGpu` reads the rest of JPEG that libjpeg-turbo reads**, and more: arithmetic coding (sequential and progressive), 12 bits a sample, lossless files (SOF3: 2 to 16

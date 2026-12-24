@@ -30,6 +30,9 @@ public sealed class AvifDecoderGpu : IDisposable
     private readonly StageBuffer<byte> _stageOut, _rgba, _gridColour, _gridAlpha, _noAlpha, _deep, _map;
     private readonly AvifToneMapper _tone;
     private readonly AvifCurvedKernel _curved;
+    private readonly AvifTransformKernels _transform;
+    private readonly List<StageBuffer<byte>> _inputs = new();
+    private readonly StageBuffer<byte> _computed, _computedAlpha;
 
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public AvifDecoderGpu(Accelerator accelerator)
@@ -46,11 +49,14 @@ public sealed class AvifDecoderGpu : IDisposable
         _map = new StageBuffer<byte>(accelerator);
         _tone = new AvifToneMapper(accelerator);
         _curved = new AvifCurvedKernel(accelerator);
+        _transform = new AvifTransformKernels(accelerator);
+        _computed = new StageBuffer<byte>(accelerator);
+        _computedAlpha = new StageBuffer<byte>(accelerator);
     }
 
     /// <summary>
     /// Compile and load the kernels common files use, so the first decode does not wait for them (in a browser the AV1 decoder's take tens of seconds the first time).
-    /// With <paramref name="everyTool"/> also the AV1 parser for rare tools (palettes among them, which files made of drawings and screenshots use), what applies gain maps, and what constant luminance and ICtCp need.
+    /// With <paramref name="everyTool"/> also the AV1 parser for rare tools (palettes among them, which files made of drawings and screenshots use), what applies gain maps, and what constant luminance, ICtCp and 16 bits need.
     /// </summary>
     public async Task WarmUpAsync(bool everyTool = false)
     {
@@ -60,6 +66,7 @@ public sealed class AvifDecoderGpu : IDisposable
         {
             await _tone.EnsureKernelsAsync();
             await _curved.EnsureKernelsAsync();
+            await _transform.EnsureKernelsAsync();
         }
         await (_colour ??= new Av1DecoderGpu(_accelerator)).WarmUpAsync(everyTool);
     }
@@ -80,14 +87,22 @@ public sealed class AvifDecoderGpu : IDisposable
         }
         byte flags = file.Configuration[2];   // av1C: tier, high_bitdepth, twelve_bit, monochrome, subsampling x, y, sample position
         int depth = (flags & 0x40) == 0 ? 8 : (flags & 0x20) != 0 ? 12 : 10;
-        return new ImageInfo(ImageFormat.Avif, width, height, file.Animated ? file.AlphaTrack != null : file.Alpha != null, depth, file.Animated ? file.ColorTrack!.Samples.Count : 1, orientation);
+        bool alpha = file.AlphaTrack != null;
+        if (!file.Animated)
+        {
+            var shown = file.Shown(options?.PrimaryItemOnly == true);
+            alpha = shown.Alpha != null;
+            if (shown.Item.Type == "sato") depth = file.TransformOf(shown.Item).Depth;
+        }
+        return new ImageInfo(ImageFormat.Avif, width, height, alpha, depth, file.Animated ? file.ColorTrack!.Samples.Count : 1, orientation);
     }
 
     private static AvifFileInfo FactsOf(AvifFile file, AvifDecodeOptions? options)
     {
         byte flags = file.Configuration[2];
         var nclx = file.Nclx ?? new AvifNclx(2, 2, 2, false);
-        var (columns, rows, _) = file.Animated ? (1, 1, null!) : file.Cells(file.Primary!);
+        var shown = file.Animated ? (Item: null!, Alpha: null, file.Premultiplied) : file.Shown(options?.PrimaryItemOnly == true);
+        var (columns, rows) = file.Animated ? (1, 1) : file.Grid(shown.Item);
         options?.Validate();
         double? applied = null;
         if (options?.DisplayHeadroom is { } display && file.HasGainMap)
@@ -97,8 +112,8 @@ public sealed class AvifDecoderGpu : IDisposable
             nclx = nclx with { Primaries = goal.Primaries, Transfer = goal.Transfer };
         }
         else if (options?.DisplayHeadroom != null) nclx = nclx with { Primaries = options.OutputPrimaries ?? nclx.Primaries, Transfer = options.OutputTransfer ?? nclx.Transfer };
-        return new AvifFileInfo(InfoOf(file, options), ChromaSamplingExtensions.From(flags >> 3 & 1, flags >> 2 & 1), (flags & 0x10) != 0, file.Premultiplied,
-            nclx.Primaries, nclx.Transfer, nclx.Matrix, nclx.FullRange, file.Animated, columns, rows, file.CleanAperture, file.HasGainMap, applied);
+        return new AvifFileInfo(InfoOf(file, options), ChromaSamplingExtensions.From(flags >> 3 & 1, flags >> 2 & 1), (flags & 0x10) != 0, shown.Premultiplied,
+            nclx.Primaries, nclx.Transfer, nclx.Matrix, nclx.FullRange, file.Animated, columns, rows, file.CleanAperture, file.HasGainMap, applied, shown.Item?.Type == "sato");
     }
 
     private static AvifToneGoal GoalOf(AvifFile file, in AvifToneMap tone, double display, (int Primaries, int Transfer) ofBase, AvifDecodeOptions options)
@@ -161,6 +176,7 @@ public sealed class AvifDecoderGpu : IDisposable
     /// <summary>The planes of an item: its AV1 picture's, or those of a grid put together. For alpha only the luma plane is.</summary>
     private async Task<(Av1PictureFormat Format, ArrayView<byte> Planes)> DecodeItemAsync(AvifFile file, AvifItem item, bool alpha)
     {
+        if (item.Type == "sato") return await ComputeItemAsync(file, item, alpha);
         var decoder = alpha ? _alpha ??= new Av1DecoderGpu(_accelerator) : _colour ??= new Av1DecoderGpu(_accelerator);
         var (width, height) = item.Size;
         var (columns, rows, cells) = file.Cells(item);
@@ -202,9 +218,40 @@ public sealed class AvifDecoderGpu : IDisposable
         return (whole, planes);
     }
 
-    /// <summary>Load the kernel a picture's matrix needs beyond the usual one.</summary>
+    /// <summary>The planes of a sato item: its inputs decoded one after the other, then its expression for each sample.</summary>
+    private async Task<(Av1PictureFormat Format, ArrayView<byte> Planes)> ComputeItemAsync(AvifFile file, AvifItem item, bool alpha)
+    {
+        var transform = file.TransformOf(item);
+        await _transform.EnsureKernelsAsync();
+        Av1PictureFormat first = default;
+        var inputs = new (ArrayView<byte> Planes, bool Wide)[transform.Inputs.Length];
+        for (int k = 0; k < inputs.Length; k++)
+        {
+            if (k > 0 && !transform.Expression.Tokens.Any(t => t.Kind == k + 1)) continue;
+            var (format, planes) = await DecodeItemAsync(file, transform.Inputs[k], alpha);
+            if (k == 0) first = format;
+            else if ((format.Width, format.Height) != (first.Width, first.Height) || !alpha && (format.Monochrome, format.SubsamplingX, format.SubsamplingY) != (first.Monochrome, first.SubsamplingX, first.SubsamplingY))
+                throw AvifFile.Damaged($"input {transform.Inputs[k].Id} of a sample transform is not like the first one");
+            // the next input is decoded where this one lies
+            int bytes = checked((int)(alpha ? (long)format.Width * format.Height * format.BytesPerSample : format.PlanarBytes));
+            while (_inputs.Count <= k) _inputs.Add(new StageBuffer<byte>(_accelerator));
+            var kept = _inputs[k].Ensure(bytes);
+            _kernels.Copy(planes, 0, bytes, kept, 0, bytes, bytes, 1);
+            await _accelerator.SynchronizeAsync();
+            inputs[k] = (kept, format.BytesPerSample == 2);
+        }
+        var result = first with { BitDepth = transform.Depth };
+        if (result.PlanarBytes > int.MaxValue) throw new NotSupportedException($"AVIF: a computed picture of {result.Width}x{result.Height} with {result.BitDepth} bits is too large here.");
+        int samples = alpha ? result.Width * result.Height : (int)(result.PlanarBytes / result.BytesPerSample);
+        var output = (alpha ? _computedAlpha : _computed).Ensure((long)samples * result.BytesPerSample);
+        _transform.Apply(transform.Expression, inputs, samples, output, transform.Depth);
+        await _accelerator.SynchronizeAsync();
+        return (result, output);
+    }
+
+    /// <summary>Load the kernel a picture's matrix or depth needs beyond the usual one.</summary>
     private Task EnsureMatrixAsync(AvifNclx? nclx, Av1PictureFormat picture)
-        => AvifCurvedKernel.Takes(nclx?.Matrix ?? picture.MatrixCoefficients) && !picture.Monochrome ? _curved.EnsureKernelsAsync() : Task.CompletedTask;
+        => AvifCurvedKernel.Takes(nclx?.Matrix ?? picture.MatrixCoefficients, picture) ? _curved.EnsureKernelsAsync() : Task.CompletedTask;
 
     /// <summary>Queue the conversion of planes to RGBA, by the container's colour description or else the stream's.</summary>
     private void ToRgba(AvifNclx? nclx, Av1PictureFormat picture, ArrayView<byte> planes, Av1PictureFormat? alphaFormat, ArrayView<byte> alpha, bool premultiplied, ArrayView<byte> output, PixelFormat format)
@@ -213,14 +260,14 @@ public sealed class AvifDecoderGpu : IDisposable
         bool full = nclx?.FullRange ?? picture.FullRange;
         var arg = AvifPixelKernels.Arguments(picture, matrix, primaries, full, alphaFormat, premultiplied, format)
             ?? throw new NotSupportedException($"AVIF: the matrix {matrix} of H.273 with this chroma format and range has no conversion to RGB here.");
-        if (AvifCurvedKernel.Takes(matrix) && !picture.Monochrome)
+        if (AvifCurvedKernel.Takes(matrix, picture))
             _curved.Convert(planes, alpha, output, arg, picture, full, matrix, primaries, nclx?.Transfer ?? picture.TransferCharacteristics);
         else _kernels.Convert(planes, alpha, output, arg);
     }
 
     /// <summary>Queue everything between the planes and the caller's pixels.</summary>
     private void Convert(AvifFile file, (Av1PictureFormat Format, ArrayView<byte> Planes) colour, (Av1PictureFormat Format, ArrayView<byte> Planes)? alpha,
-        ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format, bool transform, AvifDecodeOptions? options, (int Width, int Height) map)
+        bool premultiplied, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format, bool transform, AvifDecodeOptions? options, (int Width, int Height) map)
     {
         var picture = colour.Format;
         if (alpha is { } a && (a.Format.Width != picture.Width || a.Format.Height != picture.Height))
@@ -237,11 +284,11 @@ public sealed class AvifDecoderGpu : IDisposable
         int bytes = ImageInfo.BytesPerPixel(format);
         long pixels = (long)picture.Width * picture.Height;
         ArrayView<byte> rgba = transform ? _rgba.Ensure(pixels * bytes) : output;
-        if (goal is not { } wanted) ToRgba(nclx, picture, colour.Planes, alpha?.Format, opaque, file.Premultiplied, rgba, format);
+        if (goal is not { } wanted) ToRgba(nclx, picture, colour.Planes, alpha?.Format, opaque, premultiplied, rgba, format);
         else
         {
             var deep = _deep.Ensure(pixels * 8);
-            ToRgba(nclx, picture, colour.Planes, alpha?.Format, opaque, file.Premultiplied, deep, PixelFormat.Rgba16);
+            ToRgba(nclx, picture, colour.Planes, alpha?.Format, opaque, premultiplied, deep, PixelFormat.Rgba16);
             int alternate = map.Width > 0 ? AvifFile.NclxOf(file.ToneMapped!.Properties.Where(p => p.Type == "colr").Select(p => p.Data))?.Primaries ?? 2 : 2;
             _tone.Apply(deep, picture.Width, picture.Height, ofBase, _map.Ensure(8), Math.Max(map.Width, 1), Math.Max(map.Height, 1), tone, alternate, wanted, rgba, format);
         }
@@ -304,10 +351,11 @@ public sealed class AvifDecoderGpu : IDisposable
             (int, int) map = default;
             if (options?.DisplayHeadroom is { } display && file.HasGainMap && file.ToneMap is var numbers && AvifToneMapper.Goal(numbers, display, default, default, null, null).Weight != 0)
                 map = await DecodeMapAsync(file, size => _map.Ensure(size), PixelFormat.Rgba16);
-            var colour = await DecodeItemAsync(file, file.Primary!, alpha: false);
-            (Av1PictureFormat, ArrayView<byte>)? alpha = file.Alpha == null ? null : await DecodeItemAsync(file, file.Alpha, alpha: true);
+            var shown = file.Shown(options?.PrimaryItemOnly == true);
+            var colour = await DecodeItemAsync(file, shown.Item, alpha: false);
+            (Av1PictureFormat, ArrayView<byte>)? alpha = shown.Alpha == null ? null : await DecodeItemAsync(file, shown.Alpha, alpha: true);
             await EnsureMatrixAsync(file.Nclx, colour.Format);
-            Convert(file, colour, alpha, output, format, transform, options, map);
+            Convert(file, colour, alpha, shown.Premultiplied, output, format, transform, options, map);
             await _accelerator.SynchronizeAsync();
             if (onFrame != null) await onFrame(frames[0]);
             return info;
@@ -336,7 +384,7 @@ public sealed class AvifDecoderGpu : IDisposable
                 if (colour is not { } c || alphaDecoder != null && alpha is null) throw AvifFile.Damaged($"frame {k} shows no picture");
                 if (c.Format.Width != width || c.Format.Height != height) throw AvifFile.Damaged($"frame {k} is {c.Format.Width}x{c.Format.Height}, the track {width}x{height}");
                 await EnsureMatrixAsync(file.Nclx, c.Format);
-                Convert(file, (c.Format, c.Planes), alpha is { } a ? (a.Format, a.Planes) : null, output, format, transform, options, default);
+                Convert(file, (c.Format, c.Planes), alpha is { } a ? (a.Format, a.Planes) : null, file.Premultiplied, output, format, transform, options, default);
                 await _accelerator.SynchronizeAsync();
                 if (onFrame != null) await onFrame(frames[k]);
             }
@@ -581,5 +629,9 @@ public sealed class AvifDecoderGpu : IDisposable
         _map.Dispose();
         _tone.Dispose();
         _curved.Dispose();
+        _transform.Dispose();
+        _computed.Dispose();
+        _computedAlpha.Dispose();
+        foreach (var input in _inputs) input.Dispose();
     }
 }

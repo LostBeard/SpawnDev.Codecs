@@ -443,8 +443,9 @@ Alliance for Open Media Patent License 1.0
 **License:** BSD 2-Clause
 **Source:** https://github.com/AOMediaCodec/libavif (version 1.4.2)
 
-`Images/Avif/AvifGainMap.cs`, `AvifToneMapper.cs` and `AvifFile.cs` follow its `read.c`, `gainmap.c` and `colr.c`: which gain maps count, what is refused in them, and how they are applied. Seven
-files of its `tests/data` are test files here (`TestData/AvifGainMap`), and its code computes what the tests compare with (`scripts/images/avif_gainmap_ref.c`).
+`Images/Avif/AvifGainMap.cs`, `AvifToneMapper.cs` and `AvifFile.cs` follow its `read.c`, `gainmap.c` and `colr.c`: which gain maps count, what is refused in them, and how they are applied;
+`AvifSampleTransform.cs` follows its `sampletransform.c`. Files of its `tests/data` are test files here (`TestData/AvifGainMap`, `TestData/AvifSato`), and its code computes what the tests compare
+with (`scripts/images/avif_gainmap_ref.c`, `avif_sato_ref.c`).
 
 ```
 Copyright 2019 Joe Drago. All rights reserved.
