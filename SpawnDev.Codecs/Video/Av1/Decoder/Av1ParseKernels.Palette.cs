@@ -17,8 +17,14 @@ internal static partial class Av1ParseKernels
     public static int PaletteAt(ArrayView<int> st, int fm, int miRow, int miCol)
     {
         int cols8 = (st[fm + Av1FrameMeta.MiCols] + 1) >> 1;
-        return st[fm + Av1FrameMeta.PalettePoolAt] + ((miRow >> 1) * cols8 + (miCol >> 1)) * 24;
+        return st[fm + Av1FrameMeta.PalettePoolAt] + PalettePosition(cols8, miRow, miCol) * 24;
     }
+
+    /// <summary>
+    /// Which of the pool's palettes a block has, <paramref name="cols8"/> 8x8 positions to a row. Four 4x16 (16x4) blocks lie side by side in a 16x16 area, two of them in each
+    /// 8x8 column (row): the second of a pair takes the position below (to the right), which is theirs too. Every other block with a palette starts at an even row and column.
+    /// </summary>
+    internal static int PalettePosition(int cols8, int miRow, int miCol) => ((miRow >> 1) + (miCol & 1)) * cols8 + (miCol >> 1) + (miRow & 1);
 
     /// <summary>
     /// av1_get_palette_cache into loc[<paramref name="cacheAt"/> ..] (local, 16). <paramref name="aboveMi"/> / <paramref name="leftMi"/>:

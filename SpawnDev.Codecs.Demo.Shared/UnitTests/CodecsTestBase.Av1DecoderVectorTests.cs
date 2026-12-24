@@ -881,6 +881,80 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    /// <summary>
+    /// Files with palettes (TestData/Av1Palette, scripts/video/make_av1_palette_fixtures.py), 4:2:0 and 4:4:4: every picture is libdav1d's. 1.1.17 to 1.1.20 had them wrong:
+    /// pair_*: two 4x16 (16x4) blocks of one 8x8 column (row) shared one palette, and both were drawn with the colours of the second.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task Av1DecoderGpu_Palettes_MatchDav1d()
+    {
+        const string prefix = "SpawnDev.Codecs.Demo.Shared.TestData.Av1Palette.";
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            int pictures = 0, files = 0;
+            foreach (string line in System.Text.Encoding.ASCII.GetString(ReadEmbedded(prefix + "videos.tsv")).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] r = line.Trim().Split('\t'), want = r[4].Split(',');
+                files++;
+                using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
+                int i = 0;
+                await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(prefix + r[0])))
+                {
+                    if (i >= want.Length || Md5Hex(pic.Planes) != want[i]) failures.Add($"{r[0]} ({r[1]}x{r[2]} {r[3]}) picture {i + 1}: MD5 differs");
+                    i++;
+                    pictures++;
+                }
+                if (i != want.Length) failures.Add($"{r[0]}: {i} pictures, want {want.Length}");
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 palettes, {pictures} pictures of {files} files against libdav1d, {failures.Count} failures");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// Every division of a 16x16 area into blocks that may have a palette (8x8, 8x16, 16x8, 16x16, four 4x16, four 16x4), at every place of small frames: each block has its own
+    /// position in the palette pool, inside the pool.
+    /// </summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task Av1Palette_EveryBlockHasItsOwnColours()
+    {
+        await Task.CompletedTask;
+        // origins (row, column in 4x4 units) of the blocks of each division
+        (int R, int C)[][] divisions =
+        {
+            new[] { (0, 0) }, new[] { (0, 0), (2, 0) }, new[] { (0, 0), (0, 2) }, new[] { (0, 0), (0, 2), (2, 0), (2, 2) },
+            new[] { (0, 0), (0, 1), (0, 2), (0, 3) }, new[] { (0, 0), (1, 0), (2, 0), (3, 0) },
+        };
+        int checks = 0;
+        for (int miRows = 4; miRows <= 12; miRows += 2)
+            for (int miCols = 4; miCols <= 12; miCols += 2)
+            {
+                int cols8 = (miCols + 1) >> 1, positions = ((miRows + 1) >> 1) * cols8, areas = (miRows / 4) * (miCols / 4);
+                // each area's division from a counter, so that neighbours meet in every combination
+                for (int seed = 0; seed < divisions.Length * divisions.Length; seed++)
+                {
+                    var used = new HashSet<int>();
+                    for (int area = 0; area < areas; area++)
+                    {
+                        int row = area / (miCols / 4) * 4, col = area % (miCols / 4) * 4;
+                        var division = divisions[(area % 2 == 0 ? seed : seed / divisions.Length) % divisions.Length];
+                        foreach (var (r, c) in division)
+                        {
+                            int at = SpawnDev.Codecs.Video.Av1.Decoder.Av1ParseKernels.PalettePosition(cols8, row + r, col + c);
+                            True(at >= 0 && at < positions, $"{miRows}x{miCols}: the block at ({row + r}, {col + c}) has position {at} of {positions}");
+                            True(used.Add(at), $"{miRows}x{miCols}: the block at ({row + r}, {col + c}) has position {at}, which another block has");
+                            checks++;
+                        }
+                    }
+                }
+            }
+        Console.WriteLine($"[report] {checks} blocks, each with its own palette position");
+    }
+
     /// <summary>av1hdr_dump.c's inter-frame "mii=" hash over the mode-info grid (fields by block kind).</summary>
     private static string Av1InterMiHash(int[] mi, int miRows, int miCols, System.Text.StringBuilder? dump = null)
     {
