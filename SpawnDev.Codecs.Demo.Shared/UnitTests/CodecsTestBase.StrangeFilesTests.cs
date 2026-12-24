@@ -703,4 +703,43 @@ public abstract partial class CodecsTestBase
         Equal(1, Mp4Demuxer.Read(files.Single(f => f.What.StartsWith("an edit list")).File)[0].Edits.Count, "edits");
         NoFailures(failures);
     }
+
+    /// <summary>AV1 packets with an OBU whose size is near 2^31 or 2^56, or cut off: every reader of OBUs says that the data are damaged.</summary>
+    [TestMethod(Category = "CpuOnly", Timeout = 60000)]
+    public async Task StrangeFiles_Av1ObusOfImpossibleSizes()
+    {
+        CpuOnlyTest();
+        await Task.Yield();
+        // a header byte: the type in bits 3 to 6, 4: an extension byte follows, 2: a size follows (7 bits a byte, the lowest first)
+        const byte sequence = 1 << 3 | 2, frame = 6 << 3 | 2;
+        byte[] rest = new byte[20];
+        var packets = new (string What, byte[] Data)[]
+        {
+            ("2^31 - 1 bytes", new byte[] { sequence, 0xFF, 0xFF, 0xFF, 0xFF, 7 }.Concat(rest).ToArray()),
+            ("2^31 - 6 bytes", new byte[] { frame, 0xFA, 0xFF, 0xFF, 0xFF, 7 }.Concat(rest).ToArray()),
+            ("2^31 bytes", new byte[] { sequence, 0x80, 0x80, 0x80, 0x80, 8 }.Concat(rest).ToArray()),
+            ("2^32 bytes", new byte[] { sequence, 0x80, 0x80, 0x80, 0x80, 16 }.Concat(rest).ToArray()),
+            ("2^56 - 1 bytes", new byte[] { sequence, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F }.Concat(rest).ToArray()),
+            ("a byte too many", new byte[] { sequence, 21 }.Concat(rest).ToArray()),
+            ("a size that is cut off", new byte[] { sequence, 0x80 }),
+            ("an extension that is not there", new byte[] { 1 << 3 | 4 }),
+        };
+        var failures = new List<string>();
+        foreach (var (what, data) in packets)
+            foreach (var (how, read) in new (string, Action)[]
+            {
+                ("the decoder's parser", () => new Video.Av1.Decoder.Av1ObuParser().ParseTemporalUnit(data).Count()),
+                ("EnumerateObus", () => Video.Av1.Av1ObuParser.EnumerateObus(data).Count()),
+                ("BuildAv1C", () => Av1Isobmff.BuildAv1C(data)),
+            })
+                try
+                {
+                    read();
+                    failures.Add($"{what}, {how}: is read");
+                }
+                catch (InvalidDataException) { }
+                catch (Exception e) { failures.Add($"{what}, {how}: {Cause(e)}"); }
+        Console.WriteLine($"[report] AV1 OBUs of impossible sizes: {packets.Length} packets, {failures.Count} failures");
+        NoFailures(failures);
+    }
 }

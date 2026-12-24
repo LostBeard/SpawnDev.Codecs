@@ -244,7 +244,7 @@ public sealed class PngKernels : IDisposable
                 {
                     err = (int)PngError.Truncated;
                 }
-                else if (pos + 12 + (int)len > fileLen)
+                else if ((int)len > fileLen - 12 - pos)   // (not pos + 12 + len: that wraps in files over 1 GB)
                 {
                     err = (int)PngError.Truncated;
                 }

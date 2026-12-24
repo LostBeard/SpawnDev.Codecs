@@ -41,7 +41,7 @@ public static class Av1Isobmff
                 }
             }
             else size = data.Length - pos;
-            if (size > data.Length - pos) throw new InvalidDataException("AV1: OBU size past the end.");
+            if (size < 0 || size > data.Length - pos) throw new InvalidDataException("AV1: OBU size past the end.");
             list.Add(new Span(start, pos + (int)size - start, type, pos, (int)size, hasSize));
             pos += (int)size;
         }
@@ -164,7 +164,7 @@ public static class Av1Isobmff
             }
             else if (type == SequenceHeader) throw new NotSupportedException("AV1: a sequence header OBU without obu_size (Annex B / low overhead without sizes).");
             else size = unitLength - pos;
-            if (size > unitLength - pos) throw new InvalidDataException("AV1: OBU size past the end.");
+            if (size < 0 || size > unitLength - pos) throw new InvalidDataException("AV1: OBU size past the end.");
             pos += (int)size;
             if (type == SequenceHeader)
             {
