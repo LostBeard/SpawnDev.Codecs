@@ -77,7 +77,7 @@ internal sealed class PsdFile
         + "\u2021\u00b7\u201a\u201e\u2030\u00c2\u00ca\u00c1\u00cb\u00c8\u00cd\u00ce\u00cf\u00cc\u00d3\u00d4\uf8ff\u00d2\u00da\u00db\u00d9\u0131\u02c6\u02dc\u00af\u02d8\u02d9\u02da\u00b8\u02dd\u02db\u02c7";
 
     // blocks whose length has 8 bytes in a PSB
-    private static readonly HashSet<string> Wide = new()
+    internal static readonly HashSet<string> Wide = new()
     {
         "LMsk", "Lr16", "Lr32", "Layr", "Mt16", "Mt32", "Mtrn", "Alph", "FMsk", "lnk2", "lnk3", "lnkE", "FEid", "FXid", "FELS", "PxSD", "pths", "extd", "extn", "cinf", "artd",
     };

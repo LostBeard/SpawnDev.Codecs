@@ -27,10 +27,11 @@ internal sealed class DeflateKernels : IDisposable
 {
     // prm slots: input length, block size, level, slot capacity, block count, scratch ints per thread, Adler pieces
     // per block, pending parses (level 3 readback), the resumable layout state (stream position, Adler a / b, failed
-    // flag; shared by the zlib and PNG layouts), the lazy parse's compare budget per launch.
+    // flag; shared by the zlib and PNG layouts), the lazy parse's compare budget per launch, where the table of the blocks
+    // begins (0: none, the blocks are one stream; see BlockLength).
     public const int PrmLength = 0, PrmBlockSize = 1, PrmLevel = 2, PrmSlotCap = 3, PrmBlocks = 4, PrmScratchPer = 5,
         PrmAdlerPieces = 6, PrmPending = 7, PrmLayoutPos = 8, PrmLayoutA = 9, PrmLayoutB = 10, PrmLayoutFailed = 11,
-        PrmCompareBudget = 12;
+        PrmCompareBudget = 12, PrmBlockTable = 13;
     public const int PrmInts = 16;
 
     /// <summary>Input bytes one thread sums for the Adler-32 (pieces are combined per block).</summary>
@@ -176,12 +177,35 @@ internal sealed class DeflateKernels : IDisposable
         _copy(slotBytes, slots, stream, res, layout, prm);
     }
 
+    /// <summary>What the table of the blocks says of one: its length and whether its stream ends with it.</summary>
+    public static int BlockEntry(int length, bool last) => length * 2 + (last ? 1 : 0);
+
+    /// <summary>Input bytes of a block: from the table when the blocks are of several streams, else the block size, less for the last one.</summary>
     private static int BlockLength(ArrayView<int> prm, int block)
     {
-        int bs = prm[PrmBlockSize];
-        int len = prm[PrmLength] - block * bs;
-        if (len > bs) len = bs;
+        int table = prm[PrmBlockTable];
+        int len;
+        if (table > 0)
+        {
+            len = prm[table + block] >> 1;
+        }
+        else
+        {
+            int bs = prm[PrmBlockSize];
+            len = prm[PrmLength] - block * bs;
+            if (len > bs) len = bs;
+        }
         return len;
+    }
+
+    /// <summary>1 when the block is the last one of its stream.</summary>
+    private static int IsLast(ArrayView<int> prm, int block)
+    {
+        int table = prm[PrmBlockTable];
+        int last;
+        if (table > 0) last = prm[table + block] & 1;
+        else last = block == prm[PrmBlocks] - 1 ? 1 : 0;
+        return last;
     }
 
     private static void AdlerPieceKernel(Index1D idx, ArrayView<byte> data, ArrayView<int> adler, ArrayView<int> prm)
@@ -302,7 +326,7 @@ internal sealed class DeflateKernels : IDisposable
         if (block >= blocks) return;
         int bs = prm[PrmBlockSize];
         int slotCap = prm[PrmSlotCap];
-        DeflateGpu.PlanBlock(data, block * bs, BlockLength(prm, block), block == blocks - 1, prm[PrmLevel],
+        DeflateGpu.PlanBlock(data, block * bs, BlockLength(prm, block), IsLast(prm, block) != 0, prm[PrmLevel],
             slots, block * slotCap, slotCap, scratch, idx.X * prm[PrmScratchPer], bs);
     }
 
@@ -314,7 +338,7 @@ internal sealed class DeflateKernels : IDisposable
         int blocks = prm[PrmBlocks];
         if (block >= blocks) return;
         int bs = prm[PrmBlockSize];
-        DeflateGpu.EmitStep(data, block * bs, BlockLength(prm, block), block == blocks - 1,
+        DeflateGpu.EmitStep(data, block * bs, BlockLength(prm, block), IsLast(prm, block) != 0,
             slots, block * prm[PrmSlotCap], scratch, idx.X * prm[PrmScratchPer], bs, DeflateGpu.EmitChunk);
     }
 
@@ -345,8 +369,10 @@ internal sealed class DeflateKernels : IDisposable
         // A group past the last block finds no planned block (its scratch is the wave's, phase not EmitTokens) and still
         // meets every barrier.
         bool real = block < blocks;
+        int last = 0;
+        if (real) last = IsLast(prm, block);
         int sb = b * prm[PrmScratchPer];
-        DeflateGpu.EmitBlockLanes(block == blocks - 1, slots, real ? block * prm[PrmSlotCap] : 0, scratch, sb, bs, words,
+        DeflateGpu.EmitBlockLanes(last != 0, slots, real ? block * prm[PrmSlotCap] : 0, scratch, sb, bs, words,
             (long)b * DeflateGpu.EmitWordsPerBlock(bs), part, Group.IdxX, Group.DimX);
     }
 
@@ -435,7 +461,7 @@ internal sealed class DeflateBlockRunner : IDisposable
 
     private readonly Accelerator _accelerator;
     private readonly int _wave;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _prm;
+    private readonly StageBuffer<int> _prm;
     private readonly StageBuffer<byte> _slots;
     private readonly StageBuffer<int> _res;
     private readonly StageBuffer<int> _scratch;
@@ -472,7 +498,8 @@ internal sealed class DeflateBlockRunner : IDisposable
         BlockSize = blockSize;
         _wave = threadsPerWave > 0 ? threadsPerWave : AutoWave(accelerator, blockSize);
         Kernels = new DeflateKernels(accelerator);
-        _prm = accelerator.Allocate1D<int>(DeflateKernels.PrmInts);
+        _prm = new StageBuffer<int>(accelerator);
+        _prm.Ensure(DeflateKernels.PrmInts);
         _slots = new StageBuffer<byte>(accelerator);
         _res = new StageBuffer<int>(accelerator);
         _scratch = new StageBuffer<int>(accelerator);
@@ -503,9 +530,20 @@ internal sealed class DeflateBlockRunner : IDisposable
     /// <see cref="Slots"/>, per-block results (output length, Adler a, Adler b, input length) in <see cref="Res"/>.
     /// Levels 0-2 only enqueue; level 3 synchronizes once per wave to read its unfinished-parse count.
     /// </summary>
-    public async Task RunAsync(ArrayView<byte> data, int length, int level)
+    public Task RunAsync(ArrayView<byte> data, int length, int level) => RunAsync(data, length, BlocksFor(length, BlockSize), null, level);
+
+    /// <summary>
+    /// The same for the blocks of several streams: block i is at i x <see cref="BlockSize"/> in <paramref name="data"/>, <paramref name="table"/> has a
+    /// <see cref="DeflateKernels.BlockEntry"/> for each. Waits for what is queued if the table is larger than any before.
+    /// </summary>
+    public async Task RunStreamsAsync(ArrayView<byte> data, int[] table, int level)
     {
-        int blocks = BlocksFor(length, BlockSize);
+        await _prm.EnsureDrainedAsync(DeflateKernels.PrmInts + table.Length);
+        await RunAsync(data, 0, table.Length, table, level);
+    }
+
+    private async Task RunAsync(ArrayView<byte> data, int length, int blocks, int[]? table, int level)
+    {
         int slotCap = DeflateGpu.MaxBlockOutput(BlockSize);
         int scratchPer = DeflateGpu.ScratchInts(BlockSize);
         int piecesPerBlock = DeflateKernels.AdlerPiecesPerBlock(BlockSize);
@@ -522,7 +560,9 @@ internal sealed class DeflateBlockRunner : IDisposable
         int wave = Math.Min(_wave, blocks);
         _scratch.Ensure((long)wave * scratchPer);
         _words.Ensure((long)wave * DeflateGpu.EmitWordsPerBlock(BlockSize));
-        var prm = new int[DeflateKernels.PrmInts];
+        var prm = new int[DeflateKernels.PrmInts + (table?.Length ?? 0)];
+        prm[DeflateKernels.PrmBlockTable] = table == null ? 0 : DeflateKernels.PrmInts;
+        table?.CopyTo(prm, DeflateKernels.PrmInts);
         prm[DeflateKernels.PrmLength] = length;
         prm[DeflateKernels.PrmBlockSize] = BlockSize;
         prm[DeflateKernels.PrmLevel] = level;
@@ -531,7 +571,7 @@ internal sealed class DeflateBlockRunner : IDisposable
         prm[DeflateKernels.PrmScratchPer] = scratchPer;
         prm[DeflateKernels.PrmAdlerPieces] = piecesPerBlock;
         prm[DeflateKernels.PrmCompareBudget] = ParseCompareBudget;
-        _prm.View.CopyFromCPU(ref prm[0], prm.Length);
+        _prm.View.SubView(0, prm.Length).CopyFromCPU(ref prm[0], prm.Length);
 
         Kernels.RunAdler(data, _adler.View, _res.View, _prm.View, blocks, piecesPerBlock);
         int parseSteps = DeflateGpu.ParseSteps(BlockSize);

@@ -1,36 +1,36 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Layered PSD writer (Photoshop file format, version 1, 8 bits per channel, RGB), accelerator-resident: every pixel byte of the file is
-// written by kernels (PsdKernels: pack, lay out, emit). The host is a coordinator: it checks the document, uploads managed pixels (a terminal
-// upload of caller data), computes the positions of the parts from the sizes the kernels report, and builds the file's METADATA (header, the
-// resolution resource, the layer records with their names, rectangles and blend keys), which is the caller's data, not codec data.
+// Layered PSD and PSB writer (Photoshop file format, versions 1 and 2), accelerator-resident: every pixel byte of the file is written by kernels
+// (PsdKernels: gather, pack, lay out, emit). The host is a coordinator: it checks the document, uploads managed pixels (a terminal upload of caller
+// data), computes the positions of the parts from the sizes the kernels report, and builds the file's METADATA (header, resources, the layer records
+// with their names, rectangles and blend keys: PsdEncoderGpu.Layout.cs), which is the caller's data, not codec data.
 //
-// File: header | color mode data (0) | image resources (0x03ED resolution, 72 dpi) | layer and mask info | merged image. Every channel is
-// RLE (PackBits), bottom layer first, channels -1, 0, 1, 2 per layer; the merged image is 3 channels, or 4 with a merged alpha (then the layer
-// count in the file is negative, as Photoshop writes it). Names: a Pascal name (ASCII, others '?') and the Unicode `luni` block. A layer keeps its
-// full rectangle: negative coordinates and pixels past the canvas are stored as given. Hidden layers have bit 1 (value 2) set in the flags byte, every
-// layer has bit 3 (value 8) set (measured on ComfyUI's export). Not supported (scatter): WebGL.
+// File: header | color mode data | image resources | layer and mask info | merged image. A layer's channels are its transparency (-1), its colours
+// (0, 1 ...) and its masks (-2, -3), each with a compression word of its own; the merged image has one for all its channels: colours, transparency,
+// saved selections and spot colours. Layers of 16 and 32 bits are in a block of their own (Lr16, Lr32), as Photoshop writes them. A layer keeps its
+// full rectangle: negative coordinates and pixels past the canvas are stored as given. Not supported (scatter): WebGL.
 //
-// Two passes over each layer's pixels: the first counts every row's packed length (rows in bounded batches), the host turns the totals into file
-// positions, the second writes the rows at their offsets and the row tables. Nothing grows with the picture in one launch.
+// The channels are coded in batches, in the file's order: the planes' bytes are laid out, packed, their sizes come back, the host puts them one behind
+// the other, and the kernels write them there. A batch is as many planes as fit in GatherBudget; a plane that is larger is one alone.
 
 using System.Runtime.Versioning;
-using System.Text;
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Compression;
 using SpawnDev.ILGPU;
 using SpawnDev.SpawnJS.JSObjects;
 
 namespace SpawnDev.Codecs.Images.Psd;
 
-/// <summary>Writes a layered PSD on an ILGPU accelerator.</summary>
+/// <summary>Writes a layered PSD or PSB on an ILGPU accelerator.</summary>
 /// <remarks>Not thread-safe: one in-flight call per instance.</remarks>
-public sealed class PsdEncoderGpu : IDisposable
+public sealed partial class PsdEncoderGpu : IDisposable
 {
     private readonly Accelerator _accelerator;
     private readonly PsdKernels _kernels;
-    private readonly StageBuffer<byte> _stageIn, _stageOut;
-    private readonly StageBuffer<int> _rowLengths, _rowOffsets, _totals, _info;
+    private readonly DeflateBlockRunner _deflate;
+    private readonly StageBuffer<byte> _stageIn, _stageOut, _bytes;
+    private readonly StageBuffer<int> _jobs, _planes, _rowLengths, _rowOffsets, _sums, _totals, _words, _streams, _blockAt;
 
     /// <summary>An encoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public PsdEncoderGpu(Accelerator accelerator)
@@ -38,315 +38,403 @@ public sealed class PsdEncoderGpu : IDisposable
         ArgumentNullException.ThrowIfNull(accelerator);
         _accelerator = accelerator;
         _kernels = new PsdKernels(accelerator);
+        _deflate = new DeflateBlockRunner(accelerator, ZlibCompressorGpu.DefaultBlockSize, 0);
         _stageIn = new StageBuffer<byte>(accelerator);
         _stageOut = new StageBuffer<byte>(accelerator);
+        _bytes = new StageBuffer<byte>(accelerator);
+        _jobs = new StageBuffer<int>(accelerator);
+        _planes = new StageBuffer<int>(accelerator);
         _rowLengths = new StageBuffer<int>(accelerator);
         _rowOffsets = new StageBuffer<int>(accelerator);
+        _sums = new StageBuffer<int>(accelerator);
         _totals = new StageBuffer<int>(accelerator);
-        _info = new StageBuffer<int>(accelerator);
+        _words = new StageBuffer<int>(accelerator);
+        _streams = new StageBuffer<int>(accelerator);
+        _blockAt = new StageBuffer<int>(accelerator);
+        bool browser = accelerator.AcceleratorType is AcceleratorType.WebGPU or AcceleratorType.WebGL or AcceleratorType.Wasm;
+        GatherBudget = browser ? 64 << 20 : 256 << 20;
     }
 
-    /// <summary>Compile and load every kernel the encoder uses, so the first encode does not wait for them.</summary>
-    public Task WarmUpAsync() => _kernels.EnsureKernelsAsync();
+    /// <summary>Compile and load the kernels, so the first encode does not wait for them: those for documents of 8 bits, and with
+    /// <paramref name="everyCompression"/> also those for channels that are not compressed or by zlib (16 and 32 bits need them).</summary>
+    public Task WarmUpAsync(bool everyCompression = false) => LoadAsync(true, everyCompression, everyCompression);
 
-    /// <summary>Threads of one pack launch: rows x width stays near this many pixels.</summary>
-    internal const int PixelsPerLaunch = 1 << 21;
-
-    // ------------------------------------------------------------------ document checks and the file layout
-
-    /// <summary>One source of pixels: a layer (4 planes) or the merged picture (3 or 4).</summary>
-    private sealed class Source
+    private Task LoadAsync(bool rle, bool raw, bool zip)
     {
-        public int Width, Height, Planes, Kind;
-        public ArrayView<byte> View;
-        public int RowStart;          // its first row in the row tables
-        public int InfoBase;          // its first int in the plane info
-        public int TotalsBase;
-        public int Rows => checked(Planes * Height);
+        var loads = new List<Func<Task>> { _kernels.LoadCommonAsync };
+        if (rle) loads.Add(_kernels.LoadRleAsync);
+        if (raw) loads.Add(_kernels.LoadRawAsync);
+        if (zip)
+        {
+            loads.Add(_kernels.LoadZipAsync);
+            loads.Add(_deflate.Kernels.EnsureKernelsAsync);
+        }
+        return KernelLoadBatch.TogetherAsync(_accelerator, loads.ToArray());
     }
 
-    private static int Checked(long v, string what) =>
-        v is < 0 or > int.MaxValue ? throw new ArgumentException($"{what} does not fit a PSD file (2 GB limit).") : (int)v;
+    /// <summary>Bytes of planes that one batch lays out at most, unless a plane alone is larger. Tests make it small; the file does not depend on it.</summary>
+    internal long GatherBudget { get; set; }
 
-    private static void Validate(PsdDocument doc)
+    /// <summary>Bytes that one launch lays out, packs or copies at most, unless a row alone is larger.</summary>
+    internal const int BytesPerLaunch = 1 << 23;
+
+    /// <summary>Blocks that one launch copies.</summary>
+    private const int BlocksPerLaunch = 256;
+
+    /// <summary>Upper bound on the encoded size. Throws <see cref="ArgumentException"/> on an invalid document.</summary>
+    public static int GetMaxEncodedSize(PsdDocument document)
     {
-        ArgumentNullException.ThrowIfNull(doc);
-        ArgumentNullException.ThrowIfNull(doc.Composite);
-        if (doc.Width is < 1 or > PsdFormat.MaxSide) throw new ArgumentOutOfRangeException(nameof(doc), $"Width {doc.Width} is not in 1..{PsdFormat.MaxSide}.");
-        if (doc.Height is < 1 or > PsdFormat.MaxSide) throw new ArgumentOutOfRangeException(nameof(doc), $"Height {doc.Height} is not in 1..{PsdFormat.MaxSide}.");
-        if (doc.Layers is null) throw new ArgumentException("Layers is null.", nameof(doc));
-        if (doc.Layers.Count > PsdFormat.MaxLayers) throw new ArgumentException($"{doc.Layers.Count} layers; the writer takes at most {PsdFormat.MaxLayers}.", nameof(doc));
-        for (int i = 0; i < doc.Layers.Count; i++)
+        var shape = Describe(document);
+        var lengths = new long[shape.Slots];
+        long merged = 0;
+        foreach (var s in shape.Sources)
         {
-            var l = doc.Layers[i] ?? throw new ArgumentException($"Layer {i} is null.", nameof(doc));
-            if (l.Width is < 1 or > PsdFormat.MaxSide || l.Height is < 1 or > PsdFormat.MaxSide)
-                throw new ArgumentOutOfRangeException(nameof(doc), $"Layer {i}: {l.Width}x{l.Height} is not in 1..{PsdFormat.MaxSide}.");
-            PsdFormat.BlendKey(l.Blend);
-            if (l.Name is null) throw new ArgumentException($"Layer {i}: Name is null.", nameof(doc));
-            CheckPixels(l.Rgba, l.RgbaView, l.Width, l.Height, $"Layer {i}");
+            long most = shape.MaxPlane(s);
+            for (int p = 0; p < s.Planes; p++)
+                if (s.Slot >= 0) lengths[s.Slot + p] = most;
+                else merged += most;
         }
-        CheckPixels(doc.Composite.Rgba, doc.Composite.RgbaView, doc.Width, doc.Height, "Composite");
-    }
-
-    private static void CheckPixels(ReadOnlyMemory<byte> rgba, ArrayView1D<byte, Stride1D.Dense>? view, int width, int height, string what)
-    {
-        long need = (long)width * height * 4;
-        if (need > int.MaxValue - 4096) throw new ArgumentException($"{what}: {width}x{height} is too large for the PSD writer.");
-        if (view is { } v)
-        {
-            if (v.Length < need) throw new ArgumentException($"{what}: the accelerator view holds {v.Length} bytes; {width}x{height} RGBA8 needs {need}.");
-        }
-        else if (rgba.Length < need)
-        {
-            throw new ArgumentException($"{what}: the pixels hold {rgba.Length} bytes; {width}x{height} RGBA8 needs {need}.");
-        }
-    }
-
-    /// <summary>Worst case of the length of a packed row of n bytes.</summary>
-    private static long MaxRow(int n) => (long)n + (n + 127) / 128;
-
-    /// <summary>Everything the file needs besides the packed rows: the metadata bytes and where each part goes.</summary>
-    private sealed class Plan
-    {
-        public byte[] Head = System.Array.Empty<byte>();   // the file's bytes up to the channel data (the records included), uploaded as they are
-        public int PadAt, PadLength;                 // zero bytes after the channel data (rounding, and the global layer mask length)
-        public int[] Info = System.Array.Empty<int>();      // per plane: compression word, row table, first row byte
-        public int Total;                            // the whole file
-    }
-
-    private static Plan MakePlan(PsdDocument doc, List<Source> sources, Func<int, int, long> planeLength)
-    {
-        var plan = new Plan();
-        var w = new BigEndian();
-        int channels = doc.Composite.HasAlpha ? 4 : 3;
-        w.Text("8BPS"); w.U16(1); w.Zero(6); w.U16(channels); w.U32(doc.Height); w.U32(doc.Width); w.U16(8); w.U16(3);
-        w.U32(0);   // color mode data
-        // image resources: the resolution (72 dpi)
-        var res = new BigEndian();
-        res.Text("8BIM"); res.U16(0x03ED); res.U16(0); res.U32(16);
-        res.U32(72 << 16); res.U16(1); res.U16(1); res.U32(72 << 16); res.U16(1); res.U16(1);
-        w.U32(res.Length); w.Bytes(res.ToArray());
-
-        int layers = doc.Layers.Count;
-        long[] planeLen = new long[sources.Sum(s => s.Planes)];
-        for (int s = 0, k = 0; s < sources.Count; s++)
-            for (int pl = 0; pl < sources[s].Planes; pl++, k++) planeLen[k] = planeLength(s, pl);
-
-        // the layer section: records, then the channel data (plane order: -1, 0, 1, 2 = plane 0..3 of a layer source)
-        var records = new BigEndian();
-        int[] dataLength = new int[planeLen.Length];
-        for (int s = 0, k = 0; s < layers; s++)
-        {
-            var l = doc.Layers[s];
-            records.I32(l.Top); records.I32(l.Left); records.I32(checked(l.Top + l.Height)); records.I32(checked(l.Left + l.Width));
-            records.U16(4);
-            for (int pl = 0; pl < 4; pl++, k++)
-            {
-                records.U16(pl == 0 ? 0xFFFF : pl - 1);
-                int length = Checked(2 + 2L * l.Height + planeLen[k], $"Layer {s}");
-                dataLength[k] = length;
-                records.U32(length);
-            }
-            records.Text("8BIM"); records.Text(PsdFormat.BlendKey(l.Blend));
-            records.U8(l.Opacity); records.U8(0); records.U8(l.Visible ? 0x08 : 0x0A); records.U8(0);
-            var extra = new BigEndian();
-            extra.U32(0);   // layer mask data
-            extra.U32(0);   // blending ranges
-            // the name: one length byte, at most 255 ASCII characters, padded to a multiple of 4 (length byte included)
-            string ascii = new string(l.Name.Take(255).Select(c => c is >= ' ' and <= '~' ? c : '?').ToArray());
-            extra.U8(ascii.Length); extra.Text(ascii);
-            extra.Pad4();
-            // the Unicode name: 8BIM luni, length (string + count, padded to 4), UTF-16 code units
-            var luni = new BigEndian();
-            luni.U32(l.Name.Length); foreach (char c in l.Name) luni.U16(c);
-            luni.Pad4();
-            extra.Text("8BIM"); extra.Text("luni"); extra.U32(luni.Length); extra.Bytes(luni.ToArray());
-            records.U32(extra.Length); records.Bytes(extra.ToArray());
-        }
-
-        long layerDataLength = 0;
-        for (int s = 0, k = 0; s < layers; s++)
-            for (int pl = 0; pl < sources[s].Planes; pl++, k++) layerDataLength += dataLength[k];
-        long layerInfo = layers == 0 ? 0 : 2 + records.Length + layerDataLength;
-        bool oddInfo = (layerInfo & 1) != 0;
-        if (oddInfo) layerInfo++;
-        if (layers == 0)
-        {
-            w.U32(0);   // layer and mask info: none
-        }
-        else
-        {
-            w.U32(Checked(4 + layerInfo + 4, "The layers"));
-            w.U32(Checked(layerInfo, "The layers"));
-            // the count is negative when the composite's first alpha is the merged transparency
-            w.I16(doc.Composite.HasAlpha ? -layers : layers);
-            w.Bytes(records.ToArray());
-        }
-        plan.Head = w.ToArray();
-
-        // positions
-        var infos = new List<int>();
-        long pos = plan.Head.Length;
-        for (int s = 0, k = 0; s < layers; s++)
-        {
-            var src = sources[s];
-            src.InfoBase = infos.Count;
-            for (int pl = 0; pl < src.Planes; pl++, k++)
-            {
-                infos.Add(Checked(pos, "The file")); infos.Add(Checked(pos + 2, "The file")); infos.Add(Checked(pos + 2 + 2L * src.Height, "The file"));
-                pos += dataLength[k];
-            }
-        }
-        plan.PadAt = Checked(pos, "The file");
-        if (layers > 0)
-        {
-            plan.PadLength = (oddInfo ? 1 : 0) + 4;   // a zero pad byte to the even length, and the 4-byte global layer mask info length
-            pos += plan.PadLength;
-        }
-        // merged image: one compression word, the row tables of all planes, then the rows of all planes
-        var comp = sources[layers];
-        comp.InfoBase = infos.Count;
-        long tablesAt = pos + 2, rowsAt = tablesAt + 2L * comp.Rows;
-        int kComp = 0;
-        for (int s = 0; s < layers; s++) kComp += sources[s].Planes;
-        for (int pl = 0; pl < comp.Planes; pl++)
-        {
-            infos.Add(pl == 0 ? Checked(pos, "The file") : -1);
-            infos.Add(Checked(tablesAt + 2L * pl * comp.Height, "The file"));
-            infos.Add(Checked(rowsAt, "The file"));
-            rowsAt += planeLen[kComp + pl];
-        }
-        plan.Info = infos.ToArray();
-        plan.Total = Checked(rowsAt, "The file");
-        return plan;
-    }
-
-    private List<Source> MakeSources(PsdDocument doc)
-    {
-        var list = new List<Source>();
-        int row = 0, totals = 0;
-        void Add(int w, int h, int planes, int kind)
-        {
-            var s = new Source { Width = w, Height = h, Planes = planes, Kind = kind, RowStart = row, TotalsBase = totals };
-            row = checked(row + s.Rows); totals += planes;
-            list.Add(s);
-        }
-        foreach (var l in doc.Layers) Add(l.Width, l.Height, 4, PsdKernels.KindLayer);
-        Add(doc.Width, doc.Height, doc.Composite.HasAlpha ? 4 : 3, doc.Composite.HasAlpha ? PsdKernels.KindCompositeAlpha : PsdKernels.KindComposite);
-        return list;
-    }
-
-    /// <summary>Upper bound on the encoded size: every row at its PackBits worst case. Throws <see cref="ArgumentException"/> on an invalid document.</summary>
-    public static int GetMaxEncodedSize(PsdDocument doc)
-    {
-        Validate(doc);
-        var sources = new List<Source>();
-        foreach (var l in doc.Layers) sources.Add(new Source { Width = l.Width, Height = l.Height, Planes = 4, Kind = PsdKernels.KindLayer });
-        sources.Add(new Source { Width = doc.Width, Height = doc.Height, Planes = doc.Composite.HasAlpha ? 4 : 3, Kind = doc.Composite.HasAlpha ? PsdKernels.KindCompositeAlpha : PsdKernels.KindComposite });
-        return MakePlan(doc, sources, (s, _) => sources[s].Height * MaxRow(sources[s].Width)).Total;
+        // (one stream for all of the merged picture ends no later than one for each of its planes)
+        var (head, tail) = BuildMetadata(document, shape, lengths);
+        return Checked(head.LongLength + shape.ChannelBytes(lengths) + tail.Length + merged, "The file at its largest");
     }
 
     // ------------------------------------------------------------------ encode
 
+    /// <summary>Some planes of a source that are coded in one batch.</summary>
+    private sealed record Run(Source Source, int First, int Count);
+
     /// <summary>
-    /// Write <paramref name="document"/> as a PSD into <paramref name="output"/> (layers and composite as accelerator views or managed bytes, see
-    /// <see cref="PsdLayer"/>; a managed layer is uploaded). Returns the file length. The output holds at least
-    /// <see cref="GetMaxEncodedSize"/> bytes.
+    /// Write <paramref name="document"/> into <paramref name="output"/> (layers and composite as accelerator views or managed bytes, see
+    /// <see cref="PsdLayer"/>; managed pixels are uploaded). Returns the file length. <see cref="GetMaxEncodedSize"/> bytes are always enough.
     /// </summary>
-    /// <exception cref="ArgumentException">The output is smaller than the file, or the document is invalid.</exception>
+    /// <exception cref="ArgumentException">The document is invalid, or the output is smaller than the file (what is in it then is of no use).</exception>
     public async Task<int> EncodeAsync(PsdDocument document, ArrayView1D<byte, Stride1D.Dense> output)
     {
-        Validate(document);
-        await _kernels.EnsureKernelsAsync();
-        var sources = MakeSources(document);
+        var shape = Describe(document);
+        var used = shape.Sources.Select(s => shape.CompressionOf(s)).Distinct().ToList();
+        await LoadAsync(used.Contains(PsdCompression.Rle), used.Contains(PsdCompression.Raw), used.Any(IsZip));
 
-        // pixels on the accelerator: the caller's views, or the managed bytes uploaded back to back
-        long stagedLength = 0;
-        long[] stagedAt = new long[sources.Count];
-        for (int i = 0; i < sources.Count; i++)
+        // the bytes before the channels do not get longer or shorter with them
+        var lengths = new long[shape.Slots];
+        long at = BuildMetadata(document, shape, lengths).Head.LongLength;
+        var place = new Placer(shape, lengths, at, output.Length);
+        Source? held = null;
+        foreach (var batch in Batches(shape, shape.Sources.Where(s => s.Slot >= 0))) held = await CodeAsync(shape, batch, output, place, held);
+
+        var (head, tail) = BuildMetadata(document, shape, lengths);
+        long tailAt = head.LongLength + shape.ChannelBytes(lengths);
+        place.StartMerged(tailAt + tail.Length);
+        foreach (var batch in Batches(shape, shape.Sources.Where(s => s.Slot < 0))) held = await CodeAsync(shape, batch, output, place, held);
+
+        // the metadata, and the compression word of every channel of a layer
+        int total = place.Need(place.At);
+        DeviceTransfer.Upload(output.SubView(0, head.Length), head);
+        DeviceTransfer.Upload(output.SubView((int)tailAt, tail.Length), tail);
+        var words = shape.Words(lengths, head.LongLength);
+        if (words.Length > 0)
         {
-            bool managed = !IsDevice(document, i);
-            stagedAt[i] = managed ? stagedLength : -1;
-            if (managed) stagedLength += (long)sources[i].Width * sources[i].Height * 4;
+            _words.Ensure(words.Length);
+            _words.View.SubView(0, words.Length).CopyFromCPU(words);
+            _kernels.Words(words.Length / 2, _words.View, output);
         }
-        if (stagedLength > int.MaxValue) throw new ArgumentException("The managed layers together are larger than 2 GB; pass accelerator views.");
-        if (stagedLength > 0) _stageIn.Ensure(stagedLength);
+        await _accelerator.SynchronizeAsync();
+        return total;
+    }
+
+    private static bool IsZip(PsdCompression c) => c is PsdCompression.Zip or PsdCompression.ZipPrediction;
+
+    /// <summary>The sources' planes in the file's order, cut into batches of one compression each. A merged picture in one zlib stream is one batch.</summary>
+    private IEnumerable<List<Run>> Batches(Shape shape, IEnumerable<Source> sources)
+    {
+        var batch = new List<Run>();
+        long bytes = 0;
+        foreach (var s in sources)
+        {
+            var c = shape.CompressionOf(s);
+            long plane = Spaced(s, c, s.Slot < 0);
+            if (s.Slot < 0 && IsZip(c))
+            {
+                batch.Add(new Run(s, 0, s.Planes));
+                continue;
+            }
+            if (batch.Count > 0 && bytes + plane * s.Planes > GatherBudget)
+            {
+                yield return batch;
+                batch = new List<Run>();
+                bytes = 0;
+            }
+            if (plane * s.Planes <= GatherBudget)
+            {
+                batch.Add(new Run(s, 0, s.Planes));
+                bytes += plane * s.Planes;
+                continue;
+            }
+            // larger than a batch: some of its planes at a time
+            int per = (int)Math.Max(1, GatherBudget / plane);
+            for (int first = 0; first < s.Planes; first += per) yield return new List<Run> { new(s, first, Math.Min(per, s.Planes - first)) };
+        }
+        if (batch.Count > 0) yield return batch;
+    }
+
+    /// <summary>From the beginning of a plane to that of the next one: streams of their own begin with a block of the compressor.</summary>
+    private long Spaced(Source s, PsdCompression c, bool merged) => IsZip(c) && !merged ? Align(s.PlaneBytes, _deflate.BlockSize) : s.PlaneBytes;
+
+    private static long Align(long value, long to) => (value + to - 1) / to * to;
+
+    /// <summary>Codes one batch into <paramref name="output"/>. Returns the source whose pixels are uploaded, when it is the only one; <paramref name="held"/> is that of the batch before.</summary>
+    private async Task<Source?> CodeAsync(Shape shape, List<Run> batch, ArrayView1D<byte, Stride1D.Dense> output, Placer place, Source? held)
+    {
+        var compression = shape.CompressionOf(batch[0].Source);
+        bool zip = IsZip(compression), merged = batch[0].Source.Slot < 0;
+        var pacer = new LaunchPacer(_accelerator);
+        held = Stage(batch, held);
+
+        // ---- the planes' bytes ----
+        var jobs = new int[batch.Count * PsdWrite.JobInts];
+        var planes = new List<(Source Source, int Plane, int From)>();
+        long end = 0;
+        for (int r = 0; r < batch.Count; r++)
+        {
+            var (s, first, count) = batch[r];
+            long stride = Spaced(s, compression, merged);
+            int from = Checked(end, "The planes of the merged picture"), j = r * PsdWrite.JobInts;
+            jobs[j + PsdWrite.Width] = s.Width;
+            jobs[j + PsdWrite.Components] = s.Components;
+            jobs[j + PsdWrite.SampleBytes] = shape.SampleBytes;
+            jobs[j + PsdWrite.Bits] = shape.Depth;
+            jobs[j + PsdWrite.RowBytes] = s.RowBytes;
+            jobs[j + PsdWrite.Rows] = s.Height;
+            jobs[j + PsdWrite.Rotate] = s.Rotate;
+            jobs[j + PsdWrite.Alpha] = s.Matte;
+            jobs[j + PsdWrite.Predict] = compression == PsdCompression.ZipPrediction ? 1 : 0;
+            jobs[j + PsdWrite.At] = from;
+            jobs[j + PsdWrite.Stride] = (int)stride;
+            jobs[j + PsdWrite.First] = first;
+            for (int p = 0; p < count; p++) planes.Add((s, first + p, Checked(end + p * stride, "The planes of the merged picture")));
+            end += count * stride;
+        }
+        var bytes = _bytes.Ensure(Checked(end, "The planes of the merged picture"));
+        _jobs.Ensure(jobs.Length);
+        _jobs.View.SubView(0, jobs.Length).CopyFromCPU(jobs);
+        for (int r = 0; r < batch.Count; r++)
+        {
+            int size = (int)(batch[r].Source.PlaneBytes * batch[r].Count);
+            for (int first = 0; first < size; first += BytesPerLaunch)
+            {
+                _kernels.Gather(Math.Min(BytesPerLaunch, size - first), batch[r].Source.View, bytes, _jobs.View, r, first);
+                await pacer.LaunchedAsync();
+            }
+        }
+
+        if (zip) await ZipAsync(shape, planes, (int)end, merged, output, place, pacer);
+        else await RowsAsync(shape, compression == PsdCompression.Rle, planes, output, place, pacer);
+        await _accelerator.SynchronizeAsync();
+        return held;
+    }
+
+    /// <summary>Raw or run lengths, by rows.</summary>
+    private async Task RowsAsync(Shape shape, bool rle, List<(Source Source, int Plane, int From)> planes, ArrayView1D<byte, Stride1D.Dense> output, Placer place, LaunchPacer pacer)
+    {
+        int count = planes.Count, rows = 0, chunks = 0;
+        var info = new int[count * PsdWrite.PlaneInts];
+        for (int p = 0; p < count; p++)
+        {
+            int d = p * PsdWrite.PlaneInts;
+            info[d + PsdWrite.From] = planes[p].From;
+            info[d + PsdWrite.PlaneRowBytes] = planes[p].Source.RowBytes;
+            info[d + PsdWrite.PlaneRows] = planes[p].Source.Height;
+            info[d + PsdWrite.RowStart] = rows;
+            info[d + PsdWrite.ChunkStart] = chunks;
+            rows = checked(rows + planes[p].Source.Height);
+            chunks += (planes[p].Source.Height + PsdWrite.Chunk - 1) / PsdWrite.Chunk;
+        }
+        var ranges = RowRanges(planes);
+        var view = _planes.Ensure(info.Length);
+        int[]? packed = null;
+        if (rle)
+        {
+            view.SubView(0, info.Length).CopyFromCPU(info);
+            _rowLengths.Ensure(rows);
+            _rowOffsets.Ensure(rows);
+            _sums.Ensure(chunks);
+            _totals.Ensure(count);
+            foreach (var (first, n) in ranges)
+            {
+                _kernels.CountRows(n, _bytes.View, view, _rowLengths.View, count, first);
+                await pacer.LaunchedAsync();
+            }
+            _kernels.ChunkSums(chunks, view, _rowLengths.View, _sums.View, count);
+            _kernels.Prefix(count, view, _sums.View, _totals.View);
+            await _accelerator.SynchronizeAsync();
+            packed = await _totals.View.SubView(0, count).CopyToHostAsync();
+        }
+        for (int p = 0; p < count; p++)
+        {
+            var s = planes[p].Source;
+            var (table, data) = place.Take(s, planes[p].Plane, rle ? (long)shape.RowEntry * s.Height : 0, packed != null ? packed[p] : s.PlaneBytes);
+            info[p * PsdWrite.PlaneInts + PsdWrite.TableAt] = table;
+            info[p * PsdWrite.PlaneInts + PsdWrite.DataAt] = data;
+        }
+        // (nothing is queued that reads the list: raw has not launched with it, run lengths have waited)
+        view.SubView(0, info.Length).CopyFromCPU(info);
+        if (rle)
+        {
+            _kernels.RowTable(chunks, view, _rowLengths.View, _sums.View, _rowOffsets.View, output, count, shape.RowEntry);
+            await pacer.LaunchedAsync();
+        }
+        foreach (var (first, n) in ranges)
+        {
+            if (rle) _kernels.EmitRows(n, _bytes.View, view, _rowOffsets.View, output, count, first);
+            else _kernels.CopyRows(n, _bytes.View, view, output, count, first);
+            await pacer.LaunchedAsync();
+        }
+    }
+
+    /// <summary>The rows of all planes, cut so that no launch has more than <see cref="BytesPerLaunch"/> (or one row).</summary>
+    private static List<(int First, int Count)> RowRanges(List<(Source Source, int Plane, int From)> planes)
+    {
+        var ranges = new List<(int, int)>();
+        int first = 0, row = 0;
+        long bytes = 0;
+        foreach (var (s, _, _) in planes)
+        {
+            int left = s.Height;
+            while (left > 0)
+            {
+                int take = (int)Math.Min(left, (BytesPerLaunch - bytes) / s.RowBytes);
+                if (take == 0 && row == first) take = 1;
+                row += take;
+                left -= take;
+                bytes += (long)take * s.RowBytes;
+                if (left == 0) continue;
+                ranges.Add((first, row - first));
+                first = row;
+                bytes = 0;
+            }
+        }
+        if (row > first) ranges.Add((first, row - first));
+        return ranges;
+    }
+
+    /// <summary>zlib: one stream for each plane of a layer, or one for the whole merged picture.</summary>
+    private async Task ZipAsync(Shape shape, List<(Source Source, int Plane, int From)> planes, int end, bool merged, ArrayView1D<byte, Stride1D.Dense> output, Placer place, LaunchPacer pacer)
+    {
+        int size = _deflate.BlockSize;
+        var pieces = merged ? new List<(int From, int Length)> { (0, end) } : planes.Select(p => (p.From, (int)p.Source.PlaneBytes)).ToList();
+        var streams = new int[pieces.Count * PsdWrite.StreamInts];
+        var table = new List<int>();
+        for (int s = 0; s < pieces.Count; s++)
+        {
+            int blocks = DeflateBlockRunner.BlocksFor(pieces[s].Length, size);
+            if (pieces[s].From != (long)table.Count * size) throw new InvalidOperationException("The streams' blocks are not one behind the other (internal error).");
+            streams[s * PsdWrite.StreamInts + PsdWrite.BlockStart] = table.Count;
+            streams[s * PsdWrite.StreamInts + PsdWrite.Blocks] = blocks;
+            for (int b = 0; b < blocks; b++) table.Add(DeflateKernels.BlockEntry(Math.Min(size, pieces[s].Length - b * size), b == blocks - 1));
+        }
+        await _deflate.RunStreamsAsync(_bytes.View, table.ToArray(), shape.Level);
+        var view = _streams.Ensure(streams.Length);
+        view.SubView(0, streams.Length).CopyFromCPU(streams);
+        _totals.Ensure(pieces.Count);
+        _blockAt.Ensure(table.Count);
+        _kernels.StreamTotals(pieces.Count, view, _deflate.Res, _totals.View);
+        await _accelerator.SynchronizeAsync();
+        int[] totals = await _totals.View.SubView(0, pieces.Count).CopyToHostAsync();
+        for (int s = 0; s < pieces.Count; s++)
+        {
+            if (totals[s] < 0) throw new InvalidOperationException("zlib compression overflowed a block slot (internal error).");
+            streams[s * PsdWrite.StreamInts + PsdWrite.StreamAt] = place.Take(planes[s].Source, planes[s].Plane, 0, totals[s]).Data;
+        }
+        view.SubView(0, streams.Length).CopyFromCPU(streams);
+        _kernels.StreamLayout(pieces.Count, view, _deflate.Res, _blockAt.View, output);
+        for (int first = 0; first < table.Count; first += BlocksPerLaunch)
+        {
+            _kernels.CopyBlocks(Math.Min(BlocksPerLaunch, table.Count - first), _deflate.Slots, _deflate.Res, _blockAt.View, output, _deflate.SlotCapacity, first);
+            await pacer.LaunchedAsync();
+        }
+    }
+
+    /// <summary>Pixels on the accelerator: the caller's views, or the managed bytes of the batch uploaded.</summary>
+    private Source? Stage(List<Run> batch, Source? held)
+    {
+        var sources = batch.Select(r => r.Source).Distinct().ToList();
+        if (sources.Count == 1 && ReferenceEquals(sources[0], held)) return held;
+        long length = 0;
+        var places = new long[sources.Count];
         for (int i = 0; i < sources.Count; i++)
         {
-            int bytes = checked(sources[i].Width * sources[i].Height * 4);
-            if (stagedAt[i] >= 0)
+            if (sources[i].Device != null) continue;
+            places[i] = Align(length, 256);     // (where the browser's GPU lets a view begin)
+            length = places[i] + sources[i].InputBytes;
+        }
+        if (length > int.MaxValue) throw new ArgumentException("The managed pixels of a batch are larger than 2 GB; pass accelerator views.");
+        if (length > 0) _stageIn.Ensure(length);
+        for (int i = 0; i < sources.Count; i++)
+        {
+            var s = sources[i];
+            if (s.Device is { } device)
             {
-                var view = _stageIn.View.SubView(stagedAt[i], bytes);
-                DeviceTransfer.Upload(view, Pixels(document, i).Span.Slice(0, bytes));
-                sources[i].View = view;
+                s.View = device.SubView(0, s.InputBytes);
+                continue;
+            }
+            var view = _stageIn.View.SubView(places[i], s.InputBytes);
+            DeviceTransfer.Upload(view, s.Managed.Span.Slice(0, (int)s.InputBytes));
+            s.View = view;
+        }
+        return sources.Count == 1 ? sources[0] : null;
+    }
+
+    /// <summary>Puts the coded planes one behind the other.</summary>
+    private sealed class Placer(Shape shape, long[] lengths, long at, long room)
+    {
+        private int _next;          // the next entry of the shape's list of channels
+        private long _table;        // where the next list of row lengths of the merged picture goes
+
+        /// <summary>Where the next data go; at last the length of the file.</summary>
+        public long At { get; private set; } = at;
+
+        /// <summary>A position as an int, if the output is that long.</summary>
+        public int Need(long end)
+        {
+            int length = Checked(end, "The file");
+            if (length > room) throw new ArgumentException($"output must hold at least {end} bytes; it holds {room}. GetMaxEncodedSize is always enough.", "output");
+            return length;
+        }
+
+        /// <summary>The merged picture's data begin here, behind the compression word: with run lengths first the lists of all planes.</summary>
+        public void StartMerged(long start)
+        {
+            _table = start;
+            At = start;
+            if (shape.MergedCompression == PsdCompression.Rle) At += shape.Sources.Where(s => s.Slot < 0).Sum(s => (long)shape.RowEntry * s.Height * s.Planes);
+        }
+
+        /// <summary>The places of the list of row lengths and of the data of a plane.</summary>
+        public (int Table, int Data) Take(Source source, int plane, long tableBytes, long dataBytes)
+        {
+            long table, data;
+            if (source.Slot < 0)
+            {
+                table = _table;
+                data = At;
+                _table += tableBytes;
+                At += dataBytes;
             }
             else
             {
-                sources[i].View = DeviceView(document, i).SubView(0, bytes);
+                int slot = source.Slot + plane;
+                // channels without data in between have their compression word only
+                for (; shape.FileChannels[_next] != slot; _next++) At += 2;
+                _next++;
+                table = At + 2;
+                data = table + tableBytes;
+                lengths[slot] = tableBytes + dataBytes;
+                At = data + dataBytes;
             }
+            Need(At);
+            return ((int)table, (int)data);
         }
-
-        // pass 1: the packed length of every row
-        int rows = 0, planes = 0;
-        foreach (var s in sources) { rows = Math.Max(rows, checked(s.RowStart + s.Rows)); planes += s.Planes; }
-        var rowLengths = _rowLengths.Ensure(rows);
-        var rowOffsets = _rowOffsets.Ensure(rows);
-        var totalsView = _totals.Ensure(planes);
-        var pacer = new LaunchPacer(_accelerator);
-        foreach (var s in sources)
-        {
-            int batch = RowsPerLaunch(s.Width);
-            for (int first = 0; first < s.Rows; first += batch)
-            {
-                _kernels.CountRows(Math.Min(batch, s.Rows - first), s.View, rowLengths, s.Width, s.Height, s.Kind, s.RowStart, first);
-                await pacer.LaunchedAsync();
-            }
-        }
-        foreach (var s in sources)
-        {
-            _kernels.PlaneTotals(s.Planes, rowLengths, totalsView.SubView(s.TotalsBase, s.Planes), s.RowStart, s.Height);
-            await pacer.LaunchedAsync();
-        }
-        await _accelerator.SynchronizeAsync();
-        int[] totals = await totalsView.SubView(0, planes).CopyToHostAsync();
-
-        // the file: where everything goes and the metadata bytes
-        var planeBase = new int[sources.Count];
-        for (int i = 0, k = 0; i < sources.Count; i++) { planeBase[i] = k; k += sources[i].Planes; }
-        var plan = MakePlan(document, sources, (s, pl) => totals[planeBase[s] + pl]);
-        if (output.Length < plan.Total)
-            throw new ArgumentException($"output must hold {plan.Total} bytes (this document); it holds {output.Length}. GetMaxEncodedSize is always enough.", nameof(output));
-
-        DeviceTransfer.Upload(output.SubView(0, plan.Head.Length), plan.Head);
-        if (plan.PadLength > 0) DeviceTransfer.Upload(output.SubView(plan.PadAt, plan.PadLength), new byte[plan.PadLength]);
-        _info.Ensure(plan.Info.Length);
-        _info.View.SubView(0, plan.Info.Length).CopyFromCPU(plan.Info);
-
-        // pass 2: row tables and packed rows
-        foreach (var s in sources)
-        {
-            _kernels.Layout(s.Planes, rowLengths, rowOffsets, _info.View.SubView(s.InfoBase, s.Planes * 3), output, s.RowStart, s.Height);
-            await pacer.LaunchedAsync();
-        }
-        foreach (var s in sources)
-        {
-            int batch = RowsPerLaunch(s.Width);
-            for (int first = 0; first < s.Rows; first += batch)
-            {
-                _kernels.EmitRows(Math.Min(batch, s.Rows - first), s.View, output, rowOffsets, s.Width, s.Height, s.Kind, s.RowStart, first);
-                await pacer.LaunchedAsync();
-            }
-        }
-        await _accelerator.SynchronizeAsync();
-        return plan.Total;
     }
-
-    private static int RowsPerLaunch(int width) => Math.Max(1, PixelsPerLaunch / Math.Max(1, width));
-
-    private static bool IsDevice(PsdDocument doc, int i) => i < doc.Layers.Count ? doc.Layers[i].RgbaView != null : doc.Composite.RgbaView != null;
-    private static ReadOnlyMemory<byte> Pixels(PsdDocument doc, int i) => i < doc.Layers.Count ? doc.Layers[i].Rgba : doc.Composite.Rgba;
-    private static ArrayView1D<byte, Stride1D.Dense> DeviceView(PsdDocument doc, int i) =>
-        i < doc.Layers.Count ? doc.Layers[i].RgbaView!.Value : doc.Composite.RgbaView!.Value;
 
     /// <summary>Write <paramref name="document"/> and return the file as a managed array (a terminal CPU sink).</summary>
     public async Task<byte[]> EncodeAsync(PsdDocument document)
@@ -370,24 +458,8 @@ public sealed class PsdEncoderGpu : IDisposable
     /// <summary>Release kernel resources and buffers.</summary>
     public void Dispose()
     {
-        _kernels.Dispose();
-        _stageIn.Dispose(); _stageOut.Dispose(); _rowLengths.Dispose(); _rowOffsets.Dispose(); _totals.Dispose(); _info.Dispose();
-    }
-
-    /// <summary>A growing big-endian byte writer (file metadata).</summary>
-    private sealed class BigEndian
-    {
-        private readonly List<byte> _b = new();
-        public int Length => _b.Count;
-        public byte[] ToArray() => _b.ToArray();
-        public void U8(int v) => _b.Add((byte)v);
-        public void U16(int v) { _b.Add((byte)(v >> 8)); _b.Add((byte)v); }
-        public void I16(int v) => U16(v);
-        public void U32(int v) { U16((int)((uint)v >> 16)); U16(v); }
-        public void I32(int v) => U32(v);
-        public void Zero(int n) { for (int i = 0; i < n; i++) _b.Add(0); }
-        public void Text(string s) { foreach (byte c in Encoding.ASCII.GetBytes(s)) _b.Add(c); }
-        public void Bytes(byte[] bytes) => _b.AddRange(bytes);
-        public void Pad4() { while (_b.Count % 4 != 0) _b.Add(0); }
+        _deflate.Dispose();
+        _stageIn.Dispose(); _stageOut.Dispose(); _bytes.Dispose(); _jobs.Dispose(); _planes.Dispose(); _rowLengths.Dispose(); _rowOffsets.Dispose();
+        _sums.Dispose(); _totals.Dispose(); _words.Dispose(); _streams.Dispose(); _blockAt.Dispose();
     }
 }

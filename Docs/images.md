@@ -338,7 +338,7 @@ the accelerator, in managed memory or in a JS typed array; only the part with th
 
 Colours: RGB is taken as sRGB, CMYK as ink that takes light away, Lab is converted, 32 bits are linear light and get the sRGB curve. Profiles are not applied. Photoshop lays the
 merged picture of a document with transparency on white; that is taken back. Duotone and multichannel pictures come as the gray of their first channel. Layers, samples and
-colours are those of psd-tools on its 648 test files, exactly for whole numbers and within 1 for Lab and 32 bits. Pixels are not available on WebGL (scatter stores), the facts are.
+colours are those of psd-tools on 647 of its 648 test files (it cannot read the last one itself), exactly for whole numbers and within 1 for Lab and 32 bits. Pixels are not available on WebGL (scatter stores), the facts are.
 
 ### Write
 
