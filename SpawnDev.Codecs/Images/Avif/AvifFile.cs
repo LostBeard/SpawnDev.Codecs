@@ -435,7 +435,9 @@ internal sealed class AvifFile
             {
                 p += indexSize;
                 long offset = Number(ref p, offsetSize), length = Number(ref p, lengthSize);
-                item.Extents.Add((checked(at + offset), length));
+                long start = checked(at + offset);
+                _ = checked(start + length);   // (sums of a place and a length are taken without a look from here on)
+                item.Extents.Add((start, length));
             }
         }
     }

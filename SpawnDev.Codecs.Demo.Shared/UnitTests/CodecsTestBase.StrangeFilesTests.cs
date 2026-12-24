@@ -12,6 +12,7 @@ using SpawnDev.Codecs.Compression.Snappy;
 using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.Codecs.Images;
+using SpawnDev.Codecs.Images.Avif;
 using SpawnDev.Codecs.Images.Png;
 using SpawnDev.Codecs.Images.Psd;
 using SpawnDev.Codecs.Images.WebP;
@@ -521,5 +522,98 @@ public abstract partial class CodecsTestBase
             }
         Console.WriteLine($"[report] WebM elements that claim more: {read} files read, {failures.Count} failures");
         NoFailures(failures);
+    }
+
+    /// <summary>
+    /// AVIF files whose item lies at places near 2^63, or is as long, in every way an iloc box can say it: refused, and the ends of the layers stay in order. The same file with the
+    /// true places is read, in the file, in the idat box and in two pieces.
+    /// </summary>
+    [TestMethod(Category = "CpuOnly", Timeout = 120000)]
+    public async Task StrangeFiles_AvifPlacesNearTheLargestNumber()
+    {
+        CpuOnlyTest();
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            using var dec = new AvifDecoderGpu(acc);
+            var failures = new List<string>();
+            var source = AvifFile.Read(AvifFixtures().Single(x => x.Name == "aom_yuv444p12").File);
+            byte[] picture = source.Data(source.Primary!), config = AvifBox("av1C", source.Primary!.Property("av1C")!);
+            // iloc with 8 bytes for each number; the places are given by where the picture is
+            byte[] FileWith(bool layers, int construction, Func<long, (long Base, (long Offset, long Length)[] Extents)> places)
+            {
+                var properties = new List<byte[]> { AvifSize(64, 48), config };
+                if (layers) properties.Add(AvifBox("a1lx", new byte[] { 0 }, BigEndian(2, 20), BigEndian(2, 30), BigEndian(2, 0)));
+                byte[] Meta(long start)
+                {
+                    var (from, extents) = places(start);
+                    byte[] iloc = AvifFullBox("iloc", 1, new byte[] { 0x88, 0x80 }, BigEndian(2, 1), BigEndian(2, 1), BigEndian(2, construction), BigEndian(2, 0), BigEndian(8, from), BigEndian(2, extents.Length),
+                        extents.SelectMany(e => BigEndian(8, e.Offset).Concat(BigEndian(8, e.Length))).ToArray());
+                    byte[] ipma = AvifFullBox("ipma", 0, BigEndian(4, 1), BigEndian(2, 1), new[] { (byte)properties.Count }, Enumerable.Range(1, properties.Count).Select(k => (byte)(k == 2 ? k | 128 : k)).ToArray());
+                    return AvifFullBox("meta", 0, AvifFullBox("hdlr", 0, BigEndian(4, 0), "pict"u8.ToArray(), new byte[13]), AvifFullBox("pitm", 0, BigEndian(2, 1)), iloc,
+                        AvifFullBox("iinf", 0, BigEndian(2, 1), AvifFullBox("infe", 2, BigEndian(2, 1), BigEndian(2, 0), "av01"u8.ToArray(), new byte[1])),
+                        AvifBox("iprp", AvifBox("ipco", properties.ToArray()), ipma), construction == 1 ? AvifBox("idat", picture) : Array.Empty<byte>());
+                }
+                byte[] ftyp = AvifBox("ftyp", "avif"u8.ToArray(), BigEndian(4, 0), "avifmif1miaf"u8.ToArray());
+                long at = construction == 1 ? 0 : ftyp.Length + Meta(0).Length + 8;
+                return ftyp.Concat(Meta(at)).Concat(construction == 1 ? Array.Empty<byte>() : AvifBox("mdat", picture)).ToArray();
+            }
+            const long most = long.MaxValue;
+            long n = picture.Length;
+            byte[]? want = null;
+            int refused = 0;
+            foreach (bool layers in new[] { false, true })
+                foreach (int construction in new[] { 0, 1 })
+                    foreach (var (what, good, places) in new (string, bool, Func<long, (long, (long, long)[])>)[]
+                    {
+                        ("where it is", true, at => (0, new[] { (at, n) })),
+                        ("where it is, from a base", true, at => (at, new[] { (0L, n) })),
+                        ("in two pieces", true, at => (at, new[] { (0L, 40L), (40L, n - 40) })),
+                        ("to the end", true, at => (0, new[] { (at, 0L) })),
+                        ("at the largest number", false, at => (0, new[] { (most, n) })),
+                        ("at the largest number, to the end", false, at => (0, new[] { (most, 0L) })),
+                        ("8 bytes before it", false, at => (0, new[] { (most - 8, 16L) })),
+                        ("half and half", false, at => (0, new[] { (1L << 62, 1L << 62) })),
+                        ("a base at it", false, at => (most, new[] { (1L, n) })),
+                        ("a base at it, nothing more", false, at => (most, new[] { (0L, n) })),
+                        ("behind it", false, at => (0, new[] { (-1L, n) })),
+                        ("as long", false, at => (0, new[] { (at, most) })),
+                        ("longer", false, at => (0, new[] { (at, -1L) })),
+                        ("as long together", false, at => (at, new[] { (0L, 40L), (40L, most) })),
+                        ("the second piece far away", false, at => (0, new[] { (at, 40L), (most, n - 40) })),
+                        ("4 GB away", false, at => (1L << 32, new[] { (at, n) })),
+                    })
+                    {
+                        string how = $"{what}, {(construction == 1 ? "in the idat box" : "in the file")}{(layers ? ", with layers" : "")}";
+                        byte[] file = FileWith(layers, construction, places);
+                        try
+                        {
+                            AvifFileInfo? facts = null;
+                            try { facts = await dec.ReadFileInfoAsync(file); }
+                            catch (ImageDecodeException) when (!good) { }
+                            if (facts?.LayerEnds is { } ends)
+                            {
+                                // (a layer ends where its bytes do: never before the one in front of it, never before the pictures begin)
+                                if (!layers || ends.Count != 3 || ends[0] < file.Length - n - 8 || ends[1] < ends[0] || ends[2] < ends[1]) failures.Add($"{how}: the layers end at {string.Join(", ", ends)}");
+                                else if (good && ends[2] != file.Length) failures.Add($"{how}: the last layer ends at {ends[2]}, the file at {file.Length}");
+                            }
+                            else if (good && layers) failures.Add($"{how}: no layers");   // (an item shorter than its first layer has none)
+                            long before = GC.GetTotalAllocatedBytes();
+                            if (good)
+                            {
+                                byte[] pixels = (await dec.DecodeAsync(file)).Pixels;
+                                EqualBytes(want ??= pixels, pixels, "pixels");
+                                continue;
+                            }
+                            await ThrowsAsync<ImageDecodeException>(() => dec.DecodeAsync(file), "pixels");
+                            refused++;
+                            if (GC.GetTotalAllocatedBytes() - before > 20 << 20) failures.Add($"{how}: takes {GC.GetTotalAllocatedBytes() - before >> 20} MB");
+                        }
+                        catch (Exception e) { failures.Add($"{how}: {Cause(e)}"); }
+                    }
+            Console.WriteLine($"[report] AVIF items near 2^63: {refused} files refused, {failures.Count} failures");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
     }
 }
