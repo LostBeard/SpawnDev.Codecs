@@ -131,6 +131,9 @@ public abstract partial class CodecsTestBase
                 for (int i = 0; i < pcm.Length; i++) pcm[i] = (int)(0.3 * full * Math.Sin(i / channels * (0.03 + 0.01 * (i % channels)))) + random.Next(-full / 32, full / 32);
                 var options = new FlacEncodeOptions { BlockSize = block, Padding = 0, Tags = new Dictionary<string, string> { ["TITLE"] = "tones" } };
                 byte[] flac = await enc.EncodeAsync(pcm, channels, rate, bits, options), ogg = await enc.EncodeOggAsync(pcm, channels, rate, bits, options, serial: 7, pageDurationUs: pageUs);
+                var floats = pcm.Select(v => v / (float)full).ToArray();
+                if (!(await enc.EncodeAsync(floats, channels, rate, bits, options)).AsSpan().SequenceEqual(flac)) failures.Add($"{name}: another file from the same samples as floats");
+                if (!(await enc.EncodeOggAsync(floats, channels, rate, bits, options, serial: 7, pageDurationUs: pageUs)).AsSpan().SequenceEqual(ogg)) failures.Add($"{name}: another Ogg file from floats");
                 var pages = OggPageReader.EnumeratePages(ogg).ToList();
                 var packets = OggPacketReader.AssemblePackets(pages).ToList();
                 // the first packet: 9 bytes, then the file's marker and STREAMINFO; then its comment block; then its frames
@@ -141,13 +144,13 @@ public abstract partial class CodecsTestBase
                 if (samples > 0)
                 {
                     var audio = (await loader.LoadAsync(ogg)).Audio;
-                    if (audio == null || audio.Channels != channels || audio.SampleRate != rate || !audio.Samples.AsSpan().SequenceEqual(pcm.Select(v => v / (float)full).ToArray()))
+                    if (audio == null || audio.Channels != channels || audio.SampleRate != rate || !audio.Samples.AsSpan().SequenceEqual(floats))
                         failures.Add($"{name}: the loader plays something else");
                     if (!OperatingSystem.IsBrowser() && FfmpegOracle.IsAvailable())
                     {
                         try
                         {
-                            if (!FfmpegOracle.DecodeFloat(ogg, ".oga").AsSpan().SequenceEqual(pcm.Select(v => v / (float)full).ToArray())) failures.Add($"{name}: ffmpeg plays something else");
+                            if (!FfmpegOracle.DecodeFloat(ogg, ".oga").AsSpan().SequenceEqual(floats)) failures.Add($"{name}: ffmpeg plays something else");
                         }
                         catch (Exception ex) { failures.Add($"{name}: ffmpeg: {ex.Message}"); }
                     }
@@ -155,6 +158,13 @@ public abstract partial class CodecsTestBase
                 Console.WriteLine($"[report] {name}: {pages.Count} pages, {ogg.Length} B, the FLAC file {flac.Length} B, ffmpeg {FfmpegVerdict(failures, name)}");
             }
             True(failures.Count == 0, string.Join("\n", failures));
+
+            // floats become the nearest integers, halves away from zero, cut at full scale
+            const float step = 1f / 32768;
+            float[] between = { 1, -1, 2, -2, 0.5f * step, -0.5f * step, 0.49f * step, -0.49f * step, 1.5f * step, -2.5f * step, 32766.5f * step, -32767.5f * step, 0, 100 * step, -100 * step, 7.51f * step };
+            int[] nearest = { 32767, -32768, 32767, -32768, 1, -1, 0, 0, 2, -3, 32767, -32768, 0, 100, -100, 8 };
+            var decoded = (await loader.LoadAsync(await enc.EncodeAsync(between, 1, 48000))).Audio!.Samples;
+            Equal(string.Join(" ", nearest), string.Join(" ", decoded.Select(v => (int)(v * 32768))), "floats to 16 bits");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

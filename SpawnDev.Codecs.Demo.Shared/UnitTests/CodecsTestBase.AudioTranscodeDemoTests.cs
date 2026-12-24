@@ -1,7 +1,5 @@
-// Tests that mirror the pipeline used by the AudioTranscode demo page
-// (Pages/AudioTranscode.razor in SpawnDev.Codecs.Demo). Verifies the exact
-// encode -> decode flow the page wires together so the demo can be trusted
-// to produce a sane round-trip without manual browser testing every commit.
+// One second of a tone through the host-side reference coders (SpawnDev.Codecs.References) and back. The demo page /audio used them until 2026-12-23;
+// it runs the encoders on the accelerator now (AudioTranscode.razor), which have tests of their own.
 
 using SpawnDev.Codecs.Audio.Flac;
 using SpawnDev.Codecs.Audio.Opus;

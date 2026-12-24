@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// FLAC frames for containers: each frame a packet, for Matroska and MP4 (SoundTrackEncoder) and for Ogg (RFC 9639, section 10.1).
+// FLAC from float samples, and FLAC frames for containers: each frame a packet, for Matroska and MP4 (SoundTrackEncoder) and for Ogg (RFC 9639, section 10.1).
 
 using System.Runtime.InteropServices;
 using ILGPU;
@@ -15,6 +15,22 @@ internal sealed record FlacPacketStream(byte[] StreamInfo, byte[] CommentBlock, 
 
 public sealed partial class FlacEncoderGpu
 {
+    // samples of all channels that become integers in one launch
+    private const int IntegersChunk = 1 << 20;
+
+    /// <summary>
+    /// Encodes interleaved float PCM (full scale -1 to 1) to a complete FLAC file. Each sample becomes the nearest integer of <paramref name="bitsPerSample"/> bits (halves away from
+    /// zero, cut at full scale): 24 keep every sample that came from 24 bits or fewer.
+    /// </summary>
+    public async Task<byte[]> EncodeAsync(ReadOnlyMemory<float> interleaved, int channels, int sampleRate, int bitsPerSample = 16, FlacEncodeOptions? options = null)
+    {
+        var plan = MakePlan(interleaved.Length, channels, sampleRate, bitsPerSample, options);
+        using var input = await IntegersAsync(interleaved, bitsPerSample);
+        using var output = _accelerator.Allocate1D<byte>(plan.Bound);
+        long length = await EncodeCoreAsync(input.View.SubView(0, interleaved.Length), plan, options ?? new FlacEncodeOptions(), output.View);
+        return await DeviceTransfer.DownloadAsync(output.View, length);
+    }
+
     /// <summary>
     /// Encodes interleaved integer PCM (as <see cref="EncodeAsync(ReadOnlyMemory{int}, int, int, int, FlacEncodeOptions?)"/>) to an Ogg file (.oga) with the same frames, a packet each.
     /// <paramref name="serial"/>: the serial number of the Ogg stream; <paramref name="pageDurationUs"/>: the sound in a page in microseconds, 0: as much as fits. The options'
@@ -26,14 +42,25 @@ public sealed partial class FlacEncoderGpu
         ArgumentOutOfRangeException.ThrowIfNegative(pageDurationUs);
         using var input = _accelerator.Allocate1D<int>(Math.Max(1, interleaved.Length));
         if (interleaved.Length > 0) input.View.SubView(0, interleaved.Length).CopyFromCPU(ref MemoryMarshal.GetReference(interleaved.Span), interleaved.Length);
-        var flac = await EncodePacketsAsync(input.View.SubView(0, interleaved.Length), channels, sampleRate, bitsPerSample, options);
+        return Ogg(await EncodePacketsAsync(input.View.SubView(0, interleaved.Length), channels, sampleRate, bitsPerSample, options), interleaved.Length / channels, sampleRate, serial, pageDurationUs);
+    }
+
+    /// <summary>Encodes interleaved float PCM (as <see cref="EncodeAsync(ReadOnlyMemory{float}, int, int, int, FlacEncodeOptions?)"/>) to an Ogg file (.oga).</summary>
+    public async Task<byte[]> EncodeOggAsync(ReadOnlyMemory<float> interleaved, int channels, int sampleRate, int bitsPerSample = 16, FlacEncodeOptions? options = null, uint serial = 0,
+        long pageDurationUs = 1_000_000)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(pageDurationUs);
+        return Ogg(await EncodePacketsAsync(interleaved, channels, sampleRate, bitsPerSample, options), interleaved.Length / channels, sampleRate, serial, pageDurationUs);
+    }
+
+    private static byte[] Ogg(FlacPacketStream flac, long samples, int sampleRate, uint serial, long pageDurationUs)
+    {
         using var file = new MemoryStream();
         var pages = new OggPager(file, serial, sampleRate, pageDurationUs);
         // 0x7F "FLAC", version 1.0 of the mapping, one more header packet, then the start of a FLAC file up to its STREAMINFO
         byte[] first = [0x7F, .. "FLAC"u8, 1, 0, 0, 1, .. "fLaC"u8, 0, 0, 0, 34, .. flac.StreamInfo];
         pages.WriteHeaders(first);
         pages.WriteHeaders(last: flac.Frames.Count == 0, flac.CommentBlock);
-        long samples = interleaved.Length / channels;
         for (int k = 0; k < flac.Frames.Count; k++)
         {
             long start = (long)k * flac.BlockSize;
@@ -43,8 +70,14 @@ public sealed partial class FlacEncoderGpu
         return file.ToArray();
     }
 
-    /// <summary>Encodes interleaved integer PCM on the accelerator to the pieces a container needs. The options' padding is not used.</summary>
-    internal async Task<FlacPacketStream> EncodePacketsAsync(ArrayView1D<int, Stride1D.Dense> interleaved, int channels, int sampleRate, int bitsPerSample, FlacEncodeOptions? options)
+    /// <summary>Encodes interleaved float PCM to the pieces a container needs. The options' padding is not used.</summary>
+    internal async Task<FlacPacketStream> EncodePacketsAsync(ReadOnlyMemory<float> interleaved, int channels, int sampleRate, int bitsPerSample, FlacEncodeOptions? options)
+    {
+        using var input = await IntegersAsync(interleaved, bitsPerSample);
+        return await EncodePacketsAsync(input.View.SubView(0, interleaved.Length), channels, sampleRate, bitsPerSample, options);
+    }
+
+    private async Task<FlacPacketStream> EncodePacketsAsync(ArrayView1D<int, Stride1D.Dense> interleaved, int channels, int sampleRate, int bitsPerSample, FlacEncodeOptions? options)
     {
         var o = (options ?? new FlacEncodeOptions()) with { Padding = 0 };
         var plan = MakePlan(interleaved.Length, channels, sampleRate, bitsPerSample, o);
@@ -62,5 +95,53 @@ public sealed partial class FlacEncoderGpu
             frames.Add(file.AsSpan(from, to - from).ToArray());
         }
         return new FlacPacketStream(file[InfoAt..InfoEnd], file[InfoEnd..header], plan.Block, frames);
+    }
+
+    /// <summary>The samples as integers of <paramref name="bits"/> bits, on the accelerator (a buffer of at least one).</summary>
+    private async Task<MemoryBuffer1D<int, Stride1D.Dense>> IntegersAsync(ReadOnlyMemory<float> samples, int bits)
+    {
+        if (bits is < 4 or > 24) throw new ArgumentOutOfRangeException(nameof(bits), "This encoder takes 4..24 bits per sample.");
+        var a = _accelerator;
+        var integers = a.Allocate1D<int>(Math.Max(1, samples.Length));
+        try
+        {
+            if (samples.Length == 0) return integers;
+            var toIntegers = KernelLoadBatch.Keep(a, "FlacEncoder.ToIntegers", await KernelLoadBatch.RunAsync(a,
+                () => a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>, int>(ToIntegersKernel)));
+            using var floats = a.Allocate1D<float>(samples.Length);
+            floats.View.CopyFromCPU(ref MemoryMarshal.GetReference(samples.Span), samples.Length);
+            var pacer = new LaunchPacer(a);
+            for (int at = 0; at < samples.Length; at += IntegersChunk)
+            {
+                int n = Math.Min(IntegersChunk, samples.Length - at);
+                toIntegers(n, floats.View.SubView(at, n), integers.View.SubView(at, n), bits);
+                await pacer.LaunchedAsync();
+            }
+            await a.SynchronizeAsync();   // the floats are freed here
+            return integers;
+        }
+        catch
+        {
+            integers.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>One thread a sample: the nearest integer of <paramref name="bits"/> bits, halves away from zero, cut at full scale.</summary>
+    private static void ToIntegersKernel(Index1D i, ArrayView<float> floats, ArrayView<int> integers, int bits)
+    {
+        int full = 1 << (bits - 1);
+        float value = floats[i] * full;
+        int whole;
+        if (value >= full - 1) whole = full - 1;
+        else if (value <= -full) whole = -full;
+        else
+        {
+            whole = (int)value;
+            float rest = value - whole;   // exact
+            if (rest >= 0.5f) whole++;
+            if (rest <= -0.5f) whole--;
+        }
+        integers[i] = whole;
     }
 }

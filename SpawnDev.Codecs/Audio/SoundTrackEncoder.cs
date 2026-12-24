@@ -16,7 +16,6 @@ using SpawnDev.Codecs.Audio.Mp3;
 using SpawnDev.Codecs.Audio.Opus;
 using SpawnDev.Codecs.Audio.Vorbis;
 using SpawnDev.Codecs.Video;
-using SpawnDev.ILGPU;
 
 namespace SpawnDev.Codecs.Audio;
 
@@ -32,9 +31,6 @@ internal sealed record SoundPacketStream(AudioCodec Codec, byte[]? Config, int S
 
 internal static class SoundTrackEncoder
 {
-    // samples of all channels that become integers in one launch
-    private const int Chunk = 1 << 20;
-
     /// <summary>Refuses, before anything is encoded, what the codec or the container of <paramref name="options"/> does not take.</summary>
     public static void Check(VideoFileEncodeOptions options, LoadedAudio audio)
     {
@@ -110,41 +106,12 @@ internal static class SoundTrackEncoder
 
     private static async Task<SoundPacketStream> FlacAsync(Accelerator accelerator, LoadedAudio audio, VideoFileEncodeOptions options)
     {
-        int bits = options.FlacBitsPerSample, count = audio.Samples.Length;
-        using var floats = accelerator.Allocate1D(audio.Samples);
-        using var samples = accelerator.Allocate1D<int>(count);
-        var toIntegers = KernelLoadBatch.Keep(accelerator, "SoundTrackEncoder.ToIntegers", await KernelLoadBatch.RunAsync(accelerator,
-            () => accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>, int>(ToIntegersKernel)));
-        var pacer = new LaunchPacer(accelerator);
-        for (int at = 0; at < count; at += Chunk)
-        {
-            int n = Math.Min(Chunk, count - at);
-            toIntegers(n, floats.View.SubView(at, n), samples.View.SubView(at, n), bits);
-            await pacer.LaunchedAsync();
-        }
+        int bits = options.FlacBitsPerSample;
         using var encoder = new FlacEncoderGpu(accelerator);
-        var flac = await encoder.EncodePacketsAsync(samples.View, audio.Channels, audio.SampleRate, bits, options.FlacOptions);
-        long length = count / audio.Channels;
+        var flac = await encoder.EncodePacketsAsync(audio.Samples, audio.Channels, audio.SampleRate, bits, options.FlacOptions);
+        long length = audio.Samples.Length / audio.Channels;
         var packets = flac.Frames.Select((data, k) => new SoundPacket(data, (long)k * flac.BlockSize, (int)Math.Min(flac.BlockSize, length - (long)k * flac.BlockSize), 0)).ToList();
         return new SoundPacketStream(AudioCodec.Flac, flac.StreamInfo, audio.SampleRate, audio.Channels, 0, packets) { BitDepth = bits };
-    }
-
-    /// <summary>One thread a sample: the nearest integer of <paramref name="bits"/> bits, halves away from zero, cut at full scale.</summary>
-    private static void ToIntegersKernel(Index1D i, ArrayView<float> floats, ArrayView<int> integers, int bits)
-    {
-        int full = 1 << (bits - 1);
-        float value = floats[i] * full;
-        int whole;
-        if (value >= full - 1) whole = full - 1;
-        else if (value <= -full) whole = -full;
-        else
-        {
-            whole = (int)value;
-            float rest = value - whole;   // exact
-            if (rest >= 0.5f) whole++;
-            if (rest <= -0.5f) whole--;
-        }
-        integers[i] = whole;
     }
 
     private static async Task<SoundPacketStream> Mp3Async(Accelerator accelerator, LoadedAudio audio, VideoFileEncodeOptions options)

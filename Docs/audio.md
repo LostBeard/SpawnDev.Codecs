@@ -106,7 +106,7 @@ independent / left-side / right-side / mid-side. STREAMINFO carries the frame si
 runs on the accelerator; on the test fixtures the files are lossless (our decoder and libFLAC), carry the same metadata
 blocks as FFmpeg's and their frames are 0.80 to 1.00 times the size of FFmpeg's at the same level (0.989 over all
 fixtures together). The encoder is written from RFC 9639 and the linear prediction and Rice coding literature (no FFmpeg
-or libFLAC code). Overloads: managed, JS `Int32Array`, and
+or libFLAC code). Overloads: managed (integers, or floats that become integers of 4..24 bits), JS `Int32Array`, and
 `ArrayView1D` in and out; `WarmUpAsync` compiles the kernels ahead of time. `EncodeOggAsync` writes the same frames into an
 Ogg file (`.oga`; RFC 9639, section 10.1). The v1 `EncodeStreamAsync` (VERBATIM
 subframes, 4096-sample blocks) is kept. The file does not depend on the backend: the analysis window is a series in

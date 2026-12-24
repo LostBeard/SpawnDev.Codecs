@@ -46,7 +46,8 @@
   sound of a video file all of them by `VideoFileEncodeOptions.AudioOptions`. `OggOpusWriterOptions.OpusHead` takes a whole header.
 - **NEW: video files with Vorbis, FLAC or MP3 sound** (`VideoFileEncodeOptions.AudioCodec`; Opus stays the default): Vorbis in WebM and Matroska, FLAC and MP3 in Matroska and MP4, each with
   its encoder's own options, and as many samples as were given, without the codec's delay and padding. `Mp4Writer` has FLAC and MP3 tracks (`Mp4FlacTrack`, `Mp4Mp3Track`).
-  `FlacEncoderGpu.EncodeOggAsync` writes FLAC into an Ogg file. `EncodedVorbisPacket` has `Duration`.
+  `FlacEncoderGpu.EncodeOggAsync` writes FLAC into an Ogg file; it and `EncodeAsync` also take float samples. `EncodedVorbisPacket` has `Duration`.
+- **Demo: `/audio` takes your own sound file** and encodes it to Opus, Vorbis, FLAC and MP3 on the accelerator, to play and download; it used the host-side reference coders on a tone.
 - **FIXED: `OpusEncoderGpu.Bitrate` went up to 750000 for each channel**, where libopus stops at 300000 (in every release since 1.0.0). A mono stream above 300 kb/s, or a stereo
   one above 600, was not the one libopus makes. And at a variable rate CELT takes 260000 at most, so that a mono stream above that was up to 15 % larger than libopus's.
 - **FIXED: a few CELT packets at a constrained variable bitrate were a byte longer or shorter than libopus's** (`OpusEncoderGpu` and all that use it, in every release since 1.0.0):

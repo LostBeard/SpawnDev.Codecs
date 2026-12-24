@@ -4,62 +4,33 @@
 
 <h1>SpawnDev.Codecs</h1>
 
-<p>Pure-.NET, ILGPU-accelerated, patent-clean audio and video codecs. Runs on every SpawnDev.ILGPU backend (WebGPU, WebGL, Wasm, CUDA, OpenCL, CPU) so the same library works in Blazor WASM and on desktop.</p>
-
-<h2>Current status</h2>
-
-<h3>Audio codecs</h3>
-<table>
-    <thead>
-        <tr><th>Codec</th><th>Decoder</th><th>Encoder</th></tr>
-    </thead>
-    <tbody>
-        <tr><td>FLAC (native)</td><td>Complete</td><td>Complete (CONSTANT + FIXED + LPC, stereo decor, MD5)</td></tr>
-        <tr><td>FLAC-in-Ogg</td><td>Complete</td><td>Manual via OggPageWriter</td></tr>
-        <tr><td>Opus (SILK + CELT + Hybrid)</td><td>Complete via Concentus 2.2.2 backbone</td><td>Complete - mono/stereo, 8/16/24/48 kHz, 2.5/5/10/20 ms frames</td></tr>
-        <tr><td>Opus-in-Ogg</td><td>End-to-end</td><td>Packages encoded packets</td></tr>
-        <tr><td>Vorbis</td><td>End-to-end with EOP-aware residue (spec sec 8.6.5)</td><td>Per-block adaptive floor 1 + 1024-entry residue book - BBB SNR 35.7 dB (beats ffmpeg libvorbis at 20.9 dB)</td></tr>
-    </tbody>
-</table>
-
-<h3>Audio containers</h3>
-<table>
-    <thead><tr><th>Container</th><th>Read</th><th>Write</th></tr></thead>
-    <tbody>
-        <tr><td>RIFF / WAVE</td><td>Complete</td><td>Complete</td></tr>
-        <tr><td>AIFF</td><td>Complete</td><td>Complete</td></tr>
-        <tr><td>Ogg</td><td>Complete</td><td>Complete</td></tr>
-    </tbody>
-</table>
-
-<h3>Transforms</h3>
-<ul>
-    <li>Forward MDCT + Inverse MDCT reference implementations (CPU, O(N²)).</li>
-    <li>Round-trip identity <code>MDCT(IMDCT(X)) = N·X</code> validated to float precision.</li>
-    <li>FFT-accelerated CPU and ILGPU-kernel variants planned.</li>
-</ul>
-
-<h3>Video codecs</h3>
-<table>
-    <thead>
-        <tr><th>Codec</th><th>Decoder</th><th>Encoder</th></tr>
-    </thead>
-    <tbody>
-        <tr><td>VP8 (RFC 6386)</td><td>Keyframe walker - ffmpeg accepts our output bit-exact through pixel level</td><td>Keyframe encoder - ffmpeg accepts at 1920x1072 (5 fps); inter frames + multi-token partition + loop filter pending</td></tr>
-        <tr><td>VP9 (libvpx parity)</td><td>Keyframe walker - first 16x16 Y BIT-EXACT; multi-block via per-plane ENTROPY_CONTEXT</td><td>Keyframe encoder - ffmpeg native VP9 decodes 16x16-1920x1088 (1.5-2 fps at FullHD); inter frames + loop filter + 4:2:2/4:4:4 pending</td></tr>
-        <tr><td>AV1 (libaom parity)</td><td>Keyframe walker - 6 gaps closed (scan tables, qctx, CFL alpha, directional intra, tx_type, 32/64-pt inverse DCT); pixel-mean drift pending</td><td>Keyframe encoder - libdav1d accepts 16x16 Y=128 exact; multi-block FullHD context bug pending</td></tr>
-    </tbody>
-</table>
-<p>Patent-clean via the AOMedia patent pledge. Containers wired: IVF reader + writer, Matroska/WebM via SpawnDev.EBML, Ogg.</p>
-
-<h3>Out of scope (patent-encumbered)</h3>
-<p>H.264, H.265, AAC, MP3 — delegated to platform encoders via <code>SpawnDev.MultiMedia</code>.</p>
+<p>Audio, video and image codecs in C#, as ILGPU kernels: the same library runs in the browser (WebGPU, WebGL, Wasm) and on the desktop (CUDA, OpenCL, CPU). Royalty-free formats only.</p>
 
 <h2>Pages</h2>
 <ul>
-    <li><a href="/transcode">Video Transcode</a> - encode + decode all 3 video codecs (VP8, VP9, AV1) via the CPU public API, render YUV-&gt;RGBA on canvas</li>
-    <li><a href="/audio">Audio Transcode</a> - encode + decode all 3 audio codecs (FLAC, Vorbis, Opus) via the CPU public API, draw waveform comparison + SNR</li>
-    <li><a href="/gpu-transcode">GPU Pair Demo</a> - encode + decode VP8 + VP9 + AV1 entirely through ILGPU integration classes (<code>Vp8KeyframeEncoderGpu</code> etc.). 100% GPU-resident. Routes to WebGPU when available, Wasm otherwise</li>
-    <li><a href="/benchmarks">Benchmarks</a> - live throughput numbers for every encoder + decoder, both CPU and GPU pair, across the available ILGPU backends</li>
-    <li><a href="/tests">Tests</a> - SpawnDev.UnitTesting cross-backend test harness</li>
+    <li><a href="/audio">Audio</a>: your own sound file to Opus, Vorbis, FLAC and MP3 on the GPU, to play and download</li>
+    <li><a href="/gpu-transcode">Video on the GPU</a>: a picture through the VP8, VP9 and AV1 encoders and decoders</li>
+    <li><a href="/transcode">Reference coders</a>: the same with the plain C# coders that the kernels are checked against</li>
+    <li><a href="/benchmarks">Benchmarks</a>: how fast each encoder and decoder is in this browser</li>
+    <li><a href="/tests">Tests</a>: the library's tests, on every backend this browser has</li>
 </ul>
+
+<h2>Codecs</h2>
+<table>
+    <thead>
+        <tr><th style="text-align:left;">Codec</th><th style="text-align:left;">Decodes</th><th style="text-align:left;">Encodes</th></tr>
+    </thead>
+    <tbody>
+        <tr><td>VP8</td><td>everything; equal to libvpx</td><td>key and inter frames</td></tr>
+        <tr><td>VP9</td><td>every profile, 8 to 12 bits; equal to libvpx</td><td>key and inter frames, every profile</td></tr>
+        <tr><td>AV1</td><td>every tool; equal to libaom</td><td>key and inter frames, 8 bits</td></tr>
+        <tr><td>Opus</td><td>everything, up to 255 channels; equal to libopus</td><td>SILK, CELT and hybrid, up to 255 channels; equal to libopus</td></tr>
+        <tr><td>Vorbis</td><td>block switching, any number of channels</td><td>all of libvorbis; the same bytes</td></tr>
+        <tr><td>FLAC</td><td>any stream</td><td>levels 0 to 8, 1 to 8 channels</td></tr>
+        <tr><td>MP3</td><td>MPEG-1, 2 and 2.5 Layer III</td><td>constant and variable bitrate</td></tr>
+        <tr><td>Images</td><td>PNG, JPEG, WebP, GIF, BMP</td><td>PNG, JPEG, WebP, GIF, BMP, PSD</td></tr>
+        <tr><td>Files</td><td>WebM, Matroska, MP4, IVF, Ogg, WAV, AIFF, AU</td><td>WebM, Matroska, MP4, IVF, Ogg</td></tr>
+    </tbody>
+</table>
+
+<p>H.264, H.265 and AAC are not part of it: they are patented. <code>SpawnDev.MultiMedia</code> uses the platform's own coders for them.</p>
