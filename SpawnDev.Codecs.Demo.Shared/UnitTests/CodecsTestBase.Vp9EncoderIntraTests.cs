@@ -387,6 +387,36 @@ public abstract partial class CodecsTestBase
         return (y, u, v);
     }
 
+    /// <summary>Two intra modes for a 16x16 position, one in each half. The limit is an expectation, not measured.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_RectangularIntraBlocks_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("16x8 and 8x16 intra blocks", Vp9StripesFrame, e => e.RectangularBlocks = false, new[] { 4, 5 }, keyFrames: true, limit: 1, interFrames: false);
+
+    /// <summary>
+    /// Stripes 24 pixels wide, across in the left half and down in the right one, each of lines at an angle of its own: every other edge lies in the middle of 16x16 positions.
+    /// </summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9StripesFrame(int w, int h, int n)
+    {
+        int cw = (w + 1) / 2, ch = (h + 1) / 2;
+        byte[] y = new byte[w * h], u = new byte[cw * ch], v = new byte[cw * ch];
+        int Stripe(int x, int row) => x < w / 2 ? row / 24 : 40 + x / 24;
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++)
+            {
+                int stripe = Stripe(c, r);
+                double angle = Math.PI / 8 * (stripe * 3 % 8), across = Math.Cos(angle) * c + Math.Sin(angle) * r + 2 * n;
+                y[r * w + c] = (byte)Math.Round(128 + 55 * Math.Sin(across * 0.8 + stripe));
+            }
+        for (int r = 0; r < ch; r++)
+            for (int c = 0; c < cw; c++)
+            {
+                int stripe = Stripe(2 * c, 2 * r);
+                u[r * cw + c] = (byte)(108 + stripe % 7 * 6);
+                v[r * cw + c] = (byte)(148 - stripe % 6 * 7);
+            }
+        return (y, u, v);
+    }
+
     /// <summary>What one 16x8 or 8x16 block says for two of 8x8. The limit is an expectation, not measured.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_RectangularBlocks_DecoderAgreesAndCostsLess() =>

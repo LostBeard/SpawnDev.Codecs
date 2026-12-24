@@ -184,35 +184,93 @@ internal static class Vp9IntraEncodeKernels
         int zbin = a[Vp9IArg.IntraZbinQ7], round = a[Vp9IArg.IntraRoundQ7], depth = a[Vp9RArg.BitDepth];
         int leafSize = mi[first + Vp9Mi.SbType], leafWide = t[Vp9T.Num8x8BlocksWideLookup + leafSize], leafHigh = t[Vp9T.Num8x8BlocksHighLookup + leafSize];
         bool choose = a[Vp9IArg.SmallBlocks] != 0 & leafSize > Vp9Mi.Block8x8;
-        long wholeCost = 0, splitCost = 0, unitCost = 0;
-        int wholeMode = 0, wholeUv = 0, wholeTx = 0, unitMode = 0, unitUv = 0, unitTx = 0;
-        bool unitTried = false, unitStays = false;
-        // The whole position; each of its four quarters as a block of 8x8, in four parts of 4x4 with a mode each, as a block of 8x8 again where that cost less; the whole again
-        // where that did
-        const int Last = 13;
-        for (int step = 0; step < (choose ? Last + 1 : 1); step++)
+        bool halves = a[Vp9IArg.RectangularIntra] != 0 & leafSize == Vp9Mi.Block16x16;   // not at the picture's edges, where a position is two units or one
+        // The whole position; each of its four quarters as a block of 8x8, in four parts of 4x4 with a mode each, as a block of 8x8 again where that cost less; both halves as
+        // blocks of 16x8, then of 8x16, with the modes that the whole and their quarters got; what cost least again, unless it is what was coded last.
+        const int Halves = 13, Again = 17, Steps = Again + 4;
+        // what each block got: the modes of its quarters (4 bits each), of chroma (4), the transform size (2), whether it is divided; the whole, the quarters, the halves
+        var choices = LocalMemory.Allocate<int>(9);
+        for (int k = 0; k < 9; k++) choices[k] = 0;
+        int kept = Vp9InterEncodeKernels.Whole, coded16 = kept;   // what costs least so far, and what the position's records say
+        long keptCost = 0, tryCost = 0, unitCost = 0;
+        bool unitTried = false, unitStays = false, redo = false;
+        for (int step = 0; step < (choose ? Steps : 1); step++)
         {
-            int turn = step == 0 | step == Last ? -1 : (step - 1) % 3;
-            bool quarter = turn >= 0, divided = turn == 1, again = step == Last | turn == 2, run = step == 0;
-            int miRow = leafRow * 2, miCol = leafCol * 2, wide = leafWide, high = leafHigh;
-            if (quarter)
+            int shape = Vp9InterEncodeKernels.Whole, block = 0, turn = 0;
+            bool given = false, run = true;   // given: with the choice made for the block before
+            if (step >= Again)
             {
-                miRow += (step - 1) / 6;
-                miCol += (step - 1) / 3 & 1;
-                wide = 1;
-                high = 1;
+                if (step == Again) redo = coded16 != kept;
+                shape = kept;
+                block = step - Again;
+                given = true;
+                run = redo & block < (kept == Vp9InterEncodeKernels.Whole ? 1 : kept == Vp9InterEncodeKernels.Quarters ? 4 : 2);
+            }
+            else if (step >= Halves)
+            {
+                shape = Vp9InterEncodeKernels.Rows + ((step - Halves) >> 1);
+                block = (step - Halves) & 1;
+                if (block == 0)
+                {
+                    // where the quarters came to an end: else they cost far more than the whole does
+                    if (step == Halves) halves &= unitTried;
+                    tryCost = halves ? 0 : keptCost;
+                }
+                run = tryCost < keptCost;
+            }
+            else if (step > 0)
+            {
+                shape = Vp9InterEncodeKernels.Quarters;
+                block = (step - 1) / 3;
+                turn = (step - 1) % 3;
+                given = turn == 2;
+            }
+            int choiceAt = shape == Vp9InterEncodeKernels.Whole ? 0 : shape == Vp9InterEncodeKernels.Quarters ? 1 + block : 1 + 2 * shape + block, choice = choices[choiceAt];
+            int miRow = leafRow * 2, miCol = leafCol * 2, wide = leafWide, high = leafHigh;
+            if (shape != Vp9InterEncodeKernels.Whole)
+            {
+                bool across2 = shape == Vp9InterEncodeKernels.Rows, down2 = shape == Vp9InterEncodeKernels.Columns;
+                miRow += down2 ? 0 : across2 ? block : block >> 1;
+                miCol += across2 ? 0 : down2 ? block : block & 1;
+                wide = across2 ? 2 : 1;
+                high = down2 ? 2 : 1;
+                run &= miRow < miRows & miCol < miCols;
+            }
+            bool divided = given & (choice >> 22 & 1) != 0;
+            if (step > 0 & step < Halves)
+            {
                 if (turn == 0)
                 {
-                    run = miRow < miRows & miCol < miCols & splitCost < wholeCost;
+                    run &= tryCost < keptCost;
                     unitTried = run;
                     unitStays = false;
                 }
-                else if (divided) run = unitTried & a[Vp9IArg.TinyIntra] != 0 & splitCost - unitCost < wholeCost;
+                else if (turn == 1)
+                {
+                    divided = true;
+                    run = unitTried & a[Vp9IArg.TinyIntra] != 0 & tryCost - unitCost < keptCost;
+                }
                 else run = unitStays;
             }
-            else if (again) run = splitCost >= wholeCost;
+            int lumaModes = -1, uvModes = -1;   // the ones to try, as bits
+            if (step >= Halves & !given)
+            {
+                lumaModes = 1 << (choices[0] & 15);
+                uvModes = 1 << (choices[0] >> 16 & 15);
+                for (int q = 0; q < 4; q++)
+                {
+                    int side = q & 1, modes = choices[1 + q];
+                    if (shape == Vp9InterEncodeKernels.Rows) side = q >> 1;
+                    if (side == block)
+                    {
+                        for (int j = 0; j < 4; j++) lumaModes |= 1 << (modes >> 4 * j & 15);
+                        uvModes |= 1 << (modes >> 16 & 15);
+                    }
+                }
+            }
             if (run)
             {
+                coded16 = shape;
                 int rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
                 if (step > 0) Vp9InterEncodeKernels.WriteBlock(a, mi, sbBuf, miRow, miCol, wide, high, Vp9Mi.IntraFrame, 0);
                 if (divided)
@@ -249,11 +307,11 @@ internal static class Vp9IntraEncodeKernels
                     else modeProbs = Vp9Ctx.YMode + t[Vp9T.SizeGroupLookup + bsize] * 9;
 
                     long best = long.MaxValue;
-                    int bestMode = quarter ? (luma ? unitMode : unitUv) : luma ? wholeMode : wholeUv, bestTx = !again ? maxTx : quarter ? unitTx : wholeTx;
-                    int rounds = luma ? Modes * sizes : Modes;
-                    for (int m = again ? rounds : 0; m <= rounds; m++)
+                    int bestMode = choice >> (luma ? 4 * group : 16) & 15, bestTx = given & !divided ? choice >> 20 & 3 : maxTx;
+                    int rounds = luma ? Modes * sizes : Modes, meant = luma ? lumaModes : uvModes;
+                    for (int m = given ? rounds : 0; m <= rounds; m++)
                     {
-                        bool keep = m == rounds;   // the last round: the best one's, for good
+                        bool keep = m == rounds, live16 = true;   // the last round: the best one's, for good
                         int size = m / Modes, mode = keep ? bestMode : m - size * Modes, blockTx = keep ? bestTx : maxTx - size;
                         if (luma) mi[b + Vp9Mi.TxSize] = blockTx;
                         int tx = Vp9BlockSymbols.PlaneTx(mi, t, b, luma ? 0 : 1, sx, sy), n = 4 << tx, count = n * n;
@@ -263,13 +321,14 @@ internal static class Vp9IntraEncodeKernels
                         int price = Vp9EncodeCost.Mode(t, ctx, modeProbs, key, mode);
                         if (luma & sizes > 1) price += Vp9EncodeCost.TxSize(t, ctx, maxTx, txCtx, blockTx);
                         long cost = (lambda * price) >> 9;
+                        if (!keep) live16 = (meant >> mode & 1) != 0;
                         if (keep)
                         {
                             skipped += cost;
                             if (part & (group & 1) != 0) twinsAcross += price;
                             if (part & group > 1) twinsDown += price;
                         }
-                        for (int job = part ? group : 0; job < jobs & (keep | cost < best); job++)
+                        for (int job = part ? group : 0; job < jobs & live16 & (keep | cost < best); job++)
                         {
                             int plane = luma ? 0 : job < blocks ? 1 : 2, k = job < blocks ? job : job - blocks;
                             int down = k / across, x4 = bx4 + ((k - down * across) << tx), y4 = by4 + (down << tx);
@@ -302,7 +361,7 @@ internal static class Vp9IntraEncodeKernels
                             }
                         }
                         if (keep) coded += cost;
-                        else if (cost < best)
+                        else if (live16 & cost < best)
                         {
                             best = cost;
                             bestMode = mode;
@@ -334,29 +393,33 @@ internal static class Vp9IntraEncodeKernels
                 mi[b + Vp9Mi.Skip] = any == 0 ? 1 : 0;
                 long blockCost = any == 0 ? skipped : coded;
                 blockCost += (lambda * Vp9EncodeCost.Bit(t, any == 0 ? 1 : 0, ctx[Vp9Ctx.Skip + Vp9ParseContexts.SkipContext(mi, above, left)])) >> 9;
-                if (divided)
+                bool takes = !given;
+                if (step == 0) keptCost = blockCost;
+                else if (turn == 1)
                 {
                     unitStays = blockCost >= unitCost;
-                    if (!unitStays) splitCost += blockCost - unitCost;
+                    takes = !unitStays;
+                    if (takes) tryCost += blockCost - unitCost;
                 }
-                else if (turn == 0)
+                else if (!given)
                 {
-                    splitCost += blockCost;
+                    tryCost += blockCost;
                     unitCost = blockCost;
-                    unitMode = mi[b + Vp9Mi.Mode];
-                    unitUv = mi[b + Vp9Mi.UvMode];
-                    unitTx = mi[b + Vp9Mi.TxSize];
                 }
-                else if (step == 0)
+                if (takes)
                 {
-                    wholeCost = blockCost;
-                    wholeMode = mi[b + Vp9Mi.Mode];
-                    wholeUv = mi[b + Vp9Mi.UvMode];
-                    wholeTx = mi[b + Vp9Mi.TxSize];
+                    choice = mi[b + Vp9Mi.Mode] * 0x1111;
+                    if (divided) choice = 1 << 22 | mi[b + Vp9Mi.BmiMode] | mi[b + Vp9Mi.BmiMode + 1] << 4 | mi[b + Vp9Mi.BmiMode + 2] << 8 | mi[b + Vp9Mi.BmiMode + 3] << 12;
+                    choices[choiceAt] = choice | mi[b + Vp9Mi.UvMode] << 16 | mi[b + Vp9Mi.TxSize] << 20;
                 }
             }
+            // the quarters, or two halves, came to an end
+            if ((step == Halves - 1 | step == Halves + 1 | step == Halves + 3) & tryCost < keptCost)
+            {
+                keptCost = tryCost;
+                kept = shape;
+            }
         }
-        bool split = choose & splitCost < wholeCost;
-        costs[2 * (leafRow * leafCols + leafCol)] = split ? splitCost : wholeCost;
+        costs[2 * (leafRow * leafCols + leafCol)] = keptCost;
     }
 }

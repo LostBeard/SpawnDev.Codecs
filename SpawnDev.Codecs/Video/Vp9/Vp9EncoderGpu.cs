@@ -297,8 +297,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     internal bool TinyBlocks { get; set; } = true;
 
     /// <summary>
-    /// In inter frames a 16x16 position can also be two blocks of 16x8 or of 8x16, each with a vector of its own, where that costs less (the default; needs <see cref="SmallBlocks"/>),
-    /// and so can areas of 32x32 and 64x64 (needs <see cref="LargeBlocks"/>).
+    /// A 16x16 position can also be two blocks of 16x8 or of 8x16, each with a vector or an intra mode of its own, where that costs less (the default; needs <see cref="SmallBlocks"/>),
+    /// and so can areas of 32x32 and 64x64 in inter frames (needs <see cref="LargeBlocks"/>).
     /// </summary>
     internal bool RectangularBlocks { get; set; } = true;
 
@@ -1114,6 +1114,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         bool tiny = !intra && MotionSearch && DebugMvs == null && InterLambdaDivisor > 0 && SmallBlocks && TinyBlocks;
         a[Vp9IArg.TinyBlocks] = tiny ? 1 : 0;
         a[Vp9IArg.TinyIntra] = SmallBlocks && TinyBlocks ? 1 : 0;
+        a[Vp9IArg.RectangularIntra] = SmallBlocks && RectangularBlocks ? 1 : 0;
         int hw = (width + 1) >> 1, hh = (height + 1) >> 1, qw = (hw + 1) >> 1, qh = (hh + 1) >> 1;
         a[Vp9MArg.Width] = width;
         a[Vp9MArg.Height] = height;
