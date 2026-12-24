@@ -23,10 +23,14 @@ public abstract partial class CodecsTestBase
 {
     private enum AvifLook { Colour, Grey, SoftEdge, CutOut }
 
+    private const int AvifOtherScene = 400;
+
     /// <summary>A moving picture with fine luma and slow colours; with a soft disc of alpha, or a disc cut out of black.</summary>
-    private static byte[] AvifPicture(int w, int h, int f, AvifLook look)
+    private static byte[] AvifPicture(int w, int h, int f, AvifLook look)   // f: AvifOtherScene and on, other waves
     {
-        byte[] luma = Av1SmoothPan(w, h, 1, f), warm = Av1SmoothPan(w, h, 0.2, f), cold = Av1SmoothPan(w, h, 0.25, f + 30);
+        bool other = f >= AvifOtherScene;
+        byte[] luma = Av1SmoothPan(w, h, other ? 1.7 : 1, f), warm = Av1SmoothPan(w, h, 0.2, f), cold = Av1SmoothPan(w, h, 0.25, f + 30);
+        if (other) for (int i = 0; i < luma.Length; i++) luma[i] = (byte)(255 - luma[i]);
         var rgba = new byte[w * h * 4];
         static byte Byte(double v) => (byte)Math.Clamp((int)Math.Round(v), 0, 255);
         double colour = look == AvifLook.Grey ? 0 : 0.6, radius = 0.45 * Math.Min(w, h);
@@ -77,7 +81,7 @@ public abstract partial class CodecsTestBase
 
     /// <summary>ffmpeg's luma of a stream's pictures, as they are stored.</summary>
     [System.Runtime.Versioning.UnsupportedOSPlatform("browser")]
-    private static List<byte[]> FfmpegLuma(byte[] file, string extension, int w, int h) => FfmpegOracle.DecodeVideo(file, extension, "gray", w * h, "setrange=pc");
+    private static List<byte[]> FfmpegLuma(byte[] file, string extension, int w, int h, string? map = null) => FfmpegOracle.DecodeVideo(file, extension, "gray", w * h, "setrange=pc", map);
 
     /// <summary>
     /// Streams without chroma, still pictures, the full range and named colours: our decoder and ffmpeg show the encoder's reconstruction, the headers say what was asked
@@ -358,8 +362,7 @@ public abstract partial class CodecsTestBase
             foreach (var (name, w, h, frames, look, scene, o, least) in cases)
                 try
                 {
-                    // from the new scene on another part of the picture's world
-                    byte[][] pictures = Enumerable.Range(0, frames).Select(k => AvifPicture(w, h, k < scene ? k : 400 + k, look(k))).ToArray();
+                    byte[][] pictures = Enumerable.Range(0, frames).Select(k => AvifPicture(w, h, k < scene ? k : AvifOtherScene + k, look(k))).ToArray();
                     byte[] source = pictures.SelectMany(p => p).ToArray();
                     bool alpha = Enumerable.Range(0, source.Length / 4).Any(i => source[4 * i + 3] != 255);
                     byte[] file = await enc.EncodeAnimationAsync(source, w, h, frames, o);
@@ -389,7 +392,8 @@ public abstract partial class CodecsTestBase
                     string ffmpeg = "not run";
                     if (FfmpegOracle.IsAvailable() && (o.Orientation ?? 1) == 1)
                     {
-                        var theirs = FfmpegLuma(file, ".avif", w, h);
+                        // (its first streams are the still picture and that one's alpha)
+                        var theirs = FfmpegLuma(file, ".avif", w, h, alpha ? "0:v:2" : "0:v:1");
                         ffmpeg = $"{theirs.Count} frames";
                         if (theirs.Count != frames) failures.Add($"{name}: ffmpeg shows {theirs.Count} frames of {frames}");
                     }

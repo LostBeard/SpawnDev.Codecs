@@ -164,7 +164,8 @@ public sealed class AvifEncoderGpu : IDisposable
         {
             var unit = _unit.Ensure(Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height));
             int n = stream == null ? 0 : await coder.EncodeFrameAsync(first, second, third, width, height, q, tiles, unit, MostIntraPercent);
-            bool key = n == 0;   // the first one, or a new scene
+            // the first one, or a new scene: more than the last frame that stands alone needed is no gain
+            bool key = n == 0 || n - DelimiterBytes > stream!.Samples.FindLast(s => s.Key).Length;
             if (key) n = await coder.EncodeKeyFrameAsync(first, second, third, width, height, q, tiles, unit, rate, per);
             stream ??= new AvifStream(await ConfigurationAsync(unit, n), monochrome, new());
             stream.Samples.Add(new AvifSample(_codedLength, n - DelimiterBytes, key));

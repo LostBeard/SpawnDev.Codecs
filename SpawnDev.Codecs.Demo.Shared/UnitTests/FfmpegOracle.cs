@@ -85,7 +85,7 @@ internal static class FfmpegOracle
     /// <paramref name="filter"/>: a filter graph to run the pictures through.
     /// </summary>
     [UnsupportedOSPlatform("browser")]
-    public static List<byte[]> DecodeVideo(byte[] file, string ext, string pixelFormat, int frameBytes, string? filter = null)
+    public static List<byte[]> DecodeVideo(byte[] file, string ext, string pixelFormat, int frameBytes, string? filter = null, string? map = null)
     {
         RequireAvailable();
         string work = Path.Combine(Path.GetTempPath(), "spawndev-ffv-" + Guid.NewGuid().ToString("N"));
@@ -100,6 +100,7 @@ internal static class FfmpegOracle
             };
             foreach (var arg in new[] { "-hide_banner", "-v", "error", "-i", input })
                 psi.ArgumentList.Add(arg);
+            if (map != null) { psi.ArgumentList.Add("-map"); psi.ArgumentList.Add(map); }
             if (filter != null) { psi.ArgumentList.Add("-vf"); psi.ArgumentList.Add(filter); }
             foreach (var arg in new[] { "-f", "rawvideo", "-pix_fmt", pixelFormat, "-fps_mode", "passthrough", "-y", output })
                 psi.ArgumentList.Add(arg);
