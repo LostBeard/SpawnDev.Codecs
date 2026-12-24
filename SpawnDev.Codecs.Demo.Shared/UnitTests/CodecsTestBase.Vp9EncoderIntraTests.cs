@@ -358,6 +358,44 @@ public abstract partial class CodecsTestBase
     public Task Vp9EncoderGpu_SmallBlocks_DecoderAgreesAndCostsLess() =>
         Vp9BlockChoiceTestAsync("8x8 blocks", Vp9MovingShapesFrame, e => e.SmallBlocks = false, new[] { 3 }, keyFrames: true, limit: 0.99);
 
+    /// <summary>What one 16x8 or 8x16 block says for two of 8x8. The limit is an expectation, not measured.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_RectangularBlocks_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("16x8 and 8x16 blocks", Vp9MovingBandsFrame, e => e.RectangularBlocks = false, new[] { 4, 5 }, keyFrames: false, limit: 0.99);
+
+    /// <summary>
+    /// Bands 24 pixels wide, rows in the left half and columns in the right one, each moving along itself in its own direction: every other edge between two bands lies in the middle
+    /// of 16x16 positions.
+    /// </summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9MovingBandsFrame(int w, int h, int n)
+    {
+        int cw = (w + 1) / 2, ch = (h + 1) / 2;
+        byte[] y = new byte[w * h], u = new byte[cw * ch], v = new byte[cw * ch];
+        // where the luma pixel (x, y) was in the first frame, and its band
+        (double X, double Y, int Band) Origin(int x, int row)
+        {
+            bool rows = x < w / 32 * 16;
+            int band = (rows ? row : x) / 24, moves = n * (band % 2 == 0 ? 1 + band % 3 : -1 - band % 3);
+            return rows ? (x - moves, row, band) : (x, row - moves, band + 40);
+        }
+        double Wave(double x, double row, int band, double fine) =>
+            Math.Sin((x * 0.9 + row * 0.3) * fine + band * 1.7) * Math.Cos((row * 0.8 - x * 0.25) * fine + band * 0.9) + 0.6 * Math.Sin((x + 2 * row) * 0.31 * fine + band * 2.3);
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++)
+            {
+                var (ox, oy, band) = Origin(c, r);
+                y[r * w + c] = (byte)Math.Clamp(Math.Round(128 + 55 * Wave(ox, oy, band, 0.6)), 0, 255);
+            }
+        for (int r = 0; r < ch; r++)
+            for (int c = 0; c < cw; c++)
+            {
+                var (ox, oy, band) = Origin(2 * c, 2 * r);
+                u[r * cw + c] = (byte)Math.Clamp(Math.Round(128 + 25 * Wave(ox, oy, band, 0.2)), 0, 255);
+                v[r * cw + c] = (byte)Math.Clamp(Math.Round(128 - 25 * Wave(oy, ox, band, 0.2)), 0, 255);
+            }
+        return (y, u, v);
+    }
+
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_LargeBlocks_DecoderAgreesAndCostsLess() =>
         Vp9BlockChoiceTestAsync("32x32 and 64x64 blocks", Vp9ChangingLightFrame, e => e.LargeBlocks = false, new[] { 9, 12 }, keyFrames: false, limit: 1.002);

@@ -12,7 +12,7 @@
 // whole BLOCK_16X16, or at the picture's edge the part inside it, as the keyframe encoder codes it: the top
 // BLOCK_16X8, the left BLOCK_8X16, or the top-left BLOCK_8X8).
 //
-//   SetupKernel    mode info record + grid + block table entry of each leaf (its MV from the MV buffer), or of its four 8x8 blocks
+//   SetupKernel    mode info record + grid + block table entry of each leaf (its MV from the MV buffer), or of its parts of 8x8, 16x8 or 8x16
 //   [Vp9ReconKernels.InterPredictKernel: the prediction, into the new frame buffer]
 //   ReferenceKernel, FilterKernel  between codings with one reference frame or filter and another: which one each leaf keeps
 //   ForwardKernel  source - prediction, the transform size by cost, forward transform, quantize: levels (the entropy coder's input),
@@ -134,34 +134,59 @@ internal static class Vp9InterEncodeKernels
         int sb = (miRow >> 3) * a[Vp9RArg.SbCols] + (miCol >> 3);
         int e = sb * Vp9PLayout.SbStride + Vp9PLayout.SbBlocks + slot * Vp9PLayout.BlkStride;
         int dqSb = sb * a[Vp9RArg.DqStride];
+        // Where its coefficients are, in 8x8 units: its position's own, but the right one of two tall blocks comes after the left one, which takes twice as many as its first
+        // square has
+        int place = slot;
+        if (high > wide & (miCol & wide) != 0) place += wide * wide;
         sbBuf[e + Vp9PLayout.BlkRec] = rec;
         sbBuf[e + Vp9PLayout.BlkBwl] = log2W + 1;   // log2 of the width in 4x4 units: 16 pixels 2, 8 pixels 1
         sbBuf[e + Vp9PLayout.BlkBhl] = log2H + 1;
         // an 8x8 unit's coefficients: 64 luma, and of each chroma plane as many as it has samples (4:2:0: 16); its eobs: down to 4x4 transforms
         int sampling = a[Vp9RArg.SsX] + a[Vp9RArg.SsY];
-        sbBuf[e + Vp9PLayout.BlkDqY] = dqSb + slot * 64;
-        sbBuf[e + Vp9PLayout.BlkDqU] = dqSb + a[Vp9RArg.DqU] + slot * (64 >> sampling);
-        sbBuf[e + Vp9PLayout.BlkDqV] = dqSb + a[Vp9RArg.DqV] + slot * (64 >> sampling);
-        sbBuf[e + Vp9PLayout.BlkEobY] = slot * 4;
-        sbBuf[e + Vp9PLayout.BlkEobU] = slot * (4 >> sampling);
-        sbBuf[e + Vp9PLayout.BlkEobV] = slot * (4 >> sampling);
+        sbBuf[e + Vp9PLayout.BlkDqY] = dqSb + place * 64;
+        sbBuf[e + Vp9PLayout.BlkDqU] = dqSb + a[Vp9RArg.DqU] + place * (64 >> sampling);
+        sbBuf[e + Vp9PLayout.BlkDqV] = dqSb + a[Vp9RArg.DqV] + place * (64 >> sampling);
+        sbBuf[e + Vp9PLayout.BlkEobY] = place * 4;
+        sbBuf[e + Vp9PLayout.BlkEobU] = place * (4 >> sampling);
+        sbBuf[e + Vp9PLayout.BlkEobV] = place * (4 >> sampling);
     }
 
     /// <summary>A leaf as one block with its vector.</summary>
     public const int SetupWhole = 0;
-    /// <summary>A leaf as four 8x8 blocks, where one of them has another vector than the leaf.</summary>
-    public const int SetupSplit = 1;
-    /// <summary>What costs less of the two (<see cref="ForwardKernel"/>'s costs).</summary>
-    public const int SetupBest = 2;
     /// <summary>The leaves <see cref="Vp9IntraEncodeKernels.IntraTestKernel"/> chose, as one intra block each; the others stay as they are.</summary>
-    public const int SetupIntra = 3;
+    public const int SetupIntra = 1;
+    /// <summary>A leaf in parts, by tries (<see cref="SetupTry"/>).</summary>
+    public const int SetupTries = 4;
+    /// <summary>What a leaf can be: one block, four of 8x8, two of 16x8, two of 8x16.</summary>
+    public const int Whole = 0, Quarters = 1, Rows = 2, Columns = 3;
+
+    /// <summary>
+    /// The phase that keeps the parts <paramref name="tried"/> where they cost less than the best so far (<see cref="ForwardKernel"/>'s costs; <see cref="Whole"/>: the first try, a
+    /// leaf as one block is the best so far), and sets the leaves up as the parts <paramref name="next"/>, where one of them has another vector than the leaf;
+    /// <see cref="Whole"/>: after the last try, as what stays.
+    /// </summary>
+    public static int SetupTry(int tried, int next) => SetupTries + tried * 4 + next;
+
+    /// <summary>
+    /// Whether the leaf can be the parts <paramref name="part"/> and one of them has another vector than <paramref name="own"/>. The parts' vectors: see <see cref="SetupKernel"/>.
+    /// </summary>
+    private static bool Divides(ArrayView<int> mvs8, int part, int own, int miRow, int miCol, int miRows, int miCols, int wide, int high)
+    {
+        bool differs = false;
+        if (part == Quarters | wide + high == 4)   // at the picture's edge only the 8x8 units inside
+            for (int y = 0; y < high; y += part == Columns ? 2 : 1)
+                for (int x = 0; x < wide; x += part == Rows ? 2 : 1)
+                    if (mvs8[((part - 1) * miRows + miRow + y) * miCols + miCol + x] != own) differs = true;
+        return differs;
+    }
 
     /// <summary>
     /// One thread per 16x16 position inside the picture (launch <c>((miCols + 1) / 2) * ((miRows + 1) / 2)</c>): the
     /// leaf's blocks (<see cref="WriteBlock"/>), as <paramref name="phase"/> says. <paramref name="mvs"/>: one packed int_mv
-    /// per leaf, 1/8 pixel; <paramref name="mvs8"/>: one per 8x8 unit of the picture. Key frames: intra blocks, whole.
-    /// <paramref name="reference"/>: the frame every inter block predicts from; 0: each leaf's own, in <paramref name="refs"/>, with a second one and its vector where the leaf has two (<see cref="CompoundKernel"/>): as one block; its four
-    /// blocks have the first one only. Segments of still blocks have the zero vector.
+    /// per leaf, 1/8 pixel; <paramref name="mvs8"/>: those of the parts, of each kind (<see cref="Quarters"/>, <see cref="Rows"/>, <see cref="Columns"/>) one per 8x8 unit of the
+    /// picture, a part's at its first unit. Key frames: intra blocks, whole. <paramref name="costs"/>: two values a leaf, then what each leaf is best as so far.
+    /// <paramref name="reference"/>: the frame every inter block predicts from; 0: each leaf's own, in <paramref name="refs"/>, with a second one and its vector where the leaf has two (<see cref="CompoundKernel"/>): as one block; its
+    /// parts have the first one only. Segments of still blocks have the zero vector.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SetupKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<int> sbBuf, ArrayView<int> mvs, ArrayView<int> mvs8,
@@ -173,7 +198,7 @@ internal static class Vp9InterEncodeKernels
         int miRow = r16 * 2, miCol = c16 * 2;
         int shape = LeafShape(miRow, miCol, miRows, miCols);
         int wide = shape == 0 | shape == 1 ? 2 : 1, high = shape == 0 | shape == 2 ? 2 : 1;   // in mi (8 pixels)
-        bool intra = a[Vp9IArg.Key] != 0 | phase == SetupIntra, split = false, stays = false;
+        bool intra = a[Vp9IArg.Key] != 0 | phase == SetupIntra, stays = false;
         if (phase == SetupIntra) stays = costs[index * 2 + 1] == 0;
         if (stays) return;
         int own = 0, from = Vp9Mi.IntraFrame, second = Vp9Mi.NoRefFrame, own1 = 0;
@@ -190,24 +215,34 @@ internal static class Vp9InterEncodeKernels
                 own1 = refs[cols16 * ((miRows + 1) >> 1) + index];
             }
         }
-        if ((phase == SetupSplit | phase == SetupBest) & !still)
+        int part = Whole;
+        if (phase >= SetupTries & !still)
         {
-            for (int y = 0; y < high; y++)
-                for (int x = 0; x < wide; x++)
-                    if (mvs8[(miRow + y) * miCols + miCol + x] != own) split = true;
-            if (phase == SetupBest & split)
+            int tried = (phase - SetupTries) >> 2, next = (phase - SetupTries) & 3, kept = Whole, keptAt = 2 * cols16 * ((miRows + 1) >> 1) + index;
+            if (tried != Whole)
             {
-                split = costs[index * 2 + 1] < costs[index * 2];
-                if (split) costs[index * 2] = costs[index * 2 + 1];   // what the leaf costs as it is now
+                kept = (int)costs[keptAt];
+                bool better = false;
+                if (Divides(mvs8, tried, own, miRow, miCol, miRows, miCols, wide, high)) better = costs[index * 2 + 1] < costs[index * 2];
+                if (better)
+                {
+                    costs[index * 2] = costs[index * 2 + 1];   // what the leaf costs as it is best
+                    kept = tried;
+                }
             }
+            costs[keptAt] = kept;
+            part = next != Whole ? next : kept;
+            if (part != Whole)
+                if (!Divides(mvs8, part, own, miRow, miCol, miRows, miCols, wide, high)) part = Whole;
         }
-        int blocks = split ? wide * high : 1;
-        for (int k = 0; k < blocks; k++)
-        {
-            int row = miRow + (split ? k / wide : 0), col = miCol + (split ? k % wide : 0), mv = own;
-            if (split) mv = mvs8[row * miCols + col];
-            WriteBlock(a, mi, sbBuf, row, col, split ? 1 : wide, split ? 1 : high, from, mv, (int)Vp9Interp.EightTap, split ? Vp9Mi.NoRefFrame : second, split ? 0 : own1);
-        }
+        int partWide = part == Whole ? wide : part == Rows ? 2 : 1, partHigh = part == Whole ? high : part == Columns ? 2 : 1;
+        for (int y = 0; y < high; y += partHigh)
+            for (int x = 0; x < wide; x += partWide)
+            {
+                int mv = own;
+                if (part != Whole) mv = mvs8[((part - 1) * miRows + miRow + y) * miCols + miCol + x];
+                WriteBlock(a, mi, sbBuf, miRow + y, miCol + x, partWide, partHigh, from, mv, (int)Vp9Interp.EightTap, part != Whole ? Vp9Mi.NoRefFrame : second, part != Whole ? 0 : own1);
+            }
     }
 
     /// <summary>

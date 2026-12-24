@@ -152,6 +152,7 @@ public abstract partial class CodecsTestBase
                     }));
                 }
                 configs.Add(("no 8x8 blocks", e => e.SmallBlocks = false));
+                configs.Add(("no 16x8 and 8x16 blocks", e => e.RectangularBlocks = false));
                 configs.Add(("no 32x32 and 64x64 inter blocks", e => e.LargeBlocks = false));
                 configs.Add(("no large intra blocks", e => e.LargeIntraBlocks = false));
                 configs.Add(("each block's largest transform", e => e.TransformSizes = false));
