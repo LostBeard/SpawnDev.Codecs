@@ -415,7 +415,7 @@ public abstract partial class CodecsTestBase
                     for (int n = rng.Next(most + 1); n > 0; n--)
                     {
                         int x0 = rng.Next(w), y0 = rng.Next(h), x1 = Math.Min(w, x0 + 1 + rng.Next(w / 2)), y1 = Math.Min(h, y0 + 1 + rng.Next(h / 2));
-                        int c = rng.Next(onePalette ? 30 : 1 << 22) * (onePalette ? 3323 : 1), bands = onePalette ? 0 : 1 << 22;
+                        int c = rng.Next(onePalette ? 30 : 1 << 22) * (onePalette ? 3323 : 1), bands = onePalette ? 0 : w == 90 ? 3 << 22 : 1 << 22;   // (2 or 4 colours a box: more than 256 in all, fewer in every frame)
                         byte alpha = (byte)(rng.NextDouble() < clear ? rng.Next(128) : 128 + rng.Next(128));
                         for (int y = y0; y < y1; y++)
                             for (int x = x0; x < x1; x++)
