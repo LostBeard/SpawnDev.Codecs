@@ -16,6 +16,7 @@
 // (OlderInterval/OlderSteps, such as 8/0.5), with a third number also blocks of both that have to be so many steps closer (CompoundSteps, 8/0.5/0.5); AV1_BENCH_TYPES=1:
 // what files have, with every transform type for inter blocks, and that with each of AV1_BENCH_OLDER too; AV1_BENCH_HALVES: what files have, with blocks of 16x8 and 8x16 that
 // have to be so many steps closer (HalvesSteps, such as 0.75); AV1_BENCH_OVERLAP: the same with overlapped block motion (OverlapSteps, such as 0.25).
+// AV1_BENCH_CDEFSETS: what files have, with up to so many CDEF strength sets a frame (2, 4, 8).
 // AV1_BENCH_AHEAD: what files have, with hidden frames: pictures a group / how many wait at once / the quantizer steps of each of these against the frames without any, and those of the
 // frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above),
 // AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_LAG: how many frames libaom looks ahead.
@@ -122,6 +123,11 @@ public abstract partial class CodecsTestBase
             {
                 double steps = double.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add(($"files, overlapped blocks {part}", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.OverlappedBlocks = true; e.OverlapSteps = steps; return e; }));
+            }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_CDEFSETS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int sets = int.Parse(part, CultureInfo.InvariantCulture);
+                configs.Add(($"files, up to {sets} CDEF strength sets", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.CdefSets = sets; return e; }));
             }
             var plans = new Dictionary<string, (int Group, double[] Steps, double Between)>();   // of the configurations with hidden frames
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_AHEAD") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))

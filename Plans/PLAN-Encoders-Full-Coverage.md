@@ -102,6 +102,9 @@ reference_select = 0, every global motion type IDENTITY.
       On in VideoFileEncoderGpu. 354x290, 6 inter frames: q220 7830 -> 7292 B at luma MAE 4.105 -> 3.893, q140 9458 -> 9292 B at
       1.559 -> 1.538; key frames +2 B (headers) at a lower error; our decoder (CUDA, Velocity, WebGPU) and ffmpeg 8.1 give the
       encoder's reconstruction, also at fixed strong strengths, with 30 or 4 tiles and a still picture (units all skipped).
+      Several sets (`CdefSets` 2, 4, 8; Av1CdefSearchKernels): WRITTEN 2026-12-24, not compiled, off everywhere until AV1_BENCH_CDEFSETS has shown what it is worth. The inter frame
+      encoder only (key and inter frames; Av1KeyframeEncoderGpu has one set). It filters the whole frame 32 times to know every unit's errors: if the sets stay, one kernel that finds a
+      block's direction once and sums all strengths' errors should replace that.
 - [ ] M7 intra modes beyond DC (M7a - M7d done; M7e open).
   - [x] M7a intra blocks of inter frames, luma. DONE 2026-12-18: the intra decision estimates DC, V, H, D45 and D135 on the source;
         the residual pass then tries every mode but D203 on the decoder's own predictor (Av1IntraPred.Predict, one call site) and

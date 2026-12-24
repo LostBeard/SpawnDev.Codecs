@@ -745,15 +745,15 @@ internal static class Av1InterEncodeKernels
         mi[(row0 * p.FrameMiCols + col0) * Av1Mi.Stride + Av1Mi.CdefStrength] = strength;
     }
 
-    /// <summary>Thread 0: the frame's CDEF damping and its strengths at index 0 (secondary strengths as used: 4, not the coded 3).</summary>
+    /// <summary>Thread 0: the frame's CDEF damping and its strengths at index <paramref name="set"/> (secondary strengths as used: 4, not the coded 3).</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void CdefStrengthsKernel(Index1D i, ArrayView<int> meta, int damping, int yPri, int ySec, int uvPri, int uvSec)
+    public static void CdefStrengthsKernel(Index1D i, ArrayView<int> meta, int set, int damping, int yPri, int ySec, int uvPri, int uvSec)
     {
         meta[Av1FrameMeta.CdefDamping] = damping;
-        meta[Av1FrameMeta.CdefYPri] = yPri;
-        meta[Av1FrameMeta.CdefYSec] = ySec;
-        meta[Av1FrameMeta.CdefUvPri] = uvPri;
-        meta[Av1FrameMeta.CdefUvSec] = uvSec;
+        meta[Av1FrameMeta.CdefYPri + set] = yPri;
+        meta[Av1FrameMeta.CdefYSec + set] = ySec;
+        meta[Av1FrameMeta.CdefUvPri + set] = uvPri;
+        meta[Av1FrameMeta.CdefUvSec + set] = uvSec;
     }
 
     /// <summary>Mode info pass: thread = one mode-info cell (row * FrameMiCols + col); <paramref name="mvs"/> has a vector per 16x16 position, <paramref name="mvs8"/> one per 8x8 unit, for the positions that are <see cref="SplitBlock"/>.</summary>
@@ -1993,7 +1993,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode with their angles or CFL's alphas, its palettes and the filter intra mode where they are enabled. A
     /// block on LAST_FRAME, GOLDEN_FRAME or ALTREF_FRAME, or on the first and one of the others: skip, is_inter, where a frame has both comp_inter, single_ref_p1 / p3 / p4 or p5 or comp_ref_type and uni_comp_ref / p1 / p2, new_mv, then drl_mode and the vector
-    /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode, or compound_mode, drl_mode and the new vectors; its filter, where every block has one of its own. Nothing else is coded: no segmentation, CDEF or delta q;
+    /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode, or compound_mode, drl_mode and the new vectors; its filter, where every block has one of its own. Nothing else is coded, but for the CDEF index of a unit's first block that is not skipped: no segmentation or delta q;
     /// TX_MODE_LARGEST; SIMPLE motion.
     /// </summary>
     private static void SymbolizeInterBlock(
@@ -2014,6 +2014,13 @@ internal static class Av1InterEncodeKernels
         }
         int skipCtx = (a >= 0 ? mi[a + Av1Mi.Skip] : 0) + (l >= 0 ? mi[l + Av1Mi.Skip] : 0);
         Bool(sym, slotBase, ref n, Av1ContextLayout.SkipTxfmCdfs + skipCtx * 3, mi[own + Av1Mi.Skip]);
+        int cdefBits = constants[MetaAt + Av1FrameMeta.CdefBits], cdefCode = mi[own + Av1Mi.CdefCode];
+        if (cdefBits != 0 & cdefCode != 0)
+        {
+            // cdef_idx, on the first block of a 64x64 unit that is not skipped
+            n++;
+            sym[slotBase + n] = Av1SymbolStreamGpu.BitsEntry(cdefCode - 1, cdefBits);
+        }
         bool intra = mi[own + Av1Mi.RefFrame] == 0;
         // a key frame (intra_frame_mode_info) codes no is_inter, and its y mode with the above / left modes' contexts (DC outside the tile)
         if (keyFrame == 0)

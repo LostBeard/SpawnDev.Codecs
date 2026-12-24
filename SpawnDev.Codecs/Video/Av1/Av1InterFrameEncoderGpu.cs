@@ -302,7 +302,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The last frame's loop restoration (diagnostics).</summary>
     internal Av1RestorationChoice LastRestoration { get; private set; }
 
-    /// <summary>Tests only: the CDEF strengths of every frame; null: the encoder picks them.</summary>
+    /// <summary>With <see cref="Cdef"/>: the most strength sets a frame has, 1, 2, 4 or 8. With more than one every 64x64 unit says which it takes, where that is worth its bits.</summary>
+    internal int CdefSets
+    {
+        get => _cdefSets;
+        set => _cdefSets = value is 1 or 2 or 4 or 8 ? value : throw new ArgumentOutOfRangeException(nameof(value), "A frame has 1, 2, 4 or 8 CDEF strength sets.");
+    }
+    private int _cdefSets = 1;
+    private int _cdefBits;   // what _constants say
+
+    /// <summary>Tests only: the CDEF strengths of every frame (one set); null: the encoder picks them.</summary>
     internal Av1CdefChoice? CdefStrengths;
 
     /// <summary>The CDEF parameters of the last frame (null: <see cref="Cdef"/> off; diagnostics).</summary>
@@ -1214,7 +1223,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         {
             _cdef ??= await Av1CdefGpu.CreateAsync(_acc);
             _cdef.MarkUnits(_mi.View, _p, keyFrame: false);
-            LastCdef = CdefStrengths ?? await _cdef.PickAsync(Frame, _source!.View, _mi.View, _meta.View, _p);
+            LastCdef = CdefStrengths ?? (CdefSets > 1 ? await _cdef.PickSetsAsync(Frame, _source!.View, _mi.View, _meta.View, _p, CdefSets, AcStep(_p.BaseQIndex))
+                : await _cdef.PickAsync(Frame, _source!.View, _mi.View, _meta.View, _p));
             await _cdef.ApplyAsync(Frame, _mi.View, _meta.View, _p, LastCdef.Value);
         }
         if (Restoration)
@@ -1354,6 +1364,20 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             if (kind > 0 && mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block8x8) n[kind + 1]++;
         }
         return n;
+    }
+
+    /// <summary>How many 64x64 units of the last frame say that they take each of its CDEF strength sets; empty with one set, which nothing is said of (diagnostics).</summary>
+    internal async Task<int[]> CountCdefSetsAsync()
+    {
+        if (LastCdef is not { Bits: > 0 } cdef) return System.Array.Empty<int>();
+        int[] mi = await ReadModeInfoAsync();
+        var units = new int[cdef.Sets.Length];
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+        {
+            int code = mi[cell * Av1Mi.Stride + Av1Mi.CdefCode];
+            if (code != 0) units[code - 1]++;
+        }
+        return units;
     }
 
     /// <summary>The last frame's blocks that skip_mode says all of, and the 8x8 units in them (diagnostics).</summary>
@@ -1699,6 +1723,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _tile!.View.MemSetToZero();
         _tileLen!.View.MemSetToZero();
         _scratchInt!.View.MemSetToZero();
+        int cdefBits = LastCdef?.Bits ?? 0;
+        if (cdefBits != _cdefBits) _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.CdefBits, 1), cdefBits);
+        _cdefBits = cdefBits;
 
         int tileCount = tiles.TileCount;
         var (sbCols, sbRows) = Av1FrameSequentialEncodeKernel.LargestTileSb(_p);
@@ -1844,6 +1871,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         System.Array.Clear(_placed);
         _hints = UsesOrderHints;
         _mirrored = false;
+        _cdefBits = 0;
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowScreenContentTools] = Palette ? 1 : 0;
         if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p, Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize));

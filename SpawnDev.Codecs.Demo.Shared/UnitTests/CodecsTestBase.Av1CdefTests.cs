@@ -5,6 +5,7 @@
 // must not drift, and every decoder must get the encoder's reconstruction, also at fixed strong strengths, at a picture size with
 // 8x8 edge blocks and with several tiles.
 
+using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
 using SpawnDev.UnitTesting;
@@ -100,5 +101,97 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
 
         static string Describe(Av1CdefChoice? c) => c is Av1CdefChoice p ? $"{p.YPri}/{p.YSec} {p.UvPri}/{p.UvSec}" : "off";
+    }
+
+    /// <summary>
+    /// Several CDEF strength sets a frame, one of them for each 64x64 unit: every frame decodes to the encoder's reconstruction, in our decoder and in ffmpeg's, in several formats and with the
+    /// tools of files; frames have more than one set and units take different ones; a frame that is taken back is coded again as it was; and a key frame without loop restoration, whose
+    /// picture before CDEF is the same either way, is no farther from its source than with one set.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_CdefSets_DecodeToTheReconstruction()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
+            var failures = new List<string>();
+            Av1InterFrameEncoderGpu Files() => VideoFileEncoderGpu.NewAv1Encoder(acc);
+            Av1InterFrameEncoderGpu Unrestored() => new(acc)
+            {
+                Cdef = true, FilterIntra = true, IntraEdgeFilter = true, AdaptProbabilities = true, IntraPrices = true, SmallBlocks = true, LargeBlocks = true, LargeTransforms = true, Intra4x4 = true,
+            };
+            Av1InterFrameEncoderGpu Plain() => new(acc) { Cdef = true };   // fixed probabilities, 16x16 blocks
+            Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), wide = new(Chroma: ChromaSampling.Yuv422), grey = new(Monochrome: true);
+            foreach (var (name, w, h, q, frames, make, format, most) in new (string, int, int, int, int, Func<Av1InterFrameEncoderGpu>, Av1StreamFormat, int[])[]
+            {
+                ("no restoration", 352, 288, 120, 4, Unrestored, default, new[] { 2, 4, 8 }),
+                ("files' tools", 330, 190, 180, 4, Files, default, new[] { 8 }),
+                ("fixed probabilities", 208, 146, 90, 3, Plain, default, new[] { 8 }),
+                ("4:4:4, 10 bits", 208, 146, 140, 3, Files, deep, new[] { 4 }),
+                ("4:2:2", 208, 146, 140, 3, Files, wide, new[] { 8 }),
+                ("grey only", 208, 146, 140, 3, Files, grey, new[] { 8 }),
+                ("lossless", 176, 144, 0, 2, Files, default, new[] { 8 }),
+            })
+            {
+                string what = $"{w}x{h} q{q}, {name}";
+                try
+                {
+                    var tiles = layouts.GetTileLayout(w, h);
+                    long keyError = 0;
+                    string report = "";
+                    foreach (int sets in most.Prepend(1))
+                    {
+                        using var enc = make();
+                        enc.CdefSets = sets;
+                        enc.Format = format;
+                        using var dec = new Av1DecoderGpu(acc);
+                        var units = new List<byte[]>();
+                        var recons = new List<byte[]>();
+                        int severalSets = 0, differentUnits = 0;
+                        for (int f = 0; f < frames; f++)
+                        {
+                            var (y, u, v) = Av1ReferencePicture(Av1AreasSample, w, h, f, format);
+                            byte[] unit = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                            if (f == 1)
+                            {
+                                enc.UndoFrame();
+                                if (!(await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles)).AsSpan().SequenceEqual(unit)) failures.Add($"{what}, {sets} sets: frame {f}, taken back, is coded another way");
+                            }
+                            units.Add(unit);
+                            recons.Add(await enc.ReadReconAsync());
+                            int[] taken = await enc.CountCdefSetsAsync();
+                            if (taken.Length > sets) failures.Add($"{what}, {sets} sets: frame {f} has {taken.Length}");
+                            if (taken.Length > 1) severalSets++;
+                            if (taken.Count(n => n > 0) > 1) differentUnits++;
+                            if (f > 0 || format.BitDepth > 8 || enc.Restoration) continue;
+                            long error = SquaredError(y, recons[0][..y.Length]) + SquaredError(u, recons[0][y.Length..(y.Length + u.Length)]) + SquaredError(v, recons[0][(y.Length + u.Length)..]);
+                            if (sets == 1) keyError = error;
+                            else if (error > keyError) failures.Add($"{what}, {sets} sets: the key frame's squared error is {error}, {keyError} with one");
+                            report += $"; key frame error {error}";
+                        }
+                        report += $"; {sets} sets: {units.Sum(x => x.Length)} B, {severalSets} frames with several, {differentUnits} whose units differ, last {enc.LastCdef?.Sets.Length}";
+                        if (sets > 1 & q > 0 && differentUnits == 0) failures.Add($"{what}, {sets} sets: no frame's units take different ones");
+                        if (q == 0 & severalSets > 0) failures.Add($"{what}: a lossless frame has CDEF strengths");
+                        for (int f = 0; f < frames; f++)
+                        {
+                            var decoded = await dec.DecodePacketAsync(units[f]);
+                            if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{what}, {sets} sets, frame {f}: decodes to another picture than the encoder's reconstruction");
+                        }
+                        if (!FfmpegOracle.IsAvailable()) continue;
+                        string pixels = format.Monochrome ? "gray" : format.Chroma == ChromaSampling.Yuv444 ? "yuv444p10le" : format.Chroma == ChromaSampling.Yuv422 ? "yuv422p" : "yuv420p";
+                        var shown = FfmpegOracle.DecodeVideo(units.SelectMany(x => x).ToArray(), ".obu", pixels, format.Monochrome ? w * h : recons[0].Length);
+                        if (shown.Count != frames) failures.Add($"{what}, {sets} sets: ffmpeg decodes {shown.Count} of {frames} frames");
+                        for (int f = 0; f < Math.Min(shown.Count, frames); f++)
+                            if (!recons[f].AsSpan(0, shown[f].Length).SequenceEqual(shown[f])) failures.Add($"{what}, {sets} sets, frame {f}: ffmpeg differs from the encoder's reconstruction");
+                    }
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}{report}");
+                }
+                catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
     }
 }

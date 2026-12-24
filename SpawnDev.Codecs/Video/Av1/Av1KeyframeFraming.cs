@@ -438,7 +438,7 @@ internal static class Av1KeyframeFraming
     /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder (<paramref name="baseQIndex"/> 0: lossless): no delta Q or
     /// segmentation, TX_MODE_LARGEST; the loop filter's levels (the luma one for both edge directions, the chroma one for U and V;
     /// luma 0: no filtering at all), sharpness 0, no reference or mode deltas; CDEF's parameters when the sequence header enables it
-    /// (<paramref name="cdef"/> not null): its damping and one strength set (cdef_bits 0: the blocks code no cdef_idx);
+    /// (<paramref name="cdef"/> not null): its damping and its strength sets (with one the blocks code no cdef_idx);
     /// loop restoration's when the sequence header enables that (<paramref name="restoration"/> not null). A <paramref name="monochrome"/> stream has none of it for
     /// chroma, one with <paramref name="chromaAsHigh"/> as luma (4:2:2, 4:4:4) units of one size in all planes. Returns what <see cref="EmitTileInfo"/> does.
     /// </summary>
@@ -485,13 +485,14 @@ internal static class Av1KeyframeFraming
         if (cdef is Av1CdefChoice c)
         {
             bw.WriteBits(c.Damping - 3, 2);           // cdef_damping_minus_3
-            bw.WriteBits(0, 2);                       // cdef_bits
-            bw.WriteBits(c.YPri, 4);                  // cdef_y_pri_strength[0]
-            bw.WriteBits(c.YSec == 4 ? 3 : c.YSec, 2);   // cdef_y_sec_strength[0]: 3 codes 4
-            if (!monochrome)
+            bw.WriteBits(c.Bits, 2);                  // cdef_bits
+            foreach (var set in c.Sets)
             {
-                bw.WriteBits(c.UvPri, 4);                 // cdef_uv_pri_strength[0]
-                bw.WriteBits(c.UvSec == 4 ? 3 : c.UvSec, 2);
+                bw.WriteBits(set.YPri, 4);                // cdef_y_pri_strength[i]
+                bw.WriteBits(set.YSec == 4 ? 3 : set.YSec, 2);   // cdef_y_sec_strength[i]: 3 codes 4
+                if (monochrome) continue;
+                bw.WriteBits(set.UvPri, 4);               // cdef_uv_pri_strength[i]
+                bw.WriteBits(set.UvSec == 4 ? 3 : set.UvSec, 2);
             }
         }
 

@@ -144,6 +144,7 @@ internal static class Av1Mi
     public const int InterTxSize = 28;       // inter_tx_size: the (var-tx) transform size covering this 4x4
     public const int IntraBc = 29;           // use_intrabc (an intra-frame block copied from the frame itself; Mv0 = its DV)
     public const int RefMvIdx = 30;          // the encoder's only: ref_mv_idx, which entry of the vector stack NEWMV / NEARMV take
+    public const int CdefCode = 31;          // the encoder's only: 1 + the CDEF strength index, on the block that codes it for its 64x64 unit; else 0
 }
 
 /// <summary>Per-tile parse state (int buffer, <see cref="Stride"/> per tile).</summary>

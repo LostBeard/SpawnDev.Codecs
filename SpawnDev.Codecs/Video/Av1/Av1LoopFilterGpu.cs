@@ -114,11 +114,20 @@ internal sealed class Av1LoopFilterGpu : IDisposable
 }
 
 /// <summary>
-/// A frame's CDEF parameters as its header codes them with cdef_bits 0: one strength set for the whole frame. Secondary strengths
-/// are 0, 1, 2 or 4 (coded 3).
+/// A frame's CDEF parameters as its header codes them: one strength set for the whole frame, or with <paramref name="Others"/> (1, 3 or 7 more, of the same damping) one of 2, 4 or 8 for
+/// each 64x64 unit. Secondary strengths are 0, 1, 2 or 4 (coded 3).
 /// </summary>
-internal readonly record struct Av1CdefChoice(int Damping, int YPri, int YSec, int UvPri, int UvSec)
+internal readonly record struct Av1CdefChoice(int Damping, int YPri, int YSec, int UvPri, int UvSec, Av1CdefChoice[]? Others = null)
 {
+    /// <summary>Every strength set, in the order of their indices.</summary>
+    public Av1CdefChoice[] Sets => Others == null ? new[] { this } : Others.Prepend(this with { Others = null }).ToArray();
+
+    /// <summary>cdef_bits: those of a unit's index.</summary>
+    public int Bits => System.Numerics.BitOperations.Log2((uint)Sets.Length);
+
+    /// <summary>No strength filters anything.</summary>
+    public bool IsOff => Sets.All(s => (s.YPri | s.YSec | s.UvPri | s.UvSec) == 0);
+
     /// <summary>libaom's damping for a quantizer: 3 + base_qindex / 64.</summary>
     public static int DampingFor(int baseQIndex) => 3 + (baseQIndex >> 6);
 
@@ -133,7 +142,7 @@ internal readonly record struct Av1CdefChoice(int Damping, int YPri, int YSec, i
 /// one, then the secondary strengths with the best primary. The errors are summed on the accelerator; the host reads them twice
 /// and picks.
 /// </summary>
-internal sealed class Av1CdefGpu : IDisposable
+internal sealed partial class Av1CdefGpu : IDisposable
 {
     private static readonly int[] Primaries = { 0, 1, 2, 3, 5, 7, 10, 15 };
     private static readonly int[] Secondaries = { 1, 2, 4 };
@@ -141,7 +150,7 @@ internal sealed class Av1CdefGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _cdef = null!;
     private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int> _units = null!;
     private readonly LaunchPacer _pacer;   // every candidate is a few launches over the whole picture
-    private Action<Index1D, ArrayView<int>, int, int, int, int, int> _strengths = null!;
+    private Action<Index1D, ArrayView<int>, int, int, int, int, int, int> _strengths = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum = null!;
     private readonly MemoryBuffer1D<long, Stride1D.Dense> _errors;   // per candidate the luma and the chroma error
@@ -163,7 +172,7 @@ internal sealed class Av1CdefGpu : IDisposable
             await KernelLoadBatch.TogetherAsync(accelerator,
                 async () => cdef._cdef = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Av1Cdef.CdefKernel),
                 async () => cdef._units = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.CdefUnitsKernel),
-                async () => cdef._strengths = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, int, int>(Av1InterEncodeKernels.CdefStrengthsKernel),
+                async () => cdef._strengths = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, int, int, int>(Av1InterEncodeKernels.CdefStrengthsKernel),
                 async () => cdef._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel),
                 async () => cdef._errorSum = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel));
             return cdef;
@@ -229,24 +238,36 @@ internal sealed class Av1CdefGpu : IDisposable
     private async Task TrialAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> source, ArrayView1D<int, Stride1D.Dense> mi,
         ArrayView1D<int, Stride1D.Dense> meta, Av1FrameSeqEncodeParams p, Av1CdefChoice c, int slot)
     {
-        _trial!.View.CopyFrom(frame);
-        _strengths(new Index1D(1), meta, c.Damping, c.YPri, c.YSec, c.UvPri, c.UvSec);
-        _cdef(new Index1D(Blocks(p)), _trial.View, frame, meta, mi, _scratch!.View);
-        await _pacer.LaunchedAsync();
-        _rowError(new Index1D((int)_rowErrors!.Length), _trial.View, source, _rowErrors.View, p);
+        await FilterTrialAsync(frame, mi, meta, p, c);
+        _rowError(new Index1D((int)_rowErrors!.Length), _trial!.View, source, _rowErrors.View, p);
         await _pacer.LaunchedAsync();
         _errorSum(new Index1D(2), _rowErrors.View, _errors.View, slot, p.Height);
         await _pacer.LaunchedAsync();
+    }
+
+    /// <summary>The frame as one strength set, at index 0, filters it: to the trial buffer.</summary>
+    private async Task FilterTrialAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> mi, ArrayView1D<int, Stride1D.Dense> meta, Av1FrameSeqEncodeParams p, Av1CdefChoice c)
+    {
+        _trial!.View.CopyFrom(frame);
+        SetStrengths(meta, c);
+        _cdef(new Index1D(Blocks(p)), _trial.View, frame, meta, mi, _scratch!.View);
+        await _pacer.LaunchedAsync();
+    }
+
+    private void SetStrengths(ArrayView1D<int, Stride1D.Dense> meta, Av1CdefChoice c)
+    {
+        var sets = c.Sets;
+        for (int s = 0; s < sets.Length; s++) _strengths(new Index1D(1), meta, s, c.Damping, sets[s].YPri, sets[s].YSec, sets[s].UvPri, sets[s].UvSec);
     }
 
     /// <summary>CDEF over <paramref name="frame"/> at <paramref name="c"/> (from a copy of it); <see cref="MarkUnits"/> first.</summary>
     public async Task ApplyAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> mi, ArrayView1D<int, Stride1D.Dense> meta,
         Av1FrameSeqEncodeParams p, Av1CdefChoice c)
     {
-        if (c.YPri == 0 && c.YSec == 0 && c.UvPri == 0 && c.UvSec == 0) return;
+        if (c.IsOff) return;
         EnsureBuffers(frame.Length, p);
         _src!.View.CopyFrom(frame);
-        _strengths(new Index1D(1), meta, c.Damping, c.YPri, c.YSec, c.UvPri, c.UvSec);
+        SetStrengths(meta, c);
         _cdef(new Index1D(Blocks(p)), frame, _src.View, meta, mi, _scratch!.View);
         await _pacer.LaunchedAsync();
     }
@@ -254,6 +275,7 @@ internal sealed class Av1CdefGpu : IDisposable
     public void Dispose()
     {
         _trial?.Dispose(); _src?.Dispose(); _scratch?.Dispose(); _rowErrors?.Dispose(); _errors.Dispose();
+        DisposeSearch();
     }
 }
 
