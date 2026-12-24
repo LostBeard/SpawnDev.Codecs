@@ -33,7 +33,8 @@ def packets(data, count):
 
 def case(settings):
     args = [FFMPEG, "-v", "error", "-f", "lavfi", "-i", f"anoisesrc=r={settings['rate']}:d=0.1", "-ac", str(settings["channels"]), "-c:a", "libvorbis"]
-    if "quality" in settings: args += ["-q:a", str(settings["quality"])]
+    # not -q:a, which takes a quality below 0 as "not set" and then encodes with 3
+    if "quality" in settings: args += ["-flags:a", "+qscale", "-global_quality:a", str(round(settings["quality"] * 118))]
     for name, option in (("bitrate", "-b:a"), ("min", "-minrate"), ("max", "-maxrate"), ("lowpass", "-cutoff"), ("impulse", "-iblock")):
         if name in settings: args += [option, str(settings[name])]
     run = subprocess.run(args + ["-f", "ogg", "-"], capture_output=True)
