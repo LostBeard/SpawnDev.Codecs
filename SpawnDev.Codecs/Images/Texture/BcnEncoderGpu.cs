@@ -39,10 +39,10 @@ public sealed class BcnEncoderGpu : IDisposable
     private Task? _kernelsLoad;
     private readonly StageBuffer<byte> _stageIn;
     private readonly StageBuffer<byte> _stageOut;
-    private readonly StageBuffer<int> _bc7ScratchA;
-    private readonly StageBuffer<int> _bc7ScratchB;
     private readonly Accelerator _accelerator;
     private Bc7EncoderGpu? _bc7;
+    private Bc7EncoderGpu Bc7 => _bc7 ??= new Bc7EncoderGpu(_accelerator) { Wave = _wave == RgbcxEncoderGpu.DefaultWave ? null : _wave };
+    private static readonly Bc7EncodeOptions Bc7Default = new();
     private Bc6hEncoderGpu? _bc6h;
     private RgbcxEncoderGpu? _rgbcx;
     private readonly int _wave;
@@ -51,7 +51,7 @@ public sealed class BcnEncoderGpu : IDisposable
     /// <summary>Upload etcpak's division table (the kernels compile on first use, or in <see cref="WarmUpAsync"/>).</summary>
     public BcnEncoderGpu(Accelerator accelerator) : this(accelerator, RgbcxEncoderGpu.DefaultWave) { }
 
-    /// <summary>For tests: <paramref name="wave"/> blocks a launch with <see cref="BcnEncodeOptions"/>.</summary>
+    /// <summary>For tests: <paramref name="wave"/> blocks a launch with <see cref="BcnEncodeOptions"/> or <see cref="Bc7EncodeOptions"/>.</summary>
     internal BcnEncoderGpu(Accelerator accelerator, int wave)
     {
         ArgumentNullException.ThrowIfNull(accelerator);
@@ -63,8 +63,6 @@ public sealed class BcnEncoderGpu : IDisposable
         _tables.View.CopyFromCPU(t);
         _stageIn = new StageBuffer<byte>(accelerator);
         _stageOut = new StageBuffer<byte>(accelerator);
-        _bc7ScratchA = new StageBuffer<int>(accelerator);
-        _bc7ScratchB = new StageBuffer<int>(accelerator);
         _stageHalf = new StageBuffer<uint>(accelerator);
     }
 
@@ -78,7 +76,7 @@ public sealed class BcnEncoderGpu : IDisposable
         using var kernelLoads = KernelLoadBatch.Scope(_accelerator);   // one release for the whole warm-up
         bool all = formats.Length == 0;
         if (all || formats.Any(f => f != BcnFormat.Bc7 && !IsHalf(f))) await EnsureBcnKernelAsync();
-        if (all || formats.Contains(BcnFormat.Bc7)) await (_bc7 ??= new Bc7EncoderGpu(_accelerator)).WarmUpAsync();
+        if (all || formats.Contains(BcnFormat.Bc7)) await Bc7.WarmUpAsync(Bc7Default);
         if (all || formats.Any(IsHalf)) await (_bc6h ??= new Bc6hEncoderGpu(_accelerator)).WarmUpAsync();
     }
 
@@ -90,6 +88,14 @@ public sealed class BcnEncoderGpu : IDisposable
         foreach (var format in formats) options.Validate(format);
         using var kernelLoads = KernelLoadBatch.Scope(_accelerator);
         await (_rgbcx ??= new RgbcxEncoderGpu(_accelerator, _wave)).WarmUpAsync(formats, options);
+    }
+
+    /// <summary><inheritdoc cref="WarmUpAsync(BcnFormat[])"/> These are the ones that BC7 with <paramref name="options"/> needs.</summary>
+    public Task WarmUpAsync(Bc7EncodeOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        options.Validate();
+        return Bc7.WarmUpAsync(options);
     }
 
     private Task EnsureBcnKernelAsync()
@@ -169,6 +175,60 @@ public sealed class BcnEncoderGpu : IDisposable
         Validate(format, width, height);
         if (rgba < 4L * width * height) throw new ArgumentException("rgba too short.", nameof(rgba));
         if (blocks < BcnDecoderGpu.BlocksSize(format, width, height)) throw new ArgumentException("blocks too short.", nameof(blocks));
+    }
+
+    /// <summary>
+    /// Queue the encode of a picture into BC7 blocks as <paramref name="options"/> say: bc7enc's blocks. Large pictures take several launches;
+    /// <see cref="EncodeAsync(ArrayView1D{byte, Stride1D.Dense}, int, int, Bc7EncodeOptions, ArrayView1D{byte, Stride1D.Dense})"/> never has more than a few under way.
+    /// </summary>
+    public void Encode(ArrayView1D<byte, Stride1D.Dense> rgba, int width, int height, Bc7EncodeOptions options, ArrayView1D<byte, Stride1D.Dense> blocks)
+    {
+        ValidateBc7(rgba.Length, width, height, options, blocks.Length);
+        Bc7.Encode(rgba, width, height, options, blocks);
+    }
+
+    /// <summary>
+    /// Encode a picture into BC7 blocks as <paramref name="options"/> say (bc7enc's blocks), from device memory to device memory. The last launches may still be under way when the task
+    /// completes.
+    /// </summary>
+    public Task EncodeAsync(ArrayView1D<byte, Stride1D.Dense> rgba, int width, int height, Bc7EncodeOptions options, ArrayView1D<byte, Stride1D.Dense> blocks)
+    {
+        ValidateBc7(rgba.Length, width, height, options, blocks.Length);
+        return Bc7.EncodeAsync(rgba, width, height, options, blocks);
+    }
+
+    /// <summary>Encode a picture held by the host into BC7 blocks as <paramref name="options"/> say; returns the blocks (bc7enc's).</summary>
+    public async Task<byte[]> EncodeAsync(ReadOnlyMemory<byte> rgba, int width, int height, Bc7EncodeOptions options)
+    {
+        ValidateBc7(rgba.Length, width, height, options, long.MaxValue);
+        long n = 4L * width * height, size = BcnDecoderGpu.BlocksSize(BcnFormat.Bc7, width, height);
+        _stageIn.Ensure(n);
+        _stageOut.Ensure(size);
+        DeviceTransfer.Upload(_stageIn.View, rgba.Span.Slice(0, (int)n));
+        await EncodeAsync(_stageIn.View, width, height, options, _stageOut.View);
+        return await DeviceTransfer.DownloadAsync(_stageOut.View, size);
+    }
+
+    /// <summary>Encode a picture held in a browser TypedArray into BC7 blocks as <paramref name="options"/> say; returns the blocks (bc7enc's).</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("browser")]
+    public async Task<Uint8Array> EncodeAsync(TypedArray rgba, int width, int height, Bc7EncodeOptions options)
+    {
+        ValidateBc7(rgba.ByteLength, width, height, options, long.MaxValue);
+        long size = BcnDecoderGpu.BlocksSize(BcnFormat.Bc7, width, height);
+        _stageIn.Ensure(rgba.ByteLength);
+        _stageOut.Ensure(size);
+        DeviceTransfer.Upload(_stageIn.View, rgba);
+        await EncodeAsync(_stageIn.View, width, height, options, _stageOut.View);
+        return await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, size);
+    }
+
+    private static void ValidateBc7(long rgba, int width, int height, Bc7EncodeOptions options, long blocks)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        options.Validate();
+        Validate(BcnFormat.Bc7, width, height);
+        if (rgba < 4L * width * height) throw new ArgumentException("rgba too short.", nameof(rgba));
+        if (blocks < BcnDecoderGpu.BlocksSize(BcnFormat.Bc7, width, height)) throw new ArgumentException("blocks too short.", nameof(blocks));
     }
 
     /// <summary>Encode a picture held by the host; returns the blocks.</summary>
@@ -260,12 +320,7 @@ public sealed class BcnEncoderGpu : IDisposable
 
     private void Launch(ArrayView<byte> rgba, ArrayView<byte> blocks, int width, int height, BcnFormat format, long size)
     {
-        if (format == BcnFormat.Bc7)
-        {
-            _bc7 ??= new Bc7EncoderGpu(_accelerator);
-            long ints = Bc7EncoderGpu.ScratchInts(width, height);
-            _bc7.Encode(rgba, width, height, _bc7ScratchA.EnsureQueued(ints), _bc7ScratchB.EnsureQueued(ints), blocks);
-        }
+        if (format == BcnFormat.Bc7) Bc7.Encode(rgba, width, height, Bc7Default, blocks);
         else (_encode ??= KernelLoadBatch.Run(_accelerator, () => _accelerator.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int, int, int>(EncodeKernel)))((int)(size / 4), rgba, blocks, _tables.View, (int)format, width, height);
     }
 
@@ -430,8 +485,6 @@ public sealed class BcnEncoderGpu : IDisposable
         _tables.Dispose();
         _stageIn.Dispose();
         _stageOut.Dispose();
-        _bc7ScratchA.Dispose();
-        _bc7ScratchB.Dispose();
         _bc7?.Dispose();
         _bc6h?.Dispose();
         _rgbcx?.Dispose();

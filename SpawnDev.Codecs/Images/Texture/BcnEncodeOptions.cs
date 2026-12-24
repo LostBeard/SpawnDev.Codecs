@@ -65,7 +65,7 @@ public sealed record BcnEncodeOptions
 
     internal void Validate(BcnFormat format)
     {
-        if (format is BcnFormat.Bc7 or BcnFormat.Bc6hUnsigned or BcnFormat.Bc6hSigned) throw new ArgumentException($"{nameof(BcnEncodeOptions)} are for BC1 to BC5.", nameof(format));
+        if (format is BcnFormat.Bc7 or BcnFormat.Bc6hUnsigned or BcnFormat.Bc6hSigned) throw new ArgumentException($"{nameof(BcnEncodeOptions)} are for BC1 to BC5, {nameof(Bc7EncodeOptions)} for BC7.", nameof(format));
         if (Level is < 0 or > MaxLevel) throw new ArgumentOutOfRangeException(nameof(Level), "0 to 18");
         if (!Enum.IsDefined(Interpolation)) throw new ArgumentOutOfRangeException(nameof(Interpolation));
         if (ChannelRadius is < -1 or > 255) throw new ArgumentOutOfRangeException(nameof(ChannelRadius), "-1 to 255");

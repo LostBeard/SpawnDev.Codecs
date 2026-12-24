@@ -30,6 +30,10 @@
   `PaletteDither`). `PngEncodeOptions` is a record now, so `with` works on it.
 - **NEW: BC1 to BC5 textures at rgbcx's quality levels** (`BcnEncodeOptions`): 19 levels, blocks of three colours, transparent black, the way NVIDIA's and AMD's GPUs interpolate,
   and a search for the best ends of one-channel blocks. The blocks are the ones that rgbcx (bc7enc_rdo) writes. Without options nothing has changed.
+- **NEW: every setting of bc7enc for BC7 textures** (`Bc7EncodeOptions`): 5 uber levels, errors in luma and chroma or in red, green and blue (`Linear`, for normal maps and other
+  data) with weights of your own, the modes and partitions to choose from, and settings for blocks that compress better afterwards. The blocks are bc7enc's.
+- **BETTER: BC7 blocks are the same on every backend.** CUDA, OpenCL and WebGPU rounded some steps differently, so 1 to 5.5 % of their blocks were not bc7enc's (equally good ones).
+  Large pictures are coded in launches of up to 262144 blocks instead of one.
 - **NEW: BMP files of every kind** (`BmpEncodeOptions`): palettes of 4 bits and 1 bit (`Indexed4`, `Indexed1`), 16 bits (`Rgb565`, `Rgb555`, `Argb1555`, `Argb4444`), 32 bits
   without alpha (`Bgrx32`), RLE4 and RLE8 with the shortest codes there are (`Compressed`), top-down rows, the resolution and an ICC profile.
 - **BETTER: GIF palettes** (`GifEncoderGpu`): found by k-means instead of a median cut, 1.1 to 1.3 dB better at 64 and 256 colours and 3.2 dB at 2; the files got smaller as well.

@@ -518,10 +518,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ## bc7enc - BC7 block compression
 
 `Images/Texture/Bc7EncoderGpu.cs` ports bc7enc's BC7 search (modes 1 and 6 for opaque blocks, 5, 6 and 7 for blocks
-with alpha, at its default settings) so that our encoder writes the blocks bc7enc writes. Its least-squares weights,
+with alpha, with all its settings) so that our encoder writes the blocks bc7enc writes. Its least-squares weights,
 partition order and partition predictors are copied by `scripts/texture/extract_bc7enc_tables.py` into
 `Bc7EncTables.g.cs`. Source: the bc7enc.cpp that etcpak 0.9.15 builds (https://github.com/wolfpld/etcpak, after
-https://github.com/richgel999/bc7enc). bc7enc is offered under two licenses (MIT or public domain); we take the MIT one:
+https://github.com/richgel999/bc7enc), and for the settings the one of https://github.com/richgel999/bc7enc_rdo. bc7enc is offered under two licenses (MIT or public domain); we take the MIT one:
 
 ```
 MIT License

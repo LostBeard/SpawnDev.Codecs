@@ -11,10 +11,8 @@
 // BC3 / BC5 halves, the block order, and writes past the blocks (outputs are poisoned and longer).
 //
 // BC7 (bc7enc at its default settings, the blocks etcpak's portable module writes): the same pictures plus grey ramps,
-// partition-shaped two-colour blocks and alpha ramps / steps. bc7enc searches in float, so a GPU that rounds a division
-// or square root differently, or fuses a multiply-add, can land on another endpoint now and then: the test counts the
-// blocks that are byte-identical, and compares the PSNR of both encodings through our decoder (bit-exact with the
-// reference decoders).
+// partition-shaped two-colour blocks and alpha ramps / steps. bc7enc searches in float; our kernels round each step as
+// IEEE 754 says on every backend (ExactFloat), so every block has to be the same. Its other settings: Bc7OptionsTests.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -134,13 +132,7 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// BC7 against bc7enc: every block byte-identical where the float arithmetic is IEEE single precision step by step
-    /// (the CPU, Velocity and Wasm backends; a perceptual weight off by one already changes 1.2% of the blocks), and per
-    /// fixture our PSNR (RGBA, through our decoder) no more than 0.05 dB below bc7enc's. ILGPU's GPU backends contract
-    /// a * b + c and do not round division and square root correctly, so near-tie blocks (flat, smooth) can take another
-    /// endpoint or mode there: measured 10-27 on an RTX 4070, CUDA 98.97%, OpenCL 94.5%, WebGPU 94.7% identical, PSNR
-    /// never more than 0.01 dB lower. The GPUs must keep 90% (a broken kernel lands far below: the WebGPU driver
-    /// miscompile gave 1.4%).
+    /// BC7 against bc7enc: every block byte-identical on every backend (a perceptual weight off by one already changes 1.2% of the blocks), so also our PSNR (RGBA, through our decoder).
     /// </summary>
     [TestMethod(Timeout = 900000)]
     public async Task BcnEncoderGpu_Bc7_MatchesBc7enc()
@@ -187,8 +179,7 @@ public abstract partial class CodecsTestBase
             }
             Console.WriteLine("BcnEncoderGpu_Bc7_MatchesBc7enc:\n  " + string.Join("\n  ", report) + $"\n  total {same} / {blocks} blocks identical");
             True(fixtures >= 9, $"only {fixtures} BC7 fixtures");
-            bool exact = acc.AcceleratorType is AcceleratorType.CPU or AcceleratorType.Velocity or AcceleratorType.Wasm;
-            True(exact ? same == blocks : same * 100 >= blocks * 90,
+            True(same == blocks,
                 $"only {same} of {blocks} blocks identical with bc7enc ({acc.AcceleratorType}):\n" + string.Join("\n", report));
             True(failures.Count == 0, string.Join("\n", failures) + "\n" + string.Join("\n", report));
         }

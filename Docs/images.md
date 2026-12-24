@@ -432,9 +432,7 @@ For the others `EncodeAsync(rgba, width, height, format)` and
 `DecodeAsync(blocks, format, width, height)` have managed and `TypedArray` overloads; `Encode` / `Decode` take
 `ArrayView1D` buffers and are synchronous launchers. Sizes that are not a multiple of 4 repeat the edge pixels.
 The decoder is bit-exact with texture2ddecoder (29 fixtures). The BC1, BC3, BC4 and BC5 encoder is byte-identical with
-etcpak 0.9.15 (19 fixtures); the BC7 encoder is a port of bc7enc at its default settings (CPU, Velocity and Wasm are
-byte-identical with bc7enc on every block; CUDA, OpenCL and WebGPU are 94.5 to 99 % identical block for block, with the
-PSNR never more than 0.01 dB lower).
+etcpak 0.9.15 (19 fixtures), the BC7 encoder with bc7enc (at its default settings; for the others see below).
 
 BC6H, BC2 and the signed formats decode as Microsoft's DirectXTex does, bit for bit (every BC6H mode and the reserved ones; only the colours
 of BC2 are cut, as in BC1 and BC3, where DirectXTex rounds them). The BC6H encoder tries all 14 modes with the four likeliest partitions; on
@@ -457,6 +455,20 @@ Without options you get etcpak's: one quick look at each block.
 
 `Bc1Alpha` codes the opaque pixels of a block with transparent ones as rgbcx codes a block with black ones; `Bc2` has the colours of `Bc3`, and the signed formats
 search as the unsigned ones do. There is also an `EncodeAsync` from device memory to device memory: a high level makes many launches, and it never has more than a few under way.
+
+### BC7 with settings
+
+`EncodeAsync(rgba, width, height, options)` with `Bc7EncodeOptions` writes the blocks of bc7enc for any of its settings, bit for bit on every backend.
+
+| `Bc7EncodeOptions` | Default | |
+|---|---|---|
+| `UberLevel` | 0 | 0 to 4: how many variations of a block's indices are tried |
+| `Perceptual` | on | errors in luma and chroma; off: in red, green and blue, for normal maps and other data. `Bc7EncodeOptions.Linear` also sets the weights for it |
+| `Weights` | 128, 64, 16, 32 | what an error in luma, the two chromas and alpha counts (or in red, green, blue and alpha) |
+| `Modes`, `MaxPartitions` | all, 64 | the kinds of blocks and how many of the partitions to choose from: fewer are faster |
+| `LeastSquares`, `FilterPartitions` | on | improve the ends of each block; skip unlikely partitions |
+| `ForceAlpha` | off | code opaque blocks as those with alpha |
+| `FewerMode6Ends`, `PlainMode1LastBits`, `LastBitWeight`, `Mode1Weight` to `Mode7Weight`, `SimplePartitionWeight` | off, 1 | blocks with less variety, which compress better afterwards (with GDeflate or zlib) |
 
 ## Byte compression
 

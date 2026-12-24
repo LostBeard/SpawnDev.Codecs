@@ -28,7 +28,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 | GIF | complete | complete: k-means palettes (part101, right on Velocity and the CPU 2026-12-24), interlaced output and frames that are only the changed rectangle (part103, right on Velocity and the CPU 2026-12-24) |
 | BMP | BI_JPEG / BI_PNG rejected; RLE refused on WebGL | every layout, RLE4 / RLE8, top-down, resolution, ICC (part102, right on Velocity and the CPU 2026-12-24) |
 | PSD | PSD and PSB, every depth, colour mode, compression, layers, masks, channels, metadata (part104: psd-tools reads the same from 647 of its test files). Left out on purpose: composing layers, effects and text (that is an editor) | PSD and PSB, every colour mode, depth and compression, groups, masks, further channels, metadata (part105, right on Velocity and the CPU 2026-12-24) |
-| BCn | complete (part100) | every format (part100); BC1 to BC5 at etcpak's quality and at all of rgbcx's levels (part114, not run yet); bc7enc's default settings only: its options, bc7e's modes and rate-distortion (bc7enc_rdo) are missing; ETC2/ASTC later |
+| BCn | complete (part100) | every format (part100); BC1 to BC5 at etcpak's quality and at all of rgbcx's levels (part114, not run yet); BC7 with all of bc7enc's settings (part115, not run yet); bc7e's modes 0, 2, 3 and 4 and rate-distortion (bc7enc_rdo) are missing; ETC2/ASTC later |
 
 ## Audio
 
