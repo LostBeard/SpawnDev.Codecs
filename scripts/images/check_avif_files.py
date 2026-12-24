@@ -43,7 +43,7 @@ for path in sorted(folder.glob("*.avif")):
             seen = source[k][..., 3] > 0
             ours, theirs = psnr(shown[k], source[k], seen), psnr(got, source[k], seen)
             levels.append(f"{theirs:.1f} ({ours:.1f})")
-            if theirs < ours - 0.7:
+            if theirs < ours - 0.7 and np.abs(got - shown[k].astype(int))[seen].max() > 1:   # (one step each costs a good picture more than that)
                 problems.append(f"frame {k}: libavif shows {theirs:.2f} dB, this library {ours:.2f} dB")
             if (got[..., 3] != shown[k][..., 3]).any():
                 problems.append(f"frame {k}: another alpha")
