@@ -80,7 +80,7 @@ public sealed class AudioLoaderGpu : IDisposable
 
         int start = BehindId3(file);
         if (file.AsSpan(start).StartsWith("fLaC"u8)) return ([new SoundTrack(SoundCodec.Flac, null, [start == 0 ? file : file[start..]], 0, 0)], null);
-        // the first header of MPEG audio: 11 bits of 1; layer III is 1. Layer 0 is ADTS.
+        // the first header of MPEG audio: 11 bits of 1; the layer (3, 2, 1) as 1, 2, 3. 0 is ADTS.
         bool mpeg = file.Length > start + 1 && file[start] == 0xFF && (file[start + 1] & 0xE0) == 0xE0;
         if (AdtsReader.IsFrame(file, start)) return ([], AdtsReader.Read(file, start));
         if (!mpeg && file.AsSpan().IndexOf("OggS"u8) >= 0) return (OggSoundReader.Read(file), null);   // other data in front

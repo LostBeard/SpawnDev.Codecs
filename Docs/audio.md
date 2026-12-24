@@ -18,11 +18,11 @@ if (file.Audio is { } sound) Play(sound.Samples, sound.Channels, sound.SampleRat
 | File | Sound |
 |---|---|
 | Ogg (`.opus`, `.ogg`, `.oga`) | Opus (1 to 255 channels), Vorbis (1 to 8), FLAC |
-| MP3, FLAC | also behind ID3v2 tags |
-| WAV (RIFF, RIFX, RF64, BW64), Wave64 | PCM of 8 to 32 and 64 bits, 32 and 64-bit floating point, A-law, mu-law, ADPCM (Microsoft's, IMA's, Yamaha's), G.722, G.726, GSM, MP3 |
+| MP3, MP2, MP1, FLAC | also behind ID3v2 tags |
+| WAV (RIFF, RIFX, RF64, BW64), Wave64 | PCM of 8 to 32 and 64 bits, 32 and 64-bit floating point, A-law, mu-law, ADPCM (Microsoft's, IMA's, Yamaha's), G.722, G.726, GSM, MP3, MP2, MP1 |
 | AIFF, AIFC, AU | PCM of 8 to 32 bits, 32 and 64-bit floating point, A-law, mu-law, G.722, G.726; AIFC also IMA's ADPCM and GSM |
-| CAF | PCM, floating point, A-law, mu-law, ADPCM (Apple's packets, and Microsoft's and IMA's as in WAV), GSM, MP3, FLAC, Opus; AAC and ALAC come back in `UndecodedAudio` |
-| WebM, Matroska, MP4 (`.m4a`) | the first sound track: Opus, Vorbis, MP3, FLAC, PCM, in Matroska also what WAV has; AAC comes back in `UndecodedAudio` |
+| CAF | PCM, floating point, A-law, mu-law, ADPCM (Apple's packets, and Microsoft's and IMA's as in WAV), GSM, MP3, MP2, MP1, FLAC, Opus; AAC and ALAC come back in `UndecodedAudio` |
+| WebM, Matroska, MP4 (`.m4a`) | the first sound track: Opus, Vorbis, MP3, MP2, MP1, FLAC, PCM, in Matroska also what WAV has; AAC comes back in `UndecodedAudio` |
 | GSM (`.gsm`) | frames of GSM 06.10 without any header |
 | AAC (ADTS, `.aac`) | its frames, in `UndecodedAudio` |
 
@@ -291,6 +291,8 @@ literature; it contains no LAME code. FFmpeg decodes every test file without err
 float32, `WarmUpAsync` loads the kernels. MPEG-1 / 2 / 2.5 Layer III, mono and stereo, mid / side and intensity stereo,
 short and mixed blocks, free format, CRC frames and ID3v2 tags; gapless with the Info frame's delay and padding. Damaged
 frames come out as silence and keep their time. Bit-exact with minimp3 on 21 fixtures.
+It plays the other two layers of MPEG audio as well, MP2 (broadcasts, video CDs) and MP1 (`Mp3DecodeResult.Layer`): every table of bit
+allocations, joint stereo, free format and CRC frames, bit-exact with minimp3 on 28 fixtures and on the conformance streams of ISO/IEC 11172-4.
 
 ## Audio containers and helpers
 

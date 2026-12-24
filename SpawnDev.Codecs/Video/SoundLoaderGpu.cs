@@ -80,7 +80,7 @@ internal sealed record SoundTrack(SoundCodec Codec, byte[]? Config, IReadOnlyLis
         {
             "A_OPUS" when OpusDecodes(track.CodecPrivate) => SoundCodec.Opus,
             "A_VORBIS" => SoundCodec.Vorbis,
-            "A_MPEG/L3" => SoundCodec.Mp3,
+            "A_MPEG/L3" or "A_MPEG/L2" or "A_MPEG/L1" => SoundCodec.Mp3,
             "A_FLAC" => SoundCodec.Flac,
             "A_PCM/INT/LIT" or "A_PCM/INT/BIG" when bits is 8 or 16 or 24 or 32 => SoundCodec.Pcm,
             "A_PCM/FLOAT/IEEE" when bits is 32 or 64 => SoundCodec.Pcm,

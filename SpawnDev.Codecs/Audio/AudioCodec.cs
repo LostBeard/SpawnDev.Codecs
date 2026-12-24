@@ -16,6 +16,6 @@ public enum AudioCodec
     /// <summary>Vorbis.</summary>
     Vorbis,
 
-    /// <summary>MP3 (MPEG audio layer III).</summary>
+    /// <summary>MP3 (MPEG audio layer III; the loaders also play layers II and I, MP2 and MP1).</summary>
     Mp3
 }

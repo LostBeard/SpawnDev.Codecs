@@ -49,7 +49,7 @@ and reads back the finished file or picture. The same library and the same kerne
   LoadVideo, in every chroma format, bit depth and colour matrix, with Opus, Vorbis, MP3, FLAC or PCM sound.
 - **Audio:** an Opus decoder and an Opus encoder (SILK, CELT, hybrid, in-band FEC, DTX, automatic choice of the coder) that are
   byte-identical with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
-  and an MP3 encoder and decoder. `AudioLoaderGpu` turns a sound file (Ogg, MP3, FLAC, WAV, AIFF, AU, CAF, WebM, MP4, also with ADPCM, G.722, G.726 and GSM) into samples, and `SoundFileEncoderGpu` writes WAV, Wave64, AIFF, AU and CAF, with ADPCM too.
+  and an MP3 encoder and decoder. `AudioLoaderGpu` turns a sound file (Ogg, MP3, MP2, FLAC, WAV, AIFF, AU, CAF, WebM, MP4, also with ADPCM, G.722, G.726 and GSM) into samples, and `SoundFileEncoderGpu` writes WAV, Wave64, AIFF, AU and CAF, with ADPCM too.
 - **One API shape everywhere.** Every entry point has three overloads: data already on the accelerator (`ArrayView1D`),
   a JS typed array in the browser (`TypedArray`, never touching the .NET heap) and managed memory (`byte[]`).
 - **Bounded launches.** Serial stages (bit writers, entropy coders) are resumable chains of short launches, so no kernel
@@ -189,7 +189,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device); video files with inter frames, every intra mode and AV1's filters | `Av1DecoderGpu` (every AV1 tool: intra, inter with compound / scaled / OBMC / warped / inter-intra, intra block copy, palette, all loop filters, superres, film grain; 8 and 10-bit; IVF, WebM and MP4; bit-exact with libaom on its 242 conformance vectors); `Av1KeyframeDecoderGpu` is obsolete |
 | **Vorbis** | `OggVorbisEncoder` (a whole `.ogg` file), `VorbisEncoderGpu` (packets): all of libvorbis 1.3.7, quality -1 to 10 or a held bitrate, 8 .. 200 kHz, 1 to 255 channels; byte-identical with it | `VorbisAudioDecoderGpu` (any channel count, block switching, libvorbis parity) |
 | **FLAC** | `FlacEncoderGpu` (levels 0..8: fixed and LPC prediction, Rice coding, stereo decorrelation, MD5; any rate, 1..8 channels, 4..32 bits; every setting and metadata block of libFLAC) | `FlacDecoderGpu` (any conforming stream, 4..32 bits, MD5 check) |
-| **MP3** | `Mp3EncoderGpu` (MPEG-1 / 2 / 2.5 Layer III, CBR or VBR, short blocks, bit reservoir, mid / side, Info frame; written from ISO 11172-3 / 13818-3) | `Mp3DecoderGpu` (MPEG-1 / 2 / 2.5 Layer III, free format, intensity and mid / side stereo, gapless; bit-exact with minimp3) |
+| **MP3** | `Mp3EncoderGpu` (MPEG-1 / 2 / 2.5 Layer III, CBR or VBR, short blocks, bit reservoir, mid / side, Info frame; written from ISO 11172-3 / 13818-3) | `Mp3DecoderGpu` (MPEG-1 / 2 / 2.5 Layer III, MPEG-1 / 2 Layers II and I, free format, intensity and mid / side stereo, gapless; bit-exact with minimp3) |
 | **Opus** | `OpusEncoderGpu` (SILK, CELT and hybrid, chosen as libopus does: 2.5 .. 120 ms, CBR / VBR / constrained VBR, complexity 0..10 with the speech and music analysis, in-band FEC, DTX, 8 .. 48 kHz; byte-identical with libopus 1.5.2), `OpusMultistreamEncoderGpu` (surround sound, ambisonics, up to 255 channels); `OggOpusEncoder` (a whole `.opus` file, also with surround sound) | `OpusDecoderGpu` (SILK, CELT, hybrid, mode switches, redundancy, loss concealment, in-band FEC, DTX; equal to libopus 1.5.2), `OpusMultistreamDecoderGpu` (surround sound and up to 255 channels) |
 | **Textures** | `BcnEncoderGpu` (BC1 to BC7, BC6H from RGBA16F), `BcnRateDistortionGpu` (blocks that compress better) | `BcnDecoderGpu` (BC1 to BC7, BC6H to RGBA16F) |
 | **Compression** | `DeflateEncoderGpu` (zlib's own files, every level), `ZlibCompressorGpu`, `DeflateGpu`, `Lz4FrameCompressorGpu`, `SnappyCompressorGpu`, `GDeflateCompressorGpu`; `ShuffleFilterGpu` and `WeightPackGpu` (lossless tensor packing) | `DeflateDecoderGpu`, `InflateGpu`, `Lz4FrameDecompressorGpu`, `SnappyDecompressorGpu`, `GDeflateDecompressorGpu` |
@@ -250,7 +250,7 @@ Correctness is checked against the reference implementations, never against this
 | Vorbis decode | libvorbis (through libsndfile) | within 1e-4 per sample (observed 7.5e-7) |
 | Opus decode | libopus 1.5.2 (fixed point, built from source) | equal PCM and final range on every packet of 21 streams |
 | Opus encode | libopus 1.5.2 (fixed point, built from source) | byte-identical packets and equal final range on more than 250 streams: every coder, change between them, complexity, duration, rate mode and layout |
-| MP3 decode | minimp3 | bit-exact on 21 fixtures |
+| MP3, MP2 and MP1 decode | minimp3 | bit-exact on 49 fixtures and ISO's conformance streams of Layers I and II |
 | FLAC encode / decode | libFLAC, ffmpeg | our files decode to the source samples in libFLAC and in our decoder; the decoder reads 30 fixtures exactly |
 | MP4 / WebM muxing | `ffmpeg -c copy -fflags +bitexact` | byte-identical files on 10 MP4 and 21 WebM fixtures |
 

@@ -114,7 +114,7 @@ internal static class PcmFileReader
             7 => new PcmSampleFormat { Bytes = 1, Law = 2 },
             _ => null,
         };
-        if (tag == 0x55) return new SoundTrack(SoundCodec.Mp3, null, packets, rate, channels);
+        if (tag is 0x55 or 0x50) return new SoundTrack(SoundCodec.Mp3, null, packets, rate, channels);
         if (rate <= 0 || channels == 0) throw new InvalidDataException($"A sound of {channels} channels at {rate} Hz.");
         if (tag is 2 or 0x11)
         {

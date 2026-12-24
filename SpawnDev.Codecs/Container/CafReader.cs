@@ -88,7 +88,7 @@ internal static class CafReader
             if (!layout.IsValid(count)) throw new InvalidDataException($"CAF: ADPCM in packets of {packetBytes} bytes for {channels} channels.");
             return (new SoundTrack(SoundCodec.Adpcm, null, [All()], rate, count) { Adpcm = layout, Start = start, Length = play }, null);
         }
-        if (kind is ".mp3" or "mp3 ") return (new SoundTrack(SoundCodec.Mp3, null, [All()], rate, count) { Start = start, Length = play }, null);
+        if (kind is ".mp3" or "mp3 " or ".mp2" or ".mp1") return (new SoundTrack(SoundCodec.Mp3, null, [All()], rate, count) { Start = start, Length = play }, null);
 
         var packets = Packets(file.AsMemory(first, length), table, packetBytes, packetSamples);
         if (kind == "flac" && packets.Count > 0)

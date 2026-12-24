@@ -253,6 +253,7 @@ public abstract partial class CodecsTestBase
             await AssertWorkingMemoryIsWrittenFirstAsync(acc, enc, async () => file = await enc.EncodeAsync(pcm, 2, 44100, options));
             await AssertWorkingMemoryIsWrittenFirstAsync(acc, dec, async () => AsBytes((await dec.DecodeAsync(file)).Interleaved));
         }
+        await AssertWorkingMemoryIsWrittenFirstAsync(acc, dec, async () => AsBytes((await dec.DecodeAsync(ReadEmbedded(MpegLayer12Prefix + "sound.mpa"))).Interleaved));
     });
 
     /// <summary>Opus and Vorbis encoders. Their decoders have no reset: what they hold between packets is their state, so they are not here.</summary>

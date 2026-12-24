@@ -13,6 +13,8 @@
 - **NEW: the FLAC encoder has every setting libFLAC has** (`FlacEncodeOptions`): 4 to 32 bits a sample (24 at most so far), orders of linear prediction up to 32, all of
   libFLAC's windows (`FlacWindow`, also in the notation of its tool), the coefficients' precision, partition orders up to 15, a least bit rate for silence, the streamable subset, verifying,
   and every metadata block: seek table, pictures, cue sheet, applications. `FlacMetadata.Read` reads them from any FLAC file, `FlacDecodeResult.Metadata` has them after decoding.
+- **NEW: MP2 and MP1 play** (`Mp3DecoderGpu`, `AudioLoaderGpu`, `VideoLoaderGpu`): Layers II and I of MPEG audio, as files and in WAV, Wave64, Matroska, MP4 and CAF; every table of bit
+  allocations, joint stereo, free format. Bit for bit what minimp3 gives, also on ISO's conformance streams. They were refused so far. `Mp3DecodeResult.Layer` says which layer it was.
 - **Smaller FLAC files at levels 5 to 8**: level 8 analyses a block also in halves and thirds and tries out four orders for each. Three pieces of music come out 0.7 % smaller than
   libFLAC's at level 8 and 1.3 % at level 5. The files at levels 3 to 8 differ from those of 1.1.20; they are lossless as before.
 - **NEW: Vorbis files of 2000 and 2001 play** (`VorbisAudioDecoderGpu`, and with it every loader): their floors have type 0, which Xiph's encoders wrote up to 1.0 beta 4 and which was

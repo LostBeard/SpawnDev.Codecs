@@ -1,6 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt). See NOTICE.md for upstream attributions.
 //
 // The MP3 (MPEG-1 / 2 / 2.5 Layer III) decoder's kernels (port of minimp3, CC0 / public domain, github.com/lieff/minimp3).
+// Walk, Dct and Synth also serve Layers I and II, whose own kernels are in Mp3DecodeKernels.Layer12.cs.
 // Every function that touches codec data is minimp3's, line for line: header tests, frame sync (mp3d_find_frame /
 // mp3d_match_frame, free format included), the Xing / Info tag (minimp3_ex's mp3dec_check_vbrtag), side info
 // (L3_read_side_info), scalefactors (L3_decode_scalefactors, L3_read_scalefactors, L3_ldexp_q2), Huffman + requantize
@@ -40,7 +41,7 @@ using T = SpawnDev.Codecs.Audio.Mp3.Mp3DecodeTables;
 namespace SpawnDev.Codecs.Audio.Mp3;
 
 /// <summary>Kernels of the MP3 decoder (port of minimp3, CC0; see the file header).</summary>
-public static class Mp3DecodeKernels
+public static partial class Mp3DecodeKernels
 {
     /// <summary>The meta view (ints): walker state, stream facts, counts.</summary>
     public const int MLen = 0, MState = 1, MPos = 2, MRef = 3, MFree = 4, MFrames = 5, MCap = 6, MStream = 7, MLastBytes = 8,
@@ -408,8 +409,8 @@ public static class Mp3DecodeKernels
                     meta[MRate] = SampleRateHz(refHdr);
                     meta[MGranules] = TestMpeg1(refHdr) ? 2 : 1;
                     meta[MSrIdx] = MySampleRate(refHdr);
-                    if (GetLayer(refHdr) != 1) { state = StateDone; break; }   // Layer I / II: not decoded here
-                    int tag = CheckVbrTag(d, pos, fap, refHdr, scratch, meta, ints);
+                    // Layers I and II have no Info frame
+                    int tag = GetLayer(refHdr) == 1 ? CheckVbrTag(d, pos, fap, refHdr, scratch, meta, ints) : 0;
                     meta[MXing] = tag;
                     if (tag != 0) pos += fap;
                 }
@@ -444,7 +445,7 @@ public static class Mp3DecodeKernels
             fOff[frames] = pos;
             fBytes[frames] = size;
             fMain[frames] = stream;
-            stream += MainBytes(h, size);
+            if (GetLayer(h) == 1) stream += MainBytes(h, size);
             frames++;
             lastBytes = size;
             pos += size;
