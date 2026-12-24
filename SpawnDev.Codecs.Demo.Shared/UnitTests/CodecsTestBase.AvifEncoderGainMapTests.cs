@@ -187,12 +187,12 @@ public abstract partial class CodecsTestBase
             "RGB "u8.CopyTo(icc.AsSpan(16));
             var cases = new (string Name, int W, int H, AvifLook Look, bool HdrIsBase, AvifEncodeOptions Options, AvifGainMapOptions Map, double Least)[]
             {
-                ("SDR with HDR", 176, 144, AvifLook.Colour, false, new() { Quality = 90 }, new() { Quality = 90 }, 30),
-                ("SDR with HDR, map of 10 bits, 4 4 4", 175, 143, AvifLook.Colour, false, new() { Quality = 100, Chroma = full }, new() { Quality = 100, BitDepth = 10, Chroma = full }, 38),
-                ("alpha, half the size", 130, 98, AvifLook.SoftEdge, false, new() { Quality = 90 }, new() { Quality = 90, Scale = 2 }, 28),
-                ("luminance", 130, 98, AvifLook.Colour, false, new() { Quality = 90 }, new() { Quality = 90, Monochrome = true }, 26),
-                ("HDR with SDR, turned", 130, 98, AvifLook.Colour, true, new() { Quality = 95, BitDepth = 10, Chroma = full, MatrixCoefficients = 9, Orientation = 6 }, new() { Quality = 95, Chroma = full }, 28),
-                ("grid", 256, 192, AvifLook.Colour, false, new() { Quality = 90, GridColumns = 2, GridRows = 2, IccProfile = icc }, new() { Quality = 90, AlternateIccProfile = icc[..150] }, 30),
+                ("SDR with HDR", 176, 144, AvifLook.Colour, false, new() { Quality = 90 }, new() { Quality = 90 }, 54),
+                ("SDR with HDR, map of 10 bits, 4 4 4", 175, 143, AvifLook.Colour, false, new() { Quality = 100, Chroma = full }, new() { Quality = 100, BitDepth = 10, Chroma = full }, 61),
+                ("alpha, half the size", 130, 98, AvifLook.SoftEdge, false, new() { Quality = 90 }, new() { Quality = 90, Scale = 2 }, 51),
+                ("luminance", 130, 98, AvifLook.Colour, false, new() { Quality = 90 }, new() { Quality = 90, Monochrome = true }, 49),
+                ("HDR with SDR, turned", 130, 98, AvifLook.Colour, true, new() { Quality = 95, BitDepth = 10, Chroma = full, MatrixCoefficients = 9, Orientation = 6 }, new() { Quality = 95, Chroma = full }, 46),
+                ("grid", 256, 192, AvifLook.Colour, false, new() { Quality = 90, GridColumns = 2, GridRows = 2, IccProfile = icc }, new() { Quality = 90, AlternateIccProfile = icc[..150] }, 54),
             };
             foreach (var (name, w, h, look, hdrIsBase, options, mapOptions, least) in cases)
                 try

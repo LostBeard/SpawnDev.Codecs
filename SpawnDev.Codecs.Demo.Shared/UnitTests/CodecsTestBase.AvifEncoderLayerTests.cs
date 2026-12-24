@@ -34,14 +34,14 @@ public abstract partial class CodecsTestBase
             // (Least: the lowest PSNR of the whole picture's colours)
             var cases = new (string Name, int W, int H, AvifLook Look, AvifEncodeOptions Options, double Least)[]
             {
-                ("two layers", 176, 144, AvifLook.Colour, new() { LayerQualities = new[] { 20 } }, 31),
-                ("four layers, alpha", 175, 143, AvifLook.SoftEdge, new() { LayerQualities = new[] { 5, 25, 50 }, Quality = 80 }, 31),
-                ("grey", 200, 120, AvifLook.Grey, new() { LayerQualities = new[] { 10, 40 } }, 31),
-                ("4 4 4, 10 bits", 130, 97, AvifLook.CutOut, new() { LayerQualities = new[] { 30 }, Chroma = full, BitDepth = 10 }, 31),
+                ("two layers", 176, 144, AvifLook.Colour, new() { LayerQualities = new[] { 20 } }, 43),
+                ("four layers, alpha", 175, 143, AvifLook.SoftEdge, new() { LayerQualities = new[] { 5, 25, 50 }, Quality = 80 }, 45),
+                ("grey", 200, 120, AvifLook.Grey, new() { LayerQualities = new[] { 10, 40 } }, 46),
+                ("4 4 4, 10 bits", 130, 97, AvifLook.CutOut, new() { LayerQualities = new[] { 30 }, Chroma = full, BitDepth = 10 }, 40),
                 ("4 2 2", 98, 77, AvifLook.Colour, new() { LayerQualities = new[] { 30 }, Chroma = ChromaSampling.Yuv422 }, 30),
                 ("lossless in the end", 98, 51, AvifLook.SoftEdge, new() { LayerQualities = new[] { 10, 60 }, Lossless = true }, 99),
-                ("grid", 270, 200, AvifLook.SoftEdge, new() { LayerQualities = new[] { 15, 45 }, GridColumns = 2, GridRows = 2, Orientation = 6 }, 30),
-                ("one pixel", 1, 1, AvifLook.Colour, new() { LayerQualities = new[] { 30 } }, 20),
+                ("grid", 270, 200, AvifLook.SoftEdge, new() { LayerQualities = new[] { 15, 45 }, GridColumns = 2, GridRows = 2, Orientation = 6 }, 43),
+                ("one pixel", 1, 1, AvifLook.Colour, new() { LayerQualities = new[] { 30 } }, 32),
             };
             foreach (var (name, w, h, look, o, least) in cases)
                 try
