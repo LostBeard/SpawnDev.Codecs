@@ -5,7 +5,7 @@
 // quantizers by each configuration, curves of bytes against luma PSNR, compared by BD-rate, against libaom and against this encoder with every tool.
 //
 // AV1_BENCH_CLIP: a video instead of the two clips (anything ffmpeg reads); AV1_BENCH_FRAMES: how many frames of it (default 12); AV1_BENCH_CONFIGS: only
-// configurations whose name contains one of these (separated by commas; "everything" always runs); AV1_BENCH_LAMBDAS, AV1_BENCH_SPLITS,
+// configurations whose name contains one of these (separated by commas; "everything" always runs, unless AV1_BENCH_EVERYTHING=0: then the first one that runs is what the others are compared with); AV1_BENCH_LAMBDAS, AV1_BENCH_SPLITS,
 // AV1_BENCH_SPLITBITS, AV1_BENCH_DROPS: values of IntraLambdaDivisor, SplitSteps, IntraSplitBits (these two with 8x8 blocks), DropLambdaDivisor (with 8x8 and
 // large blocks) to add, each a configuration; AV1_BENCH_PRICEDLAMBDAS: IntraLambdaDivisor with the intra modes at their real prices and 8x8 blocks (compare
 // "with 8x8 blocks"); AV1_BENCH_DEADZONES, AV1_BENCH_INTRADEADZONES: dead zones in 1/128 of a step to add,
@@ -44,6 +44,7 @@ public abstract partial class CodecsTestBase
             RequireFeatures(acc, SerialStreamKernels);
             int count = int.Parse(Environment.GetEnvironmentVariable("AV1_BENCH_FRAMES") ?? "12", CultureInfo.InvariantCulture);
             var only = (Environment.GetEnvironmentVariable("AV1_BENCH_CONFIGS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries);
+            bool withEverything = Environment.GetEnvironmentVariable("AV1_BENCH_EVERYTHING") != "0";
             // the tools: probabilities, restoration, filter intra, edge filter, CDEF
             Av1InterFrameEncoderGpu Make(bool adapt = true, bool restore = true, bool filterIntra = true, bool edge = true, bool cdef = true, int unit = 0)
                 => new(acc) { AdaptProbabilities = adapt, Restoration = restore, RestorationUnitSize = unit, FilterIntra = filterIntra, IntraEdgeFilter = edge, Cdef = cdef };
@@ -208,10 +209,11 @@ public abstract partial class CodecsTestBase
                     Console.WriteLine($"[report] libaom crf {q / 4}: {obu.Length} B, luma PSNR {reference[^1].Psnr:F2} dB");
                 }
 
-                List<(double Bytes, double Psnr)>? everything = null, everythingKey = null;
+                List<(double Bytes, double Psnr)>? everything = null, everythingKey = null;   // or the first configuration, where that one is left out
+                string first = "";
                 foreach (var (config, make) in configs)
                 {
-                    if (config != "everything" && only.Length > 0 && !only.Any(config.Contains)) continue;
+                    if (config == "everything" ? !withEverything : only.Length > 0 && !only.Any(config.Contains)) continue;
                     var curve = new List<(double Bytes, double Psnr)>();
                     var keyCurve = new List<(double Bytes, double Psnr)>();   // the key frame by itself: what it saves the frames after it may pay for
                     string detail = "";
@@ -253,11 +255,12 @@ public abstract partial class CodecsTestBase
                         }
                         curve.Add((bytes, LumaPsnr(clip, recon.ToList(), w, h)));
                         keyCurve.Add((key, LumaPsnr(clip.Take(1).ToList(), recon.Take(1).ToList(), w, h)));
-                        detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F2} dB, {clock.Elapsed.TotalMilliseconds / clip.Count:F0} ms a frame";
+                        detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F3} dB, {clock.Elapsed.TotalMilliseconds / clip.Count:F0} ms a frame";
                     }
+                    if (everything == null) first = config == "everything" ? "every tool" : config;
                     everything ??= curve;
                     everythingKey ??= keyCurve;
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(everything, curve):+0.0;-0.0;0.0} % against every tool (the key frame alone {BdRate(everythingKey, keyCurve):+0.0;-0.0;0.0} %), " +
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(everything, curve):+0.0;-0.0;0.0} % against {first} (the key frame alone {BdRate(everythingKey, keyCurve):+0.0;-0.0;0.0} %), " +
                         $"{BdRate(reference, curve):+0.0;-0.0;0.0} % against libaom{detail}");
                 }
             }
