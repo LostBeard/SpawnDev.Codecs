@@ -1,8 +1,8 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The AV1 encoder's transform types for inter blocks and its blocks of 16x8 and 8x16 (Plans/PLAN-Encoders-Full-Coverage.md, M10 c). The scenes are made for them. Types: in every frame each
+// The AV1 encoder's transform types for inter blocks, its blocks of 16x8 and 8x16 and its overlapped blocks (Plans/PLAN-Encoders-Full-Coverage.md, M10 c). The scenes are made for them. Types: in every frame each
 // cell of 8x8 pixels of a still picture changes by a pattern of its own, which one of the sixteen types codes with few levels: even, rising, falling or a single line, each way. Blocks: areas
-// that move each its own way, with edges in the middle of the 16x16 positions. Our decoder and ffmpeg's are the judges of the reconstruction.
+// that move each its own way, with edges in the middle of the 16x16 positions. Overlap: a texture that turns and grows. Our decoder and ffmpeg's are the judges of the reconstruction.
 
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
@@ -50,15 +50,29 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_RectangularBlocks_DecodesToTheReconstruction()
         => Av1ChoiceAsync("blocks of 16x8 and 8x16", Av1AreasSample, (enc, on) => { enc.SmallBlocks = true; enc.RectangularBlocks = on; }, enc => enc.CountHalvesAsync(), 0.99);
 
+    /// <summary>A texture that turns and grows around the picture's middle: no two blocks of it move the same way.</summary>
+    private static int Av1TurningSample(int w, int x, int y, int f, int most)
+    {
+        double angle = f * 0.022, scale = 1 - f * 0.012, dx = x - w * 0.5, dy = y - w * 0.35;
+        double px = (dx * Math.Cos(angle) - dy * Math.Sin(angle)) * scale, py = (dx * Math.Sin(angle) + dy * Math.Cos(angle)) * scale;
+        double v = 126 + 42 * Math.Sin(px * 0.33 + 2.3 * Math.Sin(py * 0.081)) + 38 * Math.Cos(py * 0.29 + 2.1 * Math.Sin(px * 0.067)) + 12 * Math.Sin(px * 0.8 + py * 0.61);
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    /// <summary>With and without overlapped block motion: large and small blocks use it.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_OverlappedBlocks_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("overlapped blocks", Av1TurningSample, (enc, on) => { enc.SmallBlocks = true; enc.OverlappedBlocks = on; }, enc => enc.CountOverlapsAsync(), 0.995);
+
     /// <summary>All of the inter frames' options that files do not have yet, at once: what each finds must hold beside the others.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_EveryNewTool_DecodesToTheReconstruction()
         => Av1ChoiceAsync("every new tool", Av1AreasSample, (enc, on) =>
         {
             enc.SmallBlocks = true;
-            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = on;
+            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = on;
             enc.OlderInterval = 3;
-        }, async enc => (await enc.CountHalvesAsync()).Concat(new[] { (await enc.CountTransformTypesAsync()).Skip(1).Sum() }).ToArray(), 1);
+        }, async enc => (await enc.CountHalvesAsync()).Concat(await enc.CountOverlapsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum()).ToArray(), 1);
 
     /// <summary>
     /// With and without a choice (<paramref name="set"/>), in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in

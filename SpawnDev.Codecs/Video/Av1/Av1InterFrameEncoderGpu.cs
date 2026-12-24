@@ -110,6 +110,14 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     internal double HalvesSteps = 0.75;
 
     /// <summary>
+    /// Inter blocks of one reference may overlap those above and to the left of them (OBMC): next to an edge, what the neighbour's vector shows is blended in. Not in lossless frames.
+    /// </summary>
+    internal bool OverlappedBlocks { get; set; }
+
+    /// <summary>With <see cref="OverlappedBlocks"/>: how much closer, in quantizer steps (the AC step) of the difference in all planes, a block has to be that way.</summary>
+    internal double OverlapSteps = 0.25;
+
+    /// <summary>
     /// Inter blocks choose their transform type, of the sixteen that AV1 has (twelve for 16x16; larger blocks have the DCT): where what the prediction leaves over lies along an edge of
     /// the block, or is a few pixels, another type than the DCT has fewer levels. Not for lossless frames, which have none.
     /// </summary>
@@ -534,11 +542,44 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => { if (OlderReference) await LoadReferenceChoiceAsync(); },
             async () => { if (OlderReference & CompoundPrediction) await LoadPairsAsync(); },
             async () => { if (RectangularBlocks) await LoadHalvesAsync(); },
+            async () => { if (OverlappedBlocks) await LoadOverlapAsync(); },
             async () => { if (InterpolationFilters | FrameFilter != null) await LoadFiltersAsync(); });
     }
 
     private async Task LoadReferenceChoiceAsync() => _chooseReference ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
         Av1InterEncodeKernels.ReferenceKernel);
+
+    private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>? _allowOverlap;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _chooseOverlap;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _selectOverlap;
+
+    private Task LoadOverlapAsync()
+    {
+        var a = _acc;
+        return _allowOverlap != null & _chooseOverlap != null & _selectOverlap != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+            async () => _allowOverlap = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1OverlapKernels.AllowKernel),
+            async () => _chooseOverlap = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, int>(Av1OverlapKernels.ChooseKernel),
+            async () => _selectOverlap = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1OverlapKernels.SelectKernel));
+    }
+
+    /// <summary>
+    /// The blocks that overlap their neighbours, to the mode info, and their prediction to <c>_frame</c>, which has the plain one of every block; the task has how many there are. After the
+    /// vectors and filters of all blocks are settled.
+    /// </summary>
+    private async Task<Task<int[]>> ChooseOverlapAsync(int qAc)
+    {
+        await LoadOverlapAsync();
+        var plain = (_prediction ??= _acc.Allocate1D<int>(_frameInts)).View;
+        plain.CopyFrom(Frame);
+        _allowOverlap!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _p);
+        for (int plane = 0; plane < 3; plane++) Predict(plane);
+        _filterCount.View.MemSetToZero();
+        _chooseOverlap!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _source!.View, plain, _frame!.View, _mi.View, _filterCount.View, _p, (int)(qAc * OverlapSteps));
+        var count = _filterCount.CopyToHostAsync();
+        _selectOverlap!(new Index1D(_frameInts), plain, _frame.View, _mi.View, _p);
+        return count;
+    }
 
     private async Task LoadHalvesAsync()
         => _halves ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
@@ -665,7 +706,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _downsample(new Index1D(quarter), _half.View, _quarter!.View, 0, _halfW, _halfW, _halfH, 0, _quarterW);
         bool hasOlder = _olderAt > 0, pairs = hasOlder & !_olderIsLast & CompoundPrediction;
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
-            hasOlder, hasOlder & _sinceOlder + 1 >= OlderInterval, pairs, TransformTypes & baseQIndex > 0));
+            hasOlder, hasOlder & _sinceOlder + 1 >= OlderInterval, pairs, TransformTypes & baseQIndex > 0,
+            OverlappedBlocks & baseQIndex > 0));
         int newMvCost = AcStep(baseQIndex) * 3 / 2;   // as the VP9 encoder's cost of a coded vector
         if (hasOlder & !_olderIsLast)
         {
@@ -724,6 +766,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int qDc = DcStep(baseQIndex), qAc = AcStep(baseQIndex);
         var filtersUsed = InterpolationFilters | FrameFilter != null ? ChooseFilters(qAc) : null;
         for (int plane = 0; plane < 3; plane++) Predict(plane);
+        var overlapCount = LastSyntax.Overlaps ? await ChooseOverlapAsync(qAc) : null;
         if (baseQIndex == 0) await CodeLosslessAsync();
         else
         {
@@ -755,6 +798,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
 
         if (pairCount != null && (await pairCount)[0] == 0) SetSyntax(LastSyntax with { Pairs = false });   // no block says anything
+        if (overlapCount != null && (await overlapCount)[0] == 0) SetSyntax(LastSyntax with { Overlaps = false });
 
         int length = await EncodeSymbolsAsync(width, height, tiles, output);
         _undo = (AdaptProbabilities, kept, _olderIsLast, _sinceOlder);
@@ -840,6 +884,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowHp, 1), syntax.HighPrecision ? 1 : 0);
         if (syntax.Pairs != LastSyntax.Pairs)
             _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.ReferenceMode, 1), syntax.Pairs ? 2 : 0);
+        if (syntax.Overlaps != LastSyntax.Overlaps)
+            _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SwitchableMotionMode, 1), syntax.Overlaps ? 1 : 0);
         if (syntax.Filter != LastSyntax.Filter)
             _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.InterpFilterFrame, 1), syntax.Filter);
         _p.AllTypes = syntax.AllTypes ? 1 : 0;
@@ -1181,6 +1227,20 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             if (size is not (Av1InterEncodeKernels.Block16x8 or Av1InterEncodeKernels.Block8x16) || mi[m + Av1Mi.Origin] != ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols)) continue;
             n[size == Av1InterEncodeKernels.Block16x8 ? 0 : 1]++;
             if (mi[m + Av1Mi.Skip] == 0) n[2]++;
+        }
+        return n;
+    }
+
+    /// <summary>With <see cref="OverlappedBlocks"/>: the last frame's blocks that overlap their neighbours, those of 16x16 and smaller ones (diagnostics).</summary>
+    internal async Task<int[]> CountOverlapsAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[2];
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+        {
+            int m = cell * Av1Mi.Stride;
+            if (mi[m + Av1Mi.MotionMode] != 0 && mi[m + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
+                n[mi[m + Av1Mi.BSize] - 1 >= Av1InterEncodeKernels.Block16x16 ? 0 : 1]++;
         }
         return n;
     }

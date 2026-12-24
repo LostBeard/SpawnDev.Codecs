@@ -61,7 +61,8 @@ internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool St
 /// <param name="RefreshOlder">The frame takes slot 1 too.</param>
 /// <param name="Pairs">Every block says whether it has one reference or two (reference_select).</param>
 /// <param name="AllTypes">The blocks may have any transform type their size allows (reduced_tx_set 0).</param>
-internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, bool Older = false, bool RefreshOlder = false, bool Pairs = false, bool AllTypes = false);
+/// <param name="Overlaps">Blocks of one reference beside an inter block say whether they overlap it (is_motion_mode_switchable).</param>
+internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, bool Older = false, bool RefreshOlder = false, bool Pairs = false, bool AllTypes = false, bool Overlaps = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -480,7 +481,7 @@ internal static class Av1KeyframeFraming
     /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, force_integer_mv = 0 with
     /// screen content tools or without): shown, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
     /// the frame's disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01), but for an older one in slot 1,
-    /// one reference a block or two, vectors and interpolation filters as <paramref name="syntax"/> says, SIMPLE motion mode, identity global motion.
+    /// one reference a block or two, vectors and interpolation filters as <paramref name="syntax"/> says, plain or overlapped block motion as it says, identity global motion.
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
@@ -506,7 +507,7 @@ internal static class Av1KeyframeFraming
         bool everyBlocks = syntax.Filter == Av1InterEncodeKernels.SwitchableFilter;
         bw.WriteFlag(everyBlocks);                      // is_filter_switchable
         if (!everyBlocks) bw.WriteBits(syntax.Filter, 2);   // interpolation_filter
-        bw.WriteFlag(false);                            // is_motion_mode_switchable
+        bw.WriteFlag(syntax.Overlaps);                  // is_motion_mode_switchable
         // no order hints: use_ref_frame_mvs = 0 (no bit)
         if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf
 

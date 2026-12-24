@@ -15,7 +15,7 @@
 // with a filter for each block at these values of FilterCostDivisor; AV1_BENCH_OLDER: what files have, with an older reference every so many frames that has to be so many steps closer
 // (OlderInterval/OlderSteps, such as 8/0.5), with a third number also blocks of both that have to be so many steps closer (CompoundSteps, 8/0.5/0.5); AV1_BENCH_TYPES=1:
 // what files have, with every transform type for inter blocks, and that with each of AV1_BENCH_OLDER too; AV1_BENCH_HALVES: what files have, with blocks of 16x8 and 8x16 that
-// have to be so many steps closer (HalvesSteps, such as 0.75).
+// have to be so many steps closer (HalvesSteps, such as 0.75); AV1_BENCH_OVERLAP: the same with overlapped block motion (OverlapSteps, such as 0.25).
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -114,6 +114,11 @@ public abstract partial class CodecsTestBase
             {
                 double steps = double.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add(($"files, 16x8 and 8x16 {part}", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.RectangularBlocks = true; e.HalvesSteps = steps; return e; }));
+            }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_OVERLAP") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                double steps = double.Parse(part, CultureInfo.InvariantCulture);
+                configs.Add(($"files, overlapped blocks {part}", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.OverlappedBlocks = true; e.OverlapSteps = steps; return e; }));
             }
             bool everyType = Environment.GetEnvironmentVariable("AV1_BENCH_TYPES") == "1";
             if (everyType) configs.Add(("files, every transform type", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.TransformTypes = true; return e; }));

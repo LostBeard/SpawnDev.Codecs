@@ -142,6 +142,10 @@ internal static class Av1InterEncodeKernels
         // what the prediction reads: the planes as the key frame encoder's reconstruction has them (the same layout
         // for the frame and its one reference, unscaled, which is read inside the picture: samples past it repeat its edge)
         c[MetaAt + Av1FrameMeta.NumPlanes] = 3;
+        // the tiles, over whose edges no block overlaps (Av1InterPred)
+        c[MetaAt + Av1FrameMeta.TileCols] = p.TileCols; c[MetaAt + Av1FrameMeta.TileRows] = p.TileRows;
+        for (int k = 0; k <= p.TileCols; k++) c[MetaAt + Av1FrameMeta.MiColStarts + k] = Math.Min(k * p.TileWidthSb * 16, p.FrameMiCols);
+        for (int k = 0; k <= p.TileRows; k++) c[MetaAt + Av1FrameMeta.MiRowStarts + k] = Math.Min(k * p.TileHeightSb * 16, p.FrameMiRows);
         c[MetaAt + Av1FrameMeta.SsX] = SsX(p, 1); c[MetaAt + Av1FrameMeta.SsY] = SsY(p, 1);
         c[MetaAt + Av1FrameMeta.BitDepth] = p.BitDepth;
         c[MetaAt + Av1FrameMeta.FrameWidth] = p.Width; c[MetaAt + Av1FrameMeta.FrameHeight] = p.Height;   // the loop filter's bounds
@@ -1548,7 +1552,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// Merge pass, after the skip pass, for <paramref name="log2"/> 1, 2, 3: thread = one position of a 16x16, 32x32, 64x64 block that lies inside the picture
     /// (raster; the picture's width in such blocks, rounded down, a row). Its four quarters become that block where each is one block, all four are predicted
-    /// with the same vectors and filter from the same references and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
+    /// with the same vectors and filter from the same references, none overlaps its neighbours and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
     /// 8x8 blocks have chroma of 4x4, whose filters are of four taps where a 16x16 block's are of eight: they are merged where the vector ends on whole chroma samples, or chroma is full.
     /// (With 4:2:2 it is of 4x8: across only.)
     /// </summary>
@@ -1565,7 +1569,7 @@ internal static class Av1InterEncodeKernels
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
             same &= mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]
                 & mi[m + Av1Mi.RefFrame] == mi[first + Av1Mi.RefFrame] & mi[m + Av1Mi.RefFrame1] == mi[first + Av1Mi.RefFrame1] & mi[m + Av1Mi.Mv1] == mi[first + Av1Mi.Mv1]
-                & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter];
+                & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter] & mi[m + Av1Mi.MotionMode] == 0;
         }
         if (!same) return;
         for (int r = 0; r < size4; r++)
@@ -2073,6 +2077,10 @@ internal static class Av1InterEncodeKernels
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(reference, second), p, out int modeCtx);
         InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
             constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
+        // read_motion_mode: use_obmc, where no frame has warped motion
+        if (constants[MetaAt + Av1FrameMeta.SwitchableMotionMode] != 0 & !pair)
+            if (Av1OverlapKernels.HasNeighbour(mi, p, miRow, miCol, w4, h4, p.TileMiRowStart, p.TileMiColStart))
+                Bool(sym, slotBase, ref n, Av1ContextLayout.ObmcCdf + bsize * 3, mi[own + Av1Mi.MotionMode]);
         // read_mb_interp_filter: not for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
         if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter & mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode)
             Symbol(sym, slotBase, ref n, Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, 0) * 4, mi[own + Av1Mi.InterpFilter] & 0xFFFF, BlockFilters);
