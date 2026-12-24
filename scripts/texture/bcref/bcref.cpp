@@ -1,11 +1,26 @@
 // A DLL around the texture encoders of bc7enc_rdo (Richard Geldreich, Jr., MIT or public domain; https://github.com/richgel999/bc7enc_rdo), for the fixtures and
 // comparisons of SpawnDev.Codecs: rgbcx (BC1, BC3, BC4, BC5), bc7enc and bc7e (BC7; bc7e is Binomial LLC's, Apache 2.0). Built by build.bat; the sources are not part of this
 // repository.
+#include <assert.h>
 #include <math.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <algorithm>
+#include <random>
+#include <string>
+#include <vector>
 #include "rgbcx.h"
-#include "bc7enc.h"
+#include "utils.h"
+// its last step, which takes the finished blocks, is private; and it prints its settings
+#define printf(...) ((void)0)
+#define private public
+#include "rdo_bc_encoder.h"   // and bc7enc.h, which may be included only once
+#undef private
+#include "rdo_bc_encoder.cpp"
+#undef printf
 namespace bc7e
 {
 #include "bc7e.cpp"
@@ -114,4 +129,71 @@ API void bc7e_blocks(const int* ints, const uint8_t* rgba, uint8_t* out, int n)
     bc7e::bc7e_compress_block_params p = {};
     put_params(p, const_cast<int*>(ints), false);
     bc7e::bc7e_compress_blocks((uint32_t)n, (uint64_t*)out, (const uint32_t*)rgba, &p);
+}
+
+// The rate-distortion pass over finished blocks (in place). format: 1, 3, 4, 5 or 7
+// ints: look-back bytes, two matches, moved matches, handling of very smooth areas, threads (1: one part), BC1 blocks of three colours, those with transparent black, approximation
+// floats: lambda, smooth block scale (below 0: chosen from lambda), greatest deviation of a smooth block
+API int rdo_blocks(int format, const int* ints, const float* floats, const uint8_t* rgba, int width, int height, uint8_t* blocks)
+{
+    rgbcx::init((rgbcx::bc1_approx_mode)ints[7]);
+    utils::image_u8 image(width, height);
+    memcpy(&image(0, 0), rgba, (size_t)width * height * 4);
+    rdo_bc::rdo_bc_params p;
+    p.m_dxgi_format = format == 1 ? DXGI_FORMAT_BC1_UNORM : format == 3 ? DXGI_FORMAT_BC3_UNORM : format == 4 ? DXGI_FORMAT_BC4_UNORM : format == 5 ? DXGI_FORMAT_BC5_UNORM : DXGI_FORMAT_BC7_UNORM;
+    p.m_lookback_window_size = (uint32_t)ints[0];
+    p.m_rdo_try_2_matches = ints[1] != 0;
+    p.m_rdo_allow_relative_movement = ints[2] != 0;
+    p.m_rdo_ultrasmooth_block_handling = ints[3] != 0;
+    p.m_rdo_multithreading = ints[4] > 1;
+    p.m_rdo_max_threads = (uint32_t)ints[4];
+    p.m_use_bc1_3color_mode = ints[5] != 0;
+    p.m_use_bc1_3color_mode_for_black = ints[6] != 0;
+    p.m_bc1_mode = (rgbcx::bc1_approx_mode)ints[7];
+    p.m_rdo_lambda = floats[0];
+    p.m_custom_rdo_smooth_block_error_scale = floats[1] >= 0;
+    if (floats[1] >= 0) p.m_rdo_smooth_block_error_scale = floats[1];
+    p.m_rdo_max_smooth_block_std_dev = floats[2];
+    rdo_bc::rdo_bc_encoder encoder;
+    if (!encoder.init(image, p)) return 0;
+    size_t size = (size_t)encoder.get_total_blocks() * (format == 1 || format == 4 ? 8 : 16);
+    void* data = format == 1 || format == 4 ? (void*)encoder.m_packed_image8.data() : (void*)encoder.m_packed_image16.data();
+    memcpy(data, blocks, size);
+    if (!encoder.postprocess_rdo()) return 0;
+    memcpy(blocks, data, size);
+    return 1;
+}
+
+// the scales of its very smooth areas (120 or -1), one float a block
+API void rdo_smooth(const uint8_t* rgba, int width, int height, float* scales)
+{
+    utils::image_u8 image(width, height);
+    memcpy(&image(0, 0), rgba, (size_t)width * height * 4);
+    image.crop_dup_borders((width + 3) & ~3, (height + 3) & ~3);
+    uint32_t w = image.width() / 4, h = image.height() / 4;
+    auto s = rdo_bc::compute_block_mse_scales(image, w, h, w * h, false);
+    memcpy(scales, s.data(), s.size() * 4);
+}
+
+// The pass itself with all its parameters, for blocks of one kind: format 1, 4 (red) or 7; rgba: 16 pixels a block
+// ints: look-back bytes, two matches, moved matches, blocks without error stay, 4 weights; floats: lambda, smooth block scale, greatest deviation of a smooth block, greatest rise of a block's error
+API int ert_blocks(int format, const int* ints, const float* floats, const uint8_t* rgba, uint8_t* blocks, int n)
+{
+    rgbcx::init(rgbcx::bc1_approx_mode::cBC1Ideal);
+    ert::reduce_entropy_params p;
+    p.m_lookback_window_size = (uint32_t)ints[0];
+    p.m_try_two_matches = ints[1] != 0;
+    p.m_allow_relative_movement = ints[2] != 0;
+    p.m_skip_zero_mse_blocks = ints[3] != 0;
+    for (int k = 0; k < 4; k++) p.m_color_weights[k] = (uint32_t)ints[4 + k];
+    p.m_lambda = floats[0];
+    p.m_smooth_block_max_mse_scale = floats[1];
+    p.m_max_smooth_block_std_dev = floats[2];
+    p.m_max_allowed_rms_increase_ratio = floats[3];
+    rdo_bc::rdo_bc_encoder::unpacker_funcs f;
+    f.m_mode = rgbcx::bc1_approx_mode::cBC1Ideal;
+    f.m_allow_3color_mode = f.m_use_bc1_3color_mode_for_black = true;
+    uint32_t bytes = format == 7 ? 16 : 8, modified = 0;
+    return ert::reduce_entropy(blocks, (uint32_t)n, bytes, bytes, 4, 4, format == 7 ? 4 : format == 1 ? 3 : 1, (const ert::color_rgba*)rgba, p, modified,
+        format == 7 ? f.unpack_bc7_block : format == 1 ? f.unpack_bc1_block : f.unpack_bc4_block, &f);
 }

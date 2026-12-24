@@ -570,6 +570,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## ert and rdo_bc_encoder (bc7enc_rdo) - rate-distortion for BCn blocks
+
+`Images/Texture/BcnRateDistortionKernels.cs` and `BcnRateDistortionGpu.cs` are a port of bc7enc_rdo's rate-distortion pass so that our pass writes the blocks it writes. Source:
+https://github.com/richgel999/bc7enc_rdo (ert.cpp, ert.h, rdo_bc_encoder.cpp, rdo_bc_encoder.h). It is offered under two licenses (MIT or public domain); we take the MIT one, whose text
+is above with rgbcx (Copyright (c) 2020-2021 Richard Geldreich, Jr.).
+
 ## bc7e (bc7enc_rdo) - BC7 with all eight modes
 
 `Images/Texture/Bc7AllModesKernels.cs`, `Bc7AllModesEncoderGpu.cs`, `Bc7AllModesEncodeOptions.cs` and parts of `Bc7CellKernels.cs` are a port of bc7e (bc7e.ispc) so that

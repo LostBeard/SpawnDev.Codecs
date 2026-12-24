@@ -494,6 +494,33 @@ The presets are `UltraFast`, `VeryFast`, `Fast`, `Basic`, `Slow`, `VerySlow` and
 | `Perceptual`, `Weights`, `AlphaWeightFactors` | on; 128, 64, 16, 256; 1 | how errors are measured, what they count, and other weights for modes 6 and 7 in blocks with alpha |
 | `Mode4Channels`, `Mode5Channels`, `Mode4Indices`, `Mode4ColoursWithAlpha`, `Mode5ColoursWithAlpha` | all | which channel may have indices of its own, and which indices are the finer ones |
 
+### Textures that compress better
+
+BCn blocks have a fixed size, but a texture's file is usually compressed once more (Deflate, LZ4, GDeflate, Zstandard). `BcnRateDistortionGpu` changes finished blocks of any encoder so that
+this works better: a block takes over runs of bytes from the blocks before it where the error grows little. What it writes is the same as bc7enc_rdo's, bit for bit on every backend, and an
+ordinary texture. It takes every format but BC6H.
+
+```csharp
+using var encoder = new BcnEncoderGpu(accelerator);
+using var reducer = new BcnRateDistortionGpu(accelerator);
+await encoder.EncodeAsync(rgba, width, height, Bc7EncodeOptions.Linear, blocks);
+await reducer.ReduceAsync(rgba, width, height, BcnFormat.Bc7, blocks, new BcnRateDistortionOptions { Lambda = 1 });   // in place
+```
+
+For BC1, `BcnRateDistortionOptions.For(encodeOptions, lambda)` takes over what the blocks were encoded with.
+
+| `BcnRateDistortionOptions` | Default | |
+|---|---|---|
+| `Lambda` | 1 | what a saved bit is worth in squared error: higher means smaller files and worse pictures; 0.1 to 4 are common |
+| `LookBackBytes` | 128 | how far back a block looks; more is slower in proportion |
+| `TwoRuns`, `MovedRuns` | on, off | a block may take over two runs; a run may move to another place in the block (many times slower) |
+| `ProtectFlatAreas` | on | keep large areas without detail, such as a sky, nearly as they are |
+| `SmoothBlockScale`, `SmoothBlockDeviation` | from `Lambda`, 18 | what errors count more in smooth blocks, and what a smooth block is |
+| `MostErrorGrowth`, `KeepExactBlocks` | 10, off | how many times larger a block's error may become; blocks without any error stay |
+| `Weights` | 1, 1, 1, 1 | what the channels count (colours and BC7) |
+| `BlocksPerPart` | 512 | the picture is done in parts of so many blocks side by side; larger parts are slower and save about 0.1 % |
+| `ThreeColors`, `TransparentBlack`, `Interpolation` | as in `BcnEncodeOptions` | what BC1 blocks may be, and how they will be shown |
+
 ## Byte compression
 
 Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray` and `ArrayView1D` overloads of
