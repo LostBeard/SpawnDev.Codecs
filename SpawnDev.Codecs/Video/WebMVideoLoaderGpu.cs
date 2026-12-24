@@ -100,6 +100,9 @@ public sealed class WebMVideoLoaderGpu
     private readonly Accelerator _acc;
     private readonly Yuv420ToRgb16Gpu _rgb;
 
+    /// <summary>As <see cref="VideoLoaderGpu.Limits"/>.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A loader on <paramref name="accelerator"/>. Compiles nothing until the first load.</summary>
     public WebMVideoLoaderGpu(Accelerator accelerator)
     {
@@ -124,8 +127,9 @@ public sealed class WebMVideoLoaderGpu
         await _rgb.EnsureKernelsAsync();
         var pictures = new List<float[]>();
         int width = 0, height = 0;
-        using (var dec = new Vp9DecoderGpu(_acc))
+        using (var dec = new Vp9DecoderGpu(_acc) { Limits = Limits })
         {
+            long given = 0;
             MemoryBuffer1D<byte, Stride1D.Dense>? planes = null;
             MemoryBuffer1D<float, Stride1D.Dense>? rgb = null;
             try
@@ -139,6 +143,7 @@ public sealed class WebMVideoLoaderGpu
                     if (fmt.SubsamplingX != 1 || fmt.SubsamplingY != 1) throw new NotSupportedException("Only 4:2:0 VP9 is supported.");
                     width = fmt.Width; height = fmt.Height;
                     long values = (long)fmt.Width * fmt.Height * 3;
+                    Limits.CheckOutput("the film's frames", given += 4 * values, long.MaxValue);
                     if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
                     _rgb.ConvertToFloat(planes.View, fmt.Width, fmt.Height, rgb.View, fmt.Matrix, 8);
                     pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
@@ -187,10 +192,11 @@ public sealed class WebMVideoLoaderGpu
     /// Planar bytes to hold one picture: the track's PixelWidth x PixelHeight (4:2:0), else 4096 x 4096. A stream that
     /// grows past it fails in the decoder with a clear message rather than silently.
     /// </summary>
-    private static long PlanarBound(MatroskaTrack video, MatroskaFrame f)
+    private long PlanarBound(MatroskaTrack video, MatroskaFrame f)
     {
         long w = (long)(video.PixelWidth ?? 0), h = (long)(video.PixelHeight ?? 0);
         if (w <= 0 || h <= 0) { w = 4096; h = 4096; }
+        Limits.CheckPixels("the film's video track", w, h);
         long cw = (w + 1) / 2, ch = (h + 1) / 2;
         return w * h + 2 * cw * ch;
     }

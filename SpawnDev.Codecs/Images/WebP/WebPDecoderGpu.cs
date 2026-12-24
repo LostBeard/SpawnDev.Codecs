@@ -70,6 +70,9 @@ public sealed class WebPDecoderGpu : IDisposable
     private readonly StageBuffer<byte> _planeV;
     private readonly StageBuffer<byte> _alphaPlane;
 
+    /// <summary>How large a picture may be. Files above it are refused with a <see cref="DecodeLimitException"/> before memory is taken for them; the facts about them stay readable.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>Upload the constant tables. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     /// <param name="accelerator">The accelerator to decode on.</param>
     /// <param name="initialPoolInts">
@@ -312,7 +315,7 @@ public sealed class WebPDecoderGpu : IDisposable
     private async Task<ImageInfo> DecodeFrameCoreAsync(
         ArrayView1D<byte, Stride1D.Dense> file, Layout layout, int frameIndex, ArrayView1D<byte, Stride1D.Dense> output)
     {
-        var info = layout.ToInfo();
+        var info = Allowed(layout);
         long outBytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
         if (output.Length < outBytes)
             throw new ArgumentException($"output must hold {outBytes} bytes for {info.Width}x{info.Height} Rgba8.", nameof(output));
@@ -357,6 +360,13 @@ public sealed class WebPDecoderGpu : IDisposable
     {
         long blocks = (long)((width + 15) >> 4) * ((height + 15) >> 4);
         if (3 * blocks > 2 * (8L * bytes + 16)) throw new ImageDecodeException(ImageFormat.WebP, $"{bytes} bytes of VP8 data cannot hold {width}x{height} pixels");
+    }
+
+    /// <summary>The facts of a file that is to be decoded: it is within the limits. (Every frame lies in the canvas, which the scan has checked.)</summary>
+    private ImageInfo Allowed(Layout layout)
+    {
+        Limits.CheckPixels("WebP picture", layout.Width, layout.Height);
+        return layout.ToInfo();
     }
 
     /// <summary>Grow the working buffers for images up to the given sizes (called at the START of a public call).</summary>
@@ -549,7 +559,7 @@ public sealed class WebPDecoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> canvas,
         Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want, CancellationToken cancellationToken)
     {
-        var info = layout.ToInfo();
+        var info = Allowed(layout);
         long outBytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
         if (canvas.Length < outBytes)
             throw new ArgumentException($"canvas must hold {outBytes} bytes for {info.Width}x{info.Height} Rgba8.", nameof(canvas));
@@ -811,7 +821,7 @@ public sealed class WebPDecoderGpu : IDisposable
         var layout = await ScanAsync(_stageIn.View, fileLength);
         if (frameIndex < 0 || frameIndex >= Math.Max(1, layout.FrameCount))
             throw new ArgumentOutOfRangeException(nameof(frameIndex), $"The file has {Math.Max(1, layout.FrameCount)} frame(s).");
-        _stageOut.Ensure(layout.ToInfo().GetPixelBufferSize(PixelFormat.Rgba8));
+        _stageOut.Ensure(Allowed(layout).GetPixelBufferSize(PixelFormat.Rgba8));
         return await DecodeFrameCoreAsync(_stageIn.View, layout, frameIndex, _stageOut.View);
     }
 
@@ -844,7 +854,7 @@ public sealed class WebPDecoderGpu : IDisposable
         ArgumentNullException.ThrowIfNull(onFrame);
         StageManaged(file);
         var layout = await ScanAsync(_stageIn.View, file.Length);
-        var info = layout.ToInfo();
+        var info = Allowed(layout);
         long bytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
         _stageOut.Ensure(bytes);
         return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>
@@ -974,7 +984,7 @@ public sealed class WebPDecoderGpu : IDisposable
         ArgumentNullException.ThrowIfNull(onFrame);
         int length = StageTyped(file);
         var layout = await ScanAsync(_stageIn.View, length);
-        var info = layout.ToInfo();
+        var info = Allowed(layout);
         long bytes = info.GetPixelBufferSize(PixelFormat.Rgba8);
         _stageOut.Ensure(bytes);
         return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>

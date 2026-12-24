@@ -95,6 +95,9 @@ public sealed class SnappyDecompressorGpu : IDisposable
     private readonly MemoryBuffer1D<uint, Stride1D.Dense> _crcTable;
     private readonly StageBuffer<byte> _stageIn, _stageOut;
 
+    /// <summary>How much a call may give (<see cref="DecodeLimits.MaxOutputBytes"/>). More is refused with a <see cref="DecodeLimitException"/> before memory is taken for it.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public SnappyDecompressorGpu(Accelerator accelerator)
     {
@@ -142,6 +145,7 @@ public sealed class SnappyDecompressorGpu : IDisposable
     public async Task<int> DecompressAsync(ArrayView1D<byte, Stride1D.Dense> input, int length, ArrayView1D<byte, Stride1D.Dense> output, SnappyFormat format = SnappyFormat.Raw)
     {
         int total = await PrepareAsync(input, length, format);
+        Limits.CheckOutput("Snappy data", total);
         if (total > output.Length) throw new SnappyFormatException(SnappyError.OutputTooSmall, total);
         await DecodeAsync(input, length, output, total, format);
         return total;
@@ -157,6 +161,7 @@ public sealed class SnappyDecompressorGpu : IDisposable
         var src = _stageIn.Ensure(stream.Length);
         if (stream.Length > 0) DeviceTransfer.Upload(src, stream.Span);
         int total = await PrepareAsync(src, stream.Length, format);
+        Limits.CheckOutput("Snappy data", total);
         var dst = _stageOut.Ensure(total);
         await DecodeAsync(src, stream.Length, dst, total, format);
         return await DeviceTransfer.DownloadAsync(dst, total);
@@ -172,6 +177,7 @@ public sealed class SnappyDecompressorGpu : IDisposable
         var src = _stageIn.Ensure(length);
         if (length > 0) DeviceTransfer.Upload(src, stream);
         int total = await PrepareAsync(src, length, format);
+        Limits.CheckOutput("Snappy data", total);
         var dst = _stageOut.Ensure(total);
         await DecodeAsync(src, length, dst, total, format);
         return await DeviceTransfer.DownloadUint8ArrayAsync(dst, total);

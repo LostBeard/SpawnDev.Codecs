@@ -90,6 +90,9 @@ public sealed class GifDecoderGpu : IDisposable
     /// </summary>
     public GifCompositing Compositing { get; set; } = GifCompositing.Pillow;
 
+    /// <summary>How large a picture may be. Files above it are refused with a <see cref="DecodeLimitException"/> before memory is taken for them; the facts about them stay readable.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public GifDecoderGpu(Accelerator accelerator)
     {
@@ -125,6 +128,14 @@ public sealed class GifDecoderGpu : IDisposable
 
         public int Field(int frame, int field) => Table[frame * GifMeta.FrameStride + field];
         public bool HasTrans(int frame) => (Field(frame, GifMeta.FrameFlags) & 2) != 0;
+    }
+
+    /// <summary>The facts of a file that is to be decoded: its canvas and its frames are within the limits.</summary>
+    private ImageInfo Allowed(Layout layout)
+    {
+        Limits.CheckPixels("GIF canvas", layout.Width, layout.Height);
+        foreach (var f in layout.Frames) Limits.CheckPixels($"GIF frame {f.Index}", f.Width, f.Height);
+        return ToInfo(layout);
     }
 
     private ImageInfo ToInfo(Layout l)
@@ -454,7 +465,7 @@ public sealed class GifDecoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format = PixelFormat.Rgba8)
     {
         var layout = await ScanAsync(file, fileLength);
-        var info = ToInfo(layout);
+        var info = Allowed(layout);
         CheckFrameIndex(layout, frameIndex);
         long outBytes = info.GetPixelBufferSize(format);
         if (output.Length < outBytes)
@@ -473,7 +484,7 @@ public sealed class GifDecoderGpu : IDisposable
     {
         var layout = await ScanAsync(_stageIn.View, fileLength);
         CheckFrameIndex(layout, frameIndex);
-        var info = ToInfo(layout);
+        var info = Allowed(layout);
         _stageOut.Ensure(info.GetPixelBufferSize(format));
         await RunPipelineAsync(_stageIn.View, layout, frameIndex, _stageOut.View, format);
         return info;

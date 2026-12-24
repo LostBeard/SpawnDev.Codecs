@@ -75,6 +75,9 @@ public sealed class JpegDecoderGpu : IDisposable
     /// </summary>
     public Task WarmUpAsync() => _kernels.EnsureKernelsAsync();
 
+    /// <summary>How large a picture may be. Files above it are refused with a <see cref="DecodeLimitException"/> before memory is taken for them; the facts about them stay readable.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>Upload the constants. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public JpegDecoderGpu(Accelerator accelerator)
     {
@@ -424,6 +427,7 @@ public sealed class JpegDecoderGpu : IDisposable
     {
         var meta = await ScanAsync(file, fileLength, headerOnly: false);
         var layout = ComputeLayout(meta, format, options);
+        Limits.CheckPixels("JPEG picture", layout.Width, layout.Height);
         int scanCount = meta[JpegMeta.ScanCount];
         var rows = await _meta.View.SubView(JpegMeta.Scans, (long)scanCount * JpegMeta.ScanStride).CopyToHostAsync();
         ComputeScans(layout, rows, scanCount);

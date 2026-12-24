@@ -91,6 +91,9 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _noBlocks, _noFrames;
     private readonly StageBuffer<byte> _stageIn, _stageOut;
 
+    /// <summary>How much a call may give (<see cref="DecodeLimits.MaxOutputBytes"/>). More is refused with a <see cref="DecodeLimitException"/> before memory is taken for it.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public Lz4FrameDecompressorGpu(Accelerator accelerator)
     {
@@ -149,6 +152,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     public async Task<int> DecompressAsync(ArrayView1D<byte, Stride1D.Dense> input, int length, ArrayView1D<byte, Stride1D.Dense> output)
     {
         int total = await PrepareAsync(input, length);
+        Limits.CheckOutput("LZ4 data", total);
         if (total > output.Length) throw new Lz4FormatException(Lz4Error.OutputTooSmall, total);
         await DecodeAsync(input, length, output, total);
         return total;
@@ -163,6 +167,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         var src = _stageIn.Ensure(frame.Length);
         if (frame.Length > 0) DeviceTransfer.Upload(src, frame.Span);
         int total = await PrepareAsync(src, frame.Length);
+        Limits.CheckOutput("LZ4 data", total);
         var dst = _stageOut.Ensure(total);
         await DecodeAsync(src, frame.Length, dst, total);
         return await DeviceTransfer.DownloadAsync(dst, total);
@@ -178,6 +183,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         var src = _stageIn.Ensure(length);
         if (length > 0) DeviceTransfer.Upload(src, frame);
         int total = await PrepareAsync(src, length);
+        Limits.CheckOutput("LZ4 data", total);
         var dst = _stageOut.Ensure(total);
         await DecodeAsync(src, length, dst, total);
         return await DeviceTransfer.DownloadUint8ArrayAsync(dst, total);

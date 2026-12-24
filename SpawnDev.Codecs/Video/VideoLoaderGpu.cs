@@ -41,6 +41,12 @@ public sealed class VideoLoaderGpu : IDisposable
     internal int HeldBuilds { get; private set; }
 
     /// <summary>
+    /// How large a frame may be (<see cref="DecodeLimits.MaxPixels"/>), and how much a load may give (<see cref="DecodeLimits.MaxOutputBytes"/>: 12 bytes a pixel for all frames together; by default
+    /// there is no bound for that). More is refused with a <see cref="DecodeLimitException"/>.
+    /// </summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
+    /// <summary>
     /// A loader on <paramref name="accelerator"/>. Compiles nothing until the first load (or <see cref="WarmUpAsync"/>); keep
     /// it for the accelerator's lifetime: it holds the kernels it built, so later loads build none. Dispose to release them.
     /// </summary>
@@ -171,7 +177,7 @@ public sealed class VideoLoaderGpu : IDisposable
                 if (video.CodecId == "V_VP9")
                 {
                     await Task.WhenAll(HoldVp9Async(), tracks.Any(tr => tr.IsAudio) ? HoldOpusAsync() : Task.CompletedTask);
-                    return await new WebMVideoLoaderGpu(_acc).LoadAsync(file);
+                    return await new WebMVideoLoaderGpu(_acc) { Limits = Limits }.LoadAsync(file);
                 }
                 t.Used = true;
                 if (video.CodecId != "V_AV1") throw new NotSupportedException($"Video codec {video.CodecId}: VP9 and AV1 load.");
@@ -304,7 +310,8 @@ public sealed class VideoLoaderGpu : IDisposable
         await HoldAv1Async();
         var pictures = new List<float[]>();
         int width = 0, height = 0, bitDepth = 8, transfer = 2;
-        using var dec = new Av1DecoderGpu(_acc);
+        using var dec = new Av1DecoderGpu(_acc) { Limits = Limits };
+        long given = 0;
         await dec.WarmUpAsync();
         t.VideoKernels = sw.Elapsed.TotalMilliseconds;
         sw.Restart();
@@ -333,6 +340,7 @@ public sealed class VideoLoaderGpu : IDisposable
                 };
                 width = f.Width; height = f.Height; bitDepth = f.BitDepth; transfer = f.TransferCharacteristics;
                 long values = (long)f.Width * f.Height * 3;
+                Limits.CheckOutput("the film's frames", given += 4 * values, long.MaxValue);
                 if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
                 _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View, matrix, f.BitDepth);
                 pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
@@ -352,7 +360,8 @@ public sealed class VideoLoaderGpu : IDisposable
         await HoldVp9Async();
         var pictures = new List<float[]>();
         int width = 0, height = 0;
-        using var dec = new Vp9DecoderGpu(_acc);
+        using var dec = new Vp9DecoderGpu(_acc) { Limits = Limits };
+        long given = 0;
         await dec.WarmUpAsync();
         t.VideoKernels = sw.Elapsed.TotalMilliseconds;
         sw.Restart();
@@ -369,6 +378,7 @@ public sealed class VideoLoaderGpu : IDisposable
                     throw new NotSupportedException("Only 8-bit 4:2:0 VP9 loads so far.");
                 width = f.Width; height = f.Height;
                 long values = (long)f.Width * f.Height * 3;
+                Limits.CheckOutput("the film's frames", given += 4 * values, long.MaxValue);
                 if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
                 _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View, f.Matrix, 8);
                 pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());

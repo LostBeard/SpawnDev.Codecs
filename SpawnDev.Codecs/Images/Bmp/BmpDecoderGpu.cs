@@ -46,6 +46,9 @@ public sealed class BmpDecoderGpu : IDisposable
     private readonly StageBuffer<int> _alphaA, _alphaB;
     private readonly bool _canRle;
 
+    /// <summary>How large a picture may be. Files above it are refused with a <see cref="DecodeLimitException"/> before memory is taken for them; the facts about them stay readable.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public BmpDecoderGpu(Accelerator accelerator)
     {
@@ -290,6 +293,7 @@ public sealed class BmpDecoderGpu : IDisposable
         var meta = await ScanAsync(file, fileLength);
         var layout = ComputeLayout(meta);
         var info = layout.ToInfo();
+        Limits.CheckPixels("BMP picture", info.Width, info.Height);
         long outBytes = info.GetPixelBufferSize(format);
         if (output.Length < outBytes)
             throw new ArgumentException($"output must hold {outBytes} bytes for {info.Width}x{info.Height} {format}.", nameof(output));
@@ -302,6 +306,7 @@ public sealed class BmpDecoderGpu : IDisposable
         var meta = await ScanAsync(_stageIn.View, fileLength);
         var layout = ComputeLayout(meta);
         var info = layout.ToInfo();
+        Limits.CheckPixels("BMP picture", info.Width, info.Height);
         _stageOut.Ensure(info.GetPixelBufferSize(format));
         await RunPipelineAsync(_stageIn.View, layout, info, _stageOut.View, format);
         return info;

@@ -79,6 +79,9 @@ public sealed class Mp3DecoderGpu : IDisposable
     // Kernels load lazily (EnsureKernelsAsync, awaited by every entry point): the constructor compiles nothing.
     private Task? _kernelsLoad;
 
+    /// <summary>How much sound a call may give (<see cref="DecodeLimits.MaxOutputBytes"/>, 4 bytes a sample; 8 GB by default). More is refused with a <see cref="DecodeLimitException"/>.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public Mp3DecoderGpu(Accelerator accelerator)
     {
@@ -303,6 +306,7 @@ public sealed class Mp3DecoderGpu : IDisposable
             total = Math.Max(0, decoded - skip - Math.Max(0, endTrim));
         }
 
+        Limits.CheckOutput("MP3 sound", 4 * total * nch, DecodeLimits.OneFloatArray);
         int lostFrames = 0;
         float[] samples = Array.Empty<float>();
         if (frames > 0)

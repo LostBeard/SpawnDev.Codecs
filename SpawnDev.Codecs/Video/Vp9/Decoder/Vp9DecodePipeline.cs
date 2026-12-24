@@ -36,6 +36,9 @@ internal sealed class Vp9DecodePipeline : IDisposable
     private Task? _kernelsLoad;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _packDiag;
 
+    /// <summary>The decoder's.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     public Vp9DecodePipeline(Accelerator accelerator)
     {
         _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
@@ -179,6 +182,7 @@ internal sealed class Vp9DecodePipeline : IDisposable
             _reader.FinishFrame();
             return h;
         }
+        Limits.CheckPixels("VP9 frame", h.Width, h.Height);
         _frames.Ensure(h.NewBuffer, h.Width, h.Height, h.SubsamplingX, h.SubsamplingY, h.BitDepth);
         _frames.SetColour(h.NewBuffer, (Vp9ColorSpace)h.ColorSpace, h.ColorRange != 0);
         if (h.BitDepth > 8) await EnsureHighBitDepthKernelsAsync();
