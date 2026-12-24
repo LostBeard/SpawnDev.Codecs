@@ -336,7 +336,7 @@ public abstract partial class CodecsTestBase
             var options = new OggOpusEncodeOptions { Complexity = 10, Bitrate = 28000, Mode = OpusEncoderMode.Auto };
             using var input = acc.Allocate1D(pcm);
             var file = await OggOpusEncoder.EncodePacketsAsync(acc, input.View, rate, 1, options);
-            using var enc = new OpusEncoderGpu(acc, rate, 1, OpusEncoderApplication.Audio) { Complexity = 10, Bitrate = 28000, Mode = OpusEncoderMode.Auto, PacketDurationMs = 20 };
+            using var enc = new OpusEncoderGpu(acc, rate, 1, OpusEncoderApplication.Audio) { Complexity = 10, Bitrate = 28000, Mode = OpusEncoderMode.Auto, VbrConstraint = options.VbrConstraint, PacketDurationMs = 20 };
             int packets = (samples + enc.Lookahead + frame - 1) / frame;
             Equal(packets, file.Packets.Count, "packets");
             var padded = new short[packets * frame];

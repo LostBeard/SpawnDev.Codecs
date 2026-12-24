@@ -180,7 +180,7 @@ public static class CeltEncoderGpu
         }
         // Make VBR less aggressive for constrained VBR because we can't keep a higher bitrate for long.
         if ((has_mask == 0 || lfe != 0) && constrained_vbr != 0)
-            target = base_target + MULT16_32_Q15(21954, target - base_target);   // QCONST16(0.67f, 15)
+            target = base_target + MULT16_32_Q15(21955, target - base_target);   // QCONST16(0.67f, 15)
         if (has_mask == 0 && tf_estimate < 3277)   // QCONST16(.2f, 14)
         {
             int amount = S16(MULT16_16_Q15(3329, IMAX(0, IMIN(32000, 96000 - bitrate))));   // QCONST16(.0000031f, 30)
