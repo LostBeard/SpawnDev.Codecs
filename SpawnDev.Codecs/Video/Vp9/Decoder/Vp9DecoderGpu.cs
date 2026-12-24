@@ -56,6 +56,8 @@ public sealed class Vp9VideoFrameJS : IDisposable
 /// <param name="BitDepth">8 (profiles 0 and 1), 10 or 12 (profiles 2 and 3: 16-bit little-endian samples).</param>
 public readonly record struct Vp9PictureFormat(int Width, int Height, int SubsamplingX, int SubsamplingY, int BitDepth = 8)
 {
+    /// <summary>The matrix of the loaders' conversion: BT.709 where the stream says so (studio range), else BT.601, swscale's default.</summary>
+    internal SpawnDev.Codecs.Images.Yuv.Yuv420Matrix Matrix { get; init; }
     /// <summary>Bytes per sample: 1 at 8 bits, 2 at 10 and 12 bits (little endian).</summary>
     public int BytesPerSample => BitDepth > 8 ? 2 : 1;
     /// <summary>Chroma plane width ((Width + SubsamplingX) &gt;&gt; SubsamplingX).</summary>
@@ -219,7 +221,11 @@ public sealed class Vp9DecoderGpu : IDisposable
     private static Vp9PictureFormat Format(Vp9DecodePipeline pipe, int buffer)
     {
         var l = pipe.Frames.Layout(buffer);
-        return new Vp9PictureFormat(l.Width, l.Height, l.SsX, l.SsY, l.BitDepth);
+        var (space, fullRange) = pipe.Frames.Colour(buffer);
+        return new Vp9PictureFormat(l.Width, l.Height, l.SsX, l.SsY, l.BitDepth)
+        {
+            Matrix = space == Vp9ColorSpace.Bt709 && !fullRange ? SpawnDev.Codecs.Images.Yuv.Yuv420Matrix.Bt709 : SpawnDev.Codecs.Images.Yuv.Yuv420Matrix.Bt601,
+        };
     }
 
     private void Pack(Vp9DecodePipeline pipe, int buffer, ArrayView<byte> dst)

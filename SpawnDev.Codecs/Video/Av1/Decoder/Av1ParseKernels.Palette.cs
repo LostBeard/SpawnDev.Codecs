@@ -17,8 +17,26 @@ internal static partial class Av1ParseKernels
     public static int PaletteAt(ArrayView<int> st, int fm, int miRow, int miCol)
     {
         int cols8 = (st[fm + Av1FrameMeta.MiCols] + 1) >> 1;
-        return st[fm + Av1FrameMeta.PalettePoolAt] + ((miRow >> 1) * cols8 + (miCol >> 1)) * 24;
+        return st[fm + Av1FrameMeta.PalettePoolAt] + PalettePosition(cols8, miRow, miCol) * 24;
     }
+
+    /// <summary>
+    /// Which of the pool's palettes a block has, <paramref name="cols8"/> 8x8 positions to a row. Four 4x16 (16x4) blocks lie side by side in a 16x16 area, two of them in each
+    /// 8x8 column (row): the second of a pair takes the position below (to the right), which is theirs too. Every other block with a palette starts at an even row and column.
+    /// </summary>
+    internal static int PalettePosition(int cols8, int miRow, int miCol) => ((miRow >> 1) + (miCol & 1)) * cols8 + (miCol >> 1) + (miRow & 1);
+
+    /// <summary>
+    /// Pixels in a row (rows in a plane) of the color maps, for a frame of <paramref name="mi"/> 4x4 units: whole 64x64 areas. A block may lie over the right or the bottom edge by
+    /// almost half its size, and <see cref="ReadColorMap"/> writes all of it.
+    /// </summary>
+    internal static int ColorMapSide(int mi) => ((mi + 15) & ~15) * 4;
+
+    /// <summary>
+    /// Where a block's color map begins in its plane's, <paramref name="stride"/> pixels to a row. In a subsampled plane the last of the blocks that share a chroma block (4x16 at an
+    /// odd column, 16x4 at an odd row) has its palette: the map begins where the chroma block does.
+    /// </summary>
+    internal static int ColorMapOffset(int stride, int miRow, int miCol, int ssx, int ssy) => ((miRow >> ssy) * stride + (miCol >> ssx)) * 4;
 
     /// <summary>
     /// av1_get_palette_cache into loc[<paramref name="cacheAt"/> ..] (local, 16). <paramref name="aboveMi"/> / <paramref name="leftMi"/>:

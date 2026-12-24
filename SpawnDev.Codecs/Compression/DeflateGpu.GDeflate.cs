@@ -132,17 +132,11 @@ public static partial class DeflateGpu
             for (int i = 0; i < 32; i++) s[tail + DistFreqOff + i] = h[288 + i];
             int extra = h[320];
             s[st + StExtra] = extra;
-            // A static tile before (same scratch) left fixed lengths for symbols 286 / 287 and distances 30 / 31, which
-            // the dynamic code builder never writes but AssignCodes reads: clear them.
-            s[tail + LitLenOff + 286] = 0;
-            s[tail + LitLenOff + 287] = 0;
-            s[tail + DistLenOff + 30] = 0;
-            s[tail + DistLenOff + 31] = 0;
             long dynBits = BuildBlockCodes(s, tail, st);
             // Static block: the RFC 1951 fixed codes, no code tables (small tiles, long runs).
             long staticBits = 3 + extra;
-            for (int sym = 0; sym < 286; sym++) staticBits += (long)s[tail + LitFreqOff + sym] * FixedLitLength(sym);
-            for (int sym = 0; sym < 30; sym++) staticBits += 5L * s[tail + DistFreqOff + sym];
+            for (int sym = 0; sym < LitSymbols; sym++) staticBits += (long)s[tail + LitFreqOff + sym] * FixedLitLength(sym);
+            for (int sym = 0; sym < DistSymbols; sym++) staticBits += 5L * s[tail + DistFreqOff + sym];
             // Stored GDeflate blocks: 3 header bits + LEN (16) + 8 bits a byte, at most 65535 bytes a block.
             long storedBits = 8L * len + 19L * ((len + 65534) / 65535);
             int mode = GdModeDynamic;

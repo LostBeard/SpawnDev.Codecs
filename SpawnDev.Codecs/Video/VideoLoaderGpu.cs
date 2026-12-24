@@ -370,7 +370,7 @@ public sealed class VideoLoaderGpu : IDisposable
                 width = f.Width; height = f.Height;
                 long values = (long)f.Width * f.Height * 3;
                 if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
-                _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View);
+                _rgb.ConvertToFloat(planes.View, f.Width, f.Height, rgb.View, f.Matrix, 8);
                 pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
                 t.Frames.Add(sw.Elapsed.TotalMilliseconds);
                 sw.Restart();

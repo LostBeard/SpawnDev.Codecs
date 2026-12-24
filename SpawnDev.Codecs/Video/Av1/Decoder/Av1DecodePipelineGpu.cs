@@ -256,7 +256,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         // ---- regions of the state buffer ----
         int at = Av1FrameMeta.Size;
         m[Av1FrameMeta.PalettePoolAt] = at; at += ((miRows + 1) >> 1) * ((miCols + 1) >> 1) * 24;
-        m[Av1FrameMeta.ColorMapAt] = at; at += 2 * (miCols * 4) * (miRows * 4);
+        m[Av1FrameMeta.ColorMapAt] = at; at += 2 * Av1ParseKernels.ColorMapSide(miCols) * Av1ParseKernels.ColorMapSide(miRows);
         for (int p = 0; p < sh.NumPlanes; p++)
         {
             m[Av1FrameMeta.LrType + p] = fh.FrameRestorationType[p];

@@ -259,7 +259,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         // the decoder kernels' scratch: per prediction unit, per inter transform block (Vp9RArg.ResidualScratchAt)
         long predUnits = PredUnits(sbCols, sbRows);
         _scratch = _acc.Allocate1D<int>(Math.Max(predUnits * Vp9InterPred.RegionScratchInts, ((long)sbCount * _dqStride >> 2) * 5));
-        // _tile: one slot per tile, allocated per frame for its grid (EncodeInterAsync)
+        _tile = null;   // one slot per tile, allocated per frame for its grid (EncodeInterAsync)
         int leafCount = ((miCols + 1) >> 1) * ((miRows + 1) >> 1);
         _mvs = _acc.Allocate1D<int>(leafCount);
         _mvs.MemSetToZero();

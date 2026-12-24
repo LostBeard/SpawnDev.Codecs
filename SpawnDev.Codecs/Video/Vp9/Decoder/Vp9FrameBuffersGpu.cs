@@ -54,6 +54,7 @@ internal sealed class Vp9FrameBuffersGpu : IDisposable
     private long _slotBytes;   // samples per frame buffer region
     private int _shift;        // log2 bytes per sample of the pool
     private readonly Vp9PlaneLayout[] _layouts = new Vp9PlaneLayout[Vp9HeaderReader.FrameBuffers];
+    private readonly (Vp9ColorSpace Space, bool FullRange)[] _colours = new (Vp9ColorSpace, bool)[Vp9HeaderReader.FrameBuffers];
 
     public Vp9FrameBuffersGpu(Accelerator accelerator) => _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
 
@@ -94,6 +95,9 @@ internal sealed class Vp9FrameBuffersGpu : IDisposable
     /// <summary>Where frame buffer <paramref name="index"/> starts in <see cref="Pool"/>, in samples.</summary>
     public long Offset(int index) => index * _slotBytes;
     public Vp9PlaneLayout Layout(int index) => _layouts[index];
+    /// <summary>What frame buffer <paramref name="index"/>'s samples mean, as the headers said when it was decoded (a frame shown later keeps it).</summary>
+    public (Vp9ColorSpace Space, bool FullRange) Colour(int index) => _colours[index];
+    public void SetColour(int index, Vp9ColorSpace space, bool fullRange) => _colours[index] = (space, fullRange);
 
     public void Dispose() => _pool?.Dispose();
 }

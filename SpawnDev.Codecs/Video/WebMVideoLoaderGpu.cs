@@ -140,7 +140,7 @@ public sealed class WebMVideoLoaderGpu
                     width = fmt.Width; height = fmt.Height;
                     long values = (long)fmt.Width * fmt.Height * 3;
                     if (rgb == null || rgb.Length < values) { rgb?.Dispose(); rgb = _acc.Allocate1D<float>(values); }
-                    _rgb.ConvertToFloat(planes.View, fmt.Width, fmt.Height, rgb.View);
+                    _rgb.ConvertToFloat(planes.View, fmt.Width, fmt.Height, rgb.View, fmt.Matrix, 8);
                     pictures.Add(await rgb.View.SubView(0, values).CopyToHostAsync());
                 }
             }
