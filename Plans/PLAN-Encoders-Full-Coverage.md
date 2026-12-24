@@ -209,8 +209,26 @@ reference_select = 0, every global motion type IDENTITY.
          +25.4 / +21.4 / +8.5 / +21.6, block filters alone +26.7 / +23.8 / +9.7 / +21.5, **both +25.5 / +18.9 / +8.5 / +21.3 (taken)**; a frame takes 1.07 to 1.22 times as long at q 100 and 140.
       b. DONE 2026-12-24, on in files (numbers above): the interpolation filter of each block (`InterpolationFilters`: the difference to the source of all planes and the symbol's price, three passes over the
          neighbours' choices), in the header where the whole frame has one; `FrameFilter` for tests, bilinear too. Open: a filter for each direction (enable_dual_filter); `FilterCostDivisor` is 32 (2026-12-24: BD-rate against libaom over foreman, mobile, news and bbb +18.55 % with 16, +18.25 % with 32, 64 and 128).
-      c. a second reference (golden: an older frame, as VP8's V4c), then two at once (compound, reference_select).
-      d. overlapped prediction (OBMC) and warped motion; all sixteen transform types (reduced_tx_set = 0).
+      c. WRITTEN 2026-12-24, not measured, off in files: a second reference (`OlderReference`: the key frame, then every eighth inter frame, as GOLDEN_FRAME in slot 1), then two at once
+         (`CompoundPrediction`: the mean of LAST and GOLDEN, reference_select). Bench: AV1_BENCH_OLDER.
+      d. WRITTEN 2026-12-24, not measured, off in files: all sixteen transform types of inter blocks (`TransformTypes`, reduced_tx_set 0; AV1_BENCH_TYPES), inter blocks of 16x8 and 8x16
+         (`RectangularBlocks`; AV1_BENCH_HALVES), overlapped blocks (`OverlappedBlocks`, OBMC; AV1_BENCH_OVERLAP). Open: 32x16, 16x32 and the narrow shapes; warped motion (a block's model
+         comes from its neighbours' vectors AND sizes, so no neighbour may be merged after the choice; a warped block codes no filter); V_DCT, H_DCT and IDTX for intra blocks.
+- [ ] M11 frames coded ahead (design 2026-12-24). The largest gain still open: a later picture is coded first, at a finer quantizer and hidden, and those before it predict from both sides.
+      What makes it cheap here: none of it needs order hints. Hidden frames (show_frame 0), show_existing_frame, seven reference names over eight slots and pairs of LAST with ALTREF are all
+      there without them (the decoder then takes every sign bias as 0). A temporal unit holds the hidden frames and the shown one after them, so containers see one packet a picture,
+      in order, and no file format changes (VP8's hidden frames needed WebM, because there each is a packet of its own).
+      1. Slots. The bitstream's slots are the encoder's own: `_reference` has as many frames as references in use and one more, `_frame` is copied to the free one after coding, and
+         ref_frame_idx / refresh_frame_flags name the slots as they lie. Taking a frame back is putting the old names back. This replaces M10 c's copy of the older frame behind the last one.
+         A slot also keeps the probabilities its frame ended with (primary_ref_frame is LAST's place). With one reference all stays as it is, two buffers that swap: the same bytes as today.
+      2. Syntax: single_ref_p1 / p2 for ALTREF_FRAME, comp_ref_type BIDIR with comp_ref / comp_bwdref (LAST, ALTREF); show_existing_frame for the hidden picture's turn. After it, the hidden
+         picture is LAST for what follows: a name, no copy.
+      3. The choice of each block: the search runs once per reference (as M10 c), then the best single one, then pairs of it with ALTREF.
+      4. The order: `VideoFileEncodeOptions.AltRefInterval` (VP8 and VP9 have it, with its queue of pictures) = the group's length N: picture N hidden, then 1 to N - 1, then N shown. Then
+         levels: the middle of each half hidden too. Quantizer by level, measured. A new scene inside a group ends it before that picture.
+      5. Order hints after that, for what only they allow: skip_mode, distance weights (compound_idx), vectors of the reference frames (use_ref_frame_mvs), sign biases.
+      6. The hidden picture filtered over its neighbours in time (libaom's and libvpx's do that): clean-room from the papers, or libaom's own (BSD 2-Clause).
+      Judges as always: our decoder and ffmpeg against the reconstruction, every shown picture in its place, BD-rate against libaom with its own frames ahead (the bench now runs it without).
 
 ## Step 3: VP8 inter frames, intra modes, loop filter (designed 2026-12-20, during the 1.1.21 sweep)
 The AV1 recipe: a new internal `Vp8InterFrameEncoderGpu` that keeps a decoder-layout state and calls the DECODER's own kernels
