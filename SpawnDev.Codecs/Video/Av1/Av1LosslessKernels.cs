@@ -294,7 +294,8 @@ internal static class Av1LosslessKernels
                 if (kind == 0)
                 {
                     mv = mi[m + Av1Mi.Mv0];
-                    mi[m + Av1Mi.YMode] = mv == 0 ? Av1InterEncodeKernels.GlobalMvMode : Av1InterEncodeKernels.NewMvMode;
+                    mi[m + Av1Mi.YMode] = mi[m + Av1Mi.RefFrame1] > 0 ? (mv | mi[m + Av1Mi.Mv1]) == 0 ? Av1InterEncodeKernels.GlobalGlobalMvMode : Av1InterEncodeKernels.NewNewMvMode
+                        : mv == 0 ? Av1InterEncodeKernels.GlobalMvMode : Av1InterEncodeKernels.NewMvMode;
                     mi[m + Av1Mi.PaletteSize] = 0;
                 }
                 else
@@ -307,6 +308,7 @@ internal static class Av1LosslessKernels
                     mi[m + Av1Mi.RefFrame] = 0;
                     mi[m + Av1Mi.RefFrame1] = NoneFrame;
                     mi[m + Av1Mi.Mv0] = 0;
+                    mi[m + Av1Mi.Mv1] = 0;
                     mi[m + Av1Mi.InterpFilter] = 0;
                     mi[m + Av1Mi.YMode] = luma < Modes ? luma / 7 : DcPred;
                     mi[m + Av1Mi.UvMode] = chroma < Modes ? chroma / 7 : chroma == Modes ? UvCflPred : DcPred;

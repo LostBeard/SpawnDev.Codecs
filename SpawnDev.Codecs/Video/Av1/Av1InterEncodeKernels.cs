@@ -95,6 +95,8 @@ internal static class Av1InterEncodeKernels
     /// <summary>GOLDEN_FRAME, the name an older reference than the last frame has here.</summary>
     internal const int OlderFrame = 4;
     internal const int NearestMvMode = 13, NearMvMode = 14, GlobalMvMode = 15, NewMvMode = 16;
+    /// <summary>The modes of a block with two references, by what each vector is.</summary>
+    internal const int NearestNearestMvMode = 17, NearNearMvMode = 18, NearestNewMvMode = 19, NewNearestMvMode = 20, NearNewMvMode = 21, NewNearMvMode = 22, GlobalGlobalMvMode = 23, NewNewMvMode = 24;
     internal const int Block4x4 = 0, Block8x8 = 3, Block16x16 = 6;
     private const int PartitionNone = 0, DcPred = 0, VPred = 1, D67Pred = 8;
 
@@ -112,6 +114,15 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>Whether a value of the vector buffers is a vector into the older reference.</summary>
     internal static bool IntoOlder(int vector) => ((vector ^ (vector >> 1)) & OlderBit) != 0;
+
+    /// <summary>
+    /// In the vector buffers, from <see cref="PairKernel"/> on: a vector into the last frame with bit 14 of its column turned is one of two; the other, into the older reference, is
+    /// where the search in that one left it.
+    /// </summary>
+    private const int PairBit = 1 << 30;
+
+    /// <summary>Whether a value of the vector buffers is the first vector of a block with two references.</summary>
+    internal static bool IsPair(int vector) => ((vector ^ (vector >> 1)) & PairBit) != 0 & vector != IntraBlock & vector != SplitBlock;
 
     /// <summary>The constant buffer of a frame (host-built metadata and constant tables, no codec data).</summary>
     public static int[] BuildConstants(Av1FrameSeqEncodeParams p)
@@ -337,6 +348,64 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
+    /// The mean of both references, before <see cref="ReferenceKernel"/>: thread = 16x16 position or 8x8 unit (<paramref name="size"/>: 16 or 8). With the vectors the two searches
+    /// found it is taken where its difference to the source, what both vectors cost and <paramref name="bias"/> are less than either reference alone
+    /// (<paramref name="olderBias"/>: that kernel's); the first vector is marked (<see cref="IsPair"/>).
+    /// </summary>
+    public static void PairKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
+        ArrayView<int> olderMvs, ArrayView<int> olderCosts, Av1FrameSeqEncodeParams p, int bias, int olderBias, int size)
+    {
+        int size4 = size >> 2, cols = (p.FrameMiCols + size4 - 1) / size4, row = i / cols, col = i - row * cols, x = col * size, y = row * size;
+        int w = p.Width - x < size ? p.Width - x : size, h = p.Height - y < size ? p.Height - y : size;
+        int toLeft = -(col * size4 * 32), toRight = (p.FrameMiCols - size4 - col * size4) * 32;
+        int toTop = -(row * size4 * 32), toBottom = (p.FrameMiRows - size4 - row * size4) * 32;
+        int first = mvs[i], second = olderMvs[i], references = size > 0 ? 2 : 0;   // a runtime bound: one prediction call site
+        int alone = 0, both = 0;
+        for (int dy = 0; dy < h; dy++)
+            for (int dx = 0; dx < w; dx++)
+            {
+                int s = src[p.YPlaneOff + (y + dy) * p.Width + x + dx], sum = 0;
+                for (int k = 0; k < references; k++)
+                {
+                    int v = Av1InterPred.PredictTranslation(reference, meta, tables, k == 0 ? LastFrame : OlderFrame, 0, 0, 0, k == 0 ? first : second, 0, size, size, x, y, dx, dy,
+                        toLeft, toRight, toTop, toBottom, true, p.BitDepth);
+                    alone += Difference(s, Av1InterPred.Average(2 * v, p.BitDepth));
+                    sum += v;
+                }
+                both += Difference(s, Av1InterPred.Average(sum, p.BitDepth));
+            }
+        // a search's cost: the difference it left, and its vector's
+        int cost = both + costs[i] + olderCosts[i] - alone + bias;
+        if (cost >= costs[i] | cost >= olderCosts[i] + olderBias) return;
+        mvs[i] = first ^ PairBit;
+        costs[i] = cost;
+    }
+
+    private static int Difference(int a, int b) => a < b ? b - a : a - b;
+
+    /// <summary>
+    /// After <see cref="ModeInfoKernel"/>: thread = mode-info cell; a block with two references gets the second one and both vectors. <paramref name="count"/> gets the 8x8 units
+    /// that have two.
+    /// </summary>
+    public static void PairInfoKernel(Index1D i, ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> mvs8, ArrayView<int> olderMvs, ArrayView<int> olderMvs8, ArrayView<int> count,
+        Av1FrameSeqEncodeParams p)
+    {
+        int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, m = i * Av1Mi.Stride;
+        int position = (row >> 2) * Cols16(p) + (col >> 2), unit = (row >> 1) * (p.FrameMiCols >> 1) + (col >> 1), first = mvs[position];
+        bool split = first == SplitBlock;
+        if (split) first = mvs8[unit];
+        if (!IsPair(first)) return;
+        int second = split ? olderMvs8[unit] : olderMvs[position];
+        first ^= PairBit;
+        mi[m + Av1Mi.YMode] = (first | second) == 0 ? GlobalGlobalMvMode : NewNewMvMode;
+        mi[m + Av1Mi.RefFrame] = LastFrame;
+        mi[m + Av1Mi.RefFrame1] = OlderFrame;
+        mi[m + Av1Mi.Mv0] = first;
+        mi[m + Av1Mi.Mv1] = second;
+        if (((row | col) & 1) == 0) Atomic.Add(ref count[0], 1);
+    }
+
+    /// <summary>
     /// The choice between two references: thread = 16x16 position or 8x8 unit; the vector into the older one takes the place of that into the last frame where its cost is lower by more
     /// than <paramref name="bias"/>, and is marked (<see cref="IntoOlder"/>).
     /// </summary>
@@ -359,7 +428,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// One thread per 16x16 position: it becomes <see cref="SplitBlock"/> where its 8x8 units with vectors of their own (whose
     /// costs are <paramref name="costs8"/>) cost less than its one vector by more than <paramref name="bias"/>, what three more blocks take to code. Four units of one
-    /// vector, chosen the same way, are one block of it: its chroma is then predicted as a 16x16 block's. At the picture's edge it is 8x8 blocks either way. <paramref name="costs"/> gets the cost of what the position is now.
+    /// vector, chosen the same way, are one block of it (not those with two): its chroma is then predicted as a 16x16 block's. At the picture's edge it is 8x8 blocks either way. <paramref name="costs"/> gets the cost of what the position is now.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void SplitKernel(Index1D i, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> mvs8, ArrayView<int> costs8, Av1FrameSeqEncodeParams p, int bias)
@@ -368,6 +437,7 @@ internal static class Av1InterEncodeKernels
         int cols8 = p.FrameMiCols >> 1, rows8 = p.FrameMiRows >> 1;
         bool whole = Whole16(p, row * 4, col * 4), one = whole;
         int cost = whole ? bias : 0, vector = mvs8[row * 2 * cols8 + col * 2];
+        one &= !IsPair(vector);
         for (int k = 0; k < 4; k++)
         {
             int r = row * 2 + (k >> 1), c = col * 2 + (k & 1);
@@ -396,9 +466,10 @@ internal static class Av1InterEncodeKernels
         int cols = p.FrameMiCols >> 1, units = cols * (p.FrameMiRows >> 1);
         int filter = i / units, unit = i - filter * units;
         int miRow = unit / cols * 2, miCol = (unit - unit / cols * cols) * 2;
-        int m = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, mv = mi[m + Av1Mi.Mv0], from = mi[m + Av1Mi.RefFrame];
+        int m = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, mv = mi[m + Av1Mi.Mv0], second = mi[m + Av1Mi.Mv1], from = mi[m + Av1Mi.RefFrame];
+        bool pair = mi[m + Av1Mi.RefFrame1] > 0;
         bool starts = mi[m + Av1Mi.Origin] == ((miRow << 16) | miCol) & from > 0;
-        int planes = starts & ((Av1Mv.Row(mv) | Av1Mv.Col(mv)) & 15) != 0 ? Planes(p) : 0;
+        int planes = starts & ((mv | second) & 0x000F000F) != 0 ? Planes(p) : 0, references = pair ? 2 : 1;   // (one call site of the prediction)
         int log2 = BlockLog2(mi, m), size4 = 2 << log2;
         int toLeft = -(miCol * 32), toRight = (p.FrameMiCols - size4 - miCol) * 32, toTop = -(miRow * 32), toBottom = (p.FrameMiRows - size4 - miRow) * 32;
         int error = 0;
@@ -411,9 +482,11 @@ internal static class Av1InterEncodeKernels
             for (int dy = 0; dy < h; dy++)
                 for (int dx = 0; dx < w; dx++)
                 {
-                    int d = src[at + (y + dy) * width + x + dx] - Av1InterPred.PredictTranslation(reference, meta, tables, from, plane, ssx, ssy,
-                        mv, filter * 0x10001, across, down, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, p.BitDepth);
-                    error += d < 0 ? -d : d;
+                    int predicted = 0;
+                    for (int k = 0; k < references; k++)
+                        predicted += Av1InterPred.PredictTranslation(reference, meta, tables, k == 0 ? from : OlderFrame, plane, ssx, ssy,
+                            k == 0 ? mv : second, filter * 0x10001, across, down, x, y, dx, dy, toLeft, toRight, toTop, toBottom, pair, p.BitDepth);
+                    error += Difference(src[at + (y + dy) * width + x + dx], pair ? Av1InterPred.Average(predicted, p.BitDepth) : predicted);
                 }
         }
         errors[i] = error;
@@ -432,15 +505,15 @@ internal static class Av1InterEncodeKernels
         int cols = p.FrameMiCols >> 1, units = cols * (p.FrameMiRows >> 1), row = i / cols, col = i - row * cols;
         int m = (row * 2 * p.FrameMiCols + col * 2) * Av1Mi.Stride, origin = mi[m + Av1Mi.Origin], miRow = origin >> 16, miCol = origin & 0xFFFF;
         int filter = 0, reference = mi[m + Av1Mi.RefFrame];   // the context counts neighbours with the same one
-        if (reference > 0 & mi[m + Av1Mi.Mv0] != 0)
+        if (reference > 0 & (mi[m + Av1Mi.Mv0] | mi[m + Av1Mi.Mv1]) != 0)
         {
             SlotOf(p, miRow, miCol, 0, out var tile, out _);
             int above = 3, left = 3, unit = (miRow >> 1) * cols + (miCol >> 1);
             if (miRow > tile.TileMiRowStart)
-                if (mi[((miRow - 1) * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] == reference) above = filters[unit - cols];
+                if (Uses(mi, ((miRow - 1) * p.FrameMiCols + miCol) * Av1Mi.Stride, reference)) above = filters[unit - cols];
             if (miCol > tile.TileMiColStart)
-                if (mi[(miRow * p.FrameMiCols + miCol - 1) * Av1Mi.Stride + Av1Mi.RefFrame] == reference) left = filters[unit - 1];
-            int cdf = Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpTypes(left, above) * 4, best = int.MaxValue;
+                if (Uses(mi, (miRow * p.FrameMiCols + miCol - 1) * Av1Mi.Stride, reference)) left = filters[unit - 1];
+            int cdf = Av1ContextLayout.SwitchableInterpCdf + (Av1ParseKernels.InterpTypes(left, above) + (mi[m + Av1Mi.RefFrame1] > 0 ? 4 : 0)) * 4, best = int.MaxValue;
             for (int k = 0; k < BlockFilters; k++)
             {
                 int cost = (errors[k * units + unit] << 9) + (int)((long)Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(k, cdf, BlockFilters)) * bitCost >> 9);
@@ -450,13 +523,15 @@ internal static class Av1InterEncodeKernels
         chosen[i] = filter;
     }
 
+    private static bool Uses(ArrayView<int> mi, int m, int reference) => mi[m + Av1Mi.RefFrame] == reference | mi[m + Av1Mi.RefFrame1] == reference;
+
     /// <summary>One thread per mode-info cell: its block's filter, for both directions; <paramref name="count"/> gets the blocks that move by the filter they have.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ApplyFilterKernel(Index1D i, ArrayView<int> mi, ArrayView<int> filters, ArrayView<int> count, Av1FrameSeqEncodeParams p)
     {
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, m = i * Av1Mi.Stride, filter = filters[(row >> 1) * (p.FrameMiCols >> 1) + (col >> 1)];
         mi[m + Av1Mi.InterpFilter] = filter * 0x10001;
-        if (mi[m + Av1Mi.Origin] == ((row << 16) | col) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Mv0] != 0) Atomic.Add(ref count[filter], 1);
+        if (mi[m + Av1Mi.Origin] == ((row << 16) | col) & mi[m + Av1Mi.RefFrame] > 0 & (mi[m + Av1Mi.Mv0] | mi[m + Av1Mi.Mv1]) != 0) Atomic.Add(ref count[filter], 1);
     }
 
     /// <summary>
@@ -1373,7 +1448,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// Merge pass, after the skip pass, for <paramref name="log2"/> 1, 2, 3: thread = one position of a 16x16, 32x32, 64x64 block that lies inside the picture
     /// (raster; the picture's width in such blocks, rounded down, a row). Its four quarters become that block where each is one block, all four are predicted
-    /// with the same vector and filter from the same reference and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
+    /// with the same vectors and filter from the same references and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
     /// 8x8 blocks have chroma of 4x4, whose filters are of four taps where a 16x16 block's are of eight: they are merged where the vector ends on whole chroma samples, or chroma is full.
     /// (With 4:2:2 it is of 4x8: across only.)
     /// </summary>
@@ -1384,12 +1459,13 @@ internal static class Av1InterEncodeKernels
         int miRow = i / cols * size4, miCol = (i - i / cols * cols) * size4;
         int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         int fraction = SsY(p, 1) != 0 ? 0x000F000F : SsX(p, 1) != 0 ? 0x000F0000 : 0;   // (a sixteenth of a chroma sample a step; the row is the low half)
-        bool same = log2 > 1 | p.Monochrome != 0 | (mi[first + Av1Mi.Mv0] & fraction) == 0;
+        bool same = log2 > 1 | p.Monochrome != 0 | ((mi[first + Av1Mi.Mv0] | mi[first + Av1Mi.Mv1]) & fraction) == 0;
         for (int k = 0; k < 4; k++)
         {
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
             same &= mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]
-                & mi[m + Av1Mi.RefFrame] == mi[first + Av1Mi.RefFrame] & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter];
+                & mi[m + Av1Mi.RefFrame] == mi[first + Av1Mi.RefFrame] & mi[m + Av1Mi.RefFrame1] == mi[first + Av1Mi.RefFrame1] & mi[m + Av1Mi.Mv1] == mi[first + Av1Mi.Mv1]
+                & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter];
         }
         if (!same) return;
         for (int r = 0; r < size4; r++)
@@ -1801,8 +1877,8 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>
     /// inter_frame_mode_info. An intra block: skip, is_inter, y_mode and uv_mode with their angles or CFL's alphas, its palettes and the filter intra mode where they are enabled. A
-    /// block on LAST_FRAME or GOLDEN_FRAME: skip, is_inter, single_ref_p1 / p3 / p4 or p5, new_mv, then drl_mode and the vector
-    /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode; its filter, where every block has one of its own. Nothing else is coded: no segmentation, CDEF or delta q;
+    /// block on LAST_FRAME or GOLDEN_FRAME or both: skip, is_inter, where a frame has both comp_inter, single_ref_p1 / p3 / p4 or p5 or comp_ref_type and uni_comp_ref / p1 / p2, new_mv, then drl_mode and the vector
+    /// (NEWMV), or zero_mv, ref_mv and NEARMV's drl_mode, or compound_mode, drl_mode and the new vectors; its filter, where every block has one of its own. Nothing else is coded: no segmentation, CDEF or delta q;
     /// TX_MODE_LARGEST; SIMPLE motion.
     /// </summary>
     private static void SymbolizeInterBlock(
@@ -1871,38 +1947,57 @@ internal static class Av1InterEncodeKernels
         Av1ParseKernels.AddOne(loc, cnt, mi, l);
         int last12 = loc[cnt + 1] + loc[cnt + 2], last34 = loc[cnt + 3] + loc[cnt + 4];
         int backward = loc[cnt + 5] + loc[cnt + 6] + loc[cnt + 7];
-        SingleRef(sym, slotBase, ref n, Av1ParseKernels.CountCtx(last12 + last34, backward), 0, 0);
-        SingleRef(sym, slotBase, ref n, Av1ParseKernels.CountCtx(last12, last34), 2, older);
-        SingleRef(sym, slotBase, ref n, Av1ParseKernels.CountCtx(loc[cnt + 1 + 2 * older], loc[cnt + 2 + 2 * older]), 3 + older, older);
+        int second = mi[own + Av1Mi.RefFrame1];
+        bool pair = second > 0;
+        if (constants[MetaAt + Av1FrameMeta.ReferenceMode] != 0) Bool(sym, slotBase, ref n, Av1ContextLayout.CompInterCdf + Av1ParseKernels.ReferenceModeCtx(mi, a, l) * 3, pair ? 1 : 0);
+        int all = Av1ParseKernels.CountCtx(last12 + last34, backward);
+        if (pair)
+        {
+            // comp_ref_type UNIDIR, then not BWDREF and ALTREF, not LAST2, not LAST3: LAST_FRAME and GOLDEN_FRAME
+            Bool(sym, slotBase, ref n, Av1ContextLayout.CompRefTypeCdf + Av1ParseKernels.CompRefTypeCtx(mi, a, l) * 3, 0);
+            Bool(sym, slotBase, ref n, Av1ContextLayout.UniCompRefCdf + (all * 3 + 0) * 3, 0);
+            Bool(sym, slotBase, ref n, Av1ContextLayout.UniCompRefCdf + (Av1ParseKernels.CountCtx(loc[cnt + 2], last34) * 3 + 1) * 3, 1);
+            Bool(sym, slotBase, ref n, Av1ContextLayout.UniCompRefCdf + (Av1ParseKernels.CountCtx(loc[cnt + 3], loc[cnt + 4]) * 3 + 2) * 3, 1);
+        }
+        else
+        {
+            SingleRef(sym, slotBase, ref n, all, 0, 0);
+            SingleRef(sym, slotBase, ref n, Av1ParseKernels.CountCtx(last12, last34), 2, older);
+            SingleRef(sym, slotBase, ref n, Av1ParseKernels.CountCtx(loc[cnt + 1 + 2 * older], loc[cnt + 2 + 2 * older]), 3 + older, older);
+        }
 
         // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
-        int count = FindStack(constants, mi, loc, miRow, miCol, bsize, size4, reference, p, out int modeCtx);
-        InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
-        // read_mb_interp_filter: not for GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
-        if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter & mi[own + Av1Mi.YMode] != GlobalMvMode)
-            Symbol(sym, slotBase, ref n, Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, NoneFrame, 0) * 4, mi[own + Av1Mi.InterpFilter] & 0xFFFF, BlockFilters);
+        int count = FindStack(constants, mi, loc, miRow, miCol, bsize, size4, Av1MvRef.RefFrameType(reference, second), p, out int modeCtx);
+        InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
+            constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
+        // read_mb_interp_filter: not for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
+        if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter & mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode)
+            Symbol(sym, slotBase, ref n, Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, 0) * 4, mi[own + Av1Mi.InterpFilter] & 0xFFFF, BlockFilters);
     }
 
     /// <summary>
     /// An inter block's mode and vector, read_inter_mode, read_drl_idx and read_mv inverted, with the vector stack in <paramref name="loc"/> (<paramref name="count"/>
     /// entries). NEWMV codes its vector against entry <paramref name="refMvIdx"/> (0 to 2), NEARMV takes entry 1 + <paramref name="refMvIdx"/>; without a
-    /// stack both have the two-entry list. <paramref name="highPrecision"/>: the frame's vectors have eighths of a pixel. <typeparamref name="TSink"/> writes the
+    /// stack both have the two-entry list. A block with two references (<paramref name="mode"/> from NEAREST_NEARESTMV on; its second vector is <paramref name="mv1"/>) has one symbol
+    /// for what each vector is, and an entry of the stack has two. <paramref name="highPrecision"/>: the frame's vectors have eighths of a pixel. <typeparamref name="TSink"/> writes the
     /// symbols or adds up their prices.
     /// </summary>
-    private static void InterMode<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> loc, int count, int modeContext, int mode, int refMvIdx, int mv, bool highPrecision)
+    private static void InterMode<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> loc, int count, int modeContext, int mode, int refMvIdx, int mv, int mv1, bool highPrecision)
         where TSink : struct, IAv1CoefficientSink
     {
-        int ctx = Av1MvRef.ModeContextAnalyzer(modeContext, NoneFrame);
-        bool isNew = mode == NewMvMode;
-        default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(isNew ? 0 : 1, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, 2));
-        if (!isNew)
+        bool pair = mode >= NearestNearestMvMode, isNew = mode == NewMvMode | mode == NewNewMvMode;
+        bool near = mode == NearMvMode | mode == NearNearMvMode | mode == NearNewMvMode | mode == NewNearMvMode;
+        int ctx = Av1MvRef.ModeContextAnalyzer(modeContext, pair ? OlderFrame : NoneFrame);
+        default(TSink).Put(to, at, ref n, 0, pair ? Av1SymbolStreamGpu.NamedEntry(mode - NearestNearestMvMode, Av1ContextLayout.InterCompoundModeCdf + ctx * 9, 8)
+            : Av1SymbolStreamGpu.NamedEntry(isNew ? 0 : 1, Av1ContextLayout.NewmvCdf + (ctx & 7) * 3, 2));
+        if (!isNew & !pair)
         {
             default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(mode == GlobalMvMode ? 0 : 1, Av1ContextLayout.ZeromvCdf + ((ctx >> 3) & 1) * 3, 2));
             if (mode != GlobalMvMode)
                 default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(mode == NearestMvMode ? 0 : 1, Av1ContextLayout.RefmvCdf + ((ctx >> 4) & 15) * 3, 2));
         }
         // one drl_mode for each entry it passes, and one for that it takes, while the stack has another
-        int first = isNew ? 0 : 1, end = isNew | mode == NearMvMode ? first + 2 : first;
+        int first = isNew ? 0 : 1, end = isNew | near ? first + 2 : first;
         bool more = true;
         for (int k = first; k < end; k++)
             if (more & count > k + 1)
@@ -1910,15 +2005,18 @@ internal static class Av1InterEncodeKernels
                 more = refMvIdx > k - first;
                 default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(more ? 1 : 0, Av1ContextLayout.DrlCdf + Av1MvRef.DrlCtx(loc, 0, k) * 3, 2));
             }
-        if (isNew)
+        // the new vectors, each against its half of the stack's entry; runtime bounds: one call site
+        bool new0 = isNew | mode == NewNearestMvMode | mode == NewNearMvMode, new1 = mode == NewNewMvMode | mode == NearestNewMvMode | mode == NearNewMvMode;
+        int entry = isNew ? refMvIdx : near ? 1 + refMvIdx : 0;
+        for (int k = new0 ? 0 : 1; k < (new1 ? 2 : 1); k++)
         {
-            int refMv = count > 1 ? loc[Av1MvRef.SThis + refMvIdx] : Av1Mv.Lower(loc[Av1MvRef.SCompList], highPrecision, false);
-            MvDifference<TSink>(to, at, ref n, Av1Mv.Row(mv) - Av1Mv.Row(refMv), Av1Mv.Col(mv) - Av1Mv.Col(refMv), highPrecision);
+            int refMv = pair | count > 1 ? loc[(k == 0 ? Av1MvRef.SThis : Av1MvRef.SComp) + entry] : Av1Mv.Lower(loc[Av1MvRef.SCompList], highPrecision, false), own = k == 0 ? mv : mv1;
+            MvDifference<TSink>(to, at, ref n, Av1Mv.Row(own) - Av1Mv.Row(refMv), Av1Mv.Col(own) - Av1Mv.Col(refMv), highPrecision);
         }
     }
 
-    /// <summary>The decoder's MV stack search (Av1MvRef.Find) for a block of the encoder's grid: the stack and the two-entry list in <paramref name="loc"/>.</summary>
-    private static int FindStack(ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> loc, int miRow, int miCol, int bsize, int size4, int reference,
+    /// <summary>The decoder's MV stack search (Av1MvRef.Find) for a block of the encoder's grid, for its references (Av1MvRef.RefFrameType): the stack and the two-entry list in <paramref name="loc"/>.</summary>
+    private static int FindStack(ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> loc, int miRow, int miCol, int bsize, int size4, int referenceType,
         Av1FrameSeqEncodeParams tile, out int modeContext)
     {
         var blk = new Av1MvRef.Block
@@ -1929,7 +2027,7 @@ internal static class Av1InterEncodeKernels
             Up = miRow > tile.TileMiRowStart, Left = miCol > tile.TileMiColStart,
         };
         return Av1MvRef.Find(constants.SubView(MetaAt, Av1FrameMeta.Size), mi, constants.SubView(TabAt, constants.IntLength - TabAt), ref blk,
-            Av1MvRef.RefFrameType(reference, NoneFrame), loc, 0, out modeContext);
+            referenceType, loc, 0, out modeContext);
     }
 
     /// <summary>
@@ -1950,9 +2048,10 @@ internal static class Av1InterEncodeKernels
         if (mi[own + Av1Mi.RefFrame] == 0) { modes[unit] = mi[own + Av1Mi.YMode]; return; }   // the intra pass's choice
         SlotOf(p, miRow, miCol, 0, out var tile, out _);
         var loc = scratch.SubView((long)(int)i * LocInts, LocInts);
-        int log2 = BlockLog2(mi, own), reference = mi[own + Av1Mi.RefFrame];
-        int count = FindStack(constants, mi, loc, miRow, miCol, SquareBlock(log2), 2 << log2, reference, tile, out int modeContext);
-        int mv = mi[own + Av1Mi.Mv0];
+        int log2 = BlockLog2(mi, own), reference = mi[own + Av1Mi.RefFrame], second = mi[own + Av1Mi.RefFrame1];
+        int count = FindStack(constants, mi, loc, miRow, miCol, SquareBlock(log2), 2 << log2, Av1MvRef.RefFrameType(reference, second), tile, out int modeContext);
+        int mv = mi[own + Av1Mi.Mv0], mv1 = mi[own + Av1Mi.Mv1];
+        bool pair = second > 0;
         bool highPrecision = constants[MetaAt + Av1FrameMeta.AllowHp] != 0;
         int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], highPrecision, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], highPrecision, false);
         int filterPrice = 0;   // of every mode but GLOBALMV
@@ -1960,20 +2059,38 @@ internal static class Av1InterEncodeKernels
         {
             int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;
             filterPrice = Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(mi[own + Av1Mi.InterpFilter] & 0xFFFF,
-                Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, NoneFrame, 0) * 4, BlockFilters));
+                Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, 0) * 4, BlockFilters));
         }
         int best = int.MaxValue;
-        // NEARESTMV, GLOBALMV, then NEARMV and NEWMV with each entry; one call site, for the size of the shader
-        for (int candidate = 0; candidate < 2 + 2 * predictors; candidate++)
+        // NEARESTMV, GLOBALMV, then NEARMV and NEWMV with each entry; of two references both nearest, either or both of them new or the global ones, then the same with near ones and
+        // each entry. One call site, for the size of the shader
+        int plain = pair ? 4 : 2;
+        for (int candidate = 0; candidate < plain * (1 + predictors); candidate++)
         {
-            int index = candidate < 2 ? 0 : (candidate - 2) >> 1;
-            int mode = candidate == 0 ? NearestMvMode : candidate == 1 ? GlobalMvMode : (candidate & 1) == 0 ? NearMvMode : NewMvMode;
-            int entry = mode == NearMvMode ? index + 1 : index;   // of the stack; without one, both modes have the list
-            int vector = mode == NearestMvMode ? nearest : mode == GlobalMvMode ? 0 : mode == NewMvMode ? mv : index == 0 ? near : loc[Av1MvRef.SThis + entry];
-            if (vector == mv & (index == 0 | count > entry))
+            int index, mode;
+            bool gives;   // the vectors
+            if (pair)
             {
-                int price = mode == GlobalMvMode ? 0 : filterPrice;
-                InterMode<Av1SymbolPrice>(prices, 0, ref price, loc, count, modeContext, mode, index, mv, highPrecision);
+                int kind = candidate & 3;
+                index = candidate < 4 ? 0 : (candidate >> 2) - 1;
+                mode = candidate < 4 ? kind == 0 ? NearestNearestMvMode : kind == 1 ? NearestNewMvMode : kind == 2 ? NewNearestMvMode : GlobalGlobalMvMode
+                    : kind == 0 ? NearNearMvMode : kind == 1 ? NearNewMvMode : kind == 2 ? NewNearMvMode : NewNewMvMode;
+                int entry = candidate < 4 ? 0 : mode == NewNewMvMode ? index : index + 1;
+                bool first = Av1Mv.Lower(loc[Av1MvRef.SThis + entry], highPrecision, false) == mv, other = Av1Mv.Lower(loc[Av1MvRef.SComp + entry], highPrecision, false) == mv1;
+                gives = count > entry & (kind == 0 ? first & other : kind == 1 ? first : kind == 2 ? other : candidate >= 4 | (mv | mv1) == 0);
+            }
+            else
+            {
+                index = candidate < 2 ? 0 : (candidate - 2) >> 1;
+                mode = candidate == 0 ? NearestMvMode : candidate == 1 ? GlobalMvMode : (candidate & 1) == 0 ? NearMvMode : NewMvMode;
+                int entry = mode == NearMvMode ? index + 1 : index;   // of the stack; without one, both modes have the list
+                int vector = mode == NearestMvMode ? nearest : mode == GlobalMvMode ? 0 : mode == NewMvMode ? mv : index == 0 ? near : loc[Av1MvRef.SThis + entry];
+                gives = vector == mv & (index == 0 | count > entry);
+            }
+            if (gives)
+            {
+                int price = mode == GlobalMvMode | mode == GlobalGlobalMvMode ? 0 : filterPrice;
+                InterMode<Av1SymbolPrice>(prices, 0, ref price, loc, count, modeContext, mode, index, mv, mv1, highPrecision);
                 if (price < best) { best = price; modes[unit] = mode | index << 8; }
             }
         }

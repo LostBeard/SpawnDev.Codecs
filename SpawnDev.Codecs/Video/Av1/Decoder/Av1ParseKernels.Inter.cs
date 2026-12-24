@@ -47,7 +47,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>av1_get_reference_mode_context.</summary>
-    private static int ReferenceModeCtx(ArrayView<int> mi, int a, int l)
+    internal static int ReferenceModeCtx(ArrayView<int> mi, int a, int l)
     {
         if (a >= 0 && l >= 0)
         {
@@ -66,7 +66,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>av1_get_comp_reference_type_context.</summary>
-    private static int CompRefTypeCtx(ArrayView<int> mi, int a, int l)
+    internal static int CompRefTypeCtx(ArrayView<int> mi, int a, int l)
     {
         if (a >= 0 && l >= 0)
         {

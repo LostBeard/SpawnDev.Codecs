@@ -30,6 +30,14 @@ internal static class Av1InterPred
     private static int T(ArrayView<int> tab, int table, int i) => tab[table + i];
     private static int MiAt(ArrayView<int> st, int r, int c) => (r * st[Av1FrameMeta.MiStride] + c) * Av1Mi.Stride;
     private static int Round(int v, int n) => (v + ((1 << n) >> 1)) >> n;
+    /// <summary>COMPOUND_AVERAGE: a block's sample from the sum of its two references' (<see cref="PredictTranslation"/> with compound). Twice the one of them: what it would be alone.</summary>
+    internal static int Average(int sum, int bd)
+    {
+        ConvRounds(bd, true, out int r0, out int r1);
+        int offsetBits = bd + 2 * FilterBits - r0;
+        return Clip(Round((sum >> 1) - (1 << (offsetBits - r1)) - (1 << (offsetBits - r1 - 1)), 2 * FilterBits - r0 - r1), bd);
+    }
+
     private static int Clip(int v, int bd) { int max = (1 << bd) - 1; return v < 0 ? 0 : (v > max ? max : v); }
     private static int Abs(int v) => v < 0 ? -v : v;
 

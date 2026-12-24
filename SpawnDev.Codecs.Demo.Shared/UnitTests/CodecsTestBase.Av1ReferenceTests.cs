@@ -1,7 +1,8 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The AV1 encoder's second reference (Plans/PLAN-Encoders-Full-Coverage.md, M10 c): an older frame, for what comes back into the picture. The scene is made for it: a bar goes over
-// a picture of fine, irregular texture, and what it uncovers was last to be seen in the older frame. Our decoder and ffmpeg's are the judges of the reconstruction.
+// The AV1 encoder's second reference (Plans/PLAN-Encoders-Full-Coverage.md, M10 c): an older frame, for what comes back into the picture, and the mean of both. The scenes are made
+// for them: a bar goes over a picture of fine, irregular texture, and what it uncovers was last to be seen in the older frame; and a slow pan with new noise in every frame, half of
+// which the mean of two frames does without. Our decoder and ffmpeg's are the judges of the reconstruction.
 
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
@@ -24,34 +25,53 @@ public abstract partial class CodecsTestBase
         return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
     }
 
-    private static (byte[] Y, byte[] U, byte[] V) Av1ReturningPicture(int w, int h, int f, Av1StreamFormat format)
+    /// <summary>A smooth picture that moves by (0.75, 0.25) pixels a frame, with noise that is another in every frame.</summary>
+    private static int Av1NoisySample(int w, int x, int y, int f, int most)
+    {
+        uint hash = (uint)(x * 73856093 ^ y * 19349663 ^ f * 83492791) * 2654435761u;
+        hash = (hash ^ (hash >> 15)) * 2246822519u;
+        double px = x + f * 0.75, py = y + f * 0.25, v = 128 + 50 * Math.Sin(px * 0.071 + 1.3 * Math.Sin(py * 0.033)) + 40 * Math.Cos(py * 0.083 + Math.Sin(px * 0.041)) + (hash >> 27) - 16;
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    private static (byte[] Y, byte[] U, byte[] V) Av1ReferencePicture(Func<int, int, int, int, int, int> sample, int w, int h, int f, Av1StreamFormat format)
     {
         int bytes = format.BitDepth > 8 ? 2 : 1, most = (1 << format.BitDepth) - 1, ssx = format.Chroma == ChromaSampling.Yuv444 ? 0 : 1, ssy = format.Chroma == ChromaSampling.Yuv420 ? 1 : 0;
-        byte[] Plane(int cw, int ch, Func<int, int, int> sample)
+        byte[] Plane(int cw, int ch, Func<int, int, int> value)
         {
             var plane = new byte[cw * ch * bytes];
             for (int y = 0; y < ch; y++)
                 for (int x = 0; x < cw; x++)
                 {
-                    int v = sample(x, y), at = (y * cw + x) * bytes;
+                    int v = value(x, y), at = (y * cw + x) * bytes;
                     plane[at] = (byte)v;
                     if (bytes == 2) plane[at + 1] = (byte)(v >> 8);
                 }
             return plane;
         }
-        if (format.Monochrome) return (Plane(w, h, (x, y) => Av1ReturningSample(w, x, y, f, most)), System.Array.Empty<byte>(), System.Array.Empty<byte>());
+        if (format.Monochrome) return (Plane(w, h, (x, y) => sample(w, x, y, f, most)), System.Array.Empty<byte>(), System.Array.Empty<byte>());
         int chromaW = (w + ssx) >> ssx, chromaH = (h + ssy) >> ssy;
-        return (Plane(w, h, (x, y) => Av1ReturningSample(w, x, y, f, most)),
-            Plane(chromaW, chromaH, (x, y) => (Av1ReturningSample(w, x << ssx, y << ssy, f, most) + most) / 3),
-            Plane(chromaW, chromaH, (x, y) => (2 * most - Av1ReturningSample(w, x << ssx, y << ssy, f, most)) / 3));
+        return (Plane(w, h, (x, y) => sample(w, x, y, f, most)),
+            Plane(chromaW, chromaH, (x, y) => (sample(w, x << ssx, y << ssy, f, most) + most) / 3),
+            Plane(chromaW, chromaH, (x, y) => (2 * most - sample(w, x << ssx, y << ssy, f, most)) / 3));
     }
 
-    /// <summary>
-    /// With and without an older reference, in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in ffmpeg's; blocks
-    /// of both sizes take the older reference as soon as it is another frame than the last; the frames get smaller by it; and a frame that is taken back is coded again as it was.
-    /// </summary>
+    /// <summary>An older reference, against the last frame alone: blocks of both sizes take it as soon as it is another frame than the last, and the frames get smaller by it.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public async Task Av1InterFrameEncoder_OlderReference_DecodesToTheReconstruction()
+    public Task Av1InterFrameEncoder_OlderReference_DecodesToTheReconstruction()
+        => Av1ReferencesAsync("an older reference", Av1ReturningSample, (enc, on) => enc.OlderReference = on, 1, 0.95);
+
+    /// <summary>The mean of both references, against either alone.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_CompoundPrediction_DecodesToTheReconstruction()
+        => Av1ReferencesAsync("the mean of two", Av1NoisySample, (enc, on) => { enc.OlderReference = true; enc.CompoundPrediction = on; }, 3, 0.99);
+
+    /// <summary>
+    /// With and without an option (<paramref name="set"/>), in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in
+    /// ffmpeg's; blocks use it (<paramref name="kind"/>: where CountReferencesAsync has them) in the frames that can, and only there; the inter frames have less than
+    /// <paramref name="limit"/> of the bytes; and a frame that is taken back is coded again as it was.
+    /// </summary>
+    private async Task Av1ReferencesAsync(string option, Func<int, int, int, int, int, int> picture, Action<Av1InterFrameEncoderGpu, bool> set, int kind, double limit)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -59,10 +79,10 @@ public abstract partial class CodecsTestBase
         {
             using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
             var failures = new List<string>();
-            Av1InterFrameEncoderGpu Files(bool older) { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.OlderReference = older; return e; }
-            Av1InterFrameEncoderGpu Plain(bool older) => new(acc) { OlderReference = older };   // 16x16 blocks, fixed probabilities, one filter
+            Av1InterFrameEncoderGpu Files() => VideoFileEncoderGpu.NewAv1Encoder(acc);
+            Av1InterFrameEncoderGpu Plain() => new(acc);   // 16x16 blocks, fixed probabilities, one filter
             Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), grey = new(Monochrome: true);
-            foreach (var (name, w, h, q, interval, frames, make, format) in new (string, int, int, int, int, int, Func<bool, Av1InterFrameEncoderGpu>, Av1StreamFormat)[]
+            foreach (var (name, w, h, q, interval, frames, make, format) in new (string, int, int, int, int, int, Func<Av1InterFrameEncoderGpu>, Av1StreamFormat)[]
             {
                 ("files' tools", 352, 288, 60, 4, 8, Files, default),
                 ("files' tools", 330, 190, 140, 3, 6, Files, default),
@@ -78,9 +98,10 @@ public abstract partial class CodecsTestBase
                     var tiles = layouts.GetTileLayout(w, h);
                     var bytes = new long[2];
                     var used = new List<string>();
-                    foreach (bool older in new[] { false, true })
+                    foreach (bool on in new[] { false, true })
                     {
-                        using var enc = make(older);
+                        using var enc = make();
+                        set(enc, on);
                         enc.Format = format;
                         enc.OlderInterval = interval;
                         using var dec = new Av1DecoderGpu(acc);
@@ -89,9 +110,9 @@ public abstract partial class CodecsTestBase
                         int small = 0;
                         for (int f = 0; f < frames; f++)
                         {
-                            var (y, u, v) = Av1ReturningPicture(w, h, f, format);
+                            var (y, u, v) = Av1ReferencePicture(picture, w, h, f, format);
                             byte[] unit = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
-                            if (older && f == interval)
+                            if (on && f == interval)
                             {
                                 // the frame that becomes the next older reference
                                 enc.UndoFrame();
@@ -101,17 +122,17 @@ public abstract partial class CodecsTestBase
                             units.Add(unit);
                             recons.Add(await enc.ReadReconAsync());
                             if (f == 0) continue;
-                            bytes[older ? 1 : 0] += unit.Length;
+                            bytes[on ? 1 : 0] += unit.Length;
                             int[] n = await enc.CountReferencesAsync();
                             // the older reference is a frame of its own from the second frame after a key frame or after the frame that became it
-                            bool can = older && (f - 1) % interval != 0;
-                            if (older) used.Add($"{n[1]} of {n[0] + n[1]}");
-                            small += n[2];
-                            if (!can && n[1] != 0) failures.Add($"{what}: frame {f} has {n[1]} blocks on an older reference that is not there");
-                            if (enc.LastSyntax.Older != older || enc.LastSyntax.RefreshOlder != (older && f % interval == 0)) failures.Add($"{what}: frame {f}'s header has {enc.LastSyntax}");
+                            bool can = on && (f - 1) % interval != 0;
+                            if (on) used.Add($"{n[kind]} of {n[0] + n[1] + n[3]}");
+                            small += n[kind + 1];
+                            if (can != (n[kind] != 0)) failures.Add($"{what}: frame {f} has {n[kind]} blocks with {option}");
+                            if (enc.LastSyntax.Older != enc.OlderReference || enc.LastSyntax.RefreshOlder != (enc.OlderReference && f % interval == 0) || enc.LastSyntax.Pairs != (n[3] != 0)) failures.Add($"{what}: frame {f}'s header has {enc.LastSyntax}");
                         }
-                        if (older && small == 0 && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block takes the older reference");
-                        string form = $"{what}, {(older ? "with" : "without")} an older reference";
+                        if (on && small == 0 && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block has {option}");
+                        string form = $"{what}, {(on ? "with" : "without")} {option}";
                         for (int f = 0; f < frames; f++)
                         {
                             var decoded = await dec.DecodePacketAsync(units[f]);
@@ -124,8 +145,8 @@ public abstract partial class CodecsTestBase
                         for (int f = 0; f < Math.Min(shown.Count, frames); f++)
                             if (!recons[f].AsSpan(0, shown[f].Length).SequenceEqual(shown[f])) failures.Add($"{form}, frame {f}: ffmpeg differs from the encoder's reconstruction");
                     }
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames - 1} inter frames of {bytes[0]} B, with an older reference every {interval} of {bytes[1]} B; blocks on it: {string.Join(", ", used)}");
-                    if (bytes[1] >= bytes[0] * 0.95) failures.Add($"{what}: {bytes[1]} B with an older reference, {bytes[0]} B without");
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames - 1} inter frames of {bytes[0]} B, with {option} (a new older frame every {interval}) of {bytes[1]} B; blocks with it: {string.Join(", ", used)}");
+                    if (bytes[1] >= bytes[0] * limit) failures.Add($"{what}: {bytes[1]} B with {option}, {bytes[0]} B without");
                 }
                 catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
             }

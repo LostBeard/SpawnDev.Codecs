@@ -50,6 +50,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int> _merge = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _split = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _chooseReference;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>? _choosePair;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _pairInfo;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _mode = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _filterErrors = null!;
@@ -89,6 +91,15 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>With <see cref="OlderReference"/>: how much closer, in quantizer steps (the AC step) of luma difference, a block of the older frame has to be than one of the last.</summary>
     internal double OlderSteps = 0.5;
+
+    /// <summary>
+    /// With <see cref="OlderReference"/>: a block can also have both references, the mean of what they show with the vectors found in each: the noise of the two and the coding errors
+    /// partly cancel out.
+    /// </summary>
+    internal bool CompoundPrediction { get; set; }
+
+    /// <summary>With <see cref="CompoundPrediction"/>: how much closer, in quantizer steps (the AC step) of luma difference, a block of two references has to be than one of either.</summary>
+    internal double CompoundSteps = 0.5;
 
     /// <summary>What the last inter frame's header says of its vectors and references (diagnostics); the frame meta in <c>_constants</c> has the vectors' part.</summary>
     internal Av1InterSyntax LastSyntax { get; private set; }
@@ -494,11 +505,22 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.ModeKernel),
             async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel),
             async () => { if (OlderReference) await LoadReferenceChoiceAsync(); },
+            async () => { if (OlderReference & CompoundPrediction) await LoadPairsAsync(); },
             async () => { if (InterpolationFilters | FrameFilter != null) await LoadFiltersAsync(); });
     }
 
     private async Task LoadReferenceChoiceAsync() => _chooseReference ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
         Av1InterEncodeKernels.ReferenceKernel);
+
+    private Task LoadPairsAsync()
+    {
+        var a = _acc;
+        return _pairInfo != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+            async () => _choosePair = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1InterEncodeKernels.PairKernel),
+            async () => _pairInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.PairInfoKernel));
+    }
 
     private Task LoadFiltersAsync()
     {
@@ -609,9 +631,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int half = _halfW * _halfH, quarter = _quarterW * _quarterH;
         _downsample(new Index1D(half), _sourceLuma.View, _half!.View, 0, width, width, height, 0, _halfW);
         _downsample(new Index1D(quarter), _half.View, _quarter!.View, 0, _halfW, _halfW, _halfH, 0, _quarterW);
-        bool hasOlder = _olderAt > 0;
+        bool hasOlder = _olderAt > 0, pairs = hasOlder & !_olderIsLast & CompoundPrediction;
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
-            hasOlder, hasOlder & _sinceOlder + 1 >= OlderInterval));
+            hasOlder, hasOlder & _sinceOlder + 1 >= OlderInterval, pairs));
         int newMvCost = AcStep(baseQIndex) * 3 / 2;   // as the VP9 encoder's cost of a coded vector
         if (hasOlder & !_olderIsLast)
         {
@@ -621,6 +643,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             (_mvs8, _olderMvs8, _costs8, _olderCosts8) = (_olderMvs8, _mvs8, _olderCosts8, _costs8);
             SearchMotion(Reference, newMvCost);
             int bias = (int)(AcStep(baseQIndex) * OlderSteps);
+            if (pairs)
+            {
+                await LoadPairsAsync();
+                int pairBias = (int)(AcStep(baseQIndex) * CompoundSteps);
+                _choosePair!(new Index1D(checked((int)_mvs!.Length)), _reference.View, _meta!.View, _tables.View, _source.View, _mvs.View, _costs!.View, _olderMvs!.View, _olderCosts!.View,
+                    _p, pairBias, bias, 16);
+                if (SmallBlocks)
+                    _choosePair(new Index1D(checked((int)_mvs8!.Length)), _reference.View, _meta.View, _tables.View, _source.View, _mvs8.View, _costs8!.View, _olderMvs8!.View, _olderCosts8!.View,
+                        _p, pairBias, bias, 8);
+            }
             _chooseReference!(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _olderMvs!.View, _olderCosts!.View, bias);
             if (SmallBlocks) _chooseReference(new Index1D(checked((int)_mvs8!.Length)), _mvs8.View, _costs8!.View, _olderMvs8!.View, _olderCosts8!.View, bias);
         }
@@ -641,6 +673,13 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
         // the decoder's own prediction of every inter block, then the residual on it: this frame's reconstruction
         PlaceBlocks();
+        Task<int[]>? pairCount = null;
+        if (pairs)
+        {
+            _filterCount.View.MemSetToZero();
+            _pairInfo!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _mvs.View, _mvs8!.View, _olderMvs!.View, _olderMvs8!.View, _filterCount.View, _p);
+            pairCount = _filterCount.CopyToHostAsync();
+        }
         StartPrices();
         // the quantizer's steps (the frame's base_q_idx: a frame parameter, as the key frame encoder's)
         int qDc = DcStep(baseQIndex), qAc = AcStep(baseQIndex);
@@ -673,6 +712,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             int[] used = await filtersUsed!;
             if (used.Count(n => n != 0) < 2) SetSyntax(LastSyntax with { Filter = Math.Max(0, Array.FindIndex(used, n => n != 0)) });
         }
+
+        if (pairCount != null && (await pairCount)[0] == 0) SetSyntax(LastSyntax with { Pairs = false });   // no block says anything
 
         int length = await EncodeSymbolsAsync(width, height, tiles, output);
         _undo = (AdaptProbabilities, kept, _olderIsLast, _sinceOlder);
@@ -756,6 +797,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         if (syntax.HighPrecision != LastSyntax.HighPrecision)
             _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowHp, 1), syntax.HighPrecision ? 1 : 0);
+        if (syntax.Pairs != LastSyntax.Pairs)
+            _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.ReferenceMode, 1), syntax.Pairs ? 2 : 0);
         if (syntax.Filter != LastSyntax.Filter)
             _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.InterpFilterFrame, 1), syntax.Filter);
         LastSyntax = syntax;
@@ -1060,7 +1103,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         var n = new int[6];
         for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
         {
-            int m = cell * Av1Mi.Stride, mv = mi[m + Av1Mi.Mv0];
+            int m = cell * Av1Mi.Stride, mv = mi[m + Av1Mi.Mv0] | mi[m + Av1Mi.Mv1];
             if (mi[m + Av1Mi.RefFrame] <= 0 || mv == 0 || mi[m + Av1Mi.Origin] != ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols)) continue;
             n[mi[m + Av1Mi.InterpFilter] & 0xFFFF]++;
             if (((Av1Mv.Row(mv) | Av1Mv.Col(mv)) & 1) != 0) n[4]++;
@@ -1069,17 +1112,17 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
-    /// <summary>The blocks of the last frame that predict from the frame before it, those that predict from the older reference, and how many of these are 8x8 (diagnostics).</summary>
+    /// <summary>The blocks of the last frame that predict from the frame before it, those that predict from the older reference, and how many of these are 8x8; those that predict from both, and how many of these are 8x8 (diagnostics).</summary>
     internal async Task<int[]> CountReferencesAsync()
     {
         int[] mi = await ReadModeInfoAsync();
-        var n = new int[3];
+        var n = new int[5];
         for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
         {
-            int m = cell * Av1Mi.Stride, reference = mi[m + Av1Mi.RefFrame];
+            int m = cell * Av1Mi.Stride, reference = mi[m + Av1Mi.RefFrame], kind = mi[m + Av1Mi.RefFrame1] > 0 ? 3 : reference == Av1InterEncodeKernels.OlderFrame ? 1 : 0;
             if (reference <= 0 || mi[m + Av1Mi.Origin] != ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols)) continue;
-            n[reference == Av1InterEncodeKernels.OlderFrame ? 1 : 0]++;
-            if (reference == Av1InterEncodeKernels.OlderFrame && mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block8x8) n[2]++;
+            n[kind]++;
+            if (kind > 0 && mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block8x8) n[kind + 1]++;
         }
         return n;
     }

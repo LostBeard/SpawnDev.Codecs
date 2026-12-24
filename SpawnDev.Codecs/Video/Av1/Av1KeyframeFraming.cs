@@ -59,7 +59,8 @@ internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool St
 /// <param name="Filter">interpolation_filter: 0 to 2 the one of every block, <see cref="Av1InterEncodeKernels.SwitchableFilter"/>: each says its own.</param>
 /// <param name="Older">GOLDEN_FRAME is slot 1, an older frame than the last (every other name is slot 0).</param>
 /// <param name="RefreshOlder">The frame takes slot 1 too.</param>
-internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, bool Older = false, bool RefreshOlder = false);
+/// <param name="Pairs">Every block says whether it has one reference or two (reference_select).</param>
+internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, bool Older = false, bool RefreshOlder = false, bool Pairs = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -478,7 +479,7 @@ internal static class Av1KeyframeFraming
     /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, force_integer_mv = 0 with
     /// screen content tools or without): shown, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
     /// the frame's disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01), but for an older one in slot 1,
-    /// single reference, vectors and interpolation filters as <paramref name="syntax"/> says, SIMPLE motion mode, identity global motion.
+    /// one reference a block or two, vectors and interpolation filters as <paramref name="syntax"/> says, SIMPLE motion mode, identity global motion.
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
@@ -510,8 +511,8 @@ internal static class Av1KeyframeFraming
 
         int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0);
 
-        bw.WriteFlag(false);                            // reference_select (frame_reference_mode): single reference
-        // skip_mode: not allowed without reference_select; allow_warped_motion: no (error resilient)
+        bw.WriteFlag(syntax.Pairs);                     // reference_select (frame_reference_mode)
+        // skip_mode: not allowed without order hints; allow_warped_motion: no (error resilient)
         bw.WriteFlag(true);                             // reduced_tx_set
         for (int rf = 0; rf < 7; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
         // film_grain_params_present = 0
