@@ -45,7 +45,7 @@ public abstract partial class CodecsTestBase
                 ("as files have it", () => VideoFileEncoderGpu.NewAv1Encoder(acc)),
                 ("files with eighths of a pixel", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.HighPrecisionVectors = true; e.InterpolationFilters = false; return e; }),
                 ("files with block filters", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.InterpolationFilters = true; e.HighPrecisionVectors = false; return e; }),
-                ("files with block filters and eighths", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.InterpolationFilters = e.HighPrecisionVectors = true; return e; }),
+                ("files without block filters and eighths", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.InterpolationFilters = e.HighPrecisionVectors = false; return e; }),
                 ("fixed probabilities", () => Make(adapt: false)),
                 ("no restoration", () => Make(restore: false)),
                 ("restoration units of 64", () => Make(unit: 64)),

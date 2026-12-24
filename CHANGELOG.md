@@ -151,6 +151,8 @@
   The levels themselves are chosen that way too, each one and where a block ends.
   Against libvpx (its slowest "good" setting, without its lookahead) at equal luma PSNR, 8 frames of four clips: foreman +0.7 %, mobile -4.3 %, news -1.8 %,
   Big Buck Bunny -4.4 % bytes. With 16x16 blocks and DC key frames only, the encoder took 57 to 96 % more than libvpx.
+- **AV1 files: motion vectors with eighths of a pixel, and an interpolation filter for each block** (the usual one, a smoother or a sharper one). Four real clips of 352x288 and
+  640x360 are 0.4 to 5.4 % smaller at the same quality; a frame takes 1.0 to 1.2 times as long. Eighths are used below quantizer index 128, as in libaom.
 - **AV1 files: blocks from 8x8 to 64x64, palettes, and mode choices by their real cost.** Until now every block was 16x16. Moving edges now get 8x8 blocks
   with a motion vector each, still areas one block of up to 64x64, with transforms as large where they pay. Intra blocks can have a palette of two to eight
   colours, for screens (a 352x288 screen's key frame: 69752 / 20519 bytes, off / on, at a luma error of 1.10 / 0.15). Intra modes are weighed by the bits they

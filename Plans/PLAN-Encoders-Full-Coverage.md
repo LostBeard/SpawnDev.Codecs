@@ -204,10 +204,11 @@ reference_select = 0, every global motion type IDENTITY.
       Open: that, and Chrome's pipeline build time with all of them on.
 - [~] M10 inter tools the frame header still leaves off (2026-12-23; files are 36 to 68 % larger than libaom's at equal PSNR, one pass, no frames ahead, clips 1410 and 015, 8 frames).
       First what M7f's tiles are worth (bench runs with AV1_BENCH_TILE 2, 4, 16), then in this order, each measured by the bench before the next:
-      a. WRITTEN 2026-12-24, not run: 1/8 pixel vectors (allow_high_precision_mv, `HighPrecisionVectors`, below quantizer index 128 as libaom): one more RefineKernel step, the hp bit in
-         the vector's symbols. Off in files until the bench says what they are worth.
-      b. WRITTEN 2026-12-24, not run: the interpolation filter of each block (`InterpolationFilters`: the difference to the source of all planes and the symbol's price, three passes over the
-         neighbours' choices), in the header where the whole frame has one; `FrameFilter` for tests, bilinear too. Off in files until measured. Open: a filter for each direction (enable_dual_filter).
+      a. DONE 2026-12-24: 1/8 pixel vectors (allow_high_precision_mv, `HighPrecisionVectors`, below quantizer index 128 as libaom): one more RefineKernel step, the hp bit in
+         the vector's symbols. On in files. BD-rate against libaom, four clips of 8 frames (foreman, mobile, news, bbb): without +26.6 / +25.7 / +10.1 / +21.8 %, eighths alone
+         +25.4 / +21.4 / +8.5 / +21.6, block filters alone +26.7 / +23.8 / +9.7 / +21.5, **both +25.5 / +18.9 / +8.5 / +21.3 (taken)**; a frame takes 1.07 to 1.22 times as long at q 100 and 140.
+      b. DONE 2026-12-24, on in files (numbers above): the interpolation filter of each block (`InterpolationFilters`: the difference to the source of all planes and the symbol's price, three passes over the
+         neighbours' choices), in the header where the whole frame has one; `FrameFilter` for tests, bilinear too. Open: a filter for each direction (enable_dual_filter); `FilterCostDivisor` 8 and 32 against 16 (running).
       c. a second reference (golden: an older frame, as VP8's V4c), then two at once (compound, reference_select).
       d. overlapped prediction (OBMC) and warped motion; all sixteen transform types (reduced_tx_set = 0).
 
