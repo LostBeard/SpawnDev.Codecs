@@ -123,12 +123,14 @@ public abstract partial class CodecsTestBase
 
             try
             {
-                // cells that need different levels: noise, which the lowest one's limits have no room for, beside almost nothing. One sequence header counts for all
-                byte[] mixed = new byte[256 * 128 * 4], noise = AvifNoise(128, 128);
+                // cells that need different levels: noise, which the lowest one's limits have no room for (375000 bytes of 4:4:4 in a second, which a still picture counts as), beside
+                // almost nothing. One sequence header counts for all
+                const int cw = 256, ch = 512;
+                byte[] mixed = new byte[2 * cw * ch * 4], noise = AvifNoise(cw, ch);
                 for (int i = 0; i < mixed.Length; i++) mixed[i] = (byte)(i % 4 == 3 ? 255 : 90);
-                for (int y = 0; y < 128; y++) Buffer.BlockCopy(noise, y * 512, mixed, y * 1024 + 512, 512);
+                for (int y = 0; y < ch; y++) Buffer.BlockCopy(noise, y * cw * 4, mixed, (2 * y + 1) * cw * 4, cw * 4);
                 var o = new AvifEncodeOptions { Lossless = true, GridColumns = 2 };
-                byte[] file = await enc.EncodeAsync(mixed, 256, 128, o);
+                byte[] file = await enc.EncodeAsync(mixed, 2 * cw, ch, o);
                 var parts = AvifFile.Read(file);
                 var ids = parts.Primary!.References["dimg"];
                 byte[] first = parts.Find(ids[0])!.Property("av1C")!;
@@ -138,8 +140,8 @@ public abstract partial class CodecsTestBase
                     True(parts.Data(parts.Find(id)!).AsSpan().StartsWith(first.AsSpan(4)), $"cell {id} begins with another sequence header than av1C has");
                 }
                 EqualBytes(mixed, (await dec.DecodeAsync(file)).Pixels, "cells of different levels");
-                byte[] even = Enumerable.Range(0, 128 * 128 * 4).Select(i => (byte)(i % 4 == 3 ? 255 : 90)).ToArray();
-                byte[] flat = await enc.EncodeAsync(even, 128, 128, o with { GridColumns = 1 });
+                byte[] even = Enumerable.Range(0, cw * ch * 4).Select(i => (byte)(i % 4 == 3 ? 255 : 90)).ToArray();
+                byte[] flat = await enc.EncodeAsync(even, cw, ch, o with { GridColumns = 1 });
                 int alone = AvifFile.Read(flat).Configuration[1] & 31, together = first[1] & 31;
                 True(alone < together, $"the empty cell alone has level {alone}, both {together}: the case does not test what it should");
                 report.Add($"levels of the cells: {alone} alone, {together} together");
