@@ -99,6 +99,9 @@ internal sealed class VideoTwoPassRateControl : VideoRateControl
     /// <inheritdoc/>
     public override bool? PlannedKey => _at < _first.Count ? _first[_at].Key : null;
 
+    /// <inheritdoc/>
+    public override bool? PlannedHidden => _at < _first.Count ? !_first[_at].Shown : null;
+
     /// <summary>False: the first pass measured every frame.</summary>
     public override bool Guessing => false;
 

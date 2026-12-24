@@ -889,13 +889,11 @@
             pcm[n] = 0.4f * (float)Math.Sin(2 * Math.PI * 440 * n / sr);
         try
         {
-            var opts = new VorbisAudioEncoderOptions { SampleRateHz = sr, Channels = 1, BlockSize = 1024 };
-            using var enc = new VorbisAudioEncoderGpu(_acc, opts);
             // Warm.
-            var warm = await enc.EncodeStreamAsync(pcm);
+            await OggVorbisEncoder.WarmUpAsync(_acc, channels: 1);
 
             var swEnc = Stopwatch.StartNew();
-            var ogg = await enc.EncodeStreamAsync(pcm);
+            var ogg = await OggVorbisEncoder.EncodeAsync(_acc, pcm, sr, 1);
             swEnc.Stop();
 
             // Decoder side via VorbisOggDecoder.Decode (same surface as the

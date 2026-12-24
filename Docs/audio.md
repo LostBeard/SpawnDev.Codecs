@@ -65,8 +65,35 @@ as libvorbis does. Ogg parsing (`OggPageReader`, `OggPacketReader`) and the head
 (`VorbisIdentificationHeaderParser`, `VorbisSetupHeaderParser`) are in the library; `VorbisOggDecoder` (CPU, in
 `SpawnDev.Codecs.References`) decodes a whole `.ogg` and is the reference the GPU decoder is checked against.
 
-`VorbisAudioEncoderGpu` is a first version: mono, one fixed block size, a two-point floor and a single residue book. It
-writes valid streams (our decoders and ffmpeg read them); a libvorbis-grade encoder is planned.
+### Encoding
+
+`OggVorbisEncoder` writes a whole `.ogg` file; `VorbisEncoderGpu` makes the packets, for a live stream or a container of your own. Both are libvorbis 1.3.7 on the accelerator, with all that it
+does and decides: long and short blocks, noise and tone masking, floors, coupled channels, held bitrates. The packets are libvorbis's byte for byte on 88 sounds and settings (against a build
+with strict floating point; other builds of libvorbis differ from each other in the same way).
+
+```csharp
+using SpawnDev.Codecs.Audio.Vorbis;
+
+byte[] ogg = await OggVorbisEncoder.EncodeAsync(accelerator, pcm, sampleRate: 44100, channels: 2,      // interleaved float or int16
+    new VorbisEncodeOptions { Quality = 0.5f, Comments = ["TITLE=A song"] });
+
+using var encoder = new VorbisEncoderGpu(accelerator, 48000, 2, new VorbisEncodeOptions { Bitrate = 128000 });
+// encoder.IdentificationHeader, CommentHeader, SetupHeader first; then, as the sound comes:
+foreach (var packet in await encoder.EncodeAsync(samples)) Send(packet.Data, packet.GranulePosition);
+foreach (var packet in await encoder.FinishAsync()) Send(packet.Data, packet.GranulePosition);
+```
+
+| Option | Meaning |
+|--------|---------|
+| `Quality` | -0.1 to 1.0, 0.3 by default (oggenc's `-q -1` to `10`) |
+| `Bitrate`, `MaxBitrate`, `MinBitrate` | an average, a highest and a lowest rate, each alone or together; the encoder then chooses among 15 sizes of every packet. `ManageBitrate = false` only picks the quality that gives about the rate |
+| `ReservoirBits`, `ReservoirBias`, `AverageDamping` | how a bitrate is held |
+| `LowpassKHz`, `ImpulseNoiseTune`, `Coupling` | libvorbis's further settings |
+| `Comments`, `Vendor`, `Serial`, `PageDurationUs` | what the file says, and its pages (one second each, as FFmpeg's) |
+
+8 to 200 kHz, 1 to 255 channels. Files with 3 to 8 channels take their input in the order of a WAVE file, which is the one the loaders return (`waveOrder: false` for Vorbis's own);
+`VorbisEncoderGpu` has Vorbis's order. The input can be managed memory, a JS typed array or a view on the accelerator. `VorbisAudioEncoderGpu` is the first encoder of this library (mono, one
+block size); it is obsolete.
 
 ## FLAC
 

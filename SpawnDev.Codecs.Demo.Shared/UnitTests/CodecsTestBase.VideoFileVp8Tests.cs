@@ -97,7 +97,7 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// As VP8's, but a hidden frame shares the packet of the next shown one, so MP4 can have them too, and one byte shows it when its time comes. The scene cut comes where
-    /// a hidden frame was just coded: that one must go, or the key frame's packet would begin with another frame.
+    /// the next hidden frame would be coded, which would be a picture of the new scene: there must be none, and the new scene starts with a key frame.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task VideoFileEncoder_Vp9_HiddenAltRefFrames() => HiddenAltRefFramesAsync(VideoCodec.Vp9, cut: 13);
@@ -110,16 +110,21 @@ public abstract partial class CodecsTestBase
             RequireFeatures(acc, SerialStreamKernels);
             const int w = 352, h = 288, frames = 26, interval = 6;
             bool vp9 = codec == VideoCodec.Vp9;
-            // a pan with noise of its own in each frame (as a camera's), another picture from the cut on
+            // A pan with noise of its own in each frame (as a camera's), another picture from the cut on. VP9 has less noise: at its lower quantizer all of the noise would be coded, and a noisy
+            // picture predicted from another noisy one costs more than the picture alone, so that every frame would rightly be a key frame. And its other picture is of another kind (squares):
+            // blocks of the same waves in another phase can be found again, and then there is no cut.
+            float noise = vp9 ? 0.3f : 1f;
             float[] Grey(int t)
             {
                 var plane = Vp8PanPlane(w, h, 1, 1.25, 0.5, t < cut ? t : t + 100, t < cut ? 0 : 3);
+                if (vp9 && t >= cut)
+                    for (int k = 0; k < w * h; k++) plane[k] = (byte)((((k % w + 2 * t) / 24 + (k / w + t) / 20) & 1) != 0 ? 60 : 200);
                 var f = new float[w * h];
                 for (int k = 0; k < w * h; k++)
                 {
                     uint r = (uint)(k * 7919 + t * 104729 + 12345) * 2654435761u;
                     r ^= r >> 15; r *= 2246822519u; r ^= r >> 13;
-                    f[k] = Math.Clamp((plane[k] * 0.8f + 25 + (r & 15) - 7.5f) / 255, 0, 1);
+                    f[k] = Math.Clamp((plane[k] * 0.8f + 25 + ((r & 15) - 7.5f) * noise) / 255, 0, 1);
                 }
                 return f;
             }
@@ -167,6 +172,7 @@ public abstract partial class CodecsTestBase
                     var coded = all.SelectMany(p => Vp9Packets.Split(p).Select(f => p[f.Offset])).ToList();
                     int unseen = coded.Count(b => (b & 8) == 0 && (b & 2) == 0), starts = all.Count(p => (p[0] & 12) == 0);
                     if (all.Count != frames || coded.Count != frames + unseen) failures.Add($"{name}: {all.Count} packets with {coded.Count} frames, {unseen} of them hidden, for {frames} pictures");
+                    if (starts != 2) failures.Add($"{name}: {starts} key frames, expected the first picture and the cut");
                     if ((all[cut][0] & 12) != 0) failures.Add($"{name}: the packet of picture {cut}, another scene, does not start with a key frame");
                     return (file.Length, mae, unseen, starts, coded.Count(b => (b & 8) != 0), pictures);
                 }

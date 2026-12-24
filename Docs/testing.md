@@ -67,6 +67,7 @@ assembly):
 | `scripts/images/make_vp8_lossy_fixtures.py` | ffmpeg / libvpx | `TestData/Vp8Lossy` |
 | `scripts/images/make_gif_fixtures.py`, `make_gif_encoder_fixtures.py`, `make_bmp_fixtures.py` | Pillow | `TestData/Gif`, `GifEnc`, `Bmp` |
 | `scripts/audio/make_vorbis_fixtures.py` | libvorbis encode, libsndfile decode | `TestData/Vorbis` |
+| `scripts/audio/make_vorbis_encoder_fixtures.py`, `vorbisref/` | libvorbis 1.3.7 (built from source with `vorbisref/build.bat`) | `TestData/VorbisEnc` |
 | `scripts/audio/make_opus_fixtures.py`, `make_opus_encoder_fixtures.py` | libopus 1.5.2 (fixed point, built from source) | `TestData/Opus`, `TestData/OpusEnc` |
 | `scripts/audio/make_flac_decoder_fixtures.py`, `make_flac_encoder_fixtures.py`, `flac_decode.py` | FFmpeg and libFLAC | `TestData/FlacDec`, `TestData/FlacEnc` |
 | `scripts/audio/make_mp3_decoder_fixtures.py`, `minimp3_ref.c` | minimp3 | `TestData/Mp3Dec` |

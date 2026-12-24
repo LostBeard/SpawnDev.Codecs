@@ -61,11 +61,12 @@ Place -> Gather                                                                 
 ## Tests
 
 - [x] `VorbisEncoderSetup_Headers_AreLibvorbiss`: 346 settings against ffmpeg's libvorbis 1.3.7
-- [x] (Velocity) Packets against a libvorbis 1.3.7 built with strict floating point (ffmpeg's build may not be) and a stable qsort, driven by ctypes: qualities, rates, channels, held bitrates, silence, clicks, very
+- [x] (Velocity, CPU, CUDA: every byte) Packets against a libvorbis 1.3.7 built with strict floating point (ffmpeg's build may not be) and a stable qsort, driven by ctypes: qualities, rates, channels, held bitrates, silence, clicks, very
   short sounds, one sample
 - [x] Every stage against taps of that build (`VorbisEncoderGpu_Stages_AreLibvorbiss`, with `CODECS_VORBIS_TAP`)
-- [ ] Decoded by `VorbisAudioDecoderGpu` and by ffmpeg: the right length, the noise as with libvorbis
-- [ ] CUDA, OpenCL, WebGPU, WebGL, Wasm: sizes and noise next to libvorbis's
+- [x] Files read again by our loader: the length, the channels in their places, the noise of the quality (`OggVorbisEncoder_Files_LoadAgain`)
+- [ ] The same files read by ffmpeg
+- [ ] OpenCL, WebGPU, WebGL, Wasm: sizes and noise next to libvorbis's
 
 ## What the comparison has taught
 

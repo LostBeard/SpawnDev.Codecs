@@ -79,6 +79,9 @@ internal class VideoRateControl
     /// <summary>In a second pass: whether the next frame is a key frame, as it was in the first. Null: the encoder decides.</summary>
     public virtual bool? PlannedKey => null;
 
+    /// <summary>In a second pass: whether the next frame is a hidden one, as it was in the first. Null: the encoder decides.</summary>
+    public virtual bool? PlannedHidden => null;
+
     /// <summary>The bytes the last <see cref="Next"/> aimed at.</summary>
     public double Target { get; protected set; }
 

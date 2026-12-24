@@ -73,8 +73,9 @@ public abstract partial class CodecsTestBase
             var vorbisOptions = new VorbisAudioEncoderOptions { SampleRateHz = 44100, Channels = 1, BlockSize = 1024 };
             using var vorbisEnc = new VorbisAudioEncoderGpu(acc, vorbisOptions);
             using var vorbisDec = new VorbisAudioDecoderGpu(acc, vorbisEnc.Identification, vorbisEnc.Setup);
+            using var vorbis = new VorbisEncoderGpu(acc, 44100, 2);
             Equal(ca, Count(), "kernels loaded by the constructors (Mp3EncoderGpu, OpusDecoderGpu, SilkPacketDecoderGpu, " +
-                "CeltDecoderGpu, SilkDecodeFrameGpuOrchestrator, VorbisAudioEncoderGpu, VorbisAudioDecoderGpu)");
+                "CeltDecoderGpu, SilkDecodeFrameGpuOrchestrator, VorbisAudioEncoderGpu, VorbisAudioDecoderGpu, VorbisEncoderGpu)");
 
             // The codecs need scatter stores (their tests are NotOnWebGL): the constructor checks above run on every
             // backend, the warm-ups and the work below where the codecs run.
@@ -97,6 +98,18 @@ public abstract partial class CodecsTestBase
             True(flacEncWarm > 0, "FlacEncoderGpu.WarmUpAsync loaded no kernel. " + warmCounts);
             True(mp3Warm > 0, "Mp3DecoderGpu.WarmUpAsync loaded no kernel. " + warmCounts);
             True(opusWarm > 0, "OggOpusEncoder.WarmUpAsync loaded no kernel. " + warmCounts);
+            // files one after another make new encoders: the kernels stay with the accelerator
+            long vorbisWarm = await Compiled(() => OggVorbisEncoder.WarmUpAsync(acc));
+            True(vorbisWarm > 0, "OggVorbisEncoder.WarmUpAsync loaded no kernel");
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Equal(0L, await Compiled(async () =>
+            {
+                await vorbis.WarmUpAsync();
+                await OggVorbisEncoder.EncodeAsync(acc, new float[20000], 48000, 2);
+                await OggVorbisEncoder.EncodeAsync(acc, new short[9000], 22050, 1);
+            }), "kernels loaded by Vorbis encodes after the warm-up");
             // The VP9 decoder's warm-up compiles its kernels without running them. On WebGPU they compile in Chrome in at
             // most a few seconds and under 0.6 GB each since 2026-11-10 (call-site rewrites); WebGL still cannot hold
             // them (GLSL). Its constructor check above runs everywhere.

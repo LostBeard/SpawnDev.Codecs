@@ -155,7 +155,7 @@ public sealed record VideoFileEncodeOptions
     /// VP8 and VP9: every this many frames (at least 2) the picture that many frames ahead is coded first, as a hidden frame that no player shows; the frames up to
     /// it are predicted from it too (alt-ref), not only from those before them. Null: no hidden frames. In VP8 that picture is coded again when its time comes, and
     /// MP4 has no place for such a frame, only WebM and MKV; in VP9 one byte then shows the hidden frame, and it travels in the packet of the next shown one.
-    /// The hidden frame is that picture as it is, not a filtered one: in VP8 it costs bytes on ordinary clips (measured: 4 to 9 % more), so it is for special cases.
+    /// VP9: where another scene begins before that picture, there is none, and the scene starts with a key frame. The hidden frame is that picture as it is, not a filtered one: in VP8 it costs bytes on ordinary clips (measured: 4 to 9 % more), so it is for special cases.
     /// </summary>
     public int? AltRefInterval { get; init; }
     /// <summary>
@@ -683,6 +683,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int mbs = Vp8Macroblocks(width, height), mapStep = !av1 && (vp8 ? vp8Options.Vp8Segments?.Map : vp8Options.Vp9Segments?.Map) is { } map && map.Length > mbs ? mbs : 0;
         // with hidden frames: the picture alt-ref holds ahead of time (none: -1), inter frames since golden was refreshed
         int altInterval = vp8Options.AltRefInterval ?? 0, altAt = -1, sinceGolden = 0;
+        // no hidden frame is tried up to this picture: there is a scene cut before it
+        int cutBefore = -1;
         // VP9: the last hidden frame is not in a packet yet (it goes into the next shown one's): its bytes, at the end of the payloads or in `heldBack`
         bool hiddenWaits = false;
         int waiting = 0;
@@ -695,7 +697,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int interQ = q, fixedKeyQ = q;
         while (rate == null && fixedKeyQ > (vp8 ? 0 : 1) && steps[interQ] > steps[fixedKeyQ] * KeyStepRatio) fixedKeyQ--;
         int InterQuantizer() => rate?.Next(key: false) ?? interQ;
-        bool undo = vp8Options.VideoBufferSeconds != null && !measure;
+        bool undo = (altInterval != 0 && !vp8) || (vp8Options.VideoBufferSeconds != null && !measure);   // VP9: a hidden frame behind a scene cut is taken back
         LastFramesAgain = 0;
         if (vp8) _vp8!.KeepUndo = undo;
         else if (!av1) _vp9!.KeepUndo = undo;
@@ -717,7 +719,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         }
         for (int k = 0; k < frameCount; k++)
         {
-            if (altInterval != 0 && k > altAt && k > 0 && sinceKey < keyInterval)
+            bool? plannedHidden = rate?.PlannedHidden;   // the second pass has the hidden frames of the first
+            if (altInterval != 0 && (plannedHidden ?? (k > Math.Max(altAt, cutBefore) && k > 0 && sinceKey < keyInterval)))
             {
                 // the frames up to the last hidden one are coded: the next hidden frame, not past the next key frame
                 int ahead = Math.Min(Math.Min(k + altInterval, frameCount), k + keyInterval - sinceKey) - 1;
@@ -730,16 +733,26 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     else
                     {
                         _vp9!.Frame = HiddenVp9AltRef;
-                        _vp9.MaxIntraPercent = 100;   // whatever is in it: both passes have the same frames
+                        _vp9.MaxIntraPercent = plannedHidden == null ? 50 : 100;
                     }
                     async Task<int> HiddenFrameAsync(int at) => vp8 ? await _vp8!.EncodeFrameAsync(y.View, u.View, v.View, width, height, at, output.View)
                         : (await _vp9!.EncodeFrameAsync(y.View, u.View, v.View, width, height, output.View, at)).Length;
                     int hidden = await HiddenFrameAsync(hiddenQ);
-                    (hidden, hiddenQ) = await FitAsync(hidden, hiddenQ, HiddenFrameAsync, vp8 ? _vp8!.UndoFrame : _vp9!.UndoFrame);
-                    rate?.Coded(key: false, hiddenQ, hidden, shown: false);
-                    await StoreAsync(hidden, key: false, show: false);
-                    hiddenWaits = !vp8;
-                    altAt = ahead;
+                    if (!vp8 && plannedHidden == null && hidden > KeyBytesAt(hiddenQ))
+                    {
+                        _vp9!.UndoFrame();
+                        hidden = 0;
+                    }
+                    if (hidden > 0) (hidden, hiddenQ) = await FitAsync(hidden, hiddenQ, HiddenFrameAsync, vp8 ? _vp8!.UndoFrame : _vp9!.UndoFrame);
+                    // VP9: another scene begins before that picture. It is of no use to those before the cut, and those after it would be predicted from it instead of starting with a key frame
+                    if (hidden == 0) cutBefore = ahead;
+                    else
+                    {
+                        rate?.Coded(key: false, hiddenQ, hidden, shown: false);
+                        await StoreAsync(hidden, key: false, show: false);
+                        hiddenWaits = !vp8;
+                        altAt = ahead;
+                    }
                 }
             }
             bool again = !vp8 && k == altAt;   // VP9: the hidden frame is this picture
@@ -796,7 +809,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     {
                         n = keyBytes = await KeyFrameAsync(() => _vp8.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, output.View));
                         sinceKey = sinceGolden = 0;
-                        altAt = -1;   // a key frame is every reference
+                        altAt = cutBefore = -1;   // a key frame is every reference
                     }
                     sinceKey++;
                 }
@@ -829,7 +842,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                         }
                         n = keyBytes = await KeyFrameAsync(() => Vp9FrameAsync(true, q));
                         sinceKey = sinceGolden = 0;
-                        altAt = -1;   // a key frame is every reference
+                        altAt = cutBefore = -1;   // a key frame is every reference
                     }
                     sinceKey++;
                 }

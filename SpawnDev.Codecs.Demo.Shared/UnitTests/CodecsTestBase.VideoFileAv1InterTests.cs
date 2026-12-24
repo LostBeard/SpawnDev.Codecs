@@ -6,6 +6,7 @@
 // decoder, on desktop) must give the same pictures.
 
 using SpawnDev.Codecs.Video;
+using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
@@ -68,6 +69,58 @@ public abstract partial class CodecsTestBase
             if (!webm.Keys.SequenceEqual(new[] { 0, 4, cut, 10 })) failures.Add($"interval 4: key frames at {string.Join(",", webm.Keys)}, expected 0,4,{cut},10");
             if (inter.File.Length * 2 > keyOnly.File.Length) failures.Add($"inter frames: {inter.File.Length} bytes, more than half of the {keyOnly.File.Length} with key frames only");
             if (inter.Error > keyOnly.Error * 1.25 + 0.3) failures.Add($"inter frames: luma error {inter.Error:F2}, key frames only {keyOnly.Error:F2}");
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// Files have four 4x4 intra blocks where an 8x8 block is one (Av1InterFrameEncoderGpu.Intra4x4), in key frames and beside inter blocks: two clips whose pictures ask for them (the
+    /// smooth pan above never does). Our decoder and ffmpeg give the same pictures, close to the source.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task VideoFileEncoder_Av1_FilesHaveFourByFourBlocks()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 176, h = 144;
+            using var encoder = new VideoFileEncoderGpu(acc);
+            var failures = new List<string>();
+            var report = new List<string>();
+            foreach (var (name, frames, picture, container) in new (string, int, Func<int, byte[]>, VideoContainer)[]
+            {
+                ("a key frame of quartered cells", 1, f => Av1QuarteredCells(w, h, f).Y, VideoContainer.Mp4),
+                ("cells that appear on a still ground", 4, f => Av1CellsAppear(w, h, f).Y, VideoContainer.WebM),
+            })
+            {
+                var luma = Enumerable.Range(0, frames).Select(picture).ToList();
+                var grey = luma.Select(y => y.Select(v => v / 255f).ToArray()).ToList();
+                byte[] file = await encoder.EncodeAsync(grey, w, h, 24, 1, null, new VideoFileEncodeOptions { Codec = VideoCodec.Av1, Container = container, QIndex = 60, FrameChannels = 1 });
+                // the blocks of the last frame, as the encoder has them
+                var inner = (Av1InterFrameEncoderGpu)typeof(VideoFileEncoderGpu).GetField("_av1Inter", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(encoder)!;
+                int[] blocks = await inner.CountIntra4x4Async();
+                if (blocks[1] == 0) failures.Add($"{name}: the last frame has no 8x8 position of four 4x4 blocks");
+                if (frames > 1 && blocks[6] == 0) failures.Add($"{name}: no four 4x4 blocks beside an inter block");
+                using var dec = new Av1DecoderGpu(acc);
+                var pictures = new List<byte[]>();
+                await foreach (var f in dec.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                if (pictures.Count != frames) failures.Add($"{name}: {pictures.Count} pictures decoded, {frames} encoded");
+                double error = 0;
+                for (int f = 0; f < Math.Min(frames, pictures.Count); f++)
+                    error += LumaMae(pictures[f], luma[f].Select(v => (byte)Math.Round(16 + 219 * v / 255.0)).ToArray(), w, h) / frames;
+                if (error > 2) failures.Add($"{name}: a luma error of {error:F2}");
+                if (FfmpegOracle.IsAvailable())
+                {
+                    var theirs = FfmpegOracle.DecodeVideoI420(file, container == VideoContainer.Mp4 ? ".mp4" : ".webm", w, h);
+                    if (theirs.Count != frames) failures.Add($"{name}: ffmpeg decoded {theirs.Count} pictures");
+                    for (int f = 0; f < Math.Min(theirs.Count, pictures.Count); f++)
+                        if (!theirs[f].AsSpan().SequenceEqual(pictures[f])) failures.Add($"{name} frame {f}: ffmpeg's picture differs from ours");
+                }
+                report.Add($"{name}: {file.Length} B, luma MAE {error:F2}, last frame {blocks[1]} times four 4x4 blocks, {blocks[6]} beside inter blocks");
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 files {w}x{h} q60: {string.Join("; ", report)}; ffmpeg {FfmpegVerdict(failures, "")}");
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(20)));
         }
         finally { ReleaseAccelerator(ctx, acc); }

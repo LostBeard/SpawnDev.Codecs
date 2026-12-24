@@ -46,6 +46,9 @@
   one above 600, was not the one libopus makes. And at a variable rate CELT takes 260000 at most, so that a mono stream above that was up to 15 % larger than libopus's.
 - **FIXED: a few CELT packets at a constrained variable bitrate were a byte longer or shorter than libopus's** (`OpusEncoderGpu` and all that use it, in every release since 1.0.0):
   a factor of the rate control, 0.67 in 1/32768, was 21954 instead of 21955. Every packet was valid; `OggOpusEncoder`'s default is an unconstrained rate, which does not use it.
+- **NEW: a Vorbis encoder with all of libvorbis 1.3.7**: `OggVorbisEncoder` (files) and `VorbisEncoderGpu` (packets), quality -1 to 10 or a held average, highest and lowest bitrate, 8 to
+  200 kHz, 1 to 255 channels, with coupled channels in stereo and 5.1. The packets are libvorbis's byte for byte. `VorbisAudioEncoderGpu` (mono, one block size, no
+  psychoacoustics) is obsolete.
 - **NEW: a lost Opus packet from the copy in the next one** (in-band FEC): `DecodeLostAsync(samples, nextPacket)` on both Opus decoders is libopus's `decode_fec`, and
   `OpusPacket.HasLbrr` says whether a packet has a copy. Also new: `Reset`, `PhaseInversionDisabled` and `LastPacketSamples`, and on `OpusDecoderGpu` `Bandwidth` and `GetPitchAsync`.
 - **FIXED: `OpusDecoderGpu.DecodeLostAsync` threw an ArgumentNullException if no packet had been decoded yet** (in every release since 1.0.0). It gives silence now, as
