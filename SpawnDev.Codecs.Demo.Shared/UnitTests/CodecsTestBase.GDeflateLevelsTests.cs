@@ -153,7 +153,9 @@ public abstract partial class CodecsTestBase
                 var stream = await comp.CompressAsync(input, GDeflateCompressorGpu.HuffmanOnly);
                 int stored = (await comp.CompressAsync(input, GDeflateCompressorGpu.Stored)).Length;
                 Console.WriteLine($"[report] {acc.AcceleratorType} {spec}: {input.Length} bytes, codes only {stream.Length}, stored {stored}");
-                if (stream.Length > stored) failures.Add($"{spec}: {stream.Length} bytes, stored it is {stored}");
+                // the choice counts bits, and a stream begins with words of 32: like the reference's, a tile of a few bytes can come out one word above stored
+                int tiles = (input.Length + 65535) / 65536;
+                if (stream.Length > stored + 4 * tiles) failures.Add($"{spec}: {stream.Length} bytes, stored it is {stored}");
                 string? a = await DecodeGDeflateAndCompareAsync(acc, lanes, $"{spec} (lanes)", stream, input);
                 if (a != null) failures.Add(a);
                 string? b = await DecodeGDeflateAndCompareAsync(acc, serial, $"{spec} (thread per tile)", stream, input);
