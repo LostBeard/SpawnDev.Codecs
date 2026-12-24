@@ -22,12 +22,12 @@ public abstract partial class CodecsTestBase
         SpeechStereo = "^silk_stereo", SpeechFec = "^silk_fec", SpeechDtx = "^silk_dtx", SpeechOptions = "^silk_(voip|nopred|reset|maxbw)", SpeechBandwidths = "^silk_bandwidths",
         HybridLayouts = "^hybrid_(swb|fb)_", HybridComplexities = @"^hybrid_c\d$", HybridOptions = @"^hybrid_(?!swb_|fb_|c\d$)", SpeechModes = "^modes_", SpeechAuto = "^auto_",
         AnalysedSpeech = "^analysis_(voice|hybrid|fec|8k)", AnalysedMusic = "^analysis_(music|onoff)", AnalysedTurns = "^analysis_(turns|signal|reset|durations)",
-        AnalysedCelt = "^analysis_celt", AnalysedDtx = "^analysis_dtx";
+        AnalysedCelt = "^analysis_celt", AnalysedDtx = "^analysis_dtx", AnalysedAhead = "^analysis_ahead";
 
     private static readonly string[] SpeechGroups =
     {
         SpeechComplexities, SpeechRates, SpeechDurations, SpeechBitrates, SpeechStereo, SpeechFec, SpeechDtx, SpeechOptions, SpeechBandwidths, HybridLayouts, HybridComplexities, HybridOptions,
-        SpeechModes, SpeechAuto, AnalysedSpeech, AnalysedMusic, AnalysedTurns, AnalysedCelt, AnalysedDtx,
+        SpeechModes, SpeechAuto, AnalysedSpeech, AnalysedMusic, AnalysedTurns, AnalysedCelt, AnalysedDtx, AnalysedAhead,
     };
 
     private sealed record OpusSpeechCase(string Name, int Rate, int Channels, string Application, string Sound, int Packets, string Settings, string Changes);
@@ -89,7 +89,7 @@ public abstract partial class CodecsTestBase
         }
         Equal(c.Packets, expected.Count, $"{c.Name} packets in the fixture");
         var now = new Dictionary<string, int>();
-        OpusSpeechSettings(now, "us=20000,max=1500,bitrate=auto,vbr=1,cvbr=1,cx=9,bw=auto,maxbw=fb,fec=0,loss=0,dtx=0,fc=auto,signal=auto,pred=0,mode=auto,reset=0");
+        OpusSpeechSettings(now, "us=20000,max=1500,bitrate=auto,vbr=1,cvbr=1,cx=9,bw=auto,maxbw=fb,fec=0,loss=0,dtx=0,fc=auto,signal=auto,dur=5000,pred=0,mode=auto,reset=0");
         OpusSpeechSettings(now, c.Settings);
         var changes = c.Changes.Split('|', StringSplitOptions.RemoveEmptyEntries).Select(t => t.Split(':')).ToDictionary(t => int.Parse(t[0]), t => t[1]);
         var app = c.Application == "voip" ? OpusEncoderApplication.Voip : c.Application == "lowdelay" ? OpusEncoderApplication.RestrictedLowDelay : OpusEncoderApplication.Audio;
@@ -113,10 +113,11 @@ public abstract partial class CodecsTestBase
             enc.ForceChannels = now["fc"] < 0 ? null : now["fc"];
             enc.Signal = (OpusEncoderSignal)now["signal"];
             enc.PredictionDisabled = now["pred"] != 0;
+            enc.PacketDurationMs = now["dur"] == 5000 ? null : new[] { 2.5, 5, 10, 20, 40, 60, 80, 100, 120 }[now["dur"] - 5001];
             enc.Mode = now["mode"] switch { 1000 => OpusEncoderMode.Silk, 1002 => OpusEncoderMode.Celt, _ => OpusEncoderMode.Auto };
             int frame = (int)((long)c.Rate * now["us"] / 1_000_000);
             var pcm = OpusSpeechSound(sources, c.Sound, c.Rate, c.Channels, at, frame);
-            at += frame;
+            at += enc.PacketSamples(frame);
             var got = await enc.EncodeAsync(pcm, frame, now["max"]);
             if (stages?.Invoke(p, enc) is { } stage) return stage;
             var want = expected[p];
@@ -318,4 +319,35 @@ public abstract partial class CodecsTestBase
 
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task OpusEncoderGpu_Analysis_Dtx() => await RunOpusSpeechAsync(AnalysedDtx);
+
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task OpusEncoderGpu_Analysis_HearsAhead() => await RunOpusSpeechAsync(AnalysedAhead);
+
+    /// <summary>A file at complexity 10: its packets are the encoder's when that hears 1.9 s ahead, up to the end, where silence follows.</summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task OggOpusEncoder_Complexity10_HearsAhead()
+    {
+        const int rate = 48000, samples = 5 * rate + 1234, frame = 960, ahead = 95 * frame;
+        var pcm = OpusSpeechSound(OpusSpeechSources(), "turns", rate, 1, 0, samples);
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var options = new OggOpusEncodeOptions { Complexity = 10, Bitrate = 28000, Mode = OpusEncoderMode.Auto };
+            using var input = acc.Allocate1D(pcm);
+            var file = await OggOpusEncoder.EncodePacketsAsync(acc, input.View, rate, 1, options);
+            using var enc = new OpusEncoderGpu(acc, rate, 1, OpusEncoderApplication.Audio) { Complexity = 10, Bitrate = 28000, Mode = OpusEncoderMode.Auto, PacketDurationMs = 20 };
+            int packets = (samples + enc.Lookahead + frame - 1) / frame;
+            Equal(packets, file.Packets.Count, "packets");
+            var padded = new short[packets * frame];
+            pcm.CopyTo(padded, 0);
+            for (int k = 0; k < packets; k++)
+            {
+                int given = Math.Min(ahead, (packets - k) * frame);
+                var packet = await enc.EncodeAsync(padded.AsMemory(k * frame, given), given, OpusEncoderGpu.MaxPacketBytes);
+                True(packet.AsSpan().SequenceEqual(file.Packets[k].Data), $"packet {k} of {packets} is the encoder's");
+            }
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

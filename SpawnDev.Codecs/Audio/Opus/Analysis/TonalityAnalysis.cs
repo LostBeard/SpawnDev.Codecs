@@ -28,7 +28,7 @@ internal struct TonalityInfo
 internal sealed class TonalityAnalysis : IDisposable
 {
     // the info view: a frame's loudest sample and energy, then what each step found
-    private const int History = 100, StepsPerPacket = 7, StepsAt = 2;
+    private const int History = 100, StepsAt = 2;
 
     private sealed class Kernels
     {
@@ -49,6 +49,7 @@ internal sealed class TonalityAnalysis : IDisposable
 
     private readonly TonalityInfo[] _history = new TonalityInfo[History];
     private int _filled = TonalityGpu.BufferSize - TonalityGpu.Step, _count, _write, _read, _readPart;
+    private int _ahead;                                                                       // so many samples behind the last packet are analysed already
     private bool _started;
 
     private TonalityAnalysis(Accelerator accelerator, Kernels kernels, CeltModeGpu mode, int rate, int channels)
@@ -60,7 +61,7 @@ internal sealed class TonalityAnalysis : IDisposable
         _state = accelerator.Allocate1D<int>(TonalityGpu.StateInts);
         _work = accelerator.Allocate1D<int>(TonalityGpu.WorkInts);
         _tables = accelerator.Allocate1D(TonalityTables.Build());
-        _info = accelerator.Allocate1D<int>(StepsAt + StepsPerPacket * (int)TonalityGpu.Info.Count);
+        _info = accelerator.Allocate1D<int>(StepsAt + History * (int)TonalityGpu.Info.Count);
         _state.MemSetToZero();
     }
 
@@ -96,15 +97,15 @@ internal sealed class TonalityAnalysis : IDisposable
     }
 
     /// <summary>
-    /// The next <paramref name="samples"/> of the input, as <paramref name="heard"/> (run_analysis without its answer, which is <see cref="Next"/>'s). Returns the largest sample of
-    /// <paramref name="pcm"/> and its energy (compute_frame_energy).
+    /// The next <paramref name="samples"/> of the input, and what is new of the sound behind them in <paramref name="heard"/> (run_analysis without its answer, which is <see cref="Next"/>'s).
+    /// Returns the largest of the samples and their energy (compute_frame_energy).
     /// </summary>
     public async Task<(int Loudest, int Energy)> AddAsync(ArrayView<short> pcm, int samples, int lsbDepth, OpusEncoderGpu.HeardInput heard)
     {
-        int steps = 0, size = (int)TonalityGpu.Info.Count;
-        for (int at = 0; at < samples; at += _rate / 50)
+        int steps = 0, size = (int)TonalityGpu.Info.Count, most = Math.Min((History - 5) * _rate / 50, heard.Samples & ~1);
+        for (int at = _ahead; at < most; at += _rate / 50)
         {
-            int length = Math.Min(_rate / 50, samples - at);
+            int length = Math.Min(_rate / 50, most - at);
             // in samples at 24 kHz
             var part = new OpusEncoderGpu.HeardPart
             {
@@ -126,6 +127,7 @@ internal sealed class TonalityAnalysis : IDisposable
             _k.Neurons(TonalityGpu.PassState, _state.View, _work.View, _tables.View, _info.View, infoAt, 2);
             _k.Neurons(TonalityGpu.PassOut, _state.View, _work.View, _tables.View, _info.View, infoAt, 3);
         }
+        _ahead = most - samples;
         _k.Energy(1, pcm, _info.View, samples * _channels);
         var found = await _info.View.SubView(0, StepsAt + steps * size).CopyToHostAsync();
         for (int s = 0; s < steps; s++) Remember(found.AsSpan(StepsAt + s * size, size));
@@ -267,7 +269,7 @@ internal sealed class TonalityAnalysis : IDisposable
         _state.MemSetToZero();
         Array.Clear(_history);
         _filled = TonalityGpu.BufferSize - TonalityGpu.Step;
-        _count = _write = _read = _readPart = 0;
+        _count = _write = _read = _readPart = _ahead = 0;
     }
 
     // compute_frame_energy and celt_maxabs16

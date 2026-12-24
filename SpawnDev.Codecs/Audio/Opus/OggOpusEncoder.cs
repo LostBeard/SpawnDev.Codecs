@@ -39,7 +39,7 @@ public sealed record OggOpusEncodeOptions
     /// (FFmpeg's libopus default).</summary>
     public int? Bitrate { get; init; }
 
-    /// <summary>Complexity 0..10 (OPUS_SET_COMPLEXITY).</summary>
+    /// <summary>Complexity 0..10 (OPUS_SET_COMPLEXITY). At 10 the encoder hears 1.9 s ahead to decide what is speech and what is music.</summary>
     public int Complexity { get; init; } = 9;
 
     /// <summary>Variable bitrate (OPUS_SET_VBR).</summary>
@@ -376,6 +376,7 @@ public static class OggOpusEncoder
             PredictionDisabled = options.PredictionDisabled,
             PhaseInversionDisabled = options.PhaseInversionDisabled,
             LsbDepth = options.LsbDepth,
+            PacketDurationMs = options.PacketDurationMs,
         };
         using var multi = family == 0 ? null : family == 3 ? OpusMultistreamEncoderGpu.CreateProjection(accelerator, sampleRate, channels, options.Application)
             : OpusMultistreamEncoderGpu.CreateSurround(accelerator, sampleRate, channels, family, options.Application, waveOrder: true);
@@ -396,6 +397,7 @@ public static class OggOpusEncoder
             multi.PredictionDisabled = options.PredictionDisabled;
             multi.PhaseInversionDisabled = options.PhaseInversionDisabled;
             multi.LsbDepth = options.LsbDepth;
+            multi.PacketDurationMs = options.PacketDurationMs;
         }
         int scale = 48000 / sampleRate;
         int frame = (int)(sampleRate * options.PacketDurationMs / 1000);        // of one channel, at the source rate
@@ -413,9 +415,10 @@ public static class OggOpusEncoder
         begin(head);
         if (packets == 0) return;
 
-        // Frames wholly inside the input are encoded from it in place; the rest (the input's last partial frame and the
-        // lookahead) from a zeroed tail buffer that starts with the input's leftover samples.
-        long whole = samples / frame;
+        // Packets whose sound, and what the encoder hears behind it, is wholly inside the input are encoded from it in place;
+        // the rest from a zeroed tail buffer that starts with the input's leftover samples.
+        int hears = options.Complexity == 10 ? Math.Max(frame, 95 * sampleRate / 50) : frame;
+        long whole = samples < hears ? 0 : (samples - hears) / frame + 1;
         long frameValues = (long)frame * channels;
         long leftover = (samples - whole * frame) * channels;
         using var tail = accelerator.Allocate1D<short>((packets - whole) * frameValues);
@@ -431,9 +434,10 @@ public static class OggOpusEncoder
         int used = 0, bytes = 0;
         for (long k = 0; k < packets; k++)
         {
-            var input = k < whole ? pcm.SubView(k * frameValues, frameValues) : tail.View.SubView((k - whole) * frameValues, frameValues);
+            int given = (int)Math.Min(hears, k < whole ? hears : (packets - k) * frame);
+            var input = k < whole ? pcm.SubView(k * frameValues, (long)given * channels) : tail.View.SubView((k - whole) * frameValues, (long)given * channels);
             var room = arena.View.SubView(bytes, slot);
-            lengths[used] = single != null ? await single.EncodePacketAsync(input, frame, room, slot) : await multi!.EncodePacketAsync(input, frame, room, slot);
+            lengths[used] = single != null ? await single.EncodePacketAsync(input, given, room, slot) : await multi!.EncodePacketAsync(input, given, room, slot);
             bytes += lengths[used++];
             if (used == perReadback || bytes + slot > arena.Length || k == packets - 1)
             {

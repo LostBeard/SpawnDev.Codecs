@@ -253,6 +253,12 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     /// <summary>Constrained VBR of every stream (<see cref="OpusEncoderGpu.VbrConstraint"/>).</summary>
     public bool VbrConstraint { get => _streams[0].VbrConstraint; set => Set(s => s.VbrConstraint = value); }
 
+    /// <summary>
+    /// How much of the input a packet holds, in milliseconds (2.5, 5, 10, 20, 40, 60, 80, 100 or 120; OPUS_SET_EXPERT_FRAME_DURATION), or null for all of it (the default). With a number
+    /// the input can be longer: at complexity 10 the encoder hears up to 1.9 s of it before it decides, and the next call starts right behind the packet's samples.
+    /// </summary>
+    public double? PacketDurationMs { get => _streams[0].PacketDurationMs; set => Set(s => s.PacketDurationMs = value); }
+
     /// <summary>Complexity of every stream, 0..10 (<see cref="OpusEncoderGpu.Complexity"/>).</summary>
     public int Complexity { get => _streams[0].Complexity; set => Set(s => s.Complexity = value); }
 
@@ -396,7 +402,8 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     // opus_multistream_encode_native. Leaves the packet in _packet; returns its length.
     private async Task<int> EncodeDeviceAsync(ArrayView<short> pcm, int frameSize, int maxPacketBytes)
     {
-        int fs = SampleRateHz, streams = _streams.Length;
+        int fs = SampleRateHz, streams = _streams.Length, given = frameSize;
+        frameSize = _streams[0].PacketSamples(given);
         if (!_streams[0].ValidFrameSize(frameSize)) throw new ArgumentOutOfRangeException(nameof(frameSize), "2.5, 5, 10, 20, 40, 60, 80, 100 or 120 ms.");
         int perSecond = fs / frameSize, own = perSecond == 10 ? 1 : 0;                       // 100 ms need another byte a stream
         int smallest = 2 * streams - 1 + own * streams;
@@ -455,7 +462,8 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
             if (_mixing == null) _takeKernel!(frameSize * width, pcm, input, ChannelCount, width, _order[left], _order[right]);
             else _mixKernel!(frameSize * width, pcm, input, _mixing.View, ChannelCount, width, left, right);
             if (_kind == Kind.Surround) _maskToStreamKernel!(Nb * width, _bandLogE!.View, enc.CeltWork, left, right);
-            var frames = await enc.EncodeFramesAsync(input, frameSize, limit, _mixing == null ? null : new OpusEncoderGpu.HeardInput(pcm, ChannelCount, left, width == 2 ? right : left));
+            var frames = await enc.EncodeFramesAsync(input, frameSize, limit,
+                _mixing == null ? new OpusEncoderGpu.HeardInput(pcm, ChannelCount, _order[left], _order[right], given) : new OpusEncoderGpu.HeardInput(pcm, ChannelCount, left, right, given));
             enc.Append(frames, packet, _length.View, maxBytes, s == 0, last);
 
             int header = frames.Count <= 2 ? 1 : 2, bytes = frames.FrameBytes;

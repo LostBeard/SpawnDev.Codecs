@@ -23,8 +23,8 @@ public sealed partial class OpusEncoderGpu
     private int _detectedBandwidth, _quietTime, _peakEnergy;                   // st->detected_bandwidth, nb_no_activity_ms_Q1, peak_signal_energy
     private int? _packetEnergy;
 
-    /// <summary>The input that the analysis listens to, if it is not the coded one: libopus takes an ambisonic stream's from before the matrix.</summary>
-    internal readonly record struct HeardInput(ArrayView<short> Pcm, int Stride, int First, int Second);
+    /// <summary>The input that the analysis listens to. It can go on behind the packet, and for an ambisonic stream it is the sound before the matrix. Samples of each channel.</summary>
+    internal readonly record struct HeardInput(ArrayView<short> Pcm, int Stride, int First, int Second, int Samples);
 
     /// <summary>20 ms or less of the input, for the analysis (public for the kernel loaders). Times in samples at 24 kHz.</summary>
     public struct HeardPart
@@ -37,7 +37,7 @@ public sealed partial class OpusEncoderGpu
         public int Full;
     }
 
-    private async Task AnalyseAsync(ArrayView<short> pcm, int frameSize, HeardInput? heard)
+    private async Task AnalyseAsync(ArrayView<short> pcm, int frameSize, HeardInput heard)
     {
         _sound = default;
         _silent = false;
@@ -51,7 +51,7 @@ public sealed partial class OpusEncoderGpu
         }
         _analysis ??= await TonalityAnalysis.CreateAsync(_accelerator, _celtMode, SampleRateHz, ChannelCount);
         _packetStart = _analysis.Position;
-        var (loudest, energy) = await _analysis.AddAsync(pcm, frameSize, Math.Min(16, _lsbDepth), heard ?? new HeardInput(pcm, ChannelCount, 0, ChannelCount - 1));
+        var (loudest, energy) = await _analysis.AddAsync(pcm, frameSize, Math.Min(16, _lsbDepth), heard);
         _packetEnergy = energy;
         _sound = _analysis.Next(frameSize);
         _silent = loudest == 0;

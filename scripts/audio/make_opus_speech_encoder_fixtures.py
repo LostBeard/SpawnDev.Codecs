@@ -10,7 +10,7 @@ test OpusEncoderGpu_SpeechStages_MatchLibopus (CODECS_SILK_TAP=<tap folder>): it
   music48.s16   the music: 4 s, 48 kHz, mono, int16 (from second 14 of a 30 s trailer of Big Buck Bunny, (c) 2008 Blender Foundation, www.bigbuckbunny.org, CC BY 3.0):
                 ffmpeg -ss 14 -t 4 -i BigBuckBunny-30.mp4 -ac 1 -ar 48000 -f s16le music48.s16
   cases.tsv     name, rate, channels, application, sound, packets, settings, changes.
-                settings: key=value, separated by commas. changes: "packet:key=value,...", separated by "|", made before that packet is encoded.
+                settings: key=value, separated by commas; dur is OPUS_SET_EXPERT_FRAME_DURATION, and us then only what the encoder is given to hear. changes: "packet:key=value,...", separated by "|", made before that packet is encoded.
   <name>.pkt    per packet: uint16 length, uint32 final range, the bytes (little endian).
 
 What the encoder gets is not stored: both sides make it from the voice and the music with integers (sound() here, OpusSpeechSound in the test).
@@ -28,10 +28,11 @@ import wave
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.normpath(os.path.join(HERE, "..", "..", "SpawnDev.Codecs.Demo.Shared", "TestData", "OpusEncSpeech"))
 APP = {"voip": 2048, "audio": 2049, "lowdelay": 2051}
-CTL = {"bitrate": 4002, "maxbw": 4004, "vbr": 4006, "bw": 4008, "cx": 4010, "fec": 4012, "loss": 4014, "dtx": 4016, "cvbr": 4020, "fc": 4022, "signal": 4024, "pred": 4042, "mode": 11002}
+CTL = {"bitrate": 4002, "maxbw": 4004, "vbr": 4006, "bw": 4008, "cx": 4010, "fec": 4012, "loss": 4014, "dtx": 4016, "cvbr": 4020, "fc": 4022, "signal": 4024, "dur": 4040, "pred": 4042, "mode": 11002}
 VALUES = {"auto": -1000, "max": -1, "nb": 1101, "mb": 1102, "wb": 1103, "swb": 1104, "fb": 1105, "voice": 3001, "music": 3002, "silk": 1000, "celt": 1002}
 OPUS_RESET_STATE, OPUS_GET_FINAL_RANGE = 4028, 4031
-DEFAULTS = "us=20000,max=1500,bitrate=auto,vbr=1,cvbr=1,cx=9,bw=auto,maxbw=fb,fec=0,loss=0,dtx=0,fc=auto,signal=auto,pred=0,mode=auto"
+DURATIONS = {5001: 2500, 5002: 5000, 5003: 10000, 5004: 20000, 5005: 40000, 5006: 60000, 5007: 80000, 5008: 100000, 5009: 120000}
+DEFAULTS = "us=20000,max=1500,bitrate=auto,vbr=1,cvbr=1,cx=9,bw=auto,maxbw=fb,fec=0,loss=0,dtx=0,fc=auto,signal=auto,dur=5000,pred=0,mode=auto"
 
 
 def sound(sources, kind, rate, channels, first, count):
@@ -205,6 +206,10 @@ analysis("dtx_silk_10ms", "mode=silk,bw=wb,bitrate=20000,dtx=1,us=10000", 400, k
 analysis("reset", "bitrate=26000", 80, rate=48000, kind="turns", changes="40:reset=1")
 analysis("onoff", "bitrate=26000", 90, rate=48000, kind="music", changes="30:cx=5|50:cx=10")
 analysis("8k", "bitrate=12000", 40, rate=8000)
+analysis("ahead", "bitrate=28000,us=1900000,dur=5004", 330, rate=48000, kind="turns")
+analysis("ahead_stereo_60ms", "bitrate=44000,us=1000000,dur=5006", 110, rate=48000, ch=2, kind="turns")
+analysis("ahead_celt", "mode=celt,bitrate=64000,us=120000,dur=5004", 60, rate=48000, ch=2, kind="music")
+analysis("ahead_changing", "bitrate=28000,us=3000000,dur=5004", 120, rate=24000, kind="turns", changes="20:us=20000|60:us=300000|80:dur=5003|100:us=10000,dur=5000")
 
 
 class Encoder:
@@ -236,7 +241,7 @@ class Encoder:
                 self.ctl(enc, request, ctypes.c_int(wanted[k]))
             n = c["rate"] * wanted["us"] // 1_000_000
             pcm = sound(sources, c["kind"], c["rate"], c["ch"], at, n)
-            at += n
+            at += c["rate"] * DURATIONS.get(wanted["dur"], wanted["us"]) // 1_000_000
             out = ctypes.create_string_buffer(1500)
             size = self.lib.opus_encode(ctypes.c_void_p(enc), (ctypes.c_short * len(pcm))(*pcm), ctypes.c_int(n), out, ctypes.c_int(wanted["max"]))
             if size <= 0:

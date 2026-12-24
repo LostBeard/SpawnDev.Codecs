@@ -276,6 +276,26 @@ public sealed partial class OpusEncoderGpu : IDisposable
     }
     private int _complexity = 9;
 
+    /// <summary>
+    /// How much of the input a packet holds, in milliseconds (2.5, 5, 10, 20, 40, 60, 80, 100 or 120; OPUS_SET_EXPERT_FRAME_DURATION), or null for all of it (the default). With a number
+    /// the input can be longer: at complexity 10 the encoder hears up to 1.9 s of it before it decides, and the next call starts right behind the packet's samples.
+    /// </summary>
+    public double? PacketDurationMs
+    {
+        get => _packetDurationMs;
+        set => _packetDurationMs = value is null or 2.5 or 5 or 10 or 20 or 40 or 60 or 80 or 100 or 120 ? value
+            : throw new ArgumentOutOfRangeException(nameof(value), "2.5, 5, 10, 20, 40, 60, 80, 100 or 120.");
+    }
+    private double? _packetDurationMs;
+
+    // frame_size_select: what is coded of so many samples per channel
+    internal int PacketSamples(int given)
+    {
+        if (_packetDurationMs is not { } ms) return given;
+        int samples = (int)(SampleRateHz * ms / 1000);
+        return samples <= given ? samples : throw new ArgumentException($"A packet of {ms} ms takes {samples} samples per channel, not {given}.", "frameSize");
+    }
+
     /// <summary>The coded bandwidth (OPUS_SET_BANDWIDTH), or null for automatic (the default).</summary>
     public OpusBandwidth? Bandwidth { get; set; }
 
@@ -513,7 +533,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
     // Leaves the packet in _packet; returns its length.
     private async Task<int> EncodeDeviceAsync(ArrayView<short> pcm, int frameSize, int outDataBytes)
     {
-        var f = await EncodeFramesAsync(pcm, frameSize, outDataBytes);
+        var f = await EncodeFramesAsync(pcm, PacketSamples(frameSize), outDataBytes, new HeardInput(pcm, ChannelCount, 0, ChannelCount - 1, frameSize));
         var packet = _packet.Ensure(Math.Max(f.MaxBytes, 1));
         _assembleKernel(1, f.Slots, _frameLengths.View, packet, _packetLength.View,
             new PacketForm { SlotBytes = f.SlotBytes, Count = f.Count, Toc = f.Toc, Pad = Vbr ? 0 : 1, MaxBytes = f.MaxBytes });
@@ -531,7 +551,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
     /// opus_encode_native up to the coded frames: the packet around them is the caller's (<see cref="EncodeDeviceAsync"/>, <see cref="Append"/>). It returns before the
     /// accelerator has done the work, and for CELT frames it reads nothing back.
     /// </summary>
-    internal async Task<PacketFrames> EncodeFramesAsync(ArrayView<short> pcm, int frameSize, int outDataBytes, HeardInput? heard = null)
+    internal async Task<PacketFrames> EncodeFramesAsync(ArrayView<short> pcm, int frameSize, int outDataBytes, HeardInput heard)
     {
         int fs = SampleRateHz, ch = ChannelCount;
         if (!ValidFrameSize(frameSize)) throw new ArgumentOutOfRangeException(nameof(frameSize), "2.5, 5, 10, 20, 40, 60, 80, 100 or 120 ms.");

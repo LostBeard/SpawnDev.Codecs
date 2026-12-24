@@ -166,3 +166,7 @@ analysis_dtx_silk_10ms	16000	1	audio	pauses	400	cx=10,mode=silk,bw=wb,bitrate=20
 analysis_reset	48000	1	audio	turns	80	cx=10,bitrate=26000	40:reset=1
 analysis_onoff	48000	1	audio	music	90	cx=10,bitrate=26000	30:cx=5|50:cx=10
 analysis_8k	8000	1	audio	voice	40	cx=10,bitrate=12000	
+analysis_ahead	48000	1	audio	turns	330	cx=10,bitrate=28000,us=1900000,dur=5004	
+analysis_ahead_stereo_60ms	48000	2	audio	turns	110	cx=10,bitrate=44000,us=1000000,dur=5006	
+analysis_ahead_celt	48000	2	audio	music	60	cx=10,mode=celt,bitrate=64000,us=120000,dur=5004	
+analysis_ahead_changing	24000	1	audio	turns	120	cx=10,bitrate=28000,us=3000000,dur=5004	20:us=20000|60:us=300000|80:dur=5003|100:us=10000,dur=5000
