@@ -885,6 +885,7 @@ public abstract partial class CodecsTestBase
     /// Files with palettes (TestData/Av1Palette, scripts/video/make_av1_palette_fixtures.py), 4:2:0 and 4:4:4: every picture is libdav1d's. 1.1.17 to 1.1.20 had them wrong:
     /// pair_*: two 4x16 (16x4) blocks of one 8x8 column (row) shared one palette, and both were drawn with the colours of the second.
     /// edge_*: the color map of a block over the right or the bottom edge was written over what comes after it in memory.
+    /// chroma_420, default (libaom's default settings): the chroma map of the second of two 4x16 (16x4) blocks began inside the chroma block both share, and ended in the next one's.
     /// </summary>
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task Av1DecoderGpu_Palettes_MatchDav1d()
@@ -954,6 +955,34 @@ public abstract partial class CodecsTestBase
                 }
             }
         Console.WriteLine($"[report] {checks} blocks, each with its own palette position");
+    }
+
+    /// <summary>The color maps of the blocks of a 16x16 area, for every division of it and in every chroma format: each pixel of the area is in one of them.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task Av1Palette_ColorMapsLieSideBySide()
+    {
+        await Task.CompletedTask;
+        const int stride = 64, row = 4, col = 8;   // the area's place in a frame, in 4x4 units
+        foreach (var (high, wide) in new[] { (4, 4), (2, 4), (4, 2), (2, 2), (4, 1), (1, 4) })
+            foreach (var (ssx, ssy) in new[] { (0, 0), (1, 0), (1, 1) })
+            {
+                var pixels = new int[stride * stride];
+                for (int r = 0; r < 4; r += high)
+                    for (int c = 0; c < 4; c += wide)
+                    {
+                        // libaom is_chroma_reference: of blocks that share a chroma block the last one has its palette
+                        if (ssy != 0 && high == 1 && r % 2 == 0 || ssx != 0 && wide == 1 && c % 2 == 0) continue;
+                        int at = SpawnDev.Codecs.Video.Av1.Decoder.Av1ParseKernels.ColorMapOffset(stride, row + r, col + c, ssx, ssy);
+                        for (int y = 0; y < Math.Max(4, high * 4 >> ssy); y++)
+                            for (int x = 0; x < Math.Max(4, wide * 4 >> ssx); x++) pixels[at + y * stride + x]++;
+                    }
+                for (int y = 0; y < stride; y++)
+                    for (int x = 0; x < stride; x++)
+                    {
+                        bool inside = y >= row * 4 >> ssy && y < (row + 4) * 4 >> ssy && x >= col * 4 >> ssx && x < (col + 4) * 4 >> ssx;
+                        True(pixels[y * stride + x] == (inside ? 1 : 0), $"blocks of {wide * 4}x{high * 4}, subsampling {ssx} {ssy}: the pixel ({x}, {y}) is in {pixels[y * stride + x]} maps");
+                    }
+            }
     }
 
     /// <summary>The color maps have room for every block that starts inside a frame, whatever the frame's size.</summary>

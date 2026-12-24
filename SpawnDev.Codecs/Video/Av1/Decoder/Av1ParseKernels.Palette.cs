@@ -33,6 +33,12 @@ internal static partial class Av1ParseKernels
     internal static int ColorMapSide(int mi) => ((mi + 15) & ~15) * 4;
 
     /// <summary>
+    /// Where a block's color map begins in its plane's, <paramref name="stride"/> pixels to a row. In a subsampled plane the last of the blocks that share a chroma block (4x16 at an
+    /// odd column, 16x4 at an odd row) has its palette: the map begins where the chroma block does.
+    /// </summary>
+    internal static int ColorMapOffset(int stride, int miRow, int miCol, int ssx, int ssy) => ((miRow >> ssy) * stride + (miCol >> ssx)) * 4;
+
+    /// <summary>
     /// av1_get_palette_cache into loc[<paramref name="cacheAt"/> ..] (local, 16). <paramref name="aboveMi"/> / <paramref name="leftMi"/>:
     /// the neighbouring cells' mode-info offsets or -1; the above one is not used across a 64x64 row boundary.
     /// </summary>

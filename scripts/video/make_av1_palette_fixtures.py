@@ -4,6 +4,8 @@
    consist of whole 64x64 areas, so that no block lies over an edge.
 2. edge_*: a block may lie over the right or the bottom edge of the picture by almost half its size, and all of its color map is decoded. These were written over the maps of the
    next rows (right), of the chroma planes (bottom, 4:2:0) and over the parameters of the loop restoration (bottom, 4:4:4). libaom wrote no 4x16 and 16x4 blocks here.
+3. chroma_420, default: in 4:2:0 the second of two 4x16 or 16x4 blocks has the palette of the chroma block that both share; its color map began inside that block and ended in the
+   next one's. default: libaom with its default settings. Both have pairs of blocks too.
 The pictures are ffmpeg's own test pictures, or few colours in a pattern, written by its libaom-av1. videos.tsv: per file the size, the pixel format and one MD5 per picture of the planes as ffmpeg's libdav1d
 decodes them (samples above 8 bits as 16-bit little endian). libaom's decoder has to give the same, or this script stops.
 
@@ -34,6 +36,8 @@ files = [
     ('edge_right_444', 'testsrc2', 98, 66, '', 'yuv444p', 2, 30, EDGE),
     ('edge_bottom_420', 'color', 64, 88, COLOURS, 'yuv420p', 1, 30, EDGE),
     ('edge_bottom_444', 'color', 64, 48, COLOURS, 'yuv444p', 1, 50, EDGE),
+    ('chroma_420', 'testsrc2', 256, 192, '', 'yuv420p', 2, 25, SCREEN),
+    ('default', 'testsrc2', 352, 288, '', 'yuv420p', 2, 30, ''),
 ]
 with open(os.path.join(out, 'videos.tsv'), 'w', newline='\n') as f:
     for name, picture, w, h, after, pixels, count, crf, params in files:

@@ -434,7 +434,7 @@ internal static partial class Av1ParseKernels
         int rows = (blockRows >> ssy) + 2 * sub8y, cols = (blockCols >> ssx) + 2 * sub8x;
         int mapStride = ColorMapSide(st[fm + Av1FrameMeta.MiCols]);
         int planeArea = mapStride * ColorMapSide(st[fm + Av1FrameMeta.MiRows]);
-        int mapAt = st[fm + Av1FrameMeta.ColorMapAt] + plane * planeArea + ((miRow * 4) >> ssy) * mapStride + ((miCol * 4) >> ssx);
+        int mapAt = st[fm + Av1FrameMeta.ColorMapAt] + plane * planeArea + ColorMapOffset(mapStride, miRow, miCol, ssx, ssy);
         ReadColorMap(ref r, d, ctx, cx, upd, tab, st, mapAt, mapStride, plane, n, width, height, rows, cols, loc.SubView(LOrder, 16));
     }
 
