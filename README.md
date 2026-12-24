@@ -182,11 +182,11 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **GIF** | `GifEncoderGpu`: quantization, LZW, animations | `GifDecoderGpu`: LZW, interlace, transparency, disposal, animations |
 | **BMP** | `BmpEncoderGpu` | `BmpDecoderGpu` |
 | **PSD** (layered, write) | `PsdEncoderGpu`: PSD version 1, RGB 8-bit, RLE; layers (position, opacity, 26 blend modes, visibility, Unicode names), merged image with or without alpha | n/a |
-| **AVIF** | n/a | `AvifDecoderGpu`: 4:0:0 to 4:4:4, 8 to 12 bits, alpha, grids, layers, image sequences, clean aperture, rotation and mirroring, ICC / EXIF / XMP |
+| **AVIF** | `AvifEncoderGpu`: stills and animations, 4:2:0 or grey with 8 bits, alpha, orientation, colour description, ICC / EXIF / XMP | `AvifDecoderGpu`: 4:0:0 to 4:4:4, 8 to 12 bits, alpha, grids, layers, image sequences, clean aperture, rotation and mirroring, ICC / EXIF / XMP |
 | **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, AVIF, GIF and BMP on the device and dispatches |
-| **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames) | `Vp8DecoderGpu` (key and inter frames, bit-exact with libvpx on its 62 conformance vectors); `Vp8FullKeyframeDecoderGpu` (one key frame) |
+| **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames); video files with inter frames | `Vp8DecoderGpu` (key and inter frames, bit-exact with libvpx on its 62 conformance vectors); `Vp8FullKeyframeDecoderGpu` (one key frame) |
 | **VP9** | `Vp9EncoderGpu` (key frames, then inter frames with motion search; parallel entropy coding; fixed quantizer) and `Vp9KeyframeEncoderGpu` (keyframes, batches) | `Vp9DecoderGpu` (profiles 0..3, every libvpx feature, WebM alpha); `Vp9KeyframeDecoderGpu` is obsolete |
-| **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device) | `Av1DecoderGpu` (every AV1 tool: intra, inter with compound / scaled / OBMC / warped / inter-intra, intra block copy, palette, all loop filters, superres, film grain; 8 and 10-bit; IVF, WebM and MP4; bit-exact with libaom on its 242 conformance vectors); `Av1KeyframeDecoderGpu` is obsolete |
+| **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device); video files with inter frames, every intra mode and AV1's filters | `Av1DecoderGpu` (every AV1 tool: intra, inter with compound / scaled / OBMC / warped / inter-intra, intra block copy, palette, all loop filters, superres, film grain; 8 and 10-bit; IVF, WebM and MP4; bit-exact with libaom on its 242 conformance vectors); `Av1KeyframeDecoderGpu` is obsolete |
 | **Vorbis** | `OggVorbisEncoder` (a whole `.ogg` file), `VorbisEncoderGpu` (packets): all of libvorbis 1.3.7, quality -1 to 10 or a held bitrate, 8 .. 200 kHz, 1 to 255 channels; byte-identical with it | `VorbisAudioDecoderGpu` (any channel count, block switching, libvorbis parity) |
 | **FLAC** | `FlacEncoderGpu` (levels 0..8: fixed and LPC prediction, Rice coding, stereo decorrelation, MD5; any rate, 1..8 channels, 4..24 bits) | `FlacDecoderGpu` (any conforming stream, 4..32 bits, MD5 check) |
 | **MP3** | `Mp3EncoderGpu` (MPEG-1 / 2 / 2.5 Layer III, CBR or VBR, short blocks, bit reservoir, mid / side, Info frame; written from ISO 11172-3 / 13818-3) | `Mp3DecoderGpu` (MPEG-1 / 2 / 2.5 Layer III, free format, intensity and mid / side stereo, gapless; bit-exact with minimp3) |
@@ -196,8 +196,8 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP8, VP9 or AV1 video and Opus, Vorbis, FLAC or MP3 audio) | `VideoLoaderGpu` (VP8 / VP9 / AV1 in WebM, Matroska, MP4 or IVF to RGB frames, frame rate and Opus, Vorbis, MP3, FLAC or PCM audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (one WebM or Matroska file), `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU and the sound of WebM, Matroska and MP4) |
 | **Containers** | Ogg (`OggOpusWriter`, `OggVorbisWriter`, `FlacEncoderGpu.EncodeOggAsync`), IVF, `WebMWriter` (WebM and MKV), `Mp4Writer` (AV1 or VP9 video, Opus, FLAC or MP3 audio) | Ogg, IVF, Matroska / WebM, an MP4 box reader |
 
-RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. The VP8 encoder is
-keyframe-only; the VP9 encoder, AV1 files (`VideoFileEncoderGpu`) and the VP8, VP9 and AV1 decoders do inter frames. Limits that remain are listed per codec in [Docs/video.md](Docs/video.md) and [Docs/status.md](Docs/status.md).
+RIFF / WAVE and AIFF readers and writers are in `SpawnDev.Codecs.References`. Video files (`VideoFileEncoderGpu`) and the decoders
+have inter frames with VP8, VP9 and AV1. Limits that remain are listed per codec in [Docs/video.md](Docs/video.md) and [Docs/status.md](Docs/status.md).
 
 ## Backends
 

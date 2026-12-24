@@ -123,6 +123,8 @@ public struct Av1FrameSeqEncodeParams
     public int ReconUOff;
     /// <summary>V plane offset within the recon byte buffer.</summary>
     public int ReconVOff;
+    /// <summary>1: the stream has no chroma. The chroma planes are there and neutral, and no block predicts, codes or prices them (Av1InterEncodeKernels).</summary>
+    public int Monochrome;
 
     /// <summary>Tile columns of the frame (<see cref="Av1TileLayout"/>).</summary>
     public int TileCols;

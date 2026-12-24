@@ -48,6 +48,7 @@ public abstract partial class CodecsTestBase
                 ("references and stillness", 320, 192, 60, 0, false, Named),
                 ("references and stillness, odd size", 175, 143, 110, 0, false, Named),
                 ("by activity", 320, 192, 90, 0, false, ByActivity),
+                ("by activity, no loop filter", 320, 192, 90, 0, false, ByActivity),
                 ("references and stillness, tiles, error resilient", 528, 136, 100, 1, true, Named),
                 ("quantizers and levels, tiles", 528, 136, 100, 1, false, Relative),
                 ("references, lossless", 175, 143, 0, 0, false, m => new() { Quantizer = new int?[] { 200, 100 }, Reference = new Vp9SegmentReference?[] { null, last, golden, altRef, intra }, Map = m }),
@@ -55,7 +56,7 @@ public abstract partial class CodecsTestBase
             foreach (var (name, w, h, q, tiles, resilient, make) in cases)
             {
                 int cols = (w + 15) / 16, rows = (h + 15) / 16, cw = (w + 1) / 2, ch = (h + 1) / 2;
-                bool active = name == "by activity";
+                bool active = name.StartsWith("by activity");
                 byte[] Y(int t)
                 {
                     var p = Vp8PanPlane(w, h, 1, 0.75, 0.25, t, 0);
@@ -77,11 +78,13 @@ public abstract partial class CodecsTestBase
                 Vp9EncoderGpu Encoder() => new(acc) { GoldenInterval = 2, LoopFilterLevel = q == 0 ? null : 24, TileColumnsLog2 = tiles, TileRowsLog2 = tiles, ErrorResilient = resilient };
                 using var enc = Encoder();
                 using var plain = Encoder();
+                if (name.EndsWith("no loop filter")) enc.LoopFilterLevel = plain.LoopFilterLevel = 0;
                 using var dec = new Vp9DecoderGpu(acc);
                 var expected = new List<byte[]>();
                 var packets = new List<(byte[] Bytes, bool Key)>();
                 var sent = new List<string>();
-                double[] error = new double[8], halves = new double[4];   // by segment; flat and busy half with segments, then without
+                double[] error = new double[8], halves = new double[4], squares = new double[4];   // by segment; flat and busy half with segments, then without
+                List<int> levels = new(), plainLevels = new();
                 int[] pixels = new int[8], units = new int[8];
                 int plainBytes = 0;
                 bool whole = true;
@@ -103,6 +106,8 @@ public abstract partial class CodecsTestBase
                     if (q == 0 && !recon.AsSpan().SequenceEqual(y.Concat(u).Concat(v).ToArray())) failures.Add($"{f}: lossless, but not the source");
                     plainBytes += (await plain.EncodeFrameAsync(y, u, v, w, h, q)).Bytes.Length;
                     var plainRecon = await plain.ReadReconAsync();
+                    levels.Add(enc.LastFilterLevel);
+                    plainLevels.Add(plain.LastFilterLevel);
 
                     // what the frame sent
                     var said = enc.LastSegmentation;
@@ -150,6 +155,8 @@ public abstract partial class CodecsTestBase
                         int half = at / w < h / 2 / 16 * 16 ? 0 : 1;
                         halves[half] += Math.Abs(recon[at] - y[at]);
                         halves[2 + half] += Math.Abs(plainRecon[at] - y[at]);
+                        squares[half] += (recon[at] - y[at]) * (recon[at] - y[at]);
+                        squares[2 + half] += (plainRecon[at] - y[at]) * (plainRecon[at] - y[at]);
                     }
                     expected.Add(recon);
                     packets.Add((bytes, key));
@@ -175,7 +182,7 @@ public abstract partial class CodecsTestBase
                         if (!theirs[n].AsSpan().SequenceEqual(expected[n])) failures.Add($"{name}: ffmpeg's picture {n} is not the encoder's reconstruction");
                 }
                 report.Add($"{name}, {w}x{h} q{q}: {packets.Sum(p => p.Bytes.Length)} B (without {plainBytes}), sent {string.Join(", ", sent)}; units by segment {string.Join(' ', units)}; "
-                    + (mapped ? $"luma error by segment {string.Join(' ', mae.Select(m => $"{m:F2}"))}" : $"error of the flat half {halves[0] / halves[2] - 1:P1}, of the busy one {halves[1] / halves[3] - 1:P1} against no segments")
+                    + (mapped ? $"luma error by segment {string.Join(' ', mae.Select(m => $"{m:F2}"))}" : $"error of the flat half {halves[0] / halves[2] - 1:P1}, of the busy one {halves[1] / halves[3] - 1:P1} against no segments, squared {squares[0] / squares[2] - 1:P1} and {squares[1] / squares[3] - 1:P1}; filter levels {string.Join(' ', levels)} (without {string.Join(' ', plainLevels)})")
                     + $"; ffmpeg {ffmpeg}");
             }
             foreach (var bad in new Func<Vp9Segments>[]

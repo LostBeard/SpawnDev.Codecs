@@ -578,14 +578,14 @@ public sealed class Mp4Writer : IDisposable
 
     private static void Btrt(Stream s, long bitrate) => Box(s, "btrt", b => { U32(b, 0); U32(b, (uint)bitrate); U32(b, (uint)bitrate); });
 
-    private static void Matrix(Stream b)
+    internal static void Matrix(Stream b)
     {
         U32(b, 0x00010000); U32(b, 0); U32(b, 0);
         U32(b, 0); U32(b, 0x00010000); U32(b, 0);
         U32(b, 0); U32(b, 0); U32(b, 0x40000000);
     }
 
-    private static void Box(Stream s, string type, Action<Stream> body)
+    internal static void Box(Stream s, string type, Action<Stream> body)
     {
         var inner = new MemoryStream();
         body(inner);
@@ -594,14 +594,14 @@ public sealed class Mp4Writer : IDisposable
         s.Write(inner.GetBuffer(), 0, (int)inner.Length);
     }
 
-    private static void Full(Stream s, string type, byte version, uint flags, Action<Stream> body) =>
+    internal static void Full(Stream s, string type, byte version, uint flags, Action<Stream> body) =>
         Box(s, type, b => { U32(b, ((uint)version << 24) | (flags & 0xFFFFFF)); body(b); });
 
-    private static void U16(Stream s, ushort v) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(b, v); s.Write(b); }
-    private static void U32(Stream s, uint v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(b, v); s.Write(b); }
-    private static void U64(Stream s, ulong v) { Span<byte> b = stackalloc byte[8]; BinaryPrimitives.WriteUInt64BigEndian(b, v); s.Write(b); }
-    private static void Str(Stream s, string four) => s.Write(Encoding.ASCII.GetBytes(four));
-    private static void Zero(Stream s, int n) { for (int i = 0; i < n; i++) s.WriteByte(0); }
+    internal static void U16(Stream s, ushort v) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(b, v); s.Write(b); }
+    internal static void U32(Stream s, uint v) { Span<byte> b = stackalloc byte[4]; BinaryPrimitives.WriteUInt32BigEndian(b, v); s.Write(b); }
+    internal static void U64(Stream s, ulong v) { Span<byte> b = stackalloc byte[8]; BinaryPrimitives.WriteUInt64BigEndian(b, v); s.Write(b); }
+    internal static void Str(Stream s, string four) => s.Write(Encoding.ASCII.GetBytes(four));
+    internal static void Zero(Stream s, int n) { for (int i = 0; i < n; i++) s.WriteByte(0); }
 
     /// <inheritdoc/>
     public void Dispose()

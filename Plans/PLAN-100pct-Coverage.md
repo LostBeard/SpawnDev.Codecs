@@ -24,7 +24,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 | WebP | complete (VP8L, VP8, ALPH, animation, metadata) | lossy: one token partition only; libwebp settings not exposed (segments, sns_strength, filter_sharpness/type, autofilter, target_size/PSNR, pass, preprocessing, sharp_yuv, partition_limit). Default lossless coder not byte-exact (the `Method` path is). |
 | PNG | complete; animations (APNG) written 2026-12-23, not run yet | every colour type, depth, Adam7, metadata chunks, APNG: written 2026-12-23, not run yet. Missing: colour reduction to a palette (quantizing), zlib's levels above ours |
 | JPEG | no arithmetic coding, lossless (SOF3), hierarchical, DNL, 12-bit | no arithmetic, 12-bit, CMYK, custom quant tables |
-| AVIF | stills, alpha, grids, layers, sequences, every depth and chroma format: written 2026-12-23, not run yet. Missing: ICtCp and constant luminance matrices, the gain map itself, `sato` / `tmap` items | none yet: needs monochrome, full-range, 4:4:4 and 10-bit key frames in the AV1 encoder |
+| AVIF | stills, alpha, grids, layers, sequences, every depth and chroma format: written 2026-12-23, not run yet. Missing: ICtCp and constant luminance matrices, the gain map itself, `sato` / `tmap` items | stills and animations, 4:2:0 and 4:0:0 with 8 bits, alpha, orientation, ICC / EXIF / XMP: written 2026-12-24, not run yet. Missing: 4:4:4, 4:2:2, 10 and 12 bits, lossless (AV1 encoder), grids for large pictures |
 | GIF | complete | interlaced output: unknown |
 | BMP | BI_JPEG / BI_PNG rejected; RLE refused on WebGL | no RLE, no 1/4/16-bit output |
 | PSD | no reader | v1 RGB 8-bit RLE only: no PSB, 16/32-bit, CMYK, masks |

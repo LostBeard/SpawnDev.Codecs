@@ -308,7 +308,7 @@ public sealed partial class PngEncoderGpu : IDisposable
     /// <paramref name="count"/> pictures from picture <paramref name="k"/> on, of <paramref name="bytes"/> bytes each in <paramref name="pictures"/>, as a view that starts
     /// at a multiple of 256 bytes (WebGPU binds nothing else), and the pixel in it where they begin.
     /// </summary>
-    private static (ArrayView1D<byte, Stride1D.Dense> View, int First) PicturesFrom(ArrayView1D<byte, Stride1D.Dense> pictures, int k, int count, long bytes, int bytesPerPixel)
+    internal static (ArrayView1D<byte, Stride1D.Dense> View, int First) PicturesFrom(ArrayView1D<byte, Stride1D.Dense> pictures, int k, int count, long bytes, int bytesPerPixel)
     {
         long at = k * bytes, start = at & ~255L;
         return (pictures.SubView(start, at - start + count * bytes), (int)((at - start) / bytesPerPixel));

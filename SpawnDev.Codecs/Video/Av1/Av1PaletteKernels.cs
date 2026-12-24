@@ -107,7 +107,7 @@ internal static class Av1PaletteKernels
         if (!can) return;
         var io = scratch.SubView((long)(int)i * ScratchInts, ScratchInts);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
-        for (int plane = 0; plane < 2; plane++) ChoosePlane(src, mi, tab, prices, io, residual, args, choice, miRow, miCol, plane, (whole ? 16 : 8) >> plane);
+        for (int plane = 0; plane < (p.Monochrome != 0 ? 1 : 2); plane++) ChoosePlane(src, mi, tab, prices, io, residual, args, choice, miRow, miCol, plane, (whole ? 16 : 8) >> plane);
     }
 
     /// <summary>A source pixel of plane 0 to 2; past the picture its last column or row, as the residual passes take it.</summary>
@@ -260,7 +260,7 @@ internal static class Av1PaletteKernels
         Av1FrameSeqEncodeParams p)
     {
         int sizes = mi[own + Av1Mi.PaletteSize], choice = ChoiceOf(mi, p, own), sizeCtx = bsize == Av1InterEncodeKernels.Block16x16 ? 2 : 0;
-        int first = mi[own + Av1Mi.YMode] == 0 ? 0 : 1, end = mi[own + Av1Mi.UvMode] == 0 ? 2 : 1;
+        int first = mi[own + Av1Mi.YMode] == 0 ? 0 : 1, end = p.Monochrome == 0 & mi[own + Av1Mi.UvMode] == 0 ? 2 : 1;
         for (int plane = first; plane < end; plane++)
         {
             int size = (sizes >> (plane * 8)) & 255;

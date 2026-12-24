@@ -9,7 +9,7 @@
 //
 // What the writer emits (spec sec 5.5.1, simplified):
 //   seq_profile                    f(3)
-//   still_picture = 0              f(1)
+//   still_picture                  f(1)
 //   reduced_still_picture_header=0 f(1)
 //   timing_info_present_flag = 0   f(1)
 //   initial_display_delay_present_flag = 0    f(1)
@@ -162,6 +162,9 @@ public sealed record Av1SequenceHeaderConfig
     /// <summary>film_grain_params_present flag.</summary>
     public bool FilmGrainParamsPresent { get; init; }
 
+    /// <summary>still_picture: the stream is one frame, a picture (AVIF).</summary>
+    public bool StillPicture { get; init; }
+
     /// <summary>
     /// Build a writer config from a parsed <see cref="Av1SequenceHeader"/>.
     /// Round-trip helper: parse(SH) -> ToConfig -> EmitPayload should
@@ -208,6 +211,7 @@ public sealed record Av1SequenceHeaderConfig
             ChromaSamplePosition = sh.ChromaSamplePosition,
             SeparateUvDeltas = sh.SeparateUvDeltas,
             FilmGrainParamsPresent = sh.FilmGrainParamsPresent,
+            StillPicture = sh.StillPicture,
         };
     }
 }
@@ -227,7 +231,7 @@ public static class Av1SequenceHeaderWriter
 
         var bw = new Av1BitWriter();
         bw.WriteBits(cfg.SeqProfile, 3);
-        bw.WriteFlag(false); // still_picture
+        bw.WriteFlag(cfg.StillPicture);
         bw.WriteFlag(false); // reduced_still_picture_header
 
         bw.WriteFlag(false); // timing_info_present_flag

@@ -29,6 +29,8 @@
   alpha of any kind, multiplied colours, grids (chroma is interpolated across the seams), layers, clean aperture, rotation and mirroring (`AvifDecodeOptions.ApplyTransforms`),
   colour profiles, EXIF and XMP. Colours are converted exactly by the matrix, range and primaries the file names. Animations have the functions of the other formats.
   Also new: `Av1DecoderGpu.Reset`, `Av1PictureFormat.ColorPrimaries`, `Mp4Track.References`, `Duration` and `EditListRepeats`, `Mp4Sample.IsSync`.
+- **NEW: AVIF writing** (`AvifEncoderGpu`): stills and animations from RGBA, with alpha, quality for colour and alpha, orientation, colour description, ICC, EXIF and XMP.
+  Grey pictures are written without chroma, animations with inter frames, repetitions and a time for each frame.
 - **NEW: the loaders take every format.** VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 and without chroma, with 8, 10 or 12 bits, by BT.601, BT.709, SMPTE 240M, BT.2020 or
   FCC in either range, and lossless RGB, which loads as the very frames it was made from. Before, everything but 4:2:0 was refused, and VP9 above 8 bits. Pictures larger than
   4096x2304 load too. New: `YuvToRgbGpu`, the conversion behind it; every float is that of ffmpeg's bilinear swscale, which ComfyUI's LoadVideo uses.

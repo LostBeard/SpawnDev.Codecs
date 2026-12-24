@@ -69,9 +69,9 @@ internal static class Av1DropKernels
         int g = Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase), sbCols = Av1InterEncodeKernels.SbCols(tile);
         var tileCoefs = coefs.SubView((long)g * args.CoefStride, args.CoefStride);
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
-        int size4 = whole ? 4 : 2, kept = 0;
+        int size4 = whole ? 4 : 2, kept = 0, planes = Av1InterEncodeKernels.Planes(p);
         long value = 0;   // against the skip flag
-        for (int plane = 0; plane < 3; plane++)
+        for (int plane = 0; plane < planes; plane++)
         {
             int size = Av1InterEncodeKernels.PlaneSize(whole, plane), tx = size == 16 ? 2 : size == 8 ? 1 : 0;
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, size4, size4);

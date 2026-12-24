@@ -247,6 +247,12 @@ internal static class Av1LargeTransformKernels
         int index = first + i, b = index / PricedPlanes, priced = index - b * PricedPlanes, part = priced / 3 - 1, plane = priced % 3;   // part -1: the block
         int block = BlockOf(b, a, out int miRow, out int miCol), record = block * BlockInts, log2 = a.Log2;
         if (blocks[record] == 0) return;
+        if (plane >= Av1InterEncodeKernels.Planes(p))
+        {
+            blocks[record + 4 + priced] = 0;   // not coded, and neutral: nothing to gain
+            if (part < 0) blocks[record + WithoutAt + plane] = 0;
+            return;
+        }
         if (part >= 0)
         {
             miRow += (part >> 1) << log2;
@@ -452,7 +458,8 @@ internal static class Av1LargeTransformKernels
         int header = sym[slotBase], from = part * Share, n = 0;
         var tileCoefs = coefs.SubView((long)g * s.CoefStride, s.CoefStride);
         var lv = levels.SubView((long)t * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
-        for (int plane = 0; plane < 3; plane++)
+        int planes = Av1InterEncodeKernels.Planes(p);
+        for (int plane = 0; plane < planes; plane++)
         {
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);

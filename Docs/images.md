@@ -194,6 +194,25 @@ AvifMetadata blocks = await avif.ReadMetadataAsync(fileBytes);               // 
 - The compressed file is read by the host in every overload, like AV1 packets; the pixels stay on the accelerator, or in JS with the `TypedArray` overloads.
 - Not decoded: constant luminance and ICtCp matrices, and items of other codecs (`NotSupportedException`).
 
+`AvifEncoderGpu` writes stills and animations from RGBA8 with straight alpha, by the AV1 encoder that makes this library's AV1 videos:
+
+```csharp
+using var encoder = new AvifEncoderGpu(accelerator);
+await encoder.WarmUpAsync();                                                 // optional, as above; WarmUpAsync(animations: true) for those too
+byte[] file = await encoder.EncodeAsync(rgba, width, height, new AvifEncodeOptions { Quality = 70 });
+int length = await encoder.EncodeAsync(rgbaView, width, height, outputView);  // pixels and file on the accelerator
+byte[] moving = await encoder.EncodeAnimationAsync(frames, width, height, frameCount, new AvifEncodeOptions { FrameDelayMs = 40, LoopCount = 0 });
+```
+
+- `Quality` 0 to 100 (75) and `AlphaQuality` (as `Quality` unless given) are libavif's scale: the quantizers of AV1 encoders from 63 down. 100 is the finest one, not lossless.
+- The picture becomes 4:2:0 in the full range with BT.601's matrix, as libavif writes it, each value the exact one rounded to the nearest. Chroma beside transparent pixels
+  is made of the visible ones only. A grey picture is written without chroma and comes back grey (unless its ICC profile is one for RGB), an opaque one without alpha.
+- `Orientation` (or the one in the `Exif` block, which AVIF readers ignore there) becomes the file's rotation and mirroring boxes. `ColorPrimaries` and
+  `TransferCharacteristics` say what the pixels are, for example 12 and 13 for Display P3; nothing is converted. `IccProfile`, `Exif` and `Xmp` are written as they are.
+- Animations code each frame against the one before; a new scene starts with a key frame. `FrameDelaysMs` gives each frame its own time, `LoopCount` 0 means forever.
+  The first frame is also there as a still picture for readers without animations.
+- Not written yet: 4:4:4, 10 and 12 bits, lossless files, and grids.
+
 ## GIF
 
 `GifDecoderGpu` decodes 87a / 89a files: LZW on the accelerator (frames in parallel, in memory-bounded batches),
@@ -254,5 +273,4 @@ Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray
 
 - Browser lanes: see [status.md](status.md). Lossless WebP encode and GIF are correct on WebGPU but slow there (many
   short launches with host waits); that is being reduced.
-- Not implemented: writing AVIF (planned on top of the AV1 encoder), JPEG arithmetic coding and lossless
-  JPEG, HEIC (patent-encumbered, out of scope).
+- Not implemented: JPEG arithmetic coding and lossless JPEG, HEIC (patent-encumbered, out of scope).

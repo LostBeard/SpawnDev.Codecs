@@ -152,6 +152,9 @@ internal static class Av1InterEncodeKernels
     internal static bool IsWhole(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow16, int miCol16)
         => mi[(miRow16 * p.FrameMiCols + miCol16) * Av1Mi.Stride + Av1Mi.BSize] - 1 == Block16x16;
 
+    /// <summary>The planes that are coded: 1 or 3.</summary>
+    internal static int Planes(Av1FrameSeqEncodeParams p) => p.Monochrome != 0 ? 1 : 3;
+
     /// <summary>The size of the block at a mode info cell (<paramref name="cell"/>: its index times the stride), a square one of 8 &lt;&lt; this pixels.</summary>
     internal static int BlockLog2(ArrayView<int> mi, int cell) => (mi[cell + Av1Mi.BSize] - 1) / 3 - 1;
 
@@ -541,14 +544,14 @@ internal static class Av1InterEncodeKernels
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         bool whole = IsWhole(mi, p, miRow, miCol);
-        int blocks = whole ? 1 : 4;
+        int blocks = whole ? 1 : 4, planes = Planes(p);
         for (int k = 0; k < blocks; k++)
         {
             int r = miRow + (k >> 1) * 2, c = miCol + (k & 1) * 2;
             // the intra blocks (reference frame INTRA_FRAME: 0) are IntraResidualKernel's
             if ((r < p.FrameMiRows) & (c < p.FrameMiCols) && mi[(r * p.FrameMiCols + c) * Av1Mi.Stride + Av1Mi.RefFrame] != 0)
             {
-                for (int plane = 0; plane < 3; plane++)
+                for (int plane = 0; plane < planes; plane++)
                 {
                     int size = PlaneSize(whole, plane), at = PlaneCoefs(slotBase, whole, k, plane), ctx = Av1FrameSequentialEncodeKernel.ContextAt(slotBase, plane, r, c);
                     // one call site per transform size, the size a constant (as the key frame's TransformLeaf)
@@ -626,7 +629,7 @@ internal static class Av1InterEncodeKernels
                 else
                 {
                     long cost = 0;
-                    int bsize = large ? Block16x16 : small ? Block4x4 : Block8x8, luma = large ? 16 : small ? 4 : 8, parts = small ? 6 : 3;
+                    int bsize = large ? Block16x16 : small ? Block4x4 : Block8x8, luma = large ? 16 : small ? 4 : 8, parts = (small ? 4 : 1) + Planes(p) - 1;
                     for (int part = 0; part < parts; part++)
                     {
                         // of four 4x4 blocks: their luma, then the chroma of all four, which belongs to the last
@@ -1522,13 +1525,13 @@ internal static class Av1InterEncodeKernels
         if (whole)
             Av1FrameSequentialEncodeKernel.SymbolizePlane(sym, slotBase, ref n, constsByte, constsUshort, coefs, coefBase, levels, sbCols,
                 miRow, miCol, 0, 2, size, size, p, inter, yMode, txSym, named: true);
-        int last8 = whole ? 2 : small ? -1 : 0;
+        int planes = Planes(p), last8 = whole ? planes - 1 : small ? -1 : 0;
         for (int plane = whole ? 1 : 0; plane <= last8; plane++)
             Av1FrameSequentialEncodeKernel.SymbolizePlane(sym, slotBase, ref n, constsByte, constsUshort, coefs,
                 plane == 0 ? coefBase : coefBase + 256 + (plane - 1) * 64, levels, sbCols, miRow, miCol, plane, 1, size, size, p, inter,
                 plane == 0 ? yMode : 0, txSym, named: true);
         // a 4x4 block's luma, and chroma of an 8x8 block or, with the last of them, of four 4x4 blocks
-        int last4 = small & ((miRow & miCol) & 1) == 0 ? 0 : 2;
+        int last4 = small & ((miRow & miCol) & 1) == 0 ? 0 : planes - 1;
         for (int plane = whole ? 3 : small ? 0 : 1; plane <= last4; plane++)
         {
             int units = plane == 0 ? 1 : size;
@@ -1570,7 +1573,7 @@ internal static class Av1InterEncodeKernels
             int angles = mi[own + Av1Mi.AngleDelta];
             if (bsize >= Block8x8 && yMode >= VPred && yMode <= D67Pred) Symbol(sym, slotBase, ref n, Av1ContextLayout.AngleDeltaCdf + (yMode - VPred) * 8, angles & 15, 7);
             // the chroma of four 4x4 blocks is the last one's
-            bool chroma = bsize >= Block8x8 | ((miRow & miCol) & 1) != 0;
+            bool chroma = p.Monochrome == 0 & (bsize >= Block8x8 | ((miRow & miCol) & 1) != 0);
             int uvMode = chroma ? mi[own + Av1Mi.UvMode] : DcPred;
             if (chroma) Symbol(sym, slotBase, ref n, Av1ContextLayout.UvModeCdf + (13 + yMode) * 15, uvMode, 14);   // CFL is allowed up to 32x32
             if (uvMode == UvCflPred)
