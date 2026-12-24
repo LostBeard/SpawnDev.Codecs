@@ -432,7 +432,7 @@ For the others `EncodeAsync(rgba, width, height, format)` and
 `DecodeAsync(blocks, format, width, height)` have managed and `TypedArray` overloads; `Encode` / `Decode` take
 `ArrayView1D` buffers and are synchronous launchers. Sizes that are not a multiple of 4 repeat the edge pixels.
 The decoder is bit-exact with texture2ddecoder (29 fixtures). The BC1, BC3, BC4 and BC5 encoder is byte-identical with
-etcpak 0.9.15 (19 fixtures), the BC7 encoder with bc7enc (at its default settings; for the others see below).
+etcpak 0.9.15 (19 fixtures), the BC7 encoder with bc7enc (at its default settings; for the others, and for bc7e's, see below).
 
 BC6H, BC2 and the signed formats decode as Microsoft's DirectXTex does, bit for bit (every BC6H mode and the reserved ones; only the colours
 of BC2 are cut, as in BC1 and BC3, where DirectXTex rounds them). The BC6H encoder tries all 14 modes with the four likeliest partitions; on
@@ -469,6 +469,30 @@ search as the unsigned ones do. There is also an `EncodeAsync` from device memor
 | `LeastSquares`, `FilterPartitions` | on | improve the ends of each block; skip unlikely partitions |
 | `ForceAlpha` | off | code opaque blocks as those with alpha |
 | `FewerMode6Ends`, `PlainMode1LastBits`, `LastBitWeight`, `Mode1Weight` to `Mode7Weight`, `SimplePartitionWeight` | off, 1 | blocks with less variety, which compress better afterwards (with GDeflate or zlib) |
+
+### BC7 with all eight modes
+
+`Bc7EncodeOptions` knows the modes 1, 5, 6 and 7. With `Bc7AllModesEncodeOptions` the same methods try all eight and write the blocks of bc7e, Binomial's encoder, bit for bit on every
+backend: better pictures for more time.
+
+```csharp
+var options = Bc7AllModesEncodeOptions.ForPreset(Bc7EncodePreset.Basic);                    // a picture
+var normals = Bc7AllModesEncodeOptions.ForPreset(Bc7EncodePreset.Slow, perceptual: false);  // data
+byte[] blocks = await encoder.EncodeAsync(rgba, width, height, options);
+```
+
+The presets are `UltraFast`, `VeryFast`, `Fast`, `Basic`, `Slow`, `VerySlow` and `Slowest`. Each setting can be changed with `with`:
+
+| `Bc7AllModesEncodeOptions` | Default (`Slow`) | |
+|---|---|---|
+| `OpaqueModes`, `AlphaModes` | 0 to 6, 4 to 7 | the modes for blocks without and with alpha (modes 4 and 5 without alpha only when `Perceptual` is off) |
+| `Tries` | 1, 1, 1, 2 | how many partitions are tried for mode 0, modes 1 and 3, mode 2 and mode 7 |
+| `Partitions` | 16, 64, 64, 64 | from how many they are chosen |
+| `UberLevel`, `Variations` | 0, all | 0 to 4: how many variations of a block's indices are tried, and which |
+| `LeastSquaresPasses` | 1 | how often the ends of a block are improved |
+| `SearchLastBits` | on | try every choice of the ends' last bits |
+| `Perceptual`, `Weights`, `AlphaWeightFactors` | on; 128, 64, 16, 256; 1 | how errors are measured, what they count, and other weights for modes 6 and 7 in blocks with alpha |
+| `Mode4Channels`, `Mode5Channels`, `Mode4Indices`, `Mode4ColoursWithAlpha`, `Mode5ColoursWithAlpha` | all | which channel may have indices of its own, and which indices are the finer ones |
 
 ## Byte compression
 

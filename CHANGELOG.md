@@ -32,6 +32,8 @@
   and a search for the best ends of one-channel blocks. The blocks are the ones that rgbcx (bc7enc_rdo) writes. Without options nothing has changed.
 - **NEW: every setting of bc7enc for BC7 textures** (`Bc7EncodeOptions`): 5 uber levels, errors in luma and chroma or in red, green and blue (`Linear`, for normal maps and other
   data) with weights of your own, the modes and partitions to choose from, and settings for blocks that compress better afterwards. The blocks are bc7enc's.
+- **NEW: BC7 textures with all eight modes** (`Bc7AllModesEncodeOptions`): every setting of bc7e, Binomial's encoder, and its seven presets from `UltraFast` to `Slowest`, for
+  pictures and for data. The blocks are bc7e's. On a film frame `Slowest` is 1.7 dB (data) and 1.3 dB (pictures) above bc7enc's uber level 4.
 - **BETTER: BC7 blocks are the same on every backend.** CUDA, OpenCL and WebGPU rounded some steps differently, so 1 to 5.5 % of their blocks were not bc7enc's (equally good ones).
   Large pictures are coded in launches of up to 262144 blocks instead of one.
 - **NEW: BMP files of every kind** (`BmpEncodeOptions`): palettes of 4 bits and 1 bit (`Indexed4`, `Indexed1`), 16 bits (`Rgb565`, `Rgb555`, `Argb1555`, `Argb4444`), 32 bits
