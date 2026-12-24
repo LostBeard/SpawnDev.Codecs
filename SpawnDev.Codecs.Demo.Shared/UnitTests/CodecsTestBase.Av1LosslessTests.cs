@@ -219,6 +219,12 @@ public abstract partial class CodecsTestBase
                 foreach (var (what, make) in new (string, Func<Av1InterFrameEncoderGpu>)[]
                 {
                     ("ours, as files have it", () => VideoFileEncoderGpu.NewAv1Encoder(acc)),
+                    ("ours, vectors almost free", () =>
+                    {
+                        var free = VideoFileEncoderGpu.NewAv1Encoder(acc);
+                        free.LosslessNoiseStep = 0;
+                        return free;
+                    }),
                     ("ours with nothing but inter and intra blocks", () => new Av1InterFrameEncoderGpu(acc) { AdaptProbabilities = true, SubPixelMotion = true, SmallBlocks = true, IntraPrices = true }),
                 })
                 {

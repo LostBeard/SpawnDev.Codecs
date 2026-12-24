@@ -767,7 +767,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
             SlotsOf(known, target, hidden), pairs, TransformTypes & baseQIndex > 0,
             OverlappedBlocks & baseQIndex > 0, SkipModes: pairs & _hints));
-        int newMvCost = AcStep(baseQIndex) * 3 / 2;   // as the VP9 encoder's cost of a coded vector
+        int choiceStep = await ChoiceStepAsync(baseQIndex), newMvCost = choiceStep * 3 / 2;   // as the VP9 encoder's cost of a coded vector
         int second = ahead ? Av1InterEncodeKernels.AheadFrame : Av1InterEncodeKernels.OlderFrame;   // LAST_FRAME's partner in a block of two references
         if (older | ahead)
         {
@@ -785,11 +785,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 (_mvs8, _aheadMvs8, _costs8, _aheadCosts8) = (_aheadMvs8, _mvs8, _aheadCosts8, _costs8);
             }
             SearchMotion(Slot(known.Last), newMvCost);
-            int bias = (int)(AcStep(baseQIndex) * OlderSteps);
+            int bias = (int)(choiceStep * OlderSteps);
             if (pairs)
             {
                 await LoadPairsAsync();
-                int pairBias = (int)(AcStep(baseQIndex) * CompoundSteps);
+                int pairBias = (int)(choiceStep * CompoundSteps);
                 var (otherMvs, otherCosts, otherMvs8, otherCosts8) = ahead ? (_aheadMvs, _aheadCosts, _aheadMvs8, _aheadCosts8) : (_olderMvs, _olderCosts, _olderMvs8, _olderCosts8);
                 _choosePair!(new Index1D(checked((int)_mvs!.Length)), _reference!.View, _meta!.View, _tables.View, _source.View, _mvs.View, _costs!.View, otherMvs!.View, otherCosts!.View,
                     _p, pairBias, bias, 16, second);
@@ -806,12 +806,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             if (ahead) Choose(_aheadMvs!.View, _aheadCosts!.View, _aheadMvs8!.View, _aheadCosts8!.View, Av1InterEncodeKernels.AheadMark);
         }
         else SearchMotion(Slot(known.Last), newMvCost);
-        if (SmallBlocks) _split(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _mvs8!.View, _costs8!.View, _p, (int)(AcStep(baseQIndex) * SplitSteps));
+        if (SmallBlocks) _split(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _mvs8!.View, _costs8!.View, _p, (int)(choiceStep * SplitSteps));
         if (SmallBlocks & RectangularBlocks & baseQIndex > 0)
         {
             await LoadHalvesAsync();
             _halves!(new Index1D(checked((int)_mvs!.Length)), _reference!.View, _meta!.View, _tables.View, _source.View, _mvs.View, _costs!.View, _mvs8!.View, _mvs8Next!.View, _p,
-                (int)(AcStep(baseQIndex) * HalvesSteps), newMvCost);
+                (int)(choiceStep * HalvesSteps), newMvCost);
             (_mvs8, _mvs8Next) = (_mvs8Next, _mvs8);
         }
 

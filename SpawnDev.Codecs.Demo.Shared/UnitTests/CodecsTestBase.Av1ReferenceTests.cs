@@ -35,6 +35,20 @@ public abstract partial class CodecsTestBase
         return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
     }
 
+    /// <summary>
+    /// The same noise on a picture that stands still, before which a pattern moves by (3, 1) pixels a frame. No vector points between pixels, where the filters would take most of the noise out of
+    /// a single reference: the mean of two has half of it, and that must show.
+    /// </summary>
+    private static int Av1StillNoisySample(int w, int x, int y, int f, int most)
+    {
+        uint hash = (uint)(x * 73856093 ^ y * 19349663 ^ f * 83492791) * 2654435761u;
+        hash = (hash ^ (hash >> 15)) * 2246822519u;
+        double v = 128 + 50 * Math.Sin(x * 0.071 + 1.3 * Math.Sin(y * 0.033)) + 40 * Math.Cos(y * 0.083 + Math.Sin(x * 0.041));
+        int px = x - w / 3 - 3 * f, py = y - w / 4 - f, radius = w / 7;
+        if (px * px + py * py < radius * radius) v = 128 + 45 * Math.Sin(px * 0.35) * Math.Cos(py * 0.27) + 0.8 * px;
+        return Math.Clamp((int)Math.Round((v + (hash >> 27) - 16) * most / 255), 0, most);
+    }
+
     private static (byte[] Y, byte[] U, byte[] V) Av1ReferencePicture(Func<int, int, int, int, int, int> sample, int w, int h, int f, Av1StreamFormat format)
     {
         int bytes = format.BitDepth > 8 ? 2 : 1, most = (1 << format.BitDepth) - 1, ssx = format.Chroma == ChromaSampling.Yuv444 ? 0 : 1, ssy = format.Chroma == ChromaSampling.Yuv420 ? 1 : 0;
@@ -65,7 +79,7 @@ public abstract partial class CodecsTestBase
     /// <summary>The mean of both references, against either alone.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_CompoundPrediction_DecodesToTheReconstruction()
-        => Av1ReferencesAsync("the mean of two", Av1NoisySample, (enc, on) => { enc.OlderReference = true; enc.CompoundPrediction = on; }, 3, 0.99);
+        => Av1ReferencesAsync("the mean of two", Av1StillNoisySample, (enc, on) => { enc.OlderReference = true; enc.CompoundPrediction = on; }, 3, 0.99);
 
     /// <summary>
     /// Frames coded ahead of their turn, hidden until it comes: one after so many frames, and with two or three places one in the middle of what is left, and so on. In several formats

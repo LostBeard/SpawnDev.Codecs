@@ -43,7 +43,7 @@ public abstract partial class CodecsTestBase
     /// <summary>With and without the choice of transform types: every type is in use.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_TransformTypes_DecodesToTheReconstruction()
-        => Av1ChoiceAsync("every transform type", Av1PatternSample, (enc, on) => enc.TransformTypes = on, enc => enc.CountTransformTypesAsync(), 0.97);
+        => Av1ChoiceAsync("every transform type", Av1PatternSample, (enc, on) => enc.TransformTypes = on, enc => enc.CountTransformTypesAsync(), 0.995);
 
     /// <summary>With and without blocks of 16x8 and 8x16: both are in use, also with coefficients.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]

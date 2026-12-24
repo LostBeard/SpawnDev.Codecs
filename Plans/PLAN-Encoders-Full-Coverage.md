@@ -212,9 +212,12 @@ reference_select = 0, every global motion type IDENTITY.
          +25.4 / +21.4 / +8.5 / +21.6, block filters alone +26.7 / +23.8 / +9.7 / +21.5, **both +25.5 / +18.9 / +8.5 / +21.3 (taken)**; a frame takes 1.07 to 1.22 times as long at q 100 and 140.
       b. DONE 2026-12-24, on in files (numbers above): the interpolation filter of each block (`InterpolationFilters`: the difference to the source of all planes and the symbol's price, three passes over the
          neighbours' choices), in the header where the whole frame has one; `FrameFilter` for tests, bilinear too. Open: a filter for each direction (enable_dual_filter); `FilterCostDivisor` is 32 (2026-12-24: BD-rate against libaom over foreman, mobile, news and bbb +18.55 % with 16, +18.25 % with 32, 64 and 128).
-      c. WRITTEN 2026-12-24, not measured, off in files: a second reference (`OlderReference`: the key frame, then every eighth inter frame, as GOLDEN_FRAME in slot 1), then two at once
+      c. DECODES RIGHT 2026-12-24 (Velocity, our decoder and ffmpeg's, every format and lossless), not measured on real clips, off in files: a second reference (`OlderReference`: the key frame, then every eighth inter frame, as GOLDEN_FRAME in slot 1), then two at once
          (`CompoundPrediction`: the mean of LAST and GOLDEN, reference_select). Bench: AV1_BENCH_OLDER.
-      d. WRITTEN 2026-12-24, not measured, off in files: all sixteen transform types of inter blocks (`TransformTypes`, reduced_tx_set 0; AV1_BENCH_TYPES), inter blocks of 16x8 and 8x16
+         LOSSLESS frames (part 143, WRITTEN, not measured): the searches weigh absolute differences against prices in steps of the quantizer, and that step is all but 0 there, so vectors counted as
+         free: on a noisy pan pairs made lossless frames 0.3 % LARGER. A difference of d a pixel takes about log2(d) bits, so a bit is worth 0.69 d of difference; d now comes from the picture's noise
+         (`LosslessNoiseStep`; 0: as before; `Bench_Av1InterFrameEncoder_LosslessAgainstLibaom` has both).
+      d. The first two DECODE RIGHT (Velocity, as c), the third is under test; not measured on real clips, off in files: all sixteen transform types of inter blocks (`TransformTypes`, reduced_tx_set 0; AV1_BENCH_TYPES), inter blocks of 16x8 and 8x16
          (`RectangularBlocks`; AV1_BENCH_HALVES), overlapped blocks (`OverlappedBlocks`, OBMC; AV1_BENCH_OVERLAP). Open: 32x16, 16x32 and the narrow shapes; warped motion (a block's model
          comes from its neighbours' vectors AND sizes, so no neighbour may be merged after the choice; a warped block codes no filter); V_DCT, H_DCT and IDTX for intra blocks.
 - [~] M11 frames coded ahead (design 2026-12-24; steps 1 to 4 WRITTEN the same day, not compiled or measured: `Av1FrameSlots`, `Av1FramesAhead`, `FramesAhead` / `CodeAhead` / `ShowAhead`,

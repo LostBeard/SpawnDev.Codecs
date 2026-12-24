@@ -1,6 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The pictures of hidden frames averaged with those around them in time, host side (pure coordinator): Av1SmoothingKernels, with this encoder's motion search and the decoder's prediction.
+// The pictures of hidden frames averaged with those around them in time, host side (pure coordinator): Av1SmoothingKernels, with this encoder's motion search and the decoder's prediction. And
+// what else needs the picture's noise: the price of a bit in lossless frames.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -27,18 +28,56 @@ internal sealed partial class Av1InterFrameEncoderGpu
     /// <summary>The noise the last smoothed picture was estimated to have: its standard deviation, in 8-bit samples (diagnostics).</summary>
     internal double LastNoise { get; private set; }
 
-    private async Task LoadSmoothingAsync()
+    /// <summary>
+    /// Lossless frames: a bit, as a quantizer step that would make it worth as much, in standard deviations of the picture's noise. What a lossless frame costs grows with the logarithm of the
+    /// differences d that its prediction leaves: 1 / (d ln 2) bits for each more, so a bit is worth 0.69 d. The noise of two pictures makes a mean d of 1.13 sigma; the choices take a bit for an eighth of
+    /// <c>AcStep</c>. 0: the step of quantizer index 0, with which vectors count as almost free.
+    /// </summary>
+    internal double LosslessNoiseStep = 8 * 0.69 * 1.13;
+
+    private async Task LoadNoiseAsync()
     {
         if (_noise != null) return;
         Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> noise = null!;
         await KernelLoadBatch.TogetherAsync(_acc,
             async () => noise = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1SmoothingKernels.NoiseKernel),
-            async () => _noiseSum = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel),
+            async () => _noiseSum = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel));
+        _noise = noise;
+    }
+
+    /// <summary>The standard deviation of the noise in <c>_source</c>'s luma, in its own samples.</summary>
+    private async Task<double> NoiseAsync()
+    {
+        await LoadNoiseAsync();
+        int height = _p.Height;
+        _noiseRows ??= _acc.Allocate1D<int>(2 * height);
+        _noiseSums ??= _acc.Allocate1D<long>(2);
+        _noise!(new Index1D(height), _source!.View, _noiseRows.View, _p);
+        _noiseSum(new Index1D(2), _noiseRows.View, _noiseSums.View, 0, height);
+        long[] noise = await _noiseSums.CopyToHostAsync();
+        // too few samples away from edges say nothing
+        return noise[1] < _p.Width * height / 64 ? 0 : Math.Sqrt(Math.PI / 2) * noise[0] / (6.0 * noise[1]);
+    }
+
+    /// <summary>The quantizer step that the choices between vectors, references and block sizes weigh their bits with.</summary>
+    private async Task<int> ChoiceStepAsync(int baseQIndex)
+    {
+        int step = AcStep(baseQIndex);
+        return baseQIndex > 0 | LosslessNoiseStep == 0 ? step : Math.Max(step, (int)(LosslessNoiseStep * await NoiseAsync()));
+    }
+
+    private bool _smoothingLoaded;
+
+    private async Task LoadSmoothingAsync()
+    {
+        if (_smoothingLoaded) return;
+        await LoadNoiseAsync();
+        await KernelLoadBatch.TogetherAsync(_acc,
             async () => _neighbour = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1SmoothingKernels.NeighbourKernel),
             async () => _smoothStart = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Av1SmoothingKernels.StartKernel),
             async () => _smoothAdd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1SmoothingKernels.AddKernel),
             async () => _smoothEnd = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, int, int>(Av1SmoothingKernels.EndKernel));
-        _noise = noise;
+        _smoothingLoaded = true;
     }
 
     /// <summary>
@@ -54,24 +93,15 @@ internal sealed partial class Av1InterFrameEncoderGpu
         if (_slotCount == 1) throw new InvalidOperationException("Pictures are smoothed for frames that are coded ahead (FramesAhead).");
         await LoadSmoothingAsync();
         int planes = Format.Monochrome ? 1 : 3, luma = width * height, chroma = _p.ChromaWidth * _p.ChromaHeight, samples = luma + (planes - 1) * chroma;
-        if (_smoothSums == null)
-        {
-            _smoothSums = _acc.Allocate1D<int>(2L * samples);
-            _noiseRows = _acc.Allocate1D<int>(2 * height);
-            _noiseSums = _acc.Allocate1D<long>(2);
-        }
+        _smoothSums ??= _acc.Allocate1D<int>(2L * samples);
         TakePlanes(y, u, v);
-        _noise!(new Index1D(height), _source!.View, _noiseRows!.View, _p);
-        _noiseSum(new Index1D(2), _noiseRows.View, _noiseSums!.View, 0, height);
-        long[] noise = await _noiseSums.CopyToHostAsync();
-        // too few samples away from edges say nothing
-        double sigma = noise[1] < luma / 64 ? 0 : Math.Sqrt(Math.PI / 2) * noise[0] / (6.0 * noise[1]), step = AcStep(baseQIndex) / 8.0;
+        double sigma = await NoiseAsync(), step = AcStep(baseQIndex) / 8.0;
         LastNoise = sigma / (1 << (_p.BitDepth - 8));
         // two pictures' noise makes a mean squared difference of 2 sigma^2, which should still count for a good half; an eighth of a quantizer step is not seen anyway
         int limit = (int)Math.Min(4 * SmoothingStrength * (8 * sigma * sigma + step * step / 64), Av1SmoothingKernels.MostLimit);
         if (limit < 1) return;
         SourcePyramid();
-        _smoothStart(new Index1D(samples), _source.View, _smoothSums.View);
+        _smoothStart(new Index1D(samples), _source!.View, _smoothSums.View);
         int slot = FreeSlot(_references), newMvCost = AcStep(baseQIndex) * 3 / 2;
         PlaceReferences(_references with { Last = slot, Older = slot, Ahead = System.Array.Empty<int>() });   // the next frame places its own again
         foreach (int other in others)
