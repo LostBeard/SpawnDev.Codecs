@@ -109,7 +109,7 @@ public abstract partial class CodecsTestBase
     /// <summary>The same frames, but the one that resets one set resets set 0, which it starts from itself: ffmpeg's own decoder shows the encoder's pictures too, all of them.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_IntraOnlyFramesResettingSetZero_DecodersShowWhatTheEncoderKeeps() => Vp9FrameScriptAsync("intra-only frames that reset set 0",
-        Vp9ContextScript.Select(f => f.Options is { ResetContexts: Vp9ContextReset.One } 
+        Vp9ContextScript.Select(f => f.Options is { ResetContexts: Vp9ContextReset.One }
             ? (f.Picture, new Vp9FrameOptions { IntraOnly = true, Show = false, ResetContexts = Vp9ContextReset.One }, f.Shows) : f).ToArray(),
         new[] { (144, 72, 80, 0, false, false), (70, 50, 120, 0, false, true) });
 

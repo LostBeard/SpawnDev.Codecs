@@ -12,7 +12,7 @@
 // whole BLOCK_16X16, or at the picture's edge the part inside it, as the keyframe encoder codes it: the top
 // BLOCK_16X8, the left BLOCK_8X16, or the top-left BLOCK_8X8).
 //
-//   SetupKernel    mode info record + grid + block table entry of each leaf (its MV from the MV buffer), or of its parts of 8x8, 16x8 or 8x16
+//   SetupKernel    mode info record + grid + block table entry of each leaf (its MV from the MV buffer), or of its parts of 16x8, 8x16 or 8x8, and of those of 8x4, 4x8 or 4x4
 //   [Vp9ReconKernels.InterPredictKernel: the prediction, into the new frame buffer]
 //   ReferenceKernel, FilterKernel  between codings with one reference frame or filter and another: which one each leaf keeps
 //   ForwardKernel  source - prediction, the transform size by cost, forward transform, quantize: levels (the entropy coder's input),
@@ -71,7 +71,11 @@ internal static class Vp9IArg
     public const int Compound = SameFrame + 4, CompoundOther = Compound + 1, CompoundPlace = Compound + 3;
     /// <summary>Where the areas' ints start in the scratch buffer (<see cref="Vp9LargeBlockKernels"/>).</summary>
     public const int Areas = Compound + 4;
-    public const int Count = Areas + 1;
+    /// <summary>1: an 8x8 block of an inter frame can have parts of 8x4, 4x8 or 4x4 (<see cref="Vp9MotionSearchKernels.TinyRefineKernel"/>).</summary>
+    public const int TinyBlocks = Areas + 1;
+    /// <summary>Where the 8x8 units' costs start in the costs, two for each: as one block, in parts.</summary>
+    public const int UnitCosts = Areas + 2;
+    public const int Count = Areas + 3;
 
     /// <summary>Where the values of the segment of the block with record <paramref name="rec"/> start.</summary>
     public static int Of(ArrayView<int> mi, int rec) => Segments + mi[rec * Vp9Mi.Stride + Vp9Mi.SegmentId] * SegmentStride;
@@ -159,6 +163,8 @@ internal static class Vp9InterEncodeKernels
     public const int SetupIntra = 1;
     /// <summary>Every leaf as the parts that cost least, once more (<see cref="SetupTry"/>).</summary>
     public const int SetupKept = 2;
+    /// <summary>The leaves that <see cref="SetupTry"/> has set up as four blocks of 8x8 for the first try, those blocks now in the parts that were found for them.</summary>
+    public const int SetupTiny = 3;
     /// <summary>A leaf in parts, by tries (<see cref="SetupTry"/>).</summary>
     public const int SetupTries = 4;
     /// <summary>What a leaf can be: one block, four of 8x8, two of 16x8, two of 8x16.</summary>
@@ -172,15 +178,27 @@ internal static class Vp9InterEncodeKernels
     public static int SetupTry(int tried, int next) => SetupTries + tried * 4 + next;
 
     /// <summary>
-    /// Whether the leaf can be the parts <paramref name="part"/> and one of them has another vector than <paramref name="own"/>. The parts' vectors: see <see cref="SetupKernel"/>.
+    /// Where the parts of an 8x8 unit are, after the vectors of the leaves' three kinds of parts: the partition (0: one block, HORZ 1, VERT 2, SPLIT 3), then the vectors of its
+    /// four quarters.
     /// </summary>
-    private static bool Divides(ArrayView<int> mvs8, int part, int own, int miRow, int miCol, int miRows, int miCols, int wide, int high)
+    internal static int TinyAt(int miRows, int miCols, int unit) => 3 * miRows * miCols + 5 * unit;
+
+    /// <summary>
+    /// Whether the leaf can be the parts <paramref name="part"/> and one of them has another vector than <paramref name="own"/>, or parts itself (<paramref name="tiny"/>). The parts'
+    /// vectors: see <see cref="SetupKernel"/>.
+    /// </summary>
+    private static bool Divides(ArrayView<int> mvs8, int part, int own, int miRow, int miCol, int miRows, int miCols, int wide, int high, bool tiny)
     {
         bool differs = false;
         if (part == Quarters | wide + high == 4)   // at the picture's edge only the 8x8 units inside
             for (int y = 0; y < high; y += part == Columns ? 2 : 1)
                 for (int x = 0; x < wide; x += part == Rows ? 2 : 1)
-                    if (mvs8[((part - 1) * miRows + miRow + y) * miCols + miCol + x] != own) differs = true;
+                {
+                    int unit = (miRow + y) * miCols + miCol + x;
+                    if (mvs8[(part - 1) * miRows * miCols + unit] != own) differs = true;
+                    if (tiny & part == Quarters)
+                        if (mvs8[TinyAt(miRows, miCols, unit)] != 0) differs = true;
+                }
         return differs;
     }
 
@@ -188,7 +206,8 @@ internal static class Vp9InterEncodeKernels
     /// One thread per 16x16 position inside the picture (launch <c>((miCols + 1) / 2) * ((miRows + 1) / 2)</c>): the
     /// leaf's blocks (<see cref="WriteBlock"/>), as <paramref name="phase"/> says. <paramref name="mvs"/>: one packed int_mv
     /// per leaf, 1/8 pixel; <paramref name="mvs8"/>: those of the parts, of each kind (<see cref="Quarters"/>, <see cref="Rows"/>, <see cref="Columns"/>) one per 8x8 unit of the
-    /// picture, a part's at its first unit. Key frames: intra blocks, whole. <paramref name="costs"/>: two values a leaf, then what each leaf is best as so far.
+    /// picture, a part's at its first unit, then the units' own parts (<see cref="TinyAt"/>), which are given up here where one block costs less. Key frames: intra blocks, whole.
+    /// <paramref name="costs"/>: two values a leaf, then what each leaf is best as so far; at <see cref="Vp9IArg.UnitCosts"/> two values a unit.
     /// <paramref name="reference"/>: the frame every inter block predicts from; 0: each leaf's own, in <paramref name="refs"/>, with a second one and its vector where the leaf has two (<see cref="CompoundKernel"/>): as one block; its
     /// parts have the first one only. Segments of still blocks have the zero vector.
     /// </summary>
@@ -220,15 +239,36 @@ internal static class Vp9InterEncodeKernels
             }
         }
         int part = Whole;
+        bool tiny = a[Vp9IArg.TinyBlocks] != 0;
         if (phase == SetupKept & !still) part = (int)costs[2 * cols16 * ((miRows + 1) >> 1) + index];
+        else if (phase == SetupTiny & !still) part = Divides(mvs8, Quarters, own, miRow, miCol, miRows, miCols, wide, high, tiny) ? Quarters : Whole;
         else if (phase >= SetupTries & !still)
         {
             int tried = (phase - SetupTries) >> 2, next = (phase - SetupTries) & 3, kept = Whole, keptAt = 2 * cols16 * ((miRows + 1) >> 1) + index;
             if (tried != Whole)
             {
                 kept = (int)costs[keptAt];
-                bool better = false;
-                if (Divides(mvs8, tried, own, miRow, miCol, miRows, miCols, wide, high)) better = costs[index * 2 + 1] < costs[index * 2];
+                bool better = false, was = Divides(mvs8, tried, own, miRow, miCol, miRows, miCols, wide, high, tiny);
+                if (was & tiny & tried == Quarters)
+                {
+                    // each 8x8 unit as one block or in its parts, what costs less; the leaf is their sum
+                    long sum = 0;
+                    for (int y = 0; y < high; y++)
+                        for (int x = 0; x < wide; x++)
+                        {
+                            int unit = (miRow + y) * miCols + miCol + x, at = TinyAt(miRows, miCols, unit), costAt = a[Vp9IArg.UnitCosts] + 2 * unit;
+                            long least = costs[costAt];
+                            if (mvs8[at] != 0)
+                            {
+                                if (costs[costAt + 1] < least) least = costs[costAt + 1];
+                                else mvs8[at] = 0;
+                            }
+                            sum += least;
+                        }
+                    costs[index * 2 + 1] = sum;
+                    was = Divides(mvs8, tried, own, miRow, miCol, miRows, miCols, wide, high, tiny);
+                }
+                if (was) better = costs[index * 2 + 1] < costs[index * 2];
                 if (better)
                 {
                     costs[index * 2] = costs[index * 2 + 1];   // what the leaf costs as it is best
@@ -238,7 +278,7 @@ internal static class Vp9InterEncodeKernels
             costs[keptAt] = kept;
             part = next != Whole ? next : kept;
             if (part != Whole)
-                if (!Divides(mvs8, part, own, miRow, miCol, miRows, miCols, wide, high)) part = Whole;
+                if (!Divides(mvs8, part, own, miRow, miCol, miRows, miCols, wide, high, tiny)) part = Whole;
         }
         int partWide = part == Whole ? wide : part == Rows ? 2 : 1, partHigh = part == Whole ? high : part == Columns ? 2 : 1;
         for (int y = 0; y < high; y += partHigh)
@@ -246,7 +286,17 @@ internal static class Vp9InterEncodeKernels
             {
                 int mv = own;
                 if (part != Whole) mv = mvs8[((part - 1) * miRows + miRow + y) * miCols + miCol + x];
+                int unit = (miRow + y) * miCols + miCol + x, at = TinyAt(miRows, miCols, unit), divided = 0;
+                if (tiny & part == Quarters & phase != SetupTries + Quarters) divided = mvs8[at];   // the first try: blocks of 8x8
+                if (divided != 0) mv = mvs8[at + 4];   // what the blocks around see is the last quarter's
                 WriteBlock(a, mi, sbBuf, miRow + y, miCol + x, partWide, partHigh, from, mv, (int)Vp9Interp.EightTap, part != Whole ? Vp9Mi.NoRefFrame : second, part != Whole ? 0 : own1);
+                if (divided != 0)
+                {
+                    int b = unit * Vp9Mi.Stride;
+                    mi[b + Vp9Mi.SbType] = 3 - divided;   // BLOCK_4X4 0, 4X8 1, 8X4 2
+                    mi[b + Vp9Mi.TxSize] = 0;
+                    for (int j = 0; j < 4; j++) mi[b + Vp9Mi.BmiMv0 + j] = mvs8[at + 1 + j];
+                }
             }
     }
 
@@ -349,6 +399,7 @@ internal static class Vp9InterEncodeKernels
             if (starts)
             {
                 int part = Fraction(a, mi[b + Vp9Mi.Mv0], mi[b + Vp9Mi.Mv1]);
+                if (mi[b + Vp9Mi.SbType] < Vp9Mi.Block8x8) part = 1;   // four vectors, and for chroma their mean
                 mi[b + Vp9Mi.Interp] = part == 0 ? (int)Vp9Interp.EightTap : next != 0 ? next : kept;
             }
         }
@@ -363,6 +414,8 @@ internal static class Vp9InterEncodeKernels
 
     /// <summary><see cref="ForwardKernel"/>'s variant for a reference, or two, that are being tried (<see cref="ReferenceKernel"/>, <see cref="CompoundKernel"/>).</summary>
     public const int OtherReference = 3;
+    /// <summary>The variants for <see cref="SetupTry"/>'s blocks of 8x8 and for <see cref="SetupTiny"/>: as 1, and what each of the leaf's blocks costs, the first or second value of its unit.</summary>
+    public const int Units = 5, TinyUnits = 7;
 
     /// <summary>
     /// One thread per 16x16 position inside the picture, after the prediction is in the new frame buffer: of each of the leaf's blocks the transform size by what its luma costs
@@ -492,9 +545,11 @@ internal static class Vp9InterEncodeKernels
                     int aboveRec = -1, leftRec = -1;
                     if (miRow != 0) aboveRec = mi[grid + rec - miCols];
                     if (miCol != 0) leftRec = mi[grid + rec - 1];
-                    leafCost += (skip ? skipped : coded) + ((lambda * (Vp9EncodeCost.InterMode(t, ctx, mi, mi[b + Vp9Mi.Ref0], mi[b + Vp9Mi.Ref1], Vp9EncodeCost.Pair(a, mi[b + Vp9Mi.Ref0], mi[b + Vp9Mi.Ref1]), variant == OtherReference,
-                            mi[b + Vp9Mi.Mv0], mi[b + Vp9Mi.Mv1], a[Vp9IArg.FilterSelect] != 0 ? mi[b + Vp9Mi.Interp] : -1, aboveRec, leftRec, a[Vp9MArg.VectorFlags] != 0)
+                    long blockCost = (skip ? skipped : coded) + ((lambda * (Vp9EncodeCost.InterMode(t, ctx, mi, mi[b + Vp9Mi.Ref0], mi[b + Vp9Mi.Ref1], Vp9EncodeCost.Pair(a, mi[b + Vp9Mi.Ref0], mi[b + Vp9Mi.Ref1]), variant == OtherReference,
+                            mi[b + Vp9Mi.Mv0], mi[b + Vp9Mi.Mv1], a[Vp9IArg.FilterSelect] != 0 ? mi[b + Vp9Mi.Interp] : -1, aboveRec, leftRec, a[Vp9MArg.VectorFlags] != 0, bsize < Vp9Mi.Block8x8 ? b : -1)
                         + Vp9EncodeCost.Partitions(t, ctx, mi, false, bsize, aboveRec, leftRec, miRow, miCol, miRows, miCols))) >> 9);
+                    leafCost += blockCost;
+                    if (variant >= Units) costs[a[Vp9IArg.UnitCosts] + 2 * rec + ((variant >> 1) & 1)] = blockCost;
                 }
             }
         }

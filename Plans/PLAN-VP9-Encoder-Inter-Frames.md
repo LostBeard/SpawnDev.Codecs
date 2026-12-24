@@ -145,7 +145,9 @@ one symbol pass that writes whatever they say, and the choices made by prices.
     each (a frame has about three times as many as before). To measure: what it gives, and the time of a key frame. Open: large intra blocks in inter frames.
   - [~] d. Rectangular inter blocks (`RectangularBlocks`; written, not built yet): 16x8 and 8x16 with a vector searched for each half, chosen like the 8x8 blocks; 32x16, 16x32, 64x32
     and 32x64 from their quarters' vectors like b.
-  - [ ] Open: below 8x8 (4x4, 4x8, 8x4), intra and inter; rectangular intra blocks; large intra blocks in inter frames.
+    Below 8x8 (`TinyBlocks`; written, not built yet): each 8x8 unit's quarters and halves search vectors (`TinyRefineKernel`), the best of 8x4, 4x8 and 4x4 by its error is coded in
+    one more pass, and each unit keeps what costs less. The symbol pass gives each part its mode (`PartCandidates`, append_sub8x8_mvs_for_idx).
+  - [ ] Open: intra blocks below 8x8; rectangular intra blocks; large intra blocks in inter frames.
   - [ ] e. then the walker and the old key frame path go.
 - [~] **S5, probabilities** (`ForwardUpdates`, `Vp9ProbabilityUpdate`): forward updates in the compressed header from the frame's counts (all tiles are counted before the
   header is written); key frames adapt and save theirs (refresh_frame_context = 1), so the first inter frame starts from them. Open: the choices' prices are those

@@ -3,11 +3,12 @@
 // The tile symbols of a VP9 frame, key or inter, in parallel, from the decoder's own layouts: the mode info records and
 // grid (Vp9Mi), the block table and eobs (Vp9PLayout), the levels at the decoder's coefficient positions. What libvpx's
 // decoder reads for a block (parse_block, read_intra_frame_mode_info / read_inter_frame_mode_info, decode_block_tokens),
-// written: any partition down to 8x8 blocks and below for intra blocks, intra and inter blocks (one reference), any transform
-// size, a fixed or switchable interpolation filter. Two passes:
+// written: any partition down to 4x4 blocks, intra and inter blocks (of one reference or two), any transform size, a fixed or
+// switchable interpolation filter. Two passes:
 //   1. ModeKernel (inter frames), one launch per anti-diagonal of superblocks (row + col = d): each inter block's mode. The
 //      choice reads the mode context, i.e. the modes of the first two MV reference candidates, and the candidate MVs
-//      (FindMvRefs: neighbours above and left of the block, inside its rows and columns, and the previous frame's map). It
+//      (FindMvRefs: neighbours above and left of the block, inside its rows and columns, and the previous frame's map); a block
+//      below 8x8 has a mode for each of its parts, which can also take the vectors of the parts before it. It
 //      writes the mode into the mode info, the frame's MV map (what the next frame reads as the previous frame's MVs) and the
 //      block's NEARESTMV for the MV difference.
 //   2. SymbolsKernel, one thread per 8x8 position (count mode, then write mode per coder window): the block that starts there,
@@ -43,10 +44,10 @@ internal static class Vp9BlockSymbols
 
     /// <summary>
     /// Most symbols the mode info of the block at one 8x8 position can take: the segment's prediction and its three bools, skip, is-inter, three reference bools, three transform
-    /// size bools, then either five intra modes of at most 7 bools each, or 3 mode bools, 2 filter bools and two MV differences (3 joint bools and, for each component, sign,
-    /// 10 class bools, 10 integer bits, 3 fraction bools and the bit for eighths of a pixel).
+    /// size bools, then either five intra modes of at most 7 bools each, or 2 filter bools and four times (the parts of a block below 8x8, which have one reference here) 3 mode
+    /// bools and an MV difference (3 joint bools and, for each component, sign, 10 class bools, 10 integer bits, 3 fraction bools and the bit for eighths of a pixel).
     /// </summary>
-    private const int MaxModeSymbols = 4 + 8 + 3 + 2 + 2 * (3 + 2 * 25);
+    private const int MaxModeSymbols = 4 + 8 + 2 + 4 * (3 + 3 + 2 * 25);
 
     /// <summary>
     /// Most symbols of one superblock with <paramref name="samples"/> samples of <paramref name="depth"/> bits in its three planes (4:2:0: 6144): 3 for each of the 85
@@ -109,33 +110,55 @@ internal static class Vp9BlockSymbols
         {
             var p = PositionOf(a, t, miRow, miCol, bsize);
             int modeProbs = Vp9Ctx.InterMode + ModeContext(mi, a, t, p, bsize) * 3;
-            bool zero = true, isNearest = true, isNear = true, eighths = a[Vp9PArg.AllowHp] != 0;
+            bool sub8 = bsize < Vp9Mi.Block8x8, eighths = a[Vp9PArg.AllowHp] != 0;
             int refs = mi[b + Vp9Mi.Ref1] > Vp9Mi.IntraFrame ? 2 : 1;
-            for (int r = 0; r < refs; r++)
+            for (int j = -1; j < (sub8 ? 4 : 0); j++)   // the block, then below 8x8 its parts
             {
-                Vp9ParseKernels.FindMvRefs(mi, maps, a, t, p, bsize, Vp9ParseKernels.NearMv, mi[b + Vp9Mi.Ref0 + r], -1, out int l0, out int l1);
-                int nearest = Vp9ParseKernels.LowerMvPrecision(l0, eighths), near = Vp9ParseKernels.LowerMvPrecision(l1, eighths), mv = mi[b + Vp9Mi.Mv0 + r];
-                zero &= mv == 0;
-                isNearest &= mv == nearest;
-                isNear &= mv == near;
-                nearestBuf[r * miRows * miCols + rec] = nearest;
+                bool zero = true, isNearest = true, isNear = true;
+                for (int r = 0; r < (j < 0 | PartStarts(bsize, j) ? refs : 0); r++)
+                {
+                    Vp9ParseKernels.FindMvRefs(mi, maps, a, t, p, bsize, Vp9ParseKernels.NearMv, mi[b + Vp9Mi.Ref0 + r], j, out int l0, out int l1);
+                    int nearest, near, mv, parts = b + Vp9Mi.BmiMv0 + 4 * r;
+                    if (j < 0)
+                    {
+                        nearest = Vp9ParseKernels.LowerMvPrecision(l0, eighths);
+                        near = Vp9ParseKernels.LowerMvPrecision(l1, eighths);
+                        mv = mi[b + Vp9Mi.Mv0 + r];
+                        nearestBuf[r * miRows * miCols + rec] = nearest;
+                    }
+                    else
+                    {
+                        PartCandidates(mi, parts, j, l0, l1, out nearest, out near);
+                        mv = mi[parts + j];
+                    }
+                    zero &= mv == 0;
+                    isNearest &= mv == nearest;
+                    isNear &= mv == near;
+                }
+                int p0 = ctx[modeProbs], p1 = ctx[modeProbs + 1], p2 = ctx[modeProbs + 2];
+                int mode = Vp9ParseKernels.NewMv, weight = -1;
+                if (zero)
+                {
+                    mode = Vp9ParseKernels.ZeroMv;
+                    weight = p0 * 65536;
+                }
+                int wNearest = (256 - p0) * p1 * 256, wNear = (256 - p0) * (256 - p1) * p2;
+                if (isNearest & wNearest > weight)
+                {
+                    mode = Vp9ParseKernels.NearestMv;
+                    weight = wNearest;
+                }
+                if (isNear & wNear > weight) mode = Vp9ParseKernels.NearMv;
+                if (Vp9ParseKernels.SegFeatureActive(a, mi[b + Vp9Mi.SegmentId], Vp9ParseKernels.SegLvlSkip)) mode = Vp9ParseKernels.ZeroMv;   // not coded: the only one it can have
+                if (j < 0) mi[b + Vp9Mi.Mode] = mode;
+                else if (PartStarts(bsize, j))
+                {
+                    mi[b + Vp9Mi.BmiMode + j] = mode;
+                    if (bsize == 1) mi[b + Vp9Mi.BmiMode + j + 2] = mode;
+                    if (bsize == 2) mi[b + Vp9Mi.BmiMode + j + 1] = mode;
+                }
             }
-            int p0 = ctx[modeProbs], p1 = ctx[modeProbs + 1], p2 = ctx[modeProbs + 2];
-            int mode = Vp9ParseKernels.NewMv, weight = -1;
-            if (zero)
-            {
-                mode = Vp9ParseKernels.ZeroMv;
-                weight = p0 * 65536;
-            }
-            int wNearest = (256 - p0) * p1 * 256, wNear = (256 - p0) * (256 - p1) * p2;
-            if (isNearest & wNearest > weight)
-            {
-                mode = Vp9ParseKernels.NearestMv;
-                weight = wNearest;
-            }
-            if (isNear & wNear > weight) mode = Vp9ParseKernels.NearMv;
-            if (Vp9ParseKernels.SegFeatureActive(a, mi[b + Vp9Mi.SegmentId], Vp9ParseKernels.SegLvlSkip)) mode = Vp9ParseKernels.ZeroMv;   // not coded: the only one it can have
-            mi[b + Vp9Mi.Mode] = mode;
+            if (sub8) mi[b + Vp9Mi.Mode] = mi[b + Vp9Mi.BmiMode + 3];   // what the blocks after it see
         }
         int curMv = a[Vp9PArg.CurMvOffset];
         int high = t[Vp9T.Num8x8BlocksHighLookup + bsize], wide = t[Vp9T.Num8x8BlocksWideLookup + bsize];
@@ -151,6 +174,33 @@ internal static class Vp9BlockSymbols
                 maps[at + 3] = mi[b + Vp9Mi.Mv1];
             }
     }
+
+    /// <summary>Whether quarter <paramref name="j"/> (0 .. 3, in rows) of a block below 8x8 starts one of its parts: BLOCK_4X4 0 all, BLOCK_4X8 1 the upper ones, BLOCK_8X4 2 the left ones.</summary>
+    internal static bool PartStarts(int bsize, int j) => j == 0 | bsize == 0 | (bsize == 1 ? j == 1 : j == 2);
+
+    /// <summary>
+    /// append_sub8x8_mvs_for_idx: the two vectors that quarter <paramref name="j"/> of a block below 8x8 can take without coding one: first those of the quarters before it (the
+    /// block's are at <paramref name="parts"/> in <paramref name="mi"/>), then <paramref name="l0"/> and <paramref name="l1"/>, those from around the block.
+    /// </summary>
+    internal static void PartCandidates(ArrayView<int> mi, int parts, int j, int l0, int l1, out int nearest, out int near)
+    {
+        int first = l0, second = l1;
+        if (j > 0)
+        {
+            first = mi[parts + (j == 3 ? 2 : 0)];
+            second = l0 != first ? l0 : l1 != first ? l1 : 0;
+            if (j == 3)
+            {
+                if (first != mi[parts + 1]) second = mi[parts + 1];
+                else if (first != mi[parts]) second = mi[parts];
+            }
+        }
+        nearest = first;
+        near = second;
+    }
+
+    /// <summary>Where an inter mode is in its tree: ZERO 0, NEAREST 10, NEAR 110, NEW 111.</summary>
+    private static int ModeDepth(int mode) => mode == Vp9ParseKernels.ZeroMv ? 0 : mode == Vp9ParseKernels.NearestMv ? 1 : mode == Vp9ParseKernels.NearMv ? 2 : 3;
 
     /// <summary>The inter mode context: counter_to_context of the first two candidates' modes.</summary>
     private static int ModeContext(ArrayView<int> mi, ArrayView<int> a, ArrayView<int> t, in Vp9ParseKernels.BlockPos p, int bsize)
@@ -278,13 +328,13 @@ internal static class Vp9BlockSymbols
         return coded ? (one ? 1 : 0) : -1;
     }
 
-    /// <summary>The partition of a block of 8x8 or more at its own node (NONE 0, HORZ 1, VERT 2), and that node's level (0: 8x8 .. 3: 64x64).</summary>
+    /// <summary>The partition of a block at its own node (NONE 0, HORZ 1, VERT 2, below 8x8 also SPLIT 3), and that node's level (0: 8x8 .. 3: 64x64).</summary>
     internal static int PartitionOf(ArrayView<int> t, int bsize, out int level)
     {
         int wide = t[Vp9T.Num8x8BlocksWideLookup + bsize], high = t[Vp9T.Num8x8BlocksHighLookup + bsize];
         int across = wide > high ? wide : high;
         level = across == 8 ? 3 : across == 4 ? 2 : across == 2 ? 1 : 0;
-        return wide == high ? 0 : high < wide ? 1 : 2;
+        return bsize < Vp9Mi.Block8x8 ? 3 - bsize : wide == high ? 0 : high < wide ? 1 : 2;   // BLOCK_4X4 SPLIT, 4X8 VERT, 8X4 HORZ
     }
 
     /// <summary>The partitions of the nodes the block opens, then its mode info; returns its skip flag.</summary>
@@ -300,7 +350,6 @@ internal static class Vp9BlockSymbols
 
         // read_partition, from the 64x64 node down to the block's own: a node is coded by the block at its top left corner, SPLIT above the block's own node
         int ownPartition = PartitionOf(t, bsize, out int own);
-        if (sub8) ownPartition = 3 - bsize;   // BLOCK_4X4 SPLIT, 4X8 VERT, 8X4 HORZ
         int aboveSize = 0, leftSize = 0;
         if (above >= 0) aboveSize = t[Vp9T.PartitionContextLookup + mi[above * Vp9Mi.Stride + Vp9Mi.SbType] * 2];
         if (left >= 0) leftSize = t[Vp9T.PartitionContextLookup + mi[left * Vp9Mi.Stride + Vp9Mi.SbType] * 2 + 1];
@@ -403,8 +452,8 @@ internal static class Vp9BlockSymbols
         }
     }
 
-    /// <summary>read_inter_block_mode_info of a block of 8x8 or more: its references (unless its segment has <paramref name="given"/> it), the mode (unless
-    /// its segment is <paramref name="still"/>), the filter where it is switchable, the MV difference of each reference.</summary>
+    /// <summary>read_inter_block_mode_info: the references (unless the block's segment has <paramref name="given"/> it), the mode (unless its segment is
+    /// <paramref name="still"/>), the filter where it is switchable, the MV difference of each reference; below 8x8 the modes and differences of its parts after the filter.</summary>
     private static void PutInterModes(ref Vp8BoolSymbolSink sink, ArrayView<ushort> window, ArrayView<int> mi, ArrayView<int> a, ArrayView<int> ctx, ArrayView<int> t,
         ArrayView<int> counts, int cnt, ArrayView<int> nearestBuf, int miRow, int miCol, int rec, int above, int left, bool still, bool given)
     {
@@ -450,12 +499,13 @@ internal static class Vp9BlockSymbols
         }
         var p = PositionOf(a, t, miRow, miCol, bsize);
         int modeCtx = ModeContext(mi, a, t, p, bsize), mode = mi[b + Vp9Mi.Mode];
-        if (!still) Count(counts, cnt, Vp9Cnt.InterMode + modeCtx * 4 + (mode - Vp9ParseKernels.NearestMv));
-        // the inter mode tree: ZERO 0, NEAREST 10, NEAR 110, NEW 111; the filter tree: EIGHTTAP 0, SMOOTH 10, SHARP 11
-        int depth = mode == Vp9ParseKernels.ZeroMv ? 0 : mode == Vp9ParseKernels.NearestMv ? 1 : mode == Vp9ParseKernels.NearMv ? 2 : 3;
+        bool sub8 = bsize < Vp9Mi.Block8x8;
+        if (!still & !sub8) Count(counts, cnt, Vp9Cnt.InterMode + modeCtx * 4 + (mode - Vp9ParseKernels.NearestMv));
+        // the inter mode tree, then the filter's: EIGHTTAP 0, SMOOTH 10, SHARP 11
+        int depth = ModeDepth(mode);
         bool switchable = a[Vp9PArg.Interp] == (int)Vp9Interp.Switchable;
         int filter = mi[b + Vp9Mi.Interp], filterCtx = switchable ? Vp9ParseContexts.SwitchableInterpContext(mi, above, left) : 0;
-        for (int k = still ? 3 : 0; k < (switchable ? 5 : 3); k++)
+        for (int k = still | sub8 ? 3 : 0; k < (switchable ? 5 : 3); k++)
         {
             bool ofMode = k < 3;
             int value = ofMode ? depth : filter, node = ofMode ? k : k - 3;
@@ -463,18 +513,30 @@ internal static class Vp9BlockSymbols
                 Vp8BoolSymbolSink.Put(ref sink, window, value > node ? 1 : 0, ctx[(ofMode ? Vp9Ctx.InterMode + modeCtx * 3 : Vp9Ctx.SwitchableInterp + filterCtx * 2) + node]);
         }
         if (switchable) Count(counts, cnt, Vp9Cnt.SwitchableInterp + filterCtx * 3 + filter);
-        for (int r = 0; r < (mode != Vp9ParseKernels.NewMv ? 0 : two ? 2 : 1); r++)
+        for (int j = 0; j < (sub8 ? 4 : 1); j++)
         {
-            int mv = mi[b + Vp9Mi.Mv0 + r], nearest = nearestBuf[r * a[Vp9PArg.MiRows] * a[Vp9PArg.MiCols] + rec];
-            int dRow = Vp9ParseKernels.MvRow(mv) - Vp9ParseKernels.MvRow(nearest), dCol = Vp9ParseKernels.MvCol(mv) - Vp9ParseKernels.MvCol(nearest);
-            int joint = (dRow != 0 ? 2 : 0) | (dCol != 0 ? 1 : 0);
-            // the joint tree: ZERO 0, HNZVZ (1) 10, HZVNZ (2) 110, HNZVNZ (3) 111
-            for (int k = 0; k < 3; k++)
-                if (joint >= k) Vp8BoolSymbolSink.Put(ref sink, window, joint > k ? 1 : 0, ctx[Vp9Ctx.MvJoints + k]);
-            Count(counts, cnt, Vp9Cnt.MvJoints + joint);
-            for (int k = 0; k < 2; k++)
-                if ((joint & (2 >> k)) != 0)
-                    PutMvComponent(ref sink, window, ctx, t, a, counts, cnt, k, k == 0 ? dRow : dCol, a[Vp9PArg.AllowHp] != 0 & Vp9ParseKernels.UseMvHp(nearest));
+            bool starts = !sub8 | PartStarts(bsize, j);
+            int own = sub8 ? mi[b + Vp9Mi.BmiMode + j] : mode;
+            if (sub8 & starts)
+            {
+                int path = ModeDepth(own);
+                for (int k = 0; k < 3; k++)
+                    if (path >= k) Vp8BoolSymbolSink.Put(ref sink, window, path > k ? 1 : 0, ctx[Vp9Ctx.InterMode + modeCtx * 3 + k]);
+                Count(counts, cnt, Vp9Cnt.InterMode + modeCtx * 4 + (own - Vp9ParseKernels.NearestMv));
+            }
+            for (int r = 0; r < (!starts | own != Vp9ParseKernels.NewMv ? 0 : two ? 2 : 1); r++)
+            {
+                int mv = mi[b + (sub8 ? Vp9Mi.BmiMv0 + 4 * r + j : Vp9Mi.Mv0 + r)], nearest = nearestBuf[r * a[Vp9PArg.MiRows] * a[Vp9PArg.MiCols] + rec];
+                int dRow = Vp9ParseKernels.MvRow(mv) - Vp9ParseKernels.MvRow(nearest), dCol = Vp9ParseKernels.MvCol(mv) - Vp9ParseKernels.MvCol(nearest);
+                int joint = (dRow != 0 ? 2 : 0) | (dCol != 0 ? 1 : 0);
+                // the joint tree: ZERO 0, HNZVZ (1) 10, HZVNZ (2) 110, HNZVNZ (3) 111
+                for (int k = 0; k < 3; k++)
+                    if (joint >= k) Vp8BoolSymbolSink.Put(ref sink, window, joint > k ? 1 : 0, ctx[Vp9Ctx.MvJoints + k]);
+                Count(counts, cnt, Vp9Cnt.MvJoints + joint);
+                for (int k = 0; k < 2; k++)
+                    if ((joint & (2 >> k)) != 0)
+                        PutMvComponent(ref sink, window, ctx, t, a, counts, cnt, k, k == 0 ? dRow : dCol, a[Vp9PArg.AllowHp] != 0 & Vp9ParseKernels.UseMvHp(nearest));
+            }
         }
     }
 

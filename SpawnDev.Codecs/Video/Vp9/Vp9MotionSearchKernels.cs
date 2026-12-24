@@ -441,4 +441,121 @@ internal static class Vp9MotionSearchKernels
         }
         mvsOut[index] = bestMv;
     }
+
+    /// <summary>
+    /// One thread per 8x8 unit of the picture (launch miCols x miRows), after <see cref="SmallRefineKernel"/> found the units' vectors: the parts the unit could have as a block of
+    /// 8x8, two of 8x4, two of 4x8 or four of 4x4, each with a vector of its own, by what they are off by and what vectors cost: the best of the three into
+    /// <paramref name="mvs8"/> (<see cref="Vp9InterEncodeKernels.TinyAt"/>), 0 where one block looks as good. Candidates of a quarter: the unit's vector, zero, those of the units
+    /// around, then the half-pel, quarter-pel and, where <see cref="VectorFlagsKernel"/> allows them, eighth neighbours of the best so far; of a half also its quarters' vectors.
+    /// Units that one vector predicts to within what a vector costs are left alone. Uses the mode info record at the unit's position for the prediction.
+    /// <paramref name="reference"/>, <paramref name="refs"/>: as in <see cref="SmallRefineKernel"/>.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void TinyRefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
+        ArrayView<int> mi, ArrayView<int> refs, ArrayView<int> mvs8, ArrayView<int> scratch, int reference) =>
+        TinyRefine<Vp9Bits8>(index, pool, src, tmp, a, mi, refs, mvs8, scratch, reference);
+
+    /// <summary><see cref="TinyRefineKernel"/> for samples of the format <typeparamref name="TB"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void TinyRefine<TB>(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a,
+        ArrayView<int> mi, ArrayView<int> refs, ArrayView<int> mvs8, ArrayView<int> scratch, int reference) where TB : struct, IVp9Bits
+    {
+        int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], cols16 = (miCols + 1) >> 1;
+        int unit = index, miRow = unit / miCols, miCol = unit - miRow * miCols, b = unit * Vp9Mi.Stride, from = reference;
+        if (from == 0) from = refs[(miRow >> 1) * cols16 + (miCol >> 1)] & 3;   // of two references the first
+        for (int k = 0; k < Vp9Mi.Stride; k++) mi[b + k] = 0;
+        mi[b + Vp9Mi.SbType] = Vp9Mi.Block8x8;
+        mi[b + Vp9Mi.Ref0] = from;
+        mi[b + Vp9Mi.Ref1] = Vp9Mi.NoRefFrame;
+        mi[b + Vp9Mi.Interp] = (int)Vp9Interp.EightTap;
+        int stride = a[Vp9MArg.Stride], srcAt = a[Vp9MArg.SrcAt] + miRow * 8 * stride + miCol * 8, tmpAt = unit * 64;
+        int insideW = a[Vp9MArg.Width] - miCol * 8, insideH = a[Vp9MArg.Height] - miRow * 8;
+        var plane = Vp9ReconKernels.RefPlane(a, from, 0);
+        int flags = a[Vp9MArg.VectorFlags], rings = 2, newMvCost = a[Vp9MArg.NewMvCost], own = mvs8[unit];
+        bool small = false, even = false;
+        if (flags != 0)
+        {
+            flags += 2 * ((miRow >> 3) * a[Vp9RArg.SbCols] + (miCol >> 3));
+            small = mi[flags] != 0;
+            even = mi[flags + 1] == 0;
+            if (!even) rings = 3;
+        }
+        // 0 the unit; 1 .. 4 its quarters, in rows; 5, 6 its upper and lower half; 7, 8 its left and right one
+        var least = LocalMemory.Allocate<int>(9);
+        var vector = LocalMemory.Allocate<int>(9);
+        for (int k = 0; k < 9; k++)
+        {
+            least[k] = int.MaxValue;
+            vector[k] = own;
+        }
+        bool worth = true;
+        for (int g = 0; g < 9 & worth; g++)
+        {
+            int q = g - 1, h = (g - 5) & 1;
+            bool quarter = g >= 1 & g <= 4, upper = g == 5 | g == 6;
+            int gx = quarter ? (q & 1) * 4 : g > 6 ? h * 4 : 0, gy = quarter ? (q >> 1) * 4 : upper ? h * 4 : 0;
+            int gw = quarter | g > 6 ? 4 : 8, gh = quarter | upper ? 4 : 8;
+            int known = g == 0 ? 1 : quarter ? 6 : 8, tries = g == 0 ? 1 : known + 8 * rings, centre = own;
+            for (int k = 0; k < tries; k++)
+            {
+                int cand = own;
+                bool valid = true;
+                if (k == 1) cand = 0;
+                else if (k > 1 & k < 6)
+                {
+                    int nr = miRow + (k == 3 ? -1 : k == 5 ? 1 : 0), nc = miCol + (k == 2 ? -1 : k == 4 ? 1 : 0);
+                    valid = nr >= 0 & nc >= 0 & nr < miRows & nc < miCols;
+                    if (valid) cand = mvs8[nr * miCols + nc];
+                }
+                else if (k > 5 & k < known) cand = vector[upper ? 1 + 2 * h + (k - 6) : 1 + h + 2 * (k - 6)];
+                else if (k >= known)
+                {
+                    int ring = (k - known) >> 3, j = (k - known) & 7, step = 4 >> ring;
+                    if (j == 0) centre = vector[g];
+                    if (j > 3) j++;   // 0..8 without the centre (4): a 3x3 neighbourhood
+                    cand = Vp9ParseKernels.PackMv(Vp9ParseKernels.MvRow(centre) + (j / 3 - 1) * step, Vp9ParseKernels.MvCol(centre) + (j % 3 - 1) * step);
+                }
+                if (k > 0 & k < known & cand == own) valid = false;   // already scored
+                valid &= Fits(cand, small, even);
+                if (valid)
+                {
+                    mi[b + Vp9Mi.Mv0] = cand;
+                    Vp9InterPred.PredictBlockPlaneRegion<TB>(0, 0, miRow, miCol, miRows, miCols, mi, b, pool, plane, plane, tmp, tmpAt, 8, gx, gy, gw, gh,
+                        scratch, unit * Vp9InterPred.ScratchInts);
+                    int cost = k < 6 ? 0 : newMvCost;
+                    for (int r = gy; r < gy + gh; r++)
+                        for (int c = gx; c < gx + gw; c++)
+                            if (r < insideH & c < insideW)
+                            {
+                                int d = default(TB).Get(src, srcAt + r * stride + c) - default(TB).Get(tmp, tmpAt + r * 8 + c);
+                                cost += d < 0 ? -d : d;
+                            }
+                    if (cost < least[g])
+                    {
+                        least[g] = cost;
+                        vector[g] = cand;
+                    }
+                }
+            }
+            if (g == 0) worth = least[0] > newMvCost;
+        }
+        int partition = 0;
+        if (worth)
+        {
+            // each part more is a mode more
+            int best = least[0], extra = newMvCost >> 1;
+            for (int p = 1; p < 4; p++)
+            {
+                int cost = p == 1 ? least[5] + least[6] + extra : p == 2 ? least[7] + least[8] + extra : least[1] + least[2] + least[3] + least[4] + 3 * extra;
+                if (cost < best)
+                {
+                    best = cost;
+                    partition = p;
+                }
+            }
+        }
+        int at = Vp9InterEncodeKernels.TinyAt(miRows, miCols, unit);
+        mvs8[at] = partition;
+        for (int j = 0; j < 4; j++) mvs8[at + 1 + j] = vector[partition == 1 ? 5 + (j >> 1) : partition == 2 ? 7 + (j & 1) : partition == 3 ? 1 + j : 0];
+    }
 }

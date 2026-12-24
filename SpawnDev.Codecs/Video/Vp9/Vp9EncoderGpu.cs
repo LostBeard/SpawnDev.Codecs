@@ -103,6 +103,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>? _filterChoice;
     /// <summary>Loaded with the first inter frame that may split its blocks (<see cref="SmallBlocks"/>).</summary>
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _smallRefine;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _tinyRefine;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _predict = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         ArrayView<int>, ArrayView<short>, ArrayView<long>, int> _forward = null!;
@@ -129,6 +130,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _areaSad;
     /// <summary>Where the areas' ints start in the scratch buffer.</summary>
     private int _areasAt;
+    /// <summary>Where the 8x8 units' costs start in <see cref="_leafCosts"/>.</summary>
+    private int _unitCostsAt;
     /// <summary>Loaded with the first inter frame that may have intra blocks (<see cref="IntraBlocks"/>).</summary>
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>>? _intraTest;
     /// <summary>Loaded with the first frame that chooses intra modes (<see cref="IntraModes"/>, <see cref="IntraBlocks"/>).</summary>
@@ -286,6 +289,12 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// (<see cref="InterLambdaDivisor"/>) in inter frames, and <see cref="IntraModes"/> in key frames; <see cref="WalkerEntropy"/> needs it off.
     /// </summary>
     internal bool SmallBlocks { get; set; } = true;
+
+    /// <summary>
+    /// In inter frames a block of 8x8 can be two blocks of 8x4 or of 4x8 or four of 4x4, each with a vector of its own, where that costs less (the default). Needs
+    /// <see cref="SmallBlocks"/>.
+    /// </summary>
+    internal bool TinyBlocks { get; set; } = true;
 
     /// <summary>
     /// In inter frames a 16x16 position can also be two blocks of 16x8 or of 8x16, each with a vector of its own, where that costs less (the default; needs <see cref="SmallBlocks"/>),
@@ -522,7 +531,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             // Samples of another size: the kernels that touch them are others. Every earlier encode ended with a wait, so nothing pending uses the filter's buffers
             _kernelsHigh = _bitDepth > 8;
             _kernelsLoad = null;
-            (_smallRefine, _large, _areaSad, _intraTest, _intra, _largeIntra, _activityKernel) = (null, null, null, null, null, null, null);
+            (_smallRefine, _tinyRefine, _large, _areaSad, _intraTest, _intra, _largeIntra, _activityKernel) = (null, null, null, null, null, null, null, null);
             _filter?.Dispose();
             _filter = null;
         }
@@ -560,6 +569,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             IntraModes ? _key.BuildAssemblyPipelinesAsync : _key.BuildPipelinesAsync,
             async () => { if (IntraModes || IntraBlocks) await LoadIntraAsync(); },
             async () => { if (SmallBlocks) await LoadSmallAsync(); },
+            async () => { if (SmallBlocks && TinyBlocks) await LoadTinyAsync(); },
             async () => { if (LargeBlocks) await LoadLargeAsync(); },
             async () => { if (IntraModes && LargeIntraBlocks) await LoadLargeIntraAsync(); },
             async () => { if (IntraBlocks) await LoadIntraTestAsync(); },
@@ -579,6 +589,10 @@ public sealed class Vp9EncoderGpu : IDisposable
     private async Task LoadSmallAsync() => _smallRefine ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
         ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
         _kernelsHigh ? Vp9MotionSearchKernels.SmallRefine<Vp9Bits16> : Vp9MotionSearchKernels.SmallRefineKernel);
+
+    private async Task LoadTinyAsync() => _tinyRefine ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
+        ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
+        _kernelsHigh ? Vp9MotionSearchKernels.TinyRefine<Vp9Bits16> : Vp9MotionSearchKernels.TinyRefineKernel);
 
     private async Task LoadReferenceChoiceAsync() => _referenceChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>,
         ArrayView<int>, ArrayView<int>, int>(Vp9InterEncodeKernels.ReferenceKernel);
@@ -643,7 +657,7 @@ public sealed class Vp9EncoderGpu : IDisposable
     {
         if (_large != null && _area != null && _areaSad != null) return;
         bool high = _kernelsHigh;
-        await KernelLoadBatch.TogetherAsync(
+        await KernelLoadBatch.TogetherAsync(_acc,
             async () => _large ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<long>, ArrayView<int>, int, int>(
                 high ? Vp9LargeBlockKernels.Large<Vp9Bits16> : Vp9LargeBlockKernels.LargeKernel),
@@ -787,8 +801,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         // (each refinement pass reads one and writes the other), one 16x16 block of prediction per leaf
         int halfW = (width + 1) >> 1, halfH = (height + 1) >> 1;
         _mvsB = _acc.Allocate1D<int>(leafCount);
-        _mvs8 = _acc.Allocate1D<int>(3L * miCount);
-        _leafCosts = _acc.Allocate1D<long>(3L * leafCount + areas);
+        _mvs8 = _acc.Allocate1D<int>(8L * miCount);   // of three kinds of parts, then the units' own parts (Vp9InterEncodeKernels.TinyAt)
+        _unitCostsAt = 3 * leafCount + areas;
+        _leafCosts = _acc.Allocate1D<long>(_unitCostsAt + 2L * miCount);
         _filters = _acc.Allocate1D<int>(leafCount);
         _refChoices = _acc.Allocate1D<int>(2L * leafCount);   // the references, then the vectors into second ones
         _vectorsByReference = _acc.Allocate1D<int>(3L * leafCount);
@@ -1095,6 +1110,9 @@ public sealed class Vp9EncoderGpu : IDisposable
         a[Vp9IArg.TxSelect] = txSelect ? 1 : 0;
         a[Vp9IArg.SmallBlocks] = SmallBlocks ? 1 : 0;
         a[Vp9IArg.Areas] = _areasAt;
+        a[Vp9IArg.UnitCosts] = _unitCostsAt;
+        bool tiny = !intra && MotionSearch && DebugMvs == null && InterLambdaDivisor > 0 && SmallBlocks && TinyBlocks;
+        a[Vp9IArg.TinyBlocks] = tiny ? 1 : 0;
         int hw = (width + 1) >> 1, hh = (height + 1) >> 1, qw = (hw + 1) >> 1, qh = (hh + 1) >> 1;
         a[Vp9MArg.Width] = width;
         a[Vp9MArg.Height] = height;
@@ -1329,7 +1347,13 @@ public sealed class Vp9EncoderGpu : IDisposable
                     _smallRefine!(miCols * miRows, pool, src, _leafPred!.View, _args.View, _mi!.View, _mvs!.View, _refChoices!.View, _mvs8!.View, _scratch!.View, chosen, part);
                     await passes.LaunchedAsync();
                 }
-                await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: vectors of 8x8 units and halves");
+                if (tiny)
+                {
+                    await LoadTinyAsync();   // loaded already, unless TinyBlocks changed since
+                    _tinyRefine!(miCols * miRows, pool, src, _leafPred!.View, _args.View, _mi!.View, _refChoices!.View, _mvs8!.View, _scratch!.View, chosen);
+                    await passes.LaunchedAsync();
+                }
+                await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: vectors of 8x8 units, halves and parts");
                 if (!costsKnown)
                 {
                     Setup(Vp9InterEncodeKernels.SetupWhole);   // that search used the records
@@ -1339,7 +1363,13 @@ public sealed class Vp9EncoderGpu : IDisposable
                 for (int part = Vp9InterEncodeKernels.Quarters; part <= parts; part++)
                 {
                     Setup(Vp9InterEncodeKernels.SetupTry(part - 1, part));   // writes every position's records
-                    await CodeAsync(1);
+                    bool divided = tiny && part == Vp9InterEncodeKernels.Quarters;
+                    await CodeAsync(divided ? Vp9InterEncodeKernels.Units : 1);
+                    if (divided)
+                    {
+                        Setup(Vp9InterEncodeKernels.SetupTiny);
+                        await CodeAsync(Vp9InterEncodeKernels.TinyUnits);
+                    }
                 }
                 Setup(Vp9InterEncodeKernels.SetupTry(parts, Vp9InterEncodeKernels.Whole));
             }

@@ -358,6 +358,35 @@ public abstract partial class CodecsTestBase
     public Task Vp9EncoderGpu_SmallBlocks_DecoderAgreesAndCostsLess() =>
         Vp9BlockChoiceTestAsync("8x8 blocks", Vp9MovingShapesFrame, e => e.SmallBlocks = false, new[] { 3 }, keyFrames: true, limit: 0.99);
 
+    /// <summary>Parts of an 8x8 block with vectors of their own. The limit is an expectation, not measured.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_TinyBlocks_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("4x4, 4x8 and 8x4 blocks", Vp9MovingTilesFrame, e => e.TinyBlocks = false, new[] { 0, 1, 2 }, keyFrames: false, limit: 1);
+
+    /// <summary>Tiles of 12x12 pixels, each with a texture that moves in its own direction: every other edge and every fourth corner lies in the middle of 8x8 blocks.</summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9MovingTilesFrame(int w, int h, int n)
+    {
+        int cw = (w + 1) / 2, ch = (h + 1) / 2;
+        byte[] y = new byte[w * h], u = new byte[cw * ch], v = new byte[cw * ch];
+        // the texture's value at the luma pixel (x, row) and the tile's number
+        (double Value, int Tile) At(int x, int row)
+        {
+            int tile = x / 12 + 5 * (row / 12), across = tile % 5 - 2, down = tile / 5 % 3 - 1;
+            double ox = x - n * across + 31 * tile, oy = row - n * down + 17 * tile;
+            return (Math.Sin(ox * 0.9 + oy * 0.35) * Math.Cos(oy * 0.8 - ox * 0.3), tile);
+        }
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++) y[r * w + c] = (byte)Math.Round(128 + 60 * At(c, r).Value);
+        for (int r = 0; r < ch; r++)
+            for (int c = 0; c < cw; c++)
+            {
+                int tile = At(2 * c, 2 * r).Tile;
+                u[r * cw + c] = (byte)(108 + tile % 7 * 6);
+                v[r * cw + c] = (byte)(148 - tile % 6 * 7);
+            }
+        return (y, u, v);
+    }
+
     /// <summary>What one 16x8 or 8x16 block says for two of 8x8. The limit is an expectation, not measured.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_RectangularBlocks_DecoderAgreesAndCostsLess() =>
