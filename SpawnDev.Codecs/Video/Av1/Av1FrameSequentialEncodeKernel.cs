@@ -132,6 +132,9 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>1: chroma planes half as wide as luma's and as high (4:2:2, Av1InterFrameEncoderGpu's streams alone).</summary>
     public int HalfChroma;
 
+    /// <summary>1: the frame's blocks may have any transform type their size allows (reduced_tx_set 0; Av1InterFrameEncoderGpu's inter frames alone).</summary>
+    public int AllTypes;
+
     /// <summary>Bits a sample: 8, 10 or 12 (above 8 in Av1InterFrameEncoderGpu's streams alone).</summary>
     public int BitDepth;
 

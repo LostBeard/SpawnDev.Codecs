@@ -60,7 +60,8 @@ internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool St
 /// <param name="Older">GOLDEN_FRAME is slot 1, an older frame than the last (every other name is slot 0).</param>
 /// <param name="RefreshOlder">The frame takes slot 1 too.</param>
 /// <param name="Pairs">Every block says whether it has one reference or two (reference_select).</param>
-internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, bool Older = false, bool RefreshOlder = false, bool Pairs = false);
+/// <param name="AllTypes">The blocks may have any transform type their size allows (reduced_tx_set 0).</param>
+internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, bool Older = false, bool RefreshOlder = false, bool Pairs = false, bool AllTypes = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -513,7 +514,7 @@ internal static class Av1KeyframeFraming
 
         bw.WriteFlag(syntax.Pairs);                     // reference_select (frame_reference_mode)
         // skip_mode: not allowed without order hints; allow_warped_motion: no (error resilient)
-        bw.WriteFlag(true);                             // reduced_tx_set
+        bw.WriteFlag(!syntax.AllTypes);                 // reduced_tx_set
         for (int rf = 0; rf < 7; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
         // film_grain_params_present = 0
         bw.ByteAlign();                                 // byte_alignment() before the tile group (Frame OBU)

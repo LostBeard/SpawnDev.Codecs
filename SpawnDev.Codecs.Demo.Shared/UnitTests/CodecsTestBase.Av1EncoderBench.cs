@@ -13,7 +13,8 @@
 // DropLambdaDivisor, such as 100/48/16 (64/64/0 rounds to nearest and drops nothing); AV1_BENCH_TILE: superblocks a tile is wide and high (default: what files have; the runs of 2026-12-23 had 1 where
 // they name no other); AV1_BENCH_EIGHTHS, AV1_BENCH_FILTERCOSTS: what files have, with vectors of eighths of a pixel below these quantizer indexes (HighPrecisionLimit), and
 // with a filter for each block at these values of FilterCostDivisor; AV1_BENCH_OLDER: what files have, with an older reference every so many frames that has to be so many steps closer
-// (OlderInterval/OlderSteps, such as 8/0.5), with a third number also blocks of both that have to be so many steps closer (CompoundSteps, 8/0.5/0.5).
+// (OlderInterval/OlderSteps, such as 8/0.5), with a third number also blocks of both that have to be so many steps closer (CompoundSteps, 8/0.5/0.5); AV1_BENCH_TYPES=1:
+// what files have, with every transform type for inter blocks, and that with each of AV1_BENCH_OLDER too.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -108,10 +109,13 @@ public abstract partial class CodecsTestBase
                 double divisor = double.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add((FormattableString.Invariant($"files, filter cost divisor {divisor}"), () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.InterpolationFilters = true; e.FilterCostDivisor = divisor; return e; }));
             }
+            bool everyType = Environment.GetEnvironmentVariable("AV1_BENCH_TYPES") == "1";
+            if (everyType) configs.Add(("files, every transform type", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.TransformTypes = true; return e; }));
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_OLDER") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            foreach (bool types in everyType ? new[] { false, true } : new[] { false })
             {
                 double[] z = part.Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
-                configs.Add(($"files, older reference {part}", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.OlderReference = true; e.OlderInterval = (int)z[0]; e.OlderSteps = z[1]; if (z.Length > 2) { e.CompoundPrediction = true; e.CompoundSteps = z[2]; } return e; }));
+                configs.Add(($"files, older reference {part}{(types ? ", every transform type" : "")}", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.TransformTypes = types; e.OlderReference = true; e.OlderInterval = (int)z[0]; e.OlderSteps = z[1]; if (z.Length > 2) { e.CompoundPrediction = true; e.CompoundSteps = z[2]; } return e; }));
             }
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SPLITBITS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             {

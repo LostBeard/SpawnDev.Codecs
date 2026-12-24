@@ -212,7 +212,7 @@ internal static class Vp9EncodeCost
             for (int i = 0; i < 16; i++) coefs[i] = residual[i];
             Vp9ForwardWht4x4Gpu.TransformInPlace(coefs, 0);
         }
-        else Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, 4 << tx, 4 << tx, (type & 1) != 0, type >= 2);
+        else Av1ForwardTypedGpu.Forward2d(residual, coefs, 0, 256, 512, 4 << tx, 4 << tx, type & 1, type >> 1);
     }
 
     /// <summary>

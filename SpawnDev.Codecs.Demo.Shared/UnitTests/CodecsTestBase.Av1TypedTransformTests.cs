@@ -1,11 +1,11 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The AV1 encoder's typed forward transform (Av1ForwardTypedGpu, any DCT / ADST pair) and the decoder's inverse (Av1Itx.Inverse2d),
+// The AV1 encoder's typed forward transform (Av1ForwardTypedGpu, all sixteen types) and the decoder's inverse (Av1Itx.Inverse2d),
 // which the encoder's intra blocks of other types than DCT_DCT use, against the encoder's DCT_DCT pair that the decoders already agree
 // with: for DCT_DCT the typed forward must give the same coefficients as Av1Forward2dTransformGpu, and the decoder's inverse the same
 // residual as Av1Inverse2dTransformGpu (column-major there), at 4x4, 8x8 and 16x16. So the coefficient layouts are one, and an ADST
-// block's coefficients mean to the decoder what the encoder meant. Then each ADST pair must invert its own forward transform up to
-// rounding, and so must every pair in the blocks that are twice as high as wide, or as wide as high.
+// block's coefficients mean to the decoder what the encoder meant. Then every other type must invert its own forward transform up to
+// rounding, and so must every type in the blocks that are twice as high as wide, or as wide as high.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -28,7 +28,7 @@ public abstract partial class CodecsTestBase
     {
         int n = size * size, o = b * 2048;
         var inView = input.SubView(b * 256, 256);
-        Av1ForwardTypedGpu.Forward2d(inView, outs, o, o + 1024, o + 1600, size, size, type == 1 || type == 3, type == 2 || type == 3);
+        Av1ForwardTypedGpu.Forward2d(inView, outs, o, o + 1024, o + 1600, size, size, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type]);
         if (size == 4) Av1Forward2dTransformGpu.Forward4x4DctDct(inView, 0, outs, o + 256, outs, o + 1024);
         else if (size == 8) Av1Forward2dTransformGpu.Forward8x8DctDct(inView, 0, outs, o + 256, outs, o + 1024);
         else Av1Forward2dTransformGpu.Forward16x16DctDct(inView, 0, outs, o + 256, outs, o + 1024);
@@ -44,7 +44,7 @@ public abstract partial class CodecsTestBase
     private static void Av1RectangleTransformProbeKernel(Index1D b, ArrayView<short> input, ArrayView<int> outs, ArrayView<int> tab, int w, int h, int type)
     {
         int o = b * 512;
-        Av1ForwardTypedGpu.Forward2d(input.SubView(b * 128, 128), outs, o, o + 256, o + 384, w, h, type == 1 || type == 3, type == 2 || type == 3);
+        Av1ForwardTypedGpu.Forward2d(input.SubView(b * 128, 128), outs, o, o + 256, o + 384, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type]);
         for (int i = 0; i < w * h; i++) outs[o + 128 + (i % w) * h + i / w] = outs[o + i];
         Av1Itx.Inverse2d(outs, o + 128, Av1LargeTransformKernels.TxOf(w, h), w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type], 8, outs, o + 256, 16);
     }
@@ -71,7 +71,7 @@ public abstract partial class CodecsTestBase
                     for (int i = 0; i < w * h; i++) input[b * 128 + i] = (short)(b == 0 ? 255 : b == 1 ? (i + i / w) % 2 * 510 - 255 : rng.Next(-255, 256));
                 using var dIn = acc.Allocate1D(input);
                 using var dOut = acc.Allocate1D<int>(blocks * 512);
-                foreach (int type in new[] { 0, 1, 2, 3 })
+                for (int type = 0; type < 16; type++)
                 {
                     kernel(blocks, dIn.View, dOut.View, tab.View, w, h, type);
                     var outs = await dOut.CopyToHostAsync();
@@ -124,7 +124,7 @@ public abstract partial class CodecsTestBase
                 using var dIn = acc.Allocate1D(input);
                 using var dDq = acc.Allocate1D(dq);
                 using var dOut = acc.Allocate1D<int>(blocks * 2048);
-                foreach (int type in new[] { 0, 1, 2, 3 })
+                for (int type = 0; type < 16; type++)
                 {
                     kernel(blocks, dIn.View, dDq.View, dOut.View, tab.View, size, type);
                     var outs = await dOut.CopyToHostAsync();

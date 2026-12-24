@@ -19,7 +19,7 @@ namespace SpawnDev.Codecs.Video.Av1;
 internal static class Av1DropKernels
 {
     /// <summary>Block number <paramref name="block"/> (four a 16x16 position, raster): false where there is no inter block.</summary>
-    private static bool Locate(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int block, out int miRow, out int miCol, out bool whole)
+    internal static bool Locate(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int block, out int miRow, out int miCol, out bool whole)
     {
         int cols = Av1InterEncodeKernels.Cols16(p), position = block >> 2, k = block & 3;
         int row16 = position / cols * 4, col16 = (position - position / cols * cols) * 4;
@@ -75,6 +75,8 @@ internal static class Av1DropKernels
         int g = Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase), sbCols = Av1InterEncodeKernels.SbCols(tile);
         var tileCoefs = coefs.SubView((long)g * args.CoefStride, args.CoefStride);
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
+        // chroma has luma's transform type, which only luma's coefficients can say: another than DCT_DCT stays as long as the block has any
+        int type = p.AllTypes != 0 ? mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType] : 0;
         int size4 = whole ? 4 : 2, kept = 0, planes = Av1InterEncodeKernels.Planes(p);
         long value = 0;   // against the skip flag
         for (int plane = 0; plane < planes; plane++)
@@ -84,11 +86,12 @@ internal static class Av1DropKernels
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, size4, size4);
             int price = 0;
             Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.PlaneCoefs(p, slotBase, whole, block & 3, plane), true, prices, 0, ref price, 0,
-                scratch, w, h, plane, skipContext, signContext, Av1LargeTransformKernels.InterType(plane, w));
+                scratch, w, h, plane, skipContext, signContext,
+                type == 0 & p.AllTypes == 0 ? Av1LargeTransformKernels.InterType(plane, w) : plane > 0 ? 0 : Av1LargeTransformKernels.TypeEntry(tab, true, true, whole ? 2 : 1, type, 0), type);
             long with = ((long)gains[block * 3 + plane] << (6 + GainShift(p))) - Av1LargeTransformKernels.Worth(args.Lambda, price);
             long without = -Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
                 Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2)));
-            bool keep = with > without;   // never where it has none: the same price, and no gain
+            bool keep = with > without | (plane == 0 & type != 0);   // never where it has none: the same price, and no gain
             if (keep) kept |= 1 << plane;
             value += keep ? with : without;
         }

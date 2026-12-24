@@ -312,9 +312,10 @@ internal static class Av1LargeTransformKernels
             var tileCoefs = coefs.SubView((long)g * a.CoefStride, a.CoefStride);
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
-            int w = WidthOf(p, log2, plane), h = HeightOf(p, log2, plane);
+            int w = WidthOf(p, log2, plane), h = HeightOf(p, log2, plane), type = p.AllTypes != 0 & log2 == 1 ? mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType] : 0;
             Coefficients<Av1SymbolPrice>(tab, coefs, at, log2 == 1, prices, 0, ref price, 0,
-                levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength), w, h, plane, skipContext, signContext, InterType(plane, w));
+                levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength), w, h, plane, skipContext, signContext,
+                plane > 0 | p.AllTypes == 0 | log2 != 1 ? InterType(plane, w) : TypeEntry(tab, true, true, 2, type, 0), type);
             if (part < 0)
                 blocks[record + WithoutAt + plane] = Av1SymbolPrice.Of(prices,
                     Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
@@ -526,16 +527,18 @@ internal static class Av1LargeTransformKernels
 
     /// <summary>
     /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a block of <paramref name="w"/> x <paramref name="h"/>, 4 to 64 each and equal or one twice
-    /// the other, of a DCT or ADST each way, with its levels at <paramref name="at"/>, column by column, or row by row as the slots have them. <typeparamref name="TSink"/> writes them
-    /// or adds up their prices. <paramref name="typeEntry"/>: the entry that says the transform type (<see cref="InterType"/>), 0: none.
+    /// the other, of transform type <paramref name="txType"/>, with its levels at <paramref name="at"/>, column by column, or row by row as the slots have them. <typeparamref name="TSink"/> writes them
+    /// or adds up their prices. <paramref name="typeEntry"/>: the entry that says the transform type (<see cref="TypeEntry"/>), 0: none.
+    /// A type with a transform one way only (V_DCT and so on) has a scan of its own, line after line, and contexts by the line.
     /// </summary>
     internal static void Coefficients<TSink>(ArrayView<int> tab, ArrayView<int> coefs, int at, bool byRows, ArrayView<int> sym, long symAt, ref int n, int from, ArrayView<byte> lv,
-        int w, int h, int plane, int skipContext, int signContext, int typeEntry) where TSink : struct, IAv1CoefficientSink
+        int w, int h, int plane, int skipContext, int signContext, int typeEntry, int txType = 0) where TSink : struct, IAv1CoefficientSink
     {
         int across = Log4(w), down = Log4(h), context = (across + down + 1) >> 1;
         across = across < 3 ? across : 3; down = down < 3 ? down : 3;   // 64 points: the lower 32 frequencies
         int log2 = down + 2, coded = 1 << log2, all = 16 << (across + down);
-        int type = plane == 0 ? 0 : 1, row = context * 2 + type, scan = tab[Av1Tables.ScanOffset + TxOf(w, h) * 16];
+        int type = plane == 0 ? 0 : 1, row = context * 2 + type, scan = tab[Av1Tables.ScanOffset + TxOf(w, h) * 16 + txType];
+        int lines = txType == 0 ? 0 : tab[Av1Tables.TxTypeToClass + txType];   // 0: transforms both ways or none, 1: along the rows alone (a line is a column), 2: along the columns
         int eob = 0;
         for (int c = 0; c < all; c++)
         {
@@ -554,7 +557,7 @@ internal static class Av1LargeTransformKernels
         int area = across + down;
         int flags = area == 0 ? Av1ContextLayout.EobFlagCdf16 : area == 1 ? Av1ContextLayout.EobFlagCdf32 : area == 2 ? Av1ContextLayout.EobFlagCdf64 : area == 3 ? Av1ContextLayout.EobFlagCdf128
             : area == 4 ? Av1ContextLayout.EobFlagCdf256 : area == 5 ? Av1ContextLayout.EobFlagCdf512 : Av1ContextLayout.EobFlagCdf1024;
-        default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(group - 1, flags + type * 2 * (area + 6), area + 5));
+        default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(group - 1, flags + (type * 2 + (lines == 0 ? 0 : 1)) * (area + 6), area + 5));
         if (offsetBits > 0)
         {
             int shift = offsetBits - 1;
@@ -575,17 +578,25 @@ internal static class Av1LargeTransformKernels
             bool last = c == eob - 1;
             int pos = tab[scan + c], col = pos >> log2, r = pos & (coded - 1), l = col * LevelsStride + r, level = lv[l];
             int a1 = lv[l + 1], a2 = lv[l + LevelsStride], a3 = lv[l + LevelsStride + 1];
-            int near = (Three(a1) + Three(a2) + Three(a3) + Three(lv[l + 2]) + Three(lv[l + 2 * LevelsStride]) + 1) >> 1;
+            int b1 = a3, b2 = lv[l + 2], b3 = lv[l + 2 * LevelsStride], line = r + col;
+            if (lines != 0)
+            {
+                // the next ones along the lines' own direction, instead of those around
+                int step = lines == 1 ? LevelsStride : 1;
+                b1 = lv[l + 2 * step]; b2 = lv[l + 3 * step]; b3 = lv[l + 4 * step];
+                line = lines == 1 ? col : r;
+            }
+            int near = (Three(a1) + Three(a2) + Three(b1) + Three(b2) + Three(b3) + 1) >> 1;
             int levelContext = last ? (c == 0 ? 0 : c <= all / 8 ? 1 : c <= all / 4 ? 2 : 3)
-                : pos == 0 ? 0 : (near < 4 ? near : 4) + tab[offsets + pos];
+                : lines == 0 & pos == 0 ? 0 : (near < 4 ? near : 4) + tab[lines == 0 ? offsets + pos : Av1Tables.NzMapCtxOffset1d + line];
             int symbol = last ? (level < 3 ? level : 3) - 1 : Three(level);
             default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(symbol, last
                 ? Av1ContextLayout.CoeffBaseEobCdf + (row * Av1KeyframeConstantsGpu.SigCoefContextsEob + levelContext) * 4
                 : Av1ContextLayout.CoeffBaseCdf + (row * Av1KeyframeConstantsGpu.SigCoefContexts + levelContext) * 5, last ? 3 : 4));
             if (level > 2)
             {
-                int sum = (a1 + a2 + a3 + 1) >> 1;
-                int br = (last ? 0 : sum < 6 ? sum : 6) + (pos == 0 ? 0 : r < 2 & col < 2 ? 7 : 14);
+                int sum = (a1 + a2 + b1 + 1) >> 1;
+                int br = (last ? 0 : sum < 6 ? sum : 6) + (pos == 0 ? 0 : (lines == 0 ? r < 2 & col < 2 : line == 0) ? 7 : 14);
                 int cdf = Av1ContextLayout.CoeffBrCdf + (brRow * Av1KeyframeConstantsGpu.LevelContexts + br) * 5;
                 int rest = level - 3;
                 bool more = true;
@@ -626,6 +637,22 @@ internal static class Av1LargeTransformKernels
     /// <summary>What says that an inter block's luma transform is DCT_DCT, of the reduced set; 0 for chroma, whose type follows, and 64 points, which have no other.</summary>
     internal static int InterType(int plane, int size)
         => plane != 0 | size == 64 ? 0 : Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.InterExtTxCdf + (3 * 4 + Log4(size)) * 17, 2);
+
+    /// <summary>
+    /// What says a luma block's transform type (the decoder's ReadLumaTxType inverted), of the reduced sets or of all that a block of its size may have: <paramref name="log4"/> 0 to 2 for
+    /// 4x4 to 16x16; <paramref name="mode"/>: an intra block's, or the one its filter stands for.
+    /// </summary>
+    internal static int TypeEntry(ArrayView<int> tab, bool all, bool inter, int log4, int type, int mode)
+    {
+        int set = TypeSet(tab, all, inter, log4), types = tab[Av1Tables.NumExtTxSet + set], symbol = 0;
+        for (int k = 1; k < 16; k++)
+            if (k < types & tab[Av1Tables.ExtTxInv + set * 16 + k] == type) symbol = k;
+        int row = tab[Av1Tables.ExtTxSetIndex + (inter ? 6 : 0) + set] * 4 + log4;
+        return Av1SymbolStreamGpu.NamedEntry(symbol, inter ? Av1ContextLayout.InterExtTxCdf + row * 17 : Av1ContextLayout.IntraExtTxCdf + (row * 13 + mode) * 17, types);
+    }
+
+    /// <summary>The types a block may have (EXT_TX_SET; Av1Tables.ExtTxInv lists them).</summary>
+    internal static int TypeSet(ArrayView<int> tab, bool all, bool inter, int log4) => all ? tab[Av1Tables.ExtTxSetLookup + (inter ? 2 : 0) + (log4 == 2 ? 1 : 0)] : inter ? 1 : 2;
 }
 
 /// <summary>What the encoder makes of a block's symbols: a transform block's (Av1LargeTransformKernels), an inter mode's (Av1InterEncodeKernels).</summary>
