@@ -226,7 +226,8 @@ internal sealed partial class TelephoneDecoderGpu
         var parts = new List<float[]>();
         bool yamaha = layout.Kind == TelephoneKind.Yamaha, dialogic = layout.Kind == TelephoneKind.Dialogic, sums = yamaha || dialogic;
         var (unitBytes, unitSamples) = layout.Unit(channels);
-        int units = Math.Max(1, SegmentSamples / unitSamples), bytes = units * unitBytes, each = units * unitSamples, size = Ints(layout.Kind);
+        // no longer than the stream: a small file can claim 65535 channels
+        int units = Math.Max(1, Math.Min(SegmentSamples / unitSamples, (data.Length + unitBytes - 1) / unitBytes)), bytes = units * unitBytes, each = units * unitSamples, size = Ints(layout.Kind);
         long total = layout.SamplesIn(data.Length, channels);
         if (total == 0) return parts;
         int segments = (int)((total + each - 1) / each), most = (int)Math.Clamp(chunk / ((long)each * channels), 1, segments);

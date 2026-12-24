@@ -162,6 +162,9 @@ public abstract partial class CodecsTestBase
                 if (kind is not (TelephoneKind.Yamaha or TelephoneKind.Dialogic or TelephoneKind.Creative)) await ThrowsAsync<InvalidDataException>(() => decoder.DecodeAsync(new byte[70], new(kind), 2), $"{kind} with two channels");
             }
             await ThrowsAsync<InvalidDataException>(() => decoder.DecodeAsync(new byte[70], new(TelephoneKind.G726, 6), 1), "G.726 with 6 bits");
+            // as many channels as a WAV file can claim, and two samples for each: whole segments of all of them would be 2 GB
+            foreach (var kind in new[] { TelephoneKind.Yamaha, TelephoneKind.Dialogic, TelephoneKind.Creative })
+                Equal(2 * 65535, (await decoder.DecodeAsync(new byte[65535], new(kind), 65535)).Sum(p => p.Length), $"{kind}: samples of 65535 channels");
 
             using var loader = new AudioLoaderGpu(acc);
             byte[] of(string name) => Convert.FromBase64String(TelephoneLines("file").First(l => l[1] == name)[6]);
