@@ -9,6 +9,9 @@
 
 	<ItemGroup>
 		<PackageReference Include="SpawnDev.UnitTesting.Browser" Version="2.7.2" />
+		<!-- Not used here: SpawnDev.UnitTesting.Browser brings it by way of ASP.NET Components 10.0.0, and all before 10.0.16 have
+		     CVE-2026-136568 (GHSA-rqwp-67g9-2w53). Can go when that package asks for a later one. -->
+		<PackageReference Include="Microsoft.Extensions.Validation" Version="10.0.16" />
 	</ItemGroup>
 
 	<!-- Acceptance tests of the components being rewritten clean-room (Plans/PLAN-CleanRoom-Rewrite.md): compiled again as
