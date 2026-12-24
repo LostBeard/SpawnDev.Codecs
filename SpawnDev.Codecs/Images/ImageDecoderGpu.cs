@@ -41,32 +41,54 @@ public sealed class ImageDecoderGpu : IDisposable
         _stageIn = new StageBuffer<byte>(accelerator);
     }
 
+    private DecodeLimits _limits = DecodeLimits.Default;
+
+    /// <summary>
+    /// How large a picture may be, for the decoders of all formats: files above it are refused with a <see cref="DecodeLimitException"/> before memory is taken for them; the facts about them stay
+    /// readable. Setting it sets the property of each decoder here (<see cref="Png"/> and the others), which can be set alone too.
+    /// </summary>
+    public DecodeLimits Limits
+    {
+        get => _limits;
+        set
+        {
+            _limits = value ?? throw new ArgumentNullException(nameof(value));
+            if (_png != null) _png.Limits = value;
+            if (_jpeg != null) _jpeg.Limits = value;
+            if (_gif != null) _gif.Limits = value;
+            if (_bmp != null) _bmp.Limits = value;
+            if (_webp != null) _webp.Limits = value;
+            if (_avif != null) _avif.Limits = value;
+            if (_psd != null) _psd.Limits = value;
+        }
+    }
+
     /// <summary>The format of a file from its first bytes (at least <see cref="ImageFormatDetector.SniffLength"/> if the file is that long).</summary>
     public static ImageFormat Detect(ReadOnlySpan<byte> head) => ImageFormatDetector.Detect(head);
 
     /// <summary>The PNG decoder (compiled on first access) for PNG-specific calls such as text chunks.</summary>
-    public PngDecoderGpu Png => _png ??= new PngDecoderGpu(_accelerator);
+    public PngDecoderGpu Png => _png ??= new PngDecoderGpu(_accelerator) { Limits = _limits };
 
     /// <summary>The JPEG decoder (compiled on first access) for JPEG-specific calls such as <see cref="JpegDecodeOptions"/>.</summary>
-    public JpegDecoderGpu Jpeg => _jpeg ??= new JpegDecoderGpu(_accelerator);
+    public JpegDecoderGpu Jpeg => _jpeg ??= new JpegDecoderGpu(_accelerator) { Limits = _limits };
 
     /// <summary>The GIF decoder (compiled on first access) for GIF-specific calls such as frames and the loop count.</summary>
-    public GifDecoderGpu Gif => _gif ??= new GifDecoderGpu(_accelerator);
+    public GifDecoderGpu Gif => _gif ??= new GifDecoderGpu(_accelerator) { Limits = _limits };
 
     /// <summary>The BMP decoder (compiled on first access).</summary>
-    public BmpDecoderGpu Bmp => _bmp ??= new BmpDecoderGpu(_accelerator);
+    public BmpDecoderGpu Bmp => _bmp ??= new BmpDecoderGpu(_accelerator) { Limits = _limits };
 
     /// <summary>The WebP decoder (compiled on first access) for WebP-specific calls such as frames, metadata and the alpha plane.</summary>
-    public WebPDecoderGpu WebP => _webp ??= new WebPDecoderGpu(_accelerator);
+    public WebPDecoderGpu WebP => _webp ??= new WebPDecoderGpu(_accelerator) { Limits = _limits };
 
     /// <summary>
     /// The AVIF decoder (compiled on first access) for AVIF-specific calls such as metadata and <see cref="AvifDecodeOptions"/>. It holds AV1 decoders, whose kernels
     /// take long to build the first time, above all in browsers: <see cref="AvifDecoderGpu.WarmUpAsync"/> does it early.
     /// </summary>
-    public AvifDecoderGpu Avif => _avif ??= new AvifDecoderGpu(_accelerator);
+    public AvifDecoderGpu Avif => _avif ??= new AvifDecoderGpu(_accelerator) { Limits = _limits };
 
     /// <summary>The PSD decoder (compiled on first access) for PSD-specific calls: layers, masks, channels and metadata. The calls here give a file's merged picture.</summary>
-    public PsdDecoderGpu Psd => _psd ??= new PsdDecoderGpu(_accelerator);
+    public PsdDecoderGpu Psd => _psd ??= new PsdDecoderGpu(_accelerator) { Limits = _limits };
 
     private static Exception NotSupported(ImageFormat format) => format == ImageFormat.Unknown
         ? new ImageDecodeException(ImageFormat.Unknown, "unrecognised image format")

@@ -167,7 +167,7 @@ public sealed class DeflateDecoderGpu : IDisposable
     /// <see cref="InvalidDataException"/> when the stream is damaged or its data do not fit. All members of a gzip file are read.
     /// </summary>
     public async Task<int> DecodeAsync(ArrayView1D<byte, Stride1D.Dense> data, int length, ArrayView1D<byte, Stride1D.Dense> output, DeflateDecodeOptions? options = null)
-        => await TryDecodeAsync(data, length, output, options ?? new DeflateDecodeOptions()) ?? throw new InvalidDataException($"The data have more than {output.Length} bytes.");
+        => await TryDecodeAsync(data, length, output, options ?? new DeflateDecodeOptions()) ?? throw new InvalidDataException($"The data have more than {output.Length} bytes, the room that is given.");
 
     /// <summary>As the overload, but null when the output is too small.</summary>
     private async Task<int?> TryDecodeAsync(ArrayView1D<byte, Stride1D.Dense> data, int length, ArrayView1D<byte, Stride1D.Dense> output, DeflateDecodeOptions o)
@@ -289,7 +289,7 @@ public sealed class DeflateDecoderGpu : IDisposable
                 capacity = Math.Min(4 * capacity, o.MaxOutputBytes);
                 continue;
             }
-            throw new InvalidDataException($"The data have more than the {o.MaxOutputBytes} bytes DeflateDecodeOptions.MaxOutputBytes allows.");
+            throw new DecodeLimitException($"The data have more than the {o.MaxOutputBytes} bytes DeflateDecodeOptions.MaxOutputBytes allows.");
         }
     }
 

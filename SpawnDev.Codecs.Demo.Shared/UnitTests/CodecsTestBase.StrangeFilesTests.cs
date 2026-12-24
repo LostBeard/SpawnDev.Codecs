@@ -2,15 +2,19 @@
 //
 // Files that say what is not so: they must be read as far as they make sense, or be refused, never make a decoder read outside of them.
 
+using SpawnDev.Codecs.Audio;
 using SpawnDev.Codecs.Audio.Flac;
 using SpawnDev.Codecs.Audio.Vorbis;
 using SpawnDev.Codecs.Compression;
 using SpawnDev.Codecs.Compression.GDeflate;
+using SpawnDev.Codecs.Compression.Lz4;
+using SpawnDev.Codecs.Compression.Snappy;
 using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.Codecs.Images;
 using SpawnDev.Codecs.Images.Png;
 using SpawnDev.Codecs.Images.Psd;
 using SpawnDev.Codecs.Images.WebP;
+using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1.Decoder;
 using SpawnDev.UnitTesting;
 using System.Buffers.Binary;
@@ -267,6 +271,196 @@ public abstract partial class CodecsTestBase
             await Refused<InvalidDataException>("Vorbis codebook, 2 bytes short", () => { Codebook(1, 1000, (64 + 2 + 5000 + 4 + 7) / 8 - 2); return Task.CompletedTask; });
             await Refused<InvalidDataException>("Vorbis codebook of 16 million entries", () => { Codebook(1, 0xFFFFFF, 64); return Task.CompletedTask; });
             await Refused<InvalidDataException>("Vorbis codebook of 4 million entries", () => { Codebook(1, 0x3FFFFF, 64); return Task.CompletedTask; });
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>An 8-bit BMP that says its picture is run-length coded, and ends it at once: any size in 66 bytes, black.</summary>
+    private static byte[] StrangeBmp(int width, int height)
+    {
+        var file = new byte[66];
+        void Write(int at, int value) => BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(at), value);
+        "BM"u8.CopyTo(file);
+        Write(2, 66);
+        Write(10, 58);   // the pixels, behind the headers and one colour
+        Write(14, 40);
+        Write(18, width);
+        Write(22, height);
+        Write(26, 1 | 8 << 16);   // one plane, 8 bits
+        Write(30, 1);             // RLE8
+        Write(34, 8);
+        Write(46, 1);
+        file[59] = 1;             // 0, 1: the end
+        return file;
+    }
+
+    /// <summary>A GIF of any size with a frame of one pixel.</summary>
+    private static byte[] StrangeGif(int width, int height) => "GIF89a"u8.ToArray()
+        .Concat(new byte[] { (byte)width, (byte)(width >> 8), (byte)height, (byte)(height >> 8), 0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B }).ToArray();
+
+    /// <summary>A grey JPEG whose tables have one code each, and zeros as data.</summary>
+    private static byte[] StrangeJpeg(int width, int height)
+    {
+        static byte[] Segment(byte marker, params byte[][] content) => new byte[] { 0xFF, marker }.Concat(BigEndian(2, 2 + content.Sum(c => c.Length))).Concat(content.SelectMany(c => c)).ToArray();
+        byte[] codes = new byte[] { 1 }.Concat(new byte[15]).Append((byte)0).ToArray();
+        return new byte[] { 0xFF, 0xD8 }.Concat(Segment(0xDB, new byte[1], Enumerable.Repeat((byte)1, 64).ToArray())).Concat(Segment(0xC0, new byte[] { 8 }, BigEndian(2, height), BigEndian(2, width), new byte[] { 1, 1, 0x11, 0 }))
+            .Concat(Segment(0xC4, new byte[1], codes)).Concat(Segment(0xC4, new byte[] { 0x10 }, codes)).Concat(Segment(0xDA, new byte[] { 1, 1, 0, 0, 63, 0 })).Concat(new byte[400]).Concat(new byte[] { 0xFF, 0xD9 }).ToArray();
+    }
+
+    /// <summary>
+    /// <see cref="DecodeLimits.MaxPixels"/> in each picture decoder and in the one for all formats: a picture of exactly that many pixels is decoded, by every way there is, one pixel less allowed and it
+    /// is refused with a message that says what to change, while its facts stay readable. The default lets 16384 x 16384 pass and nothing above.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task DecodeLimits_Pictures()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var any = new ImageDecoderGpu(acc);
+            var failures = new List<string>();
+            var fixtures = AvifFixtures().ToDictionary(x => x.Name);
+            byte[] webp = "RIFF"u8.ToArray().Concat(new byte[] { 20, 0, 0, 0 }).Concat("WEBPVP8L"u8.ToArray()).Concat(new byte[] { 8, 0, 0, 0, 0x2F, 63, 47 << 6 & 0xFF, 47 >> 2, 0, 0x88, 0x88, 8 }).ToArray();
+            Task Nothing(ImageFrameInfo frame, DecodedImage image) => Task.CompletedTask;
+            // each format: a file of 64 x 48 pixels, its decoder's own calls
+            var files = new (string Name, byte[] File, Action<DecodeLimits> Set, Func<byte[], Task>[] Calls)[]
+            {
+                ("PNG", StrangePng(64, 48, StrangeZlib(65 * 48)), l => any.Png.Limits = l, new Func<byte[], Task>[] { f => any.Png.DecodeAsync(f), f => any.Png.DecodeFrameAsync(f, 0), f => any.Png.DecodeFramesAsync(f, Nothing) }),
+                ("GIF", StrangeGif(64, 48), l => any.Gif.Limits = l, new Func<byte[], Task>[] { f => any.Gif.DecodeAsync(f), f => any.Gif.DecodeFrameAsync(f, 0), f => any.Gif.DecodeFramesAsync(f, Nothing) }),
+                ("BMP", StrangeBmp(64, 48), l => any.Bmp.Limits = l, new Func<byte[], Task>[] { f => any.Bmp.DecodeAsync(f) }),
+                ("JPEG", StrangeJpeg(64, 48), l => any.Jpeg.Limits = l, new Func<byte[], Task>[] { f => any.Jpeg.DecodeAsync(f) }),
+                ("WebP", webp, l => any.WebP.Limits = l, new Func<byte[], Task>[] { f => any.WebP.DecodeAsync(f), f => any.WebP.DecodeFrameAsync(f, 0), f => any.WebP.DecodeFramesAsync(f, Nothing, null, PixelFormat.Rgba16) }),
+                ("PSD", StrangePsd(64, 48, StrangeZlib(64 * 48)), l => any.Psd.Limits = l, new Func<byte[], Task>[] { f => any.Psd.DecodeAsync(f), f => any.Psd.DecodeChannelAsync(f, -1, 0) }),
+                ("AVIF", fixtures["libavif_420_full"].File, l => any.Avif.Limits = l, new Func<byte[], Task>[] { f => any.Avif.DecodeAsync(f), f => any.Avif.DecodeFramesAsync(f, Nothing) }),
+            };
+            async Task Refused(string what, Func<Task> call)
+            {
+                try
+                {
+                    await call();
+                    failures.Add($"{what}: is decoded");
+                }
+                catch (DecodeLimitException e)
+                {
+                    if (!e.Message.Contains("DecodeLimits.MaxPixels") || !e.Message.Contains("64 x 48")) failures.Add($"{what}: the message is \"{e.Message}\"");
+                }
+                catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+            }
+            async Task Decoded(string what, Func<Task> call)
+            {
+                try { await call(); }
+                catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+            }
+            DecodeLimits enough = DecodeLimits.Default with { MaxPixels = 64 * 48 }, less = enough with { MaxPixels = 64 * 48 - 1 };
+            foreach (var (name, file, set, calls) in files)
+            {
+                foreach (var (limit, allowed) in new[] { (enough, true), (less, false), (DecodeLimits.None, true) })
+                {
+                    set(limit);
+                    for (int k = 0; k < calls.Length; k++)
+                        if (allowed) await Decoded($"{name}, call {k}, {limit.MaxPixels} pixels", () => calls[k](file));
+                        else await Refused($"{name}, call {k}", () => calls[k](file));
+                }
+                // for all formats at once
+                any.Limits = less;
+                await Refused($"{name} through ImageDecoderGpu", () => any.DecodeAsync(file));
+                await Decoded($"{name}: the facts", async () => Equal((64, 48), ((await any.ReadInfoAsync(file)) is var info ? (info.Width, info.Height) : default), "size"));
+                any.Limits = enough;
+                await Decoded($"{name} through ImageDecoderGpu", () => any.DecodeAsync(file));
+                any.Limits = DecodeLimits.Default;
+            }
+            // set before the decoders are there
+            using (var fresh = new ImageDecoderGpu(acc) { Limits = less })
+                foreach (var (name, file, _, _) in files) await Refused($"{name} through a new ImageDecoderGpu", () => fresh.DecodeAsync(file));
+
+            // the default; none of these takes memory
+            DecodeLimits.Default.CheckPixels("a picture", 16384, 16384);
+            foreach (var (width, height) in new[] { (16385, 16384), (268435457, 1), (int.MaxValue, int.MaxValue) })
+                await ThrowsAsync<DecodeLimitException>(() => { DecodeLimits.Default.CheckPixels("a picture", width, height); return Task.CompletedTask; }, $"{width} x {height}");
+            DecodeLimits.None.CheckPixels("a picture", int.MaxValue, int.MaxValue);
+            await ThrowsAsync<DecodeLimitException>(() => any.Bmp.DecodeAsync(StrangeBmp(16385, 16384)), "BMP above the default");
+            await ThrowsAsync<DecodeLimitException>(() => any.Gif.DecodeAsync(StrangeGif(16385, 16384)), "GIF above the default");
+            await ThrowsAsync<ArgumentNullException>(() => { any.Limits = null!; return Task.CompletedTask; }, "no limits at all are DecodeLimits.None");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary><see cref="DecodeLimits.MaxOutputBytes"/>: archives, sound and films. A call that gives exactly that much is served, one byte less allowed and it is refused.</summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task DecodeLimits_ArchivesSoundAndFilms()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            async Task Check(string what, long bytes, Func<DecodeLimits, Task> call)
+            {
+                foreach (var (limits, allowed) in new[] { (DecodeLimits.Default, true), (new DecodeLimits { MaxOutputBytes = bytes }, true), (new DecodeLimits { MaxOutputBytes = bytes - 1 }, false), (DecodeLimits.None, true) })
+                    try
+                    {
+                        await call(limits);
+                        if (!allowed) failures.Add($"{what}: {bytes - 1} bytes are allowed and more are given");
+                    }
+                    catch (DecodeLimitException e) when (!allowed)
+                    {
+                        if (!e.Message.Contains("DecodeLimits.MaxOutputBytes") || !e.Message.Contains($"{bytes - 1}")) failures.Add($"{what}: the message is \"{e.Message}\"");
+                    }
+                    catch (Exception e) { failures.Add($"{what}, {limits.MaxOutputBytes} bytes allowed: {Cause(e)}"); }
+            }
+            byte[] data = new byte[100000];
+            new Random(9).NextBytes(data.AsSpan(0, 5000));
+            using (var c = new Lz4FrameCompressorGpu(acc))
+            using (var d = new Lz4FrameDecompressorGpu(acc))
+            {
+                byte[] packed = await c.CompressAsync(data);
+                await Check("LZ4", data.Length, async l => { d.Limits = l; EqualBytes(data, await d.DecompressAsync(packed), "LZ4"); });
+            }
+            using (var c = new SnappyCompressorGpu(acc))
+            using (var d = new SnappyDecompressorGpu(acc))
+                foreach (var format in new[] { SnappyFormat.Raw, SnappyFormat.Framed })
+                {
+                    byte[] packed = await c.CompressAsync(data, format);
+                    await Check($"Snappy {format}", data.Length, async l => { d.Limits = l; EqualBytes(data, await d.DecompressAsync(packed, format), "Snappy"); });
+                }
+            using (var c = new GDeflateCompressorGpu(acc))
+            using (var d = new GDeflateDecompressorGpu(acc))
+            {
+                byte[] packed = await c.CompressAsync(data);
+                await Check("GDeflate", data.Length, async l => { d.Limits = l; EqualBytes(data, await d.DecompressAsync(packed), "GDeflate"); });
+            }
+            using (var p = new WeightPackGpu(acc))
+            {
+                byte[] packed = await p.PackAsync(data, 4);
+                await Check("WeightPack", data.Length, async l => { p.Limits = l; EqualBytes(data, await p.UnpackAsync(packed), "WeightPack"); });
+            }
+            using (var d = new DeflateDecoderGpu(acc))
+                await ThrowsAsync<DecodeLimitException>(() => d.DecodeAsync(StrangeZlib(5000), new DeflateDecodeOptions { MaxOutputBytes = 4999 }), "DeflateDecodeOptions.MaxOutputBytes");
+
+            // sound: silence of one FLAC frame's length, and a WAV file through the loader
+            using (var d = new FlacDecoderGpu(acc))
+                await Check("FLAC", 4 * 60000, async l => { d.Limits = l; await d.DecodeAsync(StrangeFlac(60000)); });
+            byte[] wav = "RIFF"u8.ToArray().Concat(new byte[4]).Concat("WAVEfmt "u8.ToArray()).Concat(new byte[] { 16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xBB, 0, 0, 0, 0x77, 1, 0, 2, 0, 16, 0 }).Concat("data"u8.ToArray()).Concat(new byte[] { 0x20, 0x4E, 0, 0 }).Concat(new byte[20000]).ToArray();
+            using (var d = new AudioLoaderGpu(acc))
+                await Check("WAV", 4 * 10000, async l => { d.Limits = l; await d.LoadAsync(wav); });
+
+            // a film: 16 frames of 512 x 384 are 12 bytes a pixel, all together; and one of its frames has 196608 pixels
+            byte[] film = ReadEmbedded(Av1VectorPrefix + "svt.cartoon_512x384_16f_crf24.mp4");
+            using (var d = new VideoLoaderGpu(acc))
+            {
+                await Check("a film", 16L * 512 * 384 * 12, async l => { d.Limits = l; Equal(16, (await d.LoadAsync(film)).Frames.Count, "frames"); });
+                d.Limits = new DecodeLimits { MaxPixels = 512 * 384 };
+                Equal(16, (await d.LoadAsync(film)).Frames.Count, "frames");
+                d.Limits = new DecodeLimits { MaxPixels = 512 * 384 - 1 };
+                await ThrowsAsync<DecodeLimitException>(() => d.LoadAsync(film), "a frame above MaxPixels");
+            }
+            // the numbers of the default
+            DecodeLimits.Default.CheckOutput("an archive", int.MaxValue);
+            await ThrowsAsync<DecodeLimitException>(() => { DecodeLimits.Default.CheckOutput("an archive", int.MaxValue + 1L); return Task.CompletedTask; }, "2 GB");
+            DecodeLimits.None.CheckOutput("an archive", long.MaxValue);
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }

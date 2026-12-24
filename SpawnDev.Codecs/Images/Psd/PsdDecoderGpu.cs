@@ -39,6 +39,9 @@ public sealed class PsdDecoderGpu : IDisposable
     private readonly StageBuffer<int> _job, _sums, _starts, _planes, _scratch, _status, _picks;
     private readonly bool _scatter;
 
+    /// <summary>How large a picture may be. Files above it are refused with a <see cref="DecodeLimitException"/> before memory is taken for them; the facts about them stay readable.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public PsdDecoderGpu(Accelerator accelerator)
     {
@@ -319,9 +322,10 @@ public sealed class PsdDecoderGpu : IDisposable
         return w;
     }
 
-    /// <summary>The rows and ints of all planes; a picture whose numbers do not fit the kernels' is refused.</summary>
-    private static (long Rows, long Ints) CheckSize(Work w, PixelFormat? format)
+    /// <summary>The rows and ints of all planes; a picture above the limit is refused, and one whose numbers do not fit the kernels'.</summary>
+    private (long Rows, long Ints) CheckSize(Work w, PixelFormat? format)
     {
+        Limits.CheckPixels("PSD picture", w.Width, w.Height);
         long rows = (long)w.Planes * w.Height, ints = rows * w.Job[PsdJob.RowInts];
         if (rows >= int.MaxValue || ints > int.MaxValue || (long)w.Width * w.Height * (format == PixelFormat.Rgba16 ? 8 : 4) > int.MaxValue) throw PsdFile.Damaged($"a picture of {w.Width}x{w.Height} is too large");
         return (rows, ints);

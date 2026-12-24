@@ -34,6 +34,9 @@ public sealed class AvifDecoderGpu : IDisposable
     private readonly List<StageBuffer<byte>> _inputs = new();
     private readonly StageBuffer<byte> _computed, _computedAlpha;
 
+    /// <summary>How large a picture may be. Files above it are refused with a <see cref="DecodeLimitException"/> before memory is taken for them; the facts about them stay readable.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public AvifDecoderGpu(Accelerator accelerator)
     {
@@ -180,6 +183,7 @@ public sealed class AvifDecoderGpu : IDisposable
         if (item.Type == "sato") return await ComputeItemAsync(file, item, alpha, wanted);
         var decoder = alpha ? _alpha ??= new Av1DecoderGpu(_accelerator) : _colour ??= new Av1DecoderGpu(_accelerator);
         var (width, height) = item.Size;
+        Limits.CheckPixels("AVIF item", width, height);
         var (columns, rows, cells) = file.Cells(item);
         Av1PictureFormat whole = default;
         ArrayView<byte> planes = default;
@@ -189,6 +193,8 @@ public sealed class AvifDecoderGpu : IDisposable
             // a1op: the operating point; lsel: the one layer to show (0xFFFF: the best of the operating point)
             int point = cell.Property("a1op") is { Length: >= 1 } a1op ? a1op[0] : 0;
             int layer = cell.Property("lsel") is { Length: >= 2 } lsel ? lsel[0] << 8 | lsel[1] : 0xFFFF;
+            Limits.CheckPixels("AVIF tile", cell.Size.Width, cell.Size.Height);
+            decoder.Limits = Limits;
             decoder.Reset();
             if (layer == 0xFFFF) layer = wanted ?? 3;
             decoder.SelectLayers(point, Math.Min(layer, 3));
@@ -339,6 +345,7 @@ public sealed class AvifDecoderGpu : IDisposable
         long bytes = info.GetPixelBufferSize(format);
         if (given is { } room && room.Length < bytes) throw new ArgumentException($"output must hold {bytes} bytes for {info.Width}x{info.Height} {format}.", "output");
         var (width, height) = file.Size;
+        Limits.CheckPixels("AVIF picture", width, height);
         if ((long)width * height * ImageInfo.BytesPerPixel(format) > int.MaxValue) throw AvifFile.Damaged($"a picture of {width}x{height} is too large");
         bool transform = options?.ApplyTransforms == true && (file.Orientation != 1 || file.CleanAperture is { } part && part != (0, 0, width, height));
         await _kernels.EnsureKernelsAsync();
@@ -371,6 +378,8 @@ public sealed class AvifDecoderGpu : IDisposable
         if (second != null && second.Samples.Count < track.Samples.Count) throw AvifFile.Damaged($"{second.Samples.Count} pictures with alpha for {track.Samples.Count} frames");
         var decoder = _colour ??= new Av1DecoderGpu(_accelerator);
         var alphaDecoder = second == null ? null : _alpha ??= new Av1DecoderGpu(_accelerator);
+        decoder.Limits = Limits;
+        if (alphaDecoder != null) alphaDecoder.Limits = Limits;
         decoder.Reset();
         alphaDecoder?.Reset();
         int next = 0;   // the frame the decoders are ready for

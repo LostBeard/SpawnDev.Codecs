@@ -275,6 +275,16 @@ internal sealed class SoundLoaderGpu : IDisposable
         _telephone = new TelephoneDecoderGpu(accelerator);
     }
 
+    /// <summary>The loader's: how much sound a load may give.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
+    /// <summary>One more part of a sound, while all together are within the limit.</summary>
+    private void Keep(List<float[]> parts, float[] more)
+    {
+        parts.Add(more);
+        Limits.CheckOutput("the file's sound", 4 * parts.Sum(p => (long)p.Length), DecodeLimits.OneFloatArray);
+    }
+
     /// <summary>Decoders started to build to hold their kernels.</summary>
     public int HeldBuilds => _opus.Builds + _vorbis.Builds + _mp3.Builds + _flac.Builds;
 
@@ -351,7 +361,7 @@ internal sealed class SoundLoaderGpu : IDisposable
                 if (p.Length == 0) continue;
                 if (count + dec.MaxSamplesPerPacket > held.Length)
                 {
-                    parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
+                    Keep(parts, await held.View.SubView(0, count).CopyToHostAsync());
                     count = 0;
                 }
                 int samples = await dec.DecodePacketAsync(data, at, p.Length, stream.View, held.View, count);
@@ -366,7 +376,7 @@ internal sealed class SoundLoaderGpu : IDisposable
             await _acc.SynchronizeAsync();   // a broken packet: the launches before it still use the buffers that go now
             throw;
         }
-        if (count > 0) parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
+        if (count > 0) Keep(parts, await held.View.SubView(0, count).CopyToHostAsync());
         return new LoadedAudio(48000, channels, Cut(parts, channels, layout.PreSkip, track.End + track.Edges(after).End, track.Length));
     }
 
@@ -426,13 +436,13 @@ internal sealed class SoundLoaderGpu : IDisposable
             if (samples == 0) continue;
             if (count + samples > held.Length)
             {
-                parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
+                Keep(parts, await held.View.SubView(0, count).CopyToHostAsync());
                 count = 0;
             }
             _gather!(samples, pcm.View, held.View, channels, VorbisOrder(channels), count);
             count += samples;
         }
-        if (count > 0) parts.Add(await held.View.SubView(0, count).CopyToHostAsync());
+        if (count > 0) Keep(parts, await held.View.SubView(0, count).CopyToHostAsync());
         var (before, behind) = track.Edges(after);
         return new LoadedAudio(ident.SampleRateHz, channels, Cut(parts, channels, before + Math.Max(0, track.Start - ident.BlockSize0 / 2), track.End + behind, track.Length));
     }
@@ -447,6 +457,7 @@ internal sealed class SoundLoaderGpu : IDisposable
     private async Task<LoadedAudio> Mp3Async(SoundTrack track)
     {
         var dec = await _mp3.EnsureAsync(() => new Mp3DecoderGpu(_acc), d => d.WarmUpAsync());
+        dec.Limits = Limits;
         var r = await dec.DecodeAsync(Concat(track.Packets));
         // a track that still has the encoder's Info frame: the decoder has cut what that says
         bool cut = r.StartTrim > 0;
@@ -458,6 +469,7 @@ internal sealed class SoundLoaderGpu : IDisposable
         bool file = track.Packets is [{ Length: > 4 } one] && one.AsSpan(0, 4).SequenceEqual("fLaC"u8);   // a FLAC file has its own headers
         if (track.Config == null && !file) throw new InvalidDataException("FLAC track without a STREAMINFO.");
         var dec = await _flac.EnsureAsync(() => new FlacDecoderGpu(_acc), d => d.WarmUpAsync());
+        dec.Limits = Limits;
         var r = track.Config == null ? await dec.DecodeInterleavedAsync(track.Packets[0]) : await dec.DecodeTrackAsync(track.Config, track.Packets);
         return new LoadedAudio(r.SampleRateHz, r.Channels, Cut([r.InterleavedFloat!], r.Channels, track.Start, track.End, track.Length));
     }
@@ -475,7 +487,7 @@ internal sealed class SoundLoaderGpu : IDisposable
             int n = Math.Min(Chunk, count - first);
             DeviceTransfer.Upload(raw.View, data.AsSpan(first * bytes, n * bytes));
             _pcmToFloat!(n, raw.View, samples.View, track.Pcm);
-            parts.Add(await samples.View.SubView(0, n).CopyToHostAsync());
+            Keep(parts, await samples.View.SubView(0, n).CopyToHostAsync());
         }
         return new LoadedAudio(track.SampleRate, track.Channels, Cut(parts, track.Channels, track.Start, track.End, track.Length));
     }

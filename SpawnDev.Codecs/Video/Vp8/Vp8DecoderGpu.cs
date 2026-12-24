@@ -125,6 +125,9 @@ public sealed class Vp8DecoderGpu : IDisposable
     private readonly StageBuffer<byte> _stageIn;
     private readonly StageBuffer<byte> _out;   // DecodePacketOnDeviceAsync's picture
 
+    /// <summary>How large a frame may be (<see cref="DecodeLimits.MaxPixels"/>). A larger one is refused with a <see cref="DecodeLimitException"/> before memory is taken for it.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A decoder on <paramref name="accelerator"/>. Compiles no kernels: they load (awaited) with the first packet.</summary>
     public Vp8DecoderGpu(Accelerator accelerator)
     {
@@ -169,6 +172,7 @@ public sealed class Vp8DecoderGpu : IDisposable
             int w = (head[6] | (head[7] << 8)) & 0x3FFF;
             int h = (head[8] | (head[9] << 8)) & 0x3FFF;
             if (w == 0 || h == 0) throw Vp8DecodeException.From(Vp8DecodeError.ZeroSize);
+            Limits.CheckPixels("VP8 frame", w, h);
             if (w != s.Width || h != s.Height || s.Pool == null)
             {
                 // A new size: new buffers, no references (libvpx vp8_alloc_frame_buffers).

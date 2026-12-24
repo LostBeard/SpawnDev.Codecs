@@ -29,6 +29,9 @@ public sealed class AudioLoaderGpu : IDisposable
 {
     private readonly SoundLoaderGpu _sounds;
 
+    /// <summary>How much sound a load may give (<see cref="DecodeLimits.MaxOutputBytes"/>, 4 bytes a sample; 8 GB by default). More is refused with a <see cref="DecodeLimitException"/>.</summary>
+    public DecodeLimits Limits { get => _sounds.Limits; set => _sounds.Limits = value; }
+
     /// <summary>Compiles nothing: the first load of a codec builds its kernels, or <see cref="WarmUpAsync"/>.</summary>
     public AudioLoaderGpu(Accelerator accelerator)
     {
@@ -64,11 +67,11 @@ public sealed class AudioLoaderGpu : IDisposable
         return new LoadedAudioFile(sounds[0] with { Samples = SoundLoaderGpu.Cut(sounds.Select(s => s.Samples).ToList(), sounds[0].Channels, 0, 0, -1) });
     }
 
-    private static (IReadOnlyList<SoundTrack> Tracks, UndecodedAudio? Undecoded) Open(byte[] file)
+    private (IReadOnlyList<SoundTrack> Tracks, UndecodedAudio? Undecoded) Open(byte[] file)
     {
         if (VideoLoaderGpu.IsMatroska(file))
         {
-            var mkv = new MatroskaContainer(new MemoryStream(file, writable: false));
+            var mkv = new MatroskaContainer(new MemoryStream(file, writable: false)) { Limits = Limits };
             var track = mkv.Tracks.FirstOrDefault(t => t.IsAudio) ?? throw new InvalidDataException("No sound track.");
             return One(SoundTrack.FromMatroska(track, mkv.Frames.Where(f => f.TrackNumber == track.TrackNumber).ToList(), mkv.SegmentInfo.TimestampScaleNs));
         }

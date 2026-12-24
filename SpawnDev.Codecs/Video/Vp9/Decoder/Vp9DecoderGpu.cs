@@ -98,6 +98,18 @@ public sealed class Vp9DecoderGpu : IDisposable
     private MemoryBuffer1D<byte, Stride1D.Dense>? _out;   // DecodePacketOnDeviceAsync's picture
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int, long, long, long, int>? _pack;   // loaded by the first decode
 
+    /// <summary>How large a frame may be (<see cref="DecodeLimits.MaxPixels"/>). A larger one is refused with a <see cref="DecodeLimitException"/> before memory is taken for it.</summary>
+    public DecodeLimits Limits
+    {
+        get => _limits;
+        set
+        {
+            _limits = _pipe.Limits = value;
+            if (_alphaPipe != null) _alphaPipe.Limits = value;
+        }
+    }
+    private DecodeLimits _limits = DecodeLimits.Default;
+
     /// <summary>A decoder on <paramref name="accelerator"/>. Compiles no kernels: they load (awaited) with the first packet.</summary>
     public Vp9DecoderGpu(Accelerator accelerator)
     {
@@ -138,7 +150,7 @@ public sealed class Vp9DecoderGpu : IDisposable
     /// <summary>Decode one packet of the WebM alpha stream; returns its picture's luma (the alpha plane) or null.</summary>
     public async Task<byte[]?> DecodeAlphaPacketAsync(ReadOnlyMemory<byte> alphaPacket)
     {
-        _alphaPipe ??= new Vp9DecodePipeline(_acc);
+        _alphaPipe ??= new Vp9DecodePipeline(_acc) { Limits = _limits };
         int show = await DecodePacketCoreAsync(_alphaPipe, alphaPacket);
         if (show < 0) return null;
         var l = _alphaPipe.Frames.Layout(show);
@@ -220,7 +232,7 @@ public sealed class Vp9DecoderGpu : IDisposable
     public async Task<Uint8Array?> DecodeAlphaPacketAsync(TypedArray alphaPacket)
     {
         ArgumentNullException.ThrowIfNull(alphaPacket);
-        _alphaPipe ??= new Vp9DecodePipeline(_acc);
+        _alphaPipe ??= new Vp9DecodePipeline(_acc) { Limits = _limits };
         int show = await DecodePacketCoreAsync(_alphaPipe, alphaPacket.ReadBytes());
         if (show < 0) return null;
         var l = _alphaPipe.Frames.Layout(show);

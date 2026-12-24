@@ -74,6 +74,9 @@ public sealed class FlacDecoderGpu : IDisposable
 
     private const int ByteChunk = 1 << 22, FrameChunk = 4096, SampleChunk = 1 << 22;
 
+    /// <summary>How much sound a call may give (<see cref="DecodeLimits.MaxOutputBytes"/>, 4 bytes a sample; 8 GB by default). More is refused with a <see cref="DecodeLimitException"/>.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public FlacDecoderGpu(Accelerator accelerator)
     {
@@ -250,6 +253,7 @@ public sealed class FlacDecoderGpu : IDisposable
         long most = (length / (10L + channels) + 1) * 65535;
         if (si.TotalSamplesPerChannel > most) throw new InvalidDataException($"FLAC: the header says {si.TotalSamplesPerChannel} samples, {length} bytes of frames hold {most} at most.");
         long total = Math.Max(walked, si.TotalSamplesPerChannel);
+        Limits.CheckOutput("FLAC sound", 4 * total * channels, DecodeLimits.OneFloatArray);
 
         // 5. frames -> channel-major regions
         using var buf = a.Allocate1D<int>(Math.Max(1, walked * channels));

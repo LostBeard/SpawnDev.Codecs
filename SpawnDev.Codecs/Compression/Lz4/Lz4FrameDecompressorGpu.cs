@@ -98,6 +98,9 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _noBlocks, _noFrames;
     private readonly StageBuffer<byte> _stageIn, _stageOut, _dictionary;
 
+    /// <summary>How much a call may give (<see cref="DecodeLimits.MaxOutputBytes"/>). More is refused with a <see cref="DecodeLimitException"/> before memory is taken for it.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public Lz4FrameDecompressorGpu(Accelerator accelerator)
     {
@@ -160,6 +163,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     {
         SetDictionary(options);
         int total = await PrepareAsync(input, length);
+        Limits.CheckOutput("LZ4 data", total);
         if (total > output.Length) throw new Lz4FormatException(Lz4Error.OutputTooSmall, total);
         await DecodeAsync(input, length, output, total);
         return total;
@@ -180,6 +184,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         var src = _stageIn.Ensure(frame.Length);
         if (frame.Length > 0) DeviceTransfer.Upload(src, frame.Span);
         int total = await PrepareAsync(src, frame.Length);
+        Limits.CheckOutput("LZ4 data", total);
         var dst = _stageOut.Ensure(total);
         await DecodeAsync(src, frame.Length, dst, total);
         return await DeviceTransfer.DownloadAsync(dst, total);
@@ -196,6 +201,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         var src = _stageIn.Ensure(length);
         if (length > 0) DeviceTransfer.Upload(src, frame);
         int total = await PrepareAsync(src, length);
+        Limits.CheckOutput("LZ4 data", total);
         var dst = _stageOut.Ensure(total);
         await DecodeAsync(src, length, dst, total);
         return await DeviceTransfer.DownloadUint8ArrayAsync(dst, total);
@@ -214,6 +220,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     {
         SetDictionary(options);
         int total = await PrepareBlockAsync(block, length, (int)Math.Min(output.Length, int.MaxValue));
+        Limits.CheckOutput("LZ4 data", total);
         await DecodeAsync(block, length, output, total);
         return total;
     }
@@ -225,6 +232,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         var src = _stageIn.Ensure(block.Length);
         if (block.Length > 0) DeviceTransfer.Upload(src, block.Span);
         int total = await PrepareBlockAsync(src, block.Length, maxLength);
+        Limits.CheckOutput("LZ4 data", total);
         var dst = _stageOut.Ensure(total);
         await DecodeAsync(src, block.Length, dst, total);
         return await DeviceTransfer.DownloadAsync(dst, total);
@@ -242,6 +250,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         var src = _stageIn.Ensure(length);
         if (length > 0) DeviceTransfer.Upload(src, block);
         int total = await PrepareBlockAsync(src, length, maxLength);
+        Limits.CheckOutput("LZ4 data", total);
         var dst = _stageOut.Ensure(total);
         await DecodeAsync(src, length, dst, total);
         return await DeviceTransfer.DownloadUint8ArrayAsync(dst, total);

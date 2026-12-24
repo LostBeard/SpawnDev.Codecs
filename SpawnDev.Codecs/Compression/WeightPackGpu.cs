@@ -92,6 +92,9 @@ public sealed class WeightPackGpu : IDisposable
     private readonly StageBuffer<byte> _planes, _stageIn, _stageOut;
     private readonly StageBuffer<int> _offsets;
 
+    /// <summary>How much <c>UnpackAsync</c> may give. No limit unless you set one: models have many gigabytes, and the table of chunks is compared with the header in any case.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>
     /// Allocates the working memory (compiles no kernels; see <see cref="WarmUpAsync"/>): ~86 MB to compress, ~9.5 KB per chunk of
     /// <paramref name="decompressWave"/> to decompress (~19 MB at the default 2048).
@@ -302,6 +305,7 @@ public sealed class WeightPackGpu : IDisposable
         if (output.Length < total) throw new ArgumentException($"The output holds {output.Length} bytes; {total} are needed.", nameof(output));
         int chunks = elementSize * perPlane;
         CheckTable(header, length);
+        Limits.CheckOutput("WeightPack data", UnpackedLength(header), long.MaxValue);
         if (total == 0) return 0;
         await EnsureUnpackKernelsAsync();
 
@@ -344,6 +348,7 @@ public sealed class WeightPackGpu : IDisposable
     {
         long total = UnpackedLength(packed.Span);
         CheckTable(packed.Span, packed.Length);
+        Limits.CheckOutput("WeightPack data", UnpackedLength(packed.Span), long.MaxValue);
         var src = _stageIn.Ensure(Math.Max(1, packed.Length));
         DeviceTransfer.Upload(src, packed.Span);
         var dst = _stageOut.Ensure(Math.Max(1, total));
@@ -363,6 +368,7 @@ public sealed class WeightPackGpu : IDisposable
         var header = await src.SubView(0, Math.Min(length, HeaderBytes)).CopyToHostAsync();
         long total = UnpackedLength(header);
         CheckTable(header, length);
+        Limits.CheckOutput("WeightPack data", UnpackedLength(header), long.MaxValue);
         var dst = _stageOut.Ensure(Math.Max(1, total));
         int n = await UnpackAsync(src, length, dst);
         return await DeviceTransfer.DownloadUint8ArrayAsync(dst, n);

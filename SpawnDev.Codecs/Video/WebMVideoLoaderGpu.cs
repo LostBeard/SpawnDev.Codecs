@@ -117,6 +117,10 @@ internal sealed class LoadedPictures : IDisposable
     /// <summary><paramref name="rgb"/>'s kernels must be loaded before the first picture comes.</summary>
     public LoadedPictures(Accelerator accelerator, YuvToRgbGpu rgb) => (_acc, _rgb) = (accelerator, rgb);
 
+    /// <summary>The loader's.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+    private long _bytes;
+
     /// <summary>One array a picture, <c>Height * Width * 3</c>.</summary>
     public List<float[]> Frames { get; } = new();
     /// <summary>The last picture's size and bits a sample.</summary>
@@ -146,6 +150,8 @@ internal sealed class LoadedPictures : IDisposable
         if (!YuvToRgbGpu.Knows(matrix))
             throw new NotSupportedException($"matrix_coefficients {matrix}: BT.601, BT.709, FCC, SMPTE 240M, BT.2020 and RGB planes load.");
         long values = (long)width * height * 3;
+        _bytes += 4 * values;
+        Limits.CheckOutput("the film's frames", _bytes, long.MaxValue);
         if (_buffer == null || _buffer.Length < values) { _buffer?.Dispose(); _buffer = _acc.Allocate1D<float>(values); }   // the last picture has been read back
         _rgb.Convert(planes, width, height, chroma, bitDepth, matrix, fullRange, _buffer.View);
         Frames.Add(await _buffer.View.SubView(0, values).CopyToHostAsync());
@@ -167,12 +173,15 @@ public sealed class WebMVideoLoaderGpu
     /// <summary>A loader on <paramref name="accelerator"/>. Compiles nothing until the first load.</summary>
     public WebMVideoLoaderGpu(Accelerator accelerator) => _acc = accelerator ?? throw new ArgumentNullException(nameof(accelerator));
 
+    /// <summary>As <see cref="VideoLoaderGpu.Limits"/>.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>Decode <paramref name="file"/> (WebM / Matroska with a VP8, VP9 or AV1 video track).</summary>
     public async Task<LoadedVideo> LoadAsync(byte[] file)
     {
         ArgumentNullException.ThrowIfNull(file);
         if (!VideoLoaderGpu.IsMatroska(file)) throw new InvalidDataException("Not a WebM / Matroska file.");
-        using var loader = new VideoLoaderGpu(_acc);
+        using var loader = new VideoLoaderGpu(_acc) { Limits = Limits };
         return await loader.LoadAsync(file);
     }
 

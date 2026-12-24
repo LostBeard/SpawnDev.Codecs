@@ -353,7 +353,7 @@ public abstract partial class CodecsTestBase
             // room
             var many = await enc.EncodeAsync(new byte[3_000_000], new() { Level = 9 });
             Equal(3_000_000, (await dec.DecodeAsync(many)).Length, "a small file with many bytes");
-            await Damaged("more than the limit", many, new() { MaxOutputBytes = 2_999_999 });
+            await ThrowsAsync<DecodeLimitException>(() => dec.DecodeAsync(many, new() { MaxOutputBytes = 2_999_999 }), "more than the limit");
             Equal(3_000_000, (await dec.DecodeAsync(many, new() { MaxOutputBytes = 3_000_000 })).Length, "exactly the limit");
             using var input = acc.Allocate1D<byte>(z.Length);
             using var output = acc.Allocate1D<byte>(a.Length + 256);

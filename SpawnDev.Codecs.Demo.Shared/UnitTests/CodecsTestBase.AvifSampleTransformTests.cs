@@ -344,6 +344,10 @@ public abstract partial class CodecsTestBase
             await Is("an input of another codec", FileWith(input: "hvc1", properties: deep), 12, false);
             await Is("a depth that is not known", FileWith(properties: (AvifDepth(14), false)), 12, false);
             await Is("a property that is not known and needed", FileWith(properties: new[] { deep, (AvifBox("what", new byte[4]), true) }), 12, false);
+            // the turn is the primary item's, whatever the computed one says; a clean aperture of its own is libavif's limit too
+            await Is("a turn on the computed picture", FileWith(properties: new[] { deep, (AvifBox("irot", new byte[] { 1 }), true) }), 16, true);
+            Equal(1, (await dec.ReadInfoAsync(FileWith(properties: new[] { deep, (AvifBox("irot", new byte[] { 1 }), true) }))).Orientation, "orientation");
+            await Is("a clean aperture on the computed picture", FileWith(properties: new[] { deep, (AvifBox("clap", new byte[32]), true) }), 12, false);
             await Is("a property that is not known", FileWith(properties: new[] { deep, (AvifBox("what", new byte[4]), false) }), 16, true);
 
             await Refused("no depth", FileWith());

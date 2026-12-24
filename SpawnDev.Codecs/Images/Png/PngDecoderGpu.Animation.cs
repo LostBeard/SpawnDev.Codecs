@@ -206,6 +206,7 @@ public sealed partial class PngDecoderGpu
         ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format = PixelFormat.Rgba8)
     {
         var list = await ScanFramesAsync(file, fileLength);
+        Limits.CheckPixels("PNG picture", list.Canvas.Width, list.Canvas.Height);
         CheckFrame(list, frameIndex);
         CheckCanvas(output, list.Canvas, format);
         await DecodeFrameCoreAsync(file, list, frameIndex, output, format);
@@ -255,6 +256,7 @@ public sealed partial class PngDecoderGpu
     {
         ArgumentNullException.ThrowIfNull(onFrame);
         var list = await ScanFramesAsync(file, fileLength);
+        Limits.CheckPixels("PNG picture", list.Canvas.Width, list.Canvas.Height);
         return await DecodeFramesCoreAsync(file, list, canvas, onFrame, want, format, cancellationToken);
     }
 
@@ -366,6 +368,7 @@ public sealed partial class PngDecoderGpu
     private async Task<ImageInfo> DecodeFrameToStageAsync(int fileLength, int frameIndex, PixelFormat format)
     {
         var list = await ScanFramesAsync(_stageIn.View, fileLength);
+        Limits.CheckPixels("PNG picture", list.Canvas.Width, list.Canvas.Height);
         CheckFrame(list, frameIndex);
         _stageOut.Ensure(list.Canvas.GetPixelBufferSize(format));
         await DecodeFrameCoreAsync(_stageIn.View, list, frameIndex, _stageOut.View, format);
@@ -394,6 +397,7 @@ public sealed partial class PngDecoderGpu
         ArgumentNullException.ThrowIfNull(onFrame);
         StageManaged(file);
         var list = await ScanFramesAsync(_stageIn.View, file.Length);
+        Limits.CheckPixels("PNG picture", list.Canvas.Width, list.Canvas.Height);
         long bytes = list.Canvas.GetPixelBufferSize(format);
         _stageOut.Ensure(bytes);
         return await DecodeFramesCoreAsync(_stageIn.View, list, _stageOut.View, async frame =>
@@ -450,6 +454,7 @@ public sealed partial class PngDecoderGpu
         ArgumentNullException.ThrowIfNull(onFrame);
         int length = StageTyped(file);
         var list = await ScanFramesAsync(_stageIn.View, length);
+        Limits.CheckPixels("PNG picture", list.Canvas.Width, list.Canvas.Height);
         long bytes = list.Canvas.GetPixelBufferSize(format);
         _stageOut.Ensure(bytes);
         return await DecodeFramesCoreAsync(_stageIn.View, list, _stageOut.View, async frame =>

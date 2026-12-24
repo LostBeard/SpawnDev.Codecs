@@ -382,6 +382,8 @@ internal sealed class AvifFile
             CheckEssential(input);
             if (input.Size != item.Size) throw Damaged($"input {input.Id} of a sample transform is {input.Size.Width}x{input.Size.Height}, the result {item.Size.Width}x{item.Size.Height}");
         }
+        // (its turns and mirrorings are the primary's, as in libavif, which does not take a clean aperture here either)
+        if (item != Primary && item.Property("clap") != null) throw new NotSupportedException("AVIF: a sample transform with a clean aperture of its own is not computed here.");
         // pixi: version and flags, how many channels, the bits of each
         if (item.Property("pixi") is not { Length: >= 6 } pixi || pixi[4] == 0 || pixi.Length < 5 + pixi[4]) throw Damaged("a sample transform that does not say its depth (pixi)");
         int depth = pixi[5];

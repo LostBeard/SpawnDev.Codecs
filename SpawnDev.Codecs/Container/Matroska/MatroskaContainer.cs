@@ -27,6 +27,9 @@ public sealed class MatroskaContainer
 {
     private readonly EBMLDocument _doc;
 
+    /// <summary>What one packet, or a track's set-up data, may unpack to when the track is compressed (<see cref="DecodeLimits.MaxOutputBytes"/>; zlib makes up to 1032 bytes of one, and layers may follow each other).</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>Parse the container header from <paramref name="stream"/>.</summary>
     /// <param name="stream">Source stream. Not disposed by this class.</param>
     /// <param name="parser">
@@ -214,7 +217,7 @@ public sealed class MatroskaContainer
             }).ToList();
 
     /// <summary>The data as it was before <paramref name="packing"/>, for the packings that apply to <paramref name="scope"/>.</summary>
-    private static byte[] Unpack(byte[] data, List<Packing> packing, ulong scope)
+    private byte[] Unpack(byte[] data, List<Packing> packing, ulong scope)
     {
         foreach (var p in packing)
         {
@@ -227,7 +230,15 @@ public sealed class MatroskaContainer
                 case DeflateAlgorithm:
                 {
                     using var inflated = new MemoryStream();
-                    using (var zlib = new ZLibStream(new MemoryStream(data, writable: false), CompressionMode.Decompress)) zlib.CopyTo(inflated);
+                    using (var zlib = new ZLibStream(new MemoryStream(data, writable: false), CompressionMode.Decompress))
+                    {
+                        var part = new byte[81920];
+                        for (int n; (n = zlib.Read(part, 0, part.Length)) > 0;)
+                        {
+                            Limits.CheckOutput("Matroska: a compressed packet", inflated.Length + n);
+                            inflated.Write(part, 0, n);
+                        }
+                    }
                     data = inflated.ToArray();
                     break;
                 }

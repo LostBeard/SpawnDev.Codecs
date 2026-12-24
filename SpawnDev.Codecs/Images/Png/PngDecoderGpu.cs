@@ -58,6 +58,9 @@ public sealed partial class PngDecoderGpu : IDisposable
     private readonly StageBuffer<byte> _raw;
     private readonly StageBuffer<byte> _stageOut;
 
+    /// <summary>How large a picture may be. Files above it are refused with a <see cref="DecodeLimitException"/> before memory is taken for them; the facts about them stay readable.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>Upload the CRC table. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public PngDecoderGpu(Accelerator accelerator)
     {
@@ -283,6 +286,7 @@ public sealed partial class PngDecoderGpu : IDisposable
         var meta = await ScanAsync(file, fileLength);
         var layout = ComputeLayout(meta, format);
         CheckData(layout, layout.IdatTotal, "image data");
+        Limits.CheckPixels("PNG picture", layout.Width, layout.Height);
         var info = layout.ToInfo();
         long outBytes = info.GetPixelBufferSize(format);
         if (output.Length < outBytes)
@@ -300,6 +304,7 @@ public sealed partial class PngDecoderGpu : IDisposable
         var meta = await ScanAsync(_stageIn.View, fileLength);
         var layout = ComputeLayout(meta, format);
         CheckData(layout, layout.IdatTotal, "image data");
+        Limits.CheckPixels("PNG picture", layout.Width, layout.Height);
         var info = layout.ToInfo();
         _stageOut.Ensure(info.GetPixelBufferSize(format));
         await DecodePictureAsync(_stageIn.View, layout, _stageOut.View);

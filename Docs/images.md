@@ -34,6 +34,19 @@ DecodedImage tenth = await images.DecodeFrameAsync(fileBytes, 9);    // one fram
 
 `DecodeFramesAsync` goes through the animation once; the overload for accelerator memory leaves each canvas there. Any other file is an animation of one frame.
 
+### Files from strangers: `DecodeLimits`
+
+A file of a few hundred bytes can stand for a picture of many gigabytes. Every decoder has a property `Limits`; by default a picture (and each frame, tile and canvas) may have 268,435,456 pixels,
+which is 16384 x 16384. A larger one is a `DecodeLimitException` before memory is taken for it: the file is not damaged, and it is no `ImageDecodeException`. `ReadInfoAsync` still reads its size.
+
+```csharp
+images.Limits = new DecodeLimits { MaxPixels = 50_000_000 };   // for every format; images.Png.Limits and the others can be set alone
+images.Limits = DecodeLimits.None;                             // whatever the formats allow
+```
+
+`MaxOutputBytes` bounds what one call gives of an archive (2 GB by default), a sound (8 GB) or all frames of a film together (no bound by default). Files that claim more than their own data can
+hold are refused as damaged in any case.
+
 ## PNG
 
 `PngDecoderGpu` decodes every colour type and bit depth (1 to 16 bits, palette, grey, grey + alpha, RGB, RGBA), tRNS,

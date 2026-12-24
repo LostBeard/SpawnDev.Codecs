@@ -76,6 +76,9 @@ public sealed class Av1DecoderGpu : IDisposable
     private Av1ObuParser _parser = new();
     private MemoryBuffer1D<byte, Stride1D.Dense>? _out;
 
+    /// <summary>How large a frame may be (<see cref="DecodeLimits.MaxPixels"/>). A larger one is refused with a <see cref="DecodeLimitException"/> before memory is taken for it.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A decoder on <paramref name="accelerator"/>. Compiles no kernels: they load (awaited) with the first packet.</summary>
     public Av1DecoderGpu(Accelerator accelerator)
     {
@@ -191,6 +194,7 @@ public sealed class Av1DecoderGpu : IDisposable
             }
             else
             {
+                Limits.CheckPixels("AV1 frame", Math.Max(h.UpscaledWidth, h.FrameWidth), h.FrameHeight);
                 int err = await _pipe.ParseFrameAsync(tu, f, sh, _parser.References);
                 if (err == 0) err = await _pipe.ReconstructAsync();
                 if (err != 0) throw new InvalidDataException($"AV1: the frame did not decode (error {err}).");

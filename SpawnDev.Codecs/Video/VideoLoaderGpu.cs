@@ -38,6 +38,17 @@ public sealed class VideoLoaderGpu : IDisposable
     internal int HeldBuilds => _av1.Builds + _vp9.Builds + _vp8.Builds + _sounds.HeldBuilds;
 
     /// <summary>
+    /// How large a frame may be (<see cref="DecodeLimits.MaxPixels"/>), and how much a load may give (<see cref="DecodeLimits.MaxOutputBytes"/>: 12 bytes a pixel for all frames together, and 4 a sample
+    /// of the sound; by default there is no bound for the frames, 8 GB for the sound). More is refused with a <see cref="DecodeLimitException"/>.
+    /// </summary>
+    public DecodeLimits Limits
+    {
+        get => _limits;
+        set => _limits = _sounds.Limits = value;
+    }
+    private DecodeLimits _limits = DecodeLimits.Default;
+
+    /// <summary>
     /// A loader on <paramref name="accelerator"/>. Compiles nothing until the first load (or <see cref="WarmUpAsync"/>); keep
     /// it for the accelerator's lifetime: it holds the kernels it built, so later loads build none. Dispose to release them.
     /// </summary>
@@ -134,7 +145,7 @@ public sealed class VideoLoaderGpu : IDisposable
         _ = HoldAsync(source.Codec);
         _ = _sounds.HoldAsync(source.Sound);
 
-        using var pictures = new LoadedPictures(_acc, _rgb);
+        using var pictures = new LoadedPictures(_acc, _rgb) { Limits = Limits };
         var frameMs = new List<double>();
         double kernels = await DecodeAsync(source, pictures, frameMs);
         LoadedAudio? sound = null;
@@ -174,7 +185,7 @@ public sealed class VideoLoaderGpu : IDisposable
         {
             case Codec.Av1:
             {
-                using var dec = new Av1DecoderGpu(_acc);
+                using var dec = new Av1DecoderGpu(_acc) { Limits = Limits };
                 await dec.WarmUpAsync();
                 await EachAsync(async packet =>
                 {
@@ -186,7 +197,7 @@ public sealed class VideoLoaderGpu : IDisposable
             }
             case Codec.Vp9:
             {
-                using var dec = new Vp9DecoderGpu(_acc);
+                using var dec = new Vp9DecoderGpu(_acc) { Limits = Limits };
                 await dec.WarmUpAsync();
                 await EachAsync(async packet =>
                 {
@@ -198,7 +209,7 @@ public sealed class VideoLoaderGpu : IDisposable
             }
             default:
             {
-                using var dec = new Vp8DecoderGpu(_acc);
+                using var dec = new Vp8DecoderGpu(_acc) { Limits = Limits };
                 await dec.WarmUpAsync();
                 await EachAsync(async packet =>
                 {
@@ -212,9 +223,9 @@ public sealed class VideoLoaderGpu : IDisposable
         return kernels;
     }
 
-    private static Source OpenMatroska(byte[] file)
+    private Source OpenMatroska(byte[] file)
     {
-        var mkv = new MatroskaContainer(new MemoryStream(file, writable: false));
+        var mkv = new MatroskaContainer(new MemoryStream(file, writable: false)) { Limits = Limits };
         var tracks = mkv.Tracks.ToList();
         var video = tracks.FirstOrDefault(t => t.IsVideo) ?? throw new InvalidDataException("No video track.");
         var codec = video.CodecId switch

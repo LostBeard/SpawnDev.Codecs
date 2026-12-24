@@ -91,6 +91,9 @@ public sealed class GifDecoderGpu : IDisposable
     /// </summary>
     public GifCompositing Compositing { get; set; } = GifCompositing.Pillow;
 
+    /// <summary>How large a picture may be. Files above it are refused with a <see cref="DecodeLimitException"/> before memory is taken for them; the facts about them stay readable.</summary>
+    public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
+
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public GifDecoderGpu(Accelerator accelerator)
     {
@@ -455,7 +458,7 @@ public sealed class GifDecoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format = PixelFormat.Rgba8)
     {
         var layout = await ScanAsync(file, fileLength);
-        var info = ToInfo(layout);
+        var info = Allowed(layout);
         CheckFrameIndex(layout, frameIndex);
         long outBytes = info.GetPixelBufferSize(format);
         if (output.Length < outBytes)
@@ -500,7 +503,7 @@ public sealed class GifDecoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> canvas,
         Func<ImageFrameInfo, Task> onFrame, Func<int, bool>? want, PixelFormat format, CancellationToken cancellationToken)
     {
-        var info = ToInfo(layout);
+        var info = Allowed(layout);
         long outBytes = info.GetPixelBufferSize(format);
         if (canvas.Length < outBytes)
             throw new ArgumentException($"canvas must hold {outBytes} bytes for {info.Width}x{info.Height} {format}.", nameof(canvas));
@@ -509,6 +512,14 @@ public sealed class GifDecoderGpu : IDisposable
             while (last >= 0 && !want(last)) last--;
         if (last >= 0) await RunPipelineAsync(file, layout, last, canvas, format, onFrame, want, cancellationToken);
         return info;
+    }
+
+    /// <summary>The facts of a file that is to be decoded: its canvas and its frames are within the limits.</summary>
+    private ImageInfo Allowed(Layout layout)
+    {
+        Limits.CheckPixels("GIF canvas", layout.Width, layout.Height);
+        foreach (var f in layout.Frames) Limits.CheckPixels($"GIF frame {f.Index}", f.Width, f.Height);
+        return ToInfo(layout);
     }
 
     private static void CheckFrameIndex(Layout layout, int frameIndex)
@@ -521,7 +532,7 @@ public sealed class GifDecoderGpu : IDisposable
     {
         var layout = await ScanAsync(_stageIn.View, fileLength);
         CheckFrameIndex(layout, frameIndex);
-        var info = ToInfo(layout);
+        var info = Allowed(layout);
         _stageOut.Ensure(info.GetPixelBufferSize(format));
         await RunPipelineAsync(_stageIn.View, layout, frameIndex, _stageOut.View, format);
         return info;
@@ -714,7 +725,7 @@ public sealed class GifDecoderGpu : IDisposable
         ArgumentNullException.ThrowIfNull(onFrame);
         StageManaged(file);
         var layout = await ScanAsync(_stageIn.View, file.Length);
-        var info = ToInfo(layout);
+        var info = Allowed(layout);
         long bytes = info.GetPixelBufferSize(format);
         _stageOut.Ensure(bytes);
         return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>
@@ -793,7 +804,7 @@ public sealed class GifDecoderGpu : IDisposable
         ArgumentNullException.ThrowIfNull(onFrame);
         int length = StageTyped(file);
         var layout = await ScanAsync(_stageIn.View, length);
-        var info = ToInfo(layout);
+        var info = Allowed(layout);
         long bytes = info.GetPixelBufferSize(format);
         _stageOut.Ensure(bytes);
         return await DecodeFramesCoreAsync(_stageIn.View, layout, _stageOut.View, async frame =>
