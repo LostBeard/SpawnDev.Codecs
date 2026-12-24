@@ -469,6 +469,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// </summary>
     internal double[] Av1AheadSteps = { 1, 1, 1, 1, 1 };
     internal double Av1BetweenSteps = 1;
+    /// <summary>AV1: the farthest hidden frame of a group is coded from its picture averaged with this many before and after it (0: from the picture as it is).</summary>
+    internal int Av1SmoothingReach;
     /// <summary>Tests: the last word on the AV1 encoder's options, before a file's first frame.</summary>
     internal Action<Av1InterFrameEncoderGpu>? Av1Setup;
     /// <summary>Tests: the pictures of the last AV1 file (its last pass) that were coded ahead, in coding order.</summary>
@@ -965,6 +967,11 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 if (next < 0 || !(planned ?? k > cutBefore)) return;
                 Load(next);
                 int at = Av1FramesAhead.AtRatio(steps, InterQuantizer(), Av1AheadSteps[Math.Min(coming.Count, Av1AheadSteps.Length - 1)]);
+                if (Av1SmoothingReach > 0 & coming.Count == 0)
+                {
+                    var around = Enumerable.Range(1, Av1SmoothingReach).SelectMany(d => new[] { next - d, next + d }).Where(n => n >= 0 && n < frameCount).ToList();
+                    await _av1Inter!.SmoothAsync(y.View, u.View, v.View, width, height, at, av1Tiles, around, Load);
+                }
                 Task<int> HiddenFrameAsync(int index) => _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, index, av1Tiles, output.View, maxIntraPercent: planned == null ? 50 : 100);
                 _av1Inter!.CodeAhead = next - k;
                 int length = await HiddenFrameAsync(at);

@@ -238,6 +238,9 @@ reference_select = 0, every global motion type IDENTITY.
          blocks and coefficients are chosen; vectors of the reference frames (use_ref_frame_mvs: the decoder's projection on the encoder's side); distance weights (compound_idx), which a
          pyramid hardly needs, as its two distances are nearly always the same.
       6. The hidden picture filtered over its neighbours in time (libaom's and libvpx's do that): clean-room from the papers, or libaom's own (BSD 2-Clause).
+         WRITTEN 2026-12-24, not compiled, off in files (`Av1SmoothingReach`, `SmoothingStrength`; AV1_BENCH_SMOOTH): Av1SmoothingKernels, our own design. The noise is estimated from the
+         picture (Immerkaer 1996); every neighbour is moved by this encoder's own search and prediction and counts by how little it differs around a sample (Tukey's biweight). Open: the
+         middle pictures of a pyramid; VP9 and VP8, which have hidden frames too but not this encoder's search.
       Judges as always: our decoder and ffmpeg against the reconstruction, every shown picture in its place, BD-rate against libaom with its own frames ahead (the bench now runs it without).
 
 ## Step 3: VP8 inter frames, intra modes, loop filter (designed 2026-12-20, during the 1.1.21 sweep)

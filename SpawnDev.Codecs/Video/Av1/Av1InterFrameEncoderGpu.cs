@@ -16,7 +16,7 @@ using SpawnDev.ILGPU;
 namespace SpawnDev.Codecs.Video.Av1;
 
 /// <summary>Encodes AV1 inter frames that follow a key frame of <see cref="Av1KeyframeEncoderGpu"/> (see the file header).</summary>
-internal sealed class Av1InterFrameEncoderGpu : IDisposable
+internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 {
     private readonly Accelerator _acc;
     private Av1ObuAssembleKernel _obu = null!;
@@ -755,11 +755,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (KeyFramesOnly) throw new InvalidOperationException("This encoder is for key frames only.");
         if (!_hasReference) throw new InvalidOperationException("No reference: call SetReference with the key frame's reconstruction first.");
         int width = _p.Width, height = _p.Height;
-        // motion search: the source's pyramid; then in each reference
-        _luma(new Index1D(width * height), _source!.View, _sourceLuma!.View, width, width, _p.BitDepth - 8);
-        int half = _halfW * _halfH, quarter = _quarterW * _quarterH;
-        _downsample(new Index1D(half), _sourceLuma.View, _half!.View, 0, width, width, height, 0, _halfW);
-        _downsample(new Index1D(quarter), _half.View, _quarter!.View, 0, _halfW, _halfW, _halfH, 0, _quarterW);
+        SourcePyramid();   // motion search: then in each reference
         _hint = _references.Next + (CodeAhead ?? 0);
         var known = InReach(_references, _hint);
         bool older = known.Older != known.Last, ahead = known.Ahead.Length > 0, pairs = (older | ahead) & CompoundPrediction, hidden = CodeAhead != null;
@@ -957,12 +953,21 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return unit;
     }
 
+    /// <summary>The source's luma in bytes, and at half and at quarter size: before <see cref="SearchMotion"/>.</summary>
+    private void SourcePyramid()
+    {
+        int width = _p.Width, height = _p.Height;
+        _luma(new Index1D(width * height), _source!.View, _sourceLuma!.View, width, width, _p.BitDepth - 8);
+        _downsample(new Index1D(_halfW * _halfH), _sourceLuma.View, _half!.View, 0, width, width, height, 0, _halfW);
+        _downsample(new Index1D(_quarterW * _quarterH), _half.View, _quarter!.View, 0, _halfW, _halfW, _halfH, 0, _quarterW);
+    }
+
     /// <summary>
-    /// The vectors of the 16x16 positions, and with <see cref="SmallBlocks"/> of the 8x8 units, into <paramref name="reference"/>, a frame in the reference's layout: to <c>_mvs</c> and
-    /// <c>_mvs8</c>, their costs to <c>_costs</c> and <c>_costs8</c>. After the source's pyramid (source, then reference, in each level's buffer); coarse to fine, in bytes, the
-    /// samples' upper eight bits.
+    /// The vectors of the 16x16 positions, and with <see cref="SmallBlocks"/> and <paramref name="units"/> of the 8x8 units, into <paramref name="reference"/>, a
+    /// frame in the reference's layout: to <c>_mvs</c> and <c>_mvs8</c>, their costs to <c>_costs</c> and <c>_costs8</c>. After <see cref="SourcePyramid"/> (source, then reference, in each
+    /// level's buffer); coarse to fine, in bytes, the samples' upper eight bits.
     /// </summary>
-    private void SearchMotion(ArrayView1D<int, Stride1D.Dense> reference, int newMvCost)
+    private void SearchMotion(ArrayView1D<int, Stride1D.Dense> reference, int newMvCost, bool units = true)
     {
         int width = _p.Width, height = _p.Height, half = _halfW * _halfH, quarter = _quarterW * _quarterH;
         _luma(new Index1D(width * height), reference, _referenceLuma!.View, width, _p.ReconWidth, _p.BitDepth - 8);
@@ -974,7 +979,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         // half pixels, quarter pixels and eighths, then the neighbours' vectors, each pass from the last one's result
         foreach (int pass in SubPixelPasses()) RefinePositions(reference, pass, newMvCost);
         for (int pass = Av1InterEncodeKernels.RefineMerge; pass < Av1InterEncodeKernels.RefinePasses; pass++) RefinePositions(reference, pass, newMvCost);
-        if (!SmallBlocks) return;
+        if (!SmallBlocks | !units) return;
         // the 8x8 units' own vectors: from the positions around (a distance of two units), then whole pixels and their parts, then the units around
         _unitMotion(new Index1D(checked((int)_mvs8!.Length)), _mvs.View, _mvs8.View, _p);
         RefineUnits(reference, Av1InterEncodeKernels.RefineMerge + 1, newMvCost);
@@ -1998,6 +2003,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _mvsNext?.Dispose(); _costs?.Dispose(); _mvs8?.Dispose(); _mvs8Next?.Dispose(); _costs8?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
         _source?.Dispose(); _sourceLuma?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
         _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _mvs8 = _mvs8Next = _costs8 = _searchArgs = _modes = _modeScratch = null;
+        DisposeSmoothing();
         _olderMvs?.Dispose(); _olderCosts?.Dispose(); _olderMvs8?.Dispose(); _olderCosts8?.Dispose();
         _aheadMvs?.Dispose(); _aheadCosts?.Dispose(); _aheadMvs8?.Dispose(); _aheadCosts8?.Dispose();
         _olderMvs = _olderCosts = _olderMvs8 = _olderCosts8 = _aheadMvs = _aheadCosts = _aheadMvs8 = _aheadCosts8 = null;

@@ -19,7 +19,8 @@
 // AV1_BENCH_CDEFSETS: what files have, with up to so many CDEF strength sets a frame (2, 4, 8).
 // AV1_BENCH_AHEAD: what files have, with hidden frames: pictures a group / how many wait at once / the quantizer steps of each of these against the frames without any, and those of the
 // frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above),
-// AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_LAG: how many frames libaom looks ahead.
+// AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_SMOOTH: the farthest hidden picture averaged with so many on either side / SmoothingStrength (such as 3/1);
+// AV1_BENCH_LAG: how many frames libaom looks ahead.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -129,6 +130,7 @@ public abstract partial class CodecsTestBase
                 int sets = int.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add(($"files, up to {sets} CDEF strength sets", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.CdefSets = sets; return e; }));
             }
+            double[] smoothing = (Environment.GetEnvironmentVariable("AV1_BENCH_SMOOTH") ?? "0/1").Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
             var plans = new Dictionary<string, (int Group, double[] Steps, double Between)>();   // of the configurations with hidden frames
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_AHEAD") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             {
@@ -145,6 +147,7 @@ public abstract partial class CodecsTestBase
                     e.CompoundPrediction = true;
                     e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.OlderReference = tools;
                     e.OrderHints = Environment.GetEnvironmentVariable("AV1_BENCH_ORDERHINTS") != "0";
+                    e.SmoothingStrength = smoothing[1];
                     return e;
                 }));
             }
@@ -211,10 +214,12 @@ public abstract partial class CodecsTestBase
                         long bytes = 0, key = 0;
                         var recon = new byte[clip.Count][];
                         var clock = new System.Diagnostics.Stopwatch();
-                        async Task CodeAsync(int f, int at)
+                        async Task CodeAsync(int f, int at, bool smooth = false)
                         {
                             var (y, u, v) = Vp8BenchPlanes(clip[f], w, h);
                             clock.Start();
+                            if (smooth) (y, u, v) = await enc.SmoothAsync(n => Vp8BenchPlanes(clip[n], w, h), f,
+                                Enumerable.Range(1, (int)smoothing[0]).SelectMany(d => new[] { f - d, f + d }).Where(n => n >= 0 && n < clip.Count).ToList(), w, h, at, tiles);
                             var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, at, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, at, tiles);
                             clock.Stop();
                             if (f == 0) key = packet.Length;
@@ -228,7 +233,7 @@ public abstract partial class CodecsTestBase
                             for (int next; hides && f > 0 && (next = Av1FramesAhead.Next(waiting, f, plan.Steps.Length, Math.Min(f - 1 + plan.Group, clip.Count - 1))) >= 0; waiting.Add(next))
                             {
                                 enc.CodeAhead = next - f;
-                                await CodeAsync(next, Av1FramesAhead.AtRatio(quantizerSteps, q, plan.Steps[waiting.Count]));
+                                await CodeAsync(next, Av1FramesAhead.AtRatio(quantizerSteps, q, plan.Steps[waiting.Count]), smooth: smoothing[0] > 0 && waiting.Count == 0);
                                 enc.CodeAhead = null;
                             }
                             if (waiting.Count > 0 && waiting[^1] == f)
