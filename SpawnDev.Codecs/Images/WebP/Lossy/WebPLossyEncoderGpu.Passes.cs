@@ -167,14 +167,22 @@ public sealed partial class WebPLossyEncoderGpu
         int sample = StatsEnd(o.Method, l.MbCount, search.On);
         if (o.Method <= 2 && !search.On)
         {
+            // These decisions count no mode bits, so without a segment header StatLoop takes a pass for a failed one: it ends, and the coding
+            // pass has that pass's parameters. The filter strength among them comes from the sharpness of the pass before.
+            bool ended = o.Segments == 1;
             for (bool first = true; ; first = false)
             {
                 left--;
-                bool last = left == 0 || maxI4 == 0;
+                bool last = left == 0 || maxI4 == 0 || ended;
                 await StartPassAsync(l, o, alphaPlanePresent, first, search.Quality, sample, ownSlot: true, maxI4, resetStatistics: first, WebPLossyFinalProbas.StatLoop);
                 await RunPassAsync(l, o, Decisions.Distortion, last ? l.MbCount : sample, sample, refresh: false, keepPicture: last && o.AutoFilter);
                 var m = await ReadPassAsync(l);
                 if (m == null || last) return m;
+                if (m[M.SegmentHdrSize] == 0)
+                {
+                    ended = true;
+                    _meta.View.SubView(M.FilterSharpness, 1).CopyFromCPU(new[] { first ? 0 : o.FilterSharpness });
+                }
             }
         }
         for (bool first = true; ; first = false)
