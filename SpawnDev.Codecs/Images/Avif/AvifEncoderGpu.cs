@@ -267,7 +267,7 @@ public sealed class AvifEncoderGpu : IDisposable
         }
 
         // the layers' quantizers but for the last one's, which is that of the picture
-        int[] rougher = o.LayerQualities?.Select(QIndex).ToArray() ?? Array.Empty<int>();
+        int[] rougher = o.LayerQualities?.Select(QIndex).ToArray() ?? System.Array.Empty<int>();
         // (the level a decoder must have depends on the pictures a second: layers are as many)
         int rate = delays == null ? 1 + rougher.Length : 1000, per = delays?.Min() ?? 1;
         var tiles = Av1Level.TileLayout(cellWidth, cellHeight, VideoFileEncoderGpu.Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, rate, per, Av1Level.MaximumParameters);

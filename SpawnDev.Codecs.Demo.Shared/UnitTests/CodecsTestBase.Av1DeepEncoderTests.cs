@@ -145,7 +145,7 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// Streams with full chroma (4:4:4) of 8, 10 and 12 bits: our decoder and ffmpeg show the encoder's reconstruction, the header names the format, chroma is as close to its
-    /// source as luma, every coding tool is used with it, and an encoder that changes to it codes as a new one does.
+    /// source as luma or as its quantizer's step lets it be, every coding tool is used with it, and an encoder that changes to it codes as a new one does.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task Av1InterFrameEncoder_FullChroma_DecodesToTheReconstruction()
@@ -222,11 +222,13 @@ public abstract partial class CodecsTestBase
                             for (int f = 0; f < Math.Min(frames, theirs.Count); f++)
                                 if (!theirs[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{what} frame {f}: ffmpeg shows another picture");
                         }
-                        // the planes are of one kind of picture, so chroma may not be much worse
+                        // the planes are of one kind of picture, so chroma may not be much worse than luma, unless luma's own palettes show it better than coefficients could: what a
+                        // quantizer's step leaves of a coefficient is spread evenly over it (a coefficient is 8 times a sample's scale)
+                        double step = Av1DequantTables.AcQuantQtx(q, 0, bits) / 8.0, byStep = 10 * Math.Log10(Math.Pow((1 << bits) - 1, 2) * 12 / (step * step));
                         if (name == "extremes" && q <= 40)
                             report.Add($"{what}, dB by the kind of window: " + string.Join("; ", Enumerable.Range(0, 3).Select(plane => string.Join(" / ", Enumerable.Range(0, 4).Select(kind =>
                                 $"{10 * Math.Log10(Math.Pow((1 << bits) - 1, 2) * samples / 4 * frames / Math.Max(1e-9, byKind[plane, kind])):F1}")))));
-                        if (Math.Min(worst[1], worst[2]) < Math.Min(worst[0], 60) - 6) failures.Add($"{what}: {worst[0]:F2} / {worst[1]:F2} / {worst[2]:F2} dB");
+                        if (Math.Min(worst[1], worst[2]) < Math.Min(Math.Min(worst[0], 60) - 6, byStep)) failures.Add($"{what}: {worst[0]:F2} / {worst[1]:F2} / {worst[2]:F2} dB, by the step {byStep:F2}");
                         line.Add($"{bits}: {units.Sum(b => b.Length)} B, {worst[0]:F2} / {worst[1]:F2} / {worst[2]:F2} dB");
                         if (name == "slopes" && q == 60 && bits == 10) first = units[0];
                     }

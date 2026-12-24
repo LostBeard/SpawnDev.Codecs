@@ -112,7 +112,8 @@ public abstract partial class CodecsTestBase
                             }
                         }
                     }
-                    report.Add($"{name} {w}x{h}: {string.Join(", ", facts.LayerEnds.Select((end, k) => $"{end} B {(quality[k] >= 99 ? "exact" : $"{quality[k]:F1} dB")}"))}{(alpha ? $", alpha {alphas:F1} dB" : "")}; without layers {plain.Length} B {AvifPsnr(source, (await dec.DecodeAsync(plain)).Pixels).Colour:F1} dB; ffmpeg {ffmpeg}");
+                    byte[] single = (await dec.DecodeAsync(plain)).Pixels;
+                    report.Add($"{name} {w}x{h}: {string.Join(", ", facts.LayerEnds.Select((end, k) => $"{end} B {(quality[k] >= 99 ? "exact" : $"{quality[k]:F1} dB")}"))}{(alpha ? $", alpha {alphas:F1} dB" : "")}; without layers {plain.Length} B {AvifPsnr(source, single).Colour:F1} dB; ffmpeg {ffmpeg}");
                     if (name is not ("four layers, alpha" or "grid")) continue;
                     using var other = new AvifEncoderGpu(acc);
                     EqualBytes(file, await other.EncodeAsync(source, w, h, o), "file of a new encoder");
@@ -136,7 +137,8 @@ public abstract partial class CodecsTestBase
                     True(parts.Data(parts.Find(id)!).AsSpan().StartsWith(first.AsSpan(4)), $"cell {id} begins with another sequence header than av1C has");
                 }
                 EqualBytes(mixed, (await dec.DecodeAsync(file)).Pixels, "cells of different levels");
-                byte[] flat = await enc.EncodeAsync(mixed.AsMemory(0, 128 * 128 * 4).ToArray().Select((_, i) => (byte)(i % 4 == 3 ? 255 : 90)).ToArray(), 128, 128, o with { GridColumns = 1 });
+                byte[] even = Enumerable.Range(0, 128 * 128 * 4).Select(i => (byte)(i % 4 == 3 ? 255 : 90)).ToArray();
+                byte[] flat = await enc.EncodeAsync(even, 128, 128, o with { GridColumns = 1 });
                 int alone = AvifFile.Read(flat).Configuration[1] & 31, together = first[1] & 31;
                 True(alone < together, $"the empty cell alone has level {alone}, both {together}: the case does not test what it should");
                 report.Add($"levels of the cells: {alone} alone, {together} together");

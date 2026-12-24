@@ -6,6 +6,7 @@
 // Host-side container bookkeeping: no picture data comes here, only where it lies.
 
 using SpawnDev.Codecs.Container.Mp4;
+using SpawnDev.Codecs.Video.Av1;
 using static SpawnDev.Codecs.Container.Mp4.Mp4Writer;
 
 namespace SpawnDev.Codecs.Images.Avif;
