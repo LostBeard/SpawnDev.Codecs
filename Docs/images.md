@@ -139,7 +139,7 @@ Annex K Huffman tables), so its files are **byte-identical** with libjpeg-turbo 
 | `Exif`, `Xmp`, `ExtendedXmp`, `Photoshop`, `IccProfile`, `Comments`, `ExtraSegments` | null | metadata; `WithMetadata` takes all of it from another file |
 | `Density`, `DensityUnit`, `JfifHeader`, `AdobeMarker` | 1:1, none, as libjpeg | the JFIF header and the Adobe marker |
 
-Huffman coded scans of 512 blocks and more are coded by many threads, with or without restart markers (written 2026-12-24, not run yet): each thread takes some 16 blocks, the lengths of
+Huffman coded scans of 512 blocks and more are coded by many threads, with or without restart markers (on Velocity and the CPU so far, 2026-12-24): each thread takes some 16 blocks, the lengths of
 all codes are added up, and every code goes straight to its place. The file is the same as from one thread. Arithmetic coding is one thread for each restart segment.
 
 147 files of libjpeg-turbo 3.2.2 with these options are matched byte for byte (on Velocity so far; the GPUs follow for everything but the first four kinds of subsampling,

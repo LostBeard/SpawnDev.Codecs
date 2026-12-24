@@ -261,7 +261,8 @@ public abstract partial class CodecsTestBase
             foreach (var k in JpegEncoderCases())
             {
                 var (input, options) = JpegEncoderInput(k);
-                if (options.Arithmetic || options.Lossless) continue;
+                // Lossless files, by the option or by their scans' predictors, have many threads of their own.
+                if (options.Arithmetic || options.Lossless || options.Scans?.Any(s => s.SpectralStart > s.SpectralEnd) == true) continue;
                 await Check(k.Name, input, k.Width, k.Height, options, file => k.Expected == "file"
                     ? CompareBytes(ReadEmbedded(JpegEncPrefix + k.Name + ".jpg"), file)
                     : $"{file.Length} {Sha256Hex(file)}" == k.Expected ? null : $"{file.Length} {Sha256Hex(file)}, expected {k.Expected}");
