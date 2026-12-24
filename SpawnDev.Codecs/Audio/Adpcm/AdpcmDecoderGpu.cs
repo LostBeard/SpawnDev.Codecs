@@ -208,7 +208,7 @@ internal sealed class AdpcmDecoderGpu
     {
         int channels = blocks.Channels, bits = blocks.Bits, block = i / channels, c = i - block * channels, at = block * blocks.BlockBytes;
         int to = block * blocks.Samples * channels + c, count = block == blocks.Count - 1 ? blocks.LastSamples : blocks.Samples;
-        int sample = Int16(data, at + 4 * c), index = IntrinsicMath.Min(data[at + 4 * c + 2], 88);
+        int sample = Int16(data, at + 4 * c), index = IntrinsicMath.Min((int)data[at + 4 * c + 2], 88);
         samples[to] = sample * (1f / 32768f);
         int words = bits == 3 ? 3 : 1, turn = bits == 3 ? 32 : 8, codes = at + 4 * channels + 4 * c;
         for (int n = 1; n < count; n++)

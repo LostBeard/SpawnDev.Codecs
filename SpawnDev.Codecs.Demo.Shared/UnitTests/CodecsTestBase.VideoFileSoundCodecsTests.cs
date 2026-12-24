@@ -129,7 +129,7 @@ public abstract partial class CodecsTestBase
                 int full = 1 << (bits - 1);
                 var pcm = new int[channels * samples];
                 for (int i = 0; i < pcm.Length; i++) pcm[i] = (int)(0.3 * full * Math.Sin(i / channels * (0.03 + 0.01 * (i % channels)))) + random.Next(-full / 32, full / 32);
-                var options = new FlacEncodeOptions { BlockSize = block, Padding = 0, Tags = new Dictionary<string, string> { ["TITLE"] = "tones" } };
+                var options = new FlacEncodeOptions { BlockSize = block, Padding = 0, Tags = new[] { KeyValuePair.Create("TITLE", "tones") } };
                 byte[] flac = await enc.EncodeAsync(pcm, channels, rate, bits, options), ogg = await enc.EncodeOggAsync(pcm, channels, rate, bits, options, serial: 7, pageDurationUs: pageUs);
                 var floats = pcm.Select(v => v / (float)full).ToArray();
                 if (!(await enc.EncodeAsync(floats, channels, rate, bits, options)).AsSpan().SequenceEqual(flac)) failures.Add($"{name}: another file from the same samples as floats");
