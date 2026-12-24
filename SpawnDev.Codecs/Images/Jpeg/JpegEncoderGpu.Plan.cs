@@ -574,6 +574,16 @@ public sealed partial class JpegEncoderGpu
             Need(xmp.Length <= 65504, "An XMP packet has at most 65504 bytes.");
             Segment(o, 0xE1, [.. "http://ns.adobe.com/xap/1.0/\0"u8, .. xmp]);
         }
+        if (options.ExtendedXmp is { Length: > 0 } extended)
+        {
+            // each part: the digest by which the main packet names this one, the size of the whole, the part's place in it
+            byte[] digest = Encoding.ASCII.GetBytes(JpegMetadata.ExtendedXmpDigest(options.Xmp)
+                ?? throw new ArgumentException("Xmp has to name the extended packet: xmpNote:HasExtendedXMP with its MD5 digest.", nameof(options)));
+            static byte[] Be32(int v) => [(byte)(v >> 24), (byte)(v >> 16), (byte)(v >> 8), (byte)v];
+            const int most = 65400;
+            for (int at = 0; at < extended.Length; at += most)
+                Segment(o, 0xE1, [.. Encoding.ASCII.GetBytes(JpegMetadata.ExtendedXmpKey), .. digest, .. Be32(extended.Length), .. Be32(at), .. extended.AsSpan(at, Math.Min(most, extended.Length - at))]);
+        }
         if (options.IccProfile is { Length: > 0 } icc)
         {
             const int most = 65533 - 14;
@@ -581,6 +591,11 @@ public sealed partial class JpegEncoderGpu
             int parts = CeilDiv(icc.Length, most);
             for (int i = 0; i < parts; i++)
                 Segment(o, 0xE2, [.. "ICC_PROFILE\0"u8, (byte)(i + 1), (byte)parts, .. icc.AsSpan(i * most, Math.Min(most, icc.Length - i * most))]);
+        }
+        if (options.Photoshop is { Length: > 0 } resources)
+        {
+            const int most = 65533 - 14;
+            for (int at = 0; at < resources.Length; at += most) Segment(o, 0xED, [.. "Photoshop 3.0\0"u8, .. resources.AsSpan(at, Math.Min(most, resources.Length - at))]);
         }
         foreach (string comment in options.Comments ?? []) Segment(o, 0xFE, Encoding.UTF8.GetBytes(comment));
         foreach (var (marker, data) in options.ExtraSegments ?? [])

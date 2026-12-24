@@ -240,6 +240,15 @@ public sealed record JpegEncodeOptions
     /// <summary>An XMP packet (UTF-8), at most 65504 bytes.</summary>
     public byte[]? Xmp { get; init; }
 
+    /// <summary>
+    /// A second XMP packet of any size, for what does not fit into <see cref="Xmp"/>, which has to name it: xmpNote:HasExtendedXMP with the MD5 digest of this packet (32
+    /// hexadecimal digits). It takes several segments.
+    /// </summary>
+    public byte[]? ExtendedXmp { get; init; }
+
+    /// <summary>Photoshop's image resources (a list of "8BIM" blocks, IPTC data among them); long ones take several segments.</summary>
+    public byte[]? Photoshop { get; init; }
+
     /// <summary>An ICC profile, up to 16 707 345 bytes; long ones take several segments.</summary>
     public byte[]? IccProfile { get; init; }
 
@@ -260,4 +269,23 @@ public sealed record JpegEncodeOptions
 
     /// <summary>Write the Adobe marker, which says how the colours are stored; null = for RGB, CMYK and YCCK files, as libjpeg does.</summary>
     public bool? AdobeMarker { get; init; }
+
+    /// <summary>
+    /// These options with what another JPEG says besides its picture (<see cref="JpegDecoderGpu.ReadMetadataAsync(ReadOnlyMemory{byte})"/>), in place of the same options here: EXIF, XMP, the
+    /// colour profile, Photoshop's resources, the comments and the pixel density.
+    /// </summary>
+    /// <param name="metadata">The other file's metadata.</param>
+    /// <param name="upright">The pixels were turned as its EXIF orientation says (<see cref="JpegDecodeOptions.ApplyOrientation"/>): the EXIF block then says 1, so that no viewer turns them again.</param>
+    public JpegEncodeOptions WithMetadata(JpegMetadata metadata, bool upright = false)
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+        byte[]? exif = metadata.Exif is { Length: >= 8 } e && (e[0], e[1]) is (0x49, 0x49) or (0x4D, 0x4D) ? metadata.Exif : null;   // damaged blocks stay behind
+        if (exif != null && upright) exif = JpegMetadata.ExifWithOrientation(exif, 1);
+        bool density = metadata.Density is { X: > 0, Y: > 0 };
+        return this with
+        {
+            ExifOrientation = 1, Exif = exif, Xmp = metadata.Xmp, ExtendedXmp = metadata.ExtendedXmp, Photoshop = metadata.Photoshop, IccProfile = metadata.IccProfile,
+            Comments = metadata.Comments, Density = density ? metadata.Density!.Value : Density, DensityUnit = density ? metadata.DensityUnit : DensityUnit,
+        };
+    }
 }

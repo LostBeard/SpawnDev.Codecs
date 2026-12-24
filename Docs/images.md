@@ -100,6 +100,16 @@ It also reads (written 2026-12-24, not run yet):
 
 Hierarchical files and lossless files with arithmetic coding are refused (libjpeg-turbo reads neither).
 
+Metadata (written 2026-12-24, not run yet): `ReadMetadataAsync` returns the ICC profile, EXIF, XMP and its extended packet, Photoshop's resources (`Iptc` for the captions in
+them), comments and pixel density; `ReadSegmentsAsync` returns marker segments as they are. Only these blobs are read back from the accelerator. To store a picture again with what it said:
+
+```csharp
+JpegMetadata said = await decoder.ReadMetadataAsync(fileBytes);
+DecodedImage image = await decoder.DecodeAsync(fileBytes, options: new() { ApplyOrientation = true });
+byte[] smaller = await encoder.EncodeAsync(image.Pixels, image.Info.Width, image.Info.Height,
+    new JpegEncodeOptions { Quality = 75 }.WithMetadata(said, upright: true));   // upright: the pixels are turned already
+```
+
 `JpegEncoderGpu` follows libjpeg-turbo too (colour conversion, downsampling, ISLOW forward DCT, quantization, the
 Annex K Huffman tables), so its files are **byte-identical** with libjpeg-turbo for the same pixels and settings:
 
@@ -121,7 +131,7 @@ Annex K Huffman tables), so its files are **byte-identical** with libjpeg-turbo 
 | `BaselineQuantTables` | true | false: steps above 255 at the lowest qualities (extended files) |
 | `Smoothing` | 0 | 1 to 100, for dithered pictures (cjpeg's `-smooth`) |
 | `ExifOrientation` | 1 | written as an EXIF APP1 segment when not 1 |
-| `Exif`, `Xmp`, `IccProfile`, `Comments`, `ExtraSegments` | null | metadata |
+| `Exif`, `Xmp`, `ExtendedXmp`, `Photoshop`, `IccProfile`, `Comments`, `ExtraSegments` | null | metadata; `WithMetadata` takes all of it from another file |
 | `Density`, `DensityUnit`, `JfifHeader`, `AdobeMarker` | 1:1, none, as libjpeg | the JFIF header and the Adobe marker |
 
 Everything but the first four kinds of subsampling, `Progressive`, `OptimizeHuffman`, `RestartInterval` and `ExifOrientation` was written on 2026-12-24 and has not run

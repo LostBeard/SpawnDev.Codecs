@@ -178,7 +178,7 @@ public sealed class JpegKernels : IDisposable
     // 1. Marker scan
     // =================================================================================================================
 
-    private static int Be16(ArrayView<byte> f, int p) => (f[p] << 8) | f[p + 1];
+    internal static int Be16(ArrayView<byte> f, int p) => (f[p] << 8) | f[p + 1];
 
     private static int Rd16(ArrayView<byte> f, int p, int le)
     {
@@ -254,7 +254,7 @@ public sealed class JpegKernels : IDisposable
     /// only, and the serial walk (FindEntropyEnd) never steps over a 0xFF, so these per-chunk facts give exactly the
     /// walk's answer from any position on.
     /// </summary>
-    private static void EcsSummaryKernel(Index1D index, ArrayView<byte> file, int fileLen, ArrayView<int> summary)
+    internal static void EcsSummaryKernel(Index1D index, ArrayView<byte> file, int fileLen, ArrayView<int> summary)
     {
         int c = index.X;
         int i = c * EcsChunk;
@@ -293,7 +293,7 @@ public sealed class JpegKernels : IDisposable
     /// (so the cost is bounded by EcsChunk + the number of chunks, not by the size of the scan). Adds the work done to
     /// <paramref name="cost"/>.
     /// </summary>
-    private static int FindEntropyEnd(ArrayView<byte> f, int start, int fileLen, ref int rstCount, ArrayView<int> summary, ref int cost)
+    internal static int FindEntropyEnd(ArrayView<byte> f, int start, int fileLen, ref int rstCount, ArrayView<int> summary, ref int cost)
     {
         int p = start;
         int chunkEnd = (start / EcsChunk + 1) * EcsChunk;

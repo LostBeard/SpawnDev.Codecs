@@ -80,6 +80,8 @@ public sealed class JpegDecoderGpu : IDisposable
     private readonly JpegArithmeticKernels _arithmetic;
     private readonly JpegLosslessKernels _lossless;
     private readonly JpegWideKernels _wide;
+    private readonly JpegSegmentKernels _segments;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _segmentTable;
 
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _meta;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _huffRaw;
@@ -113,6 +115,7 @@ public sealed class JpegDecoderGpu : IDisposable
         _arithmetic = new JpegArithmeticKernels(accelerator);
         _lossless = new JpegLosslessKernels(accelerator);
         _wide = new JpegWideKernels(accelerator);
+        _segments = new JpegSegmentKernels(accelerator);
 
         _meta = accelerator.Allocate1D<int>(JpegMeta.Size);
         _huffRaw = accelerator.Allocate1D<int>((long)(JpegMeta.MaxHuffSets + 1) * JpegMeta.RawSetStride);
@@ -480,6 +483,55 @@ public sealed class JpegDecoderGpu : IDisposable
     }
 
     /// <summary>
+    /// The marker segments of a JPEG that is on the accelerator, by marker and payload, in the file's order: those of <paramref name="markers"/>, or the applications' and
+    /// the comments (0xE0 to 0xEF, 0xFE) when it is null. Small blobs, read back; the picture's data stays where it is. Segments behind the first scan count too; damage there
+    /// ends the list.
+    /// </summary>
+    /// <exception cref="ImageDecodeException">Not a JPEG file, or its headers are damaged.</exception>
+    public async Task<IReadOnlyList<(byte Marker, byte[] Data)>> ReadSegmentsAsync(
+        ArrayView1D<byte, Stride1D.Dense> file, int fileLength, IReadOnlyCollection<byte>? markers = null)
+    {
+        if (fileLength <= 0 || fileLength > file.Length) throw new ArgumentOutOfRangeException(nameof(fileLength));
+        await _segments.EnsureKernelsAsync();
+        var summary = _chunkWork.Ensure(JpegKernels.ChunkWorkInts(fileLength));
+        _segments.Summarize(file, fileLength, summary);
+        _segmentTable ??= _accelerator.Allocate1D<int>(JpegSegmentKernels.TableInts);
+        _segmentTable.View.MemSetToZero();
+        var wanted = new List<(byte Marker, int Offset, int Length)>();
+        for (int phase = JpegSegmentKernels.Start; phase != JpegSegmentKernels.Finished;)
+        {
+            _segments.Walk(file, fileLength, summary, _segmentTable.View);
+            int[] table = await _segmentTable.View.CopyToHostAsync();
+            if (table[JpegSegmentKernels.Error] != 0) throw Fail((JpegError)table[JpegSegmentKernels.Error]);
+            phase = table[JpegSegmentKernels.Phase];
+            for (int i = 0; i < table[JpegSegmentKernels.Count]; i++)
+            {
+                int entry = JpegSegmentKernels.Entries + i * JpegSegmentKernels.EntryInts;
+                byte marker = (byte)table[entry];
+                if (markers?.Contains(marker) ?? marker is (>= 0xE0 and <= 0xEF) or 0xFE) wanted.Add((marker, table[entry + 1], table[entry + 2]));
+            }
+        }
+        var found = new List<(byte, byte[])>();
+        for (int i = 0; i < wanted.Count;)
+        {
+            // neighbours come back together: a colour profile can take 255 segments
+            int last = i, at = wanted[i].Offset;
+            while (last + 1 < wanted.Count && wanted[last + 1].Offset - wanted[last].Offset - wanted[last].Length <= 65536) last++;
+            int length = wanted[last].Offset + wanted[last].Length - at;
+            byte[] run = length == 0 ? System.Array.Empty<byte>() : await DeviceTransfer.DownloadAsync(file.SubView(at, length), length);
+            for (; i <= last; i++) found.Add((wanted[i].Marker, run.AsSpan(wanted[i].Offset - at, wanted[i].Length).ToArray()));
+        }
+        return found;
+    }
+
+    /// <summary>
+    /// The colour profile, EXIF, XMP, Photoshop resources, comments and pixel density of a JPEG that is on the accelerator (small blobs). None of the kernels that
+    /// decode pictures is loaded for it, and files whose picture this decoder does not read have readable metadata too.
+    /// </summary>
+    /// <exception cref="ImageDecodeException">Not a JPEG file, or its headers are damaged.</exception>
+    public async Task<JpegMetadata> ReadMetadataAsync(ArrayView1D<byte, Stride1D.Dense> file, int fileLength) => JpegMetadata.From(await ReadSegmentsAsync(file, fileLength));
+
+    /// <summary>
     /// Decode a JPEG that is already on the accelerator into a caller-owned pixel view. Only metadata scalars cross to
     /// the host.
     /// </summary>
@@ -623,6 +675,16 @@ public sealed class JpegDecoderGpu : IDisposable
         return await ReadInfoAsync(_stageIn.View, file.Length);
     }
 
+    /// <summary>The marker segments of a managed JPEG file by marker and payload: those of <paramref name="markers"/>, or the applications' and the comments.</summary>
+    public async Task<IReadOnlyList<(byte Marker, byte[] Data)>> ReadSegmentsAsync(ReadOnlyMemory<byte> file, IReadOnlyCollection<byte>? markers = null)
+    {
+        StageManaged(file);
+        return await ReadSegmentsAsync(_stageIn.View, file.Length, markers);
+    }
+
+    /// <summary>The colour profile, EXIF, XMP, Photoshop resources, comments and pixel density of a managed JPEG file.</summary>
+    public async Task<JpegMetadata> ReadMetadataAsync(ReadOnlyMemory<byte> file) => JpegMetadata.From(await ReadSegmentsAsync(file));
+
     /// <summary>
     /// Decode a managed JPEG file. Returns the pixels as a managed array (a terminal CPU sink; in a browser prefer the
     /// <see cref="TypedArray"/> overload).
@@ -658,6 +720,21 @@ public sealed class JpegDecoderGpu : IDisposable
         DeviceTransfer.Upload(_stageIn.View, file);
         return await ReadInfoAsync(_stageIn.View, checked((int)length));
     }
+
+    /// <summary>The marker segments of a JPEG held in a JS typed array (browser accelerators only; the payloads are small host arrays).</summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<IReadOnlyList<(byte Marker, byte[] Data)>> ReadSegmentsAsync(TypedArray file, IReadOnlyCollection<byte>? markers = null)
+    {
+        ArgumentNullException.ThrowIfNull(file);
+        long length = file.ByteLength;
+        _stageIn.Ensure(length);
+        DeviceTransfer.Upload(_stageIn.View, file);
+        return await ReadSegmentsAsync(_stageIn.View, checked((int)length), markers);
+    }
+
+    /// <summary>The colour profile, EXIF, XMP, Photoshop resources, comments and pixel density of a JPEG held in a JS typed array (browser accelerators only).</summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<JpegMetadata> ReadMetadataAsync(TypedArray file) => JpegMetadata.From(await ReadSegmentsAsync(file));
 
     /// <summary>
     /// Decode a JPEG held in a JS typed array (browser accelerators only). The bytes go to the GPU with
@@ -696,5 +773,6 @@ public sealed class JpegDecoderGpu : IDisposable
         _segs.Dispose();
         _chunkWork.Dispose();
         _state.Dispose();
+        _segmentTable?.Dispose();
     }
 }

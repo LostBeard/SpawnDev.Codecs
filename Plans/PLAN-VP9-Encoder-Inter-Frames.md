@@ -104,8 +104,10 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
      Red-checked: 20 mutations red (every count, the MV map, the context steps); one (the corner block's implied
      SPLIT) is red only through the counts / contexts comparison: no coded symbol depends on it yet.
    - [ ] Velocity, CUDA, WebGPU lanes (NOT run: the entropy step's WGSL grew: screen it first, watchdog on).
-   - [ ] Measure on the real clips (vp9-encode-bench) and against libvpx's files of the same clips at equal PSNR
-     (`DemoConsole vp9-psnr`; ffmpeg -c:v libvpx-vp9 -crf N -b:v 0).
+   - [x] Measured on the real clips against libvpx (`Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx`; libvpx "good", cpu-used 0, no lookahead, 8 frames with one key frame,
+     Velocity on the RX 590's PC). BD-rate of the files' setting, all frames / the key frame alone, 2026-12-24 (part 92):
+     foreman +0.7 / -4.6 %, mobile -4.3 / -2.2 %, news -1.8 / -2.8 %, bbb -4.4 / -4.4 % (part 74, a day before: +16.1, -1.0, +14.4, +16.7 % over all frames).
+     Open: longer clips (the golden interval and a hidden alt-ref only count there; libvpx with its lookahead is the harder yardstick).
    - [~] The loop filter (2026-12-23, `Vp9EncoderLoopFilterGpu`): key and inter frames, the decoder's kernels, of none and four levels around libvpx's guess from the
          quantizer (a half, one, two and four times it) the one closest to the source over all planes. One level for the frame, with deltas by reference and mode on request (S7), no segments. Test
          `Vp9EncoderGpu_LoopFilter_DecoderAgreesAndCloserToTheSource`, measurement `Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx`. Open: what it gains, its time per

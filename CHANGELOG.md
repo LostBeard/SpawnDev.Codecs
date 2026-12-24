@@ -38,6 +38,8 @@
 - **NEW: `JpegEncoderGpu` writes everything libjpeg-turbo's encoder writes**: arithmetic coding (with any conditioning), 12 bits, lossless files (2 to 16 bits, seven predictors, point
   transform), every sampling, scan scripts, own quantization tables, smoothing, RGB, CMYK and YCCK files, restart markers by rows; input of 16 bits a channel, CMYK, YCbCr or YCCK;
   EXIF, XMP, ICC profile, comments, density. `WarmUpAsync(options)` loads the kernels these options need. `JpegEncodeOptions` is a record now, so `with` works on it.
+- **NEW: JPEG metadata.** `JpegDecoderGpu.ReadMetadataAsync` returns the ICC profile, EXIF, XMP (with the extended packet), Photoshop's resources with the IPTC data, comments and pixel
+  density, `ReadSegmentsAsync` any marker segment. `JpegEncodeOptions.WithMetadata` puts all of it into a new file, with the EXIF orientation reset for pixels that were turned upright.
 - **NEW: the loaders take every format.** VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 and without chroma, with 8, 10 or 12 bits, by BT.601, BT.709, SMPTE 240M, BT.2020 or
   FCC in either range, and lossless RGB, which loads as the very frames it was made from. Before, everything but 4:2:0 was refused, and VP9 above 8 bits. Pictures larger than
   4096x2304 load too. New: `YuvToRgbGpu`, the conversion behind it; every float is that of ffmpeg's bilinear swscale, which ComfyUI's LoadVideo uses.
@@ -138,6 +140,8 @@
   8032 bytes at 10 % less squared error, the four inter frames 18072 / 15006 bytes at 10 % less (q 80).
   Blocks go down to 4x4, with those twice as wide as high or twice as high as wide: every block size of the format.
   The levels themselves are chosen that way too, each one and where a block ends.
+  Against libvpx (its slowest "good" setting, without its lookahead) at equal luma PSNR, 8 frames of four clips: foreman +0.7 %, mobile -4.3 %, news -1.8 %,
+  Big Buck Bunny -4.4 % bytes. With 16x16 blocks and DC key frames only, the encoder took 57 to 96 % more than libvpx.
 - **AV1 files: blocks from 8x8 to 64x64, palettes, and mode choices by their real cost.** Until now every block was 16x16. Moving edges now get 8x8 blocks
   with a motion vector each, still areas one block of up to 64x64, with transforms as large where they pay. Intra blocks can have a palette of two to eight
   colours, for screens (a 352x288 screen's key frame: 69752 / 20519 bytes, off / on, at a luma error of 1.10 / 0.15). Intra modes are weighed by the bits they

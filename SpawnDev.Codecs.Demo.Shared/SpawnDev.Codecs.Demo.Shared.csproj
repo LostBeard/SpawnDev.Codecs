@@ -62,6 +62,7 @@
 		<EmbeddedResource Include="TestData\PngPhoto\*" />
 		<EmbeddedResource Include="TestData\Jpeg\*" />
 		<EmbeddedResource Include="TestData\JpegEnc\*" />
+		<EmbeddedResource Include="TestData\JpegMeta\*" />
 		<EmbeddedResource Include="TestData\Opus\*" />
 		<EmbeddedResource Include="TestData\OpusEnc\*.pcmin;TestData\OpusEnc\*.opusp;TestData\OpusEnc\*.rng;TestData\OpusEnc\*.celtin;TestData\OpusEnc\manifest.tsv" />
 		<EmbeddedResource Include="TestData\OpusEncSpeech\*" />
