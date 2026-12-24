@@ -84,7 +84,7 @@ public sealed class GDeflateCompressorGpu : IDisposable
     private readonly StageBuffer<int> _first, _second, _third, _fourth, _fifth;
     private readonly StageBuffer<int> _pool;
     private readonly StageBuffer<byte> _slots, _stageIn, _stageOut;
-    private int[] _signalled = Array.Empty<int>();
+    private int[] _signalled = System.Array.Empty<int>();
 
     /// <summary>
     /// Compiles no kernels and allocates no working memory yet (see <see cref="WarmUpAsync"/>). <paramref name="wave"/>: tiles compressed at once; 0 picks

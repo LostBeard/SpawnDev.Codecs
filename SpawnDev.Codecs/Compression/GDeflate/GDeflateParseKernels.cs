@@ -501,7 +501,7 @@ internal static class GDeflateParseKernels
                     while (p < end)
                     {
                         int item = items[at + p], length = item & 0xFFFF;
-                        if (length == 1) Atomic.Add(ref h[data[start + p]], 1);
+                        if (length == 1) Atomic.Add(ref h[(int)data[start + p]], 1);
                         else
                         {
                             Atomic.Add(ref h[257 + M.LengthSlot(length)], 1);
