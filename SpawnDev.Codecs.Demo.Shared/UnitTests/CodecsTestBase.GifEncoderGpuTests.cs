@@ -174,8 +174,13 @@ public abstract partial class CodecsTestBase
                         int ms = c.Options.FrameDelaysMs != null ? c.Options.FrameDelaysMs[k] : c.Options.FrameDelayMs;
                         int expectedMs = c.Frames > 1 || anyTransparent ? (ms + 5) / 10 * 10 : 0;
                         if (frames[k].DurationMs != expectedMs) failures.Add($"{name}[{k}]: duration {frames[k].DurationMs} != {expectedMs}");
-                        if (frames[k].X != 0 || frames[k].Y != 0 || frames[k].Width != c.Width || frames[k].Height != c.Height)
-                            failures.Add($"{name}[{k}]: frame rectangle {frames[k].X},{frames[k].Y} {frames[k].Width}x{frames[k].Height}");
+                        // Frames after the first store what changed (which rectangle exactly is pinned by the byte for byte test); FullFrames and
+                        // the caller's own disposals keep the whole canvas.
+                        var f = frames[k];
+                        bool whole = f.X == 0 && f.Y == 0 && f.Width == c.Width && f.Height == c.Height;
+                        bool inside = f.X >= 0 && f.Y >= 0 && f.Width > 0 && f.Height > 0 && f.X + f.Width <= c.Width && f.Y + f.Height <= c.Height;
+                        if (!inside || (!whole && (k == 0 || c.Options.FullFrames || c.Options.FrameDisposals != null)))
+                            failures.Add($"{name}[{k}]: frame rectangle {f.X},{f.Y} {f.Width}x{f.Height}");
                     }
                 }
                 catch (Exception ex)

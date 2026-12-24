@@ -208,7 +208,7 @@ reference_select = 0, every global motion type IDENTITY.
          the vector's symbols. On in files. BD-rate against libaom, four clips of 8 frames (foreman, mobile, news, bbb): without +26.6 / +25.7 / +10.1 / +21.8 %, eighths alone
          +25.4 / +21.4 / +8.5 / +21.6, block filters alone +26.7 / +23.8 / +9.7 / +21.5, **both +25.5 / +18.9 / +8.5 / +21.3 (taken)**; a frame takes 1.07 to 1.22 times as long at q 100 and 140.
       b. DONE 2026-12-24, on in files (numbers above): the interpolation filter of each block (`InterpolationFilters`: the difference to the source of all planes and the symbol's price, three passes over the
-         neighbours' choices), in the header where the whole frame has one; `FrameFilter` for tests, bilinear too. Open: a filter for each direction (enable_dual_filter); `FilterCostDivisor` 8 and 32 against 16 (running).
+         neighbours' choices), in the header where the whole frame has one; `FrameFilter` for tests, bilinear too. Open: a filter for each direction (enable_dual_filter); `FilterCostDivisor` is 32 (2026-12-24: BD-rate against libaom over foreman, mobile, news and bbb +18.55 % with 16, +18.25 % with 32, 64 and 128).
       c. a second reference (golden: an older frame, as VP8's V4c), then two at once (compound, reference_select).
       d. overlapped prediction (OBMC) and warped motion; all sixteen transform types (reduced_tx_set = 0).
 

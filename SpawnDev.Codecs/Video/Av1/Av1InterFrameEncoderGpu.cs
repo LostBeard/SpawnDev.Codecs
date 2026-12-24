@@ -70,7 +70,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     internal int? FrameFilter { get; init; }
 
     /// <summary>With <see cref="InterpolationFilters"/>: a bit is worth the AC step over this of difference (samples).</summary>
-    internal double FilterCostDivisor = 16;
+    internal double FilterCostDivisor = 32;
 
     /// <summary>What the last inter frame's header says of its vectors (diagnostics); the frame meta in <c>_constants</c> has the same.</summary>
     internal Av1InterSyntax LastSyntax { get; private set; }
