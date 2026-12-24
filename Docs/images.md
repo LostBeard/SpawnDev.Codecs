@@ -294,7 +294,7 @@ AvifGainMapInfo? map = await avif.ReadGainMapInfoAsync(fileBytes);              
   colour beside a bright one. A map smaller than the picture is interpolated between the middles of its samples, where libavif pins its corners to the picture's: along strong edges the two
   differ. A picture whose colours only an ICC profile describes cannot have its gain map applied (`NotSupportedException`).
 
-`AvifEncoderGpu` writes stills and animations from RGBA8 with straight alpha, by the AV1 encoder that makes this library's AV1 videos:
+`AvifEncoderGpu` writes stills and animations from RGBA8 or RGBA16 (`InputFormat`) with straight alpha, by the AV1 encoder that makes this library's AV1 videos:
 
 ```csharp
 using var encoder = new AvifEncoderGpu(accelerator);
@@ -304,14 +304,21 @@ int length = await encoder.EncodeAsync(rgbaView, width, height, outputView);  //
 byte[] moving = await encoder.EncodeAnimationAsync(frames, width, height, frameCount, new AvifEncodeOptions { FrameDelayMs = 40, LoopCount = 0 });
 ```
 
-- `Quality` 0 to 100 (75) and `AlphaQuality` (as `Quality` unless given) are libavif's scale: the quantizers of AV1 encoders from 63 down. 100 is the finest one, not lossless.
-- The picture becomes 4:2:0 in the full range with BT.601's matrix, as libavif writes it, each value the exact one rounded to the nearest. Chroma beside transparent pixels
+- `Quality` 0 to 100 (75) and `AlphaQuality` (as `Quality` unless given) are libavif's scale: the quantizers of AV1 encoders from 63 down. With 100 the YUV samples come back exactly,
+  and only what the way from RGB to them rounds is lost.
+- `Lossless` brings every pixel back, also the colours of transparent ones: the file holds R, G and B themselves in 4:4:4. `MatrixCoefficients` 16 (YCgCo-Re) with a `BitDepth` two bits above
+  that of the colours makes such files smaller, for readers with libavif 1.1 or newer.
+- `BitDepth` 10 or 12, for pictures of high dynamic range (with `ColorPrimaries` 9, `TransferCharacteristics` 16 and `MatrixCoefficients` 9, for example) and smoother gradients. `Chroma`
+  `Yuv444` keeps the colours' whole resolution, for screens, text and thin coloured lines.
+- `GridColumns` and `GridRows` cut a still picture into pictures of the same size that are coded by themselves; 0 takes as few as readers of the AVIF Baseline Profile need (8192x4352 pixels
+  each at most).
+- By default the picture becomes 4:2:0 in the full range with BT.601's matrix, as libavif writes it, each value the exact one rounded to the nearest. Chroma beside transparent pixels
   is made of the visible ones only. A grey picture is written without chroma and comes back grey (unless its ICC profile is one for RGB), an opaque one without alpha.
 - `Orientation` (or the one in the `Exif` block, which AVIF readers ignore there) becomes the file's rotation and mirroring boxes. `ColorPrimaries` and
   `TransferCharacteristics` say what the pixels are, for example 12 and 13 for Display P3; nothing is converted. `IccProfile`, `Exif` and `Xmp` are written as they are.
 - Animations code each frame against the one before; a new scene starts with a key frame. `FrameDelaysMs` gives each frame its own time, `LoopCount` 0 means forever.
   The first frame is also there as a still picture for readers without animations.
-- Not written yet: 4:4:4, 10 and 12 bits, lossless files, and grids.
+- Not written yet: 4:2:2, 16 bits a sample, gain maps and layers.
 
 ## GIF
 

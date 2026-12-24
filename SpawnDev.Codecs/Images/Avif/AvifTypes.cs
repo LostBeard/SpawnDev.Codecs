@@ -41,8 +41,48 @@ public sealed record AvifDecodeOptions
 /// <summary>Options of <see cref="AvifEncoderGpu"/>.</summary>
 public sealed record AvifEncodeOptions
 {
-    /// <summary>0 (smallest file) to 100 (the finest quantizer, which is not lossless): the scale libavif has, a quantizer of 63 down to 0 in AV1 encoders' usual count.</summary>
+    /// <summary>
+    /// 0 (smallest file) to 100: the scale libavif has, a quantizer of 63 down to 0 in AV1 encoders' usual count. With 100 the YUV samples come back as they were, and only what the way from RGB to
+    /// them and back rounds is lost; <see cref="Lossless"/> loses nothing.
+    /// </summary>
     public int Quality { get; init; } = 75;
+
+    /// <summary>
+    /// Every pixel comes back exactly, also the colours of transparent ones: the file holds R, G and B themselves (<see cref="MatrixCoefficients"/> 0) in 4:4:4, or luma alone when the picture is
+    /// grey. <see cref="Quality"/> does not count then; <see cref="AlphaQuality"/> does, if it is given. Pixels of 16 bits come back as far as <see cref="BitDepth"/> holds them.
+    /// </summary>
+    public bool Lossless { get; init; }
+
+    /// <summary>What the pixels are: 8 or 16 bits a channel.</summary>
+    public PixelFormat InputFormat { get; init; } = PixelFormat.Rgba8;
+
+    /// <summary>
+    /// Bits a sample in the file, alpha too: 8, 10 or 12. 10 also makes smooth gradients of 8-bit pixels come out smoother, and is what pictures of high dynamic range need. Not every reader
+    /// takes 12.
+    /// </summary>
+    public int BitDepth { get; init; } = 8;
+
+    /// <summary>
+    /// <see cref="ChromaSampling.Yuv420"/>: colours in half the resolution; <see cref="ChromaSampling.Yuv444"/>: in the whole, for screens, text and thin coloured lines. Null: 4:2:0, and 4:4:4
+    /// where <see cref="MatrixCoefficients"/> needs it.
+    /// </summary>
+    public ChromaSampling? Chroma { get; init; }
+
+    /// <summary>
+    /// The matrix between RGB and YUV in H.273's count: 1 BT.709, 5 or 6 BT.601, 9 BT.2020, 12 what follows from <see cref="ColorPrimaries"/>, also 4, 7 and 8 (YCgCo); 0: no matrix, R, G and B
+    /// themselves; 16: YCgCo-Re, which can be undone without a loss and needs a <see cref="BitDepth"/> two bits above that of the colours: smaller lossless files than with 0, which readers without
+    /// libavif 1.1 or newer may show in wrong colours. Null: 6, as libavif, and 0 with <see cref="Lossless"/>.
+    /// </summary>
+    public int? MatrixCoefficients { get; init; }
+
+    /// <summary>
+    /// The picture as a grid of so many pictures across (1 to 256), each coded by itself and of the same size, 64x64 pixels or more: hardware decoders take pictures up to a level only. 0, here or in
+    /// <see cref="GridRows"/>: as few as level 5.1 allows, which the AVIF Baseline Profile has as its limit (8192x4352 pixels each). Not for animations.
+    /// </summary>
+    public int GridColumns { get; init; } = 1;
+
+    /// <summary>And down.</summary>
+    public int GridRows { get; init; } = 1;
 
     /// <summary>The same for the alpha of pictures with transparency. Null: <see cref="Quality"/>.</summary>
     public int? AlphaQuality { get; init; }

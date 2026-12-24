@@ -1,7 +1,8 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
 // The boxes of an AVIF file (AV1 Image File Format; HEIF, ISO/IEC 23008-12; ISO/IEC 14496-12) in front of its coded pictures: one picture as an item with its
-// properties, its alpha as an auxiliary item, EXIF and XMP as items that describe it; an animation as tracks besides, whose first frame is the item.
+// properties, its alpha as an auxiliary item, EXIF and XMP as items that describe it; a grid as an item that is derived from its cells, which are hidden items; an
+// animation as tracks besides, whose first frame is the item.
 // Host-side container bookkeeping: no picture data comes here, only where it lies.
 
 using SpawnDev.Codecs.Container.Mp4;
@@ -15,31 +16,42 @@ internal readonly record struct AvifSample(int From, int Length, bool Key);
 /// <summary>The coded pictures of the colours or of the alpha, and their av1C box.</summary>
 internal sealed record AvifStream(byte[] Configuration, bool Monochrome, List<AvifSample> Samples);
 
+/// <summary>How the picture is stored: as a grid of so many coded ones (1, 1: as one), their size, bits a sample and the matrix (H.273).</summary>
+internal readonly record struct AvifStorage(int Columns, int Rows, int CellWidth, int CellHeight, int BitDepth, int Matrix)
+{
+    public int Cells => Columns * Rows;
+}
+
 internal static class AvifWriter
 {
     private const string AlphaType = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
     private const int Timescale = 1000;   // milliseconds
 
-    /// <summary>The highest level (seq_level_idx) of the AVIF Baseline Profile: 5.1.</summary>
-    private const int BaselineLevel = 13;
+    /// <summary>The highest levels (seq_level_idx) of the AVIF profiles: 5.1, and of the Advanced Profile's still pictures 6.0.</summary>
+    private const int BaselineLevel = 13, AdvancedLevel = 16;
 
-    private sealed record Item(string Type, string Name, string? ContentType, long At, long Length, List<int> Properties, string? Reference);
+    /// <summary>An item, and what it refers to: <paramref name="Reference"/> is the kind, <paramref name="To"/> the items.</summary>
+    private sealed record Item(string Type, string Name, string? ContentType, long At, long Length, List<int> Properties, string? Reference = null, int[]? To = null, bool Hidden = false);
 
     /// <summary>
     /// The file up to its first coded picture. <paramref name="coded"/>: the bytes of all of them. <paramref name="delays"/>: each frame's milliseconds, or null for a still picture.
     /// <paramref name="orientation"/>: as EXIF counts it.
     /// </summary>
-    public static byte[] Head(int width, int height, AvifStream colour, AvifStream? alpha, long coded, int orientation, IReadOnlyList<int>? delays, AvifEncodeOptions o)
+    public static byte[] Head(int width, int height, AvifStorage storage, AvifStream colour, AvifStream? alpha, long coded, int orientation, IReadOnlyList<int>? delays, AvifEncodeOptions o)
     {
         byte[] exif = ExifItem(o.Exif), xmp = o.Xmp ?? Array.Empty<byte>();
         // the boxes say where things lie, in numbers of a fixed size: they are as long wherever that is
-        byte[] Build(long start) => Boxes(width, height, colour, alpha, coded, start, exif, xmp, orientation, delays, o);
+        byte[] Build(long start) => Boxes(width, height, storage, colour, alpha, coded, start, exif, xmp, orientation, delays, o);
         byte[] head = Build(Build(0).Length);
         return head;
     }
 
-    /// <summary>The longest head there can be for <paramref name="frames"/> pictures.</summary>
-    public static long MaxHead(int frames, AvifEncodeOptions o) => 4096L + 2L * (o.IccProfile?.Length ?? 0) + (o.Exif?.Length ?? 0) + (o.Xmp?.Length ?? 0) + frames * 48L;
+    /// <summary>The longest head there can be for <paramref name="pictures"/> frames or cells of a grid (an item with an alpha item each: names, places, references and properties).</summary>
+    public static long MaxHead(int pictures, AvifEncodeOptions o) => 4096L + 2L * (o.IccProfile?.Length ?? 0) + (o.Exif?.Length ?? 0) + (o.Xmp?.Length ?? 0) + pictures * 160L;
+
+    /// <summary>The data of a grid item: its rows and columns and the size of what it shows.</summary>
+    private static byte[] GridItem(int width, int height, AvifStorage storage) =>
+        new byte[] { 0, 0, (byte)(storage.Rows - 1), (byte)(storage.Columns - 1), (byte)(width >> 8), (byte)width, (byte)(height >> 8), (byte)height };
 
     /// <summary>The Exif item: how far behind the four bytes the TIFF structure starts, and the block.</summary>
     private static byte[] ExifItem(byte[]? exif)
@@ -79,13 +91,16 @@ internal static class AvifWriter
         return 1;
     }
 
-    private static byte[] Boxes(int width, int height, AvifStream colour, AvifStream? alpha, long coded, long start, byte[] exif, byte[] xmp, int orientation,
+    private static byte[] Boxes(int width, int height, AvifStorage storage, AvifStream colour, AvifStream? alpha, long coded, long start, byte[] exif, byte[] xmp, int orientation,
         IReadOnlyList<int>? delays, AvifEncodeOptions o)
     {
         var s = new MemoryStream();
         var brands = new List<string> { "avif", "mif1", "miaf" };
         if (delays != null) brands.InsertRange(1, new[] { "avis", "msf1", "iso8" });
-        if ((colour.Configuration[1] & 31) <= BaselineLevel && (alpha == null || (alpha.Configuration[1] & 31) <= BaselineLevel)) brands.Add("MA1B");
+        // the AVIF profiles: AV1's main profile (4:2:0, 10 bits at most), or its high one too (4:4:4)
+        bool Within(int profile, int level) => new[] { colour, alpha }.All(s => s == null || s.Configuration[1] >> 5 <= profile && (s.Configuration[1] & 31) <= level);
+        if (Within(0, BaselineLevel)) brands.Add("MA1B");
+        else if (Within(1, delays == null ? AdvancedLevel : BaselineLevel)) brands.Add("MA1A");
         Box(s, "ftyp", b =>
         {
             Str(b, delays == null ? "avif" : "avis");
@@ -93,6 +108,8 @@ internal static class AvifWriter
             foreach (string brand in brands) Str(b, brand);
         });
 
+        // the items that are made of others
+        var derived = new List<(int Item, int[] Of)>();
         // the properties of the items; those that several have are there once
         var properties = new List<byte[]>();
         int Property(string type, bool essential, bool full, Action<Stream> body)
@@ -109,24 +126,46 @@ internal static class AvifWriter
             }
             return (essential ? 0x80 : 0) | (index + 1);
         }
-        List<int> Of(AvifStream stream, bool isAlpha)
+        // a coded picture has its AV1 configuration, one that is shown (a grid, or the only coded one) how it is turned
+        List<int> Of(AvifStream stream, bool isAlpha, int w, int h, bool isCoded, bool isShown)
         {
+            int channels = stream.Monochrome ? 1 : 3;
             var list = new List<int>
             {
-                Property("ispe", false, true, b => { U32(b, (uint)width); U32(b, (uint)height); }),
-                Property("pixi", false, true, b => { b.WriteByte((byte)(stream.Monochrome ? 1 : 3)); for (int i = 0; i < (stream.Monochrome ? 1 : 3); i++) b.WriteByte(8); }),
-                Property("av1C", true, false, b => b.Write(stream.Configuration)),
+                Property("ispe", false, true, b => { U32(b, (uint)w); U32(b, (uint)h); }),
+                Property("pixi", false, true, b => { b.WriteByte((byte)channels); for (int i = 0; i < channels; i++) b.WriteByte((byte)storage.BitDepth); }),
             };
+            if (isCoded) list.Add(Property("av1C", true, false, b => b.Write(stream.Configuration)));
             if (isAlpha) list.Add(Property("auxC", false, true, b => { Str(b, AlphaType); b.WriteByte(0); }));
-            else foreach (var body in Colours(o)) list.Add(Property("colr", false, false, body));
-            foreach (var (type, value) in Turns(orientation)) list.Add(Property(type, true, false, b => b.WriteByte(value)));
+            else foreach (var body in Colours(o, storage.Matrix)) list.Add(Property("colr", false, false, body));
+            if (isShown) foreach (var (type, value) in Turns(orientation)) list.Add(Property(type, true, false, b => b.WriteByte(value)));
             return list;
         }
 
-        var items = new List<Item> { new("av01", "Color", null, start + colour.Samples[0].From, colour.Samples[0].Length, Of(colour, false), null) };
-        if (alpha != null) items.Add(new("av01", "Alpha", null, start + alpha.Samples[0].From, alpha.Samples[0].Length, Of(alpha, true), "auxl"));
-        if (exif.Length > 0) items.Add(new("Exif", "Exif", null, start - xmp.Length - exif.Length, exif.Length, new(), "cdsc"));
-        if (xmp.Length > 0) items.Add(new("mime", "XMP", "application/rdf+xml", start - xmp.Length, xmp.Length, new(), "cdsc"));
+        // in front of the coded pictures: the grid (one for colours and alpha), EXIF, XMP
+        byte[] grid = storage.Cells > 1 ? GridItem(width, height, storage) : Array.Empty<byte>();
+        var items = new List<Item>();
+        void Add(AvifStream stream, bool isAlpha)
+        {
+            string name = isAlpha ? "Alpha" : "Color";
+            string? kind = isAlpha ? "auxl" : null;
+            int[]? to = isAlpha ? new[] { 1 } : null;
+            if (grid.Length == 0)
+            {
+                items.Add(new("av01", name, null, start + stream.Samples[0].From, stream.Samples[0].Length, Of(stream, isAlpha, width, height, true, true), kind, to));
+                return;
+            }
+            int cells = storage.Cells, first = items.Count + 2;
+            items.Add(new("grid", name, null, start - xmp.Length - exif.Length - grid.Length, grid.Length, Of(stream, isAlpha, width, height, false, true), kind, to));
+            derived.Add((first - 1, Enumerable.Range(first, cells).ToArray()));
+            var ofCells = Of(stream, isAlpha, storage.CellWidth, storage.CellHeight, true, false);
+            foreach (var cell in stream.Samples) items.Add(new("av01", name, null, start + cell.From, cell.Length, ofCells, Hidden: true));
+        }
+        Add(colour, false);
+        if (alpha != null) Add(alpha, true);
+        if (exif.Length > 0) items.Add(new("Exif", "Exif", null, start - xmp.Length - exif.Length, exif.Length, new(), "cdsc", new[] { 1 }));
+        if (xmp.Length > 0) items.Add(new("mime", "XMP", "application/rdf+xml", start - xmp.Length, xmp.Length, new(), "cdsc", new[] { 1 }));
+        if (items.Count > ushort.MaxValue) throw new ArgumentException("The grid has too many cells for one file.", nameof(o));
         Full(s, "meta", 0, 0, m =>
         {
             Full(m, "hdlr", 0, 0, b => { U32(b, 0); Str(b, "pict"); Zero(b, 13); });
@@ -148,7 +187,7 @@ internal static class AvifWriter
             {
                 U16(b, (ushort)items.Count);
                 for (int i = 0; i < items.Count; i++)
-                    Full(b, "infe", 2, 0, e =>
+                    Full(b, "infe", 2, items[i].Hidden ? 1u : 0u, e =>
                     {
                         U16(e, (ushort)(i + 1));
                         U16(e, 0);
@@ -163,8 +202,10 @@ internal static class AvifWriter
             if (items.Count > 1)
                 Full(m, "iref", 0, 0, b =>
                 {
-                    for (int i = 1; i < items.Count; i++)
-                        Box(b, items[i].Reference!, r => { U16(r, (ushort)(i + 1)); U16(r, 1); U16(r, 1); });
+                    void Reference(string kind, int from, int[] to) => Box(b, kind, r => { U16(r, (ushort)from); U16(r, (ushort)to.Length); foreach (int item in to) U16(r, (ushort)item); });
+                    foreach (var (item, cells) in derived) Reference("dimg", item, cells);
+                    for (int i = 0; i < items.Count; i++)
+                        if (items[i].Reference is { } kind) Reference(kind, i + 1, items[i].To!);
                 });
             Box(m, "iprp", b =>
             {
@@ -194,26 +235,27 @@ internal static class AvifWriter
                     U32(b, 0x00010000); U16(b, 0x0100); Zero(b, 10); Matrix(b); Zero(b, 24);
                     U32(b, alpha == null ? 2u : 3u);
                 });
-                Track(m, 1, width, height, colour, false, start, play, whole, orientation, delays, o);
-                if (alpha != null) Track(m, 2, width, height, alpha, true, start, play, whole, orientation, delays, o);
+                Track(m, 1, width, height, storage.Matrix, colour, false, start, play, whole, orientation, delays, o);
+                if (alpha != null) Track(m, 2, width, height, storage.Matrix, alpha, true, start, play, whole, orientation, delays, o);
             });
         }
-        U32(s, (uint)(8 + exif.Length + xmp.Length + coded));
+        U32(s, (uint)(8 + grid.Length + exif.Length + xmp.Length + coded));
         Str(s, "mdat");
+        s.Write(grid);
         s.Write(exif);
         s.Write(xmp);
         return s.ToArray();
     }
 
     /// <summary>The contents of the picture's colr boxes: the ICC profile, and the numbers.</summary>
-    private static List<Action<Stream>> Colours(AvifEncodeOptions o)
+    private static List<Action<Stream>> Colours(AvifEncodeOptions o, int matrix)
     {
         var list = new List<Action<Stream>>();
         if (o.IccProfile is { Length: > 0 } icc) list.Add(b => { Str(b, "prof"); b.Write(icc); });
         list.Add(b =>
         {
             Str(b, "nclx");
-            U16(b, (ushort)o.ColorPrimaries); U16(b, (ushort)o.TransferCharacteristics); U16(b, AvifEncoderGpu.Matrix);
+            U16(b, (ushort)o.ColorPrimaries); U16(b, (ushort)o.TransferCharacteristics); U16(b, (ushort)matrix);
             b.WriteByte(0x80);   // full range
         });
         return list;
@@ -232,7 +274,7 @@ internal static class AvifWriter
         _ => new(),
     };
 
-    private static void Track(Stream moov, uint id, int width, int height, AvifStream stream, bool isAlpha, long start, ulong play, ulong whole, int orientation,
+    private static void Track(Stream moov, uint id, int width, int height, int matrix, AvifStream stream, bool isAlpha, long start, ulong play, ulong whole, int orientation,
         IReadOnlyList<int> delays, AvifEncodeOptions o)
     {
         var samples = stream.Samples;
@@ -269,7 +311,7 @@ internal static class AvifWriter
                                 Zero(e, 32); U16(e, 0x0018); U16(e, 0xFFFF);
                                 Box(e, "av1C", c => c.Write(stream.Configuration));
                                 if (isAlpha) Full(e, "auxi", 0, 0, c => { Str(c, AlphaType); c.WriteByte(0); });
-                                else foreach (var body in Colours(o)) Box(e, "colr", body);
+                                else foreach (var body in Colours(o, matrix)) Box(e, "colr", body);
                                 foreach (var (type, value) in Turns(orientation)) Box(e, type, c => c.WriteByte(value));
                                 // coding constraints: whether every reference is an intra picture (no), intra blocks in other pictures (yes), references a picture has at most
                                 Full(e, "ccst", 0, 0, c => U32(c, 1u << 30 | (samples.All(x => x.Key) ? 0u : 1u) << 26));

@@ -158,7 +158,17 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
-    /// <summary>The planes made of RGBA pixels against exact arithmetic: the nearest value, but for halves' closest neighbours; chroma of what can be seen.</summary>
+    /// <summary>Y, U and V (or what a matrix has in their place) of a colour, exactly: 1 is the largest value, chroma lies around 0 (but for matrix 0).</summary>
+    private static (double Y, double U, double V) AvifExact(double r, double g, double b, int matrix)
+    {
+        if (matrix == 0) return (g, b, r);
+        if (matrix == 8) return ((r + 2 * g + b) / 4, (2 * g - r - b) / 4, (r - b) / 2);
+        var (red, blue) = matrix switch { 1 => (0.2126, 0.0722), 9 => (0.2627, 0.0593), _ => (0.299, 0.114) };
+        double y = red * r + (1 - red - blue) * g + blue * b;
+        return (y, (b - y) / (2 * (1 - blue)), (r - y) / (2 * (1 - red)));
+    }
+
+    /// <summary>The planes made of RGBA pixels against exact arithmetic, for every kind of pixels and planes: the nearest value; chroma of what can be seen; a part of a picture, with pixels repeated behind its edge.</summary>
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task AvifEncoderGpu_Planes_AreTheNearestValues()
     {
@@ -170,53 +180,79 @@ public abstract partial class CodecsTestBase
             await kernels.EnsureKernelsAsync();
             var failures = new List<string>();
             var random = new Random(92);
-            foreach (var (w, h) in new[] { (64, 48), (33, 17), (2, 3), (1, 1) })
-                foreach (int kind in new[] { 0, 1, 2, 3 })   // colours and alpha, opaque colours, greys and alpha, opaque greys
-                {
-                    const int first = 5;   // pixels in front of the picture
-                    var rgba = new byte[(first + w * h) * 4];
-                    random.NextBytes(rgba);
-                    for (int i = first; i < first + w * h; i++)
+            const PixelFormat narrow = PixelFormat.Rgba8, wide = PixelFormat.Rgba16;
+            const ChromaSampling half = ChromaSampling.Yuv420, full = ChromaSampling.Yuv444;
+            foreach (var format in new AvifPlanesFormat[]
+            {
+                new(), new(narrow, 10, 9, 9, half), new(wide, 10, 1, 1, half), new(wide, 12, 6, 1, full), new(narrow, 8, 6, 1, full), new(narrow, 8, 0, 1, full), new(wide, 12, 0, 1, full),
+                new(narrow, 10, 16, 1, full), new(wide, 12, 16, 1, full), new(narrow, 8, 8, 1, half), new(wide, 8, 6, 1, half), new(narrow, 10, 6, 1, ChromaSampling.Yuv422),
+            })
+                foreach (var (w, h) in new[] { (64, 48), (33, 17), (2, 3), (1, 1) })
+                    foreach (int kind in new[] { 0, 1, 2, 3 })   // colours and alpha, opaque colours, greys and alpha, opaque greys
                     {
-                        if (kind >= 2) rgba[4 * i + 1] = rgba[4 * i + 2] = rgba[4 * i];
-                        rgba[4 * i + 3] = (kind & 1) != 0 ? (byte)255 : random.Next(4) switch { 0 => (byte)0, 1 => (byte)255, _ => rgba[4 * i + 3] };
-                    }
-                    rgba[4 * first + 3] = (byte)((kind & 1) != 0 ? 255 : 7);   // (some transparency also in the smallest one)
-                    if (kind < 2) (rgba[4 * first], rgba[4 * first + 1]) = (200, 100);
-                    var a = AvifEncodeKernels.Arguments(w, h, out long length);
-                    a.First = first;
-                    using var source = DeviceVerify.Upload(acc, rgba);
-                    using var planes = DeviceVerify.Poisoned(acc, length);
-                    using var found = acc.Allocate1D(new int[1]);
-                    kernels.Planes(source.View, planes.View, found.View, a);
-                    byte[] got = await DeviceTransfer.DownloadAsync(planes.View, length);
-                    int facts = (await found.View.CopyToHostAsync())[0];
-                    string what = $"{w}x{h} kind {kind}";
-                    Equal((kind < 2 ? AvifEncodeKernels.Coloured : 0) | ((kind & 1) == 0 ? AvifEncodeKernels.Transparent : 0), facts, $"{what}: found");
-                    void Near(double exact, byte value, string where)
-                    {
-                        if (Math.Abs(Math.Clamp(exact, 0, 255) - value) > 0.503) failures.Add($"{what} {where}: {value}, exactly {exact:F4}");
-                    }
-                    byte At(int x, int y, int channel) => rgba[4 * (first + Math.Min(y, h - 1) * w + Math.Min(x, w - 1)) + channel];
-                    for (int y = 0; y < h; y++)
-                        for (int x = 0; x < w; x++)
+                        // the planes are of a part of a picture: pixels in front of it, longer rows, and with kind 1 a column and a row more than there are pixels for
+                        int bytes = format.Input == wide ? 2 : 1, most = bytes == 2 ? 65535 : 255, stride = w + 3, beyond = kind == 1 && w > 1 ? 1 : 0;
+                        const int first = 5;
+                        var values = new int[(first + stride * h) * 4];
+                        for (int i = 0; i < values.Length; i++) values[i] = random.Next(most + 1);
+                        for (int i = 0; i < values.Length; i += 4)
                         {
-                            Near(0.299 * At(x, y, 0) + 0.587 * At(x, y, 1) + 0.114 * At(x, y, 2), got[y * w + x], $"luma ({x}, {y})");
-                            if (got[a.AlphaAt + y * w + x] != At(x, y, 3)) failures.Add($"{what} alpha ({x}, {y})");
+                            if (kind >= 2) values[i + 1] = values[i + 2] = values[i];
+                            values[i + 3] = (kind & 1) != 0 ? most : random.Next(4) switch { 0 => 0, 1 => most, _ => values[i + 3] };
                         }
-                    int cw = (w + 1) / 2, ch = (h + 1) / 2;
-                    for (int y = 0; y < ch; y++)
-                        for (int x = 0; x < cw; x++)
+                        values[4 * first + 3] = (kind & 1) != 0 ? most : most / 30;   // (some transparency also in the smallest one)
+                        if (kind < 2) (values[4 * first], values[4 * first + 1]) = (most * 4 / 5, most * 2 / 5);
+                        var rgba = new byte[values.Length * bytes];
+                        for (int i = 0; i < values.Length; i++)
                         {
-                            var pixels = Enumerable.Range(0, 4).Select(k => (X: 2 * x + (k & 1), Y: 2 * y + (k >> 1))).ToArray();
-                            var seen = pixels.Where(p => At(p.X, p.Y, 3) != 0).ToArray();
-                            if (seen.Length == 0) seen = pixels;
-                            double Mean(int channel) => seen.Average(p => (double)At(p.X, p.Y, channel));
-                            double r = Mean(0), g = Mean(1), b = Mean(2), luma = 0.299 * r + 0.587 * g + 0.114 * b;
-                            Near(128 + (b - luma) / 1.772, got[a.UAt + y * cw + x], $"U ({x}, {y})");
-                            Near(128 + (r - luma) / 1.402, got[a.VAt + y * cw + x], $"V ({x}, {y})");
+                            rgba[i * bytes] = (byte)values[i];
+                            if (bytes == 2) rgba[2 * i + 1] = (byte)(values[i] >> 8);
                         }
-                }
+                        var a = AvifEncodeKernels.Arguments(w, h, format, out long length);
+                        (a.First, a.Stride, a.LastX, a.LastY) = (first, stride, w - 1 - beyond, h - 1 - beyond);
+                        using var source = DeviceVerify.Upload(acc, rgba);
+                        using var planes = DeviceVerify.Poisoned(acc, length);
+                        using var found = acc.Allocate1D(new int[1]);
+                        kernels.Planes(source.View, planes.View, found.View, a);
+                        byte[] got = await DeviceTransfer.DownloadAsync(planes.View, length);
+                        int facts = (await found.View.CopyToHostAsync())[0];
+                        string what = $"{format.Input}, {format.BitDepth} bits, matrix {format.Matrix}, {format.Chroma}, {w}x{h} kind {kind}";
+                        Equal((kind < 2 ? AvifEncodeKernels.Coloured : 0) | ((kind & 1) == 0 ? AvifEncodeKernels.Transparent : 0), facts, $"{what}: found");
+                        int top = (1 << format.BitDepth) - 1, middle = format.Matrix == 0 ? 0 : 1 << (format.BitDepth - 1);
+                        int Got(int start, int i) => format.BitDepth == 8 ? got[start + i] : got[start + 2 * i] | got[start + 2 * i + 1] << 8;
+                        void Near(double exact, int value, string where)
+                        {
+                            if (Math.Abs(Math.Clamp(exact, 0, top) - value) > 0.50001) failures.Add($"{what} {where}: {value}, exactly {exact:F5}");
+                        }
+                        double At(int x, int y, int channel) => values[4 * (first + Math.Min(y, a.LastY) * stride + Math.Min(x, a.LastX)) + channel] / (double)most;
+                        int Whole(int x, int y, int channel) => (int)Math.Floor(At(x, y, channel) * (top >> 2) + 0.5);   // YCgCo-Re's integers
+                        for (int y = 0; y < h; y++)
+                            for (int x = 0; x < w; x++)
+                            {
+                                Near(At(x, y, 3) * top, Got(a.AlphaAt, y * w + x), $"alpha ({x}, {y})");
+                                if (format.Matrix != 16)
+                                {
+                                    Near(AvifExact(At(x, y, 0), At(x, y, 1), At(x, y, 2), format.Matrix).Y * top, Got(0, y * w + x), $"luma ({x}, {y})");
+                                    continue;
+                                }
+                                int co = Whole(x, y, 0) - Whole(x, y, 2), t = Whole(x, y, 2) + (co >> 1), cg = Whole(x, y, 1) - t;
+                                var three = (Got(0, y * w + x), Got(a.UAt, y * w + x) - middle, Got(a.VAt, y * w + x) - middle);
+                                if (three != (t + (cg >> 1), cg, co)) failures.Add($"{what} ({x}, {y}): {three}, is {(t + (cg >> 1), cg, co)}");
+                            }
+                        if (format.Matrix == 16) continue;
+                        int sx = format.SubsamplingX, sy = format.SubsamplingY, cw = (w + sx) >> sx, ch = (h + sy) >> sy;
+                        for (int y = 0; y < ch; y++)
+                            for (int x = 0; x < cw; x++)
+                            {
+                                var pixels = (from dy in Enumerable.Range(0, sy + 1) from dx in Enumerable.Range(0, sx + 1) select (X: Math.Min((x << sx) + dx, w - 1), Y: Math.Min((y << sy) + dy, h - 1))).ToArray();
+                                var seen = pixels.Where(p => Math.Floor(At(p.X, p.Y, 3) * top + 0.5) > 0).ToArray();
+                                if (seen.Length == 0) seen = pixels;
+                                double Mean(int channel) => seen.Average(p => At(p.X, p.Y, channel));
+                                var (_, u, v) = AvifExact(Mean(0), Mean(1), Mean(2), format.Matrix);
+                                Near(middle + u * top, Got(a.UAt, y * cw + x), $"U ({x}, {y})");
+                                Near(middle + v * top, Got(a.VAt, y * cw + x), $"V ({x}, {y})");
+                            }
+                    }
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
