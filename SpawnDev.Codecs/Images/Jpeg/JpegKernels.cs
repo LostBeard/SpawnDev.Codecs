@@ -4,8 +4,9 @@
 // scalars (the metadata block):
 //
 //   0. EcsSummary   (1 thread / 4 KB)  per chunk: where entropy-coded data ends, RSTn count (exact, see the kernel).
-//   1. ScanMarkers  (1 thread, resumable launches of ScanBudget work) walks the marker segments: frame header, quantization / Huffman tables, restart
-//                                      interval, JFIF / Adobe / EXIF facts, one scan-table entry per SOS (including the
+//   1. ScanMarkers  (1 thread, resumable launches of ScanBudget work) walks the marker segments: frame header, quantization / Huffman tables,
+//                                      arithmetic conditioning, restart interval, the height a DNL marker gives,
+//                                      JFIF / Adobe / EXIF facts, one scan-table entry per SOS (including the
 //                                      end of its entropy-coded data). Quantization tables are latched per component at
 //                                      the component's first scan, Huffman tables are snapshotted per scan.
 //   2. ClearCoef    (1 thread / coef)  zeroes the coefficient buffer.
@@ -21,6 +22,9 @@
 //                                      other integral ratios) + libjpeg fixed-point YCbCr / YCCK colour conversion ->
 //                                      RGBA8 / RGBA16.
 //   8. Orient       (1 thread / pixel) optional EXIF orientation transform.
+//
+// Files with arithmetic coding, with more than 8 bits a sample and lossless files take other kernels for 5 to 7
+// (JpegArithmeticKernels, JpegWideKernels, JpegLosslessKernels), loaded with the first such file.
 //
 // The arithmetic mirrors libjpeg-turbo (jidctint.c, jdsample.c, jdcolor.c) so the output is bit-exact with it.
 
@@ -353,7 +357,9 @@ public sealed class JpegKernels : IDisposable
             int width = Be16(f, p + 3);
             int nc = f[p + 5];
             bool badCompCount = (nc != 1) & (nc != 3) & (nc != 4);
-            if (prec != 8)
+            bool badPrecision = (prec != 8) & (prec != 12);
+            if (marker == 0xC3) badPrecision = (prec < 2) | (prec > 16);
+            if (badPrecision)
             {
                 err = (int)JpegError.UnsupportedPrecision;
                 meta[JpegMeta.ErrorDetail] = prec;
@@ -372,12 +378,7 @@ public sealed class JpegKernels : IDisposable
                 err = (int)JpegError.BadFrameHeader;
                 meta[JpegMeta.ErrorDetail] = 1;
             }
-            else if (height == 0)
-            {
-                err = (int)JpegError.BadFrameHeader;
-                meta[JpegMeta.ErrorDetail] = 2;
-            }
-            else
+            else   // (a height of zero: a DNL marker after the first scan gives it)
             {
                 int maxH = 1;
                 int maxV = 1;
@@ -419,10 +420,13 @@ public sealed class JpegKernels : IDisposable
                 meta[JpegMeta.MaxV] = maxV;
                 meta[JpegMeta.SofSeen] = 1;
                 meta[JpegMeta.FirstCompId] = f[p + 6];
+                bool arithmetic = (marker == 0xC9) | (marker == 0xCA);
                 int sofType = 0;
-                if (marker == 0xC1) sofType = 1;
-                if (marker == 0xC2) sofType = 2;
+                if ((marker == 0xC1) | (marker == 0xC9)) sofType = 1;
+                if ((marker == 0xC2) | (marker == 0xCA)) sofType = 2;
+                if (marker == 0xC3) sofType = 3;
                 meta[JpegMeta.SofType] = sofType;
+                meta[JpegMeta.Arithmetic] = arithmetic ? 1 : 0;
             }
         }
         return err;
@@ -457,6 +461,23 @@ public sealed class JpegKernels : IDisposable
                 q += 1 + need;
             }
             go2 = (q < end) & (err == 0);
+        }
+        return err;
+    }
+
+    /// <summary>Arithmetic conditioning (T.81 B.2.4.3): the bounds of the small DC differences, and up to which coefficient the AC magnitudes count as low.</summary>
+    private static int ParseDac(ArrayView<byte> f, int p, int n, ArrayView<int> meta)
+    {
+        int err = (n & 1) != 0 ? (int)JpegError.BadArithmeticTable : 0;
+        for (int i = 0; i + 1 < n; i += 2)
+        {
+            int tc = f[p + i] >> 4;
+            int tb = f[p + i] & 15;
+            int v = f[p + i + 1];
+            bool bad = (tc > 1) | (tb > 3);
+            if (tc == 0) bad = bad | ((v & 15) > (v >> 4));
+            if (bad) err = (int)JpegError.BadArithmeticTable;
+            else meta[JpegMeta.ArithCond + tc * 4 + tb] = v;
         }
         return err;
     }
@@ -531,6 +552,7 @@ public sealed class JpegKernels : IDisposable
                 int ah = f[p + 3 + 2 * ns] >> 4;
                 int al = f[p + 3 + 2 * ns] & 15;
                 int sofType = meta[JpegMeta.SofType];
+                bool arithmetic = meta[JpegMeta.Arithmetic] != 0;
                 int blocksInMcu = 0;
                 int dcNeeded = 0;
                 int acNeeded = 0;
@@ -591,6 +613,12 @@ public sealed class JpegKernels : IDisposable
                         if (dcBand) { if (ah == 0) dcNeeded = 1; }
                         else acNeeded = 1;
                     }
+                    else if (sofType == 3)
+                    {
+                        // ss is the predictor, al the point transform; the differences are coded with a DC table.
+                        badParams = (ss < 1) | (ss > 7) | (se != 0) | (ah != 0) | (al >= meta[JpegMeta.Precision]);
+                        dcNeeded = 1;
+                    }
                     else
                     {
                         badParams = (ss != 0) | (se != 63) | (ah != 0) | (al != 0);
@@ -602,6 +630,11 @@ public sealed class JpegKernels : IDisposable
                         err = (int)JpegError.BadScanHeader;
                         meta[JpegMeta.ErrorDetail] = 5;           // invalid spectral / approximation parameters
                     }
+                    if (arithmetic)
+                    {
+                        dcNeeded = 0;
+                        acNeeded = 0;
+                    }
                 }
                 if (err == 0)
                 {
@@ -611,7 +644,9 @@ public sealed class JpegKernels : IDisposable
                         int ci = meta[sb + JpegMeta.ScComp + i];
                         int tt = meta[sb + JpegMeta.ScTables + i];
                         int c = JpegMeta.CompIn + ci * JpegMeta.CompInStride;
-                        if (meta[c + JpegMeta.CiLatched] == 0)
+                        meta[sb + JpegMeta.ScArith + i] = meta[JpegMeta.ArithCond + (tt >> 4)] | (meta[JpegMeta.ArithCond + 4 + (tt & 15)] << 8);
+                        // (a lossless file has no quantization)
+                        if ((meta[c + JpegMeta.CiLatched] == 0) & (sofType != 3))
                         {
                             int tq = meta[c + JpegMeta.CiTq];
                             if (meta[JpegMeta.QuantDefined + tq] == 0)
@@ -713,6 +748,17 @@ public sealed class JpegKernels : IDisposable
             meta[JpegMeta.Orientation] = 1;
             int work = JpegMeta.MaxHuffSets * JpegMeta.RawSetStride;
             for (int t = 0; t < 8; t++) huffRaw[work + t * JpegMeta.RawTableStride] = 0;
+            // A file may leave the standard Huffman tables out (Motion JPEG frames do): they are there from the start, as in libjpeg-turbo.
+            for (int i = 0; i < 2 * JpegMeta.RawTableStride; i++)
+            {
+                huffRaw[work + i] = consts[JpegMeta.KStdHuff + i];
+                huffRaw[work + 4 * JpegMeta.RawTableStride + i] = consts[JpegMeta.KStdHuff + 2 * JpegMeta.RawTableStride + i];
+            }
+            for (int t = 0; t < 4; t++)
+            {
+                meta[JpegMeta.ArithCond + t] = 0x10;          // T.81's defaults: lower bound 0, upper bound 1,
+                meta[JpegMeta.ArithCond + 4 + t] = 5;         // and Kx = 5
+            }
             bool soi = false;
             if (fileLen >= 2) soi = (file[0] == 0xFF) & (file[1] == 0xD8);
             if (!soi) err = (int)JpegError.NotJpeg;
@@ -816,10 +862,9 @@ public sealed class JpegKernels : IDisposable
                                 bool parsed = (marker == 0xC4) | (marker == 0xDB) | (marker == 0xE1) | (marker == 0xDA)
                                             | (marker == 0xC0) | (marker == 0xC1) | (marker == 0xC2);
                                 if (parsed) cost += n;
-                                bool sofKnown = (marker == 0xC0) | (marker == 0xC1) | (marker == 0xC2);
-                                bool unsupportedSof = (marker == 0xC3) | ((marker >= 0xC5) & (marker <= 0xC7))
-                                                    | ((marker >= 0xC9) & (marker <= 0xCB)) | ((marker >= 0xCD) & (marker <= 0xCF))
-                                                    | (marker == 0xC8) | (marker == 0xCC) | (marker == 0xDC);
+                                bool sofKnown = ((marker >= 0xC0) & (marker <= 0xC3)) | (marker == 0xC9) | (marker == 0xCA);
+                                bool unsupportedSof = ((marker >= 0xC5) & (marker <= 0xC8)) | (marker == 0xCB)
+                                                    | ((marker >= 0xCD) & (marker <= 0xCF));
                                 if (sofKnown)
                                 {
                                     err = ParseSof(file, p, n, meta, marker);
@@ -833,9 +878,28 @@ public sealed class JpegKernels : IDisposable
                                 {
                                     err = ParseDht(file, p, n, meta, huffRaw);
                                 }
+                                else if (marker == 0xCC)
+                                {
+                                    err = ParseDac(file, p, n, meta);
+                                }
                                 else if (marker == 0xDB)
                                 {
                                     err = ParseDqt(file, p, n, meta, consts);
+                                }
+                                else if (marker == 0xDC)
+                                {
+                                    // DNL: the number of lines, right after the first scan, for a frame header that has zero.
+                                    bool placed = (n == 2) & (meta[JpegMeta.SofSeen] != 0) & (meta[JpegMeta.ScanCount] == 1);
+                                    if (!placed)
+                                    {
+                                        err = (int)JpegError.BadMarker;
+                                        meta[JpegMeta.ErrorDetail] = marker;
+                                    }
+                                    else
+                                    {
+                                        if (meta[JpegMeta.Height] == 0) meta[JpegMeta.Height] = Be16(file, p);
+                                        if (headerOnly != 0) done = 1;
+                                    }
                                 }
                                 else if (marker == 0xDD)
                                 {
@@ -850,7 +914,7 @@ public sealed class JpegKernels : IDisposable
                                     {
                                         int sb = JpegMeta.Scans + (meta[JpegMeta.ScanCount] - 1) * JpegMeta.ScanStride;
                                         segEnd = meta[sb + JpegMeta.ScEcsEnd];
-                                        if (headerOnly != 0) done = 1;
+                                        if ((headerOnly != 0) & (meta[JpegMeta.Height] != 0)) done = 1;
                                     }
                                 }
                                 else if (marker == 0xE0)
@@ -914,6 +978,11 @@ public sealed class JpegKernels : IDisposable
             {
                 if (meta[JpegMeta.SofSeen] == 0) err = (int)JpegError.NoFrame;
                 else if (meta[JpegMeta.ScanCount] == 0) err = (int)JpegError.NoImageData;
+                else if (meta[JpegMeta.Height] == 0)
+                {
+                    err = (int)JpegError.BadFrameHeader;
+                    meta[JpegMeta.ErrorDetail] = 2;
+                }
             }
             meta[JpegMeta.Error] = err;
             meta[JpegMeta.ScanPhase] = 2;
@@ -936,6 +1005,8 @@ public sealed class JpegKernels : IDisposable
         int set = meta[JpegMeta.Scans + scan * JpegMeta.ScanStride + JpegMeta.ScHuffSet];
         int raw = set * JpegMeta.RawSetStride + t * JpegMeta.RawTableStride;
         int d = t * JpegMeta.HuffStride;
+        // The largest category a DC table may hold: 15, and 16 (a difference of 32768) in a lossless file.
+        int dcLimit = meta[JpegMeta.SofType] == 3 ? 16 : 15;
         huff[d + JpegMeta.HuffDefined] = 0;
         if (huffRaw[raw] != 0)
         {
@@ -963,8 +1034,8 @@ public sealed class JpegKernels : IDisposable
                             for (int s = 0; s < span; s++)
                                 if (baseIdx + s < 512) huff[d + JpegMeta.HuffLookup + baseIdx + s] = (l << 8) | sym;
                         }
-                        // DC tables must not describe a category above 15 (checked for every table: AC symbols are 0..255).
-                        bool dcTooBig = (t < 4) & (sym > 15);
+                        // DC tables must not describe a category above the limit (checked for every table: AC symbols are 0..255).
+                        bool dcTooBig = (t < 4) & (sym > dcLimit);
                         if (dcTooBig) bad = 1;
                     }
                     code += cnt;
@@ -1115,6 +1186,37 @@ public sealed class JpegKernels : IDisposable
         coef[index.X] = 0;
     }
 
+    /// <summary>
+    /// The MCUs restart segment <paramref name="seg"/> of a scan covers: [<paramref name="first"/>, <paramref name="last"/>), in
+    /// rows of <paramref name="mcusX"/>. A scan of one component counts its own blocks, without those that only fill the last MCU.
+    /// <paramref name="unit"/> is the side of a data unit: 8 samples, 1 in a lossless file.
+    /// </summary>
+    internal static void SegmentMcus(ArrayView<int> meta, int scanBase, int seg, int unit, out int mcusX, out int first, out int last)
+    {
+        int mcusY;
+        if (meta[scanBase + JpegMeta.ScNs] == 1)
+        {
+            int c0 = JpegMeta.CompLayout + meta[scanBase + JpegMeta.ScComp] * JpegMeta.CompLayoutStride;
+            mcusX = meta[c0 + JpegMeta.ClWidthInBlocks];
+            mcusY = meta[c0 + JpegMeta.ClHeightInBlocks];
+        }
+        else
+        {
+            int mw = unit * meta[JpegMeta.MaxH];
+            int mh = unit * meta[JpegMeta.MaxV];
+            mcusX = (meta[JpegMeta.Width] + mw - 1) / mw;
+            mcusY = (meta[JpegMeta.Height] + mh - 1) / mh;
+        }
+        int ri = meta[scanBase + JpegMeta.ScRestartInterval];
+        first = 0;
+        last = mcusX * mcusY;
+        if (ri > 0)
+        {
+            first = seg * ri;
+            if (first + ri < last) last = first + ri;
+        }
+    }
+
     private static void DecodeScanKernel(
         Index1D index, ArrayView<byte> file, ArrayView<short> coef, ArrayView<int> meta, ArrayView<int> huff,
         ArrayView<int> segs, ArrayView<int> consts, ArrayView<int> state, int scan, int budget, int round)
@@ -1129,33 +1231,8 @@ public sealed class JpegKernels : IDisposable
         int se = meta[sb + JpegMeta.ScSe];
         int ah = meta[sb + JpegMeta.ScAh];
         int al = meta[sb + JpegMeta.ScAl];
-        int ri = meta[sb + JpegMeta.ScRestartInterval];
         int sofType = meta[JpegMeta.SofType];
-
-        int mcusX;
-        int mcusY;
-        if (ns == 1)
-        {
-            int c0 = JpegMeta.CompLayout + meta[sb + JpegMeta.ScComp] * JpegMeta.CompLayoutStride;
-            mcusX = meta[c0 + JpegMeta.ClWidthInBlocks];
-            mcusY = meta[c0 + JpegMeta.ClHeightInBlocks];
-        }
-        else
-        {
-            int mw = 8 * meta[JpegMeta.MaxH];
-            int mh = 8 * meta[JpegMeta.MaxV];
-            mcusX = (meta[JpegMeta.Width] + mw - 1) / mw;
-            mcusY = (meta[JpegMeta.Height] + mh - 1) / mh;
-        }
-        int total = mcusX * mcusY;
-        int first = 0;
-        int last = total;
-        if (ri > 0)
-        {
-            first = seg * ri;
-            last = first + ri;
-            if (last > total) last = total;
-        }
+        SegmentMcus(meta, sb, seg, 8, out int mcusX, out int first, out int last);
 
         // 0 sequential, 1 DC first, 2 DC refine, 3 AC first, 4 AC refine
         int mode = 0;
@@ -1266,12 +1343,12 @@ public sealed class JpegKernels : IDisposable
     // 6. Dequantize + ISLOW inverse DCT (jidctint.c, CONST_BITS = 13, PASS1_BITS = 2)
     // =================================================================================================================
 
-    private struct Idct8
+    internal struct Idct8
     {
         public int V0, V1, V2, V3, V4, V5, V6, V7;
     }
 
-    private static Idct8 Idct1D(int i0, int i1, int i2, int i3, int i4, int i5, int i6, int i7, int shift)
+    internal static Idct8 Idct1D(int i0, int i1, int i2, int i3, int i4, int i5, int i6, int i7, int shift)
     {
         // Even part
         int z2 = i2;
@@ -1325,7 +1402,7 @@ public sealed class JpegKernels : IDisposable
         return r;
     }
 
-    private static int Pick(Idct8 s, int r)
+    internal static int Pick(Idct8 s, int r)
     {
         int v = s.V0;
         if (r == 1) v = s.V1;
@@ -1586,15 +1663,18 @@ public sealed class JpegKernels : IDisposable
 
         if (fmt == 1)
         {
+            // v * 257 over the whole 16-bit range, or v itself when the caller wants the file's samples
+            int upper = 1;
+            if (meta[JpegMeta.NativeSamples] != 0) upper = 0;
             int o = i * 8;
             output[o + 0] = (byte)r;
-            output[o + 1] = (byte)r;
+            output[o + 1] = (byte)(r * upper);
             output[o + 2] = (byte)g;
-            output[o + 3] = (byte)g;
+            output[o + 3] = (byte)(g * upper);
             output[o + 4] = (byte)b;
-            output[o + 5] = (byte)b;
+            output[o + 5] = (byte)(b * upper);
             output[o + 6] = 255;
-            output[o + 7] = 255;
+            output[o + 7] = (byte)(255 * upper);
         }
         else
         {

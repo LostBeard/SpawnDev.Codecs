@@ -16,7 +16,7 @@ public enum ImageFormat
     Unknown = 0,
     /// <summary>Portable Network Graphics (including APNG).</summary>
     Png,
-    /// <summary>JPEG (baseline, extended sequential, progressive).</summary>
+    /// <summary>JPEG (baseline, extended sequential, progressive, lossless; Huffman or arithmetic coding).</summary>
     Jpeg,
     /// <summary>WebP (lossy, lossless, alpha, animated).</summary>
     WebP,
@@ -42,7 +42,7 @@ public enum PixelFormat
 /// <param name="Width">Width in pixels (of the first frame / the canvas).</param>
 /// <param name="Height">Height in pixels.</param>
 /// <param name="HasAlpha">True when the file can carry transparency (alpha channel, palette alpha, colour key).</param>
-/// <param name="BitDepth">Bits per channel in the file (1, 2, 4, 8, 16).</param>
+/// <param name="BitDepth">Bits per channel in the file (1 to 16).</param>
 /// <param name="FrameCount">1 for a still image; the number of frames for an animation.</param>
 /// <param name="Orientation">EXIF orientation 1..8 (1 = upright). Decoders do NOT apply it unless asked.</param>
 /// <param name="IsInterlaced">PNG Adam7 / progressive JPEG / interlaced GIF.</param>

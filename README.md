@@ -177,7 +177,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | Area | Encode | Decode |
 |------|--------|--------|
 | **PNG** | `PngEncoderGpu`: deflate on the accelerator (independent blocks), adaptive filters, every colour type and depth (palettes, 1 to 16 bits), Adam7, tEXt / iTXt, ICC, EXIF, XMP, animations (APNG) | `PngDecoderGpu`: all colour types and depths, Adam7, tRNS, CRC and Adler-32 checks, animations (every frame, or the default image), text and metadata |
-| **JPEG** | `JpegEncoderGpu`: baseline and progressive, 4:4:4 / 4:2:2 / 4:2:0, optimized Huffman tables, restart markers, EXIF orientation; byte-identical with libjpeg-turbo | `JpegDecoderGpu`: baseline, extended and progressive, grey / YCbCr (all common subsamplings) / CMYK / YCCK, restart markers, EXIF orientation; bit-exact with libjpeg-turbo |
+| **JPEG** | `JpegEncoderGpu`: baseline and progressive, 4:4:4 / 4:2:2 / 4:2:0, optimized Huffman tables, restart markers, EXIF orientation; byte-identical with libjpeg-turbo | `JpegDecoderGpu`: baseline, extended, progressive and lossless, Huffman or arithmetic coding, 8 and 12 bits (lossless 2 to 16), grey / YCbCr (all common subsamplings) / RGB / CMYK / YCCK, restart markers, EXIF orientation; bit-exact with libjpeg-turbo (arithmetic coding, 12 bits and lossless: written, not run yet) |
 | **WebP** | `WebPLosslessEncoderGpu` (VP8L, alpha planes, metadata, animation); `WebPLossyEncoderGpu` (VP8, byte-identical with libwebp, alpha via ALPH, ICC / EXIF / XMP, animation the WebPAnimEncoder way) | `WebPDecoderGpu`: lossless, lossy, ALPH, animations (lossy, lossless and mixed), ICC / EXIF / XMP |
 | **GIF** | `GifEncoderGpu`: quantization, LZW, animations | `GifDecoderGpu`: LZW, interlace, transparency, disposal, animations |
 | **BMP** | `BmpEncoderGpu` | `BmpDecoderGpu` |
@@ -302,7 +302,7 @@ Details, environment switches and the per-test desktop script are in [Docs/testi
 
 ## Patent policy
 
-Only formats with no patent exposure: PNG, JPEG (baseline and progressive), WebP, GIF, BMP, VP8 / VP9 / AV1 (AOMedia
+Only formats with no patent exposure: PNG, JPEG (the patents on its arithmetic coding have expired), WebP, GIF, BMP, VP8 / VP9 / AV1 (AOMedia
 patent pledge), Opus (RFC 6716), FLAC, Vorbis and MP3 (its patents expired in 2017). H.264, H.265 / HEIC and AAC are out of scope; for those, use platform
 encoders through [SpawnDev.MultiMedia](https://github.com/LostBeard/SpawnDev.MultiMedia).
 
@@ -324,7 +324,8 @@ what you build with it help.
 - [**SpawnDev.ILGPU**](https://github.com/LostBeard/SpawnDev.ILGPU), which adds the WebGPU, WebGL and Wasm backends and the Velocity CPU backend.
 - [**SpawnDev.SpawnJS**](https://github.com/LostBeard/SpawnDev.SpawnJS), typed C# access to the browser's APIs.
 - **Ported from** (permissive licences, attribution in [NOTICE.md](NOTICE.md)): libwebp, libvpx (the VP9 decoder), libaom
-  (the AV1 decoder), libopus and Concentus, minimp3 and PDMP3 (MP3 tables), etcpak and bc7enc (BCn).
+  (the AV1 decoder), libjpeg-turbo (JPEG's arithmetic decoder), libopus and Concentus, minimp3 and PDMP3 (MP3 tables), etcpak and
+  bc7enc (BCn).
 - **Checked against** (run as black-box oracles): libjpeg-turbo, libwebp, libvpx, libaom / dav1d,
   libvorbis, libopus, libFLAC, ffmpeg and Pillow. The code that had been ported from FFmpeg (LGPL) was removed on
   2026-11-08; the Ogg Opus writer and encoder, the WebM writer and the FLAC encoder were rewritten clean-room from the

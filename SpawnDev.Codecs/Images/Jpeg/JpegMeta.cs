@@ -21,9 +21,9 @@ public enum JpegError
     BadMarker = 3,
     /// <summary>A scan appears before any frame header, or there is no frame header at all.</summary>
     NoFrame = 4,
-    /// <summary>A frame type the decoder does not implement (arithmetic, lossless, hierarchical); detail = marker.</summary>
+    /// <summary>A frame type the decoder does not implement (hierarchical, lossless with arithmetic coding); detail = marker.</summary>
     UnsupportedFrame = 5,
-    /// <summary>A sample precision other than 8 bits; detail = the precision.</summary>
+    /// <summary>A sample precision the frame type does not have (8 or 12 bits; lossless files 2 to 16); detail = the precision.</summary>
     UnsupportedPrecision = 6,
     /// <summary>The frame header is invalid (zero size, bad component count or sampling factors, duplicate ids).</summary>
     BadFrameHeader = 7,
@@ -57,6 +57,12 @@ public enum JpegError
     MissingEoi = 21,
     /// <summary>A component was never completely covered by the scans.</summary>
     IncompleteScans = 22,
+    /// <summary>An arithmetic conditioning segment (DAC) is malformed.</summary>
+    BadArithmeticTable = 23,
+    /// <summary>Arithmetic-coded data describes a value or a run that cannot be.</summary>
+    BadArithmeticCode = 24,
+    /// <summary>The restart interval of a lossless scan is not a whole number of rows.</summary>
+    BadLosslessRestart = 25,
 }
 
 /// <summary>Slot indices of the shared JPEG metadata buffer.</summary>
@@ -80,11 +86,11 @@ public static class JpegMeta
     public const int Width = 2;
     /// <summary>Frame height.</summary>
     public const int Height = 3;
-    /// <summary>Sample precision (always 8 for a decodable file).</summary>
+    /// <summary>Sample precision of the file (8 or 12; lossless 2 to 16).</summary>
     public const int Precision = 4;
     /// <summary>Number of components (1, 3 or 4).</summary>
     public const int NumComps = 5;
-    /// <summary>0 baseline (SOF0), 1 extended sequential (SOF1), 2 progressive (SOF2).</summary>
+    /// <summary>0 baseline (SOF0), 1 extended sequential (SOF1, SOF9), 2 progressive (SOF2, SOF10), 3 lossless (SOF3).</summary>
     public const int SofType = 6;
     /// <summary>1 when a JFIF APP0 segment was seen.</summary>
     public const int JfifSeen = 7;
@@ -115,6 +121,10 @@ public static class JpegMeta
     /// <summary>Resumable marker walk (ScanMarkersKernel): the position to continue from, the phase (0 = start, 1 = running,
     /// 2 = finished), whether the EXIF orientation was found.</summary>
     public const int ScanPos = 20, ScanPhase = 21, ScanExifDone = 22;
+    /// <summary>Arithmetic conditioning as DAC sets it: 4 DC tables (upper &lt;&lt; 4 | lower), then 4 AC tables (Kx).</summary>
+    public const int ArithCond = 23;
+    /// <summary>1 when the entropy coding is arithmetic (SOF9, SOF10).</summary>
+    public const int Arithmetic = 31;
 
     // ---- host-written -----------------------------------------------------------------------------------------------
     /// <summary>First slot the host writes after the scan.</summary>
@@ -131,6 +141,12 @@ public static class JpegMeta
     public const int OutHeight = 116;
     /// <summary>EXIF orientation the orientation kernel applies (1 = none).</summary>
     public const int ApplyOrientation = 117;
+    /// <summary>1 = 16-bit output holds the samples as the file has them (0 to 2^precision - 1) instead of the full 16-bit range.</summary>
+    public const int NativeSamples = 118;
+    /// <summary>What the wide inverse DCT multiplies every coefficient with (16 when an 8-bit file is decoded with 12 bits).</summary>
+    public const int CoefScale = 119;
+    /// <summary>Bits of a sample in the wide planes (the file's precision, or 12 for an 8-bit file decoded with 12 bits).</summary>
+    public const int PlanePrecision = 120;
 
     /// <summary>Colour transform: single component.</summary>
     public const int ColorGray = 0;
@@ -194,6 +210,17 @@ public static class JpegMeta
     /// <summary>Layout field: vertical sampling factor.</summary>
     public const int ClV = 14;
 
+    /// <summary>First slot of what a lossless file's scan says per component (<see cref="LosslessStride"/> ints each).</summary>
+    public const int Lossless = 192;
+    /// <summary>Ints per lossless entry.</summary>
+    public const int LosslessStride = 4;
+    /// <summary>Lossless field: the predictor (1 to 7).</summary>
+    public const int LlPredictor = 0;
+    /// <summary>Lossless field: the point transform (bits the samples were shifted down by).</summary>
+    public const int LlShift = 1;
+    /// <summary>Lossless field: rows of the component between two restarts of the prediction (0 = none).</summary>
+    public const int LlRestartRows = 2;
+
     /// <summary>Upsampling: component is full size.</summary>
     public const int UpFull = 0;
     /// <summary>Upsampling: libjpeg h2v1 fancy (triangle) filter.</summary>
@@ -234,6 +261,8 @@ public static class JpegMeta
     public const int ScHuffSet = 16;
     /// <summary>Scan field: number of RSTn markers inside the entropy-coded data.</summary>
     public const int ScRstCount = 17;
+    /// <summary>Scan field: first of four arithmetic conditioning values of the scan's components (lower | upper &lt;&lt; 4 | Kx &lt;&lt; 8; slots 18..21).</summary>
+    public const int ScArith = 18;
 
     // ---- latched quantization tables (natural order, one per frame component) -----------------------------------------
     /// <summary>First slot of the latched quantization tables: 64 ints per frame component.</summary>
@@ -263,4 +292,19 @@ public static class JpegMeta
 
     /// <summary>Ints of per-segment decoder state saved between chunked decode dispatches.</summary>
     public const int SegStateStride = 16;
+
+    // ---- constants buffer (uploaded once) -----------------------------------------------------------------------------
+    /// <summary>Constants: natural index of each zigzag position (64 ints).</summary>
+    public const int KZigZag = 0;
+    /// <summary>Constants: the arithmetic decoder's probability states (T.81 Table D.2, <see cref="ArithStates"/> ints).</summary>
+    public const int KArith = 64;
+    /// <summary>Number of probability states: Table D.2's 113 and the fixed one of T.851 (one half).</summary>
+    public const int ArithStates = 114;
+    /// <summary>Constants: the standard Huffman tables in raw form (DC 0, DC 1, AC 0, AC 1), for files that leave them out (Motion JPEG).</summary>
+    public const int KStdHuff = 192;
+    /// <summary>Ints of the constants buffer.</summary>
+    public const int KSize = KStdHuff + 4 * RawTableStride;
+
+    /// <summary>Statistics of one restart segment of an arithmetic-coded scan: 4 DC tables of 64, 4 AC tables of 256, the fixed bin.</summary>
+    public const int ArithStatsStride = 4 * 64 + 4 * 256 + 1;
 }

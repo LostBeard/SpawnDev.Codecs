@@ -470,6 +470,22 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## libjpeg-turbo - JPEG reference implementation
+
+**Copyright:** (C) 1991-2020, Thomas G. Lane, Guido Vollbeding; (C) 2009-2026 D. R. Commander and other libjpeg-turbo contributors
+**License:** IJG (Independent JPEG Group) License
+**Source:** https://github.com/libjpeg-turbo/libjpeg-turbo
+
+This software is based in part on the work of the Independent JPEG Group.
+
+The JPEG decoder and encoder follow libjpeg-turbo's arithmetic so that pixels and files are the same: the integer transforms, the
+upsampling filters, the colour conversion, the scaling of the quantization tables and the scan scripts. `JpegArithmeticKernels.cs` is
+derived from `jdarith.c` and `jaricom.c` (Guido Vollbeding), changed to C# kernels that decode the restart segments side by side
+and stop after a bounded number of blocks. The Group's README with its copyright and no-warranty notice is unaltered in
+`ThirdPartyLicenses/libjpeg-turbo-README-IJG.txt`.
+
+---
+
 ## minimp3 - MP3 decoder (CC0 / public domain)
 
 Source: https://github.com/lieff/minimp3

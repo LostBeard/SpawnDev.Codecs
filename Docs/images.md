@@ -79,9 +79,26 @@ Checked by an independent host PNG reader and by Pillow decoding our files to th
 
 `JpegDecoderGpu` decodes baseline, extended sequential and progressive (spectral selection and successive
 approximation) JPEGs: grey, YCbCr in every common subsampling (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1), Adobe CMYK / YCCK /
-RGB, restart intervals, and reports the EXIF orientation (`JpegDecodeOptions.ApplyOrientation` rotates the output). It
+RGB, restart intervals, and reports the EXIF orientation. It
 follows libjpeg-turbo's arithmetic (ISLOW IDCT, fancy upsampling, fixed-point colour conversion), so the pixels are
 **bit-exact** with libjpeg-turbo. Corrupt or truncated files throw `ImageDecodeException` with the reason.
+
+It also reads (written 2026-12-24, not run yet):
+
+- arithmetic coding, sequential and progressive (SOF9, SOF10), with any conditioning;
+- 12 bits a sample, and lossless files (SOF3) with 2 to 16 bits, the seven predictors, a point transform and subsampled
+  components. `ImageInfo.BitDepth` says how many bits the file has; `PixelFormat.Rgba16` keeps them, `Rgba8` rounds to the
+  nearest value. A lossless file without a JFIF or Adobe marker is taken as RGB, as libjpeg-turbo does;
+- a height that is only in the DNL marker behind the first scan;
+- files without Huffman tables, which mean the standard ones (the frames of Motion JPEG).
+
+| `JpegDecodeOptions` | Default | |
+|---|---|---|
+| `ApplyOrientation` | false | turn the picture as its EXIF orientation says |
+| `NativeSamples` | false | `Rgba16` holds the file's own numbers (0 to 4095 for 12 bits) instead of the full 16-bit range |
+| `HighPrecision` | false | `Rgba16`: decode an 8-bit file with 12 bits, for pictures that will be brightened |
+
+Hierarchical files and lossless files with arithmetic coding are refused (libjpeg-turbo reads neither).
 
 `JpegEncoderGpu` follows libjpeg-turbo too (colour conversion, downsampling, ISLOW forward DCT, quantization, the
 Annex K Huffman tables), so its files are **byte-identical** with libjpeg-turbo for the same pixels and settings:
@@ -273,4 +290,4 @@ Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray
 
 - Browser lanes: see [status.md](status.md). Lossless WebP encode and GIF are correct on WebGPU but slow there (many
   short launches with host waits); that is being reduced.
-- Not implemented: JPEG arithmetic coding and lossless JPEG, HEIC (patent-encumbered, out of scope).
+- Not implemented: hierarchical JPEG, writing JPEG with arithmetic coding or without loss, HEIC (patent-encumbered, out of scope).

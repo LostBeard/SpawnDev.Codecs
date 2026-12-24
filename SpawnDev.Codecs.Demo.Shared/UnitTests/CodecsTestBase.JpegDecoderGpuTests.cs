@@ -6,7 +6,9 @@
 // progressive), EXIF orientation 1..8, Adobe CMYK / YCCK / RGB, extended sequential, a larger photographic picture.
 // The expected pixels (.rgba8) are Pillow's own decode (libjpeg-turbo: ISLOW IDCT, fancy upsampling, fixed-point
 // colour conversion) converted to RGBA8, so the GPU decoder must match the reference decoder BIT-EXACT; nothing is
-// derived from our own code. The orientation truth (.oriented.rgba8) is Pillow's ImageOps.exif_transpose.
+// derived from our own code. The orientation truth (.oriented.rgba8) is Pillow's ImageOps.exif_transpose. The deep_ files
+// (make_jpeg_deep_fixtures.py, truth from libjpeg-turbo itself: arithmetic coding, 12 bits, lossless) with 8 bits a sample run
+// here as well; the others are in CodecsTestBase.JpegDeepTests.cs.
 //
 // What can fail: the managed overload and the ArrayView1D overload (into a caller buffer pre-filled with 0xAB, so a
 // decoder that wrote elsewhere / short leaves 0xAB), RGBA8 and RGBA16 output, ApplyOrientation, and the error paths
@@ -321,12 +323,12 @@ public abstract partial class CodecsTestBase
             ("bad_cut_in_scan_prog", "entropy-coded data is truncated"),
             ("bad_prog_no_eoi", "without an EOI"),
             ("bad_no_sof", "no frame header"),
-            ("bad_no_dht", "Huffman table slot"),
+            ("bad_undefined_table", "Huffman table slot"),
             ("bad_no_dqt", "quantization table"),
-            ("bad_12bit", "12-bit JPEG is not supported"),
-            ("bad_12bit_sof1", "12-bit JPEG is not supported"),
-            ("bad_arithmetic", "arithmetic"),
-            ("bad_lossless", "lossless"),
+            ("bad_10bit", "10-bit sample precision is not supported"),
+            ("bad_arithmetic_lossless", "lossless JPEG with arithmetic coding is not supported"),
+            ("bad_hierarchical", "hierarchical JPEG is not supported"),
+            ("bad_lossless", "predictor and point transform"),
             ("bad_zero_width", "width is zero"),
             ("bad_zero_height", "height is zero"),
             ("bad_sampling_factor", "sampling factors"),
@@ -351,6 +353,16 @@ public abstract partial class CodecsTestBase
             ("bad_sos_duplicate_component", "listed twice"),
             ("bad_sos_table_selector", "Huffman table selector"),
             ("bad_mcu_too_many_blocks", "more than 10 blocks"),
+            ("deep_bad_dac_bounds", "arithmetic conditioning"),
+            ("deep_bad_dac_table", "arithmetic conditioning"),
+            ("deep_bad_arith_code", "arithmetic-coded value or run is impossible"),
+            ("deep_bad_arith_cut", "without an EOI"),
+            ("deep_bad_ll_restart", "restart interval of a lossless scan (99)"),
+            ("deep_bad_ll_predictor", "predictor and point transform"),
+            ("deep_bad_ll_point_transform", "predictor and point transform"),
+            ("deep_bad_ll_cut", "entropy-coded data is truncated"),
+            ("deep_bad_ll_two_scans", "in more than one scan"),
+            ("deep_bad_ll_17bit", "17-bit sample precision is not supported"),
         };
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);

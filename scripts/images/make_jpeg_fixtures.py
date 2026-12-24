@@ -382,7 +382,8 @@ def main():
         return
     os.makedirs(OUT, exist_ok=True)
     for f in os.listdir(OUT):
-        os.remove(os.path.join(OUT, f))
+        if not f.startswith("deep_"):                    # (those are make_jpeg_deep_fixtures.py's)
+            os.remove(os.path.join(OUT, f))
 
     sizes = [(1, 1), (7, 5), (17, 33), (100, 75)]
 
@@ -657,12 +658,19 @@ def main():
     put_fixture("bad_prog_no_eoi", pp, truth=False)
     put_fixture("bad_no_sof", good[:find_marker(good, 0xC0) + 1] + b"\xfe" + good[find_marker(good, 0xC0) + 2:],
                 truth=False)
-    put_fixture("bad_no_dht", good[:find_marker(good, 0xC4) + 1] + b"\xfe" + good[find_marker(good, 0xC4) + 2:],
-                truth=False)
+    # without its Huffman tables the file still decodes: they are the standard ones, which a decoder has (Motion JPEG)
+    no_dht = good
+    while b"\xff\xc4" in no_dht[:sos_end(no_dht)]:
+        at = find_marker(no_dht, 0xC4)
+        no_dht = no_dht[:at] + no_dht[at + 2 + ((no_dht[at + 2] << 8) | no_dht[at + 3]):]
+    put_fixture("no_dht_c420_16x16", no_dht)
+    # there is no standard table 2
+    put_fixture("bad_undefined_table", good[:find_marker(good, 0xDA) + 6] + b"\x22" + good[find_marker(good, 0xDA) + 7:], truth=False)
     sof = find_marker(good, 0xC0)
-    put_fixture("bad_12bit", good[:sof + 4] + bytes([12]) + good[sof + 5:], truth=False)
-    put_fixture("bad_arithmetic", good[:sof + 1] + b"\xc9" + good[sof + 2:], truth=False)
-    put_fixture("bad_lossless", good[:sof + 1] + b"\xc3" + good[sof + 2:], truth=False)
+    put_fixture("bad_10bit", good[:sof + 4] + bytes([10]) + good[sof + 5:], truth=False)
+    put_fixture("bad_arithmetic_lossless", good[:sof + 1] + b"\xcb" + good[sof + 2:], truth=False)
+    put_fixture("bad_hierarchical", good[:sof + 1] + b"\xc5" + good[sof + 2:], truth=False)
+    put_fixture("bad_lossless", good[:sof + 1] + b"\xc3" + good[sof + 2:], truth=False)     # its scan has no predictor
     put_fixture("bad_zero_width", good[:sof + 7] + b"\x00\x00" + good[sof + 9:], truth=False)
     put_fixture("bad_zero_height", good[:sof + 5] + b"\x00\x00" + good[sof + 7:], truth=False)
     put_fixture("bad_sampling_factor", good[:sof + 11] + bytes([0x51]) + good[sof + 12:], truth=False)
@@ -689,9 +697,6 @@ def main():
     gray_tiny = gray_photo(8, 8, 112)
     put_fixture("bad_run_overflow", mini_encode([gray_tiny], [(1, 1)], 8, 8, qsel=[0], jfif=False,
                                                  raw_scan=bytes(bw.out)), truth=False)
-    # 12-bit extended sequential header (decoder must refuse with a clear reason)
-    put_fixture("bad_12bit_sof1", mini_encode([gray_tiny], [(1, 1)], 8, 8, qsel=[0], jfif=False, sof=0xC1,
-                                               precision=12), truth=False)
     # three components, one with sampling the decoder cannot upsample (fractional ratio 3:2)
     samp = [(3, 1), (2, 1), (1, 1)]
     frac = mini_encode([np.zeros((8, 24), np.uint8), np.zeros((8, 16), np.uint8), np.zeros((8, 8), np.uint8)],

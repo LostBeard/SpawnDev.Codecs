@@ -31,6 +31,10 @@
   Also new: `Av1DecoderGpu.Reset`, `Av1PictureFormat.ColorPrimaries`, `Mp4Track.References`, `Duration` and `EditListRepeats`, `Mp4Sample.IsSync`.
 - **NEW: AVIF writing** (`AvifEncoderGpu`): stills and animations from RGBA, with alpha, quality for colour and alpha, orientation, colour description, ICC, EXIF and XMP.
   Grey pictures are written without chroma, animations with inter frames, repetitions and a time for each frame.
+- **NEW: `JpegDecoderGpu` reads the rest of JPEG that libjpeg-turbo reads**, and more: arithmetic coding (sequential and progressive), 12 bits a sample, lossless files (SOF3: 2 to 16
+  bits, all seven predictors, point transform, subsampling), files whose height only a DNL marker gives, and files without Huffman tables (Motion JPEG frames). `PixelFormat.Rgba16`
+  keeps all bits; `JpegDecodeOptions.NativeSamples` returns the file's own numbers, `HighPrecision` decodes 8-bit files with 12 bits. `ImageInfo.BitDepth` is the file's.
+  Not supported: hierarchical files, and lossless ones with arithmetic coding.
 - **NEW: the loaders take every format.** VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 and without chroma, with 8, 10 or 12 bits, by BT.601, BT.709, SMPTE 240M, BT.2020 or
   FCC in either range, and lossless RGB, which loads as the very frames it was made from. Before, everything but 4:2:0 was refused, and VP9 above 8 bits. Pictures larger than
   4096x2304 load too. New: `YuvToRgbGpu`, the conversion behind it; every float is that of ffmpeg's bilinear swscale, which ComfyUI's LoadVideo uses.

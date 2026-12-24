@@ -10,15 +10,18 @@
 //   - TypedArray  : browser. JS bytes in via CopyFromJS, JS Uint8Array pixels out; nothing enters the .NET heap.
 //   - ReadOnlyMemory<byte> : managed. Desktop and small inputs; pixels come back as byte[].
 //
-// Supported: baseline, extended sequential and progressive Huffman JPEG (all scan types: spectral selection and
-// successive approximation), 8-bit precision, restart intervals (independent restart segments decode as parallel
-// GPU threads), every integral sampling ratio (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1, odd and non-MCU-aligned sizes),
-// grayscale, YCbCr, RGB (Adobe transform 0 / component ids R,G,B), CMYK and YCCK. 12-bit, arithmetic coding,
-// lossless and hierarchical files are rejected with a specific ImageDecodeException.
+// Supported: baseline, extended sequential and progressive JPEG (all scan types: spectral selection and successive
+// approximation) with 8 or 12 bits a sample and Huffman or arithmetic coding, lossless JPEG (SOF3) with 2 to 16 bits and
+// all seven predictors, restart intervals (independent restart segments decode as parallel GPU threads), every integral
+// sampling ratio (4:4:4, 4:2:2, 4:2:0, 4:4:0, 4:1:1, odd and non-MCU-aligned sizes), a height that a DNL marker gives,
+// files without Huffman tables (the standard ones apply, as in Motion JPEG), grayscale, YCbCr, RGB (Adobe transform 0 /
+// component ids R,G,B), CMYK and YCCK. Hierarchical files, and lossless ones with arithmetic coding, are rejected with a
+// specific ImageDecodeException (libjpeg-turbo reads neither).
 //
 // The output is bit-exact with libjpeg-turbo's defaults as used by Pillow: ISLOW integer IDCT, "fancy" upsampling
 // (h2v1 / h1v2 / h2v2 triangle filters, replication for other ratios), libjpeg fixed-point YCbCr -> RGB. Four
 // component files are read the way Pillow reads them (inverted CMYK) and converted to RGB with Pillow's formula.
+// Samples of more or fewer than 8 bits are decoded at the file's precision and then scaled to the output's range.
 //
 // Known limits (documented in the tests): coefficients times quantizer values beyond the 16-bit range, which
 // libjpeg-turbo's SIMD IDCT truncates, are computed in 32 bits here; no real-world encoder produces them.
@@ -40,6 +43,21 @@ public sealed class JpegDecodeOptions
     /// and <see cref="ImageInfo.Orientation"/> reports the EXIF value.
     /// </summary>
     public bool ApplyOrientation { get; init; }
+
+    /// <summary>
+    /// With <see cref="PixelFormat.Rgba16"/>: return the samples as the file has them, 0 to 2^<see cref="ImageInfo.BitDepth"/> - 1
+    /// (alpha: the largest value), instead of scaled to 0 to 65535. For 12-bit and lossless files whose numbers are
+    /// measurements. Default false.
+    /// </summary>
+    public bool NativeSamples { get; init; }
+
+    /// <summary>
+    /// With <see cref="PixelFormat.Rgba16"/>: decode an 8-bit file with 12 bits a sample, which keeps what the transform says
+    /// between two 8-bit steps (smoother shadows once a picture is brightened). <see cref="ImageInfo.BitDepth"/> stays 8;
+    /// with <see cref="NativeSamples"/> the samples are 0 to 4095. No effect on lossless files and on <see cref="PixelFormat.Rgba8"/>.
+    /// Default false.
+    /// </summary>
+    public bool HighPrecision { get; init; }
 }
 
 /// <summary>JPEG decoder running on an ILGPU accelerator.</summary>
@@ -51,9 +69,17 @@ public sealed class JpegDecoderGpu : IDisposable
 {
     /// <summary>Blocks one decode dispatch advances per restart segment: bounds a launch (~5 us per block on one GPU thread, 8192 was a 41 ms launch on CUDA).</summary>
     internal const int BlocksPerDispatch = 1024;
+    /// <summary>The same for arithmetic-coded files, where a block takes hundreds of decisions at a high quality.</summary>
+    internal const int ArithmeticBlocksPerDispatch = 256;
+    /// <summary>The same for lossless files: one Huffman code and its bits a sample.</summary>
+    internal const int LosslessSamplesPerDispatch = 16384;
 
     private readonly Accelerator _accelerator;
     private readonly JpegKernels _kernels;
+    // loaded with the first file that needs them
+    private readonly JpegArithmeticKernels _arithmetic;
+    private readonly JpegLosslessKernels _lossless;
+    private readonly JpegWideKernels _wide;
 
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _meta;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _huffRaw;
@@ -64,14 +90,17 @@ public sealed class JpegDecoderGpu : IDisposable
     private readonly StageBuffer<byte> _stageOut;
     private readonly StageBuffer<short> _coef;
     private readonly StageBuffer<byte> _planes;
+    private readonly StageBuffer<short> _widePlanes;
+    private readonly StageBuffer<int> _stats;
     private readonly StageBuffer<byte> _rgba;
     private readonly StageBuffer<int> _segs;
     private readonly StageBuffer<int> _chunkWork;
     private readonly StageBuffer<int> _state;
 
     /// <summary>
-    /// Compile and load every kernel the decoder uses, so the first decode does not wait for them. The loads start together
-    /// (a browser builds their pipelines side by side) and yield to the browser's event loop before each compile.
+    /// Compile and load the decoder's kernels, so the first decode does not wait for them. The loads start together
+    /// (a browser builds their pipelines side by side) and yield to the browser's event loop before each compile. The few
+    /// kernels that only arithmetic-coded, 12-bit and lossless files take are loaded with the first such file.
     /// </summary>
     public Task WarmUpAsync() => _kernels.EnsureKernelsAsync();
 
@@ -81,21 +110,47 @@ public sealed class JpegDecoderGpu : IDisposable
         ArgumentNullException.ThrowIfNull(accelerator);
         _accelerator = accelerator;
         _kernels = new JpegKernels(accelerator);
+        _arithmetic = new JpegArithmeticKernels(accelerator);
+        _lossless = new JpegLosslessKernels(accelerator);
+        _wide = new JpegWideKernels(accelerator);
 
         _meta = accelerator.Allocate1D<int>(JpegMeta.Size);
         _huffRaw = accelerator.Allocate1D<int>((long)(JpegMeta.MaxHuffSets + 1) * JpegMeta.RawSetStride);
         _huff = accelerator.Allocate1D<int>(8L * JpegMeta.HuffStride);
-        _consts = accelerator.Allocate1D<int>(64);
-        _consts.View.CopyFromCPU(JpegTables.ZigZag);
+        _consts = accelerator.Allocate1D<int>(JpegMeta.KSize);
+        _consts.View.CopyFromCPU(BuildConstants());
 
         _stageIn = new StageBuffer<byte>(accelerator);
         _stageOut = new StageBuffer<byte>(accelerator);
         _coef = new StageBuffer<short>(accelerator);
         _planes = new StageBuffer<byte>(accelerator);
+        _widePlanes = new StageBuffer<short>(accelerator);
+        _stats = new StageBuffer<int>(accelerator);
         _rgba = new StageBuffer<byte>(accelerator);
         _segs = new StageBuffer<int>(accelerator);
         _chunkWork = new StageBuffer<int>(accelerator);
         _state = new StageBuffer<int>(accelerator);
+    }
+
+    /// <summary>Zigzag order, the arithmetic decoder's states and the standard Huffman tables (raw form: defined flag, 16 counts, the symbols).</summary>
+    private static int[] BuildConstants()
+    {
+        var c = new int[JpegMeta.KSize];
+        JpegTables.ZigZag.CopyTo(c, JpegMeta.KZigZag);
+        JpegArithmeticKernels.States.CopyTo(c, JpegMeta.KArith);
+        var tables = new[]
+        {
+            (JpegTables.DcLumBits, JpegTables.DcLumVals), (JpegTables.DcChrBits, JpegTables.DcChrVals),
+            (JpegTables.AcLumBits, JpegTables.AcLumVals), (JpegTables.AcChrBits, JpegTables.AcChrVals),
+        };
+        for (int t = 0; t < tables.Length; t++)
+        {
+            int o = JpegMeta.KStdHuff + t * JpegMeta.RawTableStride;
+            c[o] = 1;
+            tables[t].Item1.CopyTo(c, o + 1);
+            tables[t].Item2.CopyTo(c, o + 17);
+        }
+        return c;
     }
 
     // ------------------------------------------------------------------
@@ -123,16 +178,19 @@ public sealed class JpegDecoderGpu : IDisposable
 
     private sealed class Layout
     {
-        public int Width, Height, NumComps, SofType, MaxH, MaxV, ColorSpace, Orientation;
-        public bool EoiSeen;
+        public int Width, Height, NumComps, SofType, MaxH, MaxV, ColorSpace, Orientation, Precision;
+        public bool EoiSeen, Arithmetic, Wide;
+        /// <summary>Side of a data unit in samples: 8, or 1 in a lossless file.</summary>
+        public int Unit = 8;
+        public bool IsLossless => SofType == 3;
         public CompLayout[] Comps = System.Array.Empty<CompLayout>();
         public ScanInfo[] Scans = System.Array.Empty<ScanInfo>();
         public long TotalCoefs, TotalPlaneBytes;
         public int TotalBlocks, MaxSegments;
-        public readonly int[] HostSlots = new int[JpegMeta.CompLayout + 4 * JpegMeta.CompLayoutStride - JpegMeta.HostWrittenStart];
+        public readonly int[] HostSlots = new int[JpegMeta.Lossless + 4 * JpegMeta.LosslessStride - JpegMeta.HostWrittenStart];
 
         public ImageInfo ToInfo() => new(
-            ImageFormat.Jpeg, Width, Height, false, 8, 1, Orientation, SofType == 2);
+            ImageFormat.Jpeg, Width, Height, false, Precision, 1, Orientation, SofType == 2);
     }
 
     private static string DescribeError(JpegError error, int detail) => error switch
@@ -145,19 +203,15 @@ public sealed class JpegDecoderGpu : IDisposable
         JpegError.NoFrame => "no frame header (SOF) before the first scan",
         JpegError.UnsupportedFrame => detail switch
         {
-            0xC3 => "lossless JPEG is not supported",
+            0xCB => "lossless JPEG with arithmetic coding is not supported",
             0xC5 or 0xC6 or 0xC7 or 0xCD or 0xCE or 0xCF => "hierarchical JPEG is not supported",
-            0xC9 or 0xCA or 0xCB or 0xCC => "arithmetic-coded JPEG is not supported",
-            0xDC => "JPEG with a DNL marker (height defined after the first scan) is not supported",
             _ => $"unsupported frame type (marker 0x{detail:X2})",
         },
-        JpegError.UnsupportedPrecision => detail == 12
-            ? "12-bit JPEG is not supported (only 8-bit sample precision)"
-            : $"{detail}-bit sample precision is not supported (only 8-bit)",
+        JpegError.UnsupportedPrecision => $"{detail}-bit sample precision is not supported (8 and 12 bits, 2 to 16 in lossless files)",
         JpegError.BadFrameHeader => detail switch
         {
             1 => "invalid frame header: width is zero",
-            2 => "invalid frame header: height is zero (DNL is not supported)",
+            2 => "invalid frame header: height is zero and no DNL marker after the first scan gives it",
             3 => "invalid frame header: more than one frame header",
             4 => "invalid frame header: bad component sampling factors or quantization table selector",
             5 => "invalid frame header: duplicate component id",
@@ -172,7 +226,8 @@ public sealed class JpegDecoderGpu : IDisposable
             2 => "invalid scan header: component listed twice",
             3 => "invalid scan header: Huffman table selector out of range",
             4 => "invalid scan header: more than 10 blocks in an MCU",
-            5 => "invalid scan header: spectral selection / successive approximation parameters are invalid",
+            5 => "invalid scan header: spectral selection / successive approximation parameters (lossless: predictor and point transform) are invalid",
+            6 => "invalid scan header: a component of a lossless file is in more than one scan",
             _ => "invalid scan header (SOS)",
         },
         JpegError.NoImageData => "no scan (SOS) in the file",
@@ -185,7 +240,10 @@ public sealed class JpegDecoderGpu : IDisposable
         JpegError.FractionalSampling => "unsupported component sampling (fractional ratio between components)",
         JpegError.TooLarge => "image is too large to decode",
         JpegError.TooManyScans => $"more than {JpegMeta.MaxScans} scans or {JpegMeta.MaxHuffSets} Huffman table sets",
-        JpegError.MissingEoi => "progressive file ends without an EOI marker (later scans may be missing)",
+        JpegError.MissingEoi => "file ends without an EOI marker (progressive or arithmetic-coded: what is missing cannot be seen from the data)",
+        JpegError.BadArithmeticTable => "invalid arithmetic conditioning (DAC) segment",
+        JpegError.BadArithmeticCode => "corrupt entropy-coded data (an arithmetic-coded value or run is impossible)",
+        JpegError.BadLosslessRestart => $"the restart interval of a lossless scan ({detail}) is not a whole number of rows",
         JpegError.IncompleteScans => $"component {detail} is not completely covered by the scans",
         _ => error.ToString(),
     };
@@ -210,7 +268,12 @@ public sealed class JpegDecoderGpu : IDisposable
             MaxV = m[JpegMeta.MaxV],
             Orientation = m[JpegMeta.Orientation],
             EoiSeen = m[JpegMeta.EoiSeen] != 0,
+            Precision = m[JpegMeta.Precision],
+            Arithmetic = m[JpegMeta.Arithmetic] != 0,
         };
+        if (l.IsLossless) l.Unit = 1;
+        bool raised = l.Precision == 8 && !l.IsLossless && format == PixelFormat.Rgba16 && options?.HighPrecision == true;
+        l.Wide = l.IsLossless || l.Precision != 8 || raised;
         if ((long)l.Width * l.Height * ImageInfo.BytesPerPixel(format) > int.MaxValue) throw Fail(JpegError.TooLarge);
 
         // Colour space (libjpeg jdapimin.c default_decompress_parms).
@@ -224,6 +287,7 @@ public sealed class JpegDecoderGpu : IDisposable
         {
             if (m[JpegMeta.JfifSeen] != 0) l.ColorSpace = JpegMeta.ColorYcc;
             else if (adobe != 0) l.ColorSpace = transform == 0 ? JpegMeta.ColorRgb : JpegMeta.ColorYcc;
+            else if (l.IsLossless) l.ColorSpace = JpegMeta.ColorRgb;       // without a marker nothing says it was converted, and that would not be lossless
             else if (id0 == 1 && id1 == 2 && id2 == 3) l.ColorSpace = JpegMeta.ColorYcc;
             else if (id0 == 'R' && id1 == 'G' && id2 == 'B') l.ColorSpace = JpegMeta.ColorRgb;
             else l.ColorSpace = JpegMeta.ColorYcc;
@@ -234,8 +298,8 @@ public sealed class JpegDecoderGpu : IDisposable
                          : adobe != 0 ? JpegMeta.ColorYcck : JpegMeta.ColorCmyk;
         }
 
-        int mcusX = CeilDiv(l.Width, 8 * l.MaxH);
-        int mcusY = CeilDiv(l.Height, 8 * l.MaxV);
+        int mcusX = CeilDiv(l.Width, l.Unit * l.MaxH);
+        int mcusY = CeilDiv(l.Height, l.Unit * l.MaxV);
         l.Comps = new CompLayout[l.NumComps];
         long coefOffset = 0, planeOffset = 0;
         int blockPrefix = 0;
@@ -245,8 +309,8 @@ public sealed class JpegDecoderGpu : IDisposable
             var cl = new CompLayout { Id = m[b + JpegMeta.CiId], H = m[b + JpegMeta.CiH], V = m[b + JpegMeta.CiV] };
             cl.DownW = (int)(((long)l.Width * cl.H + l.MaxH - 1) / l.MaxH);
             cl.DownH = (int)(((long)l.Height * cl.V + l.MaxV - 1) / l.MaxV);
-            cl.WidthInBlocks = CeilDiv(cl.DownW, 8);
-            cl.HeightInBlocks = CeilDiv(cl.DownH, 8);
+            cl.WidthInBlocks = CeilDiv(cl.DownW, l.Unit);
+            cl.HeightInBlocks = CeilDiv(cl.DownH, l.Unit);
             cl.BlocksPerLine = mcusX * cl.H;
             cl.BlockRows = mcusY * cl.V;
             cl.CoefOffset = coefOffset;
@@ -262,9 +326,11 @@ public sealed class JpegDecoderGpu : IDisposable
             else if (cl.H * 2 == l.MaxH && cl.V * 2 == l.MaxV) cl.UpMode = cl.DownW > 2 ? JpegMeta.UpH2V2 : JpegMeta.UpReplicate;
             else if (l.MaxH % cl.H == 0 && l.MaxV % cl.V == 0) cl.UpMode = JpegMeta.UpReplicate;
             else throw Fail(JpegError.FractionalSampling);
+            // libjpeg does not filter when a data unit is one sample: a lossless file's subsampled components are repeated.
+            if (l.IsLossless && cl.UpMode != JpegMeta.UpFull) cl.UpMode = JpegMeta.UpReplicate;
 
-            coefOffset += (long)cl.BlocksPerLine * cl.BlockRows * 64;
-            planeOffset += (long)cl.BlocksPerLine * 8 * cl.BlockRows * 8;
+            coefOffset += (long)cl.BlocksPerLine * cl.BlockRows * l.Unit * l.Unit;
+            planeOffset += (long)cl.BlocksPerLine * l.Unit * cl.BlockRows * l.Unit;
             blockPrefix += cl.BlocksPerLine * cl.BlockRows;
             if (coefOffset > int.MaxValue || planeOffset > int.MaxValue) throw Fail(JpegError.TooLarge);
             l.Comps[c] = cl;
@@ -278,6 +344,9 @@ public sealed class JpegDecoderGpu : IDisposable
         hs[JpegMeta.OutputFormat + o] = (int)format;
         hs[JpegMeta.ColorSpace + o] = l.ColorSpace;
         hs[JpegMeta.TotalBlocks + o] = l.TotalBlocks;
+        hs[JpegMeta.NativeSamples + o] = options?.NativeSamples == true ? 1 : 0;
+        hs[JpegMeta.CoefScale + o] = raised ? 16 : 1;
+        hs[JpegMeta.PlanePrecision + o] = raised ? 12 : l.Precision;
         bool orient = options?.ApplyOrientation == true && l.Orientation != 1;
         hs[JpegMeta.ApplyOrientation + o] = orient ? l.Orientation : 1;
         for (int c = 0; c < l.NumComps; c++)
@@ -285,7 +354,7 @@ public sealed class JpegDecoderGpu : IDisposable
             var cl = l.Comps[c];
             int b = JpegMeta.CompLayout + c * JpegMeta.CompLayoutStride + o;
             hs[b + JpegMeta.ClPlaneOffset] = (int)cl.PlaneOffset;
-            hs[b + JpegMeta.ClPlaneStride] = cl.BlocksPerLine * 8;
+            hs[b + JpegMeta.ClPlaneStride] = cl.BlocksPerLine * l.Unit;
             hs[b + JpegMeta.ClDownW] = cl.DownW;
             hs[b + JpegMeta.ClDownH] = cl.DownH;
             hs[b + JpegMeta.ClUpMode] = cl.UpMode;
@@ -327,6 +396,7 @@ public sealed class JpegDecoderGpu : IDisposable
             for (int k = 0; k < si.Ns; k++)
             {
                 si.Comps[k] = scanRows[b + JpegMeta.ScComp + k];
+                if (l.IsLossless && anySeen[si.Comps[k]]) throw Fail(JpegError.BadScanHeader, 6);
                 anySeen[si.Comps[k]] = true;
                 if (l.SofType == 2 && si.Ss == 0 && si.Ah == 0) dcSeen[si.Comps[k]] = true;
             }
@@ -338,9 +408,12 @@ public sealed class JpegDecoderGpu : IDisposable
             }
             else
             {
-                si.TotalMcus = (long)CeilDiv(l.Width, 8 * l.MaxH) * CeilDiv(l.Height, 8 * l.MaxV);
+                si.TotalMcus = (long)CeilDiv(l.Width, l.Unit * l.MaxH) * CeilDiv(l.Height, l.Unit * l.MaxV);
                 for (int k = 0; k < si.Ns; k++) si.BlocksPerMcu += l.Comps[si.Comps[k]].H * l.Comps[si.Comps[k]].V;
             }
+            // A lossless scan restarts its prediction only between rows.
+            int perRow = si.Ns == 1 ? l.Comps[si.Comps[0]].WidthInBlocks : CeilDiv(l.Width, l.Unit * l.MaxH);
+            if (l.IsLossless && si.RestartInterval % perRow != 0) throw Fail(JpegError.BadLosslessRestart, si.RestartInterval);
             si.SegmentCount = 1;
             if (si.RestartInterval > 0)
                 si.SegmentCount = (int)((si.TotalMcus + si.RestartInterval - 1) / si.RestartInterval);
@@ -350,6 +423,17 @@ public sealed class JpegDecoderGpu : IDisposable
                     $"{si.SegmentCount - 1} expected from the restart interval {si.RestartInterval} and {si.TotalMcus} MCUs)");
             if (si.SegmentCount > l.MaxSegments) l.MaxSegments = si.SegmentCount;
             l.Scans[s] = si;
+            if (l.IsLossless)
+            {
+                // What the scan says about the prediction of its components, for the kernels that turn the differences into samples.
+                for (int k = 0; k < si.Ns; k++)
+                {
+                    int o = JpegMeta.Lossless + si.Comps[k] * JpegMeta.LosslessStride - JpegMeta.HostWrittenStart;
+                    l.HostSlots[o + JpegMeta.LlPredictor] = si.Ss;
+                    l.HostSlots[o + JpegMeta.LlShift] = si.Al;
+                    l.HostSlots[o + JpegMeta.LlRestartRows] = si.RestartInterval / perRow * (si.Ns == 1 ? 1 : l.Comps[si.Comps[k]].V);
+                }
+            }
         }
         for (int c = 0; c < l.NumComps; c++)
         {
@@ -437,10 +521,16 @@ public sealed class JpegDecoderGpu : IDisposable
     private async Task RunPipelineAsync(
         ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format)
     {
+        if (layout.Arithmetic) await _arithmetic.EnsureKernelsAsync();
+        if (layout.IsLossless) await _lossless.EnsureKernelsAsync();
+        if (layout.Wide) await _wide.EnsureKernelsAsync();
+        // A lossless file's differences become samples where they are: there is no other plane.
         _coef.Ensure(layout.TotalCoefs);
-        _planes.Ensure(layout.TotalPlaneBytes);
+        if (!layout.Wide) _planes.Ensure(layout.TotalPlaneBytes);
+        else if (!layout.IsLossless) _widePlanes.Ensure(layout.TotalPlaneBytes);
         _segs.Ensure(2L * layout.MaxSegments);
         _state.Ensure((long)JpegMeta.SegStateStride * layout.MaxSegments);
+        if (layout.Arithmetic) _stats.Ensure((long)JpegMeta.ArithStatsStride * Math.Min(layout.MaxSegments, JpegArithmeticKernels.SegmentsPerBatch));
         int orient = layout.HostSlots[JpegMeta.ApplyOrientation - JpegMeta.HostWrittenStart];
         long pixels = (long)layout.Width * layout.Height;
         int bpp = ImageInfo.BytesPerPixel(format);
@@ -456,29 +546,58 @@ public sealed class JpegDecoderGpu : IDisposable
         for (int s = 0; s < layout.Scans.Length; s++)
         {
             var si = layout.Scans[s];
-            _kernels.BuildHuff(_meta.View, _huffRaw.View, _huff.View, s);
+            if (!layout.Arithmetic) _kernels.BuildHuff(_meta.View, _huffRaw.View, _huff.View, s);
             _kernels.FindRestarts(file, _meta.View, _segs.View, _chunkWork.Ensure(JpegKernels.ChunkWorkInts(si.EcsEnd - si.EcsStart + JpegKernels.EcsChunk)),
                 s, si.SegmentCount, si.EcsStart, si.EcsEnd);
             long perSegment = si.RestartInterval > 0 ? Math.Min(si.RestartInterval, si.TotalMcus) : si.TotalMcus;
-            int budget = Math.Max(1, BlocksPerDispatch / Math.Max(1, si.BlocksPerMcu));
-            int rounds = (int)((perSegment + budget - 1) / budget);
-            for (int r = 0; r < Math.Max(1, rounds); r++)
+            int unitsPerDispatch = layout.IsLossless ? LosslessSamplesPerDispatch : layout.Arithmetic ? ArithmeticBlocksPerDispatch : BlocksPerDispatch;
+            int budget = Math.Max(1, unitsPerDispatch / Math.Max(1, si.BlocksPerMcu));
+            int rounds = Math.Max(1, (int)((perSegment + budget - 1) / budget));
+            int batch = layout.Arithmetic ? JpegArithmeticKernels.SegmentsPerBatch : si.SegmentCount;
+            for (int first = 0; first < si.SegmentCount; first += batch)
             {
-                _kernels.DecodeScan(file, _coef.View, _meta.View, _huff.View, _segs.View, _consts.View, _state.View,
-                    s, si.SegmentCount, budget, r);
-                await pacer.LaunchedAsync();
+                int segments = Math.Min(batch, si.SegmentCount - first);
+                for (int r = 0; r < rounds; r++)
+                {
+                    if (layout.Arithmetic)
+                        _arithmetic.DecodeScan(si.Ah != 0, file, _coef.View, _meta.View, _segs.View, _consts.View, _state.View, _stats.View, s, first, segments, budget, r);
+                    else if (layout.IsLossless)
+                        _lossless.DecodeScan(file, _coef.View, _meta.View, _huff.View, _segs.View, _state.View, s, segments, budget, r);
+                    else
+                        _kernels.DecodeScan(file, _coef.View, _meta.View, _huff.View, _segs.View, _consts.View, _state.View, s, segments, budget, r);
+                    await pacer.LaunchedAsync();
+                }
             }
         }
-        _kernels.Idct(_coef.View, _planes.View, _meta.View, layout.TotalBlocks);
-        _kernels.ColorConvert(_planes.View, _meta.View, colorTarget, layout.Width, layout.Width * layout.Height);
+        if (layout.IsLossless) await UndifferenceAsync(layout, pacer);
+        else if (layout.Wide) _wide.Idct(_coef.View, _widePlanes.View, _meta.View, layout.TotalBlocks);
+        else _kernels.Idct(_coef.View, _planes.View, _meta.View, layout.TotalBlocks);
+        if (layout.Wide) _wide.ColorConvert(layout.IsLossless ? _coef.View : _widePlanes.View, _meta.View, colorTarget, layout.Width, layout.Width * layout.Height);
+        else _kernels.ColorConvert(_planes.View, _meta.View, colorTarget, layout.Width, layout.Width * layout.Height);
         if (orient != 1)
             _kernels.Orient(_rgba.View, output, layout.Width, layout.Height, orient, bpp);
         await _accelerator.SynchronizeAsync();
 
         var status = await _meta.View.SubView(JpegMeta.Error, 2).CopyToHostAsync();
         if (status[0] != 0) throw Fail((JpegError)status[0], status[1]);
-        // Only after the data itself decoded completely: a progressive file without EOI may lack later scans.
-        if (layout.SofType == 2 && !layout.EoiSeen) throw Fail(JpegError.MissingEoi);
+        // Only after the data itself decoded completely: a progressive file without EOI may lack later scans, and an
+        // arithmetic decoder supplies zeros for whatever is missing.
+        if ((layout.SofType == 2 || layout.Arithmetic) && !layout.EoiSeen) throw Fail(JpegError.MissingEoi);
+    }
+
+    /// <summary>The samples of a lossless file from its differences: one launch for each antidiagonal of tiles, over all components.</summary>
+    private async Task UndifferenceAsync(Layout layout, LaunchPacer pacer)
+    {
+        int waves = 0;
+        foreach (var c in layout.Comps)
+            waves = Math.Max(waves, CeilDiv(c.DownW, JpegLosslessKernels.Tile) + CeilDiv(c.DownH, JpegLosslessKernels.Tile) - 1);
+        for (int w = 0; w < waves; w++)
+        {
+            int tiles = 0;
+            foreach (var c in layout.Comps) tiles += JpegLosslessKernels.TilesOfWave(c.DownW, c.DownH, w, out _);
+            _lossless.Undifference(_coef.View, _meta.View, w, tiles);
+            await pacer.LaunchedAsync();
+        }
     }
 
     /// <summary>
@@ -571,6 +690,8 @@ public sealed class JpegDecoderGpu : IDisposable
         _stageOut.Dispose();
         _coef.Dispose();
         _planes.Dispose();
+        _widePlanes.Dispose();
+        _stats.Dispose();
         _rgba.Dispose();
         _segs.Dispose();
         _chunkWork.Dispose();
