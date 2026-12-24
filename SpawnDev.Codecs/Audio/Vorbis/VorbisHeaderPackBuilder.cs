@@ -270,8 +270,16 @@ public static class VorbisHeaderPackBuilder
         writer.WriteBits((uint)setup.Floors.Length - 1u, 6);
         for (int i = 0; i < setup.Floors.Length; i++)
         {
-            writer.WriteBits(1u, 16); // floor type 1
-            PackFloor1(writer, setup.Floors[i]);
+            if (setup.Floors[i] is VorbisFloor0Config floor0)
+            {
+                writer.WriteBits(0u, 16);
+                PackFloor0(writer, floor0);
+            }
+            else
+            {
+                writer.WriteBits(1u, 16);
+                PackFloor1(writer, (VorbisFloor1Config)setup.Floors[i]);
+            }
         }
 
         // Residue count - 1.
@@ -310,6 +318,17 @@ public static class VorbisHeaderPackBuilder
         for (int i = 0; i < 6; i++) output[1 + i] = magic[i];
         Array.Copy(bitBytes, 0, output, 7, bitBytes.Length);
         return output;
+    }
+
+    private static void PackFloor0(VorbisBitWriter writer, VorbisFloor0Config cfg)
+    {
+        writer.WriteBits((uint)cfg.Order, 8);
+        writer.WriteBits((uint)cfg.Rate, 16);
+        writer.WriteBits((uint)cfg.BarkMapSize, 16);
+        writer.WriteBits((uint)cfg.AmplitudeBits, 6);
+        writer.WriteBits((uint)cfg.AmplitudeDecibels, 8);
+        writer.WriteBits((uint)cfg.Books.Length - 1u, 4);
+        foreach (int book in cfg.Books) writer.WriteBits((uint)book, 8);
     }
 
     private static void PackFloor1(VorbisBitWriter writer, VorbisFloor1Config cfg)
@@ -365,7 +384,16 @@ public static class VorbisHeaderPackBuilder
         if (submapsFlag) writer.WriteBits((uint)(cfg.Submaps - 1), 4);
         bool couplingFlag = cfg.CouplingMagnitudeChannels.Length > 0;
         writer.WriteBit(couplingFlag ? 1u : 0u);
-        // (No coupling in our minimal mapping.)
+        if (couplingFlag)
+        {
+            writer.WriteBits((uint)(cfg.CouplingMagnitudeChannels.Length - 1), 8);
+            int bits = VorbisMath.Ilog(cfg.Mux.Length - 1); // (the mux has an entry for every channel)
+            for (int i = 0; i < cfg.CouplingMagnitudeChannels.Length; i++)
+            {
+                writer.WriteBits((uint)cfg.CouplingMagnitudeChannels[i], bits);
+                writer.WriteBits((uint)cfg.CouplingAngleChannels[i], bits);
+            }
+        }
         writer.WriteBits(0u, 2); // reserved
         if (cfg.Submaps > 1)
             for (int i = 0; i < cfg.Mux.Length; i++)

@@ -1,7 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
 // Vorbis I floor type 1 configuration header (Section 7.2.2). Every modern
-// Vorbis encoder uses floor 1 - floor 0 is legacy and rare. This record
+// Vorbis encoder uses floor 1 (floor 0, of the encoders until 2001: VorbisFloor0Config). This record
 // captures the per-floor configuration read from the setup header; actual
 // per-packet floor 1 decoding (reading the posteriors and rebuilding the
 // piecewise-linear spectral envelope) happens at audio-packet decode time.
@@ -11,7 +11,7 @@ namespace SpawnDev.Codecs.Audio.Vorbis;
 /// <summary>
 /// Parsed configuration for a Vorbis floor type 1.
 /// </summary>
-public sealed record VorbisFloor1Config
+public sealed record VorbisFloor1Config : VorbisFloorConfig
 {
     /// <summary>Number of partitions that describe the floor curve.</summary>
     public int Partitions { get; init; }

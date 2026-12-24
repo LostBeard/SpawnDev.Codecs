@@ -10,6 +10,10 @@
 - **FIXED: MP3 files with a variable bit rate could be damaged, or end the program, at a hard hit that comes out of near silence** (`Mp3EncoderGpu` with `VbrQuality`; since 1.1.0).
   A short window's gain multiplies its values by up to 16384, and that was left out where the finest step was worked out: the granule got values far over the 8206 that MP3 can hold, and its
   bits ran into its neighbour's.
+- **NEW: Vorbis files of 2000 and 2001 play** (`VorbisAudioDecoderGpu`, and with it every loader): their floors have type 0, which Xiph's encoders wrote up to 1.0 beta 4 and which was
+  refused so far. All of it: every order, bit depth, map and number of codebooks, streams that mix both types. As libvorbis plays them, within 1e-4 of the peak.
+  API: `VorbisSetupHeader.Floors` is an array of `VorbisFloorConfig` now, whose entries are a `VorbisFloor1Config` or a `VorbisFloor0Config`.
+- **FIXED: `VorbisHeaderPackBuilder.BuildSetupPacketBytes` left out which channels are coupled**, so that no decoder could read the header of a stereo setup. (The library's encoders do not use it for stereo.)
 - **NEW: `AudioLoaderGpu` plays the codecs of telephones**: G.726 at 16 to 40 kbit/s (also G.721 and G.723's), G.722 and GSM 06.10 in WAV, Wave64, AU, AIFC, CAF and Matroska, bare `.gsm`
   files, Yamaha's ADPCM, and Microsoft's and IMA's ADPCM in CAF. Sample for sample as the ITU's test sequences and libgsm have it, and in parallel though such a stream has no places to begin at.
 - **FIXED: the MD5 of a FLAC file's samples took far too long, and up to 1.2 s in one launch** (`FlacEncoderGpu`, `FlacDecoderGpu`; Radeon RX 590:

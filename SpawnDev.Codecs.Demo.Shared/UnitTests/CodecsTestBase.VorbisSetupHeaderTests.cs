@@ -84,7 +84,7 @@ public abstract partial class CodecsTestBase
         Equal(1, setup.Codebooks.Length);
         Equal(2, setup.Codebooks[0].Entries);
         Equal(1, setup.Floors.Length);
-        Equal(1, setup.Floors[0].Partitions);
+        Equal(1, ((VorbisFloor1Config)setup.Floors[0]).Partitions);
         Equal(1, setup.Residues.Length);
         Equal(VorbisResidueType.Type0, setup.Residues[0].Type);
         Equal(1, setup.Mappings.Length);
@@ -116,27 +116,40 @@ public abstract partial class CodecsTestBase
     }
 
     [TestMethod(Category = "CpuOnly")]
-    public void VorbisSetupHeader_FloorType0_ThrowsNotSupported()
+    public void VorbisSetupHeader_FloorType0_IsReadAndWritten()
     {
         CpuOnlyTest();
-        // Swap the floor_type 16-bit field value from 1 to 0. We don't rebuild the
-        // rest of the packet because the parser bails right after reading type.
-        // Easier: build a custom packet up to the floor_type field.
-        var prefix = new byte[] { 0x05, (byte)'v', (byte)'o', (byte)'r', (byte)'b', (byte)'i', (byte)'s' };
-        var w = new VorbisTestWriter();
-        // Skip through codebook + time like the minimal parser.
-        w.Write(0, 8);
-        w.Write(0x564342, 24); w.Write(1, 16); w.Write(2, 24);
-        w.Write(0, 1); w.Write(0, 1); w.Write(0, 5); w.Write(0, 5); w.Write(0, 4);
-        w.Write(0, 6); w.Write(0, 16);
-        w.Write(0, 6);          // 1 floor
-        w.Write(0, 16);         // floor_type = 0 -> NotSupported
-        byte[] body = w.ToArray();
-        var full = new byte[prefix.Length + body.Length];
-        Array.Copy(prefix, full, prefix.Length);
-        Array.Copy(body, 0, full, prefix.Length, body.Length);
-        bool threw = false;
-        try { VorbisSetupHeaderParser.Parse(full, 1); } catch (NotSupportedException) { threw = true; }
-        True(threw);
+        // The fixtures' setup headers: read, written again, the same bytes (coupled channels, two submaps and both types of floors
+        // are among them). Then the values that no floor of type 0 can have.
+        VorbisSetupHeader setup = null!;
+        foreach (string name in VorbisFloor0Files.Reverse())
+        {
+            var pages = SpawnDev.Codecs.Container.Ogg.OggPageReader.EnumeratePages(ReadEmbedded(TestDataPrefix + "VorbisFloor0." + name + ".ogg"));
+            var packets = SpawnDev.Codecs.Container.Ogg.OggPacketReader.AssemblePackets(pages).Take(3).Select(p => p.Data.ToArray()).ToArray();
+            setup = VorbisSetupHeaderParser.Parse(packets[2], VorbisIdentificationHeaderParser.Parse(packets[0]).AudioChannels);
+            EqualBytes(packets[2], VorbisHeaderPackBuilder.BuildSetupPacketBytes(setup));
+        }
+        // (the last one: order12_30)
+        Equal(2, setup.Floors.Length);
+        var a = (VorbisFloor0Config)setup.Floors[0];
+        var b = (VorbisFloor0Config)setup.Floors[1];
+        Equal("12 44100 64 10 130 [4, 5]", $"{a.Order} {a.Rate} {a.BarkMapSize} {a.AmplitudeBits} {a.AmplitudeDecibels} [{string.Join(", ", a.Books)}]");
+        Equal("30 44100 256 12 150 [6, 7]", $"{b.Order} {b.Rate} {b.BarkMapSize} {b.AmplitudeBits} {b.AmplitudeDecibels} [{string.Join(", ", b.Books)}]");
+
+        void Refused(VorbisFloor0Config floor)
+        {
+            byte[] wrong = VorbisHeaderPackBuilder.BuildSetupPacketBytes(new VorbisSetupHeader
+            {
+                Codebooks = setup.Codebooks, Floors = [floor, b], Residues = setup.Residues, Mappings = setup.Mappings, Modes = setup.Modes,
+            });
+            bool threw = false;
+            try { VorbisSetupHeaderParser.Parse(wrong, 2); } catch (InvalidDataException) { threw = true; }
+            True(threw, floor.ToString());
+        }
+        Refused(a with { Order = 0 });
+        Refused(a with { Rate = 0 });
+        Refused(a with { BarkMapSize = 0 });
+        Refused(a with { Books = [4, 0] });      // book 0 has no values
+        Refused(a with { Books = [4, 8] });      // there is no book 8
     }
 }

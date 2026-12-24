@@ -77,7 +77,9 @@ mono at 44.1 kHz, signal to noise in dB:
 codebooks) is a resumable single-thread step kernel, then floor rendering, inverse channel coupling, the floor x residue
 product, the IMDCT and the windowed overlap-add with block switching run as parallel kernels. Any channel count. It
 matches libvorbis within 1e-4 per sample on six real libvorbis streams (two floors, block switching, coupled stereo with
-residue type 2, several quality setups; the observed maximum is 7.5e-7).
+residue type 2, several quality setups; the observed maximum is 7.5e-7). The files of Xiph's encoders of 2000 and 2001 (up to
+1.0 beta 4) play too: their floors have type 0, a filter's line spectral frequencies. They are checked against libvorbis in
+every form the format allows, on streams made for it and on six files of that time (largest difference 1.8e-5 of the peak).
 
 ```csharp
 using SpawnDev.Codecs.Audio.Vorbis;

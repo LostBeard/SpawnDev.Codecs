@@ -14,13 +14,14 @@ internal static class CountBindings
 {
     private const int Limit = 10;
 
-    /// <summary>A kernel by its shape: static, void, an index or (explicitly grouped) a view first, only unmanaged parameters.</summary>
+    /// <summary>A kernel by its shape: static, void, an index first, whatever its name, or (generic, explicitly grouped) a name that says so; only unmanaged parameters.</summary>
     private static bool IsKernel(MethodInfo m)
     {
         if (m.ReturnType != typeof(void) || m.GetParameters() is not { Length: > 1 } ps) return false;
-        if (!m.Name.Contains("Kernel", StringComparison.Ordinal) && !m.Name.EndsWith("Stage", StringComparison.Ordinal)) return false;
         if (ps.Any(p => p.ParameterType.IsByRef || !p.ParameterType.IsValueType)) return false;
-        return IsIndex(ps[0].ParameterType) || ps.Any(p => IsView(p.ParameterType));
+        if (IsIndex(ps[0].ParameterType) && !m.IsGenericMethodDefinition) return true;
+        bool named = m.Name.Contains("Kernel", StringComparison.Ordinal) || m.Name.EndsWith("Stage", StringComparison.Ordinal);
+        return named && ps.Any(p => IsView(p.ParameterType));
     }
 
     private static bool IsIndex(Type t) => typeof(IIndex).IsAssignableFrom(t);

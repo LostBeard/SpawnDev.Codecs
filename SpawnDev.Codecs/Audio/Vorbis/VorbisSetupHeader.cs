@@ -17,8 +17,8 @@ public sealed record VorbisSetupHeader
     /// <summary>All parsed codebooks in declaration order.</summary>
     public required VorbisCodebook[] Codebooks { get; init; }
 
-    /// <summary>Floor configurations; each entry is a <see cref="VorbisFloor1Config"/> (floor 0 is not supported).</summary>
-    public required VorbisFloor1Config[] Floors { get; init; }
+    /// <summary>Floor configurations; each entry is a <see cref="VorbisFloor1Config"/> or, in files of Xiph's encoders until 2001, a <see cref="VorbisFloor0Config"/>.</summary>
+    public required VorbisFloorConfig[] Floors { get; init; }
 
     /// <summary>Residue configurations.</summary>
     public required VorbisResidueConfig[] Residues { get; init; }
@@ -72,15 +72,16 @@ public static class VorbisSetupHeaderParser
 
         // ----- Floors -----
         int floorCount = (int)reader.ReadBits(6) + 1;
-        var floors = new VorbisFloor1Config[floorCount];
+        var floors = new VorbisFloorConfig[floorCount];
         for (int i = 0; i < floorCount; i++)
         {
             int type = (int)reader.ReadBits(16);
-            if (type == 0)
-                throw new NotSupportedException("Vorbis floor type 0 is not yet supported (floor type 1 is the universal choice in modern encoders).");
-            if (type != 1)
-                throw new InvalidDataException($"Reserved floor type {type}.");
-            floors[i] = VorbisFloor1ConfigParser.Parse(ref reader);
+            floors[i] = type switch
+            {
+                0 => VorbisFloor0ConfigParser.Parse(ref reader, codebooks),
+                1 => VorbisFloor1ConfigParser.Parse(ref reader),
+                _ => throw new InvalidDataException($"Reserved floor type {type}."),
+            };
         }
 
         // ----- Residues -----
