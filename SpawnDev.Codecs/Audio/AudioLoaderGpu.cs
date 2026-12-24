@@ -4,6 +4,7 @@
 // track of a WebM / Matroska or MP4 (M4A) file. The reading of the files is in OggSoundReader, PcmFileReader, CafReader, AdtsReader and SoundTrack, the decoding in SoundLoaderGpu.
 
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Audio.Adpcm;
 using SpawnDev.Codecs.Container;
 using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
@@ -21,7 +22,7 @@ public sealed record LoadedAudioFile(LoadedAudio? Audio)
 }
 
 /// <summary>
-/// Loads sound files: Ogg (.opus, .ogg, .oga) with Opus, Vorbis or FLAC, MP3, FLAC, WAV (8 to 64 bits, floating point, A-law, mu-law, ADPCM, MP3), Wave64, AIFF, AU, CAF, and the sound of WebM,
+/// Loads sound files: Ogg (.opus, .ogg, .oga) with Opus, Vorbis or FLAC, MP3, FLAC, WAV (8 to 64 bits, floating point, A-law, mu-law, ADPCM, G.722, G.726, GSM, MP3), Wave64, AIFF, AU, CAF, and the sound of WebM,
 /// Matroska and MP4 files. As many samples as the file says play, without a codec's padding, with the channels in the order of a WAVE file. Keep one per accelerator: it holds the kernels that it built.
 /// </summary>
 public sealed class AudioLoaderGpu : IDisposable
@@ -83,6 +84,7 @@ public sealed class AudioLoaderGpu : IDisposable
         bool mpeg = file.Length > start + 1 && file[start] == 0xFF && (file[start + 1] & 0xE0) == 0xE0;
         if (AdtsReader.IsFrame(file, start)) return ([], AdtsReader.Read(file, start));
         if (!mpeg && file.AsSpan().IndexOf("OggS"u8) >= 0) return (OggSoundReader.Read(file), null);   // other data in front
+        if (PcmFileReader.IsGsm(file)) return ([new SoundTrack(SoundCodec.Telephone, null, [file], 8000, 1) { Telephone = new(TelephoneKind.Gsm) }], null);
         // ID3v1, junk between frames and so on are the decoder's to find
         return ([new SoundTrack(SoundCodec.Mp3, null, [file], 0, 0)], null);
     }

@@ -136,6 +136,7 @@
 		<EmbeddedResource Include="TestData\BcnHalf\*" />
 		<EmbeddedResource Include="TestData\Vorbis\*" />
 		<EmbeddedResource Include="TestData\SoundEnc\*" />
+		<EmbeddedResource Include="TestData\Telephone\*" />
 		<EmbeddedResource Include="TestData\Gif\*" />
 		<EmbeddedResource Include="TestData\GifEnc\*" />
 		<EmbeddedResource Include="TestData\Bmp\*" />

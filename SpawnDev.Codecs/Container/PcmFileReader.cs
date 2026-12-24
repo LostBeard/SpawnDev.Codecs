@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Files of samples without compression or with ADPCM: WAV (RIFF, RIFX, RF64, BW64), Wave64, AIFF and AIFC, AU. The headers only: where the samples are and how they are stored; an accelerator makes
+// Files of samples without compression, with ADPCM or with a codec of telephones: WAV (RIFF, RIFX, RF64, BW64), Wave64, AIFF and AIFC, AU. The headers only: where the samples are and how they are stored; an accelerator makes
 // floats of them (SoundLoaderGpu). A WAV file with MP3 in it gives an MP3 track.
 //
 // Written from the formats' public descriptions (Multimedia Programming Interface and Data Specifications 1.0, EBU Tech 3306, ITU-R BS.2088, Sony's Wave64, Audio Interchange File Format 1.3 and the
@@ -12,7 +12,8 @@
 // Where ffmpeg does not do what the format's description says, the description counts: with the extensible header 24 valid bits in 4 bytes are integers at the top of 32 bits (ffmpeg takes them
 // for those floats too, and plays noise); the samples of RIFX have the most significant byte first (it reads them the other way round); AIFC's sowt has as many bits as COMM says (it always
 // reads 16), and 42ni and 23ni are integers with the least significant byte first (it does not know them); a WAV file's fact chunk says how many samples of the last block of ADPCM play (it plays
-// what fills the block too); Microsoft's ADPCM has the coefficients that the file lists (it knows only the usual seven pairs), and both kinds in WAV any number of channels.
+// what fills the block too); Microsoft's ADPCM has the coefficients that the file lists (it knows only the usual seven pairs), and both kinds in WAV any number of channels;
+// WAV format 0x65 is G.722 (RFC 2361; it takes it for G.726).
 
 using System.Buffers.Binary;
 using System.Text;
@@ -90,7 +91,7 @@ internal static class PcmFileReader
 
     private static SoundTrack WavTrack(byte[] file, (int At, int Size) data, ReadOnlySpan<byte> format, bool big, long samples) =>
         WavSound(format, big, [file.AsSpan(data.At, data.Size).ToArray()], samples)
-        ?? throw new NotSupportedException($"WAV with format 0x{U16(format, 0, big):X4} and {(format.Length >= 16 ? U16(format, 14, big) : 8)} bits a sample: PCM, floating point, A-law, mu-law, ADPCM and MP3 load.");
+        ?? throw new NotSupportedException($"WAV with format 0x{U16(format, 0, big):X4} and {(format.Length >= 16 ? U16(format, 14, big) : 8)} bits a sample: PCM, floating point, A-law, mu-law, ADPCM, G.722, G.726, GSM and MP3 load.");
 
     private static int U16(ReadOnlySpan<byte> f, int at, bool big) => big ? BinaryPrimitives.ReadUInt16BigEndian(f[at..]) : BinaryPrimitives.ReadUInt16LittleEndian(f[at..]);
 
@@ -128,15 +129,44 @@ internal static class PcmFileReader
             long stored = packets.Sum(p => (long)p.Length), rest = layout.SamplesIn((int)(stored % align), channels), each = layout.SamplesIn(align, channels), all = stored / align * each + rest;
             return new SoundTrack(SoundCodec.Adpcm, null, packets, rate, channels) { Adpcm = layout, Length = samples > 0 && samples <= all && all - samples < each + rest ? samples : -1 };
         }
+        TelephoneLayout? telephone = tag switch
+        {
+            0x20 when bits == 4 => new(TelephoneKind.Yamaha),
+            0x31 or 0x32 when align == 65 => new(TelephoneKind.GsmMicrosoft),
+            0x14 or 0x40 or 0x44 or 0x45 or 0x64 => new(TelephoneKind.G726, bits is >= 2 and <= 5 ? bits : PerSample(format, big, rate)),
+            0x65 or 0x28F => new(TelephoneKind.G722),
+            _ => null,
+        };
+        if (telephone != null)
+        {
+            if (!telephone.IsValid(channels)) return null;
+            // the file's number counts if it leaves out nothing but part of a block, or of the bytes that round off the chunk
+            long stored = packets.Sum(p => (long)p.Length), all = telephone.SamplesIn(stored, channels), block = Math.Max(telephone.SamplesIn(Math.Max(align, 2), channels), telephone.Unit(channels).Samples);
+            return new SoundTrack(SoundCodec.Telephone, null, packets, rate, channels) { Telephone = telephone, Length = samples > 0 && samples <= all && all - samples < 2 * block ? samples : -1 };
+        }
         if (pcm is not { } known) return null;
         known.BigEndian = big ? 1 : 0;
         return new SoundTrack(SoundCodec.Pcm, null, packets, rate, channels) { Pcm = known };
+    }
+
+    /// <summary>The bits a sample by the bytes a second.</summary>
+    private static int PerSample(ReadOnlySpan<byte> format, bool big, int rate)
+        => (int)Math.Round((big ? BinaryPrimitives.ReadUInt32BigEndian(format[8..]) : BinaryPrimitives.ReadUInt32LittleEndian(format[8..])) * 8.0 / rate);
+
+    /// <summary>Whether a file without any header is GSM 06.10: frames of 33 bytes, each beginning with 1101.</summary>
+    public static bool IsGsm(byte[] file)
+    {
+        if (file.Length < 4 * 33) return false;
+        for (int at = 0; at + 33 <= file.Length; at += 33)
+            if (file[at] >> 4 != 0xD) return false;
+        return true;
     }
 
     private static SoundTrack Aiff(byte[] file)
     {
         bool compressed = file[11] == (byte)'C';
         int channels = 0, bits = 0;
+        long frames = 0;
         double rate = 0;
         string kind = "NONE";
         (int At, int Size)? data = null;
@@ -149,7 +179,7 @@ internal static class PcmFileReader
             if (Has(file, (int)at, "COMM"u8) && size >= 18 && body + size <= file.Length)
             {
                 var f = file.AsSpan(body);
-                (channels, bits) = (BinaryPrimitives.ReadInt16BigEndian(f), BinaryPrimitives.ReadInt16BigEndian(f[6..]));
+                (channels, frames, bits) = (BinaryPrimitives.ReadInt16BigEndian(f), BinaryPrimitives.ReadUInt32BigEndian(f[2..]), BinaryPrimitives.ReadInt16BigEndian(f[6..]));
                 // an 80-bit float
                 rate = Math.ScaleB(BinaryPrimitives.ReadUInt64BigEndian(f[10..]), (BinaryPrimitives.ReadUInt16BigEndian(f[8..]) & 0x7FFF) - 16383 - 63);
                 if (compressed && size >= 22) kind = Encoding.ASCII.GetString(f.Slice(18, 4));
@@ -168,6 +198,15 @@ internal static class PcmFileReader
         int hertz = rate is >= 1 and < int.MaxValue ? (int)Math.Round(rate) : 0;
         if (kind == "ima4" && channels > 0 && hertz > 0)
             return new SoundTrack(SoundCodec.Adpcm, null, [data is { } d ? file.AsSpan(d.At, d.Size).ToArray() : []], hertz, channels) { Adpcm = new AdpcmLayout(AdpcmKind.ImaApple, 4, 34 * channels, []) };
+        if (kind is "G722" or "GSM " or "gsm " or "G726" && channels > 0 && hertz > 0)
+        {
+            // G.726's bits a sample stand nowhere but in the size of the samples and their number
+            byte[] stored = data is { } s ? file.AsSpan(s.At, s.Size).ToArray() : [];
+            int each = frames > 0 && frames <= stored.Length * 4L && stored.Length * 8L / frames <= 5 ? (int)Math.Round(stored.Length * 8.0 / frames) : 4;
+            var layout = new TelephoneLayout(kind == "G722" ? TelephoneKind.G722 : (kind == "G726" ? TelephoneKind.G726LowFirst : TelephoneKind.Gsm), Math.Clamp(each, 2, 5));
+            if (!layout.IsValid(channels)) throw new NotSupportedException($"AIFF with {kind.Trim()} and {channels} channels: it has one.");
+            return new SoundTrack(SoundCodec.Telephone, null, [stored], hertz, channels) { Telephone = layout };
+        }
         int bytes = (bits + 7) / 8;
         PcmSampleFormat? pcm = kind switch
         {
@@ -181,7 +220,7 @@ internal static class PcmFileReader
             "ulaw" or "ULAW" => new PcmSampleFormat { Bytes = 1, Law = 2 },
             _ => null,
         };
-        if (pcm is not { } known) throw new NotSupportedException($"AIFF with compression '{kind}' and {bits} bits a sample: PCM, floating point, A-law, mu-law and IMA's ADPCM load.");
+        if (pcm is not { } known) throw new NotSupportedException($"AIFF with compression '{kind}' and {bits} bits a sample: PCM, floating point, A-law, mu-law, IMA's ADPCM, G.722, G.726 and GSM load.");
         return Pcm(file, data ?? (file.Length, 0), known, hertz, channels);
     }
 
@@ -199,8 +238,22 @@ internal static class PcmFileReader
             27 => new PcmSampleFormat { Bytes = 1, Law = 1 },
             _ => null,
         };
-        if (pcm is not { } known) throw new NotSupportedException($"AU with encoding {encoding}: PCM, floating point, A-law and mu-law load.");
         if (size == 0 || size > file.Length - at) size = (uint)file.Length - at;
+        TelephoneLayout? telephone = encoding switch
+        {
+            23 => new(TelephoneKind.G726LowFirst, 4),
+            24 => new(TelephoneKind.G722),
+            25 => new(TelephoneKind.G726LowFirst, 3),
+            26 => new(TelephoneKind.G726LowFirst, 5),
+            _ => null,
+        };
+        if (telephone != null)
+        {
+            if ((int)Word(4) <= 0) throw new InvalidDataException("AU: a broken header.");
+            if (Word(5) != 1) throw new NotSupportedException($"AU with encoding {encoding} and {Word(5)} channels: it has one.");
+            return new SoundTrack(SoundCodec.Telephone, null, [file.AsSpan((int)at, (int)size).ToArray()], (int)Word(4), 1) { Telephone = telephone };
+        }
+        if (pcm is not { } known) throw new NotSupportedException($"AU with encoding {encoding}: PCM, floating point, A-law, mu-law, G.722 and G.726 load.");
         return Pcm(file, ((int)at, (int)size), known, (int)Word(4), (int)Math.Min(Word(5), int.MaxValue));
     }
 

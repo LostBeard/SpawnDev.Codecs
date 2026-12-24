@@ -76,6 +76,18 @@ internal static class CafReader
             var layout = new AdpcmLayout(AdpcmKind.ImaApple, 4, 34 * count, []);
             return (new SoundTrack(SoundCodec.Adpcm, null, [All()], rate, count) { Adpcm = layout, Start = start, Length = play }, null);
         }
+        if (kind == "agsm" || kind == "ms\0\x31")
+        {
+            var layout = new TelephoneLayout(kind == "agsm" ? TelephoneKind.Gsm : TelephoneKind.GsmMicrosoft);
+            if (!layout.IsValid(count)) throw new NotSupportedException($"CAF with GSM and {channels} channels: it has one.");
+            return (new SoundTrack(SoundCodec.Telephone, null, [All()], rate, count) { Telephone = layout, Start = start, Length = play }, null);
+        }
+        if (kind is "ms\0\x02" or "ms\0\x11")   // WAV's formats by their numbers; Microsoft's with its usual coefficients
+        {
+            var layout = new AdpcmLayout(kind[3] == 2 ? AdpcmKind.Microsoft : AdpcmKind.Ima, bits == 3 ? 3 : 4, (int)Math.Min(packetBytes, int.MaxValue), kind[3] == 2 ? AdpcmEncoderGpu.Coefficients : []);
+            if (!layout.IsValid(count)) throw new InvalidDataException($"CAF: ADPCM in packets of {packetBytes} bytes for {channels} channels.");
+            return (new SoundTrack(SoundCodec.Adpcm, null, [All()], rate, count) { Adpcm = layout, Start = start, Length = play }, null);
+        }
         if (kind is ".mp3" or "mp3 ") return (new SoundTrack(SoundCodec.Mp3, null, [All()], rate, count) { Start = start, Length = play }, null);
 
         var packets = Packets(file.AsMemory(first, length), table, packetBytes, packetSamples);

@@ -19,10 +19,11 @@ if (file.Audio is { } sound) Play(sound.Samples, sound.Channels, sound.SampleRat
 |---|---|
 | Ogg (`.opus`, `.ogg`, `.oga`) | Opus (1 to 255 channels), Vorbis (1 to 8), FLAC |
 | MP3, FLAC | also behind ID3v2 tags |
-| WAV (RIFF, RIFX, RF64, BW64), Wave64 | PCM of 8 to 32 and 64 bits, 32 and 64-bit floating point, A-law, mu-law, ADPCM (Microsoft's, IMA's), MP3 |
-| AIFF, AIFC, AU | PCM of 8 to 32 bits, 32 and 64-bit floating point, A-law, mu-law; AIFC also IMA's ADPCM |
-| CAF | PCM, floating point, A-law, mu-law, IMA's ADPCM, MP3, FLAC, Opus; AAC and ALAC come back in `UndecodedAudio` |
-| WebM, Matroska, MP4 (`.m4a`) | the first sound track: Opus, Vorbis, MP3, FLAC, PCM, in Matroska also ADPCM; AAC comes back in `UndecodedAudio` |
+| WAV (RIFF, RIFX, RF64, BW64), Wave64 | PCM of 8 to 32 and 64 bits, 32 and 64-bit floating point, A-law, mu-law, ADPCM (Microsoft's, IMA's, Yamaha's), G.722, G.726, GSM, MP3 |
+| AIFF, AIFC, AU | PCM of 8 to 32 bits, 32 and 64-bit floating point, A-law, mu-law, G.722, G.726; AIFC also IMA's ADPCM and GSM |
+| CAF | PCM, floating point, A-law, mu-law, ADPCM (Apple's packets, and Microsoft's and IMA's as in WAV), GSM, MP3, FLAC, Opus; AAC and ALAC come back in `UndecodedAudio` |
+| WebM, Matroska, MP4 (`.m4a`) | the first sound track: Opus, Vorbis, MP3, FLAC, PCM, in Matroska also what WAV has; AAC comes back in `UndecodedAudio` |
+| GSM (`.gsm`) | frames of GSM 06.10 without any header |
 | AAC (ADTS, `.aac`) | its frames, in `UndecodedAudio` |
 
 You get as many samples as the file says play, without the padding of a codec, and the channels in the order of a WAVE file. A chained Ogg
@@ -30,7 +31,11 @@ file (a recorded radio stream) gives its links in a row; if they differ in their
 pages of an Ogg file are left out, with the packets that lie partly in them (FLAC, whose frames are numbered, has silence there), and so is
 other data between the pages. Integer samples become floats by 2^(bits - 1), so 8 to 24 bits are exact.
 
-Not read: other kinds of ADPCM (G.722, G.726, Yamaha's), GSM, MACE.
+The codecs of telephones have no places to begin at, and still decode in parallel (`TelephoneDecoderGpu.cs`): their filters forget, so a segment that begins blindly ends in the same
+state as if it had begun rightly. Segments whose start proves wrong are decoded again until all fit together, usually after two rounds. The samples are those of the ITU's
+test sequences (G.726 at 16, 24, 32 and 40 kbit/s) and of libgsm; ffmpeg's G.726 differs from the ITU's in the last bits.
+
+Not read: MACE, and the kinds of ADPCM that only games and dictation machines had (Dialogic's, Creative's, Duck's, Xbox's).
 
 `WarmUpAsync(bytes)` builds the kernels that a file needs without decoding it. The sound is what ffmpeg 8.1 plays, measured as a black box on
 the files of `scripts/audio/make_sound_file_fixtures.py`, except where ffmpeg departs from a format's own specification; the script and the

@@ -43,7 +43,7 @@ public struct PcmSampleFormat
 }
 
 /// <summary>The codecs of a sound that decode here.</summary>
-internal enum SoundCodec { Opus, Vorbis, Mp3, Flac, Pcm, Adpcm }
+internal enum SoundCodec { Opus, Vorbis, Mp3, Flac, Pcm, Adpcm, Telephone }
 
 /// <summary>A sound track that decodes here. Start, End and Length count samples of a channel.</summary>
 /// <param name="Codec">The codec.</param>
@@ -60,6 +60,7 @@ internal sealed record SoundTrack(SoundCodec Codec, byte[]? Config, IReadOnlyLis
     public long Length { get; init; } = -1;
     public PcmSampleFormat Pcm { get; init; }
     public AdpcmLayout? Adpcm { get; init; }
+    public TelephoneLayout? Telephone { get; init; }
     /// <summary>Ogg: packets of the pages before the last one, and how many samples those of the last one play at most.</summary>
     public (int Packets, long Samples)? Tail { get; init; }
     /// <summary>Ogg with Vorbis: packets of the first page, and the samples of them that play; those before that are left out.</summary>
@@ -265,11 +266,13 @@ internal sealed class SoundLoaderGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<float>, PcmSampleFormat>? _pcmToFloat;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, int, int, int>? _gather;
     private readonly AdpcmDecoderGpu _adpcm;
+    private readonly TelephoneDecoderGpu _telephone;
 
     public SoundLoaderGpu(Accelerator accelerator)
     {
         _acc = accelerator;
         _adpcm = new AdpcmDecoderGpu(accelerator);
+        _telephone = new TelephoneDecoderGpu(accelerator);
     }
 
     /// <summary>Decoders started to build to hold their kernels.</summary>
@@ -286,6 +289,7 @@ internal sealed class SoundLoaderGpu : IDisposable
         SoundCodec.Flac => _flac.EnsureAsync(() => new FlacDecoderGpu(_acc), d => d.WarmUpAsync()),
         SoundCodec.Pcm => EnsurePcmAsync(),
         SoundCodec.Adpcm => _adpcm.EnsureAsync(track.Adpcm!.Kind),
+        SoundCodec.Telephone => _telephone.EnsureAsync(track.Telephone!.Kind),
         _ => Task.CompletedTask,
     };
 
@@ -313,6 +317,8 @@ internal sealed class SoundLoaderGpu : IDisposable
             SoundCodec.Flac => await FlacAsync(track),
             SoundCodec.Adpcm => new LoadedAudio(track.SampleRate, track.Channels,
                 Cut(await _adpcm.DecodeAsync(Concat(track.Packets), track.Adpcm!, track.Channels), track.Channels, track.Start, track.End, track.Length)),
+            SoundCodec.Telephone => new LoadedAudio(track.SampleRate, track.Channels,
+                Cut(await _telephone.DecodeAsync(Concat(track.Packets), track.Telephone!, track.Channels), track.Channels, track.Start, track.End, track.Length)),
             _ => await PcmAsync(track),
         };
         return (sound, kernels, sw.Elapsed.TotalMilliseconds);
