@@ -404,7 +404,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
     {
         if (CeltEncode is { } hook)
             return hook(new CeltFrameCall(_celtCalls++, call.FrameSize, ChannelCount, call.Bytes, call.Bitrate, call.Vbr, _celtConstrainedVbr != 0, _complexity, call.StartBand, _celtEnd,
-                _streamChannels, Math.Min(16, _lsbDepth), _celtPred <= 1, _celtPred == 0, _lossPercent, PhaseInversionDisabled, _pcmBuf.View.SubView(call.PcmAt), output, call.OutAt,
+                _streamChannels, Math.Min(16, _lsbDepth), _celtPred <= 1, _celtPred == 0, _lossPercent, PhaseInversionDisabled, _pcmBuf.View.SubView(call.PcmAt, _pcmBuf.View.Length - call.PcmAt), output, call.OutAt,
                 _frameLengths.View, call.LengthAt));
         var c = _celtCtlHost;
         void Set(CeltEncoderGpu.Ctl at, int value) => c[(int)at] = value;
