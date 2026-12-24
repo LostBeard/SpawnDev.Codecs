@@ -42,6 +42,8 @@
 - **NEW: zlib's own compressor** (`DeflateEncoderGpu`): zlib, gzip and raw DEFLATE at levels 0 to 9, with every strategy, window, memory level, preset dictionary and own search
   limits. The files are zlib 1.3.1's, byte for byte. `DeflateDecoderGpu` reads all three containers, dictionaries and gzip files of several members.
 - **NEW: PNG files compressed as zlib does** (`PngEncodeOptions.Zlib`): smaller than with `CompressionLevel`, one IDAT chunk, for stills and animations.
+- **NEW: LZ4 at every level** (`Lz4FrameOptions.Level` 0 to 12), with blocks of 64 KB to 4 MB (`MaxBlockSize`), linked blocks (`LinkedBlocks`) and `FavorDecompressionSpeed`. The
+  frames are liblz4 1.10.0's, byte for byte. The compressor takes its working memory with the first call now, not when it is made.
 - **NEW: Photoshop files can be read** (`PsdDecoderGpu`, and through `ImageDecoderGpu`): PSD and PSB, 1 to 32 bits a sample, every colour mode and compression; the merged picture,
   every layer with its facts (name, place, blend mode, opacity, group, masks), any single channel, and the metadata. `PsdBlendMode` has `Dissolve`, `DarkerColor`, `LighterColor` and
   `PassThrough` (for groups) now.

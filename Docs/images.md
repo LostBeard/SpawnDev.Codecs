@@ -451,7 +451,7 @@ Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray
 | `DeflateEncoderGpu` | zlib's own compressor: zlib, gzip and raw DEFLATE, the same bytes as zlib 1.3.1 for every setting (see below) |
 | `DeflateDecoderGpu` | zlib, gzip (all members) and raw DEFLATE, with dictionaries; damaged data throw `InvalidDataException` with the reason |
 | `ZlibCompressorGpu`, `DeflateGpu`, `InflateGpu` | zlib and raw DEFLATE (levels 1 to 3, and a Huffman-only level) in independent blocks that compress in parallel: fast, but larger files than zlib's; .NET's `ZLibStream` inflates the output. PNG uses them by default |
-| `Lz4FrameCompressorGpu`, `Lz4FrameDecompressorGpu` | The LZ4 frame format. The compressor is byte-identical with liblz4 1.9.4; the decoder reads every liblz4 configuration and throws `Lz4FormatException` with the reason on damaged frames |
+| `Lz4FrameCompressorGpu`, `Lz4FrameDecompressorGpu` | The LZ4 frame format. The compressor writes the same bytes as liblz4 1.10.0 at every level, with every block size, linked or not (see below); the decoder reads every liblz4 configuration and throws `Lz4FormatException` with the reason on damaged frames |
 | `SnappyCompressorGpu`, `SnappyDecompressorGpu` | Snappy, raw and framed (`SnappyFormat`). The compressor is byte-identical with the Rust snap crate; damaged streams throw `SnappyFormatException` |
 | `GDeflateCompressorGpu`, `GDeflateDecompressorGpu` | GDeflate (DirectStorage tile streams); Microsoft's reference decoder decodes our streams and ours decodes the reference's. Damaged streams throw `GDeflateFormatException` |
 | `ShuffleFilterGpu` | Byte shuffle and bitshuffle, both directions (`ShuffleAsync`, `UnshuffleAsync`, `BitShuffleAsync`, `BitUnshuffleAsync`); identical with c-blosc / numcodecs and the bitshuffle library |
@@ -479,6 +479,23 @@ and on data where that is slow one thread goes ahead. **Levels 4 to 9 are theref
 
 `DeflateDecoderGpu.DecodeAsync(data, options)` tells zlib and gzip apart by the first bytes; raw data need `Container = Raw`. `MaxOutputBytes` limits what a small file may become.
 `ReadGZipHeader` returns the header's fields.
+
+### LZ4's levels
+
+`Lz4FrameCompressorGpu.CompressAsync(data, options)` writes what `LZ4F_compressFrame` of liblz4 1.10.0 writes with the same settings.
+
+| `Lz4FrameOptions` | Default | |
+|---|---|---|
+| `Level` | 0 | 0 and 1: fast; 2: a little denser; 3 to 9: longer and longer searches; 10 to 12: the smallest files |
+| `Acceleration` | 1 | levels 0 and 1: larger numbers look at fewer positions (liblz4's negative levels: level -n is `n + 1`) |
+| `MaxBlockSize` | 64 KB | 64 KB, 256 KB, 1 MB or 4 MB |
+| `LinkedBlocks` | false | blocks may refer to the 64 KB before them: smaller files, but they have to be read one after the other. liblz4's own default is true |
+| `FavorDecompressionSpeed` | false | levels 10 to 12: slightly larger files that are read faster |
+| `StoreContentSize`, `BlockChecksum`, `ContentChecksum` | true, false, false | the frame's optional fields |
+
+**Blocks of 64 KB of their own suit an accelerator best**: at the fast levels each has a thread, and `Lz4FrameDecompressorGpu` reads them side by side. With larger or linked blocks the
+fast levels are found in rounds, as the table a position is looked up in depends on everything before it in the block. At levels 3 to 12 the size of the blocks matters less: these are cut
+into pieces that are worked on side by side, and corrected where they meet.
 
 ## Limits and open work
 

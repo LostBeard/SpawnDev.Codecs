@@ -6,12 +6,7 @@ Writes SpawnDev.Codecs.Demo.Shared/TestData/Zlib/:
   png.tsv                    zlib streams of that whole picture, for the PNG encoder's Zlib option.
   manifest.tsv               group, data, level, strategy, window bits, memory level, container, dictionary, limits, gzip header, length and SHA-256.
 
-Data and dictionaries are texts of pieces joined by "+", which the test puts together in the same way:
-  t<offset>,<length>          bytes of text.bin
-  p<offset>,<length>          bytes of photo.bin
-  n<seed>,<length>,<values>   noise of so many values (x = 1664525 x + 1013904223; the highest byte modulo values)
-  z<value>,<length>           one byte again and again
-  c<distance>,<length>        a copy from so far back
+Data and dictionaries are texts that fixture_data.py explains; the test puts them together in the same way.
 
 Usage: py -3.13 -P make_zlib_fixtures.py
 """
@@ -59,29 +54,7 @@ text = source("text", lambda: b"".join(open(os.path.join(ROOT, "Docs", d), "rb")
 photo = source("photo", lambda: paeth_rows(os.path.join(ROOT, "SpawnDev.Codecs.Demo.Shared", "TestData", "PngPhoto", "sdturbo_apple_512_rgb.png"), 200, 64))
 
 
-def build(spec):
-    b = bytearray()
-    for piece in spec.split("+") if spec else []:
-        v = [int(x) for x in piece[1:].split(",")]
-        if piece[0] == "t":
-            assert v[0] + v[1] <= len(text)
-            b += text[v[0]:v[0] + v[1]]
-        elif piece[0] == "p":
-            assert v[0] + v[1] <= len(photo)
-            b += photo[v[0]:v[0] + v[1]]
-        elif piece[0] == "n":
-            x = v[0]
-            for _ in range(v[1]):
-                x = (x * 1664525 + 1013904223) & 0xFFFFFFFF
-                b.append((x >> 24) % v[2])
-        elif piece[0] == "z":
-            b += bytes([v[0]]) * v[1]
-        elif piece[0] == "c":
-            assert v[0] <= len(b)
-            for _ in range(v[1]):
-                b.append(b[-v[0]])
-    return bytes(b)
-
+from fixture_data import build  # noqa: E402  (reads the two sources)
 
 cache, rows, seen = {}, [], set()
 

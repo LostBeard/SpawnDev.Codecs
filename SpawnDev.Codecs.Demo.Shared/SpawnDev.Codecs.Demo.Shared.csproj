@@ -127,8 +127,8 @@
 		<EmbeddedResource Include="TestData\Snappy\*" />
 		<EmbeddedResource Include="TestData\SnappyDec\*" />
 		<EmbeddedResource Include="TestData\GDeflate\*" />
-		<!-- What zlib writes for the same data (scripts/compression/make_zlib_fixtures.py). -->
-		<EmbeddedResource Include="TestData\Zlib\*" />
+		<!-- What zlib writes for the same data (scripts/compression/make_zlib_fixtures.py). MSBuild takes the "bin" of text.bin.gz for a language and would put the file into a library for it. -->
+		<EmbeddedResource Include="TestData\Zlib\*" WithCulture="false" />
 		<!-- BCn texture blocks + the reference decoders' RGBA (scripts/texture/make_bcn_fixtures.py). -->
 		<EmbeddedResource Include="TestData\Bcn\*" />
 		<EmbeddedResource Include="TestData\BcnEnc\*" />
