@@ -80,7 +80,7 @@ assembly):
 | `scripts/video/make_webm_mux_fixtures.py`, `make_mp4_mux_fixtures.py` | `ffmpeg -c copy -fflags +bitexact` | `TestData/WebMMux`, `TestData/Mp4Mux` |
 | `scripts/video/libvpx_ref`, `make_vp9_header_fixtures.py` | libvpx v1.17.0 built from source with stage hooks | VP9 decoder oracle |
 | `scripts/video/make_loadvideo_rgb_fixtures.py` | ComfyUI's LoadVideo, run as a black box | `TestData/LoadVideo`, `TestData/Yuv420Rgb16` |
-| `scripts/compression/*`, `scripts/texture/*` | c-blosc / numcodecs, liblz4, snap, Microsoft's GDeflate, texture2ddecoder, etcpak, bc7enc, DirectXTex's texconv, Pillow | compression and BCn fixtures |
+| `scripts/compression/*`, `scripts/texture/*` | c-blosc / numcodecs, liblz4, snap, Microsoft's GDeflate, texture2ddecoder, etcpak, bc7enc, rgbcx, DirectXTex's texconv, Pillow | compression and BCn fixtures |
 
 `JpegDecoderGpu_ManyThreads_*` hold the decoding of JPEGs without restart markers on many threads to the same decoder with one thread a scan (every fixture in very small parts,
 larger pictures, damaged files); `JpegDecoderGpu_ManyThreads_Times` measures both with `CODECS_BENCH=1`. `JpegEncoderGpu_ManyThreads_*` do the same for the encoder: every

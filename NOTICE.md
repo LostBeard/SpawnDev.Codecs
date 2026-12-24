@@ -543,6 +543,33 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## rgbcx (bc7enc_rdo) - BC1 to BC5 quality levels
+
+`Images/Texture/RgbcxKernels.cs` and `RgbcxEncoderGpu.cs` port rgbcx's BC1 and BC4 encoders (levels 0 to 18, version 1.13) so that our encoder
+writes the blocks rgbcx writes. Its trained orderings and midpoints are copied by `scripts/texture/extract_rgbcx_tables.py` into
+`RgbcxTables.bin`. Source: https://github.com/richgel999/bc7enc_rdo (rgbcx.cpp, rgbcx.h, rgbcx_table4.h). It is offered under two licenses
+(MIT or public domain); we take the MIT one:
+
+```
+MIT License
+Copyright(c) 2020-2021 Richard Geldreich, Jr.
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files(the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and / or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions :
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## DirectXTex - BC6H tables
 
 `scripts/texture/extract_bc6h_tables.py` copies the mode descriptions of BC6H (the bits of every endpoint in the block, their widths, the

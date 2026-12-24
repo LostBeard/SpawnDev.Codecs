@@ -28,6 +28,8 @@
 - **NEW: pictures with any number of colours as PNG and BMP files with a palette** (`PngEncodeOptions.MaxColors` with `PngColorMode.Palette`, `BmpEncodeOptions.MaxColors` with
   `Indexed8`): reduced to up to 256 colours, for PNG alpha included and with one palette for an animation, with ordered or Floyd-Steinberg dithering (`Dither`, the new
   `PaletteDither`). `PngEncodeOptions` is a record now, so `with` works on it.
+- **NEW: BC1 to BC5 textures at rgbcx's quality levels** (`BcnEncodeOptions`): 19 levels, blocks of three colours, transparent black, the way NVIDIA's and AMD's GPUs interpolate,
+  and a search for the best ends of one-channel blocks. The blocks are the ones that rgbcx (bc7enc_rdo) writes. Without options nothing has changed.
 - **NEW: BMP files of every kind** (`BmpEncodeOptions`): palettes of 4 bits and 1 bit (`Indexed4`, `Indexed1`), 16 bits (`Rgb565`, `Rgb555`, `Argb1555`, `Argb4444`), 32 bits
   without alpha (`Bgrx32`), RLE4 and RLE8 with the shortest codes there are (`Compressed`), top-down rows, the resolution and an ICC profile.
 - **BETTER: GIF palettes** (`GifEncoderGpu`): found by k-means instead of a median cut, 1.1 to 1.3 dB better at 64 and 256 colours and 3.2 dB at 2; the files got smaller as well.

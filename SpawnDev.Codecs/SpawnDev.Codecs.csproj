@@ -34,6 +34,7 @@
 
 	<ItemGroup>
 		<EmbeddedResource Include="Images\WebP\Lossless\Data\ucrt_fastslog2_exceptions.bin" LogicalName="SpawnDev.Codecs.Vp8lCrtExceptions" />
+		<EmbeddedResource Include="Images\Texture\RgbcxTables.bin" LogicalName="SpawnDev.Codecs.RgbcxTables" />
 		<EmbeddedResource Include="Video\Av1\Decoder\Av1DefaultContext.bin" LogicalName="SpawnDev.Codecs.Av1DefaultContext" />
 		<EmbeddedResource Include="Video\Av1\Decoder\Av1Tables.bin.gz" LogicalName="SpawnDev.Codecs.Av1Tables" WithCulture="false" /><!-- ".bin" would read as a culture -->
 		<EmbeddedResource Include="Audio\Vorbis\Encoder\VorbisEncoderTables.bin.gz" LogicalName="SpawnDev.Codecs.VorbisEncoderTables" WithCulture="false" />

@@ -325,7 +325,7 @@ what you build with it help.
 - [**SpawnDev.SpawnJS**](https://github.com/LostBeard/SpawnDev.SpawnJS), typed C# access to the browser's APIs.
 - **Ported from** (permissive licences, attribution in [NOTICE.md](NOTICE.md)): libwebp, libvpx (the VP9 decoder), libaom
   (the AV1 decoder), libjpeg-turbo (JPEG's arithmetic coding), libopus and Concentus, minimp3 and PDMP3 (MP3 tables), etcpak and
-  bc7enc (BCn), DirectXTex (the tables of BC6H).
+  bc7enc and rgbcx (BCn), DirectXTex (the tables of BC6H).
 - **Checked against** (run as black-box oracles): libjpeg-turbo, libwebp, libvpx, libaom / dav1d,
   libvorbis, libopus, libFLAC, ffmpeg and Pillow. The code that had been ported from FFmpeg (LGPL) was removed on
   2026-11-08; the Ogg Opus writer and encoder, the WebM writer and the FLAC encoder were rewritten clean-room from the

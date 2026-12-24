@@ -21,14 +21,14 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 
 | Codec | Decoder | Encoder |
 |---|---|---|
-| WebP | complete (VP8L, VP8, ALPH, animation, metadata) | lossy: every libwebp setting (part106, not run yet). Default lossless coder not byte-exact (the `Method` path is). |
-| PNG | complete, animations (APNG) too: right on Velocity (2026-12-24), GPUs to come | every colour type, depth, Adam7, metadata chunks, APNG: right on Velocity (2026-12-24), GPUs to come; colour reduction to a palette with dithering (part101, right on Velocity and the CPU 2026-12-24); zlib's own streams at every setting (part108, `PngEncodeOptions.Zlib`, not run yet) |
+| WebP | complete (VP8L, VP8, ALPH, animation, metadata) | lossy: every libwebp setting (part106, right on Velocity: 1500 of 1500 files are libwebp's). Default lossless coder not byte-exact (the `Method` path is). |
+| PNG | complete, animations (APNG) too: right on Velocity (2026-12-24), GPUs to come | every colour type, depth, Adam7, metadata chunks, APNG: right on Velocity (2026-12-24), GPUs to come; colour reduction to a palette with dithering (part101, right on Velocity and the CPU 2026-12-24); zlib's own streams at every setting (part108, `PngEncodeOptions.Zlib`, right on Velocity) |
 | JPEG | arithmetic coding, lossless (SOF3), 12-bit, DNL, missing standard tables: match libjpeg-turbo on CPU and Velocity (2026-12-24), GPUs to follow. Missing: hierarchical and lossless-arithmetic files (libjpeg-turbo reads neither, no reference at hand). Metadata (ICC, EXIF, XMP, Photoshop / IPTC, comments, any segment): the same. Speed: files without restart markers are decoded on many threads (self-synchronizing parts, 2026-12-24, the pixels and refusals of one thread on CPU and Velocity, times on GPUs to follow); progressive refinement scans still one thread per scan | all of libjpeg-turbo's options: 147 of 147 reference files byte-identical on Velocity (2026-12-24), GPUs to follow. Left out on purpose: the fast and float transforms (less exact). Speed: all Huffman scans of 512 blocks and more a segment by many threads (lengths first, then every code at its place, progressive scans with their runs too; 2026-12-24, 149 files byte for byte on Velocity and the CPU, the GPUs to follow) |
 | AVIF | stills, alpha, grids, layers, sequences, every depth and chroma format: right on Velocity (2026-12-24), GPUs to come. Missing: ICtCp and constant luminance matrices, the gain map itself, `sato` / `tmap` items | stills and animations, 4:2:0 and 4:0:0 with 8 bits, alpha, orientation, ICC / EXIF / XMP: right on Velocity (2026-12-24; ffmpeg and libavif show the same pictures), GPUs to come. Missing: 4:4:4, 4:2:2, 10 and 12 bits, lossless (AV1 encoder), grids for large pictures |
 | GIF | complete | complete: k-means palettes (part101, right on Velocity and the CPU 2026-12-24), interlaced output and frames that are only the changed rectangle (part103, right on Velocity and the CPU 2026-12-24) |
 | BMP | BI_JPEG / BI_PNG rejected; RLE refused on WebGL | every layout, RLE4 / RLE8, top-down, resolution, ICC (part102, right on Velocity and the CPU 2026-12-24) |
 | PSD | PSD and PSB, every depth, colour mode, compression, layers, masks, channels, metadata (part104: psd-tools reads the same from 647 of its test files). Left out on purpose: composing layers, effects and text (that is an editor) | PSD and PSB, every colour mode, depth and compression, groups, masks, further channels, metadata (part105, right on Velocity and the CPU 2026-12-24) |
-| BCn | complete (part100) | every format (part100); bc7enc's default settings only, BC1 / BC3 at etcpak's quality only; ETC2/ASTC later |
+| BCn | complete (part100) | every format (part100); BC1 to BC5 at etcpak's quality and at all of rgbcx's levels (part114, not run yet); bc7enc's default settings only: its options, bc7e's modes and rate-distortion (bc7enc_rdo) are missing; ETC2/ASTC later |
 
 ## Audio
 
@@ -44,9 +44,9 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 
 | Codec | Decompress | Compress |
 |---|---|---|
-| zlib/DEFLATE | complete: zlib, gzip with several members, raw, dictionaries (`DeflateDecoderGpu`, right on Velocity) | every setting of zlib 1.3.1, byte for byte (`DeflateEncoderGpu`, right on Velocity; levels 1 to 3 rebuilt in part112, not run yet) |
-| LZ4 | complete, with dictionaries and blocks without a frame (right on Velocity) | complete: every level, block size and linked blocks (right on Velocity), dictionaries and blocks without a frame (part111, not run yet), as liblz4 1.10.0, byte for byte |
-| GDeflate | complete | complete: levels 0 to 12 of Microsoft's reference, byte for byte (part113, not run yet), and codes without matches |
+| zlib/DEFLATE | complete: zlib, gzip with several members, raw, dictionaries (`DeflateDecoderGpu`, right on Velocity) | every setting of zlib 1.3.1, byte for byte (`DeflateEncoderGpu`, right on Velocity; levels 1 to 3 rebuilt in part112: 2493 of 2493 files) |
+| LZ4 | complete, with dictionaries and blocks without a frame (right on Velocity) | complete: every level, block size and linked blocks (right on Velocity), dictionaries and blocks without a frame (part111, right on Velocity but for blocks larger than a wave: fixed in part113c, not run yet), as liblz4 1.10.0, byte for byte |
+| GDeflate | complete | complete: levels 0 to 12 of Microsoft's reference, byte for byte (part113, right on Velocity), and codes without matches |
 | Snappy, shuffle/bitshuffle | complete | complete |
 
 ## Order (most user-visible first)

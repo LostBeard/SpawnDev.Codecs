@@ -441,6 +441,23 @@ of BC2 are cut, as in BC1 and BC3, where DirectXTex rounds them). The BC6H encod
 six pictures (HDR photos, ramps, negative values) it is 0.4 to 1.6 dB closer than DirectXTex's encoder, by DirectXTex's own measure (squared
 differences of the floats' bit patterns). A block of one colour is stored without loss.
 
+### Better BC1 to BC5 blocks
+
+`EncodeAsync(rgba, width, height, format, options)` with `BcnEncodeOptions` writes the blocks of rgbcx, the encoder of bc7enc_rdo, bit for bit on every backend.
+Without options you get etcpak's: one quick look at each block.
+
+| `BcnEncodeOptions` | Default | |
+|---|---|---|
+| `Level` | 10 | 0 to 18: how much is tried for a colour block |
+| `ThreeColors` | on | BC1 from level 5 on: blocks of three colours where they are better |
+| `TransparentBlack` | off | BC1 from level 5 on: black pixels may become transparent black, for textures whose alpha nobody reads |
+| `Interpolation` | `Exact` | the GPU the texture is for: `Nvidia`, `Amd`, or `Rounded` |
+| `ChannelRadius` | 3 | BC4, BC5 and BC3's alpha: how far the ends are searched, 0 to 255; -1 for no search |
+| `ChannelModes` | `Both` | the same: blocks of eight values, of six and the two extremes, or either |
+
+`Bc1Alpha` codes the opaque pixels of a block with transparent ones as rgbcx codes a block with black ones; `Bc2` has the colours of `Bc3`, and the signed formats
+search as the unsigned ones do. There is also an `EncodeAsync` from device memory to device memory: a high level makes many launches, and it never has more than a few under way.
+
 ## Byte compression
 
 Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray` and `ArrayView1D` overloads of
