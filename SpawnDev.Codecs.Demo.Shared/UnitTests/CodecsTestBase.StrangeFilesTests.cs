@@ -3,6 +3,7 @@
 // Files that say what is not so: they must be read as far as they make sense, or be refused, never make a decoder read outside of them.
 
 using SpawnDev.Codecs.Compression.GDeflate;
+using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.Codecs.Images;
 using SpawnDev.Codecs.Images.Png;
 using SpawnDev.Codecs.Images.WebP;
@@ -101,5 +102,46 @@ public abstract partial class CodecsTestBase
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>MP4 boxes whose 64-bit sizes lead back to where the reader has been: without a check that cannot overflow it goes round for ever and collects them.</summary>
+    [TestMethod(Category = "CpuOnly", Timeout = 60000)]
+    public async Task StrangeFiles_Mp4BoxesThatLeadBack()
+    {
+        CpuOnlyTest();
+        await Task.Yield();
+        // from 0 a box of 24 bytes to 24; from there one of 2^63 - 16 to 8, as 64-bit numbers go; from there one of 2^63 - 8 to 0
+        static byte[] Large(long size) => BigEndian(4, 1).Concat("free"u8.ToArray()).Concat(BigEndian(8, size)).ToArray();
+        byte[] circle = BigEndian(4, 24).Concat("free"u8.ToArray()).Concat(Large(long.MaxValue - 7)).Concat(Large(long.MaxValue - 15)).ToArray();
+        Equal(40, circle.Length, "bytes");
+        var failures = new List<string>();
+        foreach (var (name, file) in new[] { ("a circle", circle), ("a box of 2^63 - 1 bytes", Large(long.MaxValue)), ("one behind another box", AvifBox("free").Concat(Large(long.MaxValue - 3)).ToArray()) })
+            foreach (var (how, read) in new (string, Action<byte[]>)[] { ("Mp4Demuxer", f => Mp4Demuxer.Read(f)), ("Mp4BoxReader", f => Mp4BoxReader.ReadAll(f)) })
+                try
+                {
+                    read(file);
+                    failures.Add($"{name}, {how}: is read");
+                }
+                catch (InvalidDataException) { }
+                catch (Exception e) { failures.Add($"{name}, {how}: {e.GetType().Name}"); }
+        NoFailures(failures);
+    }
+
+    /// <summary>MP4 boxes in boxes in boxes, 8 bytes each: refused at some depth, before the stack is used up (which would end the program).</summary>
+    [TestMethod(Category = "CpuOnly", Timeout = 60000)]
+    public async Task StrangeFiles_Mp4BoxesInBoxes()
+    {
+        CpuOnlyTest();
+        await Task.Yield();
+        const int depth = 200000;
+        var file = new byte[8 * depth];
+        for (int k = 0; k < depth; k++)
+        {
+            BinaryPrimitives.WriteInt32BigEndian(file.AsSpan(8 * k), 8 * (depth - k));
+            "moov"u8.CopyTo(file.AsSpan(8 * k + 4));
+        }
+        await ThrowsAsync<InvalidDataException>(() => { Mp4BoxReader.ReadAll(file); return Task.CompletedTask; }, "200000 boxes in each other");
+        // as deep as real files are, and more
+        Equal(1, Mp4BoxReader.ReadAll(AvifBox("moov", AvifBox("trak", AvifBox("mdia", AvifBox("minf", AvifBox("stbl", AvifBox("sinf", AvifBox("schi", AvifBox("meta", AvifBox("udta")))))))))).Count, "nine boxes in each other");
     }
 }

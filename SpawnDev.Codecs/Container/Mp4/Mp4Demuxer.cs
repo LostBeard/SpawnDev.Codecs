@@ -74,7 +74,7 @@ public static class Mp4Demuxer
             long header = 8;
             if (size == 1) { size = (long)U64(d, p + 8); header = 16; }
             else if (size == 0) size = end - p;
-            if (size < header || p + size > end) break;
+            if (size < header || size > end - p) break;   // (not p + size > end: 64-bit sizes near 2^63 would pass, and lead back)
             list.Add(new Box(type, p + header, p + size));
             p += size;
         }
