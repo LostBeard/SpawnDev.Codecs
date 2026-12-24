@@ -1,0 +1,136 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// The AV1 encoder's second reference (Plans/PLAN-Encoders-Full-Coverage.md, M10 c): an older frame, for what comes back into the picture. The scene is made for it: a bar goes over
+// a picture of fine, irregular texture, and what it uncovers was last to be seen in the older frame. Our decoder and ffmpeg's are the judges of the reconstruction.
+
+using SpawnDev.Codecs.Video;
+using SpawnDev.Codecs.Video.Av1;
+using SpawnDev.Codecs.Video.Av1.Decoder;
+using SpawnDev.UnitTesting;
+using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
+
+namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
+
+public abstract partial class CodecsTestBase
+{
+    /// <summary>A still picture of irregular texture with some noise of its own, over which a bar of 72 pixels moves by 44 a frame, and round again.</summary>
+    private static int Av1ReturningSample(int w, int x, int y, int f, int most)
+    {
+        int at = f * 44 % (w + 72) - 72;
+        bool bar = x >= at && x < at + 72;
+        uint hash = (uint)(x * 73856093 ^ y * 19349663) * 2654435761u;
+        double v = bar ? 60 + 40 * Math.Sin((x - at) * 0.13 + y * 0.05)
+            : 128 + 34 * Math.Sin(x * 0.61 + 2.1 * Math.Sin(y * 0.093)) + 30 * Math.Cos(y * 0.57 + 1.9 * Math.Sin(x * 0.071)) + (hash >> 27) - 16;
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    private static (byte[] Y, byte[] U, byte[] V) Av1ReturningPicture(int w, int h, int f, Av1StreamFormat format)
+    {
+        int bytes = format.BitDepth > 8 ? 2 : 1, most = (1 << format.BitDepth) - 1, ssx = format.Chroma == ChromaSampling.Yuv444 ? 0 : 1, ssy = format.Chroma == ChromaSampling.Yuv420 ? 1 : 0;
+        byte[] Plane(int cw, int ch, Func<int, int, int> sample)
+        {
+            var plane = new byte[cw * ch * bytes];
+            for (int y = 0; y < ch; y++)
+                for (int x = 0; x < cw; x++)
+                {
+                    int v = sample(x, y), at = (y * cw + x) * bytes;
+                    plane[at] = (byte)v;
+                    if (bytes == 2) plane[at + 1] = (byte)(v >> 8);
+                }
+            return plane;
+        }
+        if (format.Monochrome) return (Plane(w, h, (x, y) => Av1ReturningSample(w, x, y, f, most)), System.Array.Empty<byte>(), System.Array.Empty<byte>());
+        int chromaW = (w + ssx) >> ssx, chromaH = (h + ssy) >> ssy;
+        return (Plane(w, h, (x, y) => Av1ReturningSample(w, x, y, f, most)),
+            Plane(chromaW, chromaH, (x, y) => (Av1ReturningSample(w, x << ssx, y << ssy, f, most) + most) / 3),
+            Plane(chromaW, chromaH, (x, y) => (2 * most - Av1ReturningSample(w, x << ssx, y << ssy, f, most)) / 3));
+    }
+
+    /// <summary>
+    /// With and without an older reference, in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in ffmpeg's; blocks
+    /// of both sizes take the older reference as soon as it is another frame than the last; the frames get smaller by it; and a frame that is taken back is coded again as it was.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_OlderReference_DecodesToTheReconstruction()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
+            var failures = new List<string>();
+            Av1InterFrameEncoderGpu Files(bool older) { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.OlderReference = older; return e; }
+            Av1InterFrameEncoderGpu Plain(bool older) => new(acc) { OlderReference = older };   // 16x16 blocks, fixed probabilities, one filter
+            Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), grey = new(Monochrome: true);
+            foreach (var (name, w, h, q, interval, frames, make, format) in new (string, int, int, int, int, int, Func<bool, Av1InterFrameEncoderGpu>, Av1StreamFormat)[]
+            {
+                ("files' tools", 352, 288, 60, 4, 8, Files, default),
+                ("files' tools", 330, 190, 140, 3, 6, Files, default),
+                ("16x16 blocks, fixed probabilities", 208, 146, 90, 4, 6, Plain, default),
+                ("lossless", 176, 144, 0, 3, 5, Files, default),
+                ("4:4:4, 10 bits", 208, 146, 80, 3, 5, Files, deep),
+                ("grey only", 208, 146, 80, 3, 5, Files, grey),
+            })
+            {
+                string what = $"{w}x{h} q{q}, {name}";
+                try
+                {
+                    var tiles = layouts.GetTileLayout(w, h);
+                    var bytes = new long[2];
+                    var used = new List<string>();
+                    foreach (bool older in new[] { false, true })
+                    {
+                        using var enc = make(older);
+                        enc.Format = format;
+                        enc.OlderInterval = interval;
+                        using var dec = new Av1DecoderGpu(acc);
+                        var units = new List<byte[]>();
+                        var recons = new List<byte[]>();
+                        int small = 0;
+                        for (int f = 0; f < frames; f++)
+                        {
+                            var (y, u, v) = Av1ReturningPicture(w, h, f, format);
+                            byte[] unit = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                            if (older && f == interval)
+                            {
+                                // the frame that becomes the next older reference
+                                enc.UndoFrame();
+                                byte[] again = await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                                if (!again.AsSpan().SequenceEqual(unit)) failures.Add($"{what}: frame {f}, taken back, is coded another way");
+                            }
+                            units.Add(unit);
+                            recons.Add(await enc.ReadReconAsync());
+                            if (f == 0) continue;
+                            bytes[older ? 1 : 0] += unit.Length;
+                            int[] n = await enc.CountReferencesAsync();
+                            // the older reference is a frame of its own from the second frame after a key frame or after the frame that became it
+                            bool can = older && (f - 1) % interval != 0;
+                            if (older) used.Add($"{n[1]} of {n[0] + n[1]}");
+                            small += n[2];
+                            if (!can && n[1] != 0) failures.Add($"{what}: frame {f} has {n[1]} blocks on an older reference that is not there");
+                            if (enc.LastSyntax.Older != older || enc.LastSyntax.RefreshOlder != (older && f % interval == 0)) failures.Add($"{what}: frame {f}'s header has {enc.LastSyntax}");
+                        }
+                        if (older && small == 0 && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block takes the older reference");
+                        string form = $"{what}, {(older ? "with" : "without")} an older reference";
+                        for (int f = 0; f < frames; f++)
+                        {
+                            var decoded = await dec.DecodePacketAsync(units[f]);
+                            if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{form}, frame {f}: decodes to another picture than the encoder's reconstruction");
+                        }
+                        if (!FfmpegOracle.IsAvailable()) continue;
+                        string pixels = format.Monochrome ? "gray" : format.Chroma == ChromaSampling.Yuv444 ? "yuv444p10le" : "yuv420p";
+                        var shown = FfmpegOracle.DecodeVideo(units.SelectMany(x => x).ToArray(), ".obu", pixels, format.Monochrome ? w * h : recons[0].Length);
+                        if (shown.Count != frames) failures.Add($"{form}: ffmpeg decodes {shown.Count} of {frames} frames");
+                        for (int f = 0; f < Math.Min(shown.Count, frames); f++)
+                            if (!recons[f].AsSpan(0, shown[f].Length).SequenceEqual(shown[f])) failures.Add($"{form}, frame {f}: ffmpeg differs from the encoder's reconstruction");
+                    }
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames - 1} inter frames of {bytes[0]} B, with an older reference every {interval} of {bytes[1]} B; blocks on it: {string.Join(", ", used)}");
+                    if (bytes[1] >= bytes[0] * 0.95) failures.Add($"{what}: {bytes[1]} B with an older reference, {bytes[0]} B without");
+                }
+                catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+}

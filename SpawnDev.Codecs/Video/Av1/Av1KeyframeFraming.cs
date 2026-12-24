@@ -54,10 +54,12 @@ internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool St
     public int Profile => ExtraBits > 2 | Chroma == ChromaSampling.Yuv422 ? 2 : Chroma == ChromaSampling.Yuv444 ? 1 : 0;
 }
 
-/// <summary>What an inter frame's header says of its vectors.</summary>
+/// <summary>What an inter frame's header says of its vectors and references.</summary>
 /// <param name="HighPrecision">They have eighths of a pixel (allow_high_precision_mv).</param>
 /// <param name="Filter">interpolation_filter: 0 to 2 the one of every block, <see cref="Av1InterEncodeKernels.SwitchableFilter"/>: each says its own.</param>
-internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0);
+/// <param name="Older">GOLDEN_FRAME is slot 1, an older frame than the last (every other name is slot 0).</param>
+/// <param name="RefreshOlder">The frame takes slot 1 too.</param>
+internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, bool Older = false, bool RefreshOlder = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -475,7 +477,7 @@ internal static class Av1KeyframeFraming
     /// The uncompressed header of an inter frame (AV1 spec 5.9.2) for the sequence header of
     /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, force_integer_mv = 0 with
     /// screen content tools or without): shown, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
-    /// the frame's disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01),
+    /// the frame's disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01), but for an older one in slot 1,
     /// single reference, vectors and interpolation filters as <paramref name="syntax"/> says, SIMPLE motion mode, identity global motion.
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
@@ -492,9 +494,10 @@ internal static class Av1KeyframeFraming
         bw.WriteFlag(false);                            // frame_size_override_flag
         // primary_ref_frame: NONE when error resilient, no bits; else LAST_FRAME's place in ref_frame_idx, or 7: NONE
         if (!isFixed) bw.WriteBits(probabilities == Av1Probabilities.Continued ? 0 : 7, 3);
-        bw.WriteBits(0x01, 8);                          // refresh_frame_flags: slot 0
+        bw.WriteBits(syntax.RefreshOlder ? 0x03 : 0x01, 8);   // refresh_frame_flags: slot 0, slot 1
         // error_resilient_mode && enable_order_hint: no ref_order_hint[]; frame_refs_short_signaling = 0 (no order hints)
-        for (int i = 0; i < 7; i++) bw.WriteBits(0, 3); // ref_frame_idx[LAST .. ALTREF] = slot 0
+        // ref_frame_idx[LAST .. ALTREF]: slot 0, with an older reference slot 1 for GOLDEN
+        for (int rf = 1; rf < 8; rf++) bw.WriteBits(syntax.Older && rf == Av1InterEncodeKernels.OlderFrame ? 1 : 0, 3);
         // error resilient: frame_size() (no override, no superres bits) and render_size()
         bw.WriteFlag(false);                            // render_and_frame_size_different
         bw.WriteFlag(syntax.HighPrecision);             // allow_high_precision_mv

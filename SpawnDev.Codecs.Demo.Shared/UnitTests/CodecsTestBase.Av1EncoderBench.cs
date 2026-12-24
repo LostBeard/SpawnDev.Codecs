@@ -12,7 +12,8 @@
 // such as 100/48, of inter and of intra blocks (with 8x8 and large blocks); AV1_BENCH_FILES: what files have, with this inter dead zone and
 // DropLambdaDivisor, such as 100/48/16 (64/64/0 rounds to nearest and drops nothing); AV1_BENCH_TILE: superblocks a tile is wide and high (default: what files have; the runs of 2026-12-23 had 1 where
 // they name no other); AV1_BENCH_EIGHTHS, AV1_BENCH_FILTERCOSTS: what files have, with vectors of eighths of a pixel below these quantizer indexes (HighPrecisionLimit), and
-// with a filter for each block at these values of FilterCostDivisor.
+// with a filter for each block at these values of FilterCostDivisor; AV1_BENCH_OLDER: what files have, with an older reference every so many frames that has to be so many steps closer
+// (OlderInterval/OlderSteps, such as 8/0.5).
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -106,6 +107,11 @@ public abstract partial class CodecsTestBase
             {
                 double divisor = double.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add((FormattableString.Invariant($"files, filter cost divisor {divisor}"), () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.InterpolationFilters = true; e.FilterCostDivisor = divisor; return e; }));
+            }
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_OLDER") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                double[] z = part.Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
+                configs.Add(($"files, older reference {part}", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.OlderReference = true; e.OlderInterval = (int)z[0]; e.OlderSteps = z[1]; return e; }));
             }
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_SPLITBITS") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
             {

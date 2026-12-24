@@ -159,12 +159,12 @@ internal static class Av1LargeTransformKernels
         int state = 0;
         if ((miRow + size4 <= p.FrameMiRows) & (miCol + size4 <= p.FrameMiCols))
         {
-            int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, vector = mi[first + Av1Mi.Mv0], filter = mi[first + Av1Mi.InterpFilter];
+            int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, vector = mi[first + Av1Mi.Mv0], filter = mi[first + Av1Mi.InterpFilter], reference = mi[first + Av1Mi.RefFrame];
             bool same = true, coded = false;
             for (int k = 0; k < 4; k++)
             {
                 int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
-                same &= mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.SquareBlock(a.Log2 - 1) & mi[m + Av1Mi.RefFrame] > 0
+                same &= mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.SquareBlock(a.Log2 - 1) & reference > 0 & mi[m + Av1Mi.RefFrame] == reference
                     & mi[m + Av1Mi.Mv0] == vector & mi[m + Av1Mi.InterpFilter] == filter;
                 coded |= mi[m + Av1Mi.Skip] == 0;
             }
@@ -249,14 +249,14 @@ internal static class Av1LargeTransformKernels
     /// </summary>
     private static int SidePrice(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int log2, int skip)
     {
-        int cell = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride;
+        int cell = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride, older = mi[cell + Av1Mi.RefFrame] == Av1InterEncodeKernels.OlderFrame ? 1 : 0;
         int skipContext = (miRow > tile.TileMiRowStart ? mi[cell - tile.FrameMiCols * Av1Mi.Stride + Av1Mi.Skip] : 0) + (miCol > tile.TileMiColStart ? mi[cell - Av1Mi.Stride + Av1Mi.Skip] : 0);
         return PartitionPrice(tab, prices, mi, tile, miRow, miCol, log2, 0)
             + BoolPrice(prices, Av1ContextLayout.SkipTxfmCdfs + skipContext * 3, skip)
             + BoolPrice(prices, Av1ContextLayout.IntraInterCdf, 1)
-            // single_ref_p1, p3, p4 with LAST_FRAME around it (Av1ParseKernels.CountCtx: 2)
-            + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (2 * 6 + 0) * 3, 0) + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (2 * 6 + 2) * 3, 0)
-            + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (2 * 6 + 3) * 3, 0)
+            // single_ref_p1, p3, p4 with LAST_FRAME around it (Av1ParseKernels.CountCtx: 2); p1, p3, p5 with GOLDEN_FRAME (2, 0, 0)
+            + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (2 * 6 + 0) * 3, 0) + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + ((2 - 2 * older) * 6 + 2) * 3, older)
+            + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + ((2 - 2 * older) * 6 + 3 + older) * 3, older)
             // NEARESTMV: new_mv and ref_mv in the context of two neighbours with the vector (Av1MvRef.Find: 5), zero_mv in that of a still one
             + BoolPrice(prices, Av1ContextLayout.NewmvCdf + 5 * 3, 1) + BoolPrice(prices, Av1ContextLayout.ZeromvCdf, 1) + BoolPrice(prices, Av1ContextLayout.RefmvCdf + 5 * 3, 0);
     }
