@@ -2,7 +2,7 @@
 
 **Status (2026-12-23):** written, not built yet. `OpusEncoderGpu.Mode` stays `Celt` by default until every test below passes on every backend; then it becomes `Auto`, as in libopus.
 
-**Goal:** every packet and final range of libopus 1.5.2 (fixed point, without intrinsics) at complexity 0 to 9, in all of its modes. Complexity 10 (the tonality analysis) comes after that.
+**Goal:** every packet and final range of libopus 1.5.2 (fixed point, without intrinsics) at complexity 0 to 10, in all of its modes.
 
 ## The parts
 
@@ -52,5 +52,16 @@ The fixtures leave (1) out, and for (2) set the channels anew before every packe
 - [ ] The speech tests on Velocity, then CUDA, OpenCL, WebGPU, Wasm
 - [ ] Pipeline build times of the new kernels on WebGPU, and the time for a 20 ms frame
 - [ ] `Mode` is `Auto` by default (the CELT tests then set `Celt`); README, Docs/audio.md, CHANGELOG
-- [ ] Complexity 10: `src/analysis.c` with its small neural net, which also tells voice from music for `Auto`
-- [ ] A frame duration that differs from the packet's input (OPUS_SET_EXPERT_FRAME_DURATION)
+- [ ] Complexity 10: `src/analysis.c` with its small neural net, which also tells voice from music for `Auto`. Written 2026-12-23 (parts 64, 65), not built yet; see below
+- [ ] A frame duration that differs from the packet's input (OPUS_SET_EXPERT_FRAME_DURATION, `PacketDurationMs`). Written with it: the analysis hears up to 1.9 s ahead
+
+## Complexity 10
+
+- `Analysis/TonalityGpu.cs`: five kernels for every 20 ms of input: Input (one thread: mix down, to 24 kHz), Spectrum (one thread: window, the mode's 480-point FFT), Bins (240 threads), Bands
+  (one thread: energies, bandwidth, the net's 25 features), Neurons (one thread for each, four launches). `TonalityAnalysis.cs` has the host's half: the last 100 results and what they
+  say together (`tonality_get_info`). One read-back a packet, before the choice of the coder; one more for a quiet frame of a packet with several.
+- libopus computes this in float, also in its fixed-point build, and its choices hang on it. `SoftFloat.cs` is binary32 in integers, so that every backend gets libopus's bits (WebGPU leaves the
+  rounding of a division open; CUDA fuses products and sums). Checked in Python against numpy (150,000 numbers an operation, 40,000 logarithms) and by `SoftFloat_EveryOperation_` on each backend.
+- `OpusEncoderGpu.Analysis.cs`: voice or music, the bandwidth, whether a frame has anything in it, DTX for CELT frames. CELT gets six things through its `Ctl` view.
+- With a matrix (family 3) libopus's analysis hears the input before the matrix: `HeardInput`.
+- The input of libopus's float build at complexity 7 to 9 is analysed too; the fixed-point build, which is our reference, does so at 10 only.
