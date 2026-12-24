@@ -837,6 +837,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         bool key = _refs.Last < 0 || forceKeyFrame || (KeyFrameInterval > 0 && _sinceKey >= KeyFrameInterval && !hidden);
         if (key && hidden) throw new InvalidOperationException("A hidden frame is no key frame: it needs a frame before it, of the same size.");
         if (options is { IntraOnly: true } && !hidden && !key) throw new InvalidOperationException("An intra-only frame is a hidden frame (Show = false).");
+        if (options is { IntraOnly: true } && !key && ProfileOf(_chroma, _bitDepth) == 0 && (ColorSpace != Vp9ColorSpace.Bt601 || FullRange))
+            throw new InvalidOperationException("With 4:2:0 and 8 bits an intra-only frame means BT.601 in the studio range, by the standard: decoders would show it and all pictures up to the next key frame in other colours than those before.");
         int cur = _refs.Free;
         var next = References.All(cur);
         long curBase = _frames.Offset(cur);

@@ -294,7 +294,7 @@ public abstract partial class CodecsTestBase
             int ssX = chroma.SubsamplingX(), ssY = chroma.SubsamplingY(), cw = (w + ssX) >> ssX, ch = (h + ssY) >> ssY;
             string tag = $"{chroma} {depth} bits {w}x{h} q{q}{(rgb ? " RGB" : "")}{(tiles != 0 ? " tiles" : "")}";
             Vp9EncoderGpu Encoder(bool serialCoder) => new(acc)
-                { SerialEntropy = serialCoder, Chroma = chroma, BitDepth = depth, ColorSpace = rgb ? Vp9ColorSpace.Srgb : Vp9ColorSpace.Bt709, GoldenInterval = 3, TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
+                { SerialEntropy = serialCoder, Chroma = chroma, BitDepth = depth, ColorSpace = rgb ? Vp9ColorSpace.Srgb : chroma == ChromaSampling.Yuv420 && depth == 8 ? Vp9ColorSpace.Bt601 : Vp9ColorSpace.Bt709, GoldenInterval = 3, TileColumnsLog2 = tiles, TileRowsLog2 = tiles };
             using var serial = Encoder(true);
             using var parallel = Encoder(false);
             using var dec = new Vp9DecoderGpu(acc);

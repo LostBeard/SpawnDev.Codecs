@@ -221,6 +221,9 @@ public abstract partial class CodecsTestBase
                 await enc.EncodeFrameAsync(y, u, v, 64, 64, 60);
                 enc.Frame = new() { IntraOnly = true };
                 await ThrowsAsync<InvalidOperationException>(() => enc.EncodeFrameAsync(y, u, v, 64, 64, 60), "an intra-only frame that is shown");
+                enc.Frame = new() { IntraOnly = true, Show = false };
+                enc.ColorSpace = Vp9ColorSpace.Bt709;
+                await ThrowsAsync<InvalidOperationException>(() => enc.EncodeFrameAsync(y, u, v, 64, 64, 60), "an intra-only frame, which means BT.601, among pictures of BT.709");
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 {title}, {script.Length} frames: " + string.Join(" | ", report));
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));

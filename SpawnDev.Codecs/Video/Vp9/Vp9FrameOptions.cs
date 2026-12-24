@@ -92,7 +92,8 @@ internal sealed class Vp9FrameOptions
 
     /// <summary>
     /// Every block is an intra block, as in a key frame, but the references it does not become stay as they are. Only for hidden frames (<see cref="Show"/> false), by the standard:
-    /// <see cref="Vp9EncoderGpu.ShowReference"/> shows it. It names no colour space: from here to the next key frame decoders report BT.601 in the studio range, as the standard says.
+    /// <see cref="Vp9EncoderGpu.ShowReference"/> shows it. With 4:2:0 and 8 bits it names no colour space: from here to the next key frame decoders take the pictures for BT.601 in the
+    /// studio range, as the standard says, so it is refused for others.
     /// </summary>
     public bool IntraOnly { get; init; }
 
