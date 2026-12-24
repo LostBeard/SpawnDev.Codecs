@@ -298,7 +298,7 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     /// <summary>
     /// A 16x16 position can also be two blocks of 16x8 or of 8x16, each with a vector or an intra mode of its own, where that costs less (the default; needs <see cref="SmallBlocks"/>),
-    /// and so can areas of 32x32 and 64x64 in inter frames (needs <see cref="LargeBlocks"/>).
+    /// and so can areas of 32x32 and 64x64 (needs <see cref="LargeBlocks"/> or <see cref="LargeIntraBlocks"/>).
     /// </summary>
     internal bool RectangularBlocks { get; set; } = true;
 

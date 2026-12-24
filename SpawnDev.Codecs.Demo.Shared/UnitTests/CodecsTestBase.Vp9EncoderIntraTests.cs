@@ -390,16 +390,24 @@ public abstract partial class CodecsTestBase
     /// <summary>Two intra modes for a 16x16 position, one in each half. The limit is an expectation, not measured.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_RectangularIntraBlocks_DecoderAgreesAndCostsLess() =>
-        Vp9BlockChoiceTestAsync("16x8 and 8x16 intra blocks", Vp9StripesFrame, e => e.RectangularBlocks = false, new[] { 4, 5 }, keyFrames: true, limit: 1, interFrames: false);
+        Vp9BlockChoiceTestAsync("16x8 and 8x16 intra blocks", (w, h, n) => Vp9StripesFrame(w, h, n, 24), e => e.RectangularBlocks = false, new[] { 4, 5 }, keyFrames: true, limit: 1,
+            interFrames: false);
+
+    /// <summary>Areas of 32x32 and 64x64 as two halves with an intra mode each. The limit is an expectation, not measured.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_LargeRectangularIntraBlocks_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("32x16, 16x32, 64x32 and 32x64 intra blocks", (w, h, n) => Vp9StripesFrame(w, h, n, 48), e => e.RectangularBlocks = false, new[] { 7, 8, 10, 11 },
+            keyFrames: true, limit: 1, interFrames: false);
 
     /// <summary>
-    /// Stripes 24 pixels wide, across in the left half and down in the right one, each of lines at an angle of its own: every other edge lies in the middle of 16x16 positions.
+    /// Stripes <paramref name="size"/> pixels wide, across in the left half and down in the right one, each of lines at an angle of its own: with 24 every other edge lies in the
+    /// middle of 16x16 positions, with 48 in the middle of 32x32 areas.
     /// </summary>
-    private static (byte[] Y, byte[] U, byte[] V) Vp9StripesFrame(int w, int h, int n)
+    private static (byte[] Y, byte[] U, byte[] V) Vp9StripesFrame(int w, int h, int n, int size)
     {
         int cw = (w + 1) / 2, ch = (h + 1) / 2;
         byte[] y = new byte[w * h], u = new byte[cw * ch], v = new byte[cw * ch];
-        int Stripe(int x, int row) => x < w / 2 ? row / 24 : 40 + x / 24;
+        int Stripe(int x, int row) => x < w / 2 ? row / size : 40 + x / size;
         for (int r = 0; r < h; r++)
             for (int c = 0; c < w; c++)
             {

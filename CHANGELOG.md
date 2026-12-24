@@ -103,7 +103,7 @@
 - **VP9 files: every intra mode, transforms from 4x4 to 32x32, and blocks from 8x8 to 64x64, each chosen by squared error and bits together.** Until now a
   frame was one grid of 16x16 blocks, key frames with DC prediction only. On moving shapes (288x288, five frames) 8x8 blocks alone, off / on: key frame 8768 /
   8032 bytes at 10 % less squared error, the four inter frames 18072 / 15006 bytes at 10 % less (q 80).
-  Blocks go down to 4x4, and inter frames also have those twice as wide as high or twice as high as wide: every block size of the format.
+  Blocks go down to 4x4, with those twice as wide as high or twice as high as wide: every block size of the format.
   The levels themselves are chosen that way too, each one and where a block ends.
 - **AV1 files: blocks from 8x8 to 64x64, palettes, and mode choices by their real cost.** Until now every block was 16x16. Moving edges now get 8x8 blocks
   with a motion vector each, still areas one block of up to 64x64, with transforms as large where they pay. Intra blocks can have a palette of two to eight
