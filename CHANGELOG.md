@@ -39,6 +39,9 @@
 - **NEW: every setting of libwebp's lossy encoder** (`WebPLossyEncodeOptions`): segments, noise shaping, the filter's kind, sharpness and searched strength, 1 to 10
   passes, a target size or PSNR, 1 to 8 token partitions, the partition limit, smoothed segments, noise against bands, the sharp colour conversion, JPEG-like quality and
   the low-memory loop, and libwebp's presets (`ForPreset`). The files are libwebp 1.6.0's, byte for byte. `WebPRgbaToYuvGpu.ConvertAsync` has the two new conversions.
+- **NEW: zlib's own compressor** (`DeflateEncoderGpu`): zlib, gzip and raw DEFLATE at levels 0 to 9, with every strategy, window, memory level, preset dictionary and own search
+  limits. The files are zlib 1.3.1's, byte for byte. `DeflateDecoderGpu` reads all three containers, dictionaries and gzip files of several members.
+- **NEW: PNG files compressed as zlib does** (`PngEncodeOptions.Zlib`): smaller than with `CompressionLevel`, one IDAT chunk, for stills and animations.
 - **NEW: Photoshop files can be read** (`PsdDecoderGpu`, and through `ImageDecoderGpu`): PSD and PSB, 1 to 32 bits a sample, every colour mode and compression; the merged picture,
   every layer with its facts (name, place, blend mode, opacity, group, masks), any single channel, and the metadata. `PsdBlendMode` has `Dissolve`, `DarkerColor`, `LighterColor` and
   `PassThrough` (for groups) now.

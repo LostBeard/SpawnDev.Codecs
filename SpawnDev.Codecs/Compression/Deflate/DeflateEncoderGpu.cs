@@ -230,13 +230,16 @@ public sealed class DeflateEncoderGpu : IDisposable
     /// Compresses the first <paramref name="length"/> bytes of <paramref name="data"/>, on the accelerator, into <paramref name="output"/> (at least <see cref="GetMaxCompressedSize"/>
     /// bytes). Returns the bytes written.
     /// </summary>
-    public async Task<int> EncodeAsync(ArrayView1D<byte, Stride1D.Dense> data, int length, ArrayView1D<byte, Stride1D.Dense> output, DeflateEncodeOptions? options = null)
+    public Task<int> EncodeAsync(ArrayView1D<byte, Stride1D.Dense> data, int length, ArrayView1D<byte, Stride1D.Dense> output, DeflateEncodeOptions? options = null)
+        => EncodeAtAsync(data, length, output, 0, options ?? new DeflateEncodeOptions());
+
+    /// <summary>As the overload, but the output begins at <paramref name="outputAt"/>, which need not be where a view may begin.</summary>
+    internal async Task<int> EncodeAtAsync(ArrayView1D<byte, Stride1D.Dense> data, int length, ArrayView1D<byte, Stride1D.Dense> output, int outputAt, DeflateEncodeOptions o)
     {
-        var o = options ?? new DeflateEncodeOptions();
         if (length < 0 || length > data.Length) throw new ArgumentOutOfRangeException(nameof(length));
         long most = GetMaxCompressedSize(length, o);
         if (most > int.MaxValue - (1 << 20)) throw new ArgumentOutOfRangeException(nameof(length), "The data are too large for one call.");
-        if (output.Length < most) throw new ArgumentException($"The output needs room for {most} bytes.", nameof(output));
+        if (output.Length - outputAt < most) throw new ArgumentException($"The output needs room for {most} bytes.", nameof(output));
         await EnsureKernelsAsync(o);
 
         // The input, behind the part of the dictionary that is still in the window
@@ -285,14 +288,14 @@ public sealed class DeflateEncoderGpu : IDisposable
         m[M.InsertLimit] = !lazy && o.Strategy is not (DeflateStrategy.HuffmanOnly or DeflateStrategy.Rle) ? Math.Max(1, limits.Lazy) : 0;
         m[M.Container] = (int)o.Container;
         m[M.Position] = start;
-        m[M.OutPosition] = header.Length;
+        m[M.OutPosition] = outputAt + header.Length;
         _meta.Ensure(M.Size);
         _meta.View.SubView(0, M.Size).CopyFromCPU(ref m[0], M.Size);
         if (header.Length > 0)
         {
             _header.Ensure(header.Length);
             DeviceTransfer.Upload(_header.View.SubView(0, header.Length), header);
-            _copy(header.Length, _header.View, output, 0);
+            _copy(header.Length, _header.View, output, outputAt);
         }
 
         await _checksums.RunAsync(o.Container, input, start, length, _meta.View, M.Checksum);
@@ -300,7 +303,7 @@ public sealed class DeflateEncoderGpu : IDisposable
         else await CompressAsync(input, start, end, output, o, lazy, chain);
         _finish(1, output, _meta.View);
         await _accelerator.SynchronizeAsync();
-        return (await _meta.View.SubView(M.Total, 1).CopyToHostAsync())[0];
+        return (await _meta.View.SubView(M.Total, 1).CopyToHostAsync())[0] - outputAt;
     }
 
     /// <summary>Level 0: blocks of 65535 bytes, as zlib writes them when it gets all the input and room for all the output at once.</summary>

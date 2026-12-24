@@ -75,6 +75,12 @@ public sealed record PngEncodeOptions
 {
     /// <summary>0 = stored, 1 = fast, 2 = default, 3 = best (lazy matching), 4 = Huffman codes only (zlib's Z_HUFFMAN_ONLY).</summary>
     public int CompressionLevel { get; init; } = 2;
+    /// <summary>
+    /// Compress as zlib does, with these settings: a picture's data become one stream, with the very bytes zlib writes for the same scanlines (what programs with libpng or
+    /// Pillow get from their compression level). The files are smaller than with <see cref="CompressionLevel"/> and take longer. The container must be zlib's, without a
+    /// dictionary. Null (the default): <see cref="CompressionLevel"/> and <see cref="BlockSize"/>.
+    /// </summary>
+    public DeflateEncodeOptions? Zlib { get; init; }
     /// <summary>Colour type selection.</summary>
     public PngColorMode ColorMode { get; init; } = PngColorMode.Auto;
     /// <summary>
@@ -219,6 +225,18 @@ public sealed partial class PngEncoderGpu : IDisposable
         await GetRunner(ZlibCompressorGpu.DefaultBlockSize).Kernels.EnsureKernelsAsync();
     }
 
+    /// <summary>As <see cref="WarmUpAsync()"/>, for these options: with <see cref="PngEncodeOptions.Zlib"/> the kernels of zlib's compressor instead of the usual ones.</summary>
+    public async Task WarmUpAsync(PngEncodeOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        CheckZlib(options);
+        using var kernelLoads = KernelLoadBatch.Scope(_accelerator);
+        await _kernels.EnsureKernelsAsync();
+        if (options.ColorMode is PngColorMode.Palette or PngColorMode.Smallest || options.BitDepth is > 0 and < 8) await Samples.EnsureKernelsAsync();
+        if (options.Zlib is { } zlib) await EnsureZlibKernelsAsync(zlib);
+        else await GetRunner(options.BlockSize).Kernels.EnsureKernelsAsync();
+    }
+
     // ------------------------------------------------------------------
     // Sizing
     // ------------------------------------------------------------------
@@ -257,11 +275,12 @@ public sealed partial class PngEncoderGpu : IDisposable
     {
         options ??= new PngEncodeOptions();
         if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException();
+        CheckZlib(options);
         long filtered = MaxFilteredLength(width, height, options);
-        long blocks = DeflateBlockRunner.BlocksFor((int)Math.Min(filtered, int.MaxValue), options.BlockSize);
         long header = HeaderFixedBytes + PngChunkWriter.MetadataSize(options);
         if (options.ColorMode is PngColorMode.Palette or PngColorMode.Smallest) header += 12 + 3 * PngSampleKernels.MaxColours + 12 + PngSampleKernels.MaxColours;
-        return header + blocks * (12 + DeflateGpu.MaxBlockOutput(options.BlockSize)) + 6 + 12 + 16;
+        if (options.Zlib is { } zlib) return header + 12 + DeflateEncoderGpu.GetMaxCompressedSize(filtered, zlib) + 12 + 16;
+        return header + (long)ChunksOf(filtered, options) * (12 + DeflateGpu.MaxBlockOutput(options.BlockSize)) + 6 + 12 + 16;
     }
 
     // ------------------------------------------------------------------
@@ -318,6 +337,7 @@ public sealed partial class PngEncoderGpu : IDisposable
         if (!Enum.IsDefined(options.Dither)) throw new ArgumentOutOfRangeException(nameof(options), "Unknown dither mode.");
         if (!(options.DotsPerInch >= 0 && options.DotsPerInch <= 50_000_000)) throw new ArgumentOutOfRangeException(nameof(options), "DotsPerInch must be 0 (none) or a density.");
         PngChunkWriter.CheckExtraChunks(options.ExtraChunks);
+        CheckZlib(options);
         if ((long)width * height > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(width), "image too large");
     }
 
@@ -510,6 +530,8 @@ public sealed partial class PngEncoderGpu : IDisposable
             _kernels.Filter(_raw.View, _filtered.View, _filterCosts.View, m, pass.Height, pass.RowBytes, adaptive);
         }
 
+        if (options.Zlib is { } zlib) return await WriteZlibAsync(filteredLen, zlib, header, output, start, sequence, last);
+
         var runner = GetRunner(options.BlockSize);
         runner.ParseCompareBudget = ParseCompareBudget;
         runner.SerialParse = SerialParse;
@@ -578,6 +600,8 @@ public sealed partial class PngEncoderGpu : IDisposable
         _boxes?.Dispose();
         _samples?.Dispose();
         _quantizer?.Dispose();
+        _deflate?.Dispose();
+        _checksum?.Dispose();
         _reduced?.Dispose();
     }
 }

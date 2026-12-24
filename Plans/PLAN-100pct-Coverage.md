@@ -22,7 +22,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 | Codec | Decoder | Encoder |
 |---|---|---|
 | WebP | complete (VP8L, VP8, ALPH, animation, metadata) | lossy: every libwebp setting (part106, not run yet). Default lossless coder not byte-exact (the `Method` path is). |
-| PNG | complete, animations (APNG) too: right on Velocity (2026-12-24), GPUs to come | every colour type, depth, Adam7, metadata chunks, APNG: right on Velocity (2026-12-24), GPUs to come; colour reduction to a palette with dithering (part101, `ColorQuantizerGpu`, not run yet). Missing: zlib's levels above ours |
+| PNG | complete, animations (APNG) too: right on Velocity (2026-12-24), GPUs to come | every colour type, depth, Adam7, metadata chunks, APNG: right on Velocity (2026-12-24), GPUs to come; colour reduction to a palette with dithering (part101, right on Velocity and the CPU 2026-12-24); zlib's own streams at every setting (part108, `PngEncodeOptions.Zlib`, not run yet) |
 | JPEG | arithmetic coding, lossless (SOF3), 12-bit, DNL, missing standard tables: match libjpeg-turbo on CPU and Velocity (2026-12-24), GPUs to follow. Missing: hierarchical and lossless-arithmetic files (libjpeg-turbo reads neither, no reference at hand). Metadata (ICC, EXIF, XMP, Photoshop / IPTC, comments, any segment): the same. Speed: files without restart markers are decoded on many threads (self-synchronizing parts, 2026-12-24, the pixels and refusals of one thread on CPU and Velocity, times on GPUs to follow); progressive refinement scans still one thread per scan | all of libjpeg-turbo's options: 147 of 147 reference files byte-identical on Velocity (2026-12-24), GPUs to follow. Left out on purpose: the fast and float transforms (less exact). Speed: all Huffman scans of 512 blocks and more a segment by many threads (lengths first, then every code at its place, progressive scans with their runs too; 2026-12-24, 149 files byte for byte on Velocity and the CPU, the GPUs to follow) |
 | AVIF | stills, alpha, grids, layers, sequences, every depth and chroma format: right on Velocity (2026-12-24), GPUs to come. Missing: ICtCp and constant luminance matrices, the gain map itself, `sato` / `tmap` items | stills and animations, 4:2:0 and 4:0:0 with 8 bits, alpha, orientation, ICC / EXIF / XMP: right on Velocity (2026-12-24; ffmpeg and libavif show the same pictures), GPUs to come. Missing: 4:4:4, 4:2:2, 10 and 12 bits, lossless (AV1 encoder), grids for large pictures |
 | GIF | complete | complete: k-means palettes (part101, right on Velocity and the CPU 2026-12-24), interlaced output and frames that are only the changed rectangle (part103, right on Velocity and the CPU 2026-12-24) |
@@ -44,7 +44,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 
 | Codec | Decompress | Compress |
 |---|---|---|
-| zlib/DEFLATE | preset dictionary refused | levels 1-4 + Huffman-only; not byte-identical with zlib |
+| zlib/DEFLATE | complete: zlib, gzip with several members, raw, dictionaries (part107, `DeflateDecoderGpu`, not run yet) | every setting of zlib 1.3.1, byte for byte (part107, `DeflateEncoderGpu`, not run yet) |
 | LZ4 | complete | fast levels, independent 64 KB blocks only: no HC, linked blocks, other block sizes |
 | GDeflate | complete | levels 0-4 (reference 1-12) |
 | Snappy, shuffle/bitshuffle | complete | complete |

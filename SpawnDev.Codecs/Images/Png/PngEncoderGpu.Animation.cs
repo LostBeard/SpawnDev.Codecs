@@ -36,8 +36,7 @@ public sealed partial class PngEncoderGpu
         // a still picture, and for each picture the frame control and the sequence numbers of its chunks
         long picture = GetMaxEncodedSize(width, height, options);
         long filtered = MaxFilteredLength(width, height, options);
-        long blocks = DeflateBlockRunner.BlocksFor((int)Math.Min(filtered, int.MaxValue), options.BlockSize);
-        return AnimationControlBytes + pictureCount * (picture + FrameControlBytes + blocks * PngEncodeKernels.SequenceBytes);
+        return AnimationControlBytes + pictureCount * (picture + FrameControlBytes + (long)ChunksOf(filtered, options) * PngEncodeKernels.SequenceBytes);
     }
 
     private static void CheckAnimation(int width, int height, int pictureCount, long available, PngEncodeOptions o)
@@ -121,7 +120,7 @@ public sealed partial class PngEncoderGpu
             if (k > 0)
             {
                 PassesOf(w, h, type.BitsPerPixel, o.Interlaced, out long filtered);
-                sequence += DeflateBlockRunner.BlocksFor((int)filtered, o.BlockSize);
+                sequence += ChunksOf(filtered, o);
             }
             if (onPart is null) start = end;
             else await onPart(end);

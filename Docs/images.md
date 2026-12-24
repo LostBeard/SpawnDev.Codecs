@@ -64,6 +64,11 @@ end). Options:
 | `IccProfile`, `Exif`, `Xmp`, `DotsPerInch` | none | metadata chunks |
 | `ExtraChunks` | null | any other chunks (gAMA, sRGB, cICP, tIME, private ones ...) as type and data |
 | `BlockSize` | `ZlibCompressorGpu.DefaultBlockSize` | bytes per independent deflate block |
+| `Zlib` | null | compress as zlib does, with the settings of a `DeflateEncodeOptions` (below), instead of `CompressionLevel` and `BlockSize` |
+
+With `Zlib` a picture's data are one stream in one IDAT chunk, the very bytes zlib writes for the same scanlines: smaller files, for more time. `new() { Level = 6, Strategy = DeflateStrategy.Filtered }`
+is what libpng does by default. For photos the strategies matter more than the level: a 512x512 photo with Paeth filters has 378 KB at level 6, 362 KB with `Filtered`, and 358 KB with `Rle`,
+which is also the fastest.
 
 `EncodeAnimationAsync(pictures, width, height, count, options)` writes an animated PNG from pictures stored one after the other. They are the frames as they are
 shown; the file has of each only the rectangle that differs from the one before. More options for it:
@@ -443,13 +448,37 @@ Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray
 
 | Class | What it does |
 |-------|--------------|
-| `ZlibCompressorGpu`, `DeflateGpu`, `InflateGpu` | zlib and raw DEFLATE (levels 1 to 4, and a Huffman-only level) in parallel blocks; .NET's `ZLibStream` inflates the output. PNG uses them |
+| `DeflateEncoderGpu` | zlib's own compressor: zlib, gzip and raw DEFLATE, the same bytes as zlib 1.3.1 for every setting (see below) |
+| `DeflateDecoderGpu` | zlib, gzip (all members) and raw DEFLATE, with dictionaries; damaged data throw `InvalidDataException` with the reason |
+| `ZlibCompressorGpu`, `DeflateGpu`, `InflateGpu` | zlib and raw DEFLATE (levels 1 to 3, and a Huffman-only level) in independent blocks that compress in parallel: fast, but larger files than zlib's; .NET's `ZLibStream` inflates the output. PNG uses them by default |
 | `Lz4FrameCompressorGpu`, `Lz4FrameDecompressorGpu` | The LZ4 frame format. The compressor is byte-identical with liblz4 1.9.4; the decoder reads every liblz4 configuration and throws `Lz4FormatException` with the reason on damaged frames |
 | `SnappyCompressorGpu`, `SnappyDecompressorGpu` | Snappy, raw and framed (`SnappyFormat`). The compressor is byte-identical with the Rust snap crate; damaged streams throw `SnappyFormatException` |
 | `GDeflateCompressorGpu`, `GDeflateDecompressorGpu` | GDeflate (DirectStorage tile streams); Microsoft's reference decoder decodes our streams and ours decodes the reference's. Damaged streams throw `GDeflateFormatException` |
 | `ShuffleFilterGpu` | Byte shuffle and bitshuffle, both directions (`ShuffleAsync`, `UnshuffleAsync`, `BitShuffleAsync`, `BitUnshuffleAsync`); identical with c-blosc / numcodecs and the bitshuffle library |
 | `WeightPackGpu` | Lossless packing of model weight tensors (Huffman-coded chunks that .NET's `DeflateStream` inflates) |
 | `Crc32Gpu`, `Xxh32Gpu` | CRC-32 (PNG) and xxHash32 (LZ4 frames) helpers |
+
+### zlib's compressor
+
+`DeflateEncoderGpu.EncodeAsync(data, options)` writes what zlib 1.3.1 writes when it gets all the data at once.
+
+| `DeflateEncodeOptions` | Default | |
+|---|---|---|
+| `Level` | 6 | 0 (stored), 1 (fastest for a CPU) to 9 (smallest) |
+| `Strategy` | `Default` | `Filtered` (small, somewhat random values, such as filtered pictures), `HuffmanOnly`, `Rle` (runs of one byte only), `Fixed` (the format's own codes) |
+| `Container` | `Zlib` | `GZip`, `Raw` (as in ZIP files) |
+| `WindowBits` | 15 | 8 to 15: how far back matches reach |
+| `MemoryLevel` | 8 | 1 to 9: size of the hash table and of the blocks |
+| `Dictionary` | null | data the reader has as well (`deflateSetDictionary`) |
+| `SearchLimits` | null | own limits of the search instead of the level's (`deflateTune`) |
+| `Header` | null | the fields of a gzip header: name, time, comment, extra fields, checksum |
+
+A match depends on where the ones before it ended, so zlib is serial by nature. At levels 4 to 9 the accelerator finds the matches of every position at once, and then works out in parallel
+which of them zlib takes. At levels 1 to 3 zlib does not remember every position, and which ones depends on its own choices: those are found in rounds, each of which confirms a longer part,
+and on data where that is slow one thread goes ahead. **Levels 4 to 9 are therefore often faster here than 1 to 3**, and give smaller files.
+
+`DeflateDecoderGpu.DecodeAsync(data, options)` tells zlib and gzip apart by the first bytes; raw data need `Container = Raw`. `MaxOutputBytes` limits what a small file may become.
+`ReadGZipHeader` returns the header's fields.
 
 ## Limits and open work
 

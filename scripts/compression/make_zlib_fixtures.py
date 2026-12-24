@@ -3,6 +3,7 @@
 Writes SpawnDev.Codecs.Demo.Shared/TestData/Zlib/:
   text.bin.gz, photo.bin.gz  sources: 60000 bytes of this repository's documentation, and rows of a picture of TestData/PngPhoto behind PNG's Paeth filter.
                              They are only written when they are missing, so the manifest stays what it is when the documentation changes.
+  png.tsv                    zlib streams of that whole picture, for the PNG encoder's Zlib option.
   manifest.tsv               group, data, level, strategy, window bits, memory level, container, dictionary, limits, gzip header, length and SHA-256.
 
 Data and dictionaries are texts of pieces joined by "+", which the test puts together in the same way:
@@ -37,7 +38,7 @@ def paeth_rows(path, first, count):
     d = im.tobytes()
     out = bytearray()
     for y in range(first, first + count):
-        row, up = d[y * w * 3:(y + 1) * w * 3], d[(y - 1) * w * 3:y * w * 3]
+        row, up = d[y * w * 3:(y + 1) * w * 3], d[(y - 1) * w * 3:y * w * 3] if y else bytes(w * 3)
         out.append(4)
         for i in range(w * 3):
             a, b, c = (row[i - 3] if i >= 3 else 0), up[i], (up[i - 3] if i >= 3 else 0)
@@ -178,3 +179,10 @@ groups = {}
 for r in rows:
     groups[r[0]] = groups.get(r[0], 0) + 1
 print(len(rows), groups, len(data_of(LARGE)))
+
+# png.tsv: the picture of TestData/PngPhoto as Paeth-filtered scanlines, compressed: level, strategy, length and SHA-256 of the zlib stream
+rows_ = paeth_rows(os.path.join(ROOT, "SpawnDev.Codecs.Demo.Shared", "TestData", "PngPhoto", "sdturbo_apple_512_rgb.png"), 0, 512)
+with open(os.path.join(OUT, "png.tsv"), "w", newline="\n") as f:
+    for level, strategy in ((1, "default"), (6, "default"), (6, "filtered"), (9, "default"), (9, "rle")):
+        out = ref.encode(rows_, level, strategy=strategy)
+        f.write(f"{level}\t{strategy}\t{len(out)}\t{hashlib.sha256(out).hexdigest()}\n")
