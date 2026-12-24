@@ -205,6 +205,7 @@ internal static class Vp9IntraEncodeKernels
                 block = step - Again;
                 given = true;
                 run = redo & block < (kept == Vp9InterEncodeKernels.Whole ? 1 : kept == Vp9InterEncodeKernels.Quarters ? 4 : 2);
+                if (!run) block = 0;   // there may be no such block, and its choice is read below
             }
             else if (step >= Halves)
             {
