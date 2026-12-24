@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The BMP kernels. Every stage that touches the file bytes or the pixels runs on the accelerator; the host
+// The kernels that read BMP files (BmpEncodeKernels writes them). Every stage that touches the file bytes or the pixels runs on the accelerator; the host
 // only dispatches and reads back the metadata block.
 //
 // Decode:
@@ -15,8 +15,6 @@
 //      RleKernel       (1 thread)            RLE4 / RLE8 are sequential run streams: one thread decodes them straight to
 //                                            RGBA8 (palette lookup inline), RleWorkPerLaunch pixels and instructions a launch:
 //                                            a launch over a whole file could hold a slow GPU longer than the OS allows.
-// Encode:
-//   EncodeKernel       (1 thread per output byte)  header, palette and padded bottom-up rows from RGBA8.
 //
 // Channel widths other than 8 bits are expanded by bit replication (a 5-bit v becomes (v << 3) | (v >> 2)), so
 // full-scale input maps to 255.
@@ -26,7 +24,7 @@ using ILGPU.Runtime;
 
 namespace SpawnDev.Codecs.Images.Bmp;
 
-/// <summary>Loads and launches the BMP kernels.</summary>
+/// <summary>Loads and launches the kernels that read BMP files.</summary>
 public sealed class BmpKernels : IDisposable
 {
     private readonly Accelerator _accelerator;
@@ -40,7 +38,6 @@ public sealed class BmpKernels : IDisposable
     /// <summary>Pixels (then partial flags) one alpha-scan thread folds.</summary>
     public const int AlphaGroup = 1024;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int> _rle = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _encode = null!;
 
     /// <summary>Bind to <paramref name="accelerator"/>. Compiles nothing: await <see cref="EnsureKernelsAsync"/> before the first launch.</summary>
     public BmpKernels(Accelerator accelerator)
@@ -65,9 +62,7 @@ public sealed class BmpKernels : IDisposable
             async () => _alphaScan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(AlphaScanKernel),
             async () => _alphaFold = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(AlphaFoldKernel),
             async () => _convert = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(ConvertKernel),
-            async () => _rle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(RleKernel),
-            async () => _encode = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(EncodeKernel));
+            async () => _rle = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, int>(RleKernel));
     }
 
     /// <summary>Parse the file and DIB headers into <paramref name="meta"/>.</summary>
@@ -130,15 +125,6 @@ public sealed class BmpKernels : IDisposable
             _rle(1, file, canvas, meta, work);
             await pacer.LaunchedAsync();
         }
-    }
-
-    /// <summary>
-    /// Write <paramref name="totalBytes"/> bytes of a BMP file. <paramref name="p"/> = mode (0 BGRA32 V4,
-    /// 1 BGR24, 2 indexed 8), width, height, file size, pixel data offset, row stride, image size, palette count.
-    /// </summary>
-    public void Encode(ArrayView<byte> rgba, ArrayView<byte> output, ArrayView<int> palette, ArrayView<int> p, int totalBytes)
-    {
-        _encode(totalBytes, rgba, output, palette, p);
     }
 
     // ------------------------------------------------------------------
@@ -558,126 +544,6 @@ public sealed class BmpKernels : IDisposable
         meta[BmpMeta.RleY] = y;
         meta[BmpMeta.RleDone] = done ? 1 : 0;
         if (err != 0) meta[BmpMeta.Error] = err;
-    }
-
-    // ------------------------------------------------------------------
-    // Encode
-    // ------------------------------------------------------------------
-
-    private static int LeByte(int value, int byteIndex) => (value >> (byteIndex * 8)) & 0xFF;
-
-    /// <summary>Byte <paramref name="o"/> of BITMAPFILEHEADER + BITMAPINFOHEADER (+ the V4 extension for mode 0).</summary>
-    private static int HeaderByte(int o, int mode, int w, int h, int fileSize, int dataStart, int imageSize, int clrUsed)
-    {
-        int dib = 40;
-        int bpp = 8;
-        if (mode == 0) { dib = 108; bpp = 32; }
-        else if (mode == 1) { bpp = 24; }
-        int v;
-        if (o < 2) v = o == 0 ? 0x42 : 0x4D;
-        else if (o < 6) v = LeByte(fileSize, o - 2);
-        else if (o < 10) v = 0;
-        else if (o < 14) v = LeByte(dataStart, o - 10);
-        else if (o < 18) v = LeByte(dib, o - 14);
-        else if (o < 22) v = LeByte(w, o - 18);
-        else if (o < 26) v = LeByte(h, o - 22);
-        else if (o < 28) v = o == 26 ? 1 : 0;
-        else if (o < 30) v = LeByte(bpp, o - 28);
-        else if (o < 34) v = LeByte(mode == 0 ? 3 : 0, o - 30);
-        else if (o < 38) v = LeByte(imageSize, o - 34);
-        else if (o < 46) v = LeByte(2835, (o - 38) & 3);
-        else if (o < 50) v = LeByte(clrUsed, o - 46);
-        else if (o < 54) v = 0;
-        else if (o < 58) v = LeByte(0x00FF0000, o - 54);
-        else if (o < 62) v = LeByte(0x0000FF00, o - 58);
-        else if (o < 66) v = LeByte(0x000000FF, o - 62);
-        else if (o < 70) v = LeByte(-16777216, o - 66);
-        else if (o < 74) v = LeByte(0x57696E20, o - 70);
-        else v = 0;
-        return v;
-    }
-
-    private static void EncodeKernel(
-        Index1D index, ArrayView<byte> rgba, ArrayView<byte> output, ArrayView<int> palette, ArrayView<int> p)
-    {
-        int i = index.X;
-        int mode = p[0];
-        int w = p[1];
-        int h = p[2];
-        int fileSize = p[3];
-        int dataStart = p[4];
-        int stride = p[5];
-        int imageSize = p[6];
-        int palCount = p[7];
-        int headerLen = mode == 0 ? 14 + 108 : 14 + 40;
-
-        int value;
-        if (i < headerLen)
-        {
-            value = HeaderByte(i, mode, w, h, fileSize, dataStart, imageSize, palCount);
-        }
-        else if (i < dataStart)
-        {
-            // Palette entries B, G, R, 0.
-            int k = i - headerLen;
-            int e = k >> 2;
-            int c = k & 3;
-            int col = palette[e];
-            if (c == 0) value = col & 0xFF;
-            else if (c == 1) value = (col >> 8) & 0xFF;
-            else if (c == 2) value = (col >> 16) & 0xFF;
-            else value = 0;
-        }
-        else
-        {
-            int o = i - dataStart;
-            int row = o / stride;
-            int col = o - row * stride;
-            int srcY = h - 1 - row;
-            value = 0;
-            if (mode == 0)
-            {
-                int x = col >> 2;
-                int ch = col & 3;
-                int src = (srcY * w + x) * 4;
-                if (ch == 0) value = rgba[src + 2];
-                else if (ch == 1) value = rgba[src + 1];
-                else if (ch == 2) value = rgba[src];
-                else value = rgba[src + 3];
-            }
-            else if (mode == 1)
-            {
-                int x = col / 3;
-                int ch = col - x * 3;
-                if (x < w)
-                {
-                    int src = (srcY * w + x) * 4;
-                    if (ch == 0) value = rgba[src + 2];
-                    else if (ch == 1) value = rgba[src + 1];
-                    else value = rgba[src];
-                }
-            }
-            else
-            {
-                int x = col;
-                if (x < w)
-                {
-                    int src = (srcY * w + x) * 4;
-                    int c = (rgba[src] << 16) | (rgba[src + 1] << 8) | rgba[src + 2];
-                    // Lower bound in the sorted palette: the colour is present by construction.
-                    int lo = 0;
-                    int hi = palCount - 1;
-                    while (lo < hi)
-                    {
-                        int mid = (lo + hi) >> 1;
-                        if (palette[mid] < c) lo = mid + 1;
-                        else hi = mid;
-                    }
-                    value = lo;
-                }
-            }
-        }
-        output[i] = (byte)value;
     }
 
     /// <summary>No-op (kernels are owned by the accelerator).</summary>

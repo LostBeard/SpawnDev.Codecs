@@ -282,8 +282,21 @@ compared with Pillow's median cut.
 
 ## BMP
 
-`BmpDecoderGpu` and `BmpEncoderGpu` (`BmpEncodeOptions.Format`, default `Bgra32`; `Bgr24`; `Indexed8` for up to 256 colours, with `MaxColors` and `Dither` also for
-pictures that have more). Checked against Pillow.
+`BmpDecoderGpu` reads every layout: 1, 4 and 8 bits with a palette, 16, 24 and 32 bits, any masks, RLE4 and RLE8, bottom-up and top-down.
+
+`BmpEncoderGpu` with `BmpEncodeOptions`:
+
+| Option | Default | |
+|---|---|---|
+| `Format` | `Bgra32` | `Bgra32`, `Argb1555`, `Argb4444` keep alpha; `Bgrx32`, `Bgr24`, `Rgb565`, `Rgb555` drop it; `Indexed8`, `Indexed4`, `Indexed1` have a palette of up to 256, 16 and 2 colours |
+| `MaxColors`, `Dither` | null, `None` | formats with a palette: reduce a picture that has more colours ([Palettes](#palettes)); without it such a picture is refused |
+| `Compressed` | false | RLE for `Indexed8` and `Indexed4`, with the shortest codes there are for each 255 pixels of a row |
+| `TopDown` | false | the first row of the file is the top one; not with `Compressed` |
+| `DotsPerInch` | 72 | 0: the file does not say |
+| `IccProfile` | null | goes into the file, with a V5 header; the samples are not changed |
+
+Pillow and ffmpeg read the reference files that the tests compare byte for byte (`Argb4444`: ffmpeg only, Pillow does not know it). RLE needs a backend whose threads may
+store anywhere, and palettes need atomics: neither is on WebGL.
 
 ## Palettes
 
