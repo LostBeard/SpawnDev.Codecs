@@ -164,6 +164,8 @@ public static class JpegMeta
     public const int CompIn = 32;
     /// <summary>Ints per scan-kernel component entry.</summary>
     public const int CompInStride = 8;
+    /// <summary>Set by <see cref="JpegParallelKernels"/> when a scan is not what many threads can decode: the file is decoded again with one thread a scan.</summary>
+    public const int Irregular = CompIn + 4 * CompInStride;       // 64
     /// <summary>Entry field: component id.</summary>
     public const int CiId = 0;
     /// <summary>Entry field: horizontal sampling factor.</summary>

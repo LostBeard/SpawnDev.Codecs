@@ -40,6 +40,10 @@
   EXIF, XMP, ICC profile, comments, density. `WarmUpAsync(options)` loads the kernels these options need. `JpegEncodeOptions` is a record now, so `with` works on it.
 - **NEW: JPEG metadata.** `JpegDecoderGpu.ReadMetadataAsync` returns the ICC profile, EXIF, XMP (with the extended packet), Photoshop's resources with the IPTC data, comments and pixel
   density, `ReadSegmentsAsync` any marker segment. `JpegEncodeOptions.WithMetadata` puts all of it into a new file, with the EXIF orientation reset for pixels that were turned upright.
+- **`JpegDecoderGpu` decodes files without restart markers on many threads**, which is nearly every JPEG there is: until now one GPU thread decoded a whole scan. Threads begin all over
+  the data without knowing where a code starts, and begin again where the one before them ended until nothing changes. For sequential and lossless files and the first scans of
+  progressive ones, from 8 KB a scan; a progressive file's refinement scans stay with one thread. Pixels and errors are the same. `WarmUpAsync` loads these kernels too.
+- Fixed: the AV1 encoder failed on Velocity for pictures up to 16 pixels wide and more than 16 high (a launch over no blocks).
 - **NEW: the loaders take every format.** VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 and without chroma, with 8, 10 or 12 bits, by BT.601, BT.709, SMPTE 240M, BT.2020 or
   FCC in either range, and lossless RGB, which loads as the very frames it was made from. Before, everything but 4:2:0 was refused, and VP9 above 8 bits. Pictures larger than
   4096x2304 load too. New: `YuvToRgbGpu`, the conversion behind it; every float is that of ffmpeg's bilinear swscale, which ComfyUI's LoadVideo uses.

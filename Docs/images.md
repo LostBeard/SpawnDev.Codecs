@@ -83,7 +83,7 @@ RGB, restart intervals, and reports the EXIF orientation. It
 follows libjpeg-turbo's arithmetic (ISLOW IDCT, fancy upsampling, fixed-point colour conversion), so the pixels are
 **bit-exact** with libjpeg-turbo. Corrupt or truncated files throw `ImageDecodeException` with the reason.
 
-It also reads (written 2026-12-24, not run yet):
+It also reads (held to libjpeg-turbo's samples in the tests; run on the CPU and Velocity so far, the GPUs follow):
 
 - arithmetic coding, sequential and progressive (SOF9, SOF10), with any conditioning;
 - 12 bits a sample, and lossless files (SOF3) with 2 to 16 bits, the seven predictors, a point transform and subsampled
@@ -100,7 +100,12 @@ It also reads (written 2026-12-24, not run yet):
 
 Hierarchical files and lossless files with arithmetic coding are refused (libjpeg-turbo reads neither).
 
-Metadata (written 2026-12-24, not run yet): `ReadMetadataAsync` returns the ICC profile, EXIF, XMP and its extended packet, Photoshop's resources (`Iptc` for the captions in
+How parallel the entropy decoding is depends on the file. Restart markers give one thread each. A scan without them, which is what nearly all programs write, is cut into parts of 128
+to 1024 bytes that all start at once and find the right place among themselves (written 2026-12-24, not run yet); this covers sequential and lossless files and the first scans of
+progressive ones, from 8 KB a scan. Refinement scans and arithmetic coding are one thread for each restart segment, because each of their symbols depends on the ones before it. The
+transform and the colours are always one thread for each block and pixel.
+
+Metadata (run on Velocity so far): `ReadMetadataAsync` returns the ICC profile, EXIF, XMP and its extended packet, Photoshop's resources (`Iptc` for the captions in
 them), comments and pixel density; `ReadSegmentsAsync` returns marker segments as they are. Only these blobs are read back from the accelerator. To store a picture again with what it said:
 
 ```csharp
@@ -134,8 +139,8 @@ Annex K Huffman tables), so its files are **byte-identical** with libjpeg-turbo 
 | `Exif`, `Xmp`, `ExtendedXmp`, `Photoshop`, `IccProfile`, `Comments`, `ExtraSegments` | null | metadata; `WithMetadata` takes all of it from another file |
 | `Density`, `DensityUnit`, `JfifHeader`, `AdobeMarker` | 1:1, none, as libjpeg | the JFIF header and the Adobe marker |
 
-Everything but the first four kinds of subsampling, `Progressive`, `OptimizeHuffman`, `RestartInterval` and `ExifOrientation` was written on 2026-12-24 and has not run
-yet; 147 files of libjpeg-turbo 3.2.2 are there to be matched byte for byte. The transform is libjpeg's accurate integer one; its two older ones (`-dct fast`,
+147 files of libjpeg-turbo 3.2.2 with these options are matched byte for byte (on Velocity so far; the GPUs follow for everything but the first four kinds of subsampling,
+`Progressive`, `OptimizeHuffman`, `RestartInterval` and `ExifOrientation`, which have run everywhere). The transform is libjpeg's accurate integer one; its two older ones (`-dct fast`,
 `-dct float`) are left out, they are less exact and no faster here.
 
 A lossless file is coded all at once: the place of every code follows from the lengths of those before it. The other kinds are one GPU thread for each restart

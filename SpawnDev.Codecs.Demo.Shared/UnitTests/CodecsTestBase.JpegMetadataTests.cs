@@ -9,6 +9,7 @@ using ILGPU.Runtime;
 using SpawnDev.Codecs.Images;
 using SpawnDev.Codecs.Images.Jpeg;
 using SpawnDev.UnitTesting;
+using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
 namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 

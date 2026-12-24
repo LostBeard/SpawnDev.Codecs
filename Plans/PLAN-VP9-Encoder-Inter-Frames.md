@@ -195,7 +195,9 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   By activity a block has the segment of its own size: that of its 16x16 position, or of the mean over the 32x32 or 64x64 area (`Vp9SegmentKernels.ByActivityKernel`). The first
   version had one segment a position, and blocks kept to it: 23 % more bytes at 320x192, the flat half hardly better. On frame 15 of the four bench clips only 3, 8, 13 and 32 % of the
   32x32 areas had one segment by position. Costs in different segments are compared by what a bit is worth in each (`Vp9InterEncodeKernels.Exchange`), the filter's level goes with
-  the step, and `SettleKernel` writes the blocks' segments back into the map. Bench: "adaptive quantization", judged by SSIM. (Written 2026-12-24, not run yet.)
+  the step, and `SettleKernel` writes the blocks' segments back into the map. On the test clip (320x192, half flat, half busy) by activity now takes 5.5 % fewer bytes than
+  no segments, with 23 % less squared error in the flat half and 53 % more in the busy one, where it shows least (Velocity, 2026-12-24; the first version: 28 % more bytes, 8 % more
+  error in the flat half). What it is worth on real clips: bench "adaptive quantization", judged by SSIM.
   Profile 1 (`Vp9EncoderGpu.Chroma`: 4:2:2, 4:4:0, 4:4:4; `ColorSpace` Srgb = G, B, R planes; written, not built yet): the kernels take the chroma planes' subsampling from the decoder's
   arguments (`Vp9RArg.SsX`, `SsY`), transform sizes from `uv_txsize_lookup`; a chroma plane has 4096 >> (SsX + SsY) coefficients a superblock. Plain key frames
   (`Vp9KeyframeEncoderGpu`) stay 4:2:0. Test `Vp9EncoderGpu_ChromaFormats_DecodersShowWhatTheEncoderKeeps`.

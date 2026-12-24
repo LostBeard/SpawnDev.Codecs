@@ -28,7 +28,7 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
 4. **Rate control** (all three): a target bitrate / crf that matches what libvpx / libaom give for the same crf.
    - [ ] R1 `VideoFileEncodeOptions.VideoBitrate`: one pass, an average over the file, `QIndex` the finest quantizer allowed (`VideoRateControl`: complexity of key
      and inter frames from the frames coded, what the file is ahead or behind paid back over two seconds). Written 2026-12-23, tests not run yet.
-   - [ ] R2 the AV1 encoder takes a quantizer for each frame and keeps its reference (`Av1InterFrameEncoder_QuantizerOfEachFrame`). Written, not run yet.
+   - [ ] R2 the AV1 encoder takes a quantizer for each frame and keeps its reference (`Av1InterFrameEncoder_QuantizerOfEachFrame`). Right on Velocity (2026-12-24), GPUs to come.
    - [ ] R3 a largest size for a frame / a buffer model (constant bitrate, for streaming). R3a DONE in `VideoRateControl` (`bufferSeconds`, `Fits`, `Coarser`; simulated clips: no
       frame larger than what the player holds, at most 5 % of the frames coded again), `VideoFileEncodeOptions.VideoBufferSeconds`. R3b written 2026-12-23, right on Velocity (CUDA, OpenCL, WebGPU, Wasm to come): each encoder can
       code its last inter frame again (`UndoFrame`). AV1 swaps `_reference` / `_frame` back and, with adapting probabilities, the kept

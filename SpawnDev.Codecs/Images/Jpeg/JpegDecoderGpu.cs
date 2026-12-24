@@ -74,6 +74,15 @@ public sealed class JpegDecoderGpu : IDisposable
     /// <summary>The same for lossless files: one Huffman code and its bits a sample.</summary>
     internal const int LosslessSamplesPerDispatch = 16384;
 
+    /// <summary>
+    /// Bytes of entropy-coded data from which a scan without restart markers is decoded on many threads (<see cref="JpegParallelKernels"/>): below, the rounds and their
+    /// readbacks take longer than one thread does. Tests set other values, and the size of the parts.
+    /// </summary>
+    internal int ParallelFromBytes { get; set; } = 8192;
+    internal int? ParallelPartBytes { get; set; }
+    /// <summary>Tests and measurements: the scans decoded on many threads, the rounds they took and the most one took, scans that did not settle, files left to one thread.</summary>
+    internal (int Scans, int Rounds, int MostRounds, int Unsettled, int Irregular) ParallelFacts;
+
     private readonly Accelerator _accelerator;
     private readonly JpegKernels _kernels;
     // loaded with the first file that needs them
@@ -81,6 +90,7 @@ public sealed class JpegDecoderGpu : IDisposable
     private readonly JpegLosslessKernels _lossless;
     private readonly JpegWideKernels _wide;
     private readonly JpegSegmentKernels _segments;
+    private readonly JpegParallelKernels _parallel;
     private MemoryBuffer1D<int, Stride1D.Dense>? _segmentTable;
 
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _meta;
@@ -104,7 +114,7 @@ public sealed class JpegDecoderGpu : IDisposable
     /// (a browser builds their pipelines side by side) and yield to the browser's event loop before each compile. The few
     /// kernels that only arithmetic-coded, 12-bit and lossless files take are loaded with the first such file.
     /// </summary>
-    public Task WarmUpAsync() => _kernels.EnsureKernelsAsync();
+    public Task WarmUpAsync() => Task.WhenAll(_kernels.EnsureKernelsAsync(), _parallel.EnsureKernelsAsync());
 
     /// <summary>Upload the constants. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public JpegDecoderGpu(Accelerator accelerator)
@@ -116,6 +126,7 @@ public sealed class JpegDecoderGpu : IDisposable
         _lossless = new JpegLosslessKernels(accelerator);
         _wide = new JpegWideKernels(accelerator);
         _segments = new JpegSegmentKernels(accelerator);
+        _parallel = new JpegParallelKernels(accelerator);
 
         _meta = accelerator.Allocate1D<int>(JpegMeta.Size);
         _huffRaw = accelerator.Allocate1D<int>((long)(JpegMeta.MaxHuffSets + 1) * JpegMeta.RawSetStride);
@@ -172,7 +183,7 @@ public sealed class JpegDecoderGpu : IDisposable
     private sealed class ScanInfo
     {
         public int Ns;
-        public int[] Comps = new int[4];
+        public int[] Comps = new int[4], Tables = new int[4];
         public int Ss, Se, Ah, Al, RestartInterval, RstCount, EcsStart, EcsEnd;
         public long TotalMcus;
         public int SegmentCount;
@@ -399,6 +410,7 @@ public sealed class JpegDecoderGpu : IDisposable
             for (int k = 0; k < si.Ns; k++)
             {
                 si.Comps[k] = scanRows[b + JpegMeta.ScComp + k];
+                si.Tables[k] = scanRows[b + JpegMeta.ScTables + k];
                 if (l.IsLossless && anySeen[si.Comps[k]]) throw Fail(JpegError.BadScanHeader, 6);
                 anySeen[si.Comps[k]] = true;
                 if (l.SofType == 2 && si.Ss == 0 && si.Ah == 0) dcSeen[si.Comps[k]] = true;
@@ -570,9 +582,67 @@ public sealed class JpegDecoderGpu : IDisposable
         return (layout, info);
     }
 
-    private async Task RunPipelineAsync(
-        ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format)
+    /// <summary>What <see cref="JpegParallelKernels"/> needs to know about each scan; 0 parts: one thread for each restart segment decodes it.</summary>
+    private int[] PlanParallel(Layout l)
     {
+        const int stride = JpegParallelKernels.PlanStride;
+        var plan = new int[l.Scans.Length * stride];
+        if (l.Arithmetic) return plan;
+        for (int s = 0; s < l.Scans.Length; s++)
+        {
+            var si = l.Scans[s];
+            int bytes = si.EcsEnd - si.EcsStart, p = s * stride;
+            long blocks = si.TotalMcus * si.BlocksPerMcu;
+            if (si.SegmentCount != 1 || si.Ah != 0 || bytes < ParallelFromBytes || blocks >= 1 << 30) continue;
+            int partBytes = ParallelPartBytes ?? JpegParallelKernels.PartBytesFor(bytes);
+            bool progressive = l.SofType == 2;
+            plan[p + JpegParallelKernels.First] = si.EcsStart;
+            plan[p + JpegParallelKernels.End] = si.EcsEnd;
+            plan[p + JpegParallelKernels.PartBytes] = partBytes;
+            plan[p + JpegParallelKernels.Parts] = Math.Max(1, bytes / partBytes);
+            plan[p + JpegParallelKernels.McuBlocks] = si.BlocksPerMcu;
+            plan[p + JpegParallelKernels.McusX] = si.Ns == 1 ? l.Comps[si.Comps[0]].WidthInBlocks : CeilDiv(l.Width, l.Unit * l.MaxH);
+            plan[p + JpegParallelKernels.TotalBlocks] = (int)blocks;
+            // a sequential scan has all coefficients, whatever its header says; in a lossless one a block is a sample, and its one code a DC code
+            plan[p + JpegParallelKernels.Ss] = progressive ? si.Ss : 0;
+            plan[p + JpegParallelKernels.Se] = progressive ? si.Se : l.IsLossless ? 0 : 63;
+            plan[p + JpegParallelKernels.Al] = progressive ? si.Al : 0;
+            plan[p + JpegParallelKernels.Runs] = progressive && si.Ss > 0 ? 1 : 0;
+            plan[p + JpegParallelKernels.DcSums] = l.IsLossless || progressive && si.Ss > 0 ? 0 : si.Ns;
+            int at = p + JpegParallelKernels.Blocks, unit = l.IsLossless ? 1 : 64;
+            var tables = new List<int>();
+            for (int k = 0; k < si.Ns; k++)
+            {
+                var c = l.Comps[si.Comps[k]];
+                int h = si.Ns == 1 ? 1 : c.H, v = si.Ns == 1 ? 1 : c.V;
+                for (int b = 0; b < h * v; b++, at += JpegParallelKernels.BlockInts)
+                {
+                    plan[at] = (si.Tables[k] >> 4) * JpegMeta.HuffStride;
+                    plan[at + 1] = (4 + (si.Tables[k] & 15)) * JpegMeta.HuffStride;
+                    plan[at + 2] = (int)c.CoefOffset + (b / h * c.BlocksPerLine + b % h) * unit;
+                    plan[at + 3] = v * c.BlocksPerLine * unit;
+                    plan[at + 4] = h * unit;
+                    // the scan uses only one of the two when it has DC or AC alone
+                    tables.Add(l.IsLossless || progressive && si.Ss == 0 ? si.Tables[k] >> 4 : progressive ? si.Tables[k] & 15 : si.Tables[k]);
+                }
+            }
+            int turns = 1;
+            while (tables.Count % turns != 0 || Enumerable.Range(turns, tables.Count - turns).Any(i => tables[i] != tables[i - turns])) turns++;
+            plan[p + JpegParallelKernels.Turns] = turns;
+        }
+        return plan;
+    }
+
+    private async Task RunPipelineAsync(
+        ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format, bool oneThread = false)
+    {
+        int[] plan = PlanParallel(layout);
+        bool Parallel(int scan) => !oneThread && plan[scan * JpegParallelKernels.PlanStride + JpegParallelKernels.Parts] > 0;
+        if (Enumerable.Range(0, layout.Scans.Length).Any(Parallel))
+        {
+            await _parallel.EnsureKernelsAsync();
+            _parallel.Begin(plan);
+        }
         if (layout.Arithmetic) await _arithmetic.EnsureKernelsAsync();
         if (layout.IsLossless) await _lossless.EnsureKernelsAsync();
         if (layout.Wide) await _wide.EnsureKernelsAsync();
@@ -599,6 +669,18 @@ public sealed class JpegDecoderGpu : IDisposable
         {
             var si = layout.Scans[s];
             if (!layout.Arithmetic) _kernels.BuildHuff(_meta.View, _huffRaw.View, _huff.View, s);
+            if (Parallel(s))
+            {
+                int took = await _parallel.DecodeScanAsync(file, _coef.View, _meta.View, _huff.View, _consts.View, plan, s, pacer);
+                if (took < 0) ParallelFacts.Unsettled++;
+                else
+                {
+                    ParallelFacts.Scans++;
+                    ParallelFacts.Rounds += took;
+                    ParallelFacts.MostRounds = Math.Max(ParallelFacts.MostRounds, took);
+                    continue;
+                }
+            }
             _kernels.FindRestarts(file, _meta.View, _segs.View, _chunkWork.Ensure(JpegKernels.ChunkWorkInts(si.EcsEnd - si.EcsStart + JpegKernels.EcsChunk)),
                 s, si.SegmentCount, si.EcsStart, si.EcsEnd);
             long perSegment = si.RestartInterval > 0 ? Math.Min(si.RestartInterval, si.TotalMcus) : si.TotalMcus;
@@ -630,8 +712,17 @@ public sealed class JpegDecoderGpu : IDisposable
             _kernels.Orient(_rgba.View, output, layout.Width, layout.Height, orient, bpp);
         await _accelerator.SynchronizeAsync();
 
-        var status = await _meta.View.SubView(JpegMeta.Error, 2).CopyToHostAsync();
-        if (status[0] != 0) throw Fail((JpegError)status[0], status[1]);
+        var status = await _meta.View.SubView(0, JpegMeta.Irregular + 1).CopyToHostAsync();
+        if (status[JpegMeta.Irregular] != 0)
+        {
+            // Something in a scan that many threads decoded is not as it must be. One thread says what, as it does for small files, and decodes what can be decoded.
+            ParallelFacts.Irregular++;
+            _meta.View.SubView(JpegMeta.Error, 2).MemSetToZero();
+            _meta.View.SubView(JpegMeta.Irregular, 1).MemSetToZero();
+            await RunPipelineAsync(file, layout, output, format, oneThread: true);
+            return;
+        }
+        if (status[JpegMeta.Error] != 0) throw Fail((JpegError)status[JpegMeta.Error], status[JpegMeta.ErrorDetail]);
         // Only after the data itself decoded completely: a progressive file without EOI may lack later scans, and an
         // arithmetic decoder supplies zeros for whatever is missing.
         if ((layout.SofType == 2 || layout.Arithmetic) && !layout.EoiSeen) throw Fail(JpegError.MissingEoi);
@@ -774,5 +865,6 @@ public sealed class JpegDecoderGpu : IDisposable
         _chunkWork.Dispose();
         _state.Dispose();
         _segmentTable?.Dispose();
+        _parallel.Dispose();
     }
 }

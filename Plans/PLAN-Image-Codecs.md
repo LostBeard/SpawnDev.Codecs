@@ -13,7 +13,7 @@ today leans on a browser canvas or a native library.
 | WebP | VP8L lossless, VP8 lossy (+ALPH), VP8X container, animation | VP8L lossless, VP8 lossy (reuses `Vp8KeyframeEncoderGpu` bitstream) | EXIF/XMP/ICCP chunks |
 | GIF | LZW, interlace, transparency, animation | LZW, palette quantization (on the accelerator), animation | |
 | BMP | 1/4/8/16/24/32 bpp, RLE4/RLE8, bitfields | 24/32 bpp | |
-| AVIF | `AvifDecoderGpu` (written 2026-12-23, not run yet): stills, grids, layers, sequences, alpha, 8 to 12 bits, every chroma format; exact conversion | `AvifEncoderGpu` (written 2026-12-24, not run yet): stills and animations, 4:2:0 or 4:0:0 with 8 bits, alpha, metadata | encoder: 4:4:4, 10 and 12 bits, lossless (all need the AV1 encoder), grids, bytes against libavif's |
+| AVIF | `AvifDecoderGpu` (right on Velocity 2026-12-24, GPUs to come): stills, grids, layers, sequences, alpha, 8 to 12 bits, every chroma format; exact conversion | `AvifEncoderGpu` (right on Velocity 2026-12-24, GPUs to come): stills and animations, 4:2:0 or 4:0:0 with 8 bits, alpha, metadata | encoder: 4:4:4, 10 and 12 bits, lossless (all need the AV1 encoder), grids, bytes against libavif's |
 | HEIC/HEIF (HEVC) | **out of scope** | **out of scope** | patent-encumbered, same as H.264/H.265 |
 
 ## The rules (non-negotiable; see AGENTS.md and this repo's CLAUDE.md)

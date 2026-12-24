@@ -82,6 +82,9 @@ assembly):
 | `scripts/video/make_loadvideo_rgb_fixtures.py` | ComfyUI's LoadVideo, run as a black box | `TestData/LoadVideo`, `TestData/Yuv420Rgb16` |
 | `scripts/compression/*`, `scripts/texture/*` | c-blosc / numcodecs, liblz4, snap, Microsoft's GDeflate, texture2ddecoder, etcpak, bc7enc | compression and BCn fixtures |
 
+`JpegDecoderGpu_ManyThreads_*` hold the decoding of JPEGs without restart markers on many threads to the same decoder with one thread a scan (every fixture in very small parts,
+larger pictures, damaged files); `JpegDecoderGpu_ManyThreads_Times` measures both with `CODECS_BENCH=1`.
+
 Some tests call Pillow at run time on files this library wrote (does libwebp / libjpeg / Pillow decode **our** output to
 the same pixels?). They need a Python with Pillow and numpy:
 

@@ -700,9 +700,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int d = 0; d < 2 * (rows16 - 1) + cols16; d++)
         for (int step = 0, next; step < Av1InterEncodeKernels.IntraSteps; step = next)
         {
+            // a frame of one column has no block in every other wave
+            int positions = Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16);
+            if (positions == 0) break;
             // step by step: the 16x16 block, each 8x8 block with its four 4x4 blocks, the choice
             next = !(below8 & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1 : Math.Min(step + 2, Av1InterEncodeKernels.IntraSteps);
-            _intraResidual(new Index1D(Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16)), _source!.View, _frame!.View, _coefs!.View,
+            _intraResidual(new Index1D(positions), _source!.View, _frame!.View, _coefs!.View,
                 _xfInt!.View, _xfShort!.View, _intraTables.View, _mi!.View,
                 new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
