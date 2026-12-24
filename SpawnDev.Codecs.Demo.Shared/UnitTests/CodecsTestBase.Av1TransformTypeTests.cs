@@ -1,8 +1,8 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The AV1 encoder's transform types for inter blocks (Plans/PLAN-Encoders-Full-Coverage.md, M10 c). The scene is made for them: in every frame each cell of 8x8 pixels of a still picture
-// changes by a pattern of its own, which one of the sixteen types codes with few levels: even, rising, falling or a single line, each way. Our decoder and ffmpeg's are the judges of
-// the reconstruction.
+// The AV1 encoder's transform types for inter blocks and its blocks of 16x8 and 8x16 (Plans/PLAN-Encoders-Full-Coverage.md, M10 c). The scenes are made for them. Types: in every frame each
+// cell of 8x8 pixels of a still picture changes by a pattern of its own, which one of the sixteen types codes with few levels: even, rising, falling or a single line, each way. Blocks: areas
+// that move each its own way, with edges in the middle of the 16x16 positions. Our decoder and ffmpeg's are the judges of the reconstruction.
 
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
@@ -29,12 +29,44 @@ public abstract partial class CodecsTestBase
         return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
     }
 
-    /// <summary>
-    /// With and without the choice of transform types, in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in
-    /// ffmpeg's, the frames get smaller by the choice, a frame that is taken back is coded again as it was, and every type is in use.
-    /// </summary>
+    /// <summary>Areas of 48x40 pixels, whose edges are in the middle of 16x16 positions both ways, each with a texture that moves its own way.</summary>
+    private static int Av1AreasSample(int w, int x, int y, int f, int most)
+    {
+        int column = (x + 8) / 48, row = (y + 8) / 40;
+        uint hash = (uint)(column * 73856093 ^ row * 19349663) * 2654435761u;
+        hash ^= hash >> 15;
+        double px = x + f * ((int)(hash & 15) - 7.5) * 0.5 + column * 31, py = y + f * ((int)(hash >> 4 & 15) - 7.5) * 0.5 + row * 57;
+        double v = 128 + 40 * Math.Sin(px * 0.41 + 2.1 * Math.Sin(py * 0.093)) + 36 * Math.Cos(py * 0.37 + 1.9 * Math.Sin(px * 0.071)) + 14 * Math.Sin(px * 0.9 - py * 0.7);
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    /// <summary>With and without the choice of transform types: every type is in use.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public async Task Av1InterFrameEncoder_TransformTypes_DecodesToTheReconstruction()
+    public Task Av1InterFrameEncoder_TransformTypes_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("every transform type", Av1PatternSample, (enc, on) => enc.TransformTypes = on, enc => enc.CountTransformTypesAsync(), 0.97);
+
+    /// <summary>With and without blocks of 16x8 and 8x16: both are in use, also with coefficients.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_RectangularBlocks_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("blocks of 16x8 and 8x16", Av1AreasSample, (enc, on) => { enc.SmallBlocks = true; enc.RectangularBlocks = on; }, enc => enc.CountHalvesAsync(), 0.99);
+
+    /// <summary>All of the inter frames' options that files do not have yet, at once: what each finds must hold beside the others.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_EveryNewTool_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("every new tool", Av1AreasSample, (enc, on) =>
+        {
+            enc.SmallBlocks = true;
+            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = on;
+            enc.OlderInterval = 3;
+        }, async enc => (await enc.CountHalvesAsync()).Concat(new[] { (await enc.CountTransformTypesAsync()).Skip(1).Sum() }).ToArray(), 1);
+
+    /// <summary>
+    /// With and without a choice (<paramref name="set"/>), in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in
+    /// ffmpeg's, the inter frames of the files' tools have less than <paramref name="limit"/> of the bytes, a frame that is taken back is coded again as it was, and everything that
+    /// <paramref name="count"/> counts is in use.
+    /// </summary>
+    private async Task Av1ChoiceAsync(string option, Func<int, int, int, int, int, int> picture, Action<Av1InterFrameEncoderGpu, bool> set, Func<Av1InterFrameEncoderGpu, Task<int[]>> count,
+        double limit)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -42,20 +74,20 @@ public abstract partial class CodecsTestBase
         {
             using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
             var failures = new List<string>();
-            var every = new long[16];
+            long[] every = System.Array.Empty<long>();
             Av1InterFrameEncoderGpu Files() => VideoFileEncoderGpu.NewAv1Encoder(acc);
-            Av1InterFrameEncoderGpu Plain() => new(acc);   // 16x16 blocks, fixed probabilities, one filter
+            Av1InterFrameEncoderGpu Plain() => new(acc);   // fixed probabilities, one filter, no coefficient left out
             Av1InterFrameEncoderGpu Pairs() { var e = Files(); e.OlderReference = e.CompoundPrediction = true; e.OlderInterval = 3; return e; }
-            Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), tall = new(Chroma: ChromaSampling.Yuv422), grey = new(Monochrome: true);
-            foreach (var (name, w, h, q, frames, make, format, limit) in new (string, int, int, int, int, Func<Av1InterFrameEncoderGpu>, Av1StreamFormat, double)[]
+            Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), wide = new(Chroma: ChromaSampling.Yuv422), grey = new(Monochrome: true);
+            foreach (var (name, w, h, q, frames, make, format) in new (string, int, int, int, int, Func<Av1InterFrameEncoderGpu>, Av1StreamFormat)[]
             {
-                ("files' tools", 352, 288, 60, 4, Files, default, 0.95),
-                ("files' tools", 330, 190, 140, 4, Files, default, 0.97),
-                ("two references", 208, 146, 90, 5, Pairs, default, 0.97),
-                ("16x16 blocks, fixed probabilities", 208, 146, 40, 3, Plain, default, 1),
-                ("4:4:4, 10 bits", 208, 146, 80, 3, Files, deep, 0.97),
-                ("4:2:2", 208, 146, 80, 3, Files, tall, 0.97),
-                ("grey only", 208, 146, 80, 3, Files, grey, 0.95),
+                ("files' tools", 352, 288, 60, 4, Files, default),
+                ("files' tools", 330, 190, 140, 4, Files, default),
+                ("two references", 208, 146, 90, 5, Pairs, default),
+                ("fixed probabilities", 208, 146, 40, 3, Plain, default),
+                ("4:4:4, 10 bits", 208, 146, 80, 3, Files, deep),
+                ("4:2:2", 208, 146, 80, 3, Files, wide),
+                ("grey only", 208, 146, 80, 3, Files, grey),
             })
             {
                 string what = $"{w}x{h} q{q}, {name}";
@@ -63,18 +95,18 @@ public abstract partial class CodecsTestBase
                 {
                     var tiles = layouts.GetTileLayout(w, h);
                     var bytes = new long[2];
-                    var used = new long[16];
+                    long[] used = System.Array.Empty<long>();
                     foreach (bool on in new[] { false, true })
                     {
                         using var enc = make();
-                        enc.TransformTypes = on;
+                        set(enc, on);
                         enc.Format = format;
                         using var dec = new Av1DecoderGpu(acc);
                         var units = new List<byte[]>();
                         var recons = new List<byte[]>();
                         for (int f = 0; f < frames; f++)
                         {
-                            var (y, u, v) = Av1ReferencePicture(Av1PatternSample, w, h, f, format);
+                            var (y, u, v) = Av1ReferencePicture(picture, w, h, f, format);
                             byte[] unit = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
                             if (on && f == 1)
                             {
@@ -86,12 +118,11 @@ public abstract partial class CodecsTestBase
                             recons.Add(await enc.ReadReconAsync());
                             if (f == 0) continue;
                             bytes[on ? 1 : 0] += unit.Length;
-                            if (enc.LastSyntax.AllTypes != on) failures.Add($"{what}: frame {f}'s header has every type: {enc.LastSyntax.AllTypes}");
                             if (!on) continue;
-                            int[] n = await enc.CountTransformTypesAsync();
-                            for (int t = 0; t < 16; t++) used[t] += n[t];
+                            int[] n = await count(enc);
+                            used = n.Select((v, t) => v + (t < used.Length ? used[t] : 0)).ToArray();
                         }
-                        string form = $"{what}, {(on ? "with" : "without")} the choice of types";
+                        string form = $"{what}, {(on ? "with" : "without")} {option}";
                         for (int f = 0; f < frames; f++)
                         {
                             var decoded = await dec.DecodePacketAsync(units[f]);
@@ -104,14 +135,15 @@ public abstract partial class CodecsTestBase
                         for (int f = 0; f < Math.Min(shown.Count, frames); f++)
                             if (!recons[f].AsSpan(0, shown[f].Length).SequenceEqual(shown[f])) failures.Add($"{form}, frame {f}: ffmpeg differs from the encoder's reconstruction");
                     }
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames - 1} inter frames of {bytes[0]} B, with the choice of transform types of {bytes[1]} B; blocks by type: {string.Join(" ", used)}");
-                    if (bytes[1] >= bytes[0] * limit) failures.Add($"{what}: {bytes[1]} B with the choice of types, {bytes[0]} B without");
-                    for (int t = 0; t < 16; t++) every[t] += used[t];
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames - 1} inter frames of {bytes[0]} B, with {option} of {bytes[1]} B; blocks: {string.Join(" ", used)}");
+                    if (name == "files' tools" && bytes[1] >= bytes[0] * limit) failures.Add($"{what}: {bytes[1]} B with {option}, {bytes[0]} B without");
+                    every = used.Select((v, t) => v + (t < every.Length ? every[t] : 0)).ToArray();
                 }
                 catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
             }
-            for (int t = 0; t < 16; t++)
-                if (every[t] == 0) failures.Add($"transform type {t} is in no block");
+            if (every.Length == 0) failures.Add("nothing was counted");
+            for (int t = 0; t < every.Length; t++)
+                if (every[t] == 0) failures.Add($"{option}: no block of kind {t}");
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }

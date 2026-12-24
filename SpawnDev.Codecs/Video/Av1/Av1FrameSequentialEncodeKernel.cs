@@ -950,21 +950,21 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     }
 
     /// <summary>
-    /// The entropy context of a block of <paramref name="size4"/> 4x4 luma units a side (2 or 4) from its first unit to every one it covers: what reads them
+    /// The entropy context of a block of <paramref name="size4"/> 4x4 luma units a side (2 or 4; <paramref name="high4"/>: as many down, if not the same) from its first unit to every one it covers: what reads them
     /// (<see cref="BlockContextAt"/>) need not know the block's size.
     /// </summary>
-    internal static void SpreadContext(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int plane, int miRow, int miCol, int size4)
+    internal static void SpreadContext(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int plane, int miRow, int miCol, int size4, int high4 = 0)
     {
         int value = coefs[ContextAt(p, slotBase, plane, miRow, miCol)], down = 1 << Av1InterEncodeKernels.SsY(p, plane), across = 1 << Av1InterEncodeKernels.SsX(p, plane);
-        for (int r = 0; r < size4; r += down)
+        for (int r = 0; r < (high4 == 0 ? size4 : high4); r += down)
             for (int c = 0; c < size4; c += across)
                 coefs[ContextAt(p, slotBase, plane, miRow + r, miCol + c)] = value;
     }
 
     /// <summary><see cref="SpreadContext"/> of the three planes.</summary>
-    internal static void SpreadContexts(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int miRow, int miCol, int size4)
+    internal static void SpreadContexts(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int miRow, int miCol, int size4, int high4 = 0)
     {
-        for (int plane = 0; plane < 3; plane++) SpreadContext(p, coefs, slotBase, plane, miRow, miCol, size4);
+        for (int plane = 0; plane < 3; plane++) SpreadContext(p, coefs, slotBase, plane, miRow, miCol, size4, high4);
     }
 
     /// <summary>

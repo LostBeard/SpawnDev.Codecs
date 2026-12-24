@@ -53,6 +53,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>? _chooseReference;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>? _choosePair;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _pairInfo;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _halves;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _mode = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _filterErrors = null!;
@@ -101,6 +102,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>With <see cref="CompoundPrediction"/>: how much closer, in quantizer steps (the AC step) of luma difference, a block of two references has to be than one of either.</summary>
     internal double CompoundSteps = 0.5;
+
+    /// <summary>With <see cref="SmallBlocks"/>: inter blocks of 16x8 and 8x16 too (with 4:2:2 of 16x8 alone). Not in lossless frames.</summary>
+    internal bool RectangularBlocks { get; set; }
+
+    /// <summary>With <see cref="RectangularBlocks"/>: how much closer, in quantizer steps (the AC step) of luma difference, two of them have to be than what the position is without.</summary>
+    internal double HalvesSteps = 0.75;
 
     /// <summary>
     /// Inter blocks choose their transform type, of the sixteen that AV1 has (twelve for 16x16; larger blocks have the DCT): where what the prediction leaves over lies along an edge of
@@ -400,7 +407,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         static bool Again(Task? load) => load == null || load.IsFaulted || load.IsCanceled;
         if (Again(_kernelsLoad)) _kernelsLoad = LoadKernelsAsync();
         if (lossless && Again(_losslessLoad)) _losslessLoad = LoadLosslessAsync();
-        bool rectangles = (Format.Chroma == ChromaSampling.Yuv422 | TransformTypes) & !lossless;
+        bool rectangles = (Format.Chroma == ChromaSampling.Yuv422 | TransformTypes | RectangularBlocks) & !lossless;
         if (TransformTypes & !lossless && Again(_typesLoad)) _typesLoad = LoadTypesAsync();
         if (rectangles && Again(_rectanglesLoad)) _rectanglesLoad = LoadRectanglesAsync();
         await _kernelsLoad!;
@@ -526,11 +533,16 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel),
             async () => { if (OlderReference) await LoadReferenceChoiceAsync(); },
             async () => { if (OlderReference & CompoundPrediction) await LoadPairsAsync(); },
+            async () => { if (RectangularBlocks) await LoadHalvesAsync(); },
             async () => { if (InterpolationFilters | FrameFilter != null) await LoadFiltersAsync(); });
     }
 
     private async Task LoadReferenceChoiceAsync() => _chooseReference ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
         Av1InterEncodeKernels.ReferenceKernel);
+
+    private async Task LoadHalvesAsync()
+        => _halves ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.HalvesKernel);
 
     private Task LoadPairsAsync()
     {
@@ -678,6 +690,13 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
         else SearchMotion(Reference, newMvCost);
         if (SmallBlocks) _split(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _mvs8!.View, _costs8!.View, _p, (int)(AcStep(baseQIndex) * SplitSteps));
+        if (SmallBlocks & RectangularBlocks & baseQIndex > 0)
+        {
+            await LoadHalvesAsync();
+            _halves!(new Index1D(checked((int)_mvs!.Length)), _reference!.View, _meta!.View, _tables.View, _source.View, _mvs.View, _costs!.View, _mvs8!.View, _mvs8Next!.View, _p,
+                (int)(AcStep(baseQIndex) * HalvesSteps), newMvCost);
+            (_mvs8, _mvs8Next) = (_mvs8Next, _mvs8);
+        }
 
         // where the picture is new: intra blocks
         _undo = null;
@@ -1151,6 +1170,21 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
+    /// <summary>The last frame's blocks of 16x8 and of 8x16, and how many of both have coefficients (diagnostics).</summary>
+    internal async Task<int[]> CountHalvesAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[3];
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+        {
+            int m = cell * Av1Mi.Stride, size = mi[m + Av1Mi.BSize] - 1;
+            if (size is not (Av1InterEncodeKernels.Block16x8 or Av1InterEncodeKernels.Block8x16) || mi[m + Av1Mi.Origin] != ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols)) continue;
+            n[size == Av1InterEncodeKernels.Block16x8 ? 0 : 1]++;
+            if (mi[m + Av1Mi.Skip] == 0) n[2]++;
+        }
+        return n;
+    }
+
     /// <summary>With <see cref="TransformTypes"/>: the last frame's inter blocks of 8x8 and 16x16 with coefficients by their transform type, the decoder's TX_TYPE (diagnostics).</summary>
     internal async Task<int[]> CountTransformTypesAsync()
     {
@@ -1279,7 +1313,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// The last frame's motion vectors, one per 16x16 position in raster order (Av1InterEncodeKernels.IntraBlock: intra; SplitBlock: 8x8 blocks with their
+    /// The last frame's motion vectors, one per 16x16 position in raster order (Av1InterEncodeKernels.IntraBlock: intra; AcrossBlocks, TallBlocks: two halves; SplitBlock: 8x8 blocks with their
     /// own; IntoOlder: into the older reference; diagnostics).
     /// </summary>
     public async Task<int[]> ReadMotionAsync() => await (_mvs ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
@@ -1447,7 +1481,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         EnsureSymbolBuffers(threads);
         var strides = new Av1FrameBatchStrides { TileStride = _tileStride, ScratchIntStride = _scratchIntLen, WaveSlots = wave, CoefStride = _coefStride };
         bool lossless = _p.BaseQIndex == 0;
-        var (symbolize, symbolizeGroup) = lossless ? (_symbolizeLossless, _symbolizeLosslessGroup) : _p.HalfChroma != 0 | _p.AllTypes != 0 ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
+        var (symbolize, symbolizeGroup) = lossless ? (_symbolizeLossless, _symbolizeLosslessGroup) : _p.HalfChroma != 0 | _p.AllTypes != 0 | RectangularBlocks & !keyFrame ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
         var symPlacement = SerialThreadPlacement.Create(_acc, symbolizeGroup, threads);
         var tilePlacement = SerialThreadPlacement.Create(_acc, _rangeCodeGroup, tileCount);
         var largePlacement = LargeTransforms ? SerialThreadPlacement.Create(_acc, _coefficientsGroup, threads) : symPlacement;

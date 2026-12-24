@@ -1,6 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// AV1 inter blocks: which transform type. A block of 8x8 may have any of the sixteen (DCT, ADST, flipped ADST or none, each way), one of 16x16 twelve of them. Before the
+// AV1 inter blocks: which transform type. A block of 8x8, 16x8 or 8x16 may have any of the sixteen (DCT, ADST, flipped ADST or none, each way), one of 16x16
+// twelve of them. Before the
 // residual pass (Av1InterEncodeKernels.TypedResidualKernel) every type is tried on what luma's prediction leaves over: the forward transform, the quantizer, the squared error it
 // leaves, and the symbols' prices with the probabilities the frame starts from (Av1LargeTransformKernels.Coefficients, the walk that writes them). The contexts, which are the
 // neighbours' coefficients, are not known yet: a transform as large as its block has one context for its first symbol anyway, and the sign of the first coefficient that of no neighbours.
@@ -22,28 +23,28 @@ internal static class Av1TransformTypeKernels
         ArrayView<short> shorts, ArrayView<byte> levels, Av1ResidualArgs args)
     {
         var p = args.P;
-        if (!Av1DropKernels.Locate(mi, p, args.Start + i, out int miRow, out int miCol, out bool whole)) return;
-        int size = whole ? 16 : 8, n = size * size, log4 = whole ? 2 : 1;
+        if (!Av1DropKernels.Locate(mi, p, args.Start + i, out int miRow, out int miCol, out int w4, out int h4)) return;
+        int w = w4 * 4, h = h4 * 4, n = w * h, log4 = w4 < h4 ? w4 >> 1 : h4 >> 1;   // the largest square in it
         var work = ints.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
-        Av1InterEncodeKernels.Residual(src, prediction, residual, miRow, miCol, 0, size, size, p, out _);
+        Av1InterEncodeKernels.Residual(src, prediction, residual, miRow, miCol, 0, w, h, p, out _);
         int set = Av1LargeTransformKernels.TypeSet(tab, true, true, log4), types = tab[Av1Tables.NumExtTxSet + set], best = 0;
         long least = long.MaxValue;
         for (int k = 0; k < types; k++)
         {
             int type = tab[Av1Tables.ExtTxInv + set * 16 + k];
-            Av1ForwardTypedGpu.Forward2d(residual, work, 0, n, 2 * n, size, size, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type]);
+            Av1ForwardTypedGpu.Forward2d(residual, work, 0, n, 2 * n, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type]);
             long cost = 0;
             for (int c = 0; c < n; c++)
             {
-                int q = c == 0 ? args.QDc : args.QAc, v = work[c], size1 = v < 0 ? -v : v, level = Av1ForwardQuantizerGpu.LevelOf(size1, q, args.DeadZone);
-                long e = size1 - (long)level * q;
+                int q = c == 0 ? args.QDc : args.QAc, v = work[c], size = v < 0 ? -v : v, level = Av1ForwardQuantizerGpu.LevelOf(size, q, args.DeadZone);
+                long e = size - (long)level * q;
                 cost += e * e;
                 work[n + c] = v < 0 ? -level : level;
             }
             int price = 0;
-            Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, work, n, true, prices, 0, ref price, 0, scratch, size, size, 0, 0, 0,
+            Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, work, n, true, prices, 0, ref price, 0, scratch, w, h, 0, 0, 0,
                 Av1LargeTransformKernels.TypeEntry(tab, true, true, log4, type, 0), type);
             cost += Av1LargeTransformKernels.Worth(args.Lambda, price);
             if (cost < least | (cost == least & type == 0)) { least = cost; best = type; }
