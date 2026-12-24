@@ -23,7 +23,7 @@ import tempfile
 import numpy as np
 from PIL import Image
 
-DXGI = {"rgba16f": (10, "R16G16B16A16_FLOAT", 8), "rgba8": (28, "R8G8B8A8_UNORM", 4), "rgba8s": (31, "R8G8B8A8_SNORM", 4),
+DXGI = {"rgba16f": (10, "R16G16B16A16_FLOAT", 8), "rgba8": (28, "R8G8B8A8_UNORM", 4), "rgba32f": (2, "R32G32B32A32_FLOAT", 16),
         "bc2": (74, "BC2_UNORM", 0), "bc4s": (81, "BC4_SNORM", 0), "bc5s": (84, "BC5_SNORM", 0),
         "bc6hu": (95, "BC6H_UF16", 0), "bc6hs": (96, "BC6H_SF16", 0)}
 
@@ -98,7 +98,7 @@ def main():
         blocks = np.ascontiguousarray(blocks)
         n = ((w + 3) // 4) * ((h + 3) // 4)
         assert blocks.nbytes == n * (8 if fmt == "bc4s" else 16)
-        target = {"bc6hu": "rgba16f", "bc6hs": "rgba16f", "bc2": "rgba8"}.get(fmt, "rgba8s")
+        target = {"bc6hu": "rgba16f", "bc6hs": "rgba16f", "bc2": "rgba8"}.get(fmt, "rgba32f")
         out = texconv(w, h, fmt, blocks.tobytes(), target)
         if fmt in ("bc6hu", "bc6hs"):
             got = np.frombuffer(out, np.float16).reshape(h, w, 4).astype(np.float64)
@@ -121,7 +121,14 @@ def main():
             mode, second = pillow(w, h, fmt, blocks.tobytes())
             assert mode == "RGBA" and (second[..., 3] == got[..., 3]).all() and np.abs(second.astype(int) - got).max() <= 1
             out = second.tobytes()
-        elif fmt == "bc5s":
+        else:
+            # As floats, and rounded here: texconv's own way to signed bytes makes 8 of an exact 9. It copies BC4's channel to all three.
+            values = np.rint(np.frombuffer(out, np.float32).reshape(h, w, 4).astype(np.float64) * 127).astype(np.int8)
+            values[..., 2:] = 0, 127
+            if fmt == "bc4s":
+                values[..., 1] = 0
+            out = values.tobytes()
+        if fmt == "bc5s":
             # Pillow adds 128 to the signed values, cuts the ones between the ends, and has -128 as an end where DXGI has -127:
             # less than 1 off for each.
             got = np.frombuffer(out, np.int8).reshape(h, w, 4).astype(int)
