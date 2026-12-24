@@ -67,8 +67,10 @@ internal static class JpegEncMeta
     /// <summary>4 slots, for each component: 0 = the input's channel of the same number, 1 = Y, 2 = Cb, 3 = Cr.</summary>
     public const int Conversion = 24;
 
-    /// <summary>32-bit words of a lossless scan's codes (JpegLosslessEncoderKernels).</summary>
+    /// <summary>32-bit words of a scan's codes (JpegBitPackerKernels).</summary>
     public const int ScanWords = 28;
+    /// <summary>1 = the scan has runs of blocks that are too long for the kernels with many threads (JpegParallelEncoderKernels).</summary>
+    public const int LongRuns = 29;
 
     /// <summary>First slot of the scan table (<see cref="ScanStride"/> ints per scan, at most <see cref="MaxScans"/>).</summary>
     public const int Scans = 256;
@@ -161,8 +163,8 @@ public sealed class JpegEncoderKernels : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _assemble = null!;
 
     private readonly Accelerator _accelerator;
-    // The kernels above load lazily (EnsureKernelsAsync, awaited loads): the constructor compiles nothing.
-    private Task? _kernelsLoad;
+    // The kernels above load lazily (awaited loads): the constructor compiles nothing.
+    private Task? _transformLoad, _coderLoad, _assembleLoad;
 
     /// <summary>Bind to <paramref name="accelerator"/>. Compiles nothing: await <see cref="EnsureKernelsAsync"/> before the first launch.</summary>
     public JpegEncoderKernels(Accelerator accelerator)
@@ -172,25 +174,35 @@ public sealed class JpegEncoderKernels : IDisposable
     }
 
     /// <summary>Load the kernels once (awaited loads: each compile yields to the browser's event loop first).</summary>
-    public Task EnsureKernelsAsync()
-    {
-        if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = KernelLoadBatch.RunAsync(_accelerator, LoadKernelsAsync);
-        return _kernelsLoad;
-    }
+    public Task EnsureKernelsAsync() => KernelLoadBatch.TogetherAsync(_accelerator, EnsureTransformAsync, EnsureCoderAsync, EnsureAssembleAsync);
 
-    private async Task LoadKernelsAsync()
+    /// <summary>Load the kernels from pixels to coefficients, once.</summary>
+    internal Task EnsureTransformAsync()
     {
         var a = _accelerator;
-        // started together: the browser builds their pipelines side by side
-        await KernelLoadBatch.TogetherAsync(a,
+        return KernelLoadBatch.Once(ref _transformLoad, a,
             async () => _prep = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(PrepKernel),
             async () => _fdct = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<int>, ArrayView<int>>(FdctQuantKernel),
+                Index1D, ArrayView<byte>, ArrayView<short>, ArrayView<int>, ArrayView<int>>(FdctQuantKernel));
+    }
+
+    /// <summary>Load the kernels that code a scan with one thread a restart segment, once.</summary>
+    internal Task EnsureCoderAsync()
+    {
+        var a = _accelerator;
+        return KernelLoadBatch.Once(ref _coderLoad, a,
             async () => _entropy = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(EntropyKernel),
             async () => _prefix = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(PrefixKernel),
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(PrefixKernel));
+    }
+
+    /// <summary>Load the kernel that puts such segments together, once.</summary>
+    internal Task EnsureAssembleAsync()
+    {
+        var a = _accelerator;
+        return KernelLoadBatch.Once(ref _assembleLoad, a,
             async () => _assemble = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(AssembleKernel));
     }

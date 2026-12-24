@@ -33,7 +33,7 @@ public sealed partial class JpegEncoderGpu
         public bool Lossless, Progressive, Arithmetic;
         /// <summary>Each scan gets Huffman tables made for it.</summary>
         public bool Optimized;
-        /// <summary>One sequential scan with the Annex K tables, which are in the file header: JpegEncoderKernels codes it in one go.</summary>
+        /// <summary>One sequential scan with the Annex K tables: they and the scan's header are in the file header.</summary>
         public bool OneScan;
         /// <summary>JpegWideEncoderKernels prepares the coefficients (or samples).</summary>
         public bool Wide;
@@ -399,7 +399,7 @@ public sealed partial class JpegEncoderGpu
                 {
                     Scan = g.Scans.IndexOf(sc), Components = sc.Comps.Length, Width = g.Width, Mcus = sc.TotalMcus, Interval = interval, RestartRows = interval / g.Width,
                     Tables = sc.Comps.Select((c, i) => g.Table[c] << i).Sum(), Segments = sc.SegmentCount, ChunksPerSegment = chunks,
-                    GroupsPerSegment = JpegLosslessEncoderKernels.GroupsOf(chunks), Predictor = sc.Ss, PointTransform = sc.Al, Middle = 1 << (g.Precision - sc.Al - 1),
+                    GroupsPerSegment = JpegBitPackerKernels.GroupsOf(chunks), Predictor = sc.Ss, PointTransform = sc.Al, Middle = 1 << (g.Precision - sc.Al - 1),
                 };
             }
             else

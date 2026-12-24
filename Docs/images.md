@@ -101,7 +101,7 @@ It also reads (held to libjpeg-turbo's samples in the tests; run on the CPU and 
 Hierarchical files and lossless files with arithmetic coding are refused (libjpeg-turbo reads neither).
 
 How parallel the entropy decoding is depends on the file. Restart markers give one thread each. A scan without them, which is what nearly all programs write, is cut into parts of 128
-to 1024 bytes that all start at once and find the right place among themselves (written 2026-12-24, not run yet); this covers sequential and lossless files and the first scans of
+to 1024 bytes that all start at once and find the right place among themselves (run on CPU and Velocity so far); this covers sequential and lossless files and the first scans of
 progressive ones, from 8 KB a scan. Refinement scans and arithmetic coding are one thread for each restart segment, because each of their symbols depends on the ones before it. The
 transform and the colours are always one thread for each block and pixel.
 
@@ -126,7 +126,7 @@ Annex K Huffman tables), so its files are **byte-identical** with libjpeg-turbo 
 | `Progressive` | false | libjpeg's progressive scan script |
 | `OptimizeHuffman` | false | per-image Huffman tables |
 | `Scans` | null | a scan script of your own (cjpeg's `-scans`) |
-| `RestartInterval`, `RestartRows` | 0 | MCUs, or rows of MCUs, between restart markers; the segments are encoded in parallel |
+| `RestartInterval`, `RestartRows` | 0 | MCUs, or rows of MCUs, between restart markers; for speed they only matter with arithmetic coding |
 | `Arithmetic` | false | arithmetic coding (SOF9, SOF10): smaller files that browsers do not read; `LuminanceConditioning`, `ChrominanceConditioning` |
 | `Precision` | 8 | 12 bits, or 2 to 16 in lossless files |
 | `Lossless` | false | SOF3: every sample comes back; `Predictor` 1 to 7, `PointTransform` |
@@ -138,6 +138,9 @@ Annex K Huffman tables), so its files are **byte-identical** with libjpeg-turbo 
 | `ExifOrientation` | 1 | written as an EXIF APP1 segment when not 1 |
 | `Exif`, `Xmp`, `ExtendedXmp`, `Photoshop`, `IccProfile`, `Comments`, `ExtraSegments` | null | metadata; `WithMetadata` takes all of it from another file |
 | `Density`, `DensityUnit`, `JfifHeader`, `AdobeMarker` | 1:1, none, as libjpeg | the JFIF header and the Adobe marker |
+
+Huffman coded scans of 512 blocks and more are coded by many threads, with or without restart markers (written 2026-12-24, not run yet): each thread takes some 16 blocks, the lengths of
+all codes are added up, and every code goes straight to its place. The file is the same as from one thread. Arithmetic coding is one thread for each restart segment.
 
 147 files of libjpeg-turbo 3.2.2 with these options are matched byte for byte (on Velocity so far; the GPUs follow for everything but the first four kinds of subsampling,
 `Progressive`, `OptimizeHuffman`, `RestartInterval` and `ExifOrientation`, which have run everywhere). The transform is libjpeg's accurate integer one; its two older ones (`-dct fast`,

@@ -114,6 +114,13 @@ internal static class KernelLoadBatch
     public static Task TogetherAsync(Accelerator accelerator, params Func<Task>[] loads)
         => RunAsync(accelerator, () => Task.WhenAll(loads.Select(load => load()).ToArray()));
 
+    /// <summary>The load kept in <paramref name="load"/>; when there is none yet, or it failed, <paramref name="loads"/> are started together and kept there.</summary>
+    public static Task Once(ref Task? load, Accelerator accelerator, params Func<Task>[] loads)
+    {
+        if (load == null || load.IsFaulted || load.IsCanceled) load = TogetherAsync(accelerator, loads);
+        return load;
+    }
+
     /// <summary>Runs the synchronous <paramref name="load"/> as part of a batch (the synchronous entry points' loads).</summary>
     public static T Run<T>(Accelerator accelerator, Func<T> load)
     {

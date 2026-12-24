@@ -7,12 +7,7 @@
 //   Difference  (1 thread / sample)            the sample minus its prediction, in the order of the scan.
 //   Histogram   (1 thread / 64 samples)        how often each category occurs; JpegScanEncoderKernels makes the tables from it.
 //   Lengths     (1 thread / chunk of 64 MCUs)  bits of the chunk.
-//   Group       (1 thread / 256 chunks)        bits before each chunk in its group, and the group's sum.
-//   Segments    (1 thread)                     where each group and each restart segment starts; segments start at a 32-bit word.
-//   Emit        (1 thread / chunk)             the words whose first bit is in the chunk: a thread goes on into the next chunks until its last
-//                                              word is full, so each word is written once, by one thread.
-//   Pack        (1 thread / 64 words)          counts, and in a second run writes, the bytes with a zero after each 0xFF and the markers
-//                                              between the segments (Group and Total add the counts up in between).
+//   Emit        (1 thread / chunk)             the codes, in 32-bit words (see JpegBitPackerKernels for the stages in between and after).
 
 using System.Numerics;
 using ILGPU;
@@ -62,25 +57,13 @@ internal sealed class JpegLosslessEncoderKernels
 {
     /// <summary>MCUs of a chunk.</summary>
     public const int ChunkMcus = 64;
-    /// <summary>Members of a group.</summary>
-    public const int GroupSize = 256;
-    /// <summary>Words of a block of the last stage.</summary>
-    public const int BlockWords = 64;
     /// <summary>Samples a thread of the histogram counts.</summary>
     public const int RunSamples = 64;
-    /// <summary>Ints of a group: its sum, then its start (words and bits; in the last stage the byte in the file).</summary>
-    public const int GroupStride = 3;
-    /// <summary>Ints of a segment: its first word, its words, the bytes used of the last one.</summary>
-    public const int SegmentStride = 3;
 
     private Action<Index1D, ArrayView<short>, ArrayView<short>, ArrayView<int>, JpegLosslessScan> _difference = null!;
     private Action<Index1D, ArrayView<short>, ArrayView<int>, JpegLosslessScan> _histogram = null!;
     private Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, JpegLosslessScan> _lengths = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _group = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, JpegLosslessScan> _segments = null!;
-    private Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, JpegLosslessScan> _emit = null!;
-    private Action<Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int> _pack = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _total = null!;
+    private Action<Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, JpegLosslessScan> _emit = null!;
 
     private readonly Accelerator _accelerator;
     private Task? _kernelsLoad;
@@ -103,14 +86,8 @@ internal sealed class JpegLosslessEncoderKernels
             async () => _histogram = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, JpegLosslessScan>(HistogramKernel),
             async () => _lengths = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, JpegLosslessScan>(LengthsKernel),
-            async () => _group = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(GroupKernel),
-            async () => _segments = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, JpegLosslessScan>(SegmentsKernel),
             async () => _emit = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, JpegLosslessScan>(EmitKernel),
-            async () => _pack = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<uint>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int>(PackKernel),
-            async () => _total = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(TotalKernel));
+                Index1D, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, JpegLosslessScan>(EmitKernel));
     }
 
     /// <summary>The samples' differences from their predictions.</summary>
@@ -125,28 +102,9 @@ internal sealed class JpegLosslessEncoderKernels
     public void Lengths(ArrayView<short> differences, ArrayView<int> tabs, ArrayView<int> chunks, JpegLosslessScan p)
         => _lengths(p.Segments * p.ChunksPerSegment, differences, tabs, chunks, p);
 
-    /// <summary>Turn the members of each group into the sums of those before them. A parent's members start a group of their own.</summary>
-    public void Group(ArrayView<int> values, ArrayView<int> groups, int parents, int perParent)
-        => _group(parents * GroupsOf(perParent), values, groups, perParent, GroupsOf(perParent));
-
-    /// <summary>Starts of the groups and segments, and the number of words in all (<see cref="JpegEncMeta.ScanWords"/>).</summary>
-    public void Segments(ArrayView<int> groups, ArrayView<int> segments, ArrayView<int> meta, JpegLosslessScan p) => _segments(1, groups, segments, meta, p);
-
     /// <summary>Write the codes.</summary>
-    public void Emit(ArrayView<short> differences, ArrayView<int> tabs, ArrayView<int> chunks, ArrayView<int> groups, ArrayView<int> segments,
-        ArrayView<uint> words, JpegLosslessScan p)
-        => _emit(p.Segments * p.ChunksPerSegment, differences, tabs, chunks, groups, segments, words, p);
-
-    /// <summary>Count the file's bytes of each block of words, or (<paramref name="write"/>) put them into the file.</summary>
-    public void Pack(ArrayView<uint> words, ArrayView<int> segments, ArrayView<int> blocks, ArrayView<int> groups, ArrayView<byte> output, ArrayView<int> meta,
-        int segmentCount, int wordCount, bool write)
-        => _pack((wordCount + BlockWords - 1) / BlockWords, words, segments, blocks, groups, output, meta, segmentCount, wordCount, write ? 1 : 0);
-
-    /// <summary>Places of the groups of blocks in the file, and its new length.</summary>
-    public void Total(ArrayView<int> groups, ArrayView<int> meta, int groupCount) => _total(1, groups, meta, groupCount);
-
-    /// <summary>Groups for <paramref name="members"/>.</summary>
-    public static int GroupsOf(int members) => (members + GroupSize - 1) / GroupSize;
+    public void Emit(ArrayView<short> differences, ArrayView<int> tabs, ArrayView<int> chunks, ArrayView<int> groups, ArrayView<uint> words, JpegLosslessScan p)
+        => _emit(p.Segments * p.ChunksPerSegment, differences, tabs, chunks, groups, words, p);
 
     // =================================================================================================================
 
@@ -273,54 +231,8 @@ internal sealed class JpegLosslessEncoderKernels
         chunks[chunk] = bits;
     }
 
-    private static void GroupKernel(Index1D index, ArrayView<int> values, ArrayView<int> groups, int perParent, int groupsPerParent)
-    {
-        int parent = index.X / groupsPerParent;
-        int first = parent * perParent + (index.X - parent * groupsPerParent) * GroupSize;
-        int end = first + GroupSize;
-        if (end > (parent + 1) * perParent) end = (parent + 1) * perParent;
-        int sum = 0;
-        for (int i = first; i < end; i++)
-        {
-            int v = values[i];
-            values[i] = sum;
-            sum += v;
-        }
-        groups[index.X * GroupStride] = sum;
-    }
-
-    private static void SegmentsKernel(Index1D _, ArrayView<int> groups, ArrayView<int> segments, ArrayView<int> meta, JpegLosslessScan p)
-    {
-        int start = 0;
-        for (int s = 0; s < p.Segments; s++)
-        {
-            int word = 0;
-            int bit = 0;
-            for (int g = 0; g < p.GroupsPerSegment; g++)
-            {
-                int at = (s * p.GroupsPerSegment + g) * GroupStride;
-                groups[at + 1] = start + word;
-                groups[at + 2] = bit;
-                bit += groups[at];
-                word += bit >> 5;
-                bit &= 31;
-            }
-            int bytes = 4;
-            if (bit > 0)
-            {
-                word++;
-                bytes = (bit + 7) >> 3;
-            }
-            segments[s * SegmentStride] = start;
-            segments[s * SegmentStride + 1] = word;
-            segments[s * SegmentStride + 2] = bytes;
-            start += word;
-        }
-        meta[JpegEncMeta.ScanWords] = start;
-    }
-
     private static void EmitKernel(Index1D index, ArrayView<short> differences, ArrayView<int> tabs, ArrayView<int> chunks, ArrayView<int> groups,
-        ArrayView<int> segments, ArrayView<uint> words, JpegLosslessScan p)
+        ArrayView<uint> words, JpegLosslessScan p)
     {
         int chunk = index.X;
         int seg = chunk / p.ChunksPerSegment;
@@ -334,12 +246,7 @@ internal sealed class JpegLosslessEncoderKernels
         end *= p.Components;
         segEnd *= p.Components;
 
-        int group = (seg * p.GroupsPerSegment + inside / GroupSize) * GroupStride;
-        int bit = groups[group + 2] + chunks[chunk];
-        int word = groups[group + 1] + (bit >> 5);
-        int filled = bit & 31;
-        bool mine = filled == 0;                     // a word belongs to the chunk that has its first bit
-        uint current = 0;
+        var w = JpegWordWriter.At(chunks, groups, chunk, p.ChunksPerSegment, p.GroupsPerSegment);
         int c = 0;
         bool go = i < end;
         while (go)
@@ -349,7 +256,7 @@ internal sealed class JpegLosslessEncoderKernels
             int size = 0;
             if (last)
             {
-                size = (8 - (filled & 7)) & 7;       // the segment's last byte is filled with ones
+                size = (8 - (w.Filled & 7)) & 7;       // the segment's last byte is filled with ones
                 value = (1u << size) - 1u;
             }
             else
@@ -362,100 +269,13 @@ internal sealed class JpegLosslessEncoderKernels
                 size = (code >> 16) + extra;         // at most 16 + 15
                 value = ((uint)(code & 0xFFFF) << extra) | ((uint)low & ((1u << extra) - 1u));
             }
-            int space = 32 - filled;
-            bool full = size >= space;
-            if (full) current |= value >> (size - space);
-            else current |= value << (space - size);
-            if (mine & (full | last)) words[word] = current;
-            if (full)
-            {
-                filled = size - space;
-                current = filled > 0 ? value << (32 - filled) : 0u;
-                word++;
-                mine = true;
-            }
-            else
-            {
-                filled += size;
-            }
+            bool full = JpegWordWriter.Put(ref w, words, value, size, last);
             bool beyond = i >= end;                  // the code of a following chunk
             i++;
             c++;
             if (c == p.Components) c = 0;
             go = !last & !(beyond & full);
-            if ((i >= end) & (!mine | (filled == 0))) go = false;
+            if ((i >= end) & ((w.Mine == 0) | (w.Filled == 0))) go = false;
         }
-    }
-
-    private static void PackKernel(Index1D index, ArrayView<uint> words, ArrayView<int> segments, ArrayView<int> blocks, ArrayView<int> groups,
-        ArrayView<byte> output, ArrayView<int> meta, int segmentCount, int wordCount, int write)
-    {
-        int first = index.X * BlockWords;
-        int end = first + BlockWords;
-        if (end > wordCount) end = wordCount;
-        // the segment of the first word
-        int seg = 0;
-        int high = segmentCount - 1;
-        while (seg < high)
-        {
-            int middle = (seg + high + 1) >> 1;
-            if (segments[middle * SegmentStride] <= first) seg = middle;
-            else high = middle - 1;
-        }
-        int segFirst = segments[seg * SegmentStride];
-        int segWords = segments[seg * SegmentStride + 1];
-
-        bool put = (write != 0) & (meta[JpegEncMeta.Error] == 0);
-        int pos = 0;
-        if (put) pos = groups[index.X / GroupSize * GroupStride + 1] + blocks[index.X];
-        for (int w = first; w < end; w++)
-        {
-            if (w - segFirst == segWords)
-            {
-                seg++;
-                segFirst = w;
-                segWords = segments[seg * SegmentStride + 1];
-            }
-            if ((w == segFirst) & (seg > 0))
-            {
-                if (put)
-                {
-                    output[pos] = 0xFF;
-                    output[pos + 1] = (byte)(0xD0 + ((seg - 1) & 7));
-                }
-                pos += 2;
-            }
-            int bytes = 4;
-            if (w - segFirst == segWords - 1) bytes = segments[seg * SegmentStride + 2];
-            uint v = words[w];
-            for (int b = 0; b < bytes; b++)
-            {
-                int value = (int)(v >> (24 - 8 * b)) & 0xFF;
-                if (put) output[pos] = (byte)value;
-                pos++;
-                if (value == 0xFF)
-                {
-                    if (put) output[pos] = 0;
-                    pos++;
-                }
-            }
-        }
-        if (write == 0) blocks[index.X] = pos;
-    }
-
-    private static void TotalKernel(Index1D _, ArrayView<int> groups, ArrayView<int> meta, int groupCount)
-    {
-        int pos = meta[JpegEncMeta.ScanDataStart];
-        int bound = meta[JpegEncMeta.OutBound] - 2;
-        bool fits = true;
-        for (int g = 0; g < groupCount; g++)
-        {
-            int n = groups[g * GroupStride];
-            groups[g * GroupStride + 1] = pos;
-            if (n > bound - pos) fits = false;
-            if (fits) pos += n;
-        }
-        meta[JpegEncMeta.OutPos] = pos;
-        if (!fits) meta[JpegEncMeta.Error] = 1;
     }
 }

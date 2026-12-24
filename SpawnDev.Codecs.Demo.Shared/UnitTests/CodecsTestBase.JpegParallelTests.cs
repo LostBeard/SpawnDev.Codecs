@@ -2,7 +2,10 @@
 //
 // JpegDecoderGpu's way to decode a scan without restart markers on many threads (JpegParallelKernels), against its way with one thread a scan, which the fixtures of
 // CodecsTestBase.JpegDecoderGpuTests.cs hold to libjpeg-turbo's pixels: the same pixels for every file, with small and usual parts, and the same refusals for damaged ones.
-// What it is worth is a measurement (CODECS_BENCH=1).
+//
+// JpegEncoderGpu's way to code such scans on many threads (JpegParallelEncoderKernels): the files of libjpeg-turbo, small and large ones, and the same files as with one thread.
+//
+// What they are worth is a measurement (CODECS_BENCH=1).
 
 using System.Diagnostics;
 using ILGPU;
@@ -197,14 +200,7 @@ public abstract partial class CodecsTestBase
             var photo = await png.DecodeAsync(ReadEmbedded(PngPhotoPrefix + "sdturbo_apple_512_rgb.png"));
             foreach (var (w, h) in new[] { (96, 64), (160, 120), (256, 192), (512, 384), (1024, 768), (2048, 1536), (4096, 3072) })
             {
-                // the photo, mirrored side by side
-                var rgba = new byte[w * h * 4];
-                for (int y = 0; y < h; y++)
-                    for (int x = 0; x < w; x++)
-                    {
-                        int px = (x / 512 & 1) == 0 ? x % 512 : 511 - x % 512, py = (y / 512 & 1) == 0 ? y % 512 : 511 - y % 512;
-                        photo.Pixels.AsSpan((py * 512 + px) * 4, 4).CopyTo(rgba.AsSpan((y * w + x) * 4));
-                    }
+                byte[] rgba = JpegMirroredPhoto(photo.Pixels, w, h);
                 foreach (bool progressive in new[] { false, true })
                 {
                     byte[] file = await enc.EncodeAsync(rgba, w, h, new JpegEncodeOptions { Quality = 85, Progressive = progressive });
@@ -228,5 +224,185 @@ public abstract partial class CodecsTestBase
             }
         }
         finally { ReleaseAccelerator(ctx, acc); }
+    }
+    /// <summary>
+    /// Every Huffman coded file libjpeg-turbo and Pillow made for the encoder's tests, coded by many threads, however small it is: with one block a thread and with the usual number.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task JpegEncoderGpu_ManyThreads_EveryCase_ByteIdenticalToLibjpegTurbo()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var usual = new JpegEncoderGpu(acc) { ParallelFromBlocks = 1 };
+            using var small = new JpegEncoderGpu(acc) { ParallelFromBlocks = 1, ParallelChunkBlocks = 1 };
+            var failures = new List<string>();
+            int files = 0;
+            async Task Check(string name, byte[] input, int w, int h, JpegEncodeOptions options, Func<byte[], string?> compare)
+            {
+                files++;
+                foreach (var enc in new[] { usual, small })
+                    try
+                    {
+                        int before = enc.ParallelFacts.Scans;
+                        string? differs = compare(await enc.EncodeAsync(input, w, h, options));
+                        if (differs != null) failures.Add($"{name}, {enc.ParallelChunkBlocks ?? 16} blocks a thread: {differs}");
+                        if (enc.ParallelFacts.Scans == before) failures.Add($"{name}: no scan by many threads");
+                    }
+                    catch (Exception e) { failures.Add($"{name}, {enc.ParallelChunkBlocks ?? 16} blocks a thread: {Cause(e)}"); }
+            }
+            foreach (string name in JpegEncodeFixtureNames())
+            {
+                var (source, w, h, options) = ParseJpegEncodeFixture(name);
+                byte[] expected = ReadEmbedded(JpegFixturePrefix + name + ".jpg");
+                await Check(name, ReadEmbedded(JpegFixturePrefix + "encsrc_" + source + ".rgba8"), w, h, options, file => CompareBytes(expected, file));
+            }
+            foreach (var k in JpegEncoderCases())
+            {
+                var (input, options) = JpegEncoderInput(k);
+                if (options.Arithmetic || options.Lossless) continue;
+                await Check(k.Name, input, k.Width, k.Height, options, file => k.Expected == "file"
+                    ? CompareBytes(ReadEmbedded(JpegEncPrefix + k.Name + ".jpg"), file)
+                    : $"{file.Length} {Sha256Hex(file)}" == k.Expected ? null : $"{file.Length} {Sha256Hex(file)}, expected {k.Expected}");
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {files} JPEG files coded by many threads: {usual.ParallelFacts.Scans} scans, {failures.Count} failures");
+            True(files > 140 && usual.ParallelFacts.LongRuns == 0 && small.ParallelFacts.LongRuns == 0, $"{files} files, {usual.ParallelFacts}, {small.ParallelFacts}");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// Larger pictures as every caller gets them, against one thread a restart segment: among them runs of blocks with nothing to code that are longer than one code can say,
+    /// and a pattern whose blocks have correction bits and nothing new, where a run ends because of their number, or is too long for many threads.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task JpegEncoderGpu_ManyThreads_LargerPictures_AsOneThread()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var one = new JpegEncoderGpu(acc) { ParallelFromBlocks = int.MaxValue };
+            using var many = new JpegEncoderGpu(acc);
+            var failures = new List<string>();
+            var report = new List<string>();
+            JpegScan[] scans =
+            [
+                new([0, 1, 2], 0, 0, 0, 3), new([0], 1, 9, 0, 2), new([2], 1, 63, 0, 3), new([1], 1, 63, 0, 3), new([0], 10, 63, 0, 2), new([0], 1, 63, 2, 1), new([0, 1, 2], 0, 0, 3, 2),
+                new([0, 1, 2], 0, 0, 2, 1), new([2], 1, 63, 3, 2), new([1], 1, 63, 3, 2), new([2], 1, 63, 2, 1), new([1], 1, 63, 2, 1), new([0, 1, 2], 0, 0, 1, 0), new([2], 1, 63, 1, 0),
+                new([1], 1, 63, 1, 0), new([0], 1, 63, 1, 0),
+            ];
+            foreach (var (name, picture, w, h, longRuns, o) in new (string, string, int, int, bool, JpegEncodeOptions)[]
+            {
+                ("4:2:0", "photo", 1280, 720, false, new() { Quality = 85 }),
+                ("4:4:4 with its own tables", "photo", 801, 603, false, new() { Quality = 92, Subsampling = JpegSubsampling.Yuv444, OptimizeHuffman = true }),
+                ("noise 4:2:2", "noise", 640, 360, false, new() { Quality = 100, Subsampling = JpegSubsampling.Yuv422 }),
+                ("areas", "flat", 1024, 768, false, new() { Quality = 75, OptimizeHuffman = true }),
+                ("one colour", "even", 2048, 1024, false, new() { Quality = 85 }),
+                ("grey", "dither", 700, 500, false, new() { Quality = 60, Subsampling = JpegSubsampling.Gray }),
+                ("progressive", "photo", 1000, 700, false, new() { Quality = 85, Progressive = true }),
+                ("progressive noise 4:4:4", "noise", 400, 300, false, new() { Quality = 90, Progressive = true, Subsampling = JpegSubsampling.Yuv444 }),
+                ("progressive areas", "flat", 1600, 1000, false, new() { Quality = 85, Progressive = true }),
+                ("progressive, one colour with a corner", "corner", 1600, 1480, false, new() { Quality = 85, Progressive = true }),
+                ("a pattern", "pattern", 512, 360, false, new() { Quality = 90, Progressive = true }),
+                ("a pattern that is too large", "pattern", 800, 640, true, new() { Quality = 90, Progressive = true }),
+                ("sixteen scans", "photo", 640, 480, false, new() { Quality = 88, Scans = scans }),
+                ("sixteen scans of areas", "flat", 1000, 800, false, new() { Quality = 88, Scans = scans }),
+                ("12 bits", "photo", 640, 480, false, new() { Quality = 90, Precision = 12 }),
+                ("12 bits, progressive", "photo", 640, 480, false, new() { Quality = 95, Precision = 12, Progressive = true }),
+                ("RGB", "photo", 500, 400, false, new() { Quality = 85, Colors = JpegFileColors.Rgb }),
+                ("restart markers", "photo", 1280, 720, false, new() { Quality = 90, RestartInterval = 1000 }),
+                ("progressive with restart markers", "flat", 1280, 720, false, new() { Quality = 90, Progressive = true, RestartInterval = 777 }),
+            })
+                try
+                {
+                    byte[] input = picture is "pattern" or "corner" ? JpegPlainPicture(picture, w, h) : JpegParallelInput(picture, w, h);
+                    var before = many.ParallelFacts;
+                    byte[] want = await one.EncodeAsync(input, w, h, o), file = await many.EncodeAsync(input, w, h, o);
+                    var (coded, left) = (many.ParallelFacts.Scans - before.Scans, many.ParallelFacts.LongRuns - before.LongRuns);
+                    if (CompareBytes(want, file) is { } differs) failures.Add($"{name}: {differs}");
+                    if (coded == 0) failures.Add($"{name}: no scan by many threads");
+                    if (longRuns != left > 0) failures.Add($"{name}: {left} scans left to one thread");
+                    report.Add($"{name} {w}x{h}: {file.Length} B, {coded} scans{(left > 0 ? $", {left} left to one thread" : "")}");
+                }
+                catch (Exception e) { failures.Add($"{name}: {Cause(e)}"); }
+            Equal(0, one.ParallelFacts.Scans, "scans by many threads in the encoder without");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: JPEG files coded by many threads: {string.Join("; ", report)}");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>"pattern": the same block again and again. "corner": one colour, and something else near the top and in the last corner.</summary>
+    private static byte[] JpegPlainPicture(string kind, int w, int h)
+    {
+        var p = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                double v = kind == "pattern"
+                    ? 128 + 60 * Math.Cos((2 * x + 1) * 3 * Math.PI / 16) * Math.Cos((2 * y + 1) * 2 * Math.PI / 16) + 40 * Math.Cos((2 * x + 1) * Math.PI / 16)
+                    : (x is >= 100 and < 200 && y is >= 8 and < 60) || (x >= w - 10 && y >= h - 10) ? (x * 37 + y * 59) % 256 : 180;
+                int i = 4 * (y * w + x);
+                p[i] = p[i + 1] = p[i + 2] = (byte)Math.Clamp((int)Math.Floor(v), 0, 255);
+                p[i + 3] = 255;
+            }
+        return p;
+    }
+
+    /// <summary>The time a picture on the accelerator takes to a file on the accelerator, coded by one thread and by many: what JpegEncoderGpu.ParallelFromBlocks should be, and what the way is worth.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task JpegEncoderGpu_ManyThreads_Times()
+    {
+        RequireBenchmarks();
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var png = new PngDecoderGpu(acc);
+            using var one = new JpegEncoderGpu(acc) { ParallelFromBlocks = int.MaxValue };
+            using var many = new JpegEncoderGpu(acc) { ParallelFromBlocks = 1 };
+            var photo = await png.DecodeAsync(ReadEmbedded(PngPhotoPrefix + "sdturbo_apple_512_rgb.png"));
+            foreach (var (w, h) in new[] { (96, 64), (160, 120), (256, 192), (512, 384), (1024, 768), (2048, 1536), (4096, 3072) })
+            {
+                byte[] rgba = JpegMirroredPhoto(photo.Pixels, w, h);
+                using var input = DeviceVerify.Upload(acc, rgba);
+                foreach (var (name, options) in new (string, JpegEncodeOptions)[]
+                    { ("the usual tables", new() { Quality = 85 }), ("its own tables", new() { Quality = 85, OptimizeHuffman = true }), ("progressive", new() { Quality = 85, Progressive = true }) })
+                {
+                    using var output = acc.Allocate1D<byte>(JpegEncoderGpu.GetMaxEncodedSize(w, h, options));
+                    int length = 0;
+                    async Task<double> Best(JpegEncoderGpu encoder)
+                    {
+                        double best = double.MaxValue;
+                        for (int run = 0; run < 5; run++)
+                        {
+                            var watch = Stopwatch.StartNew();
+                            length = await encoder.EncodeAsync(input.View, w, h, output.View, options);
+                            if (run > 0) best = Math.Min(best, watch.Elapsed.TotalMilliseconds);
+                        }
+                        return best;
+                    }
+                    double serial = await Best(one), parallel = await Best(many);
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: JPEG {w}x{h}, {name}, {length} B: one thread {serial:F1} ms, many {parallel:F1} ms");
+                }
+            }
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>The photo of 512x512 pixels, mirrored side by side.</summary>
+    private static byte[] JpegMirroredPhoto(byte[] photo, int w, int h)
+    {
+        var rgba = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                int px = (x / 512 & 1) == 0 ? x % 512 : 511 - x % 512, py = (y / 512 & 1) == 0 ? y % 512 : 511 - y % 512;
+                photo.AsSpan((py * 512 + px) * 4, 4).CopyTo(rgba.AsSpan((y * w + x) * 4));
+            }
+        return rgba;
     }
 }

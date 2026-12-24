@@ -43,6 +43,8 @@
 - **`JpegDecoderGpu` decodes files without restart markers on many threads**, which is nearly every JPEG there is: until now one GPU thread decoded a whole scan. Threads begin all over
   the data without knowing where a code starts, and begin again where the one before them ended until nothing changes. For sequential and lossless files and the first scans of
   progressive ones, from 8 KB a scan; a progressive file's refinement scans stay with one thread. Pixels and errors are the same. `WarmUpAsync` loads these kernels too.
+- **`JpegEncoderGpu` codes scans with many threads**, with or without restart markers, sequential and progressive ones with their refinement scans: until now one GPU thread coded each
+  stretch between two markers, at some 5 microseconds a block (0.3 s for a 4:2:0 file of 3 megapixels, several times that for a progressive one). The files are the same, byte for byte.
 - Fixed: the AV1 encoder failed on Velocity for pictures up to 16 pixels wide and more than 16 high (a launch over no blocks).
 - **NEW: the loaders take every format.** VP9 and AV1 in 4:2:2, 4:4:0, 4:4:4 and without chroma, with 8, 10 or 12 bits, by BT.601, BT.709, SMPTE 240M, BT.2020 or
   FCC in either range, and lossless RGB, which loads as the very frames it was made from. Before, everything but 4:2:0 was refused, and VP9 above 8 bits. Pictures larger than

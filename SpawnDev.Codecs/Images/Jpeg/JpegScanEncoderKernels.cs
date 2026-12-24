@@ -12,6 +12,8 @@
 //   6. Finish       segment offsets / running output position
 //   7. Assemble     (with restart markers) copies the segments into the output with RSTn markers
 //
+// Where a restart segment has many blocks, JpegParallelEncoderKernels takes over 2 and 5 to 7 with many threads: the same bytes. JpegEncoderGpu chooses.
+//
 // Progressive coding is jcphuff.c ported function by function: DC first / refine, AC first with EOB runs, AC
 // refinement with buffered correction bits. Coefficients are read from the zigzag-ordered block buffer produced by
 // the FDCT kernel, so "natural_order[k]" of libjpeg is simply k here.
@@ -49,8 +51,8 @@ public sealed class JpegScanEncoderKernels : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>> _eoi = null!;
 
     private readonly Accelerator _accelerator;
-    // The kernels above load lazily (EnsureKernelsAsync, awaited loads): the constructor compiles nothing.
-    private Task? _kernelsLoad;
+    // The kernels above load lazily (awaited loads): the constructor compiles nothing.
+    private Task? _tablesLoad, _coderLoad;
 
     /// <summary>Bind to <paramref name="accelerator"/>. Compiles nothing: await <see cref="EnsureKernelsAsync"/> before the first launch.</summary>
     public JpegScanEncoderKernels(Accelerator accelerator)
@@ -60,21 +62,24 @@ public sealed class JpegScanEncoderKernels : IDisposable
     }
 
     /// <summary>Load the kernels once (awaited loads: each compile yields to the browser's event loop first).</summary>
-    public Task EnsureKernelsAsync()
-    {
-        if (_kernelsLoad == null || _kernelsLoad.IsFaulted || _kernelsLoad.IsCanceled) _kernelsLoad = KernelLoadBatch.RunAsync(_accelerator, LoadKernelsAsync);
-        return _kernelsLoad;
-    }
+    public Task EnsureKernelsAsync() => KernelLoadBatch.TogetherAsync(_accelerator, EnsureTablesAsync, EnsureCoderAsync);
 
-    private async Task LoadKernelsAsync()
+    /// <summary>Load the coder with one thread a restart segment, once.</summary>
+    internal Task EnsureCoderAsync()
     {
         var a = _accelerator;
-        // started together: the browser builds their pipelines side by side
-        await KernelLoadBatch.TogetherAsync(a,
-            async () => _clearHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ClearHistKernel),
+        return KernelLoadBatch.Once(ref _coderLoad, a,
             async () => _scan = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<short>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<byte>, int, int, int, int>(ScanKernel),
+                ArrayView<int>, ArrayView<byte>, int, int, int, int>(ScanKernel));
+    }
+
+    /// <summary>Load the kernels for tables, headers and the end of the file, once.</summary>
+    internal Task EnsureTablesAsync()
+    {
+        var a = _accelerator;
+        return KernelLoadBatch.Once(ref _tablesLoad, a,
+            async () => _clearHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(ClearHistKernel),
             async () => _gen = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(GenTablesKernel),
             async () => _place = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int>(PlaceKernel),
@@ -808,7 +813,7 @@ public sealed class JpegScanEncoderKernels : IDisposable
         meta[JpegEncMeta.OutPos] = off;
     }
 
-    private static void EoiKernel(Index1D _, ArrayView<byte> output, ArrayView<int> meta)
+    internal static void EoiKernel(Index1D _, ArrayView<byte> output, ArrayView<int> meta)
     {
         int pos = meta[JpegEncMeta.OutPos];
         output[pos] = 0xFF;
