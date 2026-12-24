@@ -7,7 +7,7 @@
 namespace SpawnDev.Codecs.Container.Mp4;
 
 /// <summary>One sample of an MP4 track.</summary>
-/// <param name="Data">The stored bytes.</param>
+/// <param name="Data">The stored bytes. Samples that name the same place of the file may share one array.</param>
 /// <param name="DecodeTime">Decode time in the track's timescale.</param>
 /// <param name="Duration">Duration in the track's timescale.</param>
 public sealed record Mp4Sample(byte[] Data, long DecodeTime, long Duration);
@@ -67,10 +67,59 @@ public static class Mp4Demuxer
         return null;
     }
 
+    /// <summary>
+    /// What a file's samples may take, all tracks together. A table names any place of the file, and any number of entries the same one: a small file could stand for any amount of memory. What a
+    /// file can hold bounds it: as many samples as it has bytes, and every byte twice.
+    /// </summary>
+    private sealed class SampleBudget
+    {
+        private long _samples, _once, _again;   // what is left
+        private Dictionary<(long At, uint Size), byte[]>? _copies;
+
+        public SampleBudget(int fileLength) => _samples = _once = _again = fileLength;
+
+        /// <summary>So many samples more.</summary>
+        public void Count(long count)
+        {
+            if (count < 0 || count > _samples) throw new InvalidDataException($"MP4: {count} samples more do not fit the file: {_samples} are left of one for each byte.");
+            _samples -= count;
+        }
+
+        /// <summary>A sample's bytes.</summary>
+        public byte[] Take(ReadOnlySpan<byte> d, long at, uint size)
+        {
+            if (size == 0) return Array.Empty<byte>();
+            if (at < 0 || at > d.Length || size > d.Length - at) throw new InvalidDataException($"MP4: a sample of {size} bytes at {at} lies outside of the file of {d.Length}.");
+            // most files name every byte once at most, and need no list of what was read
+            if (_copies == null && size <= _once)
+            {
+                _once -= size;
+                return d.Slice((int)at, (int)size).ToArray();
+            }
+            // a film that repeats a picture names it again
+            _copies ??= new();
+            if (_copies.TryGetValue((at, size), out var copy)) return copy;
+            if (size > _again) throw new InvalidDataException("MP4: the samples lie over each other: together they are longer than the file twice.");
+            _again -= size;
+            return _copies[(at, size)] = d.Slice((int)at, (int)size).ToArray();
+        }
+    }
+
+    /// <summary>The entries of a table (version and flags, their number, then <paramref name="each"/> bytes for one): as many as it says, but no more than its box has.</summary>
+    private static int Entries(ReadOnlySpan<byte> d, Box box, int each) => (int)Math.Min(U32(d, box.Start + 4), Math.Max(0, box.End - box.Start - 8) / each);
+
     /// <summary>Every track of <paramref name="file"/>, in moov order.</summary>
+    /// <exception cref="InvalidDataException">The file is no MP4 file, or damaged.</exception>
     public static IReadOnlyList<Mp4Track> Read(byte[] file)
     {
         ArgumentNullException.ThrowIfNull(file);
+        // (a box that is shorter than its fields: they are read past the end of the file)
+        try { return ReadTracks(file); }
+        catch (Exception e) when (e is IndexOutOfRangeException or ArgumentOutOfRangeException or OverflowException) { throw new InvalidDataException("MP4: the file is damaged or cut off.", e); }
+    }
+
+    private static List<Mp4Track> ReadTracks(byte[] file)
+    {
         var d = file.AsSpan();
         var top = Boxes(d, 0, file.Length);
         Box? moovBox = null;
@@ -83,6 +132,19 @@ public static class Mp4Demuxer
             foreach (var t in Boxes(d, mvex.Start, mvex.End))
                 if (t.Type == "trex") trex[U32(d, t.Start + 4)] = (U32(d, t.Start + 12), U32(d, t.Start + 16));
 
+        // the fragments of each track, in the file's order
+        var fragments = new Dictionary<uint, List<(long MoofStart, Box Traf, Box Header)>>();
+        foreach (var moof in top)
+            if (moof.Type == "moof")
+                foreach (var traf in Boxes(d, moof.Start, moof.End))
+                    if (traf.Type == "traf" && Child(d, traf, "tfhd") is { } tfhd)
+                    {
+                        uint id = U32(d, tfhd.Start + 4);
+                        if (!fragments.TryGetValue(id, out var own)) fragments[id] = own = new();
+                        own.Add((moof.Start - 8, traf, tfhd));
+                    }
+
+        var budget = new SampleBudget(file.Length);
         var tracks = new List<Mp4Track>();
         foreach (var trak in Boxes(d, moov.Start, moov.End))
         {
@@ -109,7 +171,7 @@ public static class Mp4Demuxer
                     var e = entries[0];
                     entryType = e.Type;
                     long childAt;
-                    if (handler == "vide")
+                    if (handler == "vide" || entryType == "av01")
                     {
                         // VisualSampleEntry: 6 reserved, data reference index, 16 pre-defined / reserved, width, height,
                         // resolutions, reserved, frame count, compressor name (32), depth, pre-defined: 78 bytes
@@ -131,7 +193,7 @@ public static class Mp4Demuxer
             if (Child(d, trak, "edts") is { } edts && Child(d, edts, "elst") is { } elst)
             {
                 bool v1 = d[(int)elst.Start] == 1;
-                int count = (int)U32(d, elst.Start + 4);
+                int count = Entries(d, elst, v1 ? 20 : 12);
                 long p = elst.Start + 8;
                 for (int i = 0; i < count; i++)
                 {
@@ -140,55 +202,53 @@ public static class Mp4Demuxer
                 }
             }
             var samples = new List<Mp4Sample>();
-            if (stbl != null) ReadSampleTable(d, stbl.Value, samples);
+            if (stbl != null) ReadSampleTable(d, stbl.Value, budget, samples);
             trex.TryGetValue(trackId, out var defaults);
-            ReadFragments(d, top, trackId, defaults.Duration, defaults.Size, samples);
+            if (fragments.TryGetValue(trackId, out var pieces)) ReadFragments(d, pieces, defaults.Duration, defaults.Size, budget, samples);
             tracks.Add(new Mp4Track(trackId, handler, entryType, entryBoxes, timescale, width, height, channels, rate, edits, samples));
         }
         return tracks;
     }
 
     /// <summary>The samples of a plain sample table: sizes (stsz), chunks (stsc, stco / co64), durations (stts).</summary>
-    private static void ReadSampleTable(ReadOnlySpan<byte> d, Box stbl, List<Mp4Sample> samples)
+    private static void ReadSampleTable(ReadOnlySpan<byte> d, Box stbl, SampleBudget budget, List<Mp4Sample> samples)
     {
-        var stsz = Child(d, stbl, "stsz");
-        var stsc = Child(d, stbl, "stsc");
+        if (Child(d, stbl, "stsz") is not { } stsz || Child(d, stbl, "stsc") is not { } stsc) return;
         var stco = Child(d, stbl, "stco");
-        var co64 = Child(d, stbl, "co64");
-        var stts = Child(d, stbl, "stts");
-        if (stsz == null || stsc == null || (stco == null && co64 == null)) return;
-        uint fixedSize = U32(d, stsz.Value.Start + 4);
-        int sampleCount = (int)U32(d, stsz.Value.Start + 8);
-        if (sampleCount == 0) return;
+        if ((stco ?? Child(d, stbl, "co64")) is not { } places) return;
+        uint fixedSize = U32(d, stsz.Start + 4), claimed = U32(d, stsz.Start + 8);
+        if (claimed == 0) return;
+        if (fixedSize == 0 && claimed > (stsz.End - stsz.Start - 12) / 4) throw new InvalidDataException($"MP4: a table of {claimed} samples does not fit its box.");
+        budget.Count(claimed);
+        int sampleCount = (int)claimed;
         // durations from stts (count, delta runs)
         var durations = new long[sampleCount];
-        if (stts != null)
+        if (Child(d, stbl, "stts") is { } stts)
         {
-            int runs = (int)U32(d, stts.Value.Start + 4), k = 0;
+            int runs = Entries(d, stts, 8), k = 0;
             for (int r = 0; r < runs && k < sampleCount; r++)
             {
-                long at = stts.Value.Start + 8 + 8L * r;
-                int n = (int)U32(d, at);
-                uint delta = U32(d, at + 4);
-                for (int i = 0; i < n && k < sampleCount; i++) durations[k++] = delta;
+                long at = stts.Start + 8 + 8L * r;
+                uint n = U32(d, at), delta = U32(d, at + 4);
+                for (uint i = 0; i < n && k < sampleCount; i++) durations[k++] = delta;
             }
         }
-        int chunkCount = (int)U32(d, (stco ?? co64)!.Value.Start + 4);
-        int stscEntries = (int)U32(d, stsc.Value.Start + 4);
+        int chunkCount = Entries(d, places, stco != null ? 4 : 8), stscEntries = Entries(d, stsc, 12);
         int sample = 0;
         long time = 0;
         for (int e = 0; e < stscEntries && sample < sampleCount; e++)
         {
-            long at = stsc.Value.Start + 8 + 12L * e;
-            int firstChunk = (int)U32(d, at) - 1, perChunk = (int)U32(d, at + 4);
-            int lastChunk = e + 1 < stscEntries ? (int)U32(d, at + 12) - 1 : chunkCount;
-            for (int c = firstChunk; c < lastChunk && sample < sampleCount; c++)
+            long at = stsc.Start + 8 + 12L * e, firstChunk = U32(d, at) - 1L, perChunk = U32(d, at + 4);
+            long lastChunk = e + 1 < stscEntries ? Math.Min(U32(d, at + 12) - 1L, chunkCount) : chunkCount;
+            if (firstChunk < 0) throw new InvalidDataException("MP4: chunk 0, they are counted from 1.");
+            if (perChunk == 0) continue;
+            for (long c = firstChunk; c < lastChunk && sample < sampleCount; c++)
             {
-                long offset = stco != null ? U32(d, stco.Value.Start + 8 + 4L * c) : (long)U64(d, co64!.Value.Start + 8 + 8L * c);
-                for (int s = 0; s < perChunk && sample < sampleCount; s++, sample++)
+                long offset = stco != null ? U32(d, places.Start + 8 + 4 * c) : (long)U64(d, places.Start + 8 + 8 * c);
+                for (long s = 0; s < perChunk && sample < sampleCount; s++, sample++)
                 {
-                    int size = (int)(fixedSize != 0 ? fixedSize : U32(d, stsz.Value.Start + 12 + 4L * sample));
-                    samples.Add(new Mp4Sample(d.Slice((int)offset, size).ToArray(), time, durations[sample]));
+                    uint size = fixedSize != 0 ? fixedSize : U32(d, stsz.Start + 12 + 4L * sample);
+                    samples.Add(new Mp4Sample(budget.Take(d, offset, size), time, durations[sample]));
                     time += durations[sample];
                     offset += size;
                 }
@@ -196,53 +256,46 @@ public static class Mp4Demuxer
         }
     }
 
-    /// <summary>The samples of a fragmented file (moof / traf / tfhd / tfdt / trun) for one track.</summary>
-    private static void ReadFragments(ReadOnlySpan<byte> d, List<Box> top, uint trackId, uint trexDuration, uint trexSize,
-        List<Mp4Sample> samples)
+    /// <summary>The samples of a fragmented file for one track, from its traf boxes (tfhd / tfdt / trun).</summary>
+    private static void ReadFragments(ReadOnlySpan<byte> d, List<(long MoofStart, Box Traf, Box Header)> fragments, uint trexDuration, uint trexSize, SampleBudget budget, List<Mp4Sample> samples)
     {
         long time = samples.Count > 0 ? samples[^1].DecodeTime + samples[^1].Duration : 0;
-        foreach (var moof in top)
+        foreach (var (moofStart, traf, tfhd) in fragments)
         {
-            if (moof.Type != "moof") continue;
-            long moofStart = moof.Start - 8;
-            foreach (var traf in Boxes(d, moof.Start, moof.End))
+            uint tf = U32(d, tfhd.Start) & 0xFFFFFF;
+            long p = tfhd.Start + 8;
+            long baseOffset = moofStart;   // default-base-is-moof (and the usual case)
+            if ((tf & 0x1) != 0) { baseOffset = (long)U64(d, p); p += 8; }
+            if ((tf & 0x2) != 0) p += 4;   // sample description index
+            uint defaultDuration = trexDuration, defaultSize = trexSize;
+            if ((tf & 0x8) != 0) { defaultDuration = U32(d, p); p += 4; }
+            if ((tf & 0x10) != 0) { defaultSize = U32(d, p); p += 4; }
+            if (Child(d, traf, "tfdt") is { } tfdt)
+                time = d[(int)tfdt.Start] == 1 ? (long)U64(d, tfdt.Start + 4) : U32(d, tfdt.Start + 4);
+            long next = baseOffset;
+            foreach (var trun in Boxes(d, traf.Start, traf.End))
             {
-                if (traf.Type != "traf") continue;
-                var tfhd = Child(d, traf, "tfhd");
-                if (tfhd == null || U32(d, tfhd.Value.Start + 4) != trackId) continue;
-                uint tf = U32(d, tfhd.Value.Start) & 0xFFFFFF;
-                long p = tfhd.Value.Start + 8;
-                long baseOffset = moofStart;   // default-base-is-moof (and the usual case)
-                if ((tf & 0x1) != 0) { baseOffset = (long)U64(d, p); p += 8; }
-                if ((tf & 0x2) != 0) p += 4;   // sample description index
-                uint defaultDuration = trexDuration, defaultSize = trexSize;
-                if ((tf & 0x8) != 0) { defaultDuration = U32(d, p); p += 4; }
-                if ((tf & 0x10) != 0) { defaultSize = U32(d, p); p += 4; }
-                if (Child(d, traf, "tfdt") is { } tfdt)
-                    time = d[(int)tfdt.Start] == 1 ? (long)U64(d, tfdt.Start + 4) : U32(d, tfdt.Start + 4);
-                long next = baseOffset;
-                foreach (var trun in Boxes(d, traf.Start, traf.End))
+                if (trun.Type != "trun") continue;
+                uint rf = U32(d, trun.Start) & 0xFFFFFF, count = U32(d, trun.Start + 4);
+                long q = trun.Start + 8;
+                long offset = next;
+                if ((rf & 0x1) != 0) { offset = baseOffset + (int)U32(d, q); q += 4; }
+                if ((rf & 0x4) != 0) q += 4;   // first sample flags
+                int each = 4 * System.Numerics.BitOperations.PopCount(rf & 0xF00);
+                if (each * (long)count > trun.End - q) throw new InvalidDataException($"MP4: a fragment of {count} samples does not fit its box.");
+                budget.Count(count);
+                for (uint s = 0; s < count; s++)
                 {
-                    if (trun.Type != "trun") continue;
-                    uint rf = U32(d, trun.Start) & 0xFFFFFF;
-                    int count = (int)U32(d, trun.Start + 4);
-                    long q = trun.Start + 8;
-                    long offset = next;
-                    if ((rf & 0x1) != 0) { offset = baseOffset + (int)U32(d, q); q += 4; }
-                    if ((rf & 0x4) != 0) q += 4;   // first sample flags
-                    for (int s = 0; s < count; s++)
-                    {
-                        uint duration = defaultDuration, size = defaultSize;
-                        if ((rf & 0x100) != 0) { duration = U32(d, q); q += 4; }
-                        if ((rf & 0x200) != 0) { size = U32(d, q); q += 4; }
-                        if ((rf & 0x400) != 0) q += 4;   // flags
-                        if ((rf & 0x800) != 0) q += 4;   // composition offset
-                        samples.Add(new Mp4Sample(d.Slice((int)offset, (int)size).ToArray(), time, duration));
-                        time += duration;
-                        offset += size;
-                    }
-                    next = offset;
+                    uint duration = defaultDuration, size = defaultSize;
+                    if ((rf & 0x100) != 0) { duration = U32(d, q); q += 4; }
+                    if ((rf & 0x200) != 0) { size = U32(d, q); q += 4; }
+                    if ((rf & 0x400) != 0) q += 4;   // flags
+                    if ((rf & 0x800) != 0) q += 4;   // composition offset
+                    samples.Add(new Mp4Sample(budget.Take(d, offset, size), time, duration));
+                    time += duration;
+                    offset += size;
                 }
+                next = offset;
             }
         }
     }

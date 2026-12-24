@@ -205,4 +205,91 @@ public abstract partial class CodecsTestBase
         Console.WriteLine($"[report] WebM elements that claim more: {read} files read, {failures.Count} failures");
         NoFailures(failures);
     }
+
+    /// <summary>
+    /// MP4 files whose tables name the same bytes again and again, claim more samples than they have, or name places outside: refused, with little memory taken. Files that repeat a picture by
+    /// naming it again are read, and so are plain and fragmented ones; a table that says more entries than its box has ends with the box.
+    /// </summary>
+    [TestMethod(Category = "CpuOnly", Timeout = 120000)]
+    public async Task StrangeFiles_Mp4EntriesThatNameTheSamePlace()
+    {
+        CpuOnlyTest();
+        await Task.Yield();
+        static byte[] Full(string type, long flags, params byte[][] content) => AvifBox(type, content.Prepend(BigEndian(4, flags)).ToArray());
+        static byte[] Numbers(IEnumerable<long> numbers, int bytes = 4) => numbers.SelectMany(n => BigEndian(bytes, n)).ToArray();
+        static byte[] Row(params long[] numbers) => Numbers(numbers);
+        byte[] data = new byte[4000], entry = new byte[78];
+        new Random(7).NextBytes(data);
+        (entry[25], entry[27]) = (64, 48);
+        byte[] ftyp = AvifBox("ftyp", "isom"u8.ToArray(), new byte[4], "isom"u8.ToArray());
+        byte[] Track(int id, byte[]? edits, params byte[][] tables) => AvifBox("trak", Full("tkhd", 0, Row(0, 0, id), new byte[68]), edits ?? Array.Empty<byte>(), AvifBox("mdia", Full("mdhd", 0, Row(0, 0, 1000, 0, 0)),
+            Full("hdlr", 0, new byte[4], "vide"u8.ToArray(), new byte[13]), AvifBox("minf", AvifBox("stbl", tables.Prepend(Full("stsd", 0, Row(1), AvifBox("av01", entry))).ToArray()))));
+        byte[] Sizes(long all, params long[] sizes) => Full("stsz", 0, Row(all, sizes.Length), Numbers(sizes));
+        byte[] Same(long all, long count) => Full("stsz", 0, Row(all, count));
+        byte[] Chunks(params long[] entries) => Full("stsc", 0, Row(entries.Length / 3), Numbers(entries));
+        byte[] Places(params long[] at) => Full("stco", 0, Row(at.Length), Numbers(at));
+        byte[] Wide(params long[] at) => Full("co64", 0, Row(at.Length), Numbers(at, 8));
+        // the boxes know where the data begins and how long the file is
+        byte[] Film(Func<long, long, byte[][]> boxes)
+        {
+            byte[] Of(long at, long length) => boxes(at, length).Prepend(ftyp).Append(AvifBox("mdat", data)).SelectMany(b => b).ToArray();
+            int whole = Of(0, 0).Length;
+            return Of(whole - data.Length, whole);
+        }
+        byte[] Moov(params byte[][] tracks) => AvifBox("moov", tracks);
+        byte[] Defaults(long size) => AvifBox("mvex", Full("trex", 0, Row(1, 1, 10, size, 0)));
+        byte[] Empty() => Track(1, null, Sizes(0), Chunks(), Places());
+        // base-data-offset is given: the places count from the start of the file
+        byte[] Fragment(params byte[][] runs) => AvifBox("moof", AvifBox("traf", runs.Prepend(Full("tfhd", 1, Row(1), BigEndian(8, 0))).ToArray()));
+
+        (int, int)[] three = { (0, 100), (100, 200), (300, 300) }, twice = Enumerable.Range(0, 2000).Select(k => (k % 2 * 1000, 1000)).ToArray(), bytes = Enumerable.Range(0, 4000).Select(k => (k, 1)).ToArray();
+        var files = new (string What, (int At, int Size)[]? Samples, byte[] File)[]
+        {
+            ("three samples", three, Film((at, _) => new[] { Moov(Track(1, null, Sizes(0, 100, 200, 300), Chunks(1, 3, 1), Places(at))) })),
+            ("three samples, places of 64 bits", three, Film((at, _) => new[] { Moov(Track(1, null, Sizes(0, 100, 200, 300), Chunks(1, 3, 1), Wide(at))) })),
+            ("three samples in two fragments", three, Film((at, _) => new[] { Moov(Empty(), Defaults(0)), Fragment(Full("trun", 0x201, Row(2, at, 100, 200))), Fragment(Full("trun", 0x201, Row(1, at + 300, 300))) })),
+            ("a sample for each byte", bytes, Film((at, _) => new[] { Moov(Track(1, null, Same(1, 4000), Chunks(1, 4000, 1), Places(at))) })),
+            ("two pictures, 1000 times each", twice, Film((at, _) => new[] { Moov(Track(1, null, Same(1000, 2000), Chunks(1, 1, 1), Places(twice.Select(t => at + t.Item1).ToArray()))) })),
+            ("two pictures, 1000 times each, in fragments", twice, Film((at, _) => new[] { Moov(Empty(), Defaults(1000)) }.Concat(Enumerable.Range(0, 1000).Select(_ => Fragment(Full("trun", 1, Row(2, at))))).ToArray())),
+            ("an edit list that says more than it has", three, Film((at, _) => new[] { Moov(Track(1, AvifBox("edts", Full("elst", 0, Row(1 << 30, 600, 0, 0x10000))), Sizes(0, 100, 200, 300), Chunks(1, 3, 1), Places(at))) })),
+            ("tables that say more than they have", three, Film((at, _) => new[] { Moov(Track(1, null, Sizes(0, 100, 200, 300), Full("stsc", 0, Row(1 << 30, 1, 3, 1)), Full("stco", 0, Row(1 << 30, at)), Full("stss", 0, Row(1 << 30, 1)), Full("stts", 0, Row(1 << 30, 3, 10)))) })),
+
+            ("samples that lie over each other", null, Film((at, _) => new[] { Moov(Track(1, null, Same(1000, 3000), Chunks(1, 1, 1), Places(Enumerable.Range(0, 3000).Select(k => at + k).ToArray()))) })),
+            ("a fragment of 2 billion samples without a byte", null, Film((at, _) => new[] { Moov(Empty(), Defaults(0)), Fragment(Full("trun", 1, Row(int.MaxValue, at))) })),
+            ("a fragment of 4 billion", null, Film((at, _) => new[] { Moov(Empty(), Defaults(0)), Fragment(Full("trun", 1, Row(uint.MaxValue, at))) })),
+            ("300 fragments, each with a sample for every byte of the file", null, Film((at, length) => new[] { Moov(Empty(), Defaults(0)) }.Concat(Enumerable.Range(0, 300).Select(_ => Fragment(Full("trun", 1, Row(length, at))))).ToArray())),
+            ("a fragment whose sizes are not there", null, Film((at, _) => new[] { Moov(Empty(), Defaults(0)), Fragment(Full("trun", 0x201, Row(3, at, 100, 200))) })),
+            ("100 tracks, each with 4000 samples", null, Film((at, _) => new[] { Moov(Enumerable.Range(1, 100).Select(k => Track(k, null, Same(1, 4000), Chunks(1, 4000, 1), Places(at))).ToArray()) })),
+            ("4 billion samples of a byte", null, Film((at, _) => new[] { Moov(Track(1, null, Same(1, uint.MaxValue), Chunks(1, uint.MaxValue, 1), Places(at))) })),
+            ("more sizes than the box has", null, Film((at, _) => new[] { Moov(Track(1, null, Full("stsz", 0, Row(0, 1000, 100, 200, 300)), Chunks(1, 3, 1), Places(at))) })),
+            ("a sample that ends behind the file", null, Film((at, _) => new[] { Moov(Track(1, null, Sizes(0, 4001), Chunks(1, 1, 1), Places(at))) })),
+            ("a sample 4 GB away", null, Film((at, _) => new[] { Moov(Track(1, null, Sizes(0, 100), Chunks(1, 1, 1), Wide((1L << 32) + at))) })),
+            ("a sample at 2^63 - 1", null, Film((at, _) => new[] { Moov(Track(1, null, Sizes(0, 100), Chunks(1, 1, 1), Wide(long.MaxValue))) })),
+            ("a sample in front of the file", null, Film((at, _) => new[] { Moov(Track(1, null, Sizes(0, 100), Chunks(1, 1, 1), Wide(-8))) })),
+            ("chunk 0", null, Film((at, _) => new[] { Moov(Track(1, null, Sizes(0, 100), Chunks(0, 1, 1), Places(at))) })),
+        };
+        var failures = new List<string>();
+        foreach (var (what, samples, file) in files)
+            foreach (var (how, read) in new (string, Func<byte[], List<byte[]>>)[] { ("Mp4Demuxer", f => Mp4Demuxer.Read(f)[0].Samples.Select(s => s.Data).ToList()), ("Av1Packets", f => Av1Packets.ReadFile(f).ToList()) })
+            {
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                string result;
+                try
+                {
+                    var got = read(file);
+                    result = $"{got.Count} samples";
+                    if (samples == null) failures.Add($"{what}, {how}: is read, {got.Count} samples");
+                    else if (got.Count != samples.Length) failures.Add($"{what}, {how}: {got.Count} samples, not {samples.Length}");
+                    else if (Enumerable.Range(0, got.Count).FirstOrDefault(k => !got[k].AsSpan().SequenceEqual(data.AsSpan(samples[k].At, samples[k].Size)), -1) is >= 0 and var k) failures.Add($"{what}, {how}: sample {k} has other bytes");
+                }
+                catch (InvalidDataException) when (samples == null) { result = "refused"; }
+                catch (Exception e) { failures.Add($"{what}, {how}: {result = Cause(e)}"); }
+                long more = GC.GetAllocatedBytesForCurrentThread() - before >> 20;
+                if (more > 16) failures.Add($"{what}, {how}: {more} MB were taken for a file of {file.Length} bytes");
+                Console.WriteLine($"[report] {what}, {file.Length} bytes, {how}: {result.Split('\n')[0]}, {more} MB, {clock.ElapsedMilliseconds} ms");
+            }
+        Equal(1, Mp4Demuxer.Read(files.Single(f => f.What.StartsWith("an edit list")).File)[0].Edits.Count, "edits");
+        NoFailures(failures);
+    }
 }
