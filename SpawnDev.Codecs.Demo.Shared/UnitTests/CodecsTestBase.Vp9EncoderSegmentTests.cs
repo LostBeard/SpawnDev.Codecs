@@ -75,7 +75,7 @@ public abstract partial class CodecsTestBase
                 using var map = acc.Allocate1D(Map(false));
                 var segments = make(map.View);
                 bool mapped = segments.Map != null, names = segments.Reference.Length > 0;
-                Vp9EncoderGpu Encoder() => new(acc) { GoldenInterval = 2, LoopFilterLevel = q == 0 ? null : 24, TileColumnsLog2 = tiles, TileRowsLog2 = tiles, ErrorResilient = resilient };
+                Vp9EncoderGpu Encoder() => new(acc) { GoldenInterval = 2, LoopFilterLevel = q == 0 || active ? null : 24, TileColumnsLog2 = tiles, TileRowsLog2 = tiles, ErrorResilient = resilient };
                 using var enc = Encoder();
                 using var plain = Encoder();
                 if (name.EndsWith("no loop filter")) enc.LoopFilterLevel = plain.LoopFilterLevel = 0;
@@ -164,7 +164,8 @@ public abstract partial class CodecsTestBase
                 var mae = Enumerable.Range(0, 8).Select(s => error[s] / Math.Max(1, pixels[s])).ToArray();
                 if (whole && mapped && !names && !(mae[0] * 1.3 < mae[7])) failures.Add($"{name}: the finest segment's error {mae[0]:F2}, the coarsest's {mae[7]:F2} on the same picture");
                 if (whole && !mapped && !(halves[0] < halves[2] && halves[1] > halves[3])) failures.Add($"{name}: flat half {halves[0]:F0} (without {halves[2]:F0}), busy half {halves[1]:F0} ({halves[3]:F0}): not finer where it is flat and coarser where it is busy");
-                if (whole && units.Count(k => k > 0) < (mapped ? 8 : 3)) failures.Add($"{name}: {units.Count(k => k > 0)} segments in use");
+                if (whole && !mapped && packets.Sum(p => p.Bytes.Length) > 1.15 * plainBytes) failures.Add($"{name}: {packets.Sum(p => p.Bytes.Length)} B, without segments {plainBytes}");
+                if (whole && units.Count(k => k > 0) < (mapped ? 8 : 2)) failures.Add($"{name}: {units.Count(k => k > 0)} segments in use");
                 string ffmpeg = "not run";
                 if (whole && FfmpegOracle.IsAvailable())
                 {

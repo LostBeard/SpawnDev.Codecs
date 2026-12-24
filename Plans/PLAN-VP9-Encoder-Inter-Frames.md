@@ -190,6 +190,10 @@ one symbol pass that writes whatever they say, and the choices made by prices.
   is in the encoder's arguments (`Vp9IArg.Segments`), so quantizers and lambdas are the block's own everywhere. Map: not sent where decoders have it, else with or without temporal
   prediction, whichever is shorter (`Vp9SegmentKernels.CodingKernel`, `Vp9Segments.Coding`). Tests `Vp9EncoderGpu_Segments_DecodersShowWhatTheEncoderKeeps`,
   `Vp9EncoderGpu_SegmentsWithFrameOptions_DecodersShowWhatTheEncoderKeeps`. The motion search weighs vectors by the frame's quantizer, not the segment's.
+  By activity a block has the segment of its own size: that of its 16x16 position, or of the mean over the 32x32 or 64x64 area (`Vp9SegmentKernels.ByActivityKernel`). The first
+  version had one segment a position, and blocks kept to it: 23 % more bytes at 320x192, the flat half hardly better. On frame 15 of the four bench clips only 3, 8, 13 and 32 % of the
+  32x32 areas had one segment by position. Costs in different segments are compared by what a bit is worth in each (`Vp9InterEncodeKernels.Exchange`), the filter's level goes with
+  the step, and `SettleKernel` writes the blocks' segments back into the map. Bench: "adaptive quantization", judged by SSIM. (Written 2026-12-24, not run yet.)
   Profile 1 (`Vp9EncoderGpu.Chroma`: 4:2:2, 4:4:0, 4:4:4; `ColorSpace` Srgb = G, B, R planes; written, not built yet): the kernels take the chroma planes' subsampling from the decoder's
   arguments (`Vp9RArg.SsX`, `SsY`), transform sizes from `uv_txsize_lookup`; a chroma plane has 4096 >> (SsX + SsY) coefficients a superblock. Plain key frames
   (`Vp9KeyframeEncoderGpu`) stay 4:2:0. Test `Vp9EncoderGpu_ChromaFormats_DecodersShowWhatTheEncoderKeeps`.

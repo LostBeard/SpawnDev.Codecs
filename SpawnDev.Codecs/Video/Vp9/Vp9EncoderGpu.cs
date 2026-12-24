@@ -85,7 +85,8 @@ public sealed class Vp9EncoderGpu : IDisposable
     // Loaded with the first frame that has segments
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>? _activityKernel;
     private Action<Index1D, ArrayView<int>, int> _meanActivity = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _segmentByActivity = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _segmentByActivity = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _settleSegments = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, int, int> _placeSegments = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _segmentCoding = null!;
     private bool _mvsSet;
@@ -612,7 +613,8 @@ public sealed class Vp9EncoderGpu : IDisposable
             async () => activity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(
                 _kernelsHigh ? Vp9SegmentKernels.Activity<Vp9Bits16> : Vp9SegmentKernels.ActivityKernel),
             async () => _meanActivity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Vp8InterEncodeKernels.MeanActivityKernel),
-            async () => _segmentByActivity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int>(Vp9SegmentKernels.ByActivityKernel),
+            async () => _segmentByActivity = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp9SegmentKernels.ByActivityKernel),
+            async () => _settleSegments = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp9SegmentKernels.SettleKernel),
             async () => _placeSegments = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, int>(Vp9SegmentKernels.PlaceKernel),
             async () => _segmentCoding = await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
                 Vp9SegmentKernels.CodingKernel));
@@ -635,7 +637,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         {
             _activityKernel!(_leafCount, _src!.View, _args.View, _activity!.View);
             _meanActivity(1, _activity.View, _leafCount);
-            _segmentByActivity(_leafCount, _activity.View, _mi!.View, _leafCount, at);
+            _segmentByActivity(_leafCount, _activity.View, _mi!.View, _leafCount, ((_width + 7) / 8 + 1) / 2, at);
         }
     }
 
@@ -1448,7 +1450,11 @@ public sealed class Vp9EncoderGpu : IDisposable
         }
 
         // the blocks' sizes are known: how their segments are coded
-        if (segments != null) segmentation = await CodeSegmentsAsync(segmentation, forgotten);
+        if (segments != null)
+        {
+            if (segments.Map == null) _settleSegments(_leafCount, _args.View, _mi!.View, a[Vp9IArg.SegmentMap]);
+            segmentation = await CodeSegmentsAsync(segmentation, forgotten);
+        }
         // the entropy pass's per-frame arguments: counting, the MV maps (this frame's and the previous frame's)
         var e = _entropyArgsHost;
         Vp9PArg.SetSegments(e, segmentation);
@@ -1788,7 +1794,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             used[s, reference]++;
             if (mi[b + Vp9Mi.Skip] == 0) used[s, 4]++;
             if (reference > Vp9Mi.IntraFrame && mi[b + Vp9Mi.Mv0] != 0) used[s, 5]++;
-            if (_heldSegments.Map >= 0) asMapped &= mi[SegmentMapAt(_heldSegments.Map) + unit / miCols / 2 * ((miCols + 1) / 2) + unit % miCols / 2] == s;
+            if (_heldSegments.Map >= 0) asMapped &= mi[SegmentMapAt(_heldSegments.Map) + unit / miCols / 2 * ((miCols + 1) / 2) + unit % miCols / 2] % 8 == s;
         }
         return (used, asMapped);
     }

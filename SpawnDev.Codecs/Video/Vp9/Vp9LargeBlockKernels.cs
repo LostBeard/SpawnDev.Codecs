@@ -70,7 +70,7 @@ internal static class Vp9LargeBlockKernels
 
     /// <summary>
     /// Thread = an area of 8 &lt;&lt; <paramref name="log2"/> pixels (2: 32x32, 3: 64x64, from the 32x32 areas' blocks), <paramref name="shape"/> as <paramref name="phase"/> says (see the top).
-    /// Its quarters have to be of one segment, which can have inter blocks; a position that is an intra block so far can become a part of the area (its vector is a candidate like the
+    /// Its quarters have to be of one segment (by activity: of any, see <see cref="Vp9Segments"/>), which can have inter blocks; a position that is an intra block so far can become a part of the area (its vector is a candidate like the
     /// others'). At the picture's edge an area of which exactly one half is inside can be that half. <paramref name="mvs"/>,
     /// <paramref name="refs"/> and <paramref name="reference"/>, <paramref name="filters"/>: the 16x16 positions', as <see cref="Vp9InterEncodeKernels.SetupKernel"/> and
     /// <see cref="Vp9InterEncodeKernels.FilterKernel"/> have them.
@@ -90,14 +90,15 @@ internal static class Vp9LargeBlockKernels
             if (shape == One)
             {
                 bool valid = (high == 2 | miRows - miRow == half) & (wide == 2 | miCols - miCol == half) & high + wide > 2;
-                int segment = Vp9InterEncodeKernels.SegmentOf(a, mi, miRow, miCol);
+                int segment = Vp9InterEncodeKernels.SegmentOf(a, mi, miRow, miCol, log2 - 1);
+                bool joins = Vp9InterEncodeKernels.JoinsSegments(a, mi);
                 valid &= a[Vp9IArg.Segments + segment * Vp9IArg.SegmentStride + Vp9IArg.Reference] != Vp9Mi.IntraFrame;
                 for (int q = 0; q < 4; q++)
                     if (valid & q >> 1 < high & (q & 1) < wide)
                     {
                         int row = miRow + (q >> 1) * half, col = miCol + (q & 1) * half;
                         if (log2 == 3) valid = work[AreaAt(a, 2, (row >> 2) * (((miCols - 1) >> 2) + 1) + (col >> 2)) + Valid] != 0;
-                        valid &= Vp9InterEncodeKernels.SegmentOf(a, mi, row, col) == segment;
+                        valid &= joins | Vp9InterEncodeKernels.SegmentOf(a, mi, row, col) == segment;
                     }
                 work[at + Choice] = Split;
                 work[at + Valid] = valid ? 1 : 0;
@@ -273,7 +274,8 @@ internal static class Vp9LargeBlockKernels
                 int above = -1, left = -1;
                 if (miRow != 0) above = mi[grid + rec - miCols];
                 if (miCol != 0) left = mi[grid + rec - 1];
-                long lambda = a[Vp9IArg.Segments + Vp9InterEncodeKernels.SegmentOf(a, mi, miRow, miCol) * Vp9IArg.SegmentStride + Vp9IArg.InterLambda];
+                int worth = a[Vp9IArg.Segments + Vp9InterEncodeKernels.SegmentOf(a, mi, miRow, miCol, log2 - 1) * Vp9IArg.SegmentStride + Vp9IArg.InterLambda];
+                long lambda = worth;
                 for (int j = shape == One ? 0 : 1; j < 2; j++)   // the quarters' partition, then this shape's
                 {
                     total = (lambda * Vp9EncodeCost.Partition(t, ctx, mi, false, log2, j == 0 ? 3 : shape - 1, above, left, miRow, miCol, miRows, miCols)) >> 9;
@@ -283,7 +285,9 @@ internal static class Vp9LargeBlockKernels
                             if (q >> 1 < high & (q & 1) < wide)
                             {
                                 int row = miRow + (q >> 1) * half, col = miCol + (q & 1) * half;
-                                total += costs[log2 == 2 ? 2 * ((row >> 1) * cols16 + (col >> 1)) : CostAt(a, 2, (row >> 2) * (((miCols - 1) >> 2) + 1) + (col >> 2))];
+                                long quarter = costs[log2 == 2 ? 2 * ((row >> 1) * cols16 + (col >> 1)) : CostAt(a, 2, (row >> 2) * (((miCols - 1) >> 2) + 1) + (col >> 2))];
+                                total += Vp9InterEncodeKernels.Exchange(quarter, worth,
+                                    a[Vp9IArg.Segments + Vp9InterEncodeKernels.SegmentOf(a, mi, row, col, log2 - 2) * Vp9IArg.SegmentStride + Vp9IArg.InterLambda]);
                             }
                         costs[costAt] = total;
                     }

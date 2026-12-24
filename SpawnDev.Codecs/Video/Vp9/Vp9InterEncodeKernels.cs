@@ -105,12 +105,44 @@ internal static class Vp9InterEncodeKernels
     internal static int LeafSlot(int miRow, int miCol) =>
         ((((miRow >> 2) & 1) * 2 + ((miCol >> 2) & 1)) << 2) + ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1);
 
-    /// <summary>The segment of the 16x16 position with the 8x8 unit (<paramref name="miRow"/>, <paramref name="miCol"/>); 0 in a frame without segments.</summary>
-    internal static int SegmentOf(ArrayView<int> a, ArrayView<int> mi, int miRow, int miCol)
+    /// <summary>
+    /// The segment of a block with the 8x8 unit (<paramref name="miRow"/>, <paramref name="miCol"/>) in the area of <paramref name="level"/>: 0 up to 16x16, 1 32x32, 2 64x64, their
+    /// halves included; 0 in a frame without segments.
+    /// </summary>
+    internal static int SegmentOf(ArrayView<int> a, ArrayView<int> mi, int miRow, int miCol, int level = 0)
     {
         int map = a[Vp9IArg.SegmentMap], segment = 0;
-        if (map != 0) segment = mi[map + (miRow >> 1) * ((a[Vp9RArg.MiCols] + 1) >> 1) + (miCol >> 1)];
+        if (map != 0) segment = (mi[map + (miRow >> 1) * ((a[Vp9RArg.MiCols] + 1) >> 1) + (miCol >> 1)] >> (3 * level)) & 7;
         return segment;
+    }
+
+    /// <summary>Whether a block may join 16x16 positions of several segments (<see cref="Vp9SegmentKernels.Joins"/>).</summary>
+    internal static bool JoinsSegments(ArrayView<int> a, ArrayView<int> mi)
+    {
+        int map = a[Vp9IArg.SegmentMap], entry = 0;
+        if (map != 0) entry = mi[map];
+        return (entry & Vp9SegmentKernels.Joins) != 0;
+    }
+
+    /// <summary>
+    /// A cost (squared error + lambda * bits) of blocks in whose segment a bit is worth <paramref name="was"/>, where it is worth <paramref name="worth"/>: the same number of bits.
+    /// Costs of blocks in different segments cannot be compared or added otherwise, an error in a flat part weighs more than one in a busy part.
+    /// </summary>
+    internal static long Exchange(long cost, int worth, int was)
+    {
+        long r = cost;
+        if (worth != was)
+        {
+            uint to = (uint)worth, from = (uint)was;
+            if (to >= 1u << 20)
+            {
+                to >>= 8;
+                from >>= 8;
+            }
+            if (from == 0) from = 1;
+            r = ((cost >> 8) * (long)((to << 12) / from)) >> 4;
+        }
+        return r;
     }
 
     /// <summary>
@@ -132,7 +164,7 @@ internal static class Vp9InterEncodeKernels
         mi[b + Vp9Mi.SbType] = 3 + 3 * log2 + (log2H > log2W ? 1 : log2W > log2H ? 2 : 0);
         mi[b + Vp9Mi.Mode] = intra ? Vp9ParseKernels.DcPred : Vp9ParseKernels.ZeroMv;   // chosen by the intra wave; by the symbol pass from the vector
         mi[b + Vp9Mi.TxSize] = a[Vp9RArg.Lossless] != 0 ? 0 : log2 < 2 ? log2 + 1 : 3;     // the largest: TX_8X8 .. TX_32X32; lossless frames have only TX_4X4
-        mi[b + Vp9Mi.SegmentId] = SegmentOf(a, mi, miRow, miCol);
+        mi[b + Vp9Mi.SegmentId] = SegmentOf(a, mi, miRow, miCol, (wide > high ? wide : high) >> 2);
         mi[b + Vp9Mi.Ref0] = reference;
         mi[b + Vp9Mi.Ref1] = second;
         mi[b + Vp9Mi.Interp] = intra ? Vp9Mi.SwitchableFilters : filter;   // an intra block: none, for the contexts of the blocks after it

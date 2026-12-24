@@ -39,7 +39,7 @@ internal static class Vp9LargeIntraKernels
 
     /// <summary>
     /// Thread i: the i-th block of 8 &lt;&lt; <paramref name="log2"/> pixels (2: 32x32, 3: 64x64) on their anti-diagonal <paramref name="diag"/> (row + column), of those
-    /// <paramref name="rows"/> means (<see cref="InTurn"/>), when it lies inside the picture's 8 pixel grid and its quarters are of one segment. A 64x64 block is only tried over four of 32x32: its transforms
+    /// <paramref name="rows"/> means (<see cref="InTurn"/>), when it lies inside the picture's 8 pixel grid and its quarters are of one segment (by activity: of any, see <see cref="Vp9Segments"/>). A 64x64 block is only tried over four of 32x32: its transforms
     /// are no larger than theirs, so it can save no more than their syntax. In inter frames only where every quarter has intra modes. <paramref name="costs"/>, two a 16x16 position: in, [2 * position] what it costs
     /// (<see cref="Vp9IntraEncodeKernels.IntraWaveKernel"/>); [2 * an area's first position + 1] what the 32x32 area costs, for log2 3.
     /// </summary>
@@ -66,15 +66,16 @@ internal static class Vp9LargeIntraKernels
         int areaAbove = -1, areaLeft = -1;
         if (miRow != 0) areaAbove = mi[grid + rec - miCols];
         if (miCol > tileMiCol) areaLeft = mi[grid + rec - 1];
-        int segment = mi[b + Vp9Mi.SegmentId], own = Vp9IArg.Of(mi, rec);
-        bool key = a[Vp9IArg.Key] != 0, run = true;
-        long lambda = a[own + Vp9IArg.IntraLambda], least = 0;
+        int segment = Vp9InterEncodeKernels.SegmentOf(a, mi, miRow, miCol, log2 - 1), own = Vp9IArg.Segments + segment * Vp9IArg.SegmentStride, worth = a[own + Vp9IArg.IntraLambda];
+        bool key = a[Vp9IArg.Key] != 0, run = true, joins = Vp9InterEncodeKernels.JoinsSegments(a, mi);
+        long lambda = worth, least = 0;
         for (int q = 0; q < 4; q++)
         {
             int row = miRow + (q >> 1) * (side >> 1), col = miCol + (q & 1) * (side >> 1), part = row * miCols + col;
-            run &= mi[part * Vp9Mi.Stride + Vp9Mi.SegmentId] == segment & mi[grid + part] == part & mi[part * Vp9Mi.Stride + Vp9Mi.Ref0] == Vp9Mi.IntraFrame;
+            int its = Vp9InterEncodeKernels.SegmentOf(a, mi, row, col, log2 - 2);
+            run &= (joins | its == segment) & mi[grid + part] == part & mi[part * Vp9Mi.Stride + Vp9Mi.Ref0] == Vp9Mi.IntraFrame;
             if (log2 == 3) run &= mi[part * Vp9Mi.Stride + Vp9Mi.SbType] == wholeSize - 3;
-            least += costs[2 * ((row >> 1) * cols16 + (col >> 1)) + second];
+            least += Vp9InterEncodeKernels.Exchange(costs[2 * ((row >> 1) * cols16 + (col >> 1)) + second], worth, a[Vp9IArg.Segments + its * Vp9IArg.SegmentStride + Vp9IArg.IntraLambda]);
         }
         if (!run & !key) return;   // an area with inter blocks: nothing larger is tried around it either
         least += (lambda * Vp9EncodeCost.Partition(t, ctx, mi, key, log2, 3, areaAbove, areaLeft, miRow, miCol, miRows, miCols)) >> 9;

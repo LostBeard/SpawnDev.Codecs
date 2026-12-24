@@ -92,11 +92,39 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// The structural similarity of the luma planes (Wang et al. 2004, over 8x8 windows every 4 pixels, their plain mean over all frames) as -10 log10(1 - SSIM). Unlike the PSNR of
+    /// a clip it does not add the errors of flat and busy parts, which is what quantizing them differently is for.
+    /// </summary>
+    private static double LumaSsim(List<byte[]> source, List<byte[]> shown, int w, int h)
+    {
+        double total = 0;
+        long windows = 0;
+        for (int f = 0; f < source.Count; f++)
+            for (int y = 0; y + 8 <= h; y += 4)
+                for (int x = 0; x + 8 <= w; x += 4)
+                {
+                    long a = 0, b = 0, aa = 0, bb = 0, ab = 0;
+                    for (int r = y; r < y + 8; r++)
+                        for (int c = x; c < x + 8; c++)
+                        {
+                            int p = source[f][r * w + c], q = shown[f][r * w + c];
+                            a += p; b += q; aa += p * p; bb += q * q; ab += p * q;
+                        }
+                    // 64 times the means, 4096 times the variances: so are the two constants, (0.01 * 255)^2 and (0.03 * 255)^2
+                    double c1 = 6.5025 * 4096, c2 = 58.5225 * 4096, va = 64.0 * aa - (double)a * a, vb = 64.0 * bb - (double)b * b, cov = 64.0 * ab - (double)a * b;
+                    total += (2.0 * a * b + c1) * (2 * cov + c2) / (((double)a * a + (double)b * b + c1) * (va + vb + c2));
+                    windows++;
+                }
+        return -10 * Math.Log10(Math.Max(1e-10, 1 - total / windows));
+    }
+
+    /// <summary>
     /// The clips, the quantizers' range and the method of Bench_Vp8InterFrameEncoder_RateDistortionAgainstLibvpx (VP9_BENCH_CLIP, VP9_BENCH_FRAMES); BD-rate
     /// against the encoder with DC prediction only in its key frames, one block and transform size and no dropped blocks, and against libvpx, of the clip and of its key frame alone. VP9_BENCH_FILTER=1: also without the
     /// loop filter and with sharpness 3 and 7. VP9_BENCH_ONLY: parts of configurations' names, such as golden,reference: besides the first two only those (for more
     /// frames in the time). VP9_BENCH_INTRA, VP9_BENCH_INTER: lists of lambda divisor / dead zone / rounding of the intra / inter blocks, such as 16/64/64.
-    /// VP9_BENCH_BOTH: the same for both kinds at once, such as 16/64/64+8/100/48.
+    /// VP9_BENCH_BOTH: the same for both kinds at once, such as 16/64/64+8/100/48. By PSNR, and by SSIM (<see cref="LumaSsim"/>) against the files' setting and libvpx: adaptive
+    /// quantization is judged by the second.
     /// </summary>
     [TestMethod(Timeout = 1800000)]
     public async Task Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx()
@@ -113,6 +141,7 @@ public abstract partial class CodecsTestBase
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, {w}x{h}, {clip.Count} frames, one key frame, fixed quantizers");
                 var reference = new List<(double Bytes, double Psnr)>();
                 var referenceKey = new List<(double Bytes, double Psnr)>();
+                var referenceSsim = new List<(double Bytes, double Psnr)>();
                 foreach (int q in new[] { 15, 28, 40, 54 })
                 {
                     var ivf = FfmpegOracle.EncodeVideoI420(clip, w, h, ".ivf", new[] { "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", $"{q}", "-qmin", $"{q}", "-qmax", $"{q}",
@@ -122,9 +151,10 @@ public abstract partial class CodecsTestBase
                     var sizes = Vp9Packets.ReadFile(ivf).Select(p => p.Length).ToList();
                     reference.Add((sizes.Sum(), LumaPsnr(clip, shown, w, h)));
                     referenceKey.Add((sizes[0], LumaPsnr(clip.Take(1).ToList(), shown.Take(1).ToList(), w, h)));
-                    Console.WriteLine($"[report] libvpx q {q}: {sizes.Sum()} B (key {sizes[0]}), luma PSNR {reference[^1].Psnr:F2} dB");
+                    referenceSsim.Add((sizes.Sum(), LumaSsim(clip, shown, w, h)));
+                    Console.WriteLine($"[report] libvpx q {q}: {sizes.Sum()} B (key {sizes[0]}), luma PSNR {reference[^1].Psnr:F2} dB, SSIM {referenceSsim[^1].Psnr:F2} dB");
                 }
-                List<(double Bytes, double Psnr)>? first = null, firstKey = null;
+                List<(double Bytes, double Psnr)>? first = null, firstKey = null, filesSsim = null;
                 var configs = new List<(string, Action<Vp9EncoderGpu>)> { ("DC key frames, one block and transform size", e => { e.IntraModes = false; e.TransformSizes = false; e.SmallBlocks = false; e.LargeBlocks = false; e.IntraBlocks = false; e.ForwardUpdates = false; e.InterLambdaDivisor = 0; }), ("as files have it", _ => { }) };
                 if (Environment.GetEnvironmentVariable("VP9_BENCH_FILTER") == "1")
                 {
@@ -163,6 +193,8 @@ public abstract partial class CodecsTestBase
                 configs.Add(("the frame before as the only reference", e => e.GoldenReferences = false));
                 foreach (int interval in new[] { 4, 12 }) configs.Add(($"a golden frame every {interval} frames", e => e.GoldenInterval = interval));
                 configs.Add(("no probabilities in the headers", e => e.ForwardUpdates = false));
+                foreach (double strength in new[] { 1.0 / 12, 1.0 / 6 })
+                    configs.Add(($"adaptive quantization, strength {strength.ToString("F2", CultureInfo.InvariantCulture)}", e => e.Segments = Vp9Segments.AdaptiveQuantization(strength)));
                 configs.Add(("none of these", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.LargeIntraBlocks = false; e.TransformSizes = false; }));
                 configs.Add(("none of these, no dropped inter blocks", e => { e.SmallBlocks = false; e.LargeBlocks = false; e.LargeIntraBlocks = false; e.TransformSizes = false; e.InterLambdaDivisor = 0; }));
                 if (Environment.GetEnvironmentVariable("VP9_BENCH_ONLY") is { Length: > 0 } only)
@@ -173,6 +205,7 @@ public abstract partial class CodecsTestBase
                     set(enc);
                     var curve = new List<(double Bytes, double Psnr)>();
                     var keyCurve = new List<(double Bytes, double Psnr)>();
+                    var ssim = new List<(double Bytes, double Psnr)>();
                     string detail = "";
                     foreach (int q in new[] { 40, 80, 125, 180 })
                     {
@@ -192,13 +225,15 @@ public abstract partial class CodecsTestBase
                         }
                         curve.Add((bytes, LumaPsnr(clip, recon, w, h)));
                         keyCurve.Add((key, LumaPsnr(clip.Take(1).ToList(), recon.Take(1).ToList(), w, h)));
-                        detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F2} dB, levels {levels[0]}, then {levels.Skip(1).DefaultIfEmpty().Min()} to {levels.Skip(1).DefaultIfEmpty().Max()} " +
+                        ssim.Add((bytes, LumaSsim(clip, recon, w, h)));
+                        detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F2} dB, SSIM {ssim[^1].Psnr:F2} dB, levels {levels[0]}, then {levels.Skip(1).DefaultIfEmpty().Min()} to {levels.Skip(1).DefaultIfEmpty().Max()} " +
                             $"(guesses {Vp9EncoderLoopFilterGpu.GuessLevel(q, true)}, {Vp9EncoderLoopFilterGpu.GuessLevel(q, false)}), {clock.Elapsed.TotalMilliseconds / clip.Count:F0} ms a frame";
                     }
                     first ??= curve;
                     firstKey ??= keyCurve;
+                    if (config == "as files have it") filesSsim = ssim;
                     Console.WriteLine($"[report] {acc.AcceleratorType}: {config}: BD-rate {BdRate(first, curve):+0.0;-0.0} % against the first (the key frame alone {BdRate(firstKey, keyCurve):+0.0;-0.0} %), " +
-                        $"{BdRate(reference, curve):+0.0;-0.0} % against libvpx (the key frame alone {BdRate(referenceKey, keyCurve):+0.0;-0.0} %){detail}");
+                        $"{BdRate(reference, curve):+0.0;-0.0} % against libvpx (the key frame alone {BdRate(referenceKey, keyCurve):+0.0;-0.0} %); by SSIM {BdRate(filesSsim ?? ssim, ssim):+0.0;-0.0} % against the files' setting, {BdRate(referenceSsim, ssim):+0.0;-0.0} % against libvpx{detail}");
                 }
             }
         }

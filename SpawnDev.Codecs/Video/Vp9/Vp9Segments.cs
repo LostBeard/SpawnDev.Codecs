@@ -5,6 +5,10 @@
 //
 // The map of a frame is behind the grid in the mode info buffer (Vp9IArg.SegmentMap), so every kernel that writes a block's record finds its segment there, and every later
 // one in the record. There is room for two maps: a decoder keeps the last one, and the next frame's can be coded against it.
+//
+// A block has one segment. In a caller's map only positions of the same segment become one block. By activity the segment depends on the block's size: that of the mean
+// activity of the 16x16 position, or of the 32x32 or 64x64 area. Real pictures change by octaves from one position to the next; blocks that had to keep to such a map would
+// hardly ever be larger than 16x16. What an area costs in several segments and in one is compared by what a bit is worth in each (Vp9InterEncodeKernels.Exchange).
 
 using System.Runtime.CompilerServices;
 using ILGPU;
@@ -56,8 +60,9 @@ public sealed class Vp9Segments
 
     /// <summary>
     /// The segment (0 .. 7) of each 16x16 position of the picture (<c>((width + 15) / 16) * ((height + 15) / 16)</c>), a byte each in raster order, on the encoder's accelerator;
-    /// it must live while frames are encoded and may change between them. Null: by activity, one octave of it a segment: 0 the flattest .. 7 the busiest, the frame's mean
-    /// between 3 and 4. For a video file (<see cref="VideoFileEncodeOptions.Vp9Segments"/>): one picture's map for every frame, or a map for each frame, one after the other.
+    /// it must live while frames are encoded and may change between them. No block reaches over two segments, so a map with large areas costs less than a ragged one.
+    /// Null: by activity, one octave of it a segment: 0 the flattest .. 7 the busiest, the frame's mean between 3 and 4; a block of 32x32 or 64x64 has that of its mean.
+    /// For a video file (<see cref="VideoFileEncodeOptions.Vp9Segments"/>): one picture's map for every frame, or a map for each frame, one after the other.
     /// </summary>
     public ArrayView1D<byte, Stride1D.Dense>? Map { get; init; }
 
@@ -66,7 +71,7 @@ public sealed class Vp9Segments
 
     /// <summary>
     /// Adaptive quantization: flat parts of the picture, where errors show, get a finer quantizer than the frame's, busy ones a coarser: for each doubling of the activity
-    /// the step grows by a factor of 2^<paramref name="strength"/>.
+    /// the step grows by a factor of 2^<paramref name="strength"/>. The loop filter's level goes with each segment's step.
     /// </summary>
     public static Vp9Segments AdaptiveQuantization(double strength = 1 / 6.0) => strength is > 0 and <= 1 ? new Vp9Segments { StepPerOctave = strength }
         : throw new ArgumentOutOfRangeException(nameof(strength), "The strength of adaptive quantization is above 0, up to 1.");
@@ -85,9 +90,15 @@ public sealed class Vp9Segments
                 mask[s] |= 1 << feature;
                 data[s, feature] = value;
             }
-            int? quantizer = StepPerOctave is { } strength ? NearestStep(Vp9Dequantizer.AcQuant(baseQIndex, 0, bitDepth) * Math.Pow(2, strength * (s - 3.5)), bitDepth) - baseQIndex : At(Quantizer, s);
+            int? quantizer = At(Quantizer, s), filter = At(FilterLevel, s);
+            if (StepPerOctave is { } strength && baseQIndex != 0)
+            {
+                int own = NearestStep(Vp9Dequantizer.AcQuant(baseQIndex, 0, bitDepth) * Math.Pow(2, strength * (s - 3.5)), bitDepth);
+                quantizer = own - baseQIndex;
+                filter = Vp9EncoderLoopFilterGpu.GuessLevel(own, false, bitDepth) - Vp9EncoderLoopFilterGpu.GuessLevel(baseQIndex, false, bitDepth);
+            }
             if (quantizer is { } q && baseQIndex != 0 && (Absolute || q != 0)) Set(Vp9ParseKernels.SegLvlAltQ, q);
-            if (At(FilterLevel, s) is { } level && (Absolute || level != 0)) Set(Vp9ParseKernels.SegLvlAltLf, level);
+            if (filter is { } level && (Absolute || level != 0)) Set(Vp9ParseKernels.SegLvlAltLf, level);
             if (!intra && At(Reference, s) is { } reference) Set(Vp9ParseKernels.SegLvlRefFrame, (int)reference);
             if (!intra && s < Still.Length && Still[s]) Set(Vp9ParseKernels.SegLvlSkip, 0);
         }
@@ -214,14 +225,43 @@ internal static class Vp9SegmentKernels
     }
 
     /// <summary>
-    /// Thread = a 16x16 position: its segment by activity to <paramref name="mi"/>[<paramref name="at"/> + position]. <paramref name="activity"/>[<paramref name="positions"/>]: the
-    /// frame's mean, from which each segment is an octave wide.
+    /// A position's entry in the map while the frame is made: 3 bits for blocks up to 16x16, 3 for those of 32x32 and its halves, 3 for those of 64x64 and its halves (all the same
+    /// in a caller's map); then this bit where a block may join positions of several segments. <see cref="Vp9InterEncodeKernels.SegmentOf"/> reads it.
+    /// </summary>
+    public const int Joins = 1 << 9;
+
+    /// <summary>
+    /// Thread = a 16x16 position: its segments by activity to <paramref name="mi"/>[<paramref name="at"/> + position], its own and those of the areas it is in, by the mean of
+    /// their positions. <paramref name="activity"/>[<paramref name="positions"/>]: the frame's mean, from which each segment is an octave wide.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void ByActivityKernel(Index1D index, ArrayView<int> activity, ArrayView<int> mi, int positions, int at)
+    public static void ByActivityKernel(Index1D index, ArrayView<int> activity, ArrayView<int> mi, int positions, int columns, int at)
     {
-        int leaf = index, segment = ((activity[leaf] - activity[positions]) >> 4) + 4;
-        mi[at + leaf] = segment < 0 ? 0 : segment > 7 ? 7 : segment;
+        int leaf = index, row = leaf / columns, col = leaf - row * columns, rows = positions / columns, entry = Joins;
+        for (int level = 0; level < 3; level++)
+        {
+            int firstRow = row >> level << level, firstCol = col >> level << level, endRow = firstRow + (1 << level), endCol = firstCol + (1 << level), sum = 0;
+            if (endRow > rows) endRow = rows;
+            if (endCol > columns) endCol = columns;
+            for (int r = firstRow; r < endRow; r++)
+                for (int c = firstCol; c < endCol; c++) sum += activity[r * columns + c];
+            int segment = ((sum / ((endRow - firstRow) * (endCol - firstCol)) - activity[positions]) >> 4) + 4;
+            if (segment < 0) segment = 0;
+            if (segment > 7) segment = 7;
+            entry |= segment << (3 * level);
+        }
+        mi[at + leaf] = entry;
+    }
+
+    /// <summary>
+    /// Thread = a 16x16 position, once every block has its size: the map at <paramref name="at"/> gets the segment of the block that is there, which decoders keep for the next frame.
+    /// </summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void SettleKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, int at)
+    {
+        int leaf = index, miCols = a[Vp9RArg.MiCols], cols16 = (miCols + 1) >> 1, row = leaf / cols16, col = leaf - row * cols16;
+        int rec = mi[a[Vp9RArg.GridOffset] + row * 2 * miCols + col * 2];
+        mi[at + leaf] = mi[rec * Vp9Mi.Stride + Vp9Mi.SegmentId];
     }
 
     /// <summary>Thread = a 16x16 position: its segment from the caller's <paramref name="map"/>, from <paramref name="from"/> on, to <paramref name="mi"/>[<paramref name="at"/> + position].</summary>
@@ -229,7 +269,7 @@ internal static class Vp9SegmentKernels
     public static void PlaceKernel(Index1D index, ArrayView<byte> map, ArrayView<int> mi, int from, int at)
     {
         int leaf = index;
-        mi[at + leaf] = map[from + leaf] & 7;
+        mi[at + leaf] = (map[from + leaf] & 7) * 0b001_001_001;
     }
 
     /// <summary>
@@ -255,7 +295,7 @@ internal static class Vp9SegmentKernels
                 for (int r = miRow >> 1; r * 2 < endRow; r++)
                     for (int c = miCol >> 1; c * 2 < endCol; c++)
                     {
-                        int before = mi[last + r * cols16 + c];
+                        int before = mi[last + r * cols16 + c] & 7;
                         if (before < smallest) smallest = before;
                         if (before != segment) others++;
                     }
