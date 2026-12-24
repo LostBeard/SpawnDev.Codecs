@@ -136,12 +136,16 @@ one symbol pass that writes whatever they say, and the choices made by prices.
     one block and as four, and keeps what costs less (`SetupKernel` phases, `ForwardKernel` costs: squared error + lambda * bits with the prices of partitions, modes and
     vectors). Key frames: `IntraWaveKernel` codes the position whole, then its quarters, then the whole again when that is cheaper. To measure: the time of
     the three prediction + transform passes.
-  - [~] b. 32x32 / 64x64 inter blocks where the leaves agree (`LargeBlocks`, `Vp9LargeBlockKernels`), with TX_32X32 or TX_16X16: after the 16x16 positions are coded, four
-    blocks of one vector are coded as one and joined where that costs less; first 32x32, then 64x64. Two launches a size (decide, write), then the prediction once more.
+  - [~] b. 32x32 / 64x64 inter blocks (`LargeBlocks`, `Vp9LargeBlockKernels`). First only where four blocks had the identical vector, which real clips nearly never have (of about
+    100 areas of 32x32 in foreman 0 to 2 stayed whole at every quantizer; libvpx keeps 7 to 51, more the coarser the quantizer). Now an area takes the vector, reference and filter of
+    the quarter that predicts all of it best, and also areas with intra positions can become one block (written, not built yet). For each size and shape (d): candidates, their
+    errors, the prediction, what it costs.
   - [~] c. 32x32 and 64x64 intra blocks with TX_32X32 or TX_16X16 on key frames (`LargeIntraBlocks`, `Vp9LargeIntraKernels`; written, not built yet): an area's quarters are
     coded, then the area as one block with every mode, and the cheaper stays. The next blocks predict from it, so the anti-diagonals are those of the 64x64 areas, 13 launches
     each (a frame has about three times as many as before). To measure: what it gives, and the time of a key frame. Open: large intra blocks in inter frames.
-  - [ ] d. below 8x8: 4x4, 4x8, 8x4, intra and inter. Rectangular blocks above 8x8.
+  - [~] d. Rectangular inter blocks (`RectangularBlocks`; written, not built yet): 16x8 and 8x16 with a vector searched for each half, chosen like the 8x8 blocks; 32x16, 16x32, 64x32
+    and 32x64 from their quarters' vectors like b.
+  - [ ] Open: below 8x8 (4x4, 4x8, 8x4), intra and inter; rectangular intra blocks; large intra blocks in inter frames.
   - [ ] e. then the walker and the old key frame path go.
 - [~] **S5, probabilities** (`ForwardUpdates`, `Vp9ProbabilityUpdate`): forward updates in the compressed header from the frame's counts (all tiles are counted before the
   header is written); key frames adapt and save theirs (refresh_frame_context = 1), so the first inter frame starts from them. Open: the choices' prices are those

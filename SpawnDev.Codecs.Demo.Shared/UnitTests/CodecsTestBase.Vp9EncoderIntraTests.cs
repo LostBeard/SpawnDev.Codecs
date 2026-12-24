@@ -361,13 +361,52 @@ public abstract partial class CodecsTestBase
     /// <summary>What one 16x8 or 8x16 block says for two of 8x8. The limit is an expectation, not measured.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public Task Vp9EncoderGpu_RectangularBlocks_DecoderAgreesAndCostsLess() =>
-        Vp9BlockChoiceTestAsync("16x8 and 8x16 blocks", Vp9MovingBandsFrame, e => e.RectangularBlocks = false, new[] { 4, 5 }, keyFrames: false, limit: 0.99);
+        Vp9BlockChoiceTestAsync("16x8 and 8x16 blocks", (w, h, n) => Vp9MovingBandsFrame(w, h, n, 24, 0), e => e.RectangularBlocks = false, new[] { 4, 5 }, keyFrames: false, limit: 0.99);
 
     /// <summary>
-    /// Bands 24 pixels wide, rows in the left half and columns in the right one, each moving along itself in its own direction: every other edge between two bands lies in the middle
-    /// of 16x16 positions.
+    /// Areas of 32x32 and 64x64 as two halves: edges between bands in the middle of both. The limit is an expectation, not measured: 16x16 blocks that take their neighbours' vectors
+    /// cost little more.
     /// </summary>
-    private static (byte[] Y, byte[] U, byte[] V) Vp9MovingBandsFrame(int w, int h, int n)
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_LargeRectangularBlocks_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("32x16, 16x32, 64x32 and 32x64 blocks", (w, h, n) => Vp9MovingBandsFrame(w, h, n, 48, 64), e => e.RectangularBlocks = false, new[] { 7, 8, 10, 11 },
+            keyFrames: false, limit: 1);
+
+    /// <summary>
+    /// One vector for an area of 32x32 or 64x64 whose 16x16 positions each found another one: a picture that moves under fresh grain. The limit is an expectation, not measured.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public Task Vp9EncoderGpu_CommonVectors_DecoderAgreesAndCostsLess() =>
+        Vp9BlockChoiceTestAsync("32x32 and 64x64 blocks", Vp9GrainyPanFrame, e => e.LargeBlocks = false, new[] { 9, 12 }, keyFrames: false, limit: 1);
+
+    /// <summary>Soft shapes that move by (3, 1) pixels a frame, and grain of up to 6 steps that is new in every frame.</summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9GrainyPanFrame(int w, int h, int n)
+    {
+        int cw = (w + 1) / 2, ch = (h + 1) / 2;
+        byte[] y = new byte[w * h], u = new byte[cw * ch], v = new byte[cw * ch];
+        var random = new Random(1000 + n);   // the same sequence in every run
+        for (int r = 0; r < h; r++)
+            for (int c = 0; c < w; c++)
+            {
+                double x = c - 3 * n, row = r - n;
+                y[r * w + c] = (byte)Math.Round(128 + 30 * Math.Sin(x * 0.11 + 2 * Math.Sin(row * 0.05)) * Math.Cos(row * 0.09) + random.Next(-6, 7));
+            }
+        for (int r = 0; r < ch; r++)
+            for (int c = 0; c < cw; c++)
+            {
+                double x = c - 1.5 * n, row = r - 0.5 * n;
+                u[r * cw + c] = (byte)Math.Round(128 + 12 * Math.Sin(x * 0.08) + random.Next(-2, 3));
+                v[r * cw + c] = (byte)Math.Round(128 + 12 * Math.Cos(row * 0.07) + random.Next(-2, 3));
+            }
+        return (y, u, v);
+    }
+
+    /// <summary>
+    /// Bands <paramref name="size"/> pixels wide, rows in the left half and columns in the right one, each moving along itself in its own direction, the first one
+    /// <paramref name="before"/> pixels outside the picture. 24 and 0: every other edge between two bands lies in the middle of 16x16 positions. 48 and 64: edges at 32, 80, 176 and 224,
+    /// in the middle of areas of 64x64, 32x32, 32x32 and 64x64.
+    /// </summary>
+    private static (byte[] Y, byte[] U, byte[] V) Vp9MovingBandsFrame(int w, int h, int n, int size, int before)
     {
         int cw = (w + 1) / 2, ch = (h + 1) / 2;
         byte[] y = new byte[w * h], u = new byte[cw * ch], v = new byte[cw * ch];
@@ -375,7 +414,7 @@ public abstract partial class CodecsTestBase
         (double X, double Y, int Band) Origin(int x, int row)
         {
             bool rows = x < w / 32 * 16;
-            int band = (rows ? row : x) / 24, moves = n * (band % 2 == 0 ? 1 + band % 3 : -1 - band % 3);
+            int band = ((rows ? row : x) + before) / size, moves = n * (band % 2 == 0 ? 1 + band % 3 : -1 - band % 3);
             return rows ? (x - moves, row, band) : (x, row - moves, band + 40);
         }
         double Wave(double x, double row, int band, double fine) =>

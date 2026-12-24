@@ -69,7 +69,9 @@ internal static class Vp9IArg
     /// Then the two that can be the other one, and which of a block's two is the one all have (0 or 1: its sign bias).
     /// </summary>
     public const int Compound = SameFrame + 4, CompoundOther = Compound + 1, CompoundPlace = Compound + 3;
-    public const int Count = Compound + 4;
+    /// <summary>Where the areas' ints start in the scratch buffer (<see cref="Vp9LargeBlockKernels"/>).</summary>
+    public const int Areas = Compound + 4;
+    public const int Count = Areas + 1;
 
     /// <summary>Where the values of the segment of the block with record <paramref name="rec"/> start.</summary>
     public static int Of(ArrayView<int> mi, int rec) => Segments + mi[rec * Vp9Mi.Stride + Vp9Mi.SegmentId] * SegmentStride;
@@ -155,6 +157,8 @@ internal static class Vp9InterEncodeKernels
     public const int SetupWhole = 0;
     /// <summary>The leaves <see cref="Vp9IntraEncodeKernels.IntraTestKernel"/> chose, as one intra block each; the others stay as they are.</summary>
     public const int SetupIntra = 1;
+    /// <summary>Every leaf as the parts that cost least, once more (<see cref="SetupTry"/>).</summary>
+    public const int SetupKept = 2;
     /// <summary>A leaf in parts, by tries (<see cref="SetupTry"/>).</summary>
     public const int SetupTries = 4;
     /// <summary>What a leaf can be: one block, four of 8x8, two of 16x8, two of 8x16.</summary>
@@ -216,7 +220,8 @@ internal static class Vp9InterEncodeKernels
             }
         }
         int part = Whole;
-        if (phase >= SetupTries & !still)
+        if (phase == SetupKept & !still) part = (int)costs[2 * cols16 * ((miRows + 1) >> 1) + index];
+        else if (phase >= SetupTries & !still)
         {
             int tried = (phase - SetupTries) >> 2, next = (phase - SetupTries) & 3, kept = Whole, keptAt = 2 * cols16 * ((miRows + 1) >> 1) + index;
             if (tried != Whole)
@@ -288,7 +293,12 @@ internal static class Vp9InterEncodeKernels
             first = always;
             second = other;
         }
-        int mv = vectors[(a[Vp9IArg.SameFrame + first] - 1) * leaves + leaf], mv1 = vectors[(a[Vp9IArg.SameFrame + second] - 1) * leaves + leaf];
+        int mv = 0, mv1 = 0;
+        if (a[Vp9IArg.Of(mi, miRow * miCols + miCol) + Vp9IArg.Still] == 0)   // a segment of still blocks has zero vectors, both
+        {
+            mv = vectors[(a[Vp9IArg.SameFrame + first] - 1) * leaves + leaf];
+            mv1 = vectors[(a[Vp9IArg.SameFrame + second] - 1) * leaves + leaf];
+        }
         if (choose == 0)
         {
             int shape = LeafShape(miRow, miCol, miRows, miCols);
@@ -311,15 +321,17 @@ internal static class Vp9InterEncodeKernels
     /// <summary>
     /// One thread per 16x16 position: the interpolation filter of its blocks, by tries. <paramref name="tried"/> 1 or 2: the filter its blocks had in the last coding, which
     /// costs <paramref name="costs"/>[2 * leaf + 1]; the better one stays in <paramref name="filters"/>, its cost in [2 * leaf]. 0: there was none yet, that cost is EIGHTTAP's.
-    /// Then the blocks get the filter <paramref name="next"/>, with 0 the one that stays. A vector of whole pixels in luma and chroma needs none: always EIGHTTAP.
+    /// -1: nothing was tried since the one that stays is known. Then the blocks get the filter <paramref name="next"/>, with 0 the one that stays. A vector of whole pixels in luma and
+    /// chroma needs none: always EIGHTTAP.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FilterKernel(Index1D index, ArrayView<int> a, ArrayView<int> mi, ArrayView<long> costs, ArrayView<int> filters, int tried, int next)
     {
         int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows], grid = a[Vp9RArg.GridOffset];
         int leaf = index, cols16 = (miCols + 1) >> 1, r16 = leaf / cols16, c16 = leaf - r16 * cols16;
-        int kept = tried == 0 ? (int)Vp9Interp.EightTap : filters[leaf], fraction = (a[Vp9RArg.SsX] | a[Vp9RArg.SsY]) != 0 ? 15 : 7;
-        if (tried != 0)
+        int kept = (int)Vp9Interp.EightTap;
+        if (tried != 0) kept = filters[leaf];
+        if (tried > 0)
         {
             long cost = costs[leaf * 2 + 1];
             if (cost < costs[leaf * 2])
@@ -336,13 +348,18 @@ internal static class Vp9InterEncodeKernels
             if (miRow < miRows & miCol < miCols) starts = mi[grid + rec] == rec;
             if (starts)
             {
-                // in 1/8 luma pixels: where chroma has half as many, 16 is its whole pixel. The second vector is 0 without a second reference
-                int mv = mi[b + Vp9Mi.Mv0], mv1 = mi[b + Vp9Mi.Mv1];
-                int part = (Vp9ParseKernels.MvRow(mv) | Vp9ParseKernels.MvCol(mv) | Vp9ParseKernels.MvRow(mv1) | Vp9ParseKernels.MvCol(mv1)) & fraction;
+                int part = Fraction(a, mi[b + Vp9Mi.Mv0], mi[b + Vp9Mi.Mv1]);
                 mi[b + Vp9Mi.Interp] = part == 0 ? (int)Vp9Interp.EightTap : next != 0 ? next : kept;
             }
         }
     }
+
+    /// <summary>
+    /// 0 where a block with the vectors <paramref name="mv"/> and <paramref name="mv1"/> (0 without a second reference) takes whole pixels in luma and chroma, which no filter changes.
+    /// In 1/8 luma pixels: where chroma has half as many, 16 is its whole pixel.
+    /// </summary>
+    internal static int Fraction(ArrayView<int> a, int mv, int mv1) =>
+        (Vp9ParseKernels.MvRow(mv) | Vp9ParseKernels.MvCol(mv) | Vp9ParseKernels.MvRow(mv1) | Vp9ParseKernels.MvCol(mv1)) & ((a[Vp9RArg.SsX] | a[Vp9RArg.SsY]) != 0 ? 15 : 7);
 
     /// <summary><see cref="ForwardKernel"/>'s variant for a reference, or two, that are being tried (<see cref="ReferenceKernel"/>, <see cref="CompoundKernel"/>).</summary>
     public const int OtherReference = 3;
@@ -388,6 +405,8 @@ internal static class Vp9InterEncodeKernels
             int miRow = leafRow + (q >> 1), miCol = leafCol + (q & 1), rec = miRow * miCols + miCol, b = rec * Vp9Mi.Stride;
             bool starts = false;
             if (miRow < miRows & miCol < miCols) starts = mi[grid + rec] == rec;
+            // larger blocks: Vp9LargeBlockKernels; an inter frame's intra blocks: Vp9IntraEncodeKernels
+            if (starts) starts = mi[b + Vp9Mi.SbType] <= Vp9Mi.Block8x8 + 3 & mi[b + Vp9Mi.Ref0] > Vp9Mi.IntraFrame;
             if (starts)
             {
                 int e = tb + Vp9PLayout.SbBlocks + mi[b + Vp9Mi.TableSlot] * Vp9PLayout.BlkStride;

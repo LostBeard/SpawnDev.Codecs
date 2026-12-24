@@ -32,7 +32,7 @@ internal static class Vp9IntraEncodeKernels
 
     /// <summary>
     /// One thread per 16x16 position of an inter frame, once its inter blocks have their levels: whether one intra block would cost less than they do
-    /// (<paramref name="costs"/>[2 * position]). Tried are DC, V, H and TM with the block's largest transform size, predicted from the source's pixels above and left (the
+    /// (<paramref name="costs"/>[2 * position], then what the intra block costs, where that is less). Tried are DC, V, H and TM with the block's largest transform size, predicted from the source's pixels above and left (the
     /// reconstruction's are not made yet). <paramref name="costs"/>[2 * position + 1]: 1 where it would, for <see cref="Vp9InterEncodeKernels.SetupIntra"/>;
     /// <paramref name="found"/>: how many positions, how many of them because their segment has only intra blocks (<see cref="Vp9IArg.Reference"/>: a position of a segment that names
     /// a reference is what that says, whatever it costs), then how many on each anti-diagonal (row + col).
@@ -135,6 +135,7 @@ internal static class Vp9IntraEncodeKernels
         }
         bool intra = wanted < 0 ? cost < inter : wanted == Vp9Mi.IntraFrame;
         costs[leaf * 2 + 1] = intra ? 1 : 0;
+        if (intra & wanted < 0) costs[leaf * 2] = cost;   // what the larger blocks around are compared with
         if (intra)
         {
             Atomic.Add(ref found[0], 1);
@@ -166,7 +167,8 @@ internal static class Vp9IntraEncodeKernels
         int leafRow = rMin + i, leafCol = diag - leafRow;
         bool live = leafRow < leafRows & leafCol >= 0 & Vp9LargeIntraKernels.InTurn(leafRow, rows);
         int first = (leafRow * 2 * miCols + leafCol * 2) * Vp9Mi.Stride;
-        if (live) live = mi[first + Vp9Mi.Ref0] == Vp9Mi.IntraFrame;
+        // not where a larger inter block has the position (Vp9LargeBlockKernels): the record is still there then, but the grid names the block's
+        if (live) live = mi[a[Vp9RArg.GridOffset] + first / Vp9Mi.Stride] * Vp9Mi.Stride == first & mi[first + Vp9Mi.Ref0] == Vp9Mi.IntraFrame;
         if (!live) return;
 
         // 2688 bytes of function-scope arrays per thread (see Vp9InterEncodeKernels.ForwardKernel): the residual; the coefficients, then the
