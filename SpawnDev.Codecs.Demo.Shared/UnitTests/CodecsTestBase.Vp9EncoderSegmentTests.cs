@@ -55,14 +55,17 @@ public abstract partial class CodecsTestBase
             foreach (var (name, w, h, q, tiles, resilient, make) in cases)
             {
                 int cols = (w + 15) / 16, rows = (h + 15) / 16, cw = (w + 1) / 2, ch = (h + 1) / 2;
+                bool active = name == "by activity";
                 byte[] Y(int t)
                 {
                     var p = Vp8PanPlane(w, h, 1, 0.75, 0.25, t, 0);
                     for (int y = 0; y < h; y++)
                         for (int x = 0; x < w; x++)
                         {
-                            double fine = Math.Sin((x - 0.75 * t) * 1.9 + y * 0.7) * Math.Cos((y - 0.25 * t) * 1.6);
-                            p[y * w + x] = (byte)Math.Clamp((int)Math.Round(p[y * w + x] + fine * (y < h / 2 ? 3 : 34)), 0, 255);
+                            double fine = Math.Sin((x - 0.75 * t) * 1.9 + y * 0.7) * Math.Cos((y - 0.25 * t) * 1.6), wave = p[y * w + x];
+                            // by activity: the slow wave alone would be as busy as the lower half
+                            if (active && y < h / 2) wave = 128 + (wave - 128) * 0.15;
+                            p[y * w + x] = (byte)Math.Clamp((int)Math.Round(wave + fine * (y < h / 2 ? active ? 8 : 3 : 34)), 0, 255);
                         }
                     return p;
                 }
@@ -108,7 +111,8 @@ public abstract partial class CodecsTestBase
                     if (n != without)
                     {
                         bool anew = n == 0 || resilient || n == without + 1;
-                        if (said.UpdateData != (anew || n == featuresChange)) failures.Add($"{f}: features {(said.UpdateData ? "" : "not ")}sent");
+                        // a key frame has no references to name, so that the frame after it has other features
+                        if (said.UpdateData != (anew || n == featuresChange || names && n == 1)) failures.Add($"{f}: features {(said.UpdateData ? "" : "not ")}sent");
                         if (mapped && said.UpdateMap != (anew || n == mapChanges)) failures.Add($"{f}: map {(said.UpdateMap ? "" : "not ")}sent");
                         if (mapped && said.TemporalUpdate != (!anew && n == mapChanges)) failures.Add($"{f}: map {(said.TemporalUpdate ? "" : "not ")}predicted from the last one");
                         // what the blocks are

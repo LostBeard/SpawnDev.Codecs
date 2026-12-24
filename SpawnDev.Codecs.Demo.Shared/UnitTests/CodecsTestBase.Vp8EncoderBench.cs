@@ -101,7 +101,8 @@ public abstract partial class CodecsTestBase
             int w = int.Parse(size[0], CultureInfo.InvariantCulture), h = int.Parse(size[1], CultureInfo.InvariantCulture);
             clips.Add((name, w, h, FfmpegOracle.DecodeVideoI420(file, ext, w, h).Take(count).ToList()));
         }
-        if (Environment.GetEnvironmentVariable(variable) is { Length: > 0 } path) Add(Path.GetFileName(path), File.ReadAllBytes(path), Path.GetExtension(path));
+        if (Environment.GetEnvironmentVariable(variable) is { Length: > 0 } paths)
+            foreach (string path in paths.Split(';', StringSplitOptions.RemoveEmptyEntries)) Add(Path.GetFileName(path), File.ReadAllBytes(path), Path.GetExtension(path));
         else
             foreach (var v in Vp8Vectors().Where(v => v.Name is "vp80-03-segmentation-1410.ivf" or "vp80-00-comprehensive-015.ivf"))
                 Add(v.Name + " decoded", v.File, ".ivf");

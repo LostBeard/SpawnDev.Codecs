@@ -202,4 +202,108 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>
+    /// Where the bits of inter frames go, in libvpx's streams and in ours, on the clips of <see cref="Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx"/>: the symbols our decoder counts,
+    /// each kind at its own entropy (what perfectly adapted probabilities would make of it); the coefficients have the rest. Then the blocks: how many of each size, how many
+    /// vectors and nonzero levels are coded.
+    /// </summary>
+    [TestMethod(Timeout = 1800000)]
+    public async Task Bench_Vp9_WhereTheBitsOfInterFramesGo()
+    {
+        RequireBenchmarks();
+        FfmpegOracle.RequireAvailable();
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            int count = int.Parse(Environment.GetEnvironmentVariable("VP9_BENCH_FRAMES") ?? "8", CultureInfo.InvariantCulture);
+            // groups of counts: how many symbols each group's tree has
+            static double Bits(int[] c, int at, int groups, int symbols)
+            {
+                double bits = 0;
+                for (int g = 0; g < groups; g++)
+                {
+                    double all = 0;
+                    for (int k = 0; k < symbols; k++) all += c[at + g * symbols + k];
+                    for (int k = 0; k < symbols; k++)
+                        if (c[at + g * symbols + k] is > 0 and var n) bits -= n * Math.Log2(n / all);
+                }
+                return bits;
+            }
+            string[] kinds = { "partitions", "skip flags", "intra modes", "references", "inter modes", "filters", "transform sizes", "vectors" };
+            foreach (var (name, w, h, clip) in Vp8BenchClips(count, "VP9_BENCH_CLIP"))
+            {
+                async Task ReportAsync(string stream, List<byte[]> packets, double psnr)
+                {
+                    using var dec = new Vp9DecoderGpu(acc);
+                    var bits = new double[kinds.Length];
+                    var sizes = new long[16];
+                    long total = 0, vectors = 0, blocks = 0, levels = 0, chroma = 0, tokens = 0, intra = 0;
+                    var transforms = new long[4];   // nonzero levels by transform size
+                    for (int n = 0; n < packets.Count; n++)
+                    {
+                        await dec.DecodePacketAsync(packets[n]);
+                        if (n == 0) continue;
+                        total += packets[n].Length;
+                        var c = await dec.Pipeline.Parser.ReadCountsAsync();
+                        bits[0] += Bits(c, Vp9Cnt.Partition, 16, 4);
+                        bits[1] += Bits(c, Vp9Cnt.Skip, 3, 2);
+                        bits[2] += Bits(c, Vp9Cnt.YMode, 4, 10) + Bits(c, Vp9Cnt.UvMode, 10, 10);
+                        bits[3] += Bits(c, Vp9Cnt.IntraInter, 4, 2) + Bits(c, Vp9Cnt.CompInter, 5, 2) + Bits(c, Vp9Cnt.SingleRef, 10, 2) + Bits(c, Vp9Cnt.CompRef, 5, 2);
+                        bits[4] += Bits(c, Vp9Cnt.InterMode, 7, 4);
+                        bits[5] += Bits(c, Vp9Cnt.SwitchableInterp, 4, 3);
+                        bits[6] += Bits(c, Vp9Cnt.Tx32, 2, 4) + Bits(c, Vp9Cnt.Tx16, 2, 3) + Bits(c, Vp9Cnt.Tx8, 2, 2);
+                        bits[7] += Bits(c, Vp9Cnt.MvJoints, 1, 4);
+                        for (int k = 0; k < 2; k++)
+                        {
+                            int m = Vp9Cnt.MvComp + k * Vp9Cnt.MvCompStride;
+                            bits[7] += Bits(c, m + Vp9Cnt.MvSign, 1, 2) + Bits(c, m + Vp9Cnt.MvClasses, 1, 11) + Bits(c, m + Vp9Cnt.MvClass0, 1, 2) + Bits(c, m + Vp9Cnt.MvBits, 10, 2)
+                                + Bits(c, m + Vp9Cnt.MvClass0Fp, 2, 4) + Bits(c, m + Vp9Cnt.MvFp, 1, 4) + Bits(c, m + Vp9Cnt.MvClass0Hp, 1, 2) + Bits(c, m + Vp9Cnt.MvHp, 1, 2);
+                        }
+                        for (int g = 0; g < 16; g++)   // four contexts a size: 8x8, 16x16, 32x32, 64x64; whole, two halves over each other, two beside each other, quarters
+                            for (int k = 0; k < 4; k++) sizes[g / 4 * 4 + k] += c[Vp9Cnt.Partition + g * 4 + k];
+                        for (int k = 0; k < 4; k++) vectors += c[Vp9Cnt.MvJoints + k];
+                        for (int k = 0; k < 28; k++) blocks += c[Vp9Cnt.InterMode + k];
+                        for (int k = 0; k < 4; k++) intra += c[Vp9Cnt.IntraInter + 2 * k];
+                        for (int k = 0; k < 576; k++)
+                        {
+                            long some = c[Vp9Cnt.Coef + 4 * k + 1] + c[Vp9Cnt.Coef + 4 * k + 2];   // transform size, plane type, intra or inter, six bands of six contexts
+                            levels += some;
+                            transforms[k / 144] += some;
+                            if (k / 72 % 2 == 1) chroma += some;
+                            tokens += c[Vp9Cnt.Coef + 4 * k] + c[Vp9Cnt.Coef + 4 * k + 1] + c[Vp9Cnt.Coef + 4 * k + 2];
+                        }
+                    }
+                    int frames = packets.Count - 1;
+                    double rest = 8.0 * total - bits.Sum();
+                    Console.WriteLine($"[report] {name}, {stream}: {psnr:F2} dB, {(double)total / frames:F0} B an inter frame; of these " +
+                        string.Join(", ", kinds.Select((k, i) => $"{k} {bits[i] / 8 / frames:F0}")) + $", coefficients {rest / 8 / frames:F0} B ({(double)levels / frames:F0} levels, {(double)chroma / frames:F0} of them chroma, by transform size {string.Join("/", transforms.Select(k => $"{(double)k / frames:F0}"))}, {(double)tokens / frames:F0} tokens, " +
+                        $"{rest / Math.Max(1, levels):F2} bits a level); {(double)blocks / frames:F0} inter and {(double)intra / frames:F0} intra blocks, {(double)vectors / frames:F0} vectors; " +
+                        string.Join(", ", Enumerable.Range(0, 4).Reverse().Select(k => $"{8 << k}: {string.Join("/", Enumerable.Range(0, 4).Select(i => $"{(double)sizes[k * 4 + i] / frames:F0}"))}")));
+                }
+                foreach (int q in new[] { 15, 28, 40, 54 })
+                {
+                    var ivf = FfmpegOracle.EncodeVideoI420(clip, w, h, ".ivf", new[] { "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", $"{q}", "-qmin", $"{q}", "-qmax", $"{q}",
+                        "-deadline", "good", "-cpu-used", "0", "-auto-alt-ref", "0", "-lag-in-frames", "0", "-g", "9999", "-frame-parallel", "0" });
+                    await ReportAsync($"libvpx q {q}", Vp9Packets.ReadFile(ivf).ToList(), LumaPsnr(clip, FfmpegOracle.DecodeVideoI420(ivf, ".ivf", w, h), w, h));
+                }
+                using var enc = new Vp9EncoderGpu(acc);
+                foreach (int q in new[] { 40, 80, 125, 180 })
+                {
+                    enc.Reset();
+                    var packets = new List<byte[]>();
+                    var recon = new List<byte[]>();
+                    foreach (var frame in clip)
+                    {
+                        var (y, u, v) = Vp8BenchPlanes(frame, w, h);
+                        packets.Add((await enc.EncodeFrameAsync(y, u, v, w, h, q)).Bytes);
+                        recon.Add(await enc.ReadReconAsync());
+                    }
+                    await ReportAsync($"ours q {q}", packets, LumaPsnr(clip, recon, w, h));
+                }
+            }
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

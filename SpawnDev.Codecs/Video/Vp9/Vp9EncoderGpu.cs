@@ -242,24 +242,23 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     /// <summary>
     /// Inter frames' quantizer, in 1/128 of a step: a coefficient below <see cref="InterZbinQ7"/> is dropped, the rest
-    /// are rounded with <see cref="InterRoundQ7"/> (64, 64 = round to nearest; libvpx: 80 to 84, 48).
-    /// 100 / 48 is measured (DemoConsole vp9-encode-bench, 2026-11-12, two ComfyUI clips, 48 frames, q 20 to 130):
-    /// against round to nearest the same luma PSNR costs 33% (512x512) and 39% (832x480) fewer bytes, the same RGB
-    /// PSNR 23% and 28% fewer. Round to nearest spends bits re-coding the previous frame's quantization noise. Larger
-    /// dead zones (up to 120) gain nothing more in luma and lose in chroma; 86 / 42 gains 30% and 35%.
+    /// are rounded with <see cref="InterRoundQ7"/> (64, 64 = round to nearest). What that leaves is a proposal: <see cref="Vp9EncodeCost.Levels"/> lowers a level or ends the block
+    /// earlier where that costs less by <see cref="InterLambdaDivisor"/>. 80 / 64 is measured with that (2026-12-23, two real clips, 8 frames, q 40 to 180): together with intra
+    /// blocks' 64 / 64 the same luma PSNR takes 2.2 and 1.1 % fewer bytes than with 100 / 48 and 80 / 48; 64 / 64 is as good on one clip and worse on the other.
+    /// Without a lambda nothing is lowered, and rounding to nearest spends bits re-coding the noise of the frame before (100 / 48 took a third fewer bytes then).
     /// </summary>
-    internal int InterZbinQ7 { get; set; } = 100;
+    internal int InterZbinQ7 { get; set; } = 80;
     /// <summary>See <see cref="InterZbinQ7"/>.</summary>
-    internal int InterRoundQ7 { get; set; } = 48;
+    internal int InterRoundQ7 { get; set; } = 64;
 
-    /// <summary>Intra blocks' quantizer, as <see cref="InterZbinQ7"/>. 80 / 48 is measured together with <see cref="IntraLambdaDivisor"/>.</summary>
-    internal int IntraZbinQ7 { get; set; } = 80;
+    /// <summary>Intra blocks' quantizer, as <see cref="InterZbinQ7"/>, measured together with it.</summary>
+    internal int IntraZbinQ7 { get; set; } = 64;
     /// <summary>See <see cref="IntraZbinQ7"/>.</summary>
-    internal int IntraRoundQ7 { get; set; } = 48;
+    internal int IntraRoundQ7 { get; set; } = 64;
 
     /// <summary>
     /// Intra modes are chosen by squared error + bits * AC step squared over this (in the transforms' scale). libvpx's own multiplier is about 1 / 8.7 of the
-    /// step squared. 16 with the dead zone 80 / 48 is measured (2026-12-23, two real clips, 8 frames, q 40 to 180): against 8 with rounding to nearest, key frames of the same luma
+    /// step squared. 16 is measured (2026-12-23, two real clips, 8 frames, q 40 to 180; with the dead zone 80 / 48 and no choice of levels): against 8 with rounding to nearest, key frames of the same luma
     /// PSNR take 2.4 and 5.3 % fewer bytes; 32 takes 1.7 % fewer on one clip and 0.6 % more on the other. With <see cref="InterLambdaDivisor"/> 8 in place of 16 the whole clips
     /// take 3.9 and 6.5 % fewer.
     /// </summary>
@@ -757,7 +756,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         long largeIntraInts = Math.Max(DiagonalUnits(miCols, miRows, 2) * (long)Vp9LargeIntraKernels.ThreadInts(2, ssX, ssY), DiagonalUnits(miCols, miRows, 3) * (long)Vp9LargeIntraKernels.ThreadInts(3, ssX, ssY));
         _scratch = _acc.Allocate1D<int>(Math.Max(Math.Max(predUnits * Vp9InterPred.RegionScratchInts, ((long)sbCount * _dqStride >> 2) * 5),
             Math.Max(Math.Max(intraThreads * Vp9IntraEncodeKernels.ThreadInts, largeIntraInts), Math.Max((long)miCount * Vp9InterPred.ScratchInts, (long)LargeUnits(miCols, miRows, 2) * Vp9LargeBlockKernels.ThreadInts))));
-        // _tile: one slot per tile, allocated per frame for its grid (EncodeBlocksAsync)
+        _tile = null;   // one slot per tile, allocated per frame for its grid (EncodeBlocksAsync)
         _mvs = _acc.Allocate1D<int>(leafCount);
         _mvs.MemSetToZero();
         _mvsSet = false;

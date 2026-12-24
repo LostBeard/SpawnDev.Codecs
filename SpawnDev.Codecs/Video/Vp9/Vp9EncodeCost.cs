@@ -204,12 +204,13 @@ internal static class Vp9EncodeCost
     }
 
     /// <summary>
-    /// A transform block's coefficients (at the start of <paramref name="coefs"/>, raster order) to levels in place; returns what they cost. All of them become 0
-    /// when that costs no more. The coefficients are 8 times the orthonormal transform's at every size, also at 32x32, where VP9's are half of that and a level stands for
+    /// A transform block's coefficients (at the start of <paramref name="coefs"/>, raster order) to levels in place; returns what they cost. In scan order each level is
+    /// the rounded one or the one below it, whichever costs less where it is (what it does to the contexts after it is not looked at), and the block ends where that costs
+    /// least, also at the start: no levels. The coefficients are 8 times the orthonormal transform's at every size, also at 32x32, where VP9's are half of that and a level stands for
     /// half of level * step: the same level. <paramref name="model"/>: transform size * 4 + chroma * 2 + inter; <paramref name="start"/>: the first coefficient's context.
     /// </summary>
     /// <param name="depth">The samples' bits, 8, 10 or 12: how large a coefficient a decoder has to hold.</param>
-    /// <param name="lossless">Every level stays, and leaving them out is no choice for the caller either. The dead zone and the rounding must be 0.</param>
+    /// <param name="lossless">Every level stays as it is, and leaving them out is no choice for the caller either. The dead zone and the rounding must be 0.</param>
     /// <param name="eob">The tokens to code: up to the last nonzero level in scan order.</param>
     /// <param name="nothing">The squared error with every level 0; in a lossless frame, if there are any, <see cref="Never"/>.</param>
     public static long Levels(ArrayView<int> coefs, ArrayView<int> ctx, ArrayView<int> t, int tx, int scan, int model, int start, int dcQ, int acQ,
@@ -217,64 +218,85 @@ internal static class Vp9EncodeCost
     {
         // a decoder's coefficients have 8 bits more than the samples, with their sign; levels are kept in 16
         int count = 16 << (2 * tx), limit = ((tx == 3 ? 65536 : 32768) << (depth - 8)) - 1;
-        // The sums of squares of numbers below 2^20 (12 bits: 4095 * 32 * 8), in three parts that each fit 32 bits: with x = 1024 h + l, x^2 = 2^20 h^2 + 2^11 h l + l^2
-        int high = 0, middle = 0, low = 0, zeroHigh = 0, zeroMiddle = 0, zeroLow = 0;
-        for (int j = 0; j < count; j++)
+        int probs = Vp9Ctx.Coef + model * 108, last = 0;
+        // The sum of squares of numbers below 2^20 (12 bits: 4095 * 32 * 8), in three parts that each fit 32 bits: with x = 1024 h + l, x^2 = 2^20 h^2 + 2^11 h l + l^2
+        int high = 0, middle = 0, low = 0;
+        for (int c = 0; c < count; c++)   // every scan starts with the DC
         {
-            int q = j == 0 ? dcQ : acQ, v = coefs[j], magnitude = v < 0 ? -v : v;
-            int level = Vp9ForwardQuantizerGpu.LevelOf(magnitude, q, zbinQ7, roundQ7, limit);
-            if (level > Vp9EncT.MaxMagnitude) level = Vp9EncT.MaxMagnitude;   // 12 bits with the finest steps, and transforms of 32x32
-            int off = magnitude - level * q, h = off >> 10, l = off & 1023;
+            int q = c == 0 ? dcQ : acQ, v = coefs[t[scan + c] & 1023], magnitude = v < 0 ? -v : v, h = magnitude >> 10, l = magnitude & 1023;
             high += h * h;
             middle += h * l;
             low += l * l;
-            h = magnitude >> 10;
-            l = magnitude & 1023;
-            zeroHigh += h * h;
-            zeroMiddle += h * l;
-            zeroLow += l * l;
-            coefs[j] = v < 0 ? -level : level;
+            if (magnitude * 128 >= zbinQ7 * q & magnitude + ((roundQ7 * q) >> 7) >= q) last = c + 1;   // LevelOf is not 0
         }
-        long error = ((long)high << 20) + ((long)middle << 11) + low, zero = ((long)zeroHigh << 20) + ((long)zeroMiddle << 11) + zeroLow;
-        int end = 0;
-        for (int j = 0; j < count; j++)
-            if (coefs[t[scan + j] & 1023] != 0) end = j + 1;
-        if (lossless & end > 0) zero = Never;
-        long cost = error + ((lambda * Tokens(coefs, ctx, t, tx, scan, model, start, end)) >> 9);
-        long none = zero + ((lambda * Bit(t, 0, ctx[Vp9Ctx.Coef + model * 108 + start * 3])) >> 9);   // the end-of-block symbol alone
-        bool drop = end > 0 & none <= cost;
-        if (drop)
-        {
-            for (int j = 0; j < count; j++) coefs[j] = 0;
-            end = 0;
-            cost = none;
-        }
-        eob = end;
-        nothing = zero;
-        return cost;
-    }
-
-    /// <summary>The price of the tokens <see cref="Vp9BlockSymbols"/> writes for a transform block, its levels at the start of <paramref name="levels"/>.</summary>
-    private static int Tokens(ArrayView<int> levels, ArrayView<int> ctx, ArrayView<int> t, int tx, int scan, int model, int start, int eob)
-    {
-        int n = 16 << (2 * tx), probs = Vp9Ctx.Coef + model * 108, price = 0;
-        int last = eob < n ? eob : n - 1;   // the end-of-block symbol, unless the block is full
-        bool check = true;
+        long zero = ((long)high << 20) + ((long)middle << 11) + low;
+        // the tokens' price and the error the levels take away, up to here; the cheapest end so far, its cost without `zero`
+        long saved = 0, best = long.MaxValue;
+        int price = 0, end = 0;
+        bool check = true;   // a block can end here: the level before is not 0
         for (int c = 0; c <= last; c++)
         {
-            int entry = t[scan + c], context = start;
-            if (c > 0) context = (1 + Vp9BlockSymbols.Energy(levels[(entry >> 10) & 1023]) + Vp9BlockSymbols.Energy(levels[entry >> 20])) >> 1;
-            int at = probs + (Vp9ParseKernels.CoefBand(tx, c) * 6 + context) * 3;
-            bool more = c < eob;
-            int m = 0, p0 = ctx[at], p1 = ctx[at + 1], pivot = ctx[at + 2];
-            if (more) m = levels[entry & 1023];
-            if (m < 0) m = -m;
-            if (check) price += t[Vp9EncT.BitCost + (more ? 256 - p0 : p0)];
-            if (more) price += t[Vp9EncT.BitCost + (m != 0 ? 256 - p1 : p1)];
-            if (m > 0) price += t[Vp9EncT.BitCost + (m > 1 ? 256 - pivot : pivot)] + t[Vp9EncT.ValueCost + (m < Vp9EncT.MaxMagnitude ? m : Vp9EncT.MaxMagnitude)];
-            if (m > 1) price += t[Vp9EncT.TokenCost + pivot * 9 + Vp9BlockSymbols.TokenOf(m) - 2];
-            check = m != 0;
+            int entry = 0, at = 0, more = 0, stop = 0;   // no end-of-block symbol where the block is full
+            if (c < count)
+            {
+                entry = t[scan + c];
+                int context = start;
+                if (c > 0) context = (1 + Vp9BlockSymbols.Energy(coefs[(entry >> 10) & 1023]) + Vp9BlockSymbols.Energy(coefs[entry >> 20])) >> 1;
+                at = probs + (Vp9ParseKernels.CoefBand(tx, c) * 6 + context) * 3;
+                int p0 = ctx[at];
+                stop = t[Vp9EncT.BitCost + p0];
+                more = t[Vp9EncT.BitCost + 256 - p0];
+            }
+            if (check & (!lossless | c == last))
+            {
+                long ended = ((lambda * (price + stop)) >> 9) - saved;
+                if (ended < best)
+                {
+                    best = ended;
+                    end = c;
+                }
+            }
+            if (c < last)
+            {
+                int j = entry & 1023, q = c == 0 ? dcQ : acQ, v = coefs[j], magnitude = v < 0 ? -v : v;
+                int level = Vp9ForwardQuantizerGpu.LevelOf(magnitude, q, zbinQ7, roundQ7, limit);
+                bool clamped = level > Vp9EncT.MaxMagnitude;   // 12 bits with the finest steps, and transforms of 32x32
+                if (clamped) level = Vp9EncT.MaxMagnitude;
+                int token = Token(ctx, t, at, level);
+                if (level > 0)
+                {
+                    int off = magnitude - level * q;
+                    if (!lossless & !clamped)
+                    {
+                        int below = Token(ctx, t, at, level - 1);
+                        // (off + q)^2 - off^2: the error the lower level adds
+                        if (((lambda * (token - below)) >> 9) > (long)q * (2 * off + q))
+                        {
+                            level--;
+                            token = below;
+                        }
+                    }
+                    int value = level * q;
+                    saved += (long)value * (2 * magnitude - value);   // magnitude^2 - (magnitude - value)^2
+                }
+                price += token;
+                if (check) price += more;
+                check = level != 0;
+                coefs[j] = v < 0 ? -level : level;
+            }
         }
+        for (int c = end; c < count; c++) coefs[t[scan + c] & 1023] = 0;
+        eob = end;
+        nothing = lossless & last > 0 ? Never : zero;
+        return zero + best;
+    }
+
+    /// <summary>The price of the token <see cref="Vp9BlockSymbols"/> writes for a level of this <paramref name="magnitude"/>, with the three probabilities at <paramref name="at"/>, without the end-of-block check.</summary>
+    private static int Token(ArrayView<int> ctx, ArrayView<int> t, int at, int magnitude)
+    {
+        int p1 = ctx[at + 1], pivot = ctx[at + 2], price = t[Vp9EncT.BitCost + (magnitude != 0 ? 256 - p1 : p1)];
+        if (magnitude > 0) price += t[Vp9EncT.BitCost + (magnitude > 1 ? 256 - pivot : pivot)] + t[Vp9EncT.ValueCost + magnitude];
+        if (magnitude > 1) price += t[Vp9EncT.TokenCost + pivot * 9 + Vp9BlockSymbols.TokenOf(magnitude) - 2];
         return price;
     }
 }

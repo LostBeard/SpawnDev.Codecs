@@ -223,10 +223,9 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// The inter frames' dead zone (Vp9EncoderGpu.InterZbinQ7 / InterRoundQ7, default 100 / 48) against round to nearest
-    /// (64 / 64) at the same quantizer: a moving picture with fresh noise in every frame, which round to nearest
-    /// re-codes frame after frame. The default must be clearly smaller at nearly the same picture. (The setting itself
-    /// was chosen on real clips at equal PSNR: DemoConsole vp9-encode-bench.)
+    /// Levels by what they cost (Vp9EncodeCost.Levels, the default) against levels rounded to nearest, whatever they cost (no lambda, 64 / 64), at the same quantizer: a moving
+    /// picture with fresh noise in every frame, which round to nearest re-codes frame after frame. The default must be clearly smaller at nearly the same picture. (The settings
+    /// themselves were chosen on real clips at equal PSNR: Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx.)
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task Vp9EncoderGpu_InterDeadZone_SmallerThanRoundToNearest()
@@ -242,7 +241,7 @@ public abstract partial class CodecsTestBase
             for (int pass = 0; pass < 2; pass++)
             {
                 using var enc = new Vp9EncoderGpu(acc);
-                if (pass == 1) { enc.InterZbinQ7 = 64; enc.InterRoundQ7 = 64; }   // round to nearest
+                if (pass == 1) { enc.InterLambdaDivisor = 0; enc.InterZbinQ7 = 64; enc.InterRoundQ7 = 64; }   // round to nearest
                 using var dec = new Vp9DecoderGpu(acc);
                 worstPer[pass] = double.MaxValue;
                 for (int n = 0; n < frames; n++)
@@ -269,10 +268,10 @@ public abstract partial class CodecsTestBase
                     worstPer[pass] = Math.Min(worstPer[pass], 10 * Math.Log10(65025 / Math.Max(se / y.Length, 1e-9)));
                 }
             }
-            Console.WriteLine($"{acc.AcceleratorType}: {w}x{h} q{q} inter bytes dead zone {bytesPer[0]}, round to nearest {bytesPer[1]} " +
+            Console.WriteLine($"{acc.AcceleratorType}: {w}x{h} q{q} inter bytes by cost {bytesPer[0]}, round to nearest {bytesPer[1]} " +
                 $"({100.0 * bytesPer[0] / Math.Max(bytesPer[1], 1):F0}%), worst Y {worstPer[0]:F2} / {worstPer[1]:F2} dB");
-            True(bytesPer[0] * 100 <= bytesPer[1] * DeadZoneMaxPercent, $"dead zone {bytesPer[0]} B, round to nearest {bytesPer[1]} B: expected at most {DeadZoneMaxPercent}%");
-            True(worstPer[0] >= worstPer[1] - DeadZoneMaxLossDb, $"dead zone worst Y {worstPer[0]:F2} dB, round to nearest {worstPer[1]:F2} dB: more than {DeadZoneMaxLossDb} dB lower");
+            True(bytesPer[0] * 100 <= bytesPer[1] * DeadZoneMaxPercent, $"by cost {bytesPer[0]} B, round to nearest {bytesPer[1]} B: expected at most {DeadZoneMaxPercent}%");
+            True(worstPer[0] >= worstPer[1] - DeadZoneMaxLossDb, $"by cost worst Y {worstPer[0]:F2} dB, round to nearest {worstPer[1]:F2} dB: more than {DeadZoneMaxLossDb} dB lower");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -289,7 +288,7 @@ public abstract partial class CodecsTestBase
     /// probability anywhere desynchronizes the decoder within a frame); the inter frames' first byte says which
     /// kind they are (error_resilient_mode is its lowest bit); without choices, which use the frame's prices, the two
     /// reconstructions are the same pictures (the entropy coding does not change them, only the MV candidates can change
-    /// which mode codes an MV); and the adapting stream is smaller.
+    /// which mode codes an MV); and the adapting stream is smaller. With the choices each stream has another quality, so there the squared error with lambda * bits is compared.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task Vp9EncoderGpu_BackwardAdaptation_SmallerAndDecodes()
@@ -305,6 +304,8 @@ public abstract partial class CodecsTestBase
             {
                 int cw = (w + 1) / 2, ch = (h + 1) / 2;
                 var bytesPer = new int[2];
+                var errorPer = new long[2];   // of the inter frames, squared, all planes
+                int lambdaDivisor = 1;
                 var recons = new List<byte[]>[] { new(), new() };
                 for (int pass = 0; pass < 2; pass++)
                 {
@@ -314,6 +315,7 @@ public abstract partial class CodecsTestBase
                         enc.TransformSizes = enc.SmallBlocks = enc.LargeBlocks = enc.LargeIntraBlocks = enc.ForwardUpdates = false;
                         enc.InterLambdaDivisor = 0;
                     }
+                    lambdaDivisor = enc.InterLambdaDivisor;
                     using var dec = new Vp9DecoderGpu(acc);
                     for (int n = 0; n < frames; n++)
                     {
@@ -364,6 +366,8 @@ public abstract partial class CodecsTestBase
                             break;
                         }
                         bytesPer[pass] += bytes.Length;
+                        byte[] source = y.Concat(u).Concat(v).ToArray();
+                        for (int i = 0; i < source.Length; i++) errorPer[pass] += (recon[i] - source[i]) * (recon[i] - source[i]);
                         bool errorResilient = (bytes[0] & 1) != 0;
                         if (errorResilient != (pass == 1)) failures.Add($"{w}x{h} pass {pass} frame {n}: error_resilient_mode = {errorResilient}");
                     }
@@ -373,9 +377,18 @@ public abstract partial class CodecsTestBase
                 for (int n = 0; n < Math.Min(recons[0].Count, recons[1].Count); n++) if (recons[0][n].AsSpan().SequenceEqual(recons[1][n])) same++;
                 report.Add($"{same}/{frames} reconstructions identical");
                 if (!tools && same != frames) failures.Add($"{w}x{h}: only {same} of {frames} reconstructions are the same with and without adaptation");
-                int most = tools ? 100 : AdaptationMaxPercent;   // with every choice, error resilient frames have the changes in their headers
-                if (bytesPer[0] * 100 > bytesPer[1] * most)
-                    failures.Add($"{w}x{h}{(tools ? ", every choice" : "")}: adapting {bytesPer[0]} B, error resilient {bytesPer[1]} B: expected at most {most}%");
+                if (!tools && bytesPer[0] * 100 > bytesPer[1] * AdaptationMaxPercent)
+                    failures.Add($"{w}x{h}: adapting {bytesPer[0]} B, error resilient {bytesPer[1]} B: expected at most {AdaptationMaxPercent}%");
+                if (tools)
+                {
+                    // the encoder's own measure: a bit is worth step^2 / divisor in the transforms' scale, 64 times the pixels'
+                    double step = Vp9Dequantizer.AcQuant(q, 0), bit = step * step / lambdaDivisor / 64;
+                    double adapting = errorPer[0] + bit * 8 * bytesPer[0], resilient = errorPer[1] + bit * 8 * bytesPer[1];
+                    report.Add($"squared errors {errorPer[0]} and {errorPer[1]}, with the bytes' worth {100 * adapting / resilient:F1}%");
+                    // error resilient frames have the changes in their headers
+                    if (adapting > resilient)
+                        failures.Add($"{w}x{h}, every choice: adapting {bytesPer[0]} B with squared error {errorPer[0]}, error resilient {bytesPer[1]} B with {errorPer[1]}: {100 * adapting / resilient:F1}% of the cost, expected less");
+                }
             }
             Console.WriteLine($"{acc.AcceleratorType}: " + string.Join(" | ", report));
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));

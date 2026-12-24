@@ -200,11 +200,14 @@ public abstract partial class CodecsTestBase
                         for (int n = 0; n < packets.Count; n++) mux.WriteFrame(track, packets[n].Bytes, (1000L * n + 8) / 16, packets[n].Key, 63);   // 16 fps
                         mux.Finish();
                     }
-                    var theirs = FfmpegOracle.DecodeVideoI420(file.ToArray(), ".webm", w, h);
-                    ffmpeg = $"{theirs.Count} pictures";
-                    if (theirs.Count != expected.Count) failures.Add($"{tag}: ffmpeg shows {theirs.Count} pictures of {expected.Count}");
-                    for (int n = 0; n < Math.Min(theirs.Count, expected.Count); n++)
-                        if (!theirs[n].AsSpan().SequenceEqual(expected[n])) failures.Add($"{tag}: ffmpeg's picture {n} is not the encoder's reconstruction");
+                    foreach (string decoder in new[] { "libvpx-vp9", "vp9" })   // the reference decoder, and ffmpeg's own
+                    {
+                        var theirs = FfmpegOracle.DecodeVideoI420(file.ToArray(), ".webm", w, h, new[] { "-c:v", decoder });
+                        if (theirs.Count != expected.Count) failures.Add($"{tag}: {decoder} shows {theirs.Count} pictures of {expected.Count}");
+                        var others = Enumerable.Range(0, Math.Min(theirs.Count, expected.Count)).Where(n => !theirs[n].AsSpan().SequenceEqual(expected[n])).ToList();
+                        ffmpeg = $"{(decoder == "vp9" ? ffmpeg + ", " : "")}{decoder} {theirs.Count} pictures{(others.Count > 0 ? $", not the encoder's: {string.Join(" ", others)}" : "")}";
+                        if (others.Count > 0) failures.Add($"{tag}: {decoder}'s pictures {string.Join(" ", others)} are not the encoder's reconstruction");
+                    }
                 }
                 report.Add($"{tag}: {string.Join(", ", sizes)} B; next to a later picture {later} of {blocks} blocks predict from it; ffmpeg {ffmpeg}");
             }

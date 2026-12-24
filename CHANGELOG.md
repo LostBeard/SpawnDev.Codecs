@@ -14,6 +14,8 @@
   tokens on the CPU, from the same inputs.
   API: `Vp8FrameEntropyKernel.RunAsync` / `RunBatchAsync` take one `levels` view laid out by the new `Vp8LevelLayout` instead of four
   coefficient views, and `Vp8FrameEntropyBatchStrides` lost `Y4Stride`, `Y2Stride` and `UvStride`.
+- **FIXED: a VP9 encoder that got a smaller picture after a larger one threw** ("Unknown parent accelerator"; `VideoFileEncoderGpu` and `Vp9EncoderGpu`, since 1.1.0): it
+  had freed the buffer of the tiles and used it again, unless the new picture needed a larger one. A new encoder for every size was not affected.
 - **FIXED: VP9 files in BT.709 loaded with the colours of BT.601** (`WebMVideoLoaderGpu`, `VideoLoaderGpu`; since 1.1.0): the loaders did not
   look at the colour space in VP9's frame headers. They now convert by the matrix and range it names, as ffmpeg and ComfyUI do; `Vp9PictureFormat` has
   `ColorSpace`, `MatrixCoefficients` and `FullRange`. VP9 in MP4 reports the transfer characteristics its container names.
@@ -101,6 +103,7 @@
 - **VP9 files: every intra mode, transforms from 4x4 to 32x32, and blocks from 8x8 to 64x64, each chosen by squared error and bits together.** Until now a
   frame was one grid of 16x16 blocks, key frames with DC prediction only. On moving shapes (288x288, five frames) 8x8 blocks alone, off / on: key frame 8768 /
   8032 bytes at 10 % less squared error, the four inter frames 18072 / 15006 bytes at 10 % less (q 80).
+  The levels themselves are chosen that way too, each one and where a block ends.
 - **AV1 files: blocks from 8x8 to 64x64, palettes, and mode choices by their real cost.** Until now every block was 16x16. Moving edges now get 8x8 blocks
   with a motion vector each, still areas one block of up to 64x64, with transforms as large where they pay. Intra blocks can have a palette of two to eight
   colours, for screens (a 352x288 screen's key frame: 69752 / 20519 bytes, off / on, at a luma error of 1.10 / 0.15). Intra modes are weighed by the bits they

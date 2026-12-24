@@ -109,6 +109,38 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    /// <summary>One encoder makes files of large pictures, then of smaller ones, in every codec and in other VP9 formats: each file is the one a new encoder makes.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
+    public async Task VideoFileEncoder_LargePicturesThenSmall_SameFilesAsNewEncoders()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            RequireFeatures(acc, SerialStreamKernels);
+            using var encoder = new VideoFileEncoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (name, options) in new (string, VideoFileEncodeOptions)[]
+            {
+                ("VP8", new() { Codec = VideoCodec.Vp8, Container = VideoContainer.WebM }),
+                ("VP9", new() { Codec = VideoCodec.Vp9, Container = VideoContainer.WebM }),
+                ("VP9 4:4:4, 10 bits", new() { Codec = VideoCodec.Vp9, Vp9Chroma = ChromaSampling.Yuv444, Vp9BitDepth = 10, Container = VideoContainer.WebM }),
+                ("AV1", new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM }),
+            })
+                foreach (var (w, h) in new[] { (272, 144), (79, 45), (64, 64), (144, 80) })
+                {
+                    var frames = TestFrames(w, h, 3, smooth: true);
+                    byte[] file;
+                    try { file = await encoder.EncodeAsync(frames, w, h, 24, 1, null, options); }
+                    catch (Exception ex) { failures.Add($"{name} {w}x{h}: {ex.GetType().Name}: {ex.Message}"); continue; }
+                    using var other = new VideoFileEncoderGpu(acc);
+                    byte[] expected = await other.EncodeAsync(frames, w, h, 24, 1, null, options);
+                    if (!file.AsSpan().SequenceEqual(expected)) failures.Add($"{name} {w}x{h}: {file.Length} bytes, {expected.Length} from a new encoder, not the same");
+                }
+            True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(12)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>
     /// Files of every kind of format: our decoder and ffmpeg show the same pictures in the file's own format, close to the frames converted by the formulas (lossless RGB: the
     /// frames' own bytes), and the container says what they are. One is coded for a bitrate, in two passes. Our loader makes RGB of each again, float for float what ffmpeg makes of
