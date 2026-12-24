@@ -7,7 +7,10 @@
 // What can fail: scalefactors shared with a granule of another block type; a band whose values are all zero and whose scalefactor is free; the step or the pre-emphasis of one granule
 // used for the other; a frame that reaches back further than a decoder's buffer; the CRC's bytes counted as sound.
 
+using ILGPU;
+using ILGPU.Runtime;
 using SpawnDev.Codecs.Audio.Mp3;
+using SpawnDev.ILGPU;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
 
@@ -113,6 +116,213 @@ public abstract partial class CodecsTestBase
         True(differ == 0, $"{what}: by FFmpeg {differ} samples differ, the first at {first}, by up to {max}");
     }
 
+    /// <summary>
+    /// The finest quality from <paramref name="quality"/> on at which every frame fits the highest bit rate, with the scalefactors as the quantizers leave them (their longest form). Only then do two
+    /// files of other forms have the same sound: a frame over it is quantized again to what there is. Such frames have to be at the highest rate, or have a granule near its limit of 4095 bits.
+    /// </summary>
+    private static async Task<int> Mp3QualityThatFitsAsync(Mp3EncoderGpu enc, float[] sound, int channels, int rate, int quality, Mp3EncodeOptions options)
+    {
+        int top = (rate < 32000 ? 72000 * 160 : 144000 * 320) / rate;
+        for (; ; quality++)
+        {
+            enc.PlainScalefactors = true;
+            byte[] file = await enc.EncodeAsync(sound, channels, rate, options with { VbrQuality = quality });
+            enc.PlainScalefactors = false;
+            long over = enc.LastRequantFrames;
+            if (over == 0) return quality;
+            int largest = Mp3Forms(file).Count(f => f.Size == top || f.Units.Any(u => u.Bits > 3600));
+            Console.WriteLine($"[report] {rate} Hz {channels} ch V{quality}: {over} frames quantized again, {largest} at a limit");
+            True(over <= largest && quality < 9, $"{rate} Hz {channels} ch V{quality}: {over} frames were quantized again, but only {largest} are at a limit");
+        }
+    }
+
+    /// <summary>
+    /// The kernels that choose the scalefactors' form, on scalefactors of every kind that quantizers can leave (long, short and mixed blocks, either step, with and without the pre-emphasis, bands without
+    /// values), against a search on the host over every form that ISO/IEC 11172-3 and 13818-3 have: what a band with values gets amplified by stays, and no form has fewer bits.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task Mp3EncoderGpu_PackedScalefactors_LeastBitsOfEveryForm()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var failures = new List<string>();
+            foreach (int rate in new[] { 44100, 32000, 22050, 12000 })
+            {
+                bool lsf = rate < 32000;
+                const int channels = 2, frames = 400;
+                int units = (lsf ? 1 : 2) * channels * frames, r = Mp3Tables.BandRateIndex(rate);
+                var random = new Random(rate);
+                int[] longs = Mp3Tables.LongBandWidths[(r * 22)..(r * 22 + 22)], shorts = Mp3Tables.ShortBandWidths[(r * 13)..(r * 13 + 13)];
+                // a granule's bands, long and short ones: where their lines begin, and MPEG-1's bands of the first length
+                (int[] Starts, int Count, int Half) bands(int kind)
+                {
+                    var starts = new List<int> { 0 };
+                    int mixedLongs = lsf ? 6 : 8;
+                    foreach (int w in longs.Take(kind == 0 ? 21 : (kind == 1 ? 0 : mixedLongs))) starts.Add(starts[^1] + w);
+                    int count = kind == 0 ? 21 : (kind == 1 ? 36 : mixedLongs + 27), half = kind == 0 ? 11 : (kind == 1 ? 18 : mixedLongs + 9);
+                    foreach (int w in shorts.Take(12).Skip(kind == 1 ? 0 : 3)) for (int k = 0; k < 3 && kind != 0; k++) starts.Add(starts[^1] + w);
+                    return (starts.ToArray(), count, half);
+                }
+                var side = new int[units * Mp3EncodeKernels.SideInts];
+                var ix = new int[units * 576];
+                var kinds = new int[units];
+                var need = new int[units][];   // per band, in the finer step; -1: any
+                for (int u = 0; u < units; u++)
+                {
+                    int s = u * Mp3EncodeKernels.SideInts, kind = kinds[u] = random.Next(10) switch { < 5 => 0, < 7 => 1, _ => 2 };
+                    var (starts, count, half) = bands(kind);
+                    side[s + Mp3EncodeKernels.SBlockType] = kind == 0 ? new[] { 0, 1, 3 }[random.Next(3)] : 2;
+                    side[s + Mp3EncodeKernels.SMixed] = kind == 2 ? 1 : 0;
+                    int scale = random.Next(4) == 0 ? 1 : 0, style = random.Next(4), high = random.Next(1, 16);
+                    double empty = new[] { 0, 0.2, 0.9 }[random.Next(3)];
+                    side[s + Mp3EncodeKernels.SScfScale] = scale;
+                    need[u] = new int[count];
+                    int before = !lsf && u % 4 >= 2 && kinds[u - 2] == 0 && kind == 0 ? random.Next(16) : 0;   // groups like the first granule's
+                    if (before != 0) scale = side[s + Mp3EncodeKernels.SScfScale] = side[s - 2 * Mp3EncodeKernels.SideInts + Mp3EncodeKernels.SScfScale];
+                    for (int b = 0; b < count; b++)
+                    {
+                        int most = b < half ? 15 : 7, v = random.Next(Math.Min(high, most) + 1);
+                        if (style == 0) v &= ~1;
+                        if (style == 1 && kind == 0) v = Math.Min(most, Mp3Tables.Pretab[b] + (v & 1));
+                        if ((before >> (b < 6 ? 0 : (b < 11 ? 1 : (b < 16 ? 2 : 3))) & 1) != 0) v = side[s - 2 * Mp3EncodeKernels.SideInts + Mp3EncodeKernels.SScf + b];
+                        side[s + Mp3EncodeKernels.SScf + b] = v;
+                        bool any = random.NextDouble() >= empty;
+                        if (any) ix[u * 576 + random.Next(starts[b], starts[b + 1])] = random.Next(1, 9);
+                        need[u][b] = any ? v << scale : -1;
+                    }
+                    side[s + Mp3EncodeKernels.SPart2] = 77;
+                    side[s + Mp3EncodeKernels.SPart23] = 77 + random.Next(3900);
+                }
+                int[] input = (int[])side.Clone();
+
+                using var dTables = acc.Allocate1D(Mp3EncoderGpu.IntTables(rate));
+                using var dIx = acc.Allocate1D(ix);
+                using var dSide = acc.Allocate1D(side);
+                using var dWork = acc.Allocate1D<int>(units * Mp3EncodeKernels.WorkInts);
+                dWork.View.MemSet(0x5A);
+                var pack = await acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(
+                    lsf ? Mp3EncodeKernels.PackScalefactorsLsfKernel : Mp3EncodeKernels.PackScalefactorsKernel);
+                pack(lsf ? units : units / 2, dIx.View, dSide.View, dTables.View, dWork.View, channels, 0, 0);
+                await acc.SynchronizeAsync();
+                side = await dSide.View.CopyToHostAsync();
+
+                // the scalefactor that amplifies as asked: null if none does
+                static int? written(int amplify, int b, int scale, int pre)
+                {
+                    int v = amplify - (pre * Mp3Tables.Pretab[Math.Min(b, 21)] << scale);
+                    return amplify < 0 ? -1 : (v < 0 || (v >> scale << scale) != v ? null : v >> scale);
+                }
+                static bool holds(int v, int length) => v < 1 << length;
+                int scales = 0, pres = 0, shares = 0;
+                var ways = new int[3];
+                void check(int u, int least, int p2)
+                {
+                    int s = u * Mp3EncodeKernels.SideInts, scale = side[s + Mp3EncodeKernels.SScfScale], pre = side[s + Mp3EncodeKernels.SPreflag];
+                    int rest = input[s + Mp3EncodeKernels.SPart23] - 77;
+                    scales += scale;
+                    pres += pre;
+                    for (int b = 0; b < need[u].Length; b++)
+                        if (need[u][b] >= 0 && side[s + Mp3EncodeKernels.SScf + b] + pre * Mp3Tables.Pretab[Math.Min(b, 21)] << scale != need[u][b])
+                            failures.Add($"{rate} Hz, unit {u}, kind {kinds[u]}, band {b}: amplified by {side[s + Mp3EncodeKernels.SScf + b] + pre * Mp3Tables.Pretab[Math.Min(b, 21)] << scale}, not {need[u][b]}");
+                    if (pre != 0 && kinds[u] != 0) failures.Add($"{rate} Hz, unit {u}: pre-emphasis in short blocks");
+                    if (side[s + Mp3EncodeKernels.SPart23] != rest + side[s + Mp3EncodeKernels.SPart2] || side[s + Mp3EncodeKernels.SRequant] != 0) failures.Add($"{rate} Hz, unit {u}: the granule's bits");
+                    if (p2 != least) failures.Add($"{rate} Hz, unit {u}, kind {kinds[u]}: {p2} bits, the least are {least}");
+                }
+                if (lsf)
+                {
+                    int[][][] parts = [[[6, 5, 5, 5], [9, 9, 9, 9], [6, 9, 9, 9]], [[6, 5, 7, 3], [9, 9, 12, 6], [6, 9, 12, 6]], [[11, 10, 0, 0], [18, 18, 0, 0], [15, 18, 0, 0]]];
+                    static int[] lengths(int c) => c < 400 ? [(c >> 4) / 5, (c >> 4) % 5, c >> 2 & 3, c & 3] : (c < 500 ? [(c - 400 >> 2) / 5, (c - 400 >> 2) % 5, c & 3, 0] : [(c - 500) / 3, (c - 500) % 3, 0, 0]);
+                    // the bits of a compress with these scalefactors; null if it does not hold them
+                    int? cost(int kind, int c, int?[] values)
+                    {
+                        int[] part = parts[c < 400 ? 0 : (c < 500 ? 1 : 2)][kind], length = lengths(c);
+                        int bits = 0;
+                        for (int k = 0, b = 0; k < 4; k++)
+                            for (int n = 0; n < part[k]; n++, b++)
+                            {
+                                if (values[b] is not { } v || !holds(v, length[k])) return null;
+                                bits += length[k];
+                            }
+                        return bits;
+                    }
+                    for (int u = 0; u < units; u++)
+                    {
+                        int least = int.MaxValue, s = u * Mp3EncodeKernels.SideInts, compress = side[s + Mp3EncodeKernels.SScfCompress];
+                        for (int scale = 0; scale < 2; scale++)
+                            foreach (int pre in new[] { 0, 1 })
+                            {
+                                var values = need[u].Select((a, b) => written(a, b, scale, kinds[u] == 0 ? pre : 0)).ToArray();
+                                for (int c = pre * 500; c < (pre == 0 ? 500 : 512); c++) least = Math.Min(least, cost(kinds[u], c, values) ?? int.MaxValue);
+                            }
+                        int? own = cost(kinds[u], compress, need[u].Select((_, b) => (int?)side[s + Mp3EncodeKernels.SScf + b]).ToArray());
+                        if (own != side[s + Mp3EncodeKernels.SPart2] || kinds[u] == 0 && side[s + Mp3EncodeKernels.SPreflag] != (compress >= 500 ? 1 : 0)) failures.Add($"{rate} Hz, unit {u}: the lengths of {compress} give {own} bits, not {side[s + Mp3EncodeKernels.SPart2]}");
+                        ways[compress < 400 ? 0 : (compress < 500 ? 1 : 2)]++;
+                        check(u, least, side[s + Mp3EncodeKernels.SPart2]);
+                    }
+                }
+                else
+                {
+                    static int group(int b) => b < 6 ? 0 : (b < 11 ? 1 : (b < 16 ? 2 : 3));
+                    // the bits of a granule's own scalefactors with a compress, or int.MaxValue
+                    int cost(int kind, int c, int?[] values, int taken)
+                    {
+                        int half = bands(kind).Half, bits = 0;
+                        for (int b = 0; b < values.Length; b++)
+                        {
+                            if ((taken >> group(b) & 1) != 0) continue;
+                            int length = b < half ? Mp3Tables.Slen1[c] : Mp3Tables.Slen2[c];
+                            if (values[b] is not { } v || !holds(v, length)) return int.MaxValue;
+                            bits += length;
+                        }
+                        return bits;
+                    }
+                    int cheapest(int kind, int?[] values, int taken) => Enumerable.Range(0, 16).Min(c => cost(kind, c, values, taken));
+                    for (int f = 0; f < frames; f++)
+                        for (int channel = 0; channel < channels; channel++)
+                        {
+                            int u0 = 4 * f + channel, u1 = u0 + 2, s0 = u0 * Mp3EncodeKernels.SideInts, s1 = u1 * Mp3EncodeKernels.SideInts;
+                            bool sharable = kinds[u0] == 0 && kinds[u1] == 0;
+                            long least = long.MaxValue;
+                            for (int form = 0; form < 16; form++)
+                            {
+                                if (kinds[u0] != 0 && (form & 4) != 0 || kinds[u1] != 0 && (form & 8) != 0) continue;
+                                var v0 = need[u0].Select((a, b) => written(a, b, form & 1, form >> 2 & 1)).ToArray();
+                                var v1 = need[u1].Select((a, b) => written(a, b, form >> 1 & 1, form >> 3)).ToArray();
+                                if (v0.Contains(null) || v1.Contains(null)) continue;
+                                for (int taken = 0; taken < (sharable ? 16 : 1); taken++)
+                                {
+                                    var first = (int?[])v0.Clone();
+                                    bool same = true;
+                                    for (int b = 0; b < v1.Length && taken != 0; b++)
+                                        if ((taken >> group(b) & 1) != 0)
+                                        {
+                                            same &= v0[b] < 0 || v1[b] < 0 || v0[b] == v1[b];
+                                            first[b] = Math.Max(v0[b]!.Value, v1[b]!.Value);
+                                        }
+                                    if (same) least = Math.Min(least, (long)cheapest(kinds[u0], first, 0) + cheapest(kinds[u1], v1, taken));
+                                }
+                            }
+                            int share = side[s1 + Mp3EncodeKernels.SShare];
+                            shares += share != 0 ? 1 : 0;
+                            int?[] own(int s, int u) => need[u].Select((_, b) => (int?)side[s + Mp3EncodeKernels.SScf + b]).ToArray();
+                            if (side[s0 + Mp3EncodeKernels.SShare] != 0 || share != 0 && (!sharable || Enumerable.Range(0, 21).Any(b => (share >> group(b) & 1) != 0 && side[s0 + Mp3EncodeKernels.SScf + b] != side[s1 + Mp3EncodeKernels.SScf + b])))
+                                failures.Add($"{rate} Hz, unit {u1}: shares {share} with a granule that has others");
+                            int p0 = cost(kinds[u0], side[s0 + Mp3EncodeKernels.SScfCompress], own(s0, u0), 0), p1 = cost(kinds[u1], side[s1 + Mp3EncodeKernels.SScfCompress], own(s1, u1), share);
+                            if (p0 != side[s0 + Mp3EncodeKernels.SPart2] || p1 != side[s1 + Mp3EncodeKernels.SPart2]) failures.Add($"{rate} Hz, units {u0} and {u1}: the lengths give {p0} and {p1} bits, not {side[s0 + Mp3EncodeKernels.SPart2]} and {side[s1 + Mp3EncodeKernels.SPart2]}");
+                            check(u0, (int)least, side[s0 + Mp3EncodeKernels.SPart2] + side[s1 + Mp3EncodeKernels.SPart2]);
+                            check(u1, 0, 0);
+                        }
+                }
+                Console.WriteLine($"[report] {acc.AcceleratorType} {rate} Hz: of {units} granules {scales} have the coarse step, {pres} the pre-emphasis, {shares} share, partitions {string.Join("/", ways)}");
+                if (scales < 20 || pres < 5 || (lsf ? ways.Min() < 5 : shares < 20)) failures.Add($"{rate} Hz: a form is hardly used");
+            }
+            True(failures.Count == 0, $"{failures.Count}:\n" + string.Join("\n", failures.Take(20)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>Every saving after the quantizers leaves the sound as it is, and each is used.</summary>
     [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
     public async Task Mp3EncoderGpu_Vbr_PackedScalefactorsAndReservoir_SameSoundSmallerFile()
@@ -124,11 +334,12 @@ public abstract partial class CodecsTestBase
             using var enc = new Mp3EncoderGpu(acc);
             using var dec = new Mp3DecoderGpu(acc);
             var failures = new List<string>();
-            int shares = 0, preflags = 0, scales = 0, second = 0, third = 0;
-            foreach (var (rate, channels, quality) in new[] { (44100, 2, 2), (44100, 2, 6), (48000, 1, 4), (32000, 2, 9), (22050, 2, 2), (16000, 1, 5), (8000, 2, 3) })
+            int shares = 0, preflags = 0, second = 0, third = 0;
+            foreach (var (rate, channels, finest) in new[] { (44100, 2, 2), (44100, 2, 6), (48000, 1, 4), (32000, 2, 9), (22050, 2, 2), (16000, 1, 5), (8000, 2, 3) })
             {
-                string name = $"{rate} Hz {channels} ch V{quality}";
                 float[] sound = Mp3FormSound(rate, channels);
+                int quality = await Mp3QualityThatFitsAsync(enc, sound, channels, rate, finest, new Mp3EncodeOptions { BitReservoir = false });
+                string name = $"{rate} Hz {channels} ch V{quality}";
                 var alone = new Mp3EncodeOptions { VbrQuality = quality, BitReservoir = false };
                 enc.PlainScalefactors = true;
                 byte[] plain = await enc.EncodeAsync(sound, channels, rate, alone);
@@ -147,7 +358,6 @@ public abstract partial class CodecsTestBase
                     + $"of {frames.Sum(f => f.Units.Length)} granules {sharing} share, {pre} pre-emphasis, {scaled} scale; partitions {string.Join("/", kinds)}");
                 shares += sharing;
                 preflags += pre;
-                scales += scaled;
                 second += kinds[1];
                 third += kinds[2];
                 Equal(bitsAfter, frames.Sum(f => f.Units.Sum(u => u.Bits)), $"{name}: the reservoir changes no granule");
@@ -161,7 +371,8 @@ public abstract partial class CodecsTestBase
                 await Mp3SameSoundAsync(dec, plain, all, $"{name}, packed, with the reservoir");
             }
             True(failures.Count == 0, string.Join("\n", failures));
-            True(shares > 0 && preflags > 0 && scales > 0 && second > 0 && third > 0, $"every form in use: {shares} share, {preflags} pre-emphasis, {scales} scale, partitions {second} and {third}");
+            // the coarse step needs scalefactors that are all even, which music hardly has: Mp3EncoderGpu_PackedScalefactors_LeastBitsOfEveryForm has it
+            True(shares > 0 && preflags > 0 && second > 0 && third > 0, $"every form in use: {shares} share, {preflags} pre-emphasis, partitions {second} and {third}");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -373,10 +584,13 @@ public abstract partial class CodecsTestBase
                     Console.WriteLine($"[report] {acc.AcceleratorType} {name}: {plain.Length} bytes and {old:F1} dB with plain short blocks, {file.Length} and {snr:F1} with mixed ones ({shorts} short of {units.Length} granules); FFmpeg and Mp3DecoderGpu agree to {agree:F1} dB");
                     if (heard.LostFrames != 0 || snr < old - 1.5) failures.Add($"{name}: {heard.LostFrames} frames lost, {snr:F1} dB after {old:F1}");
                     if (options.VbrQuality is null) continue;
+                    var fits = options with { MixedBlocks = true };
+                    fits = fits with { VbrQuality = await Mp3QualityThatFitsAsync(enc, sound, channels, rate, 1, fits) };
+                    byte[] packed = await enc.EncodeAsync(sound, channels, rate, fits);
                     enc.PlainScalefactors = true;
-                    byte[] loose = await enc.EncodeAsync(sound, channels, rate, options with { MixedBlocks = true });
+                    byte[] loose = await enc.EncodeAsync(sound, channels, rate, fits);
                     enc.PlainScalefactors = false;
-                    await Mp3SameSoundAsync(dec, loose, file, name);
+                    await Mp3SameSoundAsync(dec, loose, packed, $"{name}, at V{fits.VbrQuality}");
                 }
             }
             True(failures.Count == 0, string.Join("\n", failures));

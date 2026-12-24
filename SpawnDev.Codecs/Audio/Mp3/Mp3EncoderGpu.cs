@@ -831,7 +831,7 @@ public sealed class Mp3EncoderGpu : IDisposable
         return t;
     }
 
-    private static int[] IntTables(int sampleRate)
+    internal static int[] IntTables(int sampleRate)
     {
         var t = new int[K.IntConsts];
         for (int i = 0; i < 8192; i++)
