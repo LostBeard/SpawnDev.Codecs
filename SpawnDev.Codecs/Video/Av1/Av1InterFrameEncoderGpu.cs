@@ -167,7 +167,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// Four 4x4 blocks where an 8x8 intra block is one: each has a luma mode of its own, chroma is coded once. For the 8x8 blocks of <see cref="SmallBlocks"/> and
-    /// of the picture's edge, with <see cref="IntraModes"/>; it takes the modes at their real prices, as <see cref="IntraPrices"/>. Off until its gain is measured.
+    /// of the picture's edge, with <see cref="IntraModes"/>; it takes the modes at their real prices, as <see cref="IntraPrices"/>. 1.4 and
+    /// 0.8 % fewer bytes (12 frames), key frames by themselves 7.4 and 1.5 %, for 2 to 11 % of a frame's time (Velocity).
     /// </summary>
     internal bool Intra4x4 { get; init; }
 

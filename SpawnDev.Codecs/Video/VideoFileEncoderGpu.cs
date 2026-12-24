@@ -508,7 +508,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     internal static Av1InterFrameEncoderGpu NewAv1Encoder(Accelerator accelerator) => new(accelerator)
     {
         Cdef = true, FilterIntra = true, IntraEdgeFilter = true, Restoration = true, AdaptProbabilities = true, Palette = true, IntraPrices = true,
-        SmallBlocks = true, LargeBlocks = true, LargeTransforms = true,
+        SmallBlocks = true, LargeBlocks = true, LargeTransforms = true, Intra4x4 = true,
         InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 16,
     };
 
