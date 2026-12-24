@@ -73,10 +73,10 @@ internal sealed class PsdTestReader
         {
             long liLength = U32();
             long liEnd = _p + liLength;
-            Check((liLength & 1) == 0, "the layer info length is even");
+            Check((liLength & 3) == 0, "the layer info length is a multiple of 4, as Photoshop writes it");
             LayerCount = I16();
             ReadLayers(System.Math.Abs(LayerCount), liEnd);
-            Check(_p <= liEnd && liEnd - _p <= 1, "layer info ends where its length says");
+            Check(_p <= liEnd && liEnd - _p <= 3, "layer info ends where its length says");
             _p = (int)liEnd;
             long globalMask = U32();
             _p += (int)globalMask;
@@ -156,7 +156,8 @@ internal sealed class PsdTestReader
             Layers.Add(new Layer(l.Top, l.Left, l.Bottom, l.Right, l.Key, l.Opacity, l.Flags, l.Pascal, l.Unicode,
                 Plane(-1), Plane(0), Plane(1), Plane(2), l.Chs.Select(c => c.Id).ToArray()));
         }
-        Check(end - _p <= 1, "channel data ends at the layer info length");
+        // Photoshop fills the list up to a multiple of 4 bytes
+        Check(end - _p is >= 0 and <= 3 && _d.AsSpan((int)_p, (int)(end - _p)).IndexOfAnyExcept((byte)0) < 0, "channel data ends at the layer info length, but for up to 3 zeros");
     }
 
     /// <summary>Decode one PackBits row of <paramref name="packed"/> bytes into exactly <paramref name="dst"/>.Length bytes; nothing may be left over on either side.</summary>
