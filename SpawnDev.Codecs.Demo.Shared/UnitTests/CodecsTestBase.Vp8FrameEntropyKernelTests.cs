@@ -163,10 +163,7 @@ public abstract partial class CodecsTestBase
             // GPU encode.
             const int p0Stride = 32 * 1024;
             const int tp0Stride = 256 * 1024;
-            using var dY4 = acc.Allocate1D<short>(y4Coefs.Length);
-            using var dY2 = acc.Allocate1D<short>(y2Coefs.Length);
-            using var dU = acc.Allocate1D<short>(uCoefs.Length);
-            using var dV = acc.Allocate1D<short>(vCoefs.Length);
+            using var dLevels = acc.Allocate1D<short>(Vp8LevelLayout.Length(mbCount, 1));
             using var dProbs = acc.Allocate1D<byte>(coefProbsByType.Length);
             using var dConsts = acc.Allocate1D<byte>(constsExtended.Length);
             using var dP0 = acc.Allocate1D<byte>(p0Stride);
@@ -174,10 +171,10 @@ public abstract partial class CodecsTestBase
             using var dLens = acc.Allocate1D<long>(2);
             using var dAbove = acc.Allocate1D<byte>(mbCols * 9);
             using var dInitialState = acc.Allocate1D<int>(5);
-            dY4.View.CopyFromCPU(y4Coefs);
-            dY2.View.CopyFromCPU(y2Coefs);
-            dU.View.CopyFromCPU(uCoefs);
-            dV.View.CopyFromCPU(vCoefs);
+            dLevels.View.SubView(0, y4Coefs.Length).CopyFromCPU(y4Coefs);
+            dLevels.View.SubView(Vp8LevelLayout.Y2At(mbCount, 1), y2Coefs.Length).CopyFromCPU(y2Coefs);
+            dLevels.View.SubView(Vp8LevelLayout.UAt(mbCount, 1), uCoefs.Length).CopyFromCPU(uCoefs);
+            dLevels.View.SubView(Vp8LevelLayout.VAt(mbCount, 1), vCoefs.Length).CopyFromCPU(vCoefs);
             dProbs.View.CopyFromCPU(coefProbsByType);
             dConsts.View.CopyFromCPU(constsExtended);
             dP0.View.MemSetToZero();
@@ -186,7 +183,7 @@ public abstract partial class CodecsTestBase
             // Fresh state: lowvalue=0, range=255, count=-24, outLen=0.
             dInitialState.View.CopyFromCPU(new int[] { 0, 255, -24, 0, 0 });
 
-            await kernel.RunAsync(dY4.View, dY2.View, dU.View, dV.View,
+            await kernel.RunAsync(dLevels.View,
                 dProbs.View, dConsts.View, dP0.View, dTp.View, dLens.View,
                 dAbove.View, dInitialState.View, mbCols, mbRows);
             await acc.SynchronizeAsync();
