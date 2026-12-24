@@ -2,33 +2,45 @@
 
 namespace SpawnDev.Codecs.Images.Texture;
 
-/// <summary>The kinds of BC7 blocks <see cref="Bc7EncodeOptions"/> choose from.</summary>
+/// <summary>The kinds of BC7 blocks. <see cref="Bc7EncodeOptions"/> chooses from modes 1, 5, 6 and 7, <see cref="Bc7AllModesEncodeOptions"/> from all.</summary>
 [Flags]
 public enum Bc7Modes
 {
-    /// <summary>Two pairs of colours for one of 64 partitions of the block, no alpha: blocks without alpha only.</summary>
+    /// <summary>Three pairs of coarse colours for one of 16 partitions of the block, 8 steps between them: blocks without alpha only.</summary>
+    Mode0 = 1 << 0,
+    /// <summary>Two pairs of colours for one of 64 partitions of the block, 8 steps between them: blocks without alpha only.</summary>
     Mode1 = 1 << 1,
-    /// <summary>One pair of colours, and alphas with indices of their own: blocks with alpha only.</summary>
+    /// <summary>Three pairs of colours for one of 64 partitions, 4 steps between them: blocks without alpha only.</summary>
+    Mode2 = 1 << 2,
+    /// <summary>Two pairs of fine colours for one of 64 partitions, 4 steps between them: blocks without alpha only.</summary>
+    Mode3 = 1 << 3,
+    /// <summary>One pair of coarse colours, and one channel with indices of its own: 4 steps for one of them, 8 for the other.</summary>
+    Mode4 = 1 << 4,
+    /// <summary>One pair of colours, and one channel (mostly alpha) with indices of its own, 4 steps each.</summary>
     Mode5 = 1 << 5,
     /// <summary>One pair of colours with alpha, 16 steps between them.</summary>
     Mode6 = 1 << 6,
-    /// <summary>Two pairs of colours with alpha for one of 64 partitions: blocks with alpha only.</summary>
+    /// <summary>Two pairs of colours with alpha for one of 64 partitions, 4 steps between them: blocks with alpha only.</summary>
     Mode7 = 1 << 7,
     /// <summary>All of them.</summary>
-    All = Mode1 | Mode5 | Mode6 | Mode7,
+    All = Mode0 | Mode1 | Mode2 | Mode3 | Mode4 | Mode5 | Mode6 | Mode7,
 }
 
 /// <summary>
 /// Settings for BC7 blocks: all of bc7enc's. The blocks are the ones that bc7enc writes with them; the defaults are its defaults, and what <see cref="BcnEncoderGpu"/> writes without
-/// options.
+/// options. <see cref="Bc7AllModesEncodeOptions"/> tries all eight modes.
 /// </summary>
 public sealed record Bc7EncodeOptions
 {
     /// <summary>0 to 4: how many variations of each block's indices are tried. A level costs up to twice the time of the one below.</summary>
     public int UberLevel { get; init; }
 
-    /// <summary>The kinds of blocks to choose from. Together they have to cover blocks with and without alpha, unless <see cref="ForceAlpha"/> is set.</summary>
-    public Bc7Modes Modes { get; init; } = Bc7Modes.All;
+    private const Bc7Modes Known = Bc7Modes.Mode1 | Bc7Modes.Mode5 | Bc7Modes.Mode6 | Bc7Modes.Mode7;
+
+    /// <summary>
+    /// The kinds of blocks to choose from: modes 1, 5 (blocks with alpha only), 6 and 7. Together they have to cover blocks with and without alpha, unless <see cref="ForceAlpha"/> is set.
+    /// </summary>
+    public Bc7Modes Modes { get; init; } = Known;
 
     /// <summary>How many of the 64 partitions are judged, the most used ones first, 0 to 64. 0 leaves out <see cref="Bc7Modes.Mode1"/>.</summary>
     public int MaxPartitions { get; init; } = 64;
@@ -90,7 +102,7 @@ public sealed record Bc7EncodeOptions
     {
         if (UberLevel is < 0 or > 4) throw new ArgumentOutOfRangeException(nameof(UberLevel), "0 to 4");
         if (MaxPartitions is < 0 or > 64) throw new ArgumentOutOfRangeException(nameof(MaxPartitions), "0 to 64");
-        if ((Modes & ~Bc7Modes.All) != 0) throw new ArgumentOutOfRangeException(nameof(Modes));
+        if ((Modes & ~Known) != 0) throw new ArgumentOutOfRangeException(nameof(Modes), "modes 1, 5, 6 and 7");
         bool alpha = (Modes & ~Bc7Modes.Mode1) != 0, opaque = Modes.HasFlag(Bc7Modes.Mode6) || (Modes.HasFlag(Bc7Modes.Mode1) && MaxPartitions > 0);
         if (!alpha || !(opaque || ForceAlpha)) throw new ArgumentException("No mode is left for some blocks: those with alpha need mode 5, 6 or 7, the others mode 1 (with partitions) or 6.", nameof(Modes));
         var (first, second, third, fourth) = ScaledWeights();
