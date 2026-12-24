@@ -1,6 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The AV1 encoder's second reference (Plans/PLAN-Encoders-Full-Coverage.md, M10 c): an older frame, for what comes back into the picture, and the mean of both. The scenes are made
+// The AV1 encoder's references besides the last frame (Plans/PLAN-Encoders-Full-Coverage.md, M10 c and M11): an older frame, for what comes back into the picture; a frame that is shown
+// later, for what comes into it; and the mean of the last frame and one of them. The scenes are made
 // for them: a bar goes over a picture of fine, irregular texture, and what it uncovers was last to be seen in the older frame; and a slow pan with new noise in every frame, half of
 // which the mean of two frames does without. Our decoder and ffmpeg's are the judges of the reconstruction.
 
@@ -67,6 +68,141 @@ public abstract partial class CodecsTestBase
         => Av1ReferencesAsync("the mean of two", Av1NoisySample, (enc, on) => { enc.OlderReference = true; enc.CompoundPrediction = on; }, 3, 0.99);
 
     /// <summary>
+    /// Frames coded ahead of their turn, hidden until it comes: one after so many frames, and with two or three places one in the middle of what is left, and so on. In several formats
+    /// and with several sets of tools every shown frame is the encoder's reconstruction, in its own place, in our decoder and in ffmpeg's; the frames shown before a hidden one predict from
+    /// it, alone and with the last frame, and no others do; a hidden and a shown frame taken back are coded again as they were; a hidden one is shown with a few bytes.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_FramesAhead_DecodeToTheReconstruction()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
+            var failures = new List<string>();
+            Av1InterFrameEncoderGpu Files() => VideoFileEncoderGpu.NewAv1Encoder(acc);
+            Av1InterFrameEncoderGpu Every()
+            {
+                var e = Files();
+                e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = true;
+                return e;
+            }
+            Av1InterFrameEncoderGpu Plain() => new(acc);   // 16x16 blocks, fixed probabilities, one filter
+            Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), grey = new(Monochrome: true);
+            foreach (var (name, w, h, q, span, ahead, older, pairs, frames, sample, make, format) in
+                new (string, int, int, int, int, int, bool, bool, int, Func<int, int, int, int, int, int>, Func<Av1InterFrameEncoderGpu>, Av1StreamFormat)[]
+            {
+                ("files' tools, one ahead", 352, 288, 60, 4, 1, false, true, 9, Av1NoisySample, Files, default),
+                ("files' tools, three ahead, older reference", 330, 190, 100, 8, 3, true, true, 13, Av1NoisySample, Files, default),
+                ("every tool, two ahead, no pairs", 208, 146, 140, 5, 2, true, false, 8, Av1ReturningSample, Every, default),
+                ("16x16 blocks, fixed probabilities, two ahead", 208, 146, 90, 4, 2, false, true, 7, Av1NoisySample, Plain, default),
+                ("lossless, one ahead", 176, 144, 0, 3, 1, false, true, 5, Av1NoisySample, Files, default),
+                ("4:4:4, 10 bits, every tool, two ahead", 208, 146, 80, 4, 2, true, true, 6, Av1NoisySample, Every, deep),
+                ("grey only, two ahead", 208, 146, 80, 4, 2, true, true, 6, Av1NoisySample, Files, grey),
+            })
+            {
+                string what = $"{w}x{h} q{q}, {name}";
+                try
+                {
+                    var tiles = layouts.GetTileLayout(w, h);
+                    using var enc = make();
+                    enc.FramesAhead = ahead;
+                    enc.OlderReference = older;
+                    enc.OlderInterval = 3;
+                    enc.CompoundPrediction = pairs;
+                    enc.Format = format;
+                    var units = new List<byte[]>();
+                    var recons = new byte[frames][];
+                    var open = new List<byte>();   // the hidden frames of the next temporal unit
+                    int alone = 0, both = 0, small = 0, hidden = 0;
+
+                    async Task CodeAsync(int f, bool isAhead, int waiting)
+                    {
+                        var (y, u, v) = Av1ReferencePicture(sample, w, h, f, format);
+                        enc.CodeAhead = isAhead;
+                        byte[] part = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                        if (f > 0 && f <= span)
+                        {
+                            enc.UndoFrame();
+                            byte[] again = await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                            if (!again.AsSpan().SequenceEqual(part)) failures.Add($"{what}: frame {f}{(isAhead ? " (hidden)" : "")}, taken back, is coded another way");
+                        }
+                        recons[f] = await enc.ReadReconAsync();
+                        if (f > 0)
+                        {
+                            int[] n = await enc.CountReferencesAsync();
+                            alone += n[5];
+                            small += n[4] + n[6];
+                            if (waiting > 0) both += n[3];
+                            if ((waiting > 0) != (n[5] + (waiting > 0 ? n[3] : 0) > 0)) failures.Add($"{what}: frame {f} with {waiting} ahead has {n[5]} blocks from the one ahead, {n[3]} of two references");
+                            if (enc.LastSyntax.Slots.Hidden != isAhead || enc.LastSyntax.Slots.Follows != open.Count > 0) failures.Add($"{what}: frame {f} says {enc.LastSyntax}");
+                        }
+                        open.AddRange(part);
+                        if (isAhead) hidden++;
+                        else Shown();
+                    }
+
+                    void Shown()
+                    {
+                        units.Add(open.ToArray());
+                        open.Clear();
+                    }
+
+                    // the frames between two that are there already, and the second one's turn
+                    async Task BetweenAsync(int before, int last, int waiting)
+                    {
+                        if (waiting < ahead && last - before > 2)
+                        {
+                            int middle = (before + last) / 2;
+                            await CodeAsync(middle, true, waiting);
+                            await BetweenAsync(before, middle, waiting + 1);
+                            await BetweenAsync(middle, last, waiting);
+                            return;
+                        }
+                        for (int f = before + 1; f < last; f++) await CodeAsync(f, false, waiting);
+                        byte[] shown = enc.ShowAhead();
+                        if (shown.Length > 5) failures.Add($"{what}: frame {last} is shown with {shown.Length} bytes");
+                        open.AddRange(shown);
+                        Shown();
+                        if (!(await enc.ReadReconAsync()).AsSpan().SequenceEqual(recons[last])) failures.Add($"{what}: the slot of frame {last} has another picture when it is shown");
+                    }
+
+                    await CodeAsync(0, false, 0);
+                    int at = 0;
+                    for (; at + span < frames; at += span)
+                    {
+                        await CodeAsync(at + span, true, 0);
+                        await BetweenAsync(at, at + span, 1);
+                    }
+                    for (int f = at + 1; f < frames; f++) await CodeAsync(f, false, 0);   // the rest in its order
+
+                    if (alone == 0) failures.Add($"{what}: no block predicts from a frame ahead alone");
+                    if ((both == 0) == pairs) failures.Add($"{what}: {both} blocks predict from both sides");
+                    if (small == 0 && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block predicts from a frame ahead");
+                    if (units.Count != frames) failures.Add($"{what}: {units.Count} temporal units, {frames} frames");
+                    using var dec = new Av1DecoderGpu(acc);
+                    for (int f = 0; f < units.Count; f++)
+                    {
+                        var decoded = await dec.DecodePacketAsync(units[f]);
+                        if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{what}, frame {f}: decodes to {(decoded == null ? "nothing" : "another picture than the encoder's reconstruction")}");
+                    }
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames} frames, {hidden} of them ahead, of {string.Join(" ", units.Select(x => x.Length))} B; {alone} blocks from the frame ahead, {both} from both sides, {small} of these 8x8");
+                    if (!FfmpegOracle.IsAvailable()) continue;
+                    string pixels = format.Monochrome ? "gray" : format.Chroma == ChromaSampling.Yuv444 ? "yuv444p10le" : "yuv420p";
+                    var pictures = FfmpegOracle.DecodeVideo(units.SelectMany(x => x).ToArray(), ".obu", pixels, format.Monochrome ? w * h : recons[0].Length);
+                    if (pictures.Count != frames) failures.Add($"{what}: ffmpeg decodes {pictures.Count} of {frames} frames");
+                    for (int f = 0; f < Math.Min(pictures.Count, frames); f++)
+                        if (!recons[f].AsSpan(0, pictures[f].Length).SequenceEqual(pictures[f])) failures.Add($"{what}, frame {f}: ffmpeg differs from the encoder's reconstruction");
+                }
+                catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// With and without an option (<paramref name="set"/>), in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in
     /// ffmpeg's; blocks use it (<paramref name="kind"/>: where CountReferencesAsync has them) in the frames that can, and only there; the inter frames have less than
     /// <paramref name="limit"/> of the bytes; and a frame that is taken back is coded again as it was.
@@ -129,7 +265,7 @@ public abstract partial class CodecsTestBase
                             if (on) used.Add($"{n[kind]} of {n[0] + n[1] + n[3]}");
                             small += n[kind + 1];
                             if (can != (n[kind] != 0)) failures.Add($"{what}: frame {f} has {n[kind]} blocks with {option}");
-                            if (enc.LastSyntax.Older != enc.OlderReference || enc.LastSyntax.RefreshOlder != (enc.OlderReference && f % interval == 0) || enc.LastSyntax.Pairs != (n[3] != 0)) failures.Add($"{what}: frame {f}'s header has {enc.LastSyntax}");
+                            if ((enc.LastSyntax.Slots.Older != enc.LastSyntax.Slots.Last) != (enc.OlderReference && (f - 1) % interval != 0) || enc.LastSyntax.Pairs != (n[3] != 0)) failures.Add($"{what}: frame {f}'s header has {enc.LastSyntax}");
                         }
                         if (on && small == 0 && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block has {option}");
                         string form = $"{what}, {(on ? "with" : "without")} {option}";

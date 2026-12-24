@@ -83,7 +83,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// Inter blocks may predict from an older frame than the last, too: what comes back into the picture is there already. It is the key frame, then every
-    /// <see cref="OlderInterval"/>-th inter frame, in reference slot 1 (GOLDEN_FRAME). It takes a motion search of its own, for 16x16 positions and 8x8 blocks; the searches' costs
+    /// <see cref="OlderInterval"/>-th shown frame, under the name GOLDEN_FRAME. It takes a motion search of its own, for 16x16 positions and 8x8 blocks; the searches' costs
     /// decide. Set it before the first frame.
     /// </summary>
     internal bool OlderReference { get; set; }
@@ -95,10 +95,22 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     internal double OlderSteps = 0.5;
 
     /// <summary>
-    /// With <see cref="OlderReference"/>: a block can also have both references, the mean of what they show with the vectors found in each: the noise of the two and the coding errors
-    /// partly cancel out.
+    /// With <see cref="OlderReference"/> or <see cref="FramesAhead"/>: a block can also have two references, the mean of what they show with the vectors found in each: the noise of the two
+    /// and the coding errors partly cancel out. They are the last frame and the one ahead, while no frame is ahead the last and the older one.
     /// </summary>
     internal bool CompoundPrediction { get; set; }
+
+    /// <summary>
+    /// How many frames can be coded ahead of their turn and wait (<see cref="CodeAhead"/>, <see cref="ShowAhead"/>): those shown before them predict from both sides, under the name
+    /// ALTREF_FRAME for the nearest. Each takes a slot. Set it before the first frame.
+    /// </summary>
+    internal int FramesAhead { get; set; }
+
+    /// <summary>
+    /// The next frame is coded ahead of its turn: it is hidden, in the temporal unit of the shown one after it, and what it returns goes before that one's bytes. It predicts from what is there
+    /// already.
+    /// </summary>
+    internal bool CodeAhead { get; set; }
 
     /// <summary>With <see cref="CompoundPrediction"/>: how much closer, in quantizer steps (the AC step) of luma difference, a block of two references has to be than one of either.</summary>
     internal double CompoundSteps = 0.5;
@@ -296,10 +308,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _keepContext = null!;
     // the tiles' probabilities, and those the last frame ended with (its first tile's), which the next inter frame may continue
     private MemoryBuffer1D<int, Stride1D.Dense>? _contexts;
-    private MemoryBuffer1D<int, Stride1D.Dense> _keptContext, _keptBefore;   // the last frame's, the one before it (UndoFrame)
-    private bool _contextKept;
-    // what UndoFrame goes back to: whether the last frame replaced the kept context, and whether there was one before; null: nothing to undo
-    private (bool Replaced, bool Kept, bool OlderIsLast, int SinceOlder)? _undo;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _keptContexts;   // a place for each slot (with one slot two that take turns)
+    private const int ContextStride = (Av1ContextLayout.Size + 63) & ~63;   // where WebGPU can bind a view
+    // what UndoFrame goes back to; null: nothing to undo
+    private References? _undo;
     private int _symbolizeGroup, _symbolizeLosslessGroup, _symbolizeRectanglesGroup, _rangeCodeGroup;
     // LargeTransforms (Av1LargeTransformKernels)
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidates = null!;
@@ -344,15 +356,29 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private byte[] _framing = Array.Empty<byte>();
     private (int Num, int Den) _frameRate = (30, 1);
     private MemoryBuffer1D<long, Stride1D.Dense>? _tileLen;
-    // the reference (the last frame's reconstruction) and the frame being predicted, int samples; the two swap per frame. With OlderReference each has the older reference
-    // behind it, from _olderAt on (else 0): the frame being predicted gets it when it is finished. While the older one is the last frame itself, it is not there yet
+    // the references (reconstructions) and the frame being predicted, int samples. With one reference, the last frame, the two swap per frame. With more, _reference has a slot for each and
+    // one more, _slotInts apart, which are the stream's own (Av1FrameSlots); a finished frame is copied to the free one, and nothing that UndoFrame needs is lost
     private MemoryBuffer1D<int, Stride1D.Dense>? _reference, _frame;
-    private int _frameInts, _olderAt, _sinceOlder;
-    private bool _olderIsLast;
+    private int _frameInts, _slotInts, _slotCount = 1, _mostAhead;   // the last two and _keepsOlder: the options when the buffers were made
+    private bool _keepsOlder;
+
+    /// <summary>
+    /// Which slot is which reference: the last frame's, the older one's (the last frame's where there is none), those of the frames ahead, the nearest first; how many frames the older one
+    /// is behind the last; where the last frame's probabilities are kept (-1: nowhere); and whether the temporal unit has no shown frame yet.
+    /// </summary>
+    private readonly record struct References(int Last, int Older, int[] Ahead, int SinceOlder, int Context, bool Open)
+    {
+        /// <summary>One frame is every reference.</summary>
+        public static References One(int context) => new(0, 0, System.Array.Empty<int>(), 0, context, false);
+    }
+    private References _references = References.One(-1);
+    private const string StillWaiting = "A frame that was coded ahead has not been shown yet (ShowAhead).";
+    private int _lastSlot;   // of the last coded or shown frame
+    private readonly int[] _placed = new int[8];   // the slot of each name in _meta
+    private ArrayView1D<int, Stride1D.Dense> Slot(int slot) => _reference!.View.SubView((long)slot * _slotInts, _frameInts);
     private ArrayView1D<int, Stride1D.Dense> Frame => _frame!.View.SubView(0, _frameInts);
-    private ArrayView1D<int, Stride1D.Dense> Reference => _reference!.View.SubView(0, _frameInts);
-    // the search in the older reference: vectors and costs of the 16x16 positions and the 8x8 units
-    private MemoryBuffer1D<int, Stride1D.Dense>? _olderMvs, _olderCosts, _olderMvs8, _olderCosts8;
+    // the search in the older reference and that in the nearest one ahead: vectors and costs of the 16x16 positions and the 8x8 units
+    private MemoryBuffer1D<int, Stride1D.Dense>? _olderMvs, _olderCosts, _olderMvs8, _olderCosts8, _aheadMvs, _aheadCosts, _aheadMvs8, _aheadCosts8;
     private bool _hasReference;
     private MemoryBuffer1D<int, Stride1D.Dense>? _meta, _noMask, _mvs, _mvsNext, _costs, _searchArgs, _modes, _modeScratch;
     // a value per 8x8 unit (SmallBlocks)
@@ -391,8 +417,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _constsByte = accelerator.Allocate1D(Av1KeyframeConstantsGpu.BuildByteConstsBuffer());
         _outLen = accelerator.Allocate1D<int>(1);
         _hostPlanes = new StageBuffer<byte>(accelerator);
-        _keptContext = accelerator.Allocate1D<int>(Av1ContextLayout.Size);
-        _keptBefore = accelerator.Allocate1D<int>(Av1ContextLayout.Size);
+        _keptContexts = accelerator.Allocate1D<int>(8L * ContextStride);
         _intraCount = accelerator.Allocate1D<int>(1);
         _filterCount = accelerator.Allocate1D<int>(Av1InterEncodeKernels.SwitchableFilter);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
@@ -539,14 +564,14 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             async () => _mode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.ModeKernel),
             async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel),
-            async () => { if (OlderReference) await LoadReferenceChoiceAsync(); },
-            async () => { if (OlderReference & CompoundPrediction) await LoadPairsAsync(); },
+            async () => { if (OlderReference | FramesAhead > 0) await LoadReferenceChoiceAsync(); },
+            async () => { if ((OlderReference | FramesAhead > 0) & CompoundPrediction) await LoadPairsAsync(); },
             async () => { if (RectangularBlocks) await LoadHalvesAsync(); },
             async () => { if (OverlappedBlocks) await LoadOverlapAsync(); },
             async () => { if (InterpolationFilters | FrameFilter != null) await LoadFiltersAsync(); });
     }
 
-    private async Task LoadReferenceChoiceAsync() => _chooseReference ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(
+    private async Task LoadReferenceChoiceAsync() => _chooseReference ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(
         Av1InterEncodeKernels.ReferenceKernel);
 
     private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>? _allowOverlap;
@@ -590,9 +615,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         var a = _acc;
         return _pairInfo != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
             async () => _choosePair = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1InterEncodeKernels.PairKernel),
+                ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int, int>(Av1InterEncodeKernels.PairKernel),
             async () => _pairInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.PairInfoKernel));
+                Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.PairInfoKernel));
     }
 
     private Task LoadFiltersAsync()
@@ -656,11 +681,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         Prepare(width, height, baseQIndex, tiles);
         if (recon.Length != _frameInts) throw new ArgumentException("The reconstruction has another layout than this picture size.", nameof(recon));
-        _toSamples(new Index1D(checked((int)recon.Length)), recon, _reference!.View);
+        _toSamples(new Index1D(checked((int)recon.Length)), recon, Slot(0));
         _hasReference = true;
-        (_olderIsLast, _sinceOlder) = (true, 0);
+        _references = References.One(-1);   // that encoder keeps no probabilities with its frames
+        _lastSlot = 0;
         _undo = null;
-        _contextKept = false;   // that encoder keeps no probabilities with its frames
     }
 
     /// <summary>
@@ -704,33 +729,53 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int half = _halfW * _halfH, quarter = _quarterW * _quarterH;
         _downsample(new Index1D(half), _sourceLuma.View, _half!.View, 0, width, width, height, 0, _halfW);
         _downsample(new Index1D(quarter), _half.View, _quarter!.View, 0, _halfW, _halfW, _halfH, 0, _quarterW);
-        bool hasOlder = _olderAt > 0, pairs = hasOlder & !_olderIsLast & CompoundPrediction;
+        var known = _references;
+        bool older = known.Older != known.Last, ahead = known.Ahead.Length > 0, pairs = (older | ahead) & CompoundPrediction, hidden = CodeAhead;
+        if (hidden && known.Ahead.Length >= _mostAhead) throw new InvalidOperationException("As many frames as FramesAhead wait to be shown.");
+        int target = FreeSlot(known);
+        PlaceReferences(known);
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
-            hasOlder, hasOlder & _sinceOlder + 1 >= OlderInterval, pairs, TransformTypes & baseQIndex > 0,
+            SlotsOf(known, target, hidden), pairs, TransformTypes & baseQIndex > 0,
             OverlappedBlocks & baseQIndex > 0));
         int newMvCost = AcStep(baseQIndex) * 3 / 2;   // as the VP9 encoder's cost of a coded vector
-        if (hasOlder & !_olderIsLast)
+        int second = ahead ? Av1InterEncodeKernels.AheadFrame : Av1InterEncodeKernels.OlderFrame;   // LAST_FRAME's partner in a block of two references
+        if (older | ahead)
         {
-            await LoadReferenceChoiceAsync();   // loaded already, unless OlderReference changed since
-            SearchMotion(_reference!.View.SubView(_olderAt, _frameInts), newMvCost);
-            (_mvs, _olderMvs, _costs, _olderCosts) = (_olderMvs, _mvs, _olderCosts, _costs);
-            (_mvs8, _olderMvs8, _costs8, _olderCosts8) = (_olderMvs8, _mvs8, _olderCosts8, _costs8);
-            SearchMotion(Reference, newMvCost);
+            await LoadReferenceChoiceAsync();   // loaded already, unless the options changed since
+            if (older)
+            {
+                SearchMotion(Slot(known.Older), newMvCost);
+                (_mvs, _olderMvs, _costs, _olderCosts) = (_olderMvs, _mvs, _olderCosts, _costs);
+                (_mvs8, _olderMvs8, _costs8, _olderCosts8) = (_olderMvs8, _mvs8, _olderCosts8, _costs8);
+            }
+            if (ahead)
+            {
+                SearchMotion(Slot(known.Ahead[0]), newMvCost);
+                (_mvs, _aheadMvs, _costs, _aheadCosts) = (_aheadMvs, _mvs, _aheadCosts, _costs);
+                (_mvs8, _aheadMvs8, _costs8, _aheadCosts8) = (_aheadMvs8, _mvs8, _aheadCosts8, _costs8);
+            }
+            SearchMotion(Slot(known.Last), newMvCost);
             int bias = (int)(AcStep(baseQIndex) * OlderSteps);
             if (pairs)
             {
                 await LoadPairsAsync();
                 int pairBias = (int)(AcStep(baseQIndex) * CompoundSteps);
-                _choosePair!(new Index1D(checked((int)_mvs!.Length)), _reference.View, _meta!.View, _tables.View, _source.View, _mvs.View, _costs!.View, _olderMvs!.View, _olderCosts!.View,
-                    _p, pairBias, bias, 16);
+                var (otherMvs, otherCosts, otherMvs8, otherCosts8) = ahead ? (_aheadMvs, _aheadCosts, _aheadMvs8, _aheadCosts8) : (_olderMvs, _olderCosts, _olderMvs8, _olderCosts8);
+                _choosePair!(new Index1D(checked((int)_mvs!.Length)), _reference!.View, _meta!.View, _tables.View, _source.View, _mvs.View, _costs!.View, otherMvs!.View, otherCosts!.View,
+                    _p, pairBias, bias, 16, second);
                 if (SmallBlocks)
-                    _choosePair(new Index1D(checked((int)_mvs8!.Length)), _reference.View, _meta.View, _tables.View, _source.View, _mvs8.View, _costs8!.View, _olderMvs8!.View, _olderCosts8!.View,
-                        _p, pairBias, bias, 8);
+                    _choosePair(new Index1D(checked((int)_mvs8!.Length)), _reference.View, _meta.View, _tables.View, _source.View, _mvs8.View, _costs8!.View, otherMvs8!.View, otherCosts8!.View,
+                        _p, pairBias, bias, 8, second);
             }
-            _chooseReference!(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _olderMvs!.View, _olderCosts!.View, bias);
-            if (SmallBlocks) _chooseReference(new Index1D(checked((int)_mvs8!.Length)), _mvs8.View, _costs8!.View, _olderMvs8!.View, _olderCosts8!.View, bias);
+            void Choose(ArrayView1D<int, Stride1D.Dense> mvs, ArrayView1D<int, Stride1D.Dense> costs, ArrayView1D<int, Stride1D.Dense> mvs8, ArrayView1D<int, Stride1D.Dense> costs8, int mark)
+            {
+                _chooseReference!(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, mvs, costs, bias, mark);
+                if (SmallBlocks) _chooseReference(new Index1D(checked((int)_mvs8!.Length)), _mvs8.View, _costs8!.View, mvs8, costs8, bias, mark);
+            }
+            if (older) Choose(_olderMvs!.View, _olderCosts!.View, _olderMvs8!.View, _olderCosts8!.View, Av1InterEncodeKernels.OlderMark);
+            if (ahead) Choose(_aheadMvs!.View, _aheadCosts!.View, _aheadMvs8!.View, _aheadCosts8!.View, Av1InterEncodeKernels.AheadMark);
         }
-        else SearchMotion(Reference, newMvCost);
+        else SearchMotion(Slot(known.Last), newMvCost);
         if (SmallBlocks) _split(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _mvs8!.View, _costs8!.View, _p, (int)(AcStep(baseQIndex) * SplitSteps));
         if (SmallBlocks & RectangularBlocks & baseQIndex > 0)
         {
@@ -742,7 +787,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
         // where the picture is new: intra blocks
         _undo = null;
-        bool kept = _contextKept;
         LastIntraPositions = 0;
         if (IntraBlocks)
         {
@@ -758,7 +802,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (pairs)
         {
             _filterCount.View.MemSetToZero();
-            _pairInfo!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _mvs.View, _mvs8!.View, _olderMvs!.View, _olderMvs8!.View, _filterCount.View, _p);
+            _pairInfo!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _mvs.View, _mvs8!.View, (ahead ? _aheadMvs : _olderMvs)!.View, (ahead ? _aheadMvs8 : _olderMvs8)!.View,
+                _filterCount.View, _p, second);
             pairCount = _filterCount.CopyToHostAsync();
         }
         StartPrices();
@@ -800,17 +845,62 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (pairCount != null && (await pairCount)[0] == 0) SetSyntax(LastSyntax with { Pairs = false });   // no block says anything
         if (overlapCount != null && (await overlapCount)[0] == 0) SetSyntax(LastSyntax with { Overlaps = false });
 
-        int length = await EncodeSymbolsAsync(width, height, tiles, output);
-        _undo = (AdaptProbabilities, kept, _olderIsLast, _sinceOlder);
-        if (hasOlder)
-        {
-            // the older reference to where the next frame looks for it; this frame's header said whether it is the next one's
-            bool becomesOlder = LastSyntax.RefreshOlder;
-            if (!becomesOlder) _frame!.View.SubView(_olderAt, _frameInts).CopyFrom(_reference!.View.SubView(_olderIsLast ? 0 : _olderAt, _frameInts));
-            (_olderIsLast, _sinceOlder) = (becomesOlder, becomesOlder ? 0 : _sinceOlder + 1);
-        }
-        (_reference, _frame) = (_frame, _reference);
+        int length = await EncodeSymbolsAsync(width, height, tiles, output, target);
+        _undo = known;
+        if (_slotCount == 1) (_reference, _frame) = (_frame, _reference);
+        else Slot(target).CopyFrom(Frame);
+        _lastSlot = target;
+        if (hidden) _references = known with { Ahead = known.Ahead.Prepend(target).ToArray(), Open = true };
+        else TakeLast(known, target, AdaptProbabilities ? ContextPlace(target) : -1);
         return length;
+    }
+
+    /// <summary>The shown frame in <paramref name="slot"/> is the last one from now on, and the older reference when it is time for the next.</summary>
+    private void TakeLast(References at, int slot, int context)
+    {
+        bool becomesOlder = !_keepsOlder | at.SinceOlder + 1 >= OlderInterval;
+        _references = at with { Last = slot, Older = becomesOlder ? slot : at.Older, SinceOlder = becomesOlder ? 0 : at.SinceOlder + 1, Context = context, Open = false };
+    }
+
+    /// <summary>A slot that is no reference: the only one, or one of <c>_slotCount</c>, which has one more than there can be references.</summary>
+    private int FreeSlot(References at)
+    {
+        int slot = 0;
+        while (_slotCount > 1 && (slot == at.Last || slot == at.Older || at.Ahead.Contains(slot))) slot++;
+        return slot;
+    }
+
+    private static Av1FrameSlots SlotsOf(References at, int target, bool hidden) => new(at.Last, at.Older, at.Ahead.Length > 0 ? at.Ahead[0] : at.Last, target, hidden, at.Open);
+
+    /// <summary>Where the probabilities are kept that a frame in <paramref name="slot"/> ends with.</summary>
+    private int ContextPlace(int slot) => _slotCount > 1 ? slot : _references.Context == 0 ? 1 : 0;
+
+    /// <summary>The references' planes to the frame meta that the predictions read.</summary>
+    private void PlaceReferences(References at)
+    {
+        if (_slotCount == 1) return;
+        foreach (var (name, slot) in new[] { (1, at.Last), (Av1InterEncodeKernels.OlderFrame, at.Older), (Av1InterEncodeKernels.AheadFrame, at.Ahead.Length > 0 ? at.Ahead[0] : at.Last) })
+        {
+            if (_placed[name] == slot) continue;
+            for (int plane = 0; plane < 3; plane++)
+                _fill(new Index1D(1), _meta!.View.SubView(Av1FrameMeta.RefPlaneAt + name * 3 + plane, 1), slot * _slotInts + (plane == 0 ? 0 : plane == 1 ? _p.ReconUOff : _p.ReconVOff));
+            _placed[name] = slot;
+        }
+    }
+
+    /// <summary>
+    /// The nearest frame that was coded ahead (<see cref="CodeAhead"/>) is shown now: what the stream says for it, a few bytes. It is the last frame for those after it.
+    /// </summary>
+    internal byte[] ShowAhead()
+    {
+        var at = _references;
+        if (at.Ahead.Length == 0) throw new InvalidOperationException("No frame was coded ahead.");
+        int slot = at.Ahead[0];
+        byte[] unit = Av1KeyframeFraming.BuildShowExistingFrame(slot, at.Open);
+        _undo = null;
+        _lastSlot = slot;
+        TakeLast(at with { Ahead = at.Ahead[1..] }, slot, AdaptProbabilities ? slot : -1);
+        return unit;
     }
 
     /// <summary>
@@ -946,10 +1036,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         if (_undo is not { } undo) throw new InvalidOperationException("No inter frame to undo.");
         _undo = null;
-        (_reference, _frame) = (_frame, _reference);
-        if (undo.Replaced) (_keptContext, _keptBefore) = (_keptBefore, _keptContext);
-        _contextKept = undo.Kept;
-        (_olderIsLast, _sinceOlder) = (undo.OlderIsLast, undo.SinceOlder);
+        if (_slotCount == 1) (_reference, _frame) = (_frame, _reference);
+        _references = undo;
+        _lastSlot = undo.Last;
     }
 
     /// <summary>Every block's best palettes: they need no neighbour. <paramref name="splitBits"/> above 0: a position's 16x16 block and its four of 8x8.</summary>
@@ -1032,6 +1121,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>Encodes the planes in <c>_source</c> as a key frame into <paramref name="output"/>; returns the temporal unit's length.</summary>
     private async Task<int> EncodeKeySourceAsync(Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int frameRateNum, int frameRateDen)
     {
+        if (_references.Ahead.Length > 0) throw new InvalidOperationException(StillWaiting);
         _frameRate = (frameRateNum, frameRateDen);
         _undo = null;
         _p.AllTypes = 0;   // a key frame's header says the reduced sets
@@ -1047,10 +1137,12 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             _skip(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _coefs!.View, _p, _coefStride);
         }
         await FilterAsync(keyFrame: true);
-        int length = await EncodeSymbolsAsync(_p.Width, _p.Height, tiles, output, keyFrame: true);
-        (_reference, _frame) = (_frame, _reference);
+        int length = await EncodeSymbolsAsync(_p.Width, _p.Height, tiles, output, target: 0, keyFrame: true);
+        if (_slotCount == 1) (_reference, _frame) = (_frame, _reference);
+        else Slot(0).CopyFrom(Frame);
         _hasReference = true;
-        (_olderIsLast, _sinceOlder) = (true, 0);   // a key frame takes every slot
+        _references = References.One(AdaptProbabilities ? ContextPlace(0) : -1);   // a key frame takes every slot
+        _lastSlot = 0;
         return length;
     }
 
@@ -1114,7 +1206,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         await EnsureKernelsAsync();   // SetReference alone loads none
         int length = (_p.Width * _p.Height + 2 * _p.ChromaWidth * _p.ChromaHeight) * (_p.BitDepth > 8 ? 2 : 1);
         using var packed = _acc.Allocate1D<byte>(length);
-        _pack(new Index1D(length), _reference!.View, packed.View, _p);
+        _pack(new Index1D(length), Slot(_lastSlot), packed.View, _p);
         return await packed.View.CopyToHostAsync();
     }
 
@@ -1201,14 +1293,14 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
-    /// <summary>The blocks of the last frame that predict from the frame before it, those that predict from the older reference, and how many of these are 8x8; those that predict from both, and how many of these are 8x8 (diagnostics).</summary>
+    /// <summary>The blocks of the last frame that predict from the frame before it, those that predict from the older reference, and how many of these are 8x8; those that predict from two, and how many of these are 8x8; those that predict from the frame ahead alone, and how many of these are 8x8 (diagnostics).</summary>
     internal async Task<int[]> CountReferencesAsync()
     {
         int[] mi = await ReadModeInfoAsync();
-        var n = new int[5];
+        var n = new int[7];
         for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
         {
-            int m = cell * Av1Mi.Stride, reference = mi[m + Av1Mi.RefFrame], kind = mi[m + Av1Mi.RefFrame1] > 0 ? 3 : reference == Av1InterEncodeKernels.OlderFrame ? 1 : 0;
+            int m = cell * Av1Mi.Stride, reference = mi[m + Av1Mi.RefFrame], kind = mi[m + Av1Mi.RefFrame1] > 0 ? 3 : reference == Av1InterEncodeKernels.OlderFrame ? 1 : reference == Av1InterEncodeKernels.AheadFrame ? 5 : 0;
             if (reference <= 0 || mi[m + Av1Mi.Origin] != ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols)) continue;
             n[kind]++;
             if (kind > 0 && mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block8x8) n[kind + 1]++;
@@ -1374,7 +1466,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// The last frame's motion vectors, one per 16x16 position in raster order (Av1InterEncodeKernels.IntraBlock: intra; AcrossBlocks, TallBlocks: two halves; SplitBlock: 8x8 blocks with their
-    /// own; IntoOlder: into the older reference; diagnostics).
+    /// own; ReferenceOf: the reference a vector is into; diagnostics).
     /// </summary>
     public async Task<int[]> ReadMotionAsync() => await (_mvs ?? throw new InvalidOperationException("No frame has been encoded.")).View.CopyToHostAsync();
 
@@ -1388,7 +1480,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (KeyFramesOnly) throw new InvalidOperationException("This encoder is for key frames only.");
         await StartAsync(width, height, baseQIndex, tiles);
         _mvs!.View.MemSetToZero();
-        SetSyntax(default);
+        SetSyntax(new(Slots: SlotsOf(_references, _references.Last, hidden: false)));
+        PlaceReferences(_references);
         PlaceBlocks();   // every block skipped
         StartPrices();
         await DecideModesAsync();
@@ -1396,7 +1489,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         LastCdef = Cdef ? Av1CdefChoice.Off(baseQIndex) : null;   // every block skipped: no unit is filtered
         LastRestoration = default;
         if (Restoration) _restoration!.Clear(_constants!.View);
-        int length = await EncodeSymbolsAsync(width, height, tiles, _out!.View);
+        int length = await EncodeSymbolsAsync(width, height, tiles, _out!.View, _references.Last);
+        _references = _references with { Context = AdaptProbabilities ? ContextPlace(_references.Last) : -1, Open = false };
+        _lastSlot = _references.Last;
+        _undo = null;
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
 
@@ -1488,7 +1584,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         }
         // a 64x64 unit has 64 blocks of 8x8 and 60 planes of large blocks and their quarters
         if (LargeTransforms | DropLambdaDivisor > 0 | TransformTypes) _priceLevels ??= _acc.Allocate1D<byte>(Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * 64L) * Av1FrameSequentialEncodeKernel.LevelsLength);
-        var (cdfs, cdfsAt) = StartingCdfs(_contextKept && AdaptProbabilities && !keyFrame);
+        var (cdfs, cdfsAt) = StartingCdfs(_references.Context >= 0 && AdaptProbabilities && !keyFrame);
         _startContexts(new Index1D(Av1ContextLayout.Size), _prices.View, cdfs, cdfsAt);
     }
 
@@ -1524,10 +1620,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The CDFs a frame starts from: those kept of the frame before, or the defaults for its quantizer; and where they start in their buffer.</summary>
-    private (ArrayView<int> Cdfs, int At) StartingCdfs(bool continued) => continued ? (_keptContext.View, 0) : (_constants!.View, Av1InterEncodeKernels.CtxAt);
+    private (ArrayView<int> Cdfs, int At) StartingCdfs(bool continued) => continued ? (_keptContexts.View, _references.Context * ContextStride) : (_constants!.View, Av1InterEncodeKernels.CtxAt);
 
-    /// <summary>The temporal unit of the frame whose mode info is in <c>_mi</c> and whose coefficients are in <c>_coefs</c>.</summary>
-    private async Task<int> EncodeSymbolsAsync(int width, int height, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, bool keyFrame = false)
+    /// <summary>The temporal unit of the frame whose mode info is in <c>_mi</c> and whose coefficients are in <c>_coefs</c>. Its probabilities are kept for <paramref name="target"/>, the slot it takes.</summary>
+    private async Task<int> EncodeSymbolsAsync(int width, int height, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int target, bool keyFrame = false)
     {
         _tile!.View.MemSetToZero();
         _tileLen!.View.MemSetToZero();
@@ -1546,7 +1642,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         var tilePlacement = SerialThreadPlacement.Create(_acc, _rangeCodeGroup, tileCount);
         var largePlacement = LargeTransforms ? SerialThreadPlacement.Create(_acc, _coefficientsGroup, threads) : symPlacement;
         var pacer = new LaunchPacer(_acc);
-        LastProbabilities = !AdaptProbabilities ? Av1Probabilities.Fixed : keyFrame || !_contextKept ? Av1Probabilities.Adapted : Av1Probabilities.Continued;
+        LastProbabilities = !AdaptProbabilities ? Av1Probabilities.Fixed : keyFrame || _references.Context < 0 ? Av1Probabilities.Adapted : Av1Probabilities.Continued;
         var (cdfs, cdfsAt) = StartingCdfs(LastProbabilities == Av1Probabilities.Continued);
         _startContexts(new Index1D(checked((int)_contexts!.Length)), _contexts.View, cdfs, cdfsAt);
         if (TileSymbols != null)
@@ -1585,10 +1681,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (AdaptProbabilities)
         {
             // the CDFs of the tile the header names (context_update_tile_id), with every adaptation counter back at 0 (av1_reset_cdf_symbol_counters)
-            (_keptContext, _keptBefore) = (_keptBefore, _keptContext);
-            _keepContext(new Index1D(Av1ContextLayout.Size), _contexts!.View, _keptContext.View, _tileOff.View, Av1ObuAssembleKernel.KeptTileAt(tileCount));
-            _resetCounters(new Index1D(Av1TableData.Data[Av1Tables.CdfCounters]), _keptContext.View, _tables.View);
-            _contextKept = true;
+            var kept = _keptContexts.View.SubView(ContextPlace(target) * (long)ContextStride, Av1ContextLayout.Size);
+            _keepContext(new Index1D(Av1ContextLayout.Size), _contexts!.View, kept, _tileOff.View, Av1ObuAssembleKernel.KeptTileAt(tileCount));
+            _resetCounters(new Index1D(Av1TableData.Data[Av1Tables.CdfCounters]), kept, _tables.View);
         }
         await _acc.SynchronizeAsync();
         return (await _outLen.CopyToHostAsync())[0];
@@ -1651,6 +1746,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             ChangeQuantizer(baseQIndex);
             return;
         }
+        if (_references.Ahead.Length > 0) throw new InvalidOperationException(StillWaiting);
         DisposeFrameBuffers();
         _p = Av1KeyframeEncoderGpu.BuildParams(width, height, baseQIndex, tiles, out _scratchIntLen);
         _p.Monochrome = Format.Monochrome ? 1 : 0;
@@ -1669,16 +1765,20 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int tileCount = tiles.TileCount;
         int[] constants = Av1InterEncodeKernels.BuildConstants(_p);
         _frameInts = checked((int)((long)_p.ReconWidth * _p.ReconHeight * Format.Chroma.MacroblockSamples() / 256));
-        _olderAt = OlderReference & !KeyFramesOnly ? (_frameInts + 63) & ~63 : 0;   // where WebGPU can bind a view
-        for (int plane = 0; plane < 3; plane++) constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.RefPlaneAt + Av1InterEncodeKernels.OlderFrame * 3 + plane] += _olderAt;
+        (_keepsOlder, _mostAhead) = KeyFramesOnly ? (false, 0) : (OlderReference, FramesAhead);
+        int references = 1 + (_keepsOlder ? 1 : 0) + _mostAhead;
+        if (references > 7 | _mostAhead < 0) throw new ArgumentOutOfRangeException(nameof(FramesAhead), "AV1 has eight reference slots: at most five frames ahead with an older reference, six without.");
+        _slotCount = references == 1 ? 1 : references + 1;
+        _slotInts = _slotCount == 1 ? _frameInts : (_frameInts + 63) & ~63;   // where WebGPU can bind a view
+        System.Array.Clear(_placed);
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowScreenContentTools] = Palette ? 1 : 0;
         if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p, Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize));
         _constants = _acc.Allocate1D(constants);
         LastSyntax = default;   // what they say
         _meta = _acc.Allocate1D(constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
-        _reference = _acc.Allocate1D<int>((long)_olderAt + _frameInts);
-        _frame = _acc.Allocate1D<int>((long)_olderAt + _frameInts);
+        _reference = _acc.Allocate1D<int>((long)_slotCount * _slotInts);
+        _frame = _acc.Allocate1D<int>(_frameInts);
         _noMask = _acc.Allocate1D<int>(1);        // the compound masks' buffer: no compound blocks here
         _mvs = _acc.Allocate1D<int>((long)Av1InterEncodeKernels.Cols16(_p) * ((_p.FrameMiRows + 3) >> 2));
         _mvsNext = _acc.Allocate1D<int>(_mvs.Length);
@@ -1688,12 +1788,19 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _mvs8 = _acc.Allocate1D<int>(units);
         _mvs8Next = _acc.Allocate1D<int>(units);
         _costs8 = _acc.Allocate1D<int>(units);
-        if (_olderAt > 0)
+        if (_keepsOlder)
         {
             _olderMvs = _acc.Allocate1D<int>(_mvs.Length);
             _olderCosts = _acc.Allocate1D<int>(_mvs.Length);
             _olderMvs8 = _acc.Allocate1D<int>(units);
             _olderCosts8 = _acc.Allocate1D<int>(units);
+        }
+        if (_mostAhead > 0)
+        {
+            _aheadMvs = _acc.Allocate1D<int>(_mvs.Length);
+            _aheadCosts = _acc.Allocate1D<int>(_mvs.Length);
+            _aheadMvs8 = _acc.Allocate1D<int>(units);
+            _aheadCosts8 = _acc.Allocate1D<int>(units);
         }
         _modeScratch = _acc.Allocate1D<int>((long)Math.Min(units, 1 << 16) * Av1InterEncodeKernels.LocInts);
         _halfW = (width + 1) >> 1; _halfH = (height + 1) >> 1;
@@ -1784,13 +1891,15 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _tileLen = null;
         _contexts = null;
         _undo = null;
-        _contextKept = false;
+        _references = References.One(-1);
+        _lastSlot = 0;
         _reference?.Dispose(); _frame?.Dispose(); _meta?.Dispose(); _noMask?.Dispose(); _mvs?.Dispose(); _searchArgs?.Dispose();
         _mvsNext?.Dispose(); _costs?.Dispose(); _mvs8?.Dispose(); _mvs8Next?.Dispose(); _costs8?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
         _source?.Dispose(); _sourceLuma?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
         _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _mvs8 = _mvs8Next = _costs8 = _searchArgs = _modes = _modeScratch = null;
         _olderMvs?.Dispose(); _olderCosts?.Dispose(); _olderMvs8?.Dispose(); _olderCosts8?.Dispose();
-        _olderMvs = _olderCosts = _olderMvs8 = _olderCosts8 = null;
+        _aheadMvs?.Dispose(); _aheadCosts?.Dispose(); _aheadMvs8?.Dispose(); _aheadCosts8?.Dispose();
+        _olderMvs = _olderCosts = _olderMvs8 = _olderCosts8 = _aheadMvs = _aheadCosts = _aheadMvs8 = _aheadCosts8 = null;
         _filters?.Dispose(); _filtersNext?.Dispose(); _filterDifferences?.Dispose();
         _filters = _filtersNext = _filterDifferences = null;
         _coefs?.Dispose(); _xfInt?.Dispose(); _xfShort?.Dispose();
@@ -1811,6 +1920,6 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContext.Dispose(); _keptBefore.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

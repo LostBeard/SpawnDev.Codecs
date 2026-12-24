@@ -250,21 +250,30 @@ internal static class Av1LargeTransformKernels
     /// </summary>
     private static int SidePrice(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int log2, int skip)
     {
-        int cell = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride, older = mi[cell + Av1Mi.RefFrame] == Av1InterEncodeKernels.OlderFrame ? 1 : 0;
+        int cell = (miRow * tile.FrameMiCols + miCol) * Av1Mi.Stride, reference = mi[cell + Av1Mi.RefFrame], older = reference == Av1InterEncodeKernels.OlderFrame ? 1 : 0;
         int skipContext = (miRow > tile.TileMiRowStart ? mi[cell - tile.FrameMiCols * Av1Mi.Stride + Av1Mi.Skip] : 0) + (miCol > tile.TileMiColStart ? mi[cell - Av1Mi.Stride + Av1Mi.Skip] : 0);
         int price = PartitionPrice(tab, prices, mi, tile, miRow, miCol, log2, 0)
             + BoolPrice(prices, Av1ContextLayout.SkipTxfmCdfs + skipContext * 3, skip)
             + BoolPrice(prices, Av1ContextLayout.IntraInterCdf, 1);
-        // of two references: comp_inter, comp_ref_type and uni_comp_ref to p2 with such blocks around, NEAREST_NEARESTMV in the context of two neighbours with the vectors
+        // of LAST and ALTREF: comp_inter, comp_ref_type, comp_ref, comp_ref_p1 and comp_bwdref with such blocks around (Av1ParseKernels.CountCtx: 2 what is there more often, 0 less)
+        if (mi[cell + Av1Mi.RefFrame1] == Av1InterEncodeKernels.AheadFrame)
+            return price + BoolPrice(prices, Av1ContextLayout.CompInterCdf + 4 * 3, 1) + BoolPrice(prices, Av1ContextLayout.CompRefTypeCdf + 0 * 3, 1)
+                + BoolPrice(prices, Av1ContextLayout.CompRefCdf + (2 * 3 + 0) * 3, 0) + BoolPrice(prices, Av1ContextLayout.CompRefCdf + (2 * 3 + 1) * 3, 0)
+                + BoolPrice(prices, Av1ContextLayout.CompBwdrefCdf + (0 * 2 + 0) * 3, 1)
+                + Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(0, Av1ContextLayout.InterCompoundModeCdf + 7 * 9, 8));
+        // of LAST and GOLDEN: comp_inter, comp_ref_type and uni_comp_ref to p2 with such blocks around, NEAREST_NEARESTMV in the context of two neighbours with the vectors
         if (mi[cell + Av1Mi.RefFrame1] > 0)
             return price + BoolPrice(prices, Av1ContextLayout.CompInterCdf + 4 * 3, 1) + BoolPrice(prices, Av1ContextLayout.CompRefTypeCdf + 4 * 3, 0)
                 + BoolPrice(prices, Av1ContextLayout.UniCompRefCdf + (2 * 3 + 0) * 3, 0) + BoolPrice(prices, Av1ContextLayout.UniCompRefCdf + (0 * 3 + 1) * 3, 1)
                 + BoolPrice(prices, Av1ContextLayout.UniCompRefCdf + (0 * 3 + 2) * 3, 1)
                 + Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(0, Av1ContextLayout.InterCompoundModeCdf + 7 * 9, 8));
-        return price
+        price += reference == Av1InterEncodeKernels.AheadFrame
+            // single_ref_p1, p2 with ALTREF_FRAME around it
+            ? BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (0 * 6 + 0) * 3, 1) + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (0 * 6 + 1) * 3, 1)
             // single_ref_p1, p3, p4 with LAST_FRAME around it (Av1ParseKernels.CountCtx: 2); p1, p3, p5 with GOLDEN_FRAME (2, 0, 0)
-            + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (2 * 6 + 0) * 3, 0) + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + ((2 - 2 * older) * 6 + 2) * 3, older)
-            + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + ((2 - 2 * older) * 6 + 3 + older) * 3, older)
+            : BoolPrice(prices, Av1ContextLayout.SingleRefCdf + (2 * 6 + 0) * 3, 0) + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + ((2 - 2 * older) * 6 + 2) * 3, older)
+            + BoolPrice(prices, Av1ContextLayout.SingleRefCdf + ((2 - 2 * older) * 6 + 3 + older) * 3, older);
+        return price
             // NEARESTMV: new_mv and ref_mv in the context of two neighbours with the vector (Av1MvRef.Find: 5), zero_mv in that of a still one
             + BoolPrice(prices, Av1ContextLayout.NewmvCdf + 5 * 3, 1) + BoolPrice(prices, Av1ContextLayout.ZeromvCdf, 1) + BoolPrice(prices, Av1ContextLayout.RefmvCdf + 5 * 3, 0);
     }

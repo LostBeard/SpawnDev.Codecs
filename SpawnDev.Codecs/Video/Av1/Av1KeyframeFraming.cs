@@ -54,15 +54,23 @@ internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool St
     public int Profile => ExtraBits > 2 | Chroma == ChromaSampling.Yuv422 ? 2 : Chroma == ChromaSampling.Yuv444 ? 1 : 0;
 }
 
+/// <summary>Where an inter frame finds its references among the eight slots a decoder keeps, and which it takes itself.</summary>
+/// <param name="Last">LAST_FRAME's, and that of every name that has none of its own.</param>
+/// <param name="Older">GOLDEN_FRAME's: an older frame, or the last.</param>
+/// <param name="Ahead">ALTREF_FRAME's: a frame that is shown later, or the last.</param>
+/// <param name="Target">The one the frame takes (refresh_frame_flags).</param>
+/// <param name="Hidden">It is not shown now: show_existing_frame shows it when it is its turn.</param>
+/// <param name="Follows">It is in the temporal unit of the hidden frame before it: no temporal delimiter.</param>
+internal readonly record struct Av1FrameSlots(int Last = 0, int Older = 0, int Ahead = 0, int Target = 0, bool Hidden = false, bool Follows = false);
+
 /// <summary>What an inter frame's header says of its vectors and references.</summary>
 /// <param name="HighPrecision">They have eighths of a pixel (allow_high_precision_mv).</param>
 /// <param name="Filter">interpolation_filter: 0 to 2 the one of every block, <see cref="Av1InterEncodeKernels.SwitchableFilter"/>: each says its own.</param>
-/// <param name="Older">GOLDEN_FRAME is slot 1, an older frame than the last (every other name is slot 0).</param>
-/// <param name="RefreshOlder">The frame takes slot 1 too.</param>
+/// <param name="Slots">The slots of its references and its own.</param>
 /// <param name="Pairs">Every block says whether it has one reference or two (reference_select).</param>
 /// <param name="AllTypes">The blocks may have any transform type their size allows (reduced_tx_set 0).</param>
 /// <param name="Overlaps">Blocks of one reference beside an inter block say whether they overlap it (is_motion_mode_switchable).</param>
-internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, bool Older = false, bool RefreshOlder = false, bool Pairs = false, bool AllTypes = false, bool Overlaps = false);
+internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -138,7 +146,7 @@ internal static class Av1KeyframeFraming
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, new Av1LevelSignal(Av1Level.MaximumParameters, 0), cdef != null, tools, format));
-        byte[] prefix = Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
+        byte[] prefix = syntax.Slots.Follows ? System.Array.Empty<byte>() : Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
         var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities, syntax);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
@@ -152,6 +160,21 @@ internal static class Av1KeyframeFraming
         Buffer.BlockCopy(prefix, 0, blob, at, prefix.Length);
         Buffer.BlockCopy(header, 0, blob, bOffset, header.Length);
         return blob;
+    }
+
+    /// <summary>
+    /// The picture of a hidden frame in <paramref name="slot"/> is shown now (show_existing_frame): a frame header OBU of four bits, after a temporal delimiter unless
+    /// <paramref name="follows"/>.
+    /// </summary>
+    internal static byte[] BuildShowExistingFrame(int slot, bool follows)
+    {
+        var bw = new Av1BitWriter();
+        bw.WriteFlag(true);      // show_existing_frame
+        bw.WriteBits(slot, 3);   // frame_to_show_map_idx (no frame ids, no decoder model)
+        bw.WriteFlag(true);      // trailing_bits
+        bw.ByteAlign();
+        byte[] header = Av1ObuWriter.EmitObu(Av1ObuType.FrameHeader, bw.ToArray(), hasSizeField: true);
+        return follows ? header : Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true).Concat(header).ToArray();
     }
 
     private static void WriteTileFields(byte[] blob, int tileFieldsAt, Av1TileLayout tiles, Av1Probabilities probabilities)
@@ -479,8 +502,8 @@ internal static class Av1KeyframeFraming
     /// <summary>
     /// The uncompressed header of an inter frame (AV1 spec 5.9.2) for the sequence header of
     /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, force_integer_mv = 0 with
-    /// screen content tools or without): shown, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
-    /// the frame's disable_cdf_update keeps them), every reference = slot 0, which the frame refreshes (refresh_frame_flags 0x01), but for an older one in slot 1,
+    /// screen content tools or without): shown or hidden, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
+    /// the frame's disable_cdf_update keeps them), its references and the one slot it refreshes as <paramref name="syntax"/> names them,
     /// one reference a block or two, vectors and interpolation filters as <paramref name="syntax"/> says, plain or overlapped block motion as it says, identity global motion.
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
@@ -490,17 +513,19 @@ internal static class Av1KeyframeFraming
         var bw = new Av1BitWriter();
         bw.WriteFlag(false);                            // show_existing_frame
         bw.WriteBits((int)Av1FrameType.InterFrame, 2);  // frame_type
-        bw.WriteFlag(true);                             // show_frame
+        bw.WriteFlag(!syntax.Slots.Hidden);             // show_frame
+        if (syntax.Slots.Hidden) bw.WriteFlag(true);    // showable_frame
         bool isFixed = probabilities == Av1Probabilities.Fixed;
         bw.WriteFlag(isFixed);                          // error_resilient_mode
         bw.WriteFlag(isFixed);                          // disable_cdf_update
         bw.WriteFlag(false);                            // frame_size_override_flag
         // primary_ref_frame: NONE when error resilient, no bits; else LAST_FRAME's place in ref_frame_idx, or 7: NONE
         if (!isFixed) bw.WriteBits(probabilities == Av1Probabilities.Continued ? 0 : 7, 3);
-        bw.WriteBits(syntax.RefreshOlder ? 0x03 : 0x01, 8);   // refresh_frame_flags: slot 0, slot 1
+        bw.WriteBits(1 << syntax.Slots.Target, 8);      // refresh_frame_flags
         // error_resilient_mode && enable_order_hint: no ref_order_hint[]; frame_refs_short_signaling = 0 (no order hints)
-        // ref_frame_idx[LAST .. ALTREF]: slot 0, with an older reference slot 1 for GOLDEN
-        for (int rf = 1; rf < 8; rf++) bw.WriteBits(syntax.Older && rf == Av1InterEncodeKernels.OlderFrame ? 1 : 0, 3);
+        // ref_frame_idx[LAST .. ALTREF]
+        for (int rf = 1; rf < 8; rf++)
+            bw.WriteBits(rf == Av1InterEncodeKernels.OlderFrame ? syntax.Slots.Older : rf == Av1InterEncodeKernels.AheadFrame ? syntax.Slots.Ahead : syntax.Slots.Last, 3);
         // error resilient: frame_size() (no override, no superres bits) and render_size()
         bw.WriteFlag(false);                            // render_and_frame_size_different
         bw.WriteFlag(syntax.HighPrecision);             // allow_high_precision_mv
