@@ -439,7 +439,7 @@ internal static class Vp9MotionSearchKernels
                 }
             }
         }
-        mvsOut[index] = bestMv;
+        mvsOut[(part - 1) * miRows * miCols + index] = bestMv;   // Vp9InterEncodeKernels.SetupKernel reads each kind there
     }
 
     /// <summary>
