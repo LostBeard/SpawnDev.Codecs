@@ -14,7 +14,7 @@
   an offset near 2^31 in the EXIF block passed the check against the block's length, and the orientation was read about 2 GB away from the file.
 - **FIXED: GDeflate streams of 2 GB and more had a negative length** (`GDeflateDecompressorGpu`; since 1.0.0), and were then decompressed into a buffer of one byte. A file of 131 KB can say it
   holds so much. They are refused now (`GDeflateError.TooLarge`), before memory is taken.
-- **FIXED: an MP4 file of 40 bytes could take all memory** (`Mp4Demuxer`, and with it `VideoLoaderGpu`, `AudioLoaderGpu` and AVIF animations; since 1.1.18): boxes with 64-bit sizes led the
+- **FIXED: an MP4 file of 40 bytes could take all memory** (`Mp4Demuxer`, and with it `VideoLoaderGpu`, `AudioLoaderGpu` and AVIF animations; `Av1Packets`; since 1.1.18): boxes with 64-bit sizes led the
   reader in a circle, and it collected them. `Mp4BoxReader` could end the program with boxes in boxes, thousands deep; it stops at 64 now, and a box ends where the one around it does.
 - **NEW: AV1 files with 10 and 12 bits a sample, with named colours and without colour**: `VideoFileEncodeOptions.Av1BitDepth`, `Av1Colors` (`VideoColors.Bt709`, `Bt2020`, `Bt2020Pq` and
   `Bt2020Hlg` for high dynamic range, or any codes of H.273 with a matrix of BT.601, BT.709, SMPTE 240M or BT.2020) and `Av1Monochrome`. The frames' floats become samples of that depth

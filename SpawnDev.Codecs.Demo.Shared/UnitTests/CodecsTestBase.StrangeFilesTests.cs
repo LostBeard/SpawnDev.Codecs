@@ -7,6 +7,7 @@ using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.Codecs.Images;
 using SpawnDev.Codecs.Images.Png;
 using SpawnDev.Codecs.Images.WebP;
+using SpawnDev.Codecs.Video.Av1.Decoder;
 using SpawnDev.UnitTesting;
 using System.Buffers.Binary;
 using System.IO.Compression;
@@ -114,9 +115,12 @@ public abstract partial class CodecsTestBase
         static byte[] Large(long size) => BigEndian(4, 1).Concat("free"u8.ToArray()).Concat(BigEndian(8, size)).ToArray();
         byte[] circle = BigEndian(4, 24).Concat("free"u8.ToArray()).Concat(Large(long.MaxValue - 7)).Concat(Large(long.MaxValue - 15)).ToArray();
         Equal(40, circle.Length, "bytes");
+        // (a reader that looks at the first box first)
+        byte[] film = circle.ToArray();
+        "ftyp"u8.CopyTo(film.AsSpan(4));
         var failures = new List<string>();
         foreach (var (name, file) in new[] { ("a circle", circle), ("a box of 2^63 - 1 bytes", Large(long.MaxValue)), ("one behind another box", AvifBox("free").Concat(Large(long.MaxValue - 3)).ToArray()) })
-            foreach (var (how, read) in new (string, Action<byte[]>)[] { ("Mp4Demuxer", f => Mp4Demuxer.Read(f)), ("Mp4BoxReader", f => Mp4BoxReader.ReadAll(f)) })
+            foreach (var (how, read) in new (string, Action<byte[]>)[] { ("Av1Packets", f => Av1Packets.ReadFile(f == circle ? film : f).Count()), ("Mp4Demuxer", f => Mp4Demuxer.Read(f)), ("Mp4BoxReader", f => Mp4BoxReader.ReadAll(f)) })
                 try
                 {
                     read(file);
