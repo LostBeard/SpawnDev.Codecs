@@ -320,7 +320,22 @@ byte[] moving = await encoder.EncodeAnimationAsync(frames, width, height, frameC
   The first frame is also there as a still picture for readers without animations.
 - `BitDepth` 16 with `Lossless` and `InputFormat` `Rgba16` keeps all 16 bits: the file holds the upper 12 and the lower 4 as two pictures and says how to add them (a sample transform, as
   libavif writes them). Readers that do not know that show the 12 bits.
-- Not written yet: 4:2:2, gain maps and layers.
+- Not written yet: 4:2:2 and layers.
+
+`EncodeWithGainMapAsync` puts a second picture of the same thing into the file, for brighter displays, say: every reader shows the first one, and one that knows gain maps (ISO 21496-1) makes
+the second of it, or something between the two for a display between them.
+
+```csharp
+// an sRGB picture for SDR displays, and the same as PQ in BT.2020 with 16 bits a colour for HDR ones
+byte[] both = await encoder.EncodeWithGainMapAsync(sdrRgba, hdrRgba16, width, height,
+    new AvifEncodeOptions { Quality = 80 }, new AvifGainMapOptions { AlternatePrimaries = 9, AlternateTransfer = 16, Quality = 80 });
+```
+
+- `AvifGainMapOptions` says what the second picture's pixels are and how the map is stored: `Scale` 2 makes it half as wide and high, `Monochrome` keeps one gain for all three colours. Both
+  make the file smaller and the second picture less exact.
+- `BaseHeadroom` and `AlternateHeadroom` are how bright a display must be for each picture, as log2 over SDR white. Without them they follow from the brightest spots of the two.
+- The first picture may also be the HDR one and the second the one for SDR displays.
+- A finished map, from another file, say, goes in with its `AvifGainMapInfo` (`ReadGainMapInfoAsync` and `DecodeGainMapAsync` give both).
 
 ## GIF
 

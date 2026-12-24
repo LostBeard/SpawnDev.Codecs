@@ -25,6 +25,9 @@ internal readonly record struct AvifStorage(int Columns, int Rows, int CellWidth
     public int Cells => Columns * Rows;
 }
 
+/// <summary>A gain map's pictures in the file, how they are stored, and what it says of them.</summary>
+internal sealed record AvifWrittenMap(AvifStorage Storage, AvifStream Stream, AvifEncodeOptions Options, AvifGainMapInfo Info);
+
 internal static class AvifWriter
 {
     private const string AlphaType = "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
@@ -40,11 +43,12 @@ internal static class AvifWriter
     /// The file up to its first coded picture. <paramref name="coded"/>: the bytes of all of them. <paramref name="delays"/>: each frame's milliseconds, or null for a still picture.
     /// <paramref name="orientation"/>: as EXIF counts it.
     /// </summary>
-    public static byte[] Head(int width, int height, AvifStorage storage, AvifStream colour, AvifStream? alpha, long coded, int orientation, IReadOnlyList<int>? delays, AvifEncodeOptions o)
+    public static byte[] Head(int width, int height, AvifStorage storage, AvifStream colour, AvifStream? alpha, long coded, int orientation, IReadOnlyList<int>? delays, AvifEncodeOptions o,
+        AvifWrittenMap? map = null)
     {
         byte[] exif = ExifItem(o.Exif), xmp = o.Xmp ?? Array.Empty<byte>();
         // the boxes say where things lie, in numbers of a fixed size: they are as long wherever that is
-        byte[] Build(long start) => Boxes(width, height, storage, colour, alpha, coded, start, exif, xmp, orientation, delays, o);
+        byte[] Build(long start) => Boxes(width, height, storage, colour, alpha, coded, start, exif, xmp, orientation, delays, o, map);
         byte[] head = Build(Build(0).Length);
         return head;
     }
@@ -95,15 +99,16 @@ internal static class AvifWriter
     }
 
     private static byte[] Boxes(int width, int height, AvifStorage storage, AvifStream colour, AvifStream? alpha, long coded, long start, byte[] exif, byte[] xmp, int orientation,
-        IReadOnlyList<int>? delays, AvifEncodeOptions o)
+        IReadOnlyList<int>? delays, AvifEncodeOptions o, AvifWrittenMap? map)
     {
         var s = new MemoryStream();
         var brands = new List<string> { "avif", "mif1", "miaf" };
         if (delays != null) brands.InsertRange(1, new[] { "avis", "msf1", "iso8" });
         // the AVIF profiles: AV1's main profile (4:2:0, 10 bits at most), or its high one too (4:4:4)
-        bool Within(int profile, int level) => new[] { colour, alpha }.All(s => s == null || s.Configuration[1] >> 5 <= profile && (s.Configuration[1] & 31) <= level);
+        bool Within(int profile, int level) => new[] { colour, alpha, map?.Stream }.All(s => s == null || s.Configuration[1] >> 5 <= profile && (s.Configuration[1] & 31) <= level);
         if (Within(0, BaselineLevel)) brands.Add("MA1B");
         else if (Within(1, delays == null ? AdvancedLevel : BaselineLevel)) brands.Add("MA1A");
+        if (map != null) brands.Add("tmap");
         Box(s, "ftyp", b =>
         {
             Str(b, delays == null ? "avif" : "avis");
@@ -129,8 +134,8 @@ internal static class AvifWriter
             }
             return (essential ? 0x80 : 0) | (index + 1);
         }
-        // a coded picture has its AV1 configuration, one that is shown (a grid, or the only coded one) how it is turned
-        List<int> Of(AvifStream stream, bool isAlpha, int w, int h, int bits, bool isCoded, bool isShown)
+        // a coded picture has its AV1 configuration, one that is no cell (a grid, or the only coded one) how it is turned. What is computed from others is not turned: they are, before that
+        List<int> Of(AvifStream stream, bool isAlpha, int w, int h, int bits, bool isCoded, bool isTurned, AvifEncodeOptions? options = null, int? matrix = null)
         {
             int channels = stream.Monochrome ? 1 : 3;
             var list = new List<int>
@@ -140,14 +145,15 @@ internal static class AvifWriter
             };
             if (isCoded) list.Add(Property("av1C", true, false, b => b.Write(stream.Configuration)));
             if (isAlpha) list.Add(Property("auxC", false, true, b => { Str(b, AlphaType); b.WriteByte(0); }));
-            else foreach (var body in Colours(o, storage.Matrix)) list.Add(Property("colr", false, false, body));
-            if (isShown) foreach (var (type, value) in Turns(orientation)) list.Add(Property(type, true, false, b => b.WriteByte(value)));
+            else foreach (var body in Colours(options ?? o, matrix ?? storage.Matrix)) list.Add(Property("colr", false, false, body));
+            if (isTurned) foreach (var (type, value) in Turns(orientation)) list.Add(Property(type, true, false, b => b.WriteByte(value)));
             return list;
         }
 
-        // in front of the coded pictures: the grid (one for colours and alpha), the expression that puts 16 bits together (for both too), EXIF, XMP
+        // in front of the coded pictures: the grid (one for colours and alpha), the expression that puts 16 bits together (for both too), the gain map's grid and numbers, EXIF, XMP
         byte[] grid = storage.Cells > 1 ? GridItem(width, height, storage) : Array.Empty<byte>(), sum = storage.LowColour != null ? SumItem : Array.Empty<byte>();
-        long exifAt = start - xmp.Length - exif.Length;
+        byte[] mapGrid = map is { Storage.Cells: > 1 } ? GridItem(map.Info.Width, map.Info.Height, map.Storage) : Array.Empty<byte>(), tone = map != null ? ToneItem(map.Info) : Array.Empty<byte>();
+        long exifAt = start - xmp.Length - exif.Length, toneAt = exifAt - tone.Length, mapGridAt = toneAt - mapGrid.Length, sumAt = mapGridAt - sum.Length, gridAt = sumAt - grid.Length;
         var items = new List<Item>();
         // adds the item of a picture, with those of its cells; returns its number
         int Add(AvifStream stream, int bits, int? alphaOf, bool hidden)
@@ -162,7 +168,7 @@ internal static class AvifWriter
                 items.Add(new("av01", name, null, start + stream.Samples[0].From, stream.Samples[0].Length, Of(stream, isAlpha, width, height, bits, true, true), kind, to, hidden));
                 return number;
             }
-            items.Add(new("grid", name, null, exifAt - sum.Length - grid.Length, grid.Length, Of(stream, isAlpha, width, height, bits, false, true), kind, to, hidden));
+            items.Add(new("grid", name, null, gridAt, grid.Length, Of(stream, isAlpha, width, height, bits, false, true), kind, to, hidden));
             derived.Add((number, Enumerable.Range(number + 1, storage.Cells).ToArray()));
             var ofCells = Of(stream, isAlpha, storage.CellWidth, storage.CellHeight, bits, true, false);
             foreach (var cell in stream.Samples) items.Add(new("av01", name, null, start + cell.From, cell.Length, ofCells, Hidden: true));
@@ -178,13 +184,40 @@ internal static class AvifWriter
             int? lowAlphaItem = storage.LowAlpha is { } lowAlpha ? Add(lowAlpha, 8, lowItem, true) : null;
             int Sum(AvifStream stream, int upper, int lower, int? alphaOf)
             {
-                items.Add(new("sato", alphaOf != null ? "Alpha" : "Color", null, exifAt - sum.Length, sum.Length, Of(stream, alphaOf != null, width, height, 16, false, true), alphaOf != null ? "auxl" : null,
+                items.Add(new("sato", alphaOf != null ? "Alpha" : "Color", null, sumAt, sum.Length, Of(stream, alphaOf != null, width, height, 16, false, false), alphaOf != null ? "auxl" : null,
                     alphaOf is { } owner ? new[] { owner } : null));
                 derived.Add((items.Count, new[] { upper, lower }));
                 return items.Count;
             }
             preferred = Sum(colour, 1, lowItem, null);
             if (alphaItem is { } upperAlpha) Sum(alpha!, upperAlpha, lowAlphaItem!.Value, preferred);
+        }
+        if (map != null)
+        {
+            // the map, hidden, and the picture made of the primary one with it: what a reader that knows how takes on a display it is for
+            var (at, stored, info) = (map.Stream.Samples, map.Storage, map.Info);
+            int mapItem = items.Count + 1;
+            const string mapName = "GMap";
+            if (stored.Cells == 1)
+                items.Add(new("av01", mapName, null, start + at[0].From, at[0].Length, Of(map.Stream, false, info.Width, info.Height, stored.BitDepth, true, true, map.Options, stored.Matrix), Hidden: true));
+            else
+            {
+                items.Add(new("grid", mapName, null, mapGridAt, mapGrid.Length, Of(map.Stream, false, info.Width, info.Height, stored.BitDepth, false, true, map.Options, stored.Matrix), Hidden: true));
+                derived.Add((mapItem, Enumerable.Range(mapItem + 1, stored.Cells).ToArray()));
+                var ofCells = Of(map.Stream, false, stored.CellWidth, stored.CellHeight, stored.BitDepth, true, false, map.Options, stored.Matrix);
+                foreach (var cell in at) items.Add(new("av01", mapName, null, start + cell.From, cell.Length, ofCells, Hidden: true));
+            }
+            // (its colours are the second picture's; HDR curves need 10 bits)
+            var ofTone = new List<int>
+            {
+                Property("ispe", false, true, b => { U32(b, (uint)width); U32(b, (uint)height); }),
+                Property("pixi", false, true, b => { b.WriteByte(3); for (int i = 0; i < 3; i++) b.WriteByte((byte)Math.Max(storage.BitDepth, info.AlternateTransfer is 16 or 18 ? 10 : 8)); }),
+            };
+            var ofAlternate = new AvifEncodeOptions { ColorPrimaries = info.AlternatePrimaries, TransferCharacteristics = info.AlternateTransfer, IccProfile = info.AlternateIccProfile };
+            foreach (var body in Colours(ofAlternate, 0)) ofTone.Add(Property("colr", false, false, body));
+            items.Add(new("tmap", mapName, null, toneAt, tone.Length, ofTone));
+            derived.Add((items.Count, new[] { 1, mapItem }));
+            preferred = items.Count;
         }
         if (exif.Length > 0) items.Add(new("Exif", "Exif", null, exifAt, exif.Length, new(), "cdsc", new[] { 1 }));
         if (xmp.Length > 0) items.Add(new("mime", "XMP", "application/rdf+xml", start - xmp.Length, xmp.Length, new(), "cdsc", new[] { 1 }));
@@ -264,13 +297,42 @@ internal static class AvifWriter
                 if (alpha != null) Track(m, 2, width, height, storage.Matrix, alpha, true, start, play, whole, orientation, delays, o);
             });
         }
-        U32(s, (uint)(8 + grid.Length + sum.Length + exif.Length + xmp.Length + coded));
+        U32(s, (uint)(8 + grid.Length + sum.Length + mapGrid.Length + tone.Length + exif.Length + xmp.Length + coded));
         Str(s, "mdat");
         s.Write(grid);
         s.Write(sum);
+        s.Write(mapGrid);
+        s.Write(tone);
         s.Write(exif);
         s.Write(xmp);
         return s.ToArray();
+    }
+
+    /// <summary>The data of a gain map (ISO 21496-1's first version): what <see cref="AvifToneMap.Read"/> reads. The numbers of one colour count for all when they are the same.</summary>
+    internal static byte[] ToneItem(AvifGainMapInfo m)
+    {
+        var s = new MemoryStream();
+        double[][] each = new[] { m.Minimum, m.Maximum, m.Gamma, m.BaseOffset, m.AlternateOffset }.Select(v => new[] { v.Red, v.Green, v.Blue }).ToArray();
+        bool same = each.All(v => v[0] == v[1] && v[0] == v[2]);
+        s.WriteByte(0);   // the item's version; then that of the smallest reader and of the writer
+        U16(s, 0);
+        U16(s, 0);
+        s.WriteByte((byte)((same ? 0 : 0x80) | (m.UsesBasePrimaries ? 0x40 : 0)));
+        Fraction(s, m.BaseHeadroom, false);
+        Fraction(s, m.AlternateHeadroom, false);
+        for (int c = 0; c < (same ? 1 : 3); c++)
+            for (int k = 0; k < 5; k++) Fraction(s, each[k][c], k != 2);
+        return s.ToArray();
+    }
+
+    /// <summary>A number as a fraction over a power of two: exact when it is one of those with few enough bits, else the nearest that 31 bits hold.</summary>
+    private static void Fraction(Stream s, double value, bool signed)
+    {
+        if (!double.IsFinite(value) || !signed && value < 0 || Math.Abs(value) > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(value), value, "A gain map cannot say this number.");
+        uint divisor = 1;
+        while (value * divisor != Math.Floor(value * divisor) && divisor < 1u << 30 && Math.Abs(value * divisor * 2) < int.MaxValue) divisor *= 2;
+        U32(s, unchecked((uint)(int)Math.Round(value * divisor)));
+        U32(s, divisor);
     }
 
     /// <summary>The data of a sample transform: 32-bit integers, and an expression of five parts in postfix notation: 16, the first picture's sample, times, the second one's, plus.</summary>

@@ -148,7 +148,7 @@
   them. `AvifDecodeOptions.PrimaryItemOnly` takes the plain picture of 8 to 12 bits instead, which costs one decode. `AvifFileInfo.IsComputed` says which files are such ones.
 - **NEW: AVIF writing** (`AvifEncoderGpu`): stills and animations from RGBA, with alpha, quality for colour and alpha, orientation, colour description, ICC, EXIF and XMP.
   Grey pictures are written without chroma, animations with inter frames, repetitions and a time for each frame. Also with 10 and 12 bits a sample, from pixels of 8 or 16 bits,
-  in 4:4:4, with BT.709's, BT.2020's and other matrices, as a grid of pictures for sizes one AV1 picture is too large for, and lossless (`AvifEncodeOptions.Lossless`), then also with 16 bits.
+  in 4:4:4, with BT.709's, BT.2020's and other matrices, as a grid of pictures for sizes one AV1 picture is too large for, and lossless (`AvifEncodeOptions.Lossless`), then also with 16 bits. `EncodeWithGainMapAsync` makes a gain map of two pictures, one for SDR displays and one for HDR ones.
 - **NEW: `JpegDecoderGpu` reads the rest of JPEG that libjpeg-turbo reads**, and more: arithmetic coding (sequential and progressive), 12 bits a sample, lossless files (SOF3: 2 to 16
   bits, all seven predictors, point transform, subsampling), files whose height only a DNL marker gives, and files without Huffman tables (Motion JPEG frames). `PixelFormat.Rgba16`
   keeps all bits; `JpegDecodeOptions.NativeSamples` returns the file's own numbers, `HighPrecision` decodes 8-bit files with 12 bits. `ImageInfo.BitDepth` is the file's.

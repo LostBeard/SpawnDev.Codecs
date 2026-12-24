@@ -32,9 +32,10 @@ public sealed class AvifEncoderGpu : IDisposable
     private readonly Accelerator _accelerator;
     private readonly AvifEncodeKernels _kernels;
     private readonly LaunchPacer _pacer;
-    private readonly StageBuffer<byte> _stageIn, _stageOut, _planes, _unit, _head;
+    private readonly StageBuffer<byte> _stageIn, _stageSecond, _stageOut, _planes, _unit, _head;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _found;
     private Av1InterFrameEncoderGpu? _colour, _alpha;
+    private AvifGainMapMaker? _maker;
     // the coded pictures of the file, one after the other
     private MemoryBuffer1D<byte, Stride1D.Dense>? _coded;
     private int _codedLength;
@@ -47,6 +48,7 @@ public sealed class AvifEncoderGpu : IDisposable
         _kernels = new AvifEncodeKernels(accelerator);
         _pacer = new LaunchPacer(accelerator);
         _stageIn = new StageBuffer<byte>(accelerator);
+        _stageSecond = new StageBuffer<byte>(accelerator);
         _stageOut = new StageBuffer<byte>(accelerator);
         _planes = new StageBuffer<byte>(accelerator);
         _unit = new StageBuffer<byte>(accelerator);
@@ -56,13 +58,14 @@ public sealed class AvifEncoderGpu : IDisposable
 
     /// <summary>
     /// Compile and load every kernel still pictures use, with <paramref name="animations"/> those of animations too, so the first encode does not wait for them (in a
-    /// browser they take tens of seconds the first time).
+    /// browser they take tens of seconds the first time). <paramref name="gainMaps"/>: also those that make a gain map of two pictures.
     /// </summary>
-    public async Task WarmUpAsync(bool animations = false)
+    public async Task WarmUpAsync(bool animations = false, bool gainMaps = false)
     {
         using var kernelLoads = KernelLoadBatch.Scope(_accelerator);   // one release for the whole warm-up
         await _kernels.EnsureKernelsAsync();
         await Coder(ref _colour, animations, default).WarmUpAsync();
+        if (gainMaps) await (_maker ??= new(_accelerator)).EnsureKernelsAsync();
     }
 
     private Av1InterFrameEncoderGpu Coder(ref Av1InterFrameEncoderGpu? coder, bool animated, Av1StreamFormat format)
@@ -90,6 +93,25 @@ public sealed class AvifEncoderGpu : IDisposable
         return AvifWriter.MaxHead(checked((int)pictures), o)
             + pictures * ((long)Av1KeyframeEncoderGpu.MaxEncodedSize(cellWidth, cellHeight, ChromaOf(o) == ChromaSampling.Yuv444) + Av1KeyframeEncoderGpu.GetMaxEncodedSize(cellWidth, cellHeight));
     }
+
+    /// <summary>A size no file of a picture with a gain map exceeds (<see cref="EncodeWithGainMapAsync(ArrayView1D{byte, Stride1D.Dense}, ArrayView1D{byte, Stride1D.Dense}, int, int, ArrayView1D{byte, Stride1D.Dense}, AvifEncodeOptions?, AvifGainMapOptions?)"/>).</summary>
+    public static long GetMaxEncodedSize(int width, int height, AvifEncodeOptions? options, AvifGainMapOptions gainMap)
+    {
+        ArgumentNullException.ThrowIfNull(gainMap);
+        gainMap.Validate();
+        int scale = gainMap.Scale;
+        return GetMaxEncodedSize(width, height, 1, options) + (gainMap.AlternateIccProfile?.Length ?? 0)
+            + GetMaxEncodedSize((width + scale - 1) / scale, (height + scale - 1) / scale, 1, OfMap(options ?? new(), gainMap));
+    }
+
+    /// <summary>
+    /// How a gain map is coded: as a picture whose numbers are no colours, so without primaries and a curve. In a grid when the picture itself may be one and the map needs it.
+    /// </summary>
+    private static AvifEncodeOptions OfMap(AvifEncodeOptions o, AvifGainMapOptions g) => new()
+    {
+        InputFormat = PixelFormat.Rgba16, Quality = g.Quality, BitDepth = g.BitDepth, Chroma = g.Chroma, MatrixCoefficients = DefaultMatrix, ColorPrimaries = 2, TransferCharacteristics = 2,
+        GridColumns = (o.GridColumns, o.GridRows) == (1, 1) ? 1 : 0, GridRows = (o.GridColumns, o.GridRows) == (1, 1) ? 1 : 0,
+    };
 
     /// <summary>The AV1 quantizer index of a quality: libavif's quantizer (0 to 63) in AV1 encoders' table. 100 is 0, which is lossless, as there.</summary>
     internal static int QIndex(int quality) => quality == 100 ? 0 : VideoFileEncodeOptions.QIndexFromCrf(((100 - quality) * 63 + 50) / 100);
@@ -172,9 +194,31 @@ public sealed class AvifEncoderGpu : IDisposable
     // Encoding
     // ------------------------------------------------------------------
 
-    /// <summary>Codes the pictures into <see cref="_coded"/>; returns the file's bytes in front of them.</summary>
-    private async Task<byte[]> CodeAsync(ArrayView1D<byte, Stride1D.Dense> pictures, int width, int height, int count, bool animated, AvifEncodeOptions o)
+    /// <summary>Codes the pictures into <see cref="_coded"/>, and behind them the gain map there may be; returns the file's bytes in front of them.</summary>
+    private async Task<byte[]> CodeAsync(ArrayView1D<byte, Stride1D.Dense> pictures, int width, int height, int count, bool animated, AvifEncodeOptions o, Func<Task<AvifWrittenMap>>? codeMap = null)
     {
+        _codedLength = 0;
+        int[]? delays = !animated ? null : o.FrameDelaysMs?.ToArray() ?? Enumerable.Repeat(o.FrameDelayMs, count).ToArray();
+        var (storage, colours, alphas) = await CodePicturesAsync(pictures, width, height, delays, count, o);
+        var map = codeMap == null ? null : await codeMap();
+        byte[] head = AvifWriter.Head(width, height, storage, colours, alphas, _codedLength, o.Orientation ?? AvifWriter.OrientationOf(o.Exif), delays, o, map);
+        if ((long)head.Length + _codedLength > int.MaxValue) throw new InvalidOperationException("The file would exceed 2 GB.");
+        return head;
+    }
+
+    /// <summary>Codes a gain map's picture behind the others in <see cref="_coded"/>.</summary>
+    private async Task<AvifWrittenMap> CodeMapAsync(ArrayView1D<byte, Stride1D.Dense> map, AvifEncodeOptions o, AvifGainMapInfo info)
+    {
+        Check(map.Length, info.Width, info.Height, 1, false, o);
+        var (storage, stream, _) = await CodePicturesAsync(map, info.Width, info.Height, null, 1, o, withAlpha: false);
+        return new AvifWrittenMap(storage, stream, o, info);
+    }
+
+    /// <summary>Codes the frames of an animation (<paramref name="delays"/>: their milliseconds) or a still picture behind what there is in <see cref="_coded"/>.</summary>
+    private async Task<(AvifStorage Storage, AvifStream Colours, AvifStream? Alphas)> CodePicturesAsync(ArrayView1D<byte, Stride1D.Dense> pictures, int width, int height, int[]? delays, int count,
+        AvifEncodeOptions o, bool withAlpha = true)
+    {
+        bool animated = delays != null;
         await _kernels.EnsureKernelsAsync();
         // what is coded one after the other: the frames, or the cells of a grid
         var (columns, rows, cellWidth, cellHeight) = CellsOf(width, height, o);
@@ -204,7 +248,7 @@ public sealed class AvifEncoderGpu : IDisposable
             await _pacer.LaunchedAsync();
         }
         int found = (await _found.View.CopyToHostAsync())[0];
-        bool grey = (found & AvifEncodeKernels.Coloured) == 0 && !IsRgbProfile(o.IccProfile), transparent = (found & AvifEncodeKernels.Transparent) != 0;
+        bool grey = (found & AvifEncodeKernels.Coloured) == 0 && !IsRgbProfile(o.IccProfile), transparent = withAlpha && (found & AvifEncodeKernels.Transparent) != 0;
         bool again = parts > 1;
         if (grey && format.Matrix is 0 or 16)
         {
@@ -214,12 +258,10 @@ public sealed class AvifEncoderGpu : IDisposable
             Prepare();
         }
 
-        int[]? delays = !animated ? null : o.FrameDelaysMs?.ToArray() ?? Enumerable.Repeat(o.FrameDelayMs, count).ToArray();
         // (the level a decoder must have depends on the pictures a second)
         int rate = delays == null ? 1 : 1000, per = delays?.Min() ?? 1;
         var tiles = Av1Level.TileLayout(cellWidth, cellHeight, VideoFileEncoderGpu.Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, rate, per, Av1Level.MaximumParameters);
         int quality = o.Lossless ? 100 : o.Quality, quantizer = QIndex(quality), alphaQuantizer = QIndex(o.AlphaQuality ?? quality);
-        _codedLength = 0;
         var (colours, alphas) = await CodePartsAsync();
         AvifStream? lowColours = null, lowAlphas = null;
         if (o.BitDepth == 16)
@@ -229,10 +271,7 @@ public sealed class AvifEncoderGpu : IDisposable
             Prepare();
             (lowColours, lowAlphas) = await CodePartsAsync();
         }
-        byte[] head = AvifWriter.Head(width, height, new(columns, rows, cellWidth, cellHeight, o.BitDepth == 16 ? 12 : format.BitDepth, format.Matrix, lowColours, lowAlphas), colours, alphas, _codedLength,
-            o.Orientation ?? AvifWriter.OrientationOf(o.Exif), delays, o);
-        if ((long)head.Length + _codedLength > int.MaxValue) throw new InvalidOperationException("The file would exceed 2 GB.");
-        return head;
+        return (new(columns, rows, cellWidth, cellHeight, o.BitDepth == 16 ? 12 : format.BitDepth, format.Matrix, lowColours, lowAlphas), colours, alphas);
 
         // codes the frames or cells in the format
         async Task<(AvifStream Colours, AvifStream? Alphas)> CodePartsAsync()
@@ -331,6 +370,106 @@ public sealed class AvifEncoderGpu : IDisposable
         return await AssembleAsync(await CodeAsync(rgbaFrames, width, height, pictureCount, true, options), output);
     }
 
+    // ------------------------------------------------------------------
+    // Gain maps
+    // ------------------------------------------------------------------
+
+    private static void CheckGainMap(AvifEncodeOptions o)
+    {
+        // (a file has one group of pictures that stand for each other, and both want to be its first; libavif has the same limit)
+        if (o.BitDepth == 16) throw new ArgumentException("A picture with a gain map has 12 bits at most.", nameof(o));
+    }
+
+    /// <summary>Checks both pictures and codes the file's; returns its head.</summary>
+    private async Task<byte[]> CodeWithGainMapAsync(ArrayView1D<byte, Stride1D.Dense> rgba, ArrayView1D<byte, Stride1D.Dense> alternate, int width, int height, AvifEncodeOptions o, AvifGainMapOptions g)
+    {
+        var maker = _maker ??= new(_accelerator);
+        await maker.EnsureKernelsAsync();
+        // (made before anything is coded: pictures that cannot have one are found at once)
+        var (map, info) = await maker.MakeAsync(rgba, alternate, width, height, o, g);
+        return await CodeAsync(rgba, width, height, 1, false, o, () => CodeMapAsync(map, OfMap(o, g), info));
+    }
+
+    private static void Check(long available, long availableAlternate, int width, int height, AvifEncodeOptions o, AvifGainMapOptions g)
+    {
+        Check(available, width, height, 1, false, o);
+        CheckGainMap(o);
+        g.Validate();
+        long need = (long)width * height * ImageInfo.BytesPerPixel(g.AlternateFormat);
+        if (availableAlternate < need) throw new ArgumentException($"alternate must hold {need} bytes for a picture of {width}x{height}.", "alternate");
+        foreach (int transfer in new[] { o.TransferCharacteristics, g.AlternateTransfer })
+            if (AvifCurves.Light(transfer, 1) is null) throw new NotSupportedException($"AVIF: the transfer curve {transfer} of H.273 is not known here.");
+        Check(long.MaxValue, (width + g.Scale - 1) / g.Scale, (height + g.Scale - 1) / g.Scale, 1, false, OfMap(o, g));
+    }
+
+    /// <summary>
+    /// Encode a picture together with a second one of the same size and content for other displays, as a gain map (ISO 21496-1): <paramref name="rgba"/> (as <paramref name="options"/> say, usually
+    /// for SDR displays) is what every reader shows, and one that knows gain maps makes <paramref name="alternate"/> (as <paramref name="gainMap"/> says, usually HDR) of it, or something between
+    /// them, as the display allows. All on the accelerator; the file is written to <paramref name="output"/>. Returns its length.
+    /// </summary>
+    public async Task<int> EncodeWithGainMapAsync(ArrayView1D<byte, Stride1D.Dense> rgba, ArrayView1D<byte, Stride1D.Dense> alternate, int width, int height,
+        ArrayView1D<byte, Stride1D.Dense> output, AvifEncodeOptions? options = null, AvifGainMapOptions? gainMap = null)
+    {
+        options ??= new();
+        gainMap ??= new();
+        Check(rgba.Length, alternate.Length, width, height, options, gainMap);
+        return await AssembleAsync(await CodeWithGainMapAsync(rgba, alternate, width, height, options, gainMap), output);
+    }
+
+    /// <summary>
+    /// Encode a picture with a gain map that there is already, from another file, say. <paramref name="map"/>: its pixels, RGBA in <paramref name="mapFormat"/> (alpha does not count), of the size
+    /// <paramref name="info"/> has; its bit depth, chroma and grid are how the file stores it, the other numbers what it says of it.
+    /// </summary>
+    public async Task<int> EncodeWithGainMapAsync(ArrayView1D<byte, Stride1D.Dense> rgba, int width, int height, ArrayView1D<byte, Stride1D.Dense> map, PixelFormat mapFormat, AvifGainMapInfo info,
+        int mapQuality, ArrayView1D<byte, Stride1D.Dense> output, AvifEncodeOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(info);
+        options ??= new();
+        Check(rgba.Length, width, height, 1, false, options);
+        CheckGainMap(options);
+        // (what this library's reader would refuse is not written)
+        AvifToneMap.Read(AvifWriter.ToneItem(info));
+        var ofMap = new AvifEncodeOptions
+        {
+            InputFormat = mapFormat, Quality = mapQuality, BitDepth = info.BitDepth, Chroma = info.Monochrome ? null : info.Chroma, MatrixCoefficients = DefaultMatrix, ColorPrimaries = 2,
+            TransferCharacteristics = 2, GridColumns = info.GridColumns, GridRows = info.GridRows,
+        };
+        Check(map.Length, info.Width, info.Height, 1, false, ofMap);
+        return await AssembleAsync(await CodeAsync(rgba, width, height, 1, false, options, () => CodeMapAsync(map, ofMap, info)), output);
+    }
+
+    /// <summary>Encode a managed picture with a second one for other displays as a gain map; returns the file (a terminal CPU sink; in a browser prefer the TypedArray overload).</summary>
+    public async Task<byte[]> EncodeWithGainMapAsync(ReadOnlyMemory<byte> rgba, ReadOnlyMemory<byte> alternate, int width, int height, AvifEncodeOptions? options = null, AvifGainMapOptions? gainMap = null)
+    {
+        options ??= new();
+        gainMap ??= new();
+        Check(rgba.Length, alternate.Length, width, height, options, gainMap);
+        DeviceTransfer.Upload(_stageIn.Ensure(rgba.Length), rgba.Span);
+        DeviceTransfer.Upload(_stageSecond.Ensure(alternate.Length), alternate.Span);
+        byte[] head = await CodeWithGainMapAsync(_stageIn.View, _stageSecond.View, width, height, options, gainMap);
+        int length = await AssembleAsync(head, _stageOut.Ensure(head.Length + _codedLength));
+        return await DeviceTransfer.DownloadAsync(_stageOut.View, length);
+    }
+
+    /// <summary>
+    /// Encode a picture and a second one for other displays, both held in JS typed arrays (browser accelerators only), as a file with a gain map; it comes back as a JS <see cref="Uint8Array"/>,
+    /// which the caller disposes.
+    /// </summary>
+    [SupportedOSPlatform("browser")]
+    public async Task<Uint8Array> EncodeWithGainMapAsync(TypedArray rgba, TypedArray alternate, int width, int height, AvifEncodeOptions? options = null, AvifGainMapOptions? gainMap = null)
+    {
+        ArgumentNullException.ThrowIfNull(rgba);
+        ArgumentNullException.ThrowIfNull(alternate);
+        options ??= new();
+        gainMap ??= new();
+        Check(rgba.ByteLength, alternate.ByteLength, width, height, options, gainMap);
+        DeviceTransfer.Upload(_stageIn.Ensure(rgba.ByteLength), rgba);
+        DeviceTransfer.Upload(_stageSecond.Ensure(alternate.ByteLength), alternate);
+        byte[] head = await CodeWithGainMapAsync(_stageIn.View, _stageSecond.View, width, height, options, gainMap);
+        int length = await AssembleAsync(head, _stageOut.Ensure(head.Length + _codedLength));
+        return await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, length);
+    }
+
     /// <summary>The whole file from pictures in <see cref="_stageIn"/> in <see cref="_stageOut"/>; returns its length.</summary>
     private async Task<int> EncodeStagedAsync(int width, int height, int count, bool animated, AvifEncodeOptions options)
     {
@@ -389,6 +528,8 @@ public sealed class AvifEncoderGpu : IDisposable
         _coded?.Dispose();
         _found.Dispose();
         _stageIn.Dispose();
+        _stageSecond.Dispose();
+        _maker?.Dispose();
         _stageOut.Dispose();
         _planes.Dispose();
         _unit.Dispose();

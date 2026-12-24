@@ -22,7 +22,10 @@ public abstract partial class CodecsTestBase
         int top = (1 << bits) - 1;
         for (int i = 0; i < rgba.Length; i++)
         {
-            int below = (i / 4 * 5 + i % 4 * 3) & ((1 << (bits - 8)) - 1);
+            // (a grey pixel stays grey)
+            int pixel = i / 4 * 4, channel = i % 4;
+            if (channel < 3 && rgba[pixel] == rgba[pixel + 1] && rgba[pixel] == rgba[pixel + 2]) channel = 0;
+            int below = (i / 4 * 5 + channel * 3) & ((1 << (bits - 8)) - 1);
             // (alpha that is all or nothing stays that)
             int level = i % 4 == 3 && rgba[i] is 0 or 255 ? rgba[i] / 255 * top : rgba[i] << (bits - 8) | below, value = (int)((level * 65535L + top / 2) / top);
             wide[2 * i] = (byte)value;

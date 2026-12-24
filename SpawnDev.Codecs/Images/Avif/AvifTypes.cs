@@ -121,6 +121,57 @@ public sealed record AvifEncodeOptions
     public IReadOnlyList<int>? FrameDelaysMs { get; init; }
 }
 
+/// <summary>
+/// Options of <see cref="AvifEncoderGpu"/> for a gain map (ISO 21496-1): the file shows its picture to every reader, and lets one that knows gain maps make a second one of it for brighter (or
+/// darker) displays, or anything between the two.
+/// </summary>
+public sealed record AvifGainMapOptions
+{
+    /// <summary>What the second picture's pixels are: 8 or 16 bits a channel.</summary>
+    public PixelFormat AlternateFormat { get; init; } = PixelFormat.Rgba16;
+
+    /// <summary>The second picture's primaries in H.273's count: 1 BT.709 and sRGB, 9 BT.2020, 12 Display P3.</summary>
+    public int AlternatePrimaries { get; init; } = 9;
+
+    /// <summary>The second picture's transfer curve in H.273's count: 13 sRGB, 16 PQ, 18 HLG.</summary>
+    public int AlternateTransfer { get; init; } = 16;
+
+    /// <summary>The second picture's ICC profile (null: none). It is written into the file, the pixels are not converted.</summary>
+    public byte[]? AlternateIccProfile { get; init; }
+
+    /// <summary>
+    /// How bright a display must be to show the picture itself as it is, in log2 of its peak over SDR white (203 nits): 0 for SDR pictures. Null: from the picture's brightest spot. Displays
+    /// between the two get something between the two pictures.
+    /// </summary>
+    public double? BaseHeadroom { get; init; }
+
+    /// <summary>The same for the second picture: 2 for one that needs four times SDR white.</summary>
+    public double? AlternateHeadroom { get; init; }
+
+    /// <summary>A sample of the map stands for so many pixels across and down, 1 to 8: a smaller map makes the file smaller and the second picture softer at its light edges.</summary>
+    public int Scale { get; init; } = 1;
+
+    /// <summary>One gain for all three colours, that of the luminance: a smaller file, in which the second picture's colours are the first one's.</summary>
+    public bool Monochrome { get; init; }
+
+    /// <summary>The map's quality, 0 to 100, as <see cref="AvifEncodeOptions.Quality"/>.</summary>
+    public int Quality { get; init; } = 75;
+
+    /// <summary>Bits a sample of the map: 8, 10 or 12.</summary>
+    public int BitDepth { get; init; } = 8;
+
+    /// <summary>The map's chroma: 4:2:0 or 4:4:4.</summary>
+    public ChromaSampling Chroma { get; init; } = ChromaSampling.Yuv420;
+
+    internal void Validate()
+    {
+        if (AlternateFormat is not (PixelFormat.Rgba8 or PixelFormat.Rgba16)) throw new ArgumentOutOfRangeException(nameof(AlternateFormat), AlternateFormat, "Rgba8 or Rgba16.");
+        if (Scale is < 1 or > AvifGainMapMaker.MostScale) throw new ArgumentOutOfRangeException(nameof(Scale), Scale, $"1..{AvifGainMapMaker.MostScale}.");
+        foreach (double? headroom in new[] { BaseHeadroom, AlternateHeadroom })
+            if (headroom is { } h && !(h is >= 0 and <= 32)) throw new ArgumentOutOfRangeException(nameof(AlternateHeadroom), h, "A headroom is 0..32.");
+    }
+}
+
 /// <summary>What an AVIF file says about itself, without decoding the picture.</summary>
 /// <param name="Info">The facts every format has.</param>
 /// <param name="Chroma">The chroma format; meaningless when <paramref name="Monochrome"/>.</param>
