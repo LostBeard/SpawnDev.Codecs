@@ -566,9 +566,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
         }
         _celtMask = HasEnergyMask;
         await AnalyseAsync(pcm, frameSize, heard);
-        if (SpeechPossible) await EnsureSpeechAsync();
-        bool widthCounts = SpeechPossible && Mode == OpusEncoderMode.Auto && ch == 2 && _forceChannels != 1;
-        if (widthCounts) _speech!.StereoWidth(1, pcm, _widthMem!.View, frameSize, fs / frameSize);
+        if (SpeechPossible && Mode == OpusEncoderMode.Auto && ch == 2 && _forceChannels != 1) await MeasureWidthAsync(pcm, frameSize);
 
         int bitrate = UserBitrateToBitrate(frameSize, maxDataBytes);
         int frameRate = fs / frameSize;
@@ -598,6 +596,7 @@ public sealed partial class OpusEncoderGpu : IDisposable
             _streamChannels = ch;
         equivRate = ComputeEquivRate(bitrate, _streamChannels, frameRate, Vbr, 0);
         _mode = await ChooseModeAsync(frameSize, frameRate, maxDataBytes, equivRate, voiceEst);
+        if (_mode != ModeCelt || (_prevMode > 0 && _prevMode != ModeCelt)) await EnsureSpeechAsync();
 
         // A change between CELT and the others gets a redundant frame; to CELT the change comes a packet later.
         bool redundancy = false, celtToSilk = false, toCelt = false;

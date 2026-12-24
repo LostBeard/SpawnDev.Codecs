@@ -1,6 +1,6 @@
 """Fixtures for OpusMultistreamEncoderGpu: what LIBOPUS's multistream and projection encoders make of one input.
 
-libopus is the 1.5.2 of make_opus_fixtures.py (FIXED POINT, intrinsics off). All streams are CELT (OPUS_SET_FORCE_MODE, or the application of low delay); the cases analysis_ are complexity 10.
+libopus is the 1.5.2 of make_opus_fixtures.py (FIXED POINT, intrinsics off). All streams are CELT (OPUS_SET_FORCE_MODE, or the application of low delay), but in the cases auto_ libopus chooses; the cases analysis_ are complexity 10.
 
 input.pcm16.gz    8 columns of int16 samples, interleaved. Channel c of a case is column c % 8, from sample 1237 * (c // 8) on and round; every case starts at the first sample.
 cases.tsv         name, samples a second, channels, layout ("family n", "projection", or "streams stereo mapping"), application, samples a packet, most bytes a packet, the settings
@@ -33,7 +33,7 @@ ms, signals = load("make_opus_multistream_fixtures"), load("make_opus_encoder_fi
 OUT = os.path.normpath(os.path.join(HERE, "..", "..", "SpawnDev.Codecs.Demo.Shared", "TestData", "OpusMultistreamEnc"))
 COLUMNS, TOTAL = 8, 19200
 APPLICATIONS = {"Voip": 2048, "Audio": 2049, "RestrictedLowDelay": 2051}
-CTL = {"Bitrate": 4002, "MaxBandwidth": 4004, "Vbr": 4006, "Bandwidth": 4008, "Complexity": 4010, "PacketLossPercent": 4014, "VbrConstraint": 4020, "ForceChannels": 4022, "Signal": 4024,
+CTL = {"Bitrate": 4002, "MaxBandwidth": 4004, "Vbr": 4006, "Bandwidth": 4008, "Complexity": 4010, "InbandFec": 4012, "Dtx": 4016, "PacketLossPercent": 4014, "VbrConstraint": 4020, "ForceChannels": 4022, "Signal": 4024,
        "LsbDepth": 4036, "PredictionDisabled": 4042, "PhaseInversionDisabled": 4046}
 OPUS_GET_BITRATE, OPUS_GET_LOOKAHEAD, OPUS_RESET_STATE, GET_ENCODER_STATE, GET_MATRIX_GAIN = 4003, 4027, 4028, 5120, 6001
 
@@ -87,7 +87,63 @@ CASES = [
     ("analysis_ambisonics_4", 48000, 4, "family 2", "Audio", 20000, 20, 7662, "0:Bitrate=160000 0:Complexity=10", "mono streams"),
     ("analysis_projection_4", 48000, 4, "projection", "Audio", 20000, 20, 7662, "0:Bitrate=160000 0:Complexity=10", "the analysis hears the input as it is before the matrix"),
     ("analysis_projection_11", 48000, 11, "projection", "Audio", 20000, 12, 15000, "0:Bitrate=420000 0:Complexity=10 0:Vbr=0", "the same with a mono stream: 11 channels are 5 pairs and one"),
+    ("auto_surround_5.1_voip", 48000, 6, "family 1", "Voip", 20000, 20, 7662, "0:Bitrate=90000", "the centre is hybrid, its rate by the mask; the pairs and the low frequencies stay CELT"),
+    ("auto_surround_5.1_low", 48000, 6, "family 1", "Voip", 20000, 20, 7662, "0:Bitrate=40000 0:Complexity=5", "wideband: the centre is SILK"),
+    ("auto_surround_3_60ms_cbr", 48000, 3, "family 1", "Voip", 60000, 6, 7662, "0:Bitrate=60000 0:Vbr=0", "three frames a packet at a constant rate"),
+    ("auto_surround_5.1_fec", 48000, 6, "family 1", "Voip", 20000, 20, 7662, "0:Bitrate=100000 0:InbandFec=1 0:PacketLossPercent=20 0:VbrConstraint=0", "redundant frames"),
+    ("auto_surround_5.1_changes", 48000, 6, "family 1", "Voip", 20000, 20, 7662, "0:Bitrate=80000 6:Bitrate=420000 13:Bitrate=80000", "the centre goes to CELT and back"),
+    ("auto_analysis_surround_5.1", 48000, 6, "family 1", "Audio", 20000, 20, 7662, "0:Bitrate=90000 0:Complexity=10", "the analysis tells speech from music"),
+    ("auto_separate_3", 48000, 3, "family 255", "Audio", 20000, 20, 7662, "0:Bitrate=36000 10:Bitrate=24000", "12 and 8 kb/s a stream"),
+    ("auto_separate_8_dtx", 16000, 8, "family 255", "Voip", 20000, 50, 7662, "0:Bitrate=120000 0:Dtx=1", "one of them is silent for most of the time: its packets say nothing"),
+    ("auto_pairs", 48000, 4, "2 2 0,1,2,3", "Voip", 20000, 20, 7662, "0:Bitrate=80000 8:Bitrate=140000 14:Bitrate=50000", "two stereo streams, the coder by their width"),
+    ("auto_ambisonics_4", 48000, 4, "family 2", "Voip", 20000, 10, 7662, "0:Bitrate=64000", "ambisonics stay CELT"),
+    ("auto_projection_4", 48000, 4, "projection", "Audio", 20000, 20, 7662, "0:Bitrate=22000", "but not those with a matrix: libopus lets their streams choose"),
+    ("auto_one_stream", 48000, 1, "family 0", "Voip", 40000, 10, 4000, "0:Bitrate=24000", "one mono stream"),
 ]
+
+
+def tocs(packet, streams):
+    """The first byte of every stream's packet and how many bytes its frames have; all but the last are self-delimited (RFC 6716, appendix B)."""
+    at, found = 0, []
+
+    def length():
+        nonlocal at
+        n = packet[at]
+        at += 1
+        if n >= 252:
+            n += 4 * packet[at]
+            at += 1
+        return n
+
+    for s in range(streams):
+        toc = packet[at]
+        if s == streams - 1:
+            found.append((toc, len(packet) - at - 1))
+            break
+        at += 1
+        code = toc & 3
+        if code == 0:
+            total = length()
+        elif code == 1:
+            total = 2 * length()
+        elif code == 2:
+            total = length()
+            total += length()
+        else:
+            info, padding = packet[at], 0
+            at += 1
+            if info & 64:
+                while packet[at] == 255:
+                    padding += 254
+                    at += 1
+                padding += packet[at]
+                at += 1
+            frames = info & 63
+            total = sum(length() for _ in range(frames)) if info & 128 else frames * length()
+            total += padding
+        found.append((toc, total))
+        at += total
+    return found
 
 
 def main():
@@ -130,7 +186,7 @@ def main():
             r = opus.lib.opus_encoder_ctl(one, ctypes.c_int(request), value)
             assert r == 0, (name, r)
 
-        if application != "RestrictedLowDelay":
+        if application != "RestrictedLowDelay" and not name.startswith("auto_"):
             ctl(11002, ctypes.c_int(1002))
         lookahead, gain = ctypes.c_int(0), ctypes.c_int(0)
         ctl(OPUS_GET_LOOKAHEAD, ctypes.byref(lookahead))
@@ -152,7 +208,7 @@ def main():
         for s in settings.split():
             at, what = s.split(":")
             changes.setdefault(int(at), []).append(what)
-        stream, ranges, sizes = b"", [], []
+        stream, ranges, sizes, coders = b"", [], [], [""] * streams.value
         for p in range(packets):
             for what in changes.get(p, []):
                 if what == "reset":
@@ -172,12 +228,14 @@ def main():
             ctl(signals.OPUS_GET_FINAL_RANGE, ctypes.byref(final))
             stream += struct.pack("<H", n) + out.raw[:n]
             ranges.append(final.value)
+            for s, (toc, size) in enumerate(tocs(out.raw[:n], streams.value)):
+                coders[s] += "-" if size == 0 else "S" if toc < 96 else "H" if toc < 128 else "C"
             sizes.append(n)
         with open(os.path.join(OUT, name + ".opusp"), "wb") as f:
             f.write(stream)
         total += len(stream)
         rows.append("\t".join([name, str(rate), str(channels), layout, application, str(frame), str(most), settings or "-", ",".join(f"{r:X}" for r in ranges), head.hex(), notes]))
-        print(f"{name}: {streams.value} streams ({coupled.value} stereo), {min(sizes)} to {max(sizes)} B a packet of at most {most}, first TOC {stream[2]:02X}")
+        print(f"{name}: {streams.value} streams ({coupled.value} stereo), {min(sizes)} to {max(sizes)} B a packet of at most {most}, first TOC {stream[2]:02X}" + (", coders " + " ".join(coders) if name.startswith("auto_") else ""))
     with open(os.path.join(OUT, "cases.tsv"), "w", newline="\n") as f:
         f.write("\n".join(rows) + "\n")
     print(len(CASES), "cases,", total, "B of packets, input", os.path.getsize(os.path.join(OUT, "input.pcm16.gz")), "B")

@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// OpusMultistreamEncoderGpu against libopus 1.5.2 (fixed point, all streams CELT): the bytes of every packet, the final range after it and the OpusHead (TestData/OpusMultistreamEnc,
+// OpusMultistreamEncoderGpu against libopus 1.5.2 (fixed point; all streams CELT, but for the cases auto_): the bytes of every packet, the final range after it and the OpusHead (TestData/OpusMultistreamEnc,
 // scripts/audio/make_opus_multistream_encoder_fixtures.py).
 
 using System.IO.Compression;
@@ -25,11 +25,15 @@ public abstract partial class CodecsTestBase
 
     /// <summary>Ambisonics with and without a matrix, separate channels, a layout with a shared and a silent channel, stereo streams coded in mono, and one stream alone.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task OpusMultistreamEncoderGpu_OtherLayouts_MatchLibopus() => OpusMultistreamEncoderMatchesAsync(11, name => !name.StartsWith("surround_") && !name.StartsWith("analysis_"));
+    public Task OpusMultistreamEncoderGpu_OtherLayouts_MatchLibopus() => OpusMultistreamEncoderMatchesAsync(11, name => !name.StartsWith("surround_") && !name.StartsWith("analysis_") && !name.StartsWith("auto_"));
 
     /// <summary>Complexity 10: the tonality analysis of every stream; with a matrix it is the input's before it.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task OpusMultistreamEncoderGpu_Analysis_MatchesLibopus() => OpusMultistreamEncoderMatchesAsync(5, name => name.StartsWith("analysis_"));
+
+    /// <summary>Every stream takes the coder that libopus takes: SILK and hybrid streams beside CELT ones, with the mask of a surround sound, redundancy, silence, changes between the coders.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task OpusMultistreamEncoderGpu_AutomaticMode_MatchesLibopus() => OpusMultistreamEncoderMatchesAsync(12, name => name.StartsWith("auto_"));
 
     private async Task OpusMultistreamEncoderMatchesAsync(int expected, Func<string, bool> take)
     {
@@ -62,6 +66,11 @@ public abstract partial class CodecsTestBase
                 using var enc = Create(acc, rate, channels, layout, application);
                 // one mono stream: OpusEncoderGpu itself makes the same packets
                 using var single = channels == 1 ? new OpusEncoderGpu(acc, rate, 1, application) : null;
+                if (!name.StartsWith("auto_"))
+                {
+                    enc.Mode = OpusEncoderMode.Celt;
+                    if (single != null) single.Mode = OpusEncoderMode.Celt;
+                }
                 using var dec = OpusLayout.Of(head)!.Decoder(acc);
                 string? wrong = enc.GetOpusHead().AsSpan().SequenceEqual(head) ? null : $"OpusHead {Convert.ToHexString(enc.GetOpusHead())}";
                 streams += enc.StreamCount;
@@ -137,6 +146,8 @@ public abstract partial class CodecsTestBase
                 case "PredictionDisabled": enc.PredictionDisabled = value != 0; break;
                 case "PhaseInversionDisabled": enc.PhaseInversionDisabled = value != 0; break;
                 case "LsbDepth": enc.LsbDepth = value; break;
+                case "InbandFec": enc.InbandFec = (OpusInbandFec)value; break;
+                case "Dtx": enc.Dtx = value != 0; break;
                 default: throw new Exception($"a setting the test does not know: {key}");
             }
         }

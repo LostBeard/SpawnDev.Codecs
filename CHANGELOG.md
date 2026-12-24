@@ -27,10 +27,16 @@
 - **NEW: `AudioLoaderGpu`: sound files to samples.** Ogg with Opus, Vorbis or FLAC (also chained, cut off or damaged), MP3, FLAC, WAV (also RIFX, RF64 and Wave64; 8 to 64 bits,
   floating point, A-law, mu-law, MP3), AIFF, AU, and the sound of WebM, Matroska and MP4 files, to interleaved floats: as many samples as the file says play, with the channels in
   the order of a WAVE file. Until now a caller had to take such files apart to use the decoders.
+- **NEW: the Opus encoder has SILK and hybrid packets**, in-band FEC (`InbandFec`), discontinuous transmission (`Dtx`) and libopus's choice between the coders, packet by packet:
+  `OpusEncoderGpu.Mode`, also of `OpusMultistreamEncoderGpu` and `OggOpusEncodeOptions`. Until now every packet was CELT. **The default is now `OpusEncoderMode.Auto`, as in libopus:**
+  speech and low rates come out as SILK or hybrid (with `Voip` below about 60000 b/s for a mono stream, with `Audio` below about 18000). `Mode = OpusEncoderMode.Celt`
+  gives the packets of 1.1.20.
+- **NEW: Opus at complexity 10**: the encoder tells speech from music itself (libopus's tonality analysis and its neural network) and hears up to 1.9 s ahead if it is given more input than a
+  packet holds (`PacketDurationMs`); `OggOpusEncoder` does so. All of it is libopus 1.5.2's fixed-point build byte for byte.
 - **NEW: `OpusMultistreamDecoderGpu`**: Opus with up to 255 channels (surround sound, ambisonics, separate channels), equal to libopus's multistream decoder. The loaders use
   it: such a WebM or Matroska file was refused, and from MP4 the sound came back undecoded. `OutputGainQ8` (libopus OPUS_SET_GAIN) on both Opus decoders.
   `OpusMultistreamDecoderGpu.CreateProjection` decodes ambisonics with a matrix (channel mapping family 3), which ffmpeg does not; WebM and Matroska files with it load.
-- **NEW: `OpusMultistreamEncoderGpu`**: Opus packets of more than two channels, CELT only: surround sound of 3 to 8 channels, ambisonics with and without a matrix, separate
+- **NEW: `OpusMultistreamEncoderGpu`**: Opus packets of more than two channels: surround sound of 3 to 8 channels, ambisonics with and without a matrix, separate
   channels and any other layout, after libopus's multistream and projection encoders.
 - **NEW: Opus files with more than two channels.** `OggOpusEncoder` and `VideoFileEncoderGpu` (MP4, WebM, Matroska) take 3 to 8 channels as surround sound, in the order of a WAVE
   file, which is the one the loaders return; ambisonics and separate channels by `OggOpusEncodeOptions.ChannelMappingFamily`. MP4 has no place for a matrix (family 3) and refuses it.

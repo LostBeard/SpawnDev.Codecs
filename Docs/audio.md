@@ -95,8 +95,8 @@ silence of its length and the samples after it keep their time, as libFLAC does.
 
 `OpusDecoderGpu` decodes SILK, CELT and hybrid packets on the accelerator, with mode switches, redundancy frames, loss
 concealment and DTX. On 21 real streams made by libopus 1.5.2 (fixed point, built from source) the PCM and the final range
-are equal on every packet. `OpusEncoderGpu` is a CELT-only encoder (2.5 to 120 ms frames, CBR / VBR / constrained VBR,
-complexity 0..9, 8 to 48 kHz); its packets and final range are byte-identical with libopus 1.5.2 on 49 streams.
+are equal on every packet. `OpusEncoderGpu` makes SILK, CELT and hybrid packets (2.5 to 120 ms, CBR / VBR / constrained VBR,
+complexity 0 to 10, 8 to 48 kHz); its packets and final range are byte-identical with libopus 1.5.2 on more than 250 streams.
 
 ```csharp
 using var encoder = new OpusEncoderGpu(accelerator, 48000, 2, OpusEncoderApplication.Audio) { Bitrate = 96000 };
@@ -105,6 +105,22 @@ byte[] packet = await encoder.EncodePacketAsync(pcm16, frameSize: 960);        /
 using var decoder = new OpusDecoderGpu(accelerator, 48000, 2);
 float[] pcm = await decoder.DecodePacketAsync(packet);
 ```
+
+Which coder a packet gets is libopus's choice, by the bitrate, the application, the stereo width and what the sound is: SILK for speech at low
+rates, CELT for music and from about 64000 b/s on, hybrid (SILK below 8 kHz, CELT above) between them. `Mode` forces one. What helps the choice:
+
+- `Application`: `Voip` expects speech, `Audio` (the usual one) music, `RestrictedLowDelay` is always CELT.
+- `Signal`: `Voice` or `Music`, if you know it.
+- `Complexity = 10`: the encoder listens itself (libopus's tonality analysis and its small neural network) and tells speech from music packet by packet. Give it more input than a
+  packet holds, with `PacketDurationMs` for the packet's own length, and it hears up to 1.9 s ahead before it decides; `OggOpusEncoder` does so on its own.
+
+```csharp
+// speech over a network that loses packets
+using var voice = new OpusEncoderGpu(accelerator, 48000, 1, OpusEncoderApplication.Voip) { Bitrate = 24000, InbandFec = OpusInbandFec.On, PacketLossPercent = 10, Dtx = true };
+```
+
+`InbandFec` puts a coarser copy of the last packet into each SILK packet, at rates and with a `PacketLossPercent` that make it worth it; `Dtx` sends packets of one or two bytes
+during silence. SILK's kernels are loaded with the first packet that needs them.
 
 `OpusMultistreamDecoderGpu` decodes sounds of up to 255 channels, whose packets hold several Opus streams: surround sound
 (channel mapping family 1), ambisonics (2) and separate channels (255). It takes the numbers of streams and the channel
@@ -119,11 +135,11 @@ using var surround = new OpusMultistreamDecoderGpu(accelerator, 48000, 6, 4, 2, 
 float[] pcm = await surround.DecodePacketAsync(packet);
 ```
 
-`OpusMultistreamEncoderGpu` makes such packets, CELT only like `OpusEncoderGpu`: `CreateSurround` for the channel mapping families
+`OpusMultistreamEncoderGpu` makes such packets, with the options of `OpusEncoderGpu` for all streams: `CreateSurround` for the channel mapping families
 (1: 3 to 8 channels, whose bits follow how much the channels mask each other; 2: ambisonics; 255: separate channels), `CreateProjection`
 for ambisonics with a matrix (family 3, first to fifth order), the constructor for any other layout. The packets are those of libopus
-1.5.2 byte for byte, checked with 28 streams of its own. Set a `Bitrate`: without one libopus codes surround sound narrowband, and
-so does this. `GetOpusHead` has the header for a container.
+1.5.2 byte for byte, checked with 45 files of its own. As there, ambisonics (family 2) and the stereo streams of a surround sound are always CELT, which keeps
+the place of a sound. Set a `Bitrate`: without one libopus codes surround sound narrowband, and so does this. `GetOpusHead` has the header for a container.
 
 ```csharp
 using var encoder = OpusMultistreamEncoderGpu.CreateSurround(accelerator, 48000, 6, 1, OpusEncoderApplication.Audio);
@@ -157,8 +173,7 @@ writer and encoder are written from those specifications; the stream layout was 
 its output, and no FFmpeg code is used.
 
 The CPU path (SILK, CELT and hybrid, encode and decode) is in `SpawnDev.Codecs.References` on top of
-[Concentus](https://github.com/lostromb/concentus) (BSD-3); it is the reference the GPU classes are checked against, and
-the SILK and hybrid encoders exist only there.
+[Concentus](https://github.com/lostromb/concentus) (BSD-3); it is one of the references the GPU classes are checked against.
 
 ## MP3
 

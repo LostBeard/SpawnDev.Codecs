@@ -51,8 +51,8 @@ public sealed record OggOpusEncodeOptions
     /// <summary>The encoder application (OPUS_SET_APPLICATION).</summary>
     public OpusEncoderApplication Application { get; init; } = OpusEncoderApplication.Audio;
 
-    /// <summary>The coder: CELT (the default), SILK, which is better for speech at low rates, or whichever libopus would take (<see cref="OpusEncoderGpu.Mode"/>).</summary>
-    public OpusEncoderMode Mode { get; init; } = OpusEncoderMode.Celt;
+    /// <summary>The coder: whichever libopus would take (the default), SILK, which is better for speech at low rates, or CELT (<see cref="OpusEncoderGpu.Mode"/>).</summary>
+    public OpusEncoderMode Mode { get; init; }
 
     /// <summary>Redundant frames against packet loss, in SILK packets (OPUS_SET_INBAND_FEC); they take <see cref="PacketLossPercent"/> to be above zero.</summary>
     public OpusInbandFec InbandFec { get; init; }
@@ -469,13 +469,15 @@ public static class OggOpusEncoder
     /// </summary>
     public static Task WarmUpAsync(Accelerator accelerator) => WarmUpAsync(accelerator, 2);
 
-    /// <summary>As <see cref="WarmUpAsync(Accelerator)"/> for sound of <paramref name="channels"/> channels: more than two need some kernels more.</summary>
+    /// <summary>As <see cref="WarmUpAsync(Accelerator)"/> for sound of <paramref name="channels"/> channels: more than two need some kernels more, and so do <paramref name="options"/> with which the
+    /// encoder takes SILK. At complexity 10 the sound itself can make it do so: then this loads both coders.</summary>
     public static async Task WarmUpAsync(Accelerator accelerator, int channels, OggOpusEncodeOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(accelerator);
         using var kernelLoads = KernelLoadBatch.Scope(accelerator);   // one release for both warm-up encodes
         await EncodeAsync(accelerator, new short[2400 * channels], 48000, channels, options);
         await EncodeAsync(accelerator, new float[2400 * channels], 48000, channels, options);
+        if (options is { Mode: OpusEncoderMode.Auto, Complexity: 10 }) await EncodeAsync(accelerator, new short[2400 * channels], 48000, channels, options with { Mode = OpusEncoderMode.Silk });
     }
 
     private static void Upload<T>(ArrayView1D<T, Stride1D.Dense> dest, ReadOnlySpan<T> src) where T : unmanaged

@@ -58,8 +58,9 @@ public sealed partial class OpusEncoderGpu
     private static readonly int HpSmoothStart = SilkLog2Gpu.Lin2LogQ7(VariableHpMinCutoffHz) << 8;                             // variable_HP_smth2_Q15 at the start, and what CELT goes to
     private static readonly int SilkHpSmoothStart = (SilkLog2Gpu.Lin2LogQ7(VariableHpMinCutoffHz << 16) - (16 << 7)) << 8;     // SILK's variable_HP_smth1_Q15 at the start
 
-    /// <summary>The coder: CELT alone (the default), SILK, or whichever libopus would take.</summary>
-    public OpusEncoderMode Mode { get; set; } = OpusEncoderMode.Celt;
+    /// <summary>The coder: whichever libopus would take (the default), SILK or CELT. With <see cref="OpusEncoderApplication.Audio"/> and no hint that the sound is speech that is CELT from
+    /// about 18 kb/s a stream on. SILK's kernels are loaded with the first packet that needs them.</summary>
+    public OpusEncoderMode Mode { get; set; } = OpusEncoderMode.Auto;
 
     /// <summary>Redundant frames against packet loss (OPUS_SET_INBAND_FEC); only SILK has them.</summary>
     public OpusInbandFec InbandFec { get; set; }
@@ -68,10 +69,9 @@ public sealed partial class OpusEncoderGpu
     /// <see cref="Complexity"/> 10 CELT does too.</summary>
     public bool Dtx { get; set; }
 
-    // The kernels between SILK and CELT; an encoder that is CELT only does not load them.
+    // The kernels between SILK and CELT; an encoder whose packets are all CELT does not load them.
     private sealed class SpeechKernels
     {
-        public Action<Index1D, ArrayView<short>, ArrayView<int>, int, int> StereoWidth = null!;
         public Action<Index1D, ArrayView<short>, ArrayView<short>, Fade> GainFade = null!;
         public Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Junction> Junction = null!;
         public Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, int, int, int> Append = null!;
@@ -80,7 +80,6 @@ public sealed partial class OpusEncoderGpu
         {
             var k = new SpeechKernels();
             using var loads = KernelLoadBatch.Scope(a);
-            k.StereoWidth = await KernelLoadTrace.Timed("StereoWidthKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, int, int>(StereoWidthKernel));
             k.GainFade = await KernelLoadTrace.Timed("GainFadeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<short>, Fade>(GainFadeKernel));
             k.Junction = await KernelLoadTrace.Timed("JunctionKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, Junction>(JunctionKernel));
             k.Append = await KernelLoadTrace.Timed("AppendRedundantKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, int, int, int>(AppendRedundantKernel));
@@ -102,6 +101,7 @@ public sealed partial class OpusEncoderGpu
     }
 
     private SpeechKernels? _speech;
+    private Action<Index1D, ArrayView<short>, ArrayView<int>, int, int>? _stereoWidthKernel;
     private SilkEncoderStages? _silk;
     private MemoryBuffer1D<int, Stride1D.Dense>? _widthMem;                                   // st->width_mem, then the width
     private MemoryBuffer1D<byte, Stride1D.Dense>? _redundant;
@@ -117,11 +117,22 @@ public sealed partial class OpusEncoderGpu
     private async Task EnsureSpeechAsync()
     {
         _speech ??= await GetSpeechKernelsAsync(_accelerator);
-        if (_widthMem != null) return;
-        _widthMem = _accelerator.Allocate1D<int>(6);
-        _widthMem.MemSetToZero();
+        if (_redundant != null) return;
         _redundant = _accelerator.Allocate1D<byte>(DummyAt + 4);
         _ranges = _accelerator.Allocate1D<int>(2);
+    }
+
+    // compute_stereo_width: every packet's part in it, for a later one may ask (ChooseModeAsync)
+    private async Task MeasureWidthAsync(ArrayView<short> pcm, int frameSize)
+    {
+        _stereoWidthKernel ??= await KernelLoadTrace.Timed("StereoWidthKernel",
+            _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<short>, ArrayView<int>, int, int>(StereoWidthKernel));
+        if (_widthMem == null)
+        {
+            _widthMem = _accelerator.Allocate1D<int>(6);
+            _widthMem.MemSetToZero();
+        }
+        _stereoWidthKernel(1, pcm, _widthMem.View, frameSize, SampleRateHz / frameSize);
     }
 
     /// <summary><see cref="SilkEncoderStages.StageDone"/> of this encoder's SILK encoder, for tests.</summary>

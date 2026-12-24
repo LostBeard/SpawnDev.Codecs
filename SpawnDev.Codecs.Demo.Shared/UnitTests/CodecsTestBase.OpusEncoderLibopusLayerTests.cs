@@ -69,7 +69,7 @@ public abstract partial class CodecsTestBase
                 "NB" => OpusBandwidth.Narrowband, "WB" => OpusBandwidth.Wideband, "SWB" => OpusBandwidth.Superwideband,
                 "FB" => OpusBandwidth.Fullband, _ => null,
             },
-            ForceChannels = fx.ForceChannels == -1000 ? null : fx.ForceChannels,
+            ForceChannels = fx.ForceChannels == -1000 ? null : fx.ForceChannels, Mode = OpusEncoderMode.Celt,
         };
     }
 

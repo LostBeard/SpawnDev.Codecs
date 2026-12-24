@@ -47,8 +47,8 @@ and reads back the finished file or picture. The same library and the same kerne
   its 242 conformance vectors; the AV1 and VP8 encoders write inter frames in files. `VideoFileEncoderGpu` turns frames and audio into an MP4, WebM or MKV file in one call and
   `VideoLoaderGpu` loads VP8, VP9 and AV1 from WebM, Matroska, MP4 and IVF back as RGB frames, bit-exact with ComfyUI's
   LoadVideo, in every chroma format, bit depth and colour matrix, with Opus, Vorbis, MP3, FLAC or PCM sound.
-- **Audio:** an Opus decoder (SILK, CELT, hybrid, loss concealment) and a CELT-only Opus encoder that are byte-identical
-  with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
+- **Audio:** an Opus decoder and an Opus encoder (SILK, CELT, hybrid, in-band FEC, DTX, automatic choice of the coder) that are
+  byte-identical with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
   and an MP3 encoder and decoder. `AudioLoaderGpu` turns a sound file (Ogg, MP3, FLAC, WAV, AIFF, AU, WebM, MP4) into samples.
 - **One API shape everywhere.** Every entry point has three overloads: data already on the accelerator (`ArrayView1D`),
   a JS typed array in the browser (`TypedArray`, never touching the .NET heap) and managed memory (`byte[]`).
@@ -189,7 +189,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **Vorbis** | `VorbisAudioEncoderGpu` (first version: mono, fixed block size) | `VorbisAudioDecoderGpu` (any channel count, block switching, libvorbis parity) |
 | **FLAC** | `FlacEncoderGpu` (levels 0..8: fixed and LPC prediction, Rice coding, stereo decorrelation, MD5; any rate, 1..8 channels, 4..24 bits) | `FlacDecoderGpu` (any conforming stream, 4..32 bits, MD5 check) |
 | **MP3** | `Mp3EncoderGpu` (MPEG-1 / 2 / 2.5 Layer III, CBR or VBR, short blocks, bit reservoir, mid / side, Info frame; written from ISO 11172-3 / 13818-3) | `Mp3DecoderGpu` (MPEG-1 / 2 / 2.5 Layer III, free format, intensity and mid / side stereo, gapless; bit-exact with minimp3) |
-| **Opus** | `OpusEncoderGpu` (CELT-only: 2.5 .. 120 ms, CBR / VBR / constrained VBR, complexity 0..9, 8 .. 48 kHz; byte-identical with libopus 1.5.2), `OpusMultistreamEncoderGpu` (surround sound, ambisonics, up to 255 channels); `OggOpusEncoder` (a whole `.opus` file, also with surround sound) | `OpusDecoderGpu` (SILK, CELT, hybrid, mode switches, redundancy, loss concealment, in-band FEC, DTX; equal to libopus 1.5.2), `OpusMultistreamDecoderGpu` (surround sound and up to 255 channels) |
+| **Opus** | `OpusEncoderGpu` (SILK, CELT and hybrid, chosen as libopus does: 2.5 .. 120 ms, CBR / VBR / constrained VBR, complexity 0..10 with the speech and music analysis, in-band FEC, DTX, 8 .. 48 kHz; byte-identical with libopus 1.5.2), `OpusMultistreamEncoderGpu` (surround sound, ambisonics, up to 255 channels); `OggOpusEncoder` (a whole `.opus` file, also with surround sound) | `OpusDecoderGpu` (SILK, CELT, hybrid, mode switches, redundancy, loss concealment, in-band FEC, DTX; equal to libopus 1.5.2), `OpusMultistreamDecoderGpu` (surround sound and up to 255 channels) |
 | **Textures** | `BcnEncoderGpu` (BC1, BC3, BC4, BC5), `Bc7EncoderGpu` | `BcnDecoderGpu` (BC1, BC3, BC4, BC5, BC7) |
 | **Compression** | `ZlibCompressorGpu`, `DeflateGpu`, `Lz4FrameCompressorGpu`, `SnappyCompressorGpu`, `GDeflateCompressorGpu`; `ShuffleFilterGpu` and `WeightPackGpu` (lossless tensor packing) | `InflateGpu`, `Lz4FrameDecompressorGpu`, `SnappyDecompressorGpu`, `GDeflateDecompressorGpu` |
 | **Files** | `VideoFileEncoderGpu` (RGB frames + optional audio to MP4, WebM or MKV with VP9 or AV1 video and Opus audio) | `VideoLoaderGpu` (VP8 / VP9 / AV1 in WebM, Matroska, MP4 or IVF to RGB frames, frame rate and Opus, Vorbis, MP3, FLAC or PCM audio; AAC handed over undecoded), `WebMVideoLoaderGpu` (one WebM or Matroska file), `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU and the sound of WebM, Matroska and MP4) |
@@ -247,7 +247,7 @@ Correctness is checked against the reference implementations, never against this
 | VP9 decode | libvpx v1.17.0 (built from source) | bit-exact on every frame of 303 conformance vectors and 6 ComfyUI files |
 | Vorbis decode | libvorbis (through libsndfile) | within 1e-4 per sample (observed 7.5e-7) |
 | Opus decode | libopus 1.5.2 (fixed point, built from source) | equal PCM and final range on every packet of 21 streams |
-| Opus encode (CELT-only) | libopus 1.5.2 (fixed point, built from source) | byte-identical packets and equal final range on 49 streams |
+| Opus encode | libopus 1.5.2 (fixed point, built from source) | byte-identical packets and equal final range on more than 250 streams: every coder, change between them, complexity, duration, rate mode and layout |
 | MP3 decode | minimp3 | bit-exact on 21 fixtures |
 | FLAC encode / decode | libFLAC, ffmpeg | our files decode to the source samples in libFLAC and in our decoder; the decoder reads 30 fixtures exactly |
 | MP4 / WebM muxing | `ffmpeg -c copy -fflags +bitexact` | byte-identical files on 10 MP4 and 21 WebM fixtures |

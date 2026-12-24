@@ -274,7 +274,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     /// <summary>The coder of every stream (<see cref="OpusEncoderGpu.Mode"/>). Ambisonics and the stereo streams of a surround sound are CELT whatever is set here: the place of a sound
     /// would not survive another.</summary>
     public OpusEncoderMode Mode { get => _streamMode; set => Set(s => s.Mode = _streamMode = value); }
-    private OpusEncoderMode _streamMode = OpusEncoderMode.Celt;
+    private OpusEncoderMode _streamMode;
 
     /// <summary>Redundant frames against packet loss in every stream that is SILK (<see cref="OpusEncoderGpu.InbandFec"/>).</summary>
     public OpusInbandFec InbandFec { get => _streams[0].InbandFec; set => Set(s => s.InbandFec = value); }
