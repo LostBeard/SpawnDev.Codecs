@@ -116,10 +116,10 @@ internal static class SoundTrackEncoder
 
     private static async Task<SoundPacketStream> Mp3Async(Accelerator accelerator, LoadedAudio audio, VideoFileEncodeOptions options)
     {
-        var settings = (options.Mp3Options ?? new Mp3EncodeOptions()) with { WriteId3 = false, WriteInfoFrame = false };
+        var settings = (options.Mp3Options ?? new Mp3EncodeOptions()) with { WriteId3 = false, WriteInfoFrame = false, FreeFormat = false };
         var (_, _, lsf) = Mp3EncoderGpu.RateInfo(audio.SampleRate);
         if (options.AudioBitrate is { } bitrate)
-            settings = settings with { VbrQuality = null, BitrateKbps = Mp3Tables.BitratesKbps.Skip(lsf ? 17 : 1).Take(14).MinBy(k => Math.Abs(1000L * k - bitrate)) };
+            settings = settings with { VbrQuality = null, AverageKbps = null, BitrateKbps = Mp3Tables.BitratesKbps.Skip(lsf ? 17 : 1).Take(14).MinBy(k => Math.Abs(1000L * k - bitrate)) };
         using var encoder = new Mp3EncoderGpu(accelerator);
         var frames = Mp3Frames(await encoder.EncodeAsync(audio.Samples, audio.Channels, audio.SampleRate, settings));
         int frame = lsf ? 576 : 1152;
@@ -144,6 +144,7 @@ internal static class SoundTrackEncoder
             int version = stream[at + 1] >> 3 & 3, index = stream[at + 2] >> 4, padding = stream[at + 2] >> 1 & 1;   // the version: 3 MPEG-1, 2 MPEG-2, 0 MPEG-2.5
             int rate = new[] { 44100, 48000, 32000 }[stream[at + 2] >> 2 & 3] >> (version == 3 ? 0 : version == 2 ? 1 : 2);
             int size = (version == 3 ? 144000 : 72000) * Mp3Tables.BitratesKbps[(version == 3 ? 0 : 16) + index] / rate + padding;
+            if (index == 0) throw new NotSupportedException("MP3 frames of free format have no place in these files.");
             if (size < 4 || at + size > stream.Length) throw new InvalidDataException($"The MP3 frame at byte {at} is cut off.");
             frames.Add(stream.AsSpan(at, size).ToArray());
             at += size;

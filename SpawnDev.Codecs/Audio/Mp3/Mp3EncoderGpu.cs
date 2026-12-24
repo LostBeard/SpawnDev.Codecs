@@ -45,7 +45,7 @@ public enum Mp3Emphasis
 public sealed record Mp3EncodeOptions
 {
     /// <summary>Constant bit rate in kbps: MPEG-1 (32 / 44.1 / 48 kHz) 32..320, MPEG-2 / 2.5 (8..24 kHz) 8..160. Ignored
-    /// when <see cref="VbrQuality"/> is set.</summary>
+    /// when <see cref="VbrQuality"/> or <see cref="AverageKbps"/> is set.</summary>
     public int BitrateKbps { get; init; } = 128;
 
     /// <summary>Variable bit rate at quality 0 (best, ComfyUI's "V0") .. 9 (smallest), or null for constant bit rate.
@@ -53,6 +53,16 @@ public sealed record Mp3EncodeOptions
     /// 6 dB below them (0) to 6 dB above (9); each frame takes the lowest bit rate that holds it, with the bytes that
     /// earlier frames left unused (<see cref="BitReservoir"/>).</summary>
     public int? VbrQuality { get; init; }
+
+    /// <summary>Variable bit rate with this average in kbps (8..320, MPEG-2 / 2.5 to 160), or null: the encoder looks for the
+    /// quality that gives it, in up to eight passes over the quantizer. A sound that needs less even at the finest quality,
+    /// such as silence, gets less. Not together with <see cref="VbrQuality"/>.</summary>
+    public int? AverageKbps { get; init; }
+
+    /// <summary>Constant bit rate: free format, where <see cref="BitrateKbps"/> can be any number from 8 to 640 that a frame
+    /// of up to 2300 bytes holds. Few decoders play such files (<see cref="Mp3DecoderGpu"/> and minimp3 do, FFmpeg does not).
+    /// Frames too small for it have no Info frame before them. Default false.</summary>
+    public bool FreeFormat { get; init; }
 
     /// <summary>Code every granule with long blocks (no window switching on attacks). Default false.</summary>
     public bool ForceLongBlocks { get; init; }
@@ -135,6 +145,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int> _writeGranule = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int> _writeFrame = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _pack = null!, _packLsf = null!;
+    private Action<Index1D, ArrayView<float>, ArrayView<float>, float, long> _scaleMasks = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<long>, ArrayView<long>, ArrayView<long>, int, int, int, int, int, int, int> _reservoir = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, int, int> _entropyTotal = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<long>, ArrayView<float>, ArrayView<long>, int, int, int> _frameExcess = null!;
@@ -154,6 +165,9 @@ public sealed class Mp3EncoderGpu : IDisposable
 
     /// <summary>Segments (Mp3EncodeKernels.CrcSegment bytes) a launch of the audio's CRC does (tests set others).</summary>
     internal int CrcSegmentsPerLaunch = 4096;
+
+    /// <summary>For tests: the passes that the last file with an average bit rate took.</summary>
+    internal int LastAveragePasses { get; private set; }
 
     /// <summary>Tests: keep the scalefactors in the form that the quantizers leave them in.</summary>
     internal bool PlainScalefactors;
@@ -298,6 +312,12 @@ public sealed class Mp3EncoderGpu : IDisposable
             async () => _vbrLayout = await KernelLoadTrace.Timed("VbrLayoutKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int, long, int>(K.VbrLayoutKernel)));
     });
 
+    /// <summary>The kernel of an average bit rate, besides those of a variable one.</summary>
+    private Task EnsureAverageKernelsAsync() => EnsureGroup("Average", async () =>
+    {
+        _scaleMasks = await KernelLoadTrace.Timed("ScaleMasksKernel", _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, float, long>(K.ScaleMasksKernel));
+    });
+
     /// <summary>Kernels of the Info (Xing / LAME) frame.</summary>
     private Task EnsureInfoKernelsAsync() => EnsureGroup("Info", async () =>
     {
@@ -319,7 +339,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     /// <summary>Every kernel (WarmUpAsync).</summary>
     private Task EnsureKernelsAsync() => KernelLoadBatch.TogetherAsync(_accelerator,
         EnsureCoreKernelsAsync, EnsurePackKernelsAsync, EnsurePackLsfKernelsAsync, EnsureSwitchKernelsAsync, EnsureStereoKernelsAsync, EnsureCbrKernelsAsync,
-        EnsureQuantizeKernelsAsync, EnsureVbrKernelsAsync, EnsureInfoKernelsAsync, EnsureInt32KernelsAsync);
+        EnsureQuantizeKernelsAsync, EnsureVbrKernelsAsync, EnsureAverageKernelsAsync, EnsureInfoKernelsAsync, EnsureInt32KernelsAsync);
 
     /// <summary>
     /// Compile and load every kernel <see cref="EncodeAsync(ReadOnlyMemory{float}, int, int, Mp3EncodeOptions?)"/> uses, then
@@ -386,13 +406,16 @@ public sealed class Mp3EncoderGpu : IDisposable
         if (channels is < 1 or > 2) throw new NotSupportedException("MP3 carries 1 or 2 channels.");
         var o = options ?? new Mp3EncodeOptions();
         var (version, rateIndex, lsf) = RateInfo(sampleRate);
-        bool vbr = o.VbrQuality is not null;
-        if (vbr && o.VbrQuality is < 0 or > 9) throw new ArgumentOutOfRangeException(nameof(options), "VbrQuality is 0..9.");
+        bool vbr = o.VbrQuality is not null || o.AverageKbps is not null;
+        if (o.VbrQuality is not null && o.AverageKbps is not null) throw new ArgumentException("Either VbrQuality or AverageKbps.", nameof(options));
+        if (o.AverageKbps is { } average && (average < 8 || average > (lsf ? 160 : 320))) throw new ArgumentOutOfRangeException(nameof(options), $"AverageKbps is 8..{(lsf ? 160 : 320)} at {sampleRate} Hz.");
+        if (o.VbrQuality is < 0 or > 9) throw new ArgumentOutOfRangeException(nameof(options), "VbrQuality is 0..9.");
         if (!Enum.IsDefined(o.ChannelMode)) throw new ArgumentOutOfRangeException(nameof(options), "No such channel mode.");
         if (!Enum.IsDefined(o.Emphasis)) throw new ArgumentOutOfRangeException(nameof(options), "No such emphasis.");
         int brBase = lsf ? 16 : 0;
-        int bitrateIndex = vbr ? 0 : Array.IndexOf(Mp3Tables.BitratesKbps, o.BitrateKbps, brBase, 15) - brBase;
-        if (!vbr && bitrateIndex < 1) throw new ArgumentOutOfRangeException(nameof(options), $"{o.BitrateKbps} kbps is not a Layer III bit rate at {sampleRate} Hz.");
+        bool free = !vbr && o.FreeFormat;   // bit rate index 0
+        int bitrateIndex = vbr || free ? 0 : Array.IndexOf(Mp3Tables.BitratesKbps, o.BitrateKbps, brBase, 15) - brBase;
+        if (!vbr && !free && bitrateIndex < 1) throw new ArgumentOutOfRangeException(nameof(options), $"{o.BitrateKbps} kbps is not a Layer III bit rate at {sampleRate} Hz.");
         int granulesPerFrame = lsf ? 1 : 2;
         int frameSamples = 576 * granulesPerFrame;
         int infoSide = lsf ? (channels == 1 ? 9 : 17) : (channels == 1 ? 17 : 32);
@@ -401,6 +424,12 @@ public sealed class Mp3EncoderGpu : IDisposable
         int header = (o.Crc ? K.HCrc : 0) | (o.PrivateBit ? K.HPrivate : 0) | (o.Copyright ? K.HCopyright : 0) | (o.Original ? K.HOriginal : 0)
             | (int)o.Emphasis << K.HEmphasis | mode << K.HMode;
         int coeff = lsf ? 72000 : 144000;
+        if (free)
+        {
+            int frame = (int)((long)coeff * o.BitrateKbps / sampleRate);
+            if (o.BitrateKbps is < 8 or > 640 || frame <= 4 + sideBytes || frame > 2300)
+                throw new ArgumentOutOfRangeException(nameof(options), $"Free format takes 8 to 640 kbps, with more than {4 + sideBytes} and up to 2300 bytes a frame; {o.BitrateKbps} kbps at {sampleRate} Hz are {frame}.");
+        }
         // a sample reaches the decoder's output CodecDelay samples later (polyphase analysis + synthesis 481, MDCT
         // overlap 576): enough frames that the last input sample comes out
         long frames = (samples + CodecDelay + frameSamples - 1) / frameSamples;
@@ -411,10 +440,11 @@ public sealed class Mp3EncoderGpu : IDisposable
         // bytes of Xing + LAME-format data), else, and always for VBR, the lowest rate whose frame does
         int infoIndex = bitrateIndex;
         int infoNeed = 4 + infoSide + 156;
-        if (vbr || (long)coeff * Mp3Tables.BitratesKbps[brBase + bitrateIndex] / sampleRate < infoNeed)
+        if (!free && (vbr || (long)coeff * Mp3Tables.BitratesKbps[brBase + bitrateIndex] / sampleRate < infoNeed))
             for (infoIndex = 1; infoIndex < 14; infoIndex++)
                 if ((long)coeff * Mp3Tables.BitratesKbps[brBase + infoIndex] / sampleRate >= infoNeed) break;
-        int infoBytes = o.WriteInfoFrame ? (int)((long)coeff * Mp3Tables.BitratesKbps[brBase + infoIndex] / sampleRate) : 0;
+        int infoBytes = !o.WriteInfoFrame ? 0 : (int)((long)coeff * (free ? o.BitrateKbps : Mp3Tables.BitratesKbps[brBase + infoIndex]) / sampleRate);
+        if (free && infoBytes < infoNeed) infoBytes = 0;   // all frames of a free format have one size
         long num = (long)coeff * (vbr ? 0 : o.BitrateKbps);   // CBR bytes per frame = num / rate
         var a = _accelerator;
         // the kernels this encode needs (each group compiles on its first use), started together
@@ -422,8 +452,9 @@ public sealed class Mp3EncoderGpu : IDisposable
         if (!o.ForceLongBlocks) groups.Add(EnsureSwitchKernelsAsync);
         if (channels == 2) groups.Add(EnsureStereoKernelsAsync);
         if (vbr) groups.Add(EnsureVbrKernelsAsync);
+        if (o.AverageKbps is not null) groups.Add(EnsureAverageKernelsAsync);
         else { groups.Add(EnsureCbrKernelsAsync); groups.Add(EnsureQuantizeKernelsAsync); }
-        if (o.WriteInfoFrame) groups.Add(EnsureInfoKernelsAsync);
+        if (infoBytes > 0) groups.Add(EnsureInfoKernelsAsync);
         await KernelLoadBatch.TogetherAsync(a, groups.ToArray());
 
         using var tables = a.Allocate1D<int>(K.IntConsts);
@@ -487,8 +518,8 @@ public sealed class Mp3EncoderGpu : IDisposable
         await Launch(nameof(_mdct), (long)channels * granules * 32, (n, f) => _mdct(n, sub.View, _consts.View, xr.View, side.View, tables.View, granules, slots, channels, f));
         await Launch(nameof(_alias), (long)units * 31 * 8, (n, f) => _alias(n, xr.View, _consts.View, side.View, f));
 
-        // masks: CBR at the model's threshold; VBR scaled by quality, 6 dB below (0) .. 6 dB above (9)
-        float maskScale = vbr ? (float)Math.Pow(10, (-6 + 12.0 * o.VbrQuality!.Value / 9) / 10) : 1f;
+        // masks: CBR and an average bit rate at the model's threshold; VBR scaled by quality, 6 dB below (0) .. 6 dB above (9)
+        float maskScale = o.VbrQuality is { } quality ? (float)Math.Pow(10, (-6 + 12.0 * quality / 9) / 10) : 1f;
         // the scalefactors' form, after the quantizers
         async Task PackAsync()
         {
@@ -558,20 +589,62 @@ public sealed class Mp3EncoderGpu : IDisposable
         }
         else
         {
-            for (int first = 0; first < units; first += UnitChunk)
+            // the frames with what the masks ask for: their bytes, and how many have granules to quantize again
+            async Task<(long Bytes, long Requant)> VbrAsync()
             {
-                _vbrQuantize(Math.Min(UnitChunk, units - first), xr.View, xr34.View, _consts.View, ix.View, side.View, tables.View, xmin.View, work.View, lsf ? 1 : 0, first, units);
-                await quantizers.LaunchedAsync(nameof(_vbrQuantize));
+                for (int first = 0; first < units; first += UnitChunk)
+                {
+                    _vbrQuantize(Math.Min(UnitChunk, units - first), xr.View, xr34.View, _consts.View, ix.View, side.View, tables.View, xmin.View, work.View, lsf ? 1 : 0, first, units);
+                    await quantizers.LaunchedAsync(nameof(_vbrQuantize));
+                }
+                await PackAsync();
+                if (frames == 0) vmeta.MemSetToZero();
+                await LaunchFrames(nameof(_vbrLayout), (first, count) => _vbrLayout(1, side.View, frameOffsets.View, frameInfo.View, vmeta.View, bitrates.View, first, count, sampleRate, coeff,
+                    sideBytes, granulesPerFrame, channels, infoBytes, maxBack));
+                await a.SynchronizeAsync();
+                var vm = await vmeta.View.SubView(0, K.VMeta).CopyToHostAsync();
+                return (vm[K.VAudioBytes], vm[K.VRequantFrames]);
             }
-            await PackAsync();
-            if (frames == 0) vmeta.MemSetToZero();
-            await LaunchFrames(nameof(_vbrLayout), (first, count) => _vbrLayout(1, side.View, frameOffsets.View, frameInfo.View, vmeta.View, bitrates.View, first, count, sampleRate, coeff,
-                sideBytes, granulesPerFrame, channels, infoBytes, maxBack));
-            await a.SynchronizeAsync();
-            var vm = await vmeta.View.SubView(0, K.VMeta).CopyToHostAsync();
-            totalBytes = infoBytes + vm[K.VAudioBytes];
-            LastRequantFrames = vm[K.VRequantFrames];
-            if (vm[K.VRequantFrames] > 0)
+            (long Bytes, long Requant) coded;
+            if (o.AverageKbps is not { } kbps) coded = await VbrAsync();
+            else
+            {
+                // the masks' level (dB above the model's) that gives the average: the size falls with it, by half in about 10 dB; then by the line through the last two
+                using var model = a.Allocate1D<float>((long)units * K.XStride);
+                model.View.CopyFrom(xmin.View);
+                double wanted = Math.Log2(Math.Max(1.0, 125.0 * kbps * frames * frameSamples / sampleRate));
+                async Task<(double Off, (long, long) Coded)> At(double level)
+                {
+                    await Launch(nameof(_scaleMasks), (long)units * K.XStride, (n, f) => _scaleMasks(n, model.View, xmin.View, (float)Math.Pow(10, level / 10), f));
+                    var c = await VbrAsync();
+                    LastAveragePasses++;
+                    return (Math.Log2(Math.Max(1.0, c.Bytes)) - wanted, c);
+                }
+                const double Near = 0.007, Finest = -40, Coarsest = 60;   // log2: 0.5 %
+                LastAveragePasses = 0;
+                double level = 0, slope = -0.1, bestLevel = 0, bestOff = double.MaxValue;
+                double below = Finest, above = Coarsest;                 // levels whose files are too large and too small
+                double off;
+                (off, coded) = await At(level);
+                while (true)
+                {
+                    if (Math.Abs(off) < Math.Abs(bestOff)) (bestLevel, bestOff) = (level, off);
+                    if (Math.Abs(off) <= Near || LastAveragePasses == 7) break;
+                    if (off > 0) below = level; else above = level;
+                    double next = level - off / slope;
+                    if (!(next > below && next < above)) next = below <= Finest && off < 0 ? Math.Max(Finest, next) : (above >= Coarsest && off > 0 ? Math.Min(Coarsest, next) : (below + above) / 2);
+                    if (Math.Abs(next - level) < 0.01) break;
+                    double before = off, from = level;
+                    level = next;
+                    (off, coded) = await At(level);
+                    if (off == before) break;                            // no level changes it: silence
+                    slope = Math.Min(-0.01, (off - before) / (level - from));
+                }
+                if (level != bestLevel) (_, coded) = await At(bestLevel);
+            }
+            totalBytes = infoBytes + coded.Bytes;
+            LastRequantFrames = coded.Requant;
+            if (coded.Requant > 0)
             {
                 // frames over the highest rate: their granules re-quantized to its budget (rare: the quantizer's kernel
                 // compiles only then)
@@ -594,7 +667,7 @@ public sealed class Mp3EncoderGpu : IDisposable
                 output.View, ms.View, channels, lsf ? 1 : 0, version, rateIndex, sideBytes, first, header);
             await pacer.LaunchedAsync(nameof(_writeFrame));
         }
-        if (o.WriteInfoFrame)
+        if (infoBytes > 0)
         {
             // CRC-16 of the audio frames in bounded launches, then the Info frame (seek table, delay / padding, CRCs)
             using var crcState = a.Allocate1D<int>(1);

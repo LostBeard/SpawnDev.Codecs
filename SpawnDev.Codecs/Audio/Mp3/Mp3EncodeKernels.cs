@@ -453,6 +453,9 @@ public static class Mp3EncodeKernels
         for (int q = groups; q < XStride; q++) xmin[xo + q] = 0;
     }
 
+    /// <summary>One thread per group: the noise it may carry for an average bit rate, a multiple of the model's.</summary>
+    public static void ScaleMasksKernel(Index1D i, ArrayView<float> model, ArrayView<float> xmin, float factor, long first) => xmin[first + i] = model[first + i] * factor;
+
     // ------------------------------------------------------------------ Info / Xing frame (gapless + seek data)
 
     /// <summary>InfoFrameKernel's parameter view (longs).</summary>

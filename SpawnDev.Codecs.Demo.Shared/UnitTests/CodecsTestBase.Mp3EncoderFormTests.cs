@@ -256,4 +256,82 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>An average bit rate is met within 1 %, at every kind of rate; silence takes what it needs.</summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task Mp3EncoderGpu_AverageBitRate_IsMet()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var enc = new Mp3EncoderGpu(acc);
+            using var dec = new Mp3DecoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (rate, channels, wanted) in new[] { (44100, 2, 64), (44100, 2, 131), (44100, 2, 245), (48000, 1, 96), (22050, 2, 50), (8000, 1, 16) })
+            {
+                float[] sound = Mp3FormSound(rate, channels);
+                byte[] file = await enc.EncodeAsync(sound, channels, rate, new Mp3EncodeOptions { AverageKbps = wanted });
+                var frames = Mp3Forms(file);
+                double kbps = frames.Sum(f => (long)f.Size) * 8.0 * rate / ((double)frames.Count * (rate < 32000 ? 576 : 1152)) / 1000;
+                var heard = await dec.DecodeAsync(file);
+                int passes = enc.LastAveragePasses;
+                Console.WriteLine($"[report] {acc.AcceleratorType} {rate} Hz {channels} ch, {wanted} kbps wanted: {kbps:F1} after {passes} passes, {AlignedSnr(sound, heard.Interleaved, channels, 1).Snr:F1} dB");
+                if (Math.Abs(kbps / wanted - 1) > 0.01) failures.Add($"{rate} Hz {channels} ch: {kbps:F1} kbps, wanted {wanted}");
+                if (heard.LostFrames != 0 || heard.Interleaved.Length != sound.Length) failures.Add($"{rate} Hz {channels} ch, {wanted} kbps: {heard.LostFrames} frames lost, {heard.Interleaved.Length} of {sound.Length} samples");
+                if (!OperatingSystem.IsBrowser() && FfmpegOracle.IsAvailable()) Equal(sound.Length, FfmpegOracle.DecodeFloat(file, ".mp3").Length, "FFmpeg's samples");
+            }
+            var silence = Mp3Forms(await enc.EncodeAsync(new float[44100 * 2], 2, 44100, new Mp3EncodeOptions { AverageKbps = 128 }));
+            True(silence.All(f => f.Size == 144000 * 32 / 44100) && enc.LastAveragePasses < 8, $"silence: {silence.Sum(f => f.Size)} bytes in {silence.Count} frames, {enc.LastAveragePasses} passes");
+            await ThrowsAsync<ArgumentException>(() => enc.EncodeAsync(new float[100], 1, 44100, new Mp3EncodeOptions { AverageKbps = 128, VbrQuality = 2 }), "both kinds of a variable bit rate");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[100], 1, 22050, new Mp3EncodeOptions { AverageKbps = 161 }), "161 kbps with MPEG-2");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[100], 1, 44100, new Mp3EncodeOptions { AverageKbps = 7 }), "7 kbps");
+            True(failures.Count == 0, string.Join("\n", failures));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>Free format: at a bit rate that also has a number the file is the usual one but for that number, and any other rate decodes, better with more bits.</summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task Mp3EncoderGpu_FreeFormat_DecodesAtAnyBitRate()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var enc = new Mp3EncoderGpu(acc);
+            using var dec = new Mp3DecoderGpu(acc);
+            foreach (var (rate, channels, known, others) in new[] { (44100, 2, 128, new[] { 57, 100, 333, 640 }), (24000, 1, 48, new[] { 23, 61, 200 }) })
+            {
+                float[] sound = Mp3FormSound(rate, channels, 2);
+                var usual = new Mp3EncodeOptions { BitrateKbps = known, WriteInfoFrame = false, WriteId3 = false };
+                byte[] numbered = await enc.EncodeAsync(sound, channels, rate, usual), free = await enc.EncodeAsync(sound, channels, rate, usual with { FreeFormat = true });
+                Equal(numbered.Length, free.Length, "the same frames");
+                int differ = 0, frames = 0;
+                long size = (rate < 32000 ? 72000L : 144000L) * known;
+                for (long at = 0; at < numbered.Length; at = ++frames * size / rate)
+                {
+                    Equal(numbered[at + 2] & 15, free[at + 2], $"frame {frames}: no number");
+                    free[at + 2] = numbered[at + 2];
+                }
+                for (int i = 0; i < free.Length; i++) differ += free[i] != numbered[i] ? 1 : 0;
+                Equal(0, differ, $"{rate} Hz: bytes that differ besides the number");
+                double before = 0;
+                foreach (int kbps in others)
+                {
+                    byte[] file = await enc.EncodeAsync(sound, channels, rate, new Mp3EncodeOptions { BitrateKbps = kbps, FreeFormat = true });
+                    var heard = await dec.DecodeAsync(file);
+                    double snr = heard.Interleaved.Length == sound.Length ? AlignedSnr(sound, heard.Interleaved, channels, 1).Snr : AlignedSnr(sound, heard.Interleaved, channels, 1200).Snr;
+                    Console.WriteLine($"[report] {acc.AcceleratorType} {rate} Hz {channels} ch, {kbps} kbps: {file.Length} bytes, {heard.LostFrames} frames lost, {heard.Interleaved.Length} of {sound.Length} samples, {snr:F1} dB");
+                    Equal(0, heard.LostFrames, $"{kbps} kbps: lost frames");
+                    True(heard.Interleaved.Length >= sound.Length && snr > before, $"{kbps} kbps: {heard.Interleaved.Length} samples, {snr:F1} dB after {before:F1}");
+                    before = snr;
+                }
+            }
+            foreach (int kbps in new[] { 7, 10, 641 })
+                await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[100], 2, 44100, new Mp3EncodeOptions { BitrateKbps = kbps, FreeFormat = true }), $"{kbps} kbps");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[100], 2, 32000, new Mp3EncodeOptions { BitrateKbps = 600, FreeFormat = true }), "frames of 2700 bytes");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

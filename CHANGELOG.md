@@ -61,6 +61,8 @@
   every file are written in the form with the fewest bits (preflag, scfsi, scalefac_scale, MPEG-2's three partitions). Files with a constant bit rate get the bits as quality.
   A frame and the bytes it reaches back to are never more than 1440 bytes, which every decoder has room for.
 - **NEW: MP3 header options** (`Mp3EncodeOptions`): `ChannelMode` (joint, mid / side, stereo, dual channel), `Crc`, `Copyright`, `Original`, `PrivateBit`, `Emphasis`.
+- **NEW: MP3 files with an average bit rate** (`Mp3EncodeOptions.AverageKbps`: variable, and the average is met within 1 %) **and of free format** (`FreeFormat`: any bit rate from 8 to 640 kbps;
+  few decoders play them, `Mp3DecoderGpu` does).
 - **NEW: BC1 to BC5 and BC7 textures that compress better** (`BcnRateDistortionGpu`): blocks take over bytes from the blocks before them where that costs little quality, so
   Deflate, LZ4 or GDeflate make a smaller file of them. All settings of bc7enc_rdo, and its blocks; also for BC2, the signed formats and BC1 with alpha, which it does not have.
   On a 1024x1024 BC7 texture the deflated size falls by 13 % at a lambda of 2.
