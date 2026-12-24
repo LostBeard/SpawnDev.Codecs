@@ -346,9 +346,10 @@ public sealed partial class FlacEncoderGpu
         return (int)length;
     }
 
-    /// <summary>Encode into <paramref name="target"/> (at least plan.Bound bytes); returns the file length.</summary>
+    /// <summary>Encode into <paramref name="target"/> (at least plan.Bound bytes); returns the file length. <paramref name="starts"/>: gets where each frame starts, counted from
+    /// the first one.</summary>
     private async Task<long> EncodeCoreAsync(ArrayView1D<int, Stride1D.Dense> input, Plan plan, FlacEncodeOptions o,
-        ArrayView1D<byte, Stride1D.Dense> target)
+        ArrayView1D<byte, Stride1D.Dense> target, ArrayView1D<long, Stride1D.Dense>? starts = null)
     {
         var a = _accelerator;
         var k = await KernelsAsync();
@@ -417,6 +418,7 @@ public sealed partial class FlacEncoderGpu
             await pacer.LaunchedAsync();
             k.Offsets(1, frameInfo.View, offsets.View, meta.View, count);
             await pacer.LaunchedAsync();
+            if (starts is { } all) all.SubView(first, count).CopyFrom(offsets.View.SubView(0, count));
             k.WriteFrame(count, inView, prm.View, sub.View, frameInfo.View, offsets.View, k.Crc.View, target, first);
             await pacer.LaunchedAsync();
         }

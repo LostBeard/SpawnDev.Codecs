@@ -11,9 +11,9 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
 
 | Codec | Decoder | Encoder |
 |---|---|---|
-| VP8 | `Vp8DecoderGpu` (2026-12-14): key + inter frames, every libvpx feature; all 62 libvpx VP8 vectors bit-exact. DONE. | `Vp8KeyframeEncoderGpu`: keyframes, DC_PRED only, no segmentation, 1 partition, no loop filter, default probs, no rate control. |
-| VP9 | `Vp9DecoderGpu`: profile 0 complete (303 libvpx vectors bit-exact). **Profiles 1-3 missing** (4:4:4 / 4:2:2 / 4:4:0, 10/12-bit); the header reader parses them, nothing downstream handles them. | `Vp9EncoderGpu`: key + P frames, LAST ref only, EightTap only, no high-precision MV, no loop filter, no segmentation, DC-only 16x16 keyframes, no intra blocks in inter frames, no golden/altref, no lossless, width cap 4096, no rate control; known keyframe compressed-header bit-count bug (PLAN-VP9-Encoder-Inter-Frames.md). |
-| AV1 | `Av1KeyframeDecoderGpu`: **raw tile bytes of our own encoder only** (no OBU parsing, multiples of 64, fixed SPLIT-to-16x16 walker, keyframes). Cannot decode real AV1 files. | `Av1KeyframeEncoderGpu`: 8-bit 4:2:0 keyframes, DC prediction, 16x16, no loop filter / CDEF / restoration, fixed quantizer. |
+| VP8 | complete (`Vp8DecoderGpu`): key and inter frames, every libvpx feature, all 62 libvpx vectors bit-exact | key and inter frames, every intra and inter mode, golden and altref, segments, 1 to 8 token partitions, both loop filters with their deltas, quantizer deltas, the four versions. Missing: rate control; scaling hints and the clamping type of key frames as file options |
+| VP9 | complete: every profile, 8, 10 and 12 bits, every chroma format; all libvpx vectors bit-exact | (`PLAN-VP9-Encoder-Inter-Frames.md`) key, inter and intra-only frames, every block size from 4x4 to 64x64 for inter and intra blocks, transforms from 4x4 to 32x32, all intra modes, LAST, golden, altref and pairs of them, the three filters, vectors in eighths, segments, loop filter, lossless, all profiles, backward and forward adaptation. Written and on Yoda's list for the browsers. Missing: rate control, scaled references, pairs whose vectors are searched together |
+| AV1 | complete: every tool, 8 and 10 bits against libaom's 242 vectors, 12 bits and every chroma format against dav1d; two faults with palettes found on 2026-12-23, fixes under test | (`PLAN-Encoders-Full-Coverage.md`) key and inter frames, tiles, levels, several intra modes and transform sizes, loop filter. Partitions are square so far (16x8 and 8x16 in work). Missing: vectors in eighths, filter choice, second references and pairs, OBMC and warped motion, the other transform types, palettes, intra block copy, lossless, 4:4:4 and 10-bit files, rate control |
 
 ## Images
 
@@ -35,7 +35,7 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
 | Vorbis | floor type 0 unsupported | all of libvorbis 1.3.7 (`VorbisEncoderGpu`, 2026-12-23), byte for byte on Velocity and CUDA; other backends to come |
 | FLAC | complete | 4-24 bit only; not byte-identical with libFLAC |
 | MP3 | Layer III only; files >= 2 GB rejected | no mixed blocks, intensity stereo, scfsi, preflag, VBR reservoir (PLAN-MP3.md, check current) |
-| Sound files | `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU, WebM, Matroska, MP4) is of 2026-12-23 and passes on the CPU (Velocity), other backends to come. Missing: ADPCM (IMA, Microsoft), CAF, raw AAC (ADTS), FLAC in Ogg from before 1.1.1 | `OggOpusEncoder`, `Mp3EncoderGpu`, `FlacEncoderGpu`, `OggVorbisEncoder` write whole files; WAV and AIFF only host-side in References; no FLAC into Ogg, no Vorbis into WebM or Matroska |
+| Sound files | `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU, WebM, Matroska, MP4) is of 2026-12-23 and passes on the CPU (Velocity), other backends to come. Missing: ADPCM (IMA, Microsoft), CAF, raw AAC (ADTS), FLAC in Ogg from before 1.1.1 | `OggOpusEncoder`, `Mp3EncoderGpu`, `FlacEncoderGpu`, `OggVorbisEncoder` write whole files; WAV and AIFF only host-side in References. FLAC into Ogg, and Vorbis, FLAC and MP3 as the sound of WebM, Matroska and MP4 files: written 2026-12-23, not run yet |
 
 ## Compression
 
@@ -49,12 +49,11 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
 ## Order (most user-visible first)
 
 1. ~~VP8 inter-frame decoder~~ DONE 2026-12-14 (`Vp8DecoderGpu`, 62 libvpx vectors, MD5 per frame).
-2. **AV1 decoder**: OBU parsing, real files (ComfyUI AV1 SaveVideo), every tool; oracle libaom / dav1d + Argon/AV1
-   conformance streams.
-3. **VP9 decoder profiles 1-3** (libvpx vp91/vp92/vp93 vectors).
-4. Video encoders: AV1 and VP9 toolsets, VP8 encoder (all modes, inter frames), rate control in all three.
+2. ~~AV1 decoder~~ DONE (libaom's vectors, every tool).
+3. ~~VP9 decoder profiles 1-3~~ DONE.
+4. Video encoders: VP8 and VP9 have their tools (VP9's to be run in the browsers), AV1's are in work; rate control in all three is open.
 5. Opus SILK/hybrid encoder (done); Vorbis encoder (done); MP3 encoder features.
 6. JPEG decode modes; PNG APNG + low-bit output; WebP lossy partitions + options; BCn BC2/BC6H; PSD; compression levels.
 
-Test coverage note: only the VP9 decoder runs reference conformance vectors today. Every item above lands with the
+Test coverage note: the VP8, VP9 and AV1 decoders run their references' conformance vectors. Every item above lands with the
 reference's own vectors or a byte-exact oracle comparison, not a round trip through our own code.

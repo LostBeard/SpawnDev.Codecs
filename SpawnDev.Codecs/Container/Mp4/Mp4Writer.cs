@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// MP4 (ISO BMFF) muxer for AV1 video and Opus audio: frames packets an encoder already produced into a caller's Stream.
+// MP4 (ISO BMFF) muxer for AV1, VP9 and VP8 video and Opus, FLAC and MP3 audio: frames packets an encoder already produced into a caller's Stream.
 // Written from the public specifications (ISO/IEC 14496-12, the AV1 ISOBMFF binding, Opus in ISOBMFF) and the layout the
 // ffmpeg command line tool writes with -fflags +bitexact, observed as a black box on the fixtures in
 // SpawnDev.Codecs.Demo.Shared/TestData/Mp4Mux (scripts/video/make_mp4_mux_fixtures.py). Host-side container work only.
@@ -12,7 +12,8 @@
 // Packets go into mdat in decode-time order across tracks (ties: the lower track); each run of one track's packets is a
 // chunk. btrt: buffer 0, max = avg = floor(bits * timescale / media duration). Opus: timescale 48000, the pre-skip as
 // negative decode times and the edit list's media time; roll distance -(80 ms / packet duration), the first packets
-// that cannot pre-roll in sample group 0.
+// that cannot pre-roll in sample group 0. FLAC and MP3 (sample entries fLaC with dfLa, mp4a with esds): the sample rate as
+// timescale, MP3's delay as negative decode times too.
 // Payloads by reference (internal, WriteFrameExternal): a packet's payload may be a host prefix plus bytes that stay in an
 // accelerator buffer; the output must then be a seekable IExternalPayloadSink (DeviceFileLayout), and the file is
 // identical to the one the same bytes written as a span give.
@@ -77,7 +78,23 @@ public sealed record Mp4OpusTrack
     public required byte[] OpusHead { get; init; }
 }
 
-/// <summary>Writes AV1 + Opus into an MP4 file (see the file header for the layout).</summary>
+/// <summary>A FLAC audio track for <see cref="Mp4Writer"/> (timescale: the sample rate; a frame is a packet).</summary>
+public sealed record Mp4FlacTrack
+{
+    /// <summary>The 34 bytes of the STREAMINFO metadata block (RFC 9639, 8.2): sample rate, channels, bits per sample.</summary>
+    public required byte[] StreamInfo { get; init; }
+}
+
+/// <summary>An MP3 audio track for <see cref="Mp4Writer"/> (timescale: the sample rate; a frame is a packet, without a Xing or Info frame).</summary>
+public sealed record Mp4Mp3Track
+{
+    /// <summary>Samples per second.</summary>
+    public required int SampleRate { get; init; }
+    /// <summary>One or two channels.</summary>
+    public required int Channels { get; init; }
+}
+
+/// <summary>Writes a video and a sound track into an MP4 file (see the file header for the layout).</summary>
 public sealed class Mp4Writer : IDisposable
 {
     private sealed class Track
@@ -85,6 +102,8 @@ public sealed class Mp4Writer : IDisposable
         public Mp4Av1Track? Video;
         public Mp4Vp9Track? Vp9;
         public Mp4OpusTrack? Audio;
+        public Mp4FlacTrack? Flac;
+        public Mp4Mp3Track? Mp3;
         public bool IsVideo => Video != null || Vp9 != null;
         public int Width => Video?.Width ?? Vp9!.Width;
         public int Height => Video?.Height ?? Vp9!.Height;
@@ -186,9 +205,35 @@ public sealed class Mp4Writer : IDisposable
         return _tracks.Count;
     }
 
+    /// <summary>Add a FLAC track; returns its track number (1-based, file order).</summary>
+    public int AddAudioTrack(Mp4FlacTrack track)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        if (_started) throw new InvalidOperationException("Add every track before the first frame.");
+        if (track.StreamInfo is not { Length: 34 }) throw new ArgumentException("A STREAMINFO is 34 bytes.", nameof(track));
+        int rate = FlacFormat(track.StreamInfo).Rate;
+        if (rate == 0) throw new ArgumentException("The STREAMINFO has no sample rate.", nameof(track));
+        _tracks.Add(new Track { Flac = track, Timescale = rate });
+        return _tracks.Count;
+    }
+
+    /// <summary>Add an MP3 track; returns its track number (1-based, file order).</summary>
+    public int AddAudioTrack(Mp4Mp3Track track)
+    {
+        ArgumentNullException.ThrowIfNull(track);
+        if (_started) throw new InvalidOperationException("Add every track before the first frame.");
+        if (track.SampleRate is < 8000 or > 48000) throw new ArgumentOutOfRangeException(nameof(track), "MP3 has 8000 to 48000 Hz.");
+        if (track.Channels is < 1 or > 2) throw new ArgumentOutOfRangeException(nameof(track), "MP3 has one or two channels.");
+        _tracks.Add(new Track { Mp3 = track, Timescale = track.SampleRate });
+        return _tracks.Count;
+    }
+
+    private static (int Rate, int Channels, int Bits) FlacFormat(byte[] s) =>
+        (s[10] << 12 | s[11] << 4 | s[12] >> 4, (s[12] >> 1 & 7) + 1, ((s[12] & 1) << 4 | s[13] >> 4) + 1);
+
     /// <summary>
     /// Queue one packet of <paramref name="track"/>: decode time and duration in the track's timescale (Opus: 48 kHz
-    /// samples, the first packet at -pre-skip), <paramref name="key"/> when it is a sync sample. Packets of one track
+    /// samples, the first packet at -pre-skip; MP3: at minus the delay), <paramref name="key"/> when it is a sync sample. Packets of one track
     /// must come in decode order; tracks may be interleaved any way (the writer orders them by decode time).
     /// </summary>
     public void WriteFrame(int track, ReadOnlySpan<byte> data, long dts, long duration, bool key)
@@ -443,6 +488,31 @@ public sealed class Mp4Writer : IDisposable
                     Btrt(e, bitrate);
                 });
             }
+            else if (t.Flac is { } flac)
+            {
+                var (rate, channels, bits) = FlacFormat(flac.StreamInfo);
+                Box(b, "fLaC", e =>
+                {
+                    SoundEntry(e, channels, bits, rate);
+                    Full(e, "dfLa", 0, 0, c => { U32(c, 0x80000022); c.Write(flac.StreamInfo); });
+                    Btrt(e, bitrate);
+                });
+            }
+            else if (t.Mp3 is { } mp3)
+            {
+                Box(b, "mp4a", e =>
+                {
+                    SoundEntry(e, mp3.Channels, 16, mp3.SampleRate);
+                    // ES_Descriptor (3), in it DecoderConfigDescriptor (4: object type 0x6B, audio stream) and SLConfigDescriptor (6); lengths in four bytes
+                    Full(e, "esds", 0, 0, c =>
+                    {
+                        U32(c, 0x03808080); c.WriteByte(27); U16(c, 1); c.WriteByte(0);
+                        U32(c, 0x04808080); c.WriteByte(13); c.WriteByte(0x6B); c.WriteByte(0x15); Zero(c, 3); U32(c, (uint)bitrate); U32(c, (uint)bitrate);
+                        U32(c, 0x06808080); c.WriteByte(1); c.WriteByte(2);
+                    });
+                    Btrt(e, bitrate);
+                });
+            }
             else
             {
                 var h = t.Audio!.OpusHead;
@@ -495,6 +565,15 @@ public sealed class Mp4Writer : IDisposable
                 if (rest > 0) { U32(b, (uint)rest); U32(b, 1); }
             });
         }
+    }
+
+    /// <summary>The fields of an AudioSampleEntry. A rate that its 16 bits do not hold is halved until they do, or 65535 if that does not go ("Encapsulation of FLAC in ISO Base Media
+    /// File Format", 3.3.1; ffmpeg does the same); the codec's own box has the whole one.</summary>
+    private static void SoundEntry(Stream e, int channels, int bits, int rate)
+    {
+        while (rate > 65535 && rate % 2 == 0) rate /= 2;
+        Zero(e, 6); U16(e, 1); Zero(e, 8);
+        U16(e, (ushort)channels); U16(e, (ushort)bits); U16(e, 0); U16(e, 0); U32(e, (uint)Math.Min(rate, 65535) << 16);
     }
 
     private static void Btrt(Stream s, long bitrate) => Box(s, "btrt", b => { U32(b, 0); U32(b, (uint)bitrate); U32(b, (uint)bitrate); });

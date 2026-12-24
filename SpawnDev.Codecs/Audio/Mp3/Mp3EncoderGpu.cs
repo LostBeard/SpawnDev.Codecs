@@ -271,7 +271,7 @@ public sealed class Mp3EncoderGpu : IDisposable
         dst[at] = src[at] / 2147483648f;
     }
 
-    private static (int Version, int RateIndex, bool Lsf) RateInfo(int sampleRate) => sampleRate switch
+    internal static (int Version, int RateIndex, bool Lsf) RateInfo(int sampleRate) => sampleRate switch
     {
         44100 => (3, 0, false), 48000 => (3, 1, false), 32000 => (3, 2, false),
         22050 => (2, 0, true), 24000 => (2, 1, true), 16000 => (2, 2, true),

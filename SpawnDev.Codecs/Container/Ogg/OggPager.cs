@@ -11,7 +11,8 @@ using System.Buffers.Binary;
 
 namespace SpawnDev.Codecs.Container.Ogg;
 
-/// <summary>Lays packets out in Ogg pages (see the file header). It frames bytes on the host, for <see cref="OggOpusWriter"/> and <see cref="OggVorbisWriter"/>.</summary>
+/// <summary>Lays packets out in Ogg pages (see the file header). It frames bytes on the host, for <see cref="OggOpusWriter"/>, <see cref="OggVorbisWriter"/> and FLAC
+/// (<see cref="SpawnDev.Codecs.Audio.Flac.FlacEncoderGpu.EncodeOggAsync"/>).</summary>
 internal sealed class OggPager
 {
     private const int MaxSegments = 255;
@@ -39,11 +40,14 @@ internal sealed class OggPager
     public OggPager(Stream stream, uint serial, int rate, long pageDurationUs) => (_stream, _serial, _rate, _pageDurationUs) = (stream, serial, rate, pageDurationUs);
 
     /// <summary>Header packets on their own page(s), written out at once.</summary>
-    public void WriteHeaders(params byte[][] packets)
+    public void WriteHeaders(params byte[][] packets) => WriteHeaders(last: false, packets);
+
+    /// <summary>As the other one; <paramref name="last"/>: no packet of sound follows, the stream ends with this page.</summary>
+    public void WriteHeaders(bool last, params byte[][] packets)
     {
         OpenPage(continued: false, start: 0);
         foreach (var packet in packets) AppendPacket(packet, granule: 0, start: 0);
-        WritePage(eos: false);
+        WritePage(eos: last);
     }
 
     /// <summary>A packet of sound that starts at <paramref name="start"/>; <paramref name="granule"/> is the position after it. The first page begins <paramref name="lead"/> before its first packet.</summary>

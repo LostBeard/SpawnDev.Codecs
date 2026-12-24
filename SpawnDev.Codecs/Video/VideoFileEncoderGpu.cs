@@ -4,7 +4,7 @@
 // VideoFileEncodeOptions.FrameChannels) + frame rate + optional audio to an MP4 or WebM file. Per frame on the
 // accelerator: float RGB -> RGBA8 (ComfyUI's save: x * 255 clamped and truncated), RGBA8 -> YUV 4:2:0 (WebPRgbaToYuvGpu,
 // BT.601 limited range), then the encoder (VP9 or AV1, any picture size). VP9 with another chroma format, bit depth or colour space:
-// float RGB -> its planes in one kernel (RgbToYuvGpu). Audio: Opus packets (OggOpusEncoder's encode;
+// float RGB -> its planes in one kernel (RgbToYuvGpu). Audio: Opus, Vorbis, FLAC or MP3 packets (SoundTrackEncoder;
 // 8, 12, 16, 24 or 48 kHz input). Muxing: Mp4Writer or WebMWriter.
 //
 // The picture never leaves the accelerator, in or out. Each encoded packet is copied into a payload store on the
@@ -27,7 +27,11 @@
 
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Audio;
+using SpawnDev.Codecs.Audio.Flac;
+using SpawnDev.Codecs.Audio.Mp3;
 using SpawnDev.Codecs.Audio.Opus;
+using SpawnDev.Codecs.Audio.Vorbis;
 using SpawnDev.Codecs.Container;
 using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
@@ -82,10 +86,31 @@ public sealed record VideoFileEncodeOptions
     /// misses its bytes by more than a twentieth (short clips can) is coded once or twice more, with what the passes before have shown.
     /// </summary>
     public bool VideoTwoPass { get; init; }
-    /// <summary>Opus bitrate in bits per second. Null: 64000 mono, 96000 stereo, and for more channels the sum over their streams (5.1: 320000).</summary>
+    /// <summary>
+    /// The codec of the sound: Opus (the default) goes into every container, Vorbis into WebM and MKV, FLAC (lossless, up to 8 channels) and MP3 (one or two channels, at the sample
+    /// rates MP3 has) into MP4 and MKV.
+    /// </summary>
+    public AudioCodec AudioCodec { get; init; } = AudioCodec.Opus;
+
+    /// <summary>
+    /// The sound's bitrate in bits per second. Null: for Opus 64000 mono, 96000 stereo, and for more channels the sum over their streams (5.1: 320000); for Vorbis and MP3 what
+    /// <see cref="VorbisOptions"/> and <see cref="Mp3Options"/> say. MP3 takes the nearest of its bitrates; FLAC has none.
+    /// </summary>
     public int? AudioBitrate { get; init; }
 
-    /// <summary>The other settings of the sound (<see cref="OggOpusEncodeOptions"/>): packet duration, constant bitrate, bandwidth, channel mapping family and so on. Its tags, vendor and
+    /// <summary>Vorbis: the settings of the sound. Its serial number and page duration are for Ogg files only. Null: quality 0.3.</summary>
+    public VorbisEncodeOptions? VorbisOptions { get; init; }
+
+    /// <summary>FLAC: the settings of the sound (level, block size, channel mode); the rest is for FLAC files only. Null: level 5.</summary>
+    public FlacEncodeOptions? FlacOptions { get; init; }
+
+    /// <summary>FLAC: the bits of a sample, 4 to 24. The float samples become the nearest of these integers: 24 keep every sample that came from 24 bits or fewer.</summary>
+    public int FlacBitsPerSample { get; init; } = 16;
+
+    /// <summary>MP3: the settings of the sound. Its tags and Info frame are for MP3 files only. Null: 128 kb/s.</summary>
+    public Mp3EncodeOptions? Mp3Options { get; init; }
+
+    /// <summary>The other settings of Opus sound (<see cref="OggOpusEncodeOptions"/>): packet duration, constant bitrate, bandwidth, channel mapping family and so on. Its tags, vendor and
     /// serial number are for Ogg files only. <see cref="AudioBitrate"/>, if there is one, goes before its bitrate.</summary>
     public OggOpusEncodeOptions? AudioOptions { get; init; }
     /// <summary>
@@ -219,7 +244,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// <summary>
     /// Encode <paramref name="frames"/> (each <c>height * width * FrameChannels</c> floats, R, G, B in [0, 1]) at
     /// <paramref name="fpsNum"/> / <paramref name="fpsDen"/> frames per second, with <paramref name="audio"/> (optional,
-    /// interleaved float) as an Opus track. Returns the file.
+    /// interleaved float) as a sound track (<see cref="VideoFileEncodeOptions.AudioCodec"/>). Returns the file.
     /// </summary>
     public async Task<byte[]> EncodeAsync(IReadOnlyList<float[]> frames, int width, int height, int fpsNum, int fpsDen,
         LoadedAudio? audio = null, VideoFileEncodeOptions? options = null)
@@ -459,6 +484,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 throw new NotSupportedException("VP8 hidden frames (AltRefInterval) need WebM or MKV: MP4 has no place for a frame without a duration.");
         }
 
+        bool hasSound = audio != null && audio.Samples.Length > 0;
+        if (hasSound) SoundTrackEncoder.Check(options, audio!);
+
         // video packets (key frames keyInterval apart, inter frames between)
         Task<List<Packet>> VideoAsync(VideoRateControl? rate, bool measure) => EncodeVideoAsync(frameCount, staged, frame, width, height, fpsNum, fpsDen, codec, q, keyInterval,
             options.Av1LevelLimit ?? Av1Level.MaximumParameters, options.FrameChannels, hostPackets, options, rate, measure);
@@ -492,15 +520,12 @@ public sealed class VideoFileEncoderGpu : IDisposable
             LastVideoPasses.Add(rate.Log);
         }
         // audio packets
-        OpusPacketStream? opus = null;
-        if (audio != null && audio.Samples.Length > 0)
-            opus = await OggOpusEncoder.EncodePacketsAsync(_acc, audio.Samples, audio.SampleRate, audio.Channels,
-                (options.AudioOptions ?? new OggOpusEncodeOptions()) with { Bitrate = options.AudioBitrate ?? options.AudioOptions?.Bitrate });
+        var sound = hasSound ? await SoundTrackEncoder.EncodeAsync(_acc, audio!, options) : null;
 
         var layout = new DeviceFileLayout();
         var format = codec == VideoCodec.Vp9 ? Vp9Format.Of(options) : Vp9Format.Usual;
-        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, opus, (int)options.Vp8Version, format);
-        else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, codec, opus, options.Container == VideoContainer.Mkv ? "matroska" : "webm", format);
+        if (options.Container == VideoContainer.Mp4) WriteMp4(layout, packets, width, height, fpsNum, fpsDen, codec, sound, (int)options.Vp8Version, format);
+        else WriteWebM(layout, packets, width, height, fpsNum, fpsDen, codec, sound, options.Container == VideoContainer.Mkv ? "matroska" : "webm", format);
         return layout;
     }
 
@@ -1079,7 +1104,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     /// <summary>The first packet's whole sample, for the av1C record: AV1 packets carry the sequence header in their host prefix.</summary>
     private static byte[] Av1C(List<Packet> packets) => Av1Isobmff.BuildAv1C(packets[0].Prefix);
 
-    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, OpusPacketStream? opus, int vp8Version, Vp9Format format)
+    private static void WriteMp4(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, SoundPacketStream? sound, int vp8Version, Vp9Format format)
     {
         using var w = new Mp4Writer(s, leaveOpen: true);
         int ts = Mp4Writer.VideoTimescale(fpsNum, fpsDen);
@@ -1088,19 +1113,25 @@ public sealed class VideoFileEncoderGpu : IDisposable
             : w.AddVideoTrack(new Mp4Vp9Track { Width = width, Height = height, Timescale = ts, SampleEntry = codec == VideoCodec.Vp8 ? "vp08" : "vp09",
                 Profile = codec == VideoCodec.Vp8 ? vp8Version : format.Profile, BitDepth = format.BitDepth, ChromaSubsampling = format.ChromaCode!.Value, FullRange = format.FullRange,
                 ColourPrimaries = format.Primaries, TransferCharacteristics = format.Transfer, MatrixCoefficients = format.Matrix });
-        int audio = opus != null ? w.AddAudioTrack(new Mp4OpusTrack { OpusHead = opus.OpusHead }) : 0;
+        int audio = sound?.Codec switch
+        {
+            null => 0,
+            AudioCodec.Flac => w.AddAudioTrack(new Mp4FlacTrack { StreamInfo = sound.Config! }),
+            AudioCodec.Mp3 => w.AddAudioTrack(new Mp4Mp3Track { SampleRate = sound.SampleRate, Channels = sound.Channels }),
+            _ => w.AddAudioTrack(new Mp4OpusTrack { OpusHead = sound.Config! }),
+        };
         for (int k = 0; k < packets.Count; k++)
         {
             long dts = (long)k * ts * fpsDen / fpsNum, next = (long)(k + 1) * ts * fpsDen / fpsNum;
             var p = packets[k];
             w.WriteFrameExternal(video, p.Prefix, p.Source, p.Length, dts, next - dts, p.Key);
         }
-        if (opus != null)
-            foreach (var p in opus.Packets) w.WriteFrame(audio, p.Data, p.Pts, p.Duration, true);
+        if (sound != null)
+            foreach (var p in sound.Packets) w.WriteFrame(audio, p.Data, p.Pts, p.Duration, true);
         w.Finish();
     }
 
-    private static void WriteWebM(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, OpusPacketStream? opus,
+    private static void WriteWebM(Stream s, List<Packet> packets, int width, int height, int fpsNum, int fpsDen, VideoCodec codec, SoundPacketStream? sound,
         string docType, Vp9Format format)
     {
         using var w = new WebMWriter(s, new WebMWriterOptions { DocType = docType }, leaveOpen: true);
@@ -1111,9 +1142,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
             CodecPrivate = codec == VideoCodec.Av1 ? Av1C(packets) : format.CodecPrivate(width, height, (double)fpsNum / fpsDen),
             Width = width, Height = height, DefaultDurationNs = frameNs, Colour = format.Colour,
         });
-        int audio = opus != null ? w.AddAudioTrack(new WebMAudioTrack
+        int rate = sound?.SampleRate ?? 0;
+        int audio = sound != null ? w.AddAudioTrack(new WebMAudioTrack
         {
-            CodecId = "A_OPUS", CodecPrivate = opus.OpusHead, SampleRate = 48000, Channels = opus.Channels, InitialPaddingSamples = opus.PreSkip,
+            CodecId = sound.Codec switch { AudioCodec.Vorbis => "A_VORBIS", AudioCodec.Flac => "A_FLAC", AudioCodec.Mp3 => "A_MPEG/L3", _ => "A_OPUS" },
+            // FLAC: the start of a file, with its STREAMINFO as the only block
+            CodecPrivate = sound.Codec == AudioCodec.Flac ? [.. "fLaC"u8, 0x80, 0, 0, 34, .. sound.Config!] : sound.Config,
+            SampleRate = rate, Channels = sound.Channels, InitialPaddingSamples = sound.Delay, BitDepth = sound.BitDepth,
+            DefaultDurationNs = sound.Codec == AudioCodec.Mp3 ? (rate < 32000 ? 576 : 1152) * 1_000_000_000L / rate : null,
         }) : 0;
         long frameMs = RoundDiv(1000L * fpsDen, fpsNum);
         long shown = 0;   // a hidden frame has the time of the one after it
@@ -1122,12 +1158,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
             w.WriteFrameExternal(video, p.Prefix, p.Source, p.Length, RoundDiv(1000L * shown * fpsDen, fpsNum), p.Key, p.Show ? frameMs : 0, hidden: !p.Show);
             if (p.Show) shown++;
         }
-        if (opus != null)
-            foreach (var p in opus.Packets)
-            {
-                long discardNs = (opus.PacketSamples - p.Duration) * 1_000_000_000L / 48000;   // of the last packet
-                w.WriteFrame(audio, p.Data, RoundDiv(p.Pts * 1000, 48000), true, RoundDiv(p.Duration * 1000L, 48000), default, discardNs);
-            }
+        if (sound != null)
+            foreach (var p in sound.Packets)
+                w.WriteFrame(audio, p.Data, RoundDiv(p.Pts * 1000, rate), true, RoundDiv(p.Duration * 1000L, rate), default, p.Discard * 1_000_000_000L / rate);
         w.Finish();
     }
 

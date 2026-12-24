@@ -13,7 +13,12 @@ using T = SpawnDev.Codecs.Audio.Vorbis.VorbisEncoderTab;
 namespace SpawnDev.Codecs.Audio.Vorbis;
 
 /// <summary>A Vorbis packet: its bytes, where the sound ends after it (samples of one channel from the start: the granule position of Ogg), and whether it is the last one.</summary>
-public sealed record EncodedVorbisPacket(byte[] Data, long GranulePosition, bool IsLast);
+public sealed record EncodedVorbisPacket(byte[] Data, long GranulePosition, bool IsLast)
+{
+    /// <summary>The samples of one channel that a decoder gives for the packet: a quarter of its block and of the one before it; none for the first packet. The last one's can go past the
+    /// end of the sound (<see cref="GranulePosition"/>).</summary>
+    public int Duration { get; init; }
+}
 
 /// <summary>
 /// The Vorbis encoder: libvorbis 1.3.7's, on the accelerator. Interleaved float samples go in as they come (<see cref="EncodeAsync"/>), the end is <see cref="FinishAsync"/>; both return the packets
@@ -40,6 +45,7 @@ public sealed class VorbisEncoderGpu : IDisposable
     private int _have, _steps;
     private long _total, _granule;
     private bool _begun, _started, _finished, _busy;
+    private bool _any;   // whether the stream has a packet
 
     /// <summary>An encoder for <paramref name="channels"/> channels (1 to 255) at <paramref name="sampleRate"/> Hz (8000 to 200000). It compiles no kernels yet (<see cref="WarmUpAsync"/>).</summary>
     public VorbisEncoderGpu(Accelerator accelerator, int sampleRate, int channels, VorbisEncodeOptions? options = null)
@@ -239,7 +245,7 @@ public sealed class VorbisEncoderGpu : IDisposable
     public void Reset()
     {
         if (_busy) throw new InvalidOperationException("The encoder is at work: wait for the last call first.");
-        _begun = _started = _finished = false;
+        _begun = _started = _finished = _any = false;
         _total = _granule = 0;
         _have = _steps = 0;
     }
@@ -432,7 +438,10 @@ public sealed class VorbisEncoderGpu : IDisposable
             int record = records + i * K.RecordInts;
             var data = new byte[made[record + K.RBytes]];
             Buffer.BlockCopy(words, made[record + K.RWord] * 4, data, 0, data.Length);
-            packet(new EncodedVorbisPacket(data, _granule, (made[record + K.RFlags] & 32) != 0));
+            int flags = made[record + K.RFlags];
+            int duration = _any ? ((flags & 1) != 0 ? _long : _short) + ((flags & 2) != 0 ? _long : _short) >> 2 : 0;
+            _any = true;
+            packet(new EncodedVorbisPacket(data, _granule, (flags & 32) != 0) { Duration = duration });
             _granule += made[record + K.RAdvance];
         }
 
