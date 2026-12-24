@@ -362,7 +362,7 @@ public abstract partial class CodecsTestBase
             var compressorWarmUps = new (string Name, Func<Task> WarmUp)[]
             {
                 ("ShuffleFilterGpu", shuffle.WarmUpAsync), ("WeightPackGpu", weightPack.WarmUpAsync),
-                ("GDeflateCompressorGpu", gdeflateEnc.WarmUpAsync), ("GDeflateDecompressorGpu", gdeflateDec.WarmUpAsync),
+                ("GDeflateCompressorGpu (level 6)", () => gdeflateEnc.WarmUpAsync()), ("GDeflateCompressorGpu (level 9)", () => gdeflateEnc.WarmUpAsync(9)), ("GDeflateDecompressorGpu", gdeflateDec.WarmUpAsync),
                 ("Lz4FrameCompressorGpu", lz4Enc.WarmUpAsync), ("Lz4FrameDecompressorGpu", lz4Dec.WarmUpAsync),
                 ("SnappyCompressorGpu", snappyEnc.WarmUpAsync), ("SnappyDecompressorGpu", snappyDec.WarmUpAsync),
                 ("DeflateEncoderGpu (level 6)", () => deflateEnc.WarmUpAsync()), ("DeflateEncoderGpu (level 1)", () => deflateEnc.WarmUpAsync(new() { Level = 1 })),
@@ -389,7 +389,8 @@ public abstract partial class CodecsTestBase
             await Zip("ShuffleFilterGpu (byte)", async () => await shuffle.UnshuffleAsync(await shuffle.ShuffleAsync(data, 4), 4));
             await Zip("ShuffleFilterGpu (bit)", async () => await shuffle.BitUnshuffleAsync(await shuffle.BitShuffleAsync(data, 4), 4));
             await Zip("WeightPackGpu", async () => await weightPack.UnpackAsync(await weightPack.PackAsync(data, 4)));
-            await Zip("GDeflate", async () => await gdeflateDec.DecompressAsync(await gdeflateEnc.CompressAsync(data)));
+            foreach (int level in new[] { 6, 9 })
+                await Zip($"GDeflate (level {level})", async () => await gdeflateDec.DecompressAsync(await gdeflateEnc.CompressAsync(data, level)));
             await Zip("LZ4 frame", async () => await lz4Dec.DecompressAsync(await lz4Enc.CompressAsync(data)));
             foreach (var format in new[] { SnappyFormat.Raw, SnappyFormat.Framed })
                 await Zip($"Snappy ({format})", async () => await snappyDec.DecompressAsync(await snappyEnc.CompressAsync(data, format), format));

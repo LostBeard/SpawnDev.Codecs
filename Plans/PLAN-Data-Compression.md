@@ -116,6 +116,8 @@ by Microsoft's reference; level 3 within -3 .. +5 % of the reference's level 6.
 SPEED (a loss, recorded): one thread per tile is slow on a GPU: 512 MB of BF16 weights at 0.033 GB/s (level 1, waves of
 512 tiles; 0.008 at the old 64) vs 0.066 GB/s for the reference on ONE CPU thread. To be worth it the encoder needs
 parallel match finding inside a tile (per-position hash / match candidates, then a parse), not one serial LZ77 per tile.
+**12-24, replaced (part113):** `GDeflateCompressorGpu` now has the reference's 13 levels, byte for byte (GDeflateMatchKernels, GDeflateParseKernels,
+GDeflateBlockKernels); what follows is about the encoder before it. Old level 4 is `HuffmanOnly`.
 **10-27, encoder in parallel (9d73c0c), byte-identical output:** knock-outs first (level 4, 64 MB: writer 68 %, plan
 18 %, the rest parse). Writer: 32 lanes per tile (lane = sub-stream; prefix sums hand out symbols and place the packet
 reservations of a dry pass). Plan: 256 lanes into shared histograms. Parse (DeflateGpu.ParallelParse): ParseStep's

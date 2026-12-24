@@ -48,6 +48,9 @@
   header says, above all which dictionary it needs. API: `Lz4Error.DictionaryNotSupported` is now `DictionaryMissing`, and there is `WrongDictionary`.
 - **NEW: LZ4 dictionaries and blocks without a frame are written** (`Lz4FrameOptions.Dictionary` and `DictionaryId`, `Lz4FrameCompressorGpu.CompressBlockAsync` with `Lz4BlockOptions`), at
   every level. They are liblz4 1.10.0's, byte for byte.
+- **NEW: GDeflate at every level of Microsoft's reference** (`GDeflateCompressorGpu`, levels 0 to 12): the streams are the reference's, byte for byte. Until now there were three levels
+  with matches of our own. API: the default level is 6; codes without matches are `GDeflateCompressorGpu.HuffmanOnly` (-1, was level 4); `ParseChunk` is gone, and so are the
+  `DeflateGpu` methods that only this class used. The working memory is taken with the first call now, not when the compressor is made.
 - **NEW: Photoshop files can be read** (`PsdDecoderGpu`, and through `ImageDecoderGpu`): PSD and PSB, 1 to 32 bits a sample, every colour mode and compression; the merged picture,
   every layer with its facts (name, place, blend mode, opacity, group, masks), any single channel, and the metadata. `PsdBlendMode` has `Dissolve`, `DarkerColor`, `LighterColor` and
   `PassThrough` (for groups) now.

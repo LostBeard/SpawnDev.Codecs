@@ -453,7 +453,7 @@ Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray
 | `ZlibCompressorGpu`, `DeflateGpu`, `InflateGpu` | zlib and raw DEFLATE (levels 1 to 3, and a Huffman-only level) in independent blocks that compress in parallel: fast, but larger files than zlib's; .NET's `ZLibStream` inflates the output. PNG uses them by default |
 | `Lz4FrameCompressorGpu`, `Lz4FrameDecompressorGpu` | The LZ4 frame format. The compressor writes the same bytes as liblz4 1.10.0 at every level, with every block size, linked or not (see below); the decoder reads every liblz4 configuration and throws `Lz4FormatException` with the reason on damaged frames |
 | `SnappyCompressorGpu`, `SnappyDecompressorGpu` | Snappy, raw and framed (`SnappyFormat`). The compressor is byte-identical with the Rust snap crate; damaged streams throw `SnappyFormatException` |
-| `GDeflateCompressorGpu`, `GDeflateDecompressorGpu` | GDeflate (DirectStorage tile streams); Microsoft's reference decoder decodes our streams and ours decodes the reference's. Damaged streams throw `GDeflateFormatException` |
+| `GDeflateCompressorGpu`, `GDeflateDecompressorGpu` | GDeflate (DirectStorage tile streams). The compressor writes the same bytes as Microsoft's reference at every level (see below); damaged streams throw `GDeflateFormatException` |
 | `ShuffleFilterGpu` | Byte shuffle and bitshuffle, both directions (`ShuffleAsync`, `UnshuffleAsync`, `BitShuffleAsync`, `BitUnshuffleAsync`); identical with c-blosc / numcodecs and the bitshuffle library |
 | `WeightPackGpu` | Lossless packing of model weight tensors (Huffman-coded chunks that .NET's `DeflateStream` inflates) |
 | `Crc32Gpu`, `Xxh32Gpu` | CRC-32 (PNG) and xxHash32 (LZ4 frames) helpers |
@@ -504,6 +504,21 @@ turns out that the 32 KB before it leave something else than it began with. That
 **Blocks of 64 KB of their own suit an accelerator best**: at the fast levels each has a thread, and `Lz4FrameDecompressorGpu` reads them side by side. With larger or linked blocks the
 fast levels (and level 2) are found in rounds, as the table a position is looked up in depends on everything before it in the block. So are those of blocks without a frame. At levels 3 to 12 the size of the blocks matters less: these are cut
 into pieces that are worked on side by side, and corrected where they meet.
+
+### GDeflate's levels
+
+`GDeflateCompressorGpu.CompressAsync(data, level)` writes what Microsoft's reference (the GDeflate library of DirectStorage) writes. The input is cut into tiles of 64 KB that are
+compressed and read side by side.
+
+| `level` | |
+|---|---|
+| `HuffmanOnly` (-1) | Codes for the bytes, no matches: not in the reference, and by far the fastest. For data without repeats, such as the weights of a neural network |
+| `Stored` (0) | Not compressed |
+| 1 to 4 | Takes the longest match at each position |
+| 5 to 7 | Looks first whether the next position has a longer one. 6 is the default |
+| 8 to 12 | Finds all matches, and looks for the cheapest of all ways through the data: the smallest files, and the most work and memory (2.5 MB a tile that is in work) |
+
+The constructor's `wave` is the number of tiles in work at once.
 
 ## Limits and open work
 

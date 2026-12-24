@@ -94,7 +94,7 @@ public static partial class DeflateGpu
     // Slots of the resumable block state (relative to the tail's StateOff).
     private const int StPos = 0, StTokens = 1, StPendLen = 2, StPendDist = 3, StExtra = 4, StPhase = 5, StSeq = 6,
         StCursor = 7, StAcc = 8, StCount = 9, StWPos = 10, StOverflow = 11, StOutLen = 12, StWEnd = 13,
-        StHlit = 14, StHdist = 15, StHclen = 16, StGdStored = 17;
+        StHlit = 14, StHdist = 15, StHclen = 16;
     // Block phases: parsing, parsed (codes not built yet), emitting tokens, emitting stored bytes, done.
     private const int PhaseParse = 0, PhaseParsed = 1, PhaseEmitTokens = 2, PhaseEmitStored = 3, PhaseDone = 4;
 
