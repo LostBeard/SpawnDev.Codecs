@@ -11,9 +11,11 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
 
 | Codec | Decoder | Encoder |
 |---|---|---|
-| VP8 | complete (`Vp8DecoderGpu`): key and inter frames, every libvpx feature, all 62 libvpx vectors bit-exact | key and inter frames, every intra and inter mode, golden and altref, segments, 1 to 8 token partitions, both loop filters with their deltas, quantizer deltas, the four versions. Missing: rate control; scaling hints and the clamping type of key frames as file options |
-| VP9 | complete: every profile, 8, 10 and 12 bits, every chroma format; all libvpx vectors bit-exact | (`PLAN-VP9-Encoder-Inter-Frames.md`) key, inter and intra-only frames, every block size from 4x4 to 64x64 for inter and intra blocks, transforms from 4x4 to 32x32, all intra modes, LAST, golden, altref and pairs of them, the three filters, vectors in eighths, segments, loop filter, lossless, all profiles, backward and forward adaptation. Written and on Yoda's list for the browsers. Missing: rate control, scaled references, pairs whose vectors are searched together |
-| AV1 | complete: every tool, 8 and 10 bits against libaom's 242 vectors, 12 bits and every chroma format against dav1d; two faults with palettes found on 2026-12-23, fixes under test | (`PLAN-Encoders-Full-Coverage.md`) key and inter frames, tiles, levels, several intra modes and transform sizes, loop filter. Partitions are square so far (16x8 and 8x16 in work). Missing: vectors in eighths, filter choice, second references and pairs, OBMC and warped motion, the other transform types, palettes, intra block copy, lossless, 4:4:4 and 10-bit files, rate control |
+| VP8 | complete (`Vp8DecoderGpu`): key and inter frames, every libvpx feature, all 62 libvpx vectors bit-exact | key and inter frames, every intra and inter mode, golden and altref, segments, 1 to 8 token partitions, both loop filters with their deltas, quantizer deltas, the four versions. Missing: scaling hints and the clamping type of key frames as file options |
+| VP9 | complete: every profile, 8, 10 and 12 bits, every chroma format; all libvpx vectors bit-exact | (`PLAN-VP9-Encoder-Inter-Frames.md`) key, inter and intra-only frames, every block size from 4x4 to 64x64 for inter and intra blocks, transforms from 4x4 to 32x32, all intra modes, LAST, golden, altref and pairs of them, the three filters, vectors in eighths, segments, loop filter, lossless, all profiles, backward and forward adaptation. The newest parts are not run in the browsers yet. Missing: scaled references, pairs whose vectors are searched together |
+| AV1 | complete: every tool, 8 and 10 bits against libaom's 242 vectors, 12 bits and every chroma format against dav1d; faults with palettes found on 2026-12-23, fixes under test | (`PLAN-Encoders-Full-Coverage.md`) key and inter frames, every intra mode with angles, chroma from luma, filter intra, palettes, blocks down to 4x4, loop filter, CDEF, loop restoration, adapting probabilities, tiles, levels. Partitions are square so far (16x8 and 8x16 in work). Missing: vectors in eighths, filter choice, second references and pairs, OBMC and warped motion, the other transform types, intra block copy, lossless, 4:4:4 and 10-bit files |
+
+All three encoders in files: one quantizer, a bitrate in one or two passes, a player's buffer (R1 to R4 of `PLAN-Encoders-Full-Coverage.md`, written 2026-12-23, not run on every backend yet). Missing: a crf that gives libvpx's and libaom's quality (R5).
 
 ## Images
 
@@ -51,7 +53,7 @@ Gap survey 2026-12-14 (master ea6d2ca3). Evidence is file:line in the library; r
 1. ~~VP8 inter-frame decoder~~ DONE 2026-12-14 (`Vp8DecoderGpu`, 62 libvpx vectors, MD5 per frame).
 2. ~~AV1 decoder~~ DONE (libaom's vectors, every tool).
 3. ~~VP9 decoder profiles 1-3~~ DONE.
-4. Video encoders: VP8 and VP9 have their tools (VP9's to be run in the browsers), AV1's are in work; rate control in all three is open.
+4. Video encoders: VP8 and VP9 have their tools (VP9's to be run in the browsers), AV1's are in work; of the rate control the crf is open (R5).
 5. Opus SILK/hybrid encoder (done); Vorbis encoder (done); MP3 encoder features.
 6. JPEG decode modes; PNG APNG + low-bit output; WebP lossy partitions + options; BCn BC2/BC6H; PSD; compression levels.
 
