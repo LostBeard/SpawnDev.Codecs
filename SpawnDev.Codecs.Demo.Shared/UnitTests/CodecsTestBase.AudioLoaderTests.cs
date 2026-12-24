@@ -1,12 +1,14 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// AudioLoaderGpu on sound files of every kind it reads: whole, chained, cut off, damaged, with other data between, and samples without compression in every storage format
+// AudioLoaderGpu on sound files of every kind it reads: whole, chained, cut off, damaged, with other data between, and samples without compression or with ADPCM in every storage format
 // (fixtures: scripts/audio/make_sound_file_fixtures.py, which says for each file whether what must play is ffmpeg's or the format's specification's).
 
 using System.Globalization;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using SpawnDev.Codecs.Audio;
+using SpawnDev.Codecs.Audio.Adpcm;
+using SpawnDev.Codecs.Container;
 using SpawnDev.Codecs.Video;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
@@ -20,13 +22,13 @@ public abstract partial class CodecsTestBase
     private static List<string[]> SoundFiles() => System.Text.Encoding.ASCII.GetString(ReadEmbedded(SoundFilesPrefix + "files.tsv"))
         .Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Trim().Split('\t')).ToList();
 
-    /// <summary>Ogg with Opus, Vorbis and FLAC: 24 files.</summary>
+    /// <summary>Ogg with Opus, Vorbis and FLAC (also as before FLAC 1.1.1): 25 files.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task AudioLoaderGpu_Ogg_PlaysWhatTheFileSays() => AudioFilesPlayAsync(24, 3, name => IsOgg(name));
+    public Task AudioLoaderGpu_Ogg_PlaysWhatTheFileSays() => AudioFilesPlayAsync(25, 4, name => IsOgg(name));
 
-    /// <summary>MP3, FLAC, WebM, Matroska, MP4 (one with AAC, which comes back undecoded), WAV, Wave64, AIFF, AU: 44 files.</summary>
+    /// <summary>MP3, FLAC, WebM, Matroska, MP4, WAV, Wave64, AIFF, AU, CAF: 69 files; AAC (MP4, ADTS) and ALAC (CAF) come back undecoded.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task AudioLoaderGpu_OtherFiles_PlayWhatTheFileSays() => AudioFilesPlayAsync(44, 37, name => !IsOgg(name));
+    public Task AudioLoaderGpu_OtherFiles_PlayWhatTheFileSays() => AudioFilesPlayAsync(69, 58, name => !IsOgg(name));
 
     private static bool IsOgg(string name) => name.EndsWith(".opus") || name.EndsWith(".ogg") || name.EndsWith(".oga");
 
@@ -87,6 +89,37 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    /// <summary>ADPCM decoded in pieces of any size is the same sound: blocks of three kinds, also a cut off last one, and Apple's packets, which go on from piece to piece.</summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task AdpcmDecoderGpu_PiecesOfAnySize_AreTheSameSound()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var decoder = new AdpcmDecoderGpu(acc);
+            foreach (string name in new[] { "wav_ms_pairs.wav", "wav_ima_cut.wav", "wav_ima_3_bits.wav", "aifc_ima4.aifc", "caf_ima4_headers.caf" })
+            {
+                byte[] file = ReadEmbedded(SoundFilesPrefix + name);
+                var track = PcmFileReader.Read(file) ?? CafReader.Read(file)!.Value.Sound!;
+                async Task<(int Pieces, float[] Sound)> In(int chunk)
+                {
+                    var parts = await decoder.DecodeAsync(track.Packets[0], track.Adpcm!, track.Channels, chunk);
+                    return (parts.Count, parts.SelectMany(p => p).ToArray());
+                }
+                var (one, whole) = await In(1 << 20);
+                Equal(1, one);
+                foreach (int chunk in new[] { 1, 700 })
+                {
+                    var (pieces, sound) = await In(chunk);
+                    True(pieces > 1, $"{name}: one piece only");
+                    True(sound.AsSpan().SequenceEqual(whole), $"{name} in {pieces} pieces: another sound");
+                }
+            }
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>What does not load says so: a chained file whose links differ, codecs that do not decode here, files without a sound. And a warm-up decodes nothing but takes every file.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task AudioLoaderGpu_RefusesWhatItCannotPlay()
@@ -104,10 +137,10 @@ public abstract partial class CodecsTestBase
                 return file;
             }
             await ThrowsAsync<NotSupportedException>(() => Load(ReadEmbedded(SoundFilesPrefix + "flac_chain_differs.oga")), "one link in stereo, one in mono");
-            await ThrowsAsync<NotSupportedException>(() => Load(Changed("wav_alaw.wav", (20, 2), (34, 4))), "WAV with ADPCM");
+            await ThrowsAsync<NotSupportedException>(() => Load(Changed("wav_alaw.wav", (20, 2), (34, 4))), "WAV with Microsoft's ADPCM without its coefficients");
             await ThrowsAsync<NotSupportedException>(() => Load(Changed("au_s16.au", (15, 23))), "AU with G.721");
-            await ThrowsAsync<NotSupportedException>(() => Load(Changed("aifc_offset.aifc", (50, (byte)'i'), (51, (byte)'m'), (52, (byte)'a'), (53, (byte)'4'))), "AIFF with ADPCM");
-            await ThrowsAsync<NotSupportedException>(() => Load([0xFF, 0xF1, 0x50, 0x80, 0x01, 0x3F, 0xFC, 0, 0, 0]), "AAC (ADTS)");
+            await ThrowsAsync<NotSupportedException>(() => Load(Changed("aifc_offset.aifc", (50, (byte)'M'), (51, (byte)'A'), (52, (byte)'C'), (53, (byte)'3'))), "AIFF with MACE");
+            await ThrowsAsync<InvalidDataException>(() => Load([0xFF, 0xF1, 0x50, 0x80, 0x02, 0x3F, 0xFC, 0, 0, 0]), "AAC (ADTS), its only frame cut off");
             await ThrowsAsync<InvalidDataException>(() => Load([]), "nothing");
             await ThrowsAsync<InvalidDataException>(() => Load(new byte[1000]), "zeros");
             var opus = ReadEmbedded(SoundFilesPrefix + "opus_stereo.opus");

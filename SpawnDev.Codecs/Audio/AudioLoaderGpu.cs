@@ -1,7 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Sound files to interleaved float samples, for what VideoLoaderGpu does with a video's sound: Ogg (Opus, Vorbis, FLAC, also chained), MP3, FLAC, WAV, Wave64, AIFF, AU, and the first sound track
-// of a WebM / Matroska or MP4 (M4A) file. The reading of the files is in OggSoundReader, PcmFileReader and SoundTrack, the decoding in SoundLoaderGpu.
+// Sound files to interleaved float samples, for what VideoLoaderGpu does with a video's sound: Ogg (Opus, Vorbis, FLAC, also chained), MP3, FLAC, WAV, Wave64, AIFF, AU, CAF, and the first sound
+// track of a WebM / Matroska or MP4 (M4A) file. The reading of the files is in OggSoundReader, PcmFileReader, CafReader, AdtsReader and SoundTrack, the decoding in SoundLoaderGpu.
 
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Container;
@@ -16,13 +16,13 @@ namespace SpawnDev.Codecs.Audio;
 /// <param name="Audio">The samples; null if the codec does not decode here.</param>
 public sealed record LoadedAudioFile(LoadedAudio? Audio)
 {
-    /// <summary>The track of a WebM, Matroska or MP4 file whose codec does not decode here (AAC: SpawnDev.MultiMedia's decoder takes it), with what a decoder needs.</summary>
+    /// <summary>The track of a WebM, Matroska, MP4, CAF or ADTS file whose codec does not decode here (AAC: SpawnDev.MultiMedia's decoder takes it), with what a decoder needs.</summary>
     public UndecodedAudio? UndecodedAudio { get; init; }
 }
 
 /// <summary>
-/// Loads sound files: Ogg (.opus, .ogg, .oga) with Opus, Vorbis or FLAC, MP3, FLAC, WAV (8 to 64 bits, floating point, A-law, mu-law, MP3), Wave64, AIFF, AU, and the sound of WebM, Matroska
-/// and MP4 files. As many samples as the file says play, without a codec's padding, with the channels in the order of a WAVE file. Keep one per accelerator: it holds the kernels that it built.
+/// Loads sound files: Ogg (.opus, .ogg, .oga) with Opus, Vorbis or FLAC, MP3, FLAC, WAV (8 to 64 bits, floating point, A-law, mu-law, ADPCM, MP3), Wave64, AIFF, AU, CAF, and the sound of WebM,
+/// Matroska and MP4 files. As many samples as the file says play, without a codec's padding, with the channels in the order of a WAVE file. Keep one per accelerator: it holds the kernels that it built.
 /// </summary>
 public sealed class AudioLoaderGpu : IDisposable
 {
@@ -74,13 +74,14 @@ public sealed class AudioLoaderGpu : IDisposable
         if (file.AsSpan(Math.Min(4, file.Length)).StartsWith("ftyp"u8))
             return One(SoundTrack.FromMp4(Mp4Demuxer.Read(file).FirstOrDefault(t => t.Handler == "soun") ?? throw new InvalidDataException("No sound track.")));
         if (PcmFileReader.Read(file) is { } pcm) return ([pcm], null);
+        if (CafReader.Read(file) is { } caf) return One(caf);
         if (file.AsSpan().StartsWith("OggS"u8)) return (OggSoundReader.Read(file), null);
 
         int start = BehindId3(file);
         if (file.AsSpan(start).StartsWith("fLaC"u8)) return ([new SoundTrack(SoundCodec.Flac, null, [start == 0 ? file : file[start..]], 0, 0)], null);
         // the first header of MPEG audio: 11 bits of 1; layer III is 1. Layer 0 is ADTS.
         bool mpeg = file.Length > start + 1 && file[start] == 0xFF && (file[start + 1] & 0xE0) == 0xE0;
-        if (mpeg && (file[start + 1] >> 1 & 3) == 0) throw new NotSupportedException("AAC (ADTS) does not decode here.");
+        if (AdtsReader.IsFrame(file, start)) return ([], AdtsReader.Read(file, start));
         if (!mpeg && file.AsSpan().IndexOf("OggS"u8) >= 0) return (OggSoundReader.Read(file), null);   // other data in front
         // ID3v1, junk between frames and so on are the decoder's to find
         return ([new SoundTrack(SoundCodec.Mp3, null, [file], 0, 0)], null);

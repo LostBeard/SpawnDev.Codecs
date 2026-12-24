@@ -68,7 +68,7 @@ internal static class OggSoundReader
         private bool _ended;
 
         public static SoundCodec? CodecOf(ReadOnlySpan<byte> first) =>
-            first.StartsWith("OpusHead"u8) ? SoundCodec.Opus : first.StartsWith("\u0001vorbis"u8) ? SoundCodec.Vorbis : first.StartsWith("\u007FFLAC"u8) ? SoundCodec.Flac : null;
+            first.StartsWith("OpusHead"u8) ? SoundCodec.Opus : first.StartsWith("\u0001vorbis"u8) ? SoundCodec.Vorbis : first.StartsWith("\u007FFLAC"u8) || first.StartsWith("fLaC"u8) ? SoundCodec.Flac : null;
 
         public void Add(OggPage page)
         {
@@ -108,6 +108,13 @@ internal static class OggSoundReader
                     while (headers < _packets.Count && _packets[headers] is { Length: > 0 } p && (p[0] & 1) != 0) headers++;
                     var setup = _packets.Take(headers).FirstOrDefault(h => h[0] == 5) ?? throw new InvalidDataException("Ogg: Vorbis without its setup header.");
                     config = Laced(first, _packets.Take(headers).FirstOrDefault(h => h[0] == 3) ?? [], setup);
+                    break;
+                case SoundCodec.Flac when first[0] == (byte)'f':
+                    // before FLAC 1.1.1: a FLAC file in packets as its encoder wrote it, "fLaC", STREAMINFO with its block header, more metadata, frames
+                    while (headers < _packets.Count && (_packets[headers].Length == 0 || _packets[headers][0] != 0xFF)) headers++;
+                    var blocks = _packets.Take(headers).SelectMany(p => p).Skip(4).Take(38).ToArray();
+                    if (blocks.Length < 38 || (blocks[0] & 0x7F) != 0) throw new InvalidDataException("Ogg: FLAC without its STREAMINFO.");
+                    config = blocks[4..];
                     break;
                 default:
                     // 0x7F "FLAC", version, number of header packets, "fLaC", a block header, STREAMINFO; then more metadata, and frames, which begin with 14 bits of 1

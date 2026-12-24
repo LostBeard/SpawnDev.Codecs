@@ -37,7 +37,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 | Vorbis | floor type 0 unsupported | all of libvorbis 1.3.7 (`VorbisEncoderGpu`, 2026-12-23), byte for byte on Velocity and CUDA; other backends to come |
 | FLAC | complete | 4-24 bit only; not byte-identical with libFLAC |
 | MP3 | Layer III only; files >= 2 GB rejected | no mixed blocks, intensity stereo, scfsi, preflag, VBR reservoir (PLAN-MP3.md, check current) |
-| Sound files | `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU, WebM, Matroska, MP4) is of 2026-12-23 and passes on the CPU (Velocity), other backends to come. Missing: ADPCM (IMA, Microsoft), CAF, raw AAC (ADTS), FLAC in Ogg from before 1.1.1 | `OggOpusEncoder`, `Mp3EncoderGpu`, `FlacEncoderGpu`, `OggVorbisEncoder` write whole files; WAV and AIFF only host-side in References. FLAC into Ogg, and Vorbis, FLAC and MP3 as the sound of WebM, Matroska and MP4 files: written 2026-12-23, not run yet |
+| Sound files | `AudioLoaderGpu` (Ogg, MP3, FLAC, WAV, Wave64, AIFF, AU, WebM, Matroska, MP4) is of 2026-12-23 and passes on the CPU (Velocity), other backends to come. ADPCM (IMA's, Microsoft's), CAF, AAC frames of ADTS files, FLAC in Ogg from before 1.1.1: written 2026-12-23, not run yet. Missing: G.722, G.726, Yamaha's ADPCM, GSM | `OggOpusEncoder`, `Mp3EncoderGpu`, `FlacEncoderGpu`, `OggVorbisEncoder` write whole files; WAV and AIFF only host-side in References. FLAC into Ogg, and Vorbis, FLAC and MP3 as the sound of WebM, Matroska and MP4 files: written 2026-12-23, not run yet |
 
 ## Compression
 

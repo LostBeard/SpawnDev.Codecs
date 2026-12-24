@@ -28,7 +28,8 @@
   `LoadedVideo.UndecodedAudio`, as from MP4. `WebMVideoLoaderGpu` also takes AV1. `Vp8PictureFormat` has `FullRange`.
 - **NEW: `AudioLoaderGpu`: sound files to samples.** Ogg with Opus, Vorbis or FLAC (also chained, cut off or damaged), MP3, FLAC, WAV (also RIFX, RF64 and Wave64; 8 to 64 bits,
   floating point, A-law, mu-law, MP3), AIFF, AU, and the sound of WebM, Matroska and MP4 files, to interleaved floats: as many samples as the file says play, with the channels in
-  the order of a WAVE file. Until now a caller had to take such files apart to use the decoders.
+  the order of a WAVE file. Until now a caller had to take such files apart to use the decoders. Also CAF, and ADPCM (Microsoft's and IMA's in WAV and Matroska, Apple's packets of IMA's in AIFC and
+  CAF); AAC in CAF or ADTS files and ALAC come back undecoded, for another decoder.
 - **NEW: the Opus encoder has SILK and hybrid packets**, in-band FEC (`InbandFec`), discontinuous transmission (`Dtx`) and libopus's choice between the coders, packet by packet:
   `OpusEncoderGpu.Mode`, also of `OpusMultistreamEncoderGpu` and `OggOpusEncodeOptions`. Until now every packet was CELT. **The default is now `OpusEncoderMode.Auto`, as in libopus:**
   speech and low rates come out as SILK or hybrid (with `Voip` below about 60000 b/s for a mono stream, with `Audio` below about 18000). `Mode = OpusEncoderMode.Celt`

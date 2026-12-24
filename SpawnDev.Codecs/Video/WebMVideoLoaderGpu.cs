@@ -84,8 +84,9 @@ public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadO
 public sealed record UndecodedAudioPacket(byte[] Data, long Pts, long Duration);
 
 /// <summary>An audio track left for another decoder.</summary>
-/// <param name="Codec">The codec: the MP4 sample entry ("mp4a" = AAC) or the Matroska CodecID ("A_AAC", ...).</param>
-/// <param name="Config">The decoder configuration: the AAC AudioSpecificConfig (from esds) or an Opus track's dOps box in MP4, the CodecPrivate in Matroska.</param>
+/// <param name="Codec">The codec: the MP4 sample entry ("mp4a" = AAC), the Matroska CodecID ("A_AAC", ...), CAF's format ("aac", "alac", ...), or "aac" of an ADTS file.</param>
+/// <param name="Config">The decoder configuration: the AAC AudioSpecificConfig (from esds, or what ADTS headers stand for) or an Opus track's dOps box in MP4, the CodecPrivate in Matroska, the magic
+/// cookie in CAF.</param>
 /// <param name="SampleRate">Samples per second (the sample entry's rate).</param>
 /// <param name="Channels">Channel count.</param>
 /// <param name="Timescale">Units per second of the packet times (Matroska: the sample rate; its own times are whole milliseconds).</param>

@@ -285,6 +285,197 @@ add('aifc_offset.aifc', 44100, 2, aiff(b'NONE', 16, s16, 6))
 i24 = np.frombuffer((s16 * 3)[:3 * 1200], 'u1').reshape(-1, 3).astype('i4')
 add('aifc_42ni.aifc', 44100, 2, aiff(b'42ni', 24, (s16 * 3)[:3 * 1200]), ((i24[:, 0] << 8 | i24[:, 1] << 16 | i24[:, 2] << 24).astype('i4') / 2 ** 31).astype('f4'))
 
+# --------------------------------------------------------------------------------------------------------------- ADPCM
+# The descriptions' decoders. Where ffmpeg plays a file at all they give its samples; the rest is theirs alone.
+STEPS = [7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+         494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+         10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767]
+CHANGE = {4: [-1, -1, -1, -1, 2, 4, 6, 8], 3: [-1, -1, 1, 2]}
+FACTORS = [230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230]
+SEVEN = [(256, 0), (512, -256), (0, 0), (192, 64), (240, 0), (460, -208), (392, -232)]
+
+
+def limited(v):
+    return max(-32768, min(32767, v))
+
+
+def ima_step(p, i, code, bits):
+    d = (STEPS[i] >> bits - 1) + sum(STEPS[i] >> k for k in range(bits - 1) if code >> bits - 2 - k & 1)
+    return limited(p - d if code >> bits - 1 else p + d), max(0, min(88, i + CHANGE[bits][code & (1 << bits - 1) - 1]))
+
+
+def blocks_of(data, align, channels, decode):
+    parts = [np.array([decode(data[at:at + align], c) for c in range(channels)]).T for at in range(0, len(data), align)]
+    return (np.concatenate(parts).ravel() / 32768).astype('f4')
+
+
+def ima_samples(data, align, channels, bits=4):
+    words, turn = (3, 32) if bits == 3 else (1, 8)
+
+    def decode(b, c):
+        p, i = struct.unpack_from('<hB', b, 4 * c)
+        found, size = [p], 4 * words * channels
+        for at in range(4 * channels, len(b) - size + 1, size):
+            v = int.from_bytes(b''.join(b[at + 4 * (channels * w + c):][:4] for w in range(words)), 'little')
+            for n in range(turn):
+                p, i = ima_step(p, i, v >> bits * n & (1 << bits) - 1, bits)
+                found.append(p)
+        return found
+    return blocks_of(data, align, channels, decode)
+
+
+def ms_samples(data, align, channels, pairs):
+    def decode(b, c):
+        (a1, a2), (step, one, two) = pairs[b[c]], (struct.unpack_from('<h', b, channels + 2 * (channels * k + c))[0] for k in range(3))
+        found = [two, one]
+        codes = [n for x in b[7 * channels:] for n in (x >> 4, x & 15)]
+        for code in codes[:len(codes) // channels * channels][c::channels]:
+            v = limited(int((one * a1 + two * a2) / 256) + (code - 16 if code & 8 else code) * step)
+            step, one, two = max(16, FACTORS[code] * step >> 8), v, one
+            found.append(v)
+        return found
+    return blocks_of(data, align, channels, decode)
+
+
+def adpcm_format(tag, channels, align, bits, pairs=()):
+    per = (align - 7 * channels) * 2 // channels + 2 if tag == 2 else (align - 4 * channels) * 8 // (bits * channels) + 1
+    more = struct.pack('<H', per) + (struct.pack('<H', len(pairs)) + b''.join(struct.pack('<hh', *p) for p in pairs) if tag == 2 else b'')
+    return chunk(b'fmt ', struct.pack('<HHIIHHH', tag, channels, 44100, 44100 * align // per, align, bits, len(more)) + more)
+
+
+def any_blocks(count, channels, align, kinds=None):
+    """Blocks of any codes behind headers that can be."""
+    made = b''
+    for k in range(count):
+        if kinds:
+            head = bytes(kinds[(k + c) % len(kinds)] for c in range(channels))
+            head += b''.join(struct.pack('<h', int(v)) for v in [*rng.integers(16, 300, channels), *rng.integers(-9000, 9000, 2 * channels)])
+        else:
+            head = b''.join(struct.pack('<hBB', int(rng.integers(-9000, 9000)), int(rng.integers(0, 89)), 0) for _ in range(channels))
+        made += head + rng.integers(0, 256, align - len(head), dtype='u1').tobytes()
+    return made
+
+
+def wav_parts(d):
+    at, found = 12, {}
+    while at + 8 <= len(d):
+        size = struct.unpack_from('<I', d, at + 4)[0]
+        found.setdefault(d[at:at + 4], d[at + 8:at + 8 + size])
+        at += 8 + size + (size & 1)
+    return found
+
+
+def same(a, b, name):
+    assert len(a) == len(b) and (a == b).all(), name
+    return a
+
+
+# ffmpeg's encoders; it plays what fills the last block too, the fact chunk says 1501 samples
+for name, codec in (('wav_ms.wav', 'adpcm_ms'), ('wav_ima.wav', 'adpcm_ima_wav')):
+    parts = wav_parts(encode(name, 44100, 2, 1501, codec, '-block_size', '256'))
+    assert struct.unpack('<I', parts[b'fact'])[0] == 1501
+    played = same(play(name), ms_samples(parts[b'data'], 256, 2, SEVEN) if 'ms' in name else ima_samples(parts[b'data'], 256, 2), name)
+    assert len(played) > 2 * 1501
+    add(name, 44100, 2, pcm=played[:2 * 1501])
+# all seven pairs of coefficients; a last block that is cut off behind 41 bytes
+data = any_blocks(8, 1, 128, range(7))[:7 * 128 + 41]
+open('wav_ms_pairs.wav', 'wb').write(riff(adpcm_format(2, 1, 128, 4, SEVEN), chunk(b'data', data)))
+add('wav_ms_pairs.wav', 44100, 1, pcm=same(play('wav_ms_pairs.wav'), ms_samples(data, 128, 1, SEVEN), 'pairs'))
+# pairs of the file's own, which ffmpeg does not take
+own = SEVEN + [(300, -77), (-120, 90)]
+data = any_blocks(9, 3, 129, range(9))
+add('wav_ms_own_pairs.wav', 44100, 3, riff(adpcm_format(2, 3, 129, 4, own), chunk(b'data', data)), ms_samples(data, 129, 3, own))
+data = any_blocks(4, 1, 128)[:3 * 128 + 47]
+open('wav_ima_cut.wav', 'wb').write(riff(adpcm_format(0x11, 1, 128, 4), b'data' + struct.pack('<I', 4 * 128) + data))
+add('wav_ima_cut.wav', 44100, 1, pcm=same(play('wav_ima_cut.wav'), ima_samples(data, 128, 1), 'cut'))
+data = any_blocks(4, 2, 8 + 24 * 6)
+open('wav_ima_3_bits.wav', 'wb').write(riff(adpcm_format(0x11, 2, 8 + 24 * 6, 3), chunk(b'data', data)))
+add('wav_ima_3_bits.wav', 44100, 2, pcm=same(play('wav_ima_3_bits.wav'), ima_samples(data, 8 + 24 * 6, 2, 3), '3 bits'))
+# ffmpeg takes one or two channels only
+data = any_blocks(4, 4, 16 + 16 * 7)
+add('wav_ima_4_channels.wav', 44100, 4, riff(adpcm_format(0x11, 4, 16 + 16 * 7, 4), chunk(b'data', data)), ima_samples(data, 16 + 16 * 7, 4))
+ffmpeg('-i', 'wav_ima.wav', '-c', 'copy', *EXACT, 'adpcm.mka')
+add('adpcm.mka', 44100, 2)
+# louder than full scale, so that the packets' chain meets the limits
+ffmpeg('-f', 'f64le', '-ar', '44100', '-channel_layout', 'stereo', '-i', 'pipe:0', '-c:a', 'adpcm_ima_qt', *EXACT, '-f', 'aiff', 'aifc_ima4.aifc', data=(sound(44100, 2, 2001) * 5).astype('<f8').tobytes())
+assert abs(add('aifc_ima4.aifc', 44100, 2)).max() > 0.99
+
+
+# ----------------------------------------------------------------------------------------------------------------- CAF
+def caf(kind, data, channels, per, frames, bits, rate=44100, flags=0, cookie=None, table=None, size=None):
+    def part(id, body, size=None):
+        return id + struct.pack('>q', len(body) if size is None else size) + body
+    d = b'caff\0\1\0\0' + part(b'desc', struct.pack('>d4sIIIII', rate, kind, flags, per, frames, channels, bits))
+    if cookie:
+        d += part(b'kuki', cookie)
+    return d + part(b'data', bytes(4) + data, size) + (part(b'pakt', table) if table else b'')
+
+
+for name, codec, channels in (('caf_s8.caf', 'pcm_s8', 1), ('caf_s16be.caf', 'pcm_s16be', 2), ('caf_s24le.caf', 'pcm_s24le', 2), ('caf_s32be.caf', 'pcm_s32be', 1), ('caf_f32le.caf', 'pcm_f32le', 2),
+                              ('caf_f64be.caf', 'pcm_f64be', 1), ('caf_alaw.caf', 'pcm_alaw', 2), ('caf_mulaw.caf', 'pcm_mulaw', 1)):
+    encode(name, 44100, channels, 701, codec)
+    add(name, 44100, channels)
+add('caf_no_size.caf', 44100, 2, caf(b'lpcm', s16, 2, 4, 1, 16, flags=2, size=-1))   # -1: up to the end of the file
+encode('caf_ima4.caf', 44100, 2, 1501, 'adpcm_ima_qt')
+add('caf_ima4.caf', 44100, 2)
+assert rows[-1][3] == 1501
+# any codes, behind headers that follow from the packet before, are a little off, or say something else: when does a packet go on from the last sample, and when from its header?
+data, p, i = b'', 1000, 30
+for k in range(60):
+    off, other = [0, 0, 128, -128, 256, 0][k % 6], int(k % 6 == 5)
+    said = (p & ~127) + off
+    said = max(-32768, min(32640, said))
+    number = max(0, min(88, i - other))
+    codes = rng.integers(0, 256, 32, dtype='u1') & (0xFF if k % 4 else 0xBB)
+    data += struct.pack('>H', said & 0xFF80 | number) + codes.tobytes()
+    p, i = p if number == i and -128 < p - said < 128 else said, number
+    for x in codes:
+        for code in (int(x) & 15, int(x) >> 4):
+            p, i = ima_step(p, i, code, 4)
+add('caf_ima4_headers.caf', 44100, 1, caf(b'ima4', data, 1, 34, 64, 0))
+encode('caf_mp3.caf', 44100, 2, 5001, 'libmp3lame', '-b:a', '128k')
+add('caf_mp3.caf', 44100, 2, far=MP3)
+encode('caf_flac.caf', 48000, 2, 5001, 'flac', '-sample_fmt', 's16', '-frame_size', '1152')
+add('caf_flac.caf', 48000, 2)
+encode('caf_alac.caf', 44100, 2, 5001, 'alac')
+rows.append(['caf_alac.caf', 44100, 2, 2, '-', 0])
+
+
+def number(v):
+    return (bytes([v >> 7 | 0x80]) if v > 127 else b'') + bytes([v & 127])
+
+
+# ffmpeg writes no Opus into CAF
+m = pages(open('opus_stereo.opus', 'rb').read())
+packets, skip = packets_of(m), struct.unpack_from('<H', m[0], m[0].index(b'OpusHead') + 10)[0]
+table = struct.pack('>qqii', len(packets), 9001, skip, 960 * len(packets) - 9001 - skip) + b''.join(number(len(p)) for p in packets)
+add('caf_opus.caf', 48000, 2, caf(b'opus', b''.join(packets), 2, 0, 960, 0, rate=48000, table=table), play('opus_stereo.opus'), OPUS)
+
+# --------------------------------------------------------------------------------- FLAC in Ogg before FLAC 1.1.1, and ADTS
+encode('_o.flac', 48000, 2, 5003, 'flac', '-sample_fmt', 's16', '-frame_size', '1152')
+d = open('_o.flac', 'rb').read()
+at, old = 4, [d[:4]]
+while True:
+    size = int.from_bytes(d[at + 1:at + 4], 'big')
+    old.append(d[at:at + 4 + size])
+    at += 4 + size
+    if old[-1][0] & 0x80:
+        break
+new = pages(encode('_o.oga', 48000, 2, 5003, *flac))
+frames = packets_of(new)
+frames = [p for p in frames if p[0] == 0xFF]
+assert b''.join(frames) == d[at:]
+made = []
+for k, p in enumerate(old + frames):
+    lacing = [255] * (len(p) // 255) + [len(p) % 255]
+    assert len(lacing) < 256
+    value = 0 if k < len(old) else min(5003, 1152 * (k - len(old) + 1))
+    made.append(sealed(b'OggS' + bytes([0, 2 if k == 0 else 4 if k == len(old + frames) - 1 else 0]) + struct.pack('<qII', value, 77, k) + bytes(4) + bytes([len(lacing)]) + bytes(lacing) + p))
+add('flac_before_1.1.1.oga', 48000, 2, b''.join(made), play('_o.flac'))
+encode('aac.aac', 44100, 2, 5001, 'aac', '-b:a', '96k')
+count = subprocess.run(['ffprobe', '-v', 'error', '-count_packets', '-show_entries', 'stream=nb_read_packets', '-of', 'csv=p=0', 'aac.aac'], capture_output=True, check=True).stdout
+rows.append(['aac.aac', 44100, 2, int(count), '-', 0])
+
 for name in os.listdir('.'):
     if name.startswith('_'):
         os.remove(name)

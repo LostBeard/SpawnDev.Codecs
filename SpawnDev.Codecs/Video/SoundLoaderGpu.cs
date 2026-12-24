@@ -1,7 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The sound of a video or sound file: a track's packets, as WebM / Matroska, MP4 or Ogg holds them, or the samples of a WAV, AIFF or AU file, to interleaved float samples, cut
-// where the file says the sound begins and ends. Opus, Vorbis, MP3, FLAC and PCM decode here; any other codec (AAC, for example) is handed over undecoded, with what a decoder needs.
+// The sound of a video or sound file: a track's packets, as WebM / Matroska, MP4 or Ogg holds them, or the samples of a WAV, AIFF, AU or CAF file, to interleaved float samples,
+// cut where the file says the sound begins and ends. Opus, Vorbis, MP3, FLAC, ADPCM and PCM decode here; any other codec (AAC, for example) is handed over undecoded, with what a decoder needs.
 //
 // The rules are ffmpeg's, which ComfyUI's LoadVideo uses, measured as a black box (scripts/video/make_video_sound_fixtures.py):
 //   Matroska  CodecDelay is cut from the start (Opus: the pre-skip of its header, the same time) and DiscardPadding from the end. ffmpeg's Vorbis decoder also plays the half
@@ -13,10 +13,12 @@
 
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Audio.Adpcm;
 using SpawnDev.Codecs.Audio.Flac;
 using SpawnDev.Codecs.Audio.Mp3;
 using SpawnDev.Codecs.Audio.Opus;
 using SpawnDev.Codecs.Audio.Vorbis;
+using SpawnDev.Codecs.Container;
 using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.ILGPU;
@@ -41,7 +43,7 @@ public struct PcmSampleFormat
 }
 
 /// <summary>The codecs of a sound that decode here.</summary>
-internal enum SoundCodec { Opus, Vorbis, Mp3, Flac, Pcm }
+internal enum SoundCodec { Opus, Vorbis, Mp3, Flac, Pcm, Adpcm }
 
 /// <summary>A sound track that decodes here. Start, End and Length count samples of a channel.</summary>
 /// <param name="Codec">The codec.</param>
@@ -57,6 +59,7 @@ internal sealed record SoundTrack(SoundCodec Codec, byte[]? Config, IReadOnlyLis
     /// <summary>The most that plays; -1: everything.</summary>
     public long Length { get; init; } = -1;
     public PcmSampleFormat Pcm { get; init; }
+    public AdpcmLayout? Adpcm { get; init; }
     /// <summary>Ogg: packets of the pages before the last one, and how many samples those of the last one play at most.</summary>
     public (int Packets, long Samples)? Tail { get; init; }
     /// <summary>Ogg with Vorbis: packets of the first page, and the samples of them that play; those before that are left out.</summary>
@@ -84,6 +87,9 @@ internal sealed record SoundTrack(SoundCodec Codec, byte[]? Config, IReadOnlyLis
         };
         int rate = codec == SoundCodec.Opus ? 48000 : (int)Math.Round(track.SamplingFrequency ?? 8000);   // 8000: Matroska's default
         long delay = Samples((long)(track.CodecDelayNs ?? 0), rate);
+        // the format as a WAV file has it
+        if (track.CodecId == "A_MS/ACM" && track.CodecPrivate is { } wave && PcmFileReader.WavSound(wave, false, blocks.Select(b => b.Data).ToList(), 0) is { } sound)
+            return (sound with { Start = delay }, null);
         if (codec is { } known)
         {
             long end = 0;
@@ -256,8 +262,13 @@ internal sealed class SoundLoaderGpu : IDisposable
     private readonly HeldDecoder<FlacDecoderGpu> _flac = new();
     private Action<Index1D, ArrayView<byte>, ArrayView<float>, PcmSampleFormat>? _pcmToFloat;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, int, int, int>? _gather;
+    private readonly AdpcmDecoderGpu _adpcm;
 
-    public SoundLoaderGpu(Accelerator accelerator) => _acc = accelerator;
+    public SoundLoaderGpu(Accelerator accelerator)
+    {
+        _acc = accelerator;
+        _adpcm = new AdpcmDecoderGpu(accelerator);
+    }
 
     /// <summary>Decoders started to build to hold their kernels.</summary>
     public int HeldBuilds => _opus.Builds + _vorbis.Builds + _mp3.Builds + _flac.Builds;
@@ -272,6 +283,7 @@ internal sealed class SoundLoaderGpu : IDisposable
         SoundCodec.Mp3 => _mp3.EnsureAsync(() => new Mp3DecoderGpu(_acc), d => d.WarmUpAsync()),
         SoundCodec.Flac => _flac.EnsureAsync(() => new FlacDecoderGpu(_acc), d => d.WarmUpAsync()),
         SoundCodec.Pcm => EnsurePcmAsync(),
+        SoundCodec.Adpcm => _adpcm.EnsureAsync(track.Adpcm!.Kind),
         _ => Task.CompletedTask,
     };
 
@@ -297,6 +309,8 @@ internal sealed class SoundLoaderGpu : IDisposable
             SoundCodec.Vorbis => await VorbisAsync(track),
             SoundCodec.Mp3 => await Mp3Async(track),
             SoundCodec.Flac => await FlacAsync(track),
+            SoundCodec.Adpcm => new LoadedAudio(track.SampleRate, track.Channels,
+                Cut(await _adpcm.DecodeAsync(Concat(track.Packets), track.Adpcm!, track.Channels), track.Channels, track.Start, track.End, track.Length)),
             _ => await PcmAsync(track),
         };
         return (sound, kernels, sw.Elapsed.TotalMilliseconds);

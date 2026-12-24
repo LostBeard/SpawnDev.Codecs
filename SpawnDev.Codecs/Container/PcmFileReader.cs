@@ -1,19 +1,22 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Files of samples without compression: WAV (RIFF, RIFX, RF64, BW64), Wave64, AIFF and AIFC, AU. The headers only: where the samples are and how they are stored; an accelerator makes floats of
-// them (SoundLoaderGpu). A WAV file with MP3 in it gives an MP3 track.
+// Files of samples without compression or with ADPCM: WAV (RIFF, RIFX, RF64, BW64), Wave64, AIFF and AIFC, AU. The headers only: where the samples are and how they are stored; an accelerator makes
+// floats of them (SoundLoaderGpu). A WAV file with MP3 in it gives an MP3 track.
 //
 // Written from the formats' public descriptions (Multimedia Programming Interface and Data Specifications 1.0, EBU Tech 3306, ITU-R BS.2088, Sony's Wave64, Audio Interchange File Format 1.3 and the
 // AIFF-C draft, Sun's audio file format) and from what ffmpeg 8.1 plays (measured as a black box, 2026-12-23):
 //   The first chunk of samples counts, wherever the format's chunk is. A size that is 0, unknown or larger than the file means: up to its end. Part of a sample at the end is left out.
 //   AIFF's number of samples does not count, only the size of its chunk.
+//   A last block of ADPCM that is cut off plays as far as it goes.
 //   WAV samples of 24 bits in 4 bytes, without the extensible header, are floats with a full scale of 2^23: only Cool Edit wrote such files.
 // Where ffmpeg does not do what the format's description says, the description counts: with the extensible header 24 valid bits in 4 bytes are integers at the top of 32 bits (ffmpeg takes them
 // for those floats too, and plays noise); the samples of RIFX have the most significant byte first (it reads them the other way round); AIFC's sowt has as many bits as COMM says (it always
-// reads 16), and 42ni and 23ni are integers with the least significant byte first (it does not know them).
+// reads 16), and 42ni and 23ni are integers with the least significant byte first (it does not know them); a WAV file's fact chunk says how many samples of the last block of ADPCM play (it plays
+// what fills the block too); Microsoft's ADPCM has the coefficients that the file lists (it knows only the usual seven pairs), and both kinds in WAV any number of channels.
 
 using System.Buffers.Binary;
 using System.Text;
+using SpawnDev.Codecs.Audio.Adpcm;
 using SpawnDev.Codecs.Video;
 
 namespace SpawnDev.Codecs.Container;
@@ -41,7 +44,7 @@ internal static class PcmFileReader
     {
         bool big = file[3] == (byte)'X', long64 = file[0] != (byte)'R' || file[1] == (byte)'F';   // RIFX; RF64, BW64
         uint U32(int at) => big ? BinaryPrimitives.ReadUInt32BigEndian(file.AsSpan(at)) : BinaryPrimitives.ReadUInt32LittleEndian(file.AsSpan(at));
-        long size64 = 0;
+        long size64 = 0, samples = 0;
         ReadOnlyMemory<byte> format = default;
         (int At, int Size)? data = null;
         long at = 12;
@@ -57,10 +60,11 @@ internal static class PcmFileReader
                 data ??= (body, (int)size);
             }
             else if (Has(file, (int)at, "fmt "u8) && size >= 14 && body + size <= file.Length) format = file.AsMemory(body, (int)size);
+            else if (Has(file, (int)at, "fact"u8) && size >= 4 && body + 4 <= file.Length) samples = U32(body);
             at = body + size + (size & 1);
         }
         if (format.IsEmpty) throw new InvalidDataException("WAV without a format chunk.");
-        return WavTrack(file, data ?? throw new InvalidDataException("WAV without samples."), format.Span, big);
+        return WavTrack(file, data ?? throw new InvalidDataException("WAV without samples."), format.Span, big, samples);
     }
 
     private static SoundTrack Wave64(byte[] file)
@@ -80,12 +84,20 @@ internal static class PcmFileReader
             at = body + (size + 7 & ~7L);
         }
         if (format.IsEmpty) throw new InvalidDataException("Wave64 without a format chunk.");
-        return WavTrack(file, data ?? throw new InvalidDataException("Wave64 without samples."), format.Span, false);
+        return WavTrack(file, data ?? throw new InvalidDataException("Wave64 without samples."), format.Span, false, 0);
     }
 
-    private static SoundTrack WavTrack(byte[] file, (int At, int Size) data, ReadOnlySpan<byte> format, bool big)
+    private static SoundTrack WavTrack(byte[] file, (int At, int Size) data, ReadOnlySpan<byte> format, bool big, long samples) =>
+        WavSound(format, big, [file.AsSpan(data.At, data.Size).ToArray()], samples)
+        ?? throw new NotSupportedException($"WAV with format 0x{U16(format, 0, big):X4} and {(format.Length >= 16 ? U16(format, 14, big) : 8)} bits a sample: PCM, floating point, A-law, mu-law, ADPCM and MP3 load.");
+
+    private static int U16(ReadOnlySpan<byte> f, int at, bool big) => big ? BinaryPrimitives.ReadUInt16BigEndian(f[at..]) : BinaryPrimitives.ReadUInt16LittleEndian(f[at..]);
+
+    /// <summary>The sound in <paramref name="packets"/> whose format a WAVEFORMATEX describes, as WAV files and Matroska's A_MS/ACM have it; null if it does not decode here.</summary>
+    /// <param name="samples">How many of each channel the file says there are; 0: it does not.</param>
+    public static SoundTrack? WavSound(ReadOnlySpan<byte> format, bool big, IReadOnlyList<byte[]> packets, long samples)
     {
-        static int U16(ReadOnlySpan<byte> f, int at, bool big) => big ? BinaryPrimitives.ReadUInt16BigEndian(f[at..]) : BinaryPrimitives.ReadUInt16LittleEndian(f[at..]);
+        if (format.Length < 14) return null;
         int tag = U16(format, 0, big), channels = U16(format, 2, big), align = U16(format, 12, big), bits = format.Length >= 16 ? U16(format, 14, big) : 8;
         int rate = big ? BinaryPrimitives.ReadInt32BigEndian(format[4..]) : BinaryPrimitives.ReadInt32LittleEndian(format[4..]);
         bool extensible = tag == 0xFFFE && format.Length >= 40;
@@ -100,10 +112,24 @@ internal static class PcmFileReader
             7 => new PcmSampleFormat { Bytes = 1, Law = 2 },
             _ => null,
         };
-        if (tag == 0x55) return new SoundTrack(SoundCodec.Mp3, null, [file.AsSpan(data.At, data.Size).ToArray()], rate, channels);
-        if (pcm is not { } known) throw new NotSupportedException($"WAV with format 0x{tag:X4} and {bits} bits a sample: PCM, floating point, A-law, mu-law and MP3 load.");
+        if (tag == 0x55) return new SoundTrack(SoundCodec.Mp3, null, packets, rate, channels);
+        if (rate <= 0 || channels == 0) throw new InvalidDataException($"A sound of {channels} channels at {rate} Hz.");
+        if (tag is 2 or 0x11)
+        {
+            var pairs = new List<int>();
+            // behind the size of what follows: samples a block, the number of pairs, the pairs
+            if (tag == 2 && format.Length >= 22)
+                for (int k = 0; k < 2 * U16(format, 20, big) && 24 + 2 * k <= format.Length; k++) pairs.Add((short)U16(format, 22 + 2 * k, big));
+            if ((pairs.Count & 1) != 0) pairs.RemoveAt(pairs.Count - 1);
+            var layout = new AdpcmLayout(tag == 2 ? AdpcmKind.Microsoft : AdpcmKind.Ima, bits, align, [.. pairs]);
+            if (big || !layout.IsValid(channels)) return null;
+            // the file's number counts if it leaves out nothing but the rest of the last block
+            long stored = packets.Sum(p => (long)p.Length), rest = layout.SamplesIn((int)(stored % align), channels), each = layout.SamplesIn(align, channels), all = stored / align * each + rest;
+            return new SoundTrack(SoundCodec.Adpcm, null, packets, rate, channels) { Adpcm = layout, Length = samples > 0 && samples <= all && all - samples < each + rest ? samples : -1 };
+        }
+        if (pcm is not { } known) return null;
         known.BigEndian = big ? 1 : 0;
-        return Pcm(file, data, known, rate, channels);
+        return new SoundTrack(SoundCodec.Pcm, null, packets, rate, channels) { Pcm = known };
     }
 
     private static SoundTrack Aiff(byte[] file)
@@ -138,6 +164,9 @@ internal static class PcmFileReader
             at = body + size + (size & 1);
         }
         if (!common) throw new InvalidDataException("AIFF without a COMM chunk.");
+        int hertz = rate is >= 1 and < int.MaxValue ? (int)Math.Round(rate) : 0;
+        if (kind == "ima4" && channels > 0 && hertz > 0)
+            return new SoundTrack(SoundCodec.Adpcm, null, [data is { } d ? file.AsSpan(d.At, d.Size).ToArray() : []], hertz, channels) { Adpcm = new AdpcmLayout(AdpcmKind.ImaApple, 4, 34 * channels, []) };
         int bytes = (bits + 7) / 8;
         PcmSampleFormat? pcm = kind switch
         {
@@ -151,8 +180,8 @@ internal static class PcmFileReader
             "ulaw" or "ULAW" => new PcmSampleFormat { Bytes = 1, Law = 2 },
             _ => null,
         };
-        if (pcm is not { } known) throw new NotSupportedException($"AIFF with compression '{kind}' and {bits} bits a sample: PCM, floating point, A-law and mu-law load.");
-        return Pcm(file, data ?? (file.Length, 0), known, rate is >= 1 and < int.MaxValue ? (int)Math.Round(rate) : 0, channels);
+        if (pcm is not { } known) throw new NotSupportedException($"AIFF with compression '{kind}' and {bits} bits a sample: PCM, floating point, A-law, mu-law and IMA's ADPCM load.");
+        return Pcm(file, data ?? (file.Length, 0), known, hertz, channels);
     }
 
     private static SoundTrack Au(byte[] file)

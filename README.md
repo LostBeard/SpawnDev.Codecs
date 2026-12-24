@@ -49,7 +49,7 @@ and reads back the finished file or picture. The same library and the same kerne
   LoadVideo, in every chroma format, bit depth and colour matrix, with Opus, Vorbis, MP3, FLAC or PCM sound.
 - **Audio:** an Opus decoder and an Opus encoder (SILK, CELT, hybrid, in-band FEC, DTX, automatic choice of the coder) that are
   byte-identical with libopus 1.5.2 on every packet of real streams, Vorbis decoders that match libvorbis, a FLAC encoder and decoder,
-  and an MP3 encoder and decoder. `AudioLoaderGpu` turns a sound file (Ogg, MP3, FLAC, WAV, AIFF, AU, WebM, MP4) into samples.
+  and an MP3 encoder and decoder. `AudioLoaderGpu` turns a sound file (Ogg, MP3, FLAC, WAV, AIFF, AU, CAF, WebM, MP4) into samples.
 - **One API shape everywhere.** Every entry point has three overloads: data already on the accelerator (`ArrayView1D`),
   a JS typed array in the browser (`TypedArray`, never touching the .NET heap) and managed memory (`byte[]`).
 - **Bounded launches.** Serial stages (bit writers, entropy coders) are resumable chains of short launches, so no kernel
