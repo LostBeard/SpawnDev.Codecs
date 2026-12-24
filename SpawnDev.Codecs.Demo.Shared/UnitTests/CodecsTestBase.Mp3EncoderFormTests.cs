@@ -383,4 +383,108 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>The amplitude of a tone in one channel, between two times.</summary>
+    private static double Mp3Tone(float[] sound, int channels, int channel, int rate, double hz, double from, double to)
+    {
+        double re = 0, im = 0;
+        int a = (int)(from * rate), b = Math.Min((int)(to * rate), sound.Length / channels);
+        for (int i = a; i < b; i++)
+        {
+            double window = 1 - Math.Cos(2 * Math.PI * (i - a) / (b - a)), v = sound[i * channels + channel] * window;
+            re += v * Math.Cos(2 * Math.PI * hz * i / rate);
+            im += v * Math.Sin(2 * Math.PI * hz * i / rate);
+        }
+        return 2 * Math.Sqrt(re * re + im * im) / (b - a);
+    }
+
+    /// <summary>
+    /// Intensity stereo: a tone in each high band at its own place between left and right comes back there, at its loudness (a step of the direction is at most 3 dB, so half of one, and
+    /// a little for the quantizer), by Mp3DecoderGpu and by FFmpeg, which agree; the low tones, one in each channel, stay apart; the file with a variable bit rate gets smaller.
+    /// </summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task Mp3EncoderGpu_IntensityStereo_KeepsLoudnessAndPlace()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var enc = new Mp3EncoderGpu(acc);
+            using var dec = new Mp3DecoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (rate, kbps, from) in new[] { (44100, 64, 5000), (48000, 96, 6000), (32000, 48, 4000), (22050, 40, 3000), (16000, 32, 2500), (8000, 24, 1200) })
+            {
+                // two low tones, each in one channel, and high ones from the left to the right; drum hits in the last second
+                int n = rate * 3;
+                double[] high = rate switch { >= 44100 => new[] { 5600.0, 7000, 8600, 10500, 12800 }, 32000 => new[] { 4700.0, 5900, 7300, 9100 }, 22050 => new[] { 3500.0, 4300, 5300, 6700 }, 16000 => new[] { 2900.0, 3600, 4500, 5600 }, _ => new[] { 1500.0, 1900, 2400, 2900 } };
+                if (rate == 48000) high = new[] { 6900.0, 8300, 10200, 12700 };
+                double[] left = { 0.05, 0.035, 0.02, 0.008, 0.05 }, right = { 0.006, 0.035, 0.05, 0.05, 0.02 };
+                var (hits, _) = Mp3Transients(rate, 2, 3);
+                var sound = new float[n * 2];
+                for (int i = 0; i < n; i++)
+                {
+                    double t = 2 * Math.PI * i / rate, l = 0.2 * Math.Sin(300 * t), r = 0.2 * Math.Sin(470 * t);
+                    for (int k = 0; k < high.Length; k++)
+                    {
+                        double tone = Math.Sin(high[k] * t);
+                        l += left[k] * tone;
+                        r += right[k] * tone;
+                    }
+                    int hit = i - 2 * rate;
+                    sound[i * 2] = (float)(l + (hit >= 0 ? 0.6 * hits[hit * 2] : 0));
+                    sound[i * 2 + 1] = (float)(r + (hit >= 0 ? 0.2 * hits[hit * 2 + 1] : 0));
+                }
+                byte[] whole = await enc.EncodeAsync(sound, 2, rate, new Mp3EncodeOptions { VbrQuality = 4 });
+                foreach (var options in new[] { new Mp3EncodeOptions { BitrateKbps = kbps }, new Mp3EncodeOptions { VbrQuality = 4 }, new Mp3EncodeOptions { VbrQuality = 3, ChannelMode = Mp3ChannelMode.MidSide }, new Mp3EncodeOptions { VbrQuality = 5, MixedBlocks = true } })
+                {
+                    string name = $"{rate} Hz {(options.VbrQuality is null ? $"{kbps} kbps" : $"V{options.VbrQuality}")} {options.ChannelMode}{(options.MixedBlocks ? " mixed" : "")} from {from} Hz";
+                    byte[] file = await enc.EncodeAsync(sound, 2, rate, options with { IntensityStereoFrom = from });
+                    var frames = Mp3Forms(file);
+                    if (frames.Any(f => (f.Extension & 1) == 0)) failures.Add($"{name}: {frames.Count(f => (f.Extension & 1) == 0)} of {frames.Count} frames without intensity stereo");
+                    if (options.ChannelMode == Mp3ChannelMode.MidSide && frames.Any(f => f.Extension != 3)) failures.Add($"{name}: frames without mid / side");
+                    if (frames.All(f => f.Units.All(u => u.Block != 2))) failures.Add($"{name}: no short blocks");
+                    var heard = await dec.DecodeAsync(file);
+                    var decoded = new List<(string By, float[] Sound)> { ("Mp3DecoderGpu", heard.Interleaved) };
+                    double agree = double.NaN;
+                    if (!OperatingSystem.IsBrowser() && FfmpegOracle.IsAvailable())
+                    {
+                        decoded.Add(("FFmpeg", FfmpegOracle.DecodeFloat(file, ".mp3")));
+                        agree = AlignedSnr(heard.Interleaved, decoded[1].Sound, 2, 1).Snr;
+                        if (!(agree > 80)) failures.Add($"{name}: FFmpeg's sound is {agree:F1} dB from ours");
+                    }
+                    if (heard.LostFrames != 0) failures.Add($"{name}: {heard.LostFrames} frames lost");
+                    double worst = 0;
+                    foreach (var (by, samples) in decoded)
+                    {
+                        for (int k = 0; k < high.Length; k++)
+                        {
+                            double l = Mp3Tone(samples, 2, 0, rate, high[k], 0.2, 1.8), r = Mp3Tone(samples, 2, 1, rate, high[k], 0.2, 1.8);
+                            double loudness = 10 * Math.Log10((l * l + r * r) / (left[k] * left[k] + right[k] * right[k])), place = 20 * Math.Log10(l / r) - 20 * Math.Log10(left[k] / right[k]);
+                            worst = Math.Max(worst, Math.Abs(place));
+                            if (Math.Abs(loudness) > 1.5 || Math.Abs(place) > 7) failures.Add($"{name}, {by}: {high[k]} Hz is {loudness:F1} dB too loud and {place:F1} dB from its place");
+                        }
+                        double own = Mp3Tone(samples, 2, 0, rate, 300, 0.2, 1.8), other = Mp3Tone(samples, 2, 1, rate, 300, 0.2, 1.8);
+                        if (Math.Abs(own - 0.2) > 0.01 || other > 0.01) failures.Add($"{name}, {by}: the low tone of the left channel is {own:F3} there and {other:F3} in the right");
+                    }
+                    Console.WriteLine($"[report] {acc.AcceleratorType} {name}: {file.Length} bytes (V4 without: {whole.Length}); high tones up to {worst:F1} dB from their place; FFmpeg and Mp3DecoderGpu agree to {agree:F1} dB");
+                    if (options.VbrQuality == 4 && file.Length >= whole.Length) failures.Add($"{name}: {file.Length} bytes, without {whole.Length}");
+                    if (options.VbrQuality is null) continue;
+                    enc.PlainScalefactors = true;
+                    byte[] loose = await enc.EncodeAsync(sound, 2, rate, options with { IntensityStereoFrom = from });
+                    enc.PlainScalefactors = false;
+                    await Mp3SameSoundAsync(dec, loose, file, name);
+                }
+            }
+            // frames that cannot hold the directions do without, silence has them, and what makes no sense is refused
+            var small = Mp3Forms(await enc.EncodeAsync(Mp3FormSound(22050, 2, 1), 2, 22050, new Mp3EncodeOptions { BitrateKbps = 16, IntensityStereoFrom = 3000 }));
+            True(small.All(f => (f.Extension & 1) == 0), "16 kbps at 22050 Hz: directions in frames of 52 bytes");
+            byte[] silent = await enc.EncodeAsync(new float[44100 * 2], 2, 44100, new Mp3EncodeOptions { BitrateKbps = 32, IntensityStereoFrom = 0 });
+            var nothing = await dec.DecodeAsync(silent);
+            True(nothing.LostFrames == 0 && nothing.Interleaved.All(v => v == 0) && Mp3Forms(silent).All(f => (f.Extension & 1) != 0), "silence with directions from the lowest band on");
+            await ThrowsAsync<ArgumentException>(() => enc.EncodeAsync(new float[100], 2, 44100, new Mp3EncodeOptions { MidSide = false, IntensityStereoFrom = 5000 }), "intensity stereo without joint stereo");
+            await ThrowsAsync<ArgumentException>(() => enc.EncodeAsync(new float[100], 2, 44100, new Mp3EncodeOptions { IntensityStereoFrom = -1 }), "a negative frequency");
+            True(failures.Count == 0, string.Join("\n", failures));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }

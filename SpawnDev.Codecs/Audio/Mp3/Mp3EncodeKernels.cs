@@ -19,6 +19,7 @@
 //     reservoir; MainData: one thread: each frame's main_data_begin from the bits really used;
 //   * WriteFrame: one thread per frame: header, side info, the granules' bits (into earlier frames' unused bytes when
 //     main_data_begin reaches back).
+//   * Intensity stereo (an option): the highest bands have one sound for both channels and a direction for each group, in the place of the right channel's scalefactors.
 //   * Mixed blocks (an option): the two lowest subbands of a short granule, and of the start and stop granules beside it,
 //     keep the long window; its groups are 8 long bands (MPEG-2: 6), then the (short band, window) pairs from short band 3 on.
 //
@@ -37,7 +38,11 @@ public static class Mp3EncodeKernels
     /// <summary>Per-(granule, channel) side info ints.</summary>
     public const int SPart23 = 0, SBigValues = 1, SGlobalGain = 2, SScfCompress = 3, STable0 = 4, STable1 = 5, STable2 = 6,
         SRegion0 = 7, SRegion1 = 8, SCount1Table = 9, SBudget = 10, SScfScale = 11, SScf = 12, SRequant = 51, SBlockType = 52,
-        SSubGain = 53, SPart2 = 56, SPreflag = 57, SShare = 58, SMixed = 59, SideInts = 60;
+        SSubGain = 53, SPart2 = 56, SPreflag = 57, SShare = 58, SMixed = 59, SHold = 60, SPos = 61, SideInts = 100;
+
+    // intensity stereo, in the right channel's unit: SHold, the most bits that its scalefactors with the directions need (0: none has a direction); from SPos on, per group, the direction + 1,
+    // or 0 for a group that both channels have. In a unit's work view a direction d is -8 - d, one that says "none" (MPEG-2: all ones) NoDirection.
+    private const int NoDirection = -4;
 
     /// <summary>Allowed-noise floats per (granule, channel) (one per group: 22 long, 39 short).</summary>
     public const int XStride = 39;
@@ -362,7 +367,8 @@ public static class Mp3EncodeKernels
         float mean = 0;
         for (int u = 0; u < count; u++) mean += pe[u0 + u];
         mean /= count;
-        int left = bits;
+        int left = bits;   // but for what the directions of intensity stereo need
+        for (int u = 0; u < count; u++) left -= side[(u0 + u) * SideInts + SHold];
         float weights = 0;
         for (int u = 0; u < count; u++)
         {
@@ -403,6 +409,11 @@ public static class Mp3EncodeKernels
         {
             long s = (u0 + lastOpen) * SideInts;
             side[s + SBudget] = XMath.Min(4095, side[s + SBudget] + XMath.Max(left, 0) - given);
+        }
+        for (int u = 0; u < count; u++)
+        {
+            long s = (u0 + u) * SideInts;
+            side[s + SBudget] = XMath.Min(4095, side[s + SBudget] + side[s + SHold]);
         }
     }
 
@@ -637,13 +648,18 @@ public static class Mp3EncodeKernels
         float el = 0, er = 0, em = 0, es = 0;
         for (int g = 0; g < granulesPerFrame; g++)
         {
-            long l = ((long)(f * granulesPerFrame + g) * 2) * 576, r = l + 576;
-            for (int i = 0; i < 576; i++)
+            long unit = (long)(f * granulesPerFrame + g) * 2, l = unit * 576, r = l + 576;
+            int bt = Kind(side, unit * SideInts);
+            for (int bnd = 0; bnd < Groups(tables, bt); bnd++)
             {
-                float a = xr[l + i], b = xr[r + i];
-                el += a * a; er += b * b;
-                em += (a + b) * (a + b) * 0.5f;
-                es += (a - b) * (a - b) * 0.5f;
+                int hi = side[(unit + 1) * SideInts + SPos + bnd] != 0 ? 0 : GroupLo(tables, bt, bnd + 1);
+                for (int i = GroupLo(tables, bt, bnd); i < hi; i++)
+                {
+                    float a = xr[l + i], b = xr[r + i];
+                    el += a * a; er += b * b;
+                    em += (a + b) * (a + b) * 0.5f;
+                    es += (a - b) * (a - b) * 0.5f;
+                }
             }
         }
         bool useMs = (mode == 2) | ((mode == 1) & (XMath.Min(em, es) < 0.4f * XMath.Min(el, er)));
@@ -654,21 +670,98 @@ public static class Mp3EncodeKernels
         {
             long unit = (long)(f * granulesPerFrame + g) * 2;
             long l = unit * 576, r = l + 576;
-            for (int i = 0; i < 576; i++)
+            int bt = Kind(side, unit * SideInts);
+            for (int bnd = 0; bnd < Groups(tables, bt); bnd++)
             {
-                float a = xr[l + i], b = xr[r + i];
-                xr[l + i] = (a + b) * k;
-                xr[r + i] = (a - b) * k;
-            }
-            int groups = Groups(tables, Kind(side, unit * SideInts));
-            for (int bnd = 0; bnd < groups; bnd++)
-            {
-                float m = XMath.Min(xmin[unit * XStride + bnd], xmin[(unit + 1) * XStride + bnd]);
-                xmin[unit * XStride + bnd] = m;
-                xmin[(unit + 1) * XStride + bnd] = m;
+                if (side[(unit + 1) * SideInts + SPos + bnd] == 0)
+                {
+                    int hi = GroupLo(tables, bt, bnd + 1);
+                    for (int i = GroupLo(tables, bt, bnd); i < hi; i++)
+                    {
+                        float a = xr[l + i], b = xr[r + i];
+                        xr[l + i] = (a + b) * k;
+                        xr[r + i] = (a - b) * k;
+                    }
+                    float m = XMath.Min(xmin[unit * XStride + bnd], xmin[(unit + 1) * XStride + bnd]);
+                    xmin[unit * XStride + bnd] = m;
+                    xmin[(unit + 1) * XStride + bnd] = m;
+                }
             }
         }
     }
+
+    // ------------------------------------------------------------------ intensity stereo
+
+    /// <summary>
+    /// One thread per granule of a stereo sound, before the choice of mid / side: from long band <paramref name="fromLong"/> (0..20) or short band <paramref name="fromShort"/> (0..11) on,
+    /// each group's two channels become one, L + R (L - R where that is louder), in the left, with a direction that divides it again. The sound has the energy of both, the direction
+    /// their proportion: MPEG-1 the nearest of seven angles (tan), MPEG-2 / 2.5 the nearest of 15 steps of 3 dB. The allowed noise is what neither channel hears after the division. The highest
+    /// group has no scalefactor and takes its direction from the one below, so those two are one.
+    /// </summary>
+    public static void IntensityKernel(Index1D i0, ArrayView<float> xr, ArrayView<float> xmin, ArrayView<int> side, ArrayView<int> tables, int fromLong, int fromShort, int lsf, int first)
+    {
+        long unit = ((long)first + (int)i0) * 2, l = unit * 576, s = (unit + 1) * SideInts, xl = unit * XStride, xr0 = xl + XStride;
+        int bt = Kind(side, s), count = ScfCount(tables, bt), step = HasShort(bt) ? 3 : 1, longs = tables[IMixedLong];
+        int from = bt == 2 ? 3 * fromShort : (bt == MixedShort ? (fromShort >= 3 ? longs + 3 * (fromShort - 3) : XMath.Min(fromLong, longs)) : fromLong);
+        side[s + SHold] = (lsf != 0 ? 4 : 3) * count;
+        for (int b = from; b < count; b++)
+        {
+            int parts = b + step >= count ? 2 : 1;   // with the group that has no scalefactor
+            float el = 0, er = 0, sum = 0, difference = 0;
+            for (int part = 0; part < parts; part++)
+            {
+                int hi = GroupLo(tables, bt, b + part * step + 1);
+                for (int i = GroupLo(tables, bt, b + part * step); i < hi; i++)
+                {
+                    float x = xr[l + i], y = xr[l + 576 + i];
+                    el += x * x;
+                    er += y * y;
+                    sum += (x + y) * (x + y);
+                    difference += (x - y) * (x - y);
+                }
+            }
+            int direction = lsf != 0 ? Steps(el, er) : Angle(el, er);
+            float toLeft = lsf != 0 ? StepGain(direction, 1) : AngleGain(direction), toRight = lsf != 0 ? StepGain(direction, 0) : AngleGain(6 - direction);
+            float loud = XMath.Max(sum, difference), sign = sum >= difference ? 1f : -1f;
+            float scale = loud > 0 ? XMath.Sqrt((el + er) / ((toLeft * toLeft + toRight * toRight) * loud)) : 0f;
+            for (int part = 0; part < parts; part++)
+            {
+                int q = b + part * step, hi = GroupLo(tables, bt, q + 1);
+                for (int i = GroupLo(tables, bt, q); i < hi; i++)
+                {
+                    xr[l + i] = (xr[l + i] + sign * xr[l + 576 + i]) * scale;
+                    xr[l + 576 + i] = 0;
+                }
+                float left = toLeft > 0 ? xmin[xl + q] / (toLeft * toLeft) : float.MaxValue, right = toRight > 0 ? xmin[xr0 + q] / (toRight * toRight) : float.MaxValue;
+                xmin[xl + q] = XMath.Min(left, right);
+                side[s + SPos + q] = direction + 1;
+            }
+        }
+    }
+
+    /// <summary>MPEG-1's direction for the energies of left and right: 0 (right) to 6 (left), left / right = tan(direction pi / 12).</summary>
+    private static int Angle(float el, float er) =>
+        (el > 0.01733238f * er ? 1 : 0) + (el > 0.171572875f * er ? 1 : 0) + (el > 0.58879071f * er ? 1 : 0) + (el > 1.69839637f * er ? 1 : 0) + (el > 5.82842712f * er ? 1 : 0) + (el > 57.6954805f * er ? 1 : 0);
+
+    /// <summary>What MPEG-1's direction gives the left channel: tan / (1 + tan).</summary>
+    private static float AngleGain(int direction) =>
+        direction == 0 ? 0f : (direction == 1 ? 0.21132487f : (direction == 2 ? 0.3660254f : (direction == 3 ? 0.5f : (direction == 4 ? 0.6339746f : (direction == 5 ? 0.78867513f : 1f)))));
+
+    /// <summary>MPEG-2's direction: 0 both alike, 2 n: the right channel 3 n dB softer, 2 n - 1: the left one; n up to 7.</summary>
+    private static int Steps(float el, float er)
+    {
+        float loud = XMath.Max(el, er), soft = XMath.Min(el, er), at = 0.70710678f;
+        int n = 0;
+        for (int k = 0; k < 7; k++)
+        {
+            n += soft < loud * at ? 1 : 0;
+            at *= 0.5f;
+        }
+        return n == 0 ? 0 : (er <= el ? 2 * n : 2 * n - 1);
+    }
+
+    /// <summary>What MPEG-2's direction gives a channel: the one that is not the softer has 1.</summary>
+    private static float StepGain(int direction, int left) => (direction & 1) == left ? XMath.Exp2(-0.5f * ((direction + 1) >> 1)) : 1f;
 
     // ------------------------------------------------------------------ quantization + bit counting
 
@@ -921,6 +1014,13 @@ public static class Mp3EncodeKernels
     private static int ScfBits(ArrayView<int> side, long s, ArrayView<int> tables, int lsf)
     {
         int bt = Kind(side, s), count = ScfCount(tables, bt), half = Quarter(tables, bt, 2), best = -1;
+        if (side[s + SHold] != 0)
+        {
+            // with directions among them: MPEG-1's have 3 bits, MPEG-2's up to 4, as every scalefactor
+            int most = 0;
+            for (int b = 0; b < half; b++) most = XMath.Max(most, side[s + SScf + b]);
+            return side[s + SHold] + (lsf == 0 & most > 7 ? half : 0);
+        }
         // MPEG-1: as they are, or less the pre-emphasis (preflag); MPEG-2 / 2.5: the three ways to divide them, the last one with the pre-emphasis
         for (int way = 0; way < (lsf != 0 ? 3 : 2); way++)
         {
@@ -963,14 +1063,18 @@ public static class Mp3EncodeKernels
 
     /// <summary>
     /// MPEG-2 / 2.5: which of up to four parts scalefactor <paramref name="b"/> is in (ISO/IEC 13818-3, nr_of_sfb_block without intensity stereo). Way 0: 6, 5, 5, 5 long bands, 9, 9, 9, 9
-    /// short ones, or 6, 9, 9, 9 mixed; 1: 6, 5, 7, 3 or 9, 9, 12, 6 or 6, 9, 12, 6; 2: 11, 10 or 18, 18 or 15, 18.
+    /// short ones, or 6, 9, 9, 9 mixed; 1: 6, 5, 7, 3 or 9, 9, 12, 6 or 6, 9, 12, 6; 2: 11, 10 or 18, 18 or 15, 18. <see cref="Directed"/>, for scalefactors with directions among them:
+    /// 7, 7, 7 or 12, 12, 12 or 6, 15, 12 (the table for intensity stereo has two more ways, which leave the highest bands without bits).
     /// </summary>
     private static int LsfPart(int way, int bt, int b)
     {
         bool sh = bt == 2, mixed = bt == MixedShort;
+        if (way == Directed) return b < (sh ? 12 : (mixed ? 6 : 7)) ? 0 : (b < (sh ? 24 : (mixed ? 21 : 14)) ? 1 : 2);
         int second = sh ? 9 : 6, third = sh ? 18 : (mixed ? 15 : 11), fourth = way == 0 ? (sh ? 27 : (mixed ? 24 : 16)) : (sh ? 30 : (mixed ? 27 : 18));
         return way == 2 ? (b < third ? 0 : 1) : (b < second ? 0 : (b < third ? 1 : (b < fourth ? 2 : 3)));
     }
+
+    private const int Directed = 3;
 
     /// <summary>MPEG-2 / 2.5: the bits of the scalefactors with these maxima in the parts of a way, and scalefac_compress; -1 when they do not fit.</summary>
     private static int LsfBits(int way, int bt, int m1, int m2, int m3, int m4, out int compress)
@@ -978,7 +1082,13 @@ public static class Mp3EncodeKernels
         int l1 = BitsFor(m1), l2 = BitsFor(m2), l3 = BitsFor(m3), l4 = BitsFor(m4), bits;
         int first = bt == 2 ? 9 : 6, next = HasShort(bt) ? 9 : 5;
         bool fits = way == 2 ? (l1 <= 3) & (l2 <= 2) & (l3 == 0) & (l4 == 0) : (l1 <= 4) & (l2 <= 4) & (l3 <= 3) & (l4 <= (way == 0 ? 3 : 0));
-        if (way == 0)
+        if (way == Directed)
+        {
+            fits = (l1 <= 4) & (l2 <= 5) & (l3 <= 5);
+            compress = ((l1 * 6 + l2) * 6 + l3) << 1 | 1;   // steps of 3 dB
+            bits = (bt == 2 ? 12 : first + (bt == MixedShort ? 0 : 1)) * l1 + (bt == 2 ? 12 : (bt == MixedShort ? 15 : 7)) * l2 + (bt == 2 | bt == MixedShort ? 12 : 7) * l3;
+        }
+        else if (way == 0)
         {
             compress = ((l1 * 5 + l2) << 4) + (l3 << 2) + l4;
             bits = first * l1 + next * (l2 + l3 + l4);
@@ -997,8 +1107,9 @@ public static class Mp3EncodeKernels
     }
 
     /// <summary>MPEG-2 / 2.5: the length of a part's scalefactors.</summary>
-    private static int LsfLength(int compress, int part)
+    private static int LsfLength(int compress, int way, int part)
     {
+        if (way == Directed) return part == 0 ? (compress >> 1) / 36 : (part == 1 ? (compress >> 1) / 6 % 6 : (compress >> 1) % 6);
         if (compress >= 500) return part == 0 ? (compress - 500) / 3 : (part == 1 ? (compress - 500) % 3 : 0);
         bool second = compress >= 400;
         int two = second ? (compress - 400) >> 2 : compress >> 4;
@@ -1307,24 +1418,36 @@ public static class Mp3EncodeKernels
 
     /// <summary>
     /// What a unit's scalefactors amplify, in steps of 2^(1/2), into its work view: -1 for a band whose values are all 0, where any scalefactor will do.
+    /// With intensity stereo a decoder takes every scalefactor above the right channel's last value (in each window) for a direction: those groups get theirs, or <paramref name="none"/>.
     /// </summary>
-    private static void Amplifications(ArrayView<int> ix, ArrayView<int> side, ArrayView<int> tables, ArrayView<int> work, int unit)
+    private static void Amplifications(ArrayView<int> ix, ArrayView<int> side, ArrayView<int> tables, ArrayView<int> work, int unit, int none)
     {
         long at = (long)unit * 576, s = (long)unit * SideInts, w = (long)unit * WorkInts;
-        int bt = Kind(side, s), scale = side[s + SScfScale], pre = side[s + SPreflag];
+        int bt = Kind(side, s), scale = side[s + SScfScale], pre = side[s + SPreflag], last0 = -1, last1 = -1, last2 = -1;
         for (int b = 0; b < ScfCount(tables, bt); b++)
         {
             int any = 0;
             for (int i = GroupLo(tables, bt, b); i < GroupLo(tables, bt, b + 1); i++) any |= ix[at + i];
             work[w + b] = any == 0 ? -1 : side[s + SScf + b] + (pre != 0 ? tables[IPretab + b] : 0) << scale;
+            if (any != 0)
+            {
+                if ((bt != 2) | (b % 3 == 0)) last0 = b;
+                if ((bt != 2) | (b % 3 == 1)) last1 = b;
+                if ((bt != 2) | (b % 3 == 2)) last2 = b;
+            }
+        }
+        for (int b = 0; b < (side[s + SHold] != 0 ? ScfCount(tables, bt) : 0); b++)
+        {
+            int direction = side[s + SPos + b] - 1;
+            if (b > (b % 3 == 0 ? last0 : (b % 3 == 1 ? last1 : last2))) work[w + b] = direction >= 0 ? -8 - direction : none;
         }
     }
 
-    /// <summary>The scalefactor that amplifies a band as <see cref="Amplifications"/> found: -1 if any does, -2 if none does with this scale (0, 1) and pre-emphasis.</summary>
+    /// <summary>The scalefactor that amplifies a band as <see cref="Amplifications"/> found, or its direction: -1 if any does, -2 if none does with this scale (0, 1) and pre-emphasis.</summary>
     private static int Written(ArrayView<int> work, long w, ArrayView<int> tables, int b, int scale, int pre)
     {
         int amplify = work[w + b], v = amplify - (pre != 0 ? tables[IPretab + b] << scale : 0);
-        return amplify < 0 ? -1 : ((v < 0) | ((v & scale) != 0) ? -2 : v >> scale);
+        return amplify <= -8 ? -8 - amplify : amplify < 0 ? -1 : ((v < 0) | ((v & scale) != 0) ? -2 : v >> scale);
     }
 
     /// <summary>
@@ -1339,8 +1462,8 @@ public static class Mp3EncodeKernels
         int u0 = index / channels * 2 * channels + index % channels, u1 = u0 + channels;
         long s0 = (long)u0 * SideInts, s1 = (long)u1 * SideInts, w0 = (long)u0 * WorkInts, w1 = (long)u1 * WorkInts;
         long found = w1 + 39;   // per group: the first granule's largest, the same if the group is shared, the second granule's largest
-        Amplifications(ix, side, tables, work, u0);
-        Amplifications(ix, side, tables, work, u1);
+        Amplifications(ix, side, tables, work, u0, -8 - 7);
+        Amplifications(ix, side, tables, work, u1, -8 - 7);
         int bt0 = Kind(side, s0), bt1 = Kind(side, s1), half0 = Quarter(tables, bt0, 2), count0 = ScfCount(tables, bt0), scfs1 = ScfCount(tables, bt1);
         bool sh0 = HasShort(bt0), sh1 = HasShort(bt1);
         int own = side[s0 + SScfScale] | side[s1 + SScfScale] << 1;
@@ -1439,18 +1562,21 @@ public static class Mp3EncodeKernels
     {
         int unit = first + i0;
         long s = (long)unit * SideInts, w = (long)unit * WorkInts;
-        Amplifications(ix, side, tables, work, unit);
+        Amplifications(ix, side, tables, work, unit, NoDirection);
         int bt = Kind(side, s), own = side[s + SScfScale], rest = side[s + SPart23] - side[s + SPart2], count = ScfCount(tables, bt);
-        bool sh = HasShort(bt);
+        bool sh = HasShort(bt), directed = side[s + SHold] != 0;
         int best = int.MaxValue, bestForm = 0, compress = 0;
         for (int form = 0; form < 6; form++)
         {
-            int scale = form & 1, way = form >> 1, pre = (way == 2) & !sh ? 1 : 0, m1 = 0, m2 = 0, m3 = 0, m4 = 0;
-            bool fits = (plain == 0) | (form == own);
+            int scale = form & 1, way = directed ? Directed : form >> 1, pre = (way == 2) & !sh ? 1 : 0, m1 = 0, m2 = 0, m3 = 0, m4 = 0;
+            bool fits = ((plain == 0) | (form == own)) & (!directed | (form < 2));
             for (int b = 0; (b < count) & fits; b++)
             {
                 int v = Written(work, w, tables, b, scale, pre), part = LsfPart(way, bt, b);
                 fits &= v != -2;
+                // all ones are no direction, so a direction has a length that gives it a 0
+                if (work[w + b] <= -8) v++;
+                else if (work[w + b] == NoDirection) v = 1;
                 if (part == 0) m1 = XMath.Max(m1, v);
                 else if (part == 1) m2 = XMath.Max(m2, v);
                 else if (part == 2) m3 = XMath.Max(m3, v);
@@ -1465,7 +1591,8 @@ public static class Mp3EncodeKernels
             }
         }
         int bestPre = (bestForm >> 1 == 2) & !sh ? 1 : 0;
-        for (int b = 0; b < count; b++) side[s + SScf + b] = XMath.Max(Written(work, w, tables, b, bestForm & 1, bestPre), 0);
+        for (int b = 0; b < count; b++)
+            side[s + SScf + b] = work[w + b] == NoDirection ? (1 << LsfLength(compress, Directed, LsfPart(Directed, bt, b))) - 1 : XMath.Max(Written(work, w, tables, b, bestForm & 1, bestPre), 0);
         side[s + SScfScale] = bestForm & 1;
         side[s + SPreflag] = bestPre;
         side[s + SShare] = 0;
@@ -1582,12 +1709,14 @@ public static class Mp3EncodeKernels
         for (int f = first; f < first + count; f++)
         {
             frameOffsets[f] = offset;
-            int bits = 0;
+            int bits = 0, hold = 0, rest = 0;   // hold: the bits for directions, which no granule can do without
             bool requant = false;
             for (int u = 0; u < units; u++)
             {
                 long su = ((long)f * units + u) * SideInts;
                 bits += XMath.Min(side[su + SPart23], 4095);
+                hold += side[su + SHold];
+                rest += XMath.Max(XMath.Min(side[su + SPart23], 4095) - side[su + SHold], 0);
                 requant |= side[su + SRequant] != 0;
             }
             int need = (bits + 7) / 8, idx = 0, size = 0, back = 0, room = -1;
@@ -1610,8 +1739,8 @@ public static class Mp3EncodeKernels
                 for (int u = 0; u < units; u++)
                 {
                     long su = ((long)f * units + u) * SideInts;
-                    int own = XMath.Min(side[su + SPart23], 4095);
-                    side[su + SBudget] = tooMuch ? (int)((long)own * (room * 8) / bits) : 4095;
+                    int own = XMath.Max(XMath.Min(side[su + SPart23], 4095) - side[su + SHold], 0);
+                    side[su + SBudget] = tooMuch ? side[su + SHold] + (int)((long)own * (room * 8 - hold) / XMath.Max(rest, 1)) : 4095;
                     if (tooMuch) side[su + SRequant] = 1;
                 }
             }
@@ -1651,7 +1780,7 @@ public static class Mp3EncodeKernels
         int bitPos = 0;
         // part2: the scalefactors of long bands 0..20 (but for the groups taken over from the granule before), or of short groups 0..35 (short band * 3 + window)
         int bt = Kind(side, s), half = Quarter(tables, bt, 2);
-        int compress = side[s + SScfCompress], shared = side[s + SShare], way = compress < 400 ? 0 : (compress < 500 ? 1 : 2);
+        int compress = side[s + SScfCompress], shared = side[s + SShare], way = side[s + SHold] != 0 ? Directed : (compress < 400 ? 0 : (compress < 500 ? 1 : 2));
         for (int b = 0; b < ScfCount(tables, bt); b++)
         {
             int n;
@@ -1660,7 +1789,7 @@ public static class Mp3EncodeKernels
                 n = b < half ? Slen1(compress) : Slen2(compress);
                 if ((shared >> (b < 6 ? 0 : (b < 11 ? 1 : (b < 16 ? 2 : 3))) & 1) != 0) n = 0;
             }
-            else n = LsfLength(compress, LsfPart(way, bt, b));
+            else n = LsfLength(compress, way, LsfPart(way, bt, b));
             PutBits(slots, slot, ref bitPos, (uint)side[s + SScf + b], n);
         }
         int bv = side[s + SBigValues];
@@ -1732,7 +1861,7 @@ public static class Mp3EncodeKernels
         PutBits(output, baseByte, ref bitPos, (uint)frameInfo[f * 2 + 1], 1);
         PutBits(output, baseByte, ref bitPos, (header & HPrivate) != 0 ? 1u : 0u, 1);
         PutBits(output, baseByte, ref bitPos, (uint)(header >> HMode & 3), 2);   // stereo, joint stereo, dual channel, mono
-        PutBits(output, baseByte, ref bitPos, channels == 2 && ms[f] != 0 ? 2u : 0u, 2);   // mode extension: mid / side
+        PutBits(output, baseByte, ref bitPos, channels == 2 ? (ms[f] != 0 ? 2u : 0u) | (side[((long)f * granules * 2 + 1) * SideInts + SHold] != 0 ? 1u : 0u) : 0u, 2);   // mode extension: mid / side, intensity
         PutBits(output, baseByte, ref bitPos, (header & HCopyright) != 0 ? 1u : 0u, 1);
         PutBits(output, baseByte, ref bitPos, (header & HOriginal) != 0 ? 1u : 0u, 1);
         PutBits(output, baseByte, ref bitPos, (uint)(header >> HEmphasis & 3), 2);
@@ -1795,7 +1924,7 @@ public static class Mp3EncodeKernels
             for (int i = 0; i < sideBytes; i++)
             {
                 crc ^= (uint)output[baseByte + (i < 2 ? 2 + i : 4 + i)] << 8;
-                for (int k = 0; k < 8; k++) crc = (crc << 1 ^ ((crc & 0x8000) != 0 ? 0x8005u : 0u)) & 0xFFFF;
+                for (int bit = 0; bit < 8; bit++) crc = (crc << 1 ^ ((crc & 0x8000) != 0 ? 0x8005u : 0u)) & 0xFFFF;
             }
             output[baseByte + 4] = (byte)(crc >> 8);
             output[baseByte + 5] = (byte)crc;
@@ -1891,7 +2020,9 @@ public static class Mp3EncodeKernels
             }
             long available = (reservoir + own) * 8;
             long bits = XMath.Clamp(want, XMath.Max(available - (long)maxBack * 8, 0L), available);
-            bits = XMath.Min(bits, (long)units * 4095);
+            long hold = 0;
+            for (int u = 0; u < units; u++) hold += side[(u0 + u) * SideInts + SHold];
+            bits = XMath.Max(XMath.Min(bits, (long)units * 4095), hold);
             SplitBudget(side, pe, u0, units, (int)bits);
             long used = 0;
             for (int u = 0; u < units; u++) used += side[(u0 + u) * SideInts + SBudget];

@@ -209,7 +209,7 @@ The CPU path (SILK, CELT and hybrid, encode and decode) is in `SpawnDev.Codecs.R
 
 `Mp3EncoderGpu.EncodeAsync` encodes float or int32 interleaved PCM (mono or stereo, every Layer III sample rate from 8 to
 48 kHz: MPEG-1, 2 and 2.5) to an MP3 file. `Mp3EncodeOptions`: `BitrateKbps` (CBR, default 128), `VbrQuality` (0..9, VBR),
-`AverageKbps` (VBR with this average), `FreeFormat` (any constant bit rate; few decoders play it), `MixedBlocks` (long windows for the bass under an attack),
+`AverageKbps` (VBR with this average), `FreeFormat` (any constant bit rate; few decoders play it), `MixedBlocks` (long windows for the bass under an attack), `IntensityStereoFrom` (one sound and a direction above this frequency),
 `ChannelMode` (joint stereo by default, mid / side, stereo or dual channel), `ForceLongBlocks`, `BitReservoir` (default on), the header's
 `Crc`, `Copyright`, `Original`, `PrivateBit` and `Emphasis`, ID3v2 tags (`WriteId3`, `Tags`, `Id3Encoder`) and the
 Info frame (`WriteInfoFrame`, `InfoEncoder`), which carries the encoder delay and padding so decoders play the file

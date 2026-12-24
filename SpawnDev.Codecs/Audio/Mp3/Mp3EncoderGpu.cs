@@ -84,6 +84,13 @@ public sealed record Mp3EncodeOptions
     /// <summary>How two channels are held. Default <see cref="Mp3ChannelMode.Joint"/>.</summary>
     public Mp3ChannelMode ChannelMode { get; init; }
 
+    /// <summary>
+    /// Intensity stereo, for stereo at low bit rates: from this frequency (Hz) on both channels share one sound, and each band only has a direction. It leaves far more bits for
+    /// everything else, but wide, out-of-phase or many separate sounds up there lose their place. null (the default): both channels are whole. Only with
+    /// <see cref="ChannelMode"/> Joint or MidSide; frames too small for the directions (stereo below about 24 kbps) go without.
+    /// </summary>
+    public int? IntensityStereoFrom { get; init; }
+
     /// <summary>Joint stereo with mid / side coding of the frames whose channels are alike: short for <see cref="ChannelMode"/> = Joint (true) or Stereo (false). Default true.</summary>
     public bool MidSide
     {
@@ -153,6 +160,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int> _writeFrame = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _pack = null!, _packLsf = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, float, long> _scaleMasks = null!;
+    private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, int, int, int, int> _intensity = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<long>, ArrayView<long>, ArrayView<long>, int, int, int, int, int, int, int> _reservoir = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, int, int> _entropyTotal = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<long>, ArrayView<float>, ArrayView<long>, int, int, int> _frameExcess = null!;
@@ -319,6 +327,12 @@ public sealed class Mp3EncoderGpu : IDisposable
             async () => _vbrLayout = await KernelLoadTrace.Timed("VbrLayoutKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int, int, int, int, int, int, long, int>(K.VbrLayoutKernel)));
     });
 
+    /// <summary>The kernel of intensity stereo.</summary>
+    private Task EnsureIntensityKernelsAsync() => EnsureGroup("Intensity", async () =>
+    {
+        _intensity = await KernelLoadTrace.Timed("IntensityKernel", _accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, int, int, int, int>(K.IntensityKernel));
+    });
+
     /// <summary>The kernel of an average bit rate, besides those of a variable one.</summary>
     private Task EnsureAverageKernelsAsync() => EnsureGroup("Average", async () =>
     {
@@ -346,7 +360,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     /// <summary>Every kernel (WarmUpAsync).</summary>
     private Task EnsureKernelsAsync() => KernelLoadBatch.TogetherAsync(_accelerator,
         EnsureCoreKernelsAsync, EnsurePackKernelsAsync, EnsurePackLsfKernelsAsync, EnsureSwitchKernelsAsync, EnsureStereoKernelsAsync, EnsureCbrKernelsAsync,
-        EnsureQuantizeKernelsAsync, EnsureVbrKernelsAsync, EnsureAverageKernelsAsync, EnsureInfoKernelsAsync, EnsureInt32KernelsAsync);
+        EnsureQuantizeKernelsAsync, EnsureVbrKernelsAsync, EnsureAverageKernelsAsync, EnsureIntensityKernelsAsync, EnsureInfoKernelsAsync, EnsureInt32KernelsAsync);
 
     /// <summary>
     /// Compile and load every kernel <see cref="EncodeAsync(ReadOnlyMemory{float}, int, int, Mp3EncodeOptions?)"/> uses, then
@@ -418,6 +432,7 @@ public sealed class Mp3EncoderGpu : IDisposable
         if (o.AverageKbps is { } average && (average < 8 || average > (lsf ? 160 : 320))) throw new ArgumentOutOfRangeException(nameof(options), $"AverageKbps is 8..{(lsf ? 160 : 320)} at {sampleRate} Hz.");
         if (o.VbrQuality is < 0 or > 9) throw new ArgumentOutOfRangeException(nameof(options), "VbrQuality is 0..9.");
         if (!Enum.IsDefined(o.ChannelMode)) throw new ArgumentOutOfRangeException(nameof(options), "No such channel mode.");
+        if (o.IntensityStereoFrom is < 0 || o is { IntensityStereoFrom: not null, MidSide: false }) throw new ArgumentException("IntensityStereoFrom is a frequency, for joint stereo.", nameof(options));
         if (!Enum.IsDefined(o.Emphasis)) throw new ArgumentOutOfRangeException(nameof(options), "No such emphasis.");
         int brBase = lsf ? 16 : 0;
         bool free = !vbr && o.FreeFormat;   // bit rate index 0
@@ -453,13 +468,16 @@ public sealed class Mp3EncoderGpu : IDisposable
         int infoBytes = !o.WriteInfoFrame ? 0 : (int)((long)coeff * (free ? o.BitrateKbps : Mp3Tables.BitratesKbps[brBase + infoIndex]) / sampleRate);
         if (free && infoBytes < infoNeed) infoBytes = 0;   // all frames of a free format have one size
         long num = (long)coeff * (vbr ? 0 : o.BitrateKbps);   // CBR bytes per frame = num / rate
+        // the directions of a granule of short blocks need up to 144 bits (MPEG-1: 108): a frame has to have twice as many
+        bool intensity = channels == 2 && o.IntensityStereoFrom is not null && (vbr || (num / sampleRate - 4 - sideBytes) * 8 >= 2 * granulesPerFrame * (lsf ? 144 : 108));
         var a = _accelerator;
         // the kernels this encode needs (each group compiles on its first use), started together
         var groups = new List<Func<Task>> { EnsureCoreKernelsAsync, lsf ? EnsurePackLsfKernelsAsync : EnsurePackKernelsAsync };
         if (!o.ForceLongBlocks) groups.Add(EnsureSwitchKernelsAsync);
         if (channels == 2) groups.Add(EnsureStereoKernelsAsync);
-        if (vbr) groups.Add(EnsureVbrKernelsAsync);
+        if (intensity) groups.Add(EnsureIntensityKernelsAsync);
         if (o.AverageKbps is not null) groups.Add(EnsureAverageKernelsAsync);
+        if (vbr) groups.Add(EnsureVbrKernelsAsync);
         else { groups.Add(EnsureCbrKernelsAsync); groups.Add(EnsureQuantizeKernelsAsync); }
         if (infoBytes > 0) groups.Add(EnsureInfoKernelsAsync);
         await KernelLoadBatch.TogetherAsync(a, groups.ToArray());
@@ -555,6 +573,20 @@ public sealed class Mp3EncoderGpu : IDisposable
             int n = Math.Min(UnitChunk, units - first);
             _psy(n, xr.View, tables.View, side.View, psy.View, psyScratch.View, xmin.View, maskScale, first);
             await pacer.LaunchedAsync(nameof(_psy));
+        }
+        if (intensity)
+        {
+            // the first bands that begin at the frequency or above it (a line is rate / 1152 wide, one of a short block three times that); the highest with a scalefactor always has a direction
+            var ints = IntTables(sampleRate);
+            double line = o.IntensityStereoFrom!.Value * 1152.0 / sampleRate;
+            int fromLong = 0, fromShort = 0;
+            while (fromLong < 20 && ints[K.IBounds + fromLong] < line) fromLong++;
+            while (fromShort < 11 && ints[K.IShort + fromShort] * 3 < line) fromShort++;
+            for (int first = 0; first < granules; first += UnitChunk)
+            {
+                _intensity(Math.Min(UnitChunk, granules - first), xr.View, xmin.View, side.View, tables.View, fromLong, fromShort, lsf ? 1 : 0, first);
+                await pacer.LaunchedAsync(nameof(_intensity));
+            }
         }
         if (channels == 2)
         {

@@ -64,6 +64,7 @@
 - **NEW: MP3 files with an average bit rate** (`Mp3EncodeOptions.AverageKbps`: variable, and the average is met within 1 %) **and of free format** (`FreeFormat`: any bit rate from 8 to 640 kbps;
   few decoders play them, `Mp3DecoderGpu` does).
 - **NEW: MP3 mixed blocks** (`Mp3EncodeOptions.MixedBlocks`): the bass keeps its long window while an attack gets short ones.
+- **NEW: MP3 intensity stereo** (`Mp3EncodeOptions.IntensityStereoFrom`), for stereo at low bit rates: the high bands share one sound and each has a direction.
 - **NEW: BC1 to BC5 and BC7 textures that compress better** (`BcnRateDistortionGpu`): blocks take over bytes from the blocks before them where that costs little quality, so
   Deflate, LZ4 or GDeflate make a smaller file of them. All settings of bc7enc_rdo, and its blocks; also for BC2, the signed formats and BC1 with alpha, which it does not have.
   On a 1024x1024 BC7 texture the deflated size falls by 13 % at a lambda of 2.
