@@ -965,7 +965,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 Load(next);
                 int at = Av1FramesAhead.AtRatio(steps, InterQuantizer(), Av1AheadSteps[Math.Min(coming.Count, Av1AheadSteps.Length - 1)]);
                 Task<int> HiddenFrameAsync(int index) => _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, index, av1Tiles, output.View, maxIntraPercent: planned == null ? 50 : 100);
-                _av1Inter!.CodeAhead = true;
+                _av1Inter!.CodeAhead = next - k;
                 int length = await HiddenFrameAsync(at);
                 if (planned == null && length > KeyBytesAt(at))
                 {
@@ -973,7 +973,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     length = 0;
                 }
                 if (length > 0) (length, at) = await FitAsync(length, at, HiddenFrameAsync, _av1Inter.UndoFrame);
-                _av1Inter.CodeAhead = false;
+                _av1Inter.CodeAhead = null;
                 if (length == 0)
                 {
                     // another scene begins before that picture: it is of no use to those before the cut, and those after it start with a key frame

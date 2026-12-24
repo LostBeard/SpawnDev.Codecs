@@ -17,7 +17,8 @@
 // what files have, with every transform type for inter blocks, and that with each of AV1_BENCH_OLDER too; AV1_BENCH_HALVES: what files have, with blocks of 16x8 and 8x16 that
 // have to be so many steps closer (HalvesSteps, such as 0.75); AV1_BENCH_OVERLAP: the same with overlapped block motion (OverlapSteps, such as 0.25).
 // AV1_BENCH_AHEAD: what files have, with hidden frames: pictures a group / how many wait at once / the quantizer steps of each of these against the frames without any, and those of the
-// frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above); AV1_BENCH_LAG: how many frames libaom looks ahead.
+// frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above),
+// AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_LAG: how many frames libaom looks ahead.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -137,6 +138,7 @@ public abstract partial class CodecsTestBase
                     e.FramesAhead = levels;
                     e.CompoundPrediction = true;
                     e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.OlderReference = tools;
+                    e.OrderHints = Environment.GetEnvironmentVariable("AV1_BENCH_ORDERHINTS") != "0";
                     return e;
                 }));
             }
@@ -219,9 +221,9 @@ public abstract partial class CodecsTestBase
                         {
                             for (int next; hides && f > 0 && (next = Av1FramesAhead.Next(waiting, f, plan.Steps.Length, Math.Min(f - 1 + plan.Group, clip.Count - 1))) >= 0; waiting.Add(next))
                             {
-                                enc.CodeAhead = true;
+                                enc.CodeAhead = next - f;
                                 await CodeAsync(next, Av1FramesAhead.AtRatio(quantizerSteps, q, plan.Steps[waiting.Count]));
-                                enc.CodeAhead = false;
+                                enc.CodeAhead = null;
                             }
                             if (waiting.Count > 0 && waiting[^1] == f)
                             {

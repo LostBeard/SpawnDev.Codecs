@@ -100,6 +100,7 @@ public abstract partial class CodecsTestBase
                 ("lossless, one ahead", 176, 144, 0, 3, 1, false, true, 5, Av1NoisySample, Files, default),
                 ("4:4:4, 10 bits, every tool, two ahead", 208, 146, 80, 4, 2, true, true, 6, Av1NoisySample, Every, deep),
                 ("grey only, two ahead", 208, 146, 80, 4, 2, true, true, 6, Av1NoisySample, Files, grey),
+                ("files' tools, three ahead, no order hints", 330, 190, 100, 8, 3, false, true, 10, Av1NoisySample, Files, default),
             })
             {
                 string what = $"{w}x{h} q{q}, {name}";
@@ -108,6 +109,7 @@ public abstract partial class CodecsTestBase
                     var tiles = layouts.GetTileLayout(w, h);
                     using var enc = make();
                     enc.FramesAhead = ahead;
+                    enc.OrderHints = !name.Contains("no order hints");
                     enc.OlderReference = older;
                     enc.OlderInterval = 3;
                     enc.CompoundPrediction = pairs;
@@ -115,12 +117,12 @@ public abstract partial class CodecsTestBase
                     var units = new List<byte[]>();
                     var recons = new byte[frames][];
                     var open = new List<byte>();   // the hidden frames of the next temporal unit
-                    int alone = 0, both = 0, small = 0, hidden = 0;
+                    int alone = 0, both = 0, small = 0, hidden = 0, flags = 0, flagged = 0;
 
                     async Task CodeAsync(int f, bool isAhead, int waiting)
                     {
                         var (y, u, v) = Av1ReferencePicture(sample, w, h, f, format);
-                        enc.CodeAhead = isAhead;
+                        enc.CodeAhead = isAhead ? f - units.Count : null;   // as many as are not shown yet before it
                         byte[] part = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
                         if (f > 0 && f <= span)
                         {
@@ -133,6 +135,10 @@ public abstract partial class CodecsTestBase
                         {
                             int[] n = await enc.CountReferencesAsync();
                             alone += n[5];
+                            var (skipBlocks, skipUnits) = await enc.CountSkipModesAsync();
+                            flags += skipBlocks;
+                            flagged += skipUnits;
+                            if (enc.LastSyntax.SkipModes != skipBlocks > 0) failures.Add($"{what}: frame {f} has {skipBlocks} blocks with skip_mode and says {enc.LastSyntax}");
                             small += n[4] + n[6];
                             if (waiting > 0) both += n[3];
                             if ((waiting > 0) != (n[5] + (waiting > 0 ? n[3] : 0) > 0)) failures.Add($"{what}: frame {f} with {waiting} ahead has {n[5]} blocks from the one ahead, {n[3]} of two references");
@@ -180,6 +186,7 @@ public abstract partial class CodecsTestBase
                     if (alone == 0) failures.Add($"{what}: no block predicts from a frame ahead alone");
                     if ((both == 0) == pairs) failures.Add($"{what}: {both} blocks predict from both sides");
                     if (small == 0 && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block predicts from a frame ahead");
+                    if (!enc.OrderHints & flags > 0 | name.EndsWith("three ahead, older reference") & flags == 0) failures.Add($"{what}: {flags} blocks with skip_mode");
                     if (units.Count != frames) failures.Add($"{what}: {units.Count} temporal units, {frames} frames");
                     using var dec = new Av1DecoderGpu(acc);
                     for (int f = 0; f < units.Count; f++)
@@ -187,7 +194,7 @@ public abstract partial class CodecsTestBase
                         var decoded = await dec.DecodePacketAsync(units[f]);
                         if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{what}, frame {f}: decodes to {(decoded == null ? "nothing" : "another picture than the encoder's reconstruction")}");
                     }
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames} frames, {hidden} of them ahead, of {string.Join(" ", units.Select(x => x.Length))} B; {alone} blocks from the frame ahead, {both} from both sides, {small} of these 8x8");
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames} frames, {hidden} of them ahead, of {string.Join(" ", units.Select(x => x.Length))} B; {alone} blocks from the frame ahead, {both} from both sides, {small} of these 8x8, {flags} with skip_mode ({flagged} units of 8x8)");
                     if (!FfmpegOracle.IsAvailable()) continue;
                     string pixels = format.Monochrome ? "gray" : format.Chroma == ChromaSampling.Yuv444 ? "yuv444p10le" : "yuv420p";
                     var pictures = FfmpegOracle.DecodeVideo(units.SelectMany(x => x).ToArray(), ".obu", pixels, format.Monochrome ? w * h : recons[0].Length);

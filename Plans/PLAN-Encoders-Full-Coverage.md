@@ -230,7 +230,10 @@ reference_select = 0, every global motion type IDENTITY.
          As written: no key frame while a hidden frame waits (a flash inside a group is coded as intra blocks); the quantizer steps of each level are `Av1AheadSteps` / `Av1BetweenSteps`, all 1
          until measured. Open: the search in more than the nearest frame ahead; which frame the older reference should be when hidden ones are the best pictures; the level's header rate
          (MaxHeaderRate counts every show_existing_frame too: above 100 frames a second in small pictures a pyramid may need the next level).
-      5. Order hints after that, for what only they allow: skip_mode, distance weights (compound_idx), vectors of the reference frames (use_ref_frame_mvs), sign biases.
+      5. Order hints after that, for what only they allow. WRITTEN 2026-12-24, not compiled: `OrderHints` (on with frames ahead; 7 bits), the sign bias of ALTREF_FRAME (vectors predicted
+         from the other direction are mirrored) and skip_mode (its two references are always the pairs' own two; AV1_BENCH_ORDERHINTS=0 is without). Open: the price of skip_mode where large
+         blocks and coefficients are chosen; vectors of the reference frames (use_ref_frame_mvs: the decoder's projection on the encoder's side); distance weights (compound_idx), which a
+         pyramid hardly needs, as its two distances are nearly always the same.
       6. The hidden picture filtered over its neighbours in time (libaom's and libvpx's do that): clean-room from the papers, or libaom's own (BSD 2-Clause).
       Judges as always: our decoder and ffmpeg against the reconstruction, every shown picture in its place, BD-rate against libaom with its own frames ahead (the bench now runs it without).
 

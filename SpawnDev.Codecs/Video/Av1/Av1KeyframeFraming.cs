@@ -32,6 +32,17 @@ internal enum Av1SequenceTools
     Restoration = 4,
     /// <summary>seq_force_screen_content_tools: every DC_PRED block then says whether it has a palette. Vectors stay in quarter pixels, and no block is copied from its own frame.</summary>
     Palette = 8,
+    /// <summary>enable_order_hint: every frame then says when it is shown (<see cref="Av1OrderHints"/>), which mirrors the vectors predicted from the other direction and allows skip_mode.</summary>
+    OrderHints = 16,
+}
+
+/// <summary>When an inter frame is shown, counted in frames from its key frame on, and when those in the eight slots are, for a stream with <see cref="Av1SequenceTools.OrderHints"/>.</summary>
+internal readonly record struct Av1OrderHints(int Own, int[] Slots)
+{
+    /// <summary>OrderHintBits: distances of less than 64 frames.</summary>
+    public const int Bits = 7;
+    /// <summary>What a header says of a count.</summary>
+    public static int Coded(int hint) => hint & ((1 << Bits) - 1);
 }
 
 /// <summary>
@@ -70,7 +81,7 @@ internal readonly record struct Av1FrameSlots(int Last = 0, int Older = 0, int A
 /// <param name="Pairs">Every block says whether it has one reference or two (reference_select).</param>
 /// <param name="AllTypes">The blocks may have any transform type their size allows (reduced_tx_set 0).</param>
 /// <param name="Overlaps">Blocks of one reference beside an inter block say whether they overlap it (is_motion_mode_switchable).</param>
-internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false);
+internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false, bool SkipModes = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -142,12 +153,12 @@ internal static class Av1KeyframeFraming
     internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen,
         int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
         Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default,
-        Av1InterSyntax syntax = default)
+        Av1InterSyntax syntax = default, Av1OrderHints order = default)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, new Av1LevelSignal(Av1Level.MaximumParameters, 0), cdef != null, tools, format));
         byte[] prefix = syntax.Slots.Follows ? System.Array.Empty<byte>() : Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
-        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities, syntax);
+        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities, syntax, order);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
         bLen = header.Length;
@@ -274,7 +285,8 @@ internal static class Av1KeyframeFraming
             EnableMaskedCompound = false,
             EnableWarpedMotion = false,
             EnableDualFilter = false,
-            EnableOrderHint = false,
+            EnableOrderHint = (tools & Av1SequenceTools.OrderHints) != 0,
+            OrderHintBitsMinus1 = Av1OrderHints.Bits - 1,
             SeqChooseScreenContentTools = false,
             SeqForceScreenContentTools = (tools & Av1SequenceTools.Palette) != 0 ? 1 : 0,
             SeqChooseIntegerMv = (tools & Av1SequenceTools.Palette) == 0,   // with screen content tools: force_integer_mv 0 for every frame, no bit in its header
@@ -380,7 +392,7 @@ internal static class Av1KeyframeFraming
         // FrameIdNumbersPresent=false: no current_frame_id.
         // KeyFrame is not SwitchFrame, SH not reduced -&gt; emit frame_size_override.
         bw.WriteFlag(false); // frame_size_override -&gt; SH defaults define frame size.
-        // SH.EnableOrderHint=false: no order_hint.
+        if (sh.EnableOrderHint) bw.WriteBits(0, sh.OrderHintBits);   // order_hint: the others count from here
         // KeyFrame visible: refresh_frame_flags is implicit 0xFF, no bit.
         // frame_size_override=false: no frame_size emission.
 
@@ -508,7 +520,8 @@ internal static class Av1KeyframeFraming
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
-        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1InterSyntax syntax = default)
+        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1InterSyntax syntax = default,
+        Av1OrderHints order = default)
     {
         var bw = new Av1BitWriter();
         bw.WriteFlag(false);                            // show_existing_frame
@@ -519,10 +532,15 @@ internal static class Av1KeyframeFraming
         bw.WriteFlag(isFixed);                          // error_resilient_mode
         bw.WriteFlag(isFixed);                          // disable_cdf_update
         bw.WriteFlag(false);                            // frame_size_override_flag
+        if (sh.EnableOrderHint) bw.WriteBits(Av1OrderHints.Coded(order.Own), sh.OrderHintBits);
         // primary_ref_frame: NONE when error resilient, no bits; else LAST_FRAME's place in ref_frame_idx, or 7: NONE
         if (!isFixed) bw.WriteBits(probabilities == Av1Probabilities.Continued ? 0 : 7, 3);
         bw.WriteBits(1 << syntax.Slots.Target, 8);      // refresh_frame_flags
-        // error_resilient_mode && enable_order_hint: no ref_order_hint[]; frame_refs_short_signaling = 0 (no order hints)
+        if (sh.EnableOrderHint)
+        {
+            for (int slot = 0; isFixed && slot < 8; slot++) bw.WriteBits(Av1OrderHints.Coded(order.Slots[slot]), sh.OrderHintBits);   // ref_order_hint, error resilient
+            bw.WriteFlag(false);                        // frame_refs_short_signaling
+        }
         // ref_frame_idx[LAST .. ALTREF]
         for (int rf = 1; rf < 8; rf++)
             bw.WriteBits(rf == Av1InterEncodeKernels.OlderFrame ? syntax.Slots.Older : rf == Av1InterEncodeKernels.AheadFrame ? syntax.Slots.Ahead : syntax.Slots.Last, 3);
@@ -533,13 +551,16 @@ internal static class Av1KeyframeFraming
         bw.WriteFlag(everyBlocks);                      // is_filter_switchable
         if (!everyBlocks) bw.WriteBits(syntax.Filter, 2);   // interpolation_filter
         bw.WriteFlag(syntax.Overlaps);                  // is_motion_mode_switchable
-        // no order hints: use_ref_frame_mvs = 0 (no bit)
+        // enable_ref_frame_mvs = 0: no use_ref_frame_mvs
         if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf
 
         int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0);
 
         bw.WriteFlag(syntax.Pairs);                     // reference_select (frame_reference_mode)
-        // skip_mode: not allowed without order hints; allow_warped_motion: no (error resilient)
+        // skip_mode_present: allowed with order hints and two references that differ, as those of pairs always do (SkipModeFrame: LAST_FRAME, the nearest before, and the nearest ahead or,
+        // where none is, the older one: the pairs' own two)
+        if (sh.EnableOrderHint & syntax.Pairs) bw.WriteFlag(syntax.SkipModes);
+        // allow_warped_motion: no (error resilient)
         bw.WriteFlag(!syntax.AllTypes);                 // reduced_tx_set
         for (int rf = 0; rf < 7; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
         // film_grain_params_present = 0

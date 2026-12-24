@@ -2006,6 +2006,12 @@ internal static class Av1InterEncodeKernels
         int l = left ? (miRow * p.FrameMiCols + miCol - 1) * Av1Mi.Stride : -1;
 
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+        if (constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & keyFrame == 0 & bsize != Block4x4)
+        {
+            // skip_mode: both references, both nearest vectors, the regular filter and no coefficients, all in this one flag
+            Bool(sym, slotBase, ref n, Av1ContextLayout.SkipModeCdfs + ((a >= 0 ? mi[a + Av1Mi.SkipMode] : 0) + (l >= 0 ? mi[l + Av1Mi.SkipMode] : 0)) * 3, mi[own + Av1Mi.SkipMode]);
+            if (mi[own + Av1Mi.SkipMode] != 0) return;
+        }
         int skipCtx = (a >= 0 ? mi[a + Av1Mi.Skip] : 0) + (l >= 0 ? mi[l + Av1Mi.Skip] : 0);
         Bool(sym, slotBase, ref n, Av1ContextLayout.SkipTxfmCdfs + skipCtx * 3, mi[own + Av1Mi.Skip]);
         bool intra = mi[own + Av1Mi.RefFrame] == 0;
@@ -2160,7 +2166,7 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>
     /// Mode pass: thread = one 8x8 unit (raster, half the mode-info grid each way). The unit that starts a block writes the block's
-    /// mode to <paramref name="modes"/>, its ref_mv_idx &lt;&lt; 8: the cheapest that gives its vector, with the probabilities the frame starts from
+    /// mode to <paramref name="modes"/>, its ref_mv_idx &lt;&lt; 8, and 1 &lt;&lt; 16 where the frame has skip_mode and that says all of the block: the cheapest that gives its vector, with the probabilities the frame starts from
     /// (<paramref name="prices"/>, Av1LargeTransformKernels.PricesLength). The grid's modes are still ModeInfoKernel's: the stack's vectors do not depend
     /// on them, the contexts may differ from those it is coded with. <paramref name="predictors"/>: the most entries of the stack a mode may choose from.
     /// </summary>
@@ -2184,7 +2190,10 @@ internal static class Av1InterEncodeKernels
         bool highPrecision = constants[MetaAt + Av1FrameMeta.AllowHp] != 0;
         int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], highPrecision, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], highPrecision, false);
         int filterPrice = 0;   // of every mode but GLOBALMV
-        if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter)
+        // skip_mode, where both vectors are the nearest ones too: one flag, less than any mode's symbols (with it, the frame's pairs are of the two references it stands for)
+        bool switchable = constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter;
+        bool skips = constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & pair & mi[own + Av1Mi.Skip] != 0 & (!switchable | (mi[own + Av1Mi.InterpFilter] & 0xFFFF) == 0);
+        if (switchable)
         {
             int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;
             filterPrice = Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(mi[own + Av1Mi.InterpFilter] & 0xFFFF,
@@ -2220,7 +2229,9 @@ internal static class Av1InterEncodeKernels
             {
                 int price = mode == GlobalMvMode | mode == GlobalGlobalMvMode ? 0 : filterPrice;
                 InterMode<Av1SymbolPrice>(prices, 0, ref price, loc, count, modeContext, mode, index, mv, mv1, highPrecision);
-                if (price < best) { best = price; modes[unit] = mode | index << 8; }
+                bool flag = skips & mode == NearestNearestMvMode;
+                if (flag) price = 0;
+                if (price < best) { best = price; modes[unit] = mode | index << 8 | (flag ? 1 << 16 : 0); }
             }
         }
     }
@@ -2233,7 +2244,14 @@ internal static class Av1InterEncodeKernels
         if (mi[m + Av1Mi.RefFrame] == 0) return;   // an intra block has its mode, and four 4x4 blocks have one each
         int mode = modes[(origin >> 17) * (p.FrameMiCols >> 1) + ((origin & 0xFFFF) >> 1)];
         mi[m + Av1Mi.YMode] = mode & 255;
-        mi[m + Av1Mi.RefMvIdx] = mode >> 8;
+        mi[m + Av1Mi.RefMvIdx] = (mode >> 8) & 255;
+        mi[m + Av1Mi.SkipMode] = mode >> 16;
+    }
+
+    /// <summary>One thread per mode-info cell: <paramref name="count"/>[0] gets the cells of blocks with skip_mode.</summary>
+    public static void CountSkipModesKernel(Index1D i, ArrayView<int> mi, ArrayView<int> count)
+    {
+        if (mi[i * Av1Mi.Stride + Av1Mi.SkipMode] != 0) Atomic.Add(ref count[0], 1);
     }
 
     /// <summary>
