@@ -39,6 +39,9 @@
 - **NEW: Photoshop files can be read** (`PsdDecoderGpu`, and through `ImageDecoderGpu`): PSD and PSB, 1 to 32 bits a sample, every colour mode and compression; the merged picture,
   every layer with its facts (name, place, blend mode, opacity, group, masks), any single channel, and the metadata. `PsdBlendMode` has `Dissolve`, `DarkerColor`, `LighterColor` and
   `PassThrough` (for groups) now.
+- **NEW: Photoshop files of every kind** (`PsdEncoderGpu`): PSB, 16 and 32 bits, gray, CMYK, Lab, duotone, indexed, bitmap and multichannel documents (`PsdDocument.ColorMode`, `Samples`), groups,
+  masks, clipped layers, fill opacity, saved selections and spot colours (`Channels`), zlib or no compression, resolution, ICC, EXIF, XMP, and any other resource or block as it is. Files of
+  8-bit RGB documents keep their layers and pixels as they were, and have a resolution (72 dpi) now. `PsdBlendMode.PassThrough` is refused on a layer that is no group.
 - **NEW: AVIF pictures and animations** (`AvifDecoderGpu`, and through `ImageDecoderGpu`): every chroma format and none, 8, 10 and 12 bits (`PixelFormat.Rgba16` keeps them),
   alpha of any kind, multiplied colours, grids (chroma is interpolated across the seams), layers, clean aperture, rotation and mirroring (`AvifDecodeOptions.ApplyTransforms`),
   colour profiles, EXIF and XMP. Colours are converted exactly by the matrix, range and primaries the file names. Animations have the functions of the other formats.

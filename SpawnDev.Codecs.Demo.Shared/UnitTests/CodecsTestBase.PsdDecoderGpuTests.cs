@@ -284,7 +284,7 @@ public abstract partial class CodecsTestBase
             using var enc = new PsdEncoderGpu(acc);
             using var dec = new PsdDecoderGpu(acc);
             const int w = 90, h = 61;
-            var modes = Enum.GetValues<PsdBlendMode>().Where(m => m is not (PsdBlendMode.GrainExtract or PsdBlendMode.GrainMerge)).ToArray();
+            var modes = Enum.GetValues<PsdBlendMode>().Where(m => m is not (PsdBlendMode.GrainExtract or PsdBlendMode.GrainMerge or PsdBlendMode.PassThrough)).ToArray();
             var layers = modes.Select((m, i) => new PsdLayer
             {
                 Name = $"Ebene {i} \u00e4\u4e2d", Left = i * 3 - 20, Top = 30 - i * 2, Width = 1 + i * 5 % 37, Height = 1 + i * 7 % 23, Blend = m, Opacity = (byte)(255 - i), Visible = i % 3 != 0,

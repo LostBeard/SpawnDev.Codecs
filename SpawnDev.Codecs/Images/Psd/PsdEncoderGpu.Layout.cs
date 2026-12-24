@@ -235,7 +235,7 @@ public sealed partial class PsdEncoderGpu
                 throw new ArgumentException($"Rows of {s.RowBytes} bytes can be too long for run lengths in a PSD: write a PSB (LargeDocument) or take another compression.", name);
         return shape;
 
-        (ReadOnlyMemory<byte>, ArrayView1D<byte, Stride1D.Dense>?) Pixels(string what, ReadOnlyMemory<byte> rgba, ArrayView1D<byte, Stride1D.Dense>? rgbaView, ReadOnlyMemory<byte> samples, ArrayView1D<byte, Stride1D.Dense>? samplesView)
+        (ReadOnlyMemory<byte> Managed, ArrayView1D<byte, Stride1D.Dense>? Device) Pixels(string what, ReadOnlyMemory<byte> rgba, ArrayView1D<byte, Stride1D.Dense>? rgbaView, ReadOnlyMemory<byte> samples, ArrayView1D<byte, Stride1D.Dense>? samplesView)
         {
             if (rgbaView == null && rgba.IsEmpty) return (samples, samplesView);
             if (samplesView != null || !samples.IsEmpty) throw new ArgumentException($"{what} has its pixels twice, in Rgba and in Samples.", name);
@@ -341,9 +341,9 @@ public sealed partial class PsdEncoderGpu
     {
         w.I32(l.Top); w.I32(l.Left); w.I32(l.Top + l.Height); w.I32(l.Left + l.Width);
         w.U16(channels.Count);
-        foreach (var (id, slot) in channels)
+        foreach (var (channel, slot) in channels)
         {
-            w.U16(id);
+            w.U16(channel);
             w.Size(2 + (slot < 0 ? 0 : lengths[slot]));
         }
         bool group = l.Kind is PsdLayerKind.OpenGroup or PsdLayerKind.ClosedGroup, empty = l.Width == 0;

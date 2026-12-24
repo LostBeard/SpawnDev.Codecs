@@ -27,7 +27,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 | AVIF | stills, alpha, grids, layers, sequences, every depth and chroma format: right on Velocity (2026-12-24), GPUs to come. Missing: ICtCp and constant luminance matrices, the gain map itself, `sato` / `tmap` items | stills and animations, 4:2:0 and 4:0:0 with 8 bits, alpha, orientation, ICC / EXIF / XMP: right on Velocity (2026-12-24; ffmpeg and libavif show the same pictures), GPUs to come. Missing: 4:4:4, 4:2:2, 10 and 12 bits, lossless (AV1 encoder), grids for large pictures |
 | GIF | complete | complete: k-means palettes (part101, right on Velocity and the CPU 2026-12-24), interlaced output and frames that are only the changed rectangle (part103, not run yet) |
 | BMP | BI_JPEG / BI_PNG rejected; RLE refused on WebGL | every layout, RLE4 / RLE8, top-down, resolution, ICC (part102, right on Velocity and the CPU 2026-12-24) |
-| PSD | PSD and PSB, every depth, colour mode, compression, layers, masks, channels, metadata (part104, not run yet). Left out on purpose: composing layers, effects and text (that is an editor) | v1 RGB 8-bit RLE only: no PSB, 16/32-bit, CMYK, masks (part105) |
+| PSD | PSD and PSB, every depth, colour mode, compression, layers, masks, channels, metadata (part104: psd-tools reads the same from 647 of its test files). Left out on purpose: composing layers, effects and text (that is an editor) | PSD and PSB, every colour mode, depth and compression, groups, masks, further channels, metadata (part105, not run yet) |
 | BCn | complete (part100) | every format (part100); bc7enc's default settings only, BC1 / BC3 at etcpak's quality only; ETC2/ASTC later |
 
 ## Audio
@@ -56,7 +56,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 3. ~~VP9 decoder profiles 1-3~~ DONE.
 4. Video encoders: VP8 and VP9 have their tools (VP9's to be run in the browsers), AV1's are in work; of the rate control the crf is open (R5).
 5. Opus SILK/hybrid encoder (done); Vorbis encoder (done); MP3 encoder features.
-6. JPEG decode modes; PNG quantizing (written, part101); WebP lossy partitions + options; BCn BC2/BC6H (done, part100); PSD (reader part104, writer to follow); compression levels.
+6. JPEG decode modes; PNG quantizing (written, part101); WebP lossy partitions + options; BCn BC2/BC6H (done, part100); PSD (done, parts 104 and 105); compression levels.
 
 Test coverage note: the VP8, VP9 and AV1 decoders run their references' conformance vectors. Every item above lands with the
 reference's own vectors or a byte-exact oracle comparison, not a round trip through our own code.

@@ -135,7 +135,8 @@ public abstract partial class CodecsTestBase
             using var enc = new PsdEncoderGpu(acc);
             var modes = Enum.GetValues<PsdBlendMode>();
             Equal(30, modes.Length, "blend modes");
-            var layers = modes.Select((m, i) => new PsdLayer { Name = m.ToString(), Left = i, Top = i, Width = 3, Height = 2, Blend = m, Rgba = PsdPixels(3, 2, i, 2) }).ToArray();
+            // (pass through is a group's; PsdEncoderGpu_EveryModeDepthAndCompression has one)
+            var layers = modes.Where(m => m != PsdBlendMode.PassThrough).Select((m, i) => new PsdLayer { Name = m.ToString(), Left = i, Top = i, Width = 3, Height = 2, Blend = m, Rgba = PsdPixels(3, 2, i, 2) }).ToArray();
             var doc = new PsdDocument { Width = 40, Height = 40, Layers = layers, Composite = new PsdComposite { Rgba = CompositeOf(40, 40, 1) } };
             byte[] file = await enc.EncodeAsync(doc);
             ComparePsd(doc, file);

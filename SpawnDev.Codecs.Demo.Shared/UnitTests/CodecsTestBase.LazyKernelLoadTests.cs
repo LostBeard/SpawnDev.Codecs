@@ -220,13 +220,14 @@ public abstract partial class CodecsTestBase
             using var pngDec = new PngDecoderGpu(acc);
             using var pngEnc = new PngEncoderGpu(acc);
             using var psdDec = new PsdDecoderGpu(acc);
+            using var psdEnc = new PsdEncoderGpu(acc);
             using var webpDec = new WebPDecoderGpu(acc);
             using var webpLossless = new WebPLosslessEncoderGpu(acc);
             using var webpLossy = new WebPLossyEncoderGpu(acc);
             using var bcnEnc = new BcnEncoderGpu(acc);
             using var bcnDec = new BcnDecoderGpu(acc);
             Equal(ci, Count(), "kernels loaded by the image codec constructors (BMP, GIF, JPEG, PNG decoders and encoders, " +
-                "PsdDecoderGpu, WebPDecoderGpu, WebPLosslessEncoderGpu, WebPLossyEncoderGpu, BcnEncoderGpu, BcnDecoderGpu)");
+                "PsdDecoderGpu, PsdEncoderGpu, WebPDecoderGpu, WebPLosslessEncoderGpu, WebPLossyEncoderGpu, BcnEncoderGpu, BcnDecoderGpu)");
 
             // The codecs need scatter stores (their tests are NotOnWebGL): the constructor checks above run on every
             // backend, the warm-ups and the work below where the codecs run.
@@ -244,6 +245,7 @@ public abstract partial class CodecsTestBase
                 ("GifDecoderGpu", gifDec.WarmUpAsync), ("GifEncoderGpu", gifEnc.WarmUpAsync),
                 ("JpegDecoderGpu", jpegDec.WarmUpAsync), ("JpegEncoderGpu", jpegEnc.WarmUpAsync),
                 ("PngDecoderGpu", pngDec.WarmUpAsync), ("PngEncoderGpu", pngEnc.WarmUpAsync), ("PsdDecoderGpu", psdDec.WarmUpAsync),
+                ("PsdEncoderGpu", () => psdEnc.WarmUpAsync(everyCompression: true)),
                 ("WebPDecoderGpu", webpDec.WarmUpAsync), ("WebPLosslessEncoderGpu", webpLossless.WarmUpAsync),
                 ("WebPLossyEncoderGpu", webpLossy.WarmUpAsync),
                 ("BcnEncoderGpu", () => bcnEnc.WarmUpAsync()), ("BcnDecoderGpu", bcnDec.WarmUpAsync), ("BcnDecoderGpu (BC6H)", bcnDec.WarmUpHalfAsync),
@@ -295,6 +297,8 @@ public abstract partial class CodecsTestBase
                     device.View.CopyFromCPU(psd);
                     await psdDec.ReadFileInfoAsync(device.View, psd.Length);
                 });
+            foreach (var c in Enum.GetValues<PsdCompression>())
+                await Step($"PsdEncoderGpu ({c})", async () => await psdEnc.EncodeAsync(PsdVariant(PsdColorMode.Rgb, 16, false, c, c, 0)));
             await Step("WebPLosslessEncoderGpu.EncodeAsync", async () => lossless = await webpLossless.EncodeAsync(rgba, w, h));
             await Step("WebPDecoderGpu.DecodeAsync (lossless)", async () =>
                 True((await webpDec.DecodeAsync(lossless)).Pixels.AsSpan().SequenceEqual(rgba), "WebP lossless round trip after the warm-ups is not lossless"));

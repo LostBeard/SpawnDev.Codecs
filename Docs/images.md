@@ -342,18 +342,51 @@ colours are those of psd-tools on 647 of its 648 test files (it cannot read the 
 
 ### Write
 
-`PsdEncoderGpu` writes a layered Photoshop file (version 1, 8 bits per channel, RGB, RLE): `PsdDocument` is the canvas size, the layers
-(bottom first) and the merged image (`PsdComposite`, required). A `PsdLayer` has its name (kept whole: Unicode in a `luni` block), its
-rectangle on the canvas (`Left` / `Top` may be negative and the layer may run past the canvas), `Width` x `Height`, RGBA8 pixels either as managed
-bytes (`Rgba`) or as an accelerator view (`RgbaView`), a `PsdBlendMode`, an opacity and a visible flag. `PsdComposite.HasAlpha` writes the merged
-image with an alpha channel (colours matted over white, the way Photoshop stores merged images, so a reader un-mattes them). Overloads:
-`EncodeAsync(doc, outputView)` (length returned, output of at least `GetMaxEncodedSize(doc)` bytes), `EncodeAsync(doc)` to a managed array, and in a browser
-`EncodeToUint8ArrayAsync(doc)`.
+```csharp
+using var psd = new PsdEncoderGpu(accelerator);
+byte[] file = await psd.EncodeAsync(new PsdDocument
+{
+    Width = 640, Height = 480,
+    Layers = new[]                                                        // the lowest first
+    {
+        new PsdLayer { Name = "Background", Width = 640, Height = 480, Rgba = background, HasAlpha = false },
+        new PsdLayer { Kind = PsdLayerKind.GroupEnd },                    // a group: its lower end, its layers, its upper end with name and blend mode
+        new PsdLayer { Name = "Logo", Left = -20, Top = 30, Width = 200, Height = 80, Rgba = logo, Blend = PsdBlendMode.Multiply, Opacity = 200 },
+        new PsdLayer { Name = "Marks", Kind = PsdLayerKind.OpenGroup, Blend = PsdBlendMode.PassThrough },
+    },
+    Composite = new PsdComposite { Rgba = merged },                       // the picture that programs without layers show
+});
+```
 
-The 29 blend modes of layers are Adobe's keys (26 of them measured on ComfyUI's files); grain extract and grain merge, which the format has no key for, are written as
-normal. Layers may be empty (a flat PSD), up to 8192 of them; canvas and layer sides up to 30,000. Read back pixel by pixel by psd-tools (layers, names,
-rectangles off the canvas, opacity, visibility, blend keys, merged image); Pillow's PSD plugin is not the oracle because it reads alpha-first layers
-in the wrong channel order. Not on WebGL (scatter stores).
+`PsdEncoderGpu` writes PSD files and PSB files (`LargeDocument`: sides of up to 300,000 pixels instead of 30,000), with up to 8192 layers or none. RGB documents of 8 bits take RGBA8
+pixels (`Rgba`, or `RgbaView` on the accelerator). Every other document takes `Samples` (`SamplesView`): the samples of its colour mode as the file has them, without a conversion,
+then one of transparency, pixel after pixel:
+
+| `ColorMode` | `BitDepth` | Samples of a pixel | Layers |
+|---|---|---|---|
+| `Rgb` | 8, 16, 32 | red, green, blue, transparency | yes |
+| `Grayscale` | 8, 16, 32 | gray, transparency | yes |
+| `Cmyk` | 8, 16 | four inks (0 is full ink), transparency | yes |
+| `Lab` | 8, 16 | L, a, b, transparency | yes |
+| `Duotone` | 8 | gray, transparency; the inks are in `ColorModeData` | yes |
+| `Indexed` | 8 | a number in `Palette`; `TransparentIndex` shows nothing | no |
+| `Bitmap` | 1 | one byte, under 128 is black | no |
+| `Multichannel` | 8, 16 | none: the channels are in `Channels` | no |
+
+16 bits are little endian, 32 bits are floats of linear light.
+
+- **Layers** have a name (kept whole, Unicode), a rectangle that may lie partly or wholly off the canvas, a blend mode, opacity and fill opacity, and flags (`Visible`, `Clipped`,
+  `TransparencyProtected`); a `Mask` with its density and feather, and a `JoinedMask` for layers with a vector mask too. What the writer has no name for (text, adjustments, effects) goes in as
+  it is with `Blocks`. Grain extract and grain merge, which the format has no key for, are written as normal.
+- **Channels** of the merged picture beyond its colours: saved selections, masks and spot colours (`Channels`, 56 in all with the colours). `PsdComposite.HasAlpha` adds transparency; in RGB
+  and gray the colours are then laid over white, as Photoshop stores them.
+- **Compression**: `LayerCompression` and `CompositeCompression`, one of `Raw`, `Rle`, `Zip`, `ZipPrediction`. By default as Photoshop: run lengths at 8 bits; at 16 and 32 bits zlib with
+  prediction for layers and none for the merged picture. `CompressionLevel` is that of zlib (0 to 4).
+- **Metadata**: `DotsPerInch`, `IccProfile`, `Exif`, `Xmp`, and any other in `Resources` and `Blocks`.
+
+`EncodeAsync(doc)` gives a managed array, `EncodeToUint8ArrayAsync(doc)` a `Uint8Array` in a browser, and `EncodeAsync(doc, outputView)` writes to the accelerator and returns the length
+(`GetMaxEncodedSize(doc)` bytes are always enough). A file is at most 2 GB. The writer does not compose layers: the merged picture is yours. `PsdDecoderGpu` and psd-tools read back
+every sample, fact and block. (Pillow's PSD plugin is no judge: it takes the channels of layers in the wrong order.) Not on WebGL (scatter stores).
 
 ## BCn textures
 

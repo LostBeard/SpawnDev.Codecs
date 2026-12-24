@@ -321,7 +321,7 @@ public sealed partial class PsdEncoderGpu : IDisposable
     private async Task ZipAsync(Shape shape, List<(Source Source, int Plane, int From)> planes, int end, bool merged, ArrayView1D<byte, Stride1D.Dense> output, Placer place, LaunchPacer pacer)
     {
         int size = _deflate.BlockSize;
-        var pieces = merged ? new List<(int From, int Length)> { (0, end) } : planes.Select(p => (p.From, (int)p.Source.PlaneBytes)).ToList();
+        var pieces = merged ? new List<(int From, int Length)> { (0, end) } : planes.Select(p => (p.From, Length: (int)p.Source.PlaneBytes)).ToList();
         var streams = new int[pieces.Count * PsdWrite.StreamInts];
         var table = new List<int>();
         for (int s = 0; s < pieces.Count; s++)
