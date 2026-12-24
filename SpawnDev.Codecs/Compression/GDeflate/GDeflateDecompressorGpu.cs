@@ -86,6 +86,8 @@ public sealed class GDeflateDecompressorGpu : IDisposable
     {
         None = 0, Truncated = 1, BadHeader = 2, BadTileTable = 3, BadBlockType = 4, BadCodeLengths = 5, BadHuffmanCode = 6,
         BadSymbol = 7, BadDistance = 8, TileLength = 9, OutputTooSmall = 10, Empty = 11,
+        /// <summary>The data are 2 GB or more, which one call does not decompress.</summary>
+        TooLarge = 12,
     }
 
     /// <summary>Thrown for a stream the decoder refuses; <see cref="Reason"/> says why, <see cref="Offset"/> where (input byte, or tile index).</summary>
@@ -277,6 +279,9 @@ public sealed class GDeflateDecompressorGpu : IDisposable
         int last = (int)((bits >> 2) & 0x3FFFFu);
         bool bad = (id != CodecId) | (magic != (id ^ 0xFF)) | (sizeIdx != 1) | (tiles == 0) | (last > TileSize);
         if (bad) { Fail(prm, GDeflateError.BadHeader, 0); return; }
+        // (the total and every position in the output are 32-bit numbers; 65535 tiles would be 4 GB)
+        long total = (long)tiles * TileSize - (last == 0 ? 0 : TileSize - last);
+        if (total > int.MaxValue) { Fail(prm, GDeflateError.TooLarge, tiles); return; }
         int data = 8 + 4 * tiles;
         if (data > length) { Fail(prm, GDeflateError.Truncated, 8); return; }
         // Entry 0 is the last tile's compressed size; entry i > 0 is tile i's offset from the data start.
@@ -295,7 +300,7 @@ public sealed class GDeflateDecompressorGpu : IDisposable
         prm[PTiles] = tiles;
         prm[PLastSize] = last;
         prm[PData] = data;
-        prm[PTotal] = tiles * TileSize - (last == 0 ? 0 : TileSize - last);
+        prm[PTotal] = (int)total;
         prm[PDone] = 0;
     }
 

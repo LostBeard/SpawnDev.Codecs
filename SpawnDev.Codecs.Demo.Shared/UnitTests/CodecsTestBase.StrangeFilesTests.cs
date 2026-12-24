@@ -2,6 +2,7 @@
 //
 // Files that say what is not so: they must be read as far as they make sense, or be refused, never make a decoder read outside of them.
 
+using SpawnDev.Codecs.Compression.GDeflate;
 using SpawnDev.Codecs.Images;
 using SpawnDev.Codecs.Images.Png;
 using SpawnDev.Codecs.Images.WebP;
@@ -61,6 +62,42 @@ public abstract partial class CodecsTestBase
                 }
                 catch (Exception e) { failures.Add($"list at 0x{at:X}: {Cause(e)}"); }
             Console.WriteLine($"[report] {acc.AcceleratorType}: EXIF lists outside of the file, {failures.Count} failures");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// A GDeflate stream has up to 65535 tiles of 64 KB, which is 4 GB: what does not fit in 32 bits is refused, before memory is taken and before anything is written. The table needs only
+    /// 4 bytes a tile, so that a file of 131 KB says so.
+    /// </summary>
+    [TestMethod(Timeout = 120000, Category = "NotOnWebGL")]
+    public async Task StrangeFiles_GDeflateOfMoreThan2GB()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            using var decoder = new GDeflateDecompressorGpu(acc);
+            var failures = new List<string>();
+            foreach (var (tiles, last) in new[] { (32767, 0), (32768, 1), (32768, 65535), (32768, 65536), (32768, 0), (32769, 0), (49152, 5), (65535, 0) })
+            {
+                // codec 4 and its complement, the number of tiles, 64 KB each (1) and the last one's bytes; a table of empty tiles
+                var file = new byte[8 + 4 * tiles];
+                (file[0], file[1]) = (4, 0xFB);
+                BinaryPrimitives.WriteUInt16LittleEndian(file.AsSpan(2), (ushort)tiles);
+                BinaryPrimitives.WriteInt32LittleEndian(file.AsSpan(4), 1 | last << 2);
+                long size = tiles * 65536L - (last == 0 ? 0 : 65536 - last);
+                using var on = DeviceVerify.Upload(acc, file);
+                try
+                {
+                    int says = await decoder.GetDecompressedLengthAsync(on.View, file.Length);
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: GDeflate, {file.Length} bytes that stand for {size}: length {says}");
+                    if (says != size) failures.Add($"{tiles} tiles: length {says}, is {size}");
+                    if (size > int.MaxValue) await decoder.DecompressAsync(file);
+                }
+                catch (GDeflateDecompressorGpu.GDeflateFormatException) when (size > int.MaxValue) { }
+                catch (Exception e) { failures.Add($"{tiles} tiles: {Cause(e)}"); }
+            }
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
