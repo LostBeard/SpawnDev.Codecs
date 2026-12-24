@@ -15,6 +15,7 @@
 
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.ILGPU;
 
 namespace SpawnDev.Codecs.Images.Png;
 
