@@ -16,6 +16,7 @@
 using ILGPU;
 using ILGPU.Runtime;
 using SpawnDev.Codecs.Audio.Opus;
+using SpawnDev.ILGPU;
 using System.Runtime.CompilerServices;
 
 namespace SpawnDev.Codecs.Images.Texture;
@@ -1041,7 +1042,7 @@ internal static class RgbcxKernels
                 if (first == second)
                 {
                     // equal ends would mean three colours
-                    s = second > 0 ? 0 : 0x55555555;
+                    s = second > 0 ? 0u : 0x55555555u;
                     if (second > 0) second--;
                     else first = 1;
                 }
