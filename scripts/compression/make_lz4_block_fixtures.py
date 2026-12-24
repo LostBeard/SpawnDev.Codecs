@@ -108,6 +108,15 @@ for level in (0, 2, 3, 9, 12):
 frame("huge", BIG, "t0,60000+p0,5536", 9, 4, 1, 0, 9)
 frame("huge", BIG, "t0,60000+p0,5536", 12, 6, 0)
 frame("huge", BIG, "t0,60000+p0,5536", 0, 6, 0)
+# matches and searches that go on far behind the end of a small wave: runs, periods short and long, copies, and what comes behind them
+WAVES = ["z0,400000", "t0,60000+z0,300000+t100,40000", "n9,3,256+c3,400000", "p0,60000+n1,10000,256+c70000,200000", "t0,50000+p0,50000+n3,70000,256+t20000,30000",
+         "n9,7,256+c7,131072+n8,1,256+c7,140000", "n9,1000,3+c1000,300000+t0,20", "z0,700+n9,300,256+z0,9+c1009,280000", "n1,65500,256+c65500,140000",
+         "t0,60000+n3,5,256+c5,8000+c30000,130000", "t0,60000+z7,5000+n2,1,256+z7,90000+n2,2,256+z7,120000+t0,3000", "n9,300,256+c300,65400+n4,3,256+c303,90000+c65535,90000"]
+for number, spec in enumerate(WAVES):
+    for level in LEVELS[2:]:
+        block("waves", spec, "-", level, level & 1)
+    for level in (3 + number % 6, 9, 10 + number % 3):
+        block("waves", spec, DICTIONARIES[number], level, number & 1)
 
 with open(OUT, "w", newline="\n") as f:
     for r in rows:

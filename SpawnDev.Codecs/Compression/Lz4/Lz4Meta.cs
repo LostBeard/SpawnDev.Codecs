@@ -39,6 +39,8 @@ internal static class Lz4Meta
     public const int Dictionary = 28, Context = 29, DictionaryHeads = 31, DictionaryId = 32;
     /// <summary>A block without a frame: the input up to here is written already (0 in a frame). And the literals of this wave end here.</summary>
     public const int Written = 30, Until = 33;
+    /// <summary>A block without a frame: where the table of the repeats behind the wave is, behind the links and the dictionary's last positions (an int for each distance).</summary>
+    public const int Far = 34;
 
     public const int Size = 36;
 

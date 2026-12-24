@@ -9,6 +9,10 @@
 // (Tops): from there on both are the same. Mostly that is after a few matches. Once no entry differs, the matches are LZ4's.
 //
 // A block without a frame goes on from wave to wave: the exit of the last segment is kept in front of the states (the slot of the segment before the wave).
+// Matches and searches go on behind the wave's end there, where nothing is known but the data. The links and repeats reach a little further than the wave (Ahead),
+// which is enough for levels 10 to 12. The others look for a better match at the end of the one they have, however long that is: from there the thread itself goes
+// back through the data to the last position with the same hash (PHop). How far the data go on to repeat there at some distance is written down in a table (behind
+// the links) that all segments and all later waves read, for a repeat can be as long as the whole input.
 //
 // With a dictionary, positions before the block's start (the origin) are the dictionary's, and mostly the search simply goes on there. But LZ4 has three habits:
 //   - the dictionary's last three positions are in no chain: a search that gets there is over, and no match begins there
@@ -39,14 +43,16 @@ internal static class Lz4ParseKernels
     private const int Phase = 11, TopsClear = 12, SlotsClear = 13, SearchAt = 14, Low = 15, Longest = 16, Offset = 17, Back = 18, Candidate = 19, Left = 20, ChainPosition = 21,
         Repeat = 22, SourceRun = 23, Ahead = 24, Return = 25, CompareA = 26, CompareB = 27, Compared = 28, CompareLimit = 29, CompareStep = 30, CompareReturn = 31,
         Current = 32, Last = 33, BestAt = 34, BestLength = 35, BestOffset = 36, Known = 37, KnownExact = 38, KnownBack = 39, KnownBackExact = 40;
-    private const int RunInts = 42;
+    // Behind what has links: the last long comparison (its distance, where it began and ended), and what is new for the table: a distance and how far it goes on.
+    private const int LastGap = 41, LastFrom = 42, LastEnd = 43, FarGap = 44, FarReach = 45;
+    private const int RunInts = 46;
     /// <summary>Ints of a segment's state.</summary>
     public const int StateInts = Run + RunInts;
 
     // The phases. The first ones are the search, the frequent ones first.
     private const int PCompare = 0, PCandidate = 1, PCompared = 2, PAhead = 3, PBack = 4, PSource = 5, PRun = 6, PRunAhead = 7, PRunBack = 8;
     private const int PTop = 9, PFirst = 10, PSearch2 = 11, PFound2 = 12, PSearch3 = 13, PFound3 = 14, PSure = 15;
-    private const int PPrices = 16, PNext = 17, PBetter = 18, PWay = 19, PWrite = 20, PLeave = 21, PDone = 22;
+    private const int PPrices = 16, PNext = 17, PBetter = 18, PWay = 19, PWrite = 20, PLeave = 21, PDone = 22, PHop = 23;
 
     // Repeat: not looked at yet, the search's position is in a run of one byte, it is not, the search is inside a small block's dictionary.
     private const int Untested = 0, InRun = 1, NoRun = 2, Inside = 3;
@@ -56,6 +62,8 @@ internal static class Lz4ParseKernels
     public const int PriceInts = 3 * (Window + 4);
     /// <summary>Places for sequences behind a segment's end: all of a window's, or the one or two that are pending.</summary>
     public const int OptimalOverhang = Window / 4 + 2, Overhang = 16;
+    /// <summary>Positions behind a wave that get links and repeats too if the block goes on there: more than a window, and whole chunks.</summary>
+    public const int Ahead = 8 * Lz4RepeatKernels.Chunk;
 
     // LZ4's prices, in bytes.
     private static int LiteralsPrice(int literals)
@@ -156,21 +164,30 @@ internal static class Lz4ParseKernels
         if (active) Atomic.Max(ref signals[M.Active], round);
     }
 
+    /// <summary>A thread for each segment: how far the data repeat behind the wave, into the table for each distance that is at <paramref name="farAt"/> of the links.</summary>
+    public static void FarKernel(Index1D i, ArrayView<int> state, ArrayView<int> links, int farAt)
+    {
+        int at = (i.X + 1) * StateInts + Run;
+        int gap = state[at + FarGap];
+        if (gap != 0) Atomic.Max(ref links[farAt + gap], state[at + FarReach]);
+    }
+
     /// <summary>
     /// A thread for each segment, for about <paramref name="budget"/> steps. Blocks that begin before <paramref name="favorUntil"/> are written for decompression speed.
+    /// Positions from <paramref name="covered"/> on have no links and repeats.
     /// </summary>
     public static void StepKernel(Index1D i, ArrayView<byte> data, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> tops, ArrayView<int> slots, ArrayView<int> prices,
-        ArrayView<int> state, ArrayView<int> meta, int wave, int favorUntil, int budget)
-        => Step(i, data, data, links, runs, tops, slots, prices, state, meta, wave, favorUntil, budget, false);
+        ArrayView<int> state, ArrayView<int> meta, int wave, int favorUntil, int budget, int covered)
+        => Step(i, data, data, links, runs, tops, slots, prices, state, meta, wave, favorUntil, budget, covered, false);
 
     /// <inheritdoc cref="StepKernel"/>
     public static void StepDictionaryKernel(Index1D i, ArrayView<byte> data, ArrayView<byte> dictionary, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> tops, ArrayView<int> slots,
-        ArrayView<int> prices, ArrayView<int> state, ArrayView<int> meta, int wave, int favorUntil, int budget)
-        => Step(i, data, dictionary, links, runs, tops, slots, prices, state, meta, wave, favorUntil, budget, true);
+        ArrayView<int> prices, ArrayView<int> state, ArrayView<int> meta, int wave, int favorUntil, int budget, int covered)
+        => Step(i, data, dictionary, links, runs, tops, slots, prices, state, meta, wave, favorUntil, budget, covered, true);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Step(Index1D i, ArrayView<byte> data, ArrayView<byte> dictionary, ArrayView<int> links, ArrayView<int> runs, ArrayView<int> tops, ArrayView<int> slots,
-        ArrayView<int> prices, ArrayView<int> state, ArrayView<int> meta, int wave, int favorUntil, int budget, bool with)
+        ArrayView<int> prices, ArrayView<int> state, ArrayView<int> meta, int wave, int favorUntil, int budget, int covered, bool with)
     {
         int s = i.X;
         int at = (s + 1) * StateInts + Run;
@@ -189,6 +206,7 @@ internal static class Lz4ParseKernels
         int compareReturn = state[at + CompareReturn];
         int current = state[at + Current], last = state[at + Last], bestAt = state[at + BestAt], bestLength = state[at + BestLength], bestOffset = state[at + BestOffset];
         int known = state[at + Known], knownExact = state[at + KnownExact], knownBack = state[at + KnownBack], knownBackExact = state[at + KnownBackExact];
+        int lastGap = state[at + LastGap], lastFrom = state[at + LastFrom], lastEnd = state[at + LastEnd], farGap = 0, farReach = 0;
 
         int segment = 1 << meta[M.SegmentShift], block = 1 << meta[M.BlockShift], length = meta[M.Length];
         int start = wave + s * segment;
@@ -215,7 +233,7 @@ internal static class Lz4ParseKernels
         int slotCount = meta[M.SlotsPerSegment];
         int slotAt = s * slotCount * 2;
         int priceAt = s * PriceInts;
-        int linkAt = Lz4RepeatKernels.Segment - wave;
+        int linkAt = Lz4RepeatKernels.Segment - wave, farAt = meta[M.Far];
 
         int work = 0;
         while ((phase != PDone) & (work < budget))
@@ -223,29 +241,66 @@ internal static class Lz4ParseKernels
             work++;
             int writeAt = 0, writeLength = 0, writeOffset = 0;
             bool search = false;
-            int move = 0;
+            // how far back the next candidate is, or the position whose link says it
+            int move = 0, hop = -1;
             if (phase == PCompare)
             {
                 // the bytes at a, a + step, ... against those at b, b + step, ...; a lies behind b
-                int gap = a - b;
-                bool same = true;
+                int gap = a - b, period = gap, reach = 0;
+                bool same = true, looked = false;
                 while (same & (n < limit) & (work < budget))
                 {
                     int p = a + step * n;
                     work++;
                     int jump = 0;
-                    if ((n & 15) == 0)
+                    if (p < covered)
                     {
-                        int index = Lz4RepeatKernels.LinkIndex(p, origin, linkAt, with);
-                        int run = runs[index];
-                        int distance = run & 0xFFFF;
-                        if (distance != 0)
+                        if ((n & 15) == 0)
                         {
-                            if (gap % distance == 0)
+                            int index = Lz4RepeatKernels.LinkIndex(p, origin, linkAt, with);
+                            int run = runs[index];
+                            int distance = run & 0xFFFF;
+                            if (distance != 0)
                             {
-                                // all the bytes between are in the repeat if it goes back far enough
-                                int room = (int)((uint)links[index] >> 16) - (gap - distance);
-                                if (room >= 0) jump = step > 0 ? (int)((uint)run >> 16) : room + 1;
+                                if (gap % distance == 0)
+                                {
+                                    // all the bytes between are in the repeat if it goes back far enough
+                                    int room = (int)((uint)links[index] >> 16) - (gap - distance);
+                                    if (room >= 0) jump = step > 0 ? (int)((uint)run >> 16) : room + 1;
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (!looked)
+                        {
+                            // the repeat at the end of what has links goes on for as long at each multiple of its distance
+                            looked = true;
+                            int index = linkAt + covered - 1;
+                            int distance = runs[index] & 0xFFFF;
+                            if (distance != 0)
+                            {
+                                if ((gap % distance == 0) & ((int)((uint)links[index] >> 16) >= gap - distance)) period = distance;
+                            }
+                            reach = links[farAt + period];
+                        }
+                        if (p < reach) jump = step > 0 ? reach - p : p - covered + 1;
+                        else
+                        {
+                            if ((step > 0) & (p < lastEnd))
+                            {
+                                if ((gap % lastGap == 0) & (p - gap + lastGap >= lastFrom)) jump = lastEnd - p;
+                            }
+                            if ((jump == 0) & (n + 16 <= limit))
+                            {
+                                int first = step > 0 ? p : p - 15;
+                                bool all = true;
+                                for (int k = 0; k < 16; k += 4)
+                                {
+                                    if (Lz4RepeatKernels.Read32(data, first + k) != Lz4RepeatKernels.Read32(data, first + k - gap)) all = false;
+                                }
+                                if (all) jump = 16;
                             }
                         }
                     }
@@ -255,6 +310,21 @@ internal static class Lz4ParseKernels
                 }
                 if (n > limit) n = limit;
                 if (!same | (n >= limit)) phase = compareReturn;
+                if (looked & (step > 0))
+                {
+                    int until = a + n;
+                    if (until > lastEnd)
+                    {
+                        lastGap = gap;
+                        lastFrom = a;
+                        lastEnd = until;
+                    }
+                    if ((until > reach) & (until > farReach) & (a <= Math.Max(covered, reach)))
+                    {
+                        farGap = period;
+                        farReach = until;
+                    }
+                }
             }
             else if (phase == PCandidate)
             {
@@ -376,7 +446,10 @@ internal static class Lz4ParseKernels
                     bool follow = true;
                     if (pattern & (chainPosition == 0) & (repeat != Inside))
                     {
-                        if (Distance(links[Lz4RepeatKernels.LinkIndex(candidate, origin, linkAt, with)]) == 1)
+                        bool near;
+                        if (candidate < covered) near = Distance(links[Lz4RepeatKernels.LinkIndex(candidate, origin, linkAt, with)]) == 1;
+                        else near = Lz4RepeatKernels.Hash(data, candidate, Lz4RepeatKernels.HashBits) == Lz4RepeatKernels.Hash(data, candidate - 1, Lz4RepeatKernels.HashBits);
+                        if (near)
                         {
                             if (repeat == Untested)
                             {
@@ -405,7 +478,8 @@ internal static class Lz4ParseKernels
                     if (follow)
                     {
                         int from = candidate + chainPosition;
-                        move = Distance(links[Lz4RepeatKernels.LinkIndex(from, origin, linkAt, with)]);
+                        if (from >= covered) hop = from;
+                        else move = Distance(links[Lz4RepeatKernels.LinkIndex(from, origin, linkAt, with)]);
                         // the end of the search
                         if (with & (from < origin) & (from >= origin - 3)) move = 2 * Lz4RepeatKernels.Segment;
                     }
@@ -437,8 +511,10 @@ internal static class Lz4ParseKernels
                 }
                 else
                 {
-                    move = Distance(links[Lz4RepeatKernels.LinkIndex(candidate + chainPosition, origin, linkAt, with)]);
+                    int from = candidate + chainPosition;
                     phase = PCandidate;
+                    if (from >= covered) hop = from;
+                    else move = Distance(links[Lz4RepeatKernels.LinkIndex(from, origin, linkAt, with)]);
                 }
             }
             else if (phase == PRunAhead)
@@ -480,9 +556,28 @@ internal static class Lz4ParseKernels
                             longest = m;
                             offset = searchAt - c;
                         }
-                        c -= Distance(links[Lz4RepeatKernels.LinkIndex(c, origin, linkAt, with)]);
+                        if (c >= covered) hop = c;
+                        else c -= Distance(links[Lz4RepeatKernels.LinkIndex(c, origin, linkAt, with)]);
                     }
                     candidate = c;
+                }
+            }
+            else if (phase == PHop)
+            {
+                // the position is a, and n have been looked at
+                int hash = Lz4RepeatKernels.Hash(data, a, Lz4RepeatKernels.HashBits);
+                bool found = false;
+                while (!found & (work < budget))
+                {
+                    n++;
+                    work++;
+                    found = n > M.MaxDistance;
+                    if (!found) found = Lz4RepeatKernels.Hash(data, a - n, Lz4RepeatKernels.HashBits) == hash;
+                }
+                if (found)
+                {
+                    candidate = a - n;
+                    phase = PCandidate;
                 }
             }
             else if (phase == PTop)
@@ -1005,13 +1100,24 @@ internal static class Lz4ParseKernels
                 knownExact = 0;
                 knownBack = 0;
                 knownBackExact = 0;
-                candidate = searchAt - Distance(links[linkAt + searchAt]);
+                if (searchAt >= covered) hop = searchAt;
+                else candidate = searchAt - Distance(links[linkAt + searchAt]);
                 left = attempts;
                 offset = 0;
                 back = 0;
                 chainPosition = 0;
                 repeat = Untested;
                 phase = PCandidate;
+            }
+            if (hop >= 0)
+            {
+                known = 0;
+                knownExact = 0;
+                knownBack = 0;
+                knownBackExact = 0;
+                a = hop;
+                n = 0;
+                phase = PHop;
             }
         }
 
@@ -1056,6 +1162,11 @@ internal static class Lz4ParseKernels
         state[at + KnownExact] = knownExact;
         state[at + KnownBack] = knownBack;
         state[at + KnownBackExact] = knownBackExact;
+        state[at + LastGap] = lastGap;
+        state[at + LastFrom] = lastFrom;
+        state[at + LastEnd] = lastEnd;
+        state[at + FarGap] = farGap;
+        state[at + FarReach] = farReach;
     }
 
     /// <summary>A thread for each segment: its sequences.</summary>

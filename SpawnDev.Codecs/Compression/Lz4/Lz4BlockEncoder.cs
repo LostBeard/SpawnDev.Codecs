@@ -69,9 +69,10 @@ internal sealed class Lz4BlockEncoder : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _loadDictionary = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int> _init = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _enter = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _step = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int> _step = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>
         _stepDictionary = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _far = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _count = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _gather = null!;
 
@@ -152,6 +153,9 @@ internal sealed class Lz4BlockEncoder : IDisposable
     /// <summary>Bytes of a wave of blocks of so many bytes. A block without a frame is cut where matches that reach back at most 64 KB need only the wave before.</summary>
     private int WaveOf(int block, bool plain) => plain ? Math.Max(1, _wave / L.Segment) * L.Segment : Math.Max(1, _wave / block) * block;
 
+    /// <summary>Positions of a wave with links and repeats, if so many bytes are left: some of the next wave's too if a block goes on there.</summary>
+    private static int Positions(int left, int wave, bool plain) => (int)Math.Min(left, (long)wave + (plain ? P.Ahead : 0));
+
     private static bool NeedsLinks(Lz4FrameOptions o, bool plain) => !o.Dictionary.IsEmpty && (o.Level > 2 || (o.Level == 2 && !plain));
 
     private static bool NeedsTable(Lz4FrameOptions o, bool plain) => !o.Dictionary.IsEmpty && (o.Level < 2 || (o.Level == 2 && plain));
@@ -170,7 +174,8 @@ internal sealed class Lz4BlockEncoder : IDisposable
         meta[M.Linked] = !plain && o.LinkedBlocks && length > 1 << (8 + 2 * id) ? 1 : 0;
         meta[M.Dictionary] = Math.Min(o.Dictionary.Length, L.Segment);
         meta[M.Context] = plain ? 0 : 1;
-        meta[M.DictionaryHeads] = L.Segment + Math.Min(length, WaveOf(1 << meta[M.BlockShift], plain));
+        meta[M.DictionaryHeads] = L.Segment + Positions(length, WaveOf(1 << meta[M.BlockShift], plain), plain);
+        meta[M.Far] = meta[M.DictionaryHeads] + (1 << L.HashBits);
         if (level < 3)
         {
             meta[M.SegmentShift] = T.SegmentBits;
@@ -211,7 +216,8 @@ internal sealed class Lz4BlockEncoder : IDisposable
             loads.Add(() => KernelLoadBatch.Once(ref _plainLoad, a,
                 async () => _layoutPlain = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Q.LayoutPlainKernel),
                 async () => _endPlain = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, int>(Q.EndPlainKernel),
-                async () => _keepState = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(P.KeepKernel)));
+                async () => _keepState = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(P.KeepKernel),
+                async () => _far = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(P.FarKernel)));
         else
             loads.Add(() => KernelLoadBatch.Once(ref _blockLoad, a,
                 async () => _check = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Q.CheckKernel),
@@ -251,12 +257,12 @@ internal sealed class Lz4BlockEncoder : IDisposable
             if (dictionary)
                 loads.Add(() => KernelLoadBatch.Once(ref _stepDictionaryLoad, a,
                     async () => _stepDictionary = await a.LoadAutoGroupedStreamKernelAsync<
-                        Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(
+                        Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(
                         P.StepDictionaryKernel)));
             else
                 loads.Add(() => KernelLoadBatch.Once(ref _stepLoad, a,
                     async () => _step = await a.LoadAutoGroupedStreamKernelAsync<
-                        Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(P.StepKernel)));
+                        Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(P.StepKernel)));
             return KernelLoadBatch.TogetherAsync(a, loads.ToArray());
         }
         loads.Add(() => KernelLoadBatch.Once(ref _tableLoad, a,
@@ -322,9 +328,12 @@ internal sealed class Lz4BlockEncoder : IDisposable
         if (chains || links)
         {
             // the dictionary's own chains, of 64 KB, are made in the same place
-            int positions = Math.Max(chains ? most : 0, links ? L.Segment : 0);
+            int positions = Math.Max(chains ? Positions(length, wave, plain) : 0, links ? L.Segment : 0);
             int groups = (positions + L.Segment - 1) / L.Segment;
-            _links.Ensure((long)L.Segment + positions + (links ? 1 << L.HashBits : 0));
+            // a block that goes on behind its first wave also has the table of the repeats there
+            bool far = chains && plain && length > wave;
+            _links.Ensure((long)L.Segment + positions + (links || far ? 1 << L.HashBits : 0) + (far ? M.MaxDistance + 1 : 0));
+            if (far) _links.View.SubView(settings[M.Far], M.MaxDistance + 1).MemSetToZero();
             _runs.Ensure((long)L.Segment + positions);
             _heads.Ensure((groups + 1L) << L.HashBits);
             _edges.Ensure(((positions + L.Chunk - 1) / L.Chunk + 2L) * L.EdgeInts);
@@ -366,8 +375,10 @@ internal sealed class Lz4BlockEncoder : IDisposable
             int count;
             if (chains)
             {
-                await ChainAsync(data, meta, from, n, links);
-                count = await ParseAsync(data, meta, from, n, 0, segment, waveSegments, waveBlocks, favorUntil, links);
+                int positions = Positions(length - from, n, plain);
+                int covered = more && plain ? from + positions : int.MaxValue;
+                await ChainAsync(data, meta, from, positions, links);
+                count = await ParseAsync(data, meta, from, n, 0, segment, waveSegments, waveBlocks, favorUntil, covered, settings[M.Far], links);
                 if (!plain) await SizesAsync(meta, from, waveSegments, waveBlocks, count);
                 if (favorUntil > from && !linked && !plain)
                 {
@@ -381,7 +392,7 @@ internal sealed class Lz4BlockEncoder : IDisposable
                             if (until < from + n)
                             {
                                 Passes++;
-                                count = await ParseAsync(data, meta, from, n, (until - from) / segment, segment, waveSegments, waveBlocks, favorUntil, links);
+                                count = await ParseAsync(data, meta, from, n, (until - from) / segment, segment, waveSegments, waveBlocks, favorUntil, covered, settings[M.Far], links);
                                 await SizesAsync(meta, from, waveSegments, waveBlocks, count);
                             }
                         }
@@ -496,7 +507,7 @@ internal sealed class Lz4BlockEncoder : IDisposable
 
     /// <summary>Levels 3 to 12: the matches from segment <paramref name="first"/> on, and the list of all sequences of the wave. Returns their number.</summary>
     private async Task<int> ParseAsync(ArrayView<byte> data, ArrayView<int> meta, int from, int n, int first, int segment, int segments, int blocks, int favorUntil,
-        bool dictionary)
+        int covered, int farAt, bool dictionary)
     {
         int cleared = first * segment;
         _init(segments - first, _state.View, meta, from, first);
@@ -505,8 +516,9 @@ internal sealed class Lz4BlockEncoder : IDisposable
         {
             _enter(segments, _state.View, _signals.View, meta, from, Rounds);
             if (dictionary)
-                _stepDictionary(segments, data, _dictionary.View, _links.View, _runs.View, _tops.View, _slots.View, _prices.View, _state.View, meta, from, favorUntil, Budget ?? _budget);
-            else _step(segments, data, _links.View, _runs.View, _tops.View, _slots.View, _prices.View, _state.View, meta, from, favorUntil, Budget ?? _budget);
+                _stepDictionary(segments, data, _dictionary.View, _links.View, _runs.View, _tops.View, _slots.View, _prices.View, _state.View, meta, from, favorUntil, Budget ?? _budget, covered);
+            else _step(segments, data, _links.View, _runs.View, _tops.View, _slots.View, _prices.View, _state.View, meta, from, favorUntil, Budget ?? _budget, covered);
+            if (covered != int.MaxValue) _far(segments, _state.View, _links.View, farAt);
         }, () => _count(segments, _slots.View, _firsts.View, meta), segments, blocks);
         _gather(segments, _slots.View, _firsts.View, _sequences.View, meta, from);
         return count;

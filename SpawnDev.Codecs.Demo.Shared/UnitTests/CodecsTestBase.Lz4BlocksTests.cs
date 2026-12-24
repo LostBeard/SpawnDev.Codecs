@@ -8,7 +8,7 @@
 //
 // What can fail: everything at the dictionary's end (matches that run over it, its last three positions, repeats that go on behind it), the two ways of looking into it, the
 // tables it makes, that it is there again before every block; for blocks without a frame, everything that is carried from wave to wave: where a match or a search ends, literals
-// that no sequence has taken yet, the output's position.
+// that no sequence has taken yet, the output's position, and matches that go on far behind the wave's end.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -124,6 +124,16 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 1200000, Category = "NotOnWebGL")]
     public Task Lz4FrameCompressorGpu_PlainBlocksInSmallWaves_ByteIdenticalWithLiblz4()
         => Lz4BlocksIdenticalAsync(c => c.Group == "blocks" || (c.Group is "dictionaries" or "frames" && c.Row % 8 == 0), waveBlocks: 1);
+
+    /// <summary>Repeats and copies over several waves of 64 and 128 KB: the matches, and the searches at their ends, go on where a wave has no links any more.</summary>
+    [TestMethod(Timeout = 1200000, Category = "NotOnWebGL")]
+    public async Task Lz4FrameCompressorGpu_RepeatsOverManyWaves_ByteIdenticalWithLiblz4()
+    {
+        await Lz4BlocksIdenticalAsync(c => c.Group == "waves", waveBlocks: 1);
+        await Lz4BlocksIdenticalAsync(c => c.Group == "waves", 0, 3, waveBlocks: 2);
+        // and interrupted everywhere
+        await Lz4BlocksIdenticalAsync(c => c.Group == "waves" && c.Options.Level < 11, 1, 5, waveBlocks: 1, budget: 613);
+    }
 
     /// <summary>Launches of a few steps: a thread is interrupted everywhere it can be.</summary>
     [TestMethod(Timeout = 1200000, Category = "NotOnWebGL")]
