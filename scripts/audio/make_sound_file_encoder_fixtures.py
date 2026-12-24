@@ -3,7 +3,7 @@
     py -3.13 scripts/audio/make_sound_file_encoder_fixtures.py
 
 The first line has the samples (32-bit floats, hex). Every other one: kind of file, form of samples, channels, rate, 1 if the order of bytes is not the kind's usual one, bytes to compare
-(-1: all of them; with A-law and mu-law only the header, because ffmpeg does not quantize by G.711's decision levels), the file (hex).
+(-1: all of them; with ADPCM, A-law and mu-law only the header, because ffmpeg does not quantize by G.711's decision levels), the file (hex).
 The samples are multiples of 2^-16, among them halves of a step of 8 and 16 bits and some over full scale; ffmpeg cuts 24 bits off 32 instead of rounding, which is the same for them.
 """
 import os, struct, subprocess, tempfile, random
@@ -38,6 +38,8 @@ for ch in (1, 2):
     for form in ("Int8", "Int16"): add("Wave64", form, "pcm_u8" if form == "Int8" else "pcm_s16le", ch, 32000)
     for kind in ("Wav", "Aiff", "Au", "Caf"):
         for form, codec in (("ALaw", "pcm_alaw"), ("MuLaw", "pcm_mulaw")): add(kind, form, codec, ch, 8000, 0, 0)
+for ch in (1, 2):    # ADPCM: the header (the codes differ: our search finds better ones)
+    add("Wav", "AdpcmMicrosoft", "adpcm_ms", ch, 44100, 0, 90); add("Wav", "AdpcmIma", "adpcm_ima_wav", ch, 44100, 0, 60); add("Aiff", "AdpcmIma", "adpcm_ima_qt", ch, 44100, 0, 72)
 os.makedirs(out, exist_ok=True)
 open(os.path.join(out, "files.tsv"), "w", newline="\n").write(pcm.hex() + "\n" + "\n".join(rows) + "\n")
 print(len(rows), "files,", os.path.getsize(os.path.join(out, "files.tsv")), "bytes")

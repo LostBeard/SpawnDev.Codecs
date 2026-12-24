@@ -1,13 +1,15 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// Sound files without compression: WAV, Wave64, AIFF, AU and CAF with integers of 8 to 32 bits, floats of 32 and 64, A-law and mu-law. The accelerator makes the bytes, the host writes the header in
+// Sound files: WAV, Wave64, AIFF, AU and CAF with integers of 8 to 32 bits, floats of 32 and 64, A-law and mu-law, and with ADPCM (AdpcmEncoderGpu). The accelerator makes the bytes, the host writes the header in
 // front of them (PcmFileWriter). AudioLoaderGpu reads all of it.
 //
 // Integers are the nearest to the sample, ties to the even one, with full scale 2^(bits - 1); what is over it becomes the largest or smallest. G.711 is quantized by the decision levels of ITU-T G.711,
 // which are not halfway between its values where the step doubles.
 
 using ILGPU;
+using ILGPU.Algorithms;
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Audio.Adpcm;
 using SpawnDev.Codecs.Container;
 using SpawnDev.Codecs.Video;
 using SpawnDev.ILGPU;
@@ -15,7 +17,7 @@ using SpawnDev.SpawnJS.JSObjects;
 
 namespace SpawnDev.Codecs.Audio;
 
-/// <summary>Kinds of files that hold samples as they are.</summary>
+/// <summary>Kinds of files that <see cref="SoundFileEncoderGpu"/> writes.</summary>
 public enum SoundFileKind
 {
     /// <summary>WAV: up to 4 GB.</summary>
@@ -49,6 +51,12 @@ public enum SoundFileSamples
     ALaw,
     /// <summary>ITU-T G.711's mu-law, 8 bits.</summary>
     MuLaw,
+    /// <summary>Microsoft's ADPCM: 4 bits a sample, in blocks. WAV and Wave64, one or two channels.</summary>
+    AdpcmMicrosoft,
+    /// <summary>IMA's ADPCM, 4 bits a sample: in blocks in WAV and Wave64 (one or two channels), in Apple's packets of 64 samples in AIFC and CAF ("ima4").</summary>
+    AdpcmIma,
+    /// <summary>IMA's ADPCM, 3 bits a sample, in blocks. WAV and Wave64, one or two channels.</summary>
+    AdpcmIma3,
 }
 
 /// <summary>What <see cref="SoundFileEncoderGpu"/> writes.</summary>
@@ -63,7 +71,7 @@ public sealed record SoundFileOptions
     /// <summary>Add triangular noise of up to one step before rounding to 8, 16 or 24 bits: quiet sound then ends in an even hiss instead of distortion. Each sample's noise depends on its place alone. Default false.</summary>
     public bool Dither { get; init; }
 
-    /// <summary>The speakers, by the bits of a WAVE file (1 front left, 2 front right, 4 front center, 8 low frequency ...), in WAV, Wave64 and CAF. null: the usual ones for so many channels. 0: none named.</summary>
+    /// <summary>The speakers, by the bits of a WAVE file (1 front left, 2 front right, 4 front center, 8 low frequency ...), in WAV, Wave64, AIFF and CAF. null: the usual ones for so many channels. 0: none named.</summary>
     public uint? ChannelMask { get; init; }
 
     /// <summary>
@@ -71,6 +79,15 @@ public sealed record SoundFileOptions
     /// CAF too, AIFF the other one for 16 bits only.
     /// </summary>
     public bool? BigEndian { get; init; }
+
+    /// <summary>
+    /// ADPCM in WAV and Wave64: the bytes of a block with all its channels, 32 to 8192. A block plays by itself; smaller ones have more headers. null: 256 a channel up to 11025 Hz, and in proportion
+    /// above (1024 at 44100 Hz).
+    /// </summary>
+    public int? AdpcmBlockBytes { get; init; }
+
+    /// <summary>ADPCM: how many ways through the codes the search follows, 1 to 16. Every doubling is worth 0.2 to 0.5 dB and takes about twice as long; the size is the same. Default 8.</summary>
+    public int AdpcmSearch { get; init; } = 8;
 }
 
 /// <summary>Writes WAV, Wave64, AIFF, AU and CAF files from interleaved float samples. Keep one per accelerator: it holds the kernel that it built.</summary>
@@ -81,6 +98,7 @@ public sealed class SoundFileEncoderGpu
 
     private readonly Accelerator _acc;
     private Action<Index1D, ArrayView<float>, ArrayView<byte>, PcmSampleFormat, int, int, uint>? _toBytes;
+    private AdpcmEncoderGpu? _adpcm;
 
     /// <summary>Compiles nothing: the first file builds the kernel, or <see cref="WarmUpAsync"/>.</summary>
     public SoundFileEncoderGpu(Accelerator accelerator)
@@ -89,8 +107,17 @@ public sealed class SoundFileEncoderGpu
         _acc = accelerator;
     }
 
-    /// <summary>Builds the kernel.</summary>
-    public async Task WarmUpAsync() => _toBytes ??= await KernelLoadBatch.RunAsync(_acc,
+    /// <summary>ADPCM: samples a round looks at.</summary>
+    internal int AdpcmRound { get; set; } = 1 << 21;
+
+    /// <summary>Builds the kernels for files with <paramref name="samples"/>: one for all that is no ADPCM.</summary>
+    public async Task WarmUpAsync(SoundFileSamples samples = SoundFileSamples.Int16)
+    {
+        if (samples is SoundFileSamples.AdpcmMicrosoft or SoundFileSamples.AdpcmIma or SoundFileSamples.AdpcmIma3) await (_adpcm ??= new(_acc)).EnsureAsync();
+        else await EnsureAsync();
+    }
+
+    private async Task EnsureAsync() => _toBytes ??= await KernelLoadBatch.RunAsync(_acc,
         () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<byte>, PcmSampleFormat, int, int, uint>(ToBytesKernel));
 
     /// <summary>Writes the file of interleaved samples (full scale +-1) that are on the host.</summary>
@@ -98,6 +125,7 @@ public sealed class SoundFileEncoderGpu
         EncodeAsync(samples.Length, channels, sampleRate, options, (to, first, count) => to.CopyFromCPU(ref System.Runtime.InteropServices.MemoryMarshal.GetReference(samples.Span[first..]), count));
 
     /// <summary>Writes the file of interleaved samples that JavaScript holds, without a copy in .NET.</summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("browser")]
     public async Task<byte[]> EncodeAsync(Float32Array samples, int channels, int sampleRate, SoundFileOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(samples);
@@ -115,18 +143,20 @@ public sealed class SoundFileEncoderGpu
     private async Task<byte[]> EncodeAsync(int count, int channels, int sampleRate, SoundFileOptions? options, Action<ArrayView1D<float, Stride1D.Dense>, int, int>? upload, ArrayView<float> onDevice = default)
     {
         var o = options ?? new SoundFileOptions();
-        var format = Format(o);
+        bool adpcm = o.Samples is SoundFileSamples.AdpcmMicrosoft or SoundFileSamples.AdpcmIma or SoundFileSamples.AdpcmIma3;
+        var format = adpcm ? default : Format(o);
         if (channels is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(channels), "A sound has 1 to 65535 channels.");
         if (sampleRate < 1) throw new ArgumentOutOfRangeException(nameof(sampleRate), "A sound has a rate.");
         if (count % channels != 0) throw new ArgumentException($"{count} samples are not a whole number for {channels} channels.");
+        if (adpcm) return await AdpcmAsync(count / channels, channels, sampleRate, o, upload, onDevice);
         long data = (long)count * format.Bytes;
         byte[] header = PcmFileWriter.Header(o.Kind, format, data, sampleRate, channels, o.ChannelMask ?? PcmFileWriter.DefaultMask(channels));
         long size = header.Length + data + PcmFileWriter.Padding(o.Kind, data);
-        if (size > Array.MaxLength) throw new NotSupportedException($"A file of {size} bytes does not fit an array.");
+        if (size > System.Array.MaxLength) throw new NotSupportedException($"A file of {size} bytes does not fit an array.");
         var file = new byte[size];
         header.CopyTo(file, 0);
         if (count == 0) return file;
-        await WarmUpAsync();
+        await EnsureAsync();
 
         int most = Math.Min(Chunk, count + 3 & ~3);
         using var part = _acc.Allocate1D<float>(upload != null ? most : 1);
@@ -139,6 +169,42 @@ public sealed class SoundFileEncoderGpu
             (await DeviceTransfer.DownloadAsync(bytes.View, (long)n * format.Bytes)).CopyTo(file, header.Length + (long)first * format.Bytes);
         }
         return file;
+    }
+
+    private async Task<byte[]> AdpcmAsync(int frames, int channels, int sampleRate, SoundFileOptions o, Action<ArrayView1D<float, Stride1D.Dense>, int, int>? upload, ArrayView<float> onDevice)
+    {
+        var layout = AdpcmBlocks(o, channels, sampleRate);
+        long data = AdpcmEncoderGpu.Blocks(layout, channels, frames) * layout.BlockBytes;
+        byte[] header = PcmFileWriter.Header(o.Kind, layout, data, frames, sampleRate, channels, o.ChannelMask ?? PcmFileWriter.DefaultMask(channels));
+        long size = header.Length + data + PcmFileWriter.Padding(o.Kind, data);
+        if (size > System.Array.MaxLength) throw new NotSupportedException($"A file of {size} bytes does not fit an array.");
+        var file = new byte[size];
+        header.CopyTo(file, 0);
+        if (frames > 0) await (_adpcm ??= new(_acc)).EncodeAsync(frames, channels, layout, o.AdpcmSearch, AdpcmRound, upload, onDevice, file, header.Length);
+        return file;
+    }
+
+    /// <summary>The blocks of ADPCM that <paramref name="o"/> asks for; throws for what the kind of file does not have.</summary>
+    private static AdpcmLayout AdpcmBlocks(SoundFileOptions o, int channels, int rate)
+    {
+        if (!Enum.IsDefined(o.Kind)) throw new ArgumentOutOfRangeException(nameof(o), "No such kind of file.");
+        if (o.AdpcmSearch is < 1 or > AdpcmEncoderGpu.MostWays) throw new ArgumentOutOfRangeException(nameof(o), $"The search follows 1 to {AdpcmEncoderGpu.MostWays} ways, not {o.AdpcmSearch}.");
+        bool wave = o.Kind is SoundFileKind.Wav or SoundFileKind.Wave64, big = o.Kind is SoundFileKind.Aiff or SoundFileKind.Au;
+        if (o.Kind == SoundFileKind.Au || !wave && o.Samples != SoundFileSamples.AdpcmIma) throw new NotSupportedException($"{o.Kind} files do not have {o.Samples}.");
+        if (o.BigEndian is { } order && order != big) throw new NotSupportedException($"{o.Kind} files have {o.Samples} in one order of bytes only.");
+        if (!wave) return new AdpcmLayout(AdpcmKind.ImaApple, 4, 34 * channels, []);
+        if (channels > 2) throw new NotSupportedException($"{o.Kind} files have {o.Samples} with one or two channels, not {channels}.");
+        int most = 8192, bytes = o.AdpcmBlockBytes ?? (int)Math.Clamp(256L * channels * Math.Max(1, rate / 11025), 256, most);
+        if (bytes is < 32 or > 8192) throw new ArgumentOutOfRangeException(nameof(o), $"A block of ADPCM has 32 to {most} bytes, not {bytes}.");
+        if (o.Samples == SoundFileSamples.AdpcmMicrosoft) return new AdpcmLayout(AdpcmKind.Microsoft, 4, bytes, AdpcmEncoderGpu.Coefficients);
+        // IMA's codes come in groups of 8 (4 bits) or 32 (3 bits) for each channel in turn
+        int bits = o.Samples == SoundFileSamples.AdpcmIma3 ? 3 : 4, turn = (bits == 3 ? 12 : 4) * channels, codes = bytes - 4 * channels;
+        if (codes % turn != 0)
+        {
+            if (o.AdpcmBlockBytes != null) throw new ArgumentOutOfRangeException(nameof(o), $"A block of {o.Samples} for {channels} channels has {4 * channels} bytes and a multiple of {turn}, not {bytes}.");
+            bytes -= codes % turn;
+        }
+        return new AdpcmLayout(AdpcmKind.Ima, bits, bytes, []);
     }
 
     /// <summary>The samples' form in the file that <paramref name="o"/> asks for; throws for one that the kind of file does not have.</summary>
@@ -160,7 +226,7 @@ public sealed class SoundFileEncoderGpu
         };
         bool either = format.Bytes == 1 || o.Kind is SoundFileKind.Wav or SoundFileKind.Caf || o.Kind == SoundFileKind.Aiff && o.Samples == SoundFileSamples.Int16;
         if (!either && big != (o.Kind is SoundFileKind.Aiff or SoundFileKind.Au)) throw new NotSupportedException($"{o.Kind} files have {o.Samples} in the other order of bytes only.");
-        format.BigEndian = big ? 1 : 0;
+        format.BigEndian = big && (format.Bytes > 1 || o.Kind == SoundFileKind.Wav) ? 1 : 0;   // single bytes have no order, but RIFX's header has
         return format;
     }
 
@@ -201,7 +267,7 @@ public sealed class SoundFileEncoderGpu
     private static bool IsNaN(float x) => (Interop.FloatAsInt(x) & 0x7FFFFFFFu) > 0x7F800000u;
 
     /// <summary>The integer of <paramref name="bits"/> bits nearest to x at full scale 2^(bits - 1), ties to even; with noise the nearest to their sum. What is no number is 0.</summary>
-    private static int Integer(float x, int bits, float noise)
+    internal static int Integer(float x, int bits, float noise)
     {
         float full = Interop.IntAsFloat((uint)(126 + bits) << 23), v = x * full;   // exact, being a power of two
         int most = int.MaxValue >> (32 - bits);

@@ -71,7 +71,7 @@ internal static class PcmFileReader
     {
         ReadOnlyMemory<byte> format = default;
         (int At, int Size)? data = null;
-        long at = 40;
+        long at = 40, samples = 0;
         while (at + 24 <= file.Length && (data == null || format.IsEmpty))
         {
             int body = (int)at + 24;
@@ -81,10 +81,11 @@ internal static class PcmFileReader
             if (wave && Has(file, (int)at, "data"u8)) data ??= (body, (int)size);
             else if (!known) break;
             else if (wave && Has(file, (int)at, "fmt "u8) && size >= 14) format = file.AsMemory(body, (int)size);
+            else if (wave && Has(file, (int)at, "fact"u8) && size >= 8) samples = BinaryPrimitives.ReadInt64LittleEndian(file.AsSpan(body));
             at = body + (size + 7 & ~7L);
         }
         if (format.IsEmpty) throw new InvalidDataException("Wave64 without a format chunk.");
-        return WavTrack(file, data ?? throw new InvalidDataException("Wave64 without samples."), format.Span, false, 0);
+        return WavTrack(file, data ?? throw new InvalidDataException("Wave64 without samples."), format.Span, false, samples);
     }
 
     private static SoundTrack WavTrack(byte[] file, (int At, int Size) data, ReadOnlySpan<byte> format, bool big, long samples) =>
@@ -101,7 +102,7 @@ internal static class PcmFileReader
         int tag = U16(format, 0, big), channels = U16(format, 2, big), align = U16(format, 12, big), bits = format.Length >= 16 ? U16(format, 14, big) : 8;
         int rate = big ? BinaryPrimitives.ReadInt32BigEndian(format[4..]) : BinaryPrimitives.ReadInt32LittleEndian(format[4..]);
         bool extensible = tag == 0xFFFE && format.Length >= 40;
-        if (extensible) tag = U16(format, 24, big);   // the first two bytes of the GUID
+        if (extensible) tag = U16(format, 24, big) | U16(format, 26, big);   // the GUID's first number has 32 bits, in the file's order
         int bytes = (bits + 7) / 8;
         PcmSampleFormat? pcm = tag switch
         {

@@ -7,6 +7,9 @@
   right size but does not decompress to what went in. The Huffman codes were assigned to four symbols that no block uses, by lengths that were never written: whatever the memory
   held became an index and the number of rounds of a loop. Memory that held zeros, as it usually does, gave the right stream. Found on a Radeon RX 590,
   where `WeightPackGpu` hung after GDeflate; it could happen on every GPU.
+- **FIXED: MP3 files with a variable bit rate could be damaged, or end the program, at a hard hit that comes out of near silence** (`Mp3EncoderGpu` with `VbrQuality`; since 1.1.0).
+  A short window's gain multiplies its values by up to 16384, and that was left out where the finest step was worked out: the granule got values far over the 8206 that MP3 can hold, and its
+  bits ran into its neighbour's.
 - **FIXED: the MD5 of a FLAC file's samples took far too long, and up to 1.2 s in one launch** (`FlacEncoderGpu`, `FlacDecoderGpu`; Radeon RX 590:
   284 us for each 64 bytes, eight such launches in one submission; Windows resets a GPU that works about 2 s on one). The digest is one
   chain, so one thread computes it, and that thread also gathered every byte, with a 64-bit division each. Now many threads prepare the message and
@@ -63,6 +66,8 @@
 - **NEW: MP3 header options** (`Mp3EncodeOptions`): `ChannelMode` (joint, mid / side, stereo, dual channel), `Crc`, `Copyright`, `Original`, `PrivateBit`, `Emphasis`.
 - **NEW: `SoundFileEncoderGpu`: WAV, Wave64, AIFF, AU and CAF files** with integers of 8 to 32 bits (with or without dither), floats of 32 and 64, A-law and mu-law, from samples on the host,
   the accelerator or in JavaScript.
+- **NEW: `SoundFileEncoderGpu` writes ADPCM**: Microsoft's, and IMA's with 4 and 3 bits, in WAV and Wave64; IMA's in Apple's packets in AIFC and CAF. A search follows 1 to 16 ways through
+  the codes at once (`AdpcmSearch`); on music the default, 8, is 1 to 7 dB above ffmpeg's encoder at the same size.
 - **NEW: MP3 files with an average bit rate** (`Mp3EncodeOptions.AverageKbps`: variable, and the average is met within 1 %) **and of free format** (`FreeFormat`: any bit rate from 8 to 640 kbps;
   few decoders play them, `Mp3DecoderGpu` does).
 - **NEW: MP3 mixed blocks** (`Mp3EncodeOptions.MixedBlocks`): the bass keeps its long window while an attack gets short ones.

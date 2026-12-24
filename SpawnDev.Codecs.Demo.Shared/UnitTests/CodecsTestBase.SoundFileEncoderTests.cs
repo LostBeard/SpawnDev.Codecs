@@ -18,7 +18,7 @@ namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 
 public abstract partial class CodecsTestBase
 {
-    private static readonly SoundFileSamples[] EverySoundForm = Enum.GetValues<SoundFileSamples>();
+    private static readonly SoundFileSamples[] EverySoundForm = Enum.GetValues<SoundFileSamples>().Except(AdpcmForms).ToArray();
 
     /// <summary>The files as ffmpeg wrote them.</summary>
     [TestMethod(Timeout = 300000)]
@@ -28,7 +28,7 @@ public abstract partial class CodecsTestBase
         RequireFeatures(acc, new() { RequiresScatterStores = true });
         try
         {
-            var lines = ReadEmbeddedText("SpawnDev.Codecs.Demo.Shared.TestData.SoundEnc.files.tsv").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+            var lines = ReadEmbeddedText("SpawnDev.Codecs.Demo.Shared.TestData.SoundEnc.files.tsv").Split(['\n', '\r'], StringSplitOptions.RemoveEmptyEntries);
             byte[] raw = Convert.FromHexString(lines[0]);
             var samples = new float[raw.Length / 4];
             Buffer.BlockCopy(raw, 0, samples, 0, raw.Length);
@@ -40,12 +40,18 @@ public abstract partial class CodecsTestBase
                 var kind = Enum.Parse<SoundFileKind>(f[0]);
                 bool usual = kind is SoundFileKind.Aiff or SoundFileKind.Au;
                 var options = new SoundFileOptions { Kind = kind, Samples = Enum.Parse<SoundFileSamples>(f[1]), BigEndian = f[4] == "1" ? !usual : null };
+                bool adpcm = AdpcmForms.Contains(options.Samples);
+                if (adpcm && kind == SoundFileKind.Wav) options = options with { AdpcmBlockBytes = 1024 };
                 byte[] expected = Convert.FromHexString(f[6]), actual = await enc.EncodeAsync(samples, int.Parse(f[2]), int.Parse(f[3]), options);
+                if (adpcm && kind == SoundFileKind.Wav) actual.AsSpan(28, 4).CopyTo(expected.AsSpan(28));   // bytes a second: ffmpeg writes a number that the blocks do not have
+                // quadraphonic: ffmpeg has Apple's number for it in the CHAN chunk, we the speakers' bits
+                int chan = kind == SoundFileKind.Aiff ? expected.AsSpan().IndexOf("CHAN"u8) : -1;
+                if (chan >= 0) Convert.FromHexString("0001000000000033").CopyTo(expected, chan + 8);
                 int compare = f[5] == "-1" ? expected.Length : int.Parse(f[5]), at = 0;
                 while (at < compare && at < actual.Length && actual[at] == expected[at]) at++;
                 if (actual.Length != expected.Length || at < compare) failures.Add($"{string.Join(' ', f[..5])}: {actual.Length} bytes, ffmpeg {expected.Length}; the first that differs is {at}");
             }
-            True(lines.Length == 124 && failures.Count == 0, $"{failures.Count} of {lines.Length - 1} files:\n" + string.Join("\n", failures.Take(20)));
+            True(lines.Length == 130 && failures.Count == 0, $"{failures.Count} of {lines.Length - 1} files:\n" + string.Join("\n", failures.Take(20)));
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -209,10 +215,10 @@ public abstract partial class CodecsTestBase
             True(failures.Count == 0, $"{failures.Count}:\n" + string.Join("\n", failures.Take(20)));
             if (!OperatingSystem.IsBrowser() && FfmpegOracle.IsAvailable())
             {
-                foreach (var kind in new[] { SoundFileKind.Wav, SoundFileKind.Wave64, SoundFileKind.Caf })
+                foreach (var kind in new[] { SoundFileKind.Wav, SoundFileKind.Wave64, SoundFileKind.Aiff, SoundFileKind.Caf })
                 {
                     byte[] file = await enc.EncodeAsync(new float[12], 6, 48000, new SoundFileOptions { Kind = kind, ChannelMask = 0x60F });
-                    string layout = FfmpegOracle.Probe(file, kind == SoundFileKind.Caf ? ".caf" : ".wav", "-show_entries", "stream=channel_layout", "-of", "csv=p=0").Trim();
+                    string layout = FfmpegOracle.Probe(file, kind == SoundFileKind.Caf ? ".caf" : kind == SoundFileKind.Aiff ? ".aiff" : ".wav", "-show_entries", "stream=channel_layout", "-of", "csv=p=0").Trim();
                     Equal("5.1(side)", layout, $"{kind}: the speakers that ffmpeg sees");
                 }
             }
@@ -230,11 +236,11 @@ public abstract partial class CodecsTestBase
         {
             var enc = new SoundFileEncoderGpu(acc);
             var samples = new float[(1 << 21) + 6];
-            for (int i = 0; i < samples.Length; i++) samples[i] = (i * 7919 % 65536 - 32768) / 32768f;
+            for (int i = 0; i < samples.Length; i++) samples[i] = ((int)(i * 7919L % 65536) - 32768) / 32768f;
             byte[] file = await enc.EncodeAsync(samples, 2, 48000);
             Equal(44 + 2 * samples.Length, file.Length, "a WAV file of 16 bits");
             int wrong = 0;
-            for (int i = 0; i < samples.Length; i++) wrong += BitConverter.ToInt16(file, 44 + 2 * i) != i * 7919 % 65536 - 32768 ? 1 : 0;
+            for (int i = 0; i < samples.Length; i++) wrong += BitConverter.ToInt16(file, 44 + 2 * i) != (int)(i * 7919L % 65536) - 32768 ? 1 : 0;
             Equal(0, wrong, "samples of a long sound");
             using (var device = acc.Allocate1D<float>(samples.Length + 8))
             {
@@ -306,7 +312,7 @@ public abstract partial class CodecsTestBase
             await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[4], 0, 44100), "no channels");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[4], 2, 0), "no rate");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[4], 2, 44100, new SoundFileOptions { Kind = (SoundFileKind)9 }), "no such kind");
-            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[4], 2, 44100, new SoundFileOptions { Samples = (SoundFileSamples)9 }), "no such form");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[4], 2, 44100, new SoundFileOptions { Samples = (SoundFileSamples)99 }), "no such form");
             await ThrowsAsync<NotSupportedException>(() => enc.EncodeAsync(new float[4], 2, 44100, new SoundFileOptions { Kind = SoundFileKind.Au, BigEndian = false }), "a little-endian AU file");
             await ThrowsAsync<NotSupportedException>(() => enc.EncodeAsync(new float[4], 2, 44100, new SoundFileOptions { Kind = SoundFileKind.Wave64, BigEndian = true }), "a big-endian Wave64 file");
         }

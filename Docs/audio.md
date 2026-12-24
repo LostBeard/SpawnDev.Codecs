@@ -36,7 +36,7 @@ Not read: other kinds of ADPCM (G.722, G.726, Yamaha's), GSM, MACE.
 the files of `scripts/audio/make_sound_file_fixtures.py`, except where ffmpeg departs from a format's own specification; the script and the
 readers (`OggSoundReader.cs`, `PcmFileReader.cs`, `CafReader.cs`) say where.
 
-`SoundFileEncoderGpu` writes files of samples without compression, from the host, the accelerator or a `Float32Array`:
+`SoundFileEncoderGpu` writes files of samples as they are, or in ADPCM, from the host, the accelerator or a `Float32Array`:
 
 ```csharp
 var files = new SoundFileEncoderGpu(accelerator);        // keep it too
@@ -45,8 +45,26 @@ byte[] caf = await files.EncodeAsync(samples, 2, 48000, new SoundFileOptions { K
 ```
 
 `Kind`: `Wav`, `Wave64`, `Aiff` (AIFC where AIFF has no name for the samples), `Au`, `Caf`. `Samples`: `Int8`, `Int16`, `Int24`, `Int32`, `Float32`,
-`Float64`, `ALaw`, `MuLaw`. `Dither` adds triangular noise before rounding to 8, 16 or 24 bits. `ChannelMask` names the speakers, `BigEndian` the order of a
+`Float64`, `ALaw`, `MuLaw`, and the three of ADPCM below. `Dither` adds triangular noise before rounding to 8, 16 or 24 bits. `ChannelMask` names the speakers, `BigEndian` the order of a
 sample's bytes. Integers are the nearest to the sample, ties to even; G.711 uses the decision levels of ITU-T G.711.
+
+| `Samples` | Bits | Files | Channels |
+|---|---|---|---|
+| `AdpcmMicrosoft` | 4 | WAV, Wave64 | 1, 2 |
+| `AdpcmIma` | 4 | WAV, Wave64; AIFC and CAF (`ima4`) | 1, 2; in AIFC and CAF any number |
+| `AdpcmIma3` | 3 | WAV, Wave64 | 1, 2 |
+
+A code of ADPCM decides how the next ones can sound, so the encoder follows several ways through them at once and keeps the best: `AdpcmSearch`, 1 to 16, default 8. The
+size does not change, every accelerator writes the same bytes, and ffmpeg decodes them to the samples that the search foresaw (AIFC and CAF with more than two channels it does not play). Four seconds each of a piano piece, a song and electronic music,
+mono at 44.1 kHz, signal to noise in dB:
+
+| | ffmpeg 8.1 | search 8 |
+|---|---|---|
+| Microsoft's | 39.9, 32.6, 28.6 | 44.6, 35.2, 35.2 |
+| IMA's in WAV | 28.7, 31.9, 26.3 | 42.4, 34.3, 27.9 |
+| IMA's in AIFC and CAF | 41.2, 32.8, 26.9 | 42.4, 34.3, 27.9 |
+
+`AdpcmBlockBytes` sets the size of a block in WAV and Wave64. An AIFC file says how many packets of 64 samples it has, not where the sound ends in the last one; WAV and CAF do.
 
 ## Vorbis
 

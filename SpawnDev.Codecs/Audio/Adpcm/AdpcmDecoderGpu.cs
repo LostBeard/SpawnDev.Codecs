@@ -77,7 +77,7 @@ internal sealed class AdpcmDecoderGpu
     // the table: 89 steps of IMA's, 9 factors of Microsoft's by a code's magnitude, then the pairs of coefficients
     private const int Factors = 89, Pairs = Factors + 9;
 
-    private static readonly int[] Table =
+    internal static readonly int[] Table =
     [
         7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
         494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
@@ -186,7 +186,7 @@ internal sealed class AdpcmDecoderGpu
     }
 
     /// <summary>What a code adds: a half, a quarter ... of twice the step by its bits, and the rest of the step's shift; its highest bit is the sign.</summary>
-    private static int Difference(int code, int step, int bits)
+    internal static int Difference(int code, int step, int bits)
     {
         int d = step >> (bits - 1);
         for (int k = 0; k < bits - 1; k++)
@@ -195,7 +195,7 @@ internal sealed class AdpcmDecoderGpu
     }
 
     /// <summary>The step's number behind a code.</summary>
-    private static int NextStep(int index, int code, int bits)
+    internal static int NextStep(int index, int code, int bits)
     {
         int half = 1 << (bits - 2), size = code & (2 * half - 1);
         // 4 bits: -1 four times, 2, 4, 6, 8; 3 bits: -1 twice, 1, 2
