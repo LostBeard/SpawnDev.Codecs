@@ -134,13 +134,13 @@ public abstract partial class CodecsTestBase
         {
             using var enc = new PsdEncoderGpu(acc);
             var modes = Enum.GetValues<PsdBlendMode>();
-            Equal(26, modes.Length, "blend modes");
+            Equal(30, modes.Length, "blend modes");
             var layers = modes.Select((m, i) => new PsdLayer { Name = m.ToString(), Left = i, Top = i, Width = 3, Height = 2, Blend = m, Rgba = PsdPixels(3, 2, i, 2) }).ToArray();
             var doc = new PsdDocument { Width = 40, Height = 40, Layers = layers, Composite = new PsdComposite { Rgba = CompositeOf(40, 40, 1) } };
             byte[] file = await enc.EncodeAsync(doc);
             ComparePsd(doc, file);
             // the keys ComfyUI writes (Lore, 2026-11-25), in the order of the enum
-            var keys = new[] { "norm", "mul ", "scrn", "over", "dark", "lite", "div ", "idiv", "hLit", "sLit", "diff", "smud", "lddg", "lbrn", "vLit", "pLit", "lLit", "hMix", "fsub", "fdiv", "norm", "norm", "hue ", "sat ", "colr", "lum " };
+            var keys = new[] { "norm", "mul ", "scrn", "over", "dark", "lite", "div ", "idiv", "hLit", "sLit", "diff", "smud", "lddg", "lbrn", "vLit", "pLit", "lLit", "hMix", "fsub", "fdiv", "norm", "norm", "hue ", "sat ", "colr", "lum ", "diss", "dkCl", "lgCl", "pass" };
             Equal(keys.Length, modes.Length, "keys");
             for (int i = 0; i < modes.Length; i++) Equal(keys[i], PsdFormat.BlendKey(modes[i]), $"key of {modes[i]}");
         }

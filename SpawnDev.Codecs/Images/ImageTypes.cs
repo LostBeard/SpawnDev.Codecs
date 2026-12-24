@@ -26,6 +26,8 @@ public enum ImageFormat
     Bmp,
     /// <summary>AVIF (AV1 still / sequence in an ISO-BMFF container).</summary>
     Avif,
+    /// <summary>Photoshop document (PSD, and PSB: large documents).</summary>
+    Psd,
 }
 
 /// <summary>Layout of a decoded / to-be-encoded pixel buffer.</summary>
@@ -157,6 +159,8 @@ public static class ImageFormatDetector
         if (head.Length >= 12 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'
             && IsAvifBrand(head.Slice(8, Math.Max(0, Math.Min(head.Length, head[0] == 0 && head[1] == 0 ? head[2] << 8 | head[3] : 0) - 8))))
             return ImageFormat.Avif;
+        if (head.Length >= 6 && head[0] == '8' && head[1] == 'B' && head[2] == 'P' && head[3] == 'S' && head[4] == 0 && head[5] is 1 or 2)
+            return ImageFormat.Psd;
         return ImageFormat.Unknown;
     }
 

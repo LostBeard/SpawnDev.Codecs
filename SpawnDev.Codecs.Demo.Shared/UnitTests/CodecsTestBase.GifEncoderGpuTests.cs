@@ -431,7 +431,7 @@ public abstract partial class CodecsTestBase
                     await dec.DecodeFramesAsync(file, (k, image) =>
                     {
                         shown++;
-                        if (ComparePixels(ExpectedExactCanvas(all.AsSpan(k * canvas.Length, canvas.Length).ToArray(), 128), image.Pixels, 4, w) is { } diff) failures.Add($"{what}, frame {k}: {diff}");
+                        if (ComparePixels(ExpectedExactCanvas(all.AsSpan(k.Index * canvas.Length, canvas.Length).ToArray(), 128), image.Pixels, 4, w) is { } diff) failures.Add($"{what}, frame {k.Index}: {diff}");
                         return Task.CompletedTask;
                     });
                     if (shown != frames) failures.Add($"{what}: {shown} frames");

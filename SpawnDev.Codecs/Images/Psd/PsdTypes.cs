@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// What the layered PSD writer takes (PsdEncoderGpu). Written from Adobe's published Photoshop File Formats Specification and from ComfyUI's
+// What the layered PSD writer takes (PsdEncoderGpu), and the blend modes, which the reader has too. Written from Adobe's published Photoshop File Formats Specification and from ComfyUI's
 // compositor export measured as a black box (Lore, 2026-11-25: SpawnGen's Export PSD button): blend keys, flags, names, rectangles,
 // channel order and compression. No GPL or LGPL PSD code was read.
 
@@ -9,7 +9,7 @@ using ILGPU.Runtime;
 
 namespace SpawnDev.Codecs.Images.Psd;
 
-/// <summary>The blend modes of a layer. Each is one enum value; grain extract and grain merge have no key of their own in the format and are written as normal, as
+/// <summary>The blend modes of a layer or group. Each is one enum value; grain extract and grain merge have no key of their own in the format and are written as normal, as
 /// ComfyUI writes them.</summary>
 public enum PsdBlendMode
 {
@@ -65,6 +65,14 @@ public enum PsdBlendMode
     Color,
     /// <summary>Luminosity.</summary>
     Luminosity,
+    /// <summary>Dissolve: opacity as a pattern of whole pixels.</summary>
+    Dissolve,
+    /// <summary>Darker color: of the two colours the one with the smaller sum.</summary>
+    DarkerColor,
+    /// <summary>Lighter color: of the two colours the one with the larger sum.</summary>
+    LighterColor,
+    /// <summary>Pass through, a group's: its layers blend with what is below the group.</summary>
+    PassThrough,
 }
 
 /// <summary>
@@ -172,6 +180,15 @@ internal static class PsdFormat
         PsdBlendMode.Saturation => "sat ",
         PsdBlendMode.Color => "colr",
         PsdBlendMode.Luminosity => "lum ",
+        PsdBlendMode.Dissolve => "diss",
+        PsdBlendMode.DarkerColor => "dkCl",
+        PsdBlendMode.LighterColor => "lgCl",
+        PsdBlendMode.PassThrough => "pass",
         _ => throw new ArgumentOutOfRangeException(nameof(mode)),
     };
+
+    private static readonly Dictionary<string, PsdBlendMode> Modes = Enum.GetValues<PsdBlendMode>().Where(m => m is not (PsdBlendMode.GrainExtract or PsdBlendMode.GrainMerge)).ToDictionary(m => BlendKey(m));
+
+    /// <summary>The blend mode of a key; <see cref="PsdBlendMode.Normal"/> for one that is not known.</summary>
+    public static PsdBlendMode BlendMode(string key) => Modes.GetValueOrDefault(key, PsdBlendMode.Normal);
 }

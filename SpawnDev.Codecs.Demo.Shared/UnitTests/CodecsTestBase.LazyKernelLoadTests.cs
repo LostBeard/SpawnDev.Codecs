@@ -31,6 +31,7 @@ using SpawnDev.Codecs.Images.Bmp;
 using SpawnDev.Codecs.Images.Gif;
 using SpawnDev.Codecs.Images.Jpeg;
 using SpawnDev.Codecs.Images.Png;
+using SpawnDev.Codecs.Images.Psd;
 using SpawnDev.Codecs.Images.WebP;
 using SpawnDev.Codecs.Images.WebP.Lossy;
 using SpawnDev.Codecs.Images.Texture;
@@ -218,13 +219,14 @@ public abstract partial class CodecsTestBase
             using var jpegEnc = new JpegEncoderGpu(acc);
             using var pngDec = new PngDecoderGpu(acc);
             using var pngEnc = new PngEncoderGpu(acc);
+            using var psdDec = new PsdDecoderGpu(acc);
             using var webpDec = new WebPDecoderGpu(acc);
             using var webpLossless = new WebPLosslessEncoderGpu(acc);
             using var webpLossy = new WebPLossyEncoderGpu(acc);
             using var bcnEnc = new BcnEncoderGpu(acc);
             using var bcnDec = new BcnDecoderGpu(acc);
             Equal(ci, Count(), "kernels loaded by the image codec constructors (BMP, GIF, JPEG, PNG decoders and encoders, " +
-                "WebPDecoderGpu, WebPLosslessEncoderGpu, WebPLossyEncoderGpu, BcnEncoderGpu, BcnDecoderGpu)");
+                "PsdDecoderGpu, WebPDecoderGpu, WebPLosslessEncoderGpu, WebPLossyEncoderGpu, BcnEncoderGpu, BcnDecoderGpu)");
 
             // The codecs need scatter stores (their tests are NotOnWebGL): the constructor checks above run on every
             // backend, the warm-ups and the work below where the codecs run.
@@ -241,7 +243,7 @@ public abstract partial class CodecsTestBase
                 ("BmpDecoderGpu", bmpDec.WarmUpAsync), ("BmpEncoderGpu", () => bmpEnc.WarmUpAsync()),
                 ("GifDecoderGpu", gifDec.WarmUpAsync), ("GifEncoderGpu", gifEnc.WarmUpAsync),
                 ("JpegDecoderGpu", jpegDec.WarmUpAsync), ("JpegEncoderGpu", jpegEnc.WarmUpAsync),
-                ("PngDecoderGpu", pngDec.WarmUpAsync), ("PngEncoderGpu", pngEnc.WarmUpAsync),
+                ("PngDecoderGpu", pngDec.WarmUpAsync), ("PngEncoderGpu", pngEnc.WarmUpAsync), ("PsdDecoderGpu", psdDec.WarmUpAsync),
                 ("WebPDecoderGpu", webpDec.WarmUpAsync), ("WebPLosslessEncoderGpu", webpLossless.WarmUpAsync),
                 ("WebPLossyEncoderGpu", webpLossy.WarmUpAsync),
                 ("BcnEncoderGpu", () => bcnEnc.WarmUpAsync()), ("BcnDecoderGpu", bcnDec.WarmUpAsync), ("BcnDecoderGpu (BC6H)", bcnDec.WarmUpHalfAsync),
@@ -283,6 +285,16 @@ public abstract partial class CodecsTestBase
             await Step("PngEncoderGpu.EncodeAsync", async () => png = await pngEnc.EncodeAsync(rgba, w, h));
             await Step("PngDecoderGpu.DecodeAsync", async () =>
                 True((await pngDec.DecodeAsync(png)).Pixels.AsSpan().SequenceEqual(rgba), "PNG round trip after the warm-ups is not lossless"));
+            foreach (string name in new[] { "made_v1_8_c1", "made_v1_16_c3", "made_lab_16" })
+                await Step($"PsdDecoderGpu ({name})", async () =>
+                {
+                    byte[] psd = PsdFileBytes(name);
+                    await psdDec.DecodeAsync(psd);
+                    await psdDec.DecodeChannelAsync(psd, -1, 0);
+                    using var device = acc.Allocate1D<byte>(psd.Length);
+                    device.View.CopyFromCPU(psd);
+                    await psdDec.ReadFileInfoAsync(device.View, psd.Length);
+                });
             await Step("WebPLosslessEncoderGpu.EncodeAsync", async () => lossless = await webpLossless.EncodeAsync(rgba, w, h));
             await Step("WebPDecoderGpu.DecodeAsync (lossless)", async () =>
                 True((await webpDec.DecodeAsync(lossless)).Pixels.AsSpan().SequenceEqual(rgba), "WebP lossless round trip after the warm-ups is not lossless"));

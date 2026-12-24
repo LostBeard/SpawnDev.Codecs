@@ -32,7 +32,7 @@ and reads back the finished file or picture. The same library and the same kerne
 
 - **Image codecs, checked against the reference libraries.** PNG (still and animated, Adam7, 16-bit,
   text chunks), JPEG (baseline and progressive), WebP (lossless, lossy, alpha, animation), GIF and BMP, encode and
-  decode, layered PSD (write), plus one `ImageDecoderGpu` that recognizes the format. All BCn texture blocks (BC1 to BC7, BC6H included) and the byte compressors
+  decode, layered PSD (PSB to read), plus one `ImageDecoderGpu` that recognizes the format. All BCn texture blocks (BC1 to BC7, BC6H included) and the byte compressors
   (zlib / deflate, LZ4, Snappy, GDeflate, shuffle filters) run on the accelerator too.
 - **Byte-identical with the reference encoders where the format allows it:** WebP lossy encode matches libwebp 1.6.0
   for every method 0-6 (stills and animations; with libwebp's own alpha coding, `WebPAlphaEncodeOptions.Method`, files
@@ -181,9 +181,9 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 | **WebP** | `WebPLosslessEncoderGpu` (VP8L, alpha planes, metadata, animation); `WebPLossyEncoderGpu` (VP8, byte-identical with libwebp, alpha via ALPH, ICC / EXIF / XMP, animation the WebPAnimEncoder way) | `WebPDecoderGpu`: lossless, lossy, ALPH, animations (lossy, lossless and mixed), ICC / EXIF / XMP |
 | **GIF** | `GifEncoderGpu`: quantization, LZW, animations | `GifDecoderGpu`: LZW, interlace, transparency, disposal, animations |
 | **BMP** | `BmpEncoderGpu` | `BmpDecoderGpu` |
-| **PSD** (layered, write) | `PsdEncoderGpu`: PSD version 1, RGB 8-bit, RLE; layers (position, opacity, 26 blend modes, visibility, Unicode names), merged image with or without alpha | n/a |
+| **PSD, PSB** | `PsdEncoderGpu`: PSD version 1, RGB 8-bit, RLE; layers (position, opacity, 29 blend modes, visibility, Unicode names), merged image with or without alpha | `PsdDecoderGpu`: merged picture, every layer and every channel (masks, selections, spot colours); 1 to 32 bits, all colour modes and compressions; groups, blend modes, masks, ICC / EXIF / XMP |
 | **AVIF** | `AvifEncoderGpu`: stills and animations, 4:2:0 or grey with 8 bits, alpha, orientation, colour description, ICC / EXIF / XMP | `AvifDecoderGpu`: 4:0:0 to 4:4:4, 8 to 12 bits, alpha, grids, layers, image sequences, clean aperture, rotation and mirroring, ICC / EXIF / XMP |
-| **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, AVIF, GIF and BMP on the device and dispatches |
+| **Any image** | n/a | `ImageDecoderGpu` recognizes PNG, JPEG, WebP, AVIF, GIF, BMP and PSD on the device and dispatches |
 | **VP8** | `Vp8KeyframeEncoderGpu` (keyframes, one token partition, batches of frames); video files with inter frames | `Vp8DecoderGpu` (key and inter frames, bit-exact with libvpx on its 62 conformance vectors); `Vp8FullKeyframeDecoderGpu` (one key frame) |
 | **VP9** | `Vp9EncoderGpu` (key frames, then inter frames with motion search; parallel entropy coding; fixed quantizer) and `Vp9KeyframeEncoderGpu` (keyframes, batches) | `Vp9DecoderGpu` (profiles 0..3, every libvpx feature, WebM alpha); `Vp9KeyframeDecoderGpu` is obsolete |
 | **AV1** | `Av1KeyframeEncoderGpu` (keyframes: DC prediction, 16x16 blocks, any picture size, parallel tiles, the stream's AV1 level signalled, OBU framing on the device); video files with inter frames, every intra mode and AV1's filters | `Av1DecoderGpu` (every AV1 tool: intra, inter with compound / scaled / OBMC / warped / inter-intra, intra block copy, palette, all loop filters, superres, film grain; 8 and 10-bit; IVF, WebM and MP4; bit-exact with libaom on its 242 conformance vectors); `Av1KeyframeDecoderGpu` is obsolete |

@@ -1,6 +1,6 @@
 # Image codecs
 
-Namespace `SpawnDev.Codecs.Images` (and `.Png`, `.Jpeg`, `.WebP`, `.WebP.Lossy`, `.Avif`, `.Gif`, `.Bmp`). Every class takes the
+Namespace `SpawnDev.Codecs.Images` (and `.Png`, `.Jpeg`, `.WebP`, `.WebP.Lossy`, `.Avif`, `.Gif`, `.Bmp`, `.Psd`). Every class takes the
 `Accelerator` in its constructor, compiles nothing there, loads its kernels once on its first async call (or in
 `WarmUpAsync`, which every image codec has) and is reused across calls (one call at a time per instance). Every entry point has the three overloads described in [api.md](api.md); the examples below use the managed
 one for brevity.
@@ -16,8 +16,8 @@ ImageInfo info = await images.ReadInfoAsync(fileBytes);         // format, size,
 DecodedImage picture = await images.DecodeAsync(fileBytes);      // picture.Pixels = RGBA8
 ```
 
-The format is recognized on the device from the file's signature (PNG, JPEG, WebP, AVIF, GIF, BMP) and the call goes to the
-matching decoder (`images.Png`, `images.Jpeg`, `images.WebP`, `images.Avif`, `images.Gif`, `images.Bmp` expose them for
+The format is recognized on the device from the file's signature (PNG, JPEG, WebP, AVIF, GIF, BMP, PSD) and the call goes to the
+matching decoder (`images.Png`, `images.Jpeg`, `images.WebP`, `images.Avif`, `images.Gif`, `images.Bmp`, `images.Psd` expose them for
 format-specific calls). Unrecognized bytes throw `ImageDecodeException`.
 
 Animated files (GIF, PNG, WebP, AVIF) have the same functions here and on their own decoders:
@@ -311,7 +311,36 @@ where the error is largest, and ends with rounds over the pixels themselves. Col
 and transparent ones transparent. Every backend finds the same palette. PSNR at 256 colours, Pillow's best palette (median cut improved by its k-means; its octree
 where there is alpha) and ours: a cartoon frame 37.1 and 38.4 dB, a photo of grass 41.6 and 42.5 dB, a picture with soft edges 33.5 and 40.4 dB.
 
-## PSD (layered, write)
+## PSD and PSB (Photoshop)
+
+### Read
+
+```csharp
+using var psd = new PsdDecoderGpu(accelerator);
+DecodedImage picture = await psd.DecodeAsync(fileBytes);                 // the merged picture, as ImageDecoderGpu gives it
+PsdFileInfo file = await psd.ReadFileInfoAsync(fileBytes);               // colour mode, channels, layers: no pixels are read
+await psd.DecodeLayersAsync(fileBytes, async (layer, pixels) =>
+{
+    // layer.Name, Left, Top, Blend, Opacity, Visible, Group ...; pixels.Pixels = its own rectangle, lowest layer first
+}, want: layer => layer.Visible);
+```
+
+`PsdDecoderGpu` reads both versions (PSB is the one for sides of up to 300,000 pixels), 1, 8, 16 and 32 bits a sample, every colour mode and every compression. A file may lie on
+the accelerator, in managed memory or in a JS typed array; only the part with the wanted samples goes to the accelerator.
+
+- `ReadFileInfoAsync`: the canvas, and of every layer its name, rectangle, blend mode, opacity and fill opacity, whether it shows, is clipped or locked, the group it is in
+  (`Kind`, `Group`), its number, its masks with density and feather, its channels, and the names of its other blocks ("TySh" is text, "SoLd" a smart object, "lfx2" effects).
+- `DecodeAsync`: the merged picture. Photoshop can leave it out of a file (`HasMergedPicture` is false then, and mostly white comes out).
+- `DecodeLayerAsync`, `DecodeLayersAsync`: the pixels of layers as they are stored, without opacity, masks, effects or blending. Text, shapes and smart objects have
+  the pixels that Photoshop rendered; groups and adjustments have none (`HasPixels`).
+- `DecodeChannelAsync`: the samples of one channel in the file's own depth: masks (-2, and -3 where a drawn and a vector mask are joined), saved selections, spot colours.
+- `ReadMetadataAsync`: ICC profile, EXIF, XMP, resolution, and every other resource.
+
+Colours: RGB is taken as sRGB, CMYK as ink that takes light away, Lab is converted, 32 bits are linear light and get the sRGB curve. Profiles are not applied. Photoshop lays the
+merged picture of a document with transparency on white; that is taken back. Duotone and multichannel pictures come as the gray of their first channel. Layers, samples and
+colours are those of psd-tools on its 648 test files, exactly for whole numbers and within 1 for Lab and 32 bits. Pixels are not available on WebGL (scatter stores), the facts are.
+
+### Write
 
 `PsdEncoderGpu` writes a layered Photoshop file (version 1, 8 bits per channel, RGB, RLE): `PsdDocument` is the canvas size, the layers
 (bottom first) and the merged image (`PsdComposite`, required). A `PsdLayer` has its name (kept whole: Unicode in a `luni` block), its
@@ -321,7 +350,7 @@ image with an alpha channel (colours matted over white, the way Photoshop stores
 `EncodeAsync(doc, outputView)` (length returned, output of at least `GetMaxEncodedSize(doc)` bytes), `EncodeAsync(doc)` to a managed array, and in a browser
 `EncodeToUint8ArrayAsync(doc)`.
 
-The 26 blend modes are Adobe's keys as ComfyUI writes them (measured); grain extract and grain merge, which the format has no key for, are written as
+The 29 blend modes of layers are Adobe's keys (26 of them measured on ComfyUI's files); grain extract and grain merge, which the format has no key for, are written as
 normal. Layers may be empty (a flat PSD), up to 8192 of them; canvas and layer sides up to 30,000. Read back pixel by pixel by psd-tools (layers, names,
 rectangles off the canvas, opacity, visibility, blend keys, merged image); Pillow's PSD plugin is not the oracle because it reads alpha-first layers
 in the wrong channel order. Not on WebGL (scatter stores).

@@ -36,6 +36,9 @@
 - **BETTER: smaller GIF animations** (`GifEncoderGpu`): a frame is only the rectangle that has changed since the one before, and what is unchanged in it may be transparent. The
   pictures shown are the same; an object that crosses a photo takes about a quarter of the bytes. `GifEncodeOptions.FullFrames` writes whole frames as before.
 - **NEW: interlaced GIF files** (`GifEncodeOptions.Interlaced`).
+- **NEW: Photoshop files can be read** (`PsdDecoderGpu`, and through `ImageDecoderGpu`): PSD and PSB, 1 to 32 bits a sample, every colour mode and compression; the merged picture,
+  every layer with its facts (name, place, blend mode, opacity, group, masks), any single channel, and the metadata. `PsdBlendMode` has `Dissolve`, `DarkerColor`, `LighterColor` and
+  `PassThrough` (for groups) now.
 - **NEW: AVIF pictures and animations** (`AvifDecoderGpu`, and through `ImageDecoderGpu`): every chroma format and none, 8, 10 and 12 bits (`PixelFormat.Rgba16` keeps them),
   alpha of any kind, multiplied colours, grids (chroma is interpolated across the seams), layers, clean aperture, rotation and mirroring (`AvifDecodeOptions.ApplyTransforms`),
   colour profiles, EXIF and XMP. Colours are converted exactly by the matrix, range and primaries the file names. Animations have the functions of the other formats.

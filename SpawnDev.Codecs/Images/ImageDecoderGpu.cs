@@ -12,6 +12,7 @@ using SpawnDev.Codecs.Images.Bmp;
 using SpawnDev.Codecs.Images.Gif;
 using SpawnDev.Codecs.Images.Jpeg;
 using SpawnDev.Codecs.Images.Png;
+using SpawnDev.Codecs.Images.Psd;
 using SpawnDev.Codecs.Images.WebP;
 using SpawnDev.ILGPU;
 using SpawnDev.SpawnJS.JSObjects;
@@ -29,6 +30,7 @@ public sealed class ImageDecoderGpu : IDisposable
     private BmpDecoderGpu? _bmp;
     private WebPDecoderGpu? _webp;
     private AvifDecoderGpu? _avif;
+    private PsdDecoderGpu? _psd;
     private readonly StageBuffer<byte> _stageIn;
 
     /// <summary>Create a decoder; format decoders are compiled on first use.</summary>
@@ -63,11 +65,14 @@ public sealed class ImageDecoderGpu : IDisposable
     /// </summary>
     public AvifDecoderGpu Avif => _avif ??= new AvifDecoderGpu(_accelerator);
 
+    /// <summary>The PSD decoder (compiled on first access) for PSD-specific calls: layers, masks, channels and metadata. The calls here give a file's merged picture.</summary>
+    public PsdDecoderGpu Psd => _psd ??= new PsdDecoderGpu(_accelerator);
+
     private static Exception NotSupported(ImageFormat format) => format == ImageFormat.Unknown
         ? new ImageDecodeException(ImageFormat.Unknown, "unrecognised image format")
         : new NotSupportedException($"Decoding {format} is not available in this build yet.");
 
-    // JPEG and BMP files are one frame.
+    // JPEG, BMP and PSD files are one frame.
     private static ImageFrameInfo StillFrame(ImageInfo info) => new(0, 0, 0, info.Width, info.Height, 0, FrameDispose.None, FrameBlend.Source);
 
     private static void RequireFirstFrame(int frameIndex)
@@ -106,6 +111,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Bmp: return await Bmp.ReadInfoAsync(file, fileLength);
             case ImageFormat.WebP: return await WebP.ReadInfoAsync(file, fileLength);
             case ImageFormat.Avif: return await Avif.ReadInfoAsync(file, fileLength);
+            case ImageFormat.Psd: return await Psd.ReadInfoAsync(file, fileLength);
             default: throw NotSupported(format);
         }
     }
@@ -124,6 +130,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Bmp: return await Bmp.DecodeAsync(file, fileLength, output, format);
             case ImageFormat.WebP: return await WebP.DecodeAsync(file, fileLength, output, format);
             case ImageFormat.Avif: return await Avif.DecodeAsync(file, fileLength, output, format);
+            case ImageFormat.Psd: return await Psd.DecodeAsync(file, fileLength, output, format);
             default: throw NotSupported(detected);
         }
     }
@@ -143,6 +150,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Avif: return await Avif.ReadFramesAsync(file, fileLength);
             case ImageFormat.Jpeg: return new[] { StillFrame(await Jpeg.ReadInfoAsync(file, fileLength)) };
             case ImageFormat.Bmp: return new[] { StillFrame(await Bmp.ReadInfoAsync(file, fileLength)) };
+            case ImageFormat.Psd: return new[] { StillFrame(await Psd.ReadInfoAsync(file, fileLength)) };
             default: throw NotSupported(detected);
         }
     }
@@ -159,7 +167,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Gif: return GifPlays(await Gif.ReadLoopCountAsync(file, fileLength));
             case ImageFormat.WebP: return WebPPlays(await WebP.ReadFileInfoAsync(file, fileLength));
             case ImageFormat.Avif: return AvifPlays(await Avif.ReadFileInfoAsync(file, fileLength), await Avif.ReadLoopCountAsync(file, fileLength));
-            case ImageFormat.Jpeg or ImageFormat.Bmp: return 1;
+            case ImageFormat.Jpeg or ImageFormat.Bmp or ImageFormat.Psd: return 1;
             default: throw NotSupported(detected);
         }
     }
@@ -182,6 +190,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Avif: return await Avif.DecodeFrameAsync(file, fileLength, frameIndex, output, format);
             case ImageFormat.Jpeg: RequireFirstFrame(frameIndex); return await Jpeg.DecodeAsync(file, fileLength, output, format);
             case ImageFormat.Bmp: RequireFirstFrame(frameIndex); return await Bmp.DecodeAsync(file, fileLength, output, format);
+            case ImageFormat.Psd: RequireFirstFrame(frameIndex); return await Psd.DecodeAsync(file, fileLength, output, format);
             default: throw NotSupported(detected);
         }
     }
@@ -212,13 +221,12 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Gif: return await Gif.DecodeFramesAsync(file, fileLength, canvas, onFrame, want, format, cancellationToken);
             case ImageFormat.WebP: return await WebP.DecodeFramesAsync(file, fileLength, canvas, onFrame, want, format, cancellationToken);
             case ImageFormat.Avif: return await Avif.DecodeFramesAsync(file, fileLength, canvas, onFrame, want, format, null, cancellationToken);
-            case ImageFormat.Jpeg or ImageFormat.Bmp: break;
+            case ImageFormat.Jpeg or ImageFormat.Bmp or ImageFormat.Psd: break;
             default: throw NotSupported(detected);
         }
         cancellationToken.ThrowIfCancellationRequested();
-        bool jpeg = detected == ImageFormat.Jpeg;
-        if (want is not null && !want(0)) return jpeg ? await Jpeg.ReadInfoAsync(file, fileLength) : await Bmp.ReadInfoAsync(file, fileLength);
-        var info = jpeg ? await Jpeg.DecodeAsync(file, fileLength, canvas, format) : await Bmp.DecodeAsync(file, fileLength, canvas, format);
+        if (want is not null && !want(0)) return await ReadInfoAsync(file, fileLength);
+        var info = await DecodeAsync(file, fileLength, canvas, format);
         await onFrame(StillFrame(info));
         return info;
     }
@@ -246,6 +254,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Bmp: return await Bmp.ReadInfoAsync(file);
             case ImageFormat.WebP: return await WebP.ReadInfoAsync(file);
             case ImageFormat.Avif: return await Avif.ReadInfoAsync(file);
+            case ImageFormat.Psd: return await Psd.ReadInfoAsync(file);
             default: throw NotSupported(format);
         }
     }
@@ -262,6 +271,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Bmp: return await Bmp.DecodeAsync(file, format);
             case ImageFormat.WebP: return await WebP.DecodeAsync(file, format);
             case ImageFormat.Avif: return await Avif.DecodeAsync(file, format);
+            case ImageFormat.Psd: return await Psd.DecodeAsync(file, format);
             default: throw NotSupported(detected);
         }
     }
@@ -295,6 +305,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Avif: return await Avif.DecodeFrameAsync(file, frameIndex, format);
             case ImageFormat.Jpeg: RequireFirstFrame(frameIndex); return await Jpeg.DecodeAsync(file, format);
             case ImageFormat.Bmp: RequireFirstFrame(frameIndex); return await Bmp.DecodeAsync(file, format);
+            case ImageFormat.Psd: RequireFirstFrame(frameIndex); return await Psd.DecodeAsync(file, format);
             default: throw NotSupported(detected);
         }
     }
@@ -315,7 +326,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Gif: return await Gif.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
             case ImageFormat.WebP: return await WebP.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
             case ImageFormat.Avif: return await Avif.DecodeFramesAsync(file, onFrame, want, format, null, cancellationToken);
-            case ImageFormat.Jpeg or ImageFormat.Bmp: break;
+            case ImageFormat.Jpeg or ImageFormat.Bmp or ImageFormat.Psd: break;
             default: throw NotSupported(detected);
         }
         cancellationToken.ThrowIfCancellationRequested();
@@ -356,6 +367,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Bmp: return await Bmp.DecodeAsync(file, format);
             case ImageFormat.WebP: return await WebP.DecodeAsync(file, format);
             case ImageFormat.Avif: return await Avif.DecodeAsync(file, format);
+            case ImageFormat.Psd: return await Psd.DecodeAsync(file, format);
             default: throw NotSupported(head);
         }
     }
@@ -398,6 +410,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Avif: return await Avif.DecodeFrameAsync(file, frameIndex, format);
             case ImageFormat.Jpeg: RequireFirstFrame(frameIndex); return await Jpeg.DecodeAsync(file, format);
             case ImageFormat.Bmp: RequireFirstFrame(frameIndex); return await Bmp.DecodeAsync(file, format);
+            case ImageFormat.Psd: RequireFirstFrame(frameIndex); return await Psd.DecodeAsync(file, format);
             default: throw NotSupported(detected);
         }
     }
@@ -419,7 +432,7 @@ public sealed class ImageDecoderGpu : IDisposable
             case ImageFormat.Gif: return await Gif.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
             case ImageFormat.WebP: return await WebP.DecodeFramesAsync(file, onFrame, want, format, cancellationToken);
             case ImageFormat.Avif: return await Avif.DecodeFramesAsync(file, onFrame, want, format, null, cancellationToken);
-            case ImageFormat.Jpeg or ImageFormat.Bmp: break;
+            case ImageFormat.Jpeg or ImageFormat.Bmp or ImageFormat.Psd: break;
             default: throw NotSupported(detected);
         }
         cancellationToken.ThrowIfCancellationRequested();
@@ -448,6 +461,7 @@ public sealed class ImageDecoderGpu : IDisposable
         _bmp?.Dispose();
         _webp?.Dispose();
         _avif?.Dispose();
+        _psd?.Dispose();
         _stageIn.Dispose();
     }
 }
