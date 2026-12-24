@@ -350,7 +350,7 @@ public static class Vp8lGpuCheck
         var loc2d = refsType.GetMethod("BackwardReferences2DLocality", bf)!;
         var hashInit = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>>(Vp8lBackwardRefsGpu.HashInitKernel);
         var chainK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ChainKernel);
-        var searchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
+        var searchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lBackwardRefsGpu.SearchKernel);
         var extendK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.ExtendKernel);
         var lz77K = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
         var rleK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.RleKernel);
@@ -387,7 +387,7 @@ public static class Vp8lGpuCheck
                         hashInit(Vp8lBackwardRefsGpu.HashSize, dHash.View);
                         dState.CopyFromCPU(new[] { 0, argb[0] == argb[1] ? 1 : 0, 0, 0 });
                         for (int k = 0; k <= size / 500 + 1; k++) chainK(1, dArgb.View, dJob.View, dChain.View, dHash.View, dState.View, 500);
-                        searchK(size - 2, dArgb.View, dJob.View, dChain.View, dFound.View, quality, lowEffort ? 1 : 0);
+                        searchK(size - 2, dArgb.View, dJob.View, dChain.View, dFound.View, quality, lowEffort ? 1 : 0, 0);
                         dState.CopyFromCPU(new[] { -1, 0, 0, 0 });
                         for (int k = 0; k <= size / 700 + 1; k++) extendK(1, dArgb.View, dJob.View, dFound.View, dOl.View, dState.View, 700);
                         acc.Synchronize();
@@ -855,7 +855,7 @@ public static class Vp8lGpuCheck
         var box = refsType.GetMethod("BackwardReferencesLz77Box", bf)!;
         var countsK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.CountsKernel);
         var winK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.WindowKernel);
-        var boxSearchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lBoxGpu.BoxSearchKernel);
+        var boxSearchK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxSearchKernel);
         var boxPickK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBoxGpu.BoxPickKernel);
         var lz77K = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lBackwardRefsGpu.Lz77Kernel);
         int ok = 0, total = 0;
@@ -885,7 +885,7 @@ public static class Vp8lGpuCheck
                 winK(1, dJob.View, dWin.View);
                 dState.CopyFromCPU(new[] { 1, -1, -1, 0 });
                 using var dCand = acc.Allocate1D<int>(Vp8lBoxGpu.CandInts(pix));
-                boxSearchK(pix, dArgb.View, dJob.View, dBest.View, dCounts.View, dWin.View, dCand.View);
+                boxSearchK(pix, dArgb.View, dJob.View, dBest.View, dCounts.View, dWin.View, dCand.View, 0);
                 for (int k = 0; k <= pix / 173 + 1; k++) boxPickK(1, dJob.View, dCand.View, dBox.View, dState.View, 173);
                 acc.Synchronize();
                 var gotBox = dBox.GetAsArray1D();
@@ -908,7 +908,7 @@ public static class Vp8lGpuCheck
         return ok == total ? 0 : 1;
     }
     /// <summary>VP8LGetHistoImageSymbols: the histogram image symbols and the clustered histograms, against the reference's.</summary>
-    private static int StochIters => int.TryParse(Environment.GetEnvironmentVariable("VP8L_STOCH_ITERS"), out int n) ? n : 7;
+    private static int StochRounds => int.TryParse(Environment.GetEnvironmentVariable("VP8L_STOCH_ROUNDS"), out int n) ? n : 7;
 
     private static int Cluster(Accelerator acc)
     {
@@ -922,6 +922,7 @@ public static class Vp8lGpuCheck
         var addK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.TileAddKernel);
         var costK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.OrigCostKernel);
         var copyK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.CopyAnalyzeKernel);
+        var copyUsedK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.CopyUsedKernel);
         var binK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.AnalyzeEntropyBinKernel);
         var binStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.BinStartKernel);
         var combK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(Vp8lClusterGpu.CombineEntropyBinKernel);
@@ -929,9 +930,11 @@ public static class Vp8lGpuCheck
         var stStartK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.StochasticStartKernel);
         var decideK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, int, int>(Vp8lClusterGpu.CombineDecideKernel);
         var stK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.StochasticGroupKernel);
-        var grK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.GreedyGroupKernel);
-        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapChooseKernel);
+        var grK = acc.LoadStreamKernel<ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(Vp8lClusterGpu.GreedyGroupKernel);
+        var chooseK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int>(Vp8lClusterGpu.RemapChooseKernel);
         var fixK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapFixKernel);
+        var remapClearK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapClearKernel);
+        var remapAddK = acc.LoadAutoGroupedStreamKernel<Index1D, ArrayView<int>, ArrayView<int>>(Vp8lClusterGpu.RemapAddKernel);
         int ok = 0, total = 0;
         foreach (var (name, w, h, argb) in RefsPictures())
         {
@@ -966,6 +969,7 @@ public static class Vp8lGpuCheck
                         addK(Math.Max(1, refs.Count), dRefs.View, dJob.View, dW.View);
                         costK(raw, dTables.View, dJob.View, dW.View);
                         copyK(1, dJob.View, dW.View, lowEffort ? 1 : 0);
+                        copyUsedK(raw, dJob.View, dW.View);
                         // libwebp's branches on the device: the combine decision gates the bin combine and the stochastic start
                         decideK(1, dW.View, quality, lowEffort ? 1 : 0);
                         binK(1, dJob.View, dW.View, lowEffort ? 1 : 0);
@@ -976,10 +980,15 @@ public static class Vp8lGpuCheck
                         int thresholdSize = (int)(1 + Vp8lEntropyGpu.DivRound((long)quality * quality * quality * (100 - 1), 100 * 100 * 100));
                         stStartK(1, dW.View, thresholdSize, lowEffort ? 1 : 0);
                         using var dCand = acc.Allocate1D<int>(Vp8lClusterGpu.CandBufferInts(raw));
-                        for (int k = 0; k <= raw / StochIters + 1; k++) stK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dJob.View, dW.View, dCand.View, StochIters);
-                        grK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dJob.View, dW.View, dCand.View);
-                        chooseK(raw, dTables.View, dJob.View, dW.View);
+                        int group = Vp8lEncoderGpu.WideGroupSize(acc);
+                        for (int k = Vp8lClusterGpu.StochasticLaunches(raw, StochRounds, group); k > 0; k--)
+                            stK(new KernelConfig(1, group), dTables.View, dJob.View, dW.View, dCand.View, StochRounds);
+                        for (int k = Vp8lClusterGpu.GreedyLaunches(Math.Min(raw, thresholdSize), 1000); k > 0; k--)
+                            grK(new KernelConfig(1, group), dTables.View, dJob.View, dW.View, dCand.View, 1000);
+                        for (int first = 0; first < raw; first += 7) chooseK(raw, dTables.View, dJob.View, dW.View, first, 7);
                         fixK(1, dJob.View, dW.View);
+                        remapClearK(raw, dJob.View, dW.View);
+                        remapAddK(raw, dJob.View, dW.View);
                         acc.Synchronize();
                         var got = dW.GetAsArray1D();
                         string? diff = null;
@@ -1250,7 +1259,7 @@ public static class Vp8lGpuCheck
                                     for (int k = 0; k <= tiles / 13 + 1; k++)
                                         {
                                             if (serialSearch) searchSerialK(1, dTables.View, dArgb.View, dPw.View, dJob.View, exact ? 1 : 0, 13);
-                                            else searchK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dArgb.View, dPw.View, dCosts.View, dJob.View, exact ? 1 : 0, 13);
+                                            else searchK(new KernelConfig(1, Vp8lEncoderGpu.WideGroupSize(acc)), dTables.View, dArgb.View, dPw.View, dCosts.View, dJob.View, exact ? 1 : 0, 13 * (Vp8lPredictorGpu.SearchTileWork + (1 << (2 * minB))));
                                         }
                                     chooseK(1, dTables.View, dPw.View, dJob.View, dImg.View);
                                 }

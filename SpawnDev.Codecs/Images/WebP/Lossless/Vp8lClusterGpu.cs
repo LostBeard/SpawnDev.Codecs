@@ -29,7 +29,7 @@ internal static class Vp8lClusterGpu
     // scalars
     private const int SOrigSize = 0, SImageSize = 1, SCurCombo = 2, SRefPos = 3, SX = 4, SY = 5, SIdx = 6, SSeed = 7,
         STries = 8, SIter = 9, SOuterIters = 10, SNumTriesNoSuccess = 11, SQSize = 12, SDoGreedy = 13, SPhaseDone = 14,
-        SRaw = 15, SMin = 16, SQMax = 17, SRemapI = 18, SEntropyCombine = 19;
+        SRaw = 15, SMin = 16, SQMax = 17, SRemapI = 18, SEntropyCombine = 19, SGreedy = 20;
     private const int Scalars = 32;
     /// <summary>The work buffer's scalars the encoder's diagnostics read (Timing only).</summary>
     internal const int StatImageSize = SImageSize, StatIter = SIter, StatOuterIters = SOuterIters;
@@ -296,20 +296,13 @@ internal static class Vp8lClusterGpu
     }
 
     /// <summary>
-    /// HistogramCopyAndAnalyze's compaction (one thread): unused tiles' orig pointers become -1 (NULL), the used ones are copied
-    /// in order into the image set (its pointers reset to its blocks: the set as VP8LAllocateHistogramSet leaves it); then
-    /// HistogramAnalyzeEntropyBin's ranges and bin ids when entropyCombine.
+    /// HistogramCopyAndAnalyze's compaction (one thread): unused tiles' orig pointers become -1 (NULL), the used ones' blocks are listed in order (in the
+    /// scratch ints) for <see cref="CopyUsedKernel"/>, which copies them.
     /// </summary>
     public static void CopyAnalyzeKernel(Index1D _, ArrayView<int> job, ArrayView<int> w, int lowEffort)
     {
         var L = Layout.FromJob(job);
-        int raw = L.Raw, origPtr = L.OrigPtr, imagePtr = L.ImagePtr, imageBlocks = L.ImageBlock(0), cacheBits = job[Vp8lJob.CacheBits];
-        for (int i = 0; i < raw; i++)
-        {
-            int h = imageBlocks + i * HI;
-            w[imagePtr + i] = h;
-            w[h + Vp8lEntropyGpu.HPaletteCodeBits] = cacheBits;
-        }
+        int raw = L.Raw, origPtr = L.OrigPtr, scratch = L.Scratch;
         int size = 0;
         for (int i = 0; i < raw; ++i)
         {
@@ -320,12 +313,26 @@ internal static class Vp8lClusterGpu
             }
             else
             {
-                HistogramCopy(w, h, w[imagePtr + size]);
+                w[scratch + size] = h;
                 ++size;
             }
         }
         w[SImageSize] = size;
         w[SRaw] = raw;
+    }
+
+    /// <summary>
+    /// HistogramCopyAndAnalyze's copies (one thread a block of the image set): its pointer to its block and the palette code bits (the set as
+    /// VP8LAllocateHistogramSet leaves it), and the used histogram that <see cref="CopyAnalyzeKernel"/> listed for it.
+    /// </summary>
+    public static void CopyUsedKernel(Index1D i, ArrayView<int> job, ArrayView<int> w)
+    {
+        var L = Layout.FromJob(job);
+        if (i >= L.Raw) return;
+        int imagePtr = L.ImagePtr, scratch = L.Scratch, h = L.ImageBlock(0) + i * HI;
+        w[imagePtr + i] = h;
+        w[h + Vp8lEntropyGpu.HPaletteCodeBits] = job[Vp8lJob.CacheBits];
+        if (i < w[SImageSize]) HistogramCopy(w, w[scratch + i], h);
     }
 
     /// <summary>GetBinIdForEntropy (libwebp's double arithmetic).</summary>
@@ -591,6 +598,7 @@ internal static class Vp8lClusterGpu
         w[SNumTriesNoSuccess] = w[SImageSize] / 2;
         w[SQSize] = 0;
         w[SQMax] = 9;
+        w[SGreedy] = 0;
         w[SMin] = minClusterSize;
         w[SPhaseDone] = 0;
         if (w[SImageSize] < minClusterSize)
@@ -717,15 +725,15 @@ internal static class Vp8lClusterGpu
     }
 
     /// <summary>
-    /// HistogramCombineStochastic on ONE WORKGROUP, at most maxIters outer iterations per launch (StochasticStartKernel
-    /// first). The same results as libwebp's serial loop: per outer iteration thread 0 draws libwebp's candidate pairs from the
+    /// HistogramCombineStochastic on ONE WORKGROUP, a launch at most a pass over maxRounds (StochasticStartKernel first; <see cref="StochasticLaunches"/> launches
+    /// finish it). A round is one combined entropy a thread: what takes the time, whatever the number of pairs an iteration draws. The same results as libwebp's serial loop: per outer iteration thread 0 draws libwebp's candidate pairs from the
     /// Lehmer sequence (the histograms do not change inside the try loop), the group computes every candidate's 5 combined
     /// entropies, then thread 0 runs libwebp's push / queue logic on them (GetCombinedHistogramEntropy's early exit at the
     /// threshold equals comparing the full sum: the parts are not negative; a candidate after a queue-full break is never
     /// consumed, and the seed is the one after the last consumed draw), the merge and the queue update.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
-    public static void StochasticGroupKernel(ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, ArrayView<int> cand, int maxIters)
+    public static void StochasticGroupKernel(ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, ArrayView<int> cand, int maxRounds)
     {
         var L = Layout.FromJob(job);
         int imagePtr = L.ImagePtr, queue = L.Queue;
@@ -737,7 +745,7 @@ internal static class Vp8lClusterGpu
         if (phaseDone) return;
         // one CandidateCosts call site (in WGSL every call site is a copy of the callee): a pass costs either the outer
         // iteration's random draws or, after a merge, the queue pairs the update re-evaluates (reeval: uniform)
-        int it = 0;
+        int rounds = 0;
         bool reeval = false;
         while (true)
         {
@@ -753,7 +761,7 @@ internal static class Vp8lClusterGpu
                     w[SDoGreedy] = (w[SImageSize] <= minClusterSize) ? 1 : 0;
                     w[SPhaseDone] = 1;
                 }
-                else if (it == maxIters)
+                else if (rounds >= maxRounds)
                 {
                     status = 1;   // resume here next launch (the ++tries is redone then)
                     --tries;
@@ -784,6 +792,7 @@ internal static class Vp8lClusterGpu
             Group.Barrier();
             int nc = cand[0], st = cand[1];
             if (st != 0) break;
+            rounds += 1 + 5 * nc / g;
             // every candidate's 5 combined entropies
             CandidateCosts(tables, w, cand, imagePtr, nc, t, g);
             Group.Barrier();
@@ -879,27 +888,51 @@ internal static class Vp8lClusterGpu
                 else if (!reeval) w[SIter] = w[SIter] + 1;   // an outer iteration without a merge
             }
             // the next pass: the re-evaluated pairs after a merge, else the next outer iteration
-            if (!doAdd) it++;
             reeval = doAdd;
             Group.Barrier();
         }
     }
 
     /// <summary>
-    /// HistogramCombineGreedy on ONE WORKGROUP (when w[SDoGreedy]); the same results as libwebp's serial loop: every push uses
+    /// The most launches of <see cref="StochasticGroupKernel"/> on groups of <paramref name="group"/> threads that a set of <paramref name="raw"/> histograms
+    /// needs: at most raw iterations, each of raw / 2 pairs and one more pass after a merge.
+    /// </summary>
+    public static int StochasticLaunches(int raw, int maxRounds, int group) => (int)((long)raw * (2 + 5L * (raw / 2 + 9) / group) / maxRounds) + 1;
+
+    /// <summary>
+    /// The most launches of <see cref="GreedyGroupKernel"/> that <paramref name="histograms"/> histograms (at most 100) need: a merge less than there are, each
+    /// with the pairs left in the queue.
+    /// </summary>
+    public static int GreedyLaunches(int histograms, int maxWork)
+    {
+        long m = histograms < MaxHistoGreedy ? histograms : MaxHistoGreedy;
+        return (int)((m * m * m / 6 + GreedyPairWork * m * m + GreedyMergeWork * m) / maxWork) + 1;
+    }
+
+    /// <summary>What a pair's cost and a merge take, in pairs of the queue looked through (measured on an RX 590: ~3 us each).</summary>
+    private const int GreedyPairWork = 4, GreedyMergeWork = 160;
+
+    /// <summary>
+    /// HistogramCombineGreedy on ONE WORKGROUP (when w[SDoGreedy]), a launch at most a merge over <paramref name="maxWork"/> (it goes on from the queue and the
+    /// candidates the one before left; <see cref="GreedyLaunches"/> launches finish it); the same results as libwebp's serial loop: every push uses
     /// threshold 0 into a queue that cannot fill (size^2 slots), so a pair's push depends on its own costs alone: the group
     /// computes the candidates' combined entropies (all pairs first, then the merged histogram's pairs after each merge),
     /// thread 0 pushes them in libwebp's order and merges.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16", GroupSize = 256)]
-    public static void GreedyGroupKernel(ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, ArrayView<int> cand)
+    public static void GreedyGroupKernel(ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, ArrayView<int> cand, int maxWork)
     {
         var L = Layout.FromJob(job);
         int imagePtr = L.ImagePtr, queue = L.Queue;
         int t = Group.IdxX, g = Group.DimX;
-        if (w[SDoGreedy] == 0) return;
-        if (t == 0)
+        // 0: not started, 1: under way, 2: done; every thread reads it before thread 0 changes it (as in StochasticGroupKernel)
+        int phase = w[SDoGreedy] == 0 ? 2 : w[SGreedy];
+        Group.Barrier();
+        if (phase == 2) return;
+        int work = 0;
+        if ((t == 0) & (phase == 0))
         {
+            w[SGreedy] = 1;
             int imageHistoSize = w[SImageSize];
             w[SQSize] = 0;
             w[SQMax] = imageHistoSize * imageHistoSize;
@@ -944,6 +977,7 @@ internal static class Vp8lClusterGpu
                     UpdateHistogramCost(w, (ulong)GetL(w, PairAt(queue, 0) + PCostCombo), PairAt(queue, 0) + PCosts, h1);
                     // remove merged histogram
                     RemoveHistogram(w, imagePtr, idx2);
+                    work += w[SQSize] + GreedyPairWork * nc + GreedyMergeWork;
                     // remove pairs intersecting the just combined best pair
                     for (int i = 0; i < w[SQSize];)
                     {
@@ -968,33 +1002,41 @@ internal static class Vp8lClusterGpu
                         cand[c + CIdx2] = idx1 < i ? i : idx1;
                         next++;
                     }
-                    cand[1] = 1;   // go on
+                    cand[1] = work < maxWork ? 1 : 2;   // go on, here or in the next launch
                 }
-                else cand[1] = 0;   // the queue is empty: done
+                else
+                {
+                    cand[1] = 0;   // the queue is empty: done
+                    w[SGreedy] = 2;
+                }
                 cand[0] = next;
             }
             Group.Barrier();
-            if (cand[1] == 0) break;
+            if (cand[1] != 1) break;
         }
     }
 
     // ------------------------------------------------------------------ remap
 
-    /// <summary>HistogramRemap's choice for input i (one thread an input; NULL inputs are left for RemapFixKernel).</summary>
-    public static void RemapChooseKernel(Index1D i, ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w)
+    /// <summary>
+    /// HistogramRemap's choice for input i (one thread an input; NULL inputs are left for RemapFixKernel) among the <paramref name="count"/> outputs from
+    /// <paramref name="first"/> on and the best of those before (its cost waits in the queue's place, which is free by now).
+    /// </summary>
+    public static void RemapChooseKernel(Index1D i, ArrayView<long> tables, ArrayView<int> job, ArrayView<int> w, int first, int count)
     {
         var L = Layout.FromJob(job);
         if (i >= L.Raw) return;
-        int origPtr = L.OrigPtr, imagePtr = L.ImagePtr, symbols = L.Symbols, scratch = L.Scratch;
+        int origPtr = L.OrigPtr, imagePtr = L.ImagePtr, symbols = L.Symbols, scratch = L.Scratch, best = L.Queue + 2 * i;
         int outSize = w[SImageSize];
         int inH = w[origPtr + i];
-        if (inH < 0) return;
+        if (inH < 0 || (first > 0 && first >= outSize)) return;
         int costsAt = scratch + 10 * i;
         if (outSize > 1)
         {
-            int bestOut = 0;
-            long bestBits = long.MaxValue;
-            for (int k = 0; k < outSize; ++k)
+            int bestOut = first == 0 ? 0 : w[symbols + i];
+            long bestBits = first == 0 ? long.MaxValue : GetL(w, best);
+            int end = first + count < outSize ? first + count : outSize;
+            for (int k = first; k < end; ++k)
             {
                 if (HistogramAddThresh(tables, w, w[imagePtr + k], inH, bestBits, out long curBits, costsAt))
                 {
@@ -1003,6 +1045,7 @@ internal static class Vp8lClusterGpu
                 }
             }
             w[symbols + i] = bestOut;
+            SetL(w, best, bestBits);
         }
         else
         {
@@ -1011,35 +1054,55 @@ internal static class Vp8lClusterGpu
     }
 
     /// <summary>
-    /// HistogramRemap's rest (one thread): NULL inputs take the previous symbol, then VP8LHistogramSetClear(output) (the image
-    /// blocks zeroed, pointers reset, size kept) and every input added into its output.
+    /// HistogramRemap's NULL inputs (one thread): they take the previous symbol. <see cref="RemapClearKernel"/> and <see cref="RemapAddKernel"/> do the rest.
     /// </summary>
     public static void RemapFixKernel(Index1D _, ArrayView<int> job, ArrayView<int> w)
     {
         var L = Layout.FromJob(job);
-        int raw = L.Raw, origPtr = L.OrigPtr, imagePtr = L.ImagePtr, imageBlocks = L.ImageBlock(0), symbols = L.Symbols,
-            cacheBits = job[Vp8lJob.CacheBits];
+        int raw = L.Raw, origPtr = L.OrigPtr, symbols = L.Symbols;
         int outSize = w[SImageSize];
         for (int i = 0; i < raw; ++i)
         {
             if (outSize <= 1) w[symbols + i] = 0;
             else if (w[origPtr + i] < 0) w[symbols + i] = w[symbols + i - 1];
         }
-        // VP8LHistogramSetClear(output): every block zeroed with the set's palette code bits, pointers reset
-        for (int i = 0; i < raw; ++i)
+    }
+
+    /// <summary>VP8LHistogramSetClear(output) (one thread a block): zeroed with the set's palette code bits, its pointer reset; the size is kept.</summary>
+    public static void RemapClearKernel(Index1D i, ArrayView<int> job, ArrayView<int> w)
+    {
+        var L = Layout.FromJob(job);
+        if (i >= L.Raw) return;
+        int imagePtr = L.ImagePtr, h = L.ImageBlock(0) + i * HI;
+        for (int k = 0; k < HI; k++) w[h + k] = 0;
+        w[h + Vp8lEntropyGpu.HPaletteCodeBits] = job[Vp8lJob.CacheBits];
+        w[imagePtr + i] = h;
+    }
+
+    /// <summary>
+    /// HistogramRemap's adds: input i into its output (one thread an input, atomics). What HistogramAdd makes of cleared outputs in any order: the counts' sums,
+    /// used when an input is, and a trivial symbol of 0 only while every input's is (a cleared output's is 0).
+    /// </summary>
+    public static void RemapAddKernel(Index1D i, ArrayView<int> job, ArrayView<int> w)
+    {
+        var L = Layout.FromJob(job);
+        if (i >= L.Raw) return;
+        int origPtr = L.OrigPtr, imagePtr = L.ImagePtr, symbols = L.Symbols;
+        int inH = w[origPtr + i];
+        if (inH < 0) return;
+        int o = w[imagePtr + w[symbols + i]];
+        for (int k = 0; k < 5; ++k)
         {
-            int h = imageBlocks + i * HI;
-            for (int k = 0; k < HI; k++) w[h + k] = 0;
-            w[h + Vp8lEntropyGpu.HPaletteCodeBits] = cacheBits;
-            w[imagePtr + i] = h;
-        }
-        // output->size = out_size (kept)
-        for (int i = 0; i < raw; ++i)
-        {
-            int inH = w[origPtr + i];
-            if (inH < 0) continue;
-            int o = w[imagePtr + w[symbols + i]];
-            HistogramAdd(w, inH, o, o);
+            if (Trivial(w, inH, k) != 0) w[o + Vp8lEntropyGpu.HTrivial + k] = NonTrivial;
+            if (!IsUsed(w, inH, k)) continue;
+            w[o + Vp8lEntropyGpu.HIsUsed + k] = 1;
+            Vp8lEntropyGpu.PopulationOf(w, inH, k, out int from, out int length);
+            Vp8lEntropyGpu.PopulationOf(w, o, k, out int to, out _);
+            for (int e = 0; e < length; ++e)
+            {
+                int v = w[from + e];
+                if (v != 0) Atomic.Add(ref w[to + e], v);
+            }
         }
     }
 

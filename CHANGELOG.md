@@ -2,6 +2,29 @@
 
 ## 1.1.21 (unreleased)
 
+- **FIXED: compressing could write a damaged stream without an error, or hang the GPU, when other work had used its memory before** (`WeightPackGpu`,
+  `ZlibCompressorGpu` and the PNG encoder that uses it; every release so far, on desktop GPUs: a browser clears the memory it hands to WebGPU). A damaged stream has the
+  right size but does not decompress to what went in. The Huffman codes were assigned to four symbols that no block uses, by lengths that were never written: whatever the memory
+  held became an index and the number of rounds of a loop. Memory that held zeros, as it usually does, gave the right stream. Found on a Radeon RX 590,
+  where `WeightPackGpu` hung after GDeflate; it could happen on every GPU.
+- **FIXED: the MD5 of a FLAC file's samples took far too long, and up to 1.2 s in one launch** (`FlacEncoderGpu`, `FlacDecoderGpu`; Radeon RX 590:
+  284 us for each 64 bytes, eight such launches in one submission; Windows resets a GPU that works about 2 s on one). The digest is one
+  chain, so one thread computes it, and that thread also gathered every byte, with a 64-bit division each. Now many threads prepare the message and
+  the one only computes. API: `FlacMd5Kernels` is gone.
+- **FIXED: writing an MP3 had launches as long as the music**: the bit reservoir's plan, the variable bit rate's frame layout and the frames' main data
+  positions each walked every frame with one thread in one launch, and the audio's CRC a megabyte. A launch now does 512 frames, and the CRC is computed in
+  segments, side by side, and joined; the constant bit rate's quantizer does 4 of its up to 64 iterations a launch, and the quantizers' launches are
+  submitted one by one. The best region split of a granule is found from sums per band instead of by counting every value again for each of about 125
+  splits (constant and variable bit rate). The files are the same.
+  API: `Mp3EncodeKernels`' kernels for these take other arguments.
+- **FIXED: the libwebp-exact lossless WebP encoder had launches of up to a second on a slow GPU** (RX 590: 951 ms, eight in a row 1988 ms, where Windows resets
+  a GPU after about 2 s). Its launches are bounded by the work in them now, not by a count of tiles or iterations; copying, clearing and adding up the
+  histograms is spread over the GPU instead of one thread; the match search no longer covers a whole picture in one launch; and a submission holds at most
+  eight long launches. The files are the same.
+- **FIXED: GDeflate decompression could work for over 2 s on one submission on a slow GPU** (`GDeflateDecompressorGpu`; RX 590, weights: 137 ms for a launch of
+  2048 tiles, and eight launches of 4096 went out together). The default is 1024 tiles a launch now, and a submission holds at most 2048 or one launch.
+- **FIXED: `WeightPackGpu` could decompress for over a second in one launch on a slow GPU** (RX 590: 1338 ms with its default of 8192 chunks, eight such launches in
+  one submission). The default is 2048 chunks, which that card also decompresses fastest (171 ms, 0.71 instead of 0.38 GB/s), each launch a submission of its own.
 - **FIXED: a large RLE-compressed BMP was unpacked by one thread in one launch**, however long its data; Windows resets a GPU that works
   about 2 s on one submission. A launch now does a fixed amount of work (16384 bytes and pixels) and the next one goes on from there.
   API: `BmpKernels.Rle` is now `RleAsync`.

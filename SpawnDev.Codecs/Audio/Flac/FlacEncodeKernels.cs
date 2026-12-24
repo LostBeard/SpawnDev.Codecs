@@ -929,7 +929,7 @@ public static class FlacEncodeKernels
             output[12 + i] = (byte)((mn >> (16 - 8 * i)) & 0xFF);
             output[15 + i] = (byte)((mx >> (16 - 8 * i)) & 0xFF);
         }
-        for (int i = 0; i < 16; i++) output[26 + i] = (byte)md5[FlacMd5Kernels.Md5Digest + i];
+        for (int i = 0; i < 16; i++) output[26 + i] = (byte)md5[FlacMd5Gpu.Digest + i];
     }
 
     /// <summary>One thread per byte: dst[first + i] = src[first + i].</summary>

@@ -40,8 +40,13 @@ public sealed class GDeflateDecompressorGpu : IDisposable
 {
     /// <summary>Output bytes of every tile but the last.</summary>
     public const int TileSize = 64 * 1024;
-    /// <summary>Tiles decoded at once by default (each needs ScratchInts ints of working memory).</summary>
-    public const int DefaultWave = 4096;
+    /// <summary>
+    /// Tiles decoded at once by default. A tile that is nearly all literals takes twice as long as text: on a Radeon RX 590 1024 of them are 72 ms, 2048 137 ms,
+    /// and Windows resets a GPU that works about 2 s on one submission.
+    /// </summary>
+    public const int DefaultWave = 1024;
+    /// <summary>Tiles that count as one launch for the pacer: a submission holds eight times as many.</summary>
+    private const int PacedTiles = 256;
     /// <summary>The GDeflate codec id in the tile stream header.</summary>
     public const int CodecId = 4;
 
@@ -227,7 +232,7 @@ public sealed class GDeflateDecompressorGpu : IDisposable
             int count = Math.Min(_wave, _tiles - first);
             if (_mode == GDeflateDecodeMode.ThreadPerTile) _decode(count, data, outView, _scratch.View, _prm.View, first);
             else _decodeLanes(new KernelConfig(count, Streams), data, outView, _prm.View, first);
-            await _pacer.LaunchedAsync();
+            await _pacer.LaunchedAsync(null, Math.Max(1, count / PacedTiles));
         }
         await _accelerator.SynchronizeAsync();
         var end = await _prm.View.CopyToHostAsync();

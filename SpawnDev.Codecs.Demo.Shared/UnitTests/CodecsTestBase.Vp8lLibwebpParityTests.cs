@@ -69,8 +69,56 @@ public abstract partial class CodecsTestBase
         return got.Length != expected.Length ? $"{got.Length} bytes vs libwebp's {expected.Length}" : null;
     }
 
+    // in four parts: the 130 stills a GPU takes are 70 s on an RX 590, over the 30 s limit, and 26 s of that build the kernels: a test of its own, before them
     [TestMethod(Category = "NotOnWebGL")]
-    public async Task Vp8lEncoderGpu_LosslessStills_MatchLibwebp()
+    public async Task Vp8lEncoderGpu_Kernels_Load()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, Vp8lEncoderKernels);
+        try
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
+            Console.WriteLine($"[report] {acc.AcceleratorType}: the lossless WebP encoder's kernels loaded in {sw.Elapsed.TotalMilliseconds:F0} ms");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_LosslessStills_Part1of4_MatchLibwebp() => Vp8lLosslessStillsAsync(0, 4);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_LosslessStills_Part2of4_MatchLibwebp() => Vp8lLosslessStillsAsync(1, 4);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_LosslessStills_Part3of4_MatchLibwebp() => Vp8lLosslessStillsAsync(2, 4);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_LosslessStills_Part4of4_MatchLibwebp() => Vp8lLosslessStillsAsync(3, 4);
+
+    /// <summary>
+    /// The fixtures of a manifest this lane tests, every <paramref name="step"/>th without those <see cref="Vp8lSkip"/> leaves out, and of them
+    /// <paramref name="part"/> of <paramref name="parts"/>: the dearest first, each to the part with the least so far. Method 6 tries every combination of the
+    /// transforms; the parts' times on an RX 590 are nearly all its pictures'.
+    /// </summary>
+    private static List<string[]> Vp8lFixtures(Accelerator acc, string manifest, int step, int part, int parts, int widthAt, int methodAt)
+    {
+        long Cost(string[] f) => (4096 + long.Parse(f[widthAt]) * long.Parse(f[widthAt + 1])) * (f[methodAt] == "6" ? 40 : 1);
+        var fixtures = System.Text.Encoding.UTF8.GetString(ReadEmbedded(manifest)).Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Where((_, row) => row % step == 0).Select(line => line.TrimEnd('\r').Split('\t'))
+            .Where(f => !Vp8lSkip(acc, int.Parse(f[methodAt]), int.Parse(f[widthAt]), int.Parse(f[widthAt + 1])));
+        var sums = new long[parts];
+        var mine = new List<string[]>();
+        foreach (var f in fixtures.OrderByDescending(Cost))
+        {
+            int least = System.Array.IndexOf(sums, sums.Min());
+            sums[least] += Cost(f);
+            if (least == part) mine.Add(f);
+        }
+        return mine;
+    }
+
+    private async Task Vp8lLosslessStillsAsync(int part, int parts)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, Vp8lEncoderKernels);
@@ -79,23 +127,19 @@ public abstract partial class CodecsTestBase
             var sw = System.Diagnostics.Stopwatch.StartNew();
             double firstMs = -1;
             using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
-            var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(Vp8lLosslessPrefix + "manifest.tsv"))
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries);
             var sources = new Dictionary<string, byte[]>();
             var failures = new List<string>();
             int tested = 0;
-            // a browser: half the smoke sample again (this test pays the encoder's cold kernel compiles, 17-21 s in Chrome)
+            // a browser: half the smoke sample again (these tests pay the encoder's cold kernel compiles, 17-21 s in Chrome)
             int stillsStep = Vp8lSampleStep(acc, 8) * (Vp8lBrowser(acc) ? 2 : 1);
-            for (int row = 0; row < manifest.Length; row += stillsStep)
+            foreach (var f in Vp8lFixtures(acc, Vp8lLosslessPrefix + "manifest.tsv", stillsStep, part, parts, 2, 5))
             {
-                var f = manifest[row].TrimEnd('\r').Split('\t');
                 string name = f[0], source = f[1];
                 int width = int.Parse(f[2]), height = int.Parse(f[3]);
                 float quality = float.Parse(f[4], System.Globalization.CultureInfo.InvariantCulture);
                 int method = int.Parse(f[5]);
                 bool exact = f[6] == "1";
                 int nearLossless = int.Parse(f[7]);
-                if (Vp8lSkip(acc, method, width, height)) continue;
                 if (!sources.TryGetValue(source, out var rgba))
                     sources[source] = rgba = Vp8lGunzip(ReadEmbedded(Vp8lLosslessPrefix + source + ".rgba.gz"));
                 byte[] expected = ReadEmbedded(Vp8lLosslessPrefix + name + ".webp");
@@ -114,6 +158,62 @@ public abstract partial class CodecsTestBase
             Console.WriteLine($"[report] {acc.AcceleratorType}: {tested} lossless stills byte-identical with libwebp 1.6.0 (first item incl. kernel loads {firstMs:F0} ms, all {sw.Elapsed.TotalMilliseconds:F0} ms)");
         }
         finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_LaunchScale_Exact_GivesTheSameFile() => Vp8lLaunchScaleAsync(75f, 4, true);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_LaunchScale_NotExact_GivesTheSameFile() => Vp8lLaunchScaleAsync(100f, 3, false);
+
+    /// <summary>
+    /// A picture larger than the fixtures, whose passes take many launches: the file is the same whether a launch does the default's work or a sixteenth of it
+    /// (every pass that goes on from the launch before), with the serial residual rows (<paramref name="exact"/>) and without.
+    /// </summary>
+    private async Task Vp8lLaunchScaleAsync(float quality, int method, bool exact)
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, Vp8lEncoderKernels);
+        int scale = Vp8lEncoderGpu.LaunchScale;
+        try
+        {
+            // the photo fixture side by side, each copy brighter or darker and with some noise: matches of every length
+            const int pw = 96, ph = 64;
+            byte[] photo = Vp8lGunzip(ReadEmbedded(Vp8lLosslessPrefix + "photo_96x64.rgba.gz"));
+            bool small = Vp8lCpuFamily(acc) || Vp8lBrowser(acc);
+            int width = small ? 64 : 384, height = small ? 32 : 256;
+            var rgba = new byte[4 * width * height];
+            var random = new Random(3);
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                    for (int c = 0; c < 4; c++)
+                    {
+                        int v = photo[4 * (y % ph * pw + x % pw) + c];
+                        if (c < 3) v += 3 * (x / pw) - 5 * (y / ph) + (random.Next(16) == 0 ? 1 : 0);
+                        rgba[4 * (y * width + x) + c] = (byte)Math.Clamp(v, 0, 255);
+                    }
+            using var enc = await Vp8lEncoderGpu.CreateAsync(acc);
+            using var dRgba = acc.Allocate1D(rgba);
+            using var dOut = acc.Allocate1D<byte>(8 * width * height + 4096);
+            byte[]? first = null;
+            long firstOps = 0;
+            foreach (int s in new[] { scale, Math.Max(1, scale / 16) })
+            {
+                Vp8lEncoderGpu.LaunchScale = s;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                int len = await enc.EncodeStillAsync(dRgba.View, width, height, quality, method, 100, exact, dOut.View);
+                byte[] file = (await dOut.CopyToHostAsync()).AsSpan(0, len).ToArray();
+                Console.WriteLine($"[report] {acc.AcceleratorType}: lossless WebP {width}x{height} q{quality} m{method}, launch scale {s}: {len} bytes, {Vp8lEncoderGpu.LastReplayOps} operations, {sw.Elapsed.TotalMilliseconds:F0} ms");
+                if (first == null) { first = file; firstOps = Vp8lEncoderGpu.LastReplayOps; }
+                else if (Vp8lFirstDifference(file, first) is { } diff) throw new Exception($"q{quality} m{method}: launch scale {s} gives another file: {diff}");
+                else if (Vp8lEncoderGpu.LastReplayOps <= firstOps) throw new Exception($"the picture is too small to test launch scales: {firstOps} operations, {Vp8lEncoderGpu.LastReplayOps} at scale {s}");
+            }
+        }
+        finally
+        {
+            Vp8lEncoderGpu.LaunchScale = scale;
+            ReleaseAccelerator(ctx, acc);
+        }
     }
 
     /// <summary>The chunk (fourcc, payload offset, payload length) list of a RIFF/WEBP file.</summary>
@@ -258,12 +358,19 @@ public abstract partial class CodecsTestBase
     }
 
     // One test did all of it and took 32 s of the 30 s limit on an RTX 2060 (the 1.1.20 sweep): the stills (105 payloads) and the
-    // payloads with alpha quality / filter / method options (152), each in two halves; kernel builds come on top when one runs alone.
+    // payloads with alpha quality / filter / method options (152), in parts; kernel builds come on top when one runs alone. The first half of the
+    // stills took 46 s on an RX 590: they are in four.
     [TestMethod(Category = "NotOnWebGL")]
-    public Task Vp8lEncoderGpu_AlphPayloads_StillsPart1of2_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 0, 2);
+    public Task Vp8lEncoderGpu_AlphPayloads_StillsPart1of4_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 0, 4);
 
     [TestMethod(Category = "NotOnWebGL")]
-    public Task Vp8lEncoderGpu_AlphPayloads_StillsPart2of2_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 1, 2);
+    public Task Vp8lEncoderGpu_AlphPayloads_StillsPart2of4_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 1, 4);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_AlphPayloads_StillsPart3of4_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 2, 4);
+
+    [TestMethod(Category = "NotOnWebGL")]
+    public Task Vp8lEncoderGpu_AlphPayloads_StillsPart4of4_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphPrefix, false, 1, 3, 4);
 
     [TestMethod(Category = "NotOnWebGL")]
     public Task Vp8lEncoderGpu_AlphPayloads_OptionsPart1of2_MatchLibwebp() => Vp8lAlphPayloadsAsync(Vp8lAlphOptionsPrefix, true, 6, 0, 2);
@@ -284,15 +391,10 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             int tested = 0;
             var planes = new Dictionary<string, byte[]>();
-            var manifest = System.Text.Encoding.UTF8.GetString(ReadEmbedded(prefix + "manifest.tsv"))
-                .Split('\n', StringSplitOptions.RemoveEmptyEntries);
-            int step = Vp8lSampleStep(acc, gpuStep);
-            for (int row = part * step; row < manifest.Length; row += parts * step)
+            foreach (var f in Vp8lFixtures(acc, prefix + "manifest.tsv", Vp8lSampleStep(acc, gpuStep), part, parts, 1, 3))
             {
-                var f = manifest[row].TrimEnd('\r').Split('\t');
                 string name = f[0];
                 int width = int.Parse(f[1]), height = int.Parse(f[2]), method = int.Parse(f[3]);
-                if (Vp8lSkip(acc, method, width, height)) continue;
                 int alphaQ = options ? int.Parse(f[4]) : 100, alphaFilter = options ? int.Parse(f[5]) : 1, alphaMethod = options ? int.Parse(f[6]) : 1;
                 string key = prefix + name;
                 if (!planes.TryGetValue(key, out var plane)) planes[key] = plane = Vp8lGunzip(ReadEmbedded(prefix + name + ".alpha8.gz"));

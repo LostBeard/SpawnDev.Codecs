@@ -47,8 +47,18 @@ public static class Mp3EncodeKernels
     /// <summary>The psychoacoustic model's scratch floats per unit: group energies (39), tonalities (39).</summary>
     public const int ScratchFloats = 78;
 
-    /// <summary>Ints of the quantizer's per-unit work view: group-over flags (39), best scalefactors (36).</summary>
-    public const int WorkInts = 75;
+    /// <summary>Ints of the quantizer's per-unit work view: group-over flags (39), best scalefactors (36), and what the next launch goes on with (7).</summary>
+    public const int WorkInts = 82;
+
+    // what a granule's outer loop goes on with in the next launch, after those 75
+    private const int WPhase = 75, WIter = 76, WGainMin = 77, WOver = 78, WOverDb = 79, WGain = 80, WScale = 81;
+    private const int Amplifying = 0, Choosing = 1, Finished = 2;
+
+    /// <summary>The most iterations of the outer loop.</summary>
+    private const int OuterIterations = 64;
+
+    /// <summary>Launches of <see cref="QuantizeKernel"/> that finish every granule: the outer loop's, and one for what follows it.</summary>
+    public static int QuantizeLaunches(int iterations) => (OuterIterations + iterations - 1) / iterations + 1;
 
     /// <summary>
     /// Largest scalefactor of a group: long bands 15 in 0..10, 7 in 11..20 (4 / 3 bits), none in band 21; short groups 15
@@ -440,15 +450,45 @@ public static class Mp3EncodeKernels
     /// <summary>The CRC-16 the Info frame's extension carries (polynomial 0x8005 bit-reversed, initial 0).</summary>
     private static int Crc16Step(int crc, int b, ArrayView<int> table) => ((crc >> 8) ^ table[(crc ^ b) & 0xFF]) & 0xFFFF;
 
+    /// <summary>Bytes of a CRC segment.</summary>
+    public const int CrcSegment = 1024;
+
     /// <summary>
-    /// One thread: continue the CRC-16 of the audio frames over output[from, from + count) (state in state[0]); bounded
-    /// work per launch.
+    /// The CRC-16 of the audio frames, first pass: thread = a segment of <see cref="CrcSegment"/> bytes from <paramref name="start"/> on, each by itself. The
+    /// segments end where the file does, and the first may start before the audio (<paramref name="from"/>): zeros in front change nothing.
     /// </summary>
-    public static void MusicCrcKernel(Index1D _, ArrayView<byte> output, ArrayView<int> table, ArrayView<int> state, long from, int count)
+    public static void MusicCrcKernel(Index1D i, ArrayView<byte> output, ArrayView<int> table, ArrayView<int> segments, long start, long from)
+    {
+        int index = i;
+        long at = start + (long)index * CrcSegment;
+        int crc = 0;
+        for (int k = 0; k < CrcSegment; k++) crc = Crc16Step(crc, at + k < from ? 0 : output[at + k], table);
+        segments[index] = crc;
+    }
+
+    /// <summary>Second pass: one thread appends the segments to the CRC in state[0], which a segment of zeros takes to what <paramref name="shift"/> says (<see cref="CrcShiftTable"/>).</summary>
+    public static void MusicCrcJoinKernel(Index1D _, ArrayView<int> segments, ArrayView<int> shift, ArrayView<int> state, int count)
     {
         int crc = state[0];
-        for (int i = 0; i < count; i++) crc = Crc16Step(crc, output[from + i], table);
+        for (int i = 0; i < count; i++) crc = shift[crc & 0xFF] ^ shift[256 + (crc >> 8)] ^ segments[i];
         state[0] = crc;
+    }
+
+    /// <summary>What a CRC becomes over <see cref="CrcSegment"/> zero bytes: the part of its low byte (256 entries), and of its high byte. A CRC is linear, so the bits' parts add up.</summary>
+    public static int[] CrcShiftTable()
+    {
+        var bits = new int[16];
+        for (int b = 0; b < 16; b++)
+        {
+            int c = 1 << b;
+            for (int k = 0; k < 8 * CrcSegment; k++) c = (c & 1) != 0 ? (c >> 1) ^ 0xA001 : c >> 1;
+            bits[b] = c;
+        }
+        var t = new int[512];
+        for (int v = 0; v < 256; v++)
+            for (int b = 0; b < 8; b++)
+                if ((v >> b & 1) != 0) { t[v] ^= bits[b]; t[256 + v] ^= bits[8 + b]; }
+        return t;
     }
 
     /// <summary>
@@ -637,18 +677,7 @@ public static class Mp3EncodeKernels
         int best = -1, bestBits = int.MaxValue;
         for (int k = 0; k < 17; k++)
         {
-            int t = -1;
-            if (k < 15)
-            {
-                int c = k + 1;
-                if ((max <= 15) & (c != 4) & (c != 14) && tables[IMax + c] >= max) t = c;
-            }
-            else
-            {
-                int grp = 16 + (k - 15) * 8;
-                for (int u = grp; u < grp + 8; u++)
-                    if (max - 15 < (1 << tables[ILinbits + u]) || (max <= 15 && u == grp)) { t = u; break; }
-            }
+            int t = TableOf(k, max, tables);
             if (t < 0) continue;
             int b = PairBits(ix, at, from, to, t, tables);
             if (b < bestBits) { bestBits = b; best = t; }
@@ -708,37 +737,81 @@ public static class Mp3EncodeKernels
     private static int SwitchedRegion0End(ArrayView<int> tables, int bt) => bt == 2 ? tables[IGroup + 9] : tables[IBounds + 8];
 
     /// <summary>
-    /// Huffman bits of a granule with the region split and best tables; returns the bits and the chosen tables. Long
-    /// granules (block type 0): <paramref name="exhaustive"/> tries every (region0_count, region1_count), otherwise a fixed
-    /// split. Window-switched granules (1, 2, 3): the implicit two regions.
+    /// Huffman bits of a granule's big values with a fixed region split (region0_count and region1_count 7) and the best tables; window-switched granules
+    /// (block types 1, 2, 3): their implicit two regions. What the inner loop counts at each gain; the split the file gets is <see cref="BestSplit"/>'s.
     /// </summary>
-    private static int BigValueBits(ArrayView<int> ix, long at, ArrayView<int> tables, int bigValues, int bt, bool exhaustive,
+    private static int BigValueBits(ArrayView<int> ix, long at, ArrayView<int> tables, int bigValues, int bt)
+    {
+        int end = bigValues * 2, bits = 0;
+        int e0 = XMath.Min(bt != 0 ? SwitchedRegion0End(tables, bt) : tables[IBounds + 8], end), e1 = bt != 0 ? end : XMath.Min(tables[IBounds + 16], end);
+        for (int reg = 0; reg < 3; reg++)
+        {
+            int from = reg == 0 ? 0 : reg == 1 ? e0 : e1;
+            int to = reg == 0 ? e0 : reg == 1 ? e1 : end;
+            BestTable(ix, at, from, to, MaxAbs(ix, at, from, to), tables, out int x);
+            bits += x;
+        }
+        return bits;
+    }
+
+    /// <summary>Ints of <see cref="BestSplit"/>'s sums per unit: a row for each band and one after the last, each of <see cref="SplitColumns"/>.</summary>
+    public const int SplitInts = 23 * SplitColumns;
+    // a row: the bits of tables 1..15 and of the two escape groups' codes, and the values that need linbits, all of the bands before it; the band's largest value
+    private const int SplitColumns = 19, SplitEscapes = 17, SplitMax = 18;
+
+    /// <summary>
+    /// The region split of a granule with the fewest Huffman bits and its tables: a long granule's best (region0_count, region1_count), the first of equals;
+    /// a window-switched one's two implicit regions. Regions end where bands do, so each band is counted once with every table (into
+    /// <paramref name="sums"/>, <see cref="SplitInts"/> from <paramref name="sumsAt"/> on) and a region's bits are a difference, instead of
+    /// counting every value again, with every table, for each of about 125 splits.
+    /// </summary>
+    private static int BestSplit(ArrayView<int> ix, long at, ArrayView<int> tables, int bigValues, int bt, ArrayView<int> sums, long sumsAt,
         out int region0, out int region1, out int t0, out int t1, out int t2)
     {
         int end = bigValues * 2;
         region0 = 0; region1 = 0; t0 = 0; t1 = 0; t2 = 0;
         if (end == 0) return 0;
-        // a window-switched granule is one split (its two implicit regions, the third empty); a long one tries every
-        // (region0_count, region1_count) when exhaustive, else (7, 7). The regions of a split go through one BestTable
-        // call (one copy of it in the WGSL, see BestTable).
         bool switched = bt != 0;
-        int rLo = switched ? 0 : exhaustive ? 0 : 7;
-        int r0Hi = switched ? 0 : exhaustive ? 15 : 7, r1Hi = switched ? 0 : 7;
-        int best = int.MaxValue;
-        for (int r0 = rLo; r0 <= r0Hi; r0++)
+        int bands = switched ? 2 : 22;
+        for (int k = 0; k <= SplitEscapes; k++) sums[sumsAt + k] = 0;
+        for (int b = 0; b < bands; b++)
         {
-            int b0 = switched ? SwitchedRegion0End(tables, bt) : tables[IBounds + XMath.Min(r0 + 1, 22)];
-            for (int r1 = rLo; r1 <= r1Hi; r1++)
+            long row = sumsAt + b * SplitColumns;
+            int from = b == 0 ? 0 : switched ? SwitchedRegion0End(tables, bt) : tables[IBounds + b], to = switched ? (b == 0 ? SwitchedRegion0End(tables, bt) : end) : tables[IBounds + b + 1];
+            from = XMath.Min(from, end);
+            to = XMath.Min(to, end);
+            int max = 0, escapes = 0;
+            for (int i = from; i < to; i++)
+            {
+                int v = XMath.Abs(ix[at + i]);
+                max = XMath.Max(max, v);
+                if (v >= 15) escapes++;
+            }
+            sums[row + SplitMax] = max;
+            sums[row + SplitColumns + SplitEscapes] = sums[row + SplitEscapes] + escapes;
+            for (int k = 0; k < SplitEscapes; k++)
+            {
+                int t = k < 15 ? k + 1 : 16 + (k - 15) * 8, bits = 0;
+                // a table that cannot code the band codes no region with it either: its sum is never read across the band (zeros cost bits too)
+                if (k >= 15 || tables[IMax + t] >= max)
+                    for (int i = from; i < to; i += 2)
+                    {
+                        int x = XMath.Abs(ix[at + i]), y = XMath.Abs(ix[at + i + 1]);
+                        bits += tables[IHLen + t * 256 + XMath.Min(x, 15) * 16 + XMath.Min(y, 15)] + (x != 0 ? 1 : 0) + (y != 0 ? 1 : 0);
+                    }
+                sums[row + SplitColumns + k] = sums[row + k] + bits;
+            }
+        }
+        int best = int.MaxValue, r0Hi = switched ? 0 : 15, r1Hi = switched ? 0 : 7;
+        for (int r0 = 0; r0 <= r0Hi; r0++)
+            for (int r1 = 0; r1 <= r1Hi; r1++)
             {
                 if (!switched && r0 + r1 + 2 > 22) break;
-                int b1 = switched ? end : tables[IBounds + XMath.Min(r0 + r1 + 2, 22)];
-                int e0 = XMath.Min(b0, end), e1 = XMath.Min(b1, end);
                 int bits = 0, a0 = 0, a1 = 0, a2 = 0;
                 for (int reg = 0; reg < 3; reg++)
                 {
-                    int from = reg == 0 ? 0 : reg == 1 ? e0 : e1;
-                    int to = reg == 0 ? e0 : reg == 1 ? e1 : end;
-                    int a = BestTable(ix, at, from, to, MaxAbs(ix, at, from, to), tables, out int x);
+                    int lo = reg == 0 ? 0 : reg == 1 ? r0 + 1 : r0 + r1 + 2, hi = reg == 0 ? r0 + 1 : reg == 1 ? r0 + r1 + 2 : bands;
+                    int a = BestTableOfBands(sums, sumsAt, lo, hi, tables, out int x);
                     bits += x;
                     if (reg == 0) a0 = a; else if (reg == 1) a1 = a; else a2 = a;
                 }
@@ -749,8 +822,46 @@ public static class Mp3EncodeKernels
                     t0 = a0; t1 = a1; t2 = a2;
                 }
             }
-        }
         return best;
+    }
+
+    /// <summary><see cref="BestTable"/> for the bands [lo, hi) of <see cref="BestSplit"/>'s sums: the same candidates in the same order.</summary>
+    private static int BestTableOfBands(ArrayView<int> sums, long sumsAt, int lo, int hi, ArrayView<int> tables, out int bits)
+    {
+        bits = 0;
+        int max = 0;
+        for (int b = lo; b < hi; b++) max = XMath.Max(max, sums[sumsAt + b * SplitColumns + SplitMax]);
+        if (max == 0) return 0;
+        long first = sumsAt + lo * SplitColumns, after = sumsAt + hi * SplitColumns;
+        int escapes = sums[after + SplitEscapes] - sums[first + SplitEscapes];
+        int best = -1, bestBits = int.MaxValue;
+        for (int k = 0; k < SplitEscapes; k++)
+        {
+            int t = TableOf(k, max, tables);
+            if (t < 0) continue;
+            int b = sums[after + k] - sums[first + k] + (k < 15 ? 0 : tables[ILinbits + t] * escapes);
+            if (b < bestBits) { bestBits = b; best = t; }
+        }
+        bits = bestBits;
+        return best;
+    }
+
+    /// <summary>Candidate <paramref name="k"/> (0..16) of <see cref="BestTable"/> for values up to <paramref name="max"/>; -1: none.</summary>
+    private static int TableOf(int k, int max, ArrayView<int> tables)
+    {
+        int t = -1;
+        if (k < 15)
+        {
+            int c = k + 1;
+            if ((max <= 15) & (c != 4) & (c != 14) && tables[IMax + c] >= max) t = c;
+        }
+        else
+        {
+            int grp = 16 + (k - 15) * 8;
+            for (int u = grp; u < grp + 8; u++)
+                if (max - 15 < (1 << tables[ILinbits + u]) || (max <= 15 && u == grp)) { t = u; break; }
+        }
+        return t;
     }
 
     /// <summary>
@@ -843,7 +954,7 @@ public static class Mp3EncodeKernels
             int g = (lo + hi) >> 1;
             QuantizeAll(xr, xr34, ix, at, side, s, tables, g);
             Regions(ix, at, tables, out int bv, out _, out _, out int c1Bits);
-            int bits = BigValueBits(ix, at, tables, bv, bt, false, out _, out _, out _, out _, out _) + c1Bits;
+            int bits = BigValueBits(ix, at, tables, bv, bt) + c1Bits;
             if (bits <= huffBudget && MaxAbs(ix, at, 0, 576) <= 8206) { found = g; hi = g - 1; }
             else lo = g + 1;
         }
@@ -922,9 +1033,13 @@ public static class Mp3EncodeKernels
     /// switching to scalefac_scale 1 when a scalefactor would overflow, until no group is over or nothing can be
     /// amplified. The iteration with the fewest groups over (then the least noise above the masks) is kept; ix and the
     /// side info written.
+    /// An iteration quantizes the granule and counts its bits again and again, one value after another, and there may be 64. So a launch does at most
+    /// <paramref name="iterations"/>, and the next goes on (<see cref="QuantizeLaunches"/>; <paramref name="launch"/> 0 starts).
+    /// <paramref name="work"/>: <see cref="WorkInts"/> for each of the file's <paramref name="units"/>, then <see cref="SplitInts"/> for each thread of a launch.
     /// </summary>
     public static void QuantizeKernel(Index1D i0, ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, ArrayView<int> ix,
-        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, ArrayView<int> work, int lsf, int requantOnly, int first)
+        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, ArrayView<int> work, int lsf, int requantOnly, int first,
+        int launch, int iterations, int units)
     {
         int index = first + i0;
         long at = (long)index * 576;
@@ -935,22 +1050,38 @@ public static class Mp3EncodeKernels
         int bt = side[s + SBlockType];
         int groups = Groups(bt), nScf = ScfCount(bt);
         int budget = XMath.Min(side[s + SBudget], 4095);
-        side[s + SScfScale] = 0;
-        for (int b = 0; b < 39; b++) side[s + SScf + b] = 0;
-        SetSubblockGains(xr, at, side, s, tables, xmin, xo);
-        int gMin = MinGain(xr, at);
-        if (gMin < 0 || budget <= 0)
+        if (launch == 0)
         {
-            ZeroGranule(ix, at, side, s);
-            return;
+            side[s + SScfScale] = 0;
+            for (int b = 0; b < 39; b++) side[s + SScf + b] = 0;
+            SetSubblockGains(xr, at, side, s, tables, xmin, xo);
+            int least = MinGain(xr, at);
+            if (least < 0 || budget <= 0)
+            {
+                ZeroGranule(ix, at, side, s);
+                work[wo + WPhase] = Finished;
+                return;
+            }
+            work[wo + WPhase] = Amplifying;
+            work[wo + WIter] = 0;
+            work[wo + WGainMin] = least;
+            work[wo + WOver] = int.MaxValue;
+            work[wo + WOverDb] = (int)Interop.FloatAsInt(float.MaxValue);
+            work[wo + WGain] = 255;
+            work[wo + WScale] = 0;
+            for (int b = 0; b < nScf; b++) work[wo + 39 + b] = 0;
         }
+        int phase = work[wo + WPhase];
+        if (phase == Finished) return;
 
         // best iteration so far: (groups over, noise above the masks in dB), its gain, scalefac_scale and scalefactors
-        int bestOver = int.MaxValue, bestGain = 255, bestScale = 0;
-        float bestOverDb = float.MaxValue;
-        for (int b = 0; b < nScf; b++) work[wo + 39 + b] = 0;
-        for (int iter = 0; iter < 64; iter++)
+        int gMin = work[wo + WGainMin], bestOver = work[wo + WOver], bestGain = work[wo + WGain], bestScale = work[wo + WScale];
+        float bestOverDb = Interop.IntAsFloat((uint)work[wo + WOverDb]);
+        int iter = work[wo + WIter], end = XMath.Min(iter + iterations, OuterIterations);
+        bool ended = false;   // left by a break: no iteration follows
+        for (; phase == Amplifying && iter < end; iter++)
         {
+            ended = true;
             int part2 = ScfBits(side, s, lsf, out _);
             if (part2 < 0) break;
             int g = InnerLoop(xr, xr34, ix, at, side, s, tables, gMin, budget - part2);
@@ -1003,7 +1134,19 @@ public static class Mp3EncodeKernels
                 side[s + SScfScale] = 1;
                 for (int b = 0; b < nScf; b++) side[s + SScf + b] = (side[s + SScf + b] + 1) >> 1;
             }
+            ended = false;
         }
+        if (phase == Amplifying)
+        {
+            work[wo + WPhase] = ended | iter >= OuterIterations ? Choosing : Amplifying;
+            work[wo + WIter] = iter;
+            work[wo + WOver] = bestOver;
+            work[wo + WOverDb] = (int)Interop.FloatAsInt(bestOverDb);
+            work[wo + WGain] = bestGain;
+            work[wo + WScale] = bestScale;
+            return;
+        }
+        work[wo + WPhase] = Finished;
         // the best iteration, then the best region split and tables
         side[s + SScfScale] = bestScale;
         for (int b = 0; b < nScf; b++) side[s + SScf + b] = work[wo + 39 + b];
@@ -1022,7 +1165,7 @@ public static class Mp3EncodeKernels
         {
             QuantizeAll(xr, xr34, ix, at, side, s, tables, gain);
             Regions(ix, at, tables, out int bv, out _, out int c1t, out int c1Bits);
-            int bits = BigValueBits(ix, at, tables, bv, bt, true, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
+            int bits = BestSplit(ix, at, tables, bv, bt, work, (long)units * WorkInts + (long)(int)i0 * SplitInts, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
             if (bits + p2 > budget && gain == 255)
             {
                 // the budget is a hard bound (the frame layout and the reservoir rely on it): still over at the coarsest
@@ -1113,7 +1256,7 @@ public static class Mp3EncodeKernels
     /// budget).
     /// </summary>
     public static void VbrQuantizeKernel(Index1D i0, ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, ArrayView<int> ix,
-        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, int lsf, int first)
+        ArrayView<int> side, ArrayView<int> tables, ArrayView<float> xmin, ArrayView<int> work, int lsf, int first, int units)
     {
         int index = first + i0;
         long at = (long)index * 576;
@@ -1142,7 +1285,7 @@ public static class Mp3EncodeKernels
         QuantizeAll(xr, xr34, ix, at, side, s, tables, best);
         int p2 = ScfBits(side, s, lsf, out int compress);
         Regions(ix, at, tables, out int bv, out _, out int c1t, out int c1Bits);
-        int bits = BigValueBits(ix, at, tables, bv, bt, true, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
+        int bits = BestSplit(ix, at, tables, bv, bt, work, (long)units * WorkInts + (long)(int)i0 * SplitInts, out int r0, out int r1, out int t0, out int t1, out int t2) + c1Bits;
         side[s + SPart23] = bits + p2;
         side[s + SBigValues] = bv;
         side[s + SGlobalGain] = best;
@@ -1157,15 +1300,16 @@ public static class Mp3EncodeKernels
     /// One thread: each frame's bit rate (the smallest whose frame holds its side info and granules), offsets after the
     /// Info frame, and the frames that do not fit even at the highest rate: their granules get a budget (the highest
     /// rate's main data split evenly) and SRequant = 1 for the re-quantization pass. meta[VAudioBytes] = the audio bytes.
+    /// A launch does <paramref name="count"/> frames from <paramref name="first"/> on, and goes on from the meta the one before it left.
     /// </summary>
     public static void VbrLayoutKernel(Index1D _, ArrayView<int> side, ArrayView<long> frameOffsets, ArrayView<int> frameInfo,
-        ArrayView<long> meta, ArrayView<int> bitrates, int frames, int sampleRate, int coeff, int sideBytes, int granulesPerFrame,
+        ArrayView<long> meta, ArrayView<int> bitrates, int first, int count, int sampleRate, int coeff, int sideBytes, int granulesPerFrame,
         int channels, long baseOffset)
     {
-        long offset = baseOffset;
+        long offset = first == 0 ? baseOffset : baseOffset + meta[VAudioBytes];
         int units = granulesPerFrame * channels;
-        long requantFrames = 0;
-        for (int f = 0; f < frames; f++)
+        long requantFrames = first == 0 ? 0 : meta[VRequantFrames];
+        for (int f = first; f < first + count; f++)
         {
             frameOffsets[f] = offset;
             long bits = 0;
@@ -1203,7 +1347,7 @@ public static class Mp3EncodeKernels
             }
             offset += size;
         }
-        frameOffsets[frames] = offset;
+        frameOffsets[first + count] = offset;
         meta[VAudioBytes] = offset - baseOffset;
         meta[VRequantFrames] = requantFrames;
     }
@@ -1417,27 +1561,25 @@ public static class Mp3EncodeKernels
     /// bits per granule-channel. The frame's bits go to its granule-channels by PE (SplitBudget). The next frame's R is
     /// what this frame's budgets leave, rounded to whole bytes. The quantizers use at most their budgets, so the real
     /// reservoir (MainDataKernel) is never smaller than the plan.
+    /// A launch does <paramref name="count"/> frames from <paramref name="first"/> on, with R in state[0] between them. What each frame wants over its own
+    /// bits is in <paramref name="excess"/> already (<see cref="FrameExcessKernel"/>).
     /// </summary>
-    public static void ReservoirBudgetKernel(Index1D _, ArrayView<int> side, ArrayView<float> pe, ArrayView<long> frameOffsets, int frames,
-        int granulesPerFrame, int channels, int sideBytes, int maxBack)
+    public static void ReservoirBudgetKernel(Index1D _, ArrayView<int> side, ArrayView<float> pe, ArrayView<long> frameOffsets, ArrayView<long> excess,
+        ArrayView<long> state, int frames, int first, int count, int granulesPerFrame, int channels, int sideBytes, int maxBack)
     {
         int units = granulesPerFrame * channels;
-        float total = 0;
-        for (long u = 0; u < (long)frames * units; u++) total += pe[u];
-        float meanFrame = frames > 0 ? total / frames : 0;
-        long reservoir = 0;   // bytes
-        for (int f = 0; f < frames; f++)
+        long reservoir = first == 0 ? 0 : state[0];   // bytes
+        for (int f = first; f < first + count; f++)
         {
             long own = AreaStart(frameOffsets, f + 1, sideBytes) - AreaStart(frameOffsets, f, sideBytes);
             long u0 = (long)f * units;
-            long excess = FrameWant(pe, frameOffsets, f, units, sideBytes, meanFrame) - own * 8;
+            long over = excess[f];
             // the frames ahead (up to 8): the excess demand of the run that continues from here, and of all of them
-            long runExcess = XMath.Max(excess, 0L), ahead = 0;
-            bool inRun = excess > 0;
+            long runExcess = XMath.Max(over, 0L), ahead = 0;
+            bool inRun = over > 0;
             for (int j = f + 1; j < frames && j < f + 8; j++)
             {
-                long ownJ = AreaStart(frameOffsets, j + 1, sideBytes) - AreaStart(frameOffsets, j, sideBytes);
-                long e = FrameWant(pe, frameOffsets, j, units, sideBytes, meanFrame) - ownJ * 8;
+                long e = excess[j];
                 if (e <= 0) inRun = false;
                 else
                 {
@@ -1446,18 +1588,18 @@ public static class Mp3EncodeKernels
                 }
             }
             long want;
-            if (excess > 0)
+            if (over > 0)
             {
                 // a run of demanding frames starts or continues here: it cannot refill the reservoir, so the frames of the
                 // run share what is in it by their excess demand instead of the first taking it all
-                want = own * 8 + XMath.Min(excess, reservoir * 8 * excess / runExcess);
+                want = own * 8 + XMath.Min(over, reservoir * 8 * over / runExcess);
             }
             else
             {
                 // a frame that needs less saves only what the demanding frames ahead will lack: with nothing ahead to
                 // spend it on (a steady passage, the end of the stream) it keeps its own bits
                 long lacking = XMath.Max(ahead - reservoir * 8, 0L);
-                want = own * 8 - XMath.Min(-excess, lacking);
+                want = own * 8 - XMath.Min(-over, lacking);
             }
             long available = (reservoir + own) * 8;
             long bits = XMath.Clamp(want, XMath.Max(available - (long)maxBack * 8, 0L), available);
@@ -1467,6 +1609,24 @@ public static class Mp3EncodeKernels
             for (int u = 0; u < units; u++) used += side[(u0 + u) * SideInts + SBudget];
             reservoir = XMath.Min((long)maxBack, reservoir + own - (used + 7) / 8);
         }
+        state[0] = reservoir;
+    }
+
+    /// <summary>One thread: the perceptual entropy of the units from <paramref name="first"/> on added to total[0], in their order (so its rounding is the same however many a launch does).</summary>
+    public static void EntropyTotalKernel(Index1D _, ArrayView<float> pe, ArrayView<float> total, int first, int count)
+    {
+        float sum = first == 0 ? 0 : total[0];
+        for (int u = first; u < first + count; u++) sum += pe[u];
+        total[0] = sum;
+    }
+
+    /// <summary>One thread per frame: the bits it wants (<see cref="FrameWant"/>) over those of its own main-data area.</summary>
+    public static void FrameExcessKernel(Index1D i, ArrayView<float> pe, ArrayView<long> frameOffsets, ArrayView<float> total, ArrayView<long> excess, int frames,
+        int units, int sideBytes)
+    {
+        int f = i;
+        long own = AreaStart(frameOffsets, f + 1, sideBytes) - AreaStart(frameOffsets, f, sideBytes);
+        excess[f] = FrameWant(pe, frameOffsets, f, units, sideBytes, total[0] / frames) - own * 8;
     }
 
     /// <summary>
@@ -1489,14 +1649,15 @@ public static class Mp3EncodeKernels
     /// <summary>
     /// One thread, after quantization: each frame's main_data_begin from the bits the granules really used. Frame f's main
     /// data starts where the previous frame's ended (rounded up to a byte), at most maxBack bytes before its own area
-    /// (0 = no reservoir: every frame holds its own main data).
+    /// (0 = no reservoir: every frame holds its own main data). A launch does <paramref name="count"/> frames from
+    /// <paramref name="first"/> on, with that end in state[0] between them.
     /// </summary>
-    public static void MainDataKernel(Index1D _, ArrayView<int> side, ArrayView<long> frameOffsets, ArrayView<int> mainDataBegin, int frames,
-        int granulesPerFrame, int channels, int sideBytes, int maxBack)
+    public static void MainDataKernel(Index1D _, ArrayView<int> side, ArrayView<long> frameOffsets, ArrayView<int> mainDataBegin, ArrayView<long> state,
+        int first, int count, int granulesPerFrame, int channels, int sideBytes, int maxBack)
     {
         int units = granulesPerFrame * channels;
-        long end = 0;   // virtual byte where the previous frame's main data ended
-        for (int f = 0; f < frames; f++)
+        long end = first == 0 ? 0 : state[0];   // virtual byte where the previous frame's main data ended
+        for (int f = first; f < first + count; f++)
         {
             long area = AreaStart(frameOffsets, f, sideBytes);
             long start = XMath.Max(end, area - maxBack);
@@ -1505,5 +1666,6 @@ public static class Mp3EncodeKernels
             for (int u = 0; u < units; u++) bits += side[((long)f * units + u) * SideInts + SPart23];
             end = start + (bits + 7) / 8;
         }
+        state[0] = end;
     }
 }
