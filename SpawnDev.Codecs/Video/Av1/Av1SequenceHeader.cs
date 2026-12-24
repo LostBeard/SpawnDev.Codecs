@@ -283,10 +283,11 @@ public static class Av1SequenceHeaderParser
         bool enableOrderHint = false;
         bool enableJntComp = false;
         bool enableRefFrameMvs = false;
-        bool seqChooseScreenContentTools = false;
-        int seqForceScreenContentTools = 0;
-        bool seqChooseIntegerMv = false;
-        int seqForceIntegerMv = 0;
+        // 2 = each frame header says it (SELECT_SCREEN_CONTENT_TOOLS, SELECT_INTEGER_MV): what the reduced header of a still picture stands for
+        bool seqChooseScreenContentTools = reducedStill;
+        int seqForceScreenContentTools = reducedStill ? 2 : 0;
+        bool seqChooseIntegerMv = reducedStill;
+        int seqForceIntegerMv = reducedStill ? 2 : 0;
         int orderHintBitsMinus1 = 0;
         if (!reducedStill)
         {
