@@ -74,8 +74,18 @@ internal static class VorbisCodebookParser
             throw new InvalidDataException(
                 $"Vorbis codebook invalid geometry: dimensions={dimensions}, entries={entries}.");
 
+        // (these three checks are libvorbis's, codebook.c: a table is not made before the header can hold it)
+        if (VorbisMath.Ilog(dimensions) + VorbisMath.Ilog(entries) > 24)
+            throw new InvalidDataException($"Vorbis codebook too large: dimensions={dimensions}, entries={entries}.");
+
         bool ordered = reader.ReadBit() != 0;
         bool sparse = false;
+        if (!ordered)
+        {
+            sparse = reader.ReadBit() != 0;
+            if ((long)entries * (sparse ? 1 : 5) > reader.BitsRemaining)
+                throw new InvalidDataException($"Vorbis codebook of {entries} entries in {reader.BitsRemaining} bits.");
+        }
         var lengths = new int[entries];
 
         if (ordered)
@@ -97,7 +107,6 @@ internal static class VorbisCodebookParser
         }
         else
         {
-            sparse = reader.ReadBit() != 0;
             for (int i = 0; i < entries; i++)
             {
                 if (sparse)
@@ -131,6 +140,8 @@ internal static class VorbisCodebookParser
             int count = lookupType == 1
                 ? VorbisMath.Lookup1Values(entries, dimensions)
                 : entries * dimensions;
+            if ((long)count * valueBits > reader.BitsRemaining)
+                throw new InvalidDataException($"Vorbis codebook of {count} values in {reader.BitsRemaining} bits.");
             multiplicands = new int[count];
             for (int i = 0; i < count; i++) multiplicands[i] = (int)reader.ReadBits(valueBits);
         }

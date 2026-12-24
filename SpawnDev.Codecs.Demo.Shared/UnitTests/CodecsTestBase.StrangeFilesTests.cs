@@ -2,6 +2,9 @@
 //
 // Files that say what is not so: they must be read as far as they make sense, or be refused, never make a decoder read outside of them.
 
+using SpawnDev.Codecs.Audio.Flac;
+using SpawnDev.Codecs.Audio.Vorbis;
+using SpawnDev.Codecs.Compression;
 using SpawnDev.Codecs.Compression.GDeflate;
 using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
@@ -28,6 +31,115 @@ public abstract partial class CodecsTestBase
             for (int k = 0; k < 8; k++) crc = (crc & 1) != 0 ? crc >> 1 ^ 0xEDB88320 : crc >> 1;
         }
         return BigEndian(4, data.Length).Concat(body).Concat(BigEndian(4, ~crc)).ToArray();
+    }
+
+    private static byte[] StrangeZlib(int zeros)
+    {
+        using var stream = new MemoryStream();
+        using (var z = new ZLibStream(stream, CompressionLevel.SmallestSize, true)) z.Write(new byte[zeros]);
+        return stream.ToArray();
+    }
+
+    /// <summary>A picture of zeros: 8-bit grey.</summary>
+    private static byte[] StrangePng(int width, int height, byte[] zlib) => new byte[] { 0x89, 0x50, 0x4E, 0x47, 13, 10, 26, 10 }
+        .Concat(StrangePngChunk("IHDR", BigEndian(4, width).Concat(BigEndian(4, height)).Concat(new byte[] { 8, 0, 0, 0, 0 }).ToArray())).Concat(StrangePngChunk("IDAT", zlib))
+        .Concat(StrangePngChunk("IEND", Array.Empty<byte>())).ToArray();
+
+    /// <summary>A FLAC file without a frame that says how long it is: 16 bits, one channel.</summary>
+    private static byte[] StrangeFlac(long samples) => "fLaC"u8.ToArray().Concat(new byte[] { 0x80, 0, 0, 34 }).Concat(BigEndian(2, 4096)).Concat(BigEndian(2, 4096)).Concat(new byte[6])
+        .Concat(BigEndian(8, 48000L << 44 | 15L << 36 | samples)).Concat(new byte[16]).ToArray();
+
+    /// <summary>
+    /// Headers that claim more than the data behind them can hold: refused as damaged before memory is taken. For each format one file just inside of what is possible, which is read, and one just
+    /// outside. The claims are some hundred megabytes; what the process has more at the end shows whether somebody took them.
+    /// </summary>
+    [TestMethod(Timeout = 300000, Category = "NotOnWebGL")]
+    public async Task StrangeFiles_ClaimsTheDataCannotHold()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            using var png = new PngDecoderGpu(acc);
+            using var webp = new WebPDecoderGpu(acc);
+            using var flac = new FlacDecoderGpu(acc);
+            using var pack = new WeightPackGpu(acc);
+            var failures = new List<string>();
+            long Memory()
+            {
+                if (OperatingSystem.IsBrowser()) return 0;
+                using var process = System.Diagnostics.Process.GetCurrentProcess();
+                return process.PrivateMemorySize64;
+            }
+            async Task Read(string what, Func<Task> read)
+            {
+                try { await read(); }
+                catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+            }
+            async Task Refused<T>(string what, Func<Task> read) where T : Exception
+            {
+                long before = Memory();
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    await read();
+                    failures.Add($"{what}: is read");
+                }
+                catch (T) { }
+                catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+                long more = Memory() - before >> 20;
+                if (more > 100) failures.Add($"{what}: {more} MB were taken");
+                Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {more} MB, {clock.ElapsedMilliseconds} ms");
+            }
+
+            // DEFLATE gives 1032 bytes for one at most, and zeros come close to it
+            const int side = 256;
+            byte[] zeros = StrangeZlib(side * (side + 1));
+            int rows = 1032 * zeros.Length / (side + 1);
+            await Read("PNG", async () => Equal(side * side * 4, (await png.DecodeAsync(StrangePng(side, side, zeros))).Pixels.Length, "bytes"));
+            await Refused<ImageDecodeException>("PNG, a row too many", () => png.DecodeAsync(StrangePng(side, rows + 1, zeros)));
+            await Refused<ImageDecodeException>("PNG of 400 megapixels", () => png.DecodeAsync(StrangePng(20000, 20000, zeros)));
+            await Refused<ImageDecodeException>("the facts of a lossy WebP of 268 megapixels", () => webp.ReadInfoAsync(Vp8(16383, 16383, 90)));
+
+            // a VP8 key frame's header (its first partition says 20 bytes) and nothing behind it: 16 macroblocks fit, 16383 x 16383 pixels do not
+            byte[] Vp8(int width, int height, int bytes)
+            {
+                byte[] frame = new byte[] { 0x10 | 20 << 5 & 0xE0, 20 >> 3, 0, 0x9D, 1, 0x2A, (byte)width, (byte)(width >> 8), (byte)height, (byte)(height >> 8) }.Concat(new byte[bytes]).ToArray(), size = new byte[8];
+                BinaryPrimitives.WriteInt32LittleEndian(size, frame.Length + 12);
+                BinaryPrimitives.WriteInt32LittleEndian(size.AsSpan(4), frame.Length);
+                return "RIFF"u8.ToArray().Concat(size[..4]).Concat("WEBPVP8 "u8.ToArray()).Concat(size[4..]).Concat(frame).ToArray();
+            }
+            await Refused<ImageDecodeException>("lossy WebP of 268 megapixels", () => webp.DecodeAsync(Vp8(16383, 16383, 90)));
+            await Read("lossy WebP of 64x64", () => webp.DecodeAsync(Vp8(64, 64, 90)));
+
+            // without a frame, or cut off within the first: silence for the 65535 samples that one can have
+            await Read("FLAC", async () => Equal(65535L, (await flac.DecodeAsync(StrangeFlac(65535))).TotalSamplesPerChannel, "samples"));
+            await Refused<InvalidDataException>("FLAC, one sample too many", () => flac.DecodeAsync(StrangeFlac(65536)));
+            await Refused<InvalidDataException>("FLAC of 100 million samples", () => flac.DecodeAsync(StrangeFlac(100_000_000)));
+
+            // the table has 4 bytes a chunk; the chunks themselves are not there
+            byte[] whole = await pack.PackAsync(new byte[300000], 1), head = whole[..WeightPackGpu.HeaderBytes];
+            await Read("WeightPack", async () => Equal(300000, (await pack.UnpackAsync(whole)).Length, "bytes"));
+            BinaryPrimitives.WriteInt64LittleEndian(head.AsSpan(8), 400_000_000);
+            BinaryPrimitives.WriteInt32LittleEndian(head.AsSpan(20), (int)((400_000_000L + BinaryPrimitives.ReadInt32LittleEndian(head.AsSpan(16)) - 1) / BinaryPrimitives.ReadInt32LittleEndian(head.AsSpan(16))));
+            await Refused<InvalidDataException>("WeightPack of 400 MB in its header", () => pack.UnpackAsync(head));
+
+            // Vorbis: a codebook of n entries of 5 bits (ordered 0, sparse 0), then lookup type 0
+            static VorbisCodebook Codebook(int dimensions, int entries, int bytes)
+            {
+                var data = new byte[bytes];
+                "BCV"u8.CopyTo(data);
+                (data[3], data[4], data[5], data[6], data[7]) = ((byte)dimensions, (byte)(dimensions >> 8), (byte)entries, (byte)(entries >> 8), (byte)(entries >> 16));
+                var reader = new VorbisBitReader(data);
+                return VorbisCodebookParser.Parse(ref reader);
+            }
+            // 64 bits of header, 2 flags, 5 a entry, 4 for the lookup
+            await Read("Vorbis codebook", () => { Equal(1000, Codebook(1, 1000, (64 + 2 + 5000 + 4 + 7) / 8).Lengths.Length, "entries"); return Task.CompletedTask; });
+            await Refused<InvalidDataException>("Vorbis codebook, 2 bytes short", () => { Codebook(1, 1000, (64 + 2 + 5000 + 4 + 7) / 8 - 2); return Task.CompletedTask; });
+            await Refused<InvalidDataException>("Vorbis codebook of 16 million entries", () => { Codebook(1, 0xFFFFFF, 64); return Task.CompletedTask; });
+            await Refused<InvalidDataException>("Vorbis codebook of 4 million entries", () => { Codebook(1, 0x3FFFFF, 64); return Task.CompletedTask; });
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
     }
 
     /// <summary>EXIF blocks whose list of tags begins outside of them, up to where 32 bits end: the picture has no orientation then.</summary>

@@ -257,6 +257,13 @@ public sealed class WeightPackGpu : IDisposable
         return elements * elementSize;
     }
 
+    /// <summary>A header may claim any length: the table of its chunks must be there before memory is taken for them.</summary>
+    private static void CheckTable(ReadOnlySpan<byte> header, long length)
+    {
+        ParseHeader(header, out int elementSize, out _, out _, out int perPlane);
+        if (HeaderBytes + 4L * elementSize * perPlane > length) throw new InvalidDataException("WeightPack: the chunk table is truncated.");
+    }
+
     private static void ParseHeader(ReadOnlySpan<byte> h, out int elementSize, out long elements, out int chunkBytes, out int perPlane)
     {
         if (h.Length < HeaderBytes) throw new InvalidDataException($"WeightPack: {h.Length} bytes is shorter than the header.");
@@ -286,7 +293,7 @@ public sealed class WeightPackGpu : IDisposable
         int total = elements * elementSize;
         if (output.Length < total) throw new ArgumentException($"The output holds {output.Length} bytes; {total} are needed.", nameof(output));
         int chunks = elementSize * perPlane;
-        if (HeaderBytes + 4L * chunks > length) throw new InvalidDataException("WeightPack: the chunk table is truncated.");
+        CheckTable(header, length);
         if (total == 0) return 0;
         await EnsureUnpackKernelsAsync();
 
@@ -328,6 +335,7 @@ public sealed class WeightPackGpu : IDisposable
     public async Task<byte[]> UnpackAsync(ReadOnlyMemory<byte> packed)
     {
         long total = UnpackedLength(packed.Span);
+        CheckTable(packed.Span, packed.Length);
         var src = _stageIn.Ensure(Math.Max(1, packed.Length));
         DeviceTransfer.Upload(src, packed.Span);
         var dst = _stageOut.Ensure(Math.Max(1, total));
@@ -346,6 +354,7 @@ public sealed class WeightPackGpu : IDisposable
         DeviceTransfer.Upload(src, packed);
         var header = await src.SubView(0, Math.Min(length, HeaderBytes)).CopyToHostAsync();
         long total = UnpackedLength(header);
+        CheckTable(header, length);
         var dst = _stageOut.Ensure(Math.Max(1, total));
         int n = await UnpackAsync(src, length, dst);
         return await DeviceTransfer.DownloadUint8ArrayAsync(dst, n);

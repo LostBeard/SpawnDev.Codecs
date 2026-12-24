@@ -272,6 +272,7 @@ public sealed class PngDecoderGpu : IDisposable
     {
         var meta = await ScanAsync(file, fileLength);
         var layout = ComputeLayout(meta, format);
+        CheckData(layout);
         var info = layout.ToInfo();
         long outBytes = info.GetPixelBufferSize(format);
         if (output.Length < outBytes)
@@ -288,6 +289,7 @@ public sealed class PngDecoderGpu : IDisposable
     {
         var meta = await ScanAsync(_stageIn.View, fileLength);
         var layout = ComputeLayout(meta, format);
+        CheckData(layout);
         var info = layout.ToInfo();
         _stageOut.Ensure(info.GetPixelBufferSize(format));
         await RunPipelineAsync(_stageIn.View, layout, info, _stageOut.View, format);
@@ -299,6 +301,13 @@ public sealed class PngDecoderGpu : IDisposable
     /// with the stage's name, so the caller can attribute the time since its previous call. Null in normal decoding.
     /// </summary>
     internal static Action<string>? Trace;
+
+    /// <summary>Refuse a picture that so many compressed bytes cannot hold (DEFLATE gives 1032 for one at most), before memory is taken for it.</summary>
+    private static void CheckData(Layout layout)
+    {
+        if (layout.RawSize > 1032L * layout.IdatTotal)
+            throw new ImageDecodeException(ImageFormat.Png, $"image data: {layout.IdatTotal} bytes cannot hold {layout.Width}x{layout.Height} pixels");
+    }
 
     private async Task RunPipelineAsync(
         ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ImageInfo info,
