@@ -1,7 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
 // The codecs of telephones as sound files have them: ITU-T G.726 (16, 24, 32 and 40 kbit/s; at 32 it is G.721, at 24 and 40 the older G.723), ITU-T G.722 (64 kbit/s, two bands), GSM 06.10 (full
-// rate, 13 kbit/s), and Yamaha's ADPCM.
+// rate, 13 kbit/s), and the ADPCM of Yamaha, Dialogic (OKI's) and Creative.
 //
 // Written from the ITU's and ETSI's descriptions with the help of Sun's G.72x sources ("provided for unrestricted use"), libgsm (Jutta Degener and Carsten Bormann, TU Berlin: "any use of this
 // software is permitted provided that this notice is not removed") and the G.722 decoder of WebRTC (public domain contributions). Checked with scripts/audio/make_telephone_fixtures.py: G.726
@@ -15,7 +15,7 @@
 //     3. That is repeated until no segment changes. Then each begins where the one before it ended, so the samples are those that one thread would find.
 // It takes 3 or 4 rounds as a rule. A stream that never forgets would take as many rounds as it has segments, and be as slow as with one thread, but not wrong.
 // In Yamaha's ADPCM only the step forgets; the sample is a sum. The steps do not depend on it, so what a segment makes of the sample before it is an addition and a limit, as with Apple's packets
-// (AdpcmDecoderGpu), and one thread a channel goes through the segments for that.
+// (AdpcmDecoderGpu), and one thread a channel goes through the segments for that. Dialogic's and Creative's are in TelephoneDecoderGpu.Dialogic.cs.
 
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -36,6 +36,10 @@ internal enum TelephoneKind
     G726LowFirst,
     /// <summary>Yamaha's ADPCM: 4 bits a sample, a byte's lower ones first, the channels in turn.</summary>
     Yamaha,
+    /// <summary>Dialogic's ADPCM, which is OKI's: 4 bits a sample, a byte's upper ones first, the channels in turn.</summary>
+    Dialogic,
+    /// <summary>Creative's ADPCM: 4 bits a sample, a byte's upper ones first, the channels in turn.</summary>
+    Creative,
     /// <summary>GSM 06.10: 160 samples in 33 bytes, the highest bits first, behind 4 bits of 1101.</summary>
     Gsm,
     /// <summary>GSM 06.10 as Microsoft stores it: 320 samples in 65 bytes, the lowest bits first.</summary>
@@ -47,11 +51,14 @@ internal enum TelephoneKind
 /// <param name="Bits">G.726: bits a sample, 2 to 5.</param>
 internal sealed record TelephoneLayout(TelephoneKind Kind, int Bits = 4)
 {
+    /// <summary>Whether the channels take turns code by code, 4 bits each.</summary>
+    private bool InTurn => Kind is TelephoneKind.Yamaha or TelephoneKind.Dialogic or TelephoneKind.Creative;
+
     /// <summary>The smallest piece that ends with a byte: its bytes, and its samples of each channel.</summary>
     public (int Bytes, int Samples) Unit(int channels) => Kind switch
     {
         TelephoneKind.G722 => (1, 2),
-        TelephoneKind.Yamaha => (channels, 2),
+        TelephoneKind.Yamaha or TelephoneKind.Dialogic or TelephoneKind.Creative => (channels, 2),
         TelephoneKind.Gsm => (33, 160),
         TelephoneKind.GsmMicrosoft => (65, 320),
         _ => (Bits, 8),
@@ -61,11 +68,11 @@ internal sealed record TelephoneLayout(TelephoneKind Kind, int Bits = 4)
     public long SamplesIn(long bytes, int channels)
     {
         var (size, samples) = Unit(channels);
-        return Kind is TelephoneKind.G726 or TelephoneKind.G726LowFirst ? bytes * 8 / Bits : (Kind == TelephoneKind.Yamaha ? bytes * 2 / channels : bytes / size * samples);
+        return Kind is TelephoneKind.G726 or TelephoneKind.G726LowFirst ? bytes * 8 / Bits : (InTurn ? bytes * 2 / channels : bytes / size * samples);
     }
 
-    /// <summary>Whether there is such a stream: all but Yamaha's have one channel.</summary>
-    public bool IsValid(int channels) => Bits is >= 2 and <= 5 && (channels == 1 || Kind == TelephoneKind.Yamaha && channels > 0);
+    /// <summary>Whether there is such a stream: all but the kinds of ADPCM have one channel.</summary>
+    public bool IsValid(int channels) => Bits is >= 2 and <= 5 && (channels == 1 || InTurn && channels > 0);
 }
 
 /// <summary>What the kernels know of the segments in the buffer.</summary>
@@ -87,10 +94,10 @@ public struct TelephoneSegments
     public int Channels;
 }
 
-/// <summary>Decodes G.722, G.726, GSM 06.10 and Yamaha's ADPCM.</summary>
-internal sealed class TelephoneDecoderGpu
+/// <summary>Decodes G.722, G.726, GSM 06.10 and the ADPCM of Yamaha, Dialogic and Creative.</summary>
+internal sealed partial class TelephoneDecoderGpu
 {
-    private const int LowLog = 180, HighLog = 196, LowStep = 200, LowFull = 216, HighStep = 280, Scale = 284, Mirror = 316, Areas = 328, AreaLeast = 336, AreaOffset = 344, AreaBits = 352, Gains = 360, Mantissas = 364, Yamaha = 372;
+    private const int LowLog = 180, HighLog = 196, LowStep = 200, LowFull = 216, HighStep = 280, Scale = 284, Mirror = 316, Areas = 328, AreaLeast = 336, AreaOffset = 344, AreaBits = 352, Gains = 360, Mantissas = 364, Yamaha = 372, Dialogic = 380;
     internal static readonly int[] Table =
     [
         // G.726 with 2 bits: by code the logarithm of the difference, how the step follows it, and how fast
@@ -128,20 +135,23 @@ internal sealed class TelephoneDecoderGpu
         // the four gains of the long-term prediction, the eight mantissas of a block's largest value
         3277, 11469, 21299, 32767,
         18431, 20479, 22527, 24575, 26623, 28671, 30719, 32767,
-        // Yamaha's ADPCM: how the step follows a code, in 1/256
+        // Yamaha's and Creative's ADPCM: how the step follows a code, in 1/256
         230, 230, 230, 230, 307, 409, 512, 614,
+        // Dialogic's 49 steps, a part of IMA's
+        16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449, 494, 544, 598, 658, 724, 796,
+        876, 963, 1060, 1166, 1282, 1411, 1552,
     ];
 
     // a state's integers; the first one is 1, so that no state is equal to a buffer of zeros
-    private const int G726Ints = 25, G722Band = 22, G722Ints = 1 + 2 * G722Band + 24, GsmInts = 139, YamahaInts = 2;
+    private const int G726Ints = 25, G722Band = 22, G722Ints = 1 + 2 * G722Band + 24, GsmInts = 139, YamahaInts = 2, CreativeInts = 3;
 
     private delegate void Round(Index1D threads, ArrayView<byte> data, ArrayView<int> table, ArrayView<int> ends, ArrayView<int> next, ArrayView<int> starts, ArrayView<int> redone,
         ArrayView<float> samples, TelephoneSegments shape);
 
     private readonly Accelerator _acc;
-    private Round? _g726, _g722, _gsm;
+    private Round? _g726, _g722, _gsm, _creative;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, TelephoneSegments>? _yamahaSteps;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _yamahaStarts;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _sumStarts;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, TelephoneSegments>? _yamaha;
 
     public TelephoneDecoderGpu(Accelerator accelerator) => _acc = accelerator;
@@ -162,12 +172,20 @@ internal sealed class TelephoneDecoderGpu
         }
         if (kind == TelephoneKind.G722) _g722 ??= await load(G722Kernel);
         else if (kind is TelephoneKind.Gsm or TelephoneKind.GsmMicrosoft) _gsm ??= await load(GsmKernel);
-        else if (kind != TelephoneKind.Yamaha) _g726 ??= await load(G726Kernel);
+        else if (kind == TelephoneKind.Creative) _creative ??= await load(CreativeKernel);
+        else if (kind is TelephoneKind.G726 or TelephoneKind.G726LowFirst) _g726 ??= await load(G726Kernel);
+        else if (kind == TelephoneKind.Dialogic)
+        {
+            _dialogicSteps ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, TelephoneSegments>(DialogicStepsKernel);
+            _sumStarts ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(SumStartsKernel);
+            _dialogicSums ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, TelephoneSegments>(DialogicSumsKernel);
+            _dialogic ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, TelephoneSegments>(DialogicKernel);
+        }
         else
         {
             _yamahaSteps ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 TelephoneSegments>(YamahaStepsKernel);
-            _yamahaStarts ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(YamahaStartsKernel);
+            _sumStarts ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(SumStartsKernel);
             _yamaha ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<float>, TelephoneSegments>(YamahaKernel);
         }
     });
@@ -178,9 +196,10 @@ internal sealed class TelephoneDecoderGpu
         int[] state = new int[Ints(kind)];
         state[0] = 1;
         if (kind == TelephoneKind.Yamaha) state[1] = 127;
+        else if (kind == TelephoneKind.Creative) state[2] = 511;
         else if (kind == TelephoneKind.G722) (state[1 + 3], state[1 + G722Band + 3]) = (32, 8);   // the bands' steps
         else if (kind is TelephoneKind.Gsm or TelephoneKind.GsmMicrosoft) state[137] = 40;       // the last lag
-        else
+        else if (kind is TelephoneKind.G726 or TelephoneKind.G726LowFirst)
         {
             (state[1], state[2]) = (34816, 544);
             state.AsSpan(17, 8).Fill(32);   // zeros as the filters store them
@@ -191,6 +210,8 @@ internal sealed class TelephoneDecoderGpu
     private static int Ints(TelephoneKind kind) => kind switch
     {
         TelephoneKind.Yamaha => YamahaInts,
+        TelephoneKind.Creative => CreativeInts,
+        TelephoneKind.Dialogic => 1,
         TelephoneKind.G722 => G722Ints,
         TelephoneKind.Gsm or TelephoneKind.GsmMicrosoft => GsmInts,
         _ => G726Ints,
@@ -203,7 +224,7 @@ internal sealed class TelephoneDecoderGpu
         await EnsureAsync(layout.Kind);
         Rounds = 0;
         var parts = new List<float[]>();
-        bool yamaha = layout.Kind == TelephoneKind.Yamaha;
+        bool yamaha = layout.Kind == TelephoneKind.Yamaha, dialogic = layout.Kind == TelephoneKind.Dialogic, sums = yamaha || dialogic;
         var (unitBytes, unitSamples) = layout.Unit(channels);
         int units = Math.Max(1, SegmentSamples / unitSamples), bytes = units * unitBytes, each = units * unitSamples, size = Ints(layout.Kind);
         long total = layout.SamplesIn(data.Length, channels);
@@ -217,11 +238,13 @@ internal sealed class TelephoneDecoderGpu
         using var endsB = _acc.Allocate1D<int>(slots * size);
         using var starts = _acc.Allocate1D<int>(slots * size);
         using var redone = _acc.Allocate1D<int>(slots);
-        using var effects = _acc.Allocate1D<int>(yamaha ? 4 * slots : 1);
-        using var firsts = _acc.Allocate1D<int>(yamaha ? slots : 1);
-        using var carried = _acc.Allocate1D<int>(channels);   // Yamaha's: each channel's last sample
+        using var effects = _acc.Allocate1D<int>(sums ? 4 * slots : 1);
+        using var firsts = _acc.Allocate1D<int>(sums ? slots : 1);
+        using var carried = _acc.Allocate1D<int>(channels);        // Yamaha's and Dialogic's: each channel's last sample
+        using var carriedSteps = _acc.Allocate1D<int>(channels);   // Dialogic's: and the number of its last step
         table.View.CopyFromCPU(Table);
-        if (yamaha) carried.View.MemSetToZero();
+        carried.View.MemSetToZero();
+        carriedSteps.View.MemSetToZero();
         int[] rest = AtRest(layout.Kind), before = [.. Enumerable.Repeat(rest, channels).SelectMany(s => s)];
         for (int first = 0; first < segments; first += most)
         {
@@ -238,6 +261,16 @@ internal sealed class TelephoneDecoderGpu
                 Channels = channels,
             };
             DeviceTransfer.Upload(raw.View, data.AsSpan((int)at, (int)Math.Min((long)count * bytes, data.Length - at)));
+            if (dialogic)
+            {
+                _dialogicSteps!(threads, raw.View, effects.View, shape);
+                _sumStarts!(channels, effects.View, starts.View, carriedSteps.View, channels, count);
+                _dialogicSums!(threads, raw.View, table.View, starts.View, effects.View, shape);
+                _sumStarts!(channels, effects.View, firsts.View, carried.View, channels, count);
+                _dialogic!(threads, raw.View, table.View, starts.View, firsts.View, samples.View, shape);
+                parts.Add(await samples.View.SubView(0, ((long)(count - 1) * each + shape.LastSamples) * channels).CopyToHostAsync());
+                continue;
+            }
             int[] guesses = [.. before, .. Enumerable.Repeat(rest, threads).SelectMany(s => s)];
             var (ends, next) = (endsA.View, endsB.View);
             ends.SubView(0, guesses.Length).CopyFromCPU(guesses);
@@ -246,7 +279,7 @@ internal sealed class TelephoneDecoderGpu
             while (true)
             {
                 if (yamaha) _yamahaSteps!(threads, raw.View, table.View, ends, next, starts.View, redone.View, effects.View, shape);
-                else (layout.Kind == TelephoneKind.G722 ? _g722 : layout.Kind is TelephoneKind.Gsm or TelephoneKind.GsmMicrosoft ? _gsm : _g726)!(
+                else (layout.Kind switch { TelephoneKind.G722 => _g722, TelephoneKind.Gsm or TelephoneKind.GsmMicrosoft => _gsm, TelephoneKind.Creative => _creative, _ => _g726 })!(
                     threads, raw.View, table.View, ends, next, starts.View, redone.View, samples.View, shape);
                 (ends, next) = (next, ends);
                 int[] again = await redone.View.SubView(0, threads).CopyToHostAsync();
@@ -255,7 +288,7 @@ internal sealed class TelephoneDecoderGpu
             }
             if (yamaha)
             {
-                _yamahaStarts!(channels, effects.View, firsts.View, carried.View, channels, count);
+                _sumStarts!(channels, effects.View, firsts.View, carried.View, channels, count);
                 _yamaha!(threads, raw.View, table.View, starts.View, firsts.View, samples.View, shape);
             }
             if (first + count < segments) before = await ends.SubView((long)threads * size, channels * size).CopyToHostAsync();
@@ -622,7 +655,7 @@ internal sealed class TelephoneDecoderGpu
     private static int YamahaCode(ArrayView<byte> data, int at, int k) => data[at + (k >> 1)] >> ((k & 1) << 2) & 15;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int YamahaDifference(int code, int step)
+    private static int Difference(int code, int step)
     {
         int d = (2 * (code & 7) + 1) * step >> 3;
         return code >= 8 ? -d : d;
@@ -641,7 +674,7 @@ internal sealed class TelephoneDecoderGpu
             int step = ends[2 * slot + 1], sum = 0, low = -32768, high = 32767, count = segment == shape.Count - 1 ? shape.LastSamples : shape.Samples;
             for (int n = 0; n < count; n++)
             {
-                int code = YamahaCode(data, segment * shape.Bytes, n * channels + c), d = YamahaDifference(code, step);
+                int code = YamahaCode(data, segment * shape.Bytes, n * channels + c), d = Difference(code, step);
                 sum += d;
                 low = Limited(low + d);
                 high = Limited(high + d);
@@ -656,7 +689,7 @@ internal sealed class TelephoneDecoderGpu
     }
 
     /// <summary>One thread a channel: the sample from which each of its segments goes on.</summary>
-    private static void YamahaStartsKernel(Index1D i, ArrayView<int> effects, ArrayView<int> firsts, ArrayView<int> carried, int channels, int count)
+    private static void SumStartsKernel(Index1D i, ArrayView<int> effects, ArrayView<int> firsts, ArrayView<int> carried, int channels, int count)
     {
         int c = i, sample = carried[c];
         for (int k = 0; k < count; k++)
@@ -676,7 +709,7 @@ internal sealed class TelephoneDecoderGpu
         for (int n = 0; n < count; n++)
         {
             int code = YamahaCode(data, segment * shape.Bytes, n * channels + c);
-            sample = Limited(sample + YamahaDifference(code, step));
+            sample = Limited(sample + Difference(code, step));
             step = YamahaStep(table, code, step);
             samples[to + n * channels] = sample * (1f / 32768f);
         }

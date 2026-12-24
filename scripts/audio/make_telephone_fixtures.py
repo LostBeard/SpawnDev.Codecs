@@ -6,9 +6,11 @@
 
 The decoders here are written from the ITU's and ETSI's descriptions with the help of Sun's G.72x sources (free for unrestricted use), libgsm (TU Berlin, free if its notice stays) and WebRTC's
 G.722 decoder (public domain contributions). ffmpeg is used as a black box: it writes the streams, and what it plays is compared. Its G.726 differs from the ITU's in the last bits.
+The ADPCM of Dialogic, Creative, Duck and the Xbox, which ffmpeg does not write, is written here. Where Duck's and the Xbox's round otherwise than in ffmpeg: see AdpcmDecoderGpu.cs.
 
-telephone.tsv has two kinds of lines:
+telephone.tsv has three kinds of lines:
     file  <name> <Hz> <channels> <samples of each channel> <sha256 of the 16-bit samples, 32 digits> <the file, base64>
+    blocks ...                                                                                          as file: ADPCM in blocks, which needs no kernels for long streams
     codes <kind> <bits> <channels> <bytes> <seed> <samples of each channel> <sha256>                   random codes, made by the test itself (a linear congruential generator)
 """
 import base64, hashlib, os, struct, subprocess, sys, tempfile
@@ -229,10 +231,105 @@ def yamaha(data, channels):
     return out
 
 
+# ---- the ADPCM of cards and games. A code moves (sample, step's number or step) on.
+IMA = (7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+       494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+       10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767)
+CHANGE = (-1, -1, -1, -1, 2, 4, 6, 8)
+
+
+def signed(c, d): return -d if c & 8 else d
+
+
+def ima_step(state, c):
+    p, i = state; s = IMA[i]
+    d = (s >> 3) + (s if c & 4 else 0) + (s >> 1 if c & 2 else 0) + (s >> 2 if c & 1 else 0)
+    return limited(p + signed(c, d)), max(0, min(88, i + CHANGE[c & 7]))
+
+
+def dialogic_step(state, c):
+    p, i = state
+    return max(-2048, min(2047, p + signed(c, (2 * (c & 7) + 1) * IMA[8 + i] >> 3))), max(0, min(48, i + CHANGE[c & 7]))
+
+
+def creative_step(state, c):
+    p, step = state
+    return limited((p * 254 >> 8) + signed(c, (2 * (c & 7) + 1) * step >> 3)), max(511, min(32767, step * (230, 230, 230, 230, 307, 409, 512, 614)[c & 7] >> 8))
+
+
+CARDS = {"Dialogic": (dialogic_step, (0, 0), 16), "Creative": (creative_step, (0, 511), 1)}
+
+
+def card(kind, data, channels):
+    step, rest, times = CARDS[kind]
+    codes = [c for b in data for c in (b >> 4, b & 15)]
+    state, out = [rest] * channels, []
+    for i, c in enumerate(codes[:len(codes) // channels * channels]):
+        state[i % channels] = step(state[i % channels], c); out.append(state[i % channels][0] * times)
+    return out
+
+
+def nearest(step, state, want):
+    """The code whose sample is the nearest, and the state behind it."""
+    return min(((c, step(state, c)) for c in range(16)), key=lambda t: abs(t[1][0] - want))
+
+
+def card_codes(kind, x, channels):
+    """x: interleaved samples of 16 bits, as many as fill the bytes."""
+    step, rest, times = CARDS[kind]; state, codes = [rest] * channels, []
+    for i, v in enumerate(x):
+        c, state[i % channels] = nearest(step, state[i % channels], int(v) / times); codes.append(c)
+    return bytes(a << 4 | b for a, b in zip(codes[::2], codes[1::2]))
+
+
+def low_first(codes): return bytes(a | b << 4 for a, b in zip(codes[::2], codes[1::2]))
+
+
+def game_blocks(kind, x, channels, size):
+    """x: samples by channels. The blocks of a file, the last one as short as the sound; and what they play."""
+    data, out, at, index = b"", [], 0, [20] * channels
+    while at < len(x):
+        if kind == "Xbox":
+            n = (size // channels - 4) * 2; part = x[at:at + n]; n = len(part) // 8 * 8
+            if n == 0: break
+            state = [(int(part[0][c]), index[c]) for c in range(channels)]; codes = [[] for _ in range(channels)]; play = np.zeros((n, channels), int)
+            data += b"".join(struct.pack("<hBB", *s, 0) for s in state); play[0] = [s[0] for s in state]
+            for k in range(1, n + 1):   # the last code does not play
+                for c in range(channels):
+                    code, state[c] = nearest(ima_step, state[c], int(part[min(k, n - 1)][c])); codes[c].append(code)
+                    if k < n: play[k][c] = state[c][0]
+            data += b"".join(low_first(codes[c][k:k + 8]) for k in range(0, n, 8) for c in range(channels))
+            index = [s[1] for s in state]
+        elif kind == "Dk4":
+            n = 1 + (size - 4 * channels) * 2 // channels; part = x[at:at + n]; n = 1 + (len(part) - 1) // 2 * 2
+            state = [(int(part[0][c]), index[c]) for c in range(channels)]; codes = []; play = [[s[0] for s in state]]
+            data += b"".join(struct.pack("<hBB", *s, 0) for s in state)
+            for k in range(1, n):
+                for c in range(channels): code, state[c] = nearest(ima_step, state[c], int(part[k][c])); codes.append(code)
+                play.append([s[0] for s in state])
+            data += bytes(a << 4 | b for a, b in zip(codes[::2], codes[1::2]))
+            index = [s[1] for s in state]
+        else:
+            n = (size - 16) * 2 // 3 * 2; part = x[at:at + n]; n = len(part) // 4 * 4   # four samples are six codes, three bytes
+            if n == 0: break
+            mean, half = [(int(a) + int(b)) >> 1 for a, b in part], [(int(a) - int(b)) >> 1 for a, b in part]
+            s, d, codes, play = (mean[0], index[0]), (half[0], index[1]), [], []
+            data += struct.pack("<HHIHhhBB", 0, 22050, 0, 0, s[0], d[0], s[1], d[1])
+            for k in range(0, n, 2):
+                a, s = nearest(ima_step, s, mean[k]); b, d = nearest(ima_step, d, (half[k] + half[k + 1]) / 2); play.append([limited(s[0] + d[0]), limited(s[0] - d[0])])
+                e, s = nearest(ima_step, s, mean[k + 1]); play.append([limited(s[0] + d[0]), limited(s[0] - d[0])]); codes += [a, b, e]
+            codes += [0] * ((size - 16) * 2 - len(codes) if n == (size - 16) * 2 // 3 * 2 else 0)
+            data += low_first(codes)
+            index = [s[1], d[1]]
+        out += [np.asarray(play)]; at = len(x) if n < len(part) else at + n   # a cut off block is the last one
+    return data, np.concatenate(out).reshape(-1)
+
+
 def decode(kind, bits, channels, data):
     if kind == "G722": out = g722(data)
     elif kind in ("G726", "G726LowFirst"): out = [limited(s) for s in g726(codes_of(data, bits, kind == "G726"), bits)]
     elif kind == "Yamaha": out = yamaha(data, channels)
+    elif kind in CARDS: out = card(kind, data, channels)
     else: out = gsm(gsm_frames(data, kind == "GsmMicrosoft"))
     return np.array(out, "<i2")
 
@@ -300,7 +397,7 @@ def write():
         ffmpeg(["-f", "s16le", "-ar", str(rate), "-ac", str(channels), "-i", "-", "-c:a", *args, "-bitexact", os.path.join(d, name)], sound(rate, seconds, channels))
         return open(os.path.join(d, name), "rb").read()
 
-    def add(name, rate, channels, file, want, heard=True, near=0):
+    def add(name, rate, channels, file, want, heard=True, near=0, what="file"):
         """heard: whether ffmpeg plays such a file; near: how far off it may be."""
         note = "not played by ffmpeg"
         if heard:
@@ -309,7 +406,7 @@ def write():
             n = min(len(got), len(want)); off = abs(got[:n] - want[:n].astype(int)); note = f"ffmpeg {len(got) // channels} samples, at most {off.max()} off"
             assert 0 <= len(got) - len(want) <= 1024 * channels and off.max() <= near, (name, note, len(want) // channels)
         print(f"{name}: {len(file)} bytes, {len(want) // channels} samples; {note}")
-        lines.append("\t".join(["file", name, str(rate), str(channels), str(len(want) // channels), sha(want), base64.b64encode(file).decode()]))
+        lines.append("\t".join([what, name, str(rate), str(channels), str(len(want) // channels), sha(want), base64.b64encode(file).decode()]))
 
     for bits, seconds in ((2, 0.4), (3, 3.3), (4, 0.4), (5, 0.4)):
         file = encode(8000, seconds, 1, "g726", "-b:a", f"{8 * bits}k"); data = body(file)
@@ -346,6 +443,19 @@ def write():
         want = decode("Yamaha", 4, channels, body(file))
         add(f"wav_yamaha_{channels}.wav", 22050, channels, file, want if channels == 3 else want[:said(file) * channels], heard=channels < 3)
 
+    for kind, tag, rate in (("Dialogic", 0x17, 8000), ("Creative", 0x200, 22050)):
+        for channels in (1, 2):
+            data = card_codes(kind, np.frombuffer(sound(rate, 9600 / rate / channels, channels), "<i2"), channels)
+            add(f"wav_{kind.lower()}_{channels}.wav", rate, channels, wav(tag, channels, rate, rate * channels // 2, channels, 4, data, fact=9600 // channels), decode(kind, 4, channels, data))
+    data = card_codes("Dialogic", np.frombuffer(sound(8000, 0.1, 1), "<i2"), 1)
+    add("wav_tag_0010.wav", 8000, 1, wav(0x10, 1, 8000, 4000, 256, 4, data), decode("Dialogic", 4, 1, data))
+    # ffmpeg rounds in another way: less than 1 % of the loudest off. The end of each file is a cut off block
+    for name, kind, tag, channels, size, seconds in (("xbox_1", "Xbox", 0x69, 1, 36, 0.1), ("xbox_2", "Xbox", 0x69, 2, 72, 0.1), ("dk4_1", "Dk4", 0x61, 1, 512, 0.21), ("dk4_2", "Dk4", 0x61, 2, 1024, 0.17),
+                                                     ("dk3", "Dk3", 0x62, 2, 1024, 0.2), ("xbox_6", "Xbox", 0x69, 6, 216, 0.02)):
+        data, want = game_blocks(kind, np.frombuffer(sound(22050, seconds, channels), "<i2").reshape(-1, channels), channels, size)
+        file = wav(tag, channels, 22050, 11025 * channels, size, 4 if kind == "Xbox" else 16, data, struct.pack("<H", 64) if kind == "Xbox" else b"")
+        add(f"wav_{name}.wav", 22050, channels, file, want, heard=channels <= 2, near=100, what="blocks")
+
     # CAF with the ADPCM of WAV: the blocks of a WAV file, whose sound ffmpeg plays
     for name, codec, tag, samples in (("ima", "adpcm_ima_wav", 0x11, 505), ("ms", "adpcm_ms", 2, 500)):
         file = encode(8000, 0.4, 1, codec, "-block_size", "256"); data = body(file); data = data[:len(data) // 256 * 256]
@@ -362,7 +472,8 @@ def write():
         add(f"{name}.mka", rate, 1, file, decode(kind, 4, 1, data)[delay:], near=4000 if name == "g726" else 0)
 
     for kind, bits, channels, count in (("G726", 2, 1, 6400), ("G726", 3, 1, 9601), ("G726", 4, 1, 12800), ("G726", 5, 1, 16002), ("G726LowFirst", 3, 1, 1000), ("G722", 4, 1, 12800),
-                                        ("Gsm", 4, 1, 33 * 160 + 20), ("GsmMicrosoft", 4, 1, 65 * 81), ("Yamaha", 4, 1, 12800), ("Yamaha", 4, 2, 9001), ("Yamaha", 4, 5, 4001)):
+                                        ("Gsm", 4, 1, 33 * 160 + 20), ("GsmMicrosoft", 4, 1, 65 * 81), ("Yamaha", 4, 1, 12800), ("Yamaha", 4, 2, 9001), ("Yamaha", 4, 5, 4001),
+                                        ("Dialogic", 4, 1, 12800), ("Dialogic", 4, 2, 9001), ("Dialogic", 4, 3, 4001), ("Creative", 4, 1, 12800), ("Creative", 4, 2, 9001)):
         want = decode(kind, bits, channels, random_bytes(count, count + bits))
         lines.append("\t".join(["codes", kind, str(bits), str(channels), str(count), str(count + bits), str(len(want) // channels), sha(want)]))
     open(os.path.join(OUT, "telephone.tsv"), "w", newline="\n").write("\n".join(lines) + "\n")

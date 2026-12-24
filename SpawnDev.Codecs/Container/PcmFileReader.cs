@@ -116,14 +116,15 @@ internal static class PcmFileReader
         };
         if (tag is 0x55 or 0x50) return new SoundTrack(SoundCodec.Mp3, null, packets, rate, channels);
         if (rate <= 0 || channels == 0) throw new InvalidDataException($"A sound of {channels} channels at {rate} Hz.");
-        if (tag is 2 or 0x11)
+        if (tag is 2 or 0x11 or 0x61 or 0x62 or 0x69)
         {
             var pairs = new List<int>();
             // behind the size of what follows: samples a block, the number of pairs, the pairs
             if (tag == 2 && format.Length >= 22)
                 for (int k = 0; k < 2 * U16(format, 20, big) && 24 + 2 * k <= format.Length; k++) pairs.Add((short)U16(format, 22 + 2 * k, big));
             if ((pairs.Count & 1) != 0) pairs.RemoveAt(pairs.Count - 1);
-            var layout = new AdpcmLayout(tag == 2 ? AdpcmKind.Microsoft : AdpcmKind.Ima, bits, align, [.. pairs]);
+            var kind = tag switch { 2 => AdpcmKind.Microsoft, 0x61 => AdpcmKind.DuckDk4, 0x62 => AdpcmKind.DuckDk3, 0x69 => AdpcmKind.ImaXbox, _ => AdpcmKind.Ima };
+            var layout = new AdpcmLayout(kind, tag is 0x61 or 0x62 ? 4 : bits, align, [.. pairs]);   // Duck's files say 16 bits, which is what plays
             if (big || !layout.IsValid(channels)) return null;
             // the file's number counts if it leaves out nothing but the rest of the last block
             long stored = packets.Sum(p => (long)p.Length), rest = layout.SamplesIn((int)(stored % align), channels), each = layout.SamplesIn(align, channels), all = stored / align * each + rest;
@@ -131,7 +132,9 @@ internal static class PcmFileReader
         }
         TelephoneLayout? telephone = tag switch
         {
+            0x10 or 0x17 when bits == 4 => new(TelephoneKind.Dialogic),
             0x20 when bits == 4 => new(TelephoneKind.Yamaha),
+            0x200 when bits == 4 => new(TelephoneKind.Creative),
             0x31 or 0x32 when align == 65 => new(TelephoneKind.GsmMicrosoft),
             0x14 or 0x40 or 0x44 or 0x45 or 0x64 => new(TelephoneKind.G726, bits is >= 2 and <= 5 ? bits : PerSample(format, big, rate)),
             0x65 or 0x28F => new(TelephoneKind.G722),

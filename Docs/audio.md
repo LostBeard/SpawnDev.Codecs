@@ -19,7 +19,7 @@ if (file.Audio is { } sound) Play(sound.Samples, sound.Channels, sound.SampleRat
 |---|---|
 | Ogg (`.opus`, `.ogg`, `.oga`) | Opus (1 to 255 channels), Vorbis (1 to 8), FLAC |
 | MP3, MP2, MP1, FLAC | also behind ID3v2 tags |
-| WAV (RIFF, RIFX, RF64, BW64), Wave64 | PCM of 8 to 32 and 64 bits, 32 and 64-bit floating point, A-law, mu-law, ADPCM (Microsoft's, IMA's, Yamaha's), G.722, G.726, GSM, MP3, MP2, MP1 |
+| WAV (RIFF, RIFX, RF64, BW64), Wave64 | PCM of 8 to 32 and 64 bits, 32 and 64-bit floating point, A-law, mu-law, ADPCM (Microsoft's, IMA's, Yamaha's, Dialogic's, Creative's, the Xbox's, Duck's DK3 and DK4), G.722, G.726, GSM, MP3, MP2, MP1 |
 | AIFF, AIFC, AU | PCM of 8 to 32 bits, 32 and 64-bit floating point, A-law, mu-law, G.722, G.726; AIFC also IMA's ADPCM and GSM |
 | CAF | PCM, floating point, A-law, mu-law, ADPCM (Apple's packets, and Microsoft's and IMA's as in WAV), GSM, MP3, MP2, MP1, FLAC, Opus; AAC and ALAC come back in `UndecodedAudio` |
 | WebM, Matroska, MP4 (`.m4a`) | the first sound track: Opus, Vorbis, MP3, MP2, MP1, FLAC, PCM, in Matroska also what WAV has; AAC comes back in `UndecodedAudio` |
@@ -35,7 +35,7 @@ The codecs of telephones have no places to begin at, and still decode in paralle
 state as if it had begun rightly. Segments whose start proves wrong are decoded again until all fit together, usually after two rounds. The samples are those of the ITU's
 test sequences (G.726 at 16, 24, 32 and 40 kbit/s) and of libgsm; ffmpeg's G.726 differs from the ITU's in the last bits.
 
-Not read: MACE, and the kinds of ADPCM that only games and dictation machines had (Dialogic's, Creative's, Duck's, Xbox's).
+Not read: MACE, and the kinds of ADPCM that only the files of single games had. A `.vox` file has no header, so nothing in it says that it is Dialogic's ADPCM; in a WAV file it plays.
 
 `WarmUpAsync(bytes)` builds the kernels that a file needs without decoding it. The sound is what ffmpeg 8.1 plays, measured as a black box on
 the files of `scripts/audio/make_sound_file_fixtures.py`, except where ffmpeg departs from a format's own specification; the script and the

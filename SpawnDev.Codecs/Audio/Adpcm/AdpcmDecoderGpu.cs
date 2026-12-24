@@ -1,10 +1,15 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// ADPCM as sound files have it: Microsoft's (WAV format 2), IMA's in the blocks of WAV (format 0x11, 4 or 3 bits a sample) and in Apple's packets (AIFC and CAF, "ima4"). One thread decodes one
-// block of one channel.
+// ADPCM as sound files have it: Microsoft's (WAV format 2), IMA's in the blocks of WAV (format 0x11, 4 or 3 bits a sample) and in Apple's packets (AIFC and CAF, "ima4"), and IMA's in the blocks
+// of games: the Xbox's (format 0x69) and Duck's DK4 and DK3 (0x61 and 0x62). One thread decodes one block of one channel.
 //
 // Written from the public descriptions (IMA's Recommended Practices for Enhancing Digital Audio Compatibility, Microsoft's Multimedia Data Standards Update, Apple's QuickTime File Format), and
 // checked against what ffmpeg 8.1 plays (measured as a black box, 2026-12-23: the same samples).
+//
+// The blocks of games follow MultimediaWiki's descriptions, corrected by measuring what ffmpeg plays, but for the rounding: ffmpeg takes (2 code + 1) step / 8 there, and IMA's own sum of a step's
+// half, quarter and eighth, each of them rounded down, is what the Xbox's players have (vgmstream) and what comes closer to the samples in the block headers of a DK3 file of Duck's own encoder
+// (the median distance behind a block is 13 against 18; for DK4 there is no difference to speak of). A block of either sounds up to some 1/1000 of full scale different, no more.
+// Where the sum of DK3's two channels leaves the 16 bits it is cut off here; in ffmpeg it wraps around.
 //
 // Apple's packets hang together: a packet's header has only the upper 9 bits of the sample before it. When that sample is less than 128 away and the step is the same, decoding goes on from the
 // sample itself; the header alone would be up to 127 off for the whole packet. The steps do not depend on the samples, so what a packet makes of the sample before it is an addition and a limit:
@@ -18,7 +23,21 @@ using SpawnDev.ILGPU;
 namespace SpawnDev.Codecs.Audio.Adpcm;
 
 /// <summary>The kinds of ADPCM.</summary>
-internal enum AdpcmKind { Microsoft, Ima, ImaApple }
+internal enum AdpcmKind
+{
+    /// <summary>Microsoft's.</summary>
+    Microsoft,
+    /// <summary>IMA's in the blocks of WAV.</summary>
+    Ima,
+    /// <summary>IMA's in Apple's packets.</summary>
+    ImaApple,
+    /// <summary>IMA's in the blocks of the Xbox: as in WAV, but a block's last code does not play.</summary>
+    ImaXbox,
+    /// <summary>IMA's in Duck's DK4 blocks: the channels take turns code by code, a byte's upper one first.</summary>
+    DuckDk4,
+    /// <summary>IMA's in Duck's DK3 blocks: the sum of two channels, and at half its rate what they are apart.</summary>
+    DuckDk3,
+}
 
 /// <summary>How a track's samples lie in its blocks.</summary>
 /// <param name="Kind">Whose it is.</param>
@@ -28,7 +47,13 @@ internal enum AdpcmKind { Microsoft, Ima, ImaApple }
 internal sealed record AdpcmLayout(AdpcmKind Kind, int Bits, int BlockBytes, int[] Coefficients)
 {
     /// <summary>The bytes in front of a block's codes, all channels'.</summary>
-    public int HeaderBytes(int channels) => channels * (Kind == AdpcmKind.Microsoft ? 7 : Kind == AdpcmKind.Ima ? 4 : 2);
+    public int HeaderBytes(int channels) => Kind switch
+    {
+        AdpcmKind.Microsoft => 7 * channels,
+        AdpcmKind.ImaApple => 2 * channels,
+        AdpcmKind.DuckDk3 => 16,
+        _ => 4 * channels,
+    };
 
     /// <summary>The samples of each channel in <paramref name="bytes"/> bytes of a block, which may be cut off.</summary>
     public int SamplesIn(int bytes, int channels)
@@ -39,6 +64,9 @@ internal sealed record AdpcmLayout(AdpcmKind Kind, int Bits, int BlockBytes, int
         {
             AdpcmKind.Microsoft => 2 + codes * 2 / channels,
             AdpcmKind.Ima => 1 + codes / (Bits == 3 ? 12 * channels : 4 * channels) * (Bits == 3 ? 32 : 8),   // the channels take turns in words of 32 bits
+            AdpcmKind.ImaXbox => codes / (4 * channels) * 8,   // the header's sample is one of them
+            AdpcmKind.DuckDk4 => 1 + codes * 2 / channels,
+            AdpcmKind.DuckDk3 => codes * 2 / 3 * 2,
             _ => bytes == BlockBytes ? 64 : 0,
         };
     }
@@ -48,6 +76,8 @@ internal sealed record AdpcmLayout(AdpcmKind Kind, int Bits, int BlockBytes, int
     {
         AdpcmKind.Microsoft => Bits == 4 && Coefficients.Length >= 2,
         AdpcmKind.Ima => Bits is 3 or 4,
+        AdpcmKind.ImaXbox or AdpcmKind.DuckDk4 => Bits == 4,
+        AdpcmKind.DuckDk3 => Bits == 4 && channels == 2,
         _ => Bits == 4 && BlockBytes == 34 * channels,
     };
 }
@@ -86,7 +116,7 @@ internal sealed class AdpcmDecoderGpu
     ];
 
     private readonly Accelerator _acc;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<float>, AdpcmBlocks>? _microsoft, _ima;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<float>, AdpcmBlocks>? _microsoft, _ima, _dk4, _dk3;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>? _effects;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _starts;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int>? _apple;
@@ -98,8 +128,12 @@ internal sealed class AdpcmDecoderGpu
     {
         if (kind == AdpcmKind.Microsoft)
             _microsoft ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<float>, AdpcmBlocks>(MicrosoftKernel));
-        else if (kind == AdpcmKind.Ima)
+        else if (kind is AdpcmKind.Ima or AdpcmKind.ImaXbox)
             _ima ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<float>, AdpcmBlocks>(ImaKernel));
+        else if (kind == AdpcmKind.DuckDk4)
+            _dk4 ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<float>, AdpcmBlocks>(Dk4Kernel));
+        else if (kind == AdpcmKind.DuckDk3)
+            _dk3 ??= await KernelLoadBatch.RunAsync(_acc, () => _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<float>, AdpcmBlocks>(Dk3Kernel));
         else
             await KernelLoadBatch.RunAsync(_acc, async () =>
             {
@@ -150,7 +184,7 @@ internal sealed class AdpcmDecoderGpu
                 _starts!(channels, raw.View, effects.View, starts.View, state.View, channels, count);
                 _apple!(threads, raw.View, table.View, starts.View, samples.View, channels);
             }
-            else (layout.Kind == AdpcmKind.Ima ? _ima : _microsoft)!(threads, raw.View, table.View, samples.View, shape);
+            else (layout.Kind switch { AdpcmKind.Microsoft => _microsoft, AdpcmKind.DuckDk4 => _dk4, AdpcmKind.DuckDk3 => _dk3, _ => _ima })!(threads, raw.View, table.View, samples.View, shape);
             parts.Add(await samples.View.SubView(0, ((long)(count - 1) * each + shape.LastSamples) * channels).CopyToHostAsync());
         }
         return parts;
@@ -221,6 +255,45 @@ internal sealed class AdpcmDecoderGpu
             sample = Limited(sample + Difference(code, table[index], bits));
             index = NextStep(index, code, bits);
             samples[to + n * channels] = sample * (1f / 32768f);
+        }
+    }
+
+    /// <summary>A channel of a block of Duck's DK4: its first sample and its step, for all channels in turn; then codes, a byte's upper one first, the channels in turn.</summary>
+    private static void Dk4Kernel(Index1D i, ArrayView<byte> data, ArrayView<int> table, ArrayView<float> samples, AdpcmBlocks blocks)
+    {
+        int channels = blocks.Channels, block = i / channels, c = i - block * channels, at = block * blocks.BlockBytes;
+        int to = block * blocks.Samples * channels + c, count = block == blocks.Count - 1 ? blocks.LastSamples : blocks.Samples;
+        int sample = Int16(data, at + 4 * c), index = IntrinsicMath.Min((int)data[at + 4 * c + 2], 88), codes = at + 4 * channels;
+        samples[to] = sample * (1f / 32768f);
+        for (int n = 1; n < count; n++)
+        {
+            int k = (n - 1) * channels + c, code = data[codes + (k >> 1)] >> ((k & 1) == 0 ? 4 : 0) & 15;
+            sample = Limited(sample + Difference(code, table[index], 4));
+            index = NextStep(index, code, 4);
+            samples[to + n * channels] = sample * (1f / 32768f);
+        }
+    }
+
+    /// <summary>
+    /// A channel of a block of Duck's DK3. Its header has 10 bytes that do not matter, the sum's first value, that of the difference, and the numbers of their steps. Three codes, a byte's lower one
+    /// first, make two samples of each channel: the sum's, the difference's, and the sum's once more. Both threads of a block follow both.
+    /// </summary>
+    private static void Dk3Kernel(Index1D i, ArrayView<byte> data, ArrayView<int> table, ArrayView<float> samples, AdpcmBlocks blocks)
+    {
+        int block = i / 2, c = i - 2 * block, at = block * blocks.BlockBytes, to = 2 * block * blocks.Samples + c, count = block == blocks.Count - 1 ? blocks.LastSamples : blocks.Samples;
+        int sum = Int16(data, at + 10), apart = Int16(data, at + 12), sumIndex = IntrinsicMath.Min((int)data[at + 14], 88), apartIndex = IntrinsicMath.Min((int)data[at + 15], 88);
+        for (int n = 0; n < count; n++)
+        {
+            int k = (n >> 1) * 3 + ((n & 1) << 1), code = data[at + 16 + (k >> 1)] >> ((k & 1) << 2) & 15;
+            sum = Limited(sum + Difference(code, table[sumIndex], 4));
+            sumIndex = NextStep(sumIndex, code, 4);
+            if ((n & 1) == 0)
+            {
+                int other = data[at + 16 + (k + 1 >> 1)] >> ((k + 1 & 1) << 2) & 15;
+                apart = Limited(apart + Difference(other, table[apartIndex], 4));
+                apartIndex = NextStep(apartIndex, other, 4);
+            }
+            samples[to + 2 * n] = Limited(c == 0 ? sum + apart : sum - apart) * (1f / 32768f);
         }
     }
 

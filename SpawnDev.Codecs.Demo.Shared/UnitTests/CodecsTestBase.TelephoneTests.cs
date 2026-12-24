@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The codecs of telephones (G.722, G.726, GSM 06.10) and Yamaha's ADPCM: files of every kind that has them, random codes that reach every limit, and streams cut into segments of any length. What
+// The codecs of telephones (G.722, G.726, GSM 06.10) and the ADPCM of Yamaha, Dialogic, Creative, Duck and the Xbox: files of every kind that has them, random codes that reach every limit, and streams cut into segments of any length. What
 // must play comes from the reference decoders of scripts/audio/make_telephone_fixtures.py, which agree with the ITU's test sequences (G.726), libgsm (GSM) and ffmpeg (G.722, Yamaha's).
 
 using System.Diagnostics;
@@ -64,8 +64,44 @@ public abstract partial class CodecsTestBase
                 catch (Exception ex) when (ex is not UnsupportedTestException) { failures.Add($"{l[1]}: {ex.GetType().Name}: {ex.Message}"); }
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: {files.Count - failures.Count} of {files.Count} files");
-            True(files.Count >= 32, $"only {files.Count} files");
+            True(files.Count >= 36, $"only {files.Count} files");
             True(failures.Count == 0, $"{failures.Count} of {files.Count}:\n" + string.Join("\n", failures));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>IMA's ADPCM in the blocks of games: the Xbox's, and Duck's DK4 and DK3, in whole files, with a cut off last block, and in pieces of any size.</summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task AudioLoaderGpu_AdpcmOfGames_PlaysItsBlocks()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        try
+        {
+            using var loader = new AudioLoaderGpu(acc);
+            var decoder = new AdpcmDecoderGpu(acc);
+            var failures = new List<string>();
+            var files = TelephoneLines("blocks");
+            foreach (var l in files)
+            {
+                byte[] bytes = Convert.FromBase64String(l[6]);
+                var file = await loader.LoadAsync(bytes);
+                if (file.Audio is not { } a) { failures.Add($"{l[1]}: no sound"); continue; }
+                string said = $"{a.SampleRate} Hz, {a.Channels} channels, {a.Samples.Length / a.Channels} samples", must = $"{l[2]} Hz, {l[3]} channels, {l[4]} samples";
+                if (said != must) failures.Add($"{l[1]}: {said}; must be {must}");
+                else if (TelephoneHash(a.Samples) != l[5]) failures.Add($"{l[1]}: other samples ({string.Join(" ", a.Samples.Take(12).Select(v => v * 32768))} ...)");
+                var track = SpawnDev.Codecs.Container.PcmFileReader.Read(bytes)!;
+                foreach (int chunk in new[] { 1, 700 })
+                {
+                    var parts = await decoder.DecodeAsync(track.Packets[0], track.Adpcm!, track.Channels, chunk);
+                    if (TelephoneHash(parts.SelectMany(p => p).Take(a.Samples.Length).ToArray()) != l[5]) failures.Add($"{l[1]} in {parts.Count} pieces: other samples");
+                }
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {files.Count} files, {failures.Count} failures");
+            True(files.Count >= 6, $"only {files.Count} files");
+            True(failures.Count == 0, string.Join("\n", failures));
+            byte[] dk3 = Convert.FromBase64String(files.First(l => l[1] == "wav_dk3.wav")[6]);
+            dk3[22] = 1;
+            await ThrowsAsync<NotSupportedException>(() => loader.LoadAsync(dk3), "DK3 with one channel");
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
@@ -103,7 +139,7 @@ public abstract partial class CodecsTestBase
                     }
                 Console.WriteLine($"[report] {acc.AcceleratorType} {l[1]} {l[2]} bits, {channels} channels, {l[6]} samples; rounds by segment{rounds}");
             }
-            True(lines.Count >= 11, $"only {lines.Count} streams");
+            True(lines.Count >= 16, $"only {lines.Count} streams");
             True(failures.Count == 0, $"{failures.Count} of {runs}:\n" + string.Join("\n", failures));
         }
         finally { ReleaseAccelerator(ctx, acc); }
@@ -123,7 +159,7 @@ public abstract partial class CodecsTestBase
                 Equal(0, (await decoder.DecodeAsync([], new(kind), 1)).Count, $"{kind}: nothing");
                 float[] one = (await decoder.DecodeAsync(new byte[70], new(kind), 1)).SelectMany(p => p).ToArray();
                 Equal(kind switch { TelephoneKind.Gsm or TelephoneKind.GsmMicrosoft => 320, _ => 140 }, one.Length, $"{kind}: samples of 70 bytes");
-                if (kind != TelephoneKind.Yamaha) await ThrowsAsync<InvalidDataException>(() => decoder.DecodeAsync(new byte[70], new(kind), 2), $"{kind} with two channels");
+                if (kind is not (TelephoneKind.Yamaha or TelephoneKind.Dialogic or TelephoneKind.Creative)) await ThrowsAsync<InvalidDataException>(() => decoder.DecodeAsync(new byte[70], new(kind), 2), $"{kind} with two channels");
             }
             await ThrowsAsync<InvalidDataException>(() => decoder.DecodeAsync(new byte[70], new(TelephoneKind.G726, 6), 1), "G.726 with 6 bits");
 
@@ -157,7 +193,7 @@ public abstract partial class CodecsTestBase
             foreach (var (name, header, layout) in new (string, int, TelephoneLayout)[]
             {
                 ("wav_g726_24.wav", 58, new(TelephoneKind.G726, 3)), ("wav_g722.wav", 58, new(TelephoneKind.G722)), ("wav_gsm.wav", 60, new(TelephoneKind.GsmMicrosoft)),
-                ("wav_yamaha_1.wav", 58, new(TelephoneKind.Yamaha)),
+                ("wav_yamaha_1.wav", 58, new(TelephoneKind.Yamaha)), ("wav_dialogic_1.wav", 58, new(TelephoneKind.Dialogic)), ("wav_creative_1.wav", 58, new(TelephoneKind.Creative)),
             })
             {
                 var l = TelephoneLines("file").First(l => l[1] == name);
