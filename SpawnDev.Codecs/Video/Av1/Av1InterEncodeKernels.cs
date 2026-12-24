@@ -29,6 +29,7 @@
 //      cells hold the same values the decoder sees, so the slots are independent.
 // The key frame's range coder pass (Av1FrameSequentialEncodeKernel.Av1RangeCodeTileKernel) then codes the entries.
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using SpawnDev.Codecs.Video.Av1.Decoder;
 
@@ -310,6 +311,83 @@ internal static class Av1InterEncodeKernels
     public static void RefineKernel(
         Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src,
         ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> costs, Av1FrameSeqEncodeParams p, int pass, int newMvCost, int size)
+        => Refine(i, reference, meta, tables, src, mvsIn, mvsOut, costs, p, pass, newMvCost, size, tables, false);
+
+    /// <summary><see cref="RefineKernel"/> with the differences transformed (<see cref="Hadamard"/>).</summary>
+    public static void RefineTransformedKernel(
+        Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src,
+        ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> costs, Av1FrameSeqEncodeParams p, int pass, int newMvCost, int size)
+    {
+        var d = LocalMemory.Allocate<int>(64);
+        Refine(i, reference, meta, tables, src, mvsIn, mvsOut, costs, p, pass, newMvCost, size, d, true);
+    }
+
+    /// <summary>
+    /// 64 differences as an 8x8 Hadamard transform in place, for a sum of its sizes that says better than that of the differences what a transform will have to code: a gentle slope costs little, noise
+    /// all of it. <paramref name="points"/> is 64 (not a constant, or the loops would be unrolled).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void Hadamard(ArrayView<int> d, int at, int points)
+    {
+        for (int step = 1; step < points; step <<= 1)
+            for (int k = 0; k < points >> 1; k++)
+            {
+                // the pairs that differ in one bit of their number: three stages along the rows, three down the columns
+                int low = k & (step - 1), a = at + ((k - low) << 1) + low, one = d[a], other = d[a + step];
+                d[a] = one + other;
+                d[a + step] = one - other;
+            }
+    }
+
+    /// <summary>The sum of a transform's sizes, scaled so that noise has the sum it has without the transform.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int TransformedSum(ArrayView<int> d, int at, int points)
+    {
+        int sum = 0;
+        for (int n = 0; n < points; n++) sum += d[at + n] < 0 ? -d[at + n] : d[at + n];
+        return (sum + 4) >> 3;
+    }
+
+    /// <summary>
+    /// <paramref name="cost"/> and what the prediction of a block of <paramref name="w"/> x <paramref name="h"/> (its <paramref name="inside"/> x <paramref name="lines"/> pixels in the picture) with
+    /// one vector leaves of the source's luma; less exact once it is <paramref name="most"/>. <paramref name="transformed"/>, a constant: by pieces of 8x8 in <paramref name="d"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int BlockCost(ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, Av1FrameSeqEncodeParams p, int from, int mv, int w, int h, int inside,
+        int lines, int x, int y, int toLeft, int toRight, int toTop, int toBottom, int cost, int most, ArrayView<int> d, bool transformed)
+    {
+        if (transformed)
+        {
+            int points = w > 0 ? 64 : 0, across = w >> 3, pieces = across * (h >> 3);
+            for (int b = 0; b < pieces && cost < most; b++)
+            {
+                int left = b % across * 8, top = b / across * 8;
+                for (int n = 0; n < points; n++)
+                {
+                    int dx = left + (n & 7), dy = top + (n >> 3), v = 0;
+                    if (dx < inside & dy < lines)
+                        v = src[p.YPlaneOff + (y + dy) * p.Width + x + dx] - Av1InterPred.PredictTranslation(reference, meta, tables, from, 0, 0, 0,
+                            mv, 0, w, h, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, p.BitDepth);
+                    d[n] = v;
+                }
+                Hadamard(d, 0, points);
+                cost += TransformedSum(d, 0, points);
+            }
+        }
+        else
+        {
+            for (int dy = 0; dy < lines && cost < most; dy++)
+                for (int dx = 0; dx < inside; dx++)
+                    cost += Difference(src[p.YPlaneOff + (y + dy) * p.Width + x + dx], Av1InterPred.PredictTranslation(reference, meta, tables, from, 0, 0, 0,
+                        mv, 0, w, h, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, p.BitDepth));
+        }
+        return cost;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Refine(
+        int i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src,
+        ArrayView<int> mvsIn, ArrayView<int> mvsOut, ArrayView<int> costs, Av1FrameSeqEncodeParams p, int pass, int newMvCost, int size, ArrayView<int> differences, bool transformed)
     {
         int size4 = size >> 2;
         int cols = (p.FrameMiCols + size4 - 1) / size4, rows = (p.FrameMiRows + size4 - 1) / size4;
@@ -359,14 +437,8 @@ internal static class Av1InterEncodeKernels
             }
             if (valid)
             {
-                int cost = free || mv == 0 ? 0 : newMvCost;
-                for (int dy = 0; dy < h && cost < best; dy++)
-                    for (int dx = 0; dx < w; dx++)
-                    {
-                        int d = src[p.YPlaneOff + (y + dy) * p.Width + x + dx] - Av1InterPred.PredictTranslation(reference, meta, tables, SearchedFrame, 0, 0, 0,
-                            mv, 0, size, size, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, p.BitDepth);
-                        cost += d < 0 ? -d : d;
-                    }
+                int cost = BlockCost(reference, meta, tables, src, p, SearchedFrame, mv, size, size, w, h, x, y, toLeft, toRight, toTop, toBottom, free || mv == 0 ? 0 : newMvCost, best,
+                    differences, transformed);
                 if (cost < best) { best = cost; bestMv = mv; }
             }
         }
@@ -381,6 +453,19 @@ internal static class Av1InterEncodeKernels
     /// </summary>
     public static void PairKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
         ArrayView<int> otherMvs, ArrayView<int> otherCosts, Av1FrameSeqEncodeParams p, int bias, int otherBias, int size, int with)
+        => Pair(i, reference, meta, tables, src, mvs, costs, otherMvs, otherCosts, p, bias, otherBias, size, with, tables, false);
+
+    /// <summary><see cref="PairKernel"/> after a search with <see cref="RefineTransformedKernel"/>.</summary>
+    public static void PairTransformedKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
+        ArrayView<int> otherMvs, ArrayView<int> otherCosts, Av1FrameSeqEncodeParams p, int bias, int otherBias, int size, int with)
+    {
+        var d = LocalMemory.Allocate<int>(128);
+        Pair(i, reference, meta, tables, src, mvs, costs, otherMvs, otherCosts, p, bias, otherBias, size, with, d, true);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Pair(int i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
+        ArrayView<int> otherMvs, ArrayView<int> otherCosts, Av1FrameSeqEncodeParams p, int bias, int otherBias, int size, int with, ArrayView<int> d, bool transformed)
     {
         int size4 = size >> 2, cols = (p.FrameMiCols + size4 - 1) / size4, row = i / cols, col = i - row * cols, x = col * size, y = row * size;
         int w = p.Width - x < size ? p.Width - x : size, h = p.Height - y < size ? p.Height - y : size;
@@ -388,19 +473,46 @@ internal static class Av1InterEncodeKernels
         int toTop = -(row * size4 * 32), toBottom = (p.FrameMiRows - size4 - row * size4) * 32;
         int first = mvs[i], second = otherMvs[i], references = size > 0 ? 2 : 0;   // a runtime bound: one prediction call site
         int alone = 0, both = 0;
-        for (int dy = 0; dy < h; dy++)
-            for (int dx = 0; dx < w; dx++)
+        if (transformed)
+        {
+            int points = 32 * references, across = size >> 3;
+            for (int b = 0; b < across * across; b++)
             {
-                int s = src[p.YPlaneOff + (y + dy) * p.Width + x + dx], sum = 0;
+                int left = b % across * 8, top = b / across * 8;
                 for (int k = 0; k < references; k++)
                 {
-                    int v = Av1InterPred.PredictTranslation(reference, meta, tables, k == 0 ? LastFrame : with, 0, 0, 0, k == 0 ? first : second, 0, size, size, x, y, dx, dy,
-                        toLeft, toRight, toTop, toBottom, true, p.BitDepth);
-                    alone += Difference(s, Av1InterPred.Average(2 * v, p.BitDepth));
-                    sum += v;
+                    for (int n = 0; n < points; n++)
+                    {
+                        int dx = left + (n & 7), dy = top + (n >> 3), v = 0;
+                        if (dx < w & dy < h)
+                            v = src[p.YPlaneOff + (y + dy) * p.Width + x + dx] - Av1InterPred.Average(2 * Av1InterPred.PredictTranslation(reference, meta, tables, k == 0 ? LastFrame : with, 0, 0, 0,
+                                k == 0 ? first : second, 0, size, size, x, y, dx, dy, toLeft, toRight, toTop, toBottom, true, p.BitDepth), p.BitDepth);
+                        d[64 * k + n] = v;
+                    }
+                    Hadamard(d, 64 * k, points);
+                    alone += TransformedSum(d, 64 * k, points);
                 }
-                both += Difference(s, Av1InterPred.Average(sum, p.BitDepth));
+                // what the mean leaves is the mean of what both leave, and so are the transforms
+                for (int n = 0; n < points; n++) d[n] += d[64 + n];
+                both += (TransformedSum(d, 0, points) + 1) >> 1;
             }
+        }
+        else
+        {
+            for (int dy = 0; dy < h; dy++)
+                for (int dx = 0; dx < w; dx++)
+                {
+                    int s = src[p.YPlaneOff + (y + dy) * p.Width + x + dx], sum = 0;
+                    for (int k = 0; k < references; k++)
+                    {
+                        int v = Av1InterPred.PredictTranslation(reference, meta, tables, k == 0 ? LastFrame : with, 0, 0, 0, k == 0 ? first : second, 0, size, size, x, y, dx, dy,
+                            toLeft, toRight, toTop, toBottom, true, p.BitDepth);
+                        alone += Difference(s, Av1InterPred.Average(2 * v, p.BitDepth));
+                        sum += v;
+                    }
+                    both += Difference(s, Av1InterPred.Average(sum, p.BitDepth));
+                }
+        }
         // a search's cost: the difference it left, and its vector's
         int cost = both + costs[i] + otherCosts[i] - alone + bias;
         if (cost >= costs[i] | cost >= otherCosts[i] + otherBias) return;
@@ -489,6 +601,19 @@ internal static class Av1InterEncodeKernels
     /// </summary>
     public static void HalvesKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
         ArrayView<int> units, ArrayView<int> unitsOut, Av1FrameSeqEncodeParams p, int bias, int newMvCost)
+        => Halves(i, reference, meta, tables, src, mvs, costs, units, unitsOut, p, bias, newMvCost, tables, false);
+
+    /// <summary><see cref="HalvesKernel"/> after a search with <see cref="RefineTransformedKernel"/>.</summary>
+    public static void HalvesTransformedKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
+        ArrayView<int> units, ArrayView<int> unitsOut, Av1FrameSeqEncodeParams p, int bias, int newMvCost)
+    {
+        var d = LocalMemory.Allocate<int>(64);
+        Halves(i, reference, meta, tables, src, mvs, costs, units, unitsOut, p, bias, newMvCost, d, true);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Halves(int i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs,
+        ArrayView<int> units, ArrayView<int> unitsOut, Av1FrameSeqEncodeParams p, int bias, int newMvCost, ArrayView<int> differences, bool transformed)
     {
         int cols = Cols16(p), row = i / cols, col = i - row * cols, cols8 = p.FrameMiCols >> 1, rows8 = p.FrameMiRows >> 1;
         int first = row * 2 * cols8 + col * 2, current = mvs[i], least = costs[i], shape = -1, one = 0, other = 0;
@@ -510,11 +635,8 @@ internal static class Av1InterEncodeKernels
                     for (int q = 0; q < k & q < 4; q++) valid &= units[first + (q >> 1) * cols8 + (q & 1)] != v;   // tried already
                     if (valid)
                     {
-                        int from = ReferenceOf(v), mv = WithoutMark(v), cost = v == 0 | v == above | v == left ? 0 : newMvCost;
-                        for (int dy = 0; dy < lines && cost < best; dy++)
-                            for (int dx = 0; dx < inside; dx++)
-                                cost += Difference(src[p.YPlaneOff + (y + dy) * p.Width + x + dx], Av1InterPred.PredictTranslation(reference, meta, tables, from, 0, 0, 0,
-                                    mv, 0, w, h, x, y, dx, dy, toLeft, toRight, toTop, toBottom, false, p.BitDepth));
+                        int cost = BlockCost(reference, meta, tables, src, p, ReferenceOf(v), WithoutMark(v), w, h, inside, lines, x, y, toLeft, toRight, toTop, toBottom,
+                            v == 0 | v == above | v == left ? 0 : newMvCost, best, differences, transformed);
                         if (cost < best) { best = cost; vector = v; }
                     }
                 }
@@ -627,6 +749,36 @@ internal static class Av1InterEncodeKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraKernel(Index1D i, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> count,
         Av1FrameSeqEncodeParams p, int bias, int modes)
+        => Intra(i, src, mvs, costs, count, p, bias, modes, src, false);
+
+    /// <summary><see cref="IntraKernel"/> after a search with <see cref="RefineTransformedKernel"/>.</summary>
+    public static void IntraTransformedKernel(Index1D i, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> count,
+        Av1FrameSeqEncodeParams p, int bias, int modes)
+    {
+        var d = LocalMemory.Allocate<int>(64);
+        Intra(i, src, mvs, costs, count, p, bias, modes, d, true);
+    }
+
+    /// <summary>A pixel of <see cref="IntraKernel"/>'s prediction <paramref name="m"/> for the block at <paramref name="at"/>; <paramref name="last"/>: the last pixel above that there is.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int FromEdge(ArrayView<int> src, int at, int width, int m, int dx, int dy, int dc, int last)
+    {
+        int pred = dc;
+        if (m == 1) pred = src[at - width + dx];
+        else if (m == 2) pred = src[at - 1 + dy * width];
+        else if (m == 3)
+        {
+            int k = dx + dy + 1;
+            pred = src[at - width + (k < last ? k : last)];
+        }
+        else if (m == 4)
+            pred = dx > dy ? src[at - width + dx - dy - 1] : dx < dy ? src[at - 1 + (dy - dx - 1) * width] : src[at - width - 1];
+        return pred;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Intra(int i, ArrayView<int> src, ArrayView<int> mvs, ArrayView<int> costs, ArrayView<int> count,
+        Av1FrameSeqEncodeParams p, int bias, int modes, ArrayView<int> differences, bool transformed)
     {
         int cols = Cols16(p), r16 = i / cols, c16 = i - r16 * cols;
         int x = c16 * 16, y = r16 * 16;
@@ -655,24 +807,28 @@ internal static class Av1InterEncodeKernels
             if ((m == 1 || m == 3) && !up) continue;
             if (m == 2 && !left) continue;
             if (m == 4 && !(up && left)) continue;
-            int cost = bias;
-            for (int dy = 0; dy < h && cost < best; dy++)
-                for (int dx = 0; dx < w; dx++)
+            int cost = bias, last = w + aboveRight - 1;
+            if (transformed)
+            {
+                int points = w > 0 ? 64 : 0;
+                for (int b = 0; b < 4 && cost < best; b++)
                 {
-                    int pred = dc;
-                    if (m == 1) pred = src[at - p.Width + dx];
-                    else if (m == 2) pred = src[at - 1 + dy * p.Width];
-                    else if (m == 3)
+                    int across = (b & 1) * 8, down = (b >> 1) * 8;
+                    for (int q = 0; q < points; q++)
                     {
-                        int k = dx + dy + 1;
-                        int limitK = w + aboveRight - 1;
-                        pred = src[at - p.Width + (k < limitK ? k : limitK)];
+                        int dx = across + (q & 7), dy = down + (q >> 3), v = 0;
+                        if (dx < w & dy < h) v = src[at + dy * p.Width + dx] - FromEdge(src, at, p.Width, m, dx, dy, dc, last);
+                        differences[q] = v;
                     }
-                    else if (m == 4)
-                        pred = dx > dy ? src[at - p.Width + dx - dy - 1] : dx < dy ? src[at - 1 + (dy - dx - 1) * p.Width] : src[at - p.Width - 1];
-                    int d = src[at + dy * p.Width + dx] - pred;
-                    cost += d < 0 ? -d : d;
+                    Hadamard(differences, 0, points);
+                    cost += TransformedSum(differences, 0, points);
                 }
+            }
+            else
+            {
+                for (int dy = 0; dy < h && cost < best; dy++)
+                    for (int dx = 0; dx < w; dx++) cost += Difference(src[at + dy * p.Width + dx], FromEdge(src, at, p.Width, m, dx, dy, dc, last));
+            }
             if (cost < best) best = cost;
         }
         if (best >= limit) return;

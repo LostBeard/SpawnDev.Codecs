@@ -64,6 +64,16 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_OverlappedBlocks_DecodesToTheReconstruction()
         => Av1ChoiceAsync("overlapped blocks", Av1TurningSample, (enc, on) => { enc.SmallBlocks = true; enc.OverlappedBlocks = on; }, enc => enc.CountOverlapsAsync(), 0.995);
 
+    /// <summary>Choices by transformed differences, with two references and halved blocks to choose from in both runs; the pictures are the same size give or take some.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_TransformedCosts_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("choices by transformed differences", Av1AreasSample, (enc, on) =>
+        {
+            enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.RectangularBlocks = true;
+            enc.OlderInterval = 3;
+            enc.TransformedCosts = on;
+        }, enc => enc.CountHalvesAsync(), 1.03);
+
     /// <summary>All of the inter frames' options that files do not have yet, at once: what each finds must hold beside the others.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_EveryNewTool_DecodesToTheReconstruction()

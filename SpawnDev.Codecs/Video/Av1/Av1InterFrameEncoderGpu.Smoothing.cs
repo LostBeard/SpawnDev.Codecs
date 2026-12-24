@@ -63,7 +63,8 @@ internal sealed partial class Av1InterFrameEncoderGpu
     private async Task<int> ChoiceStepAsync(int baseQIndex)
     {
         int step = AcStep(baseQIndex);
-        return baseQIndex > 0 | LosslessNoiseStep == 0 ? step : Math.Max(step, (int)(LosslessNoiseStep * await NoiseAsync()));
+        if (baseQIndex == 0 & LosslessNoiseStep > 0) step = Math.Max(step, (int)(LosslessNoiseStep * await NoiseAsync()));
+        return TransformedCosts ? Math.Max(1, (int)(step * TransformedSteps)) : step;
     }
 
     private bool _smoothingLoaded;

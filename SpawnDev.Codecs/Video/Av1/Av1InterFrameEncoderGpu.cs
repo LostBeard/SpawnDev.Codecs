@@ -120,6 +120,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     internal bool OrderHints { get; set; } = true;
     private bool UsesOrderHints => OrderHints & FramesAhead > 0 & !KeyFramesOnly;
 
+    /// <summary>
+    /// The choices between vectors, references, block shapes and intra blocks go by the differences that an 8x8 Hadamard transform leaves, not by those of the pixels: nearer to what the residual costs.
+    /// Set it before the first frame.
+    /// </summary>
+    internal bool TransformedCosts { get; set; }
+
+    /// <summary>With <see cref="TransformedCosts"/>: what a bit is worth in those choices, by what it is worth without.</summary>
+    internal double TransformedSteps = 1;
+
     /// <summary>With <see cref="CompoundPrediction"/>: how much closer, in quantizer steps (the AC step) of luma difference, a block of two references has to be than one of either.</summary>
     internal double CompoundSteps = 0.5;
 
@@ -586,9 +595,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
                 Av1ResidualArgs>(Av1InterEncodeKernels.ResidualKernel),
             async () => _intra = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.IntraKernel),
+                Av1FrameSeqEncodeParams, int, int>(TransformedCosts ? Av1InterEncodeKernels.IntraTransformedKernel : Av1InterEncodeKernels.IntraKernel),
             async () => _refine = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1InterEncodeKernels.RefineKernel),
+                ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(TransformedCosts ? Av1InterEncodeKernels.RefineTransformedKernel : Av1InterEncodeKernels.RefineKernel),
             async () => _mode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.ModeKernel),
             async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel),
@@ -639,14 +648,14 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     private async Task LoadHalvesAsync()
         => _halves ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.HalvesKernel);
+            ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(TransformedCosts ? Av1InterEncodeKernels.HalvesTransformedKernel : Av1InterEncodeKernels.HalvesKernel);
 
     private Task LoadPairsAsync()
     {
         var a = _acc;
         return _pairInfo != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
             async () => _choosePair = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int, int>(Av1InterEncodeKernels.PairKernel),
+                ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int, int>(TransformedCosts ? Av1InterEncodeKernels.PairTransformedKernel : Av1InterEncodeKernels.PairKernel),
             async () => _pairInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.PairInfoKernel));
     }
