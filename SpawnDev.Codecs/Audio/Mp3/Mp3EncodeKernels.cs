@@ -19,6 +19,8 @@
 //     reservoir; MainData: one thread: each frame's main_data_begin from the bits really used;
 //   * WriteFrame: one thread per frame: header, side info, the granules' bits (into earlier frames' unused bytes when
 //     main_data_begin reaches back).
+//   * Mixed blocks (an option): the two lowest subbands of a short granule, and of the start and stop granules beside it,
+//     keep the long window; its groups are 8 long bands (MPEG-2: 6), then the (short band, window) pairs from short band 3 on.
 //
 // A granule's "groups" are its scalefactor bands: 22 long bands, or for a short granule the 39 (short band, window)
 // pairs in the decoder's order (group q = short band * 3 + window), 36 of them with scalefactors (short band 12 has
@@ -35,7 +37,7 @@ public static class Mp3EncodeKernels
     /// <summary>Per-(granule, channel) side info ints.</summary>
     public const int SPart23 = 0, SBigValues = 1, SGlobalGain = 2, SScfCompress = 3, STable0 = 4, STable1 = 5, STable2 = 6,
         SRegion0 = 7, SRegion1 = 8, SCount1Table = 9, SBudget = 10, SScfScale = 11, SScf = 12, SRequant = 51, SBlockType = 52,
-        SSubGain = 53, SPart2 = 56, SPreflag = 57, SShare = 58, SideInts = 59;
+        SSubGain = 53, SPart2 = 56, SPreflag = 57, SShare = 58, SMixed = 59, SideInts = 60;
 
     /// <summary>Allowed-noise floats per (granule, channel) (one per group: 22 long, 39 short).</summary>
     public const int XStride = 39;
@@ -72,21 +74,37 @@ public static class Mp3EncodeKernels
     /// <summary>Launches of <see cref="QuantizeKernel"/> that finish every granule: the outer loop's, and one for what follows it.</summary>
     public static int QuantizeLaunches(int iterations) => (OuterIterations + iterations - 1) / iterations + 1;
 
+    /// <summary>A granule's block type, with <see cref="MixedShort"/> for a short one with mixed blocks: which groups it has.</summary>
+    private static int Kind(ArrayView<int> side, long s) => (side[s + SBlockType] == 2) & (side[s + SMixed] != 0) ? MixedShort : side[s + SBlockType];
+
     /// <summary>
     /// Largest scalefactor of a group: long bands 15 in 0..10, 7 in 11..20 (4 / 3 bits), none in band 21; short groups 15
     /// in short bands 0..5, 7 in 6..11 (MPEG-1 slen1 / slen2; MPEG-2 partitions of 9 values, slen1 / slen2 up to 4 bits,
-    /// slen3 / slen4 up to 3), none in short band 12.
+    /// slen3 / slen4 up to 3), none in short band 12. Mixed: 15 in the long bands and short bands 3..5.
     /// </summary>
-    private static int ScfMax(int bt, int q) => bt == 2 ? (q < 18 ? 15 : q < 36 ? 7 : 0) : (q < 11 ? 15 : q < 21 ? 7 : 0);
+    private static int ScfMax(ArrayView<int> tables, int bt, int q) => q < Quarter(tables, bt, 2) ? 15 : (q < Quarter(tables, bt, 4) ? 7 : 0);
 
-    /// <summary>Groups of a granule: 22 long bands or 39 (short band, window) pairs.</summary>
-    private static int Groups(int bt) => bt == 2 ? 39 : 22;
+    /// <summary>Groups of a granule: 22 long bands, 39 (short band, window) pairs, or a mixed one's 38 (MPEG-2: 36).</summary>
+    private static int Groups(ArrayView<int> tables, int bt) => bt == 2 ? 39 : (bt == MixedShort ? tables[IMixedLong] + 30 : 22);
 
-    /// <summary>Groups with a scalefactor: 21 long, 36 short.</summary>
-    private static int ScfCount(int bt) => bt == 2 ? 36 : 21;
+    /// <summary>Groups with a scalefactor: 21 long, 36 short, 35 mixed (MPEG-2: 33).</summary>
+    private static int ScfCount(ArrayView<int> tables, int bt) => Quarter(tables, bt, 4);
 
-    /// <summary>First line of group q (q = Groups(bt) gives 576).</summary>
-    private static int GroupLo(ArrayView<int> tables, int bt, int q) => tables[(bt == 2 ? IGroup : IBounds) + q];
+    /// <summary>
+    /// First scalefactor of a granule's four quarters: a long one's that two granules can share (scfsi), a short one's, a mixed one's (its long bands are the first). Up to the third
+    /// quarter MPEG-1's first length holds, then the second.
+    /// </summary>
+    private static int Quarter(ArrayView<int> tables, int bt, int k) => bt == 2 ? 9 * k : (k == 0 ? 0 : (bt == MixedShort ? tables[IMixedLong] + 9 * k - 9 : 5 * k + 1));
+
+    /// <summary>First line of group q (q = Groups gives 576).</summary>
+    private static int GroupLo(ArrayView<int> tables, int bt, int q) => tables[(bt == 2 ? IGroup : (bt == MixedShort ? IMixed : IBounds)) + q];
+
+    /// <summary>What the subblock gain of a group's window amplifies, as a power of two; long bands have none.</summary>
+    private static float WindowGain(ArrayView<int> side, long s, ArrayView<int> tables, int bt, int q)
+    {
+        int from = bt == 2 ? 0 : (bt == MixedShort ? tables[IMixedLong] : 39);
+        return q >= from ? 2f * side[s + SSubGain + (q - from) % 3] : 0f;
+    }
 
     /// <summary>Bytes of one granule's main-data slot (part2_3_length is at most 4095 bits).</summary>
     public const int SlotBytes = 512;
@@ -102,9 +120,13 @@ public static class Mp3EncodeKernels
     /// <summary>The int tables view: Huffman codes [0..8192) (32 x 256), lengths [8192..16384), linbits [16384..16416),
     /// max value [16416..16448), count1 codes [16448..16480), count1 lengths [16480..16512), long band bounds of the
     /// stream's rate [16512..16535), short band bounds within one window [16535..16549), the 39 short groups' first
-    /// lines in a granule (+ 576) [16549..16589), the pre-emphasis of the long bands [16589..16611).</summary>
+    /// lines in a granule (+ 576) [16549..16589), the pre-emphasis of the long bands [16589..16611), the
+    /// first lines of a mixed granule's groups (+ 576) [16611..16651) and how many of them are long bands.</summary>
     public const int IHCode = 0, IHLen = 8192, ILinbits = 16384, IMax = 16416, IC1Code = 16448, IC1Len = 16480, IBounds = 16512,
-        IShort = 16535, IGroup = 16549, IPretab = 16589, IntConsts = 16611;
+        IShort = 16535, IGroup = 16549, IPretab = 16589, IMixed = 16611, IMixedLong = 16651, IntConsts = 16652;
+
+    /// <summary>What <see cref="Kind"/> calls a short granule with mixed blocks.</summary>
+    private const int MixedShort = 4;
 
     // ------------------------------------------------------------------ math through Exp2 / Log2 only
     // CUDA maps Exp2 / Log2 to native instructions; WebGPU / WebGL compute Log2 in software (SpawnDev.ILGPU, 1 ulp): keep
@@ -211,15 +233,19 @@ public static class Mp3EncodeKernels
     /// One thread per granule: the block type of every channel (side[SBlockType]). Short (2) where an attack is, and
     /// between two attacks (a granule there could be neither a start nor a stop); start (1) before a short granule, stop
     /// (3) after one, long (0) elsewhere. The window halves of neighbours then always match (the right half of a start or
-    /// a short granule is short, of a stop or a long granule long).
+    /// a short granule is short, of a stop or a long granule long). With <paramref name="mixed"/> 1 all of them have mixed blocks.
     /// </summary>
-    public static void BlockTypeKernel(Index1D index, ArrayView<int> attack, ArrayView<int> side, int granules, int channels, int first)
+    public static void BlockTypeKernel(Index1D index, ArrayView<int> attack, ArrayView<int> side, int granules, int channels, int first, int mixed)
     {
         int g = first + index;
         int bt = IsShort(attack, g, granules) ? 2
             : IsShort(attack, g + 1, granules) ? 1
             : IsShort(attack, g - 1, granules) ? 3 : 0;
-        for (int c = 0; c < channels; c++) side[((long)g * channels + c) * SideInts + SBlockType] = bt;
+        for (int c = 0; c < channels; c++)
+        {
+            side[((long)g * channels + c) * SideInts + SBlockType] = bt;
+            side[((long)g * channels + c) * SideInts + SMixed] = bt != 0 ? mixed : 0;
+        }
     }
 
     private static bool IsShort(ArrayView<int> attack, int g, int granules)
@@ -258,6 +284,8 @@ public static class Mp3EncodeKernels
         long unit = (long)g * channels + c;
         long outAt = unit * 576;
         int bt = side[unit * SideInts + SBlockType];
+        // mixed blocks: the two lowest subbands have the long window
+        if ((side[unit * SideInts + SMixed] != 0) & (sb < 2)) bt = 0;
         if (bt != 2)
         {
             int win = bt == 1 ? FStart : bt == 3 ? FStop : FSin;
@@ -286,7 +314,7 @@ public static class Mp3EncodeKernels
 
     /// <summary>
     /// One thread per (channel-granule, boundary sb 0..30, butterfly i 0..7): the encoder's alias reduction (long, start
-    /// and stop granules; a short granule has none).
+    /// and stop granules; a short granule has none, one with mixed blocks that between its two long subbands).
     /// </summary>
     public static void AliasReduceKernel(Index1D index, ArrayView<float> xr, ArrayView<float> consts, ArrayView<int> side, long first)
     {
@@ -295,7 +323,7 @@ public static class Mp3EncodeKernels
         long rest = id / 8;
         int sb = (int)(rest % 31);
         long cg = rest / 31;
-        if (side[cg * SideInts + SBlockType] == 2) return;
+        if ((side[cg * SideInts + SBlockType] == 2) & ((sb != 0) | (side[cg * SideInts + SMixed] == 0))) return;
         long a = cg * 576 + sb * 18 + 17 - i, b = cg * 576 + (sb + 1) * 18 + i;
         float bu = xr[a], bd = xr[b];
         float cs = consts[FCs + i], ca = consts[FCa + i];
@@ -397,8 +425,7 @@ public static class Mp3EncodeKernels
         long at = (long)index * 576;
         long so = (long)index * ScratchFloats;
         long xo = (long)index * XStride;
-        int bt = side[(long)index * SideInts + SBlockType];
-        int groups = Groups(bt);
+        int bt = Kind(side, (long)index * SideInts), groups = Groups(tables, bt);
         for (int q = 0; q < groups; q++)
         {
             int lo = GroupLo(tables, bt, q), hi = GroupLo(tables, bt, q + 1);
@@ -414,42 +441,46 @@ public static class Mp3EncodeKernels
             scratch[so + q] = e;
             scratch[so + 39 + q] = XMath.Clamp((sfmDb + 5.5f) / -25f, 0f, 1f);
         }
-        // long: 22 bands, one "window"; short: 13 bands in each of 3 windows (group = band * 3 + window)
-        int bands = bt == 2 ? 13 : 22, windows = bt == 2 ? 3 : 1;
-        int barkAt = bt == 2 ? PSBark : PBark, athAt = bt == 2 ? PSAth : PAth;
-        for (int w = 0; w < windows; w++)
+        // long: 22 bands, one "window"; short: 13 bands in each of 3 windows (group = band * 3 + window); mixed: its long bands, then its short ones by themselves
+        for (int part = 0; part < (bt == MixedShort ? 2 : 1); part++)
         {
-            for (int b = 0; b < bands; b++)
+            bool inShort = (bt == 2) | (part == 1);
+            int from = part == 1 ? 3 : 0, bands = inShort ? 13 : (bt == MixedShort ? tables[IMixedLong] : 22), windows = inShort ? 3 : 1;
+            int barkAt = inShort ? PSBark : PBark, athAt = inShort ? PSAth : PAth, at0 = part == 1 ? tables[IMixedLong] - 9 : 0;
+            for (int w = 0; w < windows; w++)
             {
-                float zb = psy[barkAt + b];
-                float spread = 0, toneWeighted = 0;
-                for (int j = 0; j < bands; j++)
+                for (int b = from; b < bands; b++)
                 {
-                    float ej = scratch[so + j * windows + w];
-                    if (ej <= 0) continue;
-                    float dz = zb - psy[barkAt + j] + 0.474f;
-                    float sfDb = 15.81f + 7.5f * dz - 17.5f * XMath.Sqrt(1f + dz * dz);
-                    if (sfDb < -60f) continue;
-                    float wt = ej * Exp10(sfDb / 10f);
-                    spread += wt;
-                    toneWeighted += wt * scratch[so + 39 + j * windows + w];
+                    float zb = psy[barkAt + b];
+                    float spread = 0, toneWeighted = 0;
+                    for (int j = from; j < bands; j++)
+                    {
+                        float ej = scratch[so + at0 + j * windows + w];
+                        if (ej <= 0) continue;
+                        float dz = zb - psy[barkAt + j] + 0.474f;
+                        float sfDb = 15.81f + 7.5f * dz - 17.5f * XMath.Sqrt(1f + dz * dz);
+                        if (sfDb < -60f) continue;
+                        float wt = ej * Exp10(sfDb / 10f);
+                        spread += wt;
+                        toneWeighted += wt * scratch[so + 39 + at0 + j * windows + w];
+                    }
+                    float t = spread > 0 ? toneWeighted / spread : 0;
+                    float offsetDb = 18f * t + 6f * (1 - t);
+                    float thr = spread * Exp10(-offsetDb / 10f);
+                    xmin[xo + at0 + b * windows + w] = XMath.Max(thr, psy[athAt + b]) * quality;
                 }
-                float t = spread > 0 ? toneWeighted / spread : 0;
-                float offsetDb = 18f * t + 6f * (1 - t);
-                float thr = spread * Exp10(-offsetDb / 10f);
-                xmin[xo + b * windows + w] = XMath.Max(thr, psy[athAt + b]) * quality;
             }
+            // pre-echo control between short windows: a window's noise spreads over all of its 384 samples, the part before
+            // an attack included, so it may not exceed twice the previous window's allowed noise; backward masking covers a
+            // little pre-echo, so the window's own threshold drops by at most 15 dB (an onset from digital silence does not
+            // demand lossless coding)
+            for (int w = 1; w < windows; w++)
+                for (int b = from; b < bands; b++)
+                {
+                    float own = xmin[xo + at0 + b * windows + w];
+                    xmin[xo + at0 + b * windows + w] = XMath.Max(XMath.Min(own, 2f * xmin[xo + at0 + b * windows + w - 1]), own * (1f / 32f));
+                }
         }
-        // pre-echo control between short windows: a window's noise spreads over all of its 384 samples, the part before
-        // an attack included, so it may not exceed twice the previous window's allowed noise; backward masking covers a
-        // little pre-echo, so the window's own threshold drops by at most 15 dB (an onset from digital silence does not
-        // demand lossless coding)
-        for (int w = 1; w < windows; w++)
-            for (int b = 0; b < bands; b++)
-            {
-                float own = xmin[xo + b * windows + w];
-                xmin[xo + b * windows + w] = XMath.Max(XMath.Min(own, 2f * xmin[xo + b * windows + w - 1]), own * (1f / 32f));
-            }
         for (int q = groups; q < XStride; q++) xmin[xo + q] = 0;
     }
 
@@ -576,9 +607,9 @@ public static class Mp3EncodeKernels
     {
         int index = first + i0;
         long at = (long)index * 576;
-        int bt = side[(long)index * SideInts + SBlockType];
+        int bt = Kind(side, (long)index * SideInts);
         float total = 0;
-        for (int b = 0; b < Groups(bt); b++)
+        for (int b = 0; b < Groups(tables, bt); b++)
         {
             int lo = GroupLo(tables, bt, b), hi = GroupLo(tables, bt, b + 1);
             float e = 0;
@@ -600,7 +631,7 @@ public static class Mp3EncodeKernels
     /// and groups line up.
     /// </summary>
     public static void MidSideKernel(Index1D fIndex, ArrayView<float> xr, ArrayView<float> xmin, ArrayView<int> side, ArrayView<int> ms,
-        int granulesPerFrame, int mode, int first)
+        ArrayView<int> tables, int granulesPerFrame, int mode, int first)
     {
         int f = first + fIndex;
         float el = 0, er = 0, em = 0, es = 0;
@@ -629,7 +660,7 @@ public static class Mp3EncodeKernels
                 xr[l + i] = (a + b) * k;
                 xr[r + i] = (a - b) * k;
             }
-            int groups = Groups(side[unit * SideInts + SBlockType]);
+            int groups = Groups(tables, Kind(side, unit * SideInts));
             for (int bnd = 0; bnd < groups; bnd++)
             {
                 float m = XMath.Min(xmin[unit * XStride + bnd], xmin[(unit + 1) * XStride + bnd]);
@@ -747,9 +778,13 @@ public static class Mp3EncodeKernels
 
     /// <summary>
     /// The end of region 0 of a window-switched granule (implicit in the bitstream): the first 8 long bands (start /
-    /// stop) or the first 9 (short band, window) groups (short); region 1 is the rest of big_values.
+    /// stop) or the first 9 (short band, window) groups (short); region 1 is the rest of big_values. Decoders do not agree where
+    /// it ends in MPEG-2's mixed granules (after 36 lines, or after eight groups), so there it is everything, and region 1 has the
+    /// same table.
     /// </summary>
-    private static int SwitchedRegion0End(ArrayView<int> tables, int bt) => bt == 2 ? tables[IGroup + 9] : tables[IBounds + 8];
+    private static int SwitchedRegion0End(ArrayView<int> tables, int bt) => OneTable(tables, bt) ? 576 : ((bt == 2) | (bt == MixedShort) ? tables[IGroup + 9] : tables[IBounds + 8]);
+
+    private static bool OneTable(ArrayView<int> tables, int bt) => (bt == MixedShort) & (tables[IMixedLong] == 6);
 
     /// <summary>
     /// Huffman bits of a granule's big values with a fixed region split (region0_count and region1_count 7) and the best tables; window-switched granules
@@ -834,7 +869,7 @@ public static class Mp3EncodeKernels
                 {
                     best = bits;
                     if (!switched) { region0 = r0; region1 = r1; }
-                    t0 = a0; t1 = a1; t2 = a2;
+                    t0 = a0; t1 = OneTable(tables, bt) ? a0 : a1; t2 = a2;
                 }
             }
         return best;
@@ -885,27 +920,29 @@ public static class Mp3EncodeKernels
     /// </summary>
     private static int ScfBits(ArrayView<int> side, long s, ArrayView<int> tables, int lsf)
     {
-        bool sh = side[s + SBlockType] == 2;
-        int count = sh ? 36 : 21, best = -1;
+        int bt = Kind(side, s), count = ScfCount(tables, bt), half = Quarter(tables, bt, 2), best = -1;
         // MPEG-1: as they are, or less the pre-emphasis (preflag); MPEG-2 / 2.5: the three ways to divide them, the last one with the pre-emphasis
-        for (int kind = 0; kind < (lsf != 0 ? 3 : 2); kind++)
+        for (int way = 0; way < (lsf != 0 ? 3 : 2); way++)
         {
             int m1 = 0, m2 = 0, m3 = 0, m4 = 0, least = 0;
-            bool pre = kind == (lsf != 0 ? 2 : 1);
+            bool pre = (way == (lsf != 0 ? 2 : 1)) & !HasShort(bt);
             for (int b = 0; b < count; b++)
             {
-                int v = side[s + SScf + b] - (pre & !sh ? tables[IPretab + b] : 0), part = lsf != 0 ? LsfPart(kind, sh, b) : LsfPart(2, sh, b);
+                int v = side[s + SScf + b] - (pre ? tables[IPretab + b] : 0), part = lsf != 0 ? LsfPart(way, bt, b) : (b < half ? 0 : 1);
                 least = XMath.Min(least, v);
                 if (part == 0) m1 = XMath.Max(m1, v);
                 else if (part == 1) m2 = XMath.Max(m2, v);
                 else if (part == 2) m3 = XMath.Max(m3, v);
                 else m4 = XMath.Max(m4, v);
             }
-            int bits = lsf != 0 ? LsfBits(kind, sh, m1, m2, m3, m4, out _) : LeastLengths(m1, m2, sh ? 18 : 11, sh ? 18 : 10, out _);
+            int bits = lsf != 0 ? LsfBits(way, bt, m1, m2, m3, m4, out _) : LeastLengths(m1, m2, half, count - half, out _);
             if ((least >= 0) & (bits >= 0) & ((best < 0) | (bits < best))) best = bits;
         }
         return best;
     }
+
+    /// <summary>Whether a granule has short bands (all, or all but the lowest).</summary>
+    private static bool HasShort(int bt) => (bt == 2) | (bt == MixedShort);
 
     /// <summary>MPEG-1: the scalefac_compress with the fewest bits whose two lengths hold <paramref name="max1"/> in each of the first <paramref name="count1"/> scalefactors and <paramref name="max2"/> in the others; -1: none does.</summary>
     private static int LeastLengths(int max1, int max2, int count1, int count2, out int compress)
@@ -925,35 +962,36 @@ public static class Mp3EncodeKernels
     }
 
     /// <summary>
-    /// MPEG-2 / 2.5: which of up to four parts scalefactor <paramref name="b"/> is in (ISO/IEC 13818-3, nr_of_sfb_block without intensity stereo). Kind 0: 6, 5, 5, 5 long bands or 9, 9,
-    /// 9, 9 short ones; 1: 6, 5, 7, 3 or 9, 9, 12, 6; 2: 11, 10 or 18, 18, as in MPEG-1.
+    /// MPEG-2 / 2.5: which of up to four parts scalefactor <paramref name="b"/> is in (ISO/IEC 13818-3, nr_of_sfb_block without intensity stereo). Way 0: 6, 5, 5, 5 long bands, 9, 9, 9, 9
+    /// short ones, or 6, 9, 9, 9 mixed; 1: 6, 5, 7, 3 or 9, 9, 12, 6 or 6, 9, 12, 6; 2: 11, 10 or 18, 18 or 15, 18.
     /// </summary>
-    private static int LsfPart(int kind, bool sh, int b)
+    private static int LsfPart(int way, int bt, int b)
     {
-        if (kind == 2) return b < (sh ? 18 : 11) ? 0 : 1;
-        int second = sh ? 9 : 6, third = sh ? 18 : 11, fourth = kind == 0 ? (sh ? 27 : 16) : (sh ? 30 : 18);
-        return b < second ? 0 : (b < third ? 1 : (b < fourth ? 2 : 3));
+        bool sh = bt == 2, mixed = bt == MixedShort;
+        int second = sh ? 9 : 6, third = sh ? 18 : (mixed ? 15 : 11), fourth = way == 0 ? (sh ? 27 : (mixed ? 24 : 16)) : (sh ? 30 : (mixed ? 27 : 18));
+        return way == 2 ? (b < third ? 0 : 1) : (b < second ? 0 : (b < third ? 1 : (b < fourth ? 2 : 3)));
     }
 
-    /// <summary>MPEG-2 / 2.5: the bits of the scalefactors with these maxima in the parts of a kind, and scalefac_compress; -1 when they do not fit.</summary>
-    private static int LsfBits(int kind, bool sh, int m1, int m2, int m3, int m4, out int compress)
+    /// <summary>MPEG-2 / 2.5: the bits of the scalefactors with these maxima in the parts of a way, and scalefac_compress; -1 when they do not fit.</summary>
+    private static int LsfBits(int way, int bt, int m1, int m2, int m3, int m4, out int compress)
     {
         int l1 = BitsFor(m1), l2 = BitsFor(m2), l3 = BitsFor(m3), l4 = BitsFor(m4), bits;
-        bool fits = kind == 2 ? (l1 <= 3) & (l2 <= 2) & (l3 == 0) & (l4 == 0) : (l1 <= 4) & (l2 <= 4) & (l3 <= 3) & (l4 <= (kind == 0 ? 3 : 0));
-        if (kind == 0)
+        int first = bt == 2 ? 9 : 6, next = HasShort(bt) ? 9 : 5;
+        bool fits = way == 2 ? (l1 <= 3) & (l2 <= 2) & (l3 == 0) & (l4 == 0) : (l1 <= 4) & (l2 <= 4) & (l3 <= 3) & (l4 <= (way == 0 ? 3 : 0));
+        if (way == 0)
         {
             compress = ((l1 * 5 + l2) << 4) + (l3 << 2) + l4;
-            bits = sh ? 9 * (l1 + l2 + l3 + l4) : 6 * l1 + 5 * (l2 + l3 + l4);
+            bits = first * l1 + next * (l2 + l3 + l4);
         }
-        else if (kind == 1)
+        else if (way == 1)
         {
             compress = 400 + ((l1 * 5 + l2) << 2) + l3;
-            bits = sh ? 9 * (l1 + l2) + 12 * l3 : 6 * l1 + 5 * l2 + 7 * l3;
+            bits = first * l1 + next * l2 + (HasShort(bt) ? 12 : 7) * l3;
         }
         else
         {
             compress = 500 + 3 * l1 + l2;
-            bits = sh ? 18 * (l1 + l2) : 11 * l1 + 10 * l2;
+            bits = (first + next) * l1 + 2 * next * l2;
         }
         return fits ? bits : -1;
     }
@@ -982,22 +1020,21 @@ public static class Mp3EncodeKernels
     /// times 2^(2 * subblock_gain) of the group's window in a short granule (the decoder's step is 2^((global_gain - 210
     /// - 8 subblock_gain) / 4) 2^(-multiplier * scalefactor)).
     /// </summary>
-    private static float AmpLog2(ArrayView<int> side, long s, int bt, int q)
+    private static float AmpLog2(ArrayView<int> side, long s, ArrayView<int> tables, int bt, int q)
     {
-        float e = q < ScfCount(bt) ? (side[s + SScfScale] != 0 ? 1f : 0.5f) * side[s + SScf + q] : 0f;
-        if (bt == 2) e += 2f * side[s + SSubGain + q % 3];
-        return e;
+        float e = q < ScfCount(tables, bt) ? (side[s + SScfScale] != 0 ? 1f : 0.5f) * side[s + SScf + q] : 0f;
+        return e + WindowGain(side, s, tables, bt, q);
     }
 
     /// <summary>Quantize the granule at gain g with the current scalefactors into ix.</summary>
     private static void QuantizeAll(ArrayView<float> xr, ArrayView<float> xr34, ArrayView<int> ix, long at, ArrayView<int> side, long s,
         ArrayView<int> tables, int g)
     {
-        int bt = side[s + SBlockType];
+        int bt = Kind(side, s);
         float stepInvLog2 = -(g - 210) / 4f;
-        for (int b = 0; b < Groups(bt); b++)
+        for (int b = 0; b < Groups(tables, bt); b++)
         {
-            float k34 = XMath.Exp2(0.75f * (stepInvLog2 + AmpLog2(side, s, bt, b)));
+            float k34 = XMath.Exp2(0.75f * (stepInvLog2 + AmpLog2(side, s, tables, bt, b)));
             int lo = GroupLo(tables, bt, b), hi = GroupLo(tables, bt, b + 1);
             for (int i = lo; i < hi; i++) ix[at + i] = Quant34(xr34[at + i], k34) * (xr[at + i] < 0 ? -1 : 1);
         }
@@ -1007,7 +1044,7 @@ public static class Mp3EncodeKernels
     private static int InnerLoop(ArrayView<float> xr, ArrayView<float> xr34, ArrayView<int> ix, long at, ArrayView<int> side, long s,
         ArrayView<int> tables, int lo, int huffBudget)
     {
-        int bt = side[s + SBlockType];
+        int bt = Kind(side, s);
         int hi = 255, found = -1;
         while (lo <= hi)
         {
@@ -1045,18 +1082,18 @@ public static class Mp3EncodeKernels
     private static void SetSubblockGains(ArrayView<float> xr, long at, ArrayView<int> side, long s, ArrayView<int> tables,
         ArrayView<float> xmin, long xo)
     {
-        int bt = side[s + SBlockType];
+        int bt = Kind(side, s), from = bt == MixedShort ? tables[IMixedLong] : 0;   // a mixed granule's long bands have no window
         for (int w = 0; w < 3; w++) side[s + SSubGain + w] = 0;
-        if (bt != 2) return;
+        if (!HasShort(bt)) return;
         float n0 = float.MaxValue, n1 = float.MaxValue, n2 = float.MaxValue;
-        for (int q = 0; q < 39; q++)
+        for (int q = from; q < Groups(tables, bt); q++)
         {
             int lo = GroupLo(tables, bt, q), hi = GroupLo(tables, bt, q + 1);
             float e = 0;
             for (int i = lo; i < hi; i++) e += xr[at + i] * xr[at + i];
             if (e <= xmin[xo + q]) continue;
             float perLine = xmin[xo + q] / (hi - lo);
-            int w = q % 3;
+            int w = (q - from) % 3;
             if (w == 0) n0 = XMath.Min(n0, perLine);
             else if (w == 1) n1 = XMath.Min(n1, perLine);
             else n2 = XMath.Min(n2, perLine);
@@ -1107,8 +1144,8 @@ public static class Mp3EncodeKernels
         if (requantOnly != 0 && side[s + SRequant] == 0) return;
         long xo = (long)index * XStride;
         long wo = (long)index * WorkInts;   // [0..39) group over its mask, [39..75) the best iteration's scalefactors
-        int bt = side[s + SBlockType];
-        int groups = Groups(bt), nScf = ScfCount(bt);
+        int bt = Kind(side, s);
+        int groups = Groups(tables, bt), nScf = ScfCount(tables, bt);
         int budget = XMath.Min(side[s + SBudget], 4095);
         if (launch == 0)
         {
@@ -1155,7 +1192,7 @@ public static class Mp3EncodeKernels
             float overDb = 0;
             for (int b = 0; b < groups; b++)
             {
-                float inv = XMath.Exp2(stepLog2 - AmpLog2(side, s, bt, b));   // step / amplification (powers of two)
+                float inv = XMath.Exp2(stepLog2 - AmpLog2(side, s, tables, bt, b));   // step / amplification (powers of two)
                 int lo = GroupLo(tables, bt, b), hi = GroupLo(tables, bt, b + 1);
                 float noise = 0;
                 for (int i = lo; i < hi; i++)
@@ -1186,7 +1223,7 @@ public static class Mp3EncodeKernels
                 if (work[wo + b] == 0) continue;
                 side[s + SScf + b]++;
                 amplified = true;
-                if (side[s + SScf + b] > ScfMax(bt, b)) overflow = true;
+                if (side[s + SScf + b] > ScfMax(tables, bt, b)) overflow = true;
             }
             if (!amplified) break;
             if (overflow)
@@ -1274,8 +1311,8 @@ public static class Mp3EncodeKernels
     private static void Amplifications(ArrayView<int> ix, ArrayView<int> side, ArrayView<int> tables, ArrayView<int> work, int unit)
     {
         long at = (long)unit * 576, s = (long)unit * SideInts, w = (long)unit * WorkInts;
-        int bt = side[s + SBlockType], scale = side[s + SScfScale], pre = side[s + SPreflag];
-        for (int b = 0; b < ScfCount(bt); b++)
+        int bt = Kind(side, s), scale = side[s + SScfScale], pre = side[s + SPreflag];
+        for (int b = 0; b < ScfCount(tables, bt); b++)
         {
             int any = 0;
             for (int i = GroupLo(tables, bt, b); i < GroupLo(tables, bt, b + 1); i++) any |= ix[at + i];
@@ -1289,9 +1326,6 @@ public static class Mp3EncodeKernels
         int amplify = work[w + b], v = amplify - (pre != 0 ? tables[IPretab + b] << scale : 0);
         return amplify < 0 ? -1 : ((v < 0) | ((v & scale) != 0) ? -2 : v >> scale);
     }
-
-    /// <summary>First scalefactor of the four groups that granules can share (scfsi), and of a short granule's four quarters.</summary>
-    private static int ShareLo(bool sh, int k) => sh ? 9 * k : (k == 0 ? 0 : 5 * k + 1);
 
     /// <summary>
     /// MPEG-1, one thread per (frame, channel), after the quantizers: writes the scalefactors of the frame's two granules with the fewest bits. What they amplify stays: only their form is
@@ -1307,7 +1341,8 @@ public static class Mp3EncodeKernels
         long found = w1 + 39;   // per group: the first granule's largest, the same if the group is shared, the second granule's largest
         Amplifications(ix, side, tables, work, u0);
         Amplifications(ix, side, tables, work, u1);
-        bool sh0 = side[s0 + SBlockType] == 2, sh1 = side[s1 + SBlockType] == 2;
+        int bt0 = Kind(side, s0), bt1 = Kind(side, s1), half0 = Quarter(tables, bt0, 2), count0 = ScfCount(tables, bt0), scfs1 = ScfCount(tables, bt1);
+        bool sh0 = HasShort(bt0), sh1 = HasShort(bt1);
         int own = side[s0 + SScfScale] | side[s1 + SScfScale] << 1;
         int rest0 = side[s0 + SPart23] - side[s0 + SPart2], rest1 = side[s1 + SPart23] - side[s1 + SPart2];
         int best = int.MaxValue, bestForm = 0, bestShared = 0, best0 = 0, best1 = 0, compress0 = 0, compress1 = 0;
@@ -1319,13 +1354,13 @@ public static class Mp3EncodeKernels
             {
                 int m0 = 0, both = 0, m1 = 0;
                 bool same = !sh0 & !sh1 & (plain == 0);
-                for (int b = ShareLo(sh0, k); b < ShareLo(sh0, k + 1); b++)
+                for (int b = Quarter(tables, bt0, k); b < Quarter(tables, bt0, k + 1); b++)
                 {
                     int v = Written(work, w0, tables, b, scale0, pre0);
                     fits &= v != -2;
                     m0 = XMath.Max(m0, v);
                 }
-                for (int b = ShareLo(sh1, k); b < ShareLo(sh1, k + 1); b++)
+                for (int b = Quarter(tables, bt1, k); b < Quarter(tables, bt1, k + 1); b++)
                 {
                     int v = Written(work, w1, tables, b, scale1, pre1), v0 = same ? Written(work, w0, tables, b, scale0, pre0) : -1;
                     fits &= v != -2;
@@ -1346,11 +1381,11 @@ public static class Mp3EncodeKernels
                     for (int k = 0; k < 4; k++)
                     {
                         int taken = shared >> k & 1, v0 = work[found + 3 * k + taken], v1 = taken != 0 ? 0 : work[found + 3 * k + 2];
-                        int count = taken != 0 ? 0 : ShareLo(sh1, k + 1) - ShareLo(sh1, k);
+                        int count = taken != 0 ? 0 : Quarter(tables, bt1, k + 1) - Quarter(tables, bt1, k);
                         if (k < 2) { low0 = XMath.Max(low0, v0); low1 = XMath.Max(low1, v1); count1 += count; }
                         else { high0 = XMath.Max(high0, v0); high1 = XMath.Max(high1, v1); count2 += count; }
                     }
-                    int bits0 = LeastLengths(low0, high0, sh0 ? 18 : 11, sh0 ? 18 : 10, out int c0), bits1 = LeastLengths(low1, high1, count1, count2, out int c1);
+                    int bits0 = LeastLengths(low0, high0, half0, count0 - half0, out int c0), bits1 = LeastLengths(low1, high1, count1, count2, out int c1);
                     if ((bits0 >= 0) & (bits1 >= 0))
                     {
                         // a granule has 4095 bits: one that needs more is the last choice
@@ -1371,8 +1406,8 @@ public static class Mp3EncodeKernels
         }
         for (int b = 0; b < 36; b++)
         {
-            int v0 = b < (sh0 ? 36 : 21) ? Written(work, w0, tables, b, bestForm & 1, bestForm >> 2 & 1) : 0;
-            int v1 = b < (sh1 ? 36 : 21) ? Written(work, w1, tables, b, bestForm >> 1 & 1, bestForm >> 3 & 1) : 0;
+            int v0 = b < count0 ? Written(work, w0, tables, b, bestForm & 1, bestForm >> 2 & 1) : 0;
+            int v1 = b < scfs1 ? Written(work, w1, tables, b, bestForm >> 1 & 1, bestForm >> 3 & 1) : 0;
             int group = b < 6 ? 0 : (b < 11 ? 1 : (b < 16 ? 2 : 3));
             bool taken = (bestShared >> group & 1) != 0;
             v0 = v0 < 0 ? (taken ? XMath.Max(v1, 0) : 0) : v0;
@@ -1405,23 +1440,23 @@ public static class Mp3EncodeKernels
         int unit = first + i0;
         long s = (long)unit * SideInts, w = (long)unit * WorkInts;
         Amplifications(ix, side, tables, work, unit);
-        bool sh = side[s + SBlockType] == 2;
-        int own = side[s + SScfScale], rest = side[s + SPart23] - side[s + SPart2], count = sh ? 36 : 21;
+        int bt = Kind(side, s), own = side[s + SScfScale], rest = side[s + SPart23] - side[s + SPart2], count = ScfCount(tables, bt);
+        bool sh = HasShort(bt);
         int best = int.MaxValue, bestForm = 0, compress = 0;
         for (int form = 0; form < 6; form++)
         {
-            int scale = form & 1, kind = form >> 1, pre = (kind == 2) & !sh ? 1 : 0, m1 = 0, m2 = 0, m3 = 0, m4 = 0;
+            int scale = form & 1, way = form >> 1, pre = (way == 2) & !sh ? 1 : 0, m1 = 0, m2 = 0, m3 = 0, m4 = 0;
             bool fits = (plain == 0) | (form == own);
             for (int b = 0; (b < count) & fits; b++)
             {
-                int v = Written(work, w, tables, b, scale, pre), part = LsfPart(kind, sh, b);
+                int v = Written(work, w, tables, b, scale, pre), part = LsfPart(way, bt, b);
                 fits &= v != -2;
                 if (part == 0) m1 = XMath.Max(m1, v);
                 else if (part == 1) m2 = XMath.Max(m2, v);
                 else if (part == 2) m3 = XMath.Max(m3, v);
                 else m4 = XMath.Max(m4, v);
             }
-            int bits = LsfBits(kind, sh, m1, m2, m3, m4, out int c);
+            int bits = LsfBits(way, bt, m1, m2, m3, m4, out int c);
             if (fits & (bits >= 0) & (bits < best))
             {
                 best = bits;
@@ -1465,21 +1500,21 @@ public static class Mp3EncodeKernels
     private static bool FitScalefactors(ArrayView<float> xr, ArrayView<float> xr34, ArrayView<float> consts, long at, ArrayView<int> side,
         long s, ArrayView<int> tables, ArrayView<float> xmin, long xo, int g, bool commitBest)
     {
-        int bt = side[s + SBlockType];
+        int bt = Kind(side, s);
         float stepInvLog2 = -(g - 210) / 4f;
         bool all = true;
-        for (int b = 0; b < Groups(bt); b++)
+        for (int b = 0; b < Groups(tables, bt); b++)
         {
             int lo = GroupLo(tables, bt, b), hi = GroupLo(tables, bt, b + 1);
-            int max = ScfMax(bt, b);
-            float sub = bt == 2 ? 2f * side[s + SSubGain + b % 3] : 0f;   // the window's subblock gain (log2 amplitude)
+            int max = ScfMax(tables, bt, b);
+            float sub = WindowGain(side, s, tables, bt, b);   // the window's subblock gain (log2 amplitude)
             int chosen = -1;
             for (int sf = 0; sf <= max; sf++)
             {
                 if (BandNoise(xr, xr34, consts, at, lo, hi, stepInvLog2 + 0.5f * sf + sub) <= xmin[xo + b]) { chosen = sf; break; }
             }
             if (chosen < 0) { all = false; chosen = max; }
-            if (b < ScfCount(bt) && commitBest) side[s + SScf + b] = chosen;
+            if (b < ScfCount(tables, bt) && commitBest) side[s + SScf + b] = chosen;
         }
         return all;
     }
@@ -1496,7 +1531,7 @@ public static class Mp3EncodeKernels
         long at = (long)index * 576;
         long s = (long)index * SideInts;
         long xo = (long)index * XStride;
-        int bt = side[s + SBlockType];
+        int bt = Kind(side, s);
         side[s + SScfScale] = 0;
         side[s + SRequant] = 0;
         side[s + SPreflag] = 0;
@@ -1615,18 +1650,17 @@ public static class Mp3EncodeKernels
         for (int i = 0; i < SlotBytes; i++) slots[slot + i] = 0;
         int bitPos = 0;
         // part2: the scalefactors of long bands 0..20 (but for the groups taken over from the granule before), or of short groups 0..35 (short band * 3 + window)
-        int bt = side[s + SBlockType];
-        bool sh = bt == 2;
-        int compress = side[s + SScfCompress], shared = side[s + SShare], kind = compress < 400 ? 0 : (compress < 500 ? 1 : 2);
-        for (int b = 0; b < ScfCount(bt); b++)
+        int bt = Kind(side, s), half = Quarter(tables, bt, 2);
+        int compress = side[s + SScfCompress], shared = side[s + SShare], way = compress < 400 ? 0 : (compress < 500 ? 1 : 2);
+        for (int b = 0; b < ScfCount(tables, bt); b++)
         {
             int n;
             if (lsf == 0)
             {
-                n = b < (sh ? 18 : 11) ? Slen1(compress) : Slen2(compress);
+                n = b < half ? Slen1(compress) : Slen2(compress);
                 if ((shared >> (b < 6 ? 0 : (b < 11 ? 1 : (b < 16 ? 2 : 3))) & 1) != 0) n = 0;
             }
-            else n = LsfLength(compress, LsfPart(kind, sh, b));
+            else n = LsfLength(compress, LsfPart(way, bt, b));
             PutBits(slots, slot, ref bitPos, (uint)side[s + SScf + b], n);
         }
         int bv = side[s + SBigValues];
@@ -1732,10 +1766,10 @@ public static class Mp3EncodeKernels
                 int bt = side[s + SBlockType];
                 if (bt != 0)
                 {
-                    // window_switching_flag, block_type, mixed_block_flag 0, two table_selects, three subblock_gains
+                    // window_switching_flag, block_type, mixed_block_flag, two table_selects, three subblock_gains
                     PutBits(output, baseByte, ref bitPos, 1, 1);
                     PutBits(output, baseByte, ref bitPos, (uint)bt, 2);
-                    PutBits(output, baseByte, ref bitPos, 0, 1);
+                    PutBits(output, baseByte, ref bitPos, (uint)side[s + SMixed], 1);
                     PutBits(output, baseByte, ref bitPos, (uint)side[s + STable0], 5);
                     PutBits(output, baseByte, ref bitPos, (uint)side[s + STable1], 5);
                     for (int w = 0; w < 3; w++) PutBits(output, baseByte, ref bitPos, (uint)side[s + SSubGain + w], 3);

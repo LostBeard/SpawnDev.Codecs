@@ -17,7 +17,7 @@ public abstract partial class CodecsTestBase
 {
     /// <summary>A frame's header and side info: the header's bits, its size and place, whether its CRC is right (true without one), and each granule-channel's fields.</summary>
     private sealed record Mp3Form(int At, int Size, bool Lsf, bool Crc, bool CrcRight, int Private, int Mode, int Extension, int Copyright, int Original, int Emphasis, int MainDataBegin,
-        int[] Shared, (int Bits, int Compress, int Block, int Preflag, int Scale)[] Units);
+        int[] Shared, (int Bits, int Compress, int Block, int Preflag, int Scale, int Mixed)[] Units);
 
     /// <summary>The frames of an MP3 with a tag and an Info frame (left out).</summary>
     private static List<Mp3Form> Mp3Forms(byte[] f)
@@ -56,21 +56,22 @@ public abstract partial class CodecsTestBase
             read(lsf ? (channels == 1 ? 1 : 2) : (channels == 1 ? 5 : 3));
             var shared = new int[channels];
             for (int c = 0; c < channels && !lsf; c++) shared[c] = read(4);
-            var units = new (int, int, int, int, int)[(lsf ? 1 : 2) * channels];
+            var units = new (int, int, int, int, int, int)[(lsf ? 1 : 2) * channels];
             for (int u = 0; u < units.Length; u++)
             {
-                int bits = read(12), block = 0;
+                int bits = read(12), block = 0, mixed = 0;
                 read(17);
                 int compress = read(lsf ? 9 : 4);
                 if (read(1) != 0)
                 {
                     block = read(2);
-                    read(20);
+                    mixed = read(1);
+                    read(19);
                 }
                 else read(22);
                 int preflag = lsf ? 0 : read(1), scale = read(1);
                 read(1);
-                units[u] = (bits, compress, block, preflag, scale);
+                units[u] = (bits, compress, block, preflag, scale, mixed);
             }
             frames.Add(new(at, size, lsf, crc, right, f[at + 2] & 1, mode, f[at + 3] >> 4 & 3, f[at + 3] >> 3 & 1, f[at + 3] >> 2 & 1, f[at + 3] & 3, back, shared, units));
         }
@@ -331,6 +332,54 @@ public abstract partial class CodecsTestBase
             foreach (int kbps in new[] { 7, 10, 641 })
                 await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[100], 2, 44100, new Mp3EncodeOptions { BitrateKbps = kbps, FreeFormat = true }), $"{kbps} kbps");
             await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(new float[100], 2, 32000, new Mp3EncodeOptions { BitrateKbps = 600, FreeFormat = true }), "frames of 2700 bytes");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// Mixed blocks: every granule beside an attack says so and none without the option; Mp3DecoderGpu and FFmpeg decode the same sound from them, as near to the source as from plain
+    /// short blocks (a wrong window, alias or band in the two lowest subbands, where the bass is, would cost tens of dB); the scalefactors' smallest form changes no sample.
+    /// </summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task Mp3EncoderGpu_MixedBlocks_DecodeAsWellAsPlainOnes()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var enc = new Mp3EncoderGpu(acc);
+            using var dec = new Mp3DecoderGpu(acc);
+            var failures = new List<string>();
+            foreach (var (rate, channels, kbps) in new[] { (44100, 2, 256), (48000, 1, 160), (32000, 2, 192), (22050, 2, 144), (16000, 1, 80), (12000, 1, 64), (8000, 1, 48) })
+            {
+                float[] sound = Mp3FormSound(rate, channels, 2);
+                for (int i = 0; i < sound.Length; i++) sound[i] = 0.7f * sound[i] + 0.25f * (float)Math.Sin(2 * Math.PI * 110 * (i / channels) / rate);
+                foreach (var options in new[] { new Mp3EncodeOptions { BitrateKbps = kbps }, new Mp3EncodeOptions { VbrQuality = 1 } })
+                {
+                    string name = $"{rate} Hz {channels} ch {(options.VbrQuality is null ? $"{kbps} kbps" : "V1")}";
+                    byte[] plain = await enc.EncodeAsync(sound, channels, rate, options), file = await enc.EncodeAsync(sound, channels, rate, options with { MixedBlocks = true });
+                    var units = Mp3Forms(file).SelectMany(f => f.Units).ToArray();
+                    int shorts = units.Count(u => u.Block == 2), switched = units.Count(u => u.Block != 0), mixed = units.Count(u => u.Mixed != 0);
+                    if (Mp3Forms(plain).Any(f => f.Units.Any(u => u.Mixed != 0))) failures.Add($"{name}: mixed blocks without the option");
+                    if (shorts == 0 || mixed != (rate == 8000 ? 0 : switched)) failures.Add($"{name}: {shorts} short, {switched} switched and {mixed} mixed granules");
+                    var before = await dec.DecodeAsync(plain);
+                    var heard = await dec.DecodeAsync(file);
+                    double old = AlignedSnr(sound, before.Interleaved, channels, 1).Snr, snr = AlignedSnr(sound, heard.Interleaved, channels, 1).Snr, agree = double.NaN;
+                    if (!OperatingSystem.IsBrowser() && FfmpegOracle.IsAvailable())
+                    {
+                        agree = AlignedSnr(heard.Interleaved, FfmpegOracle.DecodeFloat(file, ".mp3"), channels, 1).Snr;
+                        if (!(agree > 80)) failures.Add($"{name}: FFmpeg's sound is {agree:F1} dB from ours");
+                    }
+                    Console.WriteLine($"[report] {acc.AcceleratorType} {name}: {plain.Length} bytes and {old:F1} dB with plain short blocks, {file.Length} and {snr:F1} with mixed ones ({shorts} short of {units.Length} granules); FFmpeg and Mp3DecoderGpu agree to {agree:F1} dB");
+                    if (heard.LostFrames != 0 || snr < old - 1.5) failures.Add($"{name}: {heard.LostFrames} frames lost, {snr:F1} dB after {old:F1}");
+                    if (options.VbrQuality is null) continue;
+                    enc.PlainScalefactors = true;
+                    byte[] loose = await enc.EncodeAsync(sound, channels, rate, options with { MixedBlocks = true });
+                    enc.PlainScalefactors = false;
+                    await Mp3SameSoundAsync(dec, loose, file, name);
+                }
+            }
+            True(failures.Count == 0, string.Join("\n", failures));
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

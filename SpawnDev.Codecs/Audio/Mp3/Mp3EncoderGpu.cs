@@ -68,6 +68,13 @@ public sealed record Mp3EncodeOptions
     public bool ForceLongBlocks { get; init; }
 
     /// <summary>
+    /// Mixed blocks: where the encoder switches to short blocks for an attack, the two lowest of the 32 subbands (up to 1.4 kHz
+    /// at 44.1 kHz) keep long ones, so a steady bass under a drum stays clean, but the attack's own low frequencies are heard
+    /// a little early. Default false. Not at 8 kHz, where decoders do not agree about them.
+    /// </summary>
+    public bool MixedBlocks { get; init; }
+
+    /// <summary>
     /// The bit reservoir. A frame's main data may start up to 511 bytes (MPEG-1; 255 MPEG-2 / 2.5) before its header, in the
     /// bytes earlier frames left unused. Constant bit rate: quiet frames save bits that busy frames and attacks spend.
     /// Variable: the same sound in a smaller file. Off: every frame can be decoded by itself. Default true.
@@ -129,7 +136,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, int, int, int, long> _mdct = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, long> _alias = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<int>, int, long, int> _attack = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int> _blockType = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int> _blockType = null!;
     private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<float>, long, long, int, int, int, int, int, long> _layout = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int> _pe = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, long, long> _musicCrc = null!;
@@ -150,7 +157,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<float>, ArrayView<float>, int, int> _entropyTotal = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<long>, ArrayView<float>, ArrayView<long>, int, int, int> _frameExcess = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int> _mainData = null!;
-    private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, int, int, int> _midSide = null!;
+    private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _midSide = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<float>, long> _toFloat = null!;
     private readonly MemoryBuffer1D<float, Stride1D.Dense> _consts;
 
@@ -272,14 +279,14 @@ public sealed class Mp3EncoderGpu : IDisposable
         // started together: the browser builds their pipelines side by side
         await KernelLoadBatch.TogetherAsync(a,
             async () => _attack = await KernelLoadTrace.Timed("AttackKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<int>, int, long, int>(K.AttackKernel)),
-            async () => _blockType = await KernelLoadTrace.Timed("BlockTypeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(K.BlockTypeKernel)));
+            async () => _blockType = await KernelLoadTrace.Timed("BlockTypeKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int>(K.BlockTypeKernel)));
     });
 
     /// <summary>Kernels of two channels: mid / side.</summary>
     private Task EnsureStereoKernelsAsync() => EnsureGroup("Stereo", async () =>
     {
         var a = _accelerator;
-        _midSide = await KernelLoadTrace.Timed("MidSideKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, int, int, int>(K.MidSideKernel));
+        _midSide = await KernelLoadTrace.Timed("MidSideKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(K.MidSideKernel));
     });
 
     /// <summary>Kernels of constant bit rate: perceptual entropy, frame layout, the bit reservoir.</summary>
@@ -513,7 +520,7 @@ public sealed class Mp3EncoderGpu : IDisposable
         if (!o.ForceLongBlocks)
         {
             await Launch(nameof(_attack), granules, (n, f) => _attack(n, pcm, attack.View, channels, samples, (int)f));
-            await Launch(nameof(_blockType), granules, (n, f) => _blockType(n, attack.View, side.View, granules, channels, (int)f));
+            await Launch(nameof(_blockType), granules, (n, f) => _blockType(n, attack.View, side.View, granules, channels, (int)f, o.MixedBlocks && sampleRate != 8000 ? 1 : 0));
         }
         await Launch(nameof(_mdct), (long)channels * granules * 32, (n, f) => _mdct(n, sub.View, _consts.View, xr.View, side.View, tables.View, granules, slots, channels, f));
         await Launch(nameof(_alias), (long)units * 31 * 8, (n, f) => _alias(n, xr.View, _consts.View, side.View, f));
@@ -554,7 +561,7 @@ public sealed class Mp3EncoderGpu : IDisposable
             for (int first = 0; first < frames; first += UnitChunk)
             {
                 int n = (int)Math.Min(UnitChunk, frames - first);
-                _midSide(n, xr.View, xmin.View, side.View, ms.View, granulesPerFrame, o.ChannelMode switch { Mp3ChannelMode.Joint => 1, Mp3ChannelMode.MidSide => 2, _ => 0 }, first);
+                _midSide(n, xr.View, xmin.View, side.View, ms.View, tables.View, granulesPerFrame, o.ChannelMode switch { Mp3ChannelMode.Joint => 1, Mp3ChannelMode.MidSide => 2, _ => 0 }, first);
                 await pacer.LaunchedAsync(nameof(_midSide));
             }
         }
@@ -831,6 +838,11 @@ public sealed class Mp3EncoderGpu : IDisposable
         t[K.IShort + 13] = sl;
         t[K.IGroup + 39] = gl;
         for (int i = 0; i < 22; i++) t[K.IPretab + i] = Mp3Tables.Pretab[i];
+        // mixed blocks: the long bands of the first 36 lines, then the groups from short band 3 on (8 kHz has other bands there, and no mixed blocks)
+        int longs = sampleRate < 32000 ? 6 : 8;
+        t[K.IMixedLong] = longs;
+        for (int i = 0; i < longs; i++) t[K.IMixed + i] = t[K.IBounds + i];
+        for (int i = 9; i <= 39; i++) t[K.IMixed + longs + i - 9] = t[K.IGroup + i];
         return t;
     }
 

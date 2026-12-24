@@ -51,8 +51,8 @@ pass and the frame offsets are sequential, and both are cheap.
 - Encoder: CBR + VBR, MDCT-domain psychoacoustic model, joint stereo M/S, window switching (attack detection, start /
   short / stop blocks, subblock gains, pre-echo control between short windows), CBR bit reservoir (PE-driven budgets with
   look-ahead, main_data_begin up to 511 / 255 bytes), ID3v2 + Info / Xing with gapless delay / padding.
-- 2026-12-24 (part118): scfsi, preflag and MPEG-2's other partitions, a reservoir for VBR, CRC, header bits, channel modes, average bit rate, free format.
-- Not yet: mixed blocks, intensity stereo.
+- 2026-12-24 (part118): scfsi, preflag and MPEG-2's other partitions, a reservoir for VBR, CRC, header bits, channel modes, average bit rate, free format, mixed blocks.
+- Not yet: intensity stereo.
 
 ## Oracles
 - FFmpeg 8.1 decode (desktop tests): files must decode without errors; SNR vs the source.
