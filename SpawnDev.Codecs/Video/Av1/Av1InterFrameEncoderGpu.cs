@@ -344,7 +344,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
     // per picture size and tile grid
-    private (int, int, int, int, bool, int, ChromaSampling) _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420);
+    private (int, int, int, int, bool, int, ChromaSampling, bool, int) _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0);
     private bool _neutralChroma;   // still to set: the chroma of a stream that has none
     private Av1FrameSeqEncodeParams _p;
     private int _tileStride, _scratchIntLen, _intraScratchAt;
@@ -886,6 +886,15 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                 _fill(new Index1D(1), _meta!.View.SubView(Av1FrameMeta.RefPlaneAt + name * 3 + plane, 1), slot * _slotInts + (plane == 0 ? 0 : plane == 1 ? _p.ReconUOff : _p.ReconVOff));
             _placed[name] = slot;
         }
+    }
+
+    /// <summary>A new stream begins: nothing of the last one is a reference, and what of it was still to be shown is given up.</summary>
+    internal void Restart()
+    {
+        _references = References.One(-1);
+        _lastSlot = 0;
+        _undo = null;
+        _hasReference = CodeAhead = false;
     }
 
     /// <summary>
@@ -1740,7 +1749,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         if (Format.Chroma == ChromaSampling.Yuv440) throw new ArgumentException("AV1 has no 4:4:0.", nameof(Format));
         if (Format.Monochrome & Format.Chroma != ChromaSampling.Yuv420) throw new ArgumentException("A stream without chroma has no other format of it.", nameof(Format));
         if (baseQIndex is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex is 0 (lossless) to 255.");
-        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma);
+        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma, OlderReference, FramesAhead);
         if (key == _key)
         {
             ChangeQuantizer(baseQIndex);
@@ -1912,7 +1921,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _source = null;
         _sourceLuma = _referenceLuma = _half = _quarter = null;
         _hasReference = false;
-        _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420);
+        _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0);
     }
 
     /// <inheritdoc/>

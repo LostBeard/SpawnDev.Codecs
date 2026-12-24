@@ -201,12 +201,18 @@ public sealed record VideoFileEncodeOptions
     /// <summary>VP9: decoders can work on several frames at once (<see cref="Vp9EncoderGpu.FrameParallel"/>), for slightly larger files.</summary>
     public bool Vp9FrameParallel { get; init; }
     /// <summary>
-    /// VP8 and VP9: every this many frames (at least 2) the picture that many frames ahead is coded first, as a hidden frame that no player shows; the frames up to
+    /// Every this many frames (at least 2) the picture that many frames ahead is coded first, as a hidden frame that no player shows; the frames up to
     /// it are predicted from it too (alt-ref), not only from those before them. Null: no hidden frames. In VP8 that picture is coded again when its time comes, and
-    /// MP4 has no place for such a frame, only WebM and MKV; in VP9 one byte then shows the hidden frame, and it travels in the packet of the next shown one.
-    /// VP9: where another scene begins before that picture, there is none, and the scene starts with a key frame. The hidden frame is that picture as it is, not a filtered one: in VP8 it costs bytes on ordinary clips (measured: 4 to 9 % more), so it is for special cases.
+    /// MP4 has no place for such a frame, only WebM and MKV; in VP9 and AV1 a byte or a few then show the hidden frame, and it travels in the packet of the next shown one.
+    /// VP9 and AV1: where another scene begins before that picture, there is none, and the scene starts with a key frame. The hidden frame is that picture as it is, not a filtered one: in VP8 it costs bytes on ordinary clips (measured: 4 to 9 % more), so it is for special cases.
     /// </summary>
     public int? AltRefInterval { get; init; }
+    /// <summary>
+    /// AV1, with <see cref="AltRefInterval"/>: how many hidden frames can wait for their turn at once, 1 to 5. With 1 it is the last picture of each interval; with 2 also the one in the
+    /// middle of what is left before it, and so on: with 3 levels and an interval of 8 only every second picture is not coded ahead. Each takes the memory of a picture, here and in a
+    /// player.
+    /// </summary>
+    public int AltRefLevels { get; init; } = 1;
     /// <summary>
     /// Floats per pixel of the input frames: 3 (R, G, B: ComfyUI's IMAGE), 4 (R, G, B, A: alpha is not coded) or 1
     /// (grey: R = G = B). A frame is <c>height * width * FrameChannels</c> floats.
@@ -457,6 +463,16 @@ public sealed class VideoFileEncoderGpu : IDisposable
 
     /// <summary>What is added to the quantizer index of the hidden frames of <see cref="VideoFileEncodeOptions.AltRefInterval"/>.</summary>
     internal int AltRefQuantizerOffset;
+    /// <summary>
+    /// AV1: the quantizer steps of the hidden frames of each level (<see cref="VideoFileEncodeOptions.AltRefLevels"/>), the farthest first, and of the frames between them, against those of
+    /// frames without any ahead.
+    /// </summary>
+    internal double[] Av1AheadSteps = { 1, 1, 1, 1, 1 };
+    internal double Av1BetweenSteps = 1;
+    /// <summary>Tests: the last word on the AV1 encoder's options, before a file's first frame.</summary>
+    internal Action<Av1InterFrameEncoderGpu>? Av1Setup;
+    /// <summary>Tests: the pictures of the last AV1 file (its last pass) that were coded ahead, in coding order.</summary>
+    internal readonly List<int> LastFramesAhead = new();
 
     /// <summary>Tests: the last file's video packets in coding order: their bytes, and whether they are shown; how many frames were coded again to fit the player's buffer.</summary>
     internal (int Bytes, bool Show)[] LastVideoPackets = System.Array.Empty<(int, bool)>();
@@ -511,10 +527,11 @@ public sealed class VideoFileEncoderGpu : IDisposable
             if (options.VideoBitrate != null && options.Vp9Segments is { Absolute: true })
                 throw new NotSupportedException("VideoBitrate changes the frames' quantizer: segments with absolute quantizers (Vp9Segments.Absolute) do not follow it.");
         }
+        if (options.AltRefLevels is < 1 or > 5) throw new ArgumentOutOfRangeException(nameof(options), "AltRefLevels is 1 to 5.");
+        if (options.AltRefLevels != 1 & !av1) throw new NotSupportedException("Several hidden frames at once (AltRefLevels) are for AV1 only.");
         if (options.AltRefInterval is { } interval)
         {
             if (interval < 2) throw new ArgumentOutOfRangeException(nameof(options), "AltRefInterval is at least 2 frames.");
-            if (av1) throw new NotSupportedException("Hidden frames (AltRefInterval) are for VP8 and VP9 only.");
             if (codec == VideoCodec.Vp8 && options.Container == VideoContainer.Mp4)
                 throw new NotSupportedException("VP8 hidden frames (AltRefInterval) need WebM or MKV: MP4 has no place for a frame without a duration.");
         }
@@ -697,8 +714,12 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
             av1Tiles = Av1Level.TileLayout(width, height, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
             _av1Inter ??= NewAv1Encoder(_acc);
+            _av1Inter.Restart();
+            _av1Inter.FramesAhead = vp8Options.AltRefInterval == null ? 0 : vp8Options.AltRefLevels;
+            _av1Inter.CompoundPrediction = vp8Options.AltRefInterval != null;
             _av1Inter.Format = new Av1StreamFormat(Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8);
         }
+        if (av1) Av1Setup?.Invoke(_av1Inter!);
         else
         {
             // one file = one sequence: it starts with a key frame
@@ -751,7 +772,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int altInterval = vp8Options.AltRefInterval ?? 0, altAt = -1, sinceGolden = 0;
         // no hidden frame is tried up to this picture: there is a scene cut before it
         int cutBefore = -1;
-        // VP9: the last hidden frame is not in a packet yet (it goes into the next shown one's): its bytes, at the end of the payloads or in `heldBack`
+        // AV1: the pictures that were coded ahead and are not shown yet, the nearest last
+        var coming = new List<int>();
+        LastFramesAhead.Clear();
+        // VP9 and AV1: the last hidden frames are not in a packet yet (they go into the next shown one's): their bytes, at the end of the payloads or in `heldBack`
         bool hiddenWaits = false;
         int waiting = 0;
         byte[]? heldBack = null;
@@ -786,7 +810,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         for (int k = 0; k < frameCount; k++)
         {
             bool? plannedHidden = rate?.PlannedHidden;   // the second pass has the hidden frames of the first
-            if (altInterval != 0 && (plannedHidden ?? (k > Math.Max(altAt, cutBefore) && k > 0 && sinceKey < keyInterval)))
+            if (av1 && altInterval != 0) await CodeAheadAsync(k);
+            else if (altInterval != 0 && (plannedHidden ?? (k > Math.Max(altAt, cutBefore) && k > 0 && sinceKey < keyInterval)))
             {
                 // the frames up to the last hidden one are coded: the next hidden frame, not past the next key frame
                 int ahead = Math.Min(Math.Min(k + altInterval, frameCount), k + keyInterval - sinceKey) - 1;
@@ -821,7 +846,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     }
                 }
             }
-            bool again = !vp8 && k == altAt;   // VP9: the hidden frame is this picture
+            bool again = av1 ? coming.Count > 0 && coming[^1] == k : !vp8 && k == altAt;   // the hidden frame is this picture
             if (!again) Load(k);
             int n;
             bool key = true;
@@ -829,7 +854,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
             bool? planned = rate?.PlannedKey;
             if (again)
             {
-                n = _vp9!.ShowReference(Vp9Reference.AltRef, output.View).Length;
+                if (av1)
+                {
+                    byte[] shown = _av1Inter!.ShowAhead();
+                    DeviceTransfer.Upload(output.View.SubView(0, shown.Length), shown);   // a few bytes of header
+                    coming.RemoveAt(coming.Count - 1);
+                    n = shown.Length;
+                }
+                else n = _vp9!.ShowReference(Vp9Reference.AltRef, output.View).Length;
                 key = false;
                 sinceKey++;
                 sinceGolden++;
@@ -838,10 +870,12 @@ public sealed class VideoFileEncoderGpu : IDisposable
             {
                 var tiles = av1Tiles;
                 key = planned ?? (k == 0 || sinceKey >= keyInterval);
-                int mostIntra = planned == null ? 50 : 100;
-                if (!key) q = InterQuantizer();
+                // before a frame that waits for its turn there is no key frame, which would take its place
+                bool settled = planned != null || coming.Count > 0;
+                int mostIntra = settled ? 100 : 50;
+                if (!key) q = Av1FramesAhead.AtRatio(steps, InterQuantizer(), coming.Count > 0 ? Av1BetweenSteps : 1);
                 n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, maxIntraPercent: mostIntra);
-                if (!key && planned == null && (n == 0 || n > KeyBytesAt(q))) key = true;   // a scene cut: the prediction is worth nothing
+                if (!key && !settled && (n == 0 || n > KeyBytesAt(q))) key = true;   // a scene cut: the prediction is worth nothing
                 if (!key)
                 {
                     (n, q) = await FitAsync(n, q, at => _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, at, tiles, output.View, maxIntraPercent: mostIntra), _av1Inter!.UndoFrame);
@@ -852,6 +886,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     // its reconstruction becomes the next inter frame's reference
                     n = keyBytes = await KeyFrameAsync(() => _av1Inter!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, fpsNum, fpsDen));
                     sinceKey = 0;
+                    cutBefore = -1;
                 }
                 else longestInter = Math.Max(longestInter, n);
                 sinceKey++;
@@ -918,6 +953,41 @@ public sealed class VideoFileEncoderGpu : IDisposable
             hiddenWaits = false;
         }
 
+        // AV1: the hidden frames that are due before picture k is shown, the farthest first
+        async Task CodeAheadAsync(int k)
+        {
+            while (k > 0 && sinceKey < keyInterval)
+            {
+                bool? planned = rate?.PlannedHidden;   // the second pass has those of the first
+                // a group does not go past the next key frame
+                int next = Av1FramesAhead.Next(coming, k, vp8Options.AltRefLevels, Math.Min(Math.Min(k + altInterval, frameCount), k + keyInterval - sinceKey) - 1);
+                if (next < 0 || !(planned ?? k > cutBefore)) return;
+                Load(next);
+                int at = Av1FramesAhead.AtRatio(steps, InterQuantizer(), Av1AheadSteps[Math.Min(coming.Count, Av1AheadSteps.Length - 1)]);
+                Task<int> HiddenFrameAsync(int index) => _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, index, av1Tiles, output.View, maxIntraPercent: planned == null ? 50 : 100);
+                _av1Inter!.CodeAhead = true;
+                int length = await HiddenFrameAsync(at);
+                if (planned == null && length > KeyBytesAt(at))
+                {
+                    _av1Inter.UndoFrame();
+                    length = 0;
+                }
+                if (length > 0) (length, at) = await FitAsync(length, at, HiddenFrameAsync, _av1Inter.UndoFrame);
+                _av1Inter.CodeAhead = false;
+                if (length == 0)
+                {
+                    // another scene begins before that picture: it is of no use to those before the cut, and those after it start with a key frame
+                    cutBefore = next;
+                    return;
+                }
+                rate?.Coded(key: false, at, length, shown: false);
+                longestInter = Math.Max(longestInter, length);
+                await StoreAsync(length, key: false, show: false);
+                coming.Add(next);
+                LastFramesAhead.Add(next);
+            }
+        }
+
         // the last key frame's bytes, at the quantizer of the frame it is compared with
         double KeyBytesAt(int at) => at == keyQ ? keyBytes : VideoRateControl.BytesAt(keyBytes, steps[keyQ], steps[at]);
 
@@ -981,10 +1051,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 var bytes = await output.View.SubView(0, n).CopyToHostAsync();
                 if (!show && !vp8)
                 {
-                    heldBack = bytes;
+                    heldBack = heldBack == null ? bytes : heldBack.Concat(bytes).ToArray();
                     return;
                 }
-                if (heldBack != null) bytes = heldBack.Concat(bytes).Concat(Vp9.Decoder.Vp9Packets.SuperframeIndex(heldBack.Length, bytes.Length)).ToArray();
+                if (heldBack != null) bytes = heldBack.Concat(bytes).Concat(av1 ? System.Array.Empty<byte>() : Vp9.Decoder.Vp9Packets.SuperframeIndex(heldBack.Length, bytes.Length)).ToArray();
                 heldBack = null;
                 packets.Add(new Packet(av1 ? Av1Isobmff.ToSample(bytes) : bytes, 0, 0, key, show));
                 return;
@@ -996,17 +1066,17 @@ public sealed class VideoFileEncoderGpu : IDisposable
             {
                 var (start, sequenceHeader) = await SplitAv1HeadAsync(output.View, n);
                 bodyStart = start;
-                sequenceHeaders.Add(sequenceHeader);
+                if (show) sequenceHeaders.Add(sequenceHeader);   // a hidden frame has none, and no packet of its own
             }
             int body = n - bodyStart;
-            var index = waiting > 0 ? Vp9.Decoder.Vp9Packets.SuperframeIndex(waiting, body) : System.Array.Empty<byte>();
+            var index = waiting > 0 & !av1 ? Vp9.Decoder.Vp9Packets.SuperframeIndex(waiting, body) : System.Array.Empty<byte>();
             if (used + body + index.Length > int.MaxValue) throw new InvalidOperationException("The video is too large to encode (over 2 GB of encoded frames).");
             await EnsurePayloadsAsync(used + body + index.Length, used);
             if (body > 0) _copy!(body, _payloads!.View, output.View, (int)used, bodyStart);
             used += body;
             if (!show && !vp8)
             {
-                waiting = body;
+                waiting += body;
                 return;
             }
             if (index.Length > 0)

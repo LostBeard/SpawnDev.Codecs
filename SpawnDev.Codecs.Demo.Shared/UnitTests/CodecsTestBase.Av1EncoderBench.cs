@@ -16,6 +16,8 @@
 // (OlderInterval/OlderSteps, such as 8/0.5), with a third number also blocks of both that have to be so many steps closer (CompoundSteps, 8/0.5/0.5); AV1_BENCH_TYPES=1:
 // what files have, with every transform type for inter blocks, and that with each of AV1_BENCH_OLDER too; AV1_BENCH_HALVES: what files have, with blocks of 16x8 and 8x16 that
 // have to be so many steps closer (HalvesSteps, such as 0.75); AV1_BENCH_OVERLAP: the same with overlapped block motion (OverlapSteps, such as 0.25).
+// AV1_BENCH_AHEAD: what files have, with hidden frames: pictures a group / how many wait at once / the quantizer steps of each of these against the frames without any, and those of the
+// frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above); AV1_BENCH_LAG: how many frames libaom looks ahead.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -120,6 +122,26 @@ public abstract partial class CodecsTestBase
                 double steps = double.Parse(part, CultureInfo.InvariantCulture);
                 configs.Add(($"files, overlapped blocks {part}", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.OverlappedBlocks = true; e.OverlapSteps = steps; return e; }));
             }
+            var plans = new Dictionary<string, (int Group, double[] Steps, double Between)>();   // of the configurations with hidden frames
+            foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_AHEAD") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
+            {
+                double[] z = part.Split('/').Select(s => double.Parse(s, CultureInfo.InvariantCulture)).ToArray();
+                int levels = (int)z[1];
+                if (z.Length != levels + 3) throw new FormatException($"AV1_BENCH_AHEAD: {part} has {z.Length} numbers, {levels} levels need {levels + 3}.");
+                bool tools = Environment.GetEnvironmentVariable("AV1_BENCH_AHEADTOOLS") == "1";
+                string name = $"files, hidden frames {part}{(tools ? ", every newer tool" : "")}";
+                plans[name] = ((int)z[0], z[2..^1], z[^1]);
+                configs.Add((name, () =>
+                {
+                    var e = VideoFileEncoderGpu.NewAv1Encoder(acc);
+                    e.FramesAhead = levels;
+                    e.CompoundPrediction = true;
+                    e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.OlderReference = tools;
+                    return e;
+                }));
+            }
+            double[] quantizerSteps = Enumerable.Range(0, 256).Select(q => (double)Av1DequantTables.AcQuantQtx(q, 0, 8)).ToArray();
+            string lag = Environment.GetEnvironmentVariable("AV1_BENCH_LAG") ?? "0";
             bool everyType = Environment.GetEnvironmentVariable("AV1_BENCH_TYPES") == "1";
             if (everyType) configs.Add(("files, every transform type", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.TransformTypes = true; return e; }));
             foreach (var part in (Environment.GetEnvironmentVariable("AV1_BENCH_OLDER") ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries))
@@ -155,12 +177,12 @@ public abstract partial class CodecsTestBase
                 var tiles = layouts.GetTileLayout(w, h);
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, {w}x{h}, {clip.Count} frames, one key frame, fixed quantizers, {tiles.TileCount} tiles");
 
-                // the yardstick: libaom, one pass, no frames ahead, one quantizer for every block; its 0 .. 63 scale is a quarter of the quantizer index
+                // the yardstick: libaom, one pass, no frames ahead (unless AV1_BENCH_LAG says so), one quantizer for every block; its 0 .. 63 scale is a quarter of the quantizer index
                 var reference = new List<(double Bytes, double Psnr)>();
                 foreach (int q in new[] { 60, 100, 140, 192 })
                 {
                     var obu = FfmpegOracle.EncodeVideoI420(clip, w, h, ".obu", new[] { "-c:v", "libaom-av1", "-crf", $"{q / 4}", "-b:v", "0", "-usage", "good", "-cpu-used", "4",
-                        "-lag-in-frames", "0", "-aq-mode", "0", "-aom-params", "deltaq-mode=0", "-g", "9999" });
+                        "-lag-in-frames", lag, "-aq-mode", "0", "-aom-params", "deltaq-mode=0", "-g", "9999" });
                     var shown = FfmpegOracle.DecodeVideoI420(obu, ".obu", w, h);
                     if (shown.Count != clip.Count) throw new Exception($"libaom coded {shown.Count} of {clip.Count} frames");
                     reference.Add((obu.Length, LumaPsnr(clip, shown, w, h)));
@@ -179,19 +201,36 @@ public abstract partial class CodecsTestBase
                         using var enc = make();
                         await enc.WarmUpAsync();
                         long bytes = 0, key = 0;
-                        var recon = new List<byte[]>();
+                        var recon = new byte[clip.Count][];
                         var clock = new System.Diagnostics.Stopwatch();
-                        for (int f = 0; f < clip.Count; f++)
+                        async Task CodeAsync(int f, int at)
                         {
                             var (y, u, v) = Vp8BenchPlanes(clip[f], w, h);
                             clock.Start();
-                            var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                            var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, at, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, at, tiles);
                             clock.Stop();
                             if (f == 0) key = packet.Length;
                             bytes += packet.Length;
-                            recon.Add(await enc.ReadReconAsync());
+                            recon[f] = await enc.ReadReconAsync();
                         }
-                        curve.Add((bytes, LumaPsnr(clip, recon, w, h)));
+                        bool hides = plans.TryGetValue(config, out var plan);
+                        var waiting = new List<int>();   // pictures that were coded ahead, the nearest last
+                        for (int f = 0; f < clip.Count; f++)
+                        {
+                            for (int next; hides && f > 0 && (next = Av1FramesAhead.Next(waiting, f, plan.Steps.Length, Math.Min(f - 1 + plan.Group, clip.Count - 1))) >= 0; waiting.Add(next))
+                            {
+                                enc.CodeAhead = true;
+                                await CodeAsync(next, Av1FramesAhead.AtRatio(quantizerSteps, q, plan.Steps[waiting.Count]));
+                                enc.CodeAhead = false;
+                            }
+                            if (waiting.Count > 0 && waiting[^1] == f)
+                            {
+                                bytes += enc.ShowAhead().Length;
+                                waiting.RemoveAt(waiting.Count - 1);
+                            }
+                            else await CodeAsync(f, waiting.Count > 0 ? Av1FramesAhead.AtRatio(quantizerSteps, q, plan.Between) : q);
+                        }
+                        curve.Add((bytes, LumaPsnr(clip, recon.ToList(), w, h)));
                         keyCurve.Add((key, LumaPsnr(clip.Take(1).ToList(), recon.Take(1).ToList(), w, h)));
                         detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F2} dB, {clock.Elapsed.TotalMilliseconds / clip.Count:F0} ms a frame";
                     }

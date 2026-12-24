@@ -203,6 +203,83 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// Hidden frames in AV1 files (AltRefInterval, AltRefLevels): the pictures that are coded ahead are the expected ones, over a scene cut, before which none is taken from the new scene; the
+    /// new scene starts with a key frame. Every packet shows one picture, in WebM, MKV and MP4, in our decoder and in ffmpeg, from the host's packets and the accelerator's; and with a bitrate
+    /// both passes hide the same pictures.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task VideoFileEncoder_Av1_HiddenFrames()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 208, h = 144, frames = 26, cut = 13;
+            float[] Grey(int t)
+            {
+                var f = new float[w * h];
+                for (int y = 0; y < h; y++)
+                    for (int x = 0; x < w; x++)
+                    {
+                        // little noise: much of it costs more than a new picture, and every frame would rightly be a key frame. The new scene is of another kind: blocks of the old one
+                        // would find much of its like in another phase
+                        uint hash = (uint)(x * 73856093 ^ y * 19349663 ^ t * 83492791) * 2654435761u;
+                        double px = x + t * 1.25, py = y + t * 0.5;
+                        double v = t >= cut ? (((x + 2 * t) / 24 + (y + t) / 20) & 1) != 0 ? 60 : 200 : 128 + 45 * Math.Sin(px * 0.31 + 1.3 * Math.Sin(py * 0.073)) + 40 * Math.Cos(py * 0.23 + Math.Sin(px * 0.061));
+                        f[y * w + x] = (float)((v + (hash >> 30)) / 255);
+                    }
+                return f;
+            }
+            var clip = Enumerable.Range(0, frames).Select(Grey).ToList();
+            using var encoder = new VideoFileEncoderGpu(acc);
+            var failures = new List<string>();
+            string sizes = "";
+            foreach (var (name, options, expected) in new (string, VideoFileEncodeOptions, int[]?)[]
+            {
+                ("no hidden frames", new() { }, System.Array.Empty<int>()),
+                ("every 6", new() { AltRefInterval = 6, Container = VideoContainer.WebM }, new[] { 6, 12, 19, 25 }),
+                ("every 8, two levels", new() { AltRefInterval = 8, AltRefLevels = 2, Container = VideoContainer.Mkv }, new[] { 8, 4, 6, 21, 17, 19, 25, 23 }),
+                ("every 8, three levels", new() { AltRefInterval = 8, AltRefLevels = 3, Container = VideoContainer.Mp4 }, new[] { 8, 4, 2, 6, 21, 17, 15, 19, 25, 23 }),
+                ("every 8, three levels, two passes", new() { AltRefInterval = 8, AltRefLevels = 3, VideoBitrate = 400000, VideoTwoPass = true }, null),
+            })
+            {
+                var all = options with { Codec = VideoCodec.Av1, FrameChannels = 1, QIndex = options.VideoBitrate == null ? 90 : null };
+                byte[] file = await encoder.EncodeAsync(clip, w, h, 25, 1, null, all);
+                var ahead = encoder.LastFramesAhead.ToList();
+                if (options.AltRefLevels == 3 && options.VideoBitrate == null && !(await encoder.EncodeWithHostPacketsAsync(clip, w, h, 25, 1, null, all)).AsSpan().SequenceEqual(file)) failures.Add($"{name}: the host's packets make another file");
+                if (expected != null && !ahead.SequenceEqual(expected)) failures.Add($"{name}: pictures {string.Join(" ", ahead)} were coded ahead, expected {string.Join(" ", expected)}");
+                if (expected == null && (ahead.Count == 0 || encoder.LastVideoPasses.Any(p => p.Count(c => !c.Shown) != ahead.Count))) failures.Add($"{name}: {ahead.Count} pictures ahead in the last pass, {string.Join(" ", encoder.LastVideoPasses.Select(p => p.Count(c => !c.Shown)))} in all");
+                if (encoder.LastVideoPackets.Length != frames) failures.Add($"{name}: {encoder.LastVideoPackets.Length} packets for {frames} pictures");
+                using var dec = new Av1DecoderGpu(acc);
+                var pictures = new List<byte[]>();
+                await foreach (var f in dec.DecodeFileAsync(file)) pictures.Add(f.Planes);
+                if (pictures.Count != frames) failures.Add($"{name}: {pictures.Count} pictures decoded, {frames} encoded");
+                double error = 0;
+                for (int f = 0; f < pictures.Count; f++)
+                {
+                    double off = 0;
+                    for (int k = 0; k < w * h; k++) off += Math.Abs(pictures[f][k] - (16 + 219 * (double)clip[f][k])) / (w * h);
+                    error += off / pictures.Count;
+                    if (off > 12) failures.Add($"{name}: picture {f} is another one (luma off by {off:F1})");
+                }
+                sizes += $"; {name}: {file.Length} B, luma MAE {error:F2}, ahead {string.Join(" ", ahead)}";
+                if (!FfmpegOracle.IsAvailable()) continue;
+                var theirs = FfmpegOracle.DecodeVideoI420(file, options.Container == VideoContainer.Mp4 ? ".mp4" : options.Container == VideoContainer.Mkv ? ".mkv" : ".webm", w, h);
+                if (theirs.Count != frames) failures.Add($"{name}: ffmpeg decoded {theirs.Count} pictures");
+                for (int f = 0; f < Math.Min(theirs.Count, pictures.Count); f++)
+                    if (!theirs[f].AsSpan().SequenceEqual(pictures[f])) failures.Add($"{name}, picture {f}: ffmpeg's differs from ours");
+            }
+            var usual = new VideoFileEncodeOptions { Codec = VideoCodec.Av1, FrameChannels = 1, QIndex = 90, AltRefInterval = 4 };
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => encoder.EncodeAsync(clip, w, h, 25, 1, null, usual with { AltRefInterval = 1 }), "a hidden frame for each frame");
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => encoder.EncodeAsync(clip, w, h, 25, 1, null, usual with { AltRefLevels = 6 }), "six levels");
+            await ThrowsAsync<NotSupportedException>(() => encoder.EncodeAsync(clip, w, h, 25, 1, null, usual with { Codec = VideoCodec.Vp9, AltRefLevels = 2 }), "two levels in VP9");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 files with hidden frames, {frames} frames {w}x{h}, a cut at {cut}{sizes}");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// With and without an option (<paramref name="set"/>), in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in
     /// ffmpeg's; blocks use it (<paramref name="kind"/>: where CountReferencesAsync has them) in the frames that can, and only there; the inter frames have less than
     /// <paramref name="limit"/> of the bytes; and a frame that is taken back is coded again as it was.
