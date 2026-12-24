@@ -44,8 +44,11 @@ public static class Av1SymbolStreamGpu
     /// </summary>
     public const int SlotInts = 3776;
 
-    /// <summary><see cref="SlotInts"/> of a frame: with full chroma 384 coefficients more of 8 entries, and 192 pixels more of colour maps.</summary>
-    internal static int SlotIntsOf(Av1FrameSeqEncodeParams p) => SlotInts + p.FullChroma * (384 * 8 + 192);
+    /// <summary>
+    /// <see cref="SlotInts"/> of a frame: with full chroma 384 coefficients more of 8 entries, 192 pixels more of colour maps, and room for the 48 transform blocks of
+    /// 4x4 that four 8x8 blocks with palettes have in a lossless frame, each 4 entries besides its coefficients (24 with subsampled chroma: 3072 + 96 + 440 + 128 + 28 = 3764).
+    /// </summary>
+    internal static int SlotIntsOf(Av1FrameSeqEncodeParams p) => SlotInts + p.FullChroma * (384 * 8 + 192 + 128);
 
     /// <summary>
     /// Append CDF symbol <paramref name="s"/> of the <paramref name="nsyms"/>-symbol inverse CDF at

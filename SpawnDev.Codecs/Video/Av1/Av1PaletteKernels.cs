@@ -46,7 +46,7 @@ internal static class Av1PaletteKernels
     public const int LocInts = LocCache + 16;
 
     /// <summary>Where the choice for a position's block <paramref name="k"/> is in the mode info buffer (0: the 16x16 block, 1 to 4 the 8x8 ones).</summary>
-    private static int ChoiceAt(Av1FrameSeqEncodeParams p, int position, int k)
+    internal static int ChoiceAt(Av1FrameSeqEncodeParams p, int position, int k)
         => p.FrameMiRows * p.FrameMiCols * Av1Mi.Stride + position * PositionInts + (k == 0 ? 0 : Ints16 + (k - 1) * Ints8);
 
     /// <summary>Where the choice for the block that covers a mode info cell is (<paramref name="cell"/>: its index times the stride).</summary>
@@ -85,8 +85,15 @@ internal static class Av1PaletteKernels
             frame[at + k / size * stride + k % size] = mi[colors + ((mi[map + (k >> 3)] >> ((k & 7) * 4)) & 15)];
     }
 
+    /// <summary>One pixel of what <see cref="Paint"/> paints.</summary>
+    public static int PixelOf(ArrayView<int> mi, int choice, int plane, int size, int ss, int x, int y)
+    {
+        int k = y * size + x;
+        return mi[choice + ColorsAt + plane * 8 + ((mi[choice + MapOf(plane, size, ss) + (k >> 3)] >> ((k & 7) * 4)) & 15)];
+    }
+
     /// <summary>
-    /// The best palettes of one block (thread + args.Start: position * <see cref="Blocks"/> + block), or none: for blocks that are not intra or cannot
+    /// The best palettes of one block (thread + args.Start: position * <see cref="Blocks"/> + block), or none: for blocks that are not intra (in a lossless frame they may become it) or cannot
     /// occur, and for more than 64 distinct colours or only one. <paramref name="prices"/>: Av1SymbolPrice's; <paramref name="scratch"/>, <paramref name="shorts"/>:
     /// <see cref="ScratchInts"/> and Av1FrameSequentialEncodeKernel.XfShortLength a thread.
     /// </summary>
@@ -109,7 +116,7 @@ internal static class Av1PaletteKernels
         }
         if (!whole) { miRow += ((k - 1) >> 1) * 2; miCol += ((k - 1) & 1) * 2; }
         can = can & (miRow < p.FrameMiRows) & (miCol < p.FrameMiCols);
-        if (can) can = mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] == 0;
+        if (can & p.BaseQIndex != 0) can = mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] == 0;
         if (!can) return;
         var io = scratch.SubView((long)(int)i * ScratchInts, ScratchInts);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
@@ -117,7 +124,7 @@ internal static class Av1PaletteKernels
     }
 
     /// <summary>A source pixel of plane 0 to 2; past the picture its last column or row, as the residual passes take it.</summary>
-    private static int Source(ArrayView<int> src, Av1FrameSeqEncodeParams p, int plane, int x, int y)
+    internal static int Source(ArrayView<int> src, Av1FrameSeqEncodeParams p, int plane, int x, int y)
     {
         int w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
         int at = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
@@ -216,8 +223,17 @@ internal static class Av1PaletteKernels
                 int price = Av1SymbolPrice.Of(prices, SizeEntry(n, plane, sizeCtx));
                 Colors<Av1SymbolPrice>(prices, 0, ref price, io, CentersAt, n, plane, io, 0, 0, p.BitDepth);
                 Map<Av1SymbolPrice>(prices, 0, ref price, io, PixelsAt, io.SubView(OrderAt, 16), tab, n, plane, size);
-                long cost = (long)args.Lambda * price >> 9;
-                for (int sub = 0; sub < planes; sub++)
+                // of a lossless frame: 512 a bit, with what the levels take (Av1LosslessKernels)
+                bool lossless = p.BaseQIndex == 0;
+                long cost = lossless ? price : (long)args.Lambda * price >> 9;
+                for (int block = 0; block < (lossless ? planes * (pixels >> 4) : 0); block++)
+                {
+                    int sub = block / (pixels >> 4), tx = block - sub * (pixels >> 4), left = tx % (size >> 2) * 4, top = tx / (size >> 2) * 4;
+                    for (int k = 0; k < 16; k++)
+                        io[k] = Source(src, p, plane + sub, x + left + (k & 3), y + top + (k >> 2)) - io[CentersAt + sub * 8 + io[PixelsAt + (top + (k >> 2)) * size + left + (k & 3)]];
+                    cost += Av1LosslessKernels.Transform(io, 0);
+                }
+                for (int sub = 0; sub < (lossless ? 0 : planes); sub++)
                 {
                     for (int k = 0; k < pixels; k++)
                         residual[k] = (short)(Source(src, p, plane + sub, x + k % size, y + k / size) - io[CentersAt + sub * 8 + io[PixelsAt + k]]);

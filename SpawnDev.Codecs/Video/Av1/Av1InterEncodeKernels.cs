@@ -1120,7 +1120,7 @@ internal static class Av1InterEncodeKernels
     /// whether and how it filters (<paramref name="filter"/>, -1: not), for chroma from luma the joint sign (<paramref name="joint"/>; the alphas are counted with
     /// their residuals), and for DC whether it has a palette (<paramref name="palette"/> 1). As <see cref="SymbolizeInterBlock"/> codes them.
     /// </summary>
-    private static int ModePrice(ArrayView<int> tab, int pricesAt, ArrayView<int> mi, int cell, int above, int left, int plane, int bsize, int modes,
+    internal static int ModePrice(ArrayView<int> tab, int pricesAt, ArrayView<int> mi, int cell, int above, int left, int plane, int bsize, int modes,
         int mode, int delta, int filter, int joint, int palette)
     {
         var prices = tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength);
@@ -1137,11 +1137,11 @@ internal static class Av1InterEncodeKernels
                     entry = Av1SymbolStreamGpu.NamedEntry(mode, (modes & KeyFrame) != 0 ? Av1ContextLayout.KfYCdf + (aCtx * 5 + lCtx) * 14
                         : Av1ContextLayout.YModeCdf + tab[Av1Tables.SizeGroupLookup + bsize] * 14, 13);
                 }
-                else entry = Av1SymbolStreamGpu.NamedEntry(mode, Av1ContextLayout.UvModeCdf + (13 + mi[cell + Av1Mi.YMode]) * 15, 14);
+                else entry = Av1SymbolStreamGpu.NamedEntry(mode, Av1ContextLayout.UvModeCdf + (((modes & NoCfl) != 0 ? 0 : 13) + mi[cell + Av1Mi.YMode]) * 15, (modes & NoCfl) != 0 ? 13 : 14);
             }
             else if (e == 1)
             {
-                if (mode >= VPred & mode <= D67Pred) entry = Av1SymbolStreamGpu.NamedEntry(delta + 3, Av1ContextLayout.AngleDeltaCdf + (mode - VPred) * 8, 7);
+                if (mode >= VPred & mode <= D67Pred & (bsize >= Block8x8 | (modes & Lossless) == 0)) entry = Av1SymbolStreamGpu.NamedEntry(delta + 3, Av1ContextLayout.AngleDeltaCdf + (mode - VPred) * 8, 7);
             }
             else if (e == 2)
             {
@@ -1262,8 +1262,9 @@ internal static class Av1InterEncodeKernels
     private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13, FilterIntraModes = 5;
 
     /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra, the intra edge filter and palettes (<see cref="Av1SequenceTools"/>);
-    /// the syntax at its real price instead of about 2 bits a mode (palettes need that); a key frame, whose luma modes have other probabilities.</summary>
-    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8, WithPalette = 16, WithPrices = 32, KeyFrame = 64, WithIntra4x4 = 128;
+    /// the syntax at its real price instead of about 2 bits a mode (palettes need that); a key frame, whose luma modes have other probabilities. Of a lossless frame's
+    /// <see cref="ModePrice"/>: Lossless, and NoCfl for a chroma block that cannot be predicted from luma, whose mode then has other probabilities.</summary>
+    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8, WithPalette = 16, WithPrices = 32, KeyFrame = 64, WithIntra4x4 = 128, Lossless = 256, NoCfl = 512;
 
     /// <summary>
     /// An intra transform block's prediction into <paramref name="frame"/> at <paramref name="at"/>: the decoder's
@@ -1290,7 +1291,7 @@ internal static class Av1InterEncodeKernels
     /// The intra edge filter's type for a block's luma (<paramref name="plane"/> 0) or chroma: 1 where the block above or to the left predicts it
     /// with a smooth mode, as the decoder has it (get_filt_type; an inter block has none).
     /// </summary>
-    private static int EdgeType(ArrayView<int> mi, int miRow, int miCol, int plane, Av1FrameSeqEncodeParams tile, int cols)
+    internal static int EdgeType(ArrayView<int> mi, int miRow, int miCol, int plane, Av1FrameSeqEncodeParams tile, int cols)
     {
         int field = plane == 0 ? Av1Mi.YMode : Av1Mi.UvMode, type = 0;
         if (miRow > tile.TileMiRowStart)
@@ -1359,6 +1360,81 @@ internal static class Av1InterEncodeKernels
         ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants,
         ArrayView<int> mi, ArrayView<int> coefs, ArrayView<int> sym, ArrayView<byte> levels,
         Av1FrameSeqEncodeParams p, Av1FrameBatchStrides s, int waveStart, int keyFrame)
+        => Symbolize<Av1LargestTransforms>(idx, constsByte, constsUshort, constants, mi, coefs, sym, levels, p, s, waveStart, keyFrame);
+
+    /// <summary><see cref="SymbolizeKernel"/> of a lossless frame, whose levels are Av1LosslessKernels.ResidualKernel's.</summary>
+    [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
+    public static void SymbolizeLosslessKernel(
+        Index1D idx,
+        ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants,
+        ArrayView<int> mi, ArrayView<int> coefs, ArrayView<int> sym, ArrayView<byte> levels,
+        Av1FrameSeqEncodeParams p, Av1FrameBatchStrides s, int waveStart, int keyFrame)
+        => Symbolize<Av1LosslessTransforms>(idx, constsByte, constsUshort, constants, mi, coefs, sym, levels, p, s, waveStart, keyFrame);
+
+    /// <summary>How a block that is not skipped codes its coefficients: <see cref="Av1LargestTransforms"/>, <see cref="Av1LosslessTransforms"/>.</summary>
+    internal interface IBlockCoefficients
+    {
+        /// <summary>The block at (miRow, miCol) in the slot that starts at <paramref name="slotAt"/> of the tile's coefficients; <paramref name="leaf"/>: the 8x8 block it is, or is in.</summary>
+        void Code(ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
+            ArrayView<int> coefs, int slotAt, int leaf, ArrayView<byte> levels, int sbCols, int miRow, int miCol, int bsize, Av1FrameSeqEncodeParams p);
+    }
+
+    /// <summary>A transform as large as the block in each plane (TX_MODE_LARGEST).</summary>
+    internal struct Av1LargestTransforms : IBlockCoefficients
+    {
+        public void Code(ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
+            ArrayView<int> coefs, int slotAt, int leaf, ArrayView<byte> levels, int sbCols, int miRow, int miCol, int bsize, Av1FrameSeqEncodeParams p)
+        {
+            int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+            SymbolizeCoefficients(sym, slotBase, ref n, constsByte, constsUshort, coefs,
+                slotAt + (bsize >= Block16x16 ? 0 : leaf * Av1FrameSequentialEncodeKernel.LeafIntsOf(p)),
+                levels, sbCols, miRow, miCol, bsize, mi[own + Av1Mi.RefFrame] > 0, p, mi[own + Av1Mi.YMode], mi[own + Av1Mi.FilterIntra], mi[own + Av1Mi.TxType], constants);
+        }
+    }
+
+    /// <summary>
+    /// A lossless frame's: 4x4 transform blocks in raster order, plane after plane, those that begin outside of the picture left out. A plane's are where
+    /// Av1LosslessKernels.ResidualKernel has them: in raster order of the whole 16x16 position. The chroma of four 4x4 blocks, unless it is full, is the last one's.
+    /// </summary>
+    internal struct Av1LosslessTransforms : IBlockCoefficients
+    {
+        public void Code(ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
+            ArrayView<int> coefs, int slotAt, int leaf, ArrayView<byte> levels, int sbCols, int miRow, int miCol, int bsize, Av1FrameSeqEncodeParams p)
+        {
+            var tab = constants.SubView(TabAt, constants.IntLength - TabAt);
+            int size4 = bsize >= Block16x16 ? 4 : bsize >= Block8x8 ? 2 : 1;
+            for (int plane = 0; plane < Planes(p); plane++)
+            {
+                int ss = plane == 0 ? 0 : Ss(p), side = size4 >> ss;
+                if (size4 == 1 & ss != 0) side = miRow & miCol & 1;
+                for (int tx = 0; tx < side * side; tx++)
+                {
+                    int row = (miRow & ~ss) + (tx / side << ss), col = (miCol & ~ss) + (tx % side << ss);
+                    if ((row < p.FrameMiRows) & (col < p.FrameMiCols))
+                        Av1LargeTransformKernels.Coefficients<Av1EverySymbol>(tab, coefs,
+                            PlaneCoefs(p, slotAt, true, 0, plane) + (((row & 3) >> ss) * (4 >> ss) + ((col & 3) >> ss)) * 16, true, sym, slotBase, ref n, 0, levels, 4, plane,
+                            SkipContext(coefs, p, sbCols, plane, row, col, side), Av1FrameSequentialEncodeKernel.GetDcSignContext(coefs, p, sbCols, plane, row, col, 1, 1), typed: false);
+                }
+            }
+        }
+
+        /// <summary>The txb_skip context of a 4x4 transform block in a plane block of <paramref name="side"/> of them each way (get_txb_ctx).</summary>
+        private static int SkipContext(ArrayView<int> coefs, Av1FrameSeqEncodeParams p, int sbCols, int plane, int row, int col, int side)
+        {
+            int above = row > p.TileMiRowStart ? Av1FrameSequentialEncodeKernel.BlockContextAt(coefs, p, sbCols, plane, row - 1, col) : 0;
+            int left = col > p.TileMiColStart ? Av1FrameSequentialEncodeKernel.BlockContextAt(coefs, p, sbCols, plane, row, col - 1) : 0;
+            if (plane > 0) return 7 + (above != 0 ? 1 : 0) + (left != 0 ? 1 : 0) + (side > 1 ? 3 : 0);
+            if (side == 1) return 0;
+            above &= Av1TxbCommonGpu.CoeffContextMask;
+            left &= Av1TxbCommonGpu.CoeffContextMask;
+            int most = above > left ? above : left, least = above > left ? left : above;
+            return most == 0 ? 1 : least == 0 ? most > 3 ? 3 : 2 : most <= 3 ? 4 : least <= 3 ? 5 : 6;
+        }
+    }
+
+    private static void Symbolize<TCoefficients>(
+        Index1D idx, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> coefs, ArrayView<int> sym, ArrayView<byte> levels,
+        Av1FrameSeqEncodeParams p, Av1FrameBatchStrides s, int waveStart, int keyFrame) where TCoefficients : struct, IBlockCoefficients
     {
         int t = SerialThreadPlacement.WorkingThread(s.Placement, idx.X);
         if (t < 0) return;
@@ -1373,7 +1449,7 @@ internal static class Av1InterEncodeKernels
         int sbRows = (tp.TileMiRowEnd - tp.TileMiRowStart + 15) >> 4;
         int n = 0;
         if (slot < sbRows * sbCols * 16)
-            SymbolizeSlot(sym, slotBase, ref n, constsByte, constsUshort, constants, mi, coefs.SubView((long)g * s.CoefStride, s.CoefStride),
+            SymbolizeSlot<TCoefficients>(sym, slotBase, ref n, constsByte, constsUshort, constants, mi, coefs.SubView((long)g * s.CoefStride, s.CoefStride),
                 levels.SubView((long)t * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength),
                 sym.SubView(scratchAt, SymbolLocInts), slot, sbCols, tp, keyFrame);
         sym[slotBase] = n;
@@ -1436,11 +1512,11 @@ internal static class Av1InterEncodeKernels
     public static void StartContextsKernel(Index1D i, ArrayView<int> ctx, ArrayView<int> from, int at) => ctx[i] = from[at + i % Av1ContextLayout.Size];
 
     /// <summary>The slot's partition syntax, then its one or up to four blocks; a block larger than 16x16 is all in the slot it starts in.</summary>
-    private static void SymbolizeSlot(
+    private static void SymbolizeSlot<TCoefficients>(
         ArrayView<int> sym, long slotBase, ref int n,
         ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
         ArrayView<int> coefs, ArrayView<byte> levels, ArrayView<int> loc,
-        int slot, int sbCols, Av1FrameSeqEncodeParams p, int keyFrame)
+        int slot, int sbCols, Av1FrameSeqEncodeParams p, int keyFrame) where TCoefficients : struct, IBlockCoefficients
     {
         int sb = slot >> 4, q = slot & 15;
         int sbRow = sb / sbCols, sbCol = sb - sbRow * sbCols;
@@ -1475,9 +1551,8 @@ internal static class Av1InterEncodeKernels
                 if (!whole & (unit & 3) == 0) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow, miCol, 0, small ? -1 : 0);
                 SymbolizeInterBlock(sym, slotBase, ref n, constants, mi, loc, miRow, miCol, bsize, small ? 1 : whole ? 2 << log2 : 2, p, keyFrame);
                 if (mi[own + Av1Mi.Skip] == 0 & log2 < 2)   // a larger block's: Av1LargeTransformKernels.CoefficientsKernel
-                    SymbolizeCoefficients(sym, slotBase, ref n, constsByte, constsUshort, coefs,
-                        slot * Av1FrameSequentialEncodeKernel.SlotIntsOf(p) + (whole ? 0 : k * Av1FrameSequentialEncodeKernel.LeafIntsOf(p)),
-                        levels, sbCols, miRow, miCol, bsize, mi[own + Av1Mi.RefFrame] > 0, p, mi[own + Av1Mi.YMode], mi[own + Av1Mi.FilterIntra], mi[own + Av1Mi.TxType], constants);
+                    default(TCoefficients).Code(sym, slotBase, ref n, constsByte, constsUshort, constants, mi, coefs, slot * Av1FrameSequentialEncodeKernel.SlotIntsOf(p), k,
+                        levels, sbCols, miRow, miCol, bsize, p);
             }
         }
     }
@@ -1662,7 +1737,9 @@ internal static class Av1InterEncodeKernels
             // the chroma of four 4x4 blocks is the last one's, unless it is full
             bool chroma = p.Monochrome == 0 & (bsize >= Block8x8 | p.FullChroma != 0 | ((miRow & miCol) & 1) != 0);
             int uvMode = chroma ? mi[own + Av1Mi.UvMode] : DcPred;
-            if (chroma) Symbol(sym, slotBase, ref n, Av1ContextLayout.UvModeCdf + (13 + yMode) * 15, uvMode, 14);   // CFL is allowed up to 32x32
+            // CFL is allowed up to 32x32, in a lossless frame for chroma blocks of 4x4; the mode has other probabilities where it is not
+            bool cfl4x4 = p.BaseQIndex != 0 | bsize == Block4x4 | (bsize == Block8x8 & p.FullChroma == 0);
+            if (chroma) Symbol(sym, slotBase, ref n, Av1ContextLayout.UvModeCdf + ((cfl4x4 ? 13 : 0) + yMode) * 15, uvMode, cfl4x4 ? 14 : 13);
             if (uvMode == UvCflPred)
             {
                 // read_cfl_alphas inverted: the joint sign, then U's and V's index, each in the context of both signs

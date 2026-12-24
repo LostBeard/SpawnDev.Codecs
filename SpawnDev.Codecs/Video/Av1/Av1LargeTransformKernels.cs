@@ -497,9 +497,10 @@ internal static class Av1LargeTransformKernels
     /// <summary>
     /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a DCT_DCT inter block of <paramref name="size"/> 4 to 64 with its levels at
     /// <paramref name="at"/>, column by column, or row by row as the slots have them. <typeparamref name="TSink"/> writes them or adds up their prices.
+    /// <paramref name="typed"/> false: a block of a lossless frame, which codes no transform type.
     /// </summary>
     internal static void Coefficients<TSink>(ArrayView<int> tab, ArrayView<int> coefs, int at, bool byRows, ArrayView<int> sym, long symAt, ref int n, int from, ArrayView<byte> lv,
-        int size, int plane, int skipContext, int signContext) where TSink : struct, IAv1CoefficientSink
+        int size, int plane, int skipContext, int signContext, bool typed = true) where TSink : struct, IAv1CoefficientSink
     {
         int tx = size == 64 ? 4 : size == 32 ? 3 : size == 16 ? 2 : size == 8 ? 1 : 0, area = tx < 3 ? tx : 3, log2 = area + 2, coded = 1 << log2;   // 64 points: the lower 32 frequencies
         int type = plane == 0 ? 0 : 1, row = tx * 2 + type, scan = tab[Av1Tables.ScanOffset + tx * 16];
@@ -512,7 +513,7 @@ internal static class Av1LargeTransformKernels
         default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(eob == 0 ? 1 : 0, Av1ContextLayout.TxbSkipCdf + (tx * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
         if (eob == 0) return;
         // DCT_DCT of an inter block's reduced set; 64 points have no other type
-        if (plane == 0 & tx < 4) default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.InterExtTxCdf + (3 * 4 + tx) * 17, 2));
+        if (typed & plane == 0 & tx < 4) default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.InterExtTxCdf + (3 * 4 + tx) * 17, 2));
 
         // the end of the block: its power of two, then the rest
         int group = 1;

@@ -391,7 +391,7 @@ internal static class Av1KeyframeFraming
     }
 
     /// <summary>
-    /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder: no delta Q or
+    /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder (<paramref name="baseQIndex"/> 0: lossless): no delta Q or
     /// segmentation, TX_MODE_LARGEST; the loop filter's levels (the luma one for both edge directions, the chroma one for U and V;
     /// luma 0: no filtering at all), sharpness 0, no reference or mode deltas; CDEF's parameters when the sequence header enables it
     /// (<paramref name="cdef"/> not null): its damping and one strength set (cdef_bits 0: the blocks code no cdef_idx);
@@ -419,12 +419,14 @@ internal static class Av1KeyframeFraming
         // ---- Segmentation ----
         bw.WriteFlag(false); // seg.enabled
 
+        // a lossless frame codes nothing of what follows: no delta_q, no filter (its reconstruction is the source), and its transforms are 4x4
+        if (baseQIndex == 0) return tileFieldsAt;
+
         // ---- delta_q / delta_lf (gated on baseQIndex &gt; 0) ----
         // baseQIndex &gt; 0 -&gt; emit delta_q_present.
         bw.WriteFlag(false); // delta_q_present_flag
 
-        // ---- Loop filter (skipped when allow_intrabc OR coded_lossless;
-        //      neither applies here) ----
+        // ---- Loop filter (skipped when allow_intrabc, which does not apply here) ----
         bw.WriteBits(lumaFilterLevel, 6); // filter_level[0]: vertical edges (0 and 0: the filter is off)
         bw.WriteBits(lumaFilterLevel, 6); // filter_level[1]: horizontal edges
         if (lumaFilterLevel != 0 & !monochrome)   // the chroma levels are coded only when a luma level is not 0
@@ -435,7 +437,7 @@ internal static class Av1KeyframeFraming
         bw.WriteBits(0, 3); // sharpness_level
         bw.WriteFlag(false); // mode_ref_delta_enabled
 
-        // ---- CDEF (the quantizer is never 0, so the frame is never coded lossless) ----
+        // ---- CDEF ----
         if (cdef is Av1CdefChoice c)
         {
             bw.WriteBits(c.Damping - 3, 2);           // cdef_damping_minus_3
@@ -462,7 +464,7 @@ internal static class Av1KeyframeFraming
             }
         }
 
-        // ---- tx_mode: emit 0 (Largest), since !coded_lossless ----
+        // ---- tx_mode: emit 0 (Largest) ----
         bw.WriteFlag(false); // tx_mode == TX_MODE_SELECT? No -&gt; LARGEST
         return tileFieldsAt;
     }

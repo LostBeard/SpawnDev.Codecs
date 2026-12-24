@@ -7,8 +7,6 @@
   right size but does not decompress to what went in. The Huffman codes were assigned to four symbols that no block uses, by lengths that were never written: whatever the memory
   held became an index and the number of rounds of a loop. Memory that held zeros, as it usually does, gave the right stream. Found on a Radeon RX 590,
   where `WeightPackGpu` hung after GDeflate; it could happen on every GPU.
-- **FIXED: a PNG or WebP file of about 100 bytes could end the program** (`PngDecoderGpu`, `WebPDecoderGpu`, `ImageDecoderGpu`, already when reading the facts; since 1.1.4). An EXIF block that says its list of tags
-  begins near 2^31 passed the check, and the orientation was read about 2 GB away from the file.
 - **FIXED: MP3 files with a variable bit rate could be damaged, or end the program, at a hard hit that comes out of near silence** (`Mp3EncoderGpu` with `VbrQuality`; since 1.1.0).
   A short window's gain multiplies its values by up to 16384, and that was left out where the finest step was worked out: the granule got values far over the 8206 that MP3 can hold, and its
   bits ran into its neighbour's.
@@ -20,6 +18,8 @@
   colours stay the default.
 - **NEW: AV1 files with full colour resolution (4:4:4)**: `VideoFileEncodeOptions.Av1Chroma`, for screens, text and thin coloured lines, with 8, 10 and 12 bits. With
   `VideoColors.Srgb` the pictures are the frames' R, G and B themselves, without a matrix.
+- **NEW: lossless AV1** (`VideoFileEncodeOptions.QIndex = 0`, as VP9 has it): the decoded pictures are exactly those the frames were converted to, at every depth, and with `Yuv444`
+  and `VideoColors.Srgb` the frames' R, G and B in steps of that depth. It has no `VideoBitrate`.
 - **NEW: the FLAC encoder has every setting libFLAC has** (`FlacEncodeOptions`): 4 to 32 bits a sample (24 at most so far), orders of linear prediction up to 32, all of
   libFLAC's windows (`FlacWindow`, also in the notation of its tool), the coefficients' precision, partition orders up to 15, a least bit rate for silence, the streamable subset, verifying,
   and every metadata block: seek table, pictures, cue sheet, applications. `FlacMetadata.Read` reads them from any FLAC file, `FlacDecodeResult.Metadata` has them after decoding.
