@@ -282,7 +282,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
     // per picture size and tile grid
-    private (int, int, int, int, bool, int) _key = (-1, 0, 0, 0, false, 0);
+    private (int, int, int, int, bool, int, bool) _key = (-1, 0, 0, 0, false, 0, false);
     private bool _neutralChroma;   // still to set: the chroma of a stream that has none
     private Av1FrameSeqEncodeParams _p;
     private int _tileStride, _scratchIntLen, _intraScratchAt;
@@ -524,7 +524,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int maxIntraPercent = 100)
     {
         await StartAsync(width, height, baseQIndex, tiles);
-        if (output.Length < Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        if (output.Length < Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.FullChroma)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
         TakePlanes(y, u, v);
         return await EncodeSourceAsync(baseQIndex, tiles, output, maxIntraPercent);
     }
@@ -581,7 +581,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int qDc = DcStep(baseQIndex), qAc = AcStep(baseQIndex);
         var filtersUsed = InterpolationFilters | FrameFilter != null ? ChooseFilters(qAc) : null;
         for (int plane = 0; plane < 3; plane++)
-            _predict(new Index1D((_p.ReconWidth >> (plane > 0 ? 1 : 0)) * (_p.ReconHeight >> (plane > 0 ? 1 : 0))),
+            _predict(new Index1D((_p.ReconWidth >> (plane > 0 ? Av1InterEncodeKernels.Ss(_p) : 0)) * (_p.ReconHeight >> (plane > 0 ? Av1InterEncodeKernels.Ss(_p) : 0))),
                 _frame!.View, _reference.View, _meta!.View, _mi!.View, _tables.View, _noMask!.View, plane);
         bool drop = DropLambdaDivisor > 0;
         if (LargeTransforms | drop) (_prediction ??= _acc.Allocate1D<int>(_frame!.Length)).View.CopyFrom(_frame!.View);
@@ -734,7 +734,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int frameRateNum = 30, int frameRateDen = 1)
     {
         await StartAsync(width, height, baseQIndex, tiles);
-        if (output.Length < Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        if (output.Length < Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.FullChroma)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
         TakePlanes(y, u, v);
         return await EncodeKeySourceAsync(tiles, output, frameRateNum, frameRateDen);
     }
@@ -1063,11 +1063,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private async Task CodeLargeBlocksAsync(LaunchPacer pacer, int qDc, int qAc)
     {
         var cells = new Index1D(_p.FrameMiCols * _p.FrameMiRows);
-        int units = Av1LargeTransformKernels.Units(_p), half = units * Av1LargeTransformKernels.UnitInts;
+        int units = Av1LargeTransformKernels.Units(_p), half = units * Av1LargeTransformKernels.UnitIntsOf(_p);
         var samples = new Index1D(half);
         _skip(cells, _mi!.View, _coefs!.View, _p, _coefStride);
         if (LargeBlocks) Merge(1);
-        for (int log2 = 2; log2 <= 3; log2++)
+        for (int log2 = 2; log2 <= Av1LargeTransformKernels.LargestLog2(_p); log2++)
         {
             int blocks = log2 == 2 ? units * 4 : units, records = blocks * 3;
             var a = new Av1LargeTransformArgs
@@ -1201,8 +1201,9 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             if (TileSymbols != null)
             {
                 int[] entries = await _sym!.View.CopyToHostAsync();
+                int slotInts = Av1SymbolStreamGpu.SlotIntsOf(_p);
                 for (int t = 0; t < threads; t++)
-                    TileSymbols[TileSymbols.Count - tileCount + t / wave].AddRange(entries.AsSpan(t * Av1SymbolStreamGpu.SlotInts + 1, entries[t * Av1SymbolStreamGpu.SlotInts]).ToArray());
+                    TileSymbols[TileSymbols.Count - tileCount + t / wave].AddRange(entries.AsSpan(t * slotInts + 1, entries[t * slotInts]).ToArray());
             }
             strides.Placement = tilePlacement;
             _rangeCode(new Index1D(checked((int)tilePlacement.Extent)), _tile.View, _tileLen.View, _sym.View, _scratchInt.View, _contexts.View, _p, strides, w,
@@ -1210,7 +1211,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             await pacer.LaunchedAsync();
         }
 
-        int cap = Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height);
+        int cap = Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.FullChroma);
         var (blob, bOffset, bLen) = Framing(keyFrame);
         _obu.Run(blob, _tile.View, _tileLen.View, _tileOff!.View, output, _outLen.View, bOffset, bLen, tileCount, _tileStride, cap);
         if (AdaptProbabilities)
@@ -1273,7 +1274,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private void Prepare(int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
         if (Format.ExtraBits is not (0 or 2 or 4)) throw new ArgumentOutOfRangeException(nameof(Format), "AV1 samples have 8, 10 or 12 bits.");
-        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth);
+        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.FullChroma);
         if (key == _key)
         {
             ChangeQuantizer(baseQIndex);
@@ -1282,9 +1283,17 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         DisposeFrameBuffers();
         _p = Av1KeyframeEncoderGpu.BuildParams(width, height, baseQIndex, tiles, out _scratchIntLen);
         _p.Monochrome = Format.Monochrome ? 1 : 0;
+        if (Format.FullChroma)
+        {
+            if (Format.Monochrome) throw new ArgumentException("A stream without chroma has none of full size.", nameof(Format));
+            _p.FullChroma = 1;
+            _p.ChromaWidth = width; _p.ChromaHeight = height;
+            _p.VPlaneOff = 2 * width * height;
+            _p.ReconVOff = 2 * _p.ReconUOff;
+        }
         _p.BitDepth = Format.BitDepth;
         _neutralChroma = Format.Monochrome;
-        _tileStride = Av1KeyframeEncoderGpu.TileCapacity(tiles);
+        _tileStride = Av1KeyframeEncoderGpu.TileCapacity(tiles, Format.FullChroma);
         int tileCount = tiles.TileCount;
         int[] constants = Av1InterEncodeKernels.BuildConstants(_p);
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
@@ -1293,7 +1302,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _constants = _acc.Allocate1D(constants);
         LastSyntax = default;   // what they say
         _meta = _acc.Allocate1D(constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
-        long samples = (long)_p.ReconWidth * _p.ReconHeight * 3 / 2;
+        long samples = (long)_p.ReconWidth * _p.ReconHeight * 3 / (Format.FullChroma ? 1 : 2);
         _reference = _acc.Allocate1D<int>(samples);
         _frame = _acc.Allocate1D<int>(samples);
         _noMask = _acc.Allocate1D<int>(1);        // the compound masks' buffer: no compound blocks here
@@ -1308,15 +1317,15 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _modeScratch = _acc.Allocate1D<int>((long)Math.Min(units, 1 << 16) * Av1InterEncodeKernels.LocInts);
         _halfW = (width + 1) >> 1; _halfH = (height + 1) >> 1;
         _quarterW = (_halfW + 1) >> 1; _quarterH = (_halfH + 1) >> 1;
-        _source = _acc.Allocate1D<int>(width * height + 2 * _p.ChromaWidth * _p.ChromaHeight);
+        _source = _acc.Allocate1D<int>(checked(width * height + 2 * _p.ChromaWidth * _p.ChromaHeight));
         _sourceLuma = _acc.Allocate1D<byte>(width * height);
         _referenceLuma = _acc.Allocate1D<byte>(width * height);
         _half = _acc.Allocate1D<byte>(2L * _halfW * _halfH);
         _quarter = _acc.Allocate1D<byte>(2L * _quarterW * _quarterH);
         var (sbCols, sbRows) = Av1FrameSequentialEncodeKernel.LargestTileSb(_p);
-        _coefStride = checked(sbCols * sbRows * 16 * Av1FrameSequentialEncodeKernel.SlotInts);
+        _coefStride = checked(sbCols * sbRows * 16 * Av1FrameSequentialEncodeKernel.SlotIntsOf(_p));
         _levelsAt = checked(tileCount * _coefStride);
-        int largeInts = LargeTransforms ? checked(Av1LargeTransformKernels.Units(_p) * Av1LargeTransformKernels.UnitInts) : 0;
+        int largeInts = LargeTransforms ? checked(Av1LargeTransformKernels.Units(_p) * Av1LargeTransformKernels.UnitIntsOf(_p)) : 0;
         _coefs = _acc.Allocate1D<int>(_levelsAt + 2L * largeInts);   // the chosen large blocks' levels, then the candidates'
         if (LargeTransforms)
         {
@@ -1350,7 +1359,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _tile = _acc.Allocate1D<byte>((long)tileCount * _tileStride);
         _tileLen = _acc.Allocate1D<long>(tileCount);
         _contexts = _acc.Allocate1D<int>((long)tileCount * Av1ContextLayout.Size);
-        _out = _acc.Allocate1D<byte>(Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height));
+        _out = _acc.Allocate1D<byte>(Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.FullChroma));
         _key = key;
     }
 
@@ -1379,9 +1388,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     private void EnsureSymbolBuffers(int threads)
     {
-        if (_levels != null && _levels.Length >= (long)threads * Av1FrameSequentialEncodeKernel.LevelsLength) return;
+        long symbols = (long)threads * (Av1SymbolStreamGpu.SlotIntsOf(_p) + Av1InterEncodeKernels.SymbolLocInts);
+        if (_levels != null && _levels.Length >= (long)threads * Av1FrameSequentialEncodeKernel.LevelsLength && _sym!.Length >= symbols) return;
         _sym?.Dispose(); _levels?.Dispose();
-        _sym = _acc.Allocate1D<int>((long)threads * (Av1SymbolStreamGpu.SlotInts + Av1InterEncodeKernels.SymbolLocInts));
+        _sym = _acc.Allocate1D<int>(symbols);
         _levels = _acc.Allocate1D<byte>((long)threads * Av1FrameSequentialEncodeKernel.LevelsLength);
     }
 
@@ -1410,7 +1420,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _source = null;
         _sourceLuma = _referenceLuma = _half = _quarter = null;
         _hasReference = false;
-        _key = (-1, 0, 0, 0, false, 0);
+        _key = (-1, 0, 0, 0, false, 0, false);
     }
 
     /// <inheritdoc/>

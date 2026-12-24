@@ -126,6 +126,7 @@ public abstract partial class CodecsTestBase
                 ("VP9 4:4:4, 10 bits", new() { Codec = VideoCodec.Vp9, Vp9Chroma = ChromaSampling.Yuv444, Vp9BitDepth = 10, Container = VideoContainer.WebM }),
                 ("AV1", new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM }),
                 ("AV1, 10 bits", new() { Codec = VideoCodec.Av1, Av1BitDepth = 10, Av1Colors = VideoColors.Bt709, Container = VideoContainer.WebM }),
+                ("AV1 4:4:4", new() { Codec = VideoCodec.Av1, Av1Chroma = ChromaSampling.Yuv444, Container = VideoContainer.WebM }),
                 ("AV1 without colour", new() { Codec = VideoCodec.Av1, Av1Monochrome = true, Container = VideoContainer.WebM }),
             })
                 foreach (var (w, h) in new[] { (272, 144), (79, 45), (64, 64), (144, 80) })

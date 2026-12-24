@@ -317,6 +317,13 @@ public static class Av1SequenceHeaderWriter
             bw.WriteFlag(cfg.ColorRangeFull);
             // separate_uv_deltas is not emitted for monochrome.
         }
+        else if (cfg.ColorDescriptionPresent && (cfg.ColorPrimaries, cfg.TransferCharacteristics, cfg.MatrixCoefficients) == (1, 13, 0))
+        {
+            // sRGB's R, G and B: the codes say 4:4:4 in full range
+            if (!cfg.ColorRangeFull || cfg.SeqProfile == 0 || cfg.SeqProfile == 2 && (cfg.BitDepth != 12 || cfg.SubsamplingX != 0))
+                throw new ArgumentException("sRGB's colour codes with the identity matrix are for 4:4:4 in full range.", nameof(cfg));
+            bw.WriteFlag(cfg.SeparateUvDeltas);
+        }
         else
         {
             bw.WriteFlag(cfg.ColorRangeFull);

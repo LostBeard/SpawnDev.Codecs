@@ -41,8 +41,8 @@ internal static class Av1DropKernels
     {
         int block = i / 3, plane = i - block * 3;
         if (!Locate(mi, p, block, out int miRow, out int miCol, out bool whole)) return;
-        int size = Av1InterEncodeKernels.PlaneSize(whole, plane), at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
-        int x = plane == 0 ? miCol * 4 : miCol * 2, y = plane == 0 ? miRow * 4 : miRow * 2;
+        int size = Av1InterEncodeKernels.PlaneSize(p, whole, plane), at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
+        int ss = plane == 0 ? 0 : Av1InterEncodeKernels.Ss(p), x = miCol * 4 >> ss, y = miRow * 4 >> ss;
         int srcW = plane == 0 ? p.Width : p.ChromaWidth, srcH = plane == 0 ? p.Height : p.ChromaHeight;
         int srcAt = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
         long gain = 0;   // at most 256 * 4095^2
@@ -79,11 +79,11 @@ internal static class Av1DropKernels
         long value = 0;   // against the skip flag
         for (int plane = 0; plane < planes; plane++)
         {
-            int size = Av1InterEncodeKernels.PlaneSize(whole, plane), tx = size == 16 ? 2 : size == 8 ? 1 : 0;
+            int size = Av1InterEncodeKernels.PlaneSize(p, whole, plane), tx = size == 16 ? 2 : size == 8 ? 1 : 0;
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, size4, size4);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, size4, size4);
             int price = 0;
-            Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.PlaneCoefs(slotBase, whole, block & 3, plane), true, prices, 0, ref price, 0,
+            Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.PlaneCoefs(p, slotBase, whole, block & 3, plane), true, prices, 0, ref price, 0,
                 scratch, size, plane, skipContext, signContext);
             long with = ((long)gains[block * 3 + plane] << (6 + GainShift(p))) - Av1LargeTransformKernels.Worth(args.Lambda, price);
             long without = -Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
@@ -103,15 +103,15 @@ internal static class Av1DropKernels
         int block = i / 3, plane = i - block * 3;
         if (!Locate(mi, p, block, out int miRow, out int miCol, out bool whole) || ((gains[block * 3] >> plane) & 1) != 0) return;
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out _, out int slotBase);
-        int size = Av1InterEncodeKernels.PlaneSize(whole, plane), at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
-        int from = Av1InterEncodeKernels.PlaneCoefs(slotBase, whole, block & 3, plane);
+        int size = Av1InterEncodeKernels.PlaneSize(p, whole, plane), at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
+        int from = Av1InterEncodeKernels.PlaneCoefs(p, slotBase, whole, block & 3, plane);
         for (int k = 0; k < size * size; k++)
         {
             int r = k / size, pixel = at + r * stride + (k - r * size);
             coefs[from + k] = 0;
             frame[pixel] = prediction[pixel];
         }
-        coefs[Av1FrameSequentialEncodeKernel.ContextAt(slotBase, plane, miRow, miCol)] = 0;
-        Av1FrameSequentialEncodeKernel.SpreadContext(coefs, slotBase, plane, miRow, miCol, whole ? 4 : 2);
+        coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, miRow, miCol)] = 0;
+        Av1FrameSequentialEncodeKernel.SpreadContext(p, coefs, slotBase, plane, miRow, miCol, whole ? 4 : 2);
     }
 }

@@ -99,7 +99,7 @@ internal sealed class Av1LoopFilterGpu : IDisposable
         for (int plane = 0; plane < (chroma > 0 ? 3 : 1); plane++)
             for (int dir = 0; dir < 2; dir++)
             {
-                _deblock(new Index1D(plane == 0 ? p.FrameMiCols * p.FrameMiRows : ((p.FrameMiCols + 1) >> 1) * ((p.FrameMiRows + 1) >> 1)),
+                _deblock(new Index1D(plane == 0 | p.FullChroma != 0 ? p.FrameMiCols * p.FrameMiRows : ((p.FrameMiCols + 1) >> 1) * ((p.FrameMiRows + 1) >> 1)),
                     frame, meta, mi, tables, plane, dir);
                 await _pacer.LaunchedAsync();
             }

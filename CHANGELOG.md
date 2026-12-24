@@ -16,6 +16,8 @@
   `Bt2020Hlg` for high dynamic range, or any codes of H.273 with a matrix of BT.601, BT.709, SMPTE 240M or BT.2020) and `Av1Monochrome`. The frames' floats become samples of that depth
   directly. The stream and the container (MP4's `colr` box, Matroska's Colour element) name the colours; ffmpeg and `VideoLoaderGpu` show the same pictures. Files with 8 bits and no named
   colours stay the default.
+- **NEW: AV1 files with full colour resolution (4:4:4)**: `VideoFileEncodeOptions.Av1Chroma`, for screens, text and thin coloured lines, with 8, 10 and 12 bits. With
+  `VideoColors.Srgb` the pictures are the frames' R, G and B themselves, without a matrix.
 - **NEW: the FLAC encoder has every setting libFLAC has** (`FlacEncodeOptions`): 4 to 32 bits a sample (24 at most so far), orders of linear prediction up to 32, all of
   libFLAC's windows (`FlacWindow`, also in the notation of its tool), the coefficients' precision, partition orders up to 15, a least bit rate for silence, the streamable subset, verifying,
   and every metadata block: seek table, pictures, cue sheet, applications. `FlacMetadata.Read` reads them from any FLAC file, `FlacDecodeResult.Metadata` has them after decoding.

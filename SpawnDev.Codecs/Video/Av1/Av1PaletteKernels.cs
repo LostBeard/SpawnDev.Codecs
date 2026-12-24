@@ -25,7 +25,7 @@ internal static class Av1PaletteKernels
     // A block's choice: how many colours luma and chroma have (0: no palette; chroma << 8), what each costs (Av1InterEncodeKernels.RdCost's units), the
     // colours (8 of Y, U and V, ascending in Y and U), then luma's and chroma's colour of every pixel, eight an int
     private const int SizesAt = 0, CostAt = 1, ColorsAt = 3, MapAt = ColorsAt + 24;
-    private const int Ints16 = MapAt + (256 + 64) / 8, Ints8 = MapAt + (64 + 16) / 8;
+    private const int Ints16 = MapAt + (256 + 256) / 8, Ints8 = MapAt + (64 + 64) / 8;   // (full chroma's)
 
     /// <summary>Ints of a position's choices, behind the mode info cells.</summary>
     public const int PositionInts = Ints16 + 4 * Ints8;
@@ -74,10 +74,13 @@ internal static class Av1PaletteKernels
     /// <summary>Costs grow with the square of the samples: those of more than 8 bits are kept without the bits that adds.</summary>
     private static int CostShift(int bitDepth) => 2 * (bitDepth - 8);
 
-    /// <summary>A block's prediction from its palette: <paramref name="size"/> x <paramref name="size"/> pixels of plane 0 to 2 at <paramref name="at"/>.</summary>
-    public static void Paint(ArrayView<int> mi, int choice, int plane, int size, ArrayView<int> frame, int at, int stride)
+    /// <summary>A plane's colour map in a choice: chroma's (<paramref name="size"/> pixels a side) is behind luma's, eight pixels an int.</summary>
+    private static int MapOf(int plane, int size, int ss) => MapAt + (plane == 0 ? 0 : (size * size << (2 * ss)) >> 3);
+
+    /// <summary>A block's prediction from its palette (<paramref name="ss"/>: chroma's subsampling): <paramref name="size"/> x <paramref name="size"/> pixels of plane 0 to 2 at <paramref name="at"/>.</summary>
+    public static void Paint(ArrayView<int> mi, int choice, int plane, int size, int ss, ArrayView<int> frame, int at, int stride)
     {
-        int colors = choice + ColorsAt + plane * 8, map = choice + MapAt + (plane == 0 ? 0 : size * size / 2);   // chroma's map is behind luma's
+        int colors = choice + ColorsAt + plane * 8, map = choice + MapOf(plane, size, ss);
         for (int k = 0; k < size * size; k++)
             frame[at + k / size * stride + k % size] = mi[colors + ((mi[map + (k >> 3)] >> ((k & 7) * 4)) & 15)];
     }
@@ -110,7 +113,7 @@ internal static class Av1PaletteKernels
         if (!can) return;
         var io = scratch.SubView((long)(int)i * ScratchInts, ScratchInts);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
-        for (int plane = 0; plane < (p.Monochrome != 0 ? 1 : 2); plane++) ChoosePlane(src, mi, tab, prices, io, residual, args, choice, miRow, miCol, plane, (whole ? 16 : 8) >> plane);
+        for (int plane = 0; plane < (p.Monochrome != 0 ? 1 : 2); plane++) ChoosePlane(src, mi, tab, prices, io, residual, args, choice, miRow, miCol, plane, (whole ? 16 : 8) >> (plane * Av1InterEncodeKernels.Ss(p)));
     }
 
     /// <summary>A source pixel of plane 0 to 2; past the picture its last column or row, as the residual passes take it.</summary>
@@ -137,7 +140,7 @@ internal static class Av1PaletteKernels
         Av1ResidualArgs args, int choice, int miRow, int miCol, int plane, int size)
     {
         var p = args.P;
-        int x = miCol * 4 >> plane, y = miRow * 4 >> plane, pixels = size * size;
+        int ss = Av1InterEncodeKernels.Ss(p), x = miCol * 4 >> (plane * ss), y = miRow * 4 >> (plane * ss), pixels = size * size;
         // the distinct colours, ascending
         int distinct = 0;
         for (int k = 0; k < pixels & distinct <= MostDistinct; k++)
@@ -161,7 +164,7 @@ internal static class Av1PaletteKernels
         }
         if (distinct < 2 | distinct > MostDistinct) return;
 
-        int most = distinct < MostColors ? distinct : MostColors, planes = plane + 1, sizeCtx = size << plane == 16 ? 2 : 0;
+        int most = distinct < MostColors ? distinct : MostColors, planes = plane + 1, sizeCtx = size << (plane * ss) == 16 ? 2 : 0;
         long best = int.MaxValue;   // costs are kept in ints (CostShift): a dearer palette is none
         for (int n = 2; n <= most; n++)
         {
@@ -228,7 +231,7 @@ internal static class Av1PaletteKernels
                     mi[choice + SizesAt] = (mi[choice + SizesAt] & (plane == 0 ? ~255 : 255)) | n << (plane * 8);
                     mi[choice + CostAt + plane] = (int)cost;
                     for (int c = 0; c < planes * 8; c++) mi[choice + ColorsAt + plane * 8 + c] = io[CentersAt + c];
-                    int map = choice + MapAt + (plane == 0 ? 0 : pixels / 2);
+                    int map = choice + MapOf(plane, size, ss);
                     for (int at = 0; at < pixels >> 3; at++)
                     {
                         int packed = 0;
@@ -285,13 +288,13 @@ internal static class Av1PaletteKernels
     /// <summary>palette_tokens: the colour maps of a block with palettes. <paramref name="tab"/>: the decoder's tables.</summary>
     public static void SymbolizeMaps(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> mi, ArrayView<int> loc, ArrayView<int> tab, int own, int bsize, Av1FrameSeqEncodeParams p)
     {
-        int sizes = mi[own + Av1Mi.PaletteSize], choice = ChoiceOf(mi, p, own);
+        int sizes = mi[own + Av1Mi.PaletteSize], choice = ChoiceOf(mi, p, own), ss = Av1InterEncodeKernels.Ss(p);
         for (int plane = 0; plane < 2; plane++)
         {
-            int colors = (sizes >> (plane * 8)) & 255, size = (bsize == Av1InterEncodeKernels.Block16x16 ? 16 : 8) >> plane;
+            int colors = (sizes >> (plane * 8)) & 255, size = (bsize == Av1InterEncodeKernels.Block16x16 ? 16 : 8) >> (plane * ss);
             if (colors != 0)
             {
-                int map = choice + MapAt + (plane == 0 ? 0 : size * size / 2);
+                int map = choice + MapOf(plane, size, ss);
                 for (int k = 0; k < size * size; k++) loc[LocMap + k] = (mi[map + (k >> 3)] >> ((k & 7) * 4)) & 15;
                 Map<Av1EverySymbol>(sym, slotBase, ref n, loc, LocMap, loc.SubView(LocOrder, 16), tab, colors, plane, size);
             }

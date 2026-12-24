@@ -126,6 +126,9 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>1: the stream has no chroma. The chroma planes are there and neutral, and no block predicts, codes or prices them (Av1InterEncodeKernels).</summary>
     public int Monochrome;
 
+    /// <summary>1: chroma planes as large as luma's (4:4:4, Av1InterFrameEncoderGpu's streams alone); 0: 4:2:0.</summary>
+    public int FullChroma;
+
     /// <summary>Bits a sample: 8, 10 or 12 (above 8 in Av1InterFrameEncoderGpu's streams alone).</summary>
     public int BitDepth;
 
@@ -269,6 +272,12 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// 16 of luma, one per 4x4 unit, then 4 of U and 4 of V, one per 8x8 luma unit (<see cref="ContextAt"/>).
     /// </summary>
     public const int SlotInts = CoefsPerSlot + 24;
+
+    /// <summary><see cref="SlotInts"/> of a frame's slots: with full chroma 256 coefficients of each plane, then 16 contexts of each.</summary>
+    internal static int SlotIntsOf(Av1FrameSeqEncodeParams p) => SlotInts * (1 + p.FullChroma);
+
+    /// <summary><see cref="CoefsPerLeaf8"/> of a frame's slots: with full chroma 64 of each plane.</summary>
+    internal static int LeafIntsOf(Av1FrameSeqEncodeParams p) => CoefsPerLeaf8 * (1 + p.FullChroma);
 
     /// <summary>Bytes of the levels scratch one symbol thread needs (libaom's padded levels buffer of a 16x16 block and slack).</summary>
     internal const int LevelsLength = 1384;
@@ -916,33 +925,33 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
                 TransformLeaf(src, recon, coefs, slotBase + (whole16 ? 0 : k * CoefsPerLeaf8),
                     slotBase,
                     qDc, qAc, xfByte, xfInt, xfShort, miRowLeaf, miColLeaf, whole16, p);
-            if (inside) SpreadContexts(coefs, slotBase, miRowLeaf, miColLeaf, whole16 ? 4 : 2);
+            if (inside) SpreadContexts(p, coefs, slotBase, miRowLeaf, miColLeaf, whole16 ? 4 : 2);
         }
     }
 
     /// <summary>
     /// Where the entropy context of <paramref name="plane"/> is for the 4x4 luma unit at mi (<paramref name="miRow"/>, <paramref name="miCol"/>), in the slot of
-    /// its 16x16 position at <paramref name="slotBase"/>. Chroma has one for each 8x8 luma unit. A tile starts at a superblock, so rows and columns of the frame do.
+    /// its 16x16 position at <paramref name="slotBase"/>. Chroma has one for each 8x8 luma unit, full chroma one for each 4x4 as luma. A tile starts at a superblock, so rows and columns of the frame do.
     /// </summary>
-    internal static int ContextAt(int slotBase, int plane, int miRow, int miCol)
-        => slotBase + CoefsPerSlot + (plane == 0 ? (miRow & 3) * 4 + (miCol & 3) : 12 + plane * 4 + ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1));
+    internal static int ContextAt(Av1FrameSeqEncodeParams p, int slotBase, int plane, int miRow, int miCol)
+        => slotBase + CoefsPerSlot * (1 + p.FullChroma) + (plane == 0 | p.FullChroma != 0 ? plane * 16 + (miRow & 3) * 4 + (miCol & 3) : 12 + plane * 4 + ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1));
 
     /// <summary>
     /// The entropy context of a block of <paramref name="size4"/> 4x4 luma units a side (2 or 4) from its first unit to every one it covers: what reads them
     /// (<see cref="BlockContextAt"/>) need not know the block's size.
     /// </summary>
-    internal static void SpreadContext(ArrayView<int> coefs, int slotBase, int plane, int miRow, int miCol, int size4)
+    internal static void SpreadContext(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int plane, int miRow, int miCol, int size4)
     {
-        int value = coefs[ContextAt(slotBase, plane, miRow, miCol)], step = plane == 0 ? 1 : 2;
+        int value = coefs[ContextAt(p, slotBase, plane, miRow, miCol)], step = plane == 0 | p.FullChroma != 0 ? 1 : 2;
         for (int r = 0; r < size4; r += step)
             for (int c = 0; c < size4; c += step)
-                coefs[ContextAt(slotBase, plane, miRow + r, miCol + c)] = value;
+                coefs[ContextAt(p, slotBase, plane, miRow + r, miCol + c)] = value;
     }
 
     /// <summary><see cref="SpreadContext"/> of the three planes.</summary>
-    internal static void SpreadContexts(ArrayView<int> coefs, int slotBase, int miRow, int miCol, int size4)
+    internal static void SpreadContexts(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int miRow, int miCol, int size4)
     {
-        for (int plane = 0; plane < 3; plane++) SpreadContext(coefs, slotBase, plane, miRow, miCol, size4);
+        for (int plane = 0; plane < 3; plane++) SpreadContext(p, coefs, slotBase, plane, miRow, miCol, size4);
     }
 
     /// <summary>
@@ -970,7 +979,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
             TransformPlane(
                 src, p.YPlaneOff, p.Width, p.Width, p.Height,
                 recon, 0, p.ReconWidth,
-                coefs, coefBase, ContextAt(slotBase, 0, miRow, miCol),
+                coefs, coefBase, ContextAt(p, slotBase, 0, miRow, miCol),
                 qDc, qAc,
                 xfByte, xfInt, xfShort,
                 plane: 0,
@@ -988,7 +997,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
                 src, luma ? p.YPlaneOff : (plane == 1 ? p.UPlaneOff : p.VPlaneOff),
                 luma ? p.Width : p.ChromaWidth, luma ? p.Width : p.ChromaWidth, luma ? p.Height : p.ChromaHeight,
                 recon, luma ? 0 : (plane == 1 ? p.ReconUOff : p.ReconVOff), luma ? p.ReconWidth : reconChromaW,
-                coefs, luma ? coefBase : coefBase + 256 + (plane - 1) * 64, ContextAt(slotBase, plane, miRow, miCol),
+                coefs, luma ? coefBase : coefBase + 256 + (plane - 1) * 64, ContextAt(p, slotBase, plane, miRow, miCol),
                 qDc, qAc,
                 xfByte, xfInt, xfShort,
                 plane,
@@ -1005,7 +1014,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
                 TransformPlane(
                     src, plane == 1 ? p.UPlaneOff : p.VPlaneOff, p.ChromaWidth, p.ChromaWidth, p.ChromaHeight,
                     recon, plane == 1 ? p.ReconUOff : p.ReconVOff, reconChromaW,
-                    coefs, coefBase + 64 + (plane - 1) * 16, ContextAt(slotBase, plane, miRow, miCol),
+                    coefs, coefBase + 64 + (plane - 1) * 16, ContextAt(p, slotBase, plane, miRow, miCol),
                     qDc, qAc,
                     xfByte, xfInt, xfShort,
                     plane,
@@ -1583,7 +1592,7 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         int sb = (row >> 2) * sbCols + (col >> 2);
         int q32 = ((row >> 1) & 1) * 2 + ((col >> 1) & 1);
         int q16 = (row & 1) * 2 + (col & 1);
-        return coefs[ContextAt((sb * 16 + q32 * 4 + q16) * SlotInts, plane, miRow, miCol)];
+        return coefs[ContextAt(p, (sb * 16 + q32 * 4 + q16) * SlotIntsOf(p), plane, miRow, miCol)];
     }
 
     /// <summary>The txb_skip CDF context of a block.</summary>

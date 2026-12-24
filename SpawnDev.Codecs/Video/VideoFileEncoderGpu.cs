@@ -145,6 +145,11 @@ public sealed record VideoFileEncodeOptions
     /// <summary>AV1: a film without colour: only the frames' luma is coded.</summary>
     public bool Av1Monochrome { get; init; }
     /// <summary>
+    /// AV1: how many colour samples the pictures have: 4:2:0, the default, which every player shows, or 4:4:4, which keeps thin coloured lines and text sharp and which
+    /// <see cref="VideoColors.Srgb"/> needs. Files with 4:4:4 are of the High profile (Professional with 12 bits), which few hardware decoders have.
+    /// </summary>
+    public ChromaSampling Av1Chroma { get; init; }
+    /// <summary>
     /// VP8: the token partitions of a frame, 1, 2, 4 or 8: a decoder can read each with its own thread; every one past the first costs a frame
     /// about seven bytes. The pictures are the same. Null: 1, from 640x480 on 4, from 1280x720 on 8.
     /// </summary>
@@ -489,6 +494,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
         {
             if (options.Av1BitDepth is not (8 or 10 or 12)) throw new ArgumentOutOfRangeException(nameof(options), "AV1 samples have 8, 10 or 12 bits.");
             options.Av1Colors?.Check(nameof(options));
+            if (options.Av1Chroma is not (ChromaSampling.Yuv420 or ChromaSampling.Yuv444)) throw new ArgumentOutOfRangeException(nameof(options), "Av1Chroma is 4:2:0 or 4:4:4.");
+            if (options.Av1Monochrome && options.Av1Chroma != ChromaSampling.Yuv420) throw new ArgumentException("A film without colour (Av1Monochrome) has no colour samples: leave Av1Chroma as it is.", nameof(options));
+            if (options.Av1Colors is { Matrix: 0 } && options.Av1Chroma != ChromaSampling.Yuv444)
+                throw new ArgumentException("AV1 has R, G and B (matrix 0) as 4:4:4 only: set Av1Chroma to Yuv444.", nameof(options));
         }
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
         if (codec == VideoCodec.Vp9)
@@ -522,7 +531,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         {
             double fps = (double)fpsNum / fpsDen;
             // a guess of what a first frame takes starts from them: as many as a 4:2:0 picture of that many samples has
-            long pixels = (long)width * height * (codec == VideoCodec.Vp9 ? options.Vp9Chroma : ChromaSampling.Yuv420).MacroblockSamples() / ChromaSampling.Yuv420.MacroblockSamples();
+            long pixels = (long)width * height * PlaneFormat.Of(codec, options).Chroma.MacroblockSamples() / ChromaSampling.Yuv420.MacroblockSamples();
             var steps = QuantizerSteps(codec, PlaneFormat.Of(codec, options).BitDepth);
             int finest = options.QIndex ?? (codec == VideoCodec.Vp8 ? 0 : 1);
             if (options.VideoTwoPass)
@@ -621,7 +630,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             if (codec == VideoCodec.Av1)
             {
                 var (p, t, m) = options.Av1Colors ?? new(2, 2, 2);
-                return Usual with { BitDepth = options.Av1BitDepth, Primaries = p, Transfer = t, Matrix = m };
+                return new(options.Av1Chroma, options.Av1BitDepth, p, t, m, m == 0);
             }
             var (primaries, transfer, matrix) = options.Vp9ColorSpace switch
             {
@@ -677,7 +686,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         await (usual ? _toYuv.EnsureKernelsAsync() : _toPlanes.EnsureKernelsAsync());
         int pixels = width * height;
         var (luma, chroma) = RgbToYuvGpu.PlaneBytes(width, height, format.Chroma, format.BitDepth);
-        int max = av1 ? Av1KeyframeEncoderGpu.GetMaxEncodedSize(width, height)
+        int max = av1 ? Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, format.Chroma == ChromaSampling.Yuv444)
             : vp8 ? Vp8InterFrameEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height, format.Chroma, format.BitDepth);
         Av1TileLayout av1Tiles = default;
         if (av1)
@@ -687,7 +696,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
             av1Tiles = Av1Level.TileLayout(width, height, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
             _av1Inter ??= NewAv1Encoder(_acc);
-            _av1Inter.Format = new Av1StreamFormat(Monochrome: vp8Options.Av1Monochrome, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8);
+            _av1Inter.Format = new Av1StreamFormat(Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, FullChroma: format.Chroma == ChromaSampling.Yuv444, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8);
         }
         else
         {
