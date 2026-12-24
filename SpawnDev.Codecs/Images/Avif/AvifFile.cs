@@ -83,6 +83,9 @@ internal sealed class AvifFile
     /// <summary>The file also has a gain map: the base picture is what is decoded, unless the caller asks for more.</summary>
     public bool HasGainMap => GainMap != null && !Animated;
 
+    /// <summary>Where the meta box ends.</summary>
+    private int _metaEnd;
+
     private AvifFile(byte[] data) => _data = data;
 
     // ------------------------------------------------------------------
@@ -110,7 +113,8 @@ internal sealed class AvifFile
         public int Length => End - Start;
     }
 
-    private List<Box> Boxes(int start, int end)
+    /// <summary>The boxes in a part of the file. <paramref name="top"/>: of the file itself, where the pictures' data may be cut: what is there may be enough for the first layers.</summary>
+    private List<Box> Boxes(int start, int end, bool top = false)
     {
         var list = new List<Box>();
         int p = start;
@@ -121,6 +125,7 @@ internal sealed class AvifFile
             int header = 8;
             if (size == 1) { size = checked((long)BinaryPrimitives.ReadUInt64BigEndian(_data.AsSpan(p + 8))); header = 16; }
             else if (size == 0) size = end - p;
+            if (top && type == "mdat" && size > end - p) size = end - p;
             if (size < header || size > end - p) throw new InvalidDataException($"box '{type}' at {p} has {size} bytes, {end - p} are left");
             list.Add(new Box(type, p + header, p + (int)size));
             p += (int)size;
@@ -157,7 +162,7 @@ internal sealed class AvifFile
 
     private void ReadBoxes()
     {
-        var top = Boxes(0, _data.Length);
+        var top = Boxes(0, _data.Length, top: true);
         if (top.Count == 0 || top[0].Type != "ftyp") throw new InvalidDataException("no file type box");
         var brands = new List<string>();
         for (int p = top[0].Start; p + 4 <= top[0].End; p += 4) if (p != top[0].Start + 4) brands.Add(Text(p, 4));
@@ -166,7 +171,7 @@ internal sealed class AvifFile
         if (!brands.Contains("avif") && !brands.Contains("avis")) throw new InvalidDataException($"brand '{MajorBrand}' without 'avif' or 'avis'");
 
         foreach (var box in top)
-            if (box.Type == "meta") { ReadMeta(box); break; }
+            if (box.Type == "meta") { ReadMeta(box); _metaEnd = box.End; break; }
         if (top.Any(b => b.Type == "moov"))
         {
             var tracks = Mp4Demuxer.Read(_data);
@@ -446,9 +451,63 @@ internal sealed class AvifFile
     // ------------------------------------------------------------------
 
     /// <summary>The bytes of an item.</summary>
-    public byte[] Data(AvifItem item) => Data(item, 0);
+    public byte[] Data(AvifItem item) => Bytes(item, 0);
 
-    private byte[] Data(AvifItem item, int depth)
+    /// <summary>The bytes of a coded picture up to the end of <paramref name="layer"/>; all where the file does not say where that is.</summary>
+    public byte[] Data(AvifItem item, int? layer) => Bytes(item, 0, layer is { } k && LayerSizes(item) is { } sizes && k < sizes.Count ? sizes.Take(k + 1).Sum(n => (long)n) : long.MaxValue);
+
+    /// <summary>The bytes of each layer of a coded picture but the last one's (a1lx); null: it has no layers to choose from, or does not say.</summary>
+    public List<uint>? LayerSizes(AvifItem item)
+    {
+        // (lsel: the one layer that is meant)
+        if (item.Type != "av01" || item.Property("a1lx") is not { Length: >= 7 } d || item.Property("lsel") is { Length: >= 2 } lsel && (lsel[0] & lsel[1]) != 255) return null;
+        bool large = (d[0] & 1) != 0;
+        if (large && d.Length < 13) return null;
+        long whole = item.Extents.Sum(e => e.Length == 0 ? Math.Max(0, _data.Length - e.Offset) : Math.Min(e.Length, int.MaxValue)), sum = 0;
+        var sizes = new List<uint>();
+        for (int k = 0; k < 3; k++)
+        {
+            uint n = large ? BinaryPrimitives.ReadUInt32BigEndian(d.AsSpan(1 + 4 * k)) : BinaryPrimitives.ReadUInt16BigEndian(d.AsSpan(1 + 2 * k));
+            if (n == 0 || (sum += n) >= whole) break;
+            sizes.Add(n);
+        }
+        return sizes.Count > 0 ? sizes : null;
+    }
+
+    /// <summary>The coded pictures of an item: itself, a grid's cells, or those of what it is computed from.</summary>
+    private IEnumerable<AvifItem> AllCoded(AvifItem item) => item.Type == "sato" ? TransformOf(item).Inputs.SelectMany(AllCoded) : Cells(item).Cells;
+
+    /// <summary>How much of the file, from its start, each layer of the picture needs (<see cref="AvifFileInfo.LayerEnds"/>).</summary>
+    public IReadOnlyList<long>? LayerEnds(bool primaryOnly)
+    {
+        if (Animated || !_items.Values.Any(i => i.Property("a1lx") != null)) return null;
+        var shown = Shown(primaryOnly);
+        var items = new[] { shown.Item, shown.Alpha }.Where(i => i != null).SelectMany(i => AllCoded(i!)).Select(i => (Item: i, Sizes: LayerSizes(i))).ToList();
+        int layers = 1 + items.Max(i => i.Sizes?.Count ?? 0);
+        if (layers == 1) return null;
+        var ends = new long[layers];
+        for (int k = 0; k < layers; k++)
+        {
+            ends[k] = _metaEnd;
+            foreach (var (item, sizes) in items)
+            {
+                if (item.Construction == 1) continue;   // (in the meta box)
+                long left = sizes != null && k < sizes.Count ? sizes.Take(k + 1).Sum(n => (long)n) : long.MaxValue, end = item.Construction == 0 ? 0 : _data.Length;
+                if (item.Construction == 0)
+                    foreach (var (offset, size) in item.Extents)
+                    {
+                        long n = Math.Min(left, size == 0 ? Math.Max(0, _data.Length - offset) : size);
+                        if (n > 0) end = Math.Max(end, offset + n);
+                        left -= n;
+                    }
+                ends[k] = Math.Max(ends[k], end);
+            }
+        }
+        return ends;
+    }
+
+    /// <summary>The first <paramref name="most"/> bytes of an item (all: when it has no more); <paramref name="depth"/> counts the items around it.</summary>
+    private byte[] Bytes(AvifItem item, int depth, long most = long.MaxValue)
     {
         if (depth > 4) throw Damaged("items that contain each other");
         byte[] source = _data;
@@ -457,7 +516,7 @@ internal sealed class AvifFile
         else if (item.Construction == 2)
         {
             if (!item.References.TryGetValue("iloc", out var from) || from.Count == 0 || !_items.TryGetValue(from[0], out var outer)) throw Damaged($"item {item.Id} lies in an item that is not there");
-            source = Data(outer, depth + 1);
+            source = Bytes(outer, depth + 1);
             length = source.Length;
         }
         else if (item.Construction != 0) throw Damaged($"item {item.Id} has construction method {item.Construction}");
@@ -465,8 +524,9 @@ internal sealed class AvifFile
         long total = 0;
         foreach (var (offset, size) in item.Extents)
         {
-            long n = size == 0 ? length - offset : size;   // (0: all that follows)
-            if (offset < 0 || n < 0 || offset + n > length) throw Damaged($"item {item.Id} ends behind the end of the file");
+            if (total >= most) break;
+            long n = Math.Min(size == 0 ? length - offset : size, most - total);   // (0: all that follows)
+            if (offset < 0 || n < 0 || n > length - offset) throw Damaged($"item {item.Id} ends behind the end of the file");
             parts.Add(((int)(start + offset), (int)n));
             total += n;
         }

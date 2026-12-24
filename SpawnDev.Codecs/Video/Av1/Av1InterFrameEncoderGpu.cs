@@ -822,6 +822,13 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         return await _out.View.SubView(0, length).CopyToHostAsync();
     }
 
+    /// <summary>
+    /// The temporal delimiters and sequence headers a key frame of this encoder can begin with, for every level it may signal, and the frame sizes they allow: it takes the first that allows its own.
+    /// For who writes one sequence header for many frames.
+    /// </summary>
+    internal List<Av1KeyframeFraming.LevelCandidate> KeyFrameHeaders(int width, int height, Av1TileLayout tiles, int frameRateNum, int frameRateDen)
+        => Av1KeyframeFraming.BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, Cdef, Tools, Format);
+
     /// <summary>Encodes the planes in <c>_source</c> as a key frame into <paramref name="output"/>; returns the temporal unit's length.</summary>
     private async Task<int> EncodeKeySourceAsync(Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int frameRateNum, int frameRateDen)
     {

@@ -10,17 +10,28 @@ using static SpawnDev.Codecs.Container.Mp4.Mp4Writer;
 
 namespace SpawnDev.Codecs.Images.Avif;
 
-/// <summary>A coded picture: where it lies, counted from the first coded picture's start, and whether it needs no other.</summary>
-internal readonly record struct AvifSample(int From, int Length, bool Key);
+/// <summary>
+/// A coded picture: where it lies, counted from the first coded picture's start, and whether it needs no other. <paramref name="Header"/>: which of <see cref="AvifStream.Headers"/> it begins
+/// with (-1: none, as pictures that need others), <paramref name="HeaderLength"/>: the bytes of that sequence header.
+/// </summary>
+internal readonly record struct AvifSample(int From, int Length, bool Key, int Header, int HeaderLength);
 
-/// <summary>The coded pictures of the colours or of the alpha, and their av1C box.</summary>
-internal sealed record AvifStream(byte[] Configuration, bool Monochrome, List<AvifSample> Samples);
+/// <summary>
+/// The coded pictures of the colours or of the alpha: the frames of an animation, or the cells of a grid (1: the picture), each with all its layers behind each other.
+/// <paramref name="Headers"/>: the sequence headers they can have, one for each level.
+/// </summary>
+internal sealed record AvifStream(List<Av1KeyframeFraming.LevelCandidate> Headers, bool Monochrome, List<AvifSample> Samples)
+{
+    /// <summary>The av1C box, which has the sequence header all pictures of the stream begin with. There once all are coded.</summary>
+    public byte[] Configuration { get; set; } = Array.Empty<byte>();
+}
 
 /// <summary>
 /// How the picture is stored: as a grid of so many coded ones (1, 1: as one), their size, bits a sample and the matrix (H.273). With <paramref name="LowColour"/> it has 16 bits a sample: the
 /// coded ones have the upper 12, these others of 8 bits the lower 4, and so has alpha.
 /// </summary>
-internal readonly record struct AvifStorage(int Columns, int Rows, int CellWidth, int CellHeight, int BitDepth, int Matrix, AvifStream? LowColour = null, AvifStream? LowAlpha = null)
+internal readonly record struct AvifStorage(int Columns, int Rows, int CellWidth, int CellHeight, int BitDepth, int Matrix, AvifStream? LowColour = null, AvifStream? LowAlpha = null,
+    int Layers = 1)
 {
     public int Cells => Columns * Rows;
 }
@@ -36,8 +47,14 @@ internal static class AvifWriter
     /// <summary>The highest levels (seq_level_idx) of the AVIF profiles: 5.1, and of the Advanced Profile's still pictures 6.0.</summary>
     private const int BaselineLevel = 13, AdvancedLevel = 16;
 
-    /// <summary>An item, and what it refers to: <paramref name="Reference"/> is the kind, <paramref name="To"/> the items.</summary>
-    private sealed record Item(string Type, string Name, string? ContentType, long At, long Length, List<int> Properties, string? Reference = null, int[]? To = null, bool Hidden = false);
+    /// <summary>The mark of a property an item's reader has to know, in a list of property numbers.</summary>
+    private const int Essential = 0x8000;
+
+    /// <summary>
+    /// An item, and what it refers to: <paramref name="Reference"/> is the kind, <paramref name="To"/> the items. <paramref name="Parts"/>: where its data lies when that is not in one piece.
+    /// </summary>
+    private sealed record Item(string Type, string Name, string? ContentType, long At, long Length, List<int> Properties, string? Reference = null, int[]? To = null, bool Hidden = false,
+        (long At, long Length)[]? Parts = null);
 
     /// <summary>
     /// The file up to its first coded picture. <paramref name="coded"/>: the bytes of all of them. <paramref name="delays"/>: each frame's milliseconds, or null for a still picture.
@@ -132,10 +149,10 @@ internal static class AvifWriter
                 index = properties.Count;
                 properties.Add(bytes);
             }
-            return (essential ? 0x80 : 0) | (index + 1);
+            return (essential ? Essential : 0) | (index + 1);
         }
         // a coded picture has its AV1 configuration, one that is no cell (a grid, or the only coded one) how it is turned. What is computed from others is not turned: they are, before that
-        List<int> Of(AvifStream stream, bool isAlpha, int w, int h, int bits, bool isCoded, bool isTurned, AvifEncodeOptions? options = null, int? matrix = null)
+        List<int> Of(AvifStream stream, bool isAlpha, int w, int h, int bits, bool isCoded, bool isTurned, AvifEncodeOptions? options = null, int? matrix = null, int[]? layerSizes = null)
         {
             int channels = stream.Monochrome ? 1 : 3;
             var list = new List<int>
@@ -144,6 +161,18 @@ internal static class AvifWriter
                 Property("pixi", false, true, b => { b.WriteByte((byte)channels); for (int i = 0; i < channels; i++) b.WriteByte((byte)bits); }),
             };
             if (isCoded) list.Add(Property("av1C", true, false, b => b.Write(stream.Configuration)));
+            // (the bytes of each layer but the last: three numbers of two bytes, or of four)
+            if (layerSizes != null)
+                list.Add(Property("a1lx", false, false, b =>
+                {
+                    bool large = layerSizes.Any(n => n > ushort.MaxValue);
+                    b.WriteByte((byte)(large ? 1 : 0));
+                    for (int i = 0; i < 3; i++)
+                    {
+                        int n = i < layerSizes.Length ? layerSizes[i] : 0;
+                        if (large) U32(b, (uint)n); else U16(b, (ushort)n);
+                    }
+                }));
             if (isAlpha) list.Add(Property("auxC", false, true, b => { Str(b, AlphaType); b.WriteByte(0); }));
             else foreach (var body in Colours(options ?? o, matrix ?? storage.Matrix)) list.Add(Property("colr", false, false, body));
             if (isTurned) foreach (var (type, value) in Turns(orientation)) list.Add(Property(type, true, false, b => b.WriteByte(value)));
@@ -155,6 +184,14 @@ internal static class AvifWriter
         byte[] mapGrid = map is { Storage.Cells: > 1 } ? GridItem(map.Info.Width, map.Info.Height, map.Storage) : Array.Empty<byte>(), tone = map != null ? ToneItem(map.Info) : Array.Empty<byte>();
         long exifAt = start - xmp.Length - exif.Length, toneAt = exifAt - tone.Length, mapGridAt = toneAt - mapGrid.Length, sumAt = mapGridAt - sum.Length, gridAt = sumAt - grid.Length;
         var items = new List<Item>();
+        // the item of a coded picture, with all its layers
+        Item Coded(AvifStream stream, int k, bool isAlpha, int w, int h, int bits, bool isCell, string? kind, int[]? to, bool hidden)
+        {
+            var parts = stream.Samples.GetRange(k * storage.Layers, storage.Layers);
+            int[]? sizes = storage.Layers == 1 ? null : parts.Take(storage.Layers - 1).Select(p => p.Length).ToArray();
+            return new("av01", isAlpha ? "Alpha" : "Color", null, start + parts[0].From, parts[0].Length, Of(stream, isAlpha, w, h, bits, true, !isCell, layerSizes: sizes), kind, to, hidden,
+                sizes == null ? null : parts.Select(p => (start + p.From, (long)p.Length)).ToArray());
+        }
         // adds the item of a picture, with those of its cells; returns its number
         int Add(AvifStream stream, int bits, int? alphaOf, bool hidden)
         {
@@ -165,13 +202,12 @@ internal static class AvifWriter
             int number = items.Count + 1;
             if (grid.Length == 0)
             {
-                items.Add(new("av01", name, null, start + stream.Samples[0].From, stream.Samples[0].Length, Of(stream, isAlpha, width, height, bits, true, true), kind, to, hidden));
+                items.Add(Coded(stream, 0, isAlpha, width, height, bits, false, kind, to, hidden));
                 return number;
             }
             items.Add(new("grid", name, null, gridAt, grid.Length, Of(stream, isAlpha, width, height, bits, false, true), kind, to, hidden));
             derived.Add((number, Enumerable.Range(number + 1, storage.Cells).ToArray()));
-            var ofCells = Of(stream, isAlpha, storage.CellWidth, storage.CellHeight, bits, true, false);
-            foreach (var cell in stream.Samples) items.Add(new("av01", name, null, start + cell.From, cell.Length, ofCells, Hidden: true));
+            for (int k = 0; k < storage.Cells; k++) items.Add(Coded(stream, k, isAlpha, storage.CellWidth, storage.CellHeight, bits, true, null, null, true));
             return number;
         }
         Add(colour, storage.BitDepth, null, false);
@@ -234,9 +270,13 @@ internal static class AvifWriter
                 {
                     U16(b, (ushort)(i + 1));
                     U16(b, 0);
-                    U16(b, 1);
-                    U32(b, (uint)items[i].At);
-                    U32(b, (uint)items[i].Length);
+                    var parts = items[i].Parts ?? new[] { (items[i].At, items[i].Length) };
+                    U16(b, (ushort)parts.Length);
+                    foreach (var (at, length) in parts)
+                    {
+                        U32(b, (uint)at);
+                        U32(b, (uint)length);
+                    }
                 }
             });
             Full(m, "iinf", 0, 0, b =>
@@ -266,7 +306,8 @@ internal static class AvifWriter
             Box(m, "iprp", b =>
             {
                 Box(b, "ipco", c => { foreach (byte[] p in properties) c.Write(p); });
-                Full(b, "ipma", 0, 0, c =>
+                bool many = properties.Count > 127;   // (numbers of 15 bits instead of 7)
+                Full(b, "ipma", 0, many ? 1u : 0u, c =>
                 {
                     U32(c, (uint)items.Count(i => i.Properties.Count > 0));
                     for (int i = 0; i < items.Count; i++)
@@ -274,7 +315,8 @@ internal static class AvifWriter
                         if (items[i].Properties.Count == 0) continue;
                         U16(c, (ushort)(i + 1));
                         c.WriteByte((byte)items[i].Properties.Count);
-                        foreach (int p in items[i].Properties) c.WriteByte((byte)p);
+                        foreach (int p in items[i].Properties)
+                            if (many) U16(c, (ushort)p); else c.WriteByte((byte)((p & Essential) != 0 ? 0x80 | p : p));
                     }
                 });
             });

@@ -165,6 +165,9 @@ public sealed record Av1SequenceHeaderConfig
     /// <summary>still_picture: the stream is one frame, a picture (AVIF).</summary>
     public bool StillPicture { get; init; }
 
+    /// <summary>Spatial layers, 1 to 4. With more than one there is an operating point for each number of them, the one with all first.</summary>
+    public int SpatialLayers { get; init; } = 1;
+
     /// <summary>
     /// Build a writer config from a parsed <see cref="Av1SequenceHeader"/>.
     /// Round-trip helper: parse(SH) -> ToConfig -> EmitPayload should
@@ -236,11 +239,15 @@ public static class Av1SequenceHeaderWriter
 
         bw.WriteFlag(false); // timing_info_present_flag
         bw.WriteFlag(false); // initial_display_delay_present_flag
-        bw.WriteBits(0, 5);  // operating_points_cnt_minus_1
-
-        bw.WriteBits(0, 12); // operating_point_idc[0]
-        bw.WriteBits(cfg.SeqLevelIdx0, 5);
-        if (cfg.SeqLevelIdx0 > 7) bw.WriteBits(cfg.SeqTier0, 1); // seq_tier[0]; inferred 0 for the levels below 4.0
+        if (cfg.SpatialLayers is < 1 or > 4) throw new ArgumentOutOfRangeException(nameof(cfg), "SpatialLayers is 1..4.");
+        bw.WriteBits(cfg.SpatialLayers - 1, 5);  // operating_points_cnt_minus_1
+        for (int point = 0; point < cfg.SpatialLayers; point++)
+        {
+            // operating_point_idc: the layers it has (bits 8 and up), temporal layer 0. The level of all of them is enough for fewer
+            bw.WriteBits(cfg.SpatialLayers == 1 ? 0 : ((1 << (cfg.SpatialLayers - point)) - 1) << 8 | 1, 12);
+            bw.WriteBits(cfg.SeqLevelIdx0, 5);
+            if (cfg.SeqLevelIdx0 > 7) bw.WriteBits(cfg.SeqTier0, 1); // seq_tier; inferred 0 for the levels below 4.0
+        }
 
         int wBits = MinBitsForValue(cfg.MaxFrameWidth - 1);
         int hBits = MinBitsForValue(cfg.MaxFrameHeight - 1);

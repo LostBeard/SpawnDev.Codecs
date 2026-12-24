@@ -113,7 +113,8 @@ public sealed class AvifDecoderGpu : IDisposable
         }
         else if (options?.DisplayHeadroom != null) nclx = nclx with { Primaries = options.OutputPrimaries ?? nclx.Primaries, Transfer = options.OutputTransfer ?? nclx.Transfer };
         return new AvifFileInfo(InfoOf(file, options), ChromaSamplingExtensions.From(flags >> 3 & 1, flags >> 2 & 1), (flags & 0x10) != 0, shown.Premultiplied,
-            nclx.Primaries, nclx.Transfer, nclx.Matrix, nclx.FullRange, file.Animated, columns, rows, file.CleanAperture, file.HasGainMap, applied, shown.Item?.Type == "sato");
+            nclx.Primaries, nclx.Transfer, nclx.Matrix, nclx.FullRange, file.Animated, columns, rows, file.CleanAperture, file.HasGainMap, applied, shown.Item?.Type == "sato",
+            file.LayerEnds(options?.PrimaryItemOnly == true));
     }
 
     private static AvifToneGoal GoalOf(AvifFile file, in AvifToneMap tone, double display, (int Primaries, int Transfer) ofBase, AvifDecodeOptions options)
@@ -173,10 +174,10 @@ public sealed class AvifDecoderGpu : IDisposable
         }
     }
 
-    /// <summary>The planes of an item: its AV1 picture's, or those of a grid put together. For alpha only the luma plane is.</summary>
-    private async Task<(Av1PictureFormat Format, ArrayView<byte> Planes)> DecodeItemAsync(AvifFile file, AvifItem item, bool alpha)
+    /// <summary>The planes of an item: its AV1 picture's, or those of a grid put together. For alpha only the luma plane is. <paramref name="wanted"/>: the layer to show, null for the best.</summary>
+    private async Task<(Av1PictureFormat Format, ArrayView<byte> Planes)> DecodeItemAsync(AvifFile file, AvifItem item, bool alpha, int? wanted)
     {
-        if (item.Type == "sato") return await ComputeItemAsync(file, item, alpha);
+        if (item.Type == "sato") return await ComputeItemAsync(file, item, alpha, wanted);
         var decoder = alpha ? _alpha ??= new Av1DecoderGpu(_accelerator) : _colour ??= new Av1DecoderGpu(_accelerator);
         var (width, height) = item.Size;
         var (columns, rows, cells) = file.Cells(item);
@@ -189,8 +190,9 @@ public sealed class AvifDecoderGpu : IDisposable
             int point = cell.Property("a1op") is { Length: >= 1 } a1op ? a1op[0] : 0;
             int layer = cell.Property("lsel") is { Length: >= 2 } lsel ? lsel[0] << 8 | lsel[1] : 0xFFFF;
             decoder.Reset();
+            if (layer == 0xFFFF) layer = wanted ?? 3;
             decoder.SelectLayers(point, Math.Min(layer, 3));
-            var (format, picture) = await DecodePacketAsync(decoder, file.Data(cell)) ?? throw AvifFile.Damaged($"item {cell.Id} shows no picture");
+            var (format, picture) = await DecodePacketAsync(decoder, file.Data(cell, wanted)) ?? throw AvifFile.Damaged($"item {cell.Id} shows no picture");
             var size = cell.Size;
             if (format.Width != size.Width || format.Height != size.Height) throw AvifFile.Damaged($"item {cell.Id} is {format.Width}x{format.Height}, its header says {size.Width}x{size.Height}");
             if (item.Type != "grid") return (format, picture);
@@ -219,7 +221,7 @@ public sealed class AvifDecoderGpu : IDisposable
     }
 
     /// <summary>The planes of a sato item: its inputs decoded one after the other, then its expression for each sample.</summary>
-    private async Task<(Av1PictureFormat Format, ArrayView<byte> Planes)> ComputeItemAsync(AvifFile file, AvifItem item, bool alpha)
+    private async Task<(Av1PictureFormat Format, ArrayView<byte> Planes)> ComputeItemAsync(AvifFile file, AvifItem item, bool alpha, int? wanted)
     {
         var transform = file.TransformOf(item);
         await _transform.EnsureKernelsAsync();
@@ -228,7 +230,7 @@ public sealed class AvifDecoderGpu : IDisposable
         for (int k = 0; k < inputs.Length; k++)
         {
             if (k > 0 && !transform.Expression.Tokens.Any(t => t.Kind == k + 1)) continue;
-            var (format, planes) = await DecodeItemAsync(file, transform.Inputs[k], alpha);
+            var (format, planes) = await DecodeItemAsync(file, transform.Inputs[k], alpha, wanted);
             if (k == 0) first = format;
             else if ((format.Width, format.Height) != (first.Width, first.Height) || !alpha && (format.Monochrome, format.SubsamplingX, format.SubsamplingY) != (first.Monochrome, first.SubsamplingX, first.SubsamplingY))
                 throw AvifFile.Damaged($"input {transform.Inputs[k].Id} of a sample transform is not like the first one");
@@ -301,7 +303,7 @@ public sealed class AvifDecoderGpu : IDisposable
     private async Task<(int Width, int Height)> DecodeMapAsync(AvifFile file, Func<long, ArrayView<byte>> output, PixelFormat format)
     {
         var item = file.GainMap!;
-        var (picture, planes) = await DecodeItemAsync(file, item, alpha: false);
+        var (picture, planes) = await DecodeItemAsync(file, item, alpha: false, wanted: null);
         var nclx = AvifFile.NclxOf(file.ColoursOf(item));
         await EnsureMatrixAsync(nclx, picture);
         ToRgba(nclx, picture, planes, null, _noAlpha.Ensure(4), false, output((long)picture.Width * picture.Height * ImageInfo.BytesPerPixel(format)), format);
@@ -352,8 +354,8 @@ public sealed class AvifDecoderGpu : IDisposable
             if (options?.DisplayHeadroom is { } display && file.HasGainMap && file.ToneMap is var numbers && AvifToneMapper.Goal(numbers, display, default, default, null, null).Weight != 0)
                 map = await DecodeMapAsync(file, size => _map.Ensure(size), PixelFormat.Rgba16);
             var shown = file.Shown(options?.PrimaryItemOnly == true);
-            var colour = await DecodeItemAsync(file, shown.Item, alpha: false);
-            (Av1PictureFormat, ArrayView<byte>)? alpha = shown.Alpha == null ? null : await DecodeItemAsync(file, shown.Alpha, alpha: true);
+            var colour = await DecodeItemAsync(file, shown.Item, alpha: false, options?.Layer);
+            (Av1PictureFormat, ArrayView<byte>)? alpha = shown.Alpha == null ? null : await DecodeItemAsync(file, shown.Alpha, alpha: true, options?.Layer);
             await EnsureMatrixAsync(file.Nclx, colour.Format);
             Convert(file, colour, alpha, shown.Premultiplied, output, format, transform, options, map);
             await _accelerator.SynchronizeAsync();

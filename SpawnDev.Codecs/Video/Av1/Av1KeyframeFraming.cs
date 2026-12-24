@@ -43,8 +43,9 @@ internal enum Av1SequenceTools
 /// <param name="Color">The colour primaries, transfer characteristics and matrix coefficients (ITU-T H.273); null: not named.</param>
 /// <param name="ExtraBits">Bits a sample above 8: 0, 2 or 4.</param>
 /// <param name="FullChroma">4:4:4: chroma planes as large as luma's.</param>
+/// <param name="SpatialLayers">More than 1: every picture is there so many times, each time better than before, as layers of one temporal unit; a decoder shows the last it takes.</param>
 internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool StillPicture = false, bool FullRange = false, (int Primaries, int Transfer, int Matrix)? Color = null, int ExtraBits = 0,
-    bool FullChroma = false)
+    bool FullChroma = false, int SpatialLayers = 1)
 {
     /// <summary>Bits a sample.</summary>
     public int BitDepth => 8 + ExtraBits;
@@ -234,6 +235,7 @@ internal static class Av1KeyframeFraming
             BitDepth = format.BitDepth,
             Monochrome = format.Monochrome,
             StillPicture = format.StillPicture,
+            SpatialLayers = Math.Max(1, format.SpatialLayers),   // (0: a default value of the struct)
             SubsamplingX = format.FullChroma ? 0 : 1,
             SubsamplingY = format.FullChroma ? 0 : 1,
             ColorRangeFull = format.FullRange,

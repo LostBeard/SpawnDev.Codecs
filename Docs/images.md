@@ -320,7 +320,9 @@ byte[] moving = await encoder.EncodeAnimationAsync(frames, width, height, frameC
   The first frame is also there as a still picture for readers without animations.
 - `BitDepth` 16 with `Lossless` and `InputFormat` `Rgba16` keeps all 16 bits: the file holds the upper 12 and the lower 4 as two pictures and says how to add them (a sample transform, as
   libavif writes them). Readers that do not know that show the 12 bits.
-- Not written yet: 4:2:2 and layers.
+- `LayerQualities`, up to three numbers such as `[20, 50]`, puts rougher pictures in front of the whole one, each coded as what it adds to the one before. All first ones come first in the
+  file (alpha, then colours), so that a reader that shows them has a picture early on a slow line. The file is somewhat larger than without.
+- Not written yet: 4:2:2.
 
 `EncodeWithGainMapAsync` puts a second picture of the same thing into the file, for brighter displays, say: every reader shows the first one, and one that knows gain maps (ISO 21496-1) makes
 the second of it, or something between the two for a display between them.

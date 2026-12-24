@@ -31,8 +31,15 @@ public sealed record AvifDecodeOptions
     /// <summary>With <see cref="DisplayHeadroom"/>: give the result this transfer curve (H.273's code: 13 sRGB, 16 PQ, 18 HLG). Null: as for <see cref="OutputPrimaries"/>. Light the curve cannot hold is cut off.</summary>
     public int? OutputTransfer { get; init; }
 
+    /// <summary>
+    /// Of a picture with layers, show this one: 0 is the roughest, each further one is better. The part of the file up to its end (<see cref="AvifFileInfo.LayerEnds"/>) is enough, so it can be
+    /// shown while the rest is still on its way. Null, the default, or a number the file does not have: the best there is.
+    /// </summary>
+    public int? Layer { get; init; }
+
     internal void Validate()
     {
+        if (Layer < 0) throw new ArgumentOutOfRangeException(nameof(Layer), Layer, "0 or more.");
         if (DisplayHeadroom is { } h && !(h >= 0 && double.IsFinite(h))) throw new ArgumentOutOfRangeException(nameof(DisplayHeadroom), h, "0 or more, and finite.");
         if (DisplayHeadroom == null && (OutputPrimaries ?? OutputTransfer) != null) throw new ArgumentException($"{nameof(OutputPrimaries)} and {nameof(OutputTransfer)} need a {nameof(DisplayHeadroom)}.");
     }
@@ -84,6 +91,12 @@ public sealed record AvifEncodeOptions
 
     /// <summary>And down.</summary>
     public int GridRows { get; init; } = 1;
+
+    /// <summary>
+    /// Still pictures: the qualities of up to three rougher pictures that come first in the file, each coded as what it adds to the one before, so that a reader that shows them (a browser on a
+    /// slow line) has something to show early; <see cref="Quality"/> is that of the whole one. The file is somewhat larger than without. Null: none.
+    /// </summary>
+    public IReadOnlyList<int>? LayerQualities { get; init; }
 
     /// <summary>The same for the alpha of pictures with transparency. Null: <see cref="Quality"/>.</summary>
     public int? AlphaQuality { get; init; }
@@ -191,9 +204,12 @@ public sealed record AvifGainMapOptions
 /// primary item instead.</param>
 /// <param name="AppliedHeadroom">Of the facts for options with <see cref="AvifDecodeOptions.DisplayHeadroom"/>: the headroom the gain map is applied for, which lies in what the file has;
 /// null when none is applied. <paramref name="ColorPrimaries"/> and <paramref name="TransferCharacteristics"/> are the result's then.</param>
+/// <param name="LayerEnds">Of a picture with layers: how many bytes of the file, from its start, <see cref="AvifDecodeOptions.Layer"/> 0, 1, ... need. (Not with a gain map:
+/// that lies behind them.) Null: there are none, or the file does not say where they lie.</param>
 public sealed record AvifFileInfo(
     ImageInfo Info, ChromaSampling Chroma, bool Monochrome, bool Premultiplied, int ColorPrimaries, int TransferCharacteristics, int MatrixCoefficients, bool FullRange,
-    bool IsSequence, int GridColumns, int GridRows, (int X, int Y, int Width, int Height)? CleanAperture, bool HasGainMap, double? AppliedHeadroom = null, bool IsComputed = false);
+    bool IsSequence, int GridColumns, int GridRows, (int X, int Y, int Width, int Height)? CleanAperture, bool HasGainMap, double? AppliedHeadroom = null, bool IsComputed = false,
+    IReadOnlyList<long>? LayerEnds = null);
 
 /// <summary>The metadata blocks of an AVIF file, null where there is none.</summary>
 /// <param name="IccProfile">The colour profile (it is not applied to the pixels).</param>

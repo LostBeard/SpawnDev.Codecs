@@ -90,6 +90,7 @@ public sealed class AvifEncoderGpu : IDisposable
         var (columns, rows, cellWidth, cellHeight) = CellsOf(width, height, o);
         long pictures = Math.Max(pictureCount, columns * rows);
         if (o.BitDepth == 16) pictures *= 2;
+        pictures *= 1 + (o.LayerQualities?.Count ?? 0);
         return AvifWriter.MaxHead(checked((int)pictures), o)
             + pictures * ((long)Av1KeyframeEncoderGpu.MaxEncodedSize(cellWidth, cellHeight, ChromaOf(o) == ChromaSampling.Yuv444) + Av1KeyframeEncoderGpu.GetMaxEncodedSize(cellWidth, cellHeight));
     }
@@ -169,6 +170,12 @@ public sealed class AvifEncoderGpu : IDisposable
         if (matrix is 0 or 16 && chroma != ChromaSampling.Yuv444) throw new ArgumentException($"MatrixCoefficients {matrix} needs 4:4:4.", nameof(o));
         if (matrix == 16 && o.BitDepth == 8) throw new ArgumentException("MatrixCoefficients 16 (YCgCo-Re) needs two bits more than the colours have: a BitDepth of 10 or 12.", nameof(o));
         if (o.Lossless && matrix is not (0 or 16)) throw new ArgumentException($"Lossless needs MatrixCoefficients 0 (R, G and B themselves) or 16 (YCgCo-Re), not {matrix}.", nameof(o));
+        if (o.LayerQualities is { Count: > 0 } layers)
+        {
+            if (layers.Count > 3 || layers.Any(q => q is < 0 or > 100)) throw new ArgumentOutOfRangeException(nameof(o), "LayerQualities has up to three qualities of 0..100.");
+            if (animated) throw new ArgumentException("An animation has no layers.", nameof(o));
+            if (o.BitDepth == 16) throw new ArgumentException("A picture with 16 bits a sample has no layers.", nameof(o));
+        }
         if (o.GridColumns is < 0 or > 256 || o.GridRows is < 0 or > 256) throw new ArgumentOutOfRangeException(nameof(o), "GridColumns and GridRows are 1..256, or 0 for as many as are needed.");
         if (animated && (o.GridColumns != 1 || o.GridRows != 1)) throw new ArgumentException("An animation has no grid.", nameof(o));
         var (columns, rows, cellWidth, cellHeight) = CellsOf(width, height, o);
@@ -201,6 +208,7 @@ public sealed class AvifEncoderGpu : IDisposable
         int[]? delays = !animated ? null : o.FrameDelaysMs?.ToArray() ?? Enumerable.Repeat(o.FrameDelayMs, count).ToArray();
         var (storage, colours, alphas) = await CodePicturesAsync(pictures, width, height, delays, count, o);
         var map = codeMap == null ? null : await codeMap();
+        await LayOutAsync(colours, alphas, storage.Layers, new[] { storage.LowColour, storage.LowAlpha, map?.Stream });
         byte[] head = AvifWriter.Head(width, height, storage, colours, alphas, _codedLength, o.Orientation ?? AvifWriter.OrientationOf(o.Exif), delays, o, map);
         if ((long)head.Length + _codedLength > int.MaxValue) throw new InvalidOperationException("The file would exceed 2 GB.");
         return head;
@@ -258,8 +266,10 @@ public sealed class AvifEncoderGpu : IDisposable
             Prepare();
         }
 
-        // (the level a decoder must have depends on the pictures a second)
-        int rate = delays == null ? 1 : 1000, per = delays?.Min() ?? 1;
+        // the layers' quantizers but for the last one's, which is that of the picture
+        int[] rougher = o.LayerQualities?.Select(QIndex).ToArray() ?? Array.Empty<int>();
+        // (the level a decoder must have depends on the pictures a second: layers are as many)
+        int rate = delays == null ? 1 + rougher.Length : 1000, per = delays?.Min() ?? 1;
         var tiles = Av1Level.TileLayout(cellWidth, cellHeight, VideoFileEncoderGpu.Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, rate, per, Av1Level.MaximumParameters);
         int quality = o.Lossless ? 100 : o.Quality, quantizer = QIndex(quality), alphaQuantizer = QIndex(o.AlphaQuality ?? quality);
         var (colours, alphas) = await CodePartsAsync();
@@ -271,7 +281,7 @@ public sealed class AvifEncoderGpu : IDisposable
             Prepare();
             (lowColours, lowAlphas) = await CodePartsAsync();
         }
-        return (new(columns, rows, cellWidth, cellHeight, o.BitDepth == 16 ? 12 : format.BitDepth, format.Matrix, lowColours, lowAlphas), colours, alphas);
+        return (new(columns, rows, cellWidth, cellHeight, o.BitDepth == 16 ? 12 : format.BitDepth, format.Matrix, lowColours, lowAlphas, 1 + rougher.Length), colours, alphas);
 
         // codes the frames or cells in the format
         async Task<(AvifStream Colours, AvifStream? Alphas)> CodePartsAsync()
@@ -279,9 +289,11 @@ public sealed class AvifEncoderGpu : IDisposable
             int size = format.SampleBytes, pixels = cellWidth * cellHeight * size;
             int chroma = ((cellWidth + arg.SubsamplingX) >> arg.SubsamplingX) * ((cellHeight + arg.SubsamplingY) >> arg.SubsamplingY) * size;
             ArrayView1D<byte, Stride1D.Dense> y = planes.SubView(0, pixels), u = planes.SubView(arg.UAt, chroma), v = planes.SubView(arg.VAt, chroma), a = planes.SubView(arg.AlphaAt, pixels);
-            var colourCoder = Coder(ref _colour, animated, new Av1StreamFormat(grey, StillPicture: !animated, FullRange: true, (o.ColorPrimaries, o.TransferCharacteristics, format.Matrix),
-                format.BitDepth - 8, FullChroma: !grey && format.Chroma == ChromaSampling.Yuv444));
-            var alphaCoder = transparent ? Coder(ref _alpha, animated, new Av1StreamFormat(Monochrome: true, StillPicture: !animated, FullRange: true, ExtraBits: format.BitDepth - 8)) : null;
+            bool manyFrames = animated || rougher.Length > 0;
+            var colourCoder = Coder(ref _colour, manyFrames, new Av1StreamFormat(grey, StillPicture: !manyFrames, FullRange: true, (o.ColorPrimaries, o.TransferCharacteristics, format.Matrix),
+                format.BitDepth - 8, FullChroma: !grey && format.Chroma == ChromaSampling.Yuv444, SpatialLayers: 1 + rougher.Length));
+            var alphaCoder = transparent ? Coder(ref _alpha, manyFrames, new Av1StreamFormat(Monochrome: true, StillPicture: !manyFrames, FullRange: true, ExtraBits: format.BitDepth - 8,
+                SpatialLayers: 1 + rougher.Length)) : null;
             AvifStream? colourStream = null, alphaStream = null;
             for (int k = 0; k < parts; k++)
             {
@@ -292,29 +304,98 @@ public sealed class AvifEncoderGpu : IDisposable
             return (colourStream!, alphaStream);
         }
 
-        // codes a picture and adds it to its stream
+        // codes a picture, with its layers, and adds it to its stream
         async Task<AvifStream> AddAsync(AvifStream? stream, Av1InterFrameEncoderGpu coder, ArrayView1D<byte, Stride1D.Dense> first, ArrayView1D<byte, Stride1D.Dense> second,
             ArrayView1D<byte, Stride1D.Dense> third, bool monochrome, int q)
         {
+            for (int layer = 0; layer < rougher.Length; layer++) stream = await AddFrameAsync(stream, coder, first, second, third, monochrome, rougher[layer], layer);
+            return await AddFrameAsync(stream, coder, first, second, third, monochrome, q, rougher.Length);
+        }
+
+        async Task<AvifStream> AddFrameAsync(AvifStream? stream, Av1InterFrameEncoderGpu coder, ArrayView1D<byte, Stride1D.Dense> first, ArrayView1D<byte, Stride1D.Dense> second,
+            ArrayView1D<byte, Stride1D.Dense> third, bool monochrome, int q, int layer)
+        {
             var unit = _unit.Ensure(Av1KeyframeEncoderGpu.MaxEncodedSize(cellWidth, cellHeight, coder.Format.FullChroma));
-            int n = stream == null || !animated ? 0 : await coder.EncodeFrameAsync(first, second, third, cellWidth, cellHeight, q, tiles, unit, MostIntraPercent);
+            // (a layer is always coded from the one before)
+            int n = layer == 0 && (stream == null || !animated) ? 0 : await coder.EncodeFrameAsync(first, second, third, cellWidth, cellHeight, q, tiles, unit, layer > 0 ? 100 : MostIntraPercent);
             // the first one, or a new scene: more than the last frame that stands alone needed is no gain
-            bool key = n == 0 || n - DelimiterBytes > stream!.Samples.FindLast(s => s.Key).Length;
+            bool key = n == 0 || layer == 0 && n - DelimiterBytes > stream!.Samples.FindLast(s => s.Key).Length;
             if (key) n = await coder.EncodeKeyFrameAsync(first, second, third, cellWidth, cellHeight, q, tiles, unit, rate, per);
-            stream ??= new AvifStream(await ConfigurationAsync(unit, n), monochrome, new());
-            stream.Samples.Add(new AvifSample(_codedLength, n - DelimiterBytes, key));
+            stream ??= new AvifStream(coder.KeyFrameHeaders(cellWidth, cellHeight, tiles, rate, per), monochrome, new());
+            // (the header it has: the first that allows a frame as long as what is behind it)
+            int header = !key ? -1 : stream.Headers.FindIndex(h => h.MaxFrameObuBytes >= n - h.Prefix.Length);
+            if (key && header < 0) header = stream.Headers.Count - 1;
+            stream.Samples.Add(new AvifSample(_codedLength, n - DelimiterBytes, key, header, key ? stream.Headers[header].Prefix.Length - DelimiterBytes : 0));
             await KeepAsync(unit, DelimiterBytes, n - DelimiterBytes);
             return stream;
         }
     }
 
-    /// <summary>The av1C box's contents for the stream that begins with the key frame in <paramref name="unit"/>.</summary>
-    private static async Task<byte[]> ConfigurationAsync(ArrayView1D<byte, Stride1D.Dense> unit, int length)
+    /// <summary>
+    /// What can be said once all is coded: each stream gets one sequence header, that of the level its longest picture needs, and its av1C box. Where pictures began with another one, or have
+    /// layers, <see cref="_coded"/> is written anew: layers in the order a reader wants them, all first ones, then all second ones, alpha before colours, each with its number.
+    /// </summary>
+    private async Task LayOutAsync(AvifStream colours, AvifStream? alphas, int layers, AvifStream?[] others)
     {
-        byte[] start = await unit.SubView(0, Math.Min(length, 64)).CopyToHostAsync();
-        if (start[0] != 0x12 || start[1] != 0 || !Av1Isobmff.SplitHead(start, length, out _, out byte[] sequenceHeader) || sequenceHeader.Length == 0)
-            throw new InvalidOperationException("The AV1 encoder's key frame does not begin with a temporal delimiter and a sequence header.");
-        return Av1Isobmff.BuildAv1C(sequenceHeader);
+        var order = new List<(AvifStream Stream, int Index, int Layer)>();
+        for (int layer = 0; layer < layers; layer++)
+            for (int k = layer; k < colours.Samples.Count; k += layers)
+            {
+                if (alphas != null) order.Add((alphas, k, layer));
+                order.Add((colours, k, layer));
+            }
+        foreach (var other in others)
+            for (int k = 0; other != null && k < other.Samples.Count; k++) order.Add((other, k, -1));
+        // (without layers as they are)
+        if (layers == 1) order.Sort((a, b) => a.Stream.Samples[a.Index].From.CompareTo(b.Stream.Samples[b.Index].From));
+
+        bool moves = layers > 1;
+        var headers = new Dictionary<AvifStream, byte[]>(ReferenceEqualityComparer.Instance);
+        foreach (var stream in order.Select(x => x.Stream).Distinct(ReferenceEqualityComparer.Instance).Cast<AvifStream>())
+        {
+            long longest = stream.Samples.Max(s => s.Length - s.HeaderLength);
+            int header = stream.Headers.FindIndex(h => h.MaxFrameObuBytes >= longest);
+            if (header < 0) header = stream.Headers.Count - 1;
+            headers[stream] = stream.Headers[header].Prefix[DelimiterBytes..];
+            stream.Configuration = Av1Isobmff.BuildAv1C(headers[stream]);
+            moves |= stream.Samples.Any(s => s.Key && s.Header != header);
+        }
+        if (!moves) return;
+
+        var starts = new MemoryStream();
+        var copies = new List<(bool IsStart, int From, int To, int Length)>();
+        long at = 0;
+        foreach (var (stream, index, layer) in order)
+        {
+            var s = stream.Samples[index];
+            int startAt = (int)starts.Length, from = s.From + s.HeaderLength, length = s.Length - s.HeaderLength;
+            if (s.Key) starts.Write(headers[stream]);
+            int headerLength = (int)starts.Length - startAt;
+            if (layers > 1 && layer >= 0)
+            {
+                // the frame's OBU header with its extension: the layer
+                starts.WriteByte(Av1ObuAssembleKernel.FrameObuHeaderByte | 4);
+                starts.WriteByte((byte)(layer << 3));
+                (from, length) = (from + 1, length - 1);
+            }
+            int startLength = (int)starts.Length - startAt;
+            if (at + startLength + length > int.MaxValue) throw new InvalidOperationException("The file would exceed 2 GB.");
+            if (startLength > 0) copies.Add((true, startAt, (int)at, startLength));
+            copies.Add((false, from, (int)at + startLength, length));
+            stream.Samples[index] = s with { From = (int)at, Length = startLength + length, HeaderLength = headerLength };
+            at += startLength + length;
+        }
+        var start = _head.Ensure(starts.Length);
+        DeviceTransfer.Upload(start, starts.ToArray());
+        var laidOut = _accelerator.Allocate1D<byte>(at);
+        foreach (var (isStart, from, to, length) in copies)
+        {
+            _kernels.Copy(isStart ? start : _coded!.View, laidOut.View, from, to, length);
+            await _pacer.LaunchedAsync();
+        }
+        await _accelerator.SynchronizeAsync();
+        _coded!.Dispose();
+        (_coded, _codedLength) = (laidOut, (int)at);
     }
 
     /// <summary>Puts bytes behind the coded pictures there are.</summary>
