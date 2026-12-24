@@ -1,0 +1,138 @@
+# libopus 1.5.2-fixed, fixed point, intrinsics off
+name	rate	channels	application	sound	packets	settings	changes
+silk_c0	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=0	
+silk_c1	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=1	
+silk_c2	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=2	
+silk_c3	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=3	
+silk_c4	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=4	
+silk_c5	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=5	
+silk_c6	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=6	
+silk_c7	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=7	
+silk_c8	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=8	
+silk_c9	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=9	
+silk_nb_from8	8000	1	audio	voice	30	mode=silk,bw=nb,bitrate=10000,cx=5	
+silk_nb_from12	12000	1	audio	voice	30	mode=silk,bw=nb,bitrate=10000,cx=5	
+silk_nb_from16	16000	1	audio	voice	30	mode=silk,bw=nb,bitrate=10000,cx=5	
+silk_nb_from24	24000	1	audio	voice	30	mode=silk,bw=nb,bitrate=10000,cx=5	
+silk_nb_from48	48000	1	audio	voice	30	mode=silk,bw=nb,bitrate=10000,cx=5	
+silk_mb_from12	12000	1	audio	voice	30	mode=silk,bw=mb,bitrate=14000,cx=5	
+silk_mb_from16	16000	1	audio	voice	30	mode=silk,bw=mb,bitrate=14000,cx=5	
+silk_mb_from24	24000	1	audio	voice	30	mode=silk,bw=mb,bitrate=14000,cx=5	
+silk_mb_from48	48000	1	audio	voice	30	mode=silk,bw=mb,bitrate=14000,cx=5	
+silk_wb_from16	16000	1	audio	voice	30	mode=silk,bw=wb,bitrate=20000,cx=5	
+silk_wb_from24	24000	1	audio	voice	30	mode=silk,bw=wb,bitrate=20000,cx=5	
+silk_wb_from48	48000	1	audio	voice	30	mode=silk,bw=wb,bitrate=20000,cx=5	
+silk_10ms	16000	1	audio	voice	100	mode=silk,bw=wb,bitrate=18000,cx=5,us=10000	
+silk_40ms	16000	1	audio	voice	25	mode=silk,bw=wb,bitrate=18000,cx=5,us=40000	
+silk_60ms	16000	1	audio	voice	16	mode=silk,bw=wb,bitrate=18000,cx=5,us=60000	
+silk_80ms	16000	1	audio	voice	12	mode=silk,bw=wb,bitrate=18000,cx=5,us=80000	
+silk_100ms	16000	1	audio	voice	12	mode=silk,bw=wb,bitrate=18000,cx=5,us=100000	
+silk_120ms	16000	1	audio	voice	12	mode=silk,bw=wb,bitrate=18000,cx=5,us=120000	
+silk_durations	16000	1	audio	voice	48	mode=silk,bw=wb,bitrate=18000,cx=3	8:us=60000|14:us=10000|24:us=40000|30:us=20000|38:us=120000|42:us=20000
+silk_cbr_6k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=6000,cx=4,vbr=0	
+silk_cbr_12k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=12000,cx=4,vbr=0	
+silk_cbr_24k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=24000,cx=4,vbr=0	
+silk_cbr_40k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=40000,cx=4,vbr=0	
+silk_cbr_60ms	16000	1	audio	voice	14	mode=silk,bw=wb,bitrate=16000,cx=4,us=60000,vbr=0	
+silk_cbr_120ms	16000	1	audio	voice	8	mode=silk,bw=wb,bitrate=16000,cx=4,us=120000,vbr=0	
+silk_vbr_6k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=6000,cx=4,cvbr=0	
+silk_vbr_12k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=12000,cx=4,cvbr=0	
+silk_vbr_24k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=24000,cx=4,cvbr=0	
+silk_vbr_40k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=40000,cx=4,cvbr=0	
+silk_vbr_60ms	16000	1	audio	voice	14	mode=silk,bw=wb,bitrate=16000,cx=4,us=60000,cvbr=0	
+silk_vbr_120ms	16000	1	audio	voice	8	mode=silk,bw=wb,bitrate=16000,cx=4,us=120000,cvbr=0	
+silk_cvbr_6k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=6000,cx=4,cvbr=1	
+silk_cvbr_12k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=12000,cx=4,cvbr=1	
+silk_cvbr_24k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=24000,cx=4,cvbr=1	
+silk_cvbr_40k	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=40000,cx=4,cvbr=1	
+silk_cvbr_60ms	16000	1	audio	voice	14	mode=silk,bw=wb,bitrate=16000,cx=4,us=60000,cvbr=1	
+silk_cvbr_120ms	16000	1	audio	voice	8	mode=silk,bw=wb,bitrate=16000,cx=4,us=120000,cvbr=1	
+silk_tight	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=5,max=30	
+silk_tighter	16000	1	audio	voice	40	mode=silk,bw=nb,bitrate=8000,cx=5,max=12	
+silk_max	16000	1	audio	voice	20	mode=silk,bw=wb,bitrate=max,cx=5,max=200	
+silk_stereo_c0	16000	2	audio	voice	30	mode=silk,bw=wb,bitrate=32000,cx=0	
+silk_stereo_c1	16000	2	audio	voice	30	mode=silk,bw=wb,bitrate=32000,cx=1	
+silk_stereo_c2	16000	2	audio	voice	30	mode=silk,bw=wb,bitrate=32000,cx=2	
+silk_stereo_c6	16000	2	audio	voice	30	mode=silk,bw=wb,bitrate=32000,cx=6	
+silk_stereo_c9	16000	2	audio	voice	30	mode=silk,bw=wb,bitrate=32000,cx=9	
+silk_stereo_nb	16000	2	audio	voice	30	mode=silk,bw=nb,bitrate=20000,cx=5	
+silk_stereo_60ms	16000	2	audio	voice	14	mode=silk,bw=wb,bitrate=30000,cx=5,us=60000	
+silk_stereo_cbr	16000	2	audio	voice	30	mode=silk,bw=wb,bitrate=30000,cx=5,vbr=0	
+silk_stereo_low	16000	2	audio	voice	40	mode=silk,bw=wb,bitrate=19000,cx=5,fc=2	
+silk_stereo_mono_stereo	16000	2	audio	voice	60	mode=silk,bw=wb,bitrate=32000,cx=5	15:bitrate=12000|35:bitrate=32000
+silk_stereo_mono_80ms	16000	2	audio	voice	12	mode=silk,bw=wb,bitrate=32000,cx=5,us=80000	4:bitrate=12000|8:bitrate=32000
+silk_stereo_forcemono	16000	2	audio	voice	30	mode=silk,bw=wb,bitrate=20000,cx=5,fc=1	
+silk_fec_loss3	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=24000,cx=5,fec=1,loss=3	
+silk_fec_loss10	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=24000,cx=5,fec=1,loss=10	
+silk_fec_loss25	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=24000,cx=5,fec=1,loss=25	
+silk_fec_40ms	16000	1	audio	voice	20	mode=silk,bw=wb,bitrate=24000,cx=5,fec=1,loss=15,us=40000	
+silk_fec_60ms	16000	1	audio	voice	14	mode=silk,bw=wb,bitrate=24000,cx=5,fec=1,loss=15,us=60000	
+silk_fec_stereo	16000	2	audio	voice	30	mode=silk,bw=wb,bitrate=40000,cx=5,fec=1,loss=15	
+silk_fec_stereo_60ms	16000	2	audio	voice	12	mode=silk,bw=wb,bitrate=40000,cx=2,fec=1,loss=15,us=60000	
+silk_fec_narrower	16000	1	audio	voice	40	mode=silk,bw=auto,bitrate=13000,cx=5,fec=1,loss=20	
+silk_fec_onoff	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=24000,cx=1,fec=1,loss=15	12:fec=0|20:fec=1|30:loss=0
+silk_fec_c0	16000	1	audio	voice	30	mode=silk,bw=wb,bitrate=24000,cx=0,fec=1,loss=15	
+silk_dtx_10ms	16000	1	audio	pauses	400	mode=silk,bw=wb,bitrate=18000,cx=3,dtx=1,us=10000	
+silk_dtx_20ms	16000	1	audio	pauses	200	mode=silk,bw=wb,bitrate=18000,cx=3,dtx=1,us=20000	
+silk_dtx_60ms	16000	1	audio	pauses	66	mode=silk,bw=wb,bitrate=18000,cx=3,dtx=1,us=60000	
+silk_dtx_hiss	16000	1	audio	hiss	200	mode=silk,bw=wb,bitrate=18000,cx=3,dtx=1	
+silk_dtx_cbr	16000	1	audio	pauses	200	mode=silk,bw=wb,bitrate=18000,cx=3,dtx=1,vbr=0	
+silk_dtx_120ms	16000	1	audio	pauses	33	mode=silk,bw=wb,bitrate=18000,cx=3,dtx=1,us=120000	
+silk_dtx_stereo	16000	2	audio	pauses	150	mode=silk,bw=wb,bitrate=32000,cx=3,dtx=1	
+silk_voip	16000	1	voip	voice	100	mode=silk,bw=wb,bitrate=20000,cx=5	
+silk_voip_48k	48000	1	voip	voice	60	mode=silk,bw=wb,bitrate=20000,cx=5	
+silk_nopred	16000	1	audio	voice	30	mode=silk,bw=wb,bitrate=24000,cx=5,pred=1	
+silk_nopred_60ms_stereo	16000	2	audio	voice	12	mode=silk,bw=wb,bitrate=36000,cx=5,pred=1,us=60000	
+silk_reset	16000	1	audio	voice	40	mode=silk,bw=wb,bitrate=20000,cx=5	20:reset=1
+silk_bandwidths	16000	1	audio	pauses	420	mode=silk,bitrate=20000,cx=2	60:bitrate=7000|230:bitrate=20000
+silk_bandwidths_60ms	16000	1	audio	pauses	150	mode=silk,bitrate=20000,cx=2,us=60000	20:bitrate=7000|80:bitrate=20000
+silk_bandwidths_stereo	16000	2	audio	pauses	420	mode=silk,bitrate=36000,cx=1,fc=2	60:bitrate=9000|230:bitrate=36000
+silk_maxbw	16000	1	audio	voice	40	mode=silk,bitrate=20000,cx=2,maxbw=mb	
+hybrid_swb_10ms_mono	48000	1	audio	voice	40	mode=silk,bw=swb,bitrate=28000,cx=5,us=10000	
+hybrid_swb_10ms_stereo	48000	2	audio	voice	40	mode=silk,bw=swb,bitrate=44000,cx=5,us=10000	
+hybrid_swb_20ms_mono	48000	1	audio	voice	40	mode=silk,bw=swb,bitrate=28000,cx=5,us=20000	
+hybrid_swb_20ms_stereo	48000	2	audio	voice	40	mode=silk,bw=swb,bitrate=44000,cx=5,us=20000	
+hybrid_fb_10ms_mono	48000	1	audio	voice	40	mode=silk,bw=fb,bitrate=28000,cx=5,us=10000	
+hybrid_fb_10ms_stereo	48000	2	audio	voice	40	mode=silk,bw=fb,bitrate=44000,cx=5,us=10000	
+hybrid_fb_20ms_mono	48000	1	audio	voice	40	mode=silk,bw=fb,bitrate=28000,cx=5,us=20000	
+hybrid_fb_20ms_stereo	48000	2	audio	voice	40	mode=silk,bw=fb,bitrate=44000,cx=5,us=20000	
+hybrid_c0	48000	1	audio	voice	30	mode=silk,bw=fb,bitrate=32000,cx=0	
+hybrid_c1	48000	1	audio	voice	30	mode=silk,bw=fb,bitrate=32000,cx=1	
+hybrid_c2	48000	1	audio	voice	30	mode=silk,bw=fb,bitrate=32000,cx=2	
+hybrid_c3	48000	1	audio	voice	30	mode=silk,bw=fb,bitrate=32000,cx=3	
+hybrid_c4	48000	1	audio	voice	30	mode=silk,bw=fb,bitrate=32000,cx=4	
+hybrid_c7	48000	1	audio	voice	30	mode=silk,bw=fb,bitrate=32000,cx=7	
+hybrid_c9	48000	1	audio	voice	30	mode=silk,bw=fb,bitrate=32000,cx=9	
+hybrid_cbr	48000	1	audio	voice	40	mode=silk,bw=fb,bitrate=32000,cx=5,vbr=0	
+hybrid_cbr_10ms_stereo	48000	2	audio	voice	40	mode=silk,bw=fb,bitrate=48000,cx=5,vbr=0,us=10000	
+hybrid_vbr	48000	1	audio	voice	40	mode=silk,bw=fb,bitrate=32000,cx=5,cvbr=0	
+hybrid_low	48000	1	audio	voice	40	mode=silk,bw=fb,bitrate=16000,cx=5	
+hybrid_24k	24000	1	audio	voice	40	mode=silk,bw=swb,bitrate=26000,cx=5	
+hybrid_40ms	48000	1	audio	voice	20	mode=silk,bw=fb,bitrate=32000,cx=5,us=40000	
+hybrid_60ms_cbr	48000	1	audio	voice	14	mode=silk,bw=fb,bitrate=32000,cx=5,us=60000,vbr=0	
+hybrid_fec	48000	1	audio	voice	40	mode=silk,bw=fb,bitrate=36000,cx=5,fec=1,loss=15	
+hybrid_fec_stereo	48000	2	audio	voice	30	mode=silk,bw=fb,bitrate=56000,cx=5,fec=1,loss=15	
+hybrid_dtx	48000	1	audio	pauses	200	mode=silk,bw=fb,bitrate=32000,cx=3,dtx=1	
+hybrid_voip_stereo	48000	2	voip	voice	40	mode=silk,bw=fb,bitrate=48000,cx=5	
+hybrid_nopred	48000	1	audio	voice	30	mode=silk,bw=fb,bitrate=36000,cx=5,pred=1	
+hybrid_tight	48000	1	audio	voice	40	mode=silk,bw=fb,bitrate=30000,cx=5,max=50	
+hybrid_stereo_mono	48000	2	audio	voice	50	mode=silk,bw=fb,bitrate=44000,cx=5	15:bitrate=16000|35:bitrate=44000
+modes_silk_celt	48000	1	audio	voice	60	mode=silk,bw=wb,bitrate=24000,cx=5	15:mode=celt|30:mode=silk|45:mode=celt
+modes_silk_celt_cbr	48000	1	audio	voice	60	mode=silk,bw=wb,bitrate=24000,cx=5,vbr=0	15:mode=celt|30:mode=silk|45:mode=celt
+modes_silk_celt_60ms	48000	1	audio	voice	24	mode=silk,bw=wb,bitrate=24000,cx=5,us=60000	6:mode=celt|12:mode=silk|18:mode=celt
+modes_silk_celt_10ms	48000	1	audio	voice	60	mode=silk,bw=wb,bitrate=24000,cx=5,us=10000	15:mode=celt|30:mode=silk|45:mode=celt
+modes_silk_celt_stereo	48000	2	audio	voice	60	mode=silk,bw=wb,bitrate=40000,cx=5	15:mode=celt|30:mode=silk|45:mode=celt
+modes_hybrid_celt	48000	1	audio	voice	60	mode=silk,bw=fb,bitrate=36000,cx=5	15:mode=celt|30:mode=silk|45:mode=celt
+modes_hybrid_celt_cbr_stereo	48000	2	audio	voice	60	mode=silk,bw=fb,bitrate=48000,cx=5,vbr=0	15:mode=celt|30:mode=silk|45:mode=celt
+modes_hybrid_celt_40ms	48000	1	audio	voice	30	mode=silk,bw=fb,bitrate=36000,cx=5,us=40000	8:mode=celt|16:mode=silk|24:mode=celt
+modes_silk_hybrid	48000	1	audio	voice	60	mode=silk,bw=wb,bitrate=28000,cx=5	15:bw=fb|30:bw=wb|45:bw=swb
+modes_short	48000	1	audio	voice	60	mode=silk,bw=wb,bitrate=32000,cx=5	15:us=5000|30:us=20000|45:us=2500
+modes_low_rate	48000	1	audio	voice	60	mode=silk,bw=wb,bitrate=12000,cx=5	15:mode=celt|30:mode=silk|45:mode=celt
+auto_mono_rates	48000	1	audio	pauses	200	bitrate=12000,cx=5	40:bitrate=24000|80:bitrate=48000|120:bitrate=80000|160:bitrate=20000
+auto_stereo_rates	48000	2	audio	pauses	200	bitrate=16000,cx=5	40:bitrate=32000|80:bitrate=48000|120:bitrate=96000|160:bitrate=24000
+auto_voip_stereo	48000	2	voip	voice	100	bitrate=50000,cx=5	25:bitrate=56000|50:bitrate=62000|75:bitrate=46000
+auto_voice_music	48000	1	audio	voice	80	bitrate=32000,cx=5,signal=voice	20:signal=music|40:signal=voice|60:signal=auto
+auto_fec	48000	2	audio	voice	60	bitrate=64000,cx=5,fec=1,loss=20,vbr=0	20:fec=2|40:signal=music
+auto_dtx_voip	16000	1	voip	pauses	200	bitrate=20000,cx=5,dtx=1	
+auto_defaults	48000	2	audio	voice	100		
+auto_too_small	48000	1	audio	voice	60	bitrate=5000,cx=5,us=10000	20:max=2|40:max=1500

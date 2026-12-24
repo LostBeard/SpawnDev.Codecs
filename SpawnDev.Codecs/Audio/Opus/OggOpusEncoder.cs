@@ -51,6 +51,15 @@ public sealed record OggOpusEncodeOptions
     /// <summary>The encoder application (OPUS_SET_APPLICATION).</summary>
     public OpusEncoderApplication Application { get; init; } = OpusEncoderApplication.Audio;
 
+    /// <summary>The coder: CELT (the default), SILK, which is better for speech at low rates, or whichever libopus would take (<see cref="OpusEncoderGpu.Mode"/>).</summary>
+    public OpusEncoderMode Mode { get; init; } = OpusEncoderMode.Celt;
+
+    /// <summary>Redundant frames against packet loss, in SILK packets (OPUS_SET_INBAND_FEC); they take <see cref="PacketLossPercent"/> to be above zero.</summary>
+    public OpusInbandFec InbandFec { get; init; }
+
+    /// <summary>Packets of one or two bytes during silence, for SILK (OPUS_SET_DTX).</summary>
+    public bool Dtx { get; init; }
+
     /// <summary>Expected packet loss in percent, 0..100 (OPUS_SET_PACKET_LOSS_PERC).</summary>
     public int PacketLossPercent { get; init; }
 
@@ -356,6 +365,9 @@ public static class OggOpusEncoder
             Complexity = options.Complexity,
             Vbr = options.Vbr,
             VbrConstraint = options.VbrConstraint,
+            Mode = options.Mode,
+            InbandFec = options.InbandFec,
+            Dtx = options.Dtx,
             Bandwidth = options.Bandwidth,
             MaxBandwidth = options.MaxBandwidth,
             Signal = options.Signal,
@@ -373,6 +385,9 @@ public static class OggOpusEncoder
             multi.Complexity = options.Complexity;
             multi.Vbr = options.Vbr;
             multi.VbrConstraint = options.VbrConstraint;
+            multi.Mode = options.Mode;
+            multi.InbandFec = options.InbandFec;
+            multi.Dtx = options.Dtx;
             multi.Bandwidth = options.Bandwidth;
             multi.MaxBandwidth = options.MaxBandwidth;
             multi.Signal = options.Signal;

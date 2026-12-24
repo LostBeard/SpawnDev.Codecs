@@ -230,7 +230,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
     public OpusEncoderApplication Application => _streams[0].Application;
 
     /// <summary>One stream's encoder (OPUS_MULTISTREAM_GET_ENCODER_STATE), for a setting that only this stream is to have. Its bitrate is set anew for each packet; so are the bandwidth and,
-    /// for a stereo stream, the forced channels of a surround sound.</summary>
+    /// for a stereo stream, the forced channels and the coder of a surround sound.</summary>
     public OpusEncoderGpu GetStreamEncoder(int stream) => _streams[stream];
 
     /// <summary>Bits per second of all streams together (OPUS_SET_BITRATE): 500..300000 for each channel, <see cref="OpusEncoderGpu.BitrateAuto"/> (the default) or
@@ -264,6 +264,17 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
 
     /// <summary>The signal type hint for every stream (<see cref="OpusEncoderGpu.Signal"/>).</summary>
     public OpusEncoderSignal Signal { get => _streams[0].Signal; set => Set(s => s.Signal = value); }
+
+    /// <summary>The coder of every stream (<see cref="OpusEncoderGpu.Mode"/>). Ambisonics and the stereo streams of a surround sound are CELT whatever is set here: the place of a sound
+    /// would not survive another.</summary>
+    public OpusEncoderMode Mode { get => _streamMode; set => Set(s => s.Mode = _streamMode = value); }
+    private OpusEncoderMode _streamMode = OpusEncoderMode.Celt;
+
+    /// <summary>Redundant frames against packet loss in every stream that is SILK (<see cref="OpusEncoderGpu.InbandFec"/>).</summary>
+    public OpusInbandFec InbandFec { get => _streams[0].InbandFec; set => Set(s => s.InbandFec = value); }
+
+    /// <summary>Discontinuous transmission for every stream that is SILK (<see cref="OpusEncoderGpu.Dtx"/>).</summary>
+    public bool Dtx { get => _streams[0].Dtx; set => Set(s => s.Dtx = value); }
 
     /// <summary>Forced channels of every stream (<see cref="OpusEncoderGpu.ForceChannels"/>): null for automatic, 1, or 2 if all streams are stereo. The stereo streams of a surround sound
     /// stay stereo.</summary>
@@ -408,6 +419,7 @@ public sealed class OpusMultistreamEncoderGpu : IDisposable
         for (int s = 0; s < streams; s++)
         {
             _streams[s].Bitrate = rates[s];
+            if (_kind == Kind.Ambisonics || _kind == Kind.Surround && s < CoupledCount) _streams[s].Mode = OpusEncoderMode.Celt;
             if (_kind != Kind.Surround) continue;
             int equivRate = _bitrate;
             if (perSecond > 50) equivRate -= 60 * (perSecond - 50) * ChannelCount;

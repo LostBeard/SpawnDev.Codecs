@@ -59,6 +59,7 @@
 		<EmbeddedResource Include="TestData\Jpeg\*" />
 		<EmbeddedResource Include="TestData\Opus\*" />
 		<EmbeddedResource Include="TestData\OpusEnc\*.pcmin;TestData\OpusEnc\*.opusp;TestData\OpusEnc\*.rng;TestData\OpusEnc\*.celtin;TestData\OpusEnc\manifest.tsv" />
+		<EmbeddedResource Include="TestData\OpusEncSpeech\*" />
 		<EmbeddedResource Include="TestData\WebPYuv\*" />
 		<EmbeddedResource Include="TestData\Yuv420Rgb16\*" />
 		<!-- YuvToRgbGpu and the loaders in every format, against ffmpeg: scripts/video/make_yuv_rgb_fixtures.py -->

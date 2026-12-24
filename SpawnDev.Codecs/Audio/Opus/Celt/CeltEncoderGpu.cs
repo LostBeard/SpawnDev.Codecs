@@ -6,7 +6,7 @@
 // CeltEnergyEncGpu, CeltRateEncGpu and CeltQuantBandsEncGpu; the host only allocates, uploads the CTLs of each call and
 // dispatches (SpawnDev.Codecs' host-is-coordinator rule).
 //
-// Scope: the Opus layer's CELT calls (enc == NULL here: the Opus layer's CELT-only frames start the range coder at tell 1),
+// Scope: the Opus layer's CELT calls: whole frames, and the bands from 17 on of a hybrid frame, which go on with the range coder that SILK leaves (Ctl.Continue);
 // no custom modes (signalling 0), no tonality analysis (libopus' fixed-point build runs it only at complexity 10). A stream of
 // a surround sound has an energy mask (OPUS_SET_ENERGY_MASK), which OpusMultistreamEncoderGpu puts into the work view.
 
@@ -20,7 +20,7 @@ namespace SpawnDev.Codecs.Audio.Opus.Celt;
 public static class CeltEncoderGpu
 {
     private const int Nb = CeltModeTables.NbEBands, Overlap = 120, ShortMdctSize = 120, MaxPeriod = CeltPrefilterGpu.MaxPeriod;
-    private const int SpreadNone = 0, SpreadNormal = 2, BitrateMax = -1;
+    private const int SpreadNone = 0, SpreadNormal = 2, SpreadAggressive = 3, BitrateMax = -1;
 
     /// <summary>The per-call CTL view layout (ints).</summary>
     public enum Ctl
@@ -32,8 +32,13 @@ public static class CeltEncoderGpu
         HasMask,
         /// <summary>Where the CELT bytes go in the out view, and where the byte count goes in the length view.</summary>
         OutAt, LengthAt,
+        /// <summary>1: the packet has begun already (enc != NULL), with the range coder whose ten ints are at <see cref="RangeCoder"/>, in the order of the SILK encoder's.</summary>
+        Continue,
+        /// <summary>SILK's kind of signal and quantization offset for a hybrid frame (CELT_SET_SILK_INFO); 0 after a reset.</summary>
+        SilkSignal, SilkOffset,
+        RangeCoder,
         /// <summary>Ints in the CTL view.</summary>
-        Count
+        Count = RangeCoder + 10
     }
 
     // state layout (ints)
@@ -63,7 +68,7 @@ public static class CeltEncoderGpu
     private const int VEnc = 0, VStorage = 10, VNb = 11, VNbAvail = 12, VTotalBits = 13, VEffBytes = 14, VVbrRate = 15, VEquivRate = 16,
         VLM = 17, VSilence = 18, VPitch = 19, VGain1 = 20, VTapset = 21, VPfOn = 22, VTransient = 23, VShortBlocks = 24, VTfEstimate = 25,
         VTransDisabled = 26, VTemporalVbr = 27, VMaxDepth = 28, VTotBoost = 29, VTfSelect = 30, VDual = 31, VIntensity = 32, VCoded = 33,
-        VBalance = 34, VAntiCollapseRsv = 35, VValid = 36, VSurroundMasking = 37, VSurroundTrim = 38;
+        VBalance = 34, VAntiCollapseRsv = 35, VValid = 36, VSurroundMasking = 37, VSurroundTrim = 38, VTell0 = 39;
 
     private static void SaveEnc(ArrayView<int> w, int at, ref OpusRangeEncoderGpuState e)
     {
@@ -194,6 +199,15 @@ public static class CeltEncoderGpu
         int M = 1 << LM;
         int N = M * ShortMdctSize;
         int tell0_frac = 1, tell = 1, nbFilledBytes = 0;
+        uint storage = (uint)nbCompressedBytes;
+        var enc = OpusRangeEncoderGpu.Init();
+        if (ctl[ctlAt + (int)Ctl.Continue] != 0)
+        {
+            enc = LoadEnc(ctl, ctlAt + (int)Ctl.RangeCoder);
+            tell0_frac = (int)OpusRangeEncoderGpu.TellFrac(ref enc);
+            tell = OpusRangeEncoderGpu.Tell(ref enc);
+            nbFilledBytes = (tell + 4) >> 3;
+        }
         // Can't produce more than 1275 output bytes
         nbCompressedBytes = IMIN(nbCompressedBytes, 1275);
         int nbAvailableBytes = nbCompressedBytes - nbFilledBytes;
@@ -208,13 +222,17 @@ public static class CeltEncoderGpu
         {
             vbr_rate = 0;
             int tmp = bitrate * frame_size;
-            if (bitrate != BitrateMax) nbCompressedBytes = IMAX(2, IMIN(nbCompressedBytes, (tmp + 4 * 48000) / (8 * 48000)));
+            if (tell > 1) tmp += tell * 48000;
+            if (bitrate != BitrateMax)
+            {
+                nbCompressedBytes = IMAX(2, IMIN(nbCompressedBytes, (tmp + 4 * 48000) / (8 * 48000)));
+                storage = (uint)nbCompressedBytes;                                            // nothing is at the end so far
+            }
             effectiveBytes = nbCompressedBytes - nbFilledBytes;
         }
         int equiv_rate = (nbCompressedBytes * 8 * 50 << (3 - LM)) - (40 * C + 20) * ((400 >> LM) - 50);
         if (bitrate != BitrateMax) equiv_rate = IMIN(equiv_rate, bitrate - (40 * C + 20) * ((400 >> LM) - 50));
-        var enc = OpusRangeEncoderGpu.Init();
-        uint storage = (uint)nbCompressedBytes;
+        storage = (uint)IMIN((int)storage, 1275);
         if (vbr_rate > 0 && constrained_vbr != 0)
         {
             // The max bit-rate allowed in VBR mode, up front so that the bust-prevention logic triggers correctly.
@@ -289,10 +307,11 @@ public static class CeltEncoderGpu
         w[R + RPfOn] = pf_on; w[R + RPitch] = pitch_index; w[R + RGain] = gain1; w[R + RQg] = qg;
 
         int isTransient = 0, shortBlocks = 0, tf_chan = 0, weak_transient = 0, transient_got_disabled = 0;
+        // a hybrid frame with few bytes for CELT and no voice in it
+        int fewBytes = hybrid != 0 && effectiveBytes < 15 && ctl[ctlAt + (int)Ctl.SilkSignal] != 2 ? 1 : 0;
         if (complexity >= 1 && lfe == 0)
         {
-            // allow_weak_transients needs hybrid mode
-            isTransient = CeltEncoderAnalysisGpu.TransientAnalysis(mode, w, inAt, N + Overlap, CC, ref tf_estimate, ref tf_chan, 0,
+            isTransient = CeltEncoderAnalysisGpu.TransientAnalysis(mode, w, inAt, N + Overlap, CC, ref tf_estimate, ref tf_chan, fewBytes,
                 ref weak_transient, scr);
         }
         if (LM > 0 && OpusRangeEncoderGpu.Tell(ref enc) + 3 <= total_bits)
@@ -392,8 +411,10 @@ public static class CeltEncoderGpu
         }
         else
         {
-            for (int i = 0; i < end; i++) w[tf_res + i] = isTransient;
-            tf_select = 0;
+            // weak transients: short blocks with the resolution of long ones; few bytes: the signal for a transient changes the resolution for all bands at once
+            int resolution = weak_transient != 0 ? 1 : fewBytes != 0 ? 0 : isTransient;
+            for (int i = 0; i < end; i++) w[tf_res + i] = resolution;
+            tf_select = weak_transient == 0 && fewBytes != 0 ? isTransient : 0;
         }
         w[R + RTfSelect] = tf_select;
         SaveEnc(w, V + VEnc, ref enc);
@@ -402,7 +423,7 @@ public static class CeltEncoderGpu
         w[V + VSilence] = silence; w[V + VPitch] = pitch_index; w[V + VGain1] = gain1; w[V + VTapset] = prefilter_tapset; w[V + VPfOn] = pf_on;
         w[V + VTransient] = isTransient; w[V + VShortBlocks] = shortBlocks; w[V + VTfEstimate] = tf_estimate;
         w[V + VTransDisabled] = transient_got_disabled; w[V + VTemporalVbr] = temporal_vbr; w[V + VMaxDepth] = maxDepth;
-        w[V + VTotBoost] = tot_boost; w[V + VTfSelect] = tf_select; w[V + VValid] = 1;
+        w[V + VTotBoost] = tot_boost; w[V + VTfSelect] = tf_select; w[V + VTell0] = tell0_frac; w[V + VValid] = 1;
     }
 
     /// <summary>Stage 2: coarse energy, tf, spreading, dynalloc boosts, stereo decisions, trim, VBR, the allocation and fine energy.</summary>
@@ -455,6 +476,7 @@ public static class CeltEncoderGpu
                 st[s + STapset] = 0;
                 st[s + SSpread] = SpreadNormal;
             }
+            else if (hybrid != 0) st[s + SSpread] = complexity == 0 ? SpreadNone : isTransient != 0 ? SpreadNormal : SpreadAggressive;
             else if (shortBlocks != 0 || complexity < 3 || nbAvailableBytes < 10 * C)
             {
                 st[s + SSpread] = complexity == 0 ? SpreadNone : SpreadNormal;
@@ -535,15 +557,30 @@ public static class CeltEncoderGpu
             int lm_diff = 3 - LM;
             // Don't attempt to use more than 510 kb/s, even for frames smaller than 20 ms.
             nbCompressedBytes = IMIN(nbCompressedBytes, 1275 >> (3 - LM));
-            int base_target = vbr_rate - ((40 * C + 20) << BITRES);
+            int base_target = hybrid == 0 ? vbr_rate - ((40 * C + 20) << BITRES) : IMAX(0, vbr_rate - ((9 * C + 4) << BITRES));
             if (constrained_vbr != 0) base_target += st[s + SVbrOffset] >> lm_diff;
-            int target = ComputeVbr(mode, base_target, LM, equiv_rate, st[s + SLastCodedBands], C, st[s + SIntensity], constrained_vbr,
-                st[s + SStereoSaving], tot_boost, tf_estimate, maxDepth, lfe, ctl[ctlAt + (int)Ctl.HasMask], w[V + VSurroundMasking], temporal_vbr);
+            int target = base_target;
+            if (hybrid == 0)
+                target = ComputeVbr(mode, base_target, LM, equiv_rate, st[s + SLastCodedBands], C, st[s + SIntensity], constrained_vbr,
+                    st[s + SStereoSaving], tot_boost, tf_estimate, maxDepth, lfe, ctl[ctlAt + (int)Ctl.HasMask], w[V + VSurroundMasking], temporal_vbr);
+            else
+            {
+                // Tonal frames (offset < 100) need more bits than noisy ones (offset > 100)
+                int offset = ctl[ctlAt + (int)Ctl.SilkOffset];
+                if (offset < 100) target += 12 << BITRES >> lm_diff;
+                if (offset > 100) target -= 18 << BITRES >> lm_diff;
+                // Boost transients, with 0.25 as the average of tf_estimate
+                target += MULT16_16(tf_estimate - 4096, 50 << BITRES) >> 14;
+                // At least 50 bits for a strong transient, so that its shape comes through (QCONST16(.7f, 14))
+                if (tf_estimate > 11469) target = IMAX(target, 50 << BITRES);
+            }
             // The current offset is removed from the target and the space used so far is added
             target = target + tell;
             // The frame must not shrink so much that the encoder runs out of bits; 2 bytes of margin keep the decoder's
             // bust-prevention from triggering so far.
             int min_allowed = ((tell + total_boost + (1 << (BITRES + 3)) - 1) >> (BITRES + 3)) + 2;
+            // A hybrid frame needs the bits that the decoder's SILK / CELT redundancy check counts on (37)
+            if (hybrid != 0) min_allowed = IMAX(min_allowed, (w[V + VTell0] + (37 << BITRES) + total_boost + (1 << (BITRES + 3)) - 1) >> (BITRES + 3));
             nbAvailableBytes = (target + (1 << (BITRES + 2))) >> (BITRES + 3);
             nbAvailableBytes = IMAX(min_allowed, nbAvailableBytes);
             nbAvailableBytes = IMIN(nbCompressedBytes, nbAvailableBytes);
@@ -723,7 +760,7 @@ public static class CeltEncoderGpu
     }
 
     /// <summary>
-    /// libopus 1.5.2 celt_encode_with_ec (enc == NULL): codes one frame of the CC channels' interleaved int16 input at
+    /// libopus 1.5.2 celt_encode_with_ec: codes one frame of the CC channels' interleaved int16 input at
     /// ctl[PcmAt] into the out view at ctl[OutAt] and writes the byte count (or -1 on an internal error) to len[ctl[LengthAt]].
     /// <paramref name="st"/> holds the encoder state at <paramref name="stAt"/> (<see cref="StateInts"/>, set up by
     /// <see cref="ResetState"/>), <paramref name="w"/> the work at <paramref name="wAt"/> (<see cref="WorkInts"/>). The four
