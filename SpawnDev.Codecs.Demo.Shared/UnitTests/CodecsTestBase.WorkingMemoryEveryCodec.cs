@@ -54,6 +54,8 @@ public abstract partial class CodecsTestBase
     /// </summary>
     private static readonly Dictionary<string, string[]> WorkingMemoryTables = new()
     {
+        // _codes, _curve: the fax codes and the curve from linear light to sRGB; _crcTable: the PNG decoder's inside
+        ["BmpDecoderGpu"] = ["_codes", "_curve", "_crcTable", "_consts"],
         ["PngEncoderGpu"] = ["_crcTable"], ["PngDecoderGpu"] = ["_crcTable"],
         // in the helper that computes the checksums (StreamChecksumGpu): uploaded for the first gzip stream
         ["DeflateEncoderGpu"] = ["_crcTable"], ["DeflateDecoderGpu"] = ["_crcTable"],
@@ -192,6 +194,9 @@ public abstract partial class CodecsTestBase
         await AssertWorkingMemoryIsWrittenFirstAsync(acc, enc, async () => file = await enc.EncodeAsync(WorkingMemoryRgba(131, 77, true), 131, 77));
         using var dec = new BmpDecoderGpu(acc);
         await AssertWorkingMemoryIsWrittenFirstAsync(acc, dec, async () => (await dec.DecodeAsync(file)).Pixels);
+        var rare = BmpSuite();
+        foreach (string name in new[] { "own/huffman-wild", "own/rle24", "own/png-top-down", "own/jpeg", "suite/q/rgba64" })
+            await AssertWorkingMemoryIsWrittenFirstAsync(acc, dec, async () => (await dec.DecodeAsync(rare[name + ".bmp"], PixelFormat.Rgba16)).Pixels);
     });
 
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]

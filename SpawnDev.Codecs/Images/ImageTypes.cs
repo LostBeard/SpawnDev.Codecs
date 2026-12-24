@@ -154,7 +154,7 @@ public static class ImageFormatDetector
         if (head.Length >= 6 && head[0] == 'G' && head[1] == 'I' && head[2] == 'F' && head[3] == '8'
             && (head[4] == '7' || head[4] == '9') && head[5] == 'a')
             return ImageFormat.Gif;
-        if (head.Length >= 2 && head[0] == 'B' && head[1] == 'M')
+        if (head.Length >= 2 && head[0] == 'B' && head[1] == 'M' || head.Length >= 16 && head[0] == 'B' && head[1] == 'A' && head[14] == 'B' && head[15] == 'M')   // (an array of OS/2 bitmaps)
             return ImageFormat.Bmp;
         if (head.Length >= 12 && head[4] == 'f' && head[5] == 't' && head[6] == 'y' && head[7] == 'p'
             && IsAvifBrand(head.Slice(8, Math.Max(0, Math.Min(head.Length, head[0] == 0 && head[1] == 0 ? head[2] << 8 | head[3] : 0) - 8))))

@@ -310,7 +310,10 @@ that crosses a photo 28 % of the bytes, one on a plain background 69 %. `FullFra
 
 ## BMP
 
-`BmpDecoderGpu` reads every layout: 1, 4 and 8 bits with a palette, 16, 24 and 32 bits, any masks, RLE4 and RLE8, bottom-up and top-down.
+`BmpDecoderGpu` reads every layout: 1, 2, 4 and 8 bits with a palette, 16, 24 and 32 bits, any masks, 64 bits (GDI+'s fixed-point linear light, which comes out as sRGB), RLE4 and RLE8,
+bottom-up and top-down; OS/2's files with headers of any length, RLE24, Huffman coding (fax group 3) and arrays of bitmaps, of which it takes the first; and JPEG and PNG files inside a BMP.
+All 86 readable files of Jason Summers' [BMP Suite](https://entropymine.com/jason/bmpsuite/) and of our own additions come out right. Channels of more than 8 bits keep them with
+`PixelFormat.Rgba16`. `ReadMetadataAsync` returns the colour profile (or the name of its file) and the resolution; the profile is not applied.
 
 `BmpEncoderGpu` with `BmpEncodeOptions`:
 
