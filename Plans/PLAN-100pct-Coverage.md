@@ -22,11 +22,11 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 | Codec | Decoder | Encoder |
 |---|---|---|
 | WebP | complete (VP8L, VP8, ALPH, animation, metadata) | lossy: one token partition only; libwebp settings not exposed (segments, sns_strength, filter_sharpness/type, autofilter, target_size/PSNR, pass, preprocessing, sharp_yuv, partition_limit). Default lossless coder not byte-exact (the `Method` path is). |
-| PNG | complete, animations (APNG) too: right on Velocity (2026-12-24), GPUs to come | every colour type, depth, Adam7, metadata chunks, APNG: right on Velocity (2026-12-24), GPUs to come. Missing: colour reduction to a palette (quantizing), zlib's levels above ours |
+| PNG | complete, animations (APNG) too: right on Velocity (2026-12-24), GPUs to come | every colour type, depth, Adam7, metadata chunks, APNG: right on Velocity (2026-12-24), GPUs to come; colour reduction to a palette with dithering (part101, `ColorQuantizerGpu`, not run yet). Missing: zlib's levels above ours |
 | JPEG | arithmetic coding, lossless (SOF3), 12-bit, DNL, missing standard tables: match libjpeg-turbo on CPU and Velocity (2026-12-24), GPUs to follow. Missing: hierarchical and lossless-arithmetic files (libjpeg-turbo reads neither, no reference at hand). Metadata (ICC, EXIF, XMP, Photoshop / IPTC, comments, any segment): the same. Speed: files without restart markers are decoded on many threads (self-synchronizing parts, 2026-12-24, the pixels and refusals of one thread on CPU and Velocity, times on GPUs to follow); progressive refinement scans still one thread per scan | all of libjpeg-turbo's options: 147 of 147 reference files byte-identical on Velocity (2026-12-24), GPUs to follow. Left out on purpose: the fast and float transforms (less exact). Speed: all Huffman scans of 512 blocks and more a segment by many threads (lengths first, then every code at its place, progressive scans with their runs too; 2026-12-24, 149 files byte for byte on Velocity and the CPU, the GPUs to follow) |
 | AVIF | stills, alpha, grids, layers, sequences, every depth and chroma format: right on Velocity (2026-12-24), GPUs to come. Missing: ICtCp and constant luminance matrices, the gain map itself, `sato` / `tmap` items | stills and animations, 4:2:0 and 4:0:0 with 8 bits, alpha, orientation, ICC / EXIF / XMP: right on Velocity (2026-12-24; ffmpeg and libavif show the same pictures), GPUs to come. Missing: 4:4:4, 4:2:2, 10 and 12 bits, lossless (AV1 encoder), grids for large pictures |
-| GIF | complete | interlaced output: unknown |
-| BMP | BI_JPEG / BI_PNG rejected; RLE refused on WebGL | no RLE, no 1/4/16-bit output |
+| GIF | complete | k-means palettes (part101, not run yet). Missing: interlaced output, frames that are only the changed rectangle |
+| BMP | BI_JPEG / BI_PNG rejected; RLE refused on WebGL | colour reduction (part101, not run yet); no RLE, no 1/4/16-bit output |
 | PSD | no reader | v1 RGB 8-bit RLE only: no PSB, 16/32-bit, CMYK, masks |
 | BCn | complete (part100) | every format (part100); bc7enc's default settings only, BC1 / BC3 at etcpak's quality only; ETC2/ASTC later |
 
@@ -56,7 +56,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 3. ~~VP9 decoder profiles 1-3~~ DONE.
 4. Video encoders: VP8 and VP9 have their tools (VP9's to be run in the browsers), AV1's are in work; of the rate control the crf is open (R5).
 5. Opus SILK/hybrid encoder (done); Vorbis encoder (done); MP3 encoder features.
-6. JPEG decode modes; PNG quantizing; WebP lossy partitions + options; BCn BC2/BC6H (done, part100); PSD; compression levels.
+6. JPEG decode modes; PNG quantizing (written, part101); WebP lossy partitions + options; BCn BC2/BC6H (done, part100); PSD; compression levels.
 
 Test coverage note: the VP8, VP9 and AV1 decoders run their references' conformance vectors. Every item above lands with the
 reference's own vectors or a byte-exact oracle comparison, not a round trip through our own code.

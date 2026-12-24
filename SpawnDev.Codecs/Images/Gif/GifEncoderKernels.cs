@@ -9,22 +9,14 @@
 //                                                maxColors (minus one reserved transparent index) the palette is
 //                                                EXACT (sorted ascending by 0xRRGGBB) and shared by every frame.
 //     2. else, per frame: exact again, or QUANTIZED:
-//        HistKernel (1 thread per pixel)         32768-bin histogram of the 5-5-5 bit colour with the 3 low bits of
-//                                                every channel summed per bin (so the palette keeps full precision).
-//        MedianCut (a chain of bounded launches) median cut over the occupied bins: repeatedly split the box with the
-//                                                highest (population >> s) * longest extent along its longest axis
-//                                                (ties: R, then G, then B) at the population median; the palette entry
-//                                                of a box is its pixel-weighted mean colour; entries sorted ascending.
-//                                                Bin work runs over MedLanes lanes (compaction, axis histogram, stable
-//                                                partition, extents, colour sums with integer atomics); per split only
-//                                                the box choice, a 32-value median search and a prefix over the lanes
-//                                                of the box are one thread. MaxColors - 1 split rounds (5 launches each)
-//                                                are launched, a round after the last split does nothing.
+//        ColorQuantizerGpu (shared with PNG, BMP)  the palette with the least squared error that k-means finds, and how
+//                                                strong ordered dithering must be for it.
+//        QuantPaletteKernel (1 thread per entry) copies it to the frame's slot.
 //   Pixels
 //     3. MapKernel (1 thread per pixel)          nearest palette entry by squared RGB distance (lowest index wins a
 //                                                tie), binary search for exact palettes, optional ordered dither
-//                                                (8x8 Bayer, +-16 levels). A pixel with alpha < threshold gets the
-//                                                transparent index.
+//                                                (8x8 Bayer, as strong as the palette's colours are apart). A pixel
+//                                                with alpha < threshold gets the transparent index.
 //        FsWaveKernel (1 thread per row)         Floyd-Steinberg, run in anti-diagonal waves (t = x + 2y) so that the
 //                                                result equals the sequential algorithm: the error of a pixel is
 //                                                pulled from its left, upper-left, upper and upper-right neighbours
@@ -82,7 +74,7 @@ internal static class GifEncGlobal
 /// <summary>Slots of one frame's entry in the frame info block.</summary>
 internal static class GifEncFrame
 {
-    public const int Stride = 12;
+    public const int Stride = 13;
     public const int PalCount = 0;
     public const int Trans = 1;
     public const int Exact = 2;
@@ -95,6 +87,8 @@ internal static class GifEncFrame
     public const int HasGce = 9;
     public const int Local = 10;
     public const int Disposal = 11;
+    /// <summary>Ordered dithering, in sixteenths of a level up and down.</summary>
+    public const int Strength = 12;
 }
 
 /// <summary>Slots of the encoder's parameter block (uploaded once per call).</summary>
@@ -129,56 +123,13 @@ internal sealed class GifEncoderKernels : IDisposable
     public const int LzwStateInts = 8;
     /// <summary>Segment bytes one gather thread ORs into the payload.</summary>
     public const int GatherBytes = 64;
-    /// <summary>Lanes of the median cut's bin kernels (MedLanes * MedLaneBins = the 32768 bins).</summary>
-    public const int MedLanes = 1024;
-    /// <summary>Consecutive bin positions per lane.</summary>
-    public const int MedLaneBins = 32;
 
     // LZW state fields (relative to thread * LzwStateInts)
     private const int LeK = 0, LePrefix = 1, LeNext = 2, LeWidth = 3, LePos = 4, LeAcc = 5, LeBits = 6, LeDone = 7;
 
-    // quantizer scratch layout (ints)
-    public const int HistOff = 0;
-    public const int HistInts = 32768 * 4;
-    public const int BinsOff = HistOff + HistInts;
-    public const int TmpOff = BinsOff + 32768;
-    public const int BoxOff = TmpOff + 32768;
-    public const int BoxStride = 10;
-    public const int H1Off = BoxOff + 256 * BoxStride;
-    /// <summary>Box that owns each position of Bins (kept up to date as boxes split).</summary>
-    public const int OwnerOff = H1Off + 32 + 64;
-    /// <summary>Per-lane counts / offsets.</summary>
-    public const int LaneOff = OwnerOff + 32768;
-    /// <summary>Per-lane population sums.</summary>
-    public const int LaneSumOff = LaneOff + MedLanes;
-    /// <summary>Per-box weighted R, G, B sums and weight sum.</summary>
-    public const int AccOff = LaneSumOff + MedLanes;
-    /// <summary>Per-box mean colour before sorting.</summary>
-    public const int MeanOff = AccOff + 256 * 4;
-    /// <summary>The split loop's control block (C* slots).</summary>
-    public const int CtrlOff = MeanOff + 256;
-    public const int QuantScratchInts = CtrlOff + 32;
-
-    // control block slots
-    private const int CNeed = 0, CTarget = 1, CSh = 2, CN = 3, CBoxes = 4, CActive = 5, CGo = 6, CBest = 7, CLo = 8,
-        CHi = 9, CCnt = 10, CAxis = 11, CAxisMin = 12, CAxisMax = 13, CSplit = 14, CMid = 15, CPrevLo = 16, CPrevHi = 17,
-        CPrevMid = 18, CPrevBest = 19, CPrevNew = 20;
-
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _prepGlobal = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _framePalette = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _hist = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _medLaneCount = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _medSetup = null!;
-    private Action<Index1D, ArrayView<int>> _medCompact = null!;
-    private Action<Index1D, ArrayView<int>> _medSelect = null!;
-    private Action<Index1D, ArrayView<int>> _medAxisHist = null!;
-    private Action<Index1D, ArrayView<int>> _medPartCount = null!;
-    private Action<Index1D, ArrayView<int>> _medPrefix = null!;
-    private Action<Index1D, ArrayView<int>> _medScatter = null!;
-    private Action<Index1D, ArrayView<int>> _medFinalCopy = null!;
-    private Action<Index1D, ArrayView<int>> _medAccumulate = null!;
-    private Action<Index1D, ArrayView<int>> _medMeans = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _medSort = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _quantPalette = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _layout = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _quantFlags = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _map = null!;
@@ -193,7 +144,6 @@ internal sealed class GifEncoderKernels : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _header = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>> _trailer = null!;
 
-    private readonly LaunchPacer _pacer;
     private readonly Accelerator _accelerator;
     // The kernels above load lazily (EnsureKernelsAsync, awaited loads): the constructor compiles nothing.
     private Task? _kernelsLoad;
@@ -202,7 +152,6 @@ internal sealed class GifEncoderKernels : IDisposable
     {
         ArgumentNullException.ThrowIfNull(a);
         _accelerator = a;
-        _pacer = new LaunchPacer(a);
     }
 
     /// <summary>Load the kernels once (awaited loads: each compile yields to the browser's event loop first).</summary>
@@ -219,19 +168,7 @@ internal sealed class GifEncoderKernels : IDisposable
         await KernelLoadBatch.TogetherAsync(a,
             async () => _prepGlobal = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(PrepGlobalKernel),
             async () => _framePalette = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(FramePaletteKernel),
-            async () => _hist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(HistKernel),
-            async () => _medLaneCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MedLaneCountKernel),
-            async () => _medSetup = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MedSetupKernel),
-            async () => _medCompact = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedCompactKernel),
-            async () => _medSelect = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedSelectKernel),
-            async () => _medAxisHist = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedAxisHistKernel),
-            async () => _medPartCount = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedPartCountKernel),
-            async () => _medPrefix = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedPrefixKernel),
-            async () => _medScatter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedScatterKernel),
-            async () => _medFinalCopy = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedFinalCopyKernel),
-            async () => _medAccumulate = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedAccumulateKernel),
-            async () => _medMeans = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(MedMeansKernel),
-            async () => _medSort = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MedSortKernel),
+            async () => _quantPalette = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(QuantPaletteKernel),
             async () => _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(LayoutKernel),
             async () => _quantFlags = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(QuantFlagsKernel),
             async () => _map = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(MapKernel),
@@ -261,35 +198,12 @@ internal sealed class GifEncoderKernels : IDisposable
         ArrayView<int> fpal, ArrayView<int> finfo, int frame)
         => _framePalette(1, builderState, builderPalette, gstate, fpal, finfo, frame);
 
-    public void Hist(ArrayView<byte> rgbaFrame, ArrayView<int> scratch, ArrayView<int> finfo, ArrayView<int> gstate,
-        ArrayView<int> prm, int frame, int pixels)
-        => _hist(pixels, rgbaFrame, scratch, finfo, gstate, prm, frame);
-
     /// <summary>
-    /// Median cut palette of frame <paramref name="frame"/> from the histogram in <paramref name="scratch"/>
-    /// (<see cref="Hist"/> first): a chain of bounded launches, <paramref name="maxColors"/> - 1 split rounds (an upper
-    /// bound of the splits; a round after the last split does nothing). Nothing happens for a frame with an exact palette.
+    /// Gives frame <paramref name="frame"/> the palette in <paramref name="result"/> (<see cref="ColorQuantizerGpu.Result"/>) and the strength of ordered dithering that
+    /// fits it.
     /// </summary>
-    public async ValueTask MedianCutAsync(ArrayView<int> scratch, ArrayView<int> finfo, ArrayView<int> gstate, ArrayView<int> fpal,
-        ArrayView<int> prm, int frame, int maxColors)
-    {
-        _medLaneCount(MedLanes, scratch, finfo, gstate, frame);
-        _medSetup(1, scratch, finfo, gstate, prm, frame);
-        _medCompact(MedLanes, scratch);
-        for (int round = 1; round < maxColors; round++)
-        {
-            _medSelect(1, scratch);
-            _medAxisHist(MedLanes, scratch);
-            _medPartCount(MedLanes, scratch);
-            _medPrefix(1, scratch);
-            _medScatter(MedLanes, scratch);
-            await _pacer.LaunchedAsync();
-        }
-        _medFinalCopy(MedLanes, scratch);
-        _medAccumulate(MedLanes, scratch);
-        _medMeans(256, scratch);
-        _medSort(256, scratch, finfo, gstate, fpal, frame);
-    }
+    public void QuantPalette(ArrayView<int> result, ArrayView<int> gstate, ArrayView<int> fpal, ArrayView<int> finfo, int frame, int strength)
+        => _quantPalette(256, result, gstate, fpal, finfo, frame, strength);
 
     /// <summary>Per-frame table size, minimum code size, prefix length, header length, running offset.</summary>
     public void Layout(ArrayView<int> gstate, ArrayView<int> finfo, ArrayView<int> prm, ArrayView<int> disposals, int frames)
@@ -470,586 +384,19 @@ internal sealed class GifEncoderKernels : IDisposable
         }
     }
 
-    private static void HistKernel(Index1D index, ArrayView<byte> rgbaFrame, ArrayView<int> sc, ArrayView<int> finfo,
-        ArrayView<int> gstate, ArrayView<int> prm, int frame)
+    private static void QuantPaletteKernel(Index1D index, ArrayView<int> result, ArrayView<int> gstate, ArrayView<int> fpal,
+        ArrayView<int> finfo, int frame, int strength)
     {
-        bool need = (gstate[GifEncGlobal.Exact] == 0) & (finfo[frame * GifEncFrame.Stride + GifEncFrame.Exact] == 0);
-        int o = index.X * 4;
-        bool opaque = rgbaFrame[o + 3] >= prm[GifEncParam.AlphaThreshold];
-        if (need & opaque)
-        {
-            int r = rgbaFrame[o];
-            int g = rgbaFrame[o + 1];
-            int b = rgbaFrame[o + 2];
-            int bin = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
-            int h = HistOff + bin * 4;
-            Atomic.Add(ref sc[h], 1);
-            Atomic.Add(ref sc[h + 1], r & 7);
-            Atomic.Add(ref sc[h + 2], g & 7);
-            Atomic.Add(ref sc[h + 3], b & 7);
-        }
-    }
-
-    private static int AxisValue(int bin, int axis)
-    {
-        int v = bin & 31;
-        if (axis == 0) v = bin >> 10;
-        else if (axis == 1) v = (bin >> 5) & 31;
-        return v;
-    }
-
-    // Median cut, split into bounded launches. The occupied bins (ascending) live in Bins[0, n); a box is a range
-    // [lo, hi) of Bins plus its population and 5-bit R/G/B extents. Work over bins is spread over MedLanes lanes of
-    // MedLaneBins consecutive bin positions each; only the box choice, the median search over 32 values and a prefix
-    // over the lanes a box covers are one thread. Sums, minima and maxima are combined with integer atomics, so the
-    // result does not depend on the thread schedule and equals the sequential algorithm exactly.
-
-    private static bool MedNeed(ArrayView<int> finfo, ArrayView<int> gstate, int frame)
-        => (gstate[GifEncGlobal.Exact] == 0) & (finfo[frame * GifEncFrame.Stride + GifEncFrame.Exact] == 0);
-
-    private static void InitBox(ArrayView<int> sc, int box, int lo, int hi, int count)
-    {
-        int bo = BoxOff + box * BoxStride;
-        sc[bo] = lo;
-        sc[bo + 1] = hi;
-        sc[bo + 2] = count;
-        sc[bo + 3] = 99;
-        sc[bo + 4] = -1;
-        sc[bo + 5] = 99;
-        sc[bo + 6] = -1;
-        sc[bo + 7] = 99;
-        sc[bo + 8] = -1;
-    }
-
-    /// <summary>Folds lane-local population and R/G/B extents into box <paramref name="box"/>.</summary>
-    private static void MergeBox(ArrayView<int> sc, int box, int count, int minR, int maxR, int minG, int maxG, int minB, int maxB)
-    {
-        int bo = BoxOff + box * BoxStride;
-        Atomic.Add(ref sc[bo + 2], count);
-        Atomic.Min(ref sc[bo + 3], minR);
-        Atomic.Max(ref sc[bo + 4], maxR);
-        Atomic.Min(ref sc[bo + 5], minG);
-        Atomic.Max(ref sc[bo + 6], maxG);
-        Atomic.Min(ref sc[bo + 7], minB);
-        Atomic.Max(ref sc[bo + 8], maxB);
-    }
-
-    /// <summary>Lane <c>index</c>: occupied bins and their population among its MedLaneBins bins.</summary>
-    private static void MedLaneCountKernel(Index1D index, ArrayView<int> sc, ArrayView<int> finfo, ArrayView<int> gstate, int frame)
-    {
-        int lane = index.X;
-        int occupied = 0;
-        int sum = 0;
-        if (MedNeed(finfo, gstate, frame))
-        {
-            int b0 = lane * MedLaneBins;
-            for (int j = 0; j < MedLaneBins; j++)
-            {
-                int c = sc[HistOff + (b0 + j) * 4];
-                if (c != 0)
-                {
-                    occupied++;
-                    sum += c;
-                }
-            }
-        }
-        sc[LaneOff + lane] = occupied;
-        sc[LaneSumOff + lane] = sum;
-    }
-
-    /// <summary>One thread: lane offsets of the compaction, n, the score shift, box 0, the split loop state.</summary>
-    private static void MedSetupKernel(Index1D _, ArrayView<int> sc, ArrayView<int> finfo, ArrayView<int> gstate,
-        ArrayView<int> prm, int frame)
-    {
-        int need = MedNeed(finfo, gstate, frame) ? 1 : 0;
-        int n = 0;
-        int total = 0;
-        for (int lane = 0; lane < MedLanes; lane++)
-        {
-            int c = sc[LaneOff + lane];
-            sc[LaneOff + lane] = n;
-            n += c;
-            total += sc[LaneSumOff + lane];
-        }
-        int sh = 0;
-        bool shifting = (total >> sh) >= (1 << 26);
-        while (shifting)
-        {
-            sh++;
-            shifting = (total >> sh) >= (1 << 26);
-        }
-        int target = prm[GifEncParam.MaxColors] - gstate[GifEncGlobal.AnimHasTrans];
-        int boxes = 0;
-        if ((need != 0) & (n > 0))
-        {
-            InitBox(sc, 0, 0, n, total);
-            boxes = 1;
-        }
-        int ct = CtrlOff;
-        sc[ct + CNeed] = need;
-        sc[ct + CTarget] = target;
-        sc[ct + CSh] = sh;
-        sc[ct + CN] = n;
-        sc[ct + CBoxes] = boxes;
-        sc[ct + CActive] = (boxes > 0) & (boxes < target) ? 1 : 0;
-        sc[ct + CGo] = 0;
-        sc[ct + CPrevLo] = 0;
-        sc[ct + CPrevHi] = 0;
-        sc[ct + CPrevMid] = 0;
-        sc[ct + CPrevBest] = 0;
-        sc[ct + CPrevNew] = 0;
-    }
-
-    /// <summary>Lane <c>index</c>: writes its occupied bins (ascending) to Bins, all in box 0, and folds them into box 0's extents.</summary>
-    private static void MedCompactKernel(Index1D index, ArrayView<int> sc)
-    {
-        int lane = index.X;
-        if (sc[CtrlOff + CNeed] != 0)
-        {
-            int w = sc[LaneOff + lane];
-            int b0 = lane * MedLaneBins;
-            int found = 0;
-            int minR = 99, maxR = -1, minG = 99, maxG = -1, minB = 99, maxB = -1;
-            for (int j = 0; j < MedLaneBins; j++)
-            {
-                int bin = b0 + j;
-                if (sc[HistOff + bin * 4] != 0)
-                {
-                    sc[BinsOff + w] = bin;
-                    sc[OwnerOff + w] = 0;
-                    w++;
-                    found++;
-                    int r = bin >> 10;
-                    int g = (bin >> 5) & 31;
-                    int b = bin & 31;
-                    if (r < minR) minR = r;
-                    if (r > maxR) maxR = r;
-                    if (g < minG) minG = g;
-                    if (g > maxG) maxG = g;
-                    if (b < minB) minB = b;
-                    if (b > maxB) maxB = b;
-                }
-            }
-            // box 0's population is already the total: only the extents are folded in
-            if (found > 0) MergeBox(sc, 0, 0, minR, maxR, minG, maxG, minB, maxB);
-        }
-    }
-
-    /// <summary>
-    /// One thread, once per split: the box with the highest (population >> shift) * longest extent (first wins a tie)
-    /// among the boxes of at least 2 bins, and its longest axis (ties: R, then G, then B). Clears the axis histogram.
-    /// </summary>
-    private static void MedSelectKernel(Index1D _, ArrayView<int> sc)
-    {
-        int ct = CtrlOff;
-        int go = 0;
-        bool active = (sc[ct + CNeed] != 0) & (sc[ct + CActive] != 0);
-        if (active)
-        {
-            int boxes = sc[ct + CBoxes];
-            int sh = sc[ct + CSh];
-            int best = -1;
-            int bestScore = -1;
-            for (int i = 0; i < boxes; i++)
-            {
-                int bo = BoxOff + i * BoxStride;
-                if (sc[bo + 1] - sc[bo] >= 2)
-                {
-                    int er = sc[bo + 4] - sc[bo + 3];
-                    int eg = sc[bo + 6] - sc[bo + 5];
-                    int eb = sc[bo + 8] - sc[bo + 7];
-                    int ext = er;
-                    if (eg > ext) ext = eg;
-                    if (eb > ext) ext = eb;
-                    int score = (sc[bo + 2] >> sh) * ext;
-                    if (score > bestScore)
-                    {
-                        bestScore = score;
-                        best = i;
-                    }
-                }
-            }
-            if (best < 0)
-            {
-                sc[ct + CActive] = 0;
-            }
-            else
-            {
-                int bo = BoxOff + best * BoxStride;
-                int er = sc[bo + 4] - sc[bo + 3];
-                int eg = sc[bo + 6] - sc[bo + 5];
-                int eb = sc[bo + 8] - sc[bo + 7];
-                int axis = 0;
-                int axisExt = er;
-                if (eg > axisExt)
-                {
-                    axis = 1;
-                    axisExt = eg;
-                }
-                if (eb > axisExt)
-                {
-                    axis = 2;
-                    axisExt = eb;
-                }
-                sc[ct + CBest] = best;
-                sc[ct + CLo] = sc[bo];
-                sc[ct + CHi] = sc[bo + 1];
-                sc[ct + CCnt] = sc[bo + 2];
-                sc[ct + CAxis] = axis;
-                sc[ct + CAxisMin] = sc[bo + 3 + axis * 2];
-                sc[ct + CAxisMax] = sc[bo + 4 + axis * 2];
-                for (int v = 0; v < 32; v++) sc[H1Off + v] = 0;
-                go = 1;
-            }
-        }
-        sc[ct + CGo] = go;
-    }
-
-    /// <summary>
-    /// Lane <c>index</c>: first finishes the previous split (copies its partitioned range back from Tmp to Bins and
-    /// records the owner box of every position), then adds the population of the chosen box's bins to the axis histogram.
-    /// </summary>
-    private static void MedAxisHistKernel(Index1D index, ArrayView<int> sc)
-    {
-        int ct = CtrlOff;
-        int k0 = index.X * MedLaneBins;
-        MedCopyBack(sc, k0);
-        if (sc[ct + CGo] != 0)
-        {
-            int lo = sc[ct + CLo];
-            int hi = sc[ct + CHi];
-            int axis = sc[ct + CAxis];
-            for (int j = 0; j < MedLaneBins; j++)
-            {
-                int k = k0 + j;
-                if ((k >= lo) & (k < hi))
-                {
-                    int bin = sc[BinsOff + k];
-                    Atomic.Add(ref sc[H1Off + AxisValue(bin, axis)], sc[HistOff + bin * 4]);
-                }
-            }
-        }
-    }
-
-    /// <summary>Positions [k0, k0 + MedLaneBins) of the previous split's range: Tmp back to Bins, owner = the box the position now belongs to.</summary>
-    private static void MedCopyBack(ArrayView<int> sc, int k0)
-    {
-        int ct = CtrlOff;
-        int plo = sc[ct + CPrevLo];
-        int phi = sc[ct + CPrevHi];
-        int pmid = sc[ct + CPrevMid];
-        int pbest = sc[ct + CPrevBest];
-        int pnew = sc[ct + CPrevNew];
-        for (int j = 0; j < MedLaneBins; j++)
-        {
-            int k = k0 + j;
-            if ((k >= plo) & (k < phi))
-            {
-                sc[BinsOff + k] = sc[TmpOff + k];
-                sc[OwnerOff + k] = k < pmid ? pbest : pnew;
-            }
-        }
-    }
-
-    /// <summary>The axis value at which the chosen box is split: the population median, at most axisMax - 1.</summary>
-    private static int MedSplitValue(ArrayView<int> sc)
-    {
-        int ct = CtrlOff;
-        int axisMin = sc[ct + CAxisMin];
-        int axisMax = sc[ct + CAxisMax];
-        int cnt = sc[ct + CCnt];
-        int cum = 0;
-        int split = axisMin;
-        bool seeking = true;
-        for (int v = axisMin; v <= axisMax; v++)
-        {
-            if (seeking)
-            {
-                cum += sc[H1Off + v];
-                if (cum * 2 >= cnt)
-                {
-                    split = v;
-                    seeking = false;
-                }
-            }
-        }
-        if (split >= axisMax) split = axisMax - 1;
-        return split;
-    }
-
-    /// <summary>Lane <c>index</c>: how many of its positions inside the chosen box go to the low side (axis value &lt;= split).</summary>
-    private static void MedPartCountKernel(Index1D index, ArrayView<int> sc)
-    {
-        int ct = CtrlOff;
-        if (sc[ct + CGo] != 0)
-        {
-            int lane = index.X;
-            int split = MedSplitValue(sc);
-            if (lane == 0) sc[ct + CSplit] = split;
-            int lo = sc[ct + CLo];
-            int hi = sc[ct + CHi];
-            int axis = sc[ct + CAxis];
-            int k0 = lane * MedLaneBins;
-            bool overlaps = (k0 + MedLaneBins > lo) & (k0 < hi);
-            if (overlaps)
-            {
-                int low = 0;
-                for (int j = 0; j < MedLaneBins; j++)
-                {
-                    int k = k0 + j;
-                    if ((k >= lo) & (k < hi))
-                    {
-                        if (AxisValue(sc[BinsOff + k], axis) <= split) low++;
-                    }
-                }
-                sc[LaneOff + lane] = low;
-            }
-        }
-    }
-
-    /// <summary>
-    /// One thread: prefix of the low counts over the lanes the chosen box covers (at most MedLanes), the split point,
-    /// the two new boxes (the low half keeps the box's slot, the high half is appended).
-    /// </summary>
-    private static void MedPrefixKernel(Index1D _, ArrayView<int> sc)
-    {
-        int ct = CtrlOff;
-        if (sc[ct + CGo] != 0)
-        {
-            int lo = sc[ct + CLo];
-            int hi = sc[ct + CHi];
-            int l0 = lo / MedLaneBins;
-            int l1 = (hi - 1) / MedLaneBins;
-            int running = 0;
-            for (int lane = l0; lane <= l1; lane++)
-            {
-                int c = sc[LaneOff + lane];
-                sc[LaneOff + lane] = running;
-                running += c;
-            }
-            int mid = lo + running;
-            int best = sc[ct + CBest];
-            int boxes = sc[ct + CBoxes];
-            InitBox(sc, best, lo, mid, 0);
-            InitBox(sc, boxes, mid, hi, 0);
-            sc[ct + CMid] = mid;
-            sc[ct + CPrevLo] = lo;
-            sc[ct + CPrevHi] = hi;
-            sc[ct + CPrevMid] = mid;
-            sc[ct + CPrevBest] = best;
-            sc[ct + CPrevNew] = boxes;
-            boxes++;
-            sc[ct + CBoxes] = boxes;
-            sc[ct + CActive] = boxes < sc[ct + CTarget] ? 1 : 0;
-        }
-    }
-
-    /// <summary>
-    /// Lane <c>index</c>: stable partition of its positions of the chosen box into Tmp (low side from lo, high side from
-    /// mid, both in their original order), and their population and extents folded into the two new boxes.
-    /// </summary>
-    private static void MedScatterKernel(Index1D index, ArrayView<int> sc)
-    {
-        int ct = CtrlOff;
-        if (sc[ct + CGo] != 0)
-        {
-            int lane = index.X;
-            int lo = sc[ct + CLo];
-            int hi = sc[ct + CHi];
-            int k0 = lane * MedLaneBins;
-            bool overlaps = (k0 + MedLaneBins > lo) & (k0 < hi);
-            if (overlaps)
-            {
-                int axis = sc[ct + CAxis];
-                int split = sc[ct + CSplit];
-                int mid = sc[ct + CMid];
-                int lows = sc[LaneOff + lane];      // low positions of the box before this lane
-                int cL = 0, minRL = 99, maxRL = -1, minGL = 99, maxGL = -1, minBL = 99, maxBL = -1;
-                int cH = 0, minRH = 99, maxRH = -1, minGH = 99, maxGH = -1, minBH = 99, maxBH = -1;
-                int nL = 0, nH = 0;
-                for (int j = 0; j < MedLaneBins; j++)
-                {
-                    int k = k0 + j;
-                    if ((k >= lo) & (k < hi))
-                    {
-                        int bin = sc[BinsOff + k];
-                        int c = sc[HistOff + bin * 4];
-                        int r = bin >> 10;
-                        int g = (bin >> 5) & 31;
-                        int b = bin & 31;
-                        if (AxisValue(bin, axis) <= split)
-                        {
-                            sc[TmpOff + lo + lows] = bin;
-                            lows++;
-                            nL++;
-                            cL += c;
-                            if (r < minRL) minRL = r;
-                            if (r > maxRL) maxRL = r;
-                            if (g < minGL) minGL = g;
-                            if (g > maxGL) maxGL = g;
-                            if (b < minBL) minBL = b;
-                            if (b > maxBL) maxBL = b;
-                        }
-                        else
-                        {
-                            sc[TmpOff + mid + (k - lo - lows)] = bin;
-                            nH++;
-                            cH += c;
-                            if (r < minRH) minRH = r;
-                            if (r > maxRH) maxRH = r;
-                            if (g < minGH) minGH = g;
-                            if (g > maxGH) maxGH = g;
-                            if (b < minBH) minBH = b;
-                            if (b > maxBH) maxBH = b;
-                        }
-                    }
-                }
-                if (nL > 0) MergeBox(sc, sc[ct + CPrevBest], cL, minRL, maxRL, minGL, maxGL, minBL, maxBL);
-                if (nH > 0) MergeBox(sc, sc[ct + CPrevNew], cH, minRH, maxRH, minGH, maxGH, minBH, maxBH);
-            }
-        }
-    }
-
-    /// <summary>Lane <c>index</c>: finishes the last split (copy back, owners) and clears the colour accumulators.</summary>
-    private static void MedFinalCopyKernel(Index1D index, ArrayView<int> sc)
-    {
-        if (sc[CtrlOff + CNeed] != 0)
-        {
-            MedCopyBack(sc, index.X * MedLaneBins);
-            if (index.X < 256)
-            {
-                int a = AccOff + index.X * 4;
-                sc[a] = 0;
-                sc[a + 1] = 0;
-                sc[a + 2] = 0;
-                sc[a + 3] = 0;
-            }
-        }
-    }
-
-    /// <summary>Weight shift of a box of <paramref name="cnt"/> pixels (keeps the weighted sums inside an int).</summary>
-    private static int MeanShift(int cnt)
-    {
-        int s = 0;
-        bool scaling = (cnt >> s) >= (1 << 23);
-        while (scaling)
-        {
-            s++;
-            scaling = (cnt >> s) >= (1 << 23);
-        }
-        return s;
-    }
-
-    /// <summary>
-    /// Lane <c>index</c>: adds the weighted colour of each of its bins to its box's accumulators (positions of one box
-    /// are contiguous, so a lane flushes once per box it touches).
-    /// </summary>
-    private static void MedAccumulateKernel(Index1D index, ArrayView<int> sc)
-    {
-        int ct = CtrlOff;
-        if (sc[ct + CNeed] != 0)
-        {
-            int n = sc[ct + CN];
-            int k0 = index.X * MedLaneBins;
-            int cur = -1;
-            int s = 0;
-            int accR = 0, accG = 0, accB = 0, wsum = 0;
-            for (int j = 0; j < MedLaneBins; j++)
-            {
-                int k = k0 + j;
-                if (k < n)
-                {
-                    int box = sc[OwnerOff + k];
-                    if (box != cur)
-                    {
-                        if (cur >= 0)
-                        {
-                            int a = AccOff + cur * 4;
-                            Atomic.Add(ref sc[a], accR);
-                            Atomic.Add(ref sc[a + 1], accG);
-                            Atomic.Add(ref sc[a + 2], accB);
-                            Atomic.Add(ref sc[a + 3], wsum);
-                        }
-                        cur = box;
-                        s = MeanShift(sc[BoxOff + box * BoxStride + 2]);
-                        accR = 0;
-                        accG = 0;
-                        accB = 0;
-                        wsum = 0;
-                    }
-                    int bin = sc[BinsOff + k];
-                    int h = HistOff + bin * 4;
-                    int bc = sc[h];
-                    int wt = bc >> s;
-                    int half = bc / 2;
-                    int cr = ((bin >> 10) << 3) + (sc[h + 1] + half) / bc;
-                    int cg = (((bin >> 5) & 31) << 3) + (sc[h + 2] + half) / bc;
-                    int cb = ((bin & 31) << 3) + (sc[h + 3] + half) / bc;
-                    accR += wt * cr;
-                    accG += wt * cg;
-                    accB += wt * cb;
-                    wsum += wt;
-                }
-            }
-            if (cur >= 0)
-            {
-                int a = AccOff + cur * 4;
-                Atomic.Add(ref sc[a], accR);
-                Atomic.Add(ref sc[a + 1], accG);
-                Atomic.Add(ref sc[a + 2], accB);
-                Atomic.Add(ref sc[a + 3], wsum);
-            }
-        }
-    }
-
-    /// <summary>Box <c>index</c>: its palette entry, the pixel-weighted mean colour.</summary>
-    private static void MedMeansKernel(Index1D index, ArrayView<int> sc)
-    {
-        int ct = CtrlOff;
         int i = index.X;
-        bool live = (sc[ct + CNeed] != 0) & (i < sc[ct + CBoxes]);
-        if (live)
+        int count = result[0];
+        fpal[frame * 256 + i] = i < count ? result[1 + i] & 0xFFFFFF : 0;
+        if (i == 0)
         {
-            int a = AccOff + i * 4;
-            int wsum = sc[a + 3];
-            int mr = (sc[a] + wsum / 2) / wsum;
-            int mg = (sc[a + 1] + wsum / 2) / wsum;
-            int mb = (sc[a + 2] + wsum / 2) / wsum;
-            sc[MeanOff + i] = (mr << 16) | (mg << 8) | mb;
-        }
-    }
-
-    /// <summary>
-    /// Box <c>index</c>: its entry goes to its rank in ascending order (equal entries keep their box order, like a
-    /// stable sort); thread 0 records the palette size and the transparent index.
-    /// </summary>
-    private static void MedSortKernel(Index1D index, ArrayView<int> sc, ArrayView<int> finfo, ArrayView<int> gstate,
-        ArrayView<int> fpal, int frame)
-    {
-        int ct = CtrlOff;
-        int i = index.X;
-        if (sc[ct + CNeed] != 0)
-        {
-            int boxes = sc[ct + CBoxes];
-            if (i < boxes)
-            {
-                int v = sc[MeanOff + i];
-                int rank = 0;
-                for (int j = 0; j < boxes; j++)
-                {
-                    int u = sc[MeanOff + j];
-                    bool before = (u < v) | ((u == v) & (j < i));
-                    if (before) rank++;
-                }
-                fpal[frame * 256 + rank] = v;
-            }
-            if (i == 0)
-            {
-                int fi = frame * GifEncFrame.Stride;
-                finfo[fi + GifEncFrame.PalCount] = boxes;
-                finfo[fi + GifEncFrame.Exact] = 0;
-                finfo[fi + GifEncFrame.Trans] = gstate[GifEncGlobal.AnimHasTrans] != 0 ? boxes : -1;
-            }
+            int fi = frame * GifEncFrame.Stride;
+            finfo[fi + GifEncFrame.PalCount] = count;
+            finfo[fi + GifEncFrame.Exact] = 0;
+            finfo[fi + GifEncFrame.Trans] = gstate[GifEncGlobal.AnimHasTrans] != 0 ? count : -1;
+            finfo[fi + GifEncFrame.Strength] = strength;
         }
     }
 
@@ -1114,7 +461,7 @@ internal sealed class GifEncoderKernels : IDisposable
         }
     }
 
-    /// <summary>Word <c>index</c> of the quantize flags: bit j = frame index * 32 + j has no exact palette (it gets a median cut palette).</summary>
+    /// <summary>Word <c>index</c> of the quantize flags: bit j = frame index * 32 + j has no exact palette (it is quantized).</summary>
     private static void QuantFlagsKernel(Index1D index, ArrayView<int> finfo, ArrayView<int> flags, int frames)
     {
         int bits = 0;
@@ -1170,7 +517,7 @@ internal sealed class GifEncoderKernels : IDisposable
                     {
                         int x = p % width;
                         int y = p / width;
-                        int t = ((2 * Bayer8(x, y) - 63) * 16) >> 6;
+                        int t = ((2 * Bayer8(x, y) - 63) * finfo[fi + GifEncFrame.Strength] + 512) >> 10;
                         r = Clamp255(r + t);
                         g = Clamp255(g + t);
                         b = Clamp255(b + t);

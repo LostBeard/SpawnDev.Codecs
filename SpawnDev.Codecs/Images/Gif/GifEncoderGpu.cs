@@ -4,17 +4,17 @@
 // LZW, sub-blocking and file assembly are kernels (see GifEncoderKernels for the kernel chain). The host is a pure
 // coordinator: it uploads the pixels (necessary I/O), uploads a few parameter ints once, enqueues the kernels in
 // order, and reads back the file length (plus, when the animation has no shared exact palette, one bit per frame to
-// learn which frames need a median cut palette and error diffusion).
+// learn which frames are quantized, and a few numbers about each of those).
 //
-// No GPU launch grows with the input: the median cut and the LZW segments are chains of bounded launches whose count
-// the host knows in advance (MaxColors - 1 split rounds; GifEncoderKernels.LzwSteps per segment chunk), every other
-// kernel is parallel or bounded by a constant (see GifEncoderKernels).
+// No GPU launch grows with the input: the LZW segments are chains of bounded launches whose count the host knows in
+// advance (GifEncoderKernels.LzwSteps per segment chunk), every other kernel is parallel or bounded by a constant (see
+// GifEncoderKernels and ColorQuantizerGpu).
 //
 // What it writes
 //   * Every frame covers the whole canvas (no delta rectangles). A pixel with alpha < AlphaThreshold is transparent.
 //   * One exact palette (sorted ascending by 0xRRGGBB) for the whole animation when its opaque colours fit
 //     MaxColors (minus one index reserved for transparency): lossless. Otherwise every frame is exact if it can be,
-//     else QUANTIZED on the accelerator (median cut, see GifEncoderKernels) with its own local colour table
+//     else QUANTIZED on the accelerator (k-means, see ColorQuantizerGpu) with its own local colour table
 //     (a single still image gets a global table). Dithering applies to quantized frames only.
 //   * When any pixel of the animation is transparent, EVERY frame gets the same graphic-control transparent index
 //     (the entry after the colours) and, by default, disposal 2 (restore to background), so each decoder - Pillow
@@ -40,7 +40,7 @@ public enum GifDither
 {
     /// <summary>Nearest palette colour.</summary>
     None = 0,
-    /// <summary>8x8 Bayer ordered dither (+-16 levels added to every channel before the nearest-colour search).</summary>
+    /// <summary>8x8 Bayer ordered dither: a pattern as strong as the palette's colours are apart is added to every channel before the nearest-colour search.</summary>
     Ordered = 1,
     /// <summary>Floyd-Steinberg error diffusion (weights 7/3/5/1; run in anti-diagonal waves, identical to the sequential algorithm).</summary>
     FloydSteinberg = 2,
@@ -84,7 +84,7 @@ public sealed class GifEncoderGpu : IDisposable
     private readonly ExactPaletteBuilder _frameBuilder;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _prm;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _gstate;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _quant;
+    private readonly ColorQuantizerGpu _quantizer;
     private readonly StageBuffer<int> _fpal;
     private readonly StageBuffer<int> _finfo;
     private readonly StageBuffer<int> _delays;
@@ -111,7 +111,7 @@ public sealed class GifEncoderGpu : IDisposable
         _frameBuilder = new ExactPaletteBuilder(accelerator);
         _prm = accelerator.Allocate1D<int>(GifEncParam.Size);
         _gstate = accelerator.Allocate1D<int>(GifEncGlobal.Size);
-        _quant = accelerator.Allocate1D<int>(GifEncoderKernels.QuantScratchInts);
+        _quantizer = new ColorQuantizerGpu(accelerator);
         _fpal = new StageBuffer<int>(accelerator);
         _finfo = new StageBuffer<int>(accelerator);
         _delays = new StageBuffer<int>(accelerator);
@@ -144,6 +144,7 @@ public sealed class GifEncoderGpu : IDisposable
         await _kernels.EnsureKernelsAsync();
         await _globalBuilder.EnsureKernelsAsync();
         await _frameBuilder.EnsureKernelsAsync();
+        await _quantizer.EnsureKernelsAsync(remap: false);
     }
 
     /// <summary>
@@ -321,7 +322,7 @@ public sealed class GifEncoderGpu : IDisposable
                 fb.Finish();
                 _kernels.FramePalette(fb.State, fb.Palette, _gstate.View, fpal, finfo, f);
             }
-            // Which frames are not exact (one bit each): only they get the median cut, and Floyd-Steinberg only touches them.
+            // Which frames are not exact (one bit each): only they are quantized, and Floyd-Steinberg only touches them.
             int words = (frames + 31) / 32;
             var flagView = _flags.Ensure(words);
             _kernels.QuantFlags(finfo, flagView, frames);
@@ -329,13 +330,12 @@ public sealed class GifEncoderGpu : IDisposable
             var flags = await flagView.SubView(0, words).CopyToHostAsync();
             quantized = new bool[frames];
             for (int f = 0; f < frames; f++) quantized[f] = (flags[f >> 5] & (1 << (f & 31))) != 0;
+            int colours = o.MaxColors - (g0[GifEncGlobal.AnimHasTrans] != 0 ? 1 : 0);
             for (int f = 0; f < frames; f++)
             {
                 if (!quantized[f]) continue;
-                var frameView = rgba.SubView(f * frameBytes, frameBytes);
-                _quant.View.SubView(GifEncoderKernels.HistOff, GifEncoderKernels.HistInts).MemSetToZero();
-                _kernels.Hist(frameView, _quant.View, finfo, _gstate.View, _prm.View, f, pixels);
-                await _kernels.MedianCutAsync(_quant.View, finfo, _gstate.View, fpal, _prm.View, f, o.MaxColors);
+                var palette = await _quantizer.FindPaletteAsync([(rgba.SubView(f * frameBytes, frameBytes), 0)], pixels, 4, colours, o.AlphaThreshold);
+                _kernels.QuantPalette(_quantizer.Result, _gstate.View, fpal, finfo, f, palette.Strength);
             }
         }
         _kernels.Layout(_gstate.View, finfo, _prm.View, dispView, frames);
@@ -472,7 +472,7 @@ public sealed class GifEncoderGpu : IDisposable
         _frameBuilder.Dispose();
         _prm.Dispose();
         _gstate.Dispose();
-        _quant.Dispose();
+        _quantizer.Dispose();
         _fpal.Dispose();
         _finfo.Dispose();
         _delays.Dispose();

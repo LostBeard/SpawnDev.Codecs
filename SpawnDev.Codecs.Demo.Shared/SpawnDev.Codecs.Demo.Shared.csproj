@@ -57,6 +57,8 @@
 		<EmbeddedResource Include="TestData\Png\*" />
 		<!-- animated PNG: scripts/images/make_apng_fixtures.py -->
 		<EmbeddedResource Include="TestData\Apng\*" />
+		<!-- palettes for PNG, GIF and BMP: scripts/images/make_quantizer_fixtures.py -->
+		<EmbeddedResource Include="TestData\Quant\*" />
 		<!-- AVIF: scripts/images/make_avif_fixtures.py -->
 		<EmbeddedResource Include="TestData\Avif\*" />
 		<EmbeddedResource Include="TestData\PngPhoto\*" />

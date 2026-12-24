@@ -96,11 +96,12 @@ public sealed partial class PngEncoderGpu
         ArrayView1D<byte, Stride1D.Dense> pictures, int width, int height, int count, ArrayView1D<byte, Stride1D.Dense> output, PngEncodeOptions o, Func<int, Task>? onPart)
     {
         await _kernels.EnsureKernelsAsync();
+        (pictures, o, int[]? palette) = await ReduceAsync(pictures, width, height, count, o);
         int inBpp = InputBytes(o);
         long bytes = (long)width * height * inBpp;
         int apart = o.SeparateDefaultImage ? 1 : 0;
         bool drawn = o.FrameDisposals is not null || o.FrameBlends is not null;
-        var type = await ChooseTypeAsync(pictures, width, height, count, o);
+        var type = await ChooseTypeAsync(pictures, width, height, count, o, palette);
         if (!IsPlain(type, o)) await Samples.EnsureKernelsAsync();
         var rects = drawn ? null : await ChangedRectsAsync(pictures, width, height, count, apart, inBpp);
 

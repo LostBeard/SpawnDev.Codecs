@@ -39,7 +39,10 @@ public enum PngColorMode
     Gray = 3,
     /// <summary>Gray from the red channel plus alpha. Use only for gray input.</summary>
     GrayAlpha = 4,
-    /// <summary>A palette of the picture's colours, alpha included, with as few bits a pixel as they need. A picture of more than 256 colours is refused.</summary>
+    /// <summary>
+    /// A palette of the picture's colours, alpha included, with as few bits a pixel as they need. A picture of more than 256 colours is refused, or reduced to a palette if
+    /// <see cref="PngEncodeOptions.MaxColors"/> says so.
+    /// </summary>
     Palette = 5,
     /// <summary>
     /// The smallest type that holds the picture exactly, of all that PNG has: <see cref="Auto"/>'s, a palette, gray of 1, 2 or 4 bits, one transparent colour, 8 bits for
@@ -68,7 +71,7 @@ public enum PngFilterMode
 }
 
 /// <summary>Options of <see cref="PngEncoderGpu"/>.</summary>
-public sealed class PngEncodeOptions
+public sealed record PngEncodeOptions
 {
     /// <summary>0 = stored, 1 = fast, 2 = default, 3 = best (lazy matching), 4 = Huffman codes only (zlib's Z_HUFFMAN_ONLY).</summary>
     public int CompressionLevel { get; init; } = 2;
@@ -79,6 +82,14 @@ public sealed class PngEncodeOptions
     /// a palette; 1, 2 and 4 for <see cref="PngColorMode.Gray"/>; 1 to 8 for <see cref="PngColorMode.Palette"/>. Samples are rounded to the nearest level.
     /// </summary>
     public int BitDepth { get; init; }
+    /// <summary>
+    /// With <see cref="PngColorMode.Palette"/>: 1 to 256, the most colours the file may have (and no more than its <see cref="BitDepth"/> can number). A picture with more
+    /// is drawn with the palette of so many colours, alpha included, that comes closest to it; one with fewer keeps its own. The frames of an animation share one palette.
+    /// Null (the default): the file has the picture's exact colours or is refused.
+    /// </summary>
+    public int? MaxColors { get; init; }
+    /// <summary>Dithering of a picture that <see cref="MaxColors"/> reduces.</summary>
+    public PaletteDither Dither { get; init; } = PaletteDither.None;
     /// <summary>Interlaced file (Adam7): a viewer can show a coarse picture first. Such files are larger.</summary>
     public bool Interlaced { get; init; }
     /// <summary>Scanline filtering.</summary>
@@ -136,6 +147,8 @@ public sealed partial class PngEncoderGpu : IDisposable
     private readonly PngEncodeKernels _kernels;
     private readonly LaunchPacer _pacer;
     private PngSampleKernels? _samples;
+    private ColorQuantizerGpu? _quantizer;
+    private StageBuffer<byte>? _reduced;
     private readonly int _wave;
     private readonly Dictionary<int, DeflateBlockRunner> _runners = new();
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _meta;
@@ -275,7 +288,8 @@ public sealed partial class PngEncoderGpu : IDisposable
         // Kernels load lazily here, where every overload ends up (the DEFLATE runner loads its own): the constructor compiles nothing.
         await _kernels.EnsureKernelsAsync();
 
-        var type = await ChooseTypeAsync(rgba, width, height, 1, options);
+        (rgba, options, int[]? palette) = await ReduceAsync(rgba, width, height, 1, options);
+        var type = await ChooseTypeAsync(rgba, width, height, 1, options, palette);
         if (!IsPlain(type, options)) await Samples.EnsureKernelsAsync();
         byte[] header = PngChunkWriter.BuildHeader(width, height, type, options);
         return await EncodePictureAsync(rgba, 0, width, width, height, type, options, header, output, start: 0, sequence: -1, last: true);
@@ -299,6 +313,9 @@ public sealed partial class PngEncoderGpu : IDisposable
             _ => false,
         };
         if (!depthFits) throw new ArgumentOutOfRangeException(nameof(options), $"PNG has no {options.ColorMode} with a BitDepth of {options.BitDepth}.");
+        if (options.MaxColors is < 1 or > ColorQuantizerGpu.MaxColours) throw new ArgumentOutOfRangeException(nameof(options), "MaxColors must be 1..256.");
+        if (options.MaxColors is not null && options.ColorMode != PngColorMode.Palette) throw new ArgumentException("MaxColors needs the ColorMode Palette.", nameof(options));
+        if (!Enum.IsDefined(options.Dither)) throw new ArgumentOutOfRangeException(nameof(options), "Unknown dither mode.");
         if (!(options.DotsPerInch >= 0 && options.DotsPerInch <= 50_000_000)) throw new ArgumentOutOfRangeException(nameof(options), "DotsPerInch must be 0 (none) or a density.");
         PngChunkWriter.CheckExtraChunks(options.ExtraChunks);
         if ((long)width * height > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(width), "image too large");
@@ -315,10 +332,43 @@ public sealed partial class PngEncoderGpu : IDisposable
     }
 
     /// <summary>
-    /// The colour type and depth of <paramref name="count"/> pictures: the options', or the smallest that holds all of them (one pass over the pixels for
-    /// <see cref="PngColorMode.Auto"/>, up to three for <see cref="PngColorMode.Smallest"/>).
+    /// With <see cref="PngEncodeOptions.MaxColors"/>: the pictures in no more colours than that, their palette, and the options for them (8 bits a sample). Pictures that have
+    /// no more come back as they are.
     /// </summary>
-    private async Task<PngSampleType> ChooseTypeAsync(ArrayView1D<byte, Stride1D.Dense> pictures, int width, int height, int count, PngEncodeOptions options)
+    private async Task<(ArrayView1D<byte, Stride1D.Dense> Pictures, PngEncodeOptions Options, int[]? Palette)> ReduceAsync(
+        ArrayView1D<byte, Stride1D.Dense> pictures, int width, int height, int count, PngEncodeOptions options)
+    {
+        if (options.MaxColors is not int most) return (pictures, options, null);
+        if (options.BitDepth != 0) most = Math.Min(most, 1 << options.BitDepth);
+        int inBpp = InputBytes(options), pixels = width * height;
+        await Samples.EnsureKernelsAsync();
+        var views = new List<(ArrayView1D<byte, Stride1D.Dense> View, int First)>();
+        for (int k = 0; k < count; k++) views.Add(PicturesFrom(pictures, k, 1, (long)pixels * inBpp, inBpp));
+        int[]? colours = await Samples.FindPaletteAsync(views, pixels, inBpp);
+        if (colours is not null && colours.Length <= most) return (pictures, options, colours);
+
+        var quantizer = _quantizer ??= new ColorQuantizerGpu(_accelerator);
+        await quantizer.EnsureKernelsAsync(remap: true);
+        await quantizer.FindPaletteAsync(views, pixels, inBpp, most);
+        long bytes = (long)pixels * 4;
+        var reduced = (_reduced ??= new StageBuffer<byte>(_accelerator)).Ensure(bytes * count).SubView(0, bytes * count);
+        var drawn = new List<(ArrayView1D<byte, Stride1D.Dense> View, int First)>();
+        for (int k = 0; k < count; k++)
+        {
+            var target = PicturesFrom(reduced, k, 1, bytes, 4);
+            await quantizer.RemapAsync(views[k].View, views[k].First, width, height, inBpp, target.View, target.First, options.Dither);
+            drawn.Add(target);
+        }
+        // (the colours in use, which can be fewer; Pack looks them up)
+        colours = await Samples.FindPaletteAsync(drawn, pixels, 4) ?? throw new InvalidOperationException("The reduced picture has too many colours (internal error).");
+        return (reduced, options with { InputFormat = PixelFormat.Rgba8 }, colours);
+    }
+
+    /// <summary>
+    /// The colour type and depth of <paramref name="count"/> pictures: the options', or the smallest that holds all of them (one pass over the pixels for
+    /// <see cref="PngColorMode.Auto"/>, up to three for <see cref="PngColorMode.Smallest"/>). <paramref name="palette"/>: their colours, if they are known.
+    /// </summary>
+    private async Task<PngSampleType> ChooseTypeAsync(ArrayView1D<byte, Stride1D.Dense> pictures, int width, int height, int count, PngEncodeOptions options, int[]? palette)
     {
         int inBpp = InputBytes(options), pixels = width * height;
         int depth = options.BitDepth != 0 ? options.BitDepth : inBpp * 2;
@@ -335,8 +385,8 @@ public sealed partial class PngEncoderGpu : IDisposable
         if (options.ColorMode == PngColorMode.Palette)
         {
             await Samples.EnsureKernelsAsync();
-            int[] colours = await Samples.FindPaletteAsync(views, pixels, inBpp)
-                ?? throw new ArgumentException($"The picture has more than {PngSampleKernels.MaxColours} colours: no palette can hold them.", nameof(options));
+            int[] colours = palette ?? await Samples.FindPaletteAsync(views, pixels, inBpp)
+                ?? throw new ArgumentException($"The picture has more than {PngSampleKernels.MaxColours} colours: no palette can hold them. MaxColors reduces it to one.", nameof(options));
             int needed = PngSampleType.DepthFor(colours.Length);
             if (options.BitDepth != 0 && options.BitDepth < needed)
                 throw new ArgumentException($"{colours.Length} colours need {needed} bits, not {options.BitDepth}.", nameof(options));
@@ -527,6 +577,8 @@ public sealed partial class PngEncoderGpu : IDisposable
         _stageOut.Dispose();
         _boxes?.Dispose();
         _samples?.Dispose();
+        _quantizer?.Dispose();
+        _reduced?.Dispose();
     }
 }
 

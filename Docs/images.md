@@ -54,6 +54,8 @@ end). Options:
 |---|---|---|
 | `CompressionLevel` | 2 | effort of the match finder, 0 (stored) to 3; 4 = Huffman codes only |
 | `ColorMode` | `Auto` | `Rgba`, `Rgb`, `Gray`, `GrayAlpha` (`Auto` picks the smallest exact one of these), `Palette` (up to 256 colours, alpha included), `Smallest` (the smallest exact type of all: palettes, gray of 1 to 4 bits, one transparent colour, 8 bits for 16-bit input that needs no more) |
+| `MaxColors` | null | with `Palette`: 1 to 256; a picture with more colours is reduced to a palette of so many (an animation to one palette for all its pictures). Null: more than 256 are refused |
+| `Dither` | `None` | how a reduced picture is drawn: `None`, `Ordered` (8x8 pattern, as strong as the palette's colours are apart), `FloydSteinberg` |
 | `BitDepth` | 0 | bits a sample; 0 = the input's, or the fewest for `Palette` and `Smallest`; 1, 2, 4 for `Gray` and `Palette`, 8, 16; rounded to the nearest level |
 | `Interlaced` | false | Adam7 |
 | `Filter` | `Adaptive` | per-row filter choice, or a fixed filter |
@@ -273,14 +275,23 @@ byte[] moving = await encoder.EncodeAnimationAsync(frames, width, height, frameC
 interlaced frames, transparency, disposal methods, and the NETSCAPE loop count. `DecodeFrameAsync(k)` returns the full
 canvas while frame k is displayed, `DecodeFramesAsync` every canvas in one pass; `ReadFramesAsync` lists the frames.
 
-`GifEncoderGpu` quantizes (median-cut style palette, optional dithering, alpha threshold) and LZW-encodes stills and
+`GifEncoderGpu` quantizes (see [Palettes](#palettes); optional dithering, alpha threshold) and LZW-encodes stills and
 animations. `GifEncodeOptions`: `MaxColors` (256), `Dither`, `AlphaThreshold` (128), `LoopCount` (0 = forever),
 `FrameDelayMs` / `FrameDelaysMs`, `FrameDisposals`. Pillow decodes our files to the same pixels; the quantizer's PSNR is
 compared with Pillow's median cut.
 
 ## BMP
 
-`BmpDecoderGpu` and `BmpEncoderGpu` (`BmpEncodeOptions.Format`, default `Bgra32`). Checked against Pillow.
+`BmpDecoderGpu` and `BmpEncoderGpu` (`BmpEncodeOptions.Format`, default `Bgra32`; `Bgr24`; `Indexed8` for up to 256 colours, with `MaxColors` and `Dither` also for
+pictures that have more). Checked against Pillow.
+
+## Palettes
+
+PNG (`MaxColors`), GIF and BMP (`MaxColors`) share one search for the palette. A picture that has no more colours than the palette may have keeps them exactly. Otherwise
+k-means finds the palette with the least squared error, on the accelerator: it starts with one colour, doubles them until there are enough, moves those that are worth least to
+where the error is largest, and ends with rounds over the pixels themselves. Colours with alpha are compared as they look over black and over white; opaque pixels stay opaque
+and transparent ones transparent. Every backend finds the same palette. PSNR at 256 colours, Pillow's best palette (median cut improved by its k-means; its octree
+where there is alpha) and ours: a cartoon frame 37.1 and 38.4 dB, a photo of grass 41.6 and 42.5 dB, a picture with soft edges 33.5 and 40.4 dB.
 
 ## PSD (layered, write)
 

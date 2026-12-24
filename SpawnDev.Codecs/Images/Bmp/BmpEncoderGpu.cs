@@ -9,8 +9,8 @@
 //            Keeps the alpha channel. Browsers and Pillow read it as RGBA.
 //   Bgr24    24 bit BI_RGB, BITMAPINFOHEADER. Alpha is dropped (not composited): the RGB values are written as they are.
 //   Indexed8 8 bit BI_RGB with a palette, BITMAPINFOHEADER. The palette is found on the accelerator
-//            (exact-colour hash set, sorted ascending by 0xRRGGBB); the image must have at most 256 distinct
-//            RGB colours (alpha is ignored), otherwise InvalidOperationException.
+//            (exact-colour hash set, sorted ascending by 0xRRGGBB); alpha is ignored. An image with more than 256
+//            distinct RGB colours is refused (InvalidOperationException), or reduced to MaxColors (ColorQuantizerGpu).
 // All files are bottom-up with rows padded to a multiple of 4 bytes; resolution is written as 2835 px/m (72 dpi).
 
 using System.Runtime.Versioning;
@@ -28,7 +28,7 @@ public enum BmpEncodeFormat
     Bgra32 = 0,
     /// <summary>24 bit BGR; alpha is dropped.</summary>
     Bgr24 = 1,
-    /// <summary>8 bit palette; needs at most 256 distinct RGB colours.</summary>
+    /// <summary>8 bit palette; needs at most 256 distinct RGB colours, or <see cref="BmpEncodeOptions.MaxColors"/>.</summary>
     Indexed8 = 2,
 }
 
@@ -37,6 +37,13 @@ public sealed record BmpEncodeOptions
 {
     /// <summary>Pixel layout to write. Default <see cref="BmpEncodeFormat.Bgra32"/>.</summary>
     public BmpEncodeFormat Format { get; init; } = BmpEncodeFormat.Bgra32;
+    /// <summary>
+    /// <see cref="BmpEncodeFormat.Indexed8"/>: 1 to 256, the most colours the file may have. An image with more is drawn with the palette of so many colours that comes
+    /// closest to it; one with fewer keeps its own. Null (the default): the file has the image's exact colours or is refused.
+    /// </summary>
+    public int? MaxColors { get; init; }
+    /// <summary>Dithering of an image that <see cref="MaxColors"/> reduces.</summary>
+    public PaletteDither Dither { get; init; } = PaletteDither.None;
 }
 
 /// <summary>BMP encoder running on an ILGPU accelerator.</summary>
@@ -47,6 +54,8 @@ public sealed class BmpEncoderGpu : IDisposable
     private readonly BmpKernels _kernels;
     private readonly ExactPaletteBuilder _palette;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _params;
+    private ColorQuantizerGpu? _quantizer;     // these two for the first image that is reduced
+    private StageBuffer<byte>? _reduced;
     private readonly StageBuffer<byte> _stageIn;
     private readonly StageBuffer<byte> _stageOut;
 
@@ -125,13 +134,18 @@ public sealed class BmpEncoderGpu : IDisposable
     /// <param name="output">Receives the file; at least <see cref="GetMaxEncodedSize"/> bytes.</param>
     /// <param name="options">Pixel layout; default 32 bit BGRA.</param>
     /// <returns>The file length in bytes.</returns>
-    /// <exception cref="InvalidOperationException"><see cref="BmpEncodeFormat.Indexed8"/> with more than 256 colours.</exception>
+    /// <exception cref="InvalidOperationException"><see cref="BmpEncodeFormat.Indexed8"/> with more than 256 colours and no <see cref="BmpEncodeOptions.MaxColors"/>.</exception>
     public async Task<int> EncodeAsync(
         ArrayView1D<byte, Stride1D.Dense> rgba, int width, int height,
         ArrayView1D<byte, Stride1D.Dense> output, BmpEncodeOptions? options = null)
     {
         ValidateSize(width, height);
         var format = options?.Format ?? BmpEncodeFormat.Bgra32;
+        int? most = options?.MaxColors;
+        if (most is < 1 or > ColorQuantizerGpu.MaxColours) throw new ArgumentOutOfRangeException(nameof(options), "MaxColors must be 1..256.");
+        if (most is not null && format != BmpEncodeFormat.Indexed8) throw new ArgumentException("MaxColors needs the format Indexed8.", nameof(options));
+        var dither = options?.Dither ?? PaletteDither.None;
+        if (!Enum.IsDefined(dither)) throw new ArgumentOutOfRangeException(nameof(options), "Unknown dither mode.");
         int pixels = width * height;
         if (rgba.Length < (long)pixels * 4)
             throw new ArgumentException($"rgba must hold {(long)pixels * 4} bytes for {width}x{height}.", nameof(rgba));
@@ -145,15 +159,20 @@ public sealed class BmpEncoderGpu : IDisposable
         int headerLen = format == BmpEncodeFormat.Bgra32 ? 14 + 108 : 14 + 40;
         if (format == BmpEncodeFormat.Indexed8)
         {
-            _palette.Reset();
-            _palette.SetLimit(ExactPaletteBuilder.MaxPalette);
-            _palette.Insert(rgba, pixels, 0);
-            _palette.Finish();
-            await _accelerator.SynchronizeAsync();
-            var state = await _palette.State.CopyToHostAsync();
+            var state = await FindColoursAsync(rgba, pixels, most ?? ExactPaletteBuilder.MaxPalette);
             if (state[ExactPaletteState.Exact] == 0)
-                throw new InvalidOperationException(
-                    "Indexed8 BMP needs at most 256 distinct colours; this image has more. Use Bgr24 or Bgra32.");
+            {
+                if (most is not int colours)
+                    throw new InvalidOperationException(
+                        "Indexed8 BMP needs at most 256 distinct colours; this image has more. Set MaxColors to reduce it, or use Bgr24 or Bgra32.");
+                var quantizer = _quantizer ??= new ColorQuantizerGpu(_accelerator);
+                await quantizer.EnsureKernelsAsync(remap: true);
+                await quantizer.FindPaletteAsync([(rgba, 0)], pixels, 4, colours, alphaThreshold: 0);
+                var reduced = (_reduced ??= new StageBuffer<byte>(_accelerator)).Ensure((long)pixels * 4).SubView(0, (long)pixels * 4);
+                await quantizer.RemapAsync(rgba, 0, width, height, 4, reduced, 0, dither, ignoreAlpha: true);
+                rgba = reduced;
+                state = await FindColoursAsync(rgba, pixels, ExactPaletteBuilder.MaxPalette);
+            }
             paletteCount = state[ExactPaletteState.PaletteCount];
         }
         int dataStart = headerLen + paletteCount * 4;
@@ -165,6 +184,17 @@ public sealed class BmpEncoderGpu : IDisposable
         _kernels.Encode(rgba, output, _palette.Palette, _params.View, (int)total);
         await _accelerator.SynchronizeAsync();
         return (int)total;
+    }
+
+    /// <summary>The image's colours, if there are at most <paramref name="most"/>, into the palette; returns its state.</summary>
+    private async Task<int[]> FindColoursAsync(ArrayView1D<byte, Stride1D.Dense> rgba, int pixels, int most)
+    {
+        _palette.Reset();
+        _palette.SetLimit(most);
+        _palette.Insert(rgba, pixels, 0);
+        _palette.Finish();
+        await _accelerator.SynchronizeAsync();
+        return await _palette.State.CopyToHostAsync();
     }
 
     // ------------------------------------------------------------------
@@ -219,5 +249,7 @@ public sealed class BmpEncoderGpu : IDisposable
         _params.Dispose();
         _stageIn.Dispose();
         _stageOut.Dispose();
+        _quantizer?.Dispose();
+        _reduced?.Dispose();
     }
 }

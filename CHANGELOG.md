@@ -25,6 +25,12 @@
 - **FIXED: VP9 files in BT.709 loaded with the colours of BT.601** (`WebMVideoLoaderGpu`, `VideoLoaderGpu`; since 1.1.0): the loaders did not
   look at the colour space in VP9's frame headers. They now convert by the matrix and range it names, as ffmpeg and ComfyUI do; `Vp9PictureFormat` has
   `ColorSpace`, `MatrixCoefficients` and `FullRange`. VP9 in MP4 reports the transfer characteristics its container names.
+- **NEW: pictures with any number of colours as PNG and BMP files with a palette** (`PngEncodeOptions.MaxColors` with `PngColorMode.Palette`, `BmpEncodeOptions.MaxColors` with
+  `Indexed8`): reduced to up to 256 colours, for PNG alpha included and with one palette for an animation, with ordered or Floyd-Steinberg dithering (`Dither`, the new
+  `PaletteDither`). `PngEncodeOptions` is a record now, so `with` works on it.
+- **BETTER: GIF palettes** (`GifEncoderGpu`): found by k-means instead of a median cut, 1.1 to 1.3 dB better at 64 and 256 colours and 3.2 dB at 2; the files got smaller as well.
+  `GifDither.Ordered` is as strong as the palette's colours are apart instead of always 16 levels, which was far too much at 256 colours. A palette takes about 110 small
+  launches instead of about 1280. Files that keep all their colours have not changed.
 - **NEW: AVIF pictures and animations** (`AvifDecoderGpu`, and through `ImageDecoderGpu`): every chroma format and none, 8, 10 and 12 bits (`PixelFormat.Rgba16` keeps them),
   alpha of any kind, multiplied colours, grids (chroma is interpolated across the seams), layers, clean aperture, rotation and mirroring (`AvifDecodeOptions.ApplyTransforms`),
   colour profiles, EXIF and XMP. Colours are converted exactly by the matrix, range and primaries the file names. Animations have the functions of the other formats.

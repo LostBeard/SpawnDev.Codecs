@@ -9,13 +9,12 @@ Generates the GIF ENCODER test fixtures in SpawnDev.Codecs.Demo.Shared/TestData/
   <name>.json            width, height, frames and the encoder options (maxColors, dither, alphaThreshold, loop, delaysMs)
 
 This script is an INDEPENDENT implementation (plain Python / numpy) of the algorithms documented in
-SpawnDev.Codecs/Images/Gif/GifEncoderKernels.cs:
+SpawnDev.Codecs/Images/Gif/GifEncoderKernels.cs (the palette search: color_quantizer.py, for Images/ColorQuantizerGpu.cs):
   * exact palette: the sorted set of opaque 0xRRGGBB colours of all frames when it fits maxColors (minus one index
     reserved for transparency when any pixel is transparent);
-  * otherwise per frame: exact if it fits, else median cut (5-5-5 histogram bins; split the box with the highest
-    (population >> s) * longest extent at the population median of its longest axis; palette entry = pixel weighted mean
-    colour of the box; entries sorted ascending);
-  * nearest colour by squared RGB distance (lowest index on a tie), optional 8x8 Bayer ordered dither (+-16 levels) or
+  * otherwise per frame: exact if it fits, else color_quantizer.search (k-means; entries sorted ascending);
+  * nearest colour by squared RGB distance (lowest index on a tie), optional 8x8 Bayer ordered dither (of the strength that the
+    search returns) or
     Floyd-Steinberg (pull form, weights 7/3/5/1, (sum + 8) >> 4);
   * LZW in segments of 32768 pixels (clear code between segments, end code after the last), min code size
     max(2, log2(table size)), 255 byte sub-blocks, table sizes padded with zeros, GCE on every frame of an animation or
@@ -23,7 +22,7 @@ SpawnDev.Codecs/Images/Gif/GifEncoderKernels.cs:
 Every expected.gif is also opened with Pillow and each frame compared with the canvas: a file the oracle cannot read, or
 reads differently, aborts the run.
 
-Run:   <venv>/python -I scripts/images/make_gif_encoder_fixtures.py        (needs numpy + pillow)
+Run:   python -P scripts/images/make_gif_encoder_fixtures.py        (needs numpy + pillow; numba makes the search faster)
 """
 import io
 import json
@@ -36,6 +35,8 @@ import numpy as np
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.append(HERE)
+import color_quantizer
 OUT = os.path.join(HERE, "..", "..", "SpawnDev.Codecs.Demo.Shared", "TestData", "GifEnc")
 PHOTO = os.path.join(HERE, "..", "..", "SpawnDev.Codecs.Demo.Shared", "TestData", "bbb_first_frame_visual.png")
 os.makedirs(OUT, exist_ok=True)
@@ -128,100 +129,6 @@ def exact_palette(frames_rgba, thr):
     return sorted(cols, key=pack_rgb)
 
 
-def median_cut(opaque_rgb, K):
-    """opaque_rgb: (N,3) uint8 of the opaque pixels. Returns the sorted palette (list of (r,g,b))."""
-    r = opaque_rgb[:, 0].astype(np.int64); g = opaque_rgb[:, 1].astype(np.int64); b = opaque_rgb[:, 2].astype(np.int64)
-    bins_all = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3)
-    cnt = np.bincount(bins_all, minlength=32768)
-    sr = np.bincount(bins_all, weights=(r & 7), minlength=32768).astype(np.int64)
-    sg = np.bincount(bins_all, weights=(g & 7), minlength=32768).astype(np.int64)
-    sb = np.bincount(bins_all, weights=(b & 7), minlength=32768).astype(np.int64)
-    bins = [i for i in range(32768) if cnt[i] != 0]
-    total = int(cnt.sum())
-    sh = 0
-    while (total >> sh) >= (1 << 26):
-        sh += 1
-
-    def chan(bid, a):
-        return (bid >> (10 - 5 * a)) & 31
-
-    def stats(lo, hi):
-        c = 0
-        mn = [99, 99, 99]
-        mx = [-1, -1, -1]
-        for bid in bins[lo:hi]:
-            c += int(cnt[bid])
-            for a in range(3):
-                v = chan(bid, a)
-                mn[a] = min(mn[a], v)
-                mx[a] = max(mx[a], v)
-        return c, mn, mx
-
-    boxes = []
-    st = []
-    if bins:
-        boxes.append((0, len(bins)))
-        st.append(stats(0, len(bins)))
-    while boxes and len(boxes) < K:
-        best, best_score = -1, -1
-        for i, (lo, hi) in enumerate(boxes):
-            if hi - lo < 2:
-                continue
-            c, mn, mx = st[i]
-            ext = max(mx[a] - mn[a] for a in range(3))
-            score = (c >> sh) * ext
-            if score > best_score:
-                best_score, best = score, i
-        if best < 0:
-            break
-        lo, hi = boxes[best]
-        c, mn, mx = st[best]
-        ext = [mx[a] - mn[a] for a in range(3)]
-        axis = 0
-        if ext[1] > ext[axis]:
-            axis = 1
-        if ext[2] > ext[axis]:
-            axis = 2
-        h1 = [0] * 32
-        for bid in bins[lo:hi]:
-            h1[chan(bid, axis)] += int(cnt[bid])
-        cum = 0
-        split = mn[axis]
-        for v in range(mn[axis], mx[axis] + 1):
-            cum += h1[v]
-            if cum * 2 >= c:
-                split = v
-                break
-        if split >= mx[axis]:
-            split = mx[axis] - 1
-        left = [bid for bid in bins[lo:hi] if chan(bid, axis) <= split]
-        right = [bid for bid in bins[lo:hi] if chan(bid, axis) > split]
-        bins[lo:hi] = left + right
-        mid = lo + len(left)
-        boxes[best] = (lo, mid)
-        st[best] = stats(lo, mid)
-        boxes.append((mid, hi))
-        st.append(stats(mid, hi))
-    pal = []
-    for lo, hi in boxes:
-        C = sum(int(cnt[bid]) for bid in bins[lo:hi])
-        s = 0
-        while (C >> s) >= (1 << 23):
-            s += 1
-        W = 0
-        acc = [0, 0, 0]
-        for bid in bins[lo:hi]:
-            n = int(cnt[bid])
-            w = n >> s
-            res = (int(sr[bid]), int(sg[bid]), int(sb[bid]))
-            for a in range(3):
-                col = (chan(bid, a) << 3) + (res[a] + n // 2) // n
-                acc[a] += w * col
-            W += w
-        pal.append(tuple((acc[a] + W // 2) // W for a in range(3)))
-    return sorted(pal, key=pack_rgb)
-
-
 # ---------------------------------------------------------------- mapping
 
 def bayer_recursive(n):
@@ -250,7 +157,7 @@ def nearest(pal_arr, r, g, b):
     return int(np.argmin(d))      # first minimum = lowest index
 
 
-def map_frame(frame, palette, exact, trans_idx, thr, dither):
+def map_frame(frame, palette, exact, trans_idx, thr, dither, strength):
     h, w, _ = frame.shape
     idx = np.zeros((h, w), dtype=np.int64)
     pal_arr = np.array(palette, dtype=np.int64).reshape(-1, 3)
@@ -266,7 +173,7 @@ def map_frame(frame, palette, exact, trans_idx, thr, dither):
                 idx[y, x] = lookup[pack_rgb((r, g, b))]
                 continue
             if dither == 1:
-                t = ((2 * bayer8(x, y) - 63) * 16) >> 6
+                t = ((2 * bayer8(x, y) - 63) * strength + 512) >> 10
                 r, g, b = (min(255, max(0, v + t)) for v in (r, g, b))
             elif dither == 2:
                 acc = np.zeros(3, dtype=np.int64)
@@ -305,20 +212,23 @@ def encode_reference(frames, opts):
     limit = maxc - (1 if anim_trans else 0)
     glob = exact_palette(frames, thr)
     global_exact = len(glob) <= limit
-    palettes, exacts = [], []
+    palettes, exacts, strengths = [], [], []
     for f in frames:
         if global_exact:
             palettes.append(glob)
             exacts.append(True)
+            strengths.append(0)
             continue
         own = exact_palette([f], thr)
         if len(own) <= limit:
             palettes.append(own)
             exacts.append(True)
+            strengths.append(0)
         else:
-            px = f.reshape(-1, 4)
-            palettes.append(median_cut(px[px[:, 3] >= thr][:, :3], limit))
+            found, strength = color_quantizer.search([f], limit, thr)
+            palettes.append([tuple(int(v) for v in c[:3]) for c in found])
             exacts.append(False)
+            strengths.append(strength)
     single = global_exact or F == 1
     gce = F > 1 or anim_trans
     loop_ext = F > 1 and opts["loop"] >= 0
@@ -346,7 +256,7 @@ def encode_reference(frames, opts):
     for k, f in enumerate(frames):
         pal = palettes[k]
         trans_idx = len(pal) if anim_trans else None
-        idx = map_frame(f, pal, exacts[k], trans_idx if trans_idx is not None else -1, thr, opts["dither"])
+        idx = map_frame(f, pal, exacts[k], trans_idx if trans_idx is not None else -1, thr, opts["dither"], strengths[k])
         size, tab = tables[k]
         mcs = max(2, int(math.log2(size)))
         d = disp[k]
