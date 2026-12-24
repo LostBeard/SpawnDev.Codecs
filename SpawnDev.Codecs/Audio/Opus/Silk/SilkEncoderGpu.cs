@@ -92,7 +92,7 @@ internal static partial class SilkEncoderGpu
 
     // ---- the work view ----
     internal const int VMaxBits = 0, VSwitchReady = 1, VLbrrDone = 2, VLbrrBits = 3, VTargetRate = 4, VRates = 5, VBytes = 7, VActive = 8, VChannelMaxBits = 9, VChannelCbr = 10,
-        VCond = 11;
+        VCond = 11, VPacketCbr = 12;                                                          // a packet of a constant rate has frames that are not: VChannelCbr
     // silk_encoder_control_FIX, at WCtrl
     internal const int KGains = 0, KPred = 4, KLtp = KPred + 2 * MaxLpc, KLtpScale = KLtp + 20, KPitch = KLtpScale + 1, KAr = KPitch + 4, KLf = KAr + 4 * MaxShapeOrder,
         KTilt = KLf + 4, KHarm = KTilt + 4, KLambda = KHarm + 4, KInputQuality = KLambda + 1, KCodingQuality = KInputQuality + 1, KPredGain = KCodingQuality + 1,
@@ -161,6 +161,7 @@ internal static partial class SilkEncoderGpu
         int payload = ctl[(int)Ctl.PayloadMs], complexity = ctl[(int)Ctl.Complexity];
         for (int k = 0; k < 16; k++) w[WVars + k] = 0;
         w[WVars + VMaxBits] = ctl[(int)Ctl.MaxBits];
+        w[WVars + VPacketCbr] = ctl[(int)Ctl.Cbr];
         if (ctl[(int)Ctl.ReducedDependency] != 0)
         {
             st[c0 + CFirstFrame] = 1;

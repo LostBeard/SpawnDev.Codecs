@@ -32,7 +32,7 @@ internal static partial class SilkEncoderGpu
         w[K + KInputQuality] = input;
         w[K + KCodingQuality] = coding;
         int adjusted = snr;
-        if (w[WVars + VChannelCbr] == 0)
+        if (w[WVars + VPacketCbr] == 0)
         {
             int b = 256 - speech;
             b = SMULWB(b << 8, b);
