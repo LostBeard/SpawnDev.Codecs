@@ -16,7 +16,8 @@
 //                                          the block bytes (1 thread per byte); the chunk CRC-32s in Crc32Gpu.PieceBytes
 //                                          pieces (1 thread per piece) combined per chunk.
 //
-// Every compressed block becomes one IDAT chunk, so each chunk's CRC covers one block. No launch does work that grows
+// Every compressed block becomes one IDAT chunk (fdAT, with its sequence number, for the later frames of an animation), so
+// each chunk's CRC covers one block. No launch does work that grows
 // with the image (a long launch stalls the desktop compositor and trips the OS GPU watchdog).
 
 using ILGPU;
@@ -28,7 +29,7 @@ namespace SpawnDev.Codecs.Images.Png;
 /// <summary>Slots of the small encoder metadata block.</summary>
 internal static class PngEncMeta
 {
-    public const int Size = 16;
+    public const int Size = 24;
     public const int Opaque = 0;          // 1 until a pixel with alpha != max is found
     public const int Gray = 1;            // 1 until a pixel with r != g or g != b is found
     public const int ColorType = 2;
@@ -43,6 +44,11 @@ internal static class PngEncMeta
     public const int Adler = 11;          // combined Adler-32 of the filtered data (written by LayoutKernel)
     public const int Total = 12;          // total file bytes (written by LayoutKernel), -1 on error
     public const int FilterSegments = 13; // FilterSegment-byte segments per row (adaptive filter costs)
+    public const int SourceFirst = 14;    // input pixel of the picture's upper left corner (a rectangle of a larger picture)
+    public const int SourceStride = 15;   // input pixels from one row to the next
+    public const int Start = 16;          // where in the output the header blob goes
+    public const int Sequence = 17;       // -1: IDAT chunks; else fdAT chunks, numbered from here
+    public const int Last = 18;           // 1: IEND follows
 }
 
 /// <summary>Loads and launches the PNG encode kernels.</summary>
@@ -51,17 +57,18 @@ internal sealed class PngEncodeKernels : IDisposable
     /// <summary>Row bytes one filter-cost thread sums (five filters each).</summary>
     public const int FilterSegment = 4096;
 
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>> _analyze = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, int> _analyze = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>> _pack = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _filterCost = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _filterPick = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>> _filterApply = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _layout = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>> _frameHeader = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, int> _frameHeader = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _frameChunk = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _frameCopy = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int> _crcPiece = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int> _crcCombine = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _frameCopy = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, int> _crcPiece = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, int> _crcCombine = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>? _changed;
 
     private readonly Accelerator _accelerator;
     // The kernels above load lazily (EnsureKernelsAsync, awaited loads): the constructor compiles nothing.
@@ -85,30 +92,47 @@ internal sealed class PngEncodeKernels : IDisposable
         var a = _accelerator;
         // started together: the browser builds their pipelines side by side
         await KernelLoadBatch.TogetherAsync(a,
-            async () => _analyze = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(AnalyzeKernel),
+            async () => _analyze = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int>(AnalyzeKernel),
             async () => _pack = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(PackKernel),
             async () => _filterCost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(FilterCostKernel),
             async () => _filterPick = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(FilterPickKernel),
             async () => _filterApply = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(FilterApplyKernel),
             async () => _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(LayoutKernel),
-            async () => _frameHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>>(FrameHeaderKernel),
+            async () => _frameHeader = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int>(FrameHeaderKernel),
             async () => _frameChunk = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FrameChunkKernel),
             async () => _frameCopy = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FrameCopyKernel),
+                Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(FrameCopyKernel),
             async () => _crcPiece = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int>(FrameCrcPieceKernel),
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, int>(FrameCrcPieceKernel),
             async () => _crcCombine = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int>(FrameCrcCombineKernel));
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, int, int>(FrameCrcCombineKernel));
     }
+
+    /// <summary>The kernel only animations need.</summary>
+    public async Task EnsureAnimationKernelsAsync() =>
+        _changed ??= await KernelLoadBatch.RunAsync(_accelerator, () => _accelerator.LoadAutoGroupedStreamKernelAsync<
+            Index1D, ArrayView<byte>, ArrayView<int>, int, int, int, int, int>(ChangedRectKernel));
 
     /// <summary>Filter-cost segments of a row of <paramref name="rowBytes"/> bytes.</summary>
     public static int FilterSegments(int rowBytes) => (rowBytes + FilterSegment - 1) / FilterSegment;
 
-    /// <summary>CRC pieces of the largest IDAT chunk a block of <paramref name="blockSize"/> input bytes can make.</summary>
-    public static int MaxCrcPiecesPerChunk(int blockSize) => Crc32Gpu.PiecesOf(4 + DeflateGpu.MaxBlockOutput(blockSize) + 6);
+    /// <summary>CRC pieces of the largest IDAT or fdAT chunk a block of <paramref name="blockSize"/> input bytes can make.</summary>
+    public static int MaxCrcPiecesPerChunk(int blockSize) => Crc32Gpu.PiecesOf(4 + SequenceBytes + DeflateGpu.MaxBlockOutput(blockSize) + 6);
 
-    public void Analyze(ArrayView<byte> rgba, ArrayView<int> meta, int pixels) => _analyze(pixels, rgba, meta);
+    /// <summary>Bytes of the sequence number that an fdAT chunk's data begin with.</summary>
+    public const int SequenceBytes = 4;
+
+    /// <summary>Clears the "opaque" / "gray" flags for <paramref name="pixels"/> pixels from pixel <paramref name="first"/> on.</summary>
+    public void Analyze(ArrayView<byte> rgba, ArrayView<int> meta, int first, int pixels) => _analyze(pixels, rgba, meta, first);
+
+    /// <summary>
+    /// The rectangle in which two pictures differ, one after the other in <paramref name="pair"/> from pixel <paramref name="first"/> on, into 4 ints of
+    /// <paramref name="boxes"/> from <paramref name="at"/> on: left, top, right, bottom (the last two inside), folded into what is there.
+    /// </summary>
+    public void Changed(ArrayView<byte> pair, ArrayView<int> boxes, int first, int pixels, int width, int bytesPerPixel, int at)
+        => _changed!(pixels, pair, boxes, first, pixels, width, bytesPerPixel, at);
+
     public void Pack(ArrayView<byte> rgba, ArrayView<byte> raw, ArrayView<int> meta, int pixels) => _pack(pixels, rgba, raw, meta);
 
     /// <summary>
@@ -133,25 +157,48 @@ internal sealed class PngEncodeKernels : IDisposable
         for (int step = 0; step * DeflateKernels.LayoutChunk < blocks; step++) _layout(1, res, prm, layout, meta, step);
     }
 
-    /// <summary>Writes the PNG: header blob, IDAT chunks (framing, block bytes, CRCs), IEND.</summary>
+    /// <summary>
+    /// Writes one picture of the PNG at <paramref name="start"/>: header blob, IDAT or (<paramref name="numbered"/>) fdAT chunks (framing, block bytes, CRCs), and
+    /// IEND after the last picture.
+    /// </summary>
     public void Frame(
         ArrayView<byte> slots, ArrayView<byte> header, int headerLength, ArrayView<byte> output, ArrayView<int> res,
         ArrayView<int> layout, ArrayView<int> prm, ArrayView<uint> crcTable, ArrayView<uint> crcPieces, ArrayView<int> meta,
-        int blocks, int slotBytes, int piecesPerChunk)
+        int blocks, int slotBytes, int piecesPerChunk, int start, bool numbered)
     {
-        if (headerLength > 0) _frameHeader(headerLength, header, output);
+        int extra = numbered ? SequenceBytes : 0;
+        if (headerLength > 0) _frameHeader(headerLength, header, output, start);
         _frameChunk(blocks, output, res, layout, prm, meta);
-        _frameCopy(slotBytes, slots, output, res, layout, prm);
-        _crcPiece(blocks * piecesPerChunk, output, res, layout, prm, crcTable, crcPieces, piecesPerChunk);
-        _crcCombine(blocks, output, res, layout, prm, crcTable, crcPieces, piecesPerChunk);
+        _frameCopy(slotBytes, slots, output, res, layout, prm, extra);
+        _crcPiece(blocks * piecesPerChunk, output, res, layout, prm, crcTable, crcPieces, piecesPerChunk, extra);
+        _crcCombine(blocks, output, res, layout, prm, crcTable, crcPieces, piecesPerChunk, extra);
     }
 
     // ------------------------------------------------------------------
 
-    private static void AnalyzeKernel(Index1D idx, ArrayView<byte> rgba, ArrayView<int> meta)
+    /// <summary>Thread per pixel of a picture: one that differs from the picture before it widens the rectangle.</summary>
+    private static void ChangedRectKernel(Index1D idx, ArrayView<byte> pair, ArrayView<int> boxes, int first, int pixels, int width, int bpp, int at)
+    {
+        int before = (first + idx.X) * bpp;
+        int now = before + pixels * bpp;
+        int differ = (pair[before] ^ pair[now]) | (pair[before + 1] ^ pair[now + 1]) | (pair[before + 2] ^ pair[now + 2]) | (pair[before + 3] ^ pair[now + 3]);
+        if (bpp == 8)
+            differ |= (pair[before + 4] ^ pair[now + 4]) | (pair[before + 5] ^ pair[now + 5]) | (pair[before + 6] ^ pair[now + 6]) | (pair[before + 7] ^ pair[now + 7]);
+        if (differ != 0)
+        {
+            int y = idx.X / width;
+            int x = idx.X - y * width;
+            Atomic.Min(ref boxes[at + 0], x);
+            Atomic.Min(ref boxes[at + 1], y);
+            Atomic.Max(ref boxes[at + 2], x);
+            Atomic.Max(ref boxes[at + 3], y);
+        }
+    }
+
+    private static void AnalyzeKernel(Index1D idx, ArrayView<byte> rgba, ArrayView<int> meta, int first)
     {
         int bpp = meta[PngEncMeta.InputBytesPerPixel];
-        int o = idx.X * bpp;
+        int o = (first + idx.X) * bpp;
         if (bpp == 4)
         {
             if (rgba[o + 3] != 255) meta[PngEncMeta.Opaque] = 0;
@@ -180,7 +227,7 @@ internal sealed class PngEncodeKernels : IDisposable
         int i = idx.X;
         int y = i / width;
         int x = i - y * width;
-        int src = i * inBpp;
+        int src = (meta[PngEncMeta.SourceFirst] + y * meta[PngEncMeta.SourceStride] + x) * inBpp;
         int rowStart = y * (rowBytes + 1);
         if (x == 0) raw[rowStart] = 0;
         int dst = rowStart + 1 + x * channels * (depth >> 3);
@@ -365,7 +412,8 @@ internal sealed class PngEncodeKernels : IDisposable
         const uint Base = 65521u;
         uint a = 1;
         uint b = 0;
-        int pos = meta[PngEncMeta.HeaderLength];
+        int pos = meta[PngEncMeta.Start] + meta[PngEncMeta.HeaderLength];
+        int extra = meta[PngEncMeta.Sequence] >= 0 ? SequenceBytes : 0;
         int failed = 0;
         if (step > 0)
         {
@@ -380,7 +428,7 @@ internal sealed class PngEncodeKernels : IDisposable
             if (outLen < 0) failed = 1;
             layout[i] = pos;
             int dataLen = (outLen > 0 ? outLen : 0) + (i == 0 ? 2 : 0) + (i == blocks - 1 ? 4 : 0);
-            pos += 12 + dataLen;
+            pos += 12 + extra + dataLen;
             uint a2 = (uint)res[i * 4 + 1];
             uint b2 = (uint)res[i * 4 + 2];
             uint len2 = (uint)res[i * 4 + 3] % Base;
@@ -393,9 +441,9 @@ internal sealed class PngEncodeKernels : IDisposable
         prm[DeflateKernels.PrmLayoutFailed] = failed;
         if (hi == blocks)
         {
-            layout[blocks] = pos;                        // where IEND goes
+            layout[blocks] = pos;                        // where IEND or the next picture goes
             meta[PngEncMeta.Adler] = (int)((b << 16) | a);
-            meta[PngEncMeta.Total] = failed != 0 ? -1 : pos + 12;
+            meta[PngEncMeta.Total] = failed != 0 ? -1 : pos + 12 * meta[PngEncMeta.Last];
         }
     }
 
@@ -407,17 +455,20 @@ internal sealed class PngEncodeKernels : IDisposable
         o[at + 3] = (byte)v;
     }
 
-    /// <summary>Thread per byte of the host-built header blob (signature, IHDR, text chunks).</summary>
-    private static void FrameHeaderKernel(Index1D idx, ArrayView<byte> header, ArrayView<byte> output)
+    /// <summary>Thread per byte of the host-built header blob (signature, IHDR, text chunks; a frame's fcTL).</summary>
+    private static void FrameHeaderKernel(Index1D idx, ArrayView<byte> header, ArrayView<byte> output, int start)
     {
-        output[idx.X] = header[idx.X];
+        output[start + idx.X] = header[idx.X];
     }
 
-    /// <summary>Bytes of block <paramref name="block"/>'s IDAT chunk payload (zlib header on the first, Adler-32 on the last).</summary>
-    private static int ChunkDataLength(int block, int blocks, int outLen) =>
-        outLen + (block == 0 ? 2 : 0) + (block == blocks - 1 ? 4 : 0);
+    /// <summary>
+    /// Bytes of block <paramref name="block"/>'s chunk payload (zlib header on the first, Adler-32 on the last) after <paramref name="extra"/> bytes of sequence
+    /// number.
+    /// </summary>
+    private static int ChunkDataLength(int block, int blocks, int outLen, int extra) =>
+        extra + outLen + (block == 0 ? 2 : 0) + (block == blocks - 1 ? 4 : 0);
 
-    /// <summary>Thread per block: the IDAT chunk's length, type, zlib header (first) and Adler-32 (last); IEND (last).</summary>
+    /// <summary>Thread per block: the IDAT or fdAT chunk's length, type, sequence number, zlib header (first) and Adler-32 (last); IEND (last block of the last picture).</summary>
     private static void FrameChunkKernel(
         Index1D idx, ArrayView<byte> output, ArrayView<int> res, ArrayView<int> layout, ArrayView<int> prm, ArrayView<int> meta)
     {
@@ -429,9 +480,12 @@ internal sealed class PngEncodeKernels : IDisposable
         if (outLen < 0) return;
 
         int start = layout[block];
-        PutBe32(output, start, (uint)ChunkDataLength(block, blocks, outLen));
-        output[start + 4] = 0x49; output[start + 5] = 0x44; output[start + 6] = 0x41; output[start + 7] = 0x54; // "IDAT"
-        int p = start + 8;
+        int sequence = meta[PngEncMeta.Sequence];
+        int extra = sequence >= 0 ? SequenceBytes : 0;
+        PutBe32(output, start, (uint)ChunkDataLength(block, blocks, outLen, extra));
+        PutBe32(output, start + 4, sequence >= 0 ? PngKernels.TypeFdat : PngKernels.TypeIdat);
+        int p = start + 8 + extra;
+        if (sequence >= 0) PutBe32(output, start + 8, (uint)(sequence + block));
         if (first)
         {
             output[p] = 0x78; output[p + 1] = 0x01;
@@ -440,17 +494,20 @@ internal sealed class PngEncodeKernels : IDisposable
         if (last)
         {
             PutBe32(output, p + outLen, (uint)meta[PngEncMeta.Adler]);
-            // IEND: length 0, "IEND", CRC of "IEND".
-            int e = layout[blocks];
-            PutBe32(output, e, 0);
-            output[e + 4] = 0x49; output[e + 5] = 0x45; output[e + 6] = 0x4E; output[e + 7] = 0x44;
-            output[e + 8] = 0xAE; output[e + 9] = 0x42; output[e + 10] = 0x60; output[e + 11] = 0x82;
+            if (meta[PngEncMeta.Last] != 0)
+            {
+                // IEND: length 0, "IEND", CRC of "IEND".
+                int e = layout[blocks];
+                PutBe32(output, e, 0);
+                PutBe32(output, e + 4, 0x49454E44u);
+                PutBe32(output, e + 8, 0xAE426082u);
+            }
         }
     }
 
-    /// <summary>Thread per slot byte: copies each block's compressed bytes into its IDAT chunk.</summary>
+    /// <summary>Thread per slot byte: copies each block's compressed bytes into its chunk.</summary>
     private static void FrameCopyKernel(
-        Index1D idx, ArrayView<byte> slots, ArrayView<byte> output, ArrayView<int> res, ArrayView<int> layout, ArrayView<int> prm)
+        Index1D idx, ArrayView<byte> slots, ArrayView<byte> output, ArrayView<int> res, ArrayView<int> layout, ArrayView<int> prm, int extra)
     {
         int slotCap = prm[DeflateKernels.PrmSlotCap];
         int i = idx.X;
@@ -458,13 +515,13 @@ internal sealed class PngEncodeKernels : IDisposable
         int off = i - block * slotCap;
         if (block >= prm[DeflateKernels.PrmBlocks]) return;
         if (off < res[block * 4 + 0])
-            output[layout[block] + 8 + (block == 0 ? 2 : 0) + off] = slots[i];
+            output[layout[block] + 8 + extra + (block == 0 ? 2 : 0) + off] = slots[i];
     }
 
-    /// <summary>Thread per (block, piece): the CRC of one piece of the IDAT chunk's type + payload.</summary>
+    /// <summary>Thread per (block, piece): the CRC of one piece of the chunk's type + payload.</summary>
     private static void FrameCrcPieceKernel(
         Index1D idx, ArrayView<byte> output, ArrayView<int> res, ArrayView<int> layout, ArrayView<int> prm,
-        ArrayView<uint> table, ArrayView<uint> pieces, int piecesPerChunk)
+        ArrayView<uint> table, ArrayView<uint> pieces, int piecesPerChunk, int extra)
     {
         int block = idx.X / piecesPerChunk;
         int j = idx.X - block * piecesPerChunk;
@@ -472,7 +529,7 @@ internal sealed class PngEncodeKernels : IDisposable
         if (block >= blocks) return;
         int outLen = res[block * 4 + 0];
         if (outLen < 0) return;
-        int regionLen = 4 + ChunkDataLength(block, blocks, outLen);
+        int regionLen = 4 + ChunkDataLength(block, blocks, outLen, extra);
         if (j >= Crc32Gpu.PiecesOf(regionLen)) return;
         pieces[idx.X] = Crc32Gpu.PieceOfRange(output, layout[block] + 4, regionLen, j, table);
     }
@@ -480,13 +537,13 @@ internal sealed class PngEncodeKernels : IDisposable
     /// <summary>Thread per block: combines the chunk's CRC pieces and writes the CRC after the payload.</summary>
     private static void FrameCrcCombineKernel(
         Index1D idx, ArrayView<byte> output, ArrayView<int> res, ArrayView<int> layout, ArrayView<int> prm,
-        ArrayView<uint> table, ArrayView<uint> pieces, int piecesPerChunk)
+        ArrayView<uint> table, ArrayView<uint> pieces, int piecesPerChunk, int extra)
     {
         int block = idx.X;
         int blocks = prm[DeflateKernels.PrmBlocks];
         int outLen = res[block * 4 + 0];
         if (outLen < 0) return;
-        int dataLen = ChunkDataLength(block, blocks, outLen);
+        int dataLen = ChunkDataLength(block, blocks, outLen, extra);
         int at = block * piecesPerChunk;
         // A chunk has at most MaxCrcPiecesPerChunk (<= Crc32Gpu.CombinePieces + 1) pieces: one combine step folds them all.
         Crc32Gpu.CombineStep(pieces, at, Crc32Gpu.PiecesOf(4 + dataLen), 0, table);

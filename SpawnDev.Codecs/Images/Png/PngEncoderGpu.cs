@@ -10,6 +10,8 @@
 //   - TypedArray  : browser. JS pixels in via CopyFromJS, JS Uint8Array PNG out; nothing enters the .NET heap.
 //   - ReadOnlyMemory<byte> : managed. Desktop and small inputs; the PNG comes back as byte[].
 //
+// Animations (APNG): PngEncoderGpu.Animation.cs.
+//
 // Input is RGBA8 (PixelFormat.Rgba8) or RGBA16 (little-endian, PixelFormat.Rgba16 -> 16-bit PNG). Interlaced (Adam7)
 // output and palette reduction are not produced yet.
 
@@ -73,16 +75,36 @@ public sealed class PngEncodeOptions
     public IReadOnlyDictionary<string, string>? TextChunks { get; init; }
     /// <summary>Input bytes per independently compressed block (1 KiB .. 1 MiB). Each block becomes one IDAT chunk.</summary>
     public int BlockSize { get; init; } = ZlibCompressorGpu.DefaultBlockSize;
+
+    // ---- animations only (EncodeAnimationAsync) ----
+
+    /// <summary>Animations: how often the frames play, 0 = forever.</summary>
+    public int LoopCount { get; init; }
+    /// <summary>Animations: how long each frame is shown, in milliseconds (0 .. 655350; above 65535 in steps of 10).</summary>
+    public int FrameDelayMs { get; init; } = 100;
+    /// <summary>Animations: a time for each frame instead of <see cref="FrameDelayMs"/>.</summary>
+    public IReadOnlyList<int>? FrameDelaysMs { get; init; }
+    /// <summary>
+    /// Animations: what happens to each frame before the next one is drawn. Null together with <see cref="FrameBlends"/> (the default): the pictures given are the
+    /// frames as they are shown, and the file has of each only the rectangle that differs from the one before. With either list the pictures are drawn by these
+    /// rules, each written whole.
+    /// </summary>
+    public IReadOnlyList<FrameDispose>? FrameDisposals { get; init; }
+    /// <summary>Animations: how each frame is drawn on the canvas (see <see cref="FrameDisposals"/>); null with disposals given: they replace it.</summary>
+    public IReadOnlyList<FrameBlend>? FrameBlends { get; init; }
+    /// <summary>Animations: the first picture is not a frame but what programs without animation show; the delays, disposals and blends are those of the others.</summary>
+    public bool SeparateDefaultImage { get; init; }
 }
 
 /// <summary>PNG encoder running on an ILGPU accelerator.</summary>
 /// <remarks>Not thread-safe: one in-flight call per instance.</remarks>
-public sealed class PngEncoderGpu : IDisposable
+public sealed partial class PngEncoderGpu : IDisposable
 {
     private const int HeaderFixedBytes = 8 + 25;   // signature + IHDR chunk
 
     private readonly Accelerator _accelerator;
     private readonly PngEncodeKernels _kernels;
+    private readonly LaunchPacer _pacer;
     private readonly int _wave;
     private readonly Dictionary<int, DeflateBlockRunner> _runners = new();
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _meta;
@@ -111,6 +133,7 @@ public sealed class PngEncoderGpu : IDisposable
         _accelerator = accelerator;
         _wave = threadsPerWave;
         _kernels = new PngEncodeKernels(accelerator);
+        _pacer = new LaunchPacer(accelerator);
         _meta = accelerator.Allocate1D<int>(PngEncMeta.Size);
         // CRC table + the zero-byte shift of one CRC piece (chunk CRCs are computed in parallel pieces).
         uint[] crcTable = Crc32Gpu.BuildTableWithShift();
@@ -180,19 +203,16 @@ public sealed class PngEncoderGpu : IDisposable
 
     /// <summary>
     /// Encode RGBA pixels that are on the accelerator into a PNG written to <paramref name="output"/> (at least
-    /// <see cref="GetMaxEncodedSize"/> bytes). Only a few scalars cross to the host. Returns the PNG length.
+    /// <see cref="GetMaxEncodedSize(int, int, PngEncodeOptions?)"/> bytes). Only a few scalars cross to the host. Returns the PNG length.
     /// </summary>
     public async Task<int> EncodeAsync(
         ArrayView1D<byte, Stride1D.Dense> rgba, int width, int height,
         ArrayView1D<byte, Stride1D.Dense> output, PngEncodeOptions? options = null)
     {
         options ??= new PngEncodeOptions();
-        if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException();
-        if (options.CompressionLevel < 0 || options.CompressionLevel > 3) throw new ArgumentOutOfRangeException(nameof(options), "CompressionLevel must be 0..3");
-        bool is16 = options.InputFormat == PixelFormat.Rgba16;
-        int inBpp = is16 ? 8 : 4;
+        CheckPicture(width, height, options);
+        int inBpp = InputBytes(options);
         long pixels = (long)width * height;
-        if (pixels > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(width), "image too large");
         if (rgba.Length < pixels * inBpp)
             throw new ArgumentException($"rgba must hold {pixels * inBpp} bytes.", nameof(rgba));
         long maxOut = GetMaxEncodedSize(width, height, options);
@@ -201,37 +221,73 @@ public sealed class PngEncoderGpu : IDisposable
         // Kernels load lazily here, where every overload ends up (the DEFLATE runner loads its own): the constructor compiles nothing.
         await _kernels.EnsureKernelsAsync();
 
-        // ---- colour type ----
-        int channels, colorType;
-        if (options.ColorMode == PngColorMode.Auto)
-        {
-            // One analysis pass: is every pixel opaque / gray?
-            var init = new int[PngEncMeta.Size];
-            init[PngEncMeta.Opaque] = 1;
-            init[PngEncMeta.Gray] = 1;
-            init[PngEncMeta.InputBytesPerPixel] = inBpp;
-            _meta.View.CopyFromCPU(ref init[0], init.Length);
-            _kernels.Analyze(rgba, _meta.View, (int)pixels);
-            await _accelerator.SynchronizeAsync();
-            var flags = await _meta.View.SubView(0, 2).CopyToHostAsync();
-            bool opaque = flags[PngEncMeta.Opaque] != 0;
-            bool gray = flags[PngEncMeta.Gray] != 0;
-            (channels, colorType) = gray ? (opaque ? (1, 0) : (2, 4)) : (opaque ? (3, 2) : (4, 6));
-        }
-        else
-        {
-            (channels, colorType) = ModeToType(options.ColorMode);
-        }
+        var (channels, colorType) = await ChooseTypeAsync(rgba, width, height, 1, options);
+        byte[] header = PngChunkWriter.BuildHeader(width, height, inBpp * 2, colorType, options.TextChunks);
+        return await EncodePictureAsync(rgba, 0, width, width, height, channels, colorType, options, header, output, start: 0, sequence: -1, last: true);
+    }
 
-        int depth = is16 ? 16 : 8;
+    private static int InputBytes(PngEncodeOptions options) => options.InputFormat == PixelFormat.Rgba16 ? 8 : 4;
+
+    private static void CheckPicture(int width, int height, PngEncodeOptions options)
+    {
+        if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException();
+        if (options.CompressionLevel < 0 || options.CompressionLevel > 3) throw new ArgumentOutOfRangeException(nameof(options), "CompressionLevel must be 0..3");
+        if ((long)width * height > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(width), "image too large");
+    }
+
+    /// <summary>
+    /// <paramref name="count"/> pictures from picture <paramref name="k"/> on, of <paramref name="bytes"/> bytes each in <paramref name="pictures"/>, as a view that starts
+    /// at a multiple of 256 bytes (WebGPU binds nothing else), and the pixel in it where they begin.
+    /// </summary>
+    private static (ArrayView1D<byte, Stride1D.Dense> View, int First) PicturesFrom(ArrayView1D<byte, Stride1D.Dense> pictures, int k, int count, long bytes, int bytesPerPixel)
+    {
+        long at = k * bytes, start = at & ~255L;
+        return (pictures.SubView(start, at - start + count * bytes), (int)((at - start) / bytesPerPixel));
+    }
+
+    /// <summary>The colour type of <paramref name="count"/> pictures: the options', or the smallest one that holds all of them (one pass over the pixels).</summary>
+    private async Task<(int Channels, int ColorType)> ChooseTypeAsync(ArrayView1D<byte, Stride1D.Dense> pictures, int width, int height, int count, PngEncodeOptions options)
+    {
+        if (options.ColorMode != PngColorMode.Auto) return ModeToType(options.ColorMode);
+        int inBpp = InputBytes(options), pixels = width * height;
+        var init = new int[PngEncMeta.Size];
+        init[PngEncMeta.Opaque] = 1;
+        init[PngEncMeta.Gray] = 1;
+        init[PngEncMeta.InputBytesPerPixel] = inBpp;
+        _meta.View.CopyFromCPU(ref init[0], init.Length);
+        for (int k = 0; k < count; k++)
+        {
+            var (view, first) = PicturesFrom(pictures, k, 1, (long)pixels * inBpp, inBpp);
+            _kernels.Analyze(view, _meta.View, first, pixels);
+            await _pacer.LaunchedAsync();
+        }
+        await _accelerator.SynchronizeAsync();
+        var flags = await _meta.View.SubView(0, 2).CopyToHostAsync();
+        bool opaque = flags[PngEncMeta.Opaque] != 0;
+        bool gray = flags[PngEncMeta.Gray] != 0;
+        return gray ? (opaque ? (1, 0) : (2, 4)) : (opaque ? (3, 2) : (4, 6));
+    }
+
+    /// <summary>
+    /// One picture of the file into <paramref name="output"/> at <paramref name="start"/>: <paramref name="header"/> (small chunks the host made), then its data as IDAT
+    /// chunks, or as fdAT chunks numbered from <paramref name="sequence"/> on when that is not -1, then IEND after the <paramref name="last"/> picture. The picture is
+    /// <paramref name="width"/> x <paramref name="height"/> pixels from pixel <paramref name="first"/> of <paramref name="rgba"/> on, <paramref name="stride"/> pixels
+    /// from row to row. Returns where the file goes on.
+    /// </summary>
+    private async Task<int> EncodePictureAsync(
+        ArrayView1D<byte, Stride1D.Dense> rgba, int first, int stride, int width, int height, int channels, int colorType, PngEncodeOptions options,
+        byte[] header, ArrayView1D<byte, Stride1D.Dense> output, int start, int sequence, bool last)
+    {
+        int inBpp = InputBytes(options);
+        int pixels = width * height;
+        int depth = inBpp * 2;
         long rowBytesL = (long)width * channels * (depth / 8);
         long filteredL = (long)height * (rowBytesL + 1);
         if (filteredL > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(width), "image too large");
         int rowBytes = (int)rowBytesL;
         int filteredLen = (int)filteredL;
 
-        // ---- header blob (signature + IHDR + text chunks): tiny host-built metadata ----
-        byte[] header = PngChunkWriter.BuildHeader(width, height, depth, colorType, options.TextChunks);
+        // ---- header blob: tiny host-built metadata ----
         _header.Ensure(header.Length);
         DeviceTransfer.Upload(_header.View, header);
 
@@ -245,6 +301,11 @@ public sealed class PngEncoderGpu : IDisposable
         meta[PngEncMeta.Height] = height;
         meta[PngEncMeta.FilterMode] = (int)options.Filter;
         meta[PngEncMeta.HeaderLength] = header.Length;
+        meta[PngEncMeta.SourceFirst] = first;
+        meta[PngEncMeta.SourceStride] = stride;
+        meta[PngEncMeta.Start] = start;
+        meta[PngEncMeta.Sequence] = sequence;
+        meta[PngEncMeta.Last] = last ? 1 : 0;
         int filterSegments = PngEncodeKernels.FilterSegments(rowBytes);
         meta[PngEncMeta.FilterSegments] = filterSegments;
         _meta.View.CopyFromCPU(ref meta[0], meta.Length);
@@ -253,7 +314,7 @@ public sealed class PngEncoderGpu : IDisposable
         _raw.Ensure(filteredL);
         _filtered.Ensure(filteredL);
         _filterCosts.Ensure(adaptive ? (long)height * filterSegments * 5 : 1);
-        _kernels.Pack(rgba, _raw.View, _meta.View, (int)pixels);
+        _kernels.Pack(rgba, _raw.View, _meta.View, pixels);
         _kernels.Filter(_raw.View, _filtered.View, _filterCosts.View, _meta.View, height, rowBytes, adaptive);
 
         var runner = GetRunner(options.BlockSize);
@@ -266,7 +327,7 @@ public sealed class PngEncoderGpu : IDisposable
         await runner.RunAsync(_filtered.View, filteredLen, options.CompressionLevel);
         _kernels.Layout(runner.Res, runner.Prm, _layout.View, _meta.View, blocks);
         _kernels.Frame(runner.Slots, _header.View, header.Length, output, runner.Res, _layout.View, runner.Prm,
-            _crcTable.View, _crcPieces.View, _meta.View, blocks, (int)runner.SlotBytes, piecesPerChunk);
+            _crcTable.View, _crcPieces.View, _meta.View, blocks, (int)runner.SlotBytes, piecesPerChunk, start, sequence >= 0);
         await _accelerator.SynchronizeAsync();
 
         int total = (await _meta.View.SubView(PngEncMeta.Total, 1).CopyToHostAsync())[0];
@@ -321,6 +382,7 @@ public sealed class PngEncoderGpu : IDisposable
         _crcPieces.Dispose();
         _stageIn.Dispose();
         _stageOut.Dispose();
+        _boxes?.Dispose();
     }
 }
 
@@ -400,8 +462,34 @@ public static class PngChunkWriter
         return total;
     }
 
-    /// <summary>PNG signature + IHDR + the text chunks.</summary>
-    internal static byte[] BuildHeader(int width, int height, int depth, int colorType, IReadOnlyDictionary<string, string>? text)
+    /// <summary>An fcTL chunk: the frame after it, its rectangle on the canvas, how long it is shown and how it is drawn.</summary>
+    internal static byte[] FrameControl(int sequence, int width, int height, int x, int y, int delayMs, FrameDispose dispose, FrameBlend blend)
+    {
+        // the time is a fraction of two 16-bit numbers
+        int numerator = delayMs, denominator = 1000;
+        if (delayMs > 65535)
+        {
+            numerator = Math.Min(65535, (delayMs + 5) / 10);
+            denominator = 100;
+        }
+        var data = new byte[26];
+        var span = data.AsSpan();
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(span, sequence);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(span[4..], width);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(span[8..], height);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(span[12..], x);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(span[16..], y);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(span[20..], (ushort)numerator);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16BigEndian(span[22..], (ushort)denominator);
+        data[24] = (byte)dispose;
+        data[25] = (byte)blend;
+        var dst = new List<byte>();
+        AppendChunk(dst, "fcTL", data);
+        return dst.ToArray();
+    }
+
+    /// <summary>PNG signature + IHDR + (for an animation of <paramref name="frames"/> frames) acTL + the text chunks.</summary>
+    internal static byte[] BuildHeader(int width, int height, int depth, int colorType, IReadOnlyDictionary<string, string>? text, int frames = 0, int plays = 0)
     {
         var dst = new List<byte> { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
         var ihdr = new byte[13];
@@ -410,6 +498,13 @@ public static class PngChunkWriter
         ihdr[8] = (byte)depth;
         ihdr[9] = (byte)colorType;
         AppendChunk(dst, "IHDR", ihdr);
+        if (frames > 0)
+        {
+            var actl = new byte[8];
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(actl, frames);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt32BigEndian(actl.AsSpan(4), plays);
+            AppendChunk(dst, "acTL", actl);
+        }
         if (text is not null)
         {
             foreach (var kv in text)

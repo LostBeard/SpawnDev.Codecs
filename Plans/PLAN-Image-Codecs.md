@@ -8,7 +8,7 @@ today leans on a browser canvas or a native library.
 
 | Format | Decode | Encode | Notes |
 |---|---|---|---|
-| PNG / APNG | done (default image) | PNG encode (deflate compressor on the accelerator) | tEXt/iTXt/zTXt/eXIf metadata read + write; APNG frames |
+| PNG / APNG | done (frames since 2026-12-23) | PNG encode (deflate compressor on the accelerator) | tEXt/iTXt/zTXt/eXIf metadata read + write; APNG frames |
 | JPEG | baseline + extended sequential + progressive, all samplings, restart markers, Adobe CMYK/YCCK | baseline (+ optional progressive) | EXIF orientation reported, optionally applied |
 | WebP | VP8L lossless, VP8 lossy (+ALPH), VP8X container, animation | VP8L lossless, VP8 lossy (reuses `Vp8KeyframeEncoderGpu` bitstream) | EXIF/XMP/ICCP chunks |
 | GIF | LZW, interlace, transparency, animation | LZW, palette quantization (on the accelerator), animation | |

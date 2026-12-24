@@ -24,7 +24,12 @@ format-specific calls). Unrecognized bytes throw `ImageDecodeException`.
 
 `PngDecoderGpu` decodes every colour type and bit depth (1 to 16 bits, palette, grey, grey + alpha, RGB, RGBA), tRNS,
 Adam7 interlacing, and checks critical-chunk CRCs and the zlib Adler-32. Inflate runs on the accelerator
-(`InflateGpu`). APNG files decode their default image; `ReadTextAsync` returns the tEXt / iTXt (and zTXt) chunks.
+(`InflateGpu`). `ReadTextAsync` returns the tEXt / iTXt (and zTXt) chunks.
+
+Animated PNG (APNG): `DecodeAsync` gives the default image, which every program shows, and `ImageInfo.FrameCount` the number of frames. `ReadFramesAsync` lists
+them (rectangle, duration, disposal, blending), `ReadLoopCountAsync` says how often they play (0 = forever, -1 = not an animation), `DecodeFrameAsync(k)` gives
+the canvas while frame k is displayed, and `DecodeFramesAsync` every canvas in one pass, or those a predicate wants. All in 8 or 16 bits. Frames are drawn by the
+formula of the PNG specification, rounded to the nearest value. `WarmUpAnimationAsync` also loads the kernels that only animations need.
 
 `PngEncoderGpu` compresses with `ZlibCompressorGpu`: the image is cut into independent deflate blocks that compress in
 parallel, each block ends on a byte boundary, and every block gets its own IDAT chunk (so a decoder can start before the
@@ -39,7 +44,17 @@ end). Options:
 | `TextChunks` | null | key / value pairs written as tEXt (Latin-1) or iTXt (UTF-8) |
 | `BlockSize` | `ZlibCompressorGpu.DefaultBlockSize` | bytes per independent deflate block |
 
-Checked by an independent host PNG reader and by Pillow decoding our files to the source pixels.
+`EncodeAnimationAsync(pictures, width, height, count, options)` writes an animated PNG from pictures stored one after the other. They are the frames as they are
+shown; the file has of each only the rectangle that differs from the one before. More options for it:
+
+| `PngEncodeOptions` | Default | |
+|---|---|---|
+| `LoopCount` | 0 | how often the frames play, 0 = forever |
+| `FrameDelayMs`, `FrameDelaysMs` | 100, null | one time for all frames, or one for each |
+| `FrameDisposals`, `FrameBlends` | null | with either, the pictures are written whole and drawn by these rules |
+| `SeparateDefaultImage` | false | the first picture is not a frame but what programs without animation show |
+
+Checked by an independent host PNG reader and by Pillow decoding our files to the source pixels; animations by the host reader, frame by frame, and by ffmpeg.
 
 ## JPEG
 
@@ -195,5 +210,5 @@ Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray
 
 - Browser lanes: see [status.md](status.md). Lossless WebP encode and GIF are correct on WebGPU but slow there (many
   short launches with host waits); that is being reduced.
-- Not implemented: AVIF (planned on top of the AV1 encoder), APNG frame encoding, JPEG arithmetic coding and lossless
+- Not implemented: AVIF (planned on top of the AV1 encoder), JPEG arithmetic coding and lossless
   JPEG, HEIC (patent-encumbered, out of scope).

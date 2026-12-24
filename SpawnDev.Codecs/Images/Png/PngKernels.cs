@@ -7,7 +7,7 @@
 //                                    facts, and the CRC piece table. ScanChunks chunks per launch.
 //   2. CrcPiece      (1 thread per CRC piece)  CRC-32 of one Crc32Gpu.PieceBytes piece of a chunk.
 //      CrcCombine    (1 thread per chunk, resumable)  folds the pieces of each chunk, verifies critical-chunk CRCs.
-//   3. GatherKernel  (1 thread per byte)   concatenates the IDAT payloads into one zlib stream.
+//   3. GatherKernel  (1 thread per byte)   concatenates the IDAT payloads (or an animation frame's) into one zlib stream.
 //   4. InflateKernel (resumable, 1 thread) zlib -> filtered scanlines (Compression/InflateKernel).
 //   5. Unfilter      (1 thread per filter byte lane)  reverses the per-scanline filters, in place, UnfilterLaneBytes
 //                                    bytes per lane per launch.
@@ -31,11 +31,13 @@ namespace SpawnDev.Codecs.Images.Png;
 public sealed class PngKernels : IDisposable
 {
     private const uint TypeIhdr = 0x49484452;
-    private const uint TypeIdat = 0x49444154;
+    internal const uint TypeIdat = 0x49444154;
     private const uint TypePlte = 0x504C5445;
     private const uint TypeTrns = 0x74524E53;
     private const uint TypeIend = 0x49454E44;
     private const uint TypeActl = 0x6163544C;
+    internal const uint TypeFctl = 0x6663544C;
+    internal const uint TypeFdat = 0x66644154;
     private const uint TypeSrgb = 0x73524742;
     private const uint TypeExif = 0x65584966;   // eXIf: a TIFF block (no "Exif\0\0" prefix), PNG 1.5 / PNG third edition
 
@@ -57,7 +59,7 @@ public sealed class PngKernels : IDisposable
     private Action<Index1D, ArrayView<int>> _scanFinish = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, ArrayView<int>> _crcPiece = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, int> _crcCombine = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>> _gather = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, int, int> _gather = null!;
     private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, int, int> _unfilter = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>> _toRgba = null!;
 
@@ -96,7 +98,7 @@ public sealed class PngKernels : IDisposable
             async () => _crcCombine = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<uint>, ArrayView<uint>, ArrayView<int>, int>(CrcCombineKernel),
             async () => _gather = await a.LoadAutoGroupedStreamKernelAsync<
-                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, ArrayView<int>>(GatherKernel),
+                Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<byte>, int, int>(GatherKernel),
             async () => _unfilter = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, int, int>(UnfilterRowsKernel),
             async () => _toRgba = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>>(ToRgbaKernel));
@@ -140,10 +142,13 @@ public sealed class PngKernels : IDisposable
         for (int s = 0; s < steps; s++) _crcCombine(maxChunks, file, chunks, crcTable, pieces, meta, s);
     }
 
-    /// <summary>Concatenate the IDAT payloads into <paramref name="zlib"/> (<paramref name="idatTotal"/> bytes).</summary>
-    public void GatherIdat(ArrayView<byte> file, ArrayView<int> idat, ArrayView<byte> zlib, ArrayView<int> meta, int idatTotal)
+    /// <summary>
+    /// Concatenate the data of one picture into <paramref name="zlib"/> (<paramref name="total"/> bytes): <paramref name="count"/> chunks of the table
+    /// <paramref name="data"/> (3 ints each: file offset, start in the stream, length) from entry <paramref name="first"/> on.
+    /// </summary>
+    public void GatherData(ArrayView<byte> file, ArrayView<int> data, int first, int count, ArrayView<byte> zlib, int total)
     {
-        if (idatTotal > 0) _gather(idatTotal, file, idat, zlib, meta);
+        if (total > 0) _gather(total, file, data, zlib, first, count);
     }
 
     /// <summary>
@@ -300,7 +305,8 @@ public sealed class PngKernels : IDisposable
                     }
                     else if (type == TypeActl)
                     {
-                        if (len == 8)
+                        // one behind the picture's data does not make the file an animation (specification: it stands before the first IDAT)
+                        if ((len == 8) & (idatCount == 0))
                         {
                             meta[PngMeta.ApngFrames] = (int)Be32(file, dataOff);
                             meta[PngMeta.ApngPlays] = (int)Be32(file, dataOff + 4);
@@ -381,21 +387,25 @@ public sealed class PngKernels : IDisposable
             bool mismatch = crc != stored;
             if (mismatch & critical)
                 meta[PngMeta.BadCrcChunk] = i + 1;
+            // an animation's chunks count as ancillary: the picture can still be decoded, the frames cannot
+            bool animation = (type == TypeActl) | (type == TypeFctl) | (type == TypeFdat);
+            if (mismatch & animation)
+                meta[PngMeta.BadFrameCrcChunk] = i + 1;
         }
     }
 
     // ------------------------------------------------------------------
-    // 3. IDAT gather
+    // 3. Data gather
     // ------------------------------------------------------------------
 
     private static void GatherKernel(
-        Index1D index, ArrayView<byte> file, ArrayView<int> idat, ArrayView<byte> zlib, ArrayView<int> meta)
+        Index1D index, ArrayView<byte> file, ArrayView<int> idat, ArrayView<byte> zlib, int first, int count)
     {
         int i = index.X;
         // Largest chunk k whose destination start is <= i (empty chunks share a start; the later,
         // non-empty one wins).
-        int lo = 0;
-        int hi = meta[PngMeta.IdatCount] - 1;
+        int lo = first;
+        int hi = first + count - 1;
         while (lo < hi)
         {
             int mid = (lo + hi + 1) >> 1;
@@ -552,7 +562,7 @@ public sealed class PngKernels : IDisposable
     private static void ToRgbaKernel(
         Index1D index, ArrayView<byte> file, ArrayView<byte> raw, ArrayView<byte> output, ArrayView<int> meta)
     {
-        int width = meta[PngMeta.Width];
+        int width = meta[PngMeta.PictureWidth];
         int depth = meta[PngMeta.BitDepth];
         int colorType = meta[PngMeta.ColorType];
         int interlace = meta[PngMeta.Interlace];

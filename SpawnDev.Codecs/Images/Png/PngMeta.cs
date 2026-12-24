@@ -32,13 +32,17 @@ public enum PngError
     BadFilter = 9,
     /// <summary>The inflated data is shorter or longer than the image needs.</summary>
     BadImageDataSize = 10,
+    /// <summary>An animation frame's rectangle, control chunk or data are not valid.</summary>
+    BadFrame = 11,
+    /// <summary>The fcTL and fdAT chunks of an animation are not in order (a chunk is missing, or doubled).</summary>
+    BadFrameOrder = 12,
 }
 
 /// <summary>Slot indices of the shared PNG metadata buffer.</summary>
 public static class PngMeta
 {
     /// <summary>Total ints a metadata buffer must hold.</summary>
-    public const int Size = 96;
+    public const int Size = 104;
 
     // ---- written by PngChunkScanKernel ----
     /// <summary><see cref="PngError"/> raised by the scan (0 = none).</summary>
@@ -90,25 +94,41 @@ public static class PngMeta
     /// <summary>EXIF orientation 1..8 from an eXIf chunk (1 without one, or when its TIFF block is invalid).</summary>
     public const int Orientation = 23;
 
+    // ---- written by the frame scan of an animation (ApngKernels), zero before it ----
+    /// <summary>Frames found so far (fcTL chunks).</summary>
+    public const int FrameCount = 24;
+    /// <summary>Data chunks of all frames found so far.</summary>
+    public const int FrameDataCount = 25;
+    /// <summary>Index of the next chunk the resumable frame scan looks at.</summary>
+    public const int FrameScanPos = 26;
+    /// <summary>The next number in the common sequence of fcTL and fdAT chunks.</summary>
+    public const int FrameSequence = 27;
+    /// <summary><see cref="PngError"/> raised by the frame scan (0 = none). The picture itself can be decoded all the same.</summary>
+    public const int FrameError = 28;
+    /// <summary>1-based index of the first acTL, fcTL or fdAT chunk with a bad CRC (0 = all good). Written by the CRC kernel.</summary>
+    public const int BadFrameCrcChunk = 29;
+
     // ---- written by the host after it has read the scalars above ----
     /// <summary>Total bytes the inflated, filtered scanlines occupy (all Adam7 passes).</summary>
-    public const int RawSize = 24;
+    public const int RawSize = 32;
     /// <summary>Bits per pixel of the file (channels * bitDepth).</summary>
-    public const int BitsPerPixel = 25;
+    public const int BitsPerPixel = 33;
     /// <summary>Filter byte distance: max(1, bitsPerPixel / 8).</summary>
-    public const int FilterBytesPerPixel = 26;
+    public const int FilterBytesPerPixel = 34;
     /// <summary>Number of Adam7 passes with at least one pixel (1 when not interlaced).</summary>
-    public const int PassCount = 27;
+    public const int PassCount = 35;
     /// <summary>1 when the tRNS chunk is a colour key (gray / RGB images).</summary>
-    public const int HasColorKey = 28;
+    public const int HasColorKey = 36;
+    /// <summary>Width of the picture that is decoded: the file's, or an animation frame's.</summary>
+    public const int PictureWidth = 37;
     /// <summary>Output <see cref="PixelFormat"/> (0 = Rgba8, 1 = Rgba16).</summary>
-    public const int OutputFormat = 30;
+    public const int OutputFormat = 38;
 
     /// <summary>First slot the host writes after the scan (everything from here up to <see cref="Size"/>).</summary>
-    public const int HostWrittenStart = 24;
+    public const int HostWrittenStart = 32;
 
     /// <summary>First slot of the pass table: per pass 8 ints (see <see cref="PassOffset"/> .. <see cref="PassYStep"/>).</summary>
-    public const int PassTable = 40;
+    public const int PassTable = 48;
     /// <summary>Ints per pass-table entry.</summary>
     public const int PassStride = 8;
     /// <summary>Entry field: byte offset of the pass's first scanline in the inflated buffer.</summary>

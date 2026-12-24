@@ -13,8 +13,9 @@
 //   - ReadOnlyMemory<byte> : managed. Desktop and small inputs; pixels come back as byte[].
 //
 // Supported: every PNG colour type and bit depth (1/2/4/8/16), palette + tRNS (palette alpha, gray/RGB colour
-// key), Adam7 interlacing, critical-chunk CRC verification, zlib Adler-32 verification. APNG files decode their
-// default image (the IDAT data); ImageInfo.FrameCount reports the animation length.
+// key), Adam7 interlacing, critical-chunk CRC verification, zlib Adler-32 verification. Animations (APNG): DecodeAsync
+// gives the default image (the IDAT data), ImageInfo.FrameCount the number of frames, and PngDecoderGpu.Animation.cs has
+// the frames.
 
 using System.Runtime.Versioning;
 using ILGPU;
@@ -30,7 +31,7 @@ namespace SpawnDev.Codecs.Images.Png;
 /// Not thread-safe: one in-flight decode per instance (the metadata block, chunk tables and staging
 /// buffers are shared across calls).
 /// </remarks>
-public sealed class PngDecoderGpu : IDisposable
+public sealed partial class PngDecoderGpu : IDisposable
 {
     private const int ChunkCapacity = 1 << 16;
 
@@ -83,7 +84,7 @@ public sealed class PngDecoderGpu : IDisposable
     private sealed class Layout
     {
         public int Width, Height, BitDepth, ColorType, Interlace, Orientation;
-        public int PlteLength, TrnsOffset, TrnsLength, ApngFrames, IdatTotal;
+        public int PlteLength, TrnsOffset, TrnsLength, ApngFrames, IdatTotal, IdatCount;
         public int Channels, BitsPerPixel, FilterBpp, PassCount;
         public int[] PassRows = System.Array.Empty<int>();   // rows of each pass (0: a pass without pixels)
         public long RawSize;
@@ -131,6 +132,7 @@ public sealed class PngDecoderGpu : IDisposable
             ApngFrames = m[PngMeta.ApngFrames],
             Orientation = m[PngMeta.Orientation],
             IdatTotal = m[PngMeta.IdatTotal],
+            IdatCount = m[PngMeta.IdatCount],
         };
 
         if (l.Width <= 0 || l.Height <= 0 || (long)l.Width * l.Height > int.MaxValue)
@@ -203,6 +205,7 @@ public sealed class PngDecoderGpu : IDisposable
         l.HostSlots[PngMeta.FilterBytesPerPixel - PngMeta.HostWrittenStart] = l.FilterBpp;
         l.HostSlots[PngMeta.PassCount - PngMeta.HostWrittenStart] = l.PassCount;
         l.HostSlots[PngMeta.HasColorKey - PngMeta.HostWrittenStart] = l.HasColorKey ? 1 : 0;
+        l.HostSlots[PngMeta.PictureWidth - PngMeta.HostWrittenStart] = l.Width;
         l.HostSlots[PngMeta.OutputFormat - PngMeta.HostWrittenStart] = (int)format;
         return l;
     }
@@ -229,7 +232,8 @@ public sealed class PngDecoderGpu : IDisposable
 
     /// <summary>
     /// Compile and load every kernel the decoder uses, so the first decode does not wait for them. The loads start together
-    /// (a browser builds their pipelines side by side) and yield to the browser's event loop before each compile.
+    /// (a browser builds their pipelines side by side) and yield to the browser's event loop before each compile. The kernels only
+    /// an animation needs are <see cref="WarmUpAnimationAsync"/>'s.
     /// </summary>
     public Task WarmUpAsync() => EnsureKernelsAsync();
 
@@ -276,7 +280,7 @@ public sealed class PngDecoderGpu : IDisposable
         long outBytes = info.GetPixelBufferSize(format);
         if (output.Length < outBytes)
             throw new ArgumentException($"output must hold {outBytes} bytes for {info.Width}x{info.Height} {format}.", nameof(output));
-        await RunPipelineAsync(file, layout, info, output, format);
+        await DecodePictureAsync(file, layout, output);
         return info;
     }
 
@@ -290,7 +294,7 @@ public sealed class PngDecoderGpu : IDisposable
         var layout = ComputeLayout(meta, format);
         var info = layout.ToInfo();
         _stageOut.Ensure(info.GetPixelBufferSize(format));
-        await RunPipelineAsync(_stageIn.View, layout, info, _stageOut.View, format);
+        await DecodePictureAsync(_stageIn.View, layout, _stageOut.View);
         return info;
     }
 
@@ -300,11 +304,21 @@ public sealed class PngDecoderGpu : IDisposable
     /// </summary>
     internal static Action<string>? Trace;
 
+    /// <summary>The file's own picture: its IDAT chunks.</summary>
+    private Task DecodePictureAsync(ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ArrayView1D<byte, Stride1D.Dense> output)
+        => RunPipelineAsync(file, layout, _idatTable.View, 0, layout.IdatCount, layout.IdatTotal, output, "image data");
+
+    /// <summary>
+    /// One picture of the file into <paramref name="output"/>, in the layout's size and format: <paramref name="count"/> data chunks of the table
+    /// <paramref name="data"/> from entry <paramref name="first"/> on, <paramref name="total"/> bytes. Synchronized and checked when it returns;
+    /// <paramref name="what"/> names the data in an error.
+    /// </summary>
     private async Task RunPipelineAsync(
-        ArrayView1D<byte, Stride1D.Dense> file, Layout layout, ImageInfo info,
-        ArrayView1D<byte, Stride1D.Dense> output, PixelFormat format)
+        ArrayView1D<byte, Stride1D.Dense> file, Layout layout,
+        ArrayView1D<int, Stride1D.Dense> data, int first, int count, int total,
+        ArrayView1D<byte, Stride1D.Dense> output, string what)
     {
-        _zlib.Ensure(layout.IdatTotal);
+        _zlib.Ensure(total);
         _raw.Ensure(layout.RawSize);
         // Host-derived layout (pass table, sizes) into the shared metadata block.
         _meta.View.SubView(PngMeta.HostWrittenStart, layout.HostSlots.Length)
@@ -312,24 +326,24 @@ public sealed class PngDecoderGpu : IDisposable
 
         var trace = Trace;
         if (trace != null) { await _accelerator.SynchronizeAsync(); trace("scan + layout"); }
-        _kernels.GatherIdat(file, _idatTable.View, _zlib.View, _meta.View, layout.IdatTotal);
-        await _inflate.RunAsync(_zlib.View, layout.IdatTotal, _raw.View, (int)layout.RawSize,
+        _kernels.GatherData(file, data, first, count, _zlib.View, total);
+        await _inflate.RunAsync(_zlib.View, total, _raw.View, (int)layout.RawSize,
             _inflateScratch.View, _inflateResult.View, verifyAdler: true);
         if (trace != null) { await _accelerator.SynchronizeAsync(); trace("gather + inflate"); }
         await _kernels.UnfilterAsync(_raw.View, _meta.View, layout.PassRows);
         if (trace != null) { await _accelerator.SynchronizeAsync(); trace("unfilter"); }
-        _kernels.ToRgba(file, _raw.View, output, _meta.View, info.Width * info.Height);
+        _kernels.ToRgba(file, _raw.View, output, _meta.View, layout.Width * layout.Height);
         await _accelerator.SynchronizeAsync();
         trace?.Invoke("to rgba");
 
         int inflated = (await _inflateResult.View.CopyToHostAsync())[0];
         int status = (await _meta.View.SubView(PngMeta.Error, 1).CopyToHostAsync())[0];
         if (inflated < 0)
-            throw new ImageDecodeException(ImageFormat.Png, $"image data is not valid zlib: {(InflateError)(-inflated)}");
+            throw new ImageDecodeException(ImageFormat.Png, $"{what} is not valid zlib: {(InflateError)(-inflated)}");
         if (inflated != layout.RawSize)
-            throw new ImageDecodeException(ImageFormat.Png, $"image data is {inflated} bytes, expected {layout.RawSize}");
+            throw new ImageDecodeException(ImageFormat.Png, $"{what} is {inflated} bytes, expected {layout.RawSize}");
         if (status == (int)PngError.BadFilter)
-            throw new ImageDecodeException(ImageFormat.Png, "invalid scanline filter type");
+            throw new ImageDecodeException(ImageFormat.Png, $"{what} has an invalid scanline filter type");
     }
 
     // ------------------------------------------------------------------
@@ -379,11 +393,8 @@ public sealed class PngDecoderGpu : IDisposable
     [SupportedOSPlatform("browser")]
     public async Task<IReadOnlyDictionary<string, string>> ReadTextAsync(TypedArray file)
     {
-        ArgumentNullException.ThrowIfNull(file);
-        long length = file.ByteLength;
-        _stageIn.Ensure(length);
-        DeviceTransfer.Upload(_stageIn.View, file);
-        return await ReadTextAsync(_stageIn.View, checked((int)length));
+        int length = StageTyped(file);
+        return await ReadTextAsync(_stageIn.View, length);
     }
 
     private static bool TryParseTextChunk(uint type, byte[] data, out string key, out string value)
@@ -468,11 +479,19 @@ public sealed class PngDecoderGpu : IDisposable
     [SupportedOSPlatform("browser")]
     public async Task<ImageInfo> ReadInfoAsync(TypedArray file)
     {
+        int length = StageTyped(file);
+        return await ReadInfoAsync(_stageIn.View, length);
+    }
+
+    /// <summary>The bytes of a JS typed array into the staging buffer; returns their number.</summary>
+    [SupportedOSPlatform("browser")]
+    private int StageTyped(TypedArray file)
+    {
         ArgumentNullException.ThrowIfNull(file);
-        long length = file.ByteLength;
+        int length = checked((int)file.ByteLength);
         _stageIn.Ensure(length);
         DeviceTransfer.Upload(_stageIn.View, file);
-        return await ReadInfoAsync(_stageIn.View, checked((int)length));
+        return length;
     }
 
     /// <summary>
@@ -484,11 +503,8 @@ public sealed class PngDecoderGpu : IDisposable
     [SupportedOSPlatform("browser")]
     public async Task<DecodedImageJS> DecodeAsync(TypedArray file, PixelFormat format = PixelFormat.Rgba8)
     {
-        ArgumentNullException.ThrowIfNull(file);
-        long length = file.ByteLength;
-        _stageIn.Ensure(length);
-        DeviceTransfer.Upload(_stageIn.View, file);
-        var info = await DecodeToStageAsync(checked((int)length), format);
+        int length = StageTyped(file);
+        var info = await DecodeToStageAsync(length, format);
         var pixels = await DeviceTransfer.DownloadUint8ArrayAsync(_stageOut.View, info.GetPixelBufferSize(format));
         return new DecodedImageJS(info, pixels, format);
     }
@@ -509,5 +525,6 @@ public sealed class PngDecoderGpu : IDisposable
         _zlib.Dispose();
         _raw.Dispose();
         _stageOut.Dispose();
+        DisposeAnimation();
     }
 }

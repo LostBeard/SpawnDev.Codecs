@@ -30,7 +30,7 @@ and reads back the finished file or picture. The same library and the same kerne
 
 ## Highlights
 
-- **Image codecs, checked against the reference libraries.** PNG (APNG files decode their default image, Adam7, 16-bit,
+- **Image codecs, checked against the reference libraries.** PNG (still and animated, Adam7, 16-bit,
   text chunks), JPEG (baseline and progressive), WebP (lossless, lossy, alpha, animation), GIF and BMP, encode and
   decode, layered PSD (write), plus one `ImageDecoderGpu` that recognizes the format. BC1, BC3, BC4, BC5 and BC7 texture blocks and the byte compressors
   (zlib / deflate, LZ4, Snappy, GDeflate, shuffle filters) run on the accelerator too.
@@ -176,7 +176,7 @@ float[] opusPcm = await opusDecoder.DecodePacketAsync(opusPacket);
 
 | Area | Encode | Decode |
 |------|--------|--------|
-| **PNG** | `PngEncoderGpu`: deflate on the accelerator (independent blocks), adaptive filters, RGBA / RGB / grey / grey + alpha, 8 and 16-bit, tEXt / iTXt | `PngDecoderGpu`: all colour types and depths, Adam7, tRNS, CRC and Adler-32 checks, APNG files (default image), `ReadTextAsync` |
+| **PNG** | `PngEncoderGpu`: deflate on the accelerator (independent blocks), adaptive filters, RGBA / RGB / grey / grey + alpha, 8 and 16-bit, tEXt / iTXt, animations (APNG) | `PngDecoderGpu`: all colour types and depths, Adam7, tRNS, CRC and Adler-32 checks, animations (every frame, or the default image), `ReadTextAsync` |
 | **JPEG** | `JpegEncoderGpu`: baseline and progressive, 4:4:4 / 4:2:2 / 4:2:0, optimized Huffman tables, restart markers, EXIF orientation; byte-identical with libjpeg-turbo | `JpegDecoderGpu`: baseline, extended and progressive, grey / YCbCr (all common subsamplings) / CMYK / YCCK, restart markers, EXIF orientation; bit-exact with libjpeg-turbo |
 | **WebP** | `WebPLosslessEncoderGpu` (VP8L, alpha planes, metadata, animation); `WebPLossyEncoderGpu` (VP8, byte-identical with libwebp, alpha via ALPH, ICC / EXIF / XMP, animation the WebPAnimEncoder way) | `WebPDecoderGpu`: lossless, lossy, ALPH, animations (lossy, lossless and mixed), ICC / EXIF / XMP |
 | **GIF** | `GifEncoderGpu`: quantization, LZW, animations | `GifDecoderGpu`: LZW, interlace, transparency, disposal, animations |

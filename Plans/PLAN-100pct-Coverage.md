@@ -22,7 +22,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 | Codec | Decoder | Encoder |
 |---|---|---|
 | WebP | complete (VP8L, VP8, ALPH, animation, metadata) | lossy: one token partition only; libwebp settings not exposed (segments, sns_strength, filter_sharpness/type, autofilter, target_size/PSNR, pass, preprocessing, sharp_yuv, partition_limit). Default lossless coder not byte-exact (the `Method` path is). |
-| PNG | APNG: default image only | no Adam7 output, no palette reduction / 1-2-4-bit output, no APNG, zlib levels 1-4 only |
+| PNG | complete; animations (APNG) written 2026-12-23, not run yet | no Adam7 output, no palette reduction / 1-2-4-bit output, zlib levels 1-4 only; APNG written 2026-12-23, not run yet |
 | JPEG | no arithmetic coding, lossless (SOF3), hierarchical, DNL, 12-bit | no arithmetic, 12-bit, CMYK, custom quant tables |
 | GIF | complete | interlaced output: unknown |
 | BMP | BI_JPEG / BI_PNG rejected; RLE refused on WebGL | no RLE, no 1/4/16-bit output |
@@ -55,7 +55,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 3. ~~VP9 decoder profiles 1-3~~ DONE.
 4. Video encoders: VP8 and VP9 have their tools (VP9's to be run in the browsers), AV1's are in work; of the rate control the crf is open (R5).
 5. Opus SILK/hybrid encoder (done); Vorbis encoder (done); MP3 encoder features.
-6. JPEG decode modes; PNG APNG + low-bit output; WebP lossy partitions + options; BCn BC2/BC6H; PSD; compression levels.
+6. JPEG decode modes; PNG low-bit and Adam7 output; WebP lossy partitions + options; BCn BC2/BC6H; PSD; compression levels.
 
 Test coverage note: the VP8, VP9 and AV1 decoders run their references' conformance vectors. Every item above lands with the
 reference's own vectors or a byte-exact oracle comparison, not a round trip through our own code.

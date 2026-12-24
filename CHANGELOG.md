@@ -32,6 +32,10 @@
 - **NEW: the loaders take VP8 and more sound.** `VideoLoaderGpu` and `WebMVideoLoaderGpu` load VP8 (WebM, Matroska, MP4, IVF), and Vorbis (up to 8 channels), MP3, FLAC and
   PCM sound besides Opus, as many samples as ffmpeg plays. A Matroska file whose sound does not decode here (AAC) was refused; its packets now come back in
   `LoadedVideo.UndecodedAudio`, as from MP4. `WebMVideoLoaderGpu` also takes AV1. `Vp8PictureFormat` has `FullRange`.
+- **NEW: animated PNG (APNG), decode and encode.** `PngDecoderGpu` has `ReadFramesAsync`, `ReadLoopCountAsync`, `DecodeFrameAsync` and `DecodeFramesAsync` (one pass over all
+  frames), in 8 and 16 bits, by the PNG specification's formulas; until now it gave the default image only. `PngEncoderGpu.EncodeAnimationAsync` takes the pictures as they are shown and writes
+  of each the rectangle that changed; delays, repetitions, disposal, blending and a separate default image by `PngEncodeOptions`.
+  API: `PngKernels.GatherIdat` is now `GatherData`, and the slots of `PngMeta` that the host writes begin at 32.
 - **NEW: `AudioLoaderGpu`: sound files to samples.** Ogg with Opus, Vorbis or FLAC (also chained, cut off or damaged), MP3, FLAC, WAV (also RIFX, RF64 and Wave64; 8 to 64 bits,
   floating point, A-law, mu-law, MP3), AIFF, AU, and the sound of WebM, Matroska and MP4 files, to interleaved floats: as many samples as the file says play, with the channels in
   the order of a WAVE file. Until now a caller had to take such files apart to use the decoders. Also CAF, and ADPCM (Microsoft's and IMA's in WAV and Matroska, Apple's packets of IMA's in AIFC and
