@@ -24,7 +24,9 @@ internal static class DeflateMeta
     /// <summary>Settings: the container (<see cref="DeflateContainer"/>).</summary>
     public const int Container = 17;
 
-    /// <summary>State: where the next symbol starts, and which of the two matches there is pending (1 = the short search's).</summary>
+    /// <summary>
+    /// State: where the next symbol starts, and which of the two matches there is pending (1 = the short search's); at levels 1 to 3 whether the inside of the match before it is remembered.
+    /// </summary>
     public const int Position = 20, Kind = 21;
     /// <summary>State: symbols of the wave and its last one.</summary>
     public const int Symbols = 22, LastSymbol = 23;

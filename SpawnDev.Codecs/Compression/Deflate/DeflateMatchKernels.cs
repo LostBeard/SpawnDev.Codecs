@@ -5,6 +5,7 @@
 //
 // zlib puts each position into the chain of its 3-byte hash before it searches there, so the chain a search follows is "the latest earlier position with
 // this hash", again and again. At levels 4 to 9 every position is in the chains, whatever the matches are: nothing depends on the choices made before.
+// (At levels 1 to 3 it does: DeflateFastKernels.)
 //   Chains   groups of 32 threads, one group for 32768 positions (a segment): each position's predecessor within its segment, and the segment's last
 //            position of every hash.
 //   Link     a thread for each position without one: the last position of its hash in the segment before. The window is at most 32768 bytes, so no
@@ -43,15 +44,14 @@ internal static class DeflateMatchKernels
     public static void ClearHeadsKernel(Index1D i, ArrayView<int> heads, int from) => heads[from + i.X] = -1;
 
     /// <summary>
-    /// A group for each segment from <paramref name="firstSegment"/> on, of the wave that begins at position <paramref name="wave"/>. <paramref name="heads"/> has one table more
-    /// than the wave has segments, the first one is that of the segment before the wave; so has <paramref name="prev"/>. With <paramref name="masked"/> only the positions with
-    /// a flag in <paramref name="inserted"/> are in the chains (levels 1 to 3).
+    /// A group for each segment of the wave that begins at position <paramref name="wave"/>. <paramref name="heads"/> has one table more than the wave has segments, the first one is
+    /// that of the segment before the wave; so has <paramref name="prev"/>.
     /// </summary>
-    public static void ChainsKernel(ArrayView<byte> data, ArrayView<int> prev, ArrayView<int> heads, ArrayView<int> inserted, ArrayView<int> meta, int wave, int firstSegment, int masked)
+    public static void ChainsKernel(ArrayView<byte> data, ArrayView<int> prev, ArrayView<int> heads, ArrayView<int> meta, int wave)
     {
         var hashes = SharedMemory.Allocate<int>(ChainLanes);
         int lane = Group.IdxX, lanes = Group.DimX;
-        int segment = firstSegment + Grid.IdxX;
+        int segment = Grid.IdxX;
         int bits = meta[M.HashBits];
         int from = wave + segment * Segment;
         int to = from + Segment;
@@ -67,15 +67,10 @@ internal static class DeflateMatchKernels
             int p = c + lane;
             bool has = p < to;
             int h = -1;
-            bool enters = has;
-            if (has)
-            {
-                h = Hash(data, p, bits);
-                if (masked != 0) enters = inserted[p - wave] != 0;
-            }
-            hashes[lane] = enters ? h : -1;
+            if (has) h = Hash(data, p, bits);
+            hashes[lane] = h;
             Group.Barrier();
-            bool last = enters;
+            bool last = has;
             if (has)
             {
                 int before = -1;
@@ -99,10 +94,10 @@ internal static class DeflateMatchKernels
         }
     }
 
-    /// <summary>A thread for each position from <paramref name="from"/> (counted in the wave) on: a predecessor in the segment before.</summary>
-    public static void LinkKernel(Index1D i, ArrayView<byte> data, ArrayView<int> prev, ArrayView<int> heads, ArrayView<int> meta, int wave, int from)
+    /// <summary>A thread for each position of the wave: a predecessor in the segment before.</summary>
+    public static void LinkKernel(Index1D i, ArrayView<byte> data, ArrayView<int> prev, ArrayView<int> heads, ArrayView<int> meta, int wave)
     {
-        int k = from + i.X;
+        int k = i.X;
         int p = wave + k;
         if (p < meta[M.End] - 2)
         {

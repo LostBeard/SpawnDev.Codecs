@@ -474,8 +474,8 @@ Namespace `SpawnDev.Codecs.Compression`. Each class has the managed, `TypedArray
 | `Header` | null | the fields of a gzip header: name, time, comment, extra fields, checksum |
 
 A match depends on where the ones before it ended, so zlib is serial by nature. At levels 4 to 9 the accelerator finds the matches of every position at once, and then works out in parallel
-which of them zlib takes. At levels 1 to 3 zlib does not remember every position, and which ones depends on its own choices: those are found in rounds, each of which confirms a longer part,
-and on data where that is slow one thread goes ahead. **Levels 4 to 9 are therefore often faster here than 1 to 3**, and give smaller files.
+which of them zlib takes. At levels 1 to 3 zlib does not remember every position, and which ones depends on its own choices: there each 32 KB have a thread that does what zlib does, and does it again when it
+turns out that the 32 KB before it leave something else than it began with. That settles after a few runs. **Levels 4 to 9 give smaller files, and may well be as fast here.**
 
 `DeflateDecoderGpu.DecodeAsync(data, options)` tells zlib and gzip apart by the first bytes; raw data need `Container = Raw`. `MaxOutputBytes` limits what a small file may become.
 `ReadGZipHeader` returns the header's fields.

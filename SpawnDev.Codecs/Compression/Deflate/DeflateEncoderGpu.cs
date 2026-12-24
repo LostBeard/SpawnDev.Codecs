@@ -5,8 +5,8 @@
 //
 // The input goes through in waves of segments of 32768 bytes; what the next wave needs of the one before (the last segment's chains, the pending match, the
 // symbols of the block that is not full) is carried over. In a wave: the matches of all positions (DeflateMatchKernels), the choice among them
-// (DeflateParseKernels), the blocks (DeflateBlockKernels). The host reads back two ints a wave, the number of symbols and the last one, and at levels 1 to 3
-// one int a round. No launch does more than a fixed amount of work.
+// (DeflateParseKernels), or at levels 1 to 3 both at once (DeflateFastKernels); the blocks (DeflateBlockKernels). The host reads back two ints a wave, the
+// number of symbols and the last one, and at levels 1 to 3 one int after some rounds. No launch does more than a fixed amount of work.
 
 using System.Runtime.Versioning;
 using ILGPU;
@@ -14,6 +14,7 @@ using ILGPU.Runtime;
 using SpawnDev.ILGPU;
 using SpawnDev.SpawnJS.JSObjects;
 using B = SpawnDev.Codecs.Compression.DeflateBlockKernels;
+using F = SpawnDev.Codecs.Compression.DeflateFastKernels;
 using K = SpawnDev.Codecs.Compression.DeflateMatchKernels;
 using M = SpawnDev.Codecs.Compression.DeflateMeta;
 using P = SpawnDev.Codecs.Compression.DeflateParseKernels;
@@ -32,19 +33,19 @@ public sealed class DeflateEncoderGpu : IDisposable
     private const int DesktopSteps = 1 << 25, BrowserSteps = 1 << 24;
     /// <summary>Positions and steps in one launch of a single thread.</summary>
     private const int SerialBudget = 1 << 14;
-    /// <summary>Levels 1 to 3: a round that gets no further than this is a slow one; after so many of them one thread parses a stretch, twice as long each time.</summary>
-    private const int SlowRound = 2048, SlowRounds = 3, FirstStretch = 65536;
+    /// <summary>Levels 1 to 3: positions and steps of a segment in one launch.</summary>
+    private const int DesktopBudget = 1 << 15, BrowserBudget = 1 << 14;
 
     private readonly Accelerator _accelerator;
     private readonly LaunchPacer _pacer;
-    private readonly int _segments, _batch, _steps, _lanes, _chainLanes;
+    private readonly int _segments, _batch, _steps, _budget, _lanes, _chainLanes;
 
-    private readonly StageBuffer<int> _meta, _heads, _prev, _matches, _ring, _entries, _symbols, _otherSymbols, _bounds, _inserted, _differs, _table, _blocks;
+    private readonly StageBuffer<int> _meta, _heads, _prev, _matches, _ring, _entries, _symbols, _otherSymbols, _bounds, _table, _state, _differs, _active, _blocks;
     private readonly StageBuffer<uint> _words;
     private readonly StageBuffer<byte> _joined, _header, _stageIn, _stageOut;
     private readonly StreamChecksumGpu _checksums;
 
-    private Task? _blockLoad, _chainLoad, _parseLoad, _runLoad, _literalLoad, _roundLoad, _pendingLoad, _storedLoad;
+    private Task? _blockLoad, _walkLoad, _clearLoad, _chainLoad, _parseLoad, _runLoad, _literalLoad, _fastLoad, _pendingLoad, _storedLoad;
 
     private Action<KernelConfig, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _count = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _trees = null!;
@@ -60,24 +61,26 @@ public sealed class DeflateEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>> _finish = null!;
 
     private Action<Index1D, ArrayView<int>, int> _clearHeads = null!;
-    private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _chains = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _link = null!;
+    private Action<KernelConfig, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _chains = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _link = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _search = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _carry = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _carry = null!;
 
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int> _resolve = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _enter = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _resolve = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _enter = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _accept = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int> _walk = null!;
 
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int> _runs = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _literals = null!;
 
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _assume = null!;
-    private Action<Index1D, ArrayView<int>> _reset = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int> _flags = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _serialTable = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int> _serial = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _initFast = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _pass = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _enterFast = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _open = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int> _step = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int> _sum = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _carryFast = null!;
 
     private Action<Index1D, ArrayView<int>> _pendingStart = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _pending = null!;
@@ -99,6 +102,7 @@ public sealed class DeflateEncoderGpu : IDisposable
         _segments = segments > 0 ? segments : browser ? BrowserSegments : DesktopSegments;
         _batch = browser ? BrowserBlocks : DesktopBlocks;
         _steps = browser ? BrowserSteps : DesktopSteps;
+        _budget = browser ? BrowserBudget : DesktopBudget;
         _lanes = Math.Min(B.Lanes, accelerator.MaxNumThreadsPerGroup);
         _chainLanes = Math.Min(K.ChainLanes, accelerator.MaxNumThreadsPerGroup);
         _meta = new(accelerator);
@@ -110,9 +114,10 @@ public sealed class DeflateEncoderGpu : IDisposable
         _symbols = new(accelerator);
         _otherSymbols = new(accelerator);
         _bounds = new(accelerator);
-        _inserted = new(accelerator);
-        _differs = new(accelerator);
         _table = new(accelerator);
+        _state = new(accelerator);
+        _differs = new(accelerator);
+        _active = new(accelerator);
         _blocks = new(accelerator);
         _words = new(accelerator);
         _checksums = new(accelerator);
@@ -126,6 +131,8 @@ public sealed class DeflateEncoderGpu : IDisposable
     internal int Rounds { get; private set; }
     /// <inheritdoc cref="Rounds"/>
     internal int SerialLaunches { get; private set; }
+    /// <summary>Tests: levels 1 to 3 with so many positions and steps in one launch.</summary>
+    internal int? Budget { get; set; }
 
     // ------------------------------------------------------------------
     // Kernels
@@ -173,33 +180,41 @@ public sealed class DeflateEncoderGpu : IDisposable
                 async () => _literals = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(P.LiteralsKernel)));
             return KernelLoadBatch.TogetherAsync(a, loads.ToArray());
         }
-        loads.Add(() => KernelLoadBatch.Once(ref _parseLoad, a,
-            async () => _resolve = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(P.ResolveKernel),
-            async () => _enter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(P.EntriesKernel),
+        loads.Add(() => KernelLoadBatch.Once(ref _walkLoad, a,
             async () => _accept = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(P.AcceptKernel),
             async () => _walk = await a.LoadAutoGroupedStreamKernelAsync<
                 Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(P.WalkKernel)));
+        if (o.Level <= 3 && o.Strategy != DeflateStrategy.Rle)
+        {
+            loads.Add(() => KernelLoadBatch.Once(ref _clearLoad, a, async () => _clearHeads = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(K.ClearHeadsKernel)));
+            loads.Add(() => KernelLoadBatch.Once(ref _fastLoad, a,
+                async () => _initFast = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(F.InitKernel),
+                async () => _pass = await a.LoadAutoGroupedStreamKernelAsync<
+                    Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(F.PassKernel),
+                async () => _enterFast = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(F.EnterKernel),
+                async () => _open = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(F.OpenKernel),
+                async () => _step = await a.LoadAutoGroupedStreamKernelAsync<
+                    Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(F.StepKernel),
+                async () => _sum = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int>(F.SumKernel),
+                async () => _carryFast = await a.LoadAutoGroupedStreamKernelAsync<
+                    Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(F.CarryKernel)));
+            return KernelLoadBatch.TogetherAsync(a, loads.ToArray());
+        }
+        loads.Add(() => KernelLoadBatch.Once(ref _parseLoad, a,
+            async () => _resolve = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(P.ResolveKernel),
+            async () => _enter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(P.EntriesKernel)));
         if (o.Strategy == DeflateStrategy.Rle)
         {
             loads.Add(() => KernelLoadBatch.Once(ref _runLoad, a,
                 async () => _runs = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, int, int>(K.RunsKernel)));
             return KernelLoadBatch.TogetherAsync(a, loads.ToArray());
         }
+        loads.Add(() => KernelLoadBatch.Once(ref _clearLoad, a, async () => _clearHeads = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(K.ClearHeadsKernel)));
         loads.Add(() => KernelLoadBatch.Once(ref _chainLoad, a,
-            async () => _clearHeads = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(K.ClearHeadsKernel),
-            async () => _chains = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int>(K.ChainsKernel),
-            async () => _link = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(K.LinkKernel),
+            async () => _chains = await a.LoadStreamKernelAsync<ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(K.ChainsKernel),
+            async () => _link = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(K.LinkKernel),
             async () => _search = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(K.SearchKernel),
-            async () => _carry = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(P.CarryKernel)));
-        if (o.Level <= 3)
-            loads.Add(() => KernelLoadBatch.Once(ref _roundLoad, a,
-                async () => _assume = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(P.AssumeKernel),
-                async () => _reset = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(P.ResetKernel),
-                async () => _flags = await a.LoadAutoGroupedStreamKernelAsync<
-                    Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(P.FlagsKernel),
-                async () => _serialTable = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(P.SerialTableKernel),
-                async () => _serial = await a.LoadAutoGroupedStreamKernelAsync<
-                    Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int, int>(P.SerialKernel)));
+            async () => _carry = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(P.CarryKernel)));
         if (SearchesDependOnPending(o))
             loads.Add(() => KernelLoadBatch.Once(ref _pendingLoad, a,
                 async () => _pendingStart = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>>(P.PendingStartKernel),
@@ -332,7 +347,7 @@ public sealed class DeflateEncoderGpu : IDisposable
     {
         Rounds = SerialLaunches = 0;
         bool literals = o.Strategy == DeflateStrategy.HuffmanOnly, runs = o.Strategy == DeflateStrategy.Rle;
-        bool hashed = !literals && !runs;
+        bool hashed = !literals && !runs, fast = hashed && !lazy;
         // the dictionary is in the chains, but not in the parse
         int first = hashed ? 0 : start;
         int positions = (int)Math.Min(_segments, ((long)end - first + K.Segment - 1) / K.Segment);
@@ -349,22 +364,25 @@ public sealed class DeflateEncoderGpu : IDisposable
         {
             int chunks = positions / P.Chunk + 1;
             _matches.Ensure(2 * positions + 2);
-            _ring.Ensure((long)chunks * P.RingInts);
+            if (!fast) _ring.Ensure((long)chunks * P.RingInts);
             _entries.Ensure((chunks + 1) * P.EntryInts);
         }
         if (hashed)
         {
             int segments = positions / K.Segment;
             _heads.Ensure((long)(segments + 1) * hashes);
-            _prev.Ensure(positions + K.Segment + P.FlagsBehind);
-            _inserted.Ensure(lazy ? 1 : positions + P.FlagsBehind);
+            _prev.Ensure(positions + K.Segment);
+            if (fast)
+            {
+                _table.Ensure((long)segments * hashes);
+                _state.Ensure(segments * F.StateInts);
+                _differs.Ensure(segments * F.DiffersInts);
+                _active.Ensure(1);
+                _active.View.SubView(0, 1).CopyFromCPU(new int[1]);
+                _clearHeads(K.Segment, _prev.View, 0);
+            }
             // before the first wave there is nothing
             _clearHeads(hashes, _heads.View, 0);
-            if (!lazy)
-            {
-                _differs.Ensure(1);
-                _table.Ensure(hashes);
-            }
         }
         _firstBound(1, _bounds.View, _meta.View);
 
@@ -390,20 +408,24 @@ public sealed class DeflateEncoderGpu : IDisposable
                 if (runs) await SearchAsync(wave, wave.From - first, K.MaxMatch, (n, at) => _runs(n, input, _matches.View, _meta.View, first, at));
                 else if (lazy)
                 {
-                    await MatchAsync(input, wave, 0, Math.Max(0, wave.From - first), chain, masked: false, hashes);
+                    await MatchAsync(input, wave, chain, hashes);
                     if (SearchesDependOnPending(o) && wave.Chunks > 0)
                     {
                         _pendingStart(1, _meta.View);
                         await SerialAsync(wave.To, () => _pending(1, input, _prev.View, _matches.View, _meta.View, wave.First, wave.To, SerialBudget));
                     }
                 }
-                else await RoundsAsync(input, wave, chain, hashes);
+                else await RoundsAsync(input, wave, hashes);
                 int chunks = wave.Chunks;
                 found = 0;
                 lastSymbol = -1;
                 if (chunks > 0)
                 {
-                    if (runs || lazy) ResolveFrom(wave, 0);
+                    if (!fast)
+                    {
+                        _resolve(chunks, _matches.View, _ring.View, _meta.View, first, wave.From, wave.To);
+                        _enter(1, _ring.View, _entries.View, _meta.View, wave.From, wave.To);
+                    }
                     _walk(chunks, input, _matches.View, _entries.View, symbols.View, _bounds.View, _meta.View, first, wave.From, wave.To, carried);
                     _accept(1, _entries.View, symbols.View, _meta.View, chunks, carried);
                     await _accelerator.SynchronizeAsync();
@@ -428,7 +450,8 @@ public sealed class DeflateEncoderGpu : IDisposable
             int rest = total - blocks * full;
             _carryBound(1, _bounds.View, blocks);
             if (rest > 0) _carrySymbols(rest, symbols.View, others.View, blocks * full);
-            if (hashed) _carry(Math.Max(K.Segment, hashes), _prev.View, _heads.View, _matches.View, _inserted.View, _meta.View, positions);
+            if (fast) _carryFast(Math.Max(K.Segment, hashes), _heads.View, _table.View, _prev.View, _matches.View, _meta.View, first, wave.Segments);
+            else if (hashed) _carry(Math.Max(K.Segment, hashes), _prev.View, _heads.View, _matches.View, _meta.View, positions);
             await _pacer.LaunchedAsync();
             (symbols, others) = (others, symbols);
             carried = rest;
@@ -447,67 +470,49 @@ public sealed class DeflateEncoderGpu : IDisposable
         }
     }
 
-    /// <summary>The chains from <paramref name="segment"/> on, and the matches from position <paramref name="from"/> of the wave on.</summary>
-    private async Task MatchAsync(ArrayView<byte> input, Wave wave, int segment, int from, int chain, bool masked, int hashes)
+    /// <summary>Levels 4 to 9: the chains, and the matches of the positions that are parsed.</summary>
+    private async Task MatchAsync(ArrayView<byte> input, Wave wave, int chain, int hashes)
     {
-        int segments = wave.Segments - segment;
+        int segments = wave.Segments;
         if (segments > 0)
         {
-            _clearHeads(segments * hashes, _heads.View, (segment + 1) * hashes);
-            _chains(new KernelConfig(segments, _chainLanes), input, _prev.View, _heads.View, _inserted.View, _meta.View, wave.First, segment, masked ? 1 : 0);
-            _link(wave.Positions - segment * K.Segment, input, _prev.View, _heads.View, _meta.View, wave.First, segment * K.Segment);
+            _clearHeads(segments * hashes, _heads.View, hashes);
+            _chains(new KernelConfig(segments, _chainLanes), input, _prev.View, _heads.View, _meta.View, wave.First);
+            _link(wave.Positions, input, _prev.View, _heads.View, _meta.View, wave.First);
             await _pacer.LaunchedAsync();
         }
         // 0 is no limit, and a quarter of fewer than 4 steps is 0 as well: such a search goes as far as the window
-        int steps = chain == 0 || (!masked && chain < 4) ? K.Segment : Math.Min(chain, K.Segment);
-        await SearchAsync(wave, from, steps, (n, at) => _search(n, input, _prev.View, _matches.View, _meta.View, wave.First, at));
+        int steps = chain < 4 ? K.Segment : Math.Min(chain, K.Segment);
+        await SearchAsync(wave, Math.Max(0, wave.From - wave.First), steps, (n, at) => _search(n, input, _prev.View, _matches.View, _meta.View, wave.First, at));
     }
 
-    /// <summary>The parse of the chunks from <paramref name="chunk"/> on.</summary>
-    private void ResolveFrom(Wave wave, int chunk)
+    /// <summary>Levels 1 to 3: matches and parse at once, in rounds (see <see cref="DeflateFastKernels"/>).</summary>
+    private async Task RoundsAsync(ArrayView<byte> input, Wave wave, int hashes)
     {
-        _resolve(wave.Chunks - chunk, _matches.View, _ring.View, _meta.View, wave.First, wave.From, wave.To, chunk);
-        _enter(1, _ring.View, _entries.View, _meta.View, wave.From, wave.To, chunk);
-    }
-
-    /// <summary>Levels 1 to 3: the parse, which decides what is in the chains (see <see cref="DeflateParseKernels"/>).</summary>
-    private async Task RoundsAsync(ArrayView<byte> input, Wave wave, int chain, int hashes)
-    {
-        _assume(wave.Positions + P.FlagsBehind, _inserted.View, _meta.View, wave.First);
-        if (wave.Chunks == 0)
+        int segments = wave.Segments;
+        if (segments == 0) return;
+        _clearHeads(segments * hashes, _heads.View, hashes);
+        _clearHeads(segments * K.Segment, _prev.View, K.Segment);
+        _initFast(segments, _state.View, _differs.View, _meta.View, wave.First);
+        int copies = hashes / F.CopyChunk, passes = (segments - 1) * (copies + K.Segment / F.CopyChunk);
+        int batch = 4, active;
+        do
         {
-            // nothing to parse, but the dictionary's chains are for the next wave
-            await MatchAsync(input, wave, 0, wave.Positions, chain, masked: true, hashes);
-            return;
-        }
-        int known = wave.From, chunk = 0, segment = 0, slow = 0, stretch = FirstStretch;
-        while (true)
-        {
-            Rounds++;
-            await MatchAsync(input, wave, segment, known - wave.First, chain, masked: true, hashes);
-            ResolveFrom(wave, chunk);
-            _reset(1, _differs.View);
-            _flags(wave.Chunks - chunk, _matches.View, _entries.View, _inserted.View, _differs.View, _meta.View, wave.First, wave.From, wave.To, chunk);
+            for (int i = 0; i < batch; i++)
+            {
+                Rounds++;
+                if (passes > 0) _pass(passes, _heads.View, _table.View, _prev.View, _matches.View, _state.View, _differs.View, _meta.View, wave.First);
+                _enterFast(segments, _state.View, _differs.View, _active.View, Rounds);
+                _open(segments * copies, _heads.View, _table.View, _state.View, _meta.View);
+                _step(segments, input, _prev.View, _matches.View, _table.View, _state.View, _entries.View, _meta.View, wave.First, wave.From, wave.To, Budget ?? _budget);
+                await _pacer.LaunchedAsync();
+            }
+            batch = Math.Min(2 * batch, LaunchPacer.WaitEvery);
             await _accelerator.SynchronizeAsync();
-            int differs = (await _differs.View.SubView(0, 1).CopyToHostAsync())[0];
-            // what differs behind the parse is for the next wave
-            if (differs >= wave.To) break;
-            slow = differs - known < SlowRound ? slow + 1 : 0;
-            known = differs;
-            chunk = (known - wave.From) / P.Chunk;
-            segment = (known - wave.First) / K.Segment;
-            if (slow < SlowRounds) continue;
-
-            // One thread goes on from where the parse enters the chunk; the next round confirms what it found.
-            slow = 0;
-            int from = wave.From + chunk * P.Chunk;
-            int fromSegment = (from - wave.First) / K.Segment;
-            int to = (int)Math.Min((long)from + stretch, wave.To);
-            stretch = Math.Min(stretch * 2, 1 << 28);
-            _serialTable(hashes, _heads.View, _table.View, _meta.View, wave.First, fromSegment);
-            int entered = chunk;
-            await SerialAsync(to, () => _serial(1, input, _prev.View, _table.View, _inserted.View, _entries.View, _meta.View, wave.First, entered, to, SerialBudget));
+            active = (await _active.View.SubView(0, 1).CopyToHostAsync())[0];
         }
+        while (active == Rounds);
+        if (wave.Chunks > 0) _sum(1, _state.View, _entries.View, wave.First, wave.From, wave.To, segments);
     }
 
     /// <summary>Launches a kernel of one thread until its position is <paramref name="to"/>; launches behind that do nothing.</summary>
@@ -589,7 +594,7 @@ public sealed class DeflateEncoderGpu : IDisposable
     /// <summary>Releases the buffers.</summary>
     public void Dispose()
     {
-        foreach (var b in new[] { _meta, _heads, _prev, _matches, _ring, _entries, _symbols, _otherSymbols, _bounds, _inserted, _differs, _table, _blocks }) b.Dispose();
+        foreach (var b in new[] { _meta, _heads, _prev, _matches, _ring, _entries, _symbols, _otherSymbols, _bounds, _table, _state, _differs, _active, _blocks }) b.Dispose();
         _words.Dispose();
         _checksums.Dispose();
         foreach (var b in new[] { _joined, _header, _stageIn, _stageOut }) b.Dispose();

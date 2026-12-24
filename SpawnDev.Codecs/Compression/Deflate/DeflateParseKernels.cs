@@ -1,7 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// zlib's choice among the matches, by many threads. The behaviour follows deflate_slow, deflate_fast, deflate_rle and deflate_huff of zlib 1.3.1 (Copyright
-// (C) 1995-2024 Jean-loup Gailly and Mark Adler, zlib licence); the arrangement is this library's.
+// zlib's choice among the matches, by many threads. The behaviour follows deflate_slow, deflate_rle and deflate_huff of zlib 1.3.1 (Copyright (C) 1995-2024
+// Jean-loup Gailly and Mark Adler, zlib licence); the arrangement is this library's.
 //
 // zlib goes through the input with one match pending: if the match at the next position is longer, the pending one becomes a literal, otherwise it is
 // taken. So all there is to know at a position is whether it is reached with nothing pending (then its own match becomes pending) and, if its match is
@@ -11,11 +11,7 @@
 //            chunk, in which state, and how many symbols that takes. A symbol is at most 258 bytes long, so only the last 512 positions are kept.
 //   Entries  one thread, a step a chunk: where the parse really enters each chunk, and the number of its first symbol.
 //   Walk     a thread for each chunk writes its symbols.
-// Levels 1 to 3 remember only some positions: those where a symbol starts, and the inside of short matches. Their matches depend on all choices before
-// them. They are found in rounds: assume which positions are remembered (at first all), find the matches and the parse from that, and with it which
-// positions are remembered really (Flags). Up to the first position where that differs from the assumption everything is as zlib has it, so each round gets
-// further, and when nothing differs the parse is zlib's. Filtered photos take 3 to 6 rounds. Data on which they hardly advance are parsed by one thread
-// for a while (Serial).
+// At levels 1 to 3 the matches depend on the choices: DeflateFastKernels finds both, and the entries, and Walk writes the symbols.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -31,8 +27,6 @@ internal static class DeflateParseKernels
     public const int RingInts = 1024;
     /// <summary>Ints of a chunk's entry: position, state, symbols before it.</summary>
     public const int EntryInts = 3;
-    /// <summary>Positions that the flags of a wave have behind it: a match that starts in it may be so long.</summary>
-    public const int FlagsBehind = 512;
 
     /// <summary>
     /// What zlib does at position <paramref name="p"/> in state <paramref name="kind"/>: the match it takes, or 0 for a literal, and where and in which state it goes on.
@@ -62,12 +56,12 @@ internal static class DeflateParseKernels
     }
 
     /// <summary>
-    /// A thread for each chunk of the positions <paramref name="from"/> to <paramref name="to"/>, from <paramref name="firstChunk"/> on. <paramref name="ring"/>: for each position
-    /// and state of the chunk's first 512 positions, how far into the next chunk the parse enters it (9 bits), in which state (1 bit) and the symbols until then.
+    /// A thread for each chunk of the positions <paramref name="from"/> to <paramref name="to"/>. <paramref name="ring"/>: for each position and state of the chunk's first 512
+    /// positions, how far into the next chunk the parse enters it (9 bits), in which state (1 bit) and the symbols until then.
     /// </summary>
-    public static void ResolveKernel(Index1D i, ArrayView<int> matches, ArrayView<int> ring, ArrayView<int> meta, int wave, int from, int to, int firstChunk)
+    public static void ResolveKernel(Index1D i, ArrayView<int> matches, ArrayView<int> ring, ArrayView<int> meta, int wave, int from, int to)
     {
-        int chunk = firstChunk + i.X;
+        int chunk = i.X;
         int start = from + chunk * Chunk;
         int end = start + Chunk;
         if (end > to) end = to;
@@ -90,18 +84,12 @@ internal static class DeflateParseKernels
         }
     }
 
-    /// <summary>One thread: the entries of the chunks from <paramref name="firstChunk"/> on; it begins with the state in <paramref name="meta"/>, or with the entry of <paramref name="firstChunk"/> if that is not 0.</summary>
-    public static void EntriesKernel(Index1D _, ArrayView<int> ring, ArrayView<int> entries, ArrayView<int> meta, int from, int to, int firstChunk)
+    /// <summary>One thread: the entries of the chunks; it begins with the state in <paramref name="meta"/>.</summary>
+    public static void EntriesKernel(Index1D _, ArrayView<int> ring, ArrayView<int> entries, ArrayView<int> meta, int from, int to)
     {
         int chunks = (to - from + Chunk - 1) / Chunk;
         int p = meta[M.Position], kind = meta[M.Kind], count = 0;
-        if (firstChunk > 0)
-        {
-            p = entries[firstChunk * EntryInts];
-            kind = entries[firstChunk * EntryInts + 1];
-            count = entries[firstChunk * EntryInts + 2];
-        }
-        for (int c = firstChunk; c < chunks; c++)
+        for (int c = 0; c < chunks; c++)
         {
             int end = from + (c + 1) * Chunk;
             if (end > to) end = to;
@@ -116,7 +104,7 @@ internal static class DeflateParseKernels
                 count += r >> 10;
             }
         }
-        // the state behind the chunks: an entry of its own, as a wave may be entered more than once (levels 1 to 3)
+        // the state behind the chunks: an entry of its own
         entries[chunks * EntryInts] = p;
         entries[chunks * EntryInts + 1] = kind;
         entries[chunks * EntryInts + 2] = count;
@@ -178,104 +166,6 @@ internal static class DeflateParseKernels
         }
     }
 
-    // ---- levels 1 to 3 ----
-
-    /// <summary>A thread for each position of the wave and those behind it: remembered, unless the parse before the wave has settled it.</summary>
-    public static void AssumeKernel(Index1D i, ArrayView<int> inserted, ArrayView<int> meta, int wave)
-    {
-        int p = wave + i.X;
-        if ((p < meta[M.Start]) | (p >= meta[M.Position])) inserted[i.X] = 1;
-    }
-
-    /// <summary>
-    /// A thread for each chunk from <paramref name="firstChunk"/> on: which of its positions, and of those its last match covers, are remembered. <paramref name="differs"/>: the first position
-    /// where that is not what was assumed.
-    /// </summary>
-    public static void FlagsKernel(Index1D i, ArrayView<int> matches, ArrayView<int> entries, ArrayView<int> inserted, ArrayView<int> differs, ArrayView<int> meta, int wave, int from, int to, int firstChunk)
-    {
-        int chunk = firstChunk + i.X;
-        int end = from + (chunk + 1) * Chunk;
-        if (end > to) end = to;
-        int p = entries[chunk * EntryInts];
-        int limit = meta[M.InsertLimit], stop = meta[M.End];
-        int first = int.MaxValue;
-        while (p < end)
-        {
-            int length = matches[2 * (p - wave + 1)] >> 16;
-            if (length < 3) length = 1;
-            int inside = (length <= limit) & (stop - p - length >= 3) ? 1 : 0;
-            for (int j = 0; j < length; j++)
-            {
-                int flag = j == 0 ? 1 : inside;
-                if (inserted[p - wave + j] != flag)
-                {
-                    inserted[p - wave + j] = flag;
-                    if (p + j < first) first = p + j;
-                }
-            }
-            p += length;
-        }
-        if (first != int.MaxValue) Atomic.Min(ref differs[0], first);
-    }
-
-    /// <summary>One thread: nothing differs yet.</summary>
-    public static void ResetKernel(Index1D _, ArrayView<int> differs) => differs[0] = int.MaxValue;
-
-    /// <summary>
-    /// A thread for each hash: the table of the segment before segment <paramref name="segment"/>, for <see cref="SerialKernel"/>. One of them sets its position to the segment's first one.
-    /// </summary>
-    public static void SerialTableKernel(Index1D i, ArrayView<int> heads, ArrayView<int> table, ArrayView<int> meta, int wave, int segment)
-    {
-        table[i.X] = heads[(segment << meta[M.HashBits]) + i.X];
-        if (i.X == 0) meta[M.SerialPosition] = wave + segment * DeflateMatchKernels.Segment;
-    }
-
-    /// <summary>
-    /// One thread, for <paramref name="budget"/> positions and steps of its searches: up to the entry of <paramref name="chunk"/> it puts the positions that are remembered into the table; from
-    /// there on it does what zlib does, up to position <paramref name="to"/>.
-    /// </summary>
-    public static void SerialKernel(Index1D _, ArrayView<byte> data, ArrayView<int> prev, ArrayView<int> table, ArrayView<int> inserted, ArrayView<int> entries, ArrayView<int> meta,
-        int wave, int chunk, int to, int budget)
-    {
-        int entry = entries[chunk * EntryInts];
-        int bits = meta[M.HashBits], stop = meta[M.End], limit = meta[M.InsertLimit];
-        int prevAt = DeflateMatchKernels.Segment - wave;
-        int p = meta[M.SerialPosition];
-        int work = 0;
-        while ((p < to) & (work < budget))
-        {
-            bool known = p < entry;
-            int length = 1, inside = 1;
-            int ahead = stop - p;
-            if (!known)
-            {
-                // the search, before the position enters the table
-                if (ahead >= 3)
-                {
-                    int match = DeflateMatchKernels.Longest(data, prev, prevAt, p, table[DeflateMatchKernels.Hash(data, p, bits)], ahead, meta[M.WindowSize], 2, meta[M.Nice], meta[M.Chain], ref work);
-                    if (match != 0) length = match >> 16;
-                }
-                inside = (length <= limit) & (ahead - length >= 3) ? 1 : 0;
-            }
-            for (int j = 0; j < length; j++)
-            {
-                int q = p + j;
-                int flag = j == 0 ? 1 : inside;
-                if (known) flag = inserted[q - wave];
-                else inserted[q - wave] = flag;
-                if ((flag != 0) & (q < stop - 2))
-                {
-                    int h = DeflateMatchKernels.Hash(data, q, bits);
-                    prev[prevAt + q] = table[h];
-                    table[h] = q;
-                }
-            }
-            p += length;
-            work += length;
-        }
-        meta[M.SerialPosition] = p;
-    }
-
     // ---- levels 4 to 9 with a lazy limit above the nice length ----
 
     /// <summary>One thread: <see cref="PendingKernel"/> begins where the wave's parse does.</summary>
@@ -320,14 +210,13 @@ internal static class DeflateParseKernels
     }
 
     /// <summary>A thread for each int: the parts of the wave that the next one needs, to where it expects them.</summary>
-    public static void CarryKernel(Index1D i, ArrayView<int> prev, ArrayView<int> heads, ArrayView<int> matches, ArrayView<int> inserted, ArrayView<int> meta, int positions)
+    public static void CarryKernel(Index1D i, ArrayView<int> prev, ArrayView<int> heads, ArrayView<int> matches, ArrayView<int> meta, int positions)
     {
         int k = i.X;
         int table = 1 << meta[M.HashBits];
         if (k < DeflateMatchKernels.Segment) prev[k] = prev[positions + k];
         if (k < table) heads[k] = heads[(positions / DeflateMatchKernels.Segment) * table + k];
         if (k < 2) matches[k] = matches[2 * positions + k];
-        if ((k < FlagsBehind) & (meta[M.InsertLimit] > 0)) inserted[k] = inserted[positions + k];
     }
 
     /// <summary>One thread: the next wave's first block starts where this one's full blocks end.</summary>

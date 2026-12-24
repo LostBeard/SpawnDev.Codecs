@@ -10,8 +10,8 @@
 //   limits      own limits of the search (deflateTune), also ones that no level has
 //   large       5.5 MB, more than one wave
 //
-// What can fail: the chains across segments and waves, the state carried from wave to wave, the rounds of levels 1 to 3, the order in which the heap gives
-// out nodes, the moment a block ends, whether a block may still be stored.
+// What can fail: the chains across segments and waves, the state carried from wave to wave, the rounds of levels 1 to 3 (what a segment leaves to the next
+// one, and when it has to start again), the order in which the heap gives out nodes, the moment a block ends, whether a block may still be stored.
 
 using System.IO.Compression;
 using ILGPU;
@@ -113,17 +113,17 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>Encodes the cases of a group, one in <paramref name="parts"/>, in waves of <paramref name="segments"/> segments (0 = the encoder's own).</summary>
-    private async Task ZlibIdenticalAsync(Func<string, bool> group, int part, int parts, int segments = 0)
+    private async Task ZlibIdenticalAsync(Func<string, bool> group, int part, int parts, int segments = 0, int? budget = null, int levels = 9)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, AtomicKernels);
         try
         {
-            using var enc = new DeflateEncoderGpu(acc, segments);
+            using var enc = new DeflateEncoderGpu(acc, segments) { Budget = budget };
             string? dump = OperatingSystem.IsBrowser() ? null : Environment.GetEnvironmentVariable("CODECS_DUMP_DIR");
             var data = new Dictionary<string, byte[]>();
             var failures = new List<string>();
-            var cases = ZlibCases(group);
+            var cases = ZlibCases(group).Where(c => c.Options.Level <= levels).ToList();
             int count = 0, rounds = 0, single = 0;
             for (int k = part; k < cases.Count; k += parts)
             {
@@ -178,6 +178,10 @@ public abstract partial class CodecsTestBase
 
     [TestMethod(Timeout = 1200000, Category = "NotOnWebGL")]
     public Task DeflateEncoderGpu_SmallWaves_ByteIdenticalWithZlib_2of2() => ZlibIdenticalAsync(g => g != "large", 3, 5, segments: 2);
+
+    /// <summary>Levels 1 to 3 in launches of a few steps: a segment's thread is interrupted everywhere it can be, also within a match.</summary>
+    [TestMethod(Timeout = 1200000, Category = "NotOnWebGL")]
+    public Task DeflateEncoderGpu_FastLevelsInShortLaunches_ByteIdenticalWithZlib() => ZlibIdenticalAsync(g => g != "large", 2, 6, segments: 3, budget: 613, levels: 3);
 
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task DeflateEncoderGpu_Views_AndSettingsOutOfRange()
