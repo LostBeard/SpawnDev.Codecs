@@ -252,22 +252,25 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>See <see cref="InterZbinQ7"/>.</summary>
     internal int InterRoundQ7 { get; set; } = 48;
 
-    /// <summary>Intra blocks' quantizer, as <see cref="InterZbinQ7"/>: round to nearest until measured.</summary>
-    internal int IntraZbinQ7 { get; set; } = 64;
+    /// <summary>Intra blocks' quantizer, as <see cref="InterZbinQ7"/>. 80 / 48 is measured together with <see cref="IntraLambdaDivisor"/>.</summary>
+    internal int IntraZbinQ7 { get; set; } = 80;
     /// <summary>See <see cref="IntraZbinQ7"/>.</summary>
-    internal int IntraRoundQ7 { get; set; } = 64;
+    internal int IntraRoundQ7 { get; set; } = 48;
 
     /// <summary>
     /// Intra modes are chosen by squared error + bits * AC step squared over this (in the transforms' scale). libvpx's own multiplier is about 1 / 8.7 of the
-    /// step squared. Not measured yet.
+    /// step squared. 16 with the dead zone 80 / 48 is measured (2026-12-23, two real clips, 8 frames, q 40 to 180): against 8 with rounding to nearest, key frames of the same luma
+    /// PSNR take 2.4 and 5.3 % fewer bytes; 32 takes 1.7 % fewer on one clip and 0.6 % more on the other. With <see cref="InterLambdaDivisor"/> 8 in place of 16 the whole clips
+    /// take 3.9 and 6.5 % fewer.
     /// </summary>
-    internal int IntraLambdaDivisor { get; set; } = 8;
+    internal int IntraLambdaDivisor { get; set; } = 16;
 
     /// <summary>
     /// Inter blocks' transform sizes, and whether a transform block's or a block's coefficients are worth their bits, by squared error + bits * AC step squared over
-    /// this (in the transforms' scale). 0: no block is dropped. 16 measured best for the same decision in AV1; not measured here yet.
+    /// this (in the transforms' scale). 0: no block is dropped. 8 is measured (as <see cref="IntraLambdaDivisor"/>): 1.6 and 2.2 % fewer bytes than 16 at the same
+    /// luma PSNR; 4 takes 0.1 % fewer and 1.8 % more. AV1's best is 16.
     /// </summary>
-    internal int InterLambdaDivisor { get; set; } = 16;
+    internal int InterLambdaDivisor { get; set; } = 8;
 
     /// <summary>
     /// Blocks choose their transform size, 4x4 to the block's own (the default). Off: the block's largest (frames with chosen intra modes and inter frames;

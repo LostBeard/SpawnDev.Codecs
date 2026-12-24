@@ -82,8 +82,12 @@ segmentation off, loop filter level 0, one tile. Fixed quantizer (same q index a
      nearest, at equal RGB PSNR 23% and 28% fewer; best of the seven on both clips and both measures. 86 / 42
      (libvpx-like): 30% / 35%. Wider dead zones (to 120) gain nothing in luma and lose in chroma. No decay over
      the clip (last 8 frames within 0.1 dB of the worst frame). Guard test
-     `Vp9EncoderGpu_InterDeadZone_SmallerThanRoundToNearest` (red-checked, 3 mutations). Key frames still round
-     to nearest (their CPU reference mirrors it byte for byte): the same measurement is owed for them.
+     `Vp9EncoderGpu_InterDeadZone_SmallerThanRoundToNearest` (red-checked, 3 mutations). The old key
+     frame path still rounds to nearest (its CPU reference mirrors it byte for byte).
+   - [x] Intra dead zone and both lambda divisors (2026-12-23, `Bench_Vp9EncoderGpu_RateDistortionAgainstLibvpx`, two
+     real clips, 8 frames): intra 16 with 80 / 48 and inter 8 with 100 / 48 need 3.9 and 6.5 % fewer bytes at equal luma
+     PSNR than 8 with 64 / 64 and 16 with 100 / 48; the key frame alone 2.4 and 5.3 % fewer. Against libvpx (as the
+     bench sets it) files need +32.9 and +22.9 %, the key frame alone +1.8 and +2.5 %.
 3. [ ] **Large skipped partitions** (32x32 / 64x64 when all leaves under them are skipped with one MV).
 4. [ ] **Backward adaptation + previous-frame MV candidates** (`error_resilient_mode = 0`; counts written by the
    entropy pass; the decoder's `Vp9AdaptKernels`).

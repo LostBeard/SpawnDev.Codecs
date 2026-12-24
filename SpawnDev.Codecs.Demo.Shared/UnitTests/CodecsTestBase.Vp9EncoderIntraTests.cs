@@ -461,7 +461,7 @@ public abstract partial class CodecsTestBase
                     }
                     for (int kind = keyFrames ? 0 : 1; kind < kinds; kind++)
                     {
-                        double worth = step * step / (kind == 0 ? 8 : 16) / 64;   // as the encoder decides: IntraLambdaDivisor, InterLambdaDivisor
+                        double worth = step * step / (kind == 0 ? parallel.IntraLambdaDivisor : parallel.InterLambdaDivisor) / 64;   // as the encoder decides
                         double cost = error[kind] + 8 * worth * bytes[kind], wholeCost = wholeError[kind] + 8 * worth * wholeBytes[kind];
                         report.Add($"{tag} {(kind == 0 ? "key" : "inter")}: {bytes[kind]} B, squared error {error[kind]}, without {wholeBytes[kind]} B, {wholeError[kind]}, cost {100 * (cost / wholeCost - 1):+0.0;-0.0} %");
                         if (w == 288 && cost > wholeCost * limit) failures.Add($"{tag} {(kind == 0 ? "key" : "inter")}: cost {cost:0}, without {name} {wholeCost:0}");
