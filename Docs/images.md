@@ -198,17 +198,35 @@ trellis). For the same pixels and settings its files are **byte-identical** with
 |---|---|---|
 | `Quality` | 75 | 0 to 100 (Pillow passes 80) |
 | `Method` | 4 | 0 to 6, as libwebp's `method` |
+| `Segments` | 4 | 1 to 4 groups of macroblocks with their own quantizer and filter (`segments`) |
+| `SnsStrength` | 50 | 0 to 100, how far their quantizers move apart (`sns_strength`) |
+| `FilterStrength` | 60 | 0 to 100, the deblocking filter (`filter_strength`); 0 writes VP8 profile 2 |
+| `FilterSharpness` | 0 | 0 to 7 (`filter_sharpness`) |
+| `StrongFilter` | true | false: the simple filter, luma only (`filter_type`) |
+| `AutoFilter` | false | tries the filter strengths and takes the one most like the source (`autofilter`) |
+| `Passes` | 1 | 1 to 10 passes over the picture (`pass`) |
+| `TargetSize`, `TargetPsnr` | 0 | a size in bytes or a PSNR in dB to come near to, one step a pass (`target_size`, `target_PSNR`) |
+| `MinQuality`, `MaxQuality` | 0, 100 | the bounds of that search (`qmin`, `qmax`) |
+| `Partitions` | 1 | 1, 2, 4 or 8 token partitions (`partitions` 0 to 3); methods 3 to 6 write several only with `LowMemory`, as in libwebp |
+| `PartitionLimit` | 0 | 0 to 100, quality given up to keep the prediction modes below the format's 512 KB (`partition_limit`) |
+| `SmoothSegments`, `Dithering` | false | `preprocessing` 1 and 2 |
+| `SharpYuv` | false | the slower colour conversion that keeps thin coloured lines (`use_sharp_yuv`) |
+| `EmulateJpegSize` | false | quality counts as in a JPEG encoder (`emulate_jpeg_size`) |
+| `LowMemory` | false | methods 3 to 6 with statistics passes in place of the token loop (`low_memory`) |
 | `Exact` | false | false runs libwebp's transparent-area cleanup |
 | `Alpha` | null | how the ALPH chunk is coded (`WebPAlphaEncodeOptions`) |
-| `FilterStrength` | 60 | libwebp's `filter_strength`; 0 writes VP8 profile 2 (byte-identical with libwebp at 0, 25, 60 and 100) |
 | `IccProfile`, `Exif`, `Xmp` | null | written verbatim in libwebp's still layout (RIFF, VP8X, ICCP, ALPH, VP8, EXIF, XMP); pass EXIF without the `Exif\0\0` prefix, as Pillow's still save does |
+
+`WebPLossyEncodeOptions.ForPreset(preset, quality)` gives the settings of libwebp's presets (picture, photo, drawing, icon, text).
+`WebPRgbaToYuvGpu.ConvertAsync` makes the planes alone, with noise or sharp when asked. The tests compare 1500 encodes with single
+settings and random combinations and 1508 pictures with presets and conversions with libwebp's files.
 
 A picture with transparency is written as RIFF + VP8X + ALPH + VP8: the VP8 chunk is byte-identical with libwebp's.
 With `Alpha` = null the alpha plane goes through this library's default lossless coder (the same plane, different ALPH
 bytes). With `Alpha.Method` set (libwebp's alpha coding; `AlphaQuality` below 100 for its lossy alpha levels) the ALPH
 chunk is libwebp's too and the whole file is byte-identical (145 transparent fixtures; with Pillow's alpha options this
 is what Pillow and ComfyUI write). `WarmUpAsync(options)` prepares exactly what an encode with those options uses,
-libwebp's alpha coding and the first dispatches included. Not yet: more than one token partition.
+libwebp's alpha coding and the first dispatches included.
 
 `WebPLossyEncoderGpu.EncodeAnimationAsync` (managed, `TypedArray` and `ArrayView1D` overloads) takes full-canvas RGBA8
 frames and per-frame durations and makes libwebp 1.6.0's WebPAnimEncoder decisions frame for frame: change rectangles,

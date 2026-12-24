@@ -36,6 +36,9 @@
 - **BETTER: smaller GIF animations** (`GifEncoderGpu`): a frame is only the rectangle that has changed since the one before, and what is unchanged in it may be transparent. The
   pictures shown are the same; an object that crosses a photo takes about a quarter of the bytes. `GifEncodeOptions.FullFrames` writes whole frames as before.
 - **NEW: interlaced GIF files** (`GifEncodeOptions.Interlaced`).
+- **NEW: every setting of libwebp's lossy encoder** (`WebPLossyEncodeOptions`): segments, noise shaping, the filter's kind, sharpness and searched strength, 1 to 10
+  passes, a target size or PSNR, 1 to 8 token partitions, the partition limit, smoothed segments, noise against bands, the sharp colour conversion, JPEG-like quality and
+  the low-memory loop, and libwebp's presets (`ForPreset`). The files are libwebp 1.6.0's, byte for byte. `WebPRgbaToYuvGpu.ConvertAsync` has the two new conversions.
 - **NEW: Photoshop files can be read** (`PsdDecoderGpu`, and through `ImageDecoderGpu`): PSD and PSB, 1 to 32 bits a sample, every colour mode and compression; the merged picture,
   every layer with its facts (name, place, blend mode, opacity, group, masks), any single channel, and the metadata. `PsdBlendMode` has `Dissolve`, `DarkerColor`, `LighterColor` and
   `PassThrough` (for groups) now.
