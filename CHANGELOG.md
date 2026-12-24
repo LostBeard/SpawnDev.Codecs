@@ -61,6 +61,8 @@
   every file are written in the form with the fewest bits (preflag, scfsi, scalefac_scale, MPEG-2's three partitions). Files with a constant bit rate get the bits as quality.
   A frame and the bytes it reaches back to are never more than 1440 bytes, which every decoder has room for.
 - **NEW: MP3 header options** (`Mp3EncodeOptions`): `ChannelMode` (joint, mid / side, stereo, dual channel), `Crc`, `Copyright`, `Original`, `PrivateBit`, `Emphasis`.
+- **NEW: `SoundFileEncoderGpu`: WAV, Wave64, AIFF, AU and CAF files** with integers of 8 to 32 bits (with or without dither), floats of 32 and 64, A-law and mu-law, from samples on the host,
+  the accelerator or in JavaScript.
 - **NEW: MP3 files with an average bit rate** (`Mp3EncodeOptions.AverageKbps`: variable, and the average is met within 1 %) **and of free format** (`FreeFormat`: any bit rate from 8 to 640 kbps;
   few decoders play them, `Mp3DecoderGpu` does).
 - **NEW: MP3 mixed blocks** (`Mp3EncodeOptions.MixedBlocks`): the bass keeps its long window while an attack gets short ones.

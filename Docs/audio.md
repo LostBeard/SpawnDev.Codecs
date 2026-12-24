@@ -36,6 +36,18 @@ Not read: other kinds of ADPCM (G.722, G.726, Yamaha's), GSM, MACE.
 the files of `scripts/audio/make_sound_file_fixtures.py`, except where ffmpeg departs from a format's own specification; the script and the
 readers (`OggSoundReader.cs`, `PcmFileReader.cs`, `CafReader.cs`) say where.
 
+`SoundFileEncoderGpu` writes files of samples without compression, from the host, the accelerator or a `Float32Array`:
+
+```csharp
+var files = new SoundFileEncoderGpu(accelerator);        // keep it too
+byte[] wav = await files.EncodeAsync(samples, channels: 2, sampleRate: 48000);      // WAV, 16 bits
+byte[] caf = await files.EncodeAsync(samples, 2, 48000, new SoundFileOptions { Kind = SoundFileKind.Caf, Samples = SoundFileSamples.Float32 });
+```
+
+`Kind`: `Wav`, `Wave64`, `Aiff` (AIFC where AIFF has no name for the samples), `Au`, `Caf`. `Samples`: `Int8`, `Int16`, `Int24`, `Int32`, `Float32`,
+`Float64`, `ALaw`, `MuLaw`. `Dither` adds triangular noise before rounding to 8, 16 or 24 bits. `ChannelMask` names the speakers, `BigEndian` the order of a
+sample's bytes. Integers are the nearest to the sample, ties to even; G.711 uses the decision levels of ITU-T G.711.
+
 ## Vorbis
 
 `VorbisAudioDecoderGpu` decodes Vorbis audio packets on the accelerator: the bit-stream decode (floors, residues,
