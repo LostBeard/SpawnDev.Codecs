@@ -145,8 +145,9 @@ public sealed record VideoFileEncodeOptions
     /// <summary>AV1: a film without colour: only the frames' luma is coded.</summary>
     public bool Av1Monochrome { get; init; }
     /// <summary>
-    /// AV1: how many colour samples the pictures have: 4:2:0, the default, which every player shows, or 4:4:4, which keeps thin coloured lines and text sharp and which
-    /// <see cref="VideoColors.Srgb"/> needs. Files with 4:4:4 are of the High profile (Professional with 12 bits), which few hardware decoders have.
+    /// AV1: how many colour samples the pictures have: 4:2:0, the default, which every player shows; 4:4:4, which keeps thin coloured lines and text sharp and which
+    /// <see cref="VideoColors.Srgb"/> needs; or 4:2:2, half as many across, as cameras and editing programs have. Files with 4:4:4 are of the High profile (Professional with 12 bits),
+    /// which few hardware decoders have, those with 4:2:2 of the Professional one.
     /// </summary>
     public ChromaSampling Av1Chroma { get; init; }
     /// <summary>
@@ -494,7 +495,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         {
             if (options.Av1BitDepth is not (8 or 10 or 12)) throw new ArgumentOutOfRangeException(nameof(options), "AV1 samples have 8, 10 or 12 bits.");
             options.Av1Colors?.Check(nameof(options));
-            if (options.Av1Chroma is not (ChromaSampling.Yuv420 or ChromaSampling.Yuv444)) throw new ArgumentOutOfRangeException(nameof(options), "Av1Chroma is 4:2:0 or 4:4:4.");
+            if (options.Av1Chroma is not (ChromaSampling.Yuv420 or ChromaSampling.Yuv422 or ChromaSampling.Yuv444)) throw new ArgumentOutOfRangeException(nameof(options), "Av1Chroma is 4:2:0, 4:2:2 or 4:4:4.");
             if (options.Av1Monochrome && options.Av1Chroma != ChromaSampling.Yuv420) throw new ArgumentException("A film without colour (Av1Monochrome) has no colour samples: leave Av1Chroma as it is.", nameof(options));
             if (options.Av1Colors is { Matrix: 0 } && options.Av1Chroma != ChromaSampling.Yuv444)
                 throw new ArgumentException("AV1 has R, G and B (matrix 0) as 4:4:4 only: set Av1Chroma to Yuv444.", nameof(options));
@@ -686,7 +687,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         await (usual ? _toYuv.EnsureKernelsAsync() : _toPlanes.EnsureKernelsAsync());
         int pixels = width * height;
         var (luma, chroma) = RgbToYuvGpu.PlaneBytes(width, height, format.Chroma, format.BitDepth);
-        int max = av1 ? Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, format.Chroma == ChromaSampling.Yuv444)
+        int max = av1 ? Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, format.Chroma)
             : vp8 ? Vp8InterFrameEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height, format.Chroma, format.BitDepth);
         Av1TileLayout av1Tiles = default;
         if (av1)
@@ -696,7 +697,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
             av1Tiles = Av1Level.TileLayout(width, height, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
             _av1Inter ??= NewAv1Encoder(_acc);
-            _av1Inter.Format = new Av1StreamFormat(Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, FullChroma: format.Chroma == ChromaSampling.Yuv444, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8);
+            _av1Inter.Format = new Av1StreamFormat(Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8);
         }
         else
         {

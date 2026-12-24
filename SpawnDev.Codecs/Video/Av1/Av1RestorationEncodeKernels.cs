@@ -24,7 +24,7 @@ internal static class Av1RestorationEncodeKernels
 
     /// <summary>
     /// The frame's constants with its restoration units behind them: per plane the units' records, then as many records of what each unit
-    /// is coded against. Luma units are <paramref name="unitSize"/> pixels wide and high (<see cref="UnitSize"/>), chroma units half that (the same area), or as large with full chroma.
+    /// is coded against. Luma units are <paramref name="unitSize"/> pixels wide and high (<see cref="UnitSize"/>), chroma units half that (the same area), or as large where chroma has fewer samples across only (4:2:2) or as many (4:4:4).
     /// </summary>
     public static int[] AddUnits(int[] constants, Av1FrameSeqEncodeParams p, int unitSize)
     {
@@ -33,7 +33,7 @@ internal static class Av1RestorationEncodeKernels
         constants[meta + Av1FrameMeta.UpscaledWidth] = p.Width;
         for (int plane = 0; plane < 3; plane++)
         {
-            int s = plane == 0 ? unitSize : unitSize >> Av1InterEncodeKernels.Ss(p);
+            int s = unitSize >> Av1InterEncodeKernels.SsY(p, plane);
             var (cols, rows) = Grid(p, plane, unitSize);
             constants[meta + Av1FrameMeta.LrUnitSize + plane] = s;
             constants[meta + Av1FrameMeta.LrUnitCols + plane] = cols;
@@ -55,7 +55,7 @@ internal static class Av1RestorationEncodeKernels
     /// <summary>A plane's units across and down (av1_lr_count_units: the last one takes a rest of less than half a unit).</summary>
     private static (int Cols, int Rows) Grid(Av1FrameSeqEncodeParams p, int plane, int unitSize)
     {
-        int s = plane == 0 ? unitSize : unitSize >> Av1InterEncodeKernels.Ss(p), w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
+        int s = unitSize >> Av1InterEncodeKernels.SsY(p, plane), w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
         return (Math.Max((w + s / 2) / s, 1), Math.Max((h + s / 2) / s, 1));
     }
 
@@ -400,14 +400,14 @@ internal static class Av1RestorationEncodeKernels
 
     /// <summary>
     /// The record of the unit whose top left corner lies in the 64x64 superblock at (<paramref name="miRow"/>, <paramref name="miCol"/>), which codes it
-    /// (av1_loop_restoration_corners_in_sb), or -1. There is at most one: units are 64 pixels or more, subsampled chroma's 32.
+    /// (av1_loop_restoration_corners_in_sb), or -1. There is at most one: units are 64 pixels or more, those of 4:2:0's chroma 32.
     /// </summary>
     public static int UnitOfSuperblock(ArrayView<int> st, int plane, int miRow, int miCol)
     {
         int size = st[Av1FrameMeta.LrUnitSize + plane], cols = st[Av1FrameMeta.LrUnitCols + plane], rows = st[Av1FrameMeta.LrUnitRows + plane];
-        int mi = plane > 0 ? 4 >> st[Av1FrameMeta.SsX] : 4;
-        int c = (miCol * mi + size - 1) / size, r = (miRow * mi + size - 1) / size;
-        bool here = c * size < (miCol + 16) * mi & r * size < (miRow + 16) * mi & c < cols & r < rows;
+        int miW = plane > 0 ? 4 >> st[Av1FrameMeta.SsX] : 4, miH = plane > 0 ? 4 >> st[Av1FrameMeta.SsY] : 4;
+        int c = (miCol * miW + size - 1) / size, r = (miRow * miH + size - 1) / size;
+        bool here = c * size < (miCol + 16) * miW & r * size < (miRow + 16) * miH & c < cols & r < rows;
         return here ? st[Av1FrameMeta.LrUnitsAt + plane] + (r * cols + c) * Av1LrUnit.Stride : -1;
     }
 }

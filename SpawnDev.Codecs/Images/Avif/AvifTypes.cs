@@ -71,8 +71,9 @@ public sealed record AvifEncodeOptions
     public int BitDepth { get; init; } = 8;
 
     /// <summary>
-    /// <see cref="ChromaSampling.Yuv420"/>: colours in half the resolution; <see cref="ChromaSampling.Yuv444"/>: in the whole, for screens, text and thin coloured lines. Null: 4:2:0, and 4:4:4
-    /// where <see cref="MatrixCoefficients"/> needs it.
+    /// <see cref="ChromaSampling.Yuv420"/>: colours in half the resolution; <see cref="ChromaSampling.Yuv444"/>: in the whole, for screens, text and thin coloured lines;
+    /// <see cref="ChromaSampling.Yuv422"/>: in half across alone, which none of AVIF's own profiles has (readers of AV1's Professional profile show it). Null: 4:2:0, and 4:4:4 where
+    /// <see cref="MatrixCoefficients"/> needs it.
     /// </summary>
     public ChromaSampling? Chroma { get; init; }
 
@@ -173,7 +174,7 @@ public sealed record AvifGainMapOptions
     /// <summary>Bits a sample of the map: 8, 10 or 12.</summary>
     public int BitDepth { get; init; } = 8;
 
-    /// <summary>The map's chroma: 4:2:0 or 4:4:4.</summary>
+    /// <summary>The map's chroma: 4:2:0, 4:2:2 or 4:4:4.</summary>
     public ChromaSampling Chroma { get; init; } = ChromaSampling.Yuv420;
 
     internal void Validate()

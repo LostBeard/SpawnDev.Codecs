@@ -92,7 +92,7 @@ public sealed class AvifEncoderGpu : IDisposable
         if (o.BitDepth == 16) pictures *= 2;
         pictures *= 1 + (o.LayerQualities?.Count ?? 0);
         return AvifWriter.MaxHead(checked((int)pictures), o)
-            + pictures * ((long)Av1KeyframeEncoderGpu.MaxEncodedSize(cellWidth, cellHeight, ChromaOf(o) == ChromaSampling.Yuv444) + Av1KeyframeEncoderGpu.GetMaxEncodedSize(cellWidth, cellHeight));
+            + pictures * ((long)Av1KeyframeEncoderGpu.MaxEncodedSize(cellWidth, cellHeight, ChromaOf(o)) + Av1KeyframeEncoderGpu.GetMaxEncodedSize(cellWidth, cellHeight));
     }
 
     /// <summary>A size no file of a picture with a gain map exceeds (<see cref="EncodeWithGainMapAsync(ArrayView1D{byte, Stride1D.Dense}, ArrayView1D{byte, Stride1D.Dense}, int, int, ArrayView1D{byte, Stride1D.Dense}, AvifEncodeOptions?, AvifGainMapOptions?)"/>).</summary>
@@ -127,8 +127,8 @@ public sealed class AvifEncoderGpu : IDisposable
     internal static (int Columns, int Rows, int Width, int Height) CellsOf(int width, int height, AvifEncodeOptions o)
     {
         // (a cell begins where a chroma sample does)
-        int even = ChromaOf(o) == ChromaSampling.Yuv444 ? 1 : 2, columns = o.GridColumns, rows = o.GridRows;
-        int Cell(int size, int count) => count == 1 ? size : ((size + count - 1) / count + even - 1) / even * even;
+        int subX = ChromaOf(o).SubsamplingX(), subY = ChromaOf(o).SubsamplingY(), columns = o.GridColumns, rows = o.GridRows;
+        int Cell(int size, int count, int sub) => count == 1 ? size : ((size + count - 1) / count + sub) >> sub << sub;
         if (columns == 0 || rows == 0)
         {
             // the fewest cells a level 5.1 decoder takes; of as many, the squarest
@@ -137,14 +137,14 @@ public sealed class AvifEncoderGpu : IDisposable
             for (int c = 1; c <= 256; c++)
                 for (int r = 1; r <= 256; r++)
                 {
-                    int w = Cell(width, c), h = Cell(height, r);
+                    int w = Cell(width, c, subX), h = Cell(height, r, subY);
                     if (w > widest || h > highest || (long)w * h > largest) continue;
                     var found = (c * r, Math.Max(w, h));
                     if (found.CompareTo(best) < 0) (best, columns, rows) = (found, c, r);
                     break;
                 }
         }
-        return (columns, rows, Cell(width, columns), Cell(height, rows));
+        return (columns, rows, Cell(width, columns, subX), Cell(height, rows, subY));
     }
 
     private static void Check(long available, int width, int height, int count, bool animated, AvifEncodeOptions o)
@@ -166,7 +166,7 @@ public sealed class AvifEncoderGpu : IDisposable
         var chroma = ChromaOf(o);
         if (matrix is not (0 or 8 or 16) && (matrix == 2 || AvifPixelKernels.LumaWeights(matrix, o.ColorPrimaries) == null))
             throw new ArgumentOutOfRangeException(nameof(o), $"MatrixCoefficients {matrix}{(matrix == 12 ? $" with the primaries {o.ColorPrimaries}" : "")} cannot be written.");
-        if (chroma is not (ChromaSampling.Yuv420 or ChromaSampling.Yuv444)) throw new ArgumentOutOfRangeException(nameof(o), "Chroma is 4:2:0 or 4:4:4.");
+        if (chroma is not (ChromaSampling.Yuv420 or ChromaSampling.Yuv422 or ChromaSampling.Yuv444)) throw new ArgumentOutOfRangeException(nameof(o), "Chroma is 4:2:0, 4:2:2 or 4:4:4.");
         if (matrix is 0 or 16 && chroma != ChromaSampling.Yuv444) throw new ArgumentException($"MatrixCoefficients {matrix} needs 4:4:4.", nameof(o));
         if (matrix == 16 && o.BitDepth == 8) throw new ArgumentException("MatrixCoefficients 16 (YCgCo-Re) needs two bits more than the colours have: a BitDepth of 10 or 12.", nameof(o));
         if (o.Lossless && matrix is not (0 or 16)) throw new ArgumentException($"Lossless needs MatrixCoefficients 0 (R, G and B themselves) or 16 (YCgCo-Re), not {matrix}.", nameof(o));
@@ -184,7 +184,8 @@ public sealed class AvifEncoderGpu : IDisposable
             // (what MIAF, ISO/IEC 23000-22, wants of a grid)
             if (cellWidth < 64 || cellHeight < 64 || (columns - 1) * cellWidth >= width || (rows - 1) * cellHeight >= height)
                 throw new ArgumentException($"A grid of {columns}x{rows} cells of {cellWidth}x{cellHeight} for {width}x{height} pixels: a cell has at least 64x64 of them, and each must show some.", nameof(o));
-            if (chroma == ChromaSampling.Yuv420 && ((width | height) & 1) != 0) throw new ArgumentException("A grid with 4:2:0 shows an even number of columns and rows: set Chroma to 4:4:4.", nameof(o));
+            if ((width & chroma.SubsamplingX() | height & chroma.SubsamplingY()) != 0)
+                throw new ArgumentException($"A grid with {(chroma == ChromaSampling.Yuv420 ? "4:2:0 shows an even number of columns and rows" : "4:2:2 shows an even number of columns")}: set Chroma to 4:4:4.", nameof(o));
         }
         if (!animated) return;
         if (o.LoopCount < 0) throw new ArgumentOutOfRangeException(nameof(o), "LoopCount must not be negative.");
@@ -291,7 +292,7 @@ public sealed class AvifEncoderGpu : IDisposable
             ArrayView1D<byte, Stride1D.Dense> y = planes.SubView(0, pixels), u = planes.SubView(arg.UAt, chroma), v = planes.SubView(arg.VAt, chroma), a = planes.SubView(arg.AlphaAt, pixels);
             bool manyFrames = animated || rougher.Length > 0;
             var colourCoder = Coder(ref _colour, manyFrames, new Av1StreamFormat(grey, StillPicture: !manyFrames, FullRange: true, (o.ColorPrimaries, o.TransferCharacteristics, format.Matrix),
-                format.BitDepth - 8, FullChroma: !grey && format.Chroma == ChromaSampling.Yuv444, SpatialLayers: 1 + rougher.Length));
+                format.BitDepth - 8, Chroma: grey ? ChromaSampling.Yuv420 : format.Chroma, SpatialLayers: 1 + rougher.Length));
             var alphaCoder = transparent ? Coder(ref _alpha, manyFrames, new Av1StreamFormat(Monochrome: true, StillPicture: !manyFrames, FullRange: true, ExtraBits: format.BitDepth - 8,
                 SpatialLayers: 1 + rougher.Length)) : null;
             AvifStream? colourStream = null, alphaStream = null;
@@ -315,7 +316,7 @@ public sealed class AvifEncoderGpu : IDisposable
         async Task<AvifStream> AddFrameAsync(AvifStream? stream, Av1InterFrameEncoderGpu coder, ArrayView1D<byte, Stride1D.Dense> first, ArrayView1D<byte, Stride1D.Dense> second,
             ArrayView1D<byte, Stride1D.Dense> third, bool monochrome, int q, int layer)
         {
-            var unit = _unit.Ensure(Av1KeyframeEncoderGpu.MaxEncodedSize(cellWidth, cellHeight, coder.Format.FullChroma));
+            var unit = _unit.Ensure(Av1KeyframeEncoderGpu.MaxEncodedSize(cellWidth, cellHeight, coder.Format.Chroma));
             // (a layer is always coded from the one before)
             int n = layer == 0 && (stream == null || !animated) ? 0 : await coder.EncodeFrameAsync(first, second, third, cellWidth, cellHeight, q, tiles, unit, layer > 0 ? 100 : MostIntraPercent);
             // the first one, or a new scene: more than the last frame that stands alone needed is no gain

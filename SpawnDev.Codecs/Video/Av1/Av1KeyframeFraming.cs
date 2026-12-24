@@ -42,16 +42,16 @@ internal enum Av1SequenceTools
 /// <param name="FullRange">Samples from 0 to 255 instead of studio range.</param>
 /// <param name="Color">The colour primaries, transfer characteristics and matrix coefficients (ITU-T H.273); null: not named.</param>
 /// <param name="ExtraBits">Bits a sample above 8: 0, 2 or 4.</param>
-/// <param name="FullChroma">4:4:4: chroma planes as large as luma's.</param>
+/// <param name="Chroma">4:2:0, 4:2:2 (chroma half as wide as luma, and as high) or 4:4:4 (as large); AV1 has no 4:4:0.</param>
 /// <param name="SpatialLayers">More than 1: every picture is there so many times, each time better than before, as layers of one temporal unit; a decoder shows the last it takes.</param>
 internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool StillPicture = false, bool FullRange = false, (int Primaries, int Transfer, int Matrix)? Color = null, int ExtraBits = 0,
-    bool FullChroma = false, int SpatialLayers = 1)
+    ChromaSampling Chroma = ChromaSampling.Yuv420, int SpatialLayers = 1)
 {
     /// <summary>Bits a sample.</summary>
     public int BitDepth => 8 + ExtraBits;
 
-    /// <summary>seq_profile: 12 bits are of the professional one, 4:4:4 with fewer of the high one, the rest of the main one.</summary>
-    public int Profile => ExtraBits > 2 ? 2 : FullChroma ? 1 : 0;
+    /// <summary>seq_profile: 12 bits and 4:2:2 are of the professional one, 4:4:4 with fewer bits of the high one, the rest of the main one.</summary>
+    public int Profile => ExtraBits > 2 | Chroma == ChromaSampling.Yuv422 ? 2 : Chroma == ChromaSampling.Yuv444 ? 1 : 0;
 }
 
 /// <summary>What an inter frame's header says of its vectors.</summary>
@@ -236,8 +236,8 @@ internal static class Av1KeyframeFraming
             Monochrome = format.Monochrome,
             StillPicture = format.StillPicture,
             SpatialLayers = Math.Max(1, format.SpatialLayers),   // (0: a default value of the struct)
-            SubsamplingX = format.FullChroma ? 0 : 1,
-            SubsamplingY = format.FullChroma ? 0 : 1,
+            SubsamplingX = format.Chroma.SubsamplingX(),
+            SubsamplingY = format.Chroma.SubsamplingY(),
             ColorRangeFull = format.FullRange,
             Use128x128Superblock = false,
             EnableFilterIntra = (tools & Av1SequenceTools.FilterIntra) != 0,
@@ -364,7 +364,7 @@ internal static class Av1KeyframeFraming
         // (libaom encoder gates this on `!disable_cdf_update`.)
         if (probabilities != Av1Probabilities.Fixed) bw.WriteFlag(false);   // disable_frame_end_update_cdf: the frame's references keep its CDFs
 
-        int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, tileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingX == 0);
+        int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, tileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0);
 
         // ---- reference_mode skipped: intra-only frame ----
 
@@ -398,10 +398,10 @@ internal static class Av1KeyframeFraming
     /// luma 0: no filtering at all), sharpness 0, no reference or mode deltas; CDEF's parameters when the sequence header enables it
     /// (<paramref name="cdef"/> not null): its damping and one strength set (cdef_bits 0: the blocks code no cdef_idx);
     /// loop restoration's when the sequence header enables that (<paramref name="restoration"/> not null). A <paramref name="monochrome"/> stream has none of it for
-    /// chroma, one with <paramref name="fullChroma"/> (4:4:4) units of one size in all planes. Returns what <see cref="EmitTileInfo"/> does.
+    /// chroma, one with <paramref name="chromaAsHigh"/> as luma (4:2:2, 4:4:4) units of one size in all planes. Returns what <see cref="EmitTileInfo"/> does.
     /// </summary>
     private static int EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int tileSizeBytes, int baseQIndex, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
-        Av1CdefChoice? cdef = null, Av1RestorationChoice? restoration = null, bool monochrome = false, bool fullChroma = false)
+        Av1CdefChoice? cdef = null, Av1RestorationChoice? restoration = null, bool monochrome = false, bool chromaAsHigh = false)
     {
         // ---- Tile info (Av1CompleteFrameHeaderParser.ReadTileInfo) ----
         int tileFieldsAt = EmitTileInfo(bw, tiles, tileSizeBytes);
@@ -462,7 +462,7 @@ internal static class Av1KeyframeFraming
             {
                 bw.WriteFlag(r.UnitSize > 64);        // lr_unit_shift: larger than 64
                 if (r.UnitSize > 64) bw.WriteFlag(r.UnitSize == 256);   // lr_unit_extra_shift: 256 (else 128)
-                if ((r.U | r.V) != 0 & !fullChroma) bw.WriteFlag(true);   // lr_uv_shift: subsampled chroma's units of half the size
+                if ((r.U | r.V) != 0 & !chromaAsHigh) bw.WriteFlag(true);   // lr_uv_shift: units of half the size where chroma is subsampled both ways
             }
         }
 
@@ -505,7 +505,7 @@ internal static class Av1KeyframeFraming
         // no order hints: use_ref_frame_mvs = 0 (no bit)
         if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf
 
-        int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingX == 0);
+        int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0);
 
         bw.WriteFlag(false);                            // reference_select (frame_reference_mode): single reference
         // skip_mode: not allowed without reference_select; allow_warped_motion: no (error resilient)

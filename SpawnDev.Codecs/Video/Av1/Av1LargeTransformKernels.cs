@@ -3,6 +3,7 @@
 //
 // AV1 inter blocks of 32x32 and 64x64 with coefficients: TX_32X32 and TX_64X64 for luma, half of that for chroma. With full chroma (4:4:4)
 // only those of 32x32, TX_32X32 in every plane: there is no chroma transform of 64 points, a block of 64x64 would have four of 32 in each plane.
+// With 4:2:2 they are those too: TX_32X32 for luma, TX_16X32 for chroma (a block of 64x64 would have two of 32x32).
 // 64x64 blocks without coefficients are there all the same (Av1InterEncodeKernels.MergeKernel).
 // (Plans/PLAN-Encoders-Full-Coverage.md, M7e-3 c). They come after the inter blocks' residual pass (four quarters with one vector are coded, each
 // with its own transforms) and before the intra blocks, which predict from this reconstruction. For blocks of 32x32, then of 64x64:
@@ -51,11 +52,11 @@ internal static class Av1LargeTransformKernels
     /// <summary>Ints of a 64x64 unit: its luma, and two chroma planes of a quarter each.</summary>
     public const int UnitInts = 64 * 64 * 3 / 2;
 
-    /// <summary><see cref="UnitInts"/> of a frame: full chroma's planes are as large as luma.</summary>
-    public static int UnitIntsOf(Av1FrameSeqEncodeParams p) => UnitInts * (1 + p.FullChroma);
+    /// <summary><see cref="UnitInts"/> of a frame: full chroma's planes are as large as luma, 4:2:2's half of it.</summary>
+    public static int UnitIntsOf(Av1FrameSeqEncodeParams p) => UnitInts + p.HalfChroma * (UnitInts / 3) + p.FullChroma * UnitInts;
 
     /// <summary>The largest blocks a frame has with coefficients (Log2).</summary>
-    public static int LargestLog2(Av1FrameSeqEncodeParams p) => p.FullChroma != 0 ? 2 : 3;
+    public static int LargestLog2(Av1FrameSeqEncodeParams p) => (p.FullChroma | p.HalfChroma) != 0 ? 2 : 3;
 
     /// <summary>Ints of a block's record: its <see cref="Candidate"/> / <see cref="Chosen"/> state, then the entropy context of each plane (0: no coefficient), then
     /// the prices (<see cref="PriceKernel"/>). Four records a 64x64 unit; a 64x64 block has the first.</summary>
@@ -82,7 +83,7 @@ internal static class Av1LargeTransformKernels
 
     /// <summary>
     /// The entries each slot of a large block takes: what a slot has room for after its count, the header, and the seven the range coder may read past the
-    /// last. Four slots hold 32x32's worst case, 8 a coefficient and 5 a plane: 12303 of 14112, with full chroma 24591 of 27168.
+    /// last. Four slots hold 32x32's worst case, 8 a coefficient and 5 a plane: 12303 of 14112, with 4:2:2 16399 of 18720, with full chroma 24591 of 27936.
     /// </summary>
     internal static int Share(Av1FrameSeqEncodeParams p) => Av1SymbolStreamGpu.SlotIntsOf(p) - 1 - HeaderEntries - 7;
 
@@ -107,30 +108,47 @@ internal static class Av1LargeTransformKernels
     /// <summary>Where a block's samples start.</summary>
     private static int BlockAt(Av1FrameSeqEncodeParams p, int block, int log2) => (block >> 2) * UnitIntsOf(p) + (log2 == 3 ? 0 : (block & 3) * (UnitIntsOf(p) >> 2));
 
-    /// <summary>The side of a block's transform of a plane.</summary>
-    private static int SizeOf(Av1FrameSeqEncodeParams p, int log2, int plane) => (8 << log2) >> (plane == 0 ? 0 : Av1InterEncodeKernels.Ss(p));
+    /// <summary>The width of a block's transform of a plane.</summary>
+    private static int WidthOf(Av1FrameSeqEncodeParams p, int log2, int plane) => (8 << log2) >> Av1InterEncodeKernels.SsX(p, plane);
+
+    /// <summary>The height of a block's transform of a plane.</summary>
+    private static int HeightOf(Av1FrameSeqEncodeParams p, int log2, int plane) => (8 << log2) >> Av1InterEncodeKernels.SsY(p, plane);
 
     /// <summary>Where a plane's samples start in the block's.</summary>
     private static int PlaneOffset(Av1FrameSeqEncodeParams p, int log2, int plane)
-        => plane == 0 ? 0 : (64 << (2 * log2)) + (plane - 1) * ((64 << (2 * log2)) >> (2 * Av1InterEncodeKernels.Ss(p)));
+        => plane == 0 ? 0 : (64 << (2 * log2)) + (plane - 1) * ((64 << (2 * log2)) >> (Av1InterEncodeKernels.SsX(p, plane) + Av1InterEncodeKernels.SsY(p, plane)));
 
-    /// <summary>A sample of a launch over all of them: its block (returned), plane, transform size, the plane's start, and its column and row.</summary>
-    private static int Locate(int i, Av1LargeTransformArgs a, out int plane, out int n, out int start, out int col, out int row)
+    /// <summary>A sample of a launch over all of them: its block (returned), plane, the transform's width and height, the plane's start, and its column and row.</summary>
+    private static int Locate(int i, Av1LargeTransformArgs a, out int plane, out int w, out int h, out int start, out int col, out int row)
     {
         int log2 = a.Log2, unitInts = UnitIntsOf(a.P), unit = i / unitInts, ints = log2 == 3 ? unitInts : unitInts >> 2;
         int quarter = (i - unit * unitInts) / ints, at = unit * unitInts + quarter * ints, k = i - at;
-        int luma = 64 << (2 * log2), chroma = luma >> (2 * Av1InterEncodeKernels.Ss(a.P));
+        int luma = 64 << (2 * log2), chroma = luma >> (Av1InterEncodeKernels.SsX(a.P, 1) + Av1InterEncodeKernels.SsY(a.P, 1));
         plane = k < luma ? 0 : k < luma + chroma ? 1 : 2;
-        n = SizeOf(a.P, log2, plane);
+        w = WidthOf(a.P, log2, plane);
+        h = HeightOf(a.P, log2, plane);
         start = at + PlaneOffset(a.P, log2, plane);
         k = i - start;
-        col = k / n;
-        row = k - col * n;
+        col = k / h;
+        row = k - col * h;
         return unit * 4 + quarter;
     }
 
-    /// <summary>The transform units' shift: coefficients are 8x orthonormal up to 16x16, 4x at 32x32, 2x at 64x64 (av1_get_tx_scale).</summary>
-    private static int Scale(int n) => n == 64 ? 2 : n == 32 ? 1 : 0;
+    /// <summary>The transform units' shift: coefficients are 8x orthonormal up to 16x16, 4x at 16x32 and 32x32, 2x at 64x64 (av1_get_tx_scale: by <paramref name="samples"/>).</summary>
+    private static int Scale(int samples) => samples > 1024 ? 2 : samples > 256 ? 1 : 0;
+
+    /// <summary>log2 of a transform's width or height, less 2: the index of the square size.</summary>
+    private static int Log4(int n) => n == 64 ? 4 : n == 32 ? 3 : n == 16 ? 2 : n == 8 ? 1 : 0;
+
+    /// <summary>The decoder's transform size (TX_SIZE) of <paramref name="w"/> x <paramref name="h"/>: a square, or one side twice the other.</summary>
+    internal static int TxOf(int w, int h)
+    {
+        int smaller = Log4(w < h ? w : h);
+        return w == h ? smaller : 5 + 2 * smaller + (w > h ? 1 : 0);
+    }
+
+    /// <summary>The size context of a transform's coefficients (get_txsize_entropy_ctx): between its smaller and its larger side.</summary>
+    internal static int SizeContext(int w, int h) => (Log4(w) + Log4(h) + 1) >> 1;
 
     /// <summary>Candidates: thread = block.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
@@ -159,7 +177,7 @@ internal static class Av1LargeTransformKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ResidualKernel(Index1D i, ArrayView<int> src, ArrayView<int> prediction, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
     {
-        int block = Locate(i, a, out int plane, out _, out _, out int col, out int row);
+        int block = Locate(i, a, out int plane, out _, out _, out _, out int col, out int row);
         if (blocks[block * BlockInts] == 0) return;
         BlockOf(a.Log2 == 3 ? block >> 2 : block, a, out int miRow, out int miCol);
         int at = Av1InterEncodeKernels.PlaneAt(a.P, plane, miRow, miCol, out int stride);
@@ -169,7 +187,7 @@ internal static class Av1LargeTransformKernels
     private static int Source(ArrayView<int> src, Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, int col, int row)
     {
         int w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
-        int ss = plane == 0 ? 0 : Av1InterEncodeKernels.Ss(p), x = (miCol * 4 >> ss) + col, y = (miRow * 4 >> ss) + row;
+        int x = (miCol * 4 >> Av1InterEncodeKernels.SsX(p, plane)) + col, y = (miRow * 4 >> Av1InterEncodeKernels.SsY(p, plane)) + row;
         if (x >= w) x = w - 1;
         if (y >= h) y = h - 1;
         return src[(plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff) + y * w + x];
@@ -182,8 +200,9 @@ internal static class Av1LargeTransformKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void TransformKernel(Index1D i, ArrayView<int> work, ArrayView<int> cosines, ArrayView<int> blocks, Av1LargeTransformArgs a, int pass)
     {
-        int block = Locate(i, a, out _, out int n, out int start, out int frequency, out int line);
+        int block = Locate(i, a, out _, out int w, out int h, out int start, out _, out _);
         if (blocks[block * BlockInts] == 0) return;
+        int n = pass == 0 ? h : w, lines = pass == 0 ? w : h, frequency = (i - start) / lines, line = i - start - frequency * lines;
         int from = (pass == 0 ? 0 : a.Half) + start + line * n, to = (pass == 0 ? a.Half : 0) + i;
         int step = 64 / n * frequency;
         // the rows' inputs have 20 bits: their products are summed in two parts of 10, so that each sum fits 32; the columns' those above 8 apart
@@ -197,8 +216,14 @@ internal static class Av1LargeTransformKernels
                 low += (v & mask) * c;
             }
         // six fraction bits after the columns, less those above 8; after the rows the scale of the size (Scale): 1, 1/4, 1/16 of the plain sums at 16, 32, 64
-        int shift = pass == 0 ? 8 : 10 + 2 * Scale(n) - extra;
-        work[to] = (high + (low >> split) + (1 << (shift - 1))) >> shift;
+        int shift = pass == 0 ? 8 : 10 + 2 * Scale(w * h) - extra;
+        if (pass == 0 | w == h) work[to] = (high + (low >> split) + (1 << (shift - 1))) >> shift;
+        else
+        {
+            // 16x32: sqrt(2) / 4 of them, 1 + 1697 / 4096 with one more bit (at most 2^19 before: 8 times the root of 256 a 12-bit sample)
+            int v = (high + (low >> split) + (1 << (shift - 2))) >> (shift - 1);
+            work[to] = (v + ((v * 1697 + 2048) >> 12) + 1) >> 1;
+        }
     }
 
     private static int Abs(int v) => v < 0 ? -v : v;
@@ -210,9 +235,9 @@ internal static class Av1LargeTransformKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void LevelsKernel(Index1D i, ArrayView<int> coefs, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
     {
-        int block = Locate(i, a, out _, out int n, out int start, out _, out _);
+        int block = Locate(i, a, out _, out int w, out int h, out int start, out _, out _);
         if (blocks[block * BlockInts] == 0) return;
-        int c = work[i], q = i == start ? a.QDc : a.QAc, scale = Scale(n), level = Av1ForwardQuantizerGpu.LevelOf(Abs(c) << scale, q, a.DeadZone);
+        int c = work[i], q = i == start ? a.QDc : a.QAc, scale = Scale(w * h), level = Av1ForwardQuantizerGpu.LevelOf(Abs(c) << scale, q, a.DeadZone);
         int value = ((level * q) & 0xFFFFFF) >> scale, most = 1 << (7 + a.P.BitDepth);   // read_coeffs_txb's
         coefs[a.LevelsAt + a.Half + i] = c < 0 ? -level : level;
         work[i] = c < 0 ? (value > most ? -most : -value) : value >= most ? most - 1 : value;
@@ -279,15 +304,12 @@ internal static class Av1LargeTransformKernels
             var tileCoefs = coefs.SubView((long)g * a.CoefStride, a.CoefStride);
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
-            int size = SizeOf(p, log2, plane);
+            int w = WidthOf(p, log2, plane), h = HeightOf(p, log2, plane);
             Coefficients<Av1SymbolPrice>(tab, coefs, at, log2 == 1, prices, 0, ref price, 0,
-                levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength), size, plane, skipContext, signContext);
+                levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength), w, h, plane, skipContext, signContext, InterType(plane, w));
             if (part < 0)
-            {
-                int tx = size == 64 ? 4 : size == 32 ? 3 : 2;
                 blocks[record + WithoutAt + plane] = Av1SymbolPrice.Of(prices,
-                    Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (tx * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
-            }
+                    Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
         }
         if (plane == 0)
         {
@@ -326,16 +348,16 @@ internal static class Av1LargeTransformKernels
         bool any = false;
         for (int plane = 0; plane < 3; plane++)
         {
-            int n = SizeOf(p, a.Log2, plane), from = samples + PlaneOffset(p, a.Log2, plane);
+            int w = WidthOf(p, a.Log2, plane), h = HeightOf(p, a.Log2, plane), from = samples + PlaneOffset(p, a.Log2, plane);
             int at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
             long gain = 0;
             int sum = 0, dc = coefs[a.LevelsAt + a.Half + from];
-            for (int col = 0; col < n; col++)
+            for (int col = 0; col < w; col++)
             {
                 int quarters = 0, whole1 = 0;   // of a column: at most 64 * 4095^2
-                for (int row = 0; row < n; row++)
+                for (int row = 0; row < h; row++)
                 {
-                    int k = col * n + row;
+                    int k = col * h + row;
                     sum += Abs(coefs[a.LevelsAt + a.Half + from + k]);
                     int s = Source(src, p, plane, miRow, miCol, col, row), pixel = at + row * stride + col, predicted = prediction[pixel];
                     int before = s - predicted, after = s - frame[pixel], own = s - Sample(predicted + work[from + k], p);
@@ -398,7 +420,7 @@ internal static class Av1LargeTransformKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void KeepKernel(Index1D i, ArrayView<int> coefs, ArrayView<int> blocks, Av1LargeTransformArgs a)
     {
-        int block = Locate(i, a, out int plane, out _, out _, out _, out _);
+        int block = Locate(i, a, out int plane, out _, out _, out _, out _, out _);
         if (blocks[block * BlockInts] != Chosen) return;
         coefs[a.LevelsAt + i] = blocks[block * BlockInts + 1 + plane] != 0 ? coefs[a.LevelsAt + a.Half + i] : 0;
     }
@@ -413,9 +435,9 @@ internal static class Av1LargeTransformKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void RecordsKernel(Index1D i, ArrayView<int> blocks, ArrayView<int> records, Av1LargeTransformArgs a)
     {
-        int b = i / 3, plane = i - b * 3, block = a.Log2 == 3 ? b * 4 : b, n = SizeOf(a.P, a.Log2, plane);
+        int b = i / 3, plane = i - b * 3, block = a.Log2 == 3 ? b * 4 : b;
         bool candidate = blocks[block * BlockInts] != 0;
-        int size = n == 64 ? 4 : n == 32 ? 3 : 2;   // TX_64X64, TX_32X32, TX_16X16; DCT_DCT is type 0
+        int size = TxOf(WidthOf(a.P, a.Log2, plane), HeightOf(a.P, a.Log2, plane));   // DCT_DCT is type 0
         records[i * Av1TxRec.Stride + Av1TxRec.SizeType] = candidate ? size | Av1TxRec.Valid | Av1TxRec.NonZero : 0;
         records[i * Av1TxRec.Stride + Av1TxRec.Eob] = BlockAt(a.P, block, a.Log2) + PlaneOffset(a.P, a.Log2, plane);
     }
@@ -424,7 +446,7 @@ internal static class Av1LargeTransformKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ReconstructKernel(Index1D i, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
     {
-        int block = Locate(i, a, out int plane, out _, out _, out int col, out int row);
+        int block = Locate(i, a, out int plane, out _, out _, out _, out int col, out int row);
         if (blocks[block * BlockInts] != Chosen) return;
         BlockOf(a.Log2 == 3 ? block >> 2 : block, a, out int miRow, out int miCol);
         int at = Av1InterEncodeKernels.PlaneAt(a.P, plane, miRow, miCol, out int stride) + row * stride + col;
@@ -448,7 +470,7 @@ internal static class Av1LargeTransformKernels
         mi[m + Av1Mi.Skip] = (y | u | v) == 0 ? 1 : 0;
         Av1InterEncodeKernels.SlotOf(p, row, col, a.CoefStride, out _, out int slotBase);
         coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, 0, row, col)] = y;
-        if (((row | col) & Av1InterEncodeKernels.Ss(p)) != 0) return;   // subsampled chroma has a context for each 8x8 luma unit
+        if (((row & Av1InterEncodeKernels.SsY(p, 1)) | (col & Av1InterEncodeKernels.SsX(p, 1))) != 0) return;   // subsampled chroma has a context for each of its own units
         coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, 1, row, col)] = u;
         coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, 2, row, col)] = v;
     }
@@ -486,7 +508,7 @@ internal static class Av1LargeTransformKernels
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             Coefficients<Av1SlotShare>(tab, coefs, levelsAt + BlockAt(p, block, log2) + PlaneOffset(p, log2, plane), false, room, 0, ref n, from, lv,
-                SizeOf(p, log2, plane), plane, skipContext, signContext);
+                WidthOf(p, log2, plane), HeightOf(p, log2, plane), plane, skipContext, signContext, InterType(plane, 8 << log2));
         }
         int own = n - from;
         sym[slotBase] = header + (own < 0 ? 0 : own < share ? own : share);
@@ -495,33 +517,36 @@ internal static class Av1LargeTransformKernels
     private const int LevelsStride = 32 + 4;   // a column of 32 levels, then TX_PAD_HOR zeros
 
     /// <summary>
-    /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a DCT_DCT inter block of <paramref name="size"/> 4 to 64 with its levels at
-    /// <paramref name="at"/>, column by column, or row by row as the slots have them. <typeparamref name="TSink"/> writes them or adds up their prices.
-    /// <paramref name="typed"/> false: a block of a lossless frame, which codes no transform type.
+    /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a block of <paramref name="w"/> x <paramref name="h"/>, 4 to 64 each and equal or one twice
+    /// the other, of a DCT or ADST each way, with its levels at <paramref name="at"/>, column by column, or row by row as the slots have them. <typeparamref name="TSink"/> writes them
+    /// or adds up their prices. <paramref name="typeEntry"/>: the entry that says the transform type (<see cref="InterType"/>), 0: none.
     /// </summary>
     internal static void Coefficients<TSink>(ArrayView<int> tab, ArrayView<int> coefs, int at, bool byRows, ArrayView<int> sym, long symAt, ref int n, int from, ArrayView<byte> lv,
-        int size, int plane, int skipContext, int signContext, bool typed = true) where TSink : struct, IAv1CoefficientSink
+        int w, int h, int plane, int skipContext, int signContext, int typeEntry) where TSink : struct, IAv1CoefficientSink
     {
-        int tx = size == 64 ? 4 : size == 32 ? 3 : size == 16 ? 2 : size == 8 ? 1 : 0, area = tx < 3 ? tx : 3, log2 = area + 2, coded = 1 << log2;   // 64 points: the lower 32 frequencies
-        int type = plane == 0 ? 0 : 1, row = tx * 2 + type, scan = tab[Av1Tables.ScanOffset + tx * 16];
+        int across = Log4(w), down = Log4(h), context = (across + down + 1) >> 1;
+        across = across < 3 ? across : 3; down = down < 3 ? down : 3;   // 64 points: the lower 32 frequencies
+        int log2 = down + 2, coded = 1 << log2, all = 16 << (across + down);
+        int type = plane == 0 ? 0 : 1, row = context * 2 + type, scan = tab[Av1Tables.ScanOffset + TxOf(w, h) * 16];
         int eob = 0;
-        for (int c = 0; c < coded * coded; c++)
+        for (int c = 0; c < all; c++)
         {
             int pos = tab[scan + c];
-            if (coefs[at + Place(pos >> log2, pos & (coded - 1), size, byRows)] != 0) eob = c + 1;
+            if (coefs[at + Place(pos >> log2, pos & (coded - 1), w, h, byRows)] != 0) eob = c + 1;
         }
-        default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(eob == 0 ? 1 : 0, Av1ContextLayout.TxbSkipCdf + (tx * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
+        default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(eob == 0 ? 1 : 0, Av1ContextLayout.TxbSkipCdf + (context * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
         if (eob == 0) return;
-        // DCT_DCT of an inter block's reduced set; 64 points have no other type
-        if (typed & plane == 0 & tx < 4) default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.InterExtTxCdf + (3 * 4 + tx) * 17, 2));
+        if (typeEntry != 0) default(TSink).Put(sym, symAt, ref n, from, typeEntry);
 
         // the end of the block: its power of two, then the rest
         int group = 1;
         while (group < 11 && tab[Av1Tables.EobGroupStart + group + 1] <= eob) group++;
         int offsetBits = tab[Av1Tables.EobOffsetBits + group], extra = eob - tab[Av1Tables.EobGroupStart + group];
-        // a table for each number of coefficients: 16, 64, 256, 1024
-        int flags = area == 0 ? Av1ContextLayout.EobFlagCdf16 : area == 1 ? Av1ContextLayout.EobFlagCdf64 : area == 2 ? Av1ContextLayout.EobFlagCdf256 : Av1ContextLayout.EobFlagCdf1024;
-        default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(group - 1, flags + type * 2 * (2 * area + 6), 2 * area + 5));
+        // a table for each number of coefficients, 16 to 1024
+        int area = across + down;
+        int flags = area == 0 ? Av1ContextLayout.EobFlagCdf16 : area == 1 ? Av1ContextLayout.EobFlagCdf32 : area == 2 ? Av1ContextLayout.EobFlagCdf64 : area == 3 ? Av1ContextLayout.EobFlagCdf128
+            : area == 4 ? Av1ContextLayout.EobFlagCdf256 : area == 5 ? Av1ContextLayout.EobFlagCdf512 : Av1ContextLayout.EobFlagCdf1024;
+        default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(group - 1, flags + type * 2 * (area + 6), area + 5));
         if (offsetBits > 0)
         {
             int shift = offsetBits - 1;
@@ -530,25 +555,25 @@ internal static class Av1LargeTransformKernels
         }
 
         // the levels with a border of zeros, for the contexts
-        for (int k = 0; k < (coded + 4) * LevelsStride; k++) lv[k] = 0;
-        for (int k = 0; k < coded * coded; k++)
+        for (int k = 0; k < ((4 << across) + 4) * LevelsStride; k++) lv[k] = 0;
+        for (int k = 0; k < all; k++)
         {
-            int col = k >> log2, r = k & (coded - 1), v = Abs(coefs[at + Place(col, r, size, byRows)]);
+            int col = k >> log2, r = k & (coded - 1), v = Abs(coefs[at + Place(col, r, w, h, byRows)]);
             if (v != 0) lv[col * LevelsStride + r] = (byte)(v < 127 ? v : 127);
         }
-        int offsets = tab[Av1Tables.NzMapCtxOffsetOffset + tx], brRow = area * 2 + type;
+        int offsets = tab[Av1Tables.NzMapCtxOffsetOffset + TxOf(w, h)], brRow = (context < 3 ? context : 3) * 2 + type;
         for (int c = eob - 1; c >= 0; c--)
         {
             bool last = c == eob - 1;
             int pos = tab[scan + c], col = pos >> log2, r = pos & (coded - 1), l = col * LevelsStride + r, level = lv[l];
             int a1 = lv[l + 1], a2 = lv[l + LevelsStride], a3 = lv[l + LevelsStride + 1];
             int near = (Three(a1) + Three(a2) + Three(a3) + Three(lv[l + 2]) + Three(lv[l + 2 * LevelsStride]) + 1) >> 1;
-            int context = last ? (c == 0 ? 0 : c <= coded * coded / 8 ? 1 : c <= coded * coded / 4 ? 2 : 3)
+            int levelContext = last ? (c == 0 ? 0 : c <= all / 8 ? 1 : c <= all / 4 ? 2 : 3)
                 : pos == 0 ? 0 : (near < 4 ? near : 4) + tab[offsets + pos];
             int symbol = last ? (level < 3 ? level : 3) - 1 : Three(level);
             default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(symbol, last
-                ? Av1ContextLayout.CoeffBaseEobCdf + (row * Av1KeyframeConstantsGpu.SigCoefContextsEob + context) * 4
-                : Av1ContextLayout.CoeffBaseCdf + (row * Av1KeyframeConstantsGpu.SigCoefContexts + context) * 5, last ? 3 : 4));
+                ? Av1ContextLayout.CoeffBaseEobCdf + (row * Av1KeyframeConstantsGpu.SigCoefContextsEob + levelContext) * 4
+                : Av1ContextLayout.CoeffBaseCdf + (row * Av1KeyframeConstantsGpu.SigCoefContexts + levelContext) * 5, last ? 3 : 4));
             if (level > 2)
             {
                 int sum = (a1 + a2 + a3 + 1) >> 1;
@@ -569,7 +594,7 @@ internal static class Av1LargeTransformKernels
         // the signs, each with what its level has over 14
         for (int c = 0; c < eob; c++)
         {
-            int pos = tab[scan + c], v = coefs[at + Place(pos >> log2, pos & (coded - 1), size, byRows)], level = Abs(v);
+            int pos = tab[scan + c], v = coefs[at + Place(pos >> log2, pos & (coded - 1), w, h, byRows)], level = Abs(v);
             if (level != 0)
             {
                 int sign = v < 0 ? 1 : 0;
@@ -588,7 +613,11 @@ internal static class Av1LargeTransformKernels
 
     private static int Three(int v) => v < 3 ? v : 3;
 
-    private static int Place(int col, int row, int size, bool byRows) => byRows ? row * size + col : col * size + row;
+    private static int Place(int col, int row, int w, int h, bool byRows) => byRows ? row * w + col : col * h + row;
+
+    /// <summary>What says that an inter block's luma transform is DCT_DCT, of the reduced set; 0 for chroma, whose type follows, and 64 points, which have no other.</summary>
+    internal static int InterType(int plane, int size)
+        => plane != 0 | size == 64 ? 0 : Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.InterExtTxCdf + (3 * 4 + Log4(size)) * 17, 2);
 }
 
 /// <summary>What the encoder makes of a block's symbols: a transform block's (Av1LargeTransformKernels), an inter mode's (Av1InterEncodeKernels).</summary>

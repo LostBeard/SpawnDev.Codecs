@@ -20,7 +20,7 @@ internal static class Av1LosslessKernels
     // the candidates of a block's plane: mode * 7 + angle delta + 3; then luma's five filter intra modes or, for chroma, chroma from luma; then a palette
     private const int Modes = 13 * 7, FilterModes = 5, Candidates = Modes + FilterModes, FromPalette = Candidates;
 
-    // the blocks of a position: the 16x16 one, four of 8x8, sixteen of 4x4 (4:2:0's chroma has four there, one for each 8x8)
+    // the blocks of a position: the 16x16 one, four of 8x8, sixteen of 4x4 (4:2:0's chroma has four there, one for each 8x8, 4:2:2's eight, one for two luma blocks beside each other)
     private const int Units = 21, FirstSmall = 5;
 
     // a thread's scratch: the decoder's intra predictor, the neighbours of a 4x4 block of two planes with room for its prediction, a residual, the luma that
@@ -40,7 +40,7 @@ internal static class Av1LosslessKernels
     public static void ReconstructKernel(Index1D i, ArrayView<int> src, ArrayView<int> frame, Av1FrameSeqEncodeParams p)
     {
         int plane = i < p.ReconUOff ? 0 : i < p.ReconVOff ? 1 : 2, at = i - (plane == 0 ? 0 : plane == 1 ? p.ReconUOff : p.ReconVOff);
-        int stride = p.ReconWidth >> (plane == 0 ? 0 : Av1InterEncodeKernels.Ss(p)), y = at / stride;
+        int stride = p.ReconWidth >> Av1InterEncodeKernels.SsX(p, plane), y = at / stride;
         frame[i] = Av1PaletteKernels.Source(src, p, plane, at - y * stride, y);
     }
 
@@ -87,27 +87,28 @@ internal static class Av1LosslessKernels
 
     /// <summary>
     /// The decoder's intra prediction of a 4x4 transform block into its <see cref="Window"/>, with the geometry of its block: <paramref name="bsize"/> at
-    /// (<paramref name="miRow"/>, <paramref name="miCol"/>), of four 4x4 blocks with subsampled chroma the last one; <paramref name="rowOff"/>, <paramref name="colOff"/>:
+    /// (<paramref name="miRow"/>, <paramref name="miCol"/>), of 4x4 blocks that share their chroma the last one; <paramref name="rowOff"/>, <paramref name="colOff"/>:
     /// where the transform block is in it, in its plane's 4x4 blocks.
     /// </summary>
     private static void Predict(ArrayView<int> s, int window, ArrayView<int> tab, int mode, int delta, int filter, bool edgeFilter, int edgeType, int plane, int bsize,
         int miRow, int miCol, int rowOff, int colOff, Av1FrameSeqEncodeParams tile, Av1FrameSeqEncodeParams p)
     {
-        int ss = plane > 0 ? Av1InterEncodeKernels.Ss(p) : 0, bw4 = 1 << (bsize / 3), size = bw4 >> ss > 1 ? bw4 * 4 >> ss : 4;
-        Av1IntraPred.Predict(s, window + WindowOrigin, WindowStride, tab, s, 0, 0, mode, delta * 3, filter, plane, ss, ss, p.BitDepth, size, size, colOff, rowOff,
-            (p.FrameMiCols - bw4 - miCol) * 32, (p.FrameMiRows - bw4 - miRow) * 32, (miRow & ~ss) > tile.TileMiRowStart, (miCol & ~ss) > tile.TileMiColStart,
+        int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane), bw4 = 1 << (bsize / 3);
+        int w = bw4 >> ssx > 1 ? bw4 * 4 >> ssx : 4, h = bw4 >> ssy > 1 ? bw4 * 4 >> ssy : 4;
+        Av1IntraPred.Predict(s, window + WindowOrigin, WindowStride, tab, s, 0, 0, mode, delta * 3, filter, plane, ssx, ssy, p.BitDepth, w, h, colOff, rowOff,
+            (p.FrameMiCols - bw4 - miCol) * 32, (p.FrameMiRows - bw4 - miRow) * 32, (miRow & ~ssy) > tile.TileMiRowStart, (miCol & ~ssx) > tile.TileMiColStart,
             miRow, miCol, bsize, PartitionNone, Block64x64, tile.TileMiColEnd, tile.TileMiRowEnd, edgeFilter, edgeType);
     }
 
     /// <summary>The luma that a 4x4 chroma block at (<paramref name="x"/>, <paramref name="y"/>) is predicted from, in eighths, to <see cref="LumaAt"/>; returns its average.</summary>
     private static int LumaOf(ArrayView<int> src, ArrayView<int> s, Av1FrameSeqEncodeParams p, int x, int y)
     {
-        int ss = Av1InterEncodeKernels.Ss(p), sum = 8;
+        int ssx = Av1InterEncodeKernels.SsX(p, 1), ssy = Av1InterEncodeKernels.SsY(p, 1), sum = 8;
         for (int k = 0; k < 16; k++)
         {
-            int lx = x + (k & 3) << ss, ly = y + (k >> 2) << ss, v = 0;
-            for (int n = 0; n < 1 << (2 * ss); n++) v += Av1PaletteKernels.Source(src, p, 0, lx + (n & 1), ly + (n >> 1));
-            v <<= 3 - 2 * ss;
+            int lx = x + (k & 3) << ssx, ly = y + (k >> 2) << ssy, v = 0;
+            for (int n = 0; n < 1 << (ssx + ssy); n++) v += Av1PaletteKernels.Source(src, p, 0, lx + (n & 1), ly + (n >> 1));
+            v <<= 3 - ssx - ssy;
             s[LumaAt + k] = v;
             sum += v;
         }
@@ -130,7 +131,7 @@ internal static class Av1LosslessKernels
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out _);
         var s = scratch.SubView((long)(int)i * ScratchInts, ScratchInts);
-        int modes = args.Modes, ss = Av1InterEncodeKernels.Ss(p), sets = p.Monochrome != 0 ? 1 : 2;
+        int modes = args.Modes, ssx = Av1InterEncodeKernels.SsX(p, 1), ssy = Av1InterEncodeKernels.SsY(p, 1), sets = p.Monochrome != 0 ? 1 : 2;
         bool whole = (miRow + 2 < p.FrameMiRows) & (miCol + 2 < p.FrameMiCols), edgeFilter = (modes & Av1InterEncodeKernels.WithEdgeFilter) != 0;
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         for (int k = AlphaAt - 4; k < CostsAt + sets * Units * Candidates; k++) s[k] = 0;
@@ -138,12 +139,12 @@ internal static class Av1LosslessKernels
         // every candidate of every transform block: luma, then both chroma planes together
         for (int set = 0; set < sets; set++)
         {
-            int shift = set == 0 ? 0 : ss, side = 4 >> shift, planes = set + 1;
-            for (int tx = 0; tx < side * side; tx++)
+            int shiftX = set == 0 ? 0 : ssx, shiftY = set == 0 ? 0 : ssy, across = 4 >> shiftX, planes = set + 1;
+            for (int tx = 0; tx < 16 >> (shiftX + shiftY); tx++)
             {
-                int row = miRow + (tx / side << shift), col = miCol + (tx % side << shift), quarter = ((row >> 1) & 1) * 2 + ((col >> 1) & 1);
+                int row = miRow + (tx / across << shiftY), col = miCol + (tx % across << shiftX), quarter = ((row >> 1) & 1) * 2 + ((col >> 1) & 1);
                 bool inside = (row < p.FrameMiRows) & (col < p.FrameMiCols);
-                int x = col * 4 >> shift, y = row * 4 >> shift, first = CostsAt + set * Units * Candidates;
+                int x = col * 4 >> shiftX, y = row * 4 >> shiftY, first = CostsAt + set * Units * Candidates;
                 bool inter = inside && mi[(row * p.FrameMiCols + col) * Av1Mi.Stride + Av1Mi.RefFrame] > 0;
                 int average = 0;
                 if (inside)
@@ -164,7 +165,7 @@ internal static class Av1LosslessKernels
                         int window = WindowAt + sub * WindowInts, plane = set + sub, from = Av1InterEncodeKernels.PlaneAt(p, plane, row, col, out int stride);
                         if (!predicted)
                             Predict(s, window, tab, mode, delta, filter, edgeFilter, 0, plane, Av1InterEncodeKernels.Block8x8, row & ~1, col & ~1,
-                                shift == 0 ? row & 1 : 0, shift == 0 ? col & 1 : 0, tile, p);
+                                shiftY == 0 ? row & 1 : 0, shiftX == 0 ? col & 1 : 0, tile, p);
                         // chroma from luma: the alpha of the least squared error, and the ones next to it
                         int num = 0, den = 0, alpha = 0;
                         for (int t = 0; t < (fromLuma ? 16 : 0); t++)
@@ -202,7 +203,7 @@ internal static class Av1LosslessKernels
                     {
                         s[first + k] += cost;
                         s[first + (1 + quarter) * Candidates + k] += cost;
-                        if (shift == 0) s[first + (FirstSmall + tx) * Candidates + k] = cost;
+                        if (shiftY == 0) s[first + (FirstSmall + tx) * Candidates + k] = cost;   // (4:2:0's four are those of the 8x8 blocks)
                         if (fromLuma) s[AlphaAt + tx] = alphas;
                     }
                 }
@@ -213,12 +214,12 @@ internal static class Av1LosslessKernels
         for (int set = 0; set < sets; set++)
             for (int u = 0; u < Units; u++)
             {
-                bool small = u >= FirstSmall, shared = small & set == 1 & ss != 0;   // shared: the chroma of four 4x4 blocks, which the last one has
-                Unit(u, shared, miRow, miCol, out int row, out int col);
+                bool small = u >= FirstSmall, shared = small & set == 1 & ssx != 0;   // shared: the chroma of four 4x4 blocks, or of two, which the last one has
+                Unit(u, shared, ssy, miRow, miCol, out int row, out int col);
                 int bsize = small ? Av1InterEncodeKernels.Block4x4 : u == 0 ? Av1InterEncodeKernels.Block16x16 : Av1InterEncodeKernels.Block8x8;
-                bool run = (row < p.FrameMiRows) & (col < p.FrameMiCols) & (u > 0 | whole) & (!small | (modes & Av1InterEncodeKernels.WithIntra4x4) != 0) & (!shared | u < FirstSmall + 4);
+                bool run = (row < p.FrameMiRows) & (col < p.FrameMiCols) & (u > 0 | whole) & (!small | (modes & Av1InterEncodeKernels.WithIntra4x4) != 0) & (!shared | u < FirstSmall + (8 >> ssy));
                 int best = Never, choice = 0, cell = (row * p.FrameMiCols + col) * Av1Mi.Stride;
-                int from = CostsAt + (set * Units + (shared ? u - FirstSmall + 1 : u)) * Candidates;
+                int from = CostsAt + (set * Units + (shared & ssy != 0 ? u - FirstSmall + 1 : u)) * Candidates;
                 if (run & set == 1)
                 {
                     int luma = s[BestAt + (shared ? FirstSmall + (row & 3) * 4 + (col & 3) : u) * 2 + 1];
@@ -226,7 +227,7 @@ internal static class Av1LosslessKernels
                     mi[cell + Av1Mi.PaletteSize] = luma == FromPalette ? Av1PaletteKernels.SizeOf(mi, Av1PaletteKernels.ChoiceAt(p, position, u), 0) : 0;
                 }
                 int palettes = (modes & Av1InterEncodeKernels.WithPalette) != 0 & !small ? Av1PaletteKernels.ChoiceAt(p, position, small ? 0 : u) : -1;
-                bool narrow = small | (u > 0 & ss != 0);   // a chroma block of 4x4: the only ones that lossless frames predict from luma
+                bool narrow = small | (u > 0 & ssy != 0);   // a chroma block of 4x4: the only ones that lossless frames predict from luma
                 for (int k = 0; k < (run ? Candidates + 1 : 0); k++)
                 {
                     int mode = k < Modes ? k / 7 : DcPred, delta = k < Modes ? k - k / 7 * 7 - 3 : 0, filter = set == 0 & k >= Modes & k < Candidates ? k - Modes : -1;
@@ -237,7 +238,7 @@ internal static class Av1LosslessKernels
                     int joint = 0;
                     if (fromLuma & can)
                     {
-                        int cfl = Joint(s[AlphaAt + (ss != 0 ? (shared ? u - FirstSmall : u - 1) : u - FirstSmall)]);
+                        int cfl = Joint(s[AlphaAt + (small ? u - FirstSmall : u - 1)]);
                         can = cfl >= 0;   // both alphas 0 is DC_PRED, and has no joint sign
                         joint = cfl >> 8;
                     }
@@ -269,9 +270,8 @@ internal static class Av1LosslessKernels
                 for (int k = 0; k < 4; k++)
                 {
                     int u = FirstSmall + ((q >> 1) * 2 + (k >> 1)) * 4 + (q & 1) * 2 + (k & 1);
-                    small += Best(s, 0, u) + (sets == 2 & ss == 0 ? Best(s, 1, u) : 0);
+                    small += Best(s, 0, u) + (sets == 2 & (ssx == 0 | (k & 1) != 0) & (ssy == 0 | k == 3) ? Best(s, 1, FirstSmall + SmallChroma(u - FirstSmall, ssx, ssy)) : 0);
                 }
-                if (sets == 2 & ss != 0) small += Best(s, 1, FirstSmall + q);
                 int kind = inter <= intra & inter <= small ? 0 : intra <= small ? 1 : 2;
                 kinds |= kind << (q * 2);
                 four += Bit + (kind == 0 ? inter : kind == 1 ? intra : small);
@@ -299,10 +299,11 @@ internal static class Av1LosslessKernels
                 }
                 else
                 {
-                    int luma = s[BestAt + unit * 2 + 1], chroma = sets == 1 ? 3 : s[BestAt + (Units + (kind == 2 & ss != 0 ? FirstSmall + q : unit)) * 2 + 1];
+                    int smallChroma = SmallChroma(k, ssx, ssy);
+                    int luma = s[BestAt + unit * 2 + 1], chroma = sets == 1 ? 3 : s[BestAt + (Units + (kind == 2 ? FirstSmall + smallChroma : unit)) * 2 + 1];
                     int choice = kind == 2 ? 0 : Av1PaletteKernels.ChoiceAt(p, position, unit);
                     int sizes = (luma == FromPalette ? Av1PaletteKernels.SizeOf(mi, choice, 0) : 0) | (chroma == FromPalette ? Av1PaletteKernels.SizeOf(mi, choice, 1) : 0) << 8;
-                    int cfl = chroma == Modes ? Joint(s[AlphaAt + (ss != 0 ? q : k)]) : 0;
+                    int cfl = chroma == Modes ? Joint(s[AlphaAt + smallChroma]) : 0;
                     mi[m + Av1Mi.RefFrame] = 0;
                     mi[m + Av1Mi.RefFrame1] = NoneFrame;
                     mi[m + Av1Mi.Mv0] = 0;
@@ -318,11 +319,14 @@ internal static class Av1LosslessKernels
         }
     }
 
-    /// <summary>The cell a unit's modes are kept in: its first, or, with <paramref name="shared"/>, the last of the four 4x4 blocks whose chroma it is.</summary>
-    private static void Unit(int u, bool shared, int miRow, int miCol, out int row, out int col)
+    /// <summary>The 4x4 chroma block, of the position's in raster order, that has the chroma of the 4x4 luma block <paramref name="k"/>.</summary>
+    private static int SmallChroma(int k, int ssx, int ssy) => ((k >> 2) >> ssy) * (4 >> ssx) + ((k & 3) >> ssx);
+
+    /// <summary>The cell a unit's modes are kept in: its first, or, with <paramref name="shared"/>, the last of the 4x4 blocks whose chroma it is.</summary>
+    private static void Unit(int u, bool shared, int ssy, int miRow, int miCol, out int row, out int col)
     {
         int k = u < FirstSmall ? u - 1 : u - FirstSmall;
-        row = miRow + (u == 0 ? 0 : shared ? (k >> 1) * 2 + 1 : u < FirstSmall ? (k >> 1) * 2 : k >> 2);
+        row = miRow + (u == 0 ? 0 : shared ? ((k >> 1) << ssy) + ssy : u < FirstSmall ? (k >> 1) * 2 : k >> 2);
         col = miCol + (u == 0 ? 0 : shared ? (k & 1) * 2 + 1 : u < FirstSmall ? (k & 1) * 2 : k & 3);
     }
 
@@ -355,17 +359,17 @@ internal static class Av1LosslessKernels
         int coded = 0;   // a bit for each cell whose block has a level
         for (int plane = 0; plane < Av1InterEncodeKernels.Planes(p); plane++)
         {
-            int ss = plane == 0 ? 0 : Av1InterEncodeKernels.Ss(p), side = 4 >> ss;
-            for (int tx = 0; tx < side * side; tx++)
+            int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane), across = 4 >> ssx;
+            for (int tx = 0; tx < 16 >> (ssx + ssy); tx++)
             {
-                int ty = tx / side, txCol = tx - ty * side, row = miRow + (ty << ss), col = miCol + (txCol << ss);
+                int ty = tx / across, txCol = tx - ty * across, row = miRow + (ty << ssy), col = miCol + (txCol << ssx);
                 if ((row < p.FrameMiRows) & (col < p.FrameMiCols))
                 {
-                    int cell = (row * p.FrameMiCols + col) * Av1Mi.Stride, bsize = mi[cell + Av1Mi.BSize] - 1, x = col * 4 >> ss, y = row * 4 >> ss;
+                    int cell = (row * p.FrameMiCols + col) * Av1Mi.Stride, bsize = mi[cell + Av1Mi.BSize] - 1, x = col * 4 >> ssx, y = row * 4 >> ssy;
                     bool small = bsize == Av1InterEncodeKernels.Block4x4, inter = mi[cell + Av1Mi.RefFrame] > 0;
-                    // the block's place: with subsampled chroma that of the last of four 4x4 blocks
-                    int blockRow = small ? row | ss : mi[cell + Av1Mi.Origin] >> 16, blockCol = small ? col | ss : mi[cell + Av1Mi.Origin] & 0xFFFF;
-                    int rowOff = small ? 0 : (row - blockRow) >> ss, colOff = small ? 0 : (col - blockCol) >> ss;
+                    // the block's place: with subsampled chroma that of the last of the 4x4 blocks that share it
+                    int blockRow = small ? row | ssy : mi[cell + Av1Mi.Origin] >> 16, blockCol = small ? col | ssx : mi[cell + Av1Mi.Origin] & 0xFFFF;
+                    int rowOff = small ? 0 : (row - blockRow) >> ssy, colOff = small ? 0 : (col - blockCol) >> ssx;
                     int palette = small ? 0 : (mi[cell + Av1Mi.PaletteSize] >> (plane == 0 ? 0 : 8)) & 255;
                     int angles = mi[cell + Av1Mi.AngleDelta], filtered = mi[cell + Av1Mi.FilterIntra];
                     int mode = plane == 0 ? mi[cell + Av1Mi.YMode] : mi[cell + Av1Mi.UvMode], average = 0, alpha = 0;
@@ -374,7 +378,7 @@ internal static class Av1LosslessKernels
                     if (!inter & palette == 0)
                     {
                         Window(src, s, WindowAt, p, plane, x, y);
-                        int edgeType = edgeFilter ? Av1InterEncodeKernels.EdgeType(mi, blockRow & ~ss, blockCol & ~ss, plane, tile, p.FrameMiCols) : 0;
+                        int edgeType = edgeFilter ? Av1InterEncodeKernels.EdgeType(mi, blockRow & ~ssy, blockCol & ~ssx, plane, tile, p.FrameMiCols) : 0;
                         Predict(s, WindowAt, tab, fromLuma ? DcPred : mode, (plane == 0 ? angles & 15 : angles >> 4) - 3, plane == 0 & (filtered & 1) != 0 ? filtered >> 1 : -1,
                             edgeFilter, edgeType, plane, bsize, blockRow, blockCol, rowOff, colOff, tile, p);
                     }
@@ -383,12 +387,12 @@ internal static class Av1LosslessKernels
                         average = LumaOf(src, s, p, x, y);
                         alpha = Av1IntraPred.CflAlpha(mi[cell + Av1Mi.Cfl], plane);
                     }
-                    int size = Av1InterEncodeKernels.PlaneSize(p, bsize == Av1InterEncodeKernels.Block16x16, plane);
+                    int w = Av1InterEncodeKernels.PlaneWidth(p, bsize == Av1InterEncodeKernels.Block16x16, plane);
                     for (int t = 0; t < 16; t++)
                     {
                         int dx = t & 3, dy = t >> 2, pixel = 0;
                         if (inter) pixel = prediction[from + dy * stride + dx];
-                        else if (palette != 0) pixel = Av1PaletteKernels.PixelOf(mi, choice, plane, size, ss, colOff * 4 + dx, rowOff * 4 + dy);
+                        else if (palette != 0) pixel = Av1PaletteKernels.PixelOf(mi, choice, plane, w, bsize, colOff * 4 + dx, rowOff * 4 + dy);
                         else pixel = s[WindowAt + WindowOrigin + dy * WindowStride + dx];
                         if (fromLuma) pixel = Av1IntraPred.CflPixel(pixel, s[LumaAt + t] - average, alpha, p.BitDepth);
                         s[ResidualAt + t] = Av1PaletteKernels.Source(src, p, plane, x + dx, y + dy) - pixel;
@@ -402,7 +406,7 @@ internal static class Av1LosslessKernels
                         any |= level;
                     }
                     coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, row, col)] = Av1CoefEncoderGpu.ContextOf(s, ResidualAt, 16);
-                    if (any != 0) coded |= 1 << (((row | (small ? ss : 0)) & 3) * 4 + ((col | (small ? ss : 0)) & 3));
+                    if (any != 0) coded |= 1 << (((row | (small ? ssy : 0)) & 3) * 4 + ((col | (small ? ssx : 0)) & 3));
                 }
             }
         }

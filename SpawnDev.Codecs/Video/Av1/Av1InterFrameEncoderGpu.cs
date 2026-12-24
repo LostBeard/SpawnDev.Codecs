@@ -28,7 +28,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<byte>, int, int, int> _luma = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams> _pack = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-        ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int> _symbolize = null!, _symbolizeLossless = null!;
+        ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int> _symbolize = null!, _symbolizeLossless = null!, _symbolizeRectangles = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _chooseLossless = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _losslessResidual = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _reconstructLossless = null!;
@@ -253,7 +253,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private bool _contextKept;
     // what UndoFrame goes back to: whether the last frame replaced the kept context, and whether there was one before; null: nothing to undo
     private (bool Replaced, bool Kept)? _undo;
-    private int _symbolizeGroup, _symbolizeLosslessGroup, _rangeCodeGroup;
+    private int _symbolizeGroup, _symbolizeLosslessGroup, _symbolizeRectanglesGroup, _rangeCodeGroup;
     // LargeTransforms (Av1LargeTransformKernels)
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidates = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _largeResidual = null!;
@@ -347,7 +347,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _intraTables = accelerator.Allocate1D(intraTables);
     }
 
-    private Task? _kernelsLoad, _interLoad, _losslessLoad;
+    private Task? _kernelsLoad, _interLoad, _losslessLoad, _rectanglesLoad;
 
     /// <summary>Loads the kernels ahead of the first frame (nothing to do once they are loaded); those of <see cref="Cdef"/> if it is on.</summary>
     public Task WarmUpAsync() => EnsureKernelsAsync();
@@ -361,8 +361,11 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         static bool Again(Task? load) => load == null || load.IsFaulted || load.IsCanceled;
         if (Again(_kernelsLoad)) _kernelsLoad = LoadKernelsAsync();
         if (lossless && Again(_losslessLoad)) _losslessLoad = LoadLosslessAsync();
+        bool rectangles = Format.Chroma == ChromaSampling.Yuv422 & !lossless;
+        if (rectangles && Again(_rectanglesLoad)) _rectanglesLoad = LoadRectanglesAsync();
         await _kernelsLoad!;
         if (lossless) await _losslessLoad!;
+        if (rectangles) await _rectanglesLoad!;
         if (KeyFramesOnly) return;
         if (Again(_interLoad)) _interLoad = LoadInterAsync();   // (key frames came first)
         await _interLoad!;
@@ -430,6 +433,17 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
                     ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeLosslessKernel, out var info);   // from the accelerator's cache: for its group size
                 _symbolizeLosslessGroup = info?.MinGroupSize ?? 1;
             });
+    }
+
+    /// <summary>What only 4:2:2 frames use.</summary>
+    private async Task LoadRectanglesAsync()
+    {
+        var a = _acc;
+        _symbolizeRectangles = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeRectanglesKernel);
+        a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeRectanglesKernel, out var info);   // from the accelerator's cache: for its group size
+        _symbolizeRectanglesGroup = info?.MinGroupSize ?? 1;
     }
 
     /// <summary>What only inter frames use.</summary>
@@ -530,7 +544,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// The temporal unit (Temporal Delimiter + Frame OBU) of an inter frame: a sub-pixel motion vector per 16x16 or 8x8 block, found on
-    /// the luma, and the residual. The planes are 4:2:0, tightly packed; samples of more than 8 bits (<see cref="Format"/>) take two bytes, the low one
+    /// the luma, and the residual. The planes are 4:2:0, or as <see cref="Format"/> says, tightly packed; samples of more than 8 bits (<see cref="Format"/>) take two bytes, the low one
     /// first. The frame's reconstruction becomes the next frame's reference.
     /// </summary>
     public async Task<byte[]> EncodeFrameAsync(
@@ -553,7 +567,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int maxIntraPercent = 100)
     {
         await StartAsync(width, height, baseQIndex, tiles);
-        if (output.Length < Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.FullChroma)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        if (output.Length < Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.Chroma)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
         TakePlanes(y, u, v);
         return await EncodeSourceAsync(baseQIndex, tiles, output, maxIntraPercent);
     }
@@ -647,8 +661,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The decoder's own prediction of a plane's inter blocks, with the vectors, sizes and filters in the mode info, to <c>_frame</c>.</summary>
     private void Predict(int plane)
     {
-        int ss = plane > 0 ? Av1InterEncodeKernels.Ss(_p) : 0;
-        _predict(new Index1D((_p.ReconWidth >> ss) * (_p.ReconHeight >> ss)), _frame!.View, _reference!.View, _meta!.View, _mi!.View, _tables.View, _noMask!.View, plane);
+        _predict(new Index1D((_p.ReconWidth >> Av1InterEncodeKernels.SsX(_p, plane)) * (_p.ReconHeight >> Av1InterEncodeKernels.SsY(_p, plane))), _frame!.View, _reference!.View, _meta!.View, _mi!.View, _tables.View, _noMask!.View, plane);
     }
 
     /// <summary>
@@ -806,7 +819,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int frameRateNum = 30, int frameRateDen = 1)
     {
         await StartAsync(width, height, baseQIndex, tiles);
-        if (output.Length < Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.FullChroma)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
+        if (output.Length < Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.Chroma)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
         TakePlanes(y, u, v);
         return await EncodeKeySourceAsync(tiles, output, frameRateNum, frameRateDen);
     }
@@ -1266,7 +1279,8 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         EnsureSymbolBuffers(threads);
         var strides = new Av1FrameBatchStrides { TileStride = _tileStride, ScratchIntStride = _scratchIntLen, WaveSlots = wave, CoefStride = _coefStride };
         bool lossless = _p.BaseQIndex == 0;
-        var symPlacement = SerialThreadPlacement.Create(_acc, lossless ? _symbolizeLosslessGroup : _symbolizeGroup, threads);
+        var (symbolize, symbolizeGroup) = lossless ? (_symbolizeLossless, _symbolizeLosslessGroup) : _p.HalfChroma != 0 ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
+        var symPlacement = SerialThreadPlacement.Create(_acc, symbolizeGroup, threads);
         var tilePlacement = SerialThreadPlacement.Create(_acc, _rangeCodeGroup, tileCount);
         var largePlacement = LargeTransforms ? SerialThreadPlacement.Create(_acc, _coefficientsGroup, threads) : symPlacement;
         var pacer = new LaunchPacer(_acc);
@@ -1281,7 +1295,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         for (int w = 0; w < slots; w += wave)
         {
             strides.Placement = symPlacement;
-            (lossless ? _symbolizeLossless : _symbolize)(new Index1D(checked((int)symPlacement.Extent)), _constsByte.View, _constsUshort.View, _constants!.View, _mi!.View, _coefs!.View, _sym!.View, _levels!.View, _p, strides, w,
+            symbolize(new Index1D(checked((int)symPlacement.Extent)), _constsByte.View, _constsUshort.View, _constants!.View, _mi!.View, _coefs!.View, _sym!.View, _levels!.View, _p, strides, w,
                 keyFrame ? 1 : 0);
             await pacer.LaunchedAsync();
             if (LargeTransforms & !keyFrame & !lossless)
@@ -1303,7 +1317,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
             await pacer.LaunchedAsync();
         }
 
-        int cap = Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.FullChroma);
+        int cap = Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.Chroma);
         var (blob, bOffset, bLen) = Framing(keyFrame);
         _obu.Run(blob, _tile.View, _tileLen.View, _tileOff!.View, output, _outLen.View, bOffset, bLen, tileCount, _tileStride, cap);
         if (AdaptProbabilities)
@@ -1366,8 +1380,10 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
     private void Prepare(int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
         if (Format.ExtraBits is not (0 or 2 or 4)) throw new ArgumentOutOfRangeException(nameof(Format), "AV1 samples have 8, 10 or 12 bits.");
+        if (Format.Chroma == ChromaSampling.Yuv440) throw new ArgumentException("AV1 has no 4:4:0.", nameof(Format));
+        if (Format.Monochrome & Format.Chroma != ChromaSampling.Yuv420) throw new ArgumentException("A stream without chroma has no other format of it.", nameof(Format));
         if (baseQIndex is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex is 0 (lossless) to 255.");
-        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.FullChroma);
+        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma);
         if (key == _key)
         {
             ChangeQuantizer(baseQIndex);
@@ -1376,17 +1392,18 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         DisposeFrameBuffers();
         _p = Av1KeyframeEncoderGpu.BuildParams(width, height, baseQIndex, tiles, out _scratchIntLen);
         _p.Monochrome = Format.Monochrome ? 1 : 0;
-        if (Format.FullChroma)
+        if (Format.Chroma != ChromaSampling.Yuv420)
         {
-            if (Format.Monochrome) throw new ArgumentException("A stream without chroma has none of full size.", nameof(Format));
-            _p.FullChroma = 1;
-            _p.ChromaWidth = width; _p.ChromaHeight = height;
-            _p.VPlaneOff = 2 * width * height;
-            _p.ReconVOff = 2 * _p.ReconUOff;
+            int ssx = Format.Chroma.SubsamplingX();
+            _p.FullChroma = 1 - ssx;
+            _p.HalfChroma = ssx;
+            _p.ChromaWidth = (width + ssx) >> ssx; _p.ChromaHeight = height;
+            _p.VPlaneOff = _p.UPlaneOff + _p.ChromaWidth * height;
+            _p.ReconVOff = _p.ReconUOff + (_p.ReconUOff >> ssx);
         }
         _p.BitDepth = Format.BitDepth;
         _neutralChroma = Format.Monochrome;
-        _tileStride = Av1KeyframeEncoderGpu.TileCapacity(tiles, Format.FullChroma);
+        _tileStride = Av1KeyframeEncoderGpu.TileCapacity(tiles, Format.Chroma);
         int tileCount = tiles.TileCount;
         int[] constants = Av1InterEncodeKernels.BuildConstants(_p);
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
@@ -1395,7 +1412,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _constants = _acc.Allocate1D(constants);
         LastSyntax = default;   // what they say
         _meta = _acc.Allocate1D(constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
-        long samples = (long)_p.ReconWidth * _p.ReconHeight * 3 / (Format.FullChroma ? 1 : 2);
+        long samples = (long)_p.ReconWidth * _p.ReconHeight * Format.Chroma.MacroblockSamples() / 256;
         _reference = _acc.Allocate1D<int>(samples);
         _frame = _acc.Allocate1D<int>(samples);
         _noMask = _acc.Allocate1D<int>(1);        // the compound masks' buffer: no compound blocks here
@@ -1452,7 +1469,7 @@ internal sealed class Av1InterFrameEncoderGpu : IDisposable
         _tile = _acc.Allocate1D<byte>((long)tileCount * _tileStride);
         _tileLen = _acc.Allocate1D<long>(tileCount);
         _contexts = _acc.Allocate1D<int>((long)tileCount * Av1ContextLayout.Size);
-        _out = _acc.Allocate1D<byte>(Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.FullChroma));
+        _out = _acc.Allocate1D<byte>(Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.Chroma));
         _key = key;
     }
 

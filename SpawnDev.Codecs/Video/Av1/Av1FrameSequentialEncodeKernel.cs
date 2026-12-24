@@ -126,8 +126,11 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>1: the stream has no chroma. The chroma planes are there and neutral, and no block predicts, codes or prices them (Av1InterEncodeKernels).</summary>
     public int Monochrome;
 
-    /// <summary>1: chroma planes as large as luma's (4:4:4, Av1InterFrameEncoderGpu's streams alone); 0: 4:2:0.</summary>
+    /// <summary>1: chroma planes as large as luma's (4:4:4, Av1InterFrameEncoderGpu's streams alone); 0: 4:2:0, or 4:2:2 (<see cref="HalfChroma"/>).</summary>
     public int FullChroma;
+
+    /// <summary>1: chroma planes half as wide as luma's and as high (4:2:2, Av1InterFrameEncoderGpu's streams alone).</summary>
+    public int HalfChroma;
 
     /// <summary>Bits a sample: 8, 10 or 12 (above 8 in Av1InterFrameEncoderGpu's streams alone).</summary>
     public int BitDepth;
@@ -273,11 +276,14 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// </summary>
     public const int SlotInts = CoefsPerSlot + 24;
 
-    /// <summary><see cref="SlotInts"/> of a frame's slots: with full chroma 256 coefficients of each plane, then 16 contexts of each.</summary>
-    internal static int SlotIntsOf(Av1FrameSeqEncodeParams p) => SlotInts * (1 + p.FullChroma);
+    /// <summary><see cref="SlotInts"/> of a frame's slots: with full chroma 256 coefficients of each plane, then 16 contexts of each; 4:2:2's chroma has half of that.</summary>
+    internal static int SlotIntsOf(Av1FrameSeqEncodeParams p) => SlotInts + p.HalfChroma * (SlotInts / 3) + p.FullChroma * SlotInts;
 
-    /// <summary><see cref="CoefsPerLeaf8"/> of a frame's slots: with full chroma 64 of each plane.</summary>
-    internal static int LeafIntsOf(Av1FrameSeqEncodeParams p) => CoefsPerLeaf8 * (1 + p.FullChroma);
+    /// <summary><see cref="CoefsPerSlot"/> of a frame's slots.</summary>
+    private static int CoefsOf(Av1FrameSeqEncodeParams p) => CoefsPerSlot + p.HalfChroma * (CoefsPerSlot / 3) + p.FullChroma * CoefsPerSlot;
+
+    /// <summary><see cref="CoefsPerLeaf8"/> of a frame's slots: with full chroma 64 of each plane, 4:2:2: 32 of a chroma one.</summary>
+    internal static int LeafIntsOf(Av1FrameSeqEncodeParams p) => CoefsPerLeaf8 + p.HalfChroma * (CoefsPerLeaf8 / 3) + p.FullChroma * CoefsPerLeaf8;
 
     /// <summary>Bytes of the levels scratch one symbol thread needs (libaom's padded levels buffer of a 16x16 block and slack).</summary>
     internal const int LevelsLength = 1384;
@@ -931,10 +937,14 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
 
     /// <summary>
     /// Where the entropy context of <paramref name="plane"/> is for the 4x4 luma unit at mi (<paramref name="miRow"/>, <paramref name="miCol"/>), in the slot of
-    /// its 16x16 position at <paramref name="slotBase"/>. Chroma has one for each 8x8 luma unit, full chroma one for each 4x4 as luma. A tile starts at a superblock, so rows and columns of the frame do.
+    /// its 16x16 position at <paramref name="slotBase"/>. Chroma has one for each of its own 4x4 units: an 8x8 luma unit, with full chroma a 4x4 one, with 4:2:2 one of 8x4. A tile starts at a
+    /// superblock, so rows and columns of the frame do.
     /// </summary>
     internal static int ContextAt(Av1FrameSeqEncodeParams p, int slotBase, int plane, int miRow, int miCol)
-        => slotBase + CoefsPerSlot * (1 + p.FullChroma) + (plane == 0 | p.FullChroma != 0 ? plane * 16 + (miRow & 3) * 4 + (miCol & 3) : 12 + plane * 4 + ((miRow >> 1) & 1) * 2 + ((miCol >> 1) & 1));
+    {
+        int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane);
+        return slotBase + CoefsOf(p) + (plane == 0 ? 0 : 16 + (plane - 1) * (16 >> (ssx + ssy))) + ((miRow & 3) >> ssy) * (4 >> ssx) + ((miCol & 3) >> ssx);
+    }
 
     /// <summary>
     /// The entropy context of a block of <paramref name="size4"/> 4x4 luma units a side (2 or 4) from its first unit to every one it covers: what reads them
@@ -942,9 +952,9 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
     /// </summary>
     internal static void SpreadContext(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int plane, int miRow, int miCol, int size4)
     {
-        int value = coefs[ContextAt(p, slotBase, plane, miRow, miCol)], step = plane == 0 | p.FullChroma != 0 ? 1 : 2;
-        for (int r = 0; r < size4; r += step)
-            for (int c = 0; c < size4; c += step)
+        int value = coefs[ContextAt(p, slotBase, plane, miRow, miCol)], down = 1 << Av1InterEncodeKernels.SsY(p, plane), across = 1 << Av1InterEncodeKernels.SsX(p, plane);
+        for (int r = 0; r < size4; r += down)
+            for (int c = 0; c < size4; c += across)
                 coefs[ContextAt(p, slotBase, plane, miRow + r, miCol + c)] = value;
     }
 
@@ -1622,13 +1632,14 @@ public sealed class Av1FrameSequentialEncodeKernel : IDisposable
         ArrayView<int> coefs, Av1FrameSeqEncodeParams p, int sbCols,
         int plane, int miRow, int miCol, int txWMi, int txHMi)
     {
-        int dcSign = 0;
+        // (a unit of the plane once: with 4:2:2 those above are two mi wide, those to the left one high)
+        int dcSign = 0, across = 1 << Av1InterEncodeKernels.SsX(p, plane), down = 1 << Av1InterEncodeKernels.SsY(p, plane);
         if (miRow > p.TileMiRowStart)
-            for (int i = 0; i < txWMi; i++)
+            for (int i = 0; i < txWMi; i += across)
                 if (miCol + i < p.FrameMiCols)
                     dcSign += DcSignDelta((BlockContextAt(coefs, p, sbCols, plane, miRow - 1, miCol + i) >> 6) & 0x3); // CoeffContextBits = 6
         if (miCol > p.TileMiColStart)
-            for (int i = 0; i < txHMi; i++)
+            for (int i = 0; i < txHMi; i += down)
                 dcSign += DcSignDelta((BlockContextAt(coefs, p, sbCols, plane, miRow + i, miCol - 1) >> 6) & 0x3);
         // libaom dc_sign_contexts[65]: 32 entries of 1, then 0, then 32 entries of 2.
         if (dcSign == 0) return 0;

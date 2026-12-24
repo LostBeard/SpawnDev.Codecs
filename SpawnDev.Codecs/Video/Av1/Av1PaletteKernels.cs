@@ -74,22 +74,22 @@ internal static class Av1PaletteKernels
     /// <summary>Costs grow with the square of the samples: those of more than 8 bits are kept without the bits that adds.</summary>
     private static int CostShift(int bitDepth) => 2 * (bitDepth - 8);
 
-    /// <summary>A plane's colour map in a choice: chroma's (<paramref name="size"/> pixels a side) is behind luma's, eight pixels an int.</summary>
-    private static int MapOf(int plane, int size, int ss) => MapAt + (plane == 0 ? 0 : (size * size << (2 * ss)) >> 3);
+    /// <summary>A plane's colour map in a choice: chroma's is behind luma's, eight pixels an int.</summary>
+    private static int MapOf(int plane, int bsize) => MapAt + (plane == 0 ? 0 : bsize == Av1InterEncodeKernels.Block16x16 ? 256 / 8 : 64 / 8);
 
-    /// <summary>A block's prediction from its palette (<paramref name="ss"/>: chroma's subsampling): <paramref name="size"/> x <paramref name="size"/> pixels of plane 0 to 2 at <paramref name="at"/>.</summary>
-    public static void Paint(ArrayView<int> mi, int choice, int plane, int size, int ss, ArrayView<int> frame, int at, int stride)
+    /// <summary>A block's prediction from its palette: <paramref name="w"/> x <paramref name="h"/> pixels of plane 0 to 2 at <paramref name="at"/>.</summary>
+    public static void Paint(ArrayView<int> mi, int choice, int plane, int w, int h, int bsize, ArrayView<int> frame, int at, int stride)
     {
-        int colors = choice + ColorsAt + plane * 8, map = choice + MapOf(plane, size, ss);
-        for (int k = 0; k < size * size; k++)
-            frame[at + k / size * stride + k % size] = mi[colors + ((mi[map + (k >> 3)] >> ((k & 7) * 4)) & 15)];
+        int colors = choice + ColorsAt + plane * 8, map = choice + MapOf(plane, bsize);
+        for (int k = 0; k < w * h; k++)
+            frame[at + k / w * stride + k % w] = mi[colors + ((mi[map + (k >> 3)] >> ((k & 7) * 4)) & 15)];
     }
 
     /// <summary>One pixel of what <see cref="Paint"/> paints.</summary>
-    public static int PixelOf(ArrayView<int> mi, int choice, int plane, int size, int ss, int x, int y)
+    public static int PixelOf(ArrayView<int> mi, int choice, int plane, int w, int bsize, int x, int y)
     {
-        int k = y * size + x;
-        return mi[choice + ColorsAt + plane * 8 + ((mi[choice + MapOf(plane, size, ss) + (k >> 3)] >> ((k & 7) * 4)) & 15)];
+        int k = y * w + x;
+        return mi[choice + ColorsAt + plane * 8 + ((mi[choice + MapOf(plane, bsize) + (k >> 3)] >> ((k & 7) * 4)) & 15)];
     }
 
     /// <summary>
@@ -120,7 +120,7 @@ internal static class Av1PaletteKernels
         if (!can) return;
         var io = scratch.SubView((long)(int)i * ScratchInts, ScratchInts);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
-        for (int plane = 0; plane < (p.Monochrome != 0 ? 1 : 2); plane++) ChoosePlane(src, mi, tab, prices, io, residual, args, choice, miRow, miCol, plane, (whole ? 16 : 8) >> (plane * Av1InterEncodeKernels.Ss(p)));
+        for (int plane = 0; plane < (p.Monochrome != 0 ? 1 : 2); plane++) ChoosePlane(src, mi, tab, prices, io, residual, args, choice, miRow, miCol, plane, whole);
     }
 
     /// <summary>A source pixel of plane 0 to 2; past the picture its last column or row, as the residual passes take it.</summary>
@@ -144,15 +144,16 @@ internal static class Av1PaletteKernels
     }
 
     private static void ChoosePlane(ArrayView<int> src, ArrayView<int> mi, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> io, ArrayView<short> residual,
-        Av1ResidualArgs args, int choice, int miRow, int miCol, int plane, int size)
+        Av1ResidualArgs args, int choice, int miRow, int miCol, int plane, bool whole)
     {
         var p = args.P;
-        int ss = Av1InterEncodeKernels.Ss(p), x = miCol * 4 >> (plane * ss), y = miRow * 4 >> (plane * ss), pixels = size * size;
+        int w = Av1InterEncodeKernels.PlaneWidth(p, whole, plane), h = Av1InterEncodeKernels.PlaneHeight(p, whole, plane), pixels = w * h;
+        int x = miCol * 4 >> Av1InterEncodeKernels.SsX(p, plane), y = miRow * 4 >> Av1InterEncodeKernels.SsY(p, plane);
         // the distinct colours, ascending
         int distinct = 0;
         for (int k = 0; k < pixels & distinct <= MostDistinct; k++)
         {
-            int a = Source(src, p, plane, x + k % size, y + k / size), b = plane == 0 ? 0 : Source(src, p, 2, x + k % size, y + k / size);
+            int a = Source(src, p, plane, x + k % w, y + k / w), b = plane == 0 ? 0 : Source(src, p, 2, x + k % w, y + k / w);
             int key = a << 16 | b, at = 0;
             while (at < distinct && (io[DistinctAt + at * 3] << 16 | io[DistinctAt + at * 3 + 1]) < key) at++;
             bool known = at < distinct && (io[DistinctAt + at * 3] << 16 | io[DistinctAt + at * 3 + 1]) == key;
@@ -171,7 +172,7 @@ internal static class Av1PaletteKernels
         }
         if (distinct < 2 | distinct > MostDistinct) return;
 
-        int most = distinct < MostColors ? distinct : MostColors, planes = plane + 1, sizeCtx = size << (plane * ss) == 16 ? 2 : 0;
+        int most = distinct < MostColors ? distinct : MostColors, planes = plane + 1, sizeCtx = whole ? 2 : 0;
         long best = int.MaxValue;   // costs are kept in ints (CostShift): a dearer palette is none
         for (int n = 2; n <= most; n++)
         {
@@ -219,26 +220,26 @@ internal static class Av1PaletteKernels
             if (!twice)
             {
                 for (int k = 0; k < pixels; k++)
-                    io[PixelsAt + k] = Nearest(io, n, Source(src, p, plane, x + k % size, y + k / size), plane == 0 ? 0 : Source(src, p, 2, x + k % size, y + k / size));
+                    io[PixelsAt + k] = Nearest(io, n, Source(src, p, plane, x + k % w, y + k / w), plane == 0 ? 0 : Source(src, p, 2, x + k % w, y + k / w));
                 int price = Av1SymbolPrice.Of(prices, SizeEntry(n, plane, sizeCtx));
                 Colors<Av1SymbolPrice>(prices, 0, ref price, io, CentersAt, n, plane, io, 0, 0, p.BitDepth);
-                Map<Av1SymbolPrice>(prices, 0, ref price, io, PixelsAt, io.SubView(OrderAt, 16), tab, n, plane, size);
+                Map<Av1SymbolPrice>(prices, 0, ref price, io, PixelsAt, io.SubView(OrderAt, 16), tab, n, plane, w, h);
                 // of a lossless frame: 512 a bit, with what the levels take (Av1LosslessKernels)
                 bool lossless = p.BaseQIndex == 0;
                 long cost = lossless ? price : (long)args.Lambda * price >> 9;
                 for (int block = 0; block < (lossless ? planes * (pixels >> 4) : 0); block++)
                 {
-                    int sub = block / (pixels >> 4), tx = block - sub * (pixels >> 4), left = tx % (size >> 2) * 4, top = tx / (size >> 2) * 4;
+                    int sub = block / (pixels >> 4), tx = block - sub * (pixels >> 4), left = tx % (w >> 2) * 4, top = tx / (w >> 2) * 4;
                     for (int k = 0; k < 16; k++)
-                        io[k] = Source(src, p, plane + sub, x + left + (k & 3), y + top + (k >> 2)) - io[CentersAt + sub * 8 + io[PixelsAt + (top + (k >> 2)) * size + left + (k & 3)]];
+                        io[k] = Source(src, p, plane + sub, x + left + (k & 3), y + top + (k >> 2)) - io[CentersAt + sub * 8 + io[PixelsAt + (top + (k >> 2)) * w + left + (k & 3)]];
                     cost += Av1LosslessKernels.Transform(io, 0);
                 }
                 for (int sub = 0; sub < (lossless ? 0 : planes); sub++)
                 {
                     for (int k = 0; k < pixels; k++)
-                        residual[k] = (short)(Source(src, p, plane + sub, x + k % size, y + k / size) - io[CentersAt + sub * 8 + io[PixelsAt + k]]);
-                    Av1ForwardTypedGpu.Forward2d(residual, io, 0, pixels, 2 * pixels, size, false, false);
-                    cost += Av1InterEncodeKernels.RdCost(io, pixels, args.QDc, args.QAc, args.Lambda, args.DeadZone, true);
+                        residual[k] = (short)(Source(src, p, plane + sub, x + k % w, y + k / w) - io[CentersAt + sub * 8 + io[PixelsAt + k]]);
+                    Av1ForwardTypedGpu.Forward2d(residual, io, 0, pixels, 2 * pixels, w, h, false, false);
+                    cost += Av1InterEncodeKernels.RdCost(io, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, true);
                 }
                 cost >>= CostShift(p.BitDepth);
                 if (cost < best)
@@ -247,7 +248,7 @@ internal static class Av1PaletteKernels
                     mi[choice + SizesAt] = (mi[choice + SizesAt] & (plane == 0 ? ~255 : 255)) | n << (plane * 8);
                     mi[choice + CostAt + plane] = (int)cost;
                     for (int c = 0; c < planes * 8; c++) mi[choice + ColorsAt + plane * 8 + c] = io[CentersAt + c];
-                    int map = choice + MapOf(plane, size, ss);
+                    int map = choice + MapOf(plane, whole ? Av1InterEncodeKernels.Block16x16 : Av1InterEncodeKernels.Block8x8);
                     for (int at = 0; at < pixels >> 3; at++)
                     {
                         int packed = 0;
@@ -304,15 +305,16 @@ internal static class Av1PaletteKernels
     /// <summary>palette_tokens: the colour maps of a block with palettes. <paramref name="tab"/>: the decoder's tables.</summary>
     public static void SymbolizeMaps(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> mi, ArrayView<int> loc, ArrayView<int> tab, int own, int bsize, Av1FrameSeqEncodeParams p)
     {
-        int sizes = mi[own + Av1Mi.PaletteSize], choice = ChoiceOf(mi, p, own), ss = Av1InterEncodeKernels.Ss(p);
+        int sizes = mi[own + Av1Mi.PaletteSize], choice = ChoiceOf(mi, p, own);
+        bool whole = bsize == Av1InterEncodeKernels.Block16x16;
         for (int plane = 0; plane < 2; plane++)
         {
-            int colors = (sizes >> (plane * 8)) & 255, size = (bsize == Av1InterEncodeKernels.Block16x16 ? 16 : 8) >> (plane * ss);
+            int colors = (sizes >> (plane * 8)) & 255, w = Av1InterEncodeKernels.PlaneWidth(p, whole, plane), h = Av1InterEncodeKernels.PlaneHeight(p, whole, plane);
             if (colors != 0)
             {
-                int map = choice + MapOf(plane, size, ss);
-                for (int k = 0; k < size * size; k++) loc[LocMap + k] = (mi[map + (k >> 3)] >> ((k & 7) * 4)) & 15;
-                Map<Av1EverySymbol>(sym, slotBase, ref n, loc, LocMap, loc.SubView(LocOrder, 16), tab, colors, plane, size);
+                int map = choice + MapOf(plane, bsize);
+                for (int k = 0; k < w * h; k++) loc[LocMap + k] = (mi[map + (k >> 3)] >> ((k & 7) * 4)) & 15;
+                Map<Av1EverySymbol>(sym, slotBase, ref n, loc, LocMap, loc.SubView(LocOrder, 16), tab, colors, plane, w, h);
             }
         }
     }
@@ -420,17 +422,17 @@ internal static class Av1PaletteKernels
     /// pack_map_tokens: which of <paramref name="colors"/> colours each pixel has (<paramref name="map"/> from <paramref name="mapAt"/>), the first pixel's as it is
     /// (write_uniform), then diagonal by diagonal each one's rank among the colours by its neighbours.
     /// </summary>
-    private static void Map<TSink>(ArrayView<int> to, long toAt, ref int n, ArrayView<int> map, int mapAt, ArrayView<int> order, ArrayView<int> tab, int colors, int plane, int size)
+    private static void Map<TSink>(ArrayView<int> to, long toAt, ref int n, ArrayView<int> map, int mapAt, ArrayView<int> order, ArrayView<int> tab, int colors, int plane, int w, int h)
         where TSink : struct, IAv1CoefficientSink
     {
         int length = 0;
         for (int v = colors; v != 0; v >>= 1) length++;
         int shorter = (1 << length) - colors, first = map[mapAt];
         int cdfs = (plane == 0 ? Av1ContextLayout.PaletteYColorIndexCdf : Av1ContextLayout.PaletteUvColorIndexCdf) + (colors - 2) * 45;
-        for (int d = 0; d < 2 * size - 1; d++)
+        for (int d = 0; d < w + h - 1; d++)
         {
-            int last = d - size + 1 > 0 ? d - size + 1 : 0;
-            for (int c = d < size ? d : size - 1; c >= last; c--)
+            int last = d - h + 1 > 0 ? d - h + 1 : 0;
+            for (int c = d < w ? d : w - 1; c >= last; c--)
             {
                 int entry;
                 if (d == 0)
@@ -438,7 +440,7 @@ internal static class Av1PaletteKernels
                         : Av1SymbolStreamGpu.BitsEntry((shorter + ((first - shorter) >> 1)) << 1 | ((first - shorter) & 1), length);
                 else
                 {
-                    int context = Av1ParseKernels.ColorIndexContext(map, mapAt, size, d - c, c, colors, order, tab), color = map[mapAt + (d - c) * size + c], rank = 0;
+                    int context = Av1ParseKernels.ColorIndexContext(map, mapAt, w, d - c, c, colors, order, tab), color = map[mapAt + (d - c) * w + c], rank = 0;
                     for (int e = 1; e < colors; e++)
                         if (order[e] == color) rank = e;
                     entry = Av1SymbolStreamGpu.NamedEntry(rank, cdfs + context * 9, colors);

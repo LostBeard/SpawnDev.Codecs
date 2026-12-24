@@ -38,6 +38,7 @@ public abstract partial class CodecsTestBase
                 ("four layers, alpha", 175, 143, AvifLook.SoftEdge, new() { LayerQualities = new[] { 5, 25, 50 }, Quality = 80 }, 31),
                 ("grey", 200, 120, AvifLook.Grey, new() { LayerQualities = new[] { 10, 40 } }, 31),
                 ("4 4 4, 10 bits", 130, 97, AvifLook.CutOut, new() { LayerQualities = new[] { 30 }, Chroma = full, BitDepth = 10 }, 31),
+                ("4 2 2", 98, 77, AvifLook.Colour, new() { LayerQualities = new[] { 30 }, Chroma = ChromaSampling.Yuv422 }, 30),
                 ("lossless in the end", 98, 51, AvifLook.SoftEdge, new() { LayerQualities = new[] { 10, 60 }, Lossless = true }, 99),
                 ("grid", 270, 200, AvifLook.SoftEdge, new() { LayerQualities = new[] { 15, 45 }, GridColumns = 2, GridRows = 2, Orientation = 6 }, 30),
                 ("one pixel", 1, 1, AvifLook.Colour, new() { LayerQualities = new[] { 30 } }, 20),
@@ -103,7 +104,7 @@ public abstract partial class CodecsTestBase
                                 if (!FfmpegOracle.IsAvailable()) continue;
                                 int depth = ours.Format.BitDepth;
                                 bool luma = ours.Format.Monochrome, planar = o.Lossless && !luma;
-                                string pixels = (planar ? "gbrp" : luma ? "gray" : ours.Format.SubsamplingX == 0 ? "yuv444p" : "yuv420p") + (depth == 8 ? "" : $"{depth}le");
+                                string pixels = (planar ? "gbrp" : luma ? "gray" : ours.Format.SubsamplingX == 0 ? "yuv444p" : ours.Format.SubsamplingY == 0 ? "yuv422p" : "yuv420p") + (depth == 8 ? "" : $"{depth}le");
                                 int bytes = luma ? ours.Format.Width * ours.Format.Height * (depth > 8 ? 2 : 1) : ours.Planes.Length;
                                 var theirs = FfmpegOracle.DecodeVideo([0x12, 0x00, .. stream], ".obu", pixels, bytes, planar ? "setpts=N/TB" : "setrange=pc,setpts=N/TB");
                                 if (theirs.Count != 1 || !theirs[0].AsSpan().SequenceEqual(ours.Planes.AsSpan(0, bytes)))

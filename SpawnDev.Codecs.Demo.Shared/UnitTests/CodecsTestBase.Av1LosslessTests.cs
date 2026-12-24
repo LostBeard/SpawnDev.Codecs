@@ -27,7 +27,7 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// Lossless frames of every depth, with subsampled, full and no chroma, among lossy ones: our decoder and ffmpeg show the source, and the frames use what they may.
+    /// Lossless frames of every depth, with 4:2:0, 4:2:2, 4:4:4 and no chroma, among lossy ones: our decoder and ffmpeg show the source, and the frames use what they may.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task Av1InterFrameEncoder_Lossless_EverySampleComesBack()
@@ -52,15 +52,15 @@ public abstract partial class CodecsTestBase
                 ("screen", LosslessScreen, 192, 160), ("noise", LosslessNoise, 80, 64), ("odd slopes", (x, y, f, plane) => DeepSlopes(x + 50 * plane, y, Math.Min(f, 3)), 79, 45),
                 ("narrow screen", LosslessScreen, 17, 66),
             })
-                foreach (var (kind, full, mono) in new[] { ("4:2:0", false, false), ("4:4:4", true, false), ("grey", false, true) })
+                foreach (var (kind, chroma, mono) in new[] { ("4:2:0", ChromaSampling.Yuv420, false), ("4:2:2", ChromaSampling.Yuv422, false), ("4:4:4", ChromaSampling.Yuv444, false), ("grey", ChromaSampling.Yuv420, true) })
                 {
                     var tiles = layouts.GetTileLayout(w, h);
                     var line = new List<string>();
                     foreach (int bits in new[] { 8, 10, 12 })
                     {
                         string what = $"{name} {w}x{h}, {kind}, {bits} bits";
-                        int cw = full ? w : (w + 1) / 2, ch = full ? h : (h + 1) / 2, size = bits > 8 ? 2 : 1;
-                        enc.Format = plain.Format = new Av1StreamFormat(ExtraBits: bits - 8, Monochrome: mono, FullChroma: full);
+                        int ssx = chroma.SubsamplingX(), ssy = chroma.SubsamplingY(), cw = (w + ssx) >> ssx, ch = (h + ssy) >> ssy, size = bits > 8 ? 2 : 1;
+                        enc.Format = plain.Format = new Av1StreamFormat(ExtraBits: bits - 8, Monochrome: mono, Chroma: chroma);
                         dec.Reset();
                         var units = new List<byte[]>();
                         var shownAs = new List<byte[]>();
@@ -107,7 +107,7 @@ public abstract partial class CodecsTestBase
                         }
                         if (FfmpegOracle.IsAvailable())
                         {
-                            string pixels = (mono ? "gray" : full ? "yuv444p" : "yuv420p") + (bits == 8 ? "" : $"{bits}le");
+                            string pixels = (mono ? "gray" : ssx == 0 ? "yuv444p" : ssy == 0 ? "yuv422p" : "yuv420p") + (bits == 8 ? "" : $"{bits}le");
                             var theirs = FfmpegOracle.DecodeVideo(units.SelectMany(b => b).ToArray(), ".obu", pixels, shownAs[0].Length);
                             if (theirs.Count != quantizers.Length) failures.Add($"{what}: ffmpeg shows {theirs.Count} pictures of {quantizers.Length}");
                             for (int f = 0; f < Math.Min(quantizers.Length, theirs.Count); f++)
@@ -149,12 +149,12 @@ public abstract partial class CodecsTestBase
                 ("RGB, 12 bits", new() { Av1Chroma = ChromaSampling.Yuv444, Av1BitDepth = 12, Av1Colors = VideoColors.Srgb, Container = VideoContainer.Mkv }),
                 ("4:4:4, BT.709", new() { Av1Chroma = ChromaSampling.Yuv444, Av1Colors = VideoColors.Bt709 }),
                 ("4:2:0, 10 bits, BT.709", new() { Av1BitDepth = 10, Av1Colors = VideoColors.Bt709 }),
+                ("4:2:2, 10 bits, BT.709", new() { Av1Chroma = ChromaSampling.Yuv422, Av1BitDepth = 10, Av1Colors = VideoColors.Bt709 }),
             })
             {
                 var options = asked with { Codec = VideoCodec.Av1, QIndex = 0 };
                 int depth = options.Av1BitDepth, matrix = options.Av1Colors!.Value.Matrix;
-                bool full = options.Av1Chroma == ChromaSampling.Yuv444;
-                int samples = w * h + (full ? 2 * w * h : 2 * ((w + 1) / 2) * ((h + 1) / 2));
+                int ssx = options.Av1Chroma.SubsamplingX(), ssy = options.Av1Chroma.SubsamplingY(), samples = w * h + 2 * ((w + ssx) >> ssx) * ((h + ssy) >> ssy);
                 byte[] file = await encoder.EncodeAsync(source, w, h, 24, 1, null, options);
                 var pictures = new List<byte[]>();
                 using (var dec = new Av1DecoderGpu(acc))
@@ -173,7 +173,7 @@ public abstract partial class CodecsTestBase
                 if (FfmpegOracle.IsAvailable())
                 {
                     string kind = options.Container switch { VideoContainer.Mp4 => ".mp4", VideoContainer.Mkv => ".mkv", _ => ".webm" };
-                    string pixels = (matrix == 0 ? "gbrp" : full ? "yuv444p" : "yuv420p") + (depth == 8 ? "" : $"{depth}le");
+                    string pixels = (matrix == 0 ? "gbrp" : ssx == 0 ? "yuv444p" : ssy == 0 ? "yuv422p" : "yuv420p") + (depth == 8 ? "" : $"{depth}le");
                     var theirs = FfmpegOracle.DecodeVideo(file, kind, pixels, samples * (depth > 8 ? 2 : 1));
                     if (theirs.Count != frames) failures.Add($"{name}: ffmpeg shows {theirs.Count} pictures of {frames}");
                     for (int n = 0; n < Math.Min(frames, theirs.Count); n++)

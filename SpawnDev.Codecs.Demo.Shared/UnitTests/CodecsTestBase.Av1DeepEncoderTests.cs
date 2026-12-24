@@ -148,8 +148,16 @@ public abstract partial class CodecsTestBase
     /// source as luma or as its quantizer's step lets it be, every coding tool is used with it, and an encoder that changes to it codes as a new one does.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public async Task Av1InterFrameEncoder_FullChroma_DecodesToTheReconstruction()
+    public Task Av1InterFrameEncoder_FullChroma_DecodesToTheReconstruction() => Av1OtherChroma(ChromaSampling.Yuv444);
+
+    /// <summary>The same with 4:2:2, whose chroma transforms are twice as high as wide.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_HalvedChroma_DecodesToTheReconstruction() => Av1OtherChroma(ChromaSampling.Yuv422);
+
+    private async Task Av1OtherChroma(ChromaSampling chroma)
     {
+        string title = chroma == ChromaSampling.Yuv422 ? "4:2:2" : "4:4:4";
+        int ssx = chroma.SubsamplingX();
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
         try
@@ -166,7 +174,8 @@ public abstract partial class CodecsTestBase
             int palettes = 0, fromLuma = 0, small = 0, restored = 0, wholes64 = 0;
             byte[][] Planes(Func<int, int, int, double> picture, int w, int h, int bits, int f) => new[]
             {
-                DeepPlane(w, h, bits, (a, b) => picture(a, b, f)), DeepPlane(w, h, bits, (a, b) => picture(a + 64, b, f)), DeepPlane(w, h, bits, (a, b) => 255 - picture(a, b + 64, f)),
+                DeepPlane(w, h, bits, (a, b) => picture(a, b, f)), DeepPlane((w + ssx) >> ssx, h, bits, (a, b) => picture((a << ssx) + 64, b, f)),
+                DeepPlane((w + ssx) >> ssx, h, bits, (a, b) => 255 - picture(a << ssx, b + 64, f)),
             };
             foreach (var (name, picture, w, h, quantizers) in new (string Name, Func<int, int, int, double> Picture, int W, int H, int[] Q)[]
             {
@@ -180,8 +189,9 @@ public abstract partial class CodecsTestBase
                     foreach (int bits in new[] { 8, 10, 12 })
                     {
                         string what = $"{name} {w}x{h} q{q}, {bits} bits";
-                        int size = bits > 8 ? 2 : 1, samples = w * h;
-                        enc.Format = new Av1StreamFormat(ExtraBits: bits - 8, FullChroma: true);
+                        int size = bits > 8 ? 2 : 1, wide = (w + ssx) >> ssx;   // (of chroma)
+                        int[] starts = { 0, w * h, w * h + wide * h, w * h + 2 * wide * h };
+                        enc.Format = new Av1StreamFormat(ExtraBits: bits - 8, Chroma: chroma);
                         dec.Reset();
                         var units = new List<byte[]>();
                         var recons = new List<byte[]>();
@@ -193,19 +203,20 @@ public abstract partial class CodecsTestBase
                             units.Add(f == 0 ? await enc.EncodeKeyFrameAsync(p[0], p[1], p[2], w, h, q, tiles) : await enc.EncodeFrameAsync(p[0], p[1], p[2], w, h, q, tiles));
                             recons.Add(await enc.ReadReconAsync());
                             for (int plane = 0; plane < 3; plane++)
-                                worst[plane] = Math.Min(worst[plane], DeepPsnr(recons[f].AsSpan(plane * samples * size, samples * size).ToArray(), p[plane], samples, bits));
+                                worst[plane] = Math.Min(worst[plane], DeepPsnr(recons[f].AsSpan(starts[plane] * size, (starts[plane + 1] - starts[plane]) * size).ToArray(), p[plane], starts[plane + 1] - starts[plane], bits));
                             for (int plane = 0; plane < 3; plane++)
-                                for (int i = 0; i < samples; i++)
+                                for (int i = 0; i < starts[plane + 1] - starts[plane]; i++)
                                 {
-                                    double d = Vp9SampleAt(recons[f], plane * samples + i, bits) - Vp9SampleAt(p[plane], i, bits);
-                                    byKind[plane, ((i % w >> 6) + (i / w >> 6) + (plane > 0 ? 1 : 0)) % 4] += d * d;
+                                    double d = Vp9SampleAt(recons[f], starts[plane] + i, bits) - Vp9SampleAt(p[plane], i, bits);
+                                    int across = plane == 0 ? w : wide;
+                                    byKind[plane, ((i % across * w / across >> 6) + (i / across >> 6) + (plane > 0 ? 1 : 0)) % 4] += d * d;
                                 }
                             var shown = await dec.DecodePacketAsync(units[f]);
                             if (shown == null) { failures.Add($"{what} frame {f}: does not decode"); continue; }
-                            if ((shown.Format.BitDepth, shown.Format.SubsamplingX, shown.Format.SubsamplingY) != (bits, 0, 0)) failures.Add($"{what} frame {f}: the stream says {shown.Format}");
+                            if ((shown.Format.BitDepth, shown.Format.SubsamplingX, shown.Format.SubsamplingY) != (bits, ssx, 0)) failures.Add($"{what} frame {f}: the stream says {shown.Format}");
                             int same = FirstDifference(recons[f], shown.Planes);
                             if (same < recons[f].Length || shown.Planes.Length != recons[f].Length)
-                                failures.Add($"{what} frame {f}: decodes to another picture than the encoder's reconstruction from sample {same / size % samples} of plane {same / size / samples} on");
+                                failures.Add($"{what} frame {f}: decodes to another picture than the encoder's reconstruction from sample {same / size} on, the planes start at {starts[1]} and {starts[2]}");
                             int[] n = await enc.CountCodedBlocksAsync();
                             for (int k = 0; k < 4; k++) coded[k] += n[k];
                             wholes64 += (await enc.CountBlocksAsync())[3];
@@ -217,7 +228,7 @@ public abstract partial class CodecsTestBase
                         }
                         if (FfmpegOracle.IsAvailable())
                         {
-                            var theirs = FfmpegOracle.DecodeVideo(units.SelectMany(b => b).ToArray(), ".obu", "yuv444p" + (bits == 8 ? "" : $"{bits}le"), 3 * samples * size);
+                            var theirs = FfmpegOracle.DecodeVideo(units.SelectMany(b => b).ToArray(), ".obu", (ssx == 0 ? "yuv444p" : "yuv422p") + (bits == 8 ? "" : $"{bits}le"), starts[3] * size);
                             if (theirs.Count != frames) failures.Add($"{what}: ffmpeg shows {theirs.Count} pictures of {frames}");
                             for (int f = 0; f < Math.Min(frames, theirs.Count); f++)
                                 if (!theirs[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{what} frame {f}: ffmpeg shows another picture");
@@ -227,7 +238,7 @@ public abstract partial class CodecsTestBase
                         double step = Av1DequantTables.AcQuantQtx(q, 0, bits) / 8.0, byStep = 10 * Math.Log10(Math.Pow((1 << bits) - 1, 2) * 12 / (step * step));
                         if (name == "extremes" && q <= 40)
                             report.Add($"{what}, dB by the kind of window: " + string.Join("; ", Enumerable.Range(0, 3).Select(plane => string.Join(" / ", Enumerable.Range(0, 4).Select(kind =>
-                                $"{10 * Math.Log10(Math.Pow((1 << bits) - 1, 2) * samples / 4 * frames / Math.Max(1e-9, byKind[plane, kind])):F1}")))));
+                                $"{10 * Math.Log10(Math.Pow((1 << bits) - 1, 2) * (starts[plane + 1] - starts[plane]) / 4 * frames / Math.Max(1e-9, byKind[plane, kind])):F1}")))));
                         if (Math.Min(worst[1], worst[2]) < Math.Min(Math.Min(worst[0], 60) - 6, byStep)) failures.Add($"{what}: {worst[0]:F2} / {worst[1]:F2} / {worst[2]:F2} dB, by the step {byStep:F2}");
                         line.Add($"{bits}: {units.Sum(b => b.Length)} B, {worst[0]:F2} / {worst[1]:F2} / {worst[2]:F2} dB");
                         if (name == "slopes" && q == 60 && bits == 10) first = units[0];
@@ -237,23 +248,25 @@ public abstract partial class CodecsTestBase
             {
                 byte[][] p = Planes(DeepSlopes, 352, 288, 10, 0);
                 using var fresh = VideoFileEncoderGpu.NewAv1Encoder(acc);
-                fresh.Format = new Av1StreamFormat(ExtraBits: 2, FullChroma: true);
+                fresh.Format = new Av1StreamFormat(ExtraBits: 2, Chroma: chroma);
                 if (!(await fresh.EncodeKeyFrameAsync(p[0], p[1], p[2], 352, 288, 60, layouts.GetTileLayout(352, 288))).AsSpan().SequenceEqual(first)) failures.Add("a new encoder codes another key frame than one that coded others before");
                 await ThrowsAsync<ArgumentException>(() => fresh.EncodeKeyFrameAsync(p[0], p[1].AsMemory(2), p[2], 352, 288, 60, layouts.GetTileLayout(352, 288)), "a chroma plane that is a sample short");
-                fresh.Format = new Av1StreamFormat(Monochrome: true, FullChroma: true);
-                await ThrowsAsync<ArgumentException>(() => fresh.EncodeKeyFrameAsync(p[0], p[1], p[2], 352, 288, 60, layouts.GetTileLayout(352, 288)), "full chroma of a stream without chroma");
+                fresh.Format = new Av1StreamFormat(Monochrome: true, Chroma: chroma);
+                await ThrowsAsync<ArgumentException>(() => fresh.EncodeKeyFrameAsync(p[0], p[1], p[2], 352, 288, 60, layouts.GetTileLayout(352, 288)), "another chroma format of a stream without chroma");
+                fresh.Format = new Av1StreamFormat(Chroma: ChromaSampling.Yuv440);
+                await ThrowsAsync<ArgumentException>(() => fresh.EncodeKeyFrameAsync(p[0], p[1], p[2], 352, 288, 60, layouts.GetTileLayout(352, 288)), "4:4:0");
             }
             string used = $"blocks with coefficients {string.Join(" / ", coded)}, 64x64 blocks {wholes64}, chroma palettes {palettes}, cells with chroma from luma {fromLuma}, blocks of four 4x4 {small}, chroma restoration units {restored}";
             if (coded.Take(3).Min() == 0 || coded[3] != 0 || wholes64 == 0 || palettes == 0 || fromLuma == 0 || small == 0 || restored == 0) failures.Add($"a tool is not used: {used}");
-            foreach (string s in report) Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 4:4:4, {s}");
-            Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 4:4:4, {used}");
+            foreach (string s in report) Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {title}, {s}");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: AV1 {title}, {used}");
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
     /// <summary>
-    /// AV1 files of 8, 10 and 12 bits, 4:2:0 and 4:4:4, with and without named colours, as R, G and B, without colour and for a bitrate: our decoder and ffmpeg show the same pictures in the file's own format,
+    /// AV1 files of 8, 10 and 12 bits, 4:2:0, 4:2:2 and 4:4:4, with and without named colours, as R, G and B, without colour and for a bitrate: our decoder and ffmpeg show the same pictures in the file's own format,
     /// close to the frames converted by the formulas; the stream and the container name the colours; our loader makes RGB of each again, float for float what ffmpeg makes of it.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
@@ -285,12 +298,16 @@ public abstract partial class CodecsTestBase
                 ("RGB, 10 bits", new() { Av1Chroma = ChromaSampling.Yuv444, Av1BitDepth = 10, Av1Colors = VideoColors.Srgb, Container = VideoContainer.WebM }, 4),
                 ("RGB, 12 bits, BT.2020 PQ", new() { Av1Chroma = ChromaSampling.Yuv444, Av1BitDepth = 12, Av1Colors = new(9, 16, 0) }, 2),
                 ("4:4:4, for a bitrate", new() { Av1Chroma = ChromaSampling.Yuv444, VideoBitrate = 300_000 }, 16),
+                ("4:2:2", new() { Av1Chroma = ChromaSampling.Yuv422 }, 4),
+                ("4:2:2, 10 bits, BT.709", new() { Av1Chroma = ChromaSampling.Yuv422, Av1BitDepth = 10, Av1Colors = VideoColors.Bt709, Container = VideoContainer.Mkv }, 4),
+                ("4:2:2, 12 bits, PQ", new() { Av1Chroma = ChromaSampling.Yuv422, Av1BitDepth = 12, Av1Colors = VideoColors.Bt2020Pq, Container = VideoContainer.WebM }, 2),
                 ("8 bits again", new(), 2),
             })
             {
                 var options = asked with { Codec = VideoCodec.Av1 };
                 bool mono = options.Av1Monochrome, full = options.Av1Chroma == ChromaSampling.Yuv444;
-                int ss = full ? 0 : 1, cw = (w + ss) >> ss, ch = (h + ss) >> ss;
+                int ssx = options.Av1Chroma.SubsamplingX(), ssy = options.Av1Chroma.SubsamplingY(), cw = (w + ssx) >> ssx, ch = (h + ssy) >> ssy;
+                string sampling = full ? "yuv444p" : ssy == 0 ? "yuv422p" : "yuv420p";
                 int depth = options.Av1BitDepth, matrix = options.Av1Colors?.Matrix ?? 2, size = depth > 8 ? 2 : 1, samples = w * h + (mono ? 0 : 2 * cw * ch);
                 var (primaries, transfer, _) = options.Av1Colors ?? new VideoColors(2, 2, 2);
                 var source = TestFrames(w, h, frames, smooth: true);
@@ -301,14 +318,14 @@ public abstract partial class CodecsTestBase
                     {
                         var shown = await dec.DecodePacketAsync(packet);
                         if (shown == null) continue;   // (the sequence header the container has too)
-                        if (shown.Format != new Av1PictureFormat(w, h, ss, ss, depth, mono, matrix, matrix == 0, transfer) { ColorPrimaries = primaries }) failures.Add($"{name}: the decoder says {shown.Format}");
+                        if (shown.Format != new Av1PictureFormat(w, h, ssx, ssy, depth, mono, matrix, matrix == 0, transfer) { ColorPrimaries = primaries }) failures.Add($"{name}: the decoder says {shown.Format}");
                         pictures.Add(shown.Planes);
                     }
                 if (pictures.Count != frames) failures.Add($"{name}: {pictures.Count} pictures of {frames}");
 
                 // the pictures against the frames, in 8-bit steps
                 double error = 0;
-                if (matrix != 2 || depth > 8 || full)   // (4:2:0 of 8 bits without colours are WebPRgbaToYuvGpu's, whose chroma is averaged in linear light)
+                if (matrix != 2 || depth > 8 || ssy == 0)   // (4:2:0 of 8 bits without colours are WebPRgbaToYuvGpu's, whose chroma is averaged in linear light)
                     for (int n = 0; n < pictures.Count; n++)
                     {
                         double[] exact = ExactPlanes(source[n], 3, w, h, options.Av1Chroma, depth, matrix == 2 ? 6 : matrix);
@@ -344,7 +361,7 @@ public abstract partial class CodecsTestBase
                 string ffmpeg = "not run";
                 if (FfmpegOracle.IsAvailable())
                 {
-                    string kind = options.Container switch { VideoContainer.Mp4 => ".mp4", VideoContainer.Mkv => ".mkv", _ => ".webm" }, pixels = (mono ? "gray" : matrix == 0 ? "gbrp" : full ? "yuv444p" : "yuv420p") + (depth == 8 ? "" : $"{depth}le");
+                    string kind = options.Container switch { VideoContainer.Mp4 => ".mp4", VideoContainer.Mkv => ".mkv", _ => ".webm" }, pixels = (mono ? "gray" : matrix == 0 ? "gbrp" : sampling) + (depth == 8 ? "" : $"{depth}le");
                     var theirs = FfmpegOracle.DecodeVideo(file, kind, pixels, samples * size);
                     if (theirs.Count != pictures.Count) failures.Add($"{name}: ffmpeg shows {theirs.Count} pictures, we {pictures.Count}");
                     for (int n = 0; n < Math.Min(theirs.Count, pictures.Count); n++)
@@ -352,7 +369,7 @@ public abstract partial class CodecsTestBase
                     string stream = FfmpegOracle.Probe(file, kind, "-select_streams", "v", "-show_entries", "stream=profile,pix_fmt,color_space,color_transfer,color_primaries", "-of", "default=nw=1").Replace("\r", "");
                     foreach (string line in new[]
                     {
-                        $"pix_fmt={pixels}", $"profile={(depth == 12 ? "Professional" : full ? "High" : "Main")}",
+                        $"pix_fmt={pixels}", $"profile={(depth == 12 | ssx != ssy ? "Professional" : full ? "High" : "Main")}",
                         $"color_space={matrix switch { 0 => "gbr", 1 => "bt709", 9 => "bt2020nc", _ => "unknown" }}",
                         $"color_transfer={transfer switch { 1 => "bt709", 13 => "iec61966-2-1", 16 => "smpte2084", 18 => "arib-std-b67", _ => "unknown" }}",
                     })
@@ -379,7 +396,7 @@ public abstract partial class CodecsTestBase
             foreach (var (name, options) in new (string, VideoFileEncodeOptions)[]
             {
                 ("9 bits", new() { Av1BitDepth = 9 }), ("the matrix of ICtCp", new() { Av1Colors = new(9, 16, 14) }), ("a reserved transfer", new() { Av1Colors = new(9, 3, 9) }),
-                ("4:2:2", new() { Av1Chroma = ChromaSampling.Yuv422 }),
+                ("4:4:0", new() { Av1Chroma = ChromaSampling.Yuv440 }),
             })
                 await ThrowsAsync<ArgumentOutOfRangeException>(() => encoder.EncodeAsync(frame, 16, 16, fps, 1, null, options with { Codec = VideoCodec.Av1 }), name);
             await ThrowsAsync<ArgumentException>(() => encoder.EncodeAsync(frame, 16, 16, fps, 1, null, new() { Codec = VideoCodec.Av1, Av1Colors = VideoColors.Srgb }), "RGB with 4:2:0");

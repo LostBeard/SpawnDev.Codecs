@@ -122,7 +122,7 @@ internal static class AvifWriter
         var s = new MemoryStream();
         var brands = new List<string> { "avif", "mif1", "miaf" };
         if (delays != null) brands.InsertRange(1, new[] { "avis", "msf1", "iso8" });
-        // the AVIF profiles: AV1's main profile (4:2:0, 10 bits at most), or its high one too (4:4:4)
+        // the AVIF profiles: AV1's main profile (4:2:0, 10 bits at most), or its high one too (4:4:4); 12 bits and 4:2:2 have none
         bool Within(int profile, int level) => new[] { colour, alpha, map?.Stream }.All(s => s == null || s.Configuration[1] >> 5 <= profile && (s.Configuration[1] & 31) <= level);
         if (Within(0, BaselineLevel)) brands.Add("MA1B");
         else if (Within(1, delays == null ? AdvancedLevel : BaselineLevel)) brands.Add("MA1A");

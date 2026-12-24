@@ -62,8 +62,8 @@ internal readonly record struct AvifPlanesFormat(PixelFormat Input = PixelFormat
 {
     /// <summary>Bytes a sample.</summary>
     public int SampleBytes => BitDepth > 8 ? 2 : 1;
-    public int SubsamplingX => Chroma == ChromaSampling.Yuv444 ? 0 : 1;
-    public int SubsamplingY => Chroma == ChromaSampling.Yuv420 ? 1 : 0;
+    public int SubsamplingX => Chroma.SubsamplingX();
+    public int SubsamplingY => Chroma.SubsamplingY();
 }
 
 internal sealed class AvifEncodeKernels

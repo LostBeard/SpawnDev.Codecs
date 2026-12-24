@@ -97,12 +97,14 @@ internal sealed class Av1LoopFilterGpu : IDisposable
         if (luma == 0) return;
         _filterLevels(new Index1D(4), meta, luma, chroma);
         for (int plane = 0; plane < (chroma > 0 ? 3 : 1); plane++)
+        {
+            int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane);
             for (int dir = 0; dir < 2; dir++)
             {
-                _deblock(new Index1D(plane == 0 | p.FullChroma != 0 ? p.FrameMiCols * p.FrameMiRows : ((p.FrameMiCols + 1) >> 1) * ((p.FrameMiRows + 1) >> 1)),
-                    frame, meta, mi, tables, plane, dir);
+                _deblock(new Index1D(((p.FrameMiCols + ssx) >> ssx) * ((p.FrameMiRows + ssy) >> ssy)), frame, meta, mi, tables, plane, dir);
                 await _pacer.LaunchedAsync();
             }
+        }
     }
 
     public void Dispose()

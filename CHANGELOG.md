@@ -21,7 +21,7 @@
   directly. The stream and the container (MP4's `colr` box, Matroska's Colour element) name the colours; ffmpeg and `VideoLoaderGpu` show the same pictures. Files with 8 bits and no named
   colours stay the default.
 - **NEW: AV1 files with full colour resolution (4:4:4)**: `VideoFileEncodeOptions.Av1Chroma`, for screens, text and thin coloured lines, with 8, 10 and 12 bits. With
-  `VideoColors.Srgb` the pictures are the frames' R, G and B themselves, without a matrix.
+  `VideoColors.Srgb` the pictures are the frames' R, G and B themselves, without a matrix. Also 4:2:2 (`Yuv422`), as cameras and editing programs have it.
 - **NEW: lossless AV1** (`VideoFileEncodeOptions.QIndex = 0`, as VP9 has it): the decoded pictures are exactly those the frames were converted to, at every depth, and with `Yuv444`
   and `VideoColors.Srgb` the frames' R, G and B in steps of that depth. It has no `VideoBitrate`.
 - **NEW: the FLAC encoder has every setting libFLAC has** (`FlacEncodeOptions`): 4 to 32 bits a sample (24 at most so far), orders of linear prediction up to 32, all of
@@ -148,7 +148,7 @@
   them. `AvifDecodeOptions.PrimaryItemOnly` takes the plain picture of 8 to 12 bits instead, which costs one decode. `AvifFileInfo.IsComputed` says which files are such ones.
 - **NEW: AVIF writing** (`AvifEncoderGpu`): stills and animations from RGBA, with alpha, quality for colour and alpha, orientation, colour description, ICC, EXIF and XMP.
   Grey pictures are written without chroma, animations with inter frames, repetitions and a time for each frame. Also with 10 and 12 bits a sample, from pixels of 8 or 16 bits,
-  in 4:4:4, with BT.709's, BT.2020's and other matrices, as a grid of pictures for sizes one AV1 picture is too large for, and lossless (`AvifEncodeOptions.Lossless`), then also with 16 bits. `LayerQualities` puts rougher pictures in front of the whole one, to show early; `AvifDecodeOptions.Layer` shows them. `EncodeWithGainMapAsync` makes a gain map of two pictures, one for SDR displays and one for HDR ones.
+  in 4:4:4 or 4:2:2, with BT.709's, BT.2020's and other matrices, as a grid of pictures for sizes one AV1 picture is too large for, and lossless (`AvifEncodeOptions.Lossless`), then also with 16 bits. `LayerQualities` puts rougher pictures in front of the whole one, to show early; `AvifDecodeOptions.Layer` shows them. `EncodeWithGainMapAsync` makes a gain map of two pictures, one for SDR displays and one for HDR ones.
 - **NEW: `JpegDecoderGpu` reads the rest of JPEG that libjpeg-turbo reads**, and more: arithmetic coding (sequential and progressive), 12 bits a sample, lossless files (SOF3: 2 to 16
   bits, all seven predictors, point transform, subsampling), files whose height only a DNL marker gives, and files without Huffman tables (Motion JPEG frames). `PixelFormat.Rgba16`
   keeps all bits; `JpegDecodeOptions.NativeSamples` returns the file's own numbers, `HighPrecision` decodes 8-bit files with 12 bits. `ImageInfo.BitDepth` is the file's.

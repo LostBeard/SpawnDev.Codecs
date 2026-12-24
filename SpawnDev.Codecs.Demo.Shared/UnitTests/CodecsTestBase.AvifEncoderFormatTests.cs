@@ -89,7 +89,7 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             var report = new List<string>();
             const double exact = 999;
-            const ChromaSampling full = ChromaSampling.Yuv444;
+            const ChromaSampling full = ChromaSampling.Yuv444, across = ChromaSampling.Yuv422;
             const PixelFormat wide = PixelFormat.Rgba16;
             // (Least: the lowest PSNR of the colours; Bits: what 16-bit pixels have; a null look is noise)
             var cases = new (string Name, int W, int H, AvifLook? Look, int Bits, AvifEncodeOptions Options, double Least)[]
@@ -98,6 +98,9 @@ public abstract partial class CodecsTestBase
                 ("12 bits, alpha", 99, 77, AvifLook.SoftEdge, 0, new() { BitDepth = 12 }, 29),
                 ("4 4 4", 175, 143, AvifLook.SoftEdge, 0, new() { Chroma = full }, 32),
                 ("4 4 4, 12 bits", 130, 97, AvifLook.CutOut, 0, new() { Chroma = full, BitDepth = 12 }, 32),
+                ("4 2 2", 175, 143, AvifLook.SoftEdge, 0, new() { Chroma = across }, 31),
+                ("4 2 2, 10 bits", 98, 77, AvifLook.Colour, 0, new() { Chroma = across, BitDepth = 10, MatrixCoefficients = 1 }, 30),
+                ("4 2 2, 12 bits, alpha", 65, 40, AvifLook.CutOut, 0, new() { Chroma = across, BitDepth = 12 }, 29),
                 ("BT 2020, PQ, 16 bit pixels", 176, 144, AvifLook.Colour, 10, new() { InputFormat = wide, Chroma = full, BitDepth = 10, ColorPrimaries = 9, TransferCharacteristics = 16, MatrixCoefficients = 9 }, 32),
                 ("BT 709", 160, 120, AvifLook.Colour, 0, new() { MatrixCoefficients = 1 }, 32),
                 ("YCgCo", 160, 120, AvifLook.Colour, 0, new() { MatrixCoefficients = 8, Chroma = full }, 30),
@@ -123,6 +126,7 @@ public abstract partial class CodecsTestBase
                 ("lossless colours", 96, 64, AvifLook.SoftEdge, 0, new() { Lossless = true, AlphaQuality = 50 }, exact),
                 ("grid", 256, 192, AvifLook.Colour, 0, new() { GridColumns = 2, GridRows = 2 }, 31),
                 ("grid with cells that are not full", 270, 200, AvifLook.SoftEdge, 0, new() { GridColumns = 4, GridRows = 3 }, 30),
+                ("grid of 4 2 2", 270, 131, AvifLook.SoftEdge, 0, new() { GridColumns = 3, GridRows = 2, Chroma = across }, 30),
                 ("grid of odd cells", 299, 131, AvifLook.SoftEdge, 0, new() { GridColumns = 3, GridRows = 2, Chroma = full, Orientation = 6 }, 31),
                 ("grid, lossless", 200, 140, AvifLook.SoftEdge, 10, new() { InputFormat = wide, GridRows = 2, Lossless = true, BitDepth = 10 }, exact),
                 ("grid of one", 64, 40, AvifLook.Colour, 0, new() { GridColumns = 0, GridRows = 0 }, 30),
@@ -185,7 +189,7 @@ public abstract partial class CodecsTestBase
                                 var ours = await av1.DecodePacketAsync(stream);
                                 if (ours == null) { failures.Add($"{name}: item {id} does not decode"); continue; }
                                 bool luma = ours.Format.Monochrome, planar = matrix == 0 && !luma;
-                                string pixels = (planar ? "gbrp" : luma ? "gray" : ours.Format.SubsamplingX == 0 ? "yuv444p" : "yuv420p") + (depth == 8 ? "" : $"{depth}le");
+                                string pixels = (planar ? "gbrp" : luma ? "gray" : ours.Format.SubsamplingX == 0 ? "yuv444p" : ours.Format.SubsamplingY == 0 ? "yuv422p" : "yuv420p") + (depth == 8 ? "" : $"{depth}le");
                                 int bytes = luma ? ours.Format.Width * ours.Format.Height * (depth > 8 ? 2 : 1) : ours.Planes.Length;
                                 var theirs = FfmpegOracle.DecodeVideo([0x12, 0x00, .. stream], ".obu", pixels, bytes, planar ? "setpts=N/TB" : "setrange=pc,setpts=N/TB");
                                 if (theirs.Count != 1 || !theirs[0].AsSpan().SequenceEqual(ours.Planes.AsSpan(0, bytes))) failures.Add($"{name}: item {id}: ffmpeg shows another picture");
@@ -208,7 +212,7 @@ public abstract partial class CodecsTestBase
             foreach (var (w, h, chroma, want) in new[]
             {
                 (3400, 2600, ChromaSampling.Yuv420, (1, 1, 3400, 2600)), (4000, 3000, ChromaSampling.Yuv420, (2, 1, 2000, 3000)), (8192, 1088, ChromaSampling.Yuv420, (1, 1, 8192, 1088)), (8194, 100, ChromaSampling.Yuv420, (2, 1, 4098, 100)),
-                (4000, 4354, ChromaSampling.Yuv420, (1, 2, 4000, 2178)), (4097, 8193, full, (1, 4, 4097, 2049)), (8192, 8192, ChromaSampling.Yuv420, (2, 4, 4096, 2048)),
+                (4000, 4354, ChromaSampling.Yuv420, (1, 2, 4000, 2178)), (4097, 8193, full, (1, 4, 4097, 2049)), (8192, 8192, ChromaSampling.Yuv420, (2, 4, 4096, 2048)), (7998, 4353, across, (2, 2, 4000, 2177)),
             })
                 if (AvifEncoderGpu.CellsOf(w, h, new() { GridColumns = 0, Chroma = chroma }) is var cells && cells != want) failures.Add($"the grid of {w}x{h} is {cells}, not {want}");
 
@@ -218,7 +222,7 @@ public abstract partial class CodecsTestBase
                 (new() { BitDepth = 9 }, 8, 8), (new() { BitDepth = 16 }, 8, 8), (new() { BitDepth = 16, Lossless = true }, 8, 8), (new() { BitDepth = 16, InputFormat = PixelFormat.Rgba16 }, 8, 4), (new() { Chroma = ChromaSampling.Yuv440 }, 8, 8), (new() { MatrixCoefficients = 2 }, 8, 8), (new() { MatrixCoefficients = 14 }, 8, 8),
                 (new() { MatrixCoefficients = 0, Chroma = ChromaSampling.Yuv420 }, 8, 8), (new() { MatrixCoefficients = 16 }, 8, 8), (new() { Lossless = true, MatrixCoefficients = 6 }, 8, 8),
                 (new() { Lossless = true, Chroma = ChromaSampling.Yuv420 }, 8, 8), (new() { GridColumns = -1 }, 8, 8), (new() { GridColumns = 257 }, 8, 8), (new() { GridColumns = 2 }, 100, 100),
-                (new() { GridRows = 2 }, 129, 129), (new() { InputFormat = PixelFormat.Rgba16 }, 130, 130),
+                (new() { GridRows = 2 }, 129, 129), (new() { GridColumns = 2, Chroma = across }, 129, 130), (new() { Lossless = true, Chroma = across }, 8, 8), (new() { InputFormat = PixelFormat.Rgba16 }, 130, 130),
             })
                 await ThrowsAsync<ArgumentException>(() => enc.EncodeAsync(small.AsMemory(0, w * h * 4), w, h, o), $"{o}");
             await ThrowsAsync<ArgumentException>(() => enc.EncodeAnimationAsync(small, 130, 65, 2, new() { GridColumns = 2 }), "an animation with a grid");
@@ -244,6 +248,7 @@ public abstract partial class CodecsTestBase
             {
                 ("lossless animation", 131, 99, AvifLook.SoftEdge, new() { Lossless = true }, 99), ("lossless grey animation", 96, 64, AvifLook.Grey, new() { Lossless = true, MatrixCoefficients = 16, BitDepth = 10 }, 99),
                 ("animation, 10 bits, 4 4 4", 131, 99, AvifLook.SoftEdge, new() { BitDepth = 10, Chroma = ChromaSampling.Yuv444, MatrixCoefficients = 1 }, 30), ("animation, 12 bits", 96, 64, AvifLook.Colour, new() { BitDepth = 12 }, 30),
+                ("animation, 4 2 2", 98, 65, AvifLook.Colour, new() { Chroma = ChromaSampling.Yuv422 }, 30),
             })
                 try
                 {

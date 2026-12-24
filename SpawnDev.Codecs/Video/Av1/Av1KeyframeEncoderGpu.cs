@@ -269,22 +269,22 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
     private static int ReconLength(int width, int height) => Coded(width) * Coded(height) * 3 / 2;
 
     /// <summary>Output slot of one tile: <see cref="BytesPerLeaf"/> per 16x16 leaf slot of the largest tile, plus slack.</summary>
-    internal static int TileCapacity(Av1TileLayout tiles, bool fullChroma = false) =>
-        checked(tiles.TileWidthSb * tiles.TileHeightSb * 16 * BytesPerLeaf * (fullChroma ? 2 : 1) + 256);
+    internal static int TileCapacity(Av1TileLayout tiles, ChromaSampling chroma = ChromaSampling.Yuv420) =>
+        checked(tiles.TileWidthSb * tiles.TileHeightSb * 16 * BytesPerLeaf * (chroma == ChromaSampling.Yuv420 ? 1 : 2) + 256);
 
     /// <summary>
     /// Size in bytes of the output buffer one encoded keyframe needs for a <paramref name="width"/> x
     /// <paramref name="height"/> picture, whatever the tile size (the batch overload strides its slots by it).
     /// </summary>
-    public static int GetMaxEncodedSize(int width, int height) => MaxEncodedSize(width, height, fullChroma: false);
+    public static int GetMaxEncodedSize(int width, int height) => MaxEncodedSize(width, height, ChromaSampling.Yuv420);
 
-    /// <summary><see cref="GetMaxEncodedSize"/>, also of 4:4:4, which has twice the samples.</summary>
-    internal static int MaxEncodedSize(int width, int height, bool fullChroma)
+    /// <summary><see cref="GetMaxEncodedSize"/>, also of 4:4:4, which has twice the samples, and 4:2:2.</summary>
+    internal static int MaxEncodedSize(int width, int height, ChromaSampling chroma)
     {
         RequireSupportedSize(width, height);
         long sbCols = (Coded(width) + 63) >> 6, sbRows = (Coded(height) + 63) >> 6;
         // per superblock: its 16 leaf slots, the slack of a tile of its own and that tile's size prefix
-        return checked((int)(sbCols * sbRows * ((fullChroma ? 32L : 16L) * BytesPerLeaf + 256 + Av1ObuAssembleKernel.TileSizeBytes) + BlobCapacity + 16));
+        return checked((int)(sbCols * sbRows * ((chroma == ChromaSampling.Yuv420 ? 16L : 32L) * BytesPerLeaf + 256 + Av1ObuAssembleKernel.TileSizeBytes) + BlobCapacity + 16));
     }
 
     /// <summary>The walker's parameters for a frame size and tile grid, and the ints of a tile's range coder state.</summary>
