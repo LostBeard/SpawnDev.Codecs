@@ -27,6 +27,12 @@ internal static partial class Av1ParseKernels
     internal static int PalettePosition(int cols8, int miRow, int miCol) => ((miRow >> 1) + (miCol & 1)) * cols8 + (miCol >> 1) + (miRow & 1);
 
     /// <summary>
+    /// Pixels in a row (rows in a plane) of the color maps, for a frame of <paramref name="mi"/> 4x4 units: whole 64x64 areas. A block may lie over the right or the bottom edge by
+    /// almost half its size, and <see cref="ReadColorMap"/> writes all of it.
+    /// </summary>
+    internal static int ColorMapSide(int mi) => ((mi + 15) & ~15) * 4;
+
+    /// <summary>
     /// av1_get_palette_cache into loc[<paramref name="cacheAt"/> ..] (local, 16). <paramref name="aboveMi"/> / <paramref name="leftMi"/>:
     /// the neighbouring cells' mode-info offsets or -1; the above one is not used across a 64x64 row boundary.
     /// </summary>

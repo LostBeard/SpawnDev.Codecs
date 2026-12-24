@@ -47,7 +47,7 @@ internal static class Av1FrameMeta
     public const int Error = 276;            // first error any tile hit (Av1DecodeError)
     // Regions of the state buffer (int offsets), set by the host for the frame's size.
     public const int PalettePoolAt = 277;    // 24 ints (8 Y, 8 U, 8 V colors) per 8x8 position, where a block's is: Av1ParseKernels.PaletteAt
-    public const int ColorMapAt = 278;       // 2 planes (Y, then the UV map), MiCols * 4 x MiRows * 4 ints each (pixel footprint)
+    public const int ColorMapAt = 278;       // 2 planes (Y, then the UV map), an int per pixel, whole 64x64 areas each (Av1ParseKernels.ColorMapSide)
     public const int LrUnitsAt = 279;        // 3: per plane, Av1LrUnit records (LrUnitCols x LrUnitRows)
     public const int TileStateAt = 282;      // Av1TileState.Stride ints per tile
     public const int AboveAt = 283;          // above contexts (Av1Above), per tile column range by mi col

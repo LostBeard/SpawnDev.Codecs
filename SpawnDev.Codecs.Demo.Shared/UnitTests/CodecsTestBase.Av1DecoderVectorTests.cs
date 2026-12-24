@@ -884,6 +884,7 @@ public abstract partial class CodecsTestBase
     /// <summary>
     /// Files with palettes (TestData/Av1Palette, scripts/video/make_av1_palette_fixtures.py), 4:2:0 and 4:4:4: every picture is libdav1d's. 1.1.17 to 1.1.20 had them wrong:
     /// pair_*: two 4x16 (16x4) blocks of one 8x8 column (row) shared one palette, and both were drawn with the colours of the second.
+    /// edge_*: the color map of a block over the right or the bottom edge was written over what comes after it in memory.
     /// </summary>
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task Av1DecoderGpu_Palettes_MatchDav1d()
@@ -953,6 +954,20 @@ public abstract partial class CodecsTestBase
                 }
             }
         Console.WriteLine($"[report] {checks} blocks, each with its own palette position");
+    }
+
+    /// <summary>The color maps have room for every block that starts inside a frame, whatever the frame's size.</summary>
+    [TestMethod(Timeout = 60000)]
+    public async Task Av1Palette_ColorMapsHoldBlocksOverTheEdge()
+    {
+        await Task.CompletedTask;
+        for (int mi = 2; mi <= 70; mi += 2)
+        {
+            int side = SpawnDev.Codecs.Video.Av1.Decoder.Av1ParseKernels.ColorMapSide(mi);
+            for (int block = 1; block <= 16; block *= 2)
+                for (int at = 0; at < mi; at += block)
+                    True((at + block) * 4 <= side, $"a frame of {mi * 4}: the block of {block * 4} at {at * 4} ends behind the map's {side}");
+        }
     }
 
     /// <summary>av1hdr_dump.c's inter-frame "mii=" hash over the mode-info grid (fields by block kind).</summary>

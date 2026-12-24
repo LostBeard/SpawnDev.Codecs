@@ -18,6 +18,8 @@
   had freed the buffer of the tiles and used it again, unless the new picture needed a larger one. A new encoder for every size was not affected.
 - **FIXED: AV1 pictures with palettes in 4x16 or 16x4 blocks were decoded with wrong colours** (`Av1DecoderGpu` and the loaders, since 1.1.17): two such blocks shared one
   palette. libaom writes them for screen content and for drawings with few colours, 4:2:0 at its default settings included. The pictures are libdav1d's now.
+- **FIXED: AV1 pictures with a palette block over the right or the bottom edge were decoded wrong** (since 1.1.17): the part outside the picture was written over the left edge of
+  the next rows, over the top of the chroma planes, or over the parameters of the loop restoration. Sizes of whole 64x64 areas were not affected.
 - **FIXED: VP9 files in BT.709 loaded with the colours of BT.601** (`WebMVideoLoaderGpu`, `VideoLoaderGpu`; since 1.1.0): the loaders did not
   look at the colour space in VP9's frame headers. They now convert by the matrix and range it names, as ffmpeg and ComfyUI do; `Vp9PictureFormat` has
   `ColorSpace`, `MatrixCoefficients` and `FullRange`. VP9 in MP4 reports the transfer characteristics its container names.

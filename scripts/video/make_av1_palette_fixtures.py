@@ -2,7 +2,9 @@
 
 1. pair_*: AV1 allows a palette for every block from 8x8 to 64x64 and also for 4x16 and 16x4 (libaom av1_allow_palette), two of which start in one 8x8 position. The pictures
    consist of whole 64x64 areas, so that no block lies over an edge.
-The pictures are ffmpeg's own test pictures, written by its libaom-av1. videos.tsv: per file the size, the pixel format and one MD5 per picture of the planes as ffmpeg's libdav1d
+2. edge_*: a block may lie over the right or the bottom edge of the picture by almost half its size, and all of its color map is decoded. These were written over the maps of the
+   next rows (right), of the chroma planes (bottom, 4:2:0) and over the parameters of the loop restoration (bottom, 4:4:4). libaom wrote no 4x16 and 16x4 blocks here.
+The pictures are ffmpeg's own test pictures, or few colours in a pattern, written by its libaom-av1. videos.tsv: per file the size, the pixel format and one MD5 per picture of the planes as ffmpeg's libdav1d
 decodes them (samples above 8 bits as 16-bit little endian). libaom's decoder has to give the same, or this script stops.
 
 Usage: python make_av1_palette_fixtures.py <repo root>
@@ -21,10 +23,17 @@ def ffmpeg(*args):
 
 
 SCREEN = 'tune-content=screen'
+EDGE = SCREEN + ':enable-1to4-partitions=0'
+COLOURS = (",geq=lum='50+45*mod(floor(X/5)+3*floor(Y/7)+floor(X*Y/90),4)':cb='90+25*mod(floor(X/6)+floor(Y/4),3)'"
+           ":cr='100+20*mod(floor(X/4)+2*floor(Y/9),4)'")
 # name, picture, width, height, filter after the conversion to the pixel format, pixel format, pictures, quality, libaom parameters
 files = [
     ('pair_420', 'testsrc2', 192, 128, '', 'yuv420p', 2, 20, SCREEN),
     ('pair_444', 'testsrc2', 256, 192, '', 'yuv444p', 1, 15, SCREEN),
+    ('edge_right_420', 'testsrc2', 168, 72, '', 'yuv420p', 2, 35, EDGE),
+    ('edge_right_444', 'testsrc2', 98, 66, '', 'yuv444p', 2, 30, EDGE),
+    ('edge_bottom_420', 'color', 64, 88, COLOURS, 'yuv420p', 1, 30, EDGE),
+    ('edge_bottom_444', 'color', 64, 48, COLOURS, 'yuv444p', 1, 50, EDGE),
 ]
 with open(os.path.join(out, 'videos.tsv'), 'w', newline='\n') as f:
     for name, picture, w, h, after, pixels, count, crf, params in files:

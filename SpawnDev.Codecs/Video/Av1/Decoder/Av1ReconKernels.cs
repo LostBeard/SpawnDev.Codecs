@@ -282,8 +282,8 @@ internal static class Av1ReconKernels
             else if (palette)
             {
                 // palette: dst = palette[color map]
-                int mapStride = miCols * 4;
-                int mapAt = st[Av1FrameMeta.ColorMapAt] + (plane != 0 ? mapStride * miRows * 4 : 0)
+                int mapStride = Av1ParseKernels.ColorMapSide(miCols);
+                int mapAt = st[Av1FrameMeta.ColorMapAt] + (plane != 0 ? mapStride * Av1ParseKernels.ColorMapSide(miRows) : 0)
                     + ((bMiRow * 4) >> ssy) * mapStride + ((bMiCol * 4) >> ssx);
                 int colors = Av1ParseKernels.PaletteAt(st, 0, bMiRow, bMiCol) + plane * 8;
                 int x0 = colOff * 4, y0 = rowOff * 4;
