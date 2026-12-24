@@ -9,7 +9,7 @@
 // (Tops): from there on both are the same. Mostly that is after a few matches. Once no entry differs, the matches are LZ4's.
 //
 // A block without a frame goes on from wave to wave: the exit of the last segment is kept in front of the states (the slot of the segment before the wave).
-// Matches and searches go on behind the wave's end there, where nothing is known but the data. The links and repeats reach a little further than the wave (Ahead),
+// Matches and searches go on behind the wave's end there, where nothing is known but the data. The links and repeats reach a little further than the wave (Beyond),
 // which is enough for levels 10 to 12. The others look for a better match at the end of the one they have, however long that is: from there the thread itself goes
 // back through the data to the last position with the same hash (PHop). How far the data go on to repeat there at some distance is written down in a table (behind
 // the links) that all segments and all later waves read, for a repeat can be as long as the whole input.
@@ -63,7 +63,7 @@ internal static class Lz4ParseKernels
     /// <summary>Places for sequences behind a segment's end: all of a window's, or the one or two that are pending.</summary>
     public const int OptimalOverhang = Window / 4 + 2, Overhang = 16;
     /// <summary>Positions behind a wave that get links and repeats too if the block goes on there: more than a window, and whole chunks.</summary>
-    public const int Ahead = 8 * Lz4RepeatKernels.Chunk;
+    public const int Beyond = 8 * Lz4RepeatKernels.Chunk;
 
     // LZ4's prices, in bytes.
     private static int LiteralsPrice(int literals)

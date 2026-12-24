@@ -154,7 +154,7 @@ internal sealed class Lz4BlockEncoder : IDisposable
     private int WaveOf(int block, bool plain) => plain ? Math.Max(1, _wave / L.Segment) * L.Segment : Math.Max(1, _wave / block) * block;
 
     /// <summary>Positions of a wave with links and repeats, if so many bytes are left: some of the next wave's too if a block goes on there.</summary>
-    private static int Positions(int left, int wave, bool plain) => (int)Math.Min(left, (long)wave + (plain ? P.Ahead : 0));
+    private static int Positions(int left, int wave, bool plain) => (int)Math.Min(left, (long)wave + (plain ? P.Beyond : 0));
 
     private static bool NeedsLinks(Lz4FrameOptions o, bool plain) => !o.Dictionary.IsEmpty && (o.Level > 2 || (o.Level == 2 && !plain));
 
