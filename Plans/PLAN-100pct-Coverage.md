@@ -45,7 +45,7 @@ All three encoders in files: one quantizer, a bitrate in one or two passes, a pl
 | Codec | Decompress | Compress |
 |---|---|---|
 | zlib/DEFLATE | complete: zlib, gzip with several members, raw, dictionaries (part107, `DeflateDecoderGpu`, not run yet) | every setting of zlib 1.3.1, byte for byte (part107, `DeflateEncoderGpu`, not run yet) |
-| LZ4 | complete but for dictionaries and blocks without a frame | every level, block size and linked blocks, as liblz4 1.10.0, byte for byte (part109, not run yet); missing: dictionaries, blocks without a frame |
+| LZ4 | complete, with dictionaries and blocks without a frame (part110, not run yet) | every level, block size and linked blocks, as liblz4 1.10.0, byte for byte (part109, not run yet); missing: dictionaries, blocks without a frame |
 | GDeflate | complete | levels 0-4 (reference 1-12) |
 | Snappy, shuffle/bitshuffle | complete | complete |
 

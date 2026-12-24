@@ -85,7 +85,8 @@ def main(testdata):
     off_at = q + lit
     blk[off_at] = 0xFF; blk[off_at + 1] = 0xFF
     add("bad_offset", "text", 200_000, 22, bytes(blk), "BadOffset")
-    add("bad_dictionary", "text", 200_000, 22, flip(nochk, 4, 0x01), "DictionaryNotSupported")
+    # the header is taken to be four bytes longer, so its checksum is wrong (frames that do name a dictionary: Lz4DictionaryTests)
+    add("bad_dictionary", "text", 200_000, 22, flip(nochk, 4, 0x01), "HeaderChecksum")
 
     with open(os.path.join(out, "manifest.tsv"), "w", newline="\n") as m:
         m.write("# liblz4 " + lz4.library_version_string() + "\n")

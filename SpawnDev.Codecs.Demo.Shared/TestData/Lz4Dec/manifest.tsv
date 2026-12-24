@@ -22,4 +22,4 @@ bad_truncated	text	200000	21	Truncated
 bad_block_checksum	text	200000	21	BlockChecksum	
 bad_content_checksum	text	200000	21	ContentChecksum	
 bad_offset	text	200000	22	BadOffset	
-bad_dictionary	text	200000	22	DictionaryNotSupported	
+bad_dictionary	text	200000	22	HeaderChecksum	

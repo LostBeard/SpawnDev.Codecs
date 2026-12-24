@@ -63,6 +63,36 @@ API int lz4ref_block(const char* src, int size, int level, int favorDecSpeed, ch
     }
 }
 
+/* The same with a dictionary, prepared as for a frame: LZ4_loadDictSlow, or LZ4_loadDictHC at the same level. */
+API int lz4ref_block_dict(const char* src, int size, int level, int favorDecSpeed, const char* dict, int dictSize, char* out, int capacity)
+{
+    int n;
+    if (level < 2)
+    {
+        LZ4_stream_t* st = LZ4_createStream();
+        LZ4_loadDictSlow(st, dict, dictSize);
+        n = LZ4_compress_fast_continue(st, src, out, size, capacity, level < 0 ? -level + 1 : 1);
+        LZ4_freeStream(st);
+    }
+    else
+    {
+        LZ4_streamHC_t* st = LZ4_createStreamHC();
+        LZ4_resetStreamHC_fast(st, level);
+        LZ4_favorDecompressionSpeed(st, favorDecSpeed);
+        LZ4_loadDictHC(st, dict, dictSize);
+        LZ4_favorDecompressionSpeed(st, favorDecSpeed);
+        n = LZ4_compress_HC_continue(st, src, out, size, capacity);
+        LZ4_freeStreamHC(st);
+    }
+    return n;
+}
+
+/* Returns the size of the data, or something below 0. */
+API int lz4ref_unblock(const char* src, int size, const char* dict, int dictSize, char* out, int capacity)
+{
+    return LZ4_decompress_safe_usingDict(src, out, size, capacity, dict, dictSize);
+}
+
 API int lz4ref_block_bound(int size) { return LZ4_compressBound(size); }
 
 /* Returns the size of the data, or -1. */

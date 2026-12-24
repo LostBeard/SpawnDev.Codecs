@@ -493,6 +493,9 @@ and on data where that is slow one thread goes ahead. **Levels 4 to 9 are theref
 | `FavorDecompressionSpeed` | false | levels 10 to 12: slightly larger files that are read faster |
 | `StoreContentSize`, `BlockChecksum`, `ContentChecksum` | true, false, false | the frame's optional fields |
 
+`Lz4FrameDecompressorGpu` reads dictionaries (`Lz4DecodeOptions.Dictionary`; `ReadFrameInfo` gives the number of the one a frame needs) and blocks without a frame, as
+`LZ4_compress_default` and `LZ4_compress_HC` write them (`DecompressBlockAsync`; such a block does not say how long its content is).
+
 **Blocks of 64 KB of their own suit an accelerator best**: at the fast levels each has a thread, and `Lz4FrameDecompressorGpu` reads them side by side. With larger or linked blocks the
 fast levels are found in rounds, as the table a position is looked up in depends on everything before it in the block. At levels 3 to 12 the size of the blocks matters less: these are cut
 into pieces that are worked on side by side, and corrected where they meet.

@@ -13,6 +13,8 @@ _dll.lz4ref_frame.argtypes = [ctypes.c_char_p, ctypes.c_longlong, ctypes.POINTER
 _dll.lz4ref_frame_bound.argtypes = [ctypes.c_longlong, ctypes.c_int]
 _dll.lz4ref_unframe.argtypes = [ctypes.c_char_p, ctypes.c_longlong, ctypes.c_char_p, ctypes.c_longlong, ctypes.c_char_p, ctypes.c_longlong]
 _dll.lz4ref_block.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+_dll.lz4ref_block_dict.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+_dll.lz4ref_unblock.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
 
 
 def version():
@@ -38,9 +40,20 @@ def unframe(data, size, dictionary=b""):
     return out.raw[:n]
 
 
-def block(raw, level=0, favor_dec_speed=False, capacity=None):
+def block(raw, level=0, favor_dec_speed=False, capacity=None, dictionary=b""):
     """A block without a frame, or b"" if it does not fit."""
     capacity = _dll.lz4ref_block_bound(len(raw)) if capacity is None else capacity
     out = ctypes.create_string_buffer(max(1, capacity))
-    n = _dll.lz4ref_block(bytes(raw), len(raw), level, favor_dec_speed, out, capacity)
+    if dictionary:
+        n = _dll.lz4ref_block_dict(bytes(raw), len(raw), level, favor_dec_speed, bytes(dictionary), len(dictionary), out, capacity)
+    else:
+        n = _dll.lz4ref_block(bytes(raw), len(raw), level, favor_dec_speed, out, capacity)
     return out.raw[:max(n, 0)]
+
+
+def unblock(data, size, dictionary=b""):
+    out = ctypes.create_string_buffer(size + 1)
+    n = _dll.lz4ref_unblock(bytes(data), len(data), bytes(dictionary), len(dictionary), out, size)
+    if n < 0:
+        raise ValueError("LZ4 error")
+    return out.raw[:n]

@@ -2,7 +2,7 @@
 //
 // LZ4 decompressor on the accelerator for the LZ4 frame format (lz4_Frame_format.md 1.6.x): any block size (64 KB ..
 // 4 MB), independent or linked blocks, block / content checksums, content size, skippable frames, concatenated frames,
-// and the legacy frame format (lz4 -l). Dictionary frames (dictID) are refused. Every check fails with the reason.
+// and the legacy frame format (lz4 -l), dictionaries, and blocks without a frame. Every check fails with the reason.
 //
 // Stages, none of which grows a launch with the input:
 //   1. Walk (one thread, WalkHops headers per launch): frame headers (header checksum verified) and block headers, into a
@@ -14,13 +14,16 @@
 //      back the total and checks it against the output.
 //   4. Decode: independent blocks one thread each, DecodeBudget output bytes per launch (match copies resume mid-match);
 //      linked blocks (which may copy from the previous blocks' output) by one thread in block order, same budget. Offsets
-//      are checked against the data decoded so far (and, linked, the frame's earlier output, up to 64 KB back).
+//      are checked against the data decoded so far (and, linked, the frame's earlier output, up to 64 KB back). A dictionary
+//      stands before each independent block, or before the first block of a linked frame.
 //   5. Checks: block checksums (XXH32 of the stored bytes, one thread per block, resumable), content size, content
 //      checksum (XXH32 of the frame's output, one thread per frame, resumable).
 // The host reads back a handful of ints (counts, the total length, one error word) and nothing else.
 //
 // API shape: the same three overloads as the codecs (ArrayView1D / managed / browser TypedArray).
 
+using System.Buffers.Binary;
+using System.Numerics;
 using System.Runtime.Versioning;
 using ILGPU;
 using ILGPU.Runtime;
@@ -62,7 +65,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     // prm ints.
     internal const int PLength = 0, PPos = 1, PState = 2, PBlocks = 3, PFrames = 4, PRecord = 5, PError = 6, PErrorAt = 7,
         PTotal = 8, PLayoutBlock = 9, PLayoutPos = 10, PCurFrame = 11, PCurFlags = 12, PCurMax = 13, PCapBlocks = 14, PCapFrames = 15,
-        PLinkedBlock = 16, PLinkedNext = 17, PMaxStored = 18, PMaxSeen = 19;
+        PLinkedBlock = 16, PLinkedNext = 17, PMaxStored = 18, PMaxSeen = 19, PDictionary = 20, PDictionaryId = 21, PCheckDictionary = 22;
     internal const int PrmInts = 24;
     // Walk states.
     internal const int WMagic = 0, WBlocks = 1, WLegacy = 2, WDone = 3;
@@ -71,8 +74,12 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     public enum Lz4Error
     {
         None = 0, Truncated = 1, BadMagic = 2, BadVersion = 3, ReservedBits = 4, BadBlockSizeId = 5, HeaderChecksum = 6,
-        DictionaryNotSupported = 7, BlockTooLarge = 8, BadSequence = 9, BadOffset = 10, OutputTooSmall = 11,
+        /// <summary>The frame names a dictionary, and none was given (<see cref="Lz4DecodeOptions.Dictionary"/>).</summary>
+        DictionaryMissing = 7,
+        BlockTooLarge = 8, BadSequence = 9, BadOffset = 10, OutputTooSmall = 11,
         BlockChecksum = 12, ContentChecksum = 13, ContentSize = 14, TooLarge = 15, Empty = 16,
+        /// <summary>The frame names another dictionary than <see cref="Lz4DecodeOptions.DictionaryId"/>.</summary>
+        WrongDictionary = 17,
     }
 
     private readonly Accelerator _accelerator;
@@ -82,14 +89,14 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _walk = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _scan = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>> _layout = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _decode = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _decode = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _blockCheck = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>> _frameCheck = null!;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _prm;
     private MemoryBuffer1D<int, Stride1D.Dense>? _blocks, _frames;
     // Stand-in tables of the counting walk (never written; WebGPU refuses one buffer bound to two read_write slots).
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _noBlocks, _noFrames;
-    private readonly StageBuffer<byte> _stageIn, _stageOut;
+    private readonly StageBuffer<byte> _stageIn, _stageOut, _dictionary;
 
     /// <summary>Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public Lz4FrameDecompressorGpu(Accelerator accelerator)
@@ -102,6 +109,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         _noFrames = accelerator.Allocate1D<int>(1);
         _stageIn = new StageBuffer<byte>(accelerator);
         _stageOut = new StageBuffer<byte>(accelerator);
+        _dictionary = new StageBuffer<byte>(accelerator);
     }
 
     /// <summary>Compiles the kernels now (the first call does otherwise). Awaited loads: each compile yields to the
@@ -122,7 +130,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
             async () => _walk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(WalkKernel),
             async () => _scan = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(ScanKernel),
             async () => _layout = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>>(LayoutKernel),
-            async () => _decode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(DecodeKernel),
+            async () => _decode = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(DecodeKernel),
             async () => _blockCheck = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(BlockCheckKernel),
             async () => _frameCheck = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>>(FrameCheckKernel));
     }
@@ -148,20 +156,27 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     /// <paramref name="output"/>; returns the decompressed length. Throws <see cref="Lz4FormatException"/> for a bad frame
     /// (including output too small).
     /// </summary>
-    public async Task<int> DecompressAsync(ArrayView1D<byte, Stride1D.Dense> input, int length, ArrayView1D<byte, Stride1D.Dense> output)
+    public async Task<int> DecompressAsync(ArrayView1D<byte, Stride1D.Dense> input, int length, ArrayView1D<byte, Stride1D.Dense> output, Lz4DecodeOptions? options = null)
     {
+        SetDictionary(options);
         int total = await PrepareAsync(input, length);
         if (total > output.Length) throw new Lz4FormatException(Lz4Error.OutputTooSmall, total);
         await DecodeAsync(input, length, output, total);
         return total;
     }
 
-    /// <summary>The decompressed length of the frames in <paramref name="input"/> (walks and scans them; no output written).</summary>
-    public Task<int> GetDecompressedLengthAsync(ArrayView1D<byte, Stride1D.Dense> input, int length) => PrepareAsync(input, length);
+    /// <summary>The decompressed length of the frames in <paramref name="input"/> (walks and scans them; no output written). No dictionary is needed for it.</summary>
+    public Task<int> GetDecompressedLengthAsync(ArrayView1D<byte, Stride1D.Dense> input, int length)
+    {
+        _dictionaryLength = AnyDictionary;
+        _dictionaryId = null;
+        return PrepareAsync(input, length);
+    }
 
     /// <summary>Decompresses <paramref name="frame"/> into a new array.</summary>
-    public async Task<byte[]> DecompressAsync(ReadOnlyMemory<byte> frame)
+    public async Task<byte[]> DecompressAsync(ReadOnlyMemory<byte> frame, Lz4DecodeOptions? options = null)
     {
+        SetDictionary(options);
         var src = _stageIn.Ensure(frame.Length);
         if (frame.Length > 0) DeviceTransfer.Upload(src, frame.Span);
         int total = await PrepareAsync(src, frame.Length);
@@ -172,9 +187,10 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
 
     /// <summary>Decompresses the bytes of <paramref name="frame"/> into a new Uint8Array (never on the .NET heap); the caller disposes it.</summary>
     [SupportedOSPlatform("browser")]
-    public async Task<Uint8Array> DecompressAsync(TypedArray frame)
+    public async Task<Uint8Array> DecompressAsync(TypedArray frame, Lz4DecodeOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(frame);
+        SetDictionary(options);
         if (frame.ByteLength > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(frame), "At most 2^31 - 1 bytes per call.");
         int length = (int)frame.ByteLength;
         var src = _stageIn.Ensure(length);
@@ -186,8 +202,151 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     }
 
     // ------------------------------------------------------------------
+    // Blocks without a frame
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Decompresses the first <paramref name="length"/> bytes of <paramref name="block"/>, one block without a frame (what <c>LZ4_compress_default</c> and <c>LZ4_compress_HC</c>
+    /// write), into <paramref name="output"/>; returns the decompressed length. Such a block does not say how much it holds: the reader has to know, or to give enough room.
+    /// Throws <see cref="Lz4FormatException"/> for damaged data and if the output is too small.
+    /// </summary>
+    public async Task<int> DecompressBlockAsync(ArrayView1D<byte, Stride1D.Dense> block, int length, ArrayView1D<byte, Stride1D.Dense> output, Lz4DecodeOptions? options = null)
+    {
+        SetDictionary(options);
+        int total = await PrepareBlockAsync(block, length, (int)Math.Min(output.Length, int.MaxValue));
+        await DecodeAsync(block, length, output, total);
+        return total;
+    }
+
+    /// <summary>Decompresses <paramref name="block"/>, one block without a frame, that holds up to <paramref name="maxLength"/> bytes.</summary>
+    public async Task<byte[]> DecompressBlockAsync(ReadOnlyMemory<byte> block, int maxLength, Lz4DecodeOptions? options = null)
+    {
+        SetDictionary(options);
+        var src = _stageIn.Ensure(block.Length);
+        if (block.Length > 0) DeviceTransfer.Upload(src, block.Span);
+        int total = await PrepareBlockAsync(src, block.Length, maxLength);
+        var dst = _stageOut.Ensure(total);
+        await DecodeAsync(src, block.Length, dst, total);
+        return await DeviceTransfer.DownloadAsync(dst, total);
+    }
+
+    /// <inheritdoc cref="DecompressBlockAsync(ReadOnlyMemory{byte}, int, Lz4DecodeOptions?)"/>
+    /// <remarks>The bytes never lie on the .NET heap; the caller disposes the result.</remarks>
+    [SupportedOSPlatform("browser")]
+    public async Task<Uint8Array> DecompressBlockAsync(TypedArray block, int maxLength, Lz4DecodeOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(block);
+        SetDictionary(options);
+        if (block.ByteLength > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(block), "At most 2^31 - 1 bytes per call.");
+        int length = (int)block.ByteLength;
+        var src = _stageIn.Ensure(length);
+        if (length > 0) DeviceTransfer.Upload(src, block);
+        int total = await PrepareBlockAsync(src, length, maxLength);
+        var dst = _stageOut.Ensure(total);
+        await DecodeAsync(src, length, dst, total);
+        return await DeviceTransfer.DownloadUint8ArrayAsync(dst, total);
+    }
+
+    /// <summary>
+    /// What the first frame's header says, above all which dictionary it needs. Skippable frames before it are passed over; only the header's bytes have to be there. Throws
+    /// <see cref="Lz4FormatException"/> if there is none.
+    /// </summary>
+    public static Lz4FrameInfo ReadFrameInfo(ReadOnlySpan<byte> data)
+    {
+        long at = 0;
+        while (true)
+        {
+            var d = at < data.Length ? data[(int)at..] : default;
+            if (d.Length < 4) throw new Lz4FormatException(data.IsEmpty ? Lz4Error.Empty : Lz4Error.Truncated, at);
+            uint magic = BinaryPrimitives.ReadUInt32LittleEndian(d);
+            if (magic == MagicLegacy) return new() { Legacy = true, Offset = (int)at, FirstBlockOffset = (int)at + 4 };
+            if ((magic & 0xFFFFFFF0u) == MagicSkipLow)
+            {
+                if (d.Length < 8) throw new Lz4FormatException(Lz4Error.Truncated, at);
+                at += 8L + BinaryPrimitives.ReadUInt32LittleEndian(d[4..]);
+                continue;
+            }
+            if (magic != MagicFrame) throw new Lz4FormatException(Lz4Error.BadMagic, at);
+            if (d.Length < 7) throw new Lz4FormatException(Lz4Error.Truncated, at);
+            int flags = d[4], size = d[5];
+            if (flags >> 6 != 1) throw new Lz4FormatException(Lz4Error.BadVersion, at + 4);
+            if ((flags & 2) != 0 || (size & 0x8F) != 0) throw new Lz4FormatException(Lz4Error.ReservedBits, at + 4);
+            if (size >> 4 < 4) throw new Lz4FormatException(Lz4Error.BadBlockSizeId, at + 5);
+            bool hasSize = (flags & 8) != 0, hasId = (flags & 1) != 0;
+            int length = 7 + (hasSize ? 8 : 0) + (hasId ? 4 : 0);
+            if (d.Length < length) throw new Lz4FormatException(Lz4Error.Truncated, at);
+            if ((byte)(HeaderHash(d[4..(length - 1)]) >> 8) != d[length - 1]) throw new Lz4FormatException(Lz4Error.HeaderChecksum, at + length - 1);
+            return new()
+            {
+                MaxBlockSize = (Lz4BlockSize)(size >> 4), LinkedBlocks = (flags & 0x20) == 0, BlockChecksum = (flags & 0x10) != 0, ContentChecksum = (flags & 4) != 0,
+                ContentSize = hasSize ? BinaryPrimitives.ReadUInt64LittleEndian(d[6..]) : null, DictionaryId = hasId ? BinaryPrimitives.ReadUInt32LittleEndian(d[(length - 5)..]) : null,
+                Offset = (int)at, FirstBlockOffset = (int)at + length,
+            };
+        }
+    }
+
+    /// <summary>XXH32 of a header, which is shorter than 16 bytes.</summary>
+    private static uint HeaderHash(ReadOnlySpan<byte> d)
+    {
+        unchecked
+        {
+            uint h = 374761393u + (uint)d.Length;
+            for (; d.Length >= 4; d = d[4..]) h = BitOperations.RotateLeft(h + BinaryPrimitives.ReadUInt32LittleEndian(d) * 3266489917u, 17) * 668265263u;
+            foreach (byte b in d) h = BitOperations.RotateLeft(h + b * 374761393u, 11) * 2654435761u;
+            h = (h ^ (h >> 15)) * 2246822519u;
+            h = (h ^ (h >> 13)) * 3266489917u;
+            return h ^ (h >> 16);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Host coordination
     // ------------------------------------------------------------------
+
+    /// <summary>Stands for a dictionary that is not there, where only lengths are asked for.</summary>
+    private const int AnyDictionary = -1;
+    private int _dictionaryLength;
+    private uint? _dictionaryId;
+
+    private void SetDictionary(Lz4DecodeOptions? options)
+    {
+        var dictionary = options?.Dictionary ?? default;
+        // no offset reaches further
+        if (dictionary.Length > 65536) dictionary = dictionary[^65536..];
+        _dictionaryLength = dictionary.Length;
+        _dictionaryId = options?.DictionaryId;
+        _dictionary.Ensure(dictionary.Length);
+        if (dictionary.Length > 0) DeviceTransfer.Upload(_dictionary.View.SubView(0, dictionary.Length), dictionary.Span);
+    }
+
+    /// <summary>The tables of one block without a frame of up to <paramref name="most"/> bytes, and its scan. Returns its length.</summary>
+    private async Task<int> PrepareBlockAsync(ArrayView1D<byte, Stride1D.Dense> block, int length, int most)
+    {
+        await EnsureKernelsAsync();
+        if (length < 0 || length > block.Length) throw new ArgumentOutOfRangeException(nameof(length), $"{length} bytes; the input holds {block.Length}.");
+        if (most < 0) throw new ArgumentOutOfRangeException(nameof(most), "The block's length at most must not be negative.");
+        if (length == 0) throw new Lz4FormatException(Lz4Error.Empty, 0);
+        _blockCount = _frameCount = 1;
+        _maxStored = length;
+        _maxBlock = most;
+        _anyLinked = false;
+        EnsureTables(1, 1);
+        var table = new int[BlockInts];
+        table[BStored] = length;
+        table[BMax] = most;
+        _blocks!.View.SubView(0, BlockInts).CopyFromCPU(table);
+        var frame = new int[FrameInts];
+        frame[FCount] = 1;
+        _frames!.View.SubView(0, FrameInts).CopyFromCPU(frame);
+        var prm = new int[PrmInts];
+        prm[PLength] = length;
+        prm[PBlocks] = 1;
+        prm[PFrames] = 1;
+        prm[PDictionary] = _dictionaryLength;
+        _prm.View.CopyFromCPU(prm);
+        try { return await ScanAsync(block.SubView(0, length)); }
+        catch (Lz4FormatException ex) when (ex.Reason == Lz4Error.BlockTooLarge) { throw new Lz4FormatException(Lz4Error.OutputTooSmall, most); }
+    }
 
     private int _blockCount, _frameCount, _maxStored, _maxBlock;
     private bool _anyLinked;
@@ -215,7 +374,12 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         _maxStored = walked[PMaxStored];
         _maxBlock = walked[PMaxSeen];
         _anyLinked = walked[PLinkedBlock] != 0;
+        return await ScanAsync(data);
+    }
 
+    /// <summary>The blocks' lengths and places. Returns the total decompressed length.</summary>
+    private async Task<int> ScanAsync(ArrayView1D<byte, Stride1D.Dense> data)
+    {
         if (_blockCount > 0)
         {
             int scanSteps = _maxStored / ScanBudget + 2;
@@ -243,6 +407,9 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         prm[PRecord] = record ? 1 : 0;
         prm[PCapBlocks] = record ? _blockCount : 0;
         prm[PCapFrames] = record ? _frameCount : 0;
+        prm[PDictionary] = _dictionaryLength;
+        prm[PDictionaryId] = (int)(_dictionaryId ?? 0);
+        prm[PCheckDictionary] = _dictionaryId is null ? 0 : 1;
         _prm.View.CopyFromCPU(prm);
         var blocks = dummy || _blocks is null ? _noBlocks.View : _blocks.View;
         var frames = dummy || _frames is null ? _noFrames.View : _frames.View;
@@ -293,7 +460,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         int steps = _maxBlock / DecodeBudget + 2;
         for (int s = 0; s < steps; s++)
         {
-            _decode(_blockCount, data, outView, _blocks!.View, _frames!.View, _prm.View, 0);
+            _decode(_blockCount, data, _dictionary.View, outView, _blocks!.View, _frames!.View, _prm.View, 0);
             await _pacer.LaunchedAsync();
         }
         if (_anyLinked)
@@ -301,7 +468,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
             long linkedSteps = (long)total / DecodeBudget + 2L * _blockCount + 2;
             for (long s = 0; s < linkedSteps; s++)
             {
-                _decode(1, data, outView, _blocks!.View, _frames!.View, _prm.View, 1);
+                _decode(1, data, _dictionary.View, outView, _blocks!.View, _frames!.View, _prm.View, 1);
                 await _pacer.LaunchedAsync();
             }
         }
@@ -419,13 +586,20 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
                     if (reserved) { Fail(prm, Lz4Error.ReservedBits, pos + 4); go = false; continue; }
                     int bsid = (bd >> 4) & 7;
                     if (bsid < 4) { Fail(prm, Lz4Error.BadBlockSizeId, pos + 5); go = false; continue; }
-                    if ((flg & 0x01) != 0) { Fail(prm, Lz4Error.DictionaryNotSupported, pos + 4); go = false; continue; }
                     int hlen = 2;
                     bool hasSize = (flg & 0x08) != 0;
+                    bool hasId = (flg & 0x01) != 0;
                     if (hasSize) hlen += 8;
+                    if (hasId) hlen += 4;
                     if (pos + 4 + hlen + 1 > length) { Fail(prm, Lz4Error.Truncated, pos); go = false; continue; }
                     uint hc = (Xxh32Gpu.Hash(d, pos + 4, hlen, 0) >> 8) & 0xFF;
                     if (hc != d[pos + 4 + hlen]) { Fail(prm, Lz4Error.HeaderChecksum, pos + 4 + hlen); go = false; continue; }
+                    if (hasId)
+                    {
+                        if (prm[PDictionary] == 0) { Fail(prm, Lz4Error.DictionaryMissing, pos + hlen); go = false; continue; }
+                        bool other = (prm[PCheckDictionary] != 0) & ((int)Read32(d, pos + hlen) != prm[PDictionaryId]);
+                        if (other) { Fail(prm, Lz4Error.WrongDictionary, pos + hlen); go = false; continue; }
+                    }
                     maxBlock = 1 << (8 + 2 * bsid);
                     fflags = 0;
                     if (hasSize) fflags |= FHasSize;
@@ -600,12 +774,14 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
                         int b = d[ip];
                         ip++;
                         lit += b;
-                        more = b == 255;
+                        // (what is too much is refused below: a thread never reads on for long)
+                        more = (b == 255) & (lit <= end - ip);
                     }
                 }
             }
-            bool litBad = (lit < 0) | (ip + lit > end);
+            bool litBad = (lit < 0) | (lit > end - ip);
             if (litBad) { Fail(prm, Lz4Error.BadSequence, src); go = false; done = true; continue; }
+            if (lit > max - size) { Fail(prm, Lz4Error.BlockTooLarge, src); go = false; done = true; continue; }
             ip += lit;
             size += lit;
             if (ip == end)
@@ -631,13 +807,13 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
                         int b = d[ip];
                         ip++;
                         ml += b;
-                        more = b == 255;
+                        more = (b == 255) & (ml <= max - size);
                     }
                 }
             }
             if (ml < 0) { Fail(prm, Lz4Error.BadSequence, src); go = false; done = true; continue; }
+            if (ml > max - size - 4) { Fail(prm, Lz4Error.BlockTooLarge, src); go = false; done = true; continue; }
             size += ml + 4;
-            if (size > max) { Fail(prm, Lz4Error.BlockTooLarge, src); go = false; done = true; continue; }
         }
         if (size > max) Fail(prm, Lz4Error.BlockTooLarge, src);
         blocks[ba + BIp] = ip;
@@ -687,10 +863,11 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
     /// <summary>
     /// Decode, DecodeBudget output bytes per launch and block (a long literal run or match resumes in the next launch).
     /// mode 0: one thread per block, independent blocks only (a match must stay inside its block). mode 1: one thread walks
-    /// the linked blocks in order (prm[PLinkedNext] = the next one), each match reaching back at most to its frame's start.
+    /// the linked blocks in order (prm[PLinkedNext] = the next one), each match reaching back at most to its frame's start,
+    /// or into the <paramref name="dictionary"/>, which stands before that.
     /// The structure was validated by the scan; the decoder re-checks only what the scan cannot know (match targets).
     /// </summary>
-    private static void DecodeKernel(Index1D idx, ArrayView<byte> d, ArrayView<byte> o, ArrayView<int> blocks, ArrayView<int> frames,
+    private static void DecodeKernel(Index1D idx, ArrayView<byte> d, ArrayView<byte> dictionary, ArrayView<byte> o, ArrayView<int> blocks, ArrayView<int> frames,
         ArrayView<int> prm, int mode)
     {
         if (prm[PError] != 0) return;
@@ -732,8 +909,8 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         int tok = blocks[ba + BTok];
         int end = src + stored;
         int budgetEnd = op + DecodeBudget;
-        int low = dst;
-        if (isLinked) low = frames[blocks[ba + BFrame] * FrameInts + FDst];
+        int origin = dst, known = prm[PDictionary];
+        if (isLinked) origin = frames[blocks[ba + BFrame] * FrameInts + FDst];
         bool done = false;
         if ((flags & BRaw) != 0)
         {
@@ -753,7 +930,11 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
                     int n = matchLeft;
                     if (n > budgetEnd - op) n = budgetEnd - op;
                     int from = dst + op - matchOff;
-                    for (int k = 0; k < n; k++) o[dst + op + k] = o[from + k];
+                    int before = origin - from;
+                    if (before < 0) before = 0;
+                    if (before > n) before = n;
+                    for (int k = 0; k < before; k++) o[dst + op + k] = dictionary[known + from - origin + k];
+                    for (int k = before; k < n; k++) o[dst + op + k] = o[from + k];
                     op += n;
                     matchLeft -= n;
                 }
@@ -810,7 +991,7 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
                         }
                     }
                     ml += 4;
-                    bool bad = dst + op - offset < low;
+                    bool bad = dst + op - offset < origin - known;
                     if (bad) { Fail(prm, Lz4Error.BadOffset, ip); go = false; done = true; continue; }
                     matchOff = offset;
                     matchLeft = ml;
@@ -904,5 +1085,6 @@ public sealed class Lz4FrameDecompressorGpu : IDisposable
         _frames?.Dispose();
         _stageIn.Dispose();
         _stageOut.Dispose();
+        _dictionary.Dispose();
     }
 }
