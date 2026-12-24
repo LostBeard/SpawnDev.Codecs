@@ -57,6 +57,10 @@
   data) with weights of your own, the modes and partitions to choose from, and settings for blocks that compress better afterwards. The blocks are bc7enc's.
 - **NEW: BC7 textures with all eight modes** (`Bc7AllModesEncodeOptions`): every setting of bc7e, Binomial's encoder, and its seven presets from `UltraFast` to `Slowest`, for
   pictures and for data. The blocks are bc7e's. On a film frame `Slowest` is 1.7 dB (data) and 1.3 dB (pictures) above bc7enc's uber level 4.
+- **BETTER: MP3 files with a variable bit rate are smaller, with the same sound to the last bit** (`Mp3EncoderGpu`): their frames use the bit reservoir now, and the scalefactors of
+  every file are written in the form with the fewest bits (preflag, scfsi, scalefac_scale, MPEG-2's three partitions). Files with a constant bit rate get the bits as quality.
+  A frame and the bytes it reaches back to are never more than 1440 bytes, which every decoder has room for.
+- **NEW: MP3 header options** (`Mp3EncodeOptions`): `ChannelMode` (joint, mid / side, stereo, dual channel), `Crc`, `Copyright`, `Original`, `PrivateBit`, `Emphasis`.
 - **NEW: BC1 to BC5 and BC7 textures that compress better** (`BcnRateDistortionGpu`): blocks take over bytes from the blocks before them where that costs little quality, so
   Deflate, LZ4 or GDeflate make a smaller file of them. All settings of bc7enc_rdo, and its blocks; also for BC2, the signed formats and BC1 with alpha, which it does not have.
   On a 1024x1024 BC7 texture the deflated size falls by 13 % at a lambda of 2.
