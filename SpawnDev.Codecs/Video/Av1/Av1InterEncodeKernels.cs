@@ -1305,6 +1305,7 @@ internal static class Av1InterEncodeKernels
     /// <paramref name="mi"/>); their default transform type and its CDF are those of the mode each stands for (Av1Tables.FimodeToIntradir).
     /// With <see cref="WithPalette"/> luma's and chroma's palettes compete too (Av1PaletteKernels, which has worked them out); such a block is DC_PRED.
     /// <paramref name="bsize"/>: the block's size; a 4x4 block has no angle deltas and no palette, and the last of four has the chroma of all.
+    /// With <see cref="WithTypes"/> luma's choice, a palette too, then tries every transform type that a block of its size may have.
     /// Returns the choice's cost (plane 1: U and V together; plane 2: 0; no choice without modes).
     /// </summary>
     /// <remarks>
@@ -1355,6 +1356,13 @@ internal static class Av1InterEncodeKernels
         }
         for (int k = 0; k <= last; k++)
         {
+            if (k == last & plane < 2 & palette != 0)
+            {
+                long cost = Av1PaletteKernels.CostOf(mi, choice, plane, p.BitDepth) + (lambda * ModePrice(tab, pricesAt, mi, cell, above, left, plane, bsize, modes, DcPred, 0, -1, 0, 1) >> 9);
+                if (cost < best) { best = cost; mode = DcPred; delta = 0; txType = 0; filter = -1; }
+                else palette = 0;
+            }
+            bool retype = k == last & plane == 0 & tries > 0 & (modes & WithTypes) != 0;   // the choice's other transform types
             bool cfl = tryCfl & k == tries;   // the CFL candidate
             int fi = k < tries ? -1 : k == last ? filter : tryFilter ? k - tries : -1;   // the filter intra mode, -1: none
             int m = k < tries ? k / 7 : cfl | fi >= 0 ? DcPred : mode, dl = k < tries ? k - k / 7 * 7 - 3 : cfl | fi >= 0 ? 0 : delta;
@@ -1370,8 +1378,9 @@ internal static class Av1InterEncodeKernels
                 bool luma = pl == 0;
                 int x = colAt * 4 >> ssx, y = rowAt * 4 >> ssy, stride = p.ReconWidth >> ssx;
                 int at = (luma ? 0 : pl == 1 ? p.ReconUOff : p.ReconVOff) + y * stride + x;
-                PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m == UvCflPred ? DcPred : m, directional ? dl * 3 : 0, fi, edgeFilter, edgeType, pl, w, h, bsize, miRow, miCol, p, frameP);
-                if (k == last)
+                if (k == last & palette != 0) Av1PaletteKernels.Paint(mi, choice, plane, w, h, bsize, frame, at, stride);
+                else PredictIntra(frame, at, stride, tab, scratch, sAt, txSizeIdx, m == UvCflPred ? DcPred : m, directional ? dl * 3 : 0, fi, edgeFilter, edgeType, pl, w, h, bsize, miRow, miCol, p, frameP);
+                if (k == last & !retype)
                 {
                     // the choice, and CFL's second step over its DC prediction
                     if (m == UvCflPred)
@@ -1409,8 +1418,10 @@ internal static class Av1InterEncodeKernels
                     alpha = num < 0 ? -abs : abs;
                 }
                 int ty = luma ? defType : tab[Av1Tables.UvModeToTxType + m];
-                int trials = cfl ? 3 : luma && ty != 0 ? 2 : 1;
-                long bestAlpha = long.MaxValue;
+                // the types of the block's set, after the one it has (luma's blocks are square: the transform's size is its place in the tables)
+                int set = retype ? Av1LargeTransformKernels.TypeSet(tab, frameP.AllTypes != 0, false, txSizeIdx) : 0, bestType = txType;
+                int trials = retype ? 1 + tab[Av1Tables.NumExtTxSet + set] : cfl ? 3 : luma && ty != 0 ? 2 : 1;
+                long bestAlpha = long.MaxValue, had = 0;
                 for (int t = 0; t < trials; t++)
                 {
                     int al = alpha - 1 + t;
@@ -1426,15 +1437,21 @@ internal static class Av1InterEncodeKernels
                                     - Av1IntraPred.CflPixel(frame[at + r * stride + c], Av1IntraPred.CflQ3(scratch, sAt, r, c) - lumaAvg, al, p.BitDepth));
                             }
                         }
-                    int tt = t == 0 | cfl ? ty : 0;
-                    Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, tt & 1, tt >> 1);
+                    int tt = retype ? (t == 0 ? txType : tab[Av1Tables.ExtTxInv + set * 16 + t - 1]) : t == 0 | cfl ? ty : 0;
+                    Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, tab[Av1Tables.VtxTab + tt], tab[Av1Tables.HtxTab + tt]);
                     // luma's transform type is coded where the block has coefficients
                     int typePrice = 0;
                     if (priced & luma)
                         typePrice = Av1SymbolPrice.Of(tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength),
                             Av1LargeTransformKernels.TypeEntry(tab, frameP.AllTypes != 0, false, txSizeIdx, tt, fi >= 0 ? tab[Av1Tables.FimodeToIntradir + fi] : m));
                     long j = RdCost(ints, w, h, qDc, qAc, lambda, deadZone, priced, typePrice);
-                    if (cfl)
+                    if (retype)
+                    {
+                        if (!priced & t > 0) j += 2 * lambda;   // about what another type than the usual one takes to say
+                        if (t == 0) had = j;
+                        if (j < bestAlpha) { bestAlpha = j; bestType = tt; }
+                    }
+                    else if (cfl)
                     {
                         // an alpha's index: 1 to 9 bits, about one more for each step (default_cfl_alpha_cdf)
                         int mag = al < 0 ? -al : al;
@@ -1448,7 +1465,12 @@ internal static class Av1InterEncodeKernels
                     else if (t == 0) cost0 += j;
                     else cost1 = j;
                 }
-                if (cfl) cost0 += bestAlpha;
+                if (retype)
+                {
+                    txType = bestType;
+                    best += bestAlpha - had;
+                }
+                else if (cfl) cost0 += bestAlpha;
             }
             if (k == last) continue;
             // a mode other than DC: about 2 bits more to code; an angle delta other than 0 about 1 more; CFL's joint sign about 2 more
@@ -1463,17 +1485,6 @@ internal static class Av1InterEncodeKernels
                     (cflU == 0 ? 0 : cflU < 0 ? 3 : 6) + (cflV == 0 ? 0 : cflV < 0 ? 1 : 2) - 1, 0) >> 9;
             if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = cfl ? UvCflPred : m; delta = dl; txType = defType; filter = fi; }
             if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; delta = dl; txType = 0; filter = fi; }
-        }
-        if (plane < 2 & palette != 0)
-        {
-            long cost = Av1PaletteKernels.CostOf(mi, choice, plane, p.BitDepth) + (lambda * ModePrice(tab, pricesAt, mi, cell, above, left, plane, bsize, modes, DcPred, 0, -1, 0, 1) >> 9);
-            if (cost < best) { best = cost; mode = DcPred; delta = 0; txType = 0; filter = -1; }
-            else palette = 0;
-        }
-        if (palette != 0)
-        {
-            int at = PlaneAt(p, plane, miRow, miCol, out int stride);
-            Av1PaletteKernels.Paint(mi, choice, plane, w, h, bsize, frame, at, stride);
         }
         if (plane == 2) return 0;
         // as the decoder keeps them (read_cfl_alphas): idx U << 4 | idx V, the joint sign << 8; signs 0 zero, 1 negative, 2 positive
@@ -1658,7 +1669,8 @@ internal static class Av1InterEncodeKernels
     /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra, the intra edge filter and palettes (<see cref="Av1SequenceTools"/>);
     /// the syntax at its real price instead of about 2 bits a mode (palettes need that); a key frame, whose luma modes have other probabilities. Of a lossless frame's
     /// <see cref="ModePrice"/>: Lossless, and NoCfl for a chroma block that cannot be predicted from luma, whose mode then has other probabilities.</summary>
-    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8, WithPalette = 16, WithPrices = 32, KeyFrame = 64, WithIntra4x4 = 128, Lossless = 256, NoCfl = 512;
+    public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8, WithPalette = 16, WithPrices = 32, KeyFrame = 64, WithIntra4x4 = 128, Lossless = 256, NoCfl = 512,
+        WithTypes = 1024;
 
     /// <summary>
     /// An intra transform block's prediction into <paramref name="frame"/> at <paramref name="at"/>: the decoder's
@@ -1813,19 +1825,18 @@ internal static class Av1InterEncodeKernels
             int lumaTx = small ? 0 : w4 < h4 ? w4 >> 1 : h4 >> 1;   // the largest square in it: 4x4, 8x8, 16x16
             int planes = HasChroma(p, bsize, miRow, miCol) ? Planes(p) : 1;
             // luma's transform type: DCT_DCT of an inter block unless the frame has every type; an intra block's with the CDF of its mode or of the one its filter stands for. Chroma
-            // has an inter block's too; an intra block's are all of the class that DCT_DCT is of
+            // has an inter block's too; an intra block's, by its mode, are all of the class that DCT_DCT is of
             bool inter = mi[own + Av1Mi.RefFrame] > 0;
             int filter = mi[own + Av1Mi.FilterIntra], mode = (filter & 1) != 0 ? tab[Av1Tables.FimodeToIntradir + (filter >> 1)] : mi[own + Av1Mi.YMode];
             int type = inter & p.AllTypes == 0 ? 0 : mi[own + Av1Mi.TxType];
             int typeEntry = Av1LargeTransformKernels.TypeEntry(tab, p.AllTypes != 0, inter, lumaTx, type, mode);
-            if (!inter) type = 0;
             for (int plane = 0; plane < planes; plane++)
             {
                 int ssx = SsX(p, plane), ssy = SsY(p, plane), w = small ? 4 : w4 * 4 >> ssx, h = small ? 4 : h4 * 4 >> ssy;
                 int row = miRow & ~ssy, col = miCol & ~ssx, across = (w << ssx) >> 2, down = (h << ssy) >> 2;
                 Av1LargeTransformKernels.Coefficients<Av1EverySymbol>(tab, coefs, PlaneCoefs(p, slotAt, w4, h4, leaf, plane) + (small ? SmallCoefs(p, plane, miRow, miCol) : 0), true,
                     sym, slotBase, ref n, 0, levels, w, h, plane, Av1FrameSequentialEncodeKernel.GetTxbSkipContext(coefs, p, sbCols, plane, row, col, across, down),
-                    Av1FrameSequentialEncodeKernel.GetDcSignContext(coefs, p, sbCols, plane, row, col, across, down), plane == 0 ? typeEntry : 0, type);
+                    Av1FrameSequentialEncodeKernel.GetDcSignContext(coefs, p, sbCols, plane, row, col, across, down), plane == 0 ? typeEntry : 0, inter | plane == 0 ? type : 0);
             }
         }
     }

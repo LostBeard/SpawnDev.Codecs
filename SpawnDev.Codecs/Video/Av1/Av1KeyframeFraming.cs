@@ -119,13 +119,13 @@ internal static class Av1KeyframeFraming
     internal static byte[] BuildFramingBlob(
         int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen,
         int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
-        Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default)
+        Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default, bool allTypes = false)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null, tools, format);
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null, tools, format));
-        var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities);
+        var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities, allTypes);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
         bOffset = tableLen + candidates.Sum(c => c.Prefix.Length);
@@ -371,7 +371,7 @@ internal static class Av1KeyframeFraming
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) WriteUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int tileSizeBytes, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
-        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed)
+        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, bool allTypes = false)
     {
         var bw = new Av1BitWriter();
 
@@ -415,7 +415,7 @@ internal static class Av1KeyframeFraming
         // ---- warped_motion skipped: frame_might_allow_warped_motion = false on intra ----
 
         // ---- reduced_tx_set ----
-        bw.WriteFlag(true); // reduced_tx_set_used = 1
+        bw.WriteFlag(!allTypes);
 
         // ---- film_grain skipped: SH.FilmGrainParamsPresent=false ----
 

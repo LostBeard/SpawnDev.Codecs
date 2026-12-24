@@ -219,10 +219,13 @@ reference_select = 0, every global motion type IDENTITY.
          (`LosslessNoiseStep`; 0: as before; `Bench_Av1InterFrameEncoder_LosslessAgainstLibaom` has both).
       d. The first two DECODE RIGHT (Velocity, as c), the third is under test; not measured on real clips, off in files: all sixteen transform types of inter blocks (`TransformTypes`, reduced_tx_set 0; AV1_BENCH_TYPES), inter blocks of 16x8 and 8x16
          (`RectangularBlocks`; AV1_BENCH_HALVES), overlapped blocks (`OverlappedBlocks`, OBMC; AV1_BENCH_OVERLAP). Open: 32x16, 16x32 and the narrow shapes; warped motion (a block's model
-         comes from its neighbours' vectors AND sizes, so no neighbour may be merged after the choice; a warped block codes no filter); V_DCT, H_DCT and IDTX for intra blocks.
+         comes from its neighbours' vectors AND sizes, so no neighbour may be merged after the choice; a warped block codes no filter).
 - [~] M12 choices by transformed differences (WRITTEN 2026-12-24, not compiled or measured, off in files: `TransformedCosts`, `TransformedSteps`; AV1_BENCH_TRANSFORMED). Vectors, references, pairs, block
       shapes and intra blocks were chosen by the sum of the pixels' differences. An 8x8 Hadamard transform of them says better what the residual will cost: a gentle slope is cheap to code, noise is not. Scaled
       so that noise has the same sum either way, so the prices of bits keep their meaning. Open: the overlap's and the interpolation filter's choices, which still go by the pixels; the full-pixel search.
+- [~] M13 every transform type for intra blocks (WRITTEN 2026-12-24, not compiled or measured, off in files: `IntraTypes`; AV1_BENCH_INTRATYPES=1). The mode is chosen as before, with its own type or the
+      DCT; then the choice, a palette too, tries every type of its set: five (none at all among them), or V_DCT and H_DCT as well for 8x8 and 4x4 blocks where the frame has every type (with
+      `TransformTypes`, then key frames too). Open: the same for AVIF pictures, if it is worth its time; the type tried together with the mode, not after it.
 - [~] M11 frames coded ahead (design 2026-12-24; steps 1 to 4 WRITTEN the same day, not compiled or measured: `Av1FrameSlots`, `Av1FramesAhead`, `FramesAhead` / `CodeAhead` / `ShowAhead`,
       `VideoFileEncodeOptions.AltRefInterval` and `AltRefLevels`; bench AV1_BENCH_AHEAD, with AV1_BENCH_LAG for libaom's own). The largest gain still open: a later picture is coded first, at a finer quantizer and hidden, and those before it predict from both sides.
       What makes it cheap here: none of it needs order hints. Hidden frames (show_frame 0), show_existing_frame, seven reference names over eight slots and pairs of LAST with ALTREF are all

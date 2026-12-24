@@ -152,6 +152,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool TransformTypes { get; set; }
 
+    /// <summary>
+    /// Intra blocks try every transform type that their size allows on the prediction they chose, not only the one that goes with their mode and the DCT: none at all is good for single pixels and
+    /// text, also over a palette. Five types, and with <see cref="TransformTypes"/> seven for blocks of 8x8 and 4x4, then in key frames too. Not for lossless frames. Needs <see cref="IntraModes"/>.
+    /// </summary>
+    internal bool IntraTypes { get; set; }
+
     /// <summary>What the last inter frame's header says of its vectors and references (diagnostics); the frame meta in <c>_constants</c> has the vectors' part.</summary>
     internal Av1InterSyntax LastSyntax { get; private set; }
 
@@ -1147,7 +1153,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
                         | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
                         | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
-                        | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0),
+                        | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0),
                     qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, Av1TableData.Data.Length, step, next));
             await pacer.LaunchedAsync();
         }
@@ -1194,7 +1200,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (_references.Ahead.Length > 0) throw new InvalidOperationException(StillWaiting);
         _frameRate = (frameRateNum, frameRateDen);
         _undo = null;
-        _p.AllTypes = 0;   // a key frame's header says the reduced sets
+        _p.AllTypes = IntraTypes & TransformTypes & _p.BaseQIndex > 0 ? 1 : 0;   // a key frame's header says the reduced sets, unless its blocks choose from all
         _fill(new Index1D(checked((int)_mvs!.Length)), _mvs.View, Av1InterEncodeKernels.IntraBlock);
         LastIntraPositions = checked((int)_mvs.Length);
         PlaceBlocks();   // every block intra (DC so far) and skipped so far
@@ -1255,7 +1261,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int bOffset, bLen;
         byte[] framing = keyFrame
             ? Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
-                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format)
+                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0)
             : Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
                 LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax,
                 new(_hint, _references.Hints));
@@ -1448,6 +1454,19 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             int m = cell * Av1Mi.Stride, size = mi[m + Av1Mi.BSize] - 1;
             if (mi[m + Av1Mi.RefFrame] > 0 && mi[m + Av1Mi.Skip] == 0 && size <= Av1InterEncodeKernels.Block16x16 && mi[m + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
                 n[mi[m + Av1Mi.TxType]]++;
+        }
+        return n;
+    }
+
+    /// <summary>The last frame's intra blocks with coefficients, by luma's transform type, the decoder's TX_TYPE (diagnostics; one without luma levels counts as what it chose).</summary>
+    internal async Task<int[]> CountIntraTypesAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[16];
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+        {
+            int m = cell * Av1Mi.Stride;
+            if (mi[m + Av1Mi.RefFrame] == 0 && mi[m + Av1Mi.Skip] == 0 && mi[m + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols)) n[mi[m + Av1Mi.TxType]]++;
         }
         return n;
     }

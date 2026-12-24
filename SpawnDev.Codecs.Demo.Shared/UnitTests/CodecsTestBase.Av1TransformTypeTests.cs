@@ -45,6 +45,85 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_TransformTypes_DecodesToTheReconstruction()
         => Av1ChoiceAsync("every transform type", Av1PatternSample, (enc, on) => enc.TransformTypes = on, enc => enc.CountTransformTypesAsync(), 0.995);
 
+    /// <summary>
+    /// Key frames, and inter frames of a new scene, with and without the choice of intra blocks' transform types: from the five of the reduced set and, where the frame has them all, from seven.
+    /// Every frame decodes to the encoder's reconstruction, in our decoder and in ffmpeg's; every type is in use; the key frames have fewer bytes, all in all.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_IntraTypes_DecodesToTheReconstruction()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
+            var failures = new List<string>();
+            var every = new long[2, 16];   // [every type of the frame, type]
+            long[] keys = new long[2];
+            Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), wide = new(Chroma: ChromaSampling.Yuv422), grey = new(Monochrome: true);
+            foreach (var (name, w, h, q, format) in new (string, int, int, int, Av1StreamFormat)[]
+            {
+                ("4:2:0", 208, 146, 60, default), ("4:2:0", 176, 144, 140, default), ("4:4:4, 10 bits", 144, 112, 80, deep), ("4:2:2", 144, 112, 80, wide), ("grey only", 144, 112, 80, grey),
+            })
+                foreach (bool all in new[] { false, true })
+                {
+                    string what = $"{w}x{h} q{q}, {name}, {(all ? "every type" : "the reduced sets")}";
+                    try
+                    {
+                        var tiles = layouts.GetTileLayout(w, h);
+                        var bytes = new long[2, 2];
+                        var used = new int[16];
+                        foreach (bool on in new[] { false, true })
+                        {
+                            using var enc = VideoFileEncoderGpu.NewAv1Encoder(acc);
+                            enc.TransformTypes = all;
+                            enc.IntraTypes = on;
+                            enc.Format = format;
+                            using var dec = new Av1DecoderGpu(acc);
+                            var units = new List<byte[]>();
+                            var recons = new List<byte[]>();
+                            for (int f = 0; f < 3; f++)
+                            {
+                                // another part of the pattern in every frame: little of the last one is of use
+                                int scene = f;
+                                var (y, u, v) = Av1ReferencePicture((a, x, line, _, most) => Av1PatternSample(a, x + scene * 517, line + scene * 233, scene + 1, most), w, h, f, format);
+                                units.Add(f < 2 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles));
+                                recons.Add(await enc.ReadReconAsync());
+                                bytes[on ? 1 : 0, f < 2 ? 0 : 1] += units[f].Length;
+                                if (f < 2) keys[on ? 1 : 0] += units[f].Length;
+                                if (!on) continue;
+                                int[] n = await enc.CountIntraTypesAsync();
+                                for (int t = 0; t < 16; t++) { used[t] += n[t]; every[all ? 1 : 0, t] += n[t]; }
+                            }
+                            string form = $"{what}, {(on ? "with" : "without")} the choice";
+                            for (int f = 0; f < units.Count; f++)
+                            {
+                                var decoded = await dec.DecodePacketAsync(units[f]);
+                                if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{form}, frame {f}: decodes to another picture than the encoder's reconstruction");
+                            }
+                            if (!FfmpegOracle.IsAvailable()) continue;
+                            string pixels = format.Monochrome ? "gray" : format.Chroma == ChromaSampling.Yuv444 ? "yuv444p10le" : format.Chroma == ChromaSampling.Yuv422 ? "yuv422p" : "yuv420p";
+                            var shown = FfmpegOracle.DecodeVideo(units.SelectMany(x => x).ToArray(), ".obu", pixels, format.Monochrome ? w * h : recons[0].Length);
+                            if (shown.Count != units.Count) failures.Add($"{form}: ffmpeg decodes {shown.Count} of {units.Count} frames");
+                            for (int f = 0; f < Math.Min(shown.Count, units.Count); f++)
+                                if (!recons[f].AsSpan(0, shown[f].Length).SequenceEqual(shown[f])) failures.Add($"{form}, frame {f}: ffmpeg differs from the encoder's reconstruction");
+                        }
+                        Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: 2 key frames of {bytes[0, 0]} B, with the choice of {bytes[1, 0]} B; an inter frame of {bytes[0, 1]} B, with it of {bytes[1, 1]} B; types: {string.Join(" ", used)}");
+                    }
+                    catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+                }
+            if (keys[1] >= keys[0]) failures.Add($"the key frames have {keys[1]} B with the choice, {keys[0]} B without");
+            for (int all = 0; all < 2; all++)
+                for (int t = 0; t < 16; t++)
+                {
+                    bool allowed = t < 4 | t == 9 | (all == 1 & t is 10 or 11);   // DCT and ADST each way, none, and one way only
+                    if (allowed != every[all, t] > 0) failures.Add($"{(all == 1 ? "every type" : "the reduced sets")}: {every[all, t]} blocks of type {t}");
+                }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>With and without blocks of 16x8 and 8x16: both are in use, also with coefficients.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_RectangularBlocks_DecodesToTheReconstruction()
