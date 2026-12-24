@@ -24,7 +24,7 @@ public abstract partial class CodecsTestBase
         {
             int below = (i / 4 * 5 + i % 4 * 3) & ((1 << (bits - 8)) - 1);
             // (alpha that is all or nothing stays that)
-            int level = i % 4 == 3 && rgba[i] is 0 or 255 ? rgba[i] / 255 * top : rgba[i] << (bits - 8) | below, value = (level * 65535 + top / 2) / top;
+            int level = i % 4 == 3 && rgba[i] is 0 or 255 ? rgba[i] / 255 * top : rgba[i] << (bits - 8) | below, value = (int)((level * 65535L + top / 2) / top);
             wide[2 * i] = (byte)value;
             wide[2 * i + 1] = (byte)(value >> 8);
         }
@@ -109,6 +109,10 @@ public abstract partial class CodecsTestBase
                 ("lossless pixel", 1, 1, AvifLook.Colour, 0, new() { Lossless = true }, exact),
                 ("lossless, 10 bits", 98, 51, AvifLook.SoftEdge, 10, new() { InputFormat = wide, Lossless = true, BitDepth = 10 }, exact),
                 ("lossless, 12 bits", 98, 51, AvifLook.SoftEdge, 12, new() { InputFormat = wide, Lossless = true, BitDepth = 12 }, exact),
+                ("lossless, 16 bits", 98, 51, AvifLook.SoftEdge, 16, new() { InputFormat = wide, Lossless = true, BitDepth = 16 }, exact),
+                ("lossless, 16 bits, opaque", 65, 40, AvifLook.Colour, 16, new() { InputFormat = wide, Lossless = true, BitDepth = 16, Orientation = 5 }, exact),
+                ("lossless, 16 bits, grey", 65, 40, AvifLook.Grey, 16, new() { InputFormat = wide, Lossless = true, BitDepth = 16 }, exact),
+                ("lossless, 16 bits, grid", 140, 131, AvifLook.CutOut, 16, new() { InputFormat = wide, Lossless = true, BitDepth = 16, GridColumns = 2, GridRows = 2 }, exact),
                 ("lossless YCgCo Re", 175, 143, AvifLook.SoftEdge, 0, new() { Lossless = true, MatrixCoefficients = 16, BitDepth = 10 }, exact),
                 ("lossless YCgCo Re, noise", 70, 33, null, 0, new() { Lossless = true, MatrixCoefficients = 16, BitDepth = 10 }, exact),
                 ("lossless YCgCo Re, 12 bits", 98, 51, AvifLook.Colour, 10, new() { InputFormat = wide, Lossless = true, MatrixCoefficients = 16, BitDepth = 12 }, exact),
@@ -134,7 +138,7 @@ public abstract partial class CodecsTestBase
                     int columns = Math.Max(1, o.GridColumns), rows = Math.Max(1, o.GridRows);
                     var facts = await dec.ReadFileInfoAsync(file);
                     Equal(new ImageInfo(ImageFormat.Avif, w, h, alpha, depth, 1, o.Orientation ?? 1), facts.Info, "info");
-                    Equal((grey, true, columns, rows), (facts.Monochrome, facts.FullRange, facts.GridColumns, facts.GridRows), "kind");
+                    Equal((grey, true, columns, rows, depth == 16), (facts.Monochrome, facts.FullRange, facts.GridColumns, facts.GridRows, facts.IsComputed), "kind");
                     Equal((o.ColorPrimaries, o.TransferCharacteristics, matrix), (facts.ColorPrimaries, facts.TransferCharacteristics, facts.MatrixCoefficients), "colours");
                     if (!grey) Equal(o.Chroma ?? (matrix is 0 or 16 ? full : ChromaSampling.Yuv420), facts.Chroma, "chroma");
                     byte[] shown = (await dec.DecodeAsync(file, wide)).Pixels, shownNarrow = (await dec.DecodeAsync(file)).Pixels;
@@ -153,6 +157,15 @@ public abstract partial class CodecsTestBase
                         if (first >= 0) failures.Add($"{name}: not lossless: byte {first} is {got[first]}, was {source[first]}");
                     }
 
+                    if (depth == 16)
+                    {
+                        // the picture for readers that do not know sample transforms: the upper 12 bits
+                        depth = 12;
+                        var plain = await dec.DecodeAsync(file, wide, new() { PrimaryItemOnly = true });
+                        Equal(12, plain.Info.BitDepth, "bits of the primary item");
+                        int wrong = Enumerable.Range(0, source.Length / 2).Count(i => (plain.Pixels[2 * i] | plain.Pixels[2 * i + 1] << 8) != (((source[2 * i] | source[2 * i + 1] << 8) >> 4) * 65535 + 2047) / 4095);
+                        Equal(0, wrong, "values of the primary item");
+                    }
                     string ffmpeg = "not run";
                     if (FfmpegOracle.IsAvailable())
                     {
@@ -164,7 +177,7 @@ public abstract partial class CodecsTestBase
                             Equal(columns * rows, ids.Length, $"coded pictures of item {item.Id}");
                             foreach (uint id in ids)
                             {
-                                byte[] stream = parts.Data(parts.Item(id)!);
+                                byte[] stream = parts.Data(parts.Find(id)!);
                                 av1.Reset();
                                 var ours = await av1.DecodePacketAsync(stream);
                                 if (ours == null) { failures.Add($"{name}: item {id} does not decode"); continue; }
@@ -191,7 +204,7 @@ public abstract partial class CodecsTestBase
             // the grid that is chosen: as few cells of level 5.1 as possible
             foreach (var (w, h, chroma, want) in new[]
             {
-                (4000, 3000, ChromaSampling.Yuv420, (1, 1, 4000, 3000)), (8192, 1088, ChromaSampling.Yuv420, (1, 1, 8192, 1088)), (8194, 100, ChromaSampling.Yuv420, (2, 1, 4098, 100)),
+                (3400, 2600, ChromaSampling.Yuv420, (1, 1, 3400, 2600)), (4000, 3000, ChromaSampling.Yuv420, (2, 1, 2000, 3000)), (8192, 1088, ChromaSampling.Yuv420, (1, 1, 8192, 1088)), (8194, 100, ChromaSampling.Yuv420, (2, 1, 4098, 100)),
                 (4000, 4354, ChromaSampling.Yuv420, (1, 2, 4000, 2178)), (4097, 8193, full, (1, 4, 4097, 2049)), (8192, 8192, ChromaSampling.Yuv420, (2, 4, 4096, 2048)),
             })
                 if (AvifEncoderGpu.CellsOf(w, h, new() { GridColumns = 0, Chroma = chroma }) is var cells && cells != want) failures.Add($"the grid of {w}x{h} is {cells}, not {want}");
@@ -199,7 +212,7 @@ public abstract partial class CodecsTestBase
             byte[] small = new byte[130 * 130 * 4];
             foreach (var (o, w, h) in new (AvifEncodeOptions, int, int)[]
             {
-                (new() { BitDepth = 9 }, 8, 8), (new() { BitDepth = 16 }, 8, 8), (new() { Chroma = ChromaSampling.Yuv440 }, 8, 8), (new() { MatrixCoefficients = 2 }, 8, 8), (new() { MatrixCoefficients = 14 }, 8, 8),
+                (new() { BitDepth = 9 }, 8, 8), (new() { BitDepth = 16 }, 8, 8), (new() { BitDepth = 16, Lossless = true }, 8, 8), (new() { BitDepth = 16, InputFormat = PixelFormat.Rgba16 }, 8, 4), (new() { Chroma = ChromaSampling.Yuv440 }, 8, 8), (new() { MatrixCoefficients = 2 }, 8, 8), (new() { MatrixCoefficients = 14 }, 8, 8),
                 (new() { MatrixCoefficients = 0, Chroma = ChromaSampling.Yuv420 }, 8, 8), (new() { MatrixCoefficients = 16 }, 8, 8), (new() { Lossless = true, MatrixCoefficients = 6 }, 8, 8),
                 (new() { Lossless = true, Chroma = ChromaSampling.Yuv420 }, 8, 8), (new() { GridColumns = -1 }, 8, 8), (new() { GridColumns = 257 }, 8, 8), (new() { GridColumns = 2 }, 100, 100),
                 (new() { GridRows = 2 }, 129, 129), (new() { InputFormat = PixelFormat.Rgba16 }, 130, 130),

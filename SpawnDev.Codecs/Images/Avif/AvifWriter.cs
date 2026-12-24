@@ -16,8 +16,11 @@ internal readonly record struct AvifSample(int From, int Length, bool Key);
 /// <summary>The coded pictures of the colours or of the alpha, and their av1C box.</summary>
 internal sealed record AvifStream(byte[] Configuration, bool Monochrome, List<AvifSample> Samples);
 
-/// <summary>How the picture is stored: as a grid of so many coded ones (1, 1: as one), their size, bits a sample and the matrix (H.273).</summary>
-internal readonly record struct AvifStorage(int Columns, int Rows, int CellWidth, int CellHeight, int BitDepth, int Matrix)
+/// <summary>
+/// How the picture is stored: as a grid of so many coded ones (1, 1: as one), their size, bits a sample and the matrix (H.273). With <paramref name="LowColour"/> it has 16 bits a sample: the
+/// coded ones have the upper 12, these others of 8 bits the lower 4, and so has alpha.
+/// </summary>
+internal readonly record struct AvifStorage(int Columns, int Rows, int CellWidth, int CellHeight, int BitDepth, int Matrix, AvifStream? LowColour = null, AvifStream? LowAlpha = null)
 {
     public int Cells => Columns * Rows;
 }
@@ -127,13 +130,13 @@ internal static class AvifWriter
             return (essential ? 0x80 : 0) | (index + 1);
         }
         // a coded picture has its AV1 configuration, one that is shown (a grid, or the only coded one) how it is turned
-        List<int> Of(AvifStream stream, bool isAlpha, int w, int h, bool isCoded, bool isShown)
+        List<int> Of(AvifStream stream, bool isAlpha, int w, int h, int bits, bool isCoded, bool isShown)
         {
             int channels = stream.Monochrome ? 1 : 3;
             var list = new List<int>
             {
                 Property("ispe", false, true, b => { U32(b, (uint)w); U32(b, (uint)h); }),
-                Property("pixi", false, true, b => { b.WriteByte((byte)channels); for (int i = 0; i < channels; i++) b.WriteByte((byte)storage.BitDepth); }),
+                Property("pixi", false, true, b => { b.WriteByte((byte)channels); for (int i = 0; i < channels; i++) b.WriteByte((byte)bits); }),
             };
             if (isCoded) list.Add(Property("av1C", true, false, b => b.Write(stream.Configuration)));
             if (isAlpha) list.Add(Property("auxC", false, true, b => { Str(b, AlphaType); b.WriteByte(0); }));
@@ -142,28 +145,48 @@ internal static class AvifWriter
             return list;
         }
 
-        // in front of the coded pictures: the grid (one for colours and alpha), EXIF, XMP
-        byte[] grid = storage.Cells > 1 ? GridItem(width, height, storage) : Array.Empty<byte>();
+        // in front of the coded pictures: the grid (one for colours and alpha), the expression that puts 16 bits together (for both too), EXIF, XMP
+        byte[] grid = storage.Cells > 1 ? GridItem(width, height, storage) : Array.Empty<byte>(), sum = storage.LowColour != null ? SumItem : Array.Empty<byte>();
+        long exifAt = start - xmp.Length - exif.Length;
         var items = new List<Item>();
-        void Add(AvifStream stream, bool isAlpha)
+        // adds the item of a picture, with those of its cells; returns its number
+        int Add(AvifStream stream, int bits, int? alphaOf, bool hidden)
         {
+            bool isAlpha = alphaOf != null;
             string name = isAlpha ? "Alpha" : "Color";
             string? kind = isAlpha ? "auxl" : null;
-            int[]? to = isAlpha ? new[] { 1 } : null;
+            int[]? to = alphaOf is { } owner ? new[] { owner } : null;
+            int number = items.Count + 1;
             if (grid.Length == 0)
             {
-                items.Add(new("av01", name, null, start + stream.Samples[0].From, stream.Samples[0].Length, Of(stream, isAlpha, width, height, true, true), kind, to));
-                return;
+                items.Add(new("av01", name, null, start + stream.Samples[0].From, stream.Samples[0].Length, Of(stream, isAlpha, width, height, bits, true, true), kind, to, hidden));
+                return number;
             }
-            int cells = storage.Cells, first = items.Count + 2;
-            items.Add(new("grid", name, null, start - xmp.Length - exif.Length - grid.Length, grid.Length, Of(stream, isAlpha, width, height, false, true), kind, to));
-            derived.Add((first - 1, Enumerable.Range(first, cells).ToArray()));
-            var ofCells = Of(stream, isAlpha, storage.CellWidth, storage.CellHeight, true, false);
+            items.Add(new("grid", name, null, exifAt - sum.Length - grid.Length, grid.Length, Of(stream, isAlpha, width, height, bits, false, true), kind, to, hidden));
+            derived.Add((number, Enumerable.Range(number + 1, storage.Cells).ToArray()));
+            var ofCells = Of(stream, isAlpha, storage.CellWidth, storage.CellHeight, bits, true, false);
             foreach (var cell in stream.Samples) items.Add(new("av01", name, null, start + cell.From, cell.Length, ofCells, Hidden: true));
+            return number;
         }
-        Add(colour, false);
-        if (alpha != null) Add(alpha, true);
-        if (exif.Length > 0) items.Add(new("Exif", "Exif", null, start - xmp.Length - exif.Length, exif.Length, new(), "cdsc", new[] { 1 }));
+        Add(colour, storage.BitDepth, null, false);
+        int? alphaItem = alpha == null ? null : Add(alpha, storage.BitDepth, 1, false);
+        int? preferred = null;
+        if (storage.LowColour is { } low)
+        {
+            // the lower bits, and the pictures made of both, which a reader that knows how takes instead of the primary one
+            int lowItem = Add(low, 8, null, true);
+            int? lowAlphaItem = storage.LowAlpha is { } lowAlpha ? Add(lowAlpha, 8, lowItem, true) : null;
+            int Sum(AvifStream stream, int upper, int lower, int? alphaOf)
+            {
+                items.Add(new("sato", alphaOf != null ? "Alpha" : "Color", null, exifAt - sum.Length, sum.Length, Of(stream, alphaOf != null, width, height, 16, false, true), alphaOf != null ? "auxl" : null,
+                    alphaOf is { } owner ? new[] { owner } : null));
+                derived.Add((items.Count, new[] { upper, lower }));
+                return items.Count;
+            }
+            preferred = Sum(colour, 1, lowItem, null);
+            if (alphaItem is { } upperAlpha) Sum(alpha!, upperAlpha, lowAlphaItem!.Value, preferred);
+        }
+        if (exif.Length > 0) items.Add(new("Exif", "Exif", null, exifAt, exif.Length, new(), "cdsc", new[] { 1 }));
         if (xmp.Length > 0) items.Add(new("mime", "XMP", "application/rdf+xml", start - xmp.Length, xmp.Length, new(), "cdsc", new[] { 1 }));
         if (items.Count > ushort.MaxValue) throw new ArgumentException("The grid has too many cells for one file.", nameof(o));
         Full(s, "meta", 0, 0, m =>
@@ -222,6 +245,8 @@ internal static class AvifWriter
                     }
                 });
             });
+            // the group of items that show the same, the best first
+            if (preferred is { } best) Box(m, "grpl", b => Full(b, "altr", 0, 0, g => { U32(g, (uint)items.Count + 1); U32(g, 2); U32(g, (uint)best); U32(g, 1); }));
         });
 
         if (delays != null)
@@ -239,13 +264,17 @@ internal static class AvifWriter
                 if (alpha != null) Track(m, 2, width, height, storage.Matrix, alpha, true, start, play, whole, orientation, delays, o);
             });
         }
-        U32(s, (uint)(8 + grid.Length + exif.Length + xmp.Length + coded));
+        U32(s, (uint)(8 + grid.Length + sum.Length + exif.Length + xmp.Length + coded));
         Str(s, "mdat");
         s.Write(grid);
+        s.Write(sum);
         s.Write(exif);
         s.Write(xmp);
         return s.ToArray();
     }
+
+    /// <summary>The data of a sample transform: 32-bit integers, and an expression of five parts in postfix notation: 16, the first picture's sample, times, the second one's, plus.</summary>
+    private static byte[] SumItem => new byte[] { 2, 5, 0, 0, 0, 0, 16, 1, 130, 2, 128 };
 
     /// <summary>The contents of the picture's colr boxes: the ICC profile, and the numbers.</summary>
     private static List<Action<Stream>> Colours(AvifEncodeOptions o, int matrix)

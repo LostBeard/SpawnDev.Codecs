@@ -184,7 +184,7 @@ public abstract partial class CodecsTestBase
             const ChromaSampling half = ChromaSampling.Yuv420, full = ChromaSampling.Yuv444;
             foreach (var format in new AvifPlanesFormat[]
             {
-                new(), new(narrow, 10, 9, 9, half), new(wide, 10, 1, 1, half), new(wide, 12, 6, 1, full), new(narrow, 8, 6, 1, full), new(narrow, 8, 0, 1, full), new(wide, 12, 0, 1, full),
+                new(narrow), new(narrow, 10, 9, 9, half), new(wide, 10, 1, 1, half), new(wide, 12, 6, 1, full), new(narrow, 8, 6, 1, full), new(narrow, 8, 0, 1, full), new(wide, 12, 0, 1, full),
                 new(narrow, 10, 16, 1, full), new(wide, 12, 16, 1, full), new(narrow, 8, 8, 1, half), new(wide, 8, 6, 1, half), new(narrow, 10, 6, 1, ChromaSampling.Yuv422),
             })
                 foreach (var (w, h) in new[] { (64, 48), (33, 17), (2, 3), (1, 1) })

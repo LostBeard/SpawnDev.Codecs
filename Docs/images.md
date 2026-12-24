@@ -318,7 +318,9 @@ byte[] moving = await encoder.EncodeAnimationAsync(frames, width, height, frameC
   `TransferCharacteristics` say what the pixels are, for example 12 and 13 for Display P3; nothing is converted. `IccProfile`, `Exif` and `Xmp` are written as they are.
 - Animations code each frame against the one before; a new scene starts with a key frame. `FrameDelaysMs` gives each frame its own time, `LoopCount` 0 means forever.
   The first frame is also there as a still picture for readers without animations.
-- Not written yet: 4:2:2, 16 bits a sample, gain maps and layers.
+- `BitDepth` 16 with `Lossless` and `InputFormat` `Rgba16` keeps all 16 bits: the file holds the upper 12 and the lower 4 as two pictures and says how to add them (a sample transform, as
+  libavif writes them). Readers that do not know that show the 12 bits.
+- Not written yet: 4:2:2, gain maps and layers.
 
 ## GIF
 

@@ -186,6 +186,7 @@ public abstract partial class CodecsTestBase
                         var units = new List<byte[]>();
                         var recons = new List<byte[]>();
                         double[] worst = { 99, 99, 99 };
+                        var byKind = new double[3, 4];   // extremes: the squared errors of each plane in the four kinds of windows
                         for (int f = 0; f < frames; f++)
                         {
                             byte[][] p = Planes(picture, w, h, bits, f);
@@ -193,6 +194,12 @@ public abstract partial class CodecsTestBase
                             recons.Add(await enc.ReadReconAsync());
                             for (int plane = 0; plane < 3; plane++)
                                 worst[plane] = Math.Min(worst[plane], DeepPsnr(recons[f].AsSpan(plane * samples * size, samples * size).ToArray(), p[plane], samples, bits));
+                            for (int plane = 0; plane < 3; plane++)
+                                for (int i = 0; i < samples; i++)
+                                {
+                                    double d = Vp9SampleAt(recons[f], plane * samples + i, bits) - Vp9SampleAt(p[plane], i, bits);
+                                    byKind[plane, ((i % w >> 6) + (i / w >> 6) + (plane > 0 ? 1 : 0)) % 4] += d * d;
+                                }
                             var shown = await dec.DecodePacketAsync(units[f]);
                             if (shown == null) { failures.Add($"{what} frame {f}: does not decode"); continue; }
                             if ((shown.Format.BitDepth, shown.Format.SubsamplingX, shown.Format.SubsamplingY) != (bits, 0, 0)) failures.Add($"{what} frame {f}: the stream says {shown.Format}");
@@ -216,6 +223,9 @@ public abstract partial class CodecsTestBase
                                 if (!theirs[f].AsSpan().SequenceEqual(recons[f])) failures.Add($"{what} frame {f}: ffmpeg shows another picture");
                         }
                         // the planes are of one kind of picture, so chroma may not be much worse
+                        if (name == "extremes" && q <= 40)
+                            report.Add($"{what}, dB by the kind of window: " + string.Join("; ", Enumerable.Range(0, 3).Select(plane => string.Join(" / ", Enumerable.Range(0, 4).Select(kind =>
+                                $"{10 * Math.Log10(Math.Pow((1 << bits) - 1, 2) * samples / 4 * frames / Math.Max(1e-9, byKind[plane, kind])):F1}")))));
                         if (Math.Min(worst[1], worst[2]) < Math.Min(worst[0], 60) - 6) failures.Add($"{what}: {worst[0]:F2} / {worst[1]:F2} / {worst[2]:F2} dB");
                         line.Add($"{bits}: {units.Sum(b => b.Length)} B, {worst[0]:F2} / {worst[1]:F2} / {worst[2]:F2} dB");
                         if (name == "slopes" && q == 60 && bits == 10) first = units[0];
@@ -288,7 +298,7 @@ public abstract partial class CodecsTestBase
                     foreach (byte[] packet in Av1Packets.ReadFile(file))
                     {
                         var shown = await dec.DecodePacketAsync(packet);
-                        if (shown == null) { failures.Add($"{name}: packet {pictures.Count} shows nothing"); break; }
+                        if (shown == null) continue;   // (the sequence header the container has too)
                         if (shown.Format != new Av1PictureFormat(w, h, ss, ss, depth, mono, matrix, matrix == 0, transfer) { ColorPrimaries = primaries }) failures.Add($"{name}: the decoder says {shown.Format}");
                         pictures.Add(shown.Planes);
                     }

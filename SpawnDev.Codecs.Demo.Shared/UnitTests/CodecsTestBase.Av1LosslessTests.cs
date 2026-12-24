@@ -152,7 +152,7 @@ public abstract partial class CodecsTestBase
             })
             {
                 var options = asked with { Codec = VideoCodec.Av1, QIndex = 0 };
-                int depth = options.Av1BitDepth, matrix = options.Av1Colors!.Matrix;
+                int depth = options.Av1BitDepth, matrix = options.Av1Colors!.Value.Matrix;
                 bool full = options.Av1Chroma == ChromaSampling.Yuv444;
                 int samples = w * h + (full ? 2 * w * h : 2 * ((w + 1) / 2) * ((h + 1) / 2));
                 byte[] file = await encoder.EncodeAsync(source, w, h, 24, 1, null, options);
@@ -167,8 +167,8 @@ public abstract partial class CodecsTestBase
                     double[] exact = ExactPlanes(source[n], 3, w, h, options.Av1Chroma, depth, matrix);
                     for (int k = 0; k < samples; k++) worst = Math.Max(worst, Math.Abs(Vp9SampleAt(pictures[n], k, depth) - exact[k]));
                 }
-                // rounded to the nearest sample, and nothing else
-                if (worst > 0.505) failures.Add($"{name}: a sample is {worst:F3} steps from its frame's");
+                // rounded to the nearest sample; above 8 bits the frames' floats count in 2^-16
+                if (worst > 0.505 + (depth > 8 ? 1.5 * (1 << depth) / 65536 : 0)) failures.Add($"{name}: a sample is {worst:F3} steps from its frame's");
                 string ffmpeg = "not run";
                 if (FfmpegOracle.IsAvailable())
                 {
@@ -219,9 +219,7 @@ public abstract partial class CodecsTestBase
                 foreach (var (what, make) in new (string, Func<Av1InterFrameEncoderGpu>)[]
                 {
                     ("ours, as files have it", () => VideoFileEncoderGpu.NewAv1Encoder(acc)),
-                    ("ours without 4x4 blocks", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.Intra4x4 = false; return e; }),
-                    ("ours without palettes", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.Palette = false; return e; }),
-                    ("ours without filter intra", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.FilterIntra = false; return e; }),
+                    ("ours with nothing but inter and intra blocks", () => new Av1InterFrameEncoderGpu(acc) { AdaptProbabilities = true, SubPixelMotion = true, SmallBlocks = true, IntraPrices = true }),
                 })
                 {
                     using var enc = make();

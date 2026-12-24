@@ -73,7 +73,7 @@ internal sealed class AvifFile
     /// <summary>The item with the primary's alpha, or null.</summary>
     public AvifItem? Alpha { get; private set; }
     /// <summary>An item by its number, or null.</summary>
-    public AvifItem? Item(uint id) => _items.GetValueOrDefault(id);
+    public AvifItem? Find(uint id) => _items.GetValueOrDefault(id);
     /// <summary>The tracks of an image sequence.</summary>
     public Mp4Track? ColorTrack, AlphaTrack;
     /// <summary>The colours are already multiplied with alpha.</summary>

@@ -58,7 +58,8 @@ public sealed record AvifEncodeOptions
 
     /// <summary>
     /// Bits a sample in the file, alpha too: 8, 10 or 12. 10 also makes smooth gradients of 8-bit pixels come out smoother, and is what pictures of high dynamic range need. Not every reader
-    /// takes 12.
+    /// takes 12. 16 is for <see cref="Lossless"/> with <see cref="PixelFormat.Rgba16"/>: the file holds a picture with the upper 12 bits, which every reader shows that takes 12, and one with the
+    /// lower 4, and says how to put them together (a sample transform).
     /// </summary>
     public int BitDepth { get; init; } = 8;
 

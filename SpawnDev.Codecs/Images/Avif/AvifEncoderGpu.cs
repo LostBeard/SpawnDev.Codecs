@@ -86,6 +86,7 @@ public sealed class AvifEncoderGpu : IDisposable
         var o = options ?? new();
         var (columns, rows, cellWidth, cellHeight) = CellsOf(width, height, o);
         long pictures = Math.Max(pictureCount, columns * rows);
+        if (o.BitDepth == 16) pictures *= 2;
         return AvifWriter.MaxHead(checked((int)pictures), o)
             + pictures * ((long)Av1KeyframeEncoderGpu.MaxEncodedSize(cellWidth, cellHeight, ChromaOf(o) == ChromaSampling.Yuv444) + Av1KeyframeEncoderGpu.GetMaxEncodedSize(cellWidth, cellHeight));
     }
@@ -135,8 +136,10 @@ public sealed class AvifEncoderGpu : IDisposable
         if (o.Quality is < 0 or > 100 || o.AlphaQuality is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(o), "Quality and AlphaQuality must be 0..100.");
         if (o.Orientation is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(o), "Orientation must be 1..8.");
         if (o.ColorPrimaries is < 0 or > 255 || o.TransferCharacteristics is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(o), "ColorPrimaries and TransferCharacteristics must be 0..255.");
-        if (o.BitDepth is not (8 or 10 or 12)) throw new ArgumentOutOfRangeException(nameof(o), "BitDepth is 8, 10 or 12.");
+        if (o.BitDepth is not (8 or 10 or 12 or 16)) throw new ArgumentOutOfRangeException(nameof(o), "BitDepth is 8, 10, 12 or 16.");
         int matrix = MatrixOf(o);
+        if (o.BitDepth == 16 && (!o.Lossless || matrix != 0 || o.AlphaQuality != null || o.InputFormat != PixelFormat.Rgba16 || animated))
+            throw new ArgumentException("A BitDepth of 16 is for lossless still pictures (Lossless, without AlphaQuality and with MatrixCoefficients 0 or null) from Rgba16; take 12 for others.", nameof(o));
         var chroma = ChromaOf(o);
         if (matrix is not (0 or 8 or 16) && (matrix == 2 || AvifPixelKernels.LumaWeights(matrix, o.ColorPrimaries) == null))
             throw new ArgumentOutOfRangeException(nameof(o), $"MatrixCoefficients {matrix}{(matrix == 12 ? $" with the primaries {o.ColorPrimaries}" : "")} cannot be written.");
@@ -176,7 +179,7 @@ public sealed class AvifEncoderGpu : IDisposable
         // what is coded one after the other: the frames, or the cells of a grid
         var (columns, rows, cellWidth, cellHeight) = CellsOf(width, height, o);
         int parts = animated ? count : columns * rows, pixelBytes = ImageInfo.BytesPerPixel(o.InputFormat);
-        var format = new AvifPlanesFormat(o.InputFormat, o.BitDepth, MatrixOf(o), o.ColorPrimaries, ChromaOf(o));
+        var format = new AvifPlanesFormat(o.InputFormat, o.BitDepth == 16 ? 12 : o.BitDepth, MatrixOf(o), o.ColorPrimaries, ChromaOf(o), o.BitDepth == 16 ? AvifPart.Upper12 : AvifPart.Whole);
         AvifPlanesArg arg = default;
         ArrayView1D<byte, Stride1D.Dense> planes = default;
         void Prepare()
@@ -215,26 +218,40 @@ public sealed class AvifEncoderGpu : IDisposable
         // (the level a decoder must have depends on the pictures a second)
         int rate = delays == null ? 1 : 1000, per = delays?.Min() ?? 1;
         var tiles = Av1Level.TileLayout(cellWidth, cellHeight, VideoFileEncoderGpu.Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, rate, per, Av1Level.MaximumParameters);
-        int size = format.SampleBytes, pixels = cellWidth * cellHeight * size;
-        int chroma = ((cellWidth + arg.SubsamplingX) >> arg.SubsamplingX) * ((cellHeight + arg.SubsamplingY) >> arg.SubsamplingY) * size;
-        ArrayView1D<byte, Stride1D.Dense> y = planes.SubView(0, pixels), u = planes.SubView(arg.UAt, chroma), v = planes.SubView(arg.VAt, chroma), a = planes.SubView(arg.AlphaAt, pixels);
-        var colourCoder = Coder(ref _colour, animated, new Av1StreamFormat(grey, StillPicture: !animated, FullRange: true, (o.ColorPrimaries, o.TransferCharacteristics, format.Matrix),
-            format.BitDepth - 8, FullChroma: !grey && format.Chroma == ChromaSampling.Yuv444));
-        var alphaCoder = transparent ? Coder(ref _alpha, animated, new Av1StreamFormat(Monochrome: true, StillPicture: !animated, FullRange: true, ExtraBits: format.BitDepth - 8)) : null;
         int quality = o.Lossless ? 100 : o.Quality, quantizer = QIndex(quality), alphaQuantizer = QIndex(o.AlphaQuality ?? quality);
-
         _codedLength = 0;
-        AvifStream? colours = null, alphas = null;
-        for (int k = 0; k < parts; k++)
+        var (colours, alphas) = await CodePartsAsync();
+        AvifStream? lowColours = null, lowAlphas = null;
+        if (o.BitDepth == 16)
         {
-            if (again) Convert(k);
-            colours = await AddAsync(colours, colourCoder, y, u, v, grey, quantizer);
-            if (alphaCoder != null) alphas = await AddAsync(alphas, alphaCoder, a, a, a, true, alphaQuantizer);
+            // the lower bits, as pictures of their own
+            (format, again) = (format with { BitDepth = 8, Part = AvifPart.Lower4 }, true);
+            Prepare();
+            (lowColours, lowAlphas) = await CodePartsAsync();
         }
-        byte[] head = AvifWriter.Head(width, height, new(columns, rows, cellWidth, cellHeight, format.BitDepth, format.Matrix), colours!, alphas, _codedLength,
+        byte[] head = AvifWriter.Head(width, height, new(columns, rows, cellWidth, cellHeight, o.BitDepth == 16 ? 12 : format.BitDepth, format.Matrix, lowColours, lowAlphas), colours, alphas, _codedLength,
             o.Orientation ?? AvifWriter.OrientationOf(o.Exif), delays, o);
         if ((long)head.Length + _codedLength > int.MaxValue) throw new InvalidOperationException("The file would exceed 2 GB.");
         return head;
+
+        // codes the frames or cells in the format
+        async Task<(AvifStream Colours, AvifStream? Alphas)> CodePartsAsync()
+        {
+            int size = format.SampleBytes, pixels = cellWidth * cellHeight * size;
+            int chroma = ((cellWidth + arg.SubsamplingX) >> arg.SubsamplingX) * ((cellHeight + arg.SubsamplingY) >> arg.SubsamplingY) * size;
+            ArrayView1D<byte, Stride1D.Dense> y = planes.SubView(0, pixels), u = planes.SubView(arg.UAt, chroma), v = planes.SubView(arg.VAt, chroma), a = planes.SubView(arg.AlphaAt, pixels);
+            var colourCoder = Coder(ref _colour, animated, new Av1StreamFormat(grey, StillPicture: !animated, FullRange: true, (o.ColorPrimaries, o.TransferCharacteristics, format.Matrix),
+                format.BitDepth - 8, FullChroma: !grey && format.Chroma == ChromaSampling.Yuv444));
+            var alphaCoder = transparent ? Coder(ref _alpha, animated, new Av1StreamFormat(Monochrome: true, StillPicture: !animated, FullRange: true, ExtraBits: format.BitDepth - 8)) : null;
+            AvifStream? colourStream = null, alphaStream = null;
+            for (int k = 0; k < parts; k++)
+            {
+                if (again) Convert(k);
+                colourStream = await AddAsync(colourStream, colourCoder, y, u, v, grey, quantizer);
+                if (alphaCoder != null) alphaStream = await AddAsync(alphaStream, alphaCoder, a, a, a, true, alphaQuantizer);
+            }
+            return (colourStream!, alphaStream);
+        }
 
         // codes a picture and adds it to its stream
         async Task<AvifStream> AddAsync(AvifStream? stream, Av1InterFrameEncoderGpu coder, ArrayView1D<byte, Stride1D.Dense> first, ArrayView1D<byte, Stride1D.Dense> second,

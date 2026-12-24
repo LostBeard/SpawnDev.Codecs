@@ -25,6 +25,8 @@ public struct AvifPlanesArg
     public int SubsamplingX, SubsamplingY;
     /// <summary>1: two bytes a value, of the pixels and of the planes.</summary>
     public int WidePixels, WidePlanes;
+    /// <summary>Of a value of the pixels counts (value >> Shift) and Mask; Rest: the bits that are left out below, which a value that is all ones has too.</summary>
+    public int Shift, Mask, Rest;
     /// <summary>1: YCgCo-R. <see cref="YRHigh"/> then takes a colour to its integer.</summary>
     public int Reversible;
     /// <summary>The largest sample, and what chroma counts from.</summary>
@@ -37,13 +39,26 @@ public struct AvifPlanesArg
     public int URHigh, URLow, UGHigh, UGLow, UBHigh, UBLow, VRHigh, VRLow, VGHigh, VGLow, VBHigh, VBLow;
 }
 
+/// <summary>The bits of a 16-bit value that a picture holds.</summary>
+internal enum AvifPart
+{
+    /// <summary>All, in as many steps as the picture has.</summary>
+    Whole,
+    /// <summary>The upper 12, for samples of 12.</summary>
+    Upper12,
+    /// <summary>The lower 4, for samples of 8.</summary>
+    Lower4,
+}
+
 /// <summary>The planes to make, and of what.</summary>
 /// <param name="Input">The pixels.</param>
 /// <param name="BitDepth">Bits a sample: 8, 10 or 12.</param>
 /// <param name="Matrix">H.273's matrix code: 0, 8, 16 or one <see cref="AvifPixelKernels.LumaWeights"/> knows.</param>
 /// <param name="Primaries">H.273's primaries code (matrix 12 needs it).</param>
 /// <param name="Chroma">4:2:0, 4:2:2 or 4:4:4.</param>
-internal readonly record struct AvifPlanesFormat(PixelFormat Input = PixelFormat.Rgba8, int BitDepth = 8, int Matrix = AvifEncoderGpu.DefaultMatrix, int Primaries = 1, ChromaSampling Chroma = ChromaSampling.Yuv420)
+/// <param name="Part">Of 16-bit pixels: the whole values, or some of their bits as they are.</param>
+internal readonly record struct AvifPlanesFormat(PixelFormat Input = PixelFormat.Rgba8, int BitDepth = 8, int Matrix = AvifEncoderGpu.DefaultMatrix, int Primaries = 1, ChromaSampling Chroma = ChromaSampling.Yuv420,
+    AvifPart Part = AvifPart.Whole)
 {
     /// <summary>Bytes a sample.</summary>
     public int SampleBytes => BitDepth > 8 ? 2 : 1;
@@ -89,11 +104,12 @@ internal sealed class AvifEncodeKernels
         long u = Align(luma), v = u + Align(chroma), alpha = v + Align(chroma);
         length = alpha + luma;
         if (length > int.MaxValue) throw new ArgumentOutOfRangeException(nameof(width), "picture too large");
-        int most = format.Input == PixelFormat.Rgba16 ? 65535 : 255, top = (1 << format.BitDepth) - 1;
+        int top = (1 << format.BitDepth) - 1, most = format.Part != AvifPart.Whole ? top : format.Input == PixelFormat.Rgba16 ? 65535 : 255;
         var a = new AvifPlanesArg
         {
             Width = width, Height = height, Stride = width, LastX = width - 1, LastY = height - 1, UAt = (int)u, VAt = (int)v, AlphaAt = (int)alpha, SubsamplingX = subX, SubsamplingY = subY,
-            WidePixels = format.Input == PixelFormat.Rgba16 ? 1 : 0, WidePlanes = size - 1, Reversible = format.Matrix == 16 ? 1 : 0,
+            WidePixels = format.Input == PixelFormat.Rgba16 ? 1 : 0, WidePlanes = size - 1,
+            Shift = format.Part == AvifPart.Upper12 ? 4 : 0, Mask = format.Part == AvifPart.Lower4 ? 15 : 65535, Rest = format.Part == AvifPart.Upper12 ? 15 : 0, Reversible = format.Matrix == 16 ? 1 : 0,
             Max = top, Middle = format.Matrix == 0 ? 0 : 1 << (format.BitDepth - 1),
         };
         const double one = 1L << Bits;
@@ -173,7 +189,12 @@ internal sealed class AvifEncodeKernels
             int x = IntrinsicMath.Min(x0 + (k & a.SubsamplingX), a.Width - 1), y = IntrinsicMath.Min(y0 + (k >> a.SubsamplingX), a.Height - 1);
             int pixel = y * a.Width + x, at = (a.First + IntrinsicMath.Min(y, a.LastY) * a.Stride + IntrinsicMath.Min(x, a.LastX)) * 4;
             int red = Value(rgba, at, a.WidePixels), green = Value(rgba, at + 1, a.WidePixels), blue = Value(rgba, at + 2, a.WidePixels);
-            int alpha = Nearest(Times(Value(rgba, at + 3, a.WidePixels), a.AHigh, a.ALow));
+            int opaque = Value(rgba, at + 3, a.WidePixels), alpha = Nearest(Times((opaque >> a.Shift) & a.Mask, a.AHigh, a.ALow));
+            facts |= (alpha == a.Max) & ((opaque & a.Rest) == a.Rest) ? 0 : Transparent;
+            facts |= (red == green) & (green == blue) ? 0 : Coloured;
+            red = (red >> a.Shift) & a.Mask;
+            green = (green >> a.Shift) & a.Mask;
+            blue = (blue >> a.Shift) & a.Mask;
             Put(planes, a.AlphaAt, pixel, alpha, a.WidePlanes);
             if (a.Reversible == 0)
                 Put(planes, 0, pixel, Nearest(Times(red, a.YRHigh, a.YRLow) + Times(green, a.YGHigh, a.YGLow) + Times(blue, a.YBHigh, a.YBLow)), a.WidePlanes);
@@ -185,8 +206,6 @@ internal sealed class AvifEncodeKernels
             hiddenR += hidden * red;
             hiddenG += hidden * green;
             hiddenB += hidden * blue;
-            facts |= alpha == a.Max ? 0 : Transparent;
-            facts |= (red == green) & (green == blue) ? 0 : Coloured;
         }
         if (seen == 0)
         {
