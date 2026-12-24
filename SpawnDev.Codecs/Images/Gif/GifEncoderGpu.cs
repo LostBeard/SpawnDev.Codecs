@@ -3,22 +3,26 @@
 // GIF encoder (89a, still and animated), 100% accelerator-resident: palette discovery, quantization, dithering,
 // LZW, sub-blocking and file assembly are kernels (see GifEncoderKernels for the kernel chain). The host is a pure
 // coordinator: it uploads the pixels (necessary I/O), uploads a few parameter ints once, enqueues the kernels in
-// order, and reads back the file length (plus, when the animation has no shared exact palette, one bit per frame to
-// learn which frames are quantized, and a few numbers about each of those).
+// order, and reads back the file length (plus, for an animation, the rectangles that change, which frames have an exact
+// palette if they share none, and a few numbers about each quantized one).
 //
 // No GPU launch grows with the input: the LZW segments are chains of bounded launches whose count the host knows in
 // advance (GifEncoderKernels.LzwSteps per segment chunk), every other kernel is parallel or bounded by a constant (see
 // GifEncoderKernels and ColorQuantizerGpu).
 //
 // What it writes
-//   * Every frame covers the whole canvas (no delta rectangles). A pixel with alpha < AlphaThreshold is transparent.
+//   * A pixel with alpha < AlphaThreshold is transparent. The first frame covers the whole canvas, a later one the smallest
+//     rectangle that makes its picture out of the one before (FrameChangesGpu). Pixels in it that have not changed may be
+//     transparent: a frame with an exact palette is coded with and without them and the shorter one is taken; in a
+//     quantized frame they are transparent if they are at least an eighth, and its palette is for the others alone.
+//     FullFrames, or disposals of the caller's own: every frame covers the whole canvas.
 //   * One exact palette (sorted ascending by 0xRRGGBB) for the whole animation when its opaque colours fit
 //     MaxColors (minus one index reserved for transparency): lossless. Otherwise every frame is exact if it can be,
 //     else QUANTIZED on the accelerator (k-means, see ColorQuantizerGpu) with its own local colour table
 //     (a single still image gets a global table). Dithering applies to quantized frames only.
-//   * When any pixel of the animation is transparent, EVERY frame gets the same graphic-control transparent index
-//     (the entry after the colours) and, by default, disposal 2 (restore to background), so each decoder - Pillow
-//     and browsers alike - shows exactly the pixels of the frame. Without transparency the frames use disposal 1.
+//   * The transparent index is the entry after the colours. A frame has disposal 2 (restore to background) if the next
+//     one has transparent pixels where it is opaque, else 1. Full frames: 2 for all if any pixel of the animation is
+//     transparent, so each decoder - Pillow and browsers alike - shows exactly the pixels of the frame, else 1.
 //   * Animations (2+ frames) get a NETSCAPE2.0 loop extension (LoopCount, -1 = none) and per-frame delays.
 //   * The LZW stream is cut into independent segments (SegmentPixels = 32768 pixels each, a clear code between
 //     them) so a single large frame is encoded by many threads; the segments' bits are concatenated on the
@@ -62,10 +66,18 @@ public sealed record GifEncodeOptions
     /// <summary>Per-frame delays in milliseconds (one per frame), or null for <see cref="FrameDelayMs"/>.</summary>
     public IReadOnlyList<int>? FrameDelaysMs { get; init; }
     /// <summary>
-    /// Per-frame disposal (one per frame), or null for automatic: Background for every frame when the animation has
-    /// transparent pixels (so each frame shows only its own pixels), None otherwise.
+    /// Per-frame disposal (one per frame), or null for automatic: whatever shows every picture as it is. With disposals of
+    /// the caller's own every frame covers the whole canvas.
     /// </summary>
     public IReadOnlyList<FrameDispose>? FrameDisposals { get; init; }
+    /// <summary>
+    /// Every frame of an animation covers the whole canvas, for programs that take frames out of files as they are. Default false: a frame
+    /// is only the rectangle that has changed. Decoders show the same pictures, and the files are smaller, often by a lot. (Colours that a
+    /// palette does not hold exactly stay as the frame that brought them has them, instead of changing with every palette.)
+    /// </summary>
+    public bool FullFrames { get; init; }
+    /// <summary>The rows come in four passes, every eighth one first, so that a slow connection shows a coarse picture early. A little larger. Default false.</summary>
+    public bool Interlaced { get; init; }
 }
 
 /// <summary>GIF encoder running on an ILGPU accelerator.</summary>
@@ -75,7 +87,11 @@ public sealed class GifEncoderGpu : IDisposable
     /// <summary>Largest picture (pixels per frame) the encoder accepts.</summary>
     public const int MaxPixels = 1 << 27;
     private const int PixelsPerBatch = 1 << 22;
-    private const int MaxFramesPerBatch = 64;
+    private const int MaxSlotsPerBatch = 64;
+    /// <summary>The pictures that a batch of partial frames reads, all together (two at least).</summary>
+    private const long BytesPerBatch = 1 << 26;
+    /// <summary>A frame that is quantized leaves its unchanged pixels transparent if that costs its palette no more than one of so many colours.</summary>
+    private const int BlankFromColours = 16;
     private const int MaxLzwThreads = 1024;
 
     private readonly Accelerator _accelerator;
@@ -87,15 +103,16 @@ public sealed class GifEncoderGpu : IDisposable
     private readonly ColorQuantizerGpu _quantizer;
     private readonly StageBuffer<int> _fpal;
     private readonly StageBuffer<int> _finfo;
-    private readonly StageBuffer<int> _delays;
-    private readonly StageBuffer<int> _disposals;
+    private readonly FrameChangesGpu _changes;
+    private readonly StageBuffer<int> _meta;
+    private readonly StageBuffer<int> _slots, _paletteSlots;
+    private readonly StageBuffer<byte> _cut;
     private readonly StageBuffer<byte> _idx;
     private readonly StageBuffer<byte> _seg;
     private readonly StageBuffer<int> _segInfo;
     private readonly StageBuffer<int> _segOff;
     private readonly StageBuffer<int> _hash;
     private readonly StageBuffer<int> _lzwState;
-    private readonly StageBuffer<int> _flags;
     private readonly StageBuffer<int> _payload;
     private readonly StageBuffer<int> _err;
     private readonly StageBuffer<byte> _stageIn;
@@ -114,15 +131,17 @@ public sealed class GifEncoderGpu : IDisposable
         _quantizer = new ColorQuantizerGpu(accelerator);
         _fpal = new StageBuffer<int>(accelerator);
         _finfo = new StageBuffer<int>(accelerator);
-        _delays = new StageBuffer<int>(accelerator);
-        _disposals = new StageBuffer<int>(accelerator);
+        _changes = new FrameChangesGpu(accelerator);
+        _meta = new StageBuffer<int>(accelerator);
+        _slots = new StageBuffer<int>(accelerator);
+        _paletteSlots = new StageBuffer<int>(accelerator);
+        _cut = new StageBuffer<byte>(accelerator);
         _idx = new StageBuffer<byte>(accelerator);
         _seg = new StageBuffer<byte>(accelerator);
         _segInfo = new StageBuffer<int>(accelerator);
         _segOff = new StageBuffer<int>(accelerator);
         _hash = new StageBuffer<int>(accelerator);
         _lzwState = new StageBuffer<int>(accelerator);
-        _flags = new StageBuffer<int>(accelerator);
         _payload = new StageBuffer<int>(accelerator);
         _err = new StageBuffer<int>(accelerator);
         _stageIn = new StageBuffer<byte>(accelerator);
@@ -145,6 +164,7 @@ public sealed class GifEncoderGpu : IDisposable
         await _globalBuilder.EnsureKernelsAsync();
         await _frameBuilder.EnsureKernelsAsync();
         await _quantizer.EnsureKernelsAsync(remap: false);
+        await _changes.EnsureKernelsAsync();
     }
 
     /// <summary>
@@ -165,7 +185,11 @@ public sealed class GifEncoderGpu : IDisposable
         if (height <= 0 || height > 65535) throw new ArgumentOutOfRangeException(nameof(height), "GIF dimensions are 1..65535.");
         long px = (long)width * height;
         if (px > MaxPixels) throw new ArgumentOutOfRangeException(nameof(width), $"{width}x{height} exceeds the encoder's {MaxPixels} pixel limit.");
-        int pixels = (int)px;
+        return GeometryFor((int)px);
+    }
+
+    private static Geometry GeometryFor(int pixels)
+    {
         int segPx = GifEncoderKernels.SegmentPixels;
         int segments = (pixels + segPx - 1) / segPx;
         // A code is at most 12 bits; a segment emits at most one code per pixel plus a clear per 4093 codes plus its own
@@ -180,7 +204,7 @@ public sealed class GifEncoderGpu : IDisposable
     public static int GetMaxEncodedSize(int width, int height, GifEncodeOptions? options = null)
         => GetMaxEncodedSize(width, height, 1, options);
 
-    /// <summary>Upper bound on the encoded size of an animation of <paramref name="frameCount"/> full-canvas frames.</summary>
+    /// <summary>Upper bound on the encoded size of an animation of <paramref name="frameCount"/> frames.</summary>
     public static int GetMaxEncodedSize(int width, int height, int frameCount, GifEncodeOptions? options = null)
     {
         if (frameCount <= 0 || frameCount > GifMeta.MaxFrames)
@@ -229,7 +253,7 @@ public sealed class GifEncoderGpu : IDisposable
             throw new ArgumentException($"rgba must hold {needed} bytes for {frameCount} frame(s) of {width}x{height}.", nameof(rgbaFrames));
         if (output.Length < max)
             throw new ArgumentException($"output must hold {max} bytes (GetMaxEncodedSize).", nameof(output));
-        return await EncodeCoreAsync(rgbaFrames, width, height, frameCount, geo, output, options);
+        return await EncodeCoreAsync(rgbaFrames, width, height, frameCount, output, options);
     }
 
     private static void Validate(GifEncodeOptions o, int frames)
@@ -253,13 +277,21 @@ public sealed class GifEncoderGpu : IDisposable
         }
     }
 
+    /// <summary>How a frame is coded: with the colours of all its pixels, with the unchanged ones transparent, or both ways.</summary>
+    [Flags]
+    private enum Ways { Colours = 1, Blank = 2 }
+
     private async Task<int> EncodeCoreAsync(
-        ArrayView1D<byte, Stride1D.Dense> rgba, int width, int height, int frames, Geometry geo,
+        ArrayView1D<byte, Stride1D.Dense> rgba, int width, int height, int frames,
         ArrayView1D<byte, Stride1D.Dense> output, GifEncodeOptions o)
     {
         await EnsureKernelsAsync();
-        int pixels = geo.Pixels;
+        int pixels = width * height;
         long frameBytes = (long)pixels * 4;
+
+        // ---- which rectangle of each frame goes into the file (null: the whole canvas) ----
+        FramePart[]? parts = frames == 1 || o.FullFrames || o.FrameDisposals != null ? null
+            : await _changes.FindAsync(rgba, width, height, frames, o.AlphaThreshold);
 
         // ---- parameters, uploaded once (never rewritten while kernels are in flight) ----
         var prm = new int[GifEncParam.Size];
@@ -270,27 +302,30 @@ public sealed class GifEncoderGpu : IDisposable
         prm[GifEncParam.AlphaThreshold] = o.AlphaThreshold;
         prm[GifEncParam.Dither] = (int)o.Dither;
         prm[GifEncParam.LoopCount] = o.LoopCount;
-        prm[GifEncParam.SegPixels] = GifEncoderKernels.SegmentPixels;
-        prm[GifEncParam.SegCount] = geo.Segments;
+        prm[GifEncParam.WantTrans] = parts != null && parts.Any(p => p.HasUnchanged) ? 1 : 0;
+        prm[GifEncParam.Interlaced] = o.Interlaced ? 1 : 0;
         _prm.View.CopyFromCPU(ref prm[0], prm.Length);
 
-        var delays = new int[frames];
-        var disposals = new int[frames];
+        var meta = new int[frames * GifEncMeta.Stride];
         for (int f = 0; f < frames; f++)
         {
             int ms = o.FrameDelaysMs != null ? o.FrameDelaysMs[f] : o.FrameDelayMs;
-            delays[f] = Math.Min(65535, (ms + 5) / 10);
-            disposals[f] = o.FrameDisposals == null ? -1 : o.FrameDisposals[f] switch
+            var box = parts != null ? parts[f].Box : new PixelBox(0, 0, width, height);
+            int m = f * GifEncMeta.Stride;
+            meta[m + GifEncMeta.Delay] = Math.Min(65535, (ms + 5) / 10);
+            meta[m + GifEncMeta.Disposal] = parts != null ? (parts[f].Clear ? 2 : 1) : o.FrameDisposals == null ? -1 : o.FrameDisposals[f] switch
             {
                 FrameDispose.Background => 2,
                 FrameDispose.Previous => 3,
                 _ => 1,
             };
+            meta[m + GifEncMeta.X] = box.X0;
+            meta[m + GifEncMeta.Y] = box.Y0;
+            meta[m + GifEncMeta.Width] = box.Width;
+            meta[m + GifEncMeta.Height] = box.Height;
         }
-        var delayView = _delays.Ensure(frames);
-        var dispView = _disposals.Ensure(frames);
-        delayView.SubView(0, frames).CopyFromCPU(ref delays[0], frames);
-        dispView.SubView(0, frames).CopyFromCPU(ref disposals[0], frames);
+        var metaView = _meta.Ensure(meta.Length);
+        metaView.SubView(0, meta.Length).CopyFromCPU(ref meta[0], meta.Length);
 
         var fpal = _fpal.Ensure((long)frames * 256);
         var finfo = _finfo.Ensure((long)frames * GifEncFrame.Stride);
@@ -306,99 +341,97 @@ public sealed class GifEncoderGpu : IDisposable
         _kernels.PrepGlobal(gb.State, gb.Palette, _gstate.View, fpal, finfo, _prm.View, frames);
         await _accelerator.SynchronizeAsync();
         var g0 = await _gstate.View.SubView(0, GifEncGlobal.Size).CopyToHostAsync();
-        bool globalExact = g0[GifEncGlobal.Exact] != 0;
+        bool transparent = g0[GifEncGlobal.AnimHasTrans] != 0;
 
         // ---- not exact: every frame gets its own exact-or-quantized palette ----
-        bool[]? quantized = null;
-        if (!globalExact)
+        var ways = new Ways[frames];
+        var quantized = new bool[frames];
+        if (g0[GifEncGlobal.Exact] == 0) await FindFramePalettesAsync(rgba, width, height, parts, o, transparent, ways, quantized);
+        else
         {
-            var fb = _frameBuilder;
-            for (int f = 0; f < frames; f++)
-            {
-                var frameView = rgba.SubView(f * frameBytes, frameBytes);
-                fb.Reset();
-                fb.SetLimitFrom(_gstate.View, GifEncGlobal.AnimHasTrans, o.MaxColors);
-                fb.Insert(frameView, pixels, o.AlphaThreshold);
-                fb.Finish();
-                _kernels.FramePalette(fb.State, fb.Palette, _gstate.View, fpal, finfo, f);
-            }
-            // Which frames are not exact (one bit each): only they are quantized, and Floyd-Steinberg only touches them.
-            int words = (frames + 31) / 32;
-            var flagView = _flags.Ensure(words);
-            _kernels.QuantFlags(finfo, flagView, frames);
-            await _accelerator.SynchronizeAsync();
-            var flags = await flagView.SubView(0, words).CopyToHostAsync();
-            quantized = new bool[frames];
-            for (int f = 0; f < frames; f++) quantized[f] = (flags[f >> 5] & (1 << (f & 31))) != 0;
-            int colours = o.MaxColors - (g0[GifEncGlobal.AnimHasTrans] != 0 ? 1 : 0);
-            for (int f = 0; f < frames; f++)
-            {
-                if (!quantized[f]) continue;
-                var palette = await _quantizer.FindPaletteAsync([(rgba.SubView(f * frameBytes, frameBytes), 0)], pixels, 4, colours, o.AlphaThreshold);
-                _kernels.QuantPalette(_quantizer.Result, _gstate.View, fpal, finfo, f, palette.Strength);
-            }
+            bool blank = transparent || g0[GifEncGlobal.Count] < o.MaxColors;
+            for (int f = 0; f < frames; f++) ways[f] = Ways.Colours | (blank && parts != null && parts[f].HasUnchanged ? Ways.Blank : 0);
         }
-        _kernels.Layout(_gstate.View, finfo, _prm.View, dispView, frames);
+        _kernels.Layout(_gstate.View, finfo, _prm.View, metaView, frames);
         _kernels.Header(output, _gstate.View, finfo, fpal, _prm.View);
 
-        // Floyd-Steinberg only touches frames whose palette is quantized.
-        bool[]? fsFrames = o.Dither == GifDither.FloydSteinberg ? quantized : null;
-
         // ---- frames, in batches that bound the scratch memory ----
-        int perBatch = Math.Max(1, Math.Min(MaxFramesPerBatch, PixelsPerBatch / pixels));
-        perBatch = Math.Min(perBatch, frames);
-        int segs = geo.Segments;
-        var idx = _idx.Ensure((long)perBatch * pixels);
-        var seg = _seg.Ensure((long)perBatch * segs * geo.SegBound);
-        var segInfo = _segInfo.Ensure((long)perBatch * segs);
-        var segOff = _segOff.Ensure((long)perBatch * segs);
-        int chunk = Math.Min(MaxLzwThreads, perBatch * segs);
-        var hash = _hash.Ensure((long)chunk * GifEncoderKernels.HashSlots);
-        var lzwState = _lzwState.Ensure((long)chunk * GifEncoderKernels.LzwStateInts);
-        int lzwSteps = GifEncoderKernels.LzwSteps(pixels);
-        var payload = _payload.Ensure((long)perBatch * geo.PayloadWords);
-        ArrayView1D<int, Stride1D.Dense> err = default;
-        if (fsFrames != null) err = _err.Ensure((long)pixels * 3);
-
         var pacer = new LaunchPacer(_accelerator);
-        for (int f0 = 0; f0 < frames; f0 += perBatch)
+        var slots = new List<(int Frame, bool Blank)>();
+        for (int from = 0, to; from < frames; from = to)
         {
-            int n = Math.Min(perBatch, frames - f0);
-            var rgbaBatch = rgba.SubView(f0 * frameBytes, n * frameBytes);
-            _kernels.Map(rgbaBatch, idx, fpal, finfo, _prm.View, f0, n * pixels);
-            if (fsFrames != null)
+            slots.Clear();
+            int room = 0;
+            for (to = from; to < frames; to++)
             {
-                for (int j = 0; j < n; j++)
+                int most = Math.Max(room, meta[to * GifEncMeta.Stride + GifEncMeta.Width] * meta[to * GifEncMeta.Stride + GifEncMeta.Height]);
+                int with = slots.Count + (ways[to] == (Ways.Colours | Ways.Blank) ? 2 : 1);
+                bool fits = with <= MaxSlotsPerBatch && (long)with * most <= PixelsPerBatch && (parts == null || (to - from + 2) * frameBytes <= BytesPerBatch);
+                if (to > from && !fits) break;
+                if (ways[to].HasFlag(Ways.Colours)) slots.Add((to, false));
+                if (ways[to].HasFlag(Ways.Blank)) slots.Add((to, true));
+                room = most;
+            }
+            int count = slots.Count;
+            var geo = GeometryFor(room);
+            int segs = geo.Segments;
+            var table = SlotTable(slots, meta, room, segs, parts == null ? o.AlphaThreshold : 128);
+            var slotView = await _slots.EnsureDrainedAsync(table.Length);
+            slotView.SubView(0, table.Length).CopyFromCPU(ref table[0], table.Length);
+
+            var idx = await _idx.EnsureDrainedAsync((long)count * room);
+            var seg = await _seg.EnsureDrainedAsync((long)count * segs * geo.SegBound);
+            var segInfo = await _segInfo.EnsureDrainedAsync((long)count * segs);
+            var segOff = await _segOff.EnsureDrainedAsync((long)count * segs);
+            int chunk = Math.Min(MaxLzwThreads, count * segs);
+            var hash = await _hash.EnsureDrainedAsync((long)chunk * GifEncoderKernels.HashSlots);
+            var lzwState = await _lzwState.EnsureDrainedAsync((long)chunk * GifEncoderKernels.LzwStateInts);
+            int lzwSteps = GifEncoderKernels.LzwSteps(room);
+            var payload = await _payload.EnsureDrainedAsync((long)count * geo.PayloadWords);
+
+            ArrayView1D<byte, Stride1D.Dense> source;
+            if (parts == null) source = rgba.SubView(from * frameBytes, count * frameBytes);
+            else
+            {
+                int first = Math.Max(0, from - 1);
+                source = await _cut.EnsureDrainedAsync((long)count * room * 4);
+                _kernels.Cut(rgba.SubView(first * frameBytes, (to - first) * frameBytes), source, metaView, slotView, count * room,
+                    width, pixels, o.AlphaThreshold, first, 0);
+            }
+            _kernels.Map(source, idx, fpal, finfo, _prm.View, metaView, slotView, count * room);
+            // Floyd-Steinberg only touches frames whose palette is quantized.
+            for (int e = 0; e < count && o.Dither == GifDither.FloydSteinberg; e++)
+            {
+                int f = slots[e].Frame;
+                if (!quantized[f]) continue;
+                int w = meta[f * GifEncMeta.Stride + GifEncMeta.Width], h = meta[f * GifEncMeta.Stride + GifEncMeta.Height];
+                var err = await _err.EnsureDrainedAsync((long)room * 3);
+                for (int wave = 0; wave < w + 2 * (h - 1); wave++)
                 {
-                    if (!fsFrames[f0 + j]) continue;
-                    var rgbaFrame = rgba.SubView((f0 + j) * frameBytes, frameBytes);
-                    var idxFrame = idx.SubView((long)j * pixels, pixels);
-                    for (int wave = 0; wave < width + 2 * (height - 1); wave++)
-                    {
-                        _kernels.FsWave(rgbaFrame, idxFrame, err, fpal, finfo, _prm.View, wave, f0 + j, height);
-                        await pacer.LaunchedAsync();
-                    }
+                    _kernels.FsWave(source.SubView((long)e * room * 4, (long)room * 4), idx.SubView((long)e * room, room), err, fpal, finfo, metaView,
+                        wave, f, parts == null ? o.AlphaThreshold : 128, o.Interlaced, h);
+                    await pacer.LaunchedAsync();
                 }
             }
-            payload.SubView(0, (long)n * geo.PayloadWords).MemSetToZero();
-            int totalSegs = n * segs;
+            payload.SubView(0, (long)count * geo.PayloadWords).MemSetToZero();
+            int totalSegs = count * segs;
             for (int s = 0; s < totalSegs; s += chunk)
             {
                 // Resumable LZW: the hash tables are cleared in parallel, then bounded launches of LzwChunk pixels each.
                 int threads = Math.Min(chunk, totalSegs - s);
                 hash.SubView(0, (long)threads * GifEncoderKernels.HashSlots).MemSetToZero();
-                _kernels.LzwInit(idx, seg, lzwState, finfo, _prm.View, f0, s, geo.SegBound, threads);
+                _kernels.LzwInit(idx, seg, lzwState, finfo, slotView, s, geo.SegBound, threads);
                 for (int step = 0; step < lzwSteps; step++)
                 {
-                    _kernels.LzwStep(idx, seg, segInfo, hash, finfo, _prm.View, lzwState, f0, s, geo.SegBound, threads);
+                    _kernels.LzwStep(idx, seg, segInfo, hash, finfo, slotView, lzwState, s, geo.SegBound, threads);
                     await pacer.LaunchedAsync();
                 }
             }
-            _kernels.SegOffsets(segInfo, segOff, finfo, _prm.View, f0, n);
-            _kernels.FrameOffsets(_gstate.View, finfo, f0, n);
-            _kernels.Gather(seg, segInfo, segOff, payload, _prm.View, geo.SegBound, geo.PayloadWords, totalSegs);
-            _kernels.WritePrefix(output, _gstate.View, finfo, fpal, _prm.View, delayView, f0, n);
-            _kernels.CopyFramed(output, finfo, payload, f0, geo.PayloadWords, geo.FramedBound, checked(n * geo.FramedBound));
+            _kernels.SegOffsets(segInfo, segOff, slotView, count);
+            _kernels.FrameOffsets(_gstate.View, finfo, slotView, count);
+            _kernels.Gather(seg, segInfo, segOff, payload, slotView, geo.SegBound, geo.PayloadWords, totalSegs);
+            _kernels.WritePrefix(output, finfo, fpal, _prm.View, metaView, slotView, count);
+            _kernels.CopyFramed(output, finfo, payload, slotView, geo.PayloadWords, geo.FramedBound, checked(count * geo.FramedBound));
             // The next batch reuses the scratch buffers.
             await _accelerator.SynchronizeAsync();
         }
@@ -407,6 +440,95 @@ public sealed class GifEncoderGpu : IDisposable
         await _accelerator.SynchronizeAsync();
         var g1 = await _gstate.View.SubView(0, GifEncGlobal.Size).CopyToHostAsync();
         return g1[GifEncGlobal.TotalLen];
+    }
+
+    private static int[] SlotTable(IReadOnlyList<(int Frame, bool Blank)> slots, int[] meta, int room, int segments, int threshold)
+    {
+        var table = new int[GifEncSlot.First + slots.Count * GifEncSlot.Stride];
+        table[GifEncSlot.Segments] = segments;
+        table[GifEncSlot.Pixels] = room;
+        table[GifEncSlot.Threshold] = threshold;
+        for (int e = 0; e < slots.Count; e++)
+        {
+            int at = GifEncSlot.First + e * GifEncSlot.Stride, m = slots[e].Frame * GifEncMeta.Stride;
+            table[at + GifEncSlot.Frame] = slots[e].Frame;
+            table[at + GifEncSlot.Area] = meta[m + GifEncMeta.Width] * meta[m + GifEncMeta.Height];
+            table[at + GifEncSlot.Blank] = slots[e].Blank ? 1 : 0;
+        }
+        return table;
+    }
+
+    /// <summary>
+    /// A palette for each frame: all the colours of its rectangle if they fit, else those of its changed pixels if they do, else the best one that can be found. Says how
+    /// to code each frame, and which ones are quantized.
+    /// </summary>
+    private async Task FindFramePalettesAsync(ArrayView1D<byte, Stride1D.Dense> rgba, int width, int height, FramePart[]? parts, GifEncodeOptions o, bool transparent,
+        Ways[] ways, bool[] quantized)
+    {
+        int frames = ways.Length, pixels = width * height, opaqueColours = o.MaxColors - (transparent ? 1 : 0);
+        long frameBytes = (long)pixels * 4;
+        var fpal = _fpal.View;
+        var finfo = _finfo.View;
+        var fb = _frameBuilder;
+
+        // two slots a frame, for the pixels of one at a time
+        ArrayView1D<byte, Stride1D.Dense> cut = default;
+        if (parts != null)
+        {
+            var table = new int[GifEncSlot.First + 2 * frames * GifEncSlot.Stride];
+            table[GifEncSlot.Pixels] = pixels;
+            for (int e = 0; e < 2 * frames; e++)
+            {
+                table[GifEncSlot.First + e * GifEncSlot.Stride + GifEncSlot.Frame] = e >> 1;
+                table[GifEncSlot.First + e * GifEncSlot.Stride + GifEncSlot.Area] = parts[e >> 1].Box.Area;
+                table[GifEncSlot.First + e * GifEncSlot.Stride + GifEncSlot.Blank] = e & 1;
+            }
+            _paletteSlots.Ensure(table.Length).SubView(0, table.Length).CopyFromCPU(ref table[0], table.Length);
+            cut = _cut.Ensure(frameBytes);
+        }
+        // The frame's pixels, their number, and the alpha from which on they are opaque.
+        (ArrayView1D<byte, Stride1D.Dense> Pixels, int Count, int Threshold) Source(int f, bool blank)
+        {
+            if (parts == null) return (rgba.SubView(f * frameBytes, frameBytes), pixels, o.AlphaThreshold);
+            int first = Math.Max(0, f - 1), area = parts[f].Box.Area;
+            _kernels.Cut(rgba.SubView(first * frameBytes, (f + 1 - first) * frameBytes), cut, _meta.View, _paletteSlots.View, area,
+                width, pixels, o.AlphaThreshold, first, 2 * f + (blank ? 1 : 0));
+            return (cut, area, 128);
+        }
+        void Exact(int f, bool blank, int limit, int trans)
+        {
+            var (view, count, threshold) = Source(f, blank);
+            fb.Reset();
+            fb.SetLimit(limit);
+            fb.Insert(view, count, threshold);
+            fb.Finish();
+            _kernels.FramePalette(fb.State, fb.Palette, fpal, finfo, f, blank ? 2 : 1, trans, o.MaxColors);
+        }
+
+        for (int f = 0; f < frames; f++)
+        {
+            bool unchanged = parts != null && parts[f].HasUnchanged;
+            Exact(f, false, opaqueColours, transparent ? 2 : unchanged ? 1 : 0);
+            if (unchanged) Exact(f, true, o.MaxColors - 1, 2);
+        }
+        await _accelerator.SynchronizeAsync();
+        var info = await finfo.SubView(0, (long)frames * GifEncFrame.Stride).CopyToHostAsync();
+        for (int f = 0; f < frames; f++)
+        {
+            bool unchanged = parts != null && parts[f].HasUnchanged;
+            int exact = info[f * GifEncFrame.Stride + GifEncFrame.Exact];
+            if (exact == 1) ways[f] = Ways.Colours | (unchanged && info[f * GifEncFrame.Stride + GifEncFrame.Trans] >= 0 ? Ways.Blank : 0);
+            else if (exact == 2) ways[f] = Ways.Blank;
+            else
+            {
+                bool blank = unchanged && o.MaxColors >= BlankFromColours && (parts![f].Box.Area - parts[f].ChangedPixels) * 8L >= parts[f].Box.Area;
+                ways[f] = blank ? Ways.Blank : Ways.Colours;
+                quantized[f] = true;
+                var (view, count, threshold) = Source(f, blank);
+                var palette = await _quantizer.FindPaletteAsync([(view, 0)], count, 4, blank ? o.MaxColors - 1 : opaqueColours, threshold);
+                _kernels.QuantPalette(_quantizer.Result, fpal, finfo, f, palette.Strength, transparent || blank);
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -475,15 +597,17 @@ public sealed class GifEncoderGpu : IDisposable
         _quantizer.Dispose();
         _fpal.Dispose();
         _finfo.Dispose();
-        _delays.Dispose();
-        _disposals.Dispose();
+        _changes.Dispose();
+        _meta.Dispose();
+        _slots.Dispose();
+        _paletteSlots.Dispose();
+        _cut.Dispose();
         _idx.Dispose();
         _seg.Dispose();
         _segInfo.Dispose();
         _segOff.Dispose();
         _hash.Dispose();
         _lzwState.Dispose();
-        _flags.Dispose();
         _payload.Dispose();
         _err.Dispose();
         _stageIn.Dispose();

@@ -52,6 +52,8 @@ public abstract partial class CodecsTestBase
             FrameDelayMs = m.GetProperty("frameDelayMs").GetInt32(),
             FrameDelaysMs = delays,
             FrameDisposals = disposals,
+            FullFrames = m.GetProperty("fullFrames").GetBoolean(),
+            Interlaced = m.GetProperty("interlaced").GetBoolean(),
         };
         return new GifEncCase(name, m.GetProperty("width").GetInt32(), m.GetProperty("height").GetInt32(),
             m.GetProperty("frames").GetInt32(), options, ReadEmbedded(GifEncPrefix + name + ".src.rgba8"),
@@ -377,6 +379,68 @@ public abstract partial class CodecsTestBase
             True(cases >= 20, $"only {cases} cases ran");
             True(losslessSkipped <= cases / 2, $"{losslessSkipped} of {cases} cases were not lossless: the test would prove too little");
             True(failures.Count == 0, string.Join("\n", failures));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// Drawings in which rectangles come, go and become transparent, in many batches: with one palette for all, or one for each frame. Frames that are only what has
+    /// changed show the same pictures as whole ones, in fewer bytes.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task GifEncoderGpu_PartialFrames_ShowEveryPicture()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var enc = new GifEncoderGpu(acc);
+            using var dec = new GifDecoderGpu(acc);
+            var failures = new List<string>();
+            var rng = new Random(0x50415254);
+            foreach (var (w, h, frames, onePalette, most, clear, interlaced) in new[] { (61, 47, 150, true, 3, 0.0, false), (61, 47, 150, true, 3, 0.3, false), (90, 33, 90, false, 4, 0.2, true), (300, 200, 40, false, 10, 0.1, false) })
+            {
+                string what = $"{w}x{h} x{frames}, {(onePalette ? "one palette" : "palettes")}{(clear > 0 ? ", clearing" : "")}";
+                var all = new byte[w * h * 4 * frames];
+                var canvas = new byte[w * h * 4];
+                for (int p = 0; p < canvas.Length; p += 4) (canvas[p], canvas[p + 1], canvas[p + 2], canvas[p + 3]) = (250, 250, 240, 255);
+                for (int f = 0; f < frames; f++)
+                {
+                    // now and then nothing happens
+                    for (int n = rng.Next(most + 1); n > 0; n--)
+                    {
+                        int x0 = rng.Next(w), y0 = rng.Next(h), x1 = Math.Min(w, x0 + 1 + rng.Next(w / 2)), y1 = Math.Min(h, y0 + 1 + rng.Next(h / 2));
+                        int c = rng.Next(onePalette ? 30 : 1 << 22) * (onePalette ? 3323 : 1), bands = onePalette ? 0 : 1 << 22;
+                        byte alpha = (byte)(rng.NextDouble() < clear ? rng.Next(128) : 128 + rng.Next(128));
+                        for (int y = y0; y < y1; y++)
+                            for (int x = x0; x < x1; x++)
+                            {
+                                int o = (y * w + x) * 4, colour = c | (y << 22 & bands);
+                                if ((x + y) % 7 != 0 || n > 1) (canvas[o], canvas[o + 1], canvas[o + 2], canvas[o + 3]) = ((byte)colour, (byte)(colour >> 8), (byte)(colour >> 16), alpha);
+                            }
+                    }
+                    canvas.CopyTo(all, f * canvas.Length);
+                }
+                try
+                {
+                    var options = new GifEncodeOptions { FrameDelayMs = 20, Interlaced = interlaced };
+                    var file = await enc.EncodeAnimationAsync(all, w, h, frames, options);
+                    var whole = await enc.EncodeAnimationAsync(all, w, h, frames, options with { FullFrames = true });
+                    if ((file[10] & 0x80) != 0 != onePalette) failures.Add($"{what}: not the palettes that the test is for");
+                    int shown = 0;
+                    await dec.DecodeFramesAsync(file, (k, image) =>
+                    {
+                        shown++;
+                        if (ComparePixels(ExpectedExactCanvas(all.AsSpan(k * canvas.Length, canvas.Length).ToArray(), 128), image.Pixels, 4, w) is { } diff) failures.Add($"{what}, frame {k}: {diff}");
+                        return Task.CompletedTask;
+                    });
+                    if (shown != frames) failures.Add($"{what}: {shown} frames");
+                    if (file.Length * 10 > whole.Length * 9) failures.Add($"{what}: {file.Length} bytes, with full frames {whole.Length}");
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: GIF {what}: {file.Length} bytes, with full frames {whole.Length}");
+                }
+                catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
+            }
+            NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

@@ -277,8 +277,13 @@ canvas while frame k is displayed, `DecodeFramesAsync` every canvas in one pass;
 
 `GifEncoderGpu` quantizes (see [Palettes](#palettes); optional dithering, alpha threshold) and LZW-encodes stills and
 animations. `GifEncodeOptions`: `MaxColors` (256), `Dither`, `AlphaThreshold` (128), `LoopCount` (0 = forever),
-`FrameDelayMs` / `FrameDelaysMs`, `FrameDisposals`. Pillow decodes our files to the same pixels; the quantizer's PSNR is
-compared with Pillow's median cut.
+`FrameDelayMs` / `FrameDelaysMs`, `FrameDisposals`, `FullFrames`, `Interlaced`. Pillow decodes our files to the same pixels;
+the quantizer's PSNR is compared with Pillow's median cut.
+
+A frame after the first is only the rectangle that has changed, and unchanged pixels in it may be transparent: whichever is
+shorter for frames that keep all their colours; in quantized ones when an eighth or more is unchanged, and then the palette
+serves only the pixels that change. The pictures shown are the same. Against full frames, by the reference encoder: a ball
+that crosses a photo 28 % of the bytes, one on a plain background 69 %. `FullFrames` writes every frame whole.
 
 ## BMP
 

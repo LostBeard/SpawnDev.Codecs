@@ -33,6 +33,9 @@
 - **BETTER: GIF palettes** (`GifEncoderGpu`): found by k-means instead of a median cut, 1.1 to 1.3 dB better at 64 and 256 colours and 3.2 dB at 2; the files got smaller as well.
   `GifDither.Ordered` is as strong as the palette's colours are apart instead of always 16 levels, which was far too much at 256 colours. A palette takes about 110 small
   launches instead of about 1280. Files that keep all their colours have not changed.
+- **BETTER: smaller GIF animations** (`GifEncoderGpu`): a frame is only the rectangle that has changed since the one before, and what is unchanged in it may be transparent. The
+  pictures shown are the same; an object that crosses a photo takes about a quarter of the bytes. `GifEncodeOptions.FullFrames` writes whole frames as before.
+- **NEW: interlaced GIF files** (`GifEncodeOptions.Interlaced`).
 - **NEW: AVIF pictures and animations** (`AvifDecoderGpu`, and through `ImageDecoderGpu`): every chroma format and none, 8, 10 and 12 bits (`PixelFormat.Rgba16` keeps them),
   alpha of any kind, multiplied colours, grids (chroma is interpolated across the seams), layers, clean aperture, rotation and mirroring (`AvifDecodeOptions.ApplyTransforms`),
   colour profiles, EXIF and XMP. Colours are converted exactly by the matrix, range and primaries the file names. Animations have the functions of the other formats.

@@ -238,7 +238,7 @@ public abstract partial class CodecsTestBase
             }
             var imageWarmUps = new (string Name, Func<Task> WarmUp)[]
             {
-                ("BmpDecoderGpu", bmpDec.WarmUpAsync), ("BmpEncoderGpu", bmpEnc.WarmUpAsync),
+                ("BmpDecoderGpu", bmpDec.WarmUpAsync), ("BmpEncoderGpu", () => bmpEnc.WarmUpAsync()),
                 ("GifDecoderGpu", gifDec.WarmUpAsync), ("GifEncoderGpu", gifEnc.WarmUpAsync),
                 ("JpegDecoderGpu", jpegDec.WarmUpAsync), ("JpegEncoderGpu", jpegEnc.WarmUpAsync),
                 ("PngDecoderGpu", pngDec.WarmUpAsync), ("PngEncoderGpu", pngEnc.WarmUpAsync),
