@@ -343,8 +343,10 @@ public abstract partial class CodecsTestBase
             using var lz4Dec = new Lz4FrameDecompressorGpu(acc);
             using var snappyEnc = new SnappyCompressorGpu(acc, waveBlocks: 4);
             using var snappyDec = new SnappyDecompressorGpu(acc);
+            using var deflateEnc = new DeflateEncoderGpu(acc, 1);
+            using var deflateDec = new DeflateDecoderGpu(acc);
             Equal(cz, Count(), "kernels loaded by the compressor constructors (ShuffleFilterGpu, WeightPackGpu, GDeflate, LZ4 frame " +
-                "and Snappy compressors and decompressors)");
+                "and Snappy compressors and decompressors, DEFLATE encoder and decoder)");
 
             // The codecs need scatter stores (their tests are NotOnWebGL): the constructor checks above run on every
             // backend, the warm-ups and the work below where the codecs run.
@@ -363,6 +365,8 @@ public abstract partial class CodecsTestBase
                 ("GDeflateCompressorGpu", gdeflateEnc.WarmUpAsync), ("GDeflateDecompressorGpu", gdeflateDec.WarmUpAsync),
                 ("Lz4FrameCompressorGpu", lz4Enc.WarmUpAsync), ("Lz4FrameDecompressorGpu", lz4Dec.WarmUpAsync),
                 ("SnappyCompressorGpu", snappyEnc.WarmUpAsync), ("SnappyDecompressorGpu", snappyDec.WarmUpAsync),
+                ("DeflateEncoderGpu (level 6)", () => deflateEnc.WarmUpAsync()), ("DeflateEncoderGpu (level 1)", () => deflateEnc.WarmUpAsync(new() { Level = 1 })),
+                ("DeflateDecoderGpu", deflateDec.WarmUpAsync),
             };
             foreach (var (name, warmUp) in compressorWarmUps)
                 True(await Compiled(warmUp) > 0, $"{name}.WarmUpAsync loaded no kernel");
@@ -389,6 +393,8 @@ public abstract partial class CodecsTestBase
             await Zip("LZ4 frame", async () => await lz4Dec.DecompressAsync(await lz4Enc.CompressAsync(data)));
             foreach (var format in new[] { SnappyFormat.Raw, SnappyFormat.Framed })
                 await Zip($"Snappy ({format})", async () => await snappyDec.DecompressAsync(await snappyEnc.CompressAsync(data, format), format));
+            foreach (int level in new[] { 6, 1 })
+                await Zip($"DEFLATE (level {level})", async () => await deflateDec.DecodeAsync(await deflateEnc.EncodeAsync(data, new() { Level = level })));
             True(zipSteps.Count == 0, $"{acc.AcceleratorType}: kernels loaded by compressor work after the warm-ups: " + string.Join(", ", zipSteps));
         }
         finally

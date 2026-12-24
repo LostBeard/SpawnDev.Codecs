@@ -177,10 +177,10 @@ public static partial class DeflateGpu
     private const int GdModeDynamic = 0, GdModeStored = 1, GdModeStatic = 2;
 
     /// <summary>RFC 1951 fixed literal/length code length.</summary>
-    private static int FixedLitLength(int sym) => sym < 144 ? 8 : sym < 256 ? 9 : sym < 280 ? 7 : 8;
+    internal static int FixedLitLength(int sym) => sym < 144 ? 8 : sym < 256 ? 9 : sym < 280 ? 7 : 8;
 
     /// <summary>RFC 1951 fixed literal/length code (most significant bit first).</summary>
-    private static int FixedLitCode(int sym) =>
+    internal static int FixedLitCode(int sym) =>
         sym < 144 ? 0x30 + sym : sym < 256 ? 0x190 + (sym - 144) : sym < 280 ? sym - 256 : 0xC0 + (sym - 280);
 
     /// <summary>Longest merged match (its length sits in the token's upper 15 bits).</summary>

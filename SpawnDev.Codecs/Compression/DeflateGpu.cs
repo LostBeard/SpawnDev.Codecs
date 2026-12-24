@@ -152,7 +152,7 @@ public static partial class DeflateGpu
     }
 
     /// <summary>Length symbol (257..285) of match length 3..258; extra bits / value via the two helpers.</summary>
-    private static int LengthSymbol(int length)
+    internal static int LengthSymbol(int length)
     {
         int l = length - 3;
         int sym;
@@ -172,7 +172,7 @@ public static partial class DeflateGpu
         return sym;
     }
 
-    private static int LengthExtraBits(int length)
+    internal static int LengthExtraBits(int length)
     {
         int l = length - 3;
         int e = 0;
@@ -181,7 +181,7 @@ public static partial class DeflateGpu
         return e;
     }
 
-    private static int LengthExtraValue(int length)
+    internal static int LengthExtraValue(int length)
     {
         int l = length - 3;
         int v = 0;
@@ -194,7 +194,7 @@ public static partial class DeflateGpu
         return v;
     }
 
-    private static int DistSymbol(int dist)
+    internal static int DistSymbol(int dist)
     {
         int x = dist - 1;
         int sym;
@@ -210,7 +210,7 @@ public static partial class DeflateGpu
         return sym;
     }
 
-    private static int DistExtraBits(int dist)
+    internal static int DistExtraBits(int dist)
     {
         int x = dist - 1;
         int e = 0;
@@ -218,7 +218,7 @@ public static partial class DeflateGpu
         return e;
     }
 
-    private static int DistExtraValue(int dist)
+    internal static int DistExtraValue(int dist)
     {
         int x = dist - 1;
         int v = 0;
@@ -230,7 +230,7 @@ public static partial class DeflateGpu
         return v;
     }
 
-    private static uint ReverseBits(uint code, int length)
+    internal static uint ReverseBits(uint code, int length)
     {
         uint r = 0;
         for (int i = 0; i < length; i++)
