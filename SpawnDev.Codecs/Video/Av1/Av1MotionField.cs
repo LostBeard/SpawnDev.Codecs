@@ -58,14 +58,14 @@ internal static class Av1MotionField
     internal static int FieldInts(int miRows, int miCols) => ((miRows + 32) >> 1) * (((miCols + 31) & ~31) >> 1) * 2;
 
     /// <summary>
-    /// The encoder's vectors for later frames, as the decoder keeps them (av1_copy_frame_mvs): thread = 8x8 unit, its vector and the reference's name (-1: none) to <paramref name="kept"/> from
+    /// The encoder's vectors for later frames, as the decoder keeps them (av1_copy_frame_mvs): thread = 8x8 unit, the vector of its last block (its last cell's) and the reference's name (-1: none) to <paramref name="kept"/> from
     /// <paramref name="at"/> on. The second of a pair's counts where both can be used; none that goes into a frame shown later (<paramref name="ahead"/> 1: ALTREF_FRAME is one) or that is 512
     /// pixels long.
     /// </summary>
     public static void KeepKernel(Index1D i, ArrayView<int> mi, ArrayView<int> kept, int at, Av1FrameSeqEncodeParams p, int ahead)
     {
         const int Longest = (1 << 12) - 1;   // REFMVS_LIMIT
-        int cols = p.FrameMiCols >> 1, row = i / cols, cell = (row * 2 * p.FrameMiCols + (i - row * cols) * 2) * Av1Mi.Stride, vector = 0, name = -1;
+        int cols = p.FrameMiCols >> 1, row = i / cols, cell = ((row * 2 + 1) * p.FrameMiCols + (i - row * cols) * 2 + 1) * Av1Mi.Stride, vector = 0, name = -1;
         for (int k = 0; k < 2; k++)
         {
             int reference = mi[cell + (k == 0 ? Av1Mi.RefFrame : Av1Mi.RefFrame1)], mv = mi[cell + (k == 0 ? Av1Mi.Mv0 : Av1Mi.Mv1)], r = Av1Mv.Row(mv), c = Av1Mv.Col(mv);

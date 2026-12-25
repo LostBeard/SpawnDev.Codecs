@@ -443,6 +443,36 @@ public abstract partial class CodecsTestBase
             enc.SplitTransforms = on;
         }, async enc => (await enc.CountSplitsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum()).ToArray(), 1.03);   // beside types, shapes and vectors by price they find nothing in this picture: up to +2.5 %; real films are 0.7 to 2.6 % smaller by them
 
+    /// <summary>
+    /// Areas of 16x16 pixels, each cut into parts of one size, 16x4, 4x16, 8x4, 4x8 or 4x4, and every part is a window on a texture of its own that moves by up to 2 pixels a frame each way.
+    /// </summary>
+    private static int Av1NarrowPartsSample(int w, int x, int y, int f, int most)
+    {
+        static uint Mix(uint v) { v = (v ^ (v >> 15)) * 2654435761u; return v ^ (v >> 13); }
+        int kind = (int)(Mix((uint)((x >> 4) * 73856093 ^ (y >> 4) * 19349663)) % 5);
+        int wide2 = kind == 0 ? 4 : kind == 2 ? 3 : 2, high2 = kind == 1 ? 4 : kind == 3 ? 3 : 2;
+        uint part = Mix((uint)((x >> wide2) * 374761393 + (y >> high2) * 668265263));
+        double px = x + f * ((int)(part % 5) - 2) + (part >> 8 & 63), py = y + f * ((int)(part / 5 % 5) - 2) + (part >> 14 & 63);
+        double v = 128 + 42 * Math.Sin(px * 0.93 + 1.7 * Math.Sin(py * 0.31)) + 38 * Math.Cos(py * 0.87 + 1.5 * Math.Sin(px * 0.27));
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    /// <summary>With and without inter blocks of 4 pixels in width or height, beside what files have: every size is in use.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_NarrowBlocks_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("narrow blocks", Av1NarrowPartsSample, (enc, on) => { enc.SmallBlocks = true; enc.NarrowBlocks = on; }, enc => enc.CountNarrowBlocksAsync(), 1);
+
+    /// <summary>The same beside the tools whose blocks they lie between: blocks of 16x8 and 8x16, pairs of references, blocks that overlap or turn, a filter for each direction, vectors of earlier frames.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_NarrowBlocks_BesideOtherTools()
+        => Av1ChoiceAsync("narrow blocks beside other tools", (w, x, y, f, most) => (x / 64 + y / 64 & 1) == 0 ? Av1NarrowPartsSample(w, x, y, f, most) : Av1AreasSample(w, x, y, f, most), (enc, on) =>
+        {
+            enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.WarpedMotion = enc.MaskedCompound = true;
+            enc.InterpolationFilters = enc.DualFilters = enc.SplitTransforms = enc.EarlierVectors = enc.InterTrim = true;
+            enc.OlderInterval = 3;
+            enc.NarrowBlocks = on;
+        }, async enc => (await enc.CountNarrowBlocksAsync()).Concat(await enc.CountOverlapsAsync()).ToArray(), 1);
+
     /// <summary>All of the inter frames' options that files do not have yet, at once: what each finds must hold beside the others.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_EveryNewTool_DecodesToTheReconstruction()

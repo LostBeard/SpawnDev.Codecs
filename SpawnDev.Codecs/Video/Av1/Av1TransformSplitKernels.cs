@@ -39,7 +39,7 @@ internal static class Av1TransformSplitKernels
         ArrayView<short> shorts, ArrayView<byte> levels, Av1ResidualArgs args)
     {
         var p = args.P;
-        if (!Av1DropKernels.Locate(mi, p, args.Start + i, out int miRow, out int miCol, out int w4, out int h4)) return;
+        if (!Av1DropKernels.Locate(mi, p, args.Start + i, out int miRow, out int miCol, out int w4, out int h4) || w4 == 1 | h4 == 1) return;   // (narrow blocks keep one transform)
         var work = ints.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
@@ -128,7 +128,7 @@ internal static class Av1TransformSplitKernels
     /// <summary>The place in a block of <paramref name="w4"/> 4x4 units across of the one that is coded as number <paramref name="part"/>: 8x8 units in raster order, and so in each.</summary>
     private static void Part(int part, int w4, out int r4, out int c4)
     {
-        int unit = part >> 2, across = w4 >> 1, down = unit / across;
+        int unit = part >> 2, across = (w4 + 1) >> 1, down = unit / across;
         r4 = down * 2 + ((part >> 1) & 1);
         c4 = (unit - down * across) * 2 + (part & 1);
     }
@@ -219,27 +219,30 @@ internal static class Av1TransformSplitKernels
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         int planes = Av1InterEncodeKernels.Planes(p);
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < 1 << Av1InterEncodeKernels.StartsLog2(p); k++)
         {
-            int r = miRow + (k >> 1) * 2, c = miCol + (k & 1) * 2, first = (r * p.FrameMiCols + c) * Av1Mi.Stride;
+            Av1InterEncodeKernels.StartOf(p, k, out int r, out int c);
+            r += miRow;
+            c += miCol;
+            int first = (r * p.FrameMiCols + c) * Av1Mi.Stride;
             bool intra = false, codes = (r < p.FrameMiRows) & (c < p.FrameMiCols);
             if (codes)
             {
                 intra = mi[first + Av1Mi.RefFrame] == 0;
-                codes = intra | mi[first + Av1Mi.Origin] == ((r << 16) | c);
+                codes = intra ? ((r | c) & 1) == 0 : mi[first + Av1Mi.Origin] == ((r << 16) | c);
             }
             if (codes)
             {
-                Av1InterEncodeKernels.SizeOf(intra ? Av1InterEncodeKernels.Block8x8 : mi[first + Av1Mi.BSize] - 1, out int w4, out int h4);
-                int type = p.AllTypes != 0 & !intra ? mi[first + Av1Mi.TxType] : 0;
-                for (int plane = 0; plane < planes; plane++)
+                int bsize = intra ? Av1InterEncodeKernels.Block8x8 : mi[first + Av1Mi.BSize] - 1, type = p.AllTypes != 0 & !intra ? mi[first + Av1Mi.TxType] : 0;
+                Av1InterEncodeKernels.UnitsOf(bsize, out int w4, out int h4);
+                for (int plane = 0; plane < (Av1InterEncodeKernels.HasChroma(p, bsize, r, c) ? planes : 1); plane++)
                 {
-                    bool splits = plane == 0 & !intra, any = false;
-                    int at = Av1InterEncodeKernels.PlaneCoefs(p, slotBase, w4, h4, k, plane);
+                    bool luma = plane == 0 & !intra, splits = luma & w4 > 1 & h4 > 1, any = false;
+                    int at = Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, r, c, plane, 0);
                     for (int part = 0; part < (splits ? w4 * h4 : 1); part++)
                     {
                         Part(part, w4, out int r4, out int c4);
-                        int w = w4 * 4 >> Av1InterEncodeKernels.SsX(p, plane), h = h4 * 4 >> Av1InterEncodeKernels.SsY(p, plane), across = w4, down = h4;
+                        int w = Av1InterEncodeKernels.PlaneSize(w4, Av1InterEncodeKernels.SsX(p, plane)), h = Av1InterEncodeKernels.PlaneSize(h4, Av1InterEncodeKernels.SsY(p, plane)), across = w4, down = h4;
                         bool starts = true, none = false;
                         if (splits)
                         {
@@ -267,7 +270,7 @@ internal static class Av1TransformSplitKernels
                             Av1FrameSequentialEncodeKernel.SpreadContext(p, coefs, slotBase, plane, r + r4, c + c4, across, down);
                         }
                     }
-                    if (splits & !any)
+                    if (luma & !any)
                     {
                         type = 0;   // nothing says it
                         mi[first + Av1Mi.TxType] = 0;
@@ -333,7 +336,7 @@ internal static class Av1TransformSplitKernels
                 default(Av1EverySymbol).Put(sym, slotBase, ref n, 0, DepthEntry(tab, mi, tile, miRow, miCol, bsize, w4, h4, depth));
             }
         }
-        else if (mi[first + Av1Mi.Skip] == 0)
+        else if (mi[first + Av1Mi.Skip] == 0 & bsize > Av1InterEncodeKernels.Block4x4)
         {
             int largest = tab[Av1Tables.MaxTxsizeRectLookup + bsize], split = mi[first + Av1Mi.InterTxSize] != largest ? 1 : 0;
             int units = split != 0 & w4 * h4 > 4 ? w4 * h4 >> 2 : 0;   // (an 8x8 block's parts are 4x4)

@@ -292,8 +292,19 @@ internal static class Av1InterEncodeKernels
         h4 = shape == 1 ? longer : 1 << log2;
     }
 
+    /// <summary>log2 of how many places of a 16x16 position a block may start at: its four 8x8 units, or with <see cref="Av1FrameSeqEncodeParams.Narrow"/> its sixteen 4x4 units.</summary>
+    internal static int StartsLog2(Av1FrameSeqEncodeParams p) => p.Narrow != 0 ? 4 : 2;
+
+    /// <summary>Place <paramref name="k"/> of these, row by row: its 4x4 unit in the position.</summary>
+    internal static void StartOf(Av1FrameSeqEncodeParams p, int k, out int r4, out int c4)
+    {
+        int half = StartsLog2(p) >> 1, across = 1 << half;
+        r4 = (k >> half) << (2 - half);
+        c4 = (k & (across - 1)) << (2 - half);
+    }
+
     /// <summary>The size (BLOCK_SIZE) of a block of <paramref name="w4"/> x <paramref name="h4"/> 4x4 units, 1 to 4 each.</summary>
-    private static int BlockOf(int w4, int h4)
+    internal static int BlockOf(int w4, int h4)
         => w4 + h4 == 5 ? w4 > h4 ? Block16x4 : Block4x16 : ((w4 < h4 ? w4 : h4) >> 1) * 3 + (w4 == h4 ? 0 : w4 < h4 ? 1 : 2);
 
     /// <summary>The size of the transforms that a luma block of <paramref name="w"/> x <paramref name="h"/> pixels has at tx_depth <paramref name="depth"/>: the longer side in half each time, of a square both.</summary>
@@ -1199,24 +1210,26 @@ internal static class Av1InterEncodeKernels
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         int planes = Planes(p);
-        for (int k = 0; k < 4; k++)
+        for (int k = 0; k < 1 << StartsLog2(p); k++)
         {
-            int r = miRow + (k >> 1) * 2, c = miCol + (k & 1) * 2;   // a block starts here, or it is a part of one
+            StartOf(p, k, out int r, out int c);   // a block starts here, or it is a part of one
+            r += miRow;
+            c += miCol;
             // the intra blocks (reference frame INTRA_FRAME: 0) are IntraResidualKernel's: here each of their units says what is known of them
             int own = (r * p.FrameMiCols + c) * Av1Mi.Stride;
             bool intra = false, codes = (r < p.FrameMiRows) & (c < p.FrameMiCols);
             if (codes)
             {
                 intra = mi[own + Av1Mi.RefFrame] == 0;
-                codes = intra | mi[own + Av1Mi.Origin] == ((r << 16) | c);
+                codes = intra ? ((r | c) & 1) == 0 : mi[own + Av1Mi.Origin] == ((r << 16) | c);
             }
             if (codes)
             {
-                SizeOf(intra ? Block8x8 : mi[own + Av1Mi.BSize] - 1, out int w4, out int h4);
-                int type = typed ? mi[own + Av1Mi.TxType] : 0;
-                for (int plane = 0; plane < planes; plane++)
+                int bsize = intra ? Block8x8 : mi[own + Av1Mi.BSize] - 1, type = typed ? mi[own + Av1Mi.TxType] : 0;
+                UnitsOf(bsize, out int w4, out int h4);
+                for (int plane = 0; plane < (HasChroma(p, bsize, r, c) ? planes : 1); plane++)
                 {
-                    int w = w4 * 4 >> SsX(p, plane), h = h4 * 4 >> SsY(p, plane), at = PlaneCoefs(p, slotBase, w4, h4, k, plane), ctx = Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, r, c);
+                    int w = PlaneSize(w4, SsX(p, plane)), h = PlaneSize(h4, SsY(p, plane)), at = BlockCoefs(p, slotBase, w4, h4, r, c, plane, PartitionNone), ctx = Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, r, c);
                     if (intra) coefs[ctx] = ContextToCome;
                     else
                     {
@@ -1230,8 +1243,8 @@ internal static class Av1InterEncodeKernels
                             mi[own + Av1Mi.TxType] = 0;
                         }
                     }
+                    Av1FrameSequentialEncodeKernel.SpreadContext(p, coefs, slotBase, plane, r, c, w4, h4);
                 }
-                Av1FrameSequentialEncodeKernel.SpreadContexts(p, coefs, slotBase, r, c, w4, h4);
             }
         }
     }
@@ -2575,7 +2588,7 @@ internal static class Av1InterEncodeKernels
         {
             int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
             UnitsOf(bsize, out int w4, out int h4);
-            bool inter = mi[own + Av1Mi.RefFrame] > 0, parts = inter | mi[own + Av1Mi.InterTxSize] != Av1LargeTransformKernels.TxOf(w4 * 4, h4 * 4);
+            bool inter = mi[own + Av1Mi.RefFrame] > 0, parts = (inter & w4 > 1 & h4 > 1) | mi[own + Av1Mi.InterTxSize] != Av1LargeTransformKernels.TxOf(w4 * 4, h4 * 4);
             if (parts)
                 Av1TransformSplitKernels.Luma<Av1EverySymbol>(constants.SubView(TabAt, constants.IntLength - TabAt), mi, coefs, BlockCoefs(p, slotAt, w4, h4, miRow, miCol, 0, mi[own + Av1Mi.Partition]), sym, slotBase, ref n, levels, p,
                     sbCols, miRow, miCol, w4, h4, inter & p.AllTypes == 0 ? 0 : mi[own + Av1Mi.TxType], !inter);
@@ -3029,24 +3042,27 @@ internal static class Av1InterEncodeKernels
         }
 
         int reference = mi[own + Av1Mi.RefFrame], second = mi[own + Av1Mi.RefFrame1];
-        if (given == 0) References<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, loc, a, l, reference, second);
+        bool narrow = w4 == 1 | h4 == 1;
+        if (given == 0) References<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, loc, a, l, reference, second, !narrow);
 
         // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(reference, second), p, out int modeCtx);
         if ((given & 6) == 0) InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
             constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
-        MotionAndMask<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, p, miRow, miCol, a, l, bsize, w4, h4, reference, second, (mi[own + Av1WarpKernels.MayWarp] & 1) != 0, mi[own + Av1Mi.MotionMode],
+        if (!narrow) MotionAndMask<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, p, miRow, miCol, a, l, bsize, w4, h4, reference, second, (mi[own + Av1WarpKernels.MayWarp] & 1) != 0, mi[own + Av1Mi.MotionMode],
             mi[own + Av1Mi.CompIdx], mi[own + Av1Mi.CompType]);
-        // read_mb_interp_filter: not for warped blocks, nor for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
-        if (mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode & mi[own + Av1Mi.MotionMode] != Av1WarpKernels.Warped)
+        // read_mb_interp_filter: not for warped blocks, nor for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion, if the block is not below 8x8 (is_nontrans_global_motion)
+        if (narrow | mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode & mi[own + Av1Mi.MotionMode] != Av1WarpKernels.Warped)
             Filters<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, a, l, reference, second, mi[own + Av1Mi.InterpFilter]);
     }
 
     /// <summary>
     /// The references of an inter block (ref_frames): <paramref name="reference"/>, and with <paramref name="second"/> above 0 that one too. <paramref name="mi"/>: its neighbours, at
-    /// <paramref name="a"/> above and <paramref name="l"/> to the left (-1: none in the tile). <typeparamref name="TSink"/> writes the symbols or adds up their prices.
+    /// <paramref name="a"/> above and <paramref name="l"/> to the left (-1: none in the tile). <typeparamref name="TSink"/> writes the symbols or adds up their prices. <paramref name="mayPair"/>
+    /// false: a block with a side of 4 pixels, which has one reference and does not say so (is_comp_ref_allowed).
     /// </summary>
-    internal static void References<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> loc, int a, int l, int reference, int second)
+    internal static void References<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> loc, int a, int l, int reference, int second,
+        bool mayPair = true)
         where TSink : struct, IAv1CoefficientSink
     {
         // single_ref_p1, p3, p4 = 0: LAST_FRAME; p1 = 0, p3, p5 = 1: GOLDEN_FRAME; p1, p2 = 1: ALTREF_FRAME (contexts: the neighbours' reference counts)
@@ -3058,7 +3074,7 @@ internal static class Av1InterEncodeKernels
         int last12 = loc[cnt + 1] + loc[cnt + 2], last34 = loc[cnt + 3] + loc[cnt + 4];
         int backward = loc[cnt + 5] + loc[cnt + 6] + loc[cnt + 7];
         bool pair = second > 0;
-        if (constants[MetaAt + Av1FrameMeta.ReferenceMode] != 0) Say<TSink>(to, at, ref n, Av1ContextLayout.CompInterCdf + Av1ParseKernels.ReferenceModeCtx(mi, a, l) * 3, pair ? 1 : 0, 2);
+        if (constants[MetaAt + Av1FrameMeta.ReferenceMode] != 0 & mayPair) Say<TSink>(to, at, ref n, Av1ContextLayout.CompInterCdf + Av1ParseKernels.ReferenceModeCtx(mi, a, l) * 3, pair ? 1 : 0, 2);
         int all = Av1ParseKernels.CountCtx(last12 + last34, backward), last = Av1ParseKernels.CountCtx(loc[cnt + 1], loc[cnt + 2]);
         int farthest = Av1ParseKernels.CountCtx(loc[cnt + 5] + loc[cnt + 6], loc[cnt + 7]);   // ALTREF against the two before it
         if (pair & second == AheadFrame)
@@ -3188,8 +3204,8 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// Mode pass: thread = one 8x8 unit (raster, half the mode-info grid each way). The unit that starts a block writes the block's
-    /// mode to <paramref name="modes"/>, its ref_mv_idx &lt;&lt; 8, and 1 &lt;&lt; 16 where the frame has skip_mode and that says all of the block: the cheapest that gives its vector, with the probabilities the frame starts from
+    /// Mode pass: thread = one 8x8 unit (raster, half the mode-info grid each way). For a block that starts in it, or each of the narrow ones, it writes the block's
+    /// mode to the place of its first cell in <paramref name="modes"/>, its ref_mv_idx &lt;&lt; 8, and 1 &lt;&lt; 16 where the frame has skip_mode and that says all of the block: the cheapest that gives its vector, with the probabilities the frame starts from
     /// (<paramref name="prices"/>, Av1LargeTransformKernels.PricesLength). The grid's modes are still ModeInfoKernel's: the stack's vectors do not depend
     /// on them, the contexts may differ from those it is coded with. <paramref name="predictors"/>: the most entries of the stack a mode may choose from.
     /// </summary>
@@ -3199,15 +3215,28 @@ internal static class Av1InterEncodeKernels
     {
         int unit = start + i, cols = p.FrameMiCols >> 1;
         if (unit >= cols * (p.FrameMiRows >> 1)) return;
-        int miRow = unit / cols * 2, miCol = (unit - unit / cols * cols) * 2;
+        int row8 = unit / cols, col8 = unit - row8 * cols;
+        for (int k = 0; k < (p.Narrow != 0 ? 4 : 1); k++)
+        {
+            int miRow = row8 * 2 + (k >> 1), miCol = col8 * 2 + (k & 1), cell = miRow * p.FrameMiCols + miCol, own = cell * Av1Mi.Stride;
+            // (inside of a block there is nothing to do, and an intra block has its mode)
+            if (mi[own + Av1Mi.Origin] == ((miRow << 16) | miCol) & mi[own + Av1Mi.RefFrame] > 0)
+            {
+                int mode = mi[own + Av1Mi.YMode];   // GLOBALMV, where the block's segment stands still
+                if (mi[own + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill)
+                    mode = ModeOf(constants, prices, mi, scratch.SubView((long)(int)i * LocInts, LocInts), p, miRow, miCol, predictors);
+                modes[cell] = mode;
+            }
+        }
+    }
+
+    /// <summary>The mode of the inter block at (<paramref name="miRow"/>, <paramref name="miCol"/>), as <see cref="ModeKernel"/> writes it.</summary>
+    private static int ModeOf(ArrayView<int> constants, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> loc, Av1FrameSeqEncodeParams p, int miRow, int miCol, int predictors)
+    {
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
-        if (mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;   // inside a block
-        // the intra pass's choice, and GLOBALMV of a block whose segment stands still
-        if (mi[own + Av1Mi.RefFrame] == 0 | mi[own + Av1SegmentKernels.Rule] == Av1SegmentKernels.StandsStill) { modes[unit] = mi[own + Av1Mi.YMode]; return; }
         SlotOf(p, miRow, miCol, 0, out var tile, out _);
-        var loc = scratch.SubView((long)(int)i * LocInts, LocInts);
         int bsize = mi[own + Av1Mi.BSize] - 1, reference = mi[own + Av1Mi.RefFrame], second = mi[own + Av1Mi.RefFrame1];
-        SizeOf(bsize, out int w4, out int h4);
+        UnitsOf(bsize, out int w4, out int h4);
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(reference, second), tile, out int modeContext);
         int mv = mi[own + Av1Mi.Mv0], mv1 = mi[own + Av1Mi.Mv1];
         bool pair = second > 0;
@@ -3217,13 +3246,13 @@ internal static class Av1InterEncodeKernels
         bool switchable = constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter;
         bool skips = constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & pair & mi[own + Av1Mi.Skip] != 0 & (!switchable | mi[own + Av1Mi.InterpFilter] == 0)
             & mi[own + Av1Mi.CompIdx] == 1;   // the mean
-        if (switchable)
+        if (switchable & w4 > 1 & h4 > 1)   // (a narrow block says it with any mode)
         {
             int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;
             Filters<Av1SymbolPrice>(prices, 0, ref filterPrice, constants, mi, a, l, reference, second, mi[own + Av1Mi.InterpFilter]);
         }
         CheapestMode(prices, loc, count, modeContext, pair, mv, mv1, highPrecision, predictors, filterPrice, skips, out int cheapest);
-        modes[unit] = cheapest;
+        return cheapest;
     }
 
     /// <summary>
@@ -3280,7 +3309,7 @@ internal static class Av1InterEncodeKernels
     {
         int m = i * Av1Mi.Stride, origin = mi[m + Av1Mi.Origin];
         if (mi[m + Av1Mi.RefFrame] == 0) return;   // an intra block has its mode, and four 4x4 blocks have one each
-        int mode = modes[(origin >> 17) * (p.FrameMiCols >> 1) + ((origin & 0xFFFF) >> 1)];
+        int mode = modes[(origin >> 16) * p.FrameMiCols + (origin & 0xFFFF)];
         mi[m + Av1Mi.YMode] = mode & 255;
         mi[m + Av1Mi.RefMvIdx] = (mode >> 8) & 255;
         mi[m + Av1Mi.SkipMode] = mode >> 16;
