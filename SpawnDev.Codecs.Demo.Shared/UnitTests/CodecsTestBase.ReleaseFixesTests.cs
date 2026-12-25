@@ -301,4 +301,78 @@ public abstract partial class CodecsTestBase
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
+
+    /// <summary>The working memory of a compressor, also that of the block compressor it has inside.</summary>
+    private static IEnumerable<ArrayView1D<int, Stride1D.Dense>> WorkingMemory(object owner)
+    {
+        foreach (var field in owner.GetType().GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic))
+        {
+            object? value = field.GetValue(owner);
+            if (field.Name == "_scratch" && value is StageBuffer<int> stage) yield return stage.View;
+            else if (field.Name is "_scratch" or "_tails" && value is MemoryBuffer1D<int, Stride1D.Dense> buffer) yield return buffer.View;
+            else if (value is SpawnDev.Codecs.Compression.DeflateBlockRunner runner) foreach (var view in WorkingMemory(runner)) yield return view;
+        }
+    }
+
+    /// <summary>
+    /// What the working memory held before changes nothing: a compressor whose memory is filled with old numbers gives the bytes it gave before, and they decompress to the input. Up to
+    /// 1.1.20 the codes of four symbols that no block uses were assigned by lengths that nobody had written.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task Compressors_OldNumbersInTheirMemory_ChangeNothing()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, AtomicKernels);
+        try
+        {
+            // words of a small vocabulary: every block has a Huffman code of its own
+            var random = new Random(11);
+            string[] words = Enumerable.Range(0, 300).Select(_ => new string(Enumerable.Range(0, random.Next(2, 9)).Select(_ => (char)('a' + random.Next(26))).ToArray())).ToArray();
+            byte[] data = System.Text.Encoding.ASCII.GetBytes(string.Join(' ', Enumerable.Range(0, 40000).Select(_ => words[random.Next(300) * random.Next(300) / 300])))[..150_000];
+            using var zlib = new SpawnDev.Codecs.Compression.ZlibCompressorGpu(acc);
+            using var gdeflate = new SpawnDev.Codecs.Compression.GDeflate.GDeflateCompressorGpu(acc);
+            using var back = new SpawnDev.Codecs.Compression.GDeflate.GDeflateDecompressorGpu(acc);
+            using var pack = new SpawnDev.Codecs.Compression.WeightPackGpu(acc);
+            var failures = new List<string>();
+            async Task<byte[]> Inflate(byte[] z)
+            {
+                using var stream = new System.IO.Compression.ZLibStream(new MemoryStream(z), System.IO.Compression.CompressionMode.Decompress);
+                using var all = new MemoryStream();
+                await stream.CopyToAsync(all);
+                return all.ToArray();
+            }
+            foreach (var (name, owner, compress, decompress) in new (string, object, Func<int, Task<byte[]>>, Func<byte[], Task<byte[]>>)[]
+            {
+                ("zlib", zlib, level => zlib.CompressAsync(data, level), Inflate),
+                ("GDeflate", gdeflate, level => gdeflate.CompressAsync(data, level), z => back.DecompressAsync(z)),
+                ("WeightPack", pack, level => pack.PackAsync(data, level), z => pack.UnpackAsync(z)),   // (elements of 1 to 3 bytes there)
+            })
+                foreach (int level in new[] { 1, 2, 3 })
+                {
+                    byte[] first = await compress(level);
+                    foreach (int old in new[] { 0, 1, 3, 9, 15 })   // (what a length can be; other numbers would end the program with the old code)
+                    {
+                        string how = $"{name}, level {level}, memory full of {old}";
+                        try
+                        {
+                            var memory = WorkingMemory(owner).ToList();
+                            if (memory.Count == 0) throw new InvalidOperationException("its working memory was not found");
+                            foreach (var view in memory)
+                            {
+                                var numbers = new int[view.Length];
+                                System.Array.Fill(numbers, old);
+                                view.CopyFromCPU(numbers);
+                            }
+                            byte[] again = await compress(level);
+                            if (!again.AsSpan().SequenceEqual(first)) failures.Add($"{how}: {again.Length} B, {first.Length} before, other bytes");
+                            if (!(await decompress(again)).AsSpan().SequenceEqual(data)) failures.Add($"{how}: decompresses to other data");
+                        }
+                        catch (Exception e) { failures.Add($"{how}: {Cause(e)}"); }
+                    }
+                }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: compressors with old numbers in their memory: {failures.Count} failures");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
 }
