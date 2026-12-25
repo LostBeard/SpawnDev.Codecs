@@ -65,7 +65,9 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      four of 8x8 by error and bits takes 27 to 40 % of the luma levels' bits away at the same quality; our choice by differences took none (843 B against 844). Transforms of 8x8 and 4x4 in a block: 10 to 20 % without
      such a choice, 2 to 5 % with it.
      Written (`ShapePrices`, off; not compiled): Av1BlockShapeKernels tries one block, four, and with RectangularBlocks two across or tall, with prediction, transform, quantizer and the symbols' prices.
-     TO DO: TX_MODE_SELECT for inter blocks (a transform split, also 32x32 blocks with coefficients in transforms of 16x16: libaom has 37 % of the area in such blocks), then the fitted prices of Trim for blocks with few
+     libaom's films without them (`sizes.py`, 17 frames, foreman / news): squares of 16 alone +20.8 / +15.8 %, squares of 8 and 16 +6.1 / +3.1 %, all squares +3.8 / +3.8 %, nothing over 16 +2.3 / -0.5 %: the 8x8 blocks are
+     what counts, larger ones hardly.
+     TO DO: TX_MODE_SELECT for inter blocks (a transform split), then the fitted prices of Trim for blocks with few
      levels (an empty 16x16 costs 7 bits there, in a film less than one).
      An older reference that stays the key frame (AV1_BENCH_OLDER=9999/0.5) with the fine key frame: +67.3 % against libaom instead of +96.7. The ratio waits until that is understood:
      `Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame` starts both encoders from libaom's key frame.
