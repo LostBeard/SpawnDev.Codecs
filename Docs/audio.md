@@ -287,6 +287,24 @@ psychoacoustic model, the scalefactor and quantization loops, window switching (
 coding, the bit reservoir, mid / side choice and frame assembly. It is written from ISO 11172-3 and 13818-3 and the public
 literature; it contains no LAME code. FFmpeg decodes every test file without errors and gaplessly (exact input length).
 
+`EncodeAsync` also takes an `ArrayView<float>`, for a sound that is already on the accelerator. A sound that comes in parts, such as
+speech while it is being made, or one too long to be in memory at once, goes through a stream (constant bit rate):
+
+```csharp
+using var encoder = new Mp3EncoderGpu(accelerator);
+using var stream = await encoder.OpenStreamAsync(channels: 1, sampleRate: 24000, new Mp3EncodeOptions { BitrateKbps = 96 });
+file.SetLength(stream.OpeningLength);                       // kept free for the tag and the Info frame
+file.Seek(0, SeekOrigin.End);
+while (await NextPartAsync() is { } part)                   // an ArrayView<float> or host memory, of any length
+    await file.WriteAsync(await stream.EncodeAsync(part));  // the frames that are finished
+await file.WriteAsync(await stream.FinishAsync());
+file.Position = 0;
+await file.WriteAsync(stream.Opening);
+```
+
+The file does not depend on how the sound was divided. In a browser `EncodeToUint8ArrayAsync` and `FinishToUint8ArrayAsync` give the
+frames as JS arrays that never enter the .NET heap: put `Opening` before them in a `Blob`, or leave it out where the frames are sent on.
+
 `Mp3DecoderGpu` is a port of minimp3 (CC0) as kernels: `DecodeAsync` returns interleaved float32, `DecodeFloatAsync` planar
 float32, `WarmUpAsync` loads the kernels. MPEG-1 / 2 / 2.5 Layer III, mono and stereo, mid / side and intensity stereo,
 short and mixed blocks, free format, CRC frames and ID3v2 tags; gapless with the Info frame's delay and padding. Damaged

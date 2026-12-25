@@ -132,7 +132,7 @@ public sealed record Mp3EncodeOptions
 }
 
 /// <summary>MP3 encoder on the accelerator (see the file header).</summary>
-public sealed class Mp3EncoderGpu : IDisposable
+public sealed partial class Mp3EncoderGpu : IDisposable
 {
     private readonly Accelerator _accelerator;
     // Kernels load lazily, by group, each group when an encode first needs it (EnsureGroup; WarmUpAsync loads all): the
@@ -144,7 +144,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, long> _alias = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<int>, int, long, int> _attack = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int, int> _blockType = null!;
-    private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<float>, long, long, int, int, int, int, int, long> _layout = null!;
+    private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<float>, long, long, int, int, int, int, int, long, long> _layout = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int> _pe = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, long, long> _musicCrc = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _musicCrcJoin = null!;
@@ -164,7 +164,10 @@ public sealed class Mp3EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<long>, ArrayView<long>, ArrayView<long>, int, int, int, int, int, int, int> _reservoir = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, int, int> _entropyTotal = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<long>, ArrayView<float>, ArrayView<long>, int, int, int> _frameExcess = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int> _mainData = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int, long> _mainData = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<long>, ArrayView<long>, long, int, int, int, int, int, int, int> _streamBudget = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, long, long> _moveBytes = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, long> _crcAppend = null!;
     private Action<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int, int> _midSide = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<float>, long> _toFloat = null!;
     private readonly MemoryBuffer1D<float, Stride1D.Dense> _consts;
@@ -265,7 +268,7 @@ public sealed class Mp3EncoderGpu : IDisposable
             async () => _threeQuarter = await KernelLoadTrace.Timed("ThreeQuarterPowerKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, long>(K.ThreeQuarterPowerKernel)),
             async () => _writeGranule = await KernelLoadTrace.Timed("WriteGranuleKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, int, int>(K.WriteGranuleKernel)),
             async () => _writeFrame = await KernelLoadTrace.Timed("WriteFrameKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, ArrayView<int>, int, int, int, int, int, int, int>(K.WriteFrameKernel)),
-            async () => _mainData = await KernelLoadTrace.Timed("MainDataKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int>(K.MainDataKernel)));
+            async () => _mainData = await KernelLoadTrace.Timed("MainDataKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>, int, int, int, int, int, int, long>(K.MainDataKernel)));
     });
 
     /// <summary>The kernel that chooses the scalefactors' form: MPEG-1's.</summary>
@@ -304,7 +307,7 @@ public sealed class Mp3EncoderGpu : IDisposable
         // started together: the browser builds their pipelines side by side
         await KernelLoadBatch.TogetherAsync(a,
             async () => _pe = await KernelLoadTrace.Timed("PerceptualEntropyKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, ArrayView<int>, ArrayView<int>, ArrayView<float>, int>(K.PerceptualEntropyKernel)),
-            async () => _layout = await KernelLoadTrace.Timed("FrameLayoutKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<float>, long, long, int, int, int, int, int, long>(K.FrameLayoutKernel)),
+            async () => _layout = await KernelLoadTrace.Timed("FrameLayoutKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<float>, long, long, int, int, int, int, int, long, long>(K.FrameLayoutKernel)),
             async () => _reservoir = await KernelLoadTrace.Timed("ReservoirBudgetKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<long>, ArrayView<long>, ArrayView<long>, int, int, int, int, int, int, int>(K.ReservoirBudgetKernel)),
             async () => _entropyTotal = await KernelLoadTrace.Timed("EntropyTotalKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<float>, int, int>(K.EntropyTotalKernel)),
             async () => _frameExcess = await KernelLoadTrace.Timed("FrameExcessKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<float>, ArrayView<long>, ArrayView<float>, ArrayView<long>, int, int, int>(K.FrameExcessKernel)));
@@ -350,6 +353,17 @@ public sealed class Mp3EncoderGpu : IDisposable
             async () => _infoFrame = await KernelLoadTrace.Timed("InfoFrameKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<long>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>>(K.InfoFrameKernel)));
     });
 
+    /// <summary>Kernels of a sound that comes in parts, besides those of a constant bit rate.</summary>
+    private Task EnsureStreamKernelsAsync() => EnsureGroup("Stream", async () =>
+    {
+        var a = _accelerator;
+        // started together: the browser builds their pipelines side by side
+        await KernelLoadBatch.TogetherAsync(a,
+            async () => _streamBudget = await KernelLoadTrace.Timed("StreamBudgetKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, ArrayView<long>, ArrayView<long>, long, int, int, int, int, int, int, int>(K.StreamBudgetKernel)),
+            async () => _moveBytes = await KernelLoadTrace.Timed("MoveBytesKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, long, long>(K.MoveBytesKernel)),
+            async () => _crcAppend = await KernelLoadTrace.Timed("MusicCrcAppendKernel", a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, long>(K.MusicCrcAppendKernel)));
+    });
+
     /// <summary>Kernels of int32 input.</summary>
     private Task EnsureInt32KernelsAsync() => EnsureGroup("Int32", async () =>
     {
@@ -360,7 +374,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     /// <summary>Every kernel (WarmUpAsync).</summary>
     private Task EnsureKernelsAsync() => KernelLoadBatch.TogetherAsync(_accelerator,
         EnsureCoreKernelsAsync, EnsurePackKernelsAsync, EnsurePackLsfKernelsAsync, EnsureSwitchKernelsAsync, EnsureStereoKernelsAsync, EnsureCbrKernelsAsync,
-        EnsureQuantizeKernelsAsync, EnsureVbrKernelsAsync, EnsureAverageKernelsAsync, EnsureIntensityKernelsAsync, EnsureInfoKernelsAsync, EnsureInt32KernelsAsync);
+        EnsureQuantizeKernelsAsync, EnsureVbrKernelsAsync, EnsureAverageKernelsAsync, EnsureIntensityKernelsAsync, EnsureInfoKernelsAsync, EnsureInt32KernelsAsync, EnsureStreamKernelsAsync);
 
     /// <summary>
     /// Compile and load every kernel <see cref="EncodeAsync(ReadOnlyMemory{float}, int, int, Mp3EncodeOptions?)"/> uses, then
@@ -422,224 +436,76 @@ public sealed class Mp3EncoderGpu : IDisposable
         return await EncodeDeviceAsync(d.View.SubView(0, Math.Max(1, pcm.Length)), pcm.Length / Math.Max(1, channels), channels, sampleRate, options);
     }
 
+    /// <summary>
+    /// Encode interleaved float PCM (full scale +-1) that is on the accelerator to an MP3 file: a sound that was made there does not go through the host. A sound that comes in parts, or is too
+    /// long to be there at once: <see cref="OpenStreamAsync"/>.
+    /// </summary>
+    public async Task<byte[]> EncodeAsync(ArrayView<float> pcm, int channels, int sampleRate, Mp3EncodeOptions? options = null)
+    {
+        if (pcm.Length == 0) return await EncodeAsync(ReadOnlyMemory<float>.Empty, channels, sampleRate, options);
+        return await EncodeDeviceAsync(pcm, pcm.Length / Math.Max(1, channels), channels, sampleRate, options);
+    }
+
+    /// <summary>
+    /// An MP3 file of a sound that comes in parts, with a constant bit rate: hand each part to the stream's <see cref="Mp3EncoderStream.EncodeAsync(ArrayView{float})"/> and get the frames that are
+    /// finished. This encoder has to live as long as the stream. Several streams may be open together.
+    /// </summary>
+    /// <exception cref="NotSupportedException">The options ask for a variable or an average bit rate.</exception>
+    public async Task<Mp3EncoderStream> OpenStreamAsync(int channels, int sampleRate, Mp3EncodeOptions? options = null)
+    {
+        var p = MakePlan(channels, sampleRate, options);
+        if (p.Vbr) throw new NotSupportedException("A stream has a constant bit rate: set BitrateKbps, not VbrQuality or AverageKbps.");
+        await EnsureKernelsAsync(p, true);
+        return new Mp3EncoderStream(this, _accelerator, p);
+    }
+
     private async Task<byte[]> EncodeDeviceAsync(ArrayView<float> pcm, long samples, int channels, int sampleRate, Mp3EncodeOptions? options)
     {
-        if (channels is < 1 or > 2) throw new NotSupportedException("MP3 carries 1 or 2 channels.");
-        var o = options ?? new Mp3EncodeOptions();
-        var (version, rateIndex, lsf) = RateInfo(sampleRate);
-        bool vbr = o.VbrQuality is not null || o.AverageKbps is not null;
-        if (o.VbrQuality is not null && o.AverageKbps is not null) throw new ArgumentException("Either VbrQuality or AverageKbps.", nameof(options));
-        if (o.AverageKbps is { } average && (average < 8 || average > (lsf ? 160 : 320))) throw new ArgumentOutOfRangeException(nameof(options), $"AverageKbps is 8..{(lsf ? 160 : 320)} at {sampleRate} Hz.");
-        if (o.VbrQuality is < 0 or > 9) throw new ArgumentOutOfRangeException(nameof(options), "VbrQuality is 0..9.");
-        if (!Enum.IsDefined(o.ChannelMode)) throw new ArgumentOutOfRangeException(nameof(options), "No such channel mode.");
-        if (o.IntensityStereoFrom is < 0 || o is { IntensityStereoFrom: not null, MidSide: false }) throw new ArgumentException("IntensityStereoFrom is a frequency, for joint stereo.", nameof(options));
-        if (!Enum.IsDefined(o.Emphasis)) throw new ArgumentOutOfRangeException(nameof(options), "No such emphasis.");
-        int brBase = lsf ? 16 : 0;
-        bool free = !vbr && o.FreeFormat;   // bit rate index 0
-        int bitrateIndex = vbr || free ? 0 : Array.IndexOf(Mp3Tables.BitratesKbps, o.BitrateKbps, brBase, 15) - brBase;
-        if (!vbr && !free && bitrateIndex < 1) throw new ArgumentOutOfRangeException(nameof(options), $"{o.BitrateKbps} kbps is not a Layer III bit rate at {sampleRate} Hz.");
-        int granulesPerFrame = lsf ? 1 : 2;
-        int frameSamples = 576 * granulesPerFrame;
-        int infoSide = lsf ? (channels == 1 ? 9 : 17) : (channels == 1 ? 17 : 32);
-        int sideBytes = infoSide + (o.Crc ? 2 : 0);   // the CRC between header and side info counts as a part of it
-        int mode = channels == 1 ? 3 : o.ChannelMode switch { Mp3ChannelMode.Stereo => 0, Mp3ChannelMode.DualChannel => 2, _ => 1 };
-        int header = (o.Crc ? K.HCrc : 0) | (o.PrivateBit ? K.HPrivate : 0) | (o.Copyright ? K.HCopyright : 0) | (o.Original ? K.HOriginal : 0)
-            | (int)o.Emphasis << K.HEmphasis | mode << K.HMode;
-        int coeff = lsf ? 72000 : 144000;
-        if (free)
-        {
-            int frame = (int)((long)coeff * o.BitrateKbps / sampleRate);
-            if (o.BitrateKbps is < 8 or > 640 || frame <= 4 + sideBytes || frame > 2300)
-                throw new ArgumentOutOfRangeException(nameof(options), $"Free format takes 8 to 640 kbps, with more than {4 + sideBytes} and up to 2300 bytes a frame; {o.BitrateKbps} kbps at {sampleRate} Hz are {frame}.");
-        }
-        // a sample reaches the decoder's output CodecDelay samples later (polyphase analysis + synthesis 481, MDCT
-        // overlap 576): enough frames that the last input sample comes out
-        long frames = (samples + CodecDelay + frameSamples - 1) / frameSamples;
-        int granules = (int)(frames * granulesPerFrame);
-        int slots = granules * 18;
-        int units = granules * channels;
-        // the Info frame: CBR one unpadded frame of the stream's rate when that holds the tag (header, side info, 156
-        // bytes of Xing + LAME-format data), else, and always for VBR, the lowest rate whose frame does
-        int infoIndex = bitrateIndex;
-        int infoNeed = 4 + infoSide + 156;
-        if (!free && (vbr || (long)coeff * Mp3Tables.BitratesKbps[brBase + bitrateIndex] / sampleRate < infoNeed))
-            for (infoIndex = 1; infoIndex < 14; infoIndex++)
-                if ((long)coeff * Mp3Tables.BitratesKbps[brBase + infoIndex] / sampleRate >= infoNeed) break;
-        int infoBytes = !o.WriteInfoFrame ? 0 : (int)((long)coeff * (free ? o.BitrateKbps : Mp3Tables.BitratesKbps[brBase + infoIndex]) / sampleRate);
-        if (free && infoBytes < infoNeed) infoBytes = 0;   // all frames of a free format have one size
-        long num = (long)coeff * (vbr ? 0 : o.BitrateKbps);   // CBR bytes per frame = num / rate
-        // the directions of a granule of short blocks need up to 144 bits (MPEG-1: 108): a frame has to have twice as many
-        bool intensity = channels == 2 && o.IntensityStereoFrom is not null && (vbr || (num / sampleRate - 4 - sideBytes) * 8 >= 2 * granulesPerFrame * (lsf ? 168 : 108));
+        var p = MakePlan(channels, sampleRate, options);
+        var o = p.Options;
+        int frames = checked((int)p.Frames(samples)), granulesPerFrame = p.GranulesPerFrame, sideBytes = p.SideBytes, infoBytes = p.InfoBytes, maxBack = p.MaxBack;
+        await EnsureKernelsAsync(p, false);
         var a = _accelerator;
-        // the kernels this encode needs (each group compiles on its first use), started together
-        var groups = new List<Func<Task>> { EnsureCoreKernelsAsync, lsf ? EnsurePackLsfKernelsAsync : EnsurePackKernelsAsync };
-        if (!o.ForceLongBlocks) groups.Add(EnsureSwitchKernelsAsync);
-        if (channels == 2) groups.Add(EnsureStereoKernelsAsync);
-        if (intensity) groups.Add(EnsureIntensityKernelsAsync);
-        if (o.AverageKbps is not null) groups.Add(EnsureAverageKernelsAsync);
-        if (vbr) groups.Add(EnsureVbrKernelsAsync);
-        else { groups.Add(EnsureCbrKernelsAsync); groups.Add(EnsureQuantizeKernelsAsync); }
-        if (infoBytes > 0) groups.Add(EnsureInfoKernelsAsync);
-        await KernelLoadBatch.TogetherAsync(a, groups.ToArray());
-
-        using var tables = a.Allocate1D<int>(K.IntConsts);
-        tables.View.CopyFromCPU(IntTables(sampleRate));
-        using var bitrates = a.Allocate1D<int>(15);
-        bitrates.View.CopyFromCPU(Mp3Tables.BitratesKbps.AsSpan(brBase, 15).ToArray());
-        using var y = a.Allocate1D<float>((long)channels * slots * 64);
-        using var sub = a.Allocate1D<float>((long)channels * slots * 32);
-        using var xr = a.Allocate1D<float>((long)units * 576);
-        using var xr34 = a.Allocate1D<float>((long)units * 576);   // |xr| ^ (3/4), once per value for the quantizers
-        using var ix = a.Allocate1D<int>((long)units * 576);
-        using var side = a.Allocate1D<int>((long)units * K.SideInts);
-        using var slotBuf = a.Allocate1D<byte>((long)units * K.SlotBytes);
-        using var psy = a.Allocate1D<float>(K.PsyConsts);
-        psy.View.CopyFromCPU(PsyTables(sampleRate));
-        using var psyScratch = a.Allocate1D<float>((long)units * K.ScratchFloats);
-        using var xmin = a.Allocate1D<float>((long)units * K.XStride);
-        using var attack = a.Allocate1D<int>(granules);
-        const int UnitChunk = 1024;   // granules (of a channel) a launch
-        using var work = a.Allocate1D<int>((long)units * K.WorkInts + (long)Math.Min(units, UnitChunk) * K.SplitInts);
-        using var frameOffsets = a.Allocate1D<long>(frames + 1);
-        using var frameInfo = a.Allocate1D<int>(Math.Max(1, frames * 2));
-        using var vmeta = a.Allocate1D<long>(K.VMeta);
-        using var ms = a.Allocate1D<int>(Math.Max(1, frames));
-        using var mainDataBegin = a.Allocate1D<int>(Math.Max(1, frames));
-        // main_data_begin's reach in bytes; with constant bit rate every frame is (nearly) as large, and leaves so much of a decoder's buffer
-        int maxBack = o.BitReservoir ? (lsf ? 255 : 511) : 0;
-        if (!vbr) maxBack = Math.Min(maxBack, Math.Max(0, K.DecoderBytes - (int)((num + sampleRate - 1) / sampleRate)));
-        ms.MemSetToZero();
-        side.MemSetToZero();
-
-        LastRequantFrames = 0;
-        var pacer = new LaunchPacer(a);
-        var quantizers = new LaunchPacer(a, 1, 8);   // their loops are long: each launch a submission of its own
+        using var w = new FrameWork(this, p, frames);
         using var state = a.Allocate1D<long>(1);     // what the passes over the frames carry from launch to launch
-        async Task LaunchFrames(string kernel, Action<int, int> launch)
-        {
-            for (int first = 0; first < frames; first += FramesPerLaunch)
-            {
-                launch(first, (int)Math.Min(FramesPerLaunch, frames - first));
-                await pacer.LaunchedAsync(kernel);
-            }
-        }
-        const int Chunk = 1 << 18;
-        async Task Launch(string kernel, long count, Action<int, long> launch)
-        {
-            for (long first = 0; first < count; first += Chunk)
-            {
-                launch((int)Math.Min(Chunk, count - first), first);
-                await pacer.LaunchedAsync(kernel);
-            }
-        }
-        await Launch(nameof(_polyphase), (long)channels * slots * 64, (n, f) => _polyphase(n, pcm, _consts.View, y.View, channels, samples, slots, f));
-        await Launch(nameof(_matrix), (long)channels * slots * 32, (n, f) => _matrix(n, y.View, _consts.View, sub.View, f));
-        // window switching: attacks per granule, then the block types (side[SBlockType], zero = long when forced)
-        if (!o.ForceLongBlocks)
-        {
-            await Launch(nameof(_attack), granules, (n, f) => _attack(n, pcm, attack.View, channels, samples, (int)f));
-            await Launch(nameof(_blockType), granules, (n, f) => _blockType(n, attack.View, side.View, granules, channels, (int)f, o.MixedBlocks && sampleRate != 8000 ? 1 : 0));
-        }
-        await Launch(nameof(_mdct), (long)channels * granules * 32, (n, f) => _mdct(n, sub.View, _consts.View, xr.View, side.View, tables.View, granules, slots, channels, f));
-        await Launch(nameof(_alias), (long)units * 31 * 8, (n, f) => _alias(n, xr.View, _consts.View, side.View, f));
-
-        // masks: CBR and an average bit rate at the model's threshold; VBR scaled by quality, 6 dB below (0) .. 6 dB above (9)
-        float maskScale = o.VbrQuality is { } quality ? (float)Math.Pow(10, (-6 + 12.0 * quality / 9) / 10) : 1f;
-        // the scalefactors' form, after the quantizers
-        async Task PackAsync()
-        {
-            var pack = lsf ? _packLsf : _pack;
-            int threads = lsf ? units : units / 2;   // MPEG-1: a frame's two granules together
-            for (int first = 0; first < threads; first += UnitChunk)
-            {
-                pack(Math.Min(UnitChunk, threads - first), ix.View, side.View, tables.View, work.View, channels, first, PlainScalefactors ? 1 : 0);
-                await pacer.LaunchedAsync(nameof(_pack));
-            }
-        }
-        async Task QuantizeAsync(int requantOnly)
-        {
-            int launches = K.QuantizeLaunches(QuantizerIterations);
-            for (int first = 0; first < units; first += UnitChunk)
-                for (int launch = 0; launch < launches; launch++)
-                {
-                    _quantize(Math.Min(UnitChunk, units - first), xr.View, xr34.View, _consts.View, ix.View, side.View, tables.View, xmin.View, work.View, lsf ? 1 : 0, requantOnly, first,
-                        launch, QuantizerIterations, units);
-                    // the first of a chunk, those that go on and the last (the split) by their own names: measurements
-                    await quantizers.LaunchedAsync(launch == 0 ? nameof(_quantize) + " first" : launch == launches - 1 ? nameof(_quantize) + " last" : nameof(_quantize));
-                }
-        }
-        for (int first = 0; first < units; first += UnitChunk)
-        {
-            int n = Math.Min(UnitChunk, units - first);
-            _psy(n, xr.View, tables.View, side.View, psy.View, psyScratch.View, xmin.View, maskScale, first);
-            await pacer.LaunchedAsync(nameof(_psy));
-        }
-        if (intensity)
-        {
-            // the first bands that begin at the frequency or above it (a line is rate / 1152 wide, one of a short block three times that); the highest with a scalefactor always has a direction
-            var ints = IntTables(sampleRate);
-            double line = o.IntensityStereoFrom!.Value * 1152.0 / sampleRate;
-            int fromLong = 0, fromShort = 0;
-            while (fromLong < 20 && ints[K.IBounds + fromLong] < line) fromLong++;
-            while (fromShort < 11 && ints[K.IShort + fromShort] * 3 < line) fromShort++;
-            for (int first = 0; first < granules; first += UnitChunk)
-            {
-                _intensity(Math.Min(UnitChunk, granules - first), xr.View, xmin.View, side.View, tables.View, fromLong, fromShort, lsf ? 1 : 0, first);
-                await pacer.LaunchedAsync(nameof(_intensity));
-            }
-        }
-        if (channels == 2)
-        {
-            for (int first = 0; first < frames; first += UnitChunk)
-            {
-                int n = (int)Math.Min(UnitChunk, frames - first);
-                _midSide(n, xr.View, xmin.View, side.View, ms.View, tables.View, granulesPerFrame, o.ChannelMode switch { Mp3ChannelMode.Joint => 1, Mp3ChannelMode.MidSide => 2, _ => 0 }, first);
-                await pacer.LaunchedAsync(nameof(_midSide));
-            }
-        }
-        // |xr| ^ (3/4) once per value (after mid / side, which rewrites xr): the quantizers' loops then need no logarithm
-        await Launch(nameof(_threeQuarter), (long)units * 576, (n, f) => _threeQuarter(n, xr.View, xr34.View, f));
+        LastRequantFrames = 0;
+        await w.AnalyzeAsync(pcm, samples, frames, 0, 0);
         long totalBytes;
-        if (!vbr)
+        if (!p.Vbr)
         {
-            using var pe = a.Allocate1D<float>(units);
-            for (int first = 0; first < units; first += UnitChunk)
-            {
-                _pe(Math.Min(UnitChunk, units - first), xr.View, xmin.View, tables.View, side.View, pe.View, first);
-                await pacer.LaunchedAsync(nameof(_pe));
-            }
-            _layout((int)frames + 1, frameOffsets.View, frameInfo.View, side.View, pe.View, frames, num, sampleRate, bitrateIndex, sideBytes,
-                granulesPerFrame, channels, infoBytes);
+            await w.LayOutAsync(0, infoBytes);
             // with the reservoir the budgets are planned across frames (one thread), replacing the per-frame split
             if (maxBack > 0 && frames > 0)
             {
                 using var entropy = a.Allocate1D<float>(1);
                 using var excess = a.Allocate1D<long>(frames);
-                int frameUnits = granulesPerFrame * channels;
-                await LaunchFrames(nameof(_entropyTotal), (first, count) => _entropyTotal(1, pe.View, entropy.View, first * frameUnits, count * frameUnits));
-                _frameExcess((int)frames, pe.View, frameOffsets.View, entropy.View, excess.View, (int)frames, frameUnits, sideBytes);
-                await LaunchFrames(nameof(_reservoir), (first, count) => _reservoir(1, side.View, pe.View, frameOffsets.View, excess.View, state.View, (int)frames, first, count,
+                await w.LaunchFrames(nameof(_entropyTotal), 0, frames, (first, count) => _entropyTotal(1, w.Entropy.View, entropy.View, first * w.FrameUnits, count * w.FrameUnits));
+                _frameExcess(frames, w.Entropy.View, w.FrameOffsets.View, entropy.View, excess.View, frames, w.FrameUnits, sideBytes);
+                await w.LaunchFrames(nameof(_reservoir), 0, frames, (first, count) => _reservoir(1, w.Side.View, w.Entropy.View, w.FrameOffsets.View, excess.View, state.View, frames, first, count,
                     granulesPerFrame, channels, sideBytes, maxBack));
                 await a.SynchronizeAsync();   // before these buffers go
             }
-            await QuantizeAsync(0);
-            await PackAsync();
-            totalBytes = infoBytes + frames * num / sampleRate;
+            await w.QuantizeAsync(0, frames, 0);
+            await w.PackAsync(0, frames);
+            totalBytes = infoBytes + p.Offset(frames);
         }
         else
         {
+            using var bitrates = a.Allocate1D<int>(15);
+            bitrates.View.CopyFromCPU(Mp3Tables.BitratesKbps.AsSpan(p.FirstBitrate, 15).ToArray());
+            using var vmeta = a.Allocate1D<long>(K.VMeta);
             // the frames with what the masks ask for: their bytes, and how many have granules to quantize again
             async Task<(long Bytes, long Requant)> VbrAsync()
             {
-                for (int first = 0; first < units; first += UnitChunk)
+                for (int first = 0; first < w.Units; first += UnitChunk)
                 {
-                    _vbrQuantize(Math.Min(UnitChunk, units - first), xr.View, xr34.View, _consts.View, ix.View, side.View, tables.View, xmin.View, work.View, lsf ? 1 : 0, first, units);
-                    await quantizers.LaunchedAsync(nameof(_vbrQuantize));
+                    _vbrQuantize(Math.Min(UnitChunk, w.Units - first), w.Xr.View, w.Xr34.View, _consts.View, w.Ix.View, w.Side.View, w.Tables.View, w.Xmin.View, w.Work.View, p.Lsf ? 1 : 0, first, w.Units);
+                    await w.Quantizers.LaunchedAsync(nameof(_vbrQuantize));
                 }
-                await PackAsync();
+                await w.PackAsync(0, frames);
                 if (frames == 0) vmeta.MemSetToZero();
-                await LaunchFrames(nameof(_vbrLayout), (first, count) => _vbrLayout(1, side.View, frameOffsets.View, frameInfo.View, vmeta.View, bitrates.View, first, count, sampleRate, coeff,
-                    sideBytes, granulesPerFrame, channels, infoBytes, maxBack));
+                await w.LaunchFrames(nameof(_vbrLayout), 0, frames, (first, count) => _vbrLayout(1, w.Side.View, w.FrameOffsets.View, w.FrameInfo.View, vmeta.View, bitrates.View, first, count, sampleRate,
+                    p.Coeff, sideBytes, granulesPerFrame, channels, infoBytes, maxBack));
                 await a.SynchronizeAsync();
                 var vm = await vmeta.View.SubView(0, K.VMeta).CopyToHostAsync();
                 return (vm[K.VAudioBytes], vm[K.VRequantFrames]);
@@ -649,12 +515,12 @@ public sealed class Mp3EncoderGpu : IDisposable
             else
             {
                 // the masks' level (dB above the model's) that gives the average: the size falls with it, by half in about 10 dB; then by the line through the last two
-                using var model = a.Allocate1D<float>((long)units * K.XStride);
-                model.View.CopyFrom(xmin.View);
-                double wanted = Math.Log2(Math.Max(1.0, 125.0 * kbps * frames * frameSamples / sampleRate));
+                using var model = a.Allocate1D<float>((long)w.Units * K.XStride);
+                model.View.CopyFrom(w.Xmin.View);
+                double wanted = Math.Log2(Math.Max(1.0, 125.0 * kbps * frames * p.FrameSamples / sampleRate));
                 async Task<(double Off, (long, long) Coded)> At(double level)
                 {
-                    await Launch(nameof(_scaleMasks), (long)units * K.XStride, (n, f) => _scaleMasks(n, model.View, xmin.View, (float)Math.Pow(10, level / 10), f));
+                    await w.Launch(nameof(_scaleMasks), 0, (long)w.Units * K.XStride, (n, f) => _scaleMasks(n, model.View, w.Xmin.View, (float)Math.Pow(10, level / 10), f));
                     var c = await VbrAsync();
                     LastAveragePasses++;
                     return (Math.Log2(Math.Max(1.0, c.Bytes)) - wanted, c);
@@ -688,55 +554,20 @@ public sealed class Mp3EncoderGpu : IDisposable
                 // frames over the highest rate: their granules re-quantized to its budget (rare: the quantizer's kernel
                 // compiles only then)
                 await EnsureQuantizeKernelsAsync();
-                await QuantizeAsync(1);
-                await PackAsync();
+                await w.QuantizeAsync(0, frames, 1);
+                await w.PackAsync(0, frames);
             }
+            await a.SynchronizeAsync();   // before these buffers go
         }
         using var output = a.Allocate1D<byte>(Math.Max(1, totalBytes));
         output.MemSetToZero();
-        await LaunchFrames(nameof(_mainData), (first, count) => _mainData(1, side.View, frameOffsets.View, mainDataBegin.View, state.View, first, count, granulesPerFrame, channels, sideBytes, maxBack));
-        for (int first = 0; first < units; first += UnitChunk)
-        {
-            _writeGranule(Math.Min(UnitChunk, units - first), ix.View, side.View, tables.View, slotBuf.View, lsf ? 1 : 0, first);
-            await pacer.LaunchedAsync(nameof(_writeGranule));
-        }
-        for (int first = 0; first < frames; first += UnitChunk)
-        {
-            _writeFrame((int)Math.Min(UnitChunk, frames - first), side.View, slotBuf.View, frameOffsets.View, frameInfo.View, mainDataBegin.View,
-                output.View, ms.View, channels, lsf ? 1 : 0, version, rateIndex, sideBytes, first, header);
-            await pacer.LaunchedAsync(nameof(_writeFrame));
-        }
+        await w.WriteAsync(output.View, state.View, 0, frames, 0);
         if (infoBytes > 0)
         {
-            // CRC-16 of the audio frames in bounded launches, then the Info frame (seek table, delay / padding, CRCs)
-            using var crcState = a.Allocate1D<int>(1);
-            crcState.MemSetToZero();
-            _crcShift ??= a.Allocate1D(K.CrcShiftTable());
-            long segments = (totalBytes - infoBytes + K.CrcSegment - 1) / K.CrcSegment, start = totalBytes - segments * K.CrcSegment;
-            using var crcs = a.Allocate1D<int>(Math.Max(1, Math.Min(segments, CrcSegmentsPerLaunch)));
-            for (long first = 0; first < segments; first += CrcSegmentsPerLaunch)
-            {
-                int count = (int)Math.Min(CrcSegmentsPerLaunch, segments - first);
-                _musicCrc(count, output.View, _crcTable.View, crcs.View, start + first * K.CrcSegment, infoBytes);
-                await pacer.LaunchedAsync(nameof(_musicCrc));
-                _musicCrcJoin(1, crcs.View, _crcShift.View, crcState.View, count);
-                await pacer.LaunchedAsync(nameof(_musicCrcJoin));
-            }
-            var name = new byte[9];
-            System.Text.Encoding.ASCII.GetBytes(o.InfoEncoder ?? "").AsSpan(0, Math.Min(9, (o.InfoEncoder ?? "").Length)).CopyTo(name);
-            using var nameView = a.Allocate1D<byte>(9);
-            nameView.View.CopyFromCPU(name);
-            // gapless: a decoder drops delay + 529 samples at the start (our latency is CodecDelay) and padding - 529 at the
-            // end, so delay + samples + padding covers every frame (the convention LAME's own files follow)
-            int delay = CodecDelay - 529;
-            int padding = (int)(frames * frameSamples - samples - delay);
-            var ip = new long[K.InfoParams];
-            ip[K.InfoVersion] = version; ip[K.InfoRate] = rateIndex; ip[K.InfoBitrate] = infoIndex; ip[K.InfoChannels] = channels;
-            ip[K.InfoSide] = infoSide; ip[K.InfoBytes] = infoBytes; ip[K.InfoFrames] = frames; ip[K.InfoTotal] = totalBytes;
-            ip[K.InfoVbr] = vbr ? 1 : 0; ip[K.InfoDelay] = delay; ip[K.InfoPadding] = padding;
-            using var ipView = a.Allocate1D<long>(K.InfoParams);
-            ipView.View.CopyFromCPU(ip);
-            _infoFrame(1, output.View, frameOffsets.View, nameView.View, _crcTable.View, crcState.View, ipView.View);
+            using var crc = a.Allocate1D<int>(1);
+            crc.MemSetToZero();
+            await AudioCrcAsync(output.View, infoBytes, totalBytes, crc.View, w.Pacer);
+            await InfoFrameAsync(p, output.View, w.FrameOffsets.View, frames, samples, totalBytes, crc.View);
         }
         await a.SynchronizeAsync();
         var audio = await output.View.SubView(0, totalBytes).CopyToHostAsync();
@@ -752,7 +583,7 @@ public sealed class Mp3EncoderGpu : IDisposable
     /// The ID3v2.4 tag (metadata, not codec data): header (version 4.0, flags 0, syncsafe size), a TXXX frame per tag
     /// (UTF-8, description NUL value NUL), TSSE (UTF-8, text NUL), 10 bytes of padding.
     /// </summary>
-    private static byte[] Id3Tag(Mp3EncodeOptions o)
+    internal static byte[] Id3Tag(Mp3EncodeOptions o)
     {
         var body = new MemoryStream();
         void Frame(string id, byte[] content)
