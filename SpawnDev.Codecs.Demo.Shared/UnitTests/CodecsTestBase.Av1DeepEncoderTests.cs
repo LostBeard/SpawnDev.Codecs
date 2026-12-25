@@ -57,6 +57,21 @@ public abstract partial class CodecsTestBase
     private static double DeepFlash(int x, int y, int f) => (f & 1) != ((x & y & 31) == 31 ? 1 : 0) ? 255 : 0;
 
     /// <summary>
+    /// Areas of 4x4 pixels: each goes on with the row above it, downwards, or with the column to its left, to the right, and which of the two is another matter for every one; with noise of a few
+    /// levels. Only a block of its own can predict each, no larger one with a single direction, and no palette has it. <see cref="Av1OtherChroma"/> gives it chroma that is a straight line of the luma,
+    /// for the tools that smooth pictures leave alone: chroma from luma, and four blocks of 4x4.
+    /// </summary>
+    private static double DeepEdges(int x, int y, int f)
+    {
+        static uint Hash(int a, int b) => (uint)(a * 374761393 ^ b * 668265263) * 1274126177u;
+        int cx = x, cy = y;
+        while (cx >= 4 && cy >= 4)
+            if ((Hash(cx >> 2, cy >> 2) >> 29 & 1) != 0) cy = (cy & ~3) - 1;
+            else cx = (cx & ~3) - 1;
+        return 60 + (Hash(cx, cy) >> 25) + ((uint)(x * 73856093 ^ y * 19349663 ^ f * 83492791) * 2654435761u >> 30);
+    }
+
+    /// <summary>
     /// Streams of 10 and 12 bits a sample: our decoder and ffmpeg show the encoder's reconstruction, the header names the depth, the same picture is as close to its
     /// source as in 8 bits at the same quantizer index and closer than 8 bits can be at a low one, and an encoder that changes its depth codes as a new one does.
     /// </summary>
@@ -144,17 +159,25 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
-    /// Streams with full chroma (4:4:4) of 8, 10 and 12 bits: our decoder and ffmpeg show the encoder's reconstruction, the header names the format, chroma is as close to its
+    /// Streams with full chroma (4:4:4) of 8 bits (10 and 12: the next two tests): our decoder and ffmpeg show the encoder's reconstruction, the header names the format, chroma is as close to its
     /// source as luma or as its quantizer's step lets it be, every coding tool is used with it, and an encoder that changes to it codes as a new one does.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task Av1InterFrameEncoder_FullChroma_DecodesToTheReconstruction() => Av1OtherChroma(ChromaSampling.Yuv444);
+    public Task Av1InterFrameEncoder_FullChroma_DecodesToTheReconstruction() => Av1OtherChroma(ChromaSampling.Yuv444, 8);
 
-    /// <summary>The same with 4:2:2, whose chroma transforms are twice as high as wide.</summary>
+    /// <summary>The same with 10 bits, by an encoder that coded 8 and 12 bits before.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task Av1InterFrameEncoder_HalvedChroma_DecodesToTheReconstruction() => Av1OtherChroma(ChromaSampling.Yuv422);
+    public Task Av1InterFrameEncoder_FullChroma_10Bits_DecodesToTheReconstruction() => Av1OtherChroma(ChromaSampling.Yuv444, 10);
 
-    private async Task Av1OtherChroma(ChromaSampling chroma)
+    /// <summary>The same with 12 bits, by an encoder that coded 8 and 10 bits before.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_FullChroma_12Bits_DecodesToTheReconstruction() => Av1OtherChroma(ChromaSampling.Yuv444, 12);
+
+    /// <summary>The same with 4:2:2, whose chroma transforms are twice as high as wide, of 8, 10 and 12 bits.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_HalvedChroma_DecodesToTheReconstruction() => Av1OtherChroma(ChromaSampling.Yuv422, 8, 10, 12);
+
+    private async Task Av1OtherChroma(ChromaSampling chroma, params int[] depths)
     {
         string title = chroma == ChromaSampling.Yuv422 ? "4:2:2" : "4:4:4";
         int ssx = chroma.SubsamplingX();
@@ -168,25 +191,39 @@ public abstract partial class CodecsTestBase
             var failures = new List<string>();
             var report = new List<string>();
             byte[]? first = null;
+            int compared = depths.Contains(10) ? 10 : depths[0];   // the depth of the key frame that a new encoder codes, too
             const int frames = 3;
             // what the frames use, in all: blocks with coefficients by size, chroma palettes, cells with chroma from luma, blocks of four 4x4, chroma's restoration units
             int[] coded = new int[4];
             int palettes = 0, fromLuma = 0, small = 0, restored = 0, wholes64 = 0;
-            byte[][] Planes(Func<int, int, int, double> picture, int w, int h, int bits, int f) => new[]
+            Func<int, int, int, double> edges = DeepEdges;
+            byte[][] Planes(Func<int, int, int, double> picture, int w, int h, int bits, int f)
             {
-                DeepPlane(w, h, bits, (a, b) => picture(a, b, f)), DeepPlane((w + ssx) >> ssx, h, bits, (a, b) => picture((a << ssx) + 64, b, f)),
-                DeepPlane((w + ssx) >> ssx, h, bits, (a, b) => 255 - picture(a << ssx, b + 64, f)),
-            };
+                double Follows(int a, int b, double times) => 128 + times * ((picture(a << ssx, b, f) + picture((a << ssx) + ssx, b, f)) / 2 - 128);
+                bool follows = picture == edges;
+                return new[]
+                {
+                    DeepPlane(w, h, bits, (a, b) => picture(a, b, f)), DeepPlane((w + ssx) >> ssx, h, bits, (a, b) => follows ? Follows(a, b, 0.5) : picture((a << ssx) + 64, b, f)),
+                    DeepPlane((w + ssx) >> ssx, h, bits, (a, b) => follows ? Follows(a, b, -0.375) : 255 - picture(a << ssx, b + 64, f)),
+                };
+            }
+            // one depth alone: the encoder codes the others first, so that it changes to this one
+            foreach (int bits in depths.Length > 1 ? System.Array.Empty<int>() : new[] { 8, 10, 12 }.Except(depths))
+            {
+                byte[][] p = Planes(DeepFlash, 192, 128, bits, 0);
+                enc.Format = new Av1StreamFormat(ExtraBits: bits - 8, Chroma: chroma);
+                await enc.EncodeKeyFrameAsync(p[0], p[1], p[2], 192, 128, 90, layouts.GetTileLayout(192, 128));
+            }
             foreach (var (name, picture, w, h, quantizers) in new (string Name, Func<int, int, int, double> Picture, int W, int H, int[] Q)[]
             {
                 ("slopes", DeepSlopes, 352, 288, new[] { 4, 60, 160 }), ("extremes", DeepExtremes, 320, 256, new[] { 1, 40, 120, 255 }), ("flash", DeepFlash, 192, 128, new[] { 1, 90, 255 }),
-                ("small", DeepExtremes, 17, 33, new[] { 30 }), ("odd", DeepSlopes, 79, 45, new[] { 20 }),
+                ("small", DeepExtremes, 17, 33, new[] { 30 }), ("odd", DeepSlopes, 79, 45, new[] { 20 }), ("edges", DeepEdges, 96, 64, new[] { 40 }),
             })
                 foreach (int q in quantizers)
                 {
                     var tiles = layouts.GetTileLayout(w, h);
                     var line = new List<string>();
-                    foreach (int bits in new[] { 8, 10, 12 })
+                    foreach (int bits in depths)
                     {
                         string what = $"{name} {w}x{h} q{q}, {bits} bits";
                         int size = bits > 8 ? 2 : 1, wide = (w + ssx) >> ssx;   // (of chroma)
@@ -241,14 +278,14 @@ public abstract partial class CodecsTestBase
                                 $"{10 * Math.Log10(Math.Pow((1 << bits) - 1, 2) * (starts[plane + 1] - starts[plane]) / 4 * frames / Math.Max(1e-9, byKind[plane, kind])):F1}")))));
                         if (Math.Min(worst[1], worst[2]) < Math.Min(Math.Min(worst[0], 60) - 6, byStep)) failures.Add($"{what}: {worst[0]:F2} / {worst[1]:F2} / {worst[2]:F2} dB, by the step {byStep:F2}");
                         line.Add($"{bits}: {units.Sum(b => b.Length)} B, {worst[0]:F2} / {worst[1]:F2} / {worst[2]:F2} dB");
-                        if (name == "slopes" && q == 60 && bits == 10) first = units[0];
+                        if (name == "slopes" && q == 60 && bits == compared) first = units[0];
                     }
                     report.Add($"{name} q{q}: {string.Join(", ", line)}");
                 }
             {
-                byte[][] p = Planes(DeepSlopes, 352, 288, 10, 0);
+                byte[][] p = Planes(DeepSlopes, 352, 288, compared, 0);
                 using var fresh = VideoFileEncoderGpu.NewAv1Encoder(acc);
-                fresh.Format = new Av1StreamFormat(ExtraBits: 2, Chroma: chroma);
+                fresh.Format = new Av1StreamFormat(ExtraBits: compared - 8, Chroma: chroma);
                 if (!(await fresh.EncodeKeyFrameAsync(p[0], p[1], p[2], 352, 288, 60, layouts.GetTileLayout(352, 288))).AsSpan().SequenceEqual(first)) failures.Add("a new encoder codes another key frame than one that coded others before");
                 await ThrowsAsync<ArgumentException>(() => fresh.EncodeKeyFrameAsync(p[0], p[1].AsMemory(2), p[2], 352, 288, 60, layouts.GetTileLayout(352, 288)), "a chroma plane that is a sample short");
                 fresh.Format = new Av1StreamFormat(Monochrome: true, Chroma: chroma);
