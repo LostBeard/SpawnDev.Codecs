@@ -89,7 +89,7 @@ internal sealed partial class Av1InterFrameEncoderGpu
     internal async Task SmoothAsync(ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v, int width, int height, int baseQIndex,
         Av1TileLayout tiles, IReadOnlyList<int> others, Func<int, Task> load)
     {
-        if (baseQIndex == 0 | others.Count == 0 | Format.SuperResolution != 0) return;   // (what is coded of a picture is another one)
+        if (baseQIndex == 0 | others.Count == 0 | Format.SuperResolution != 0 | Resize != 0) return;   // (what is coded of a picture is another one)
         await StartAsync(width, height, baseQIndex, tiles);
         if (_slotCount == 1) throw new InvalidOperationException("Pictures are smoothed for frames that are coded ahead (FramesAhead).");
         await LoadSmoothingAsync();

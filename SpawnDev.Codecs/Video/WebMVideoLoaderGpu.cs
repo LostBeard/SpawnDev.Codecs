@@ -78,7 +78,7 @@ public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadO
 
     /// <summary>
     /// The size a player shows the pictures at, before <see cref="Rotation"/>: other than <see cref="Width"/> x <see cref="Height"/> when their pixels are not square, or when they were coded
-    /// smaller. The frames have the coded size.
+    /// smaller. The frames have the coded size; where that changes in the film, all have the largest.
     /// </summary>
     public (int Width, int Height) DisplaySize { get; init; } = (Width, Height);
 
@@ -126,7 +126,8 @@ internal sealed class LoadedPictures : IDisposable
 
     /// <summary>One array a picture, <c>Height * Width * 3</c>.</summary>
     public List<float[]> Frames { get; } = new();
-    /// <summary>The last picture's size and bits a sample.</summary>
+    private readonly List<(int Width, int Height)> _sizes = new();   // of each picture
+    /// <summary>The last picture's size and bits a sample; after <see cref="MakeOneSizeAsync"/> the size of all.</summary>
     public int Width { get; private set; }
     public int Height { get; private set; }
     public int BitDepth { get; private set; } = 8;
@@ -158,7 +159,24 @@ internal sealed class LoadedPictures : IDisposable
         if (_buffer == null || _buffer.Length < values) { _buffer?.Dispose(); _buffer = _acc.Allocate1D<float>(values); }   // the last picture has been read back
         _rgb.Convert(planes, width, height, chroma, bitDepth, matrix, fullRange, _buffer.View);
         Frames.Add(await _buffer.View.SubView(0, values).CopyToHostAsync());
+        _sizes.Add((width, height));
         (Width, Height, BitDepth) = (width, height, bitDepth);
+    }
+
+    /// <summary>
+    /// Where a stream changed the size of its pictures (streaming at a changing bandwidth, or an encoder that saves bits), all become as large as the largest, which loses nothing: players show all
+    /// as large too, and who takes the film expects one size.
+    /// </summary>
+    public async Task MakeOneSizeAsync()
+    {
+        if (_sizes.Distinct().Count() < 2) return;
+        var (width, height) = _sizes.MaxBy(s => (long)s.Width * s.Height);
+        Limits.CheckOutput("the film's frames", 12L * width * height * Frames.Count, long.MaxValue);
+        using var scaler = new RgbScalerGpu(_acc);
+        for (int i = 0; i < Frames.Count; i++)
+            if (_sizes[i] != (width, height)) Frames[i] = await scaler.ScaleAsync(Frames[i], _sizes[i].Width, _sizes[i].Height, width, height);
+        _sizes.Clear();
+        (Width, Height) = (width, height);
     }
 
     /// <summary>Releases the device buffer; the pictures stay.</summary>

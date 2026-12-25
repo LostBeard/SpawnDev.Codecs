@@ -90,10 +90,11 @@ internal static class Av1WarpKernels
 
     /// <summary>
     /// Whether a warped block is beside the square of <paramref name="size4"/> mode-info cells at (<paramref name="miRow"/>, <paramref name="miCol"/>) that may have a sample of it: to the
-    /// right, below, or cornerwise below. If the square became one block, that one's model would be another than the one it was predicted with.
+    /// right, below, or cornerwise below. If the square became one block, that one's model would be another than the one it was predicted with. <paramref name="overlapped"/> 1: also one that
+    /// overlaps its neighbours, whose vectors it takes from where they begin when a reference is scaled.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static bool Beside(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow, int miCol, int size4)
+    internal static bool Beside(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow, int miCol, int size4, int overlapped)
     {
         bool any = false;
         for (int k = 0; k < size4 * 2 + 2; k++)
@@ -101,7 +102,7 @@ internal static class Av1WarpKernels
             // down the right side, then along the bottom from one cell left of it to the corner
             bool right = k < size4;
             int row = right ? miRow + k : miRow + size4, col = right ? miCol + size4 : miCol - 1 + (k - size4);
-            if (row < p.FrameMiRows & col >= 0 & col < p.FrameMiCols) any |= mi[(row * p.FrameMiCols + col) * Av1Mi.Stride + Av1Mi.MotionMode] == Warped;
+            if (row < p.FrameMiRows & col >= 0 & col < p.FrameMiCols) any |= mi[(row * p.FrameMiCols + col) * Av1Mi.Stride + Av1Mi.MotionMode] >= Warped - overlapped;
         }
         return any;
     }

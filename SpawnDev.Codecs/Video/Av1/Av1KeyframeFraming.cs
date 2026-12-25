@@ -73,8 +73,9 @@ internal readonly record struct Av1OrderHints(int Own, int[] Slots)
 /// <param name="SpatialLayers">More than 1: every picture is there so many times, each time better than before, as layers of one temporal unit; a decoder shows the last it takes.</param>
 /// <param name="SuperResolution">9 to 16: only 8 / this of every frame's width is coded, and decoders make it as wide as the picture again (<see cref="Av1SuperResolutionGpu"/>); 0: all of it.</param>
 /// <param name="TemporalLayers">More than 1: every frame is of one of so many layers, and refers to none of a higher one: a decoder can leave the higher ones out.</param>
+/// <param name="Resizes">The frames can be coded in several sizes, up to that of the pictures: every one with a <paramref name="SuperResolution"/> and an <see cref="Av1InterFrameEncoderGpu.Resize"/> of its own.</param>
 internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool StillPicture = false, bool FullRange = false, (int Primaries, int Transfer, int Matrix)? Color = null, int ExtraBits = 0,
-    ChromaSampling Chroma = ChromaSampling.Yuv420, int SpatialLayers = 1, bool FilmGrain = false, int TemporalLayers = 1, int SuperResolution = 0)
+    ChromaSampling Chroma = ChromaSampling.Yuv420, int SpatialLayers = 1, bool FilmGrain = false, int TemporalLayers = 1, int SuperResolution = 0, bool Resizes = false)
 {
     /// <summary>Bits a sample.</summary>
     public int BitDepth => 8 + ExtraBits;
@@ -156,12 +157,14 @@ internal static class Av1KeyframeFraming
         int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen,
         Av1FilterLevels filter = default, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
         Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default, bool allTypes = false,
-        Av1FilmGrainParams? grain = null, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null, bool ownProbabilities = false)
+        Av1FilmGrainParams? grain = null, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null, bool ownProbabilities = false,
+        (int Width, int Height)? largest = null)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
-        var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null, tools, format);
-        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null, tools, format));
+        var (mostWidth, mostHeight) = largest ?? (width, height);   // of all frames of the stream
+        var candidates = BuildLevelCandidates(mostWidth, mostHeight, tiles, frameRateNum, frameRateDen, cdef != null, tools, format);
+        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(mostWidth, mostHeight, candidates[0].Signal, cdef != null, tools, format));
         var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, filter, cdef, restoration, probabilities, allTypes, grain, quantizers, renderSize, ownProbabilities, format.SuperResolution);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
@@ -193,12 +196,13 @@ internal static class Av1KeyframeFraming
         Av1FilterLevels filter = default, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
         Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default,
         Av1InterSyntax syntax = default, Av1OrderHints order = default, Av1FilmGrainParams? grain = null, int grainFrom = -1, Av1PlaneQuantizers quantizers = default,
-        (int Width, int Height)? renderSize = null)
+        (int Width, int Height)? renderSize = null, (int Width, int Height)? largest = null, int sizeOf = 0)
     {
+        var (mostWidth, mostHeight) = largest ?? (width, height);
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
-        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, new Av1LevelSignal(Av1Level.MaximumParameters, 0), cdef != null, tools, format));
+        var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(mostWidth, mostHeight, new Av1LevelSignal(Av1Level.MaximumParameters, 0), cdef != null, tools, format));
         byte[] prefix = syntax.Slots.Follows ? System.Array.Empty<byte>() : Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
-        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, filter, cdef, restoration, probabilities, syntax, order, grain, grainFrom, quantizers, renderSize, format.SuperResolution);
+        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, filter, cdef, restoration, probabilities, syntax, order, grain, grainFrom, quantizers, renderSize, format.SuperResolution, sizeOf);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
         bLen = header.Length;
@@ -335,7 +339,7 @@ internal static class Av1KeyframeFraming
             SeqForceScreenContentTools = (tools & Av1SequenceTools.Palette) != 0 ? 1 : 0,
             SeqChooseIntegerMv = (tools & Av1SequenceTools.Palette) == 0,   // with screen content tools: force_integer_mv 0 for every frame, no bit in its header
             SeqForceIntegerMv = 0,
-            EnableSuperres = format.SuperResolution != 0,
+            EnableSuperres = format.SuperResolution != 0 | format.Resizes,
             EnableCdef = cdef,
             EnableRestoration = (tools & Av1SequenceTools.Restoration) != 0,
             ColorDescriptionPresent = format.Color != null,
@@ -438,12 +442,13 @@ internal static class Av1KeyframeFraming
         // SH SCC=0, or seq_force_integer_mv=0, means force_integer_mv not emitted.
         // FrameIdNumbersPresent=false: no current_frame_id.
         // KeyFrame is not SwitchFrame, SH not reduced -&gt; emit frame_size_override.
-        bw.WriteFlag(false); // frame_size_override -&gt; SH defaults define frame size.
+        bool sized = (width, height) != (sh.MaxFrameWidth, sh.MaxFrameHeight);
+        bw.WriteFlag(sized); // frame_size_override_flag: not as large as the sequence header says
         if (sh.EnableOrderHint) bw.WriteBits(0, sh.OrderHintBits);   // order_hint: the others count from here
         // KeyFrame visible: refresh_frame_flags is implicit 0xFF, no bit.
-        // frame_size_override=false: no frame_size emission.
 
         // ---- Post-prefix ----
+        if (sized) WriteFrameSize(bw, sh, width, height);
         WriteSuperResolution(bw, sh, superResolution);
         WriteRenderSize(bw, renderSize, width, height);
         if (sh.SeqForceScreenContentTools == 1 & superResolution == 0) bw.WriteFlag(false);   // allow_intrabc: only with screen content tools
@@ -630,7 +635,7 @@ internal static class Av1KeyframeFraming
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, Av1FilterLevels filter = default,
         Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1InterSyntax syntax = default,
-        Av1OrderHints order = default, Av1FilmGrainParams? grain = null, int grainFrom = -1, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null, int superResolution = 0)
+        Av1OrderHints order = default, Av1FilmGrainParams? grain = null, int grainFrom = -1, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null, int superResolution = 0, int sizeOf = 0)
     {
         var bw = new Av1BitWriter();
         bw.WriteFlag(false);                            // show_existing_frame
@@ -642,7 +647,8 @@ internal static class Av1KeyframeFraming
         bool resilient = isFixed | syntax.Resilient | switches;
         if (!switches) bw.WriteFlag(resilient);         // error_resilient_mode
         bw.WriteFlag(isFixed);                          // disable_cdf_update
-        if (!switches) bw.WriteFlag(false);             // frame_size_override_flag: a switch frame says its size
+        bool sized = switches | (width, height) != (sh.MaxFrameWidth, sh.MaxFrameHeight);
+        if (!switches) bw.WriteFlag(sized);             // frame_size_override_flag: a switch frame always says its size
         if (sh.EnableOrderHint) bw.WriteBits(Av1OrderHints.Coded(order.Own), sh.OrderHintBits);
         // primary_ref_frame: NONE in an intra frame or when error resilient, no bits; else LAST_FRAME's place in ref_frame_idx, or 7: NONE
         if (!resilient & !intra) bw.WriteBits(probabilities == Av1Probabilities.Continued ? 0 : 7, 3);
@@ -656,14 +662,14 @@ internal static class Av1KeyframeFraming
         // ref_frame_idx[LAST .. ALTREF]
         for (int rf = 1; rf < 8 & !intra; rf++)
             bw.WriteBits(rf == Av1InterEncodeKernels.OlderFrame ? syntax.Slots.Older : rf == Av1InterEncodeKernels.AheadFrame ? syntax.Slots.Ahead : syntax.Slots.Last, 3);
-        // frame_size(), without an override only the superres bits, and render_size()
-        if (switches)
-        {
-            bw.WriteBits(width - 1, sh.FrameWidthBitsMinus1 + 1);
-            bw.WriteBits(height - 1, sh.FrameHeightBitsMinus1 + 1);
-        }
+        // frame_size_with_refs(): the first reference that is as large, and to be shown as large; else, or where that cannot be said, frame_size(), without an override only the superres bits,
+        // and render_size()
+        bool named = sized & !resilient & !intra & sizeOf > 0;
+        if (sized & !resilient & !intra)
+            for (int rf = 1; rf <= (named ? sizeOf : 7); rf++) bw.WriteFlag(named & rf == sizeOf);   // found_ref
+        if (sized & !named) WriteFrameSize(bw, sh, width, height);
         WriteSuperResolution(bw, sh, superResolution);
-        WriteRenderSize(bw, renderSize, width, height);
+        if (!named) WriteRenderSize(bw, renderSize, width, height);
         if (intra)
         {
             if (sh.SeqForceScreenContentTools == 1 & superResolution == 0) bw.WriteFlag(false);   // allow_intrabc
@@ -696,6 +702,13 @@ internal static class Av1KeyframeFraming
 
     /// <summary>The slot that an intra-only frame in <paramref name="target"/> leaves as it is.</summary>
     internal static int SlotLeft(int target) => (target + 1) & 7;
+
+    /// <summary>frame_width_minus_1 and frame_height_minus_1.</summary>
+    private static void WriteFrameSize(Av1BitWriter bw, Av1SequenceHeader sh, int width, int height)
+    {
+        bw.WriteBits(width - 1, sh.FrameWidthBitsMinus1 + 1);
+        bw.WriteBits(height - 1, sh.FrameHeightBitsMinus1 + 1);
+    }
 
     /// <summary>superres_params(): how much of the width is coded; no bits in a sequence without super-resolution.</summary>
     private static void WriteSuperResolution(Av1BitWriter bw, Av1SequenceHeader sh, int denominator)

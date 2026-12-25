@@ -250,6 +250,13 @@ public sealed record VideoFileEncodeOptions
     /// </summary>
     public int Av1SuperResolution { get; init; }
     /// <summary>
+    /// AV1: frames of several sizes. Called with the number of a picture, it says how much of that one is coded: 9 to 16 for 8 / this of its width and height, down to half of them at 16; 0 for all of
+    /// it. For a film that must stay below a bitrate where much changes. A frame may be predicted from those of other sizes, and players show all of them as large as the pictures came; unlike
+    /// with <see cref="Av1SuperResolution"/>, how they enlarge them is up to them. Together with it at least half of the width must be left. Not with <see cref="QIndex"/> 0,
+    /// <see cref="AltRefInterval"/> or maps for <see cref="Av1Segments"/> and <see cref="Av1Superblocks"/>. Null, the default: every frame is as large as its picture.
+    /// </summary>
+    public Func<int, int>? Av1Resize { get; init; }
+    /// <summary>
     /// AV1: every so many frames after a key frame there is one that is coded without the frames before it, and none after it is predicted from those (an intra-only frame): from there on a
     /// player that lost frames shows the right pictures again. Players cannot start or seek there, as at a key frame. Null: none.
     /// </summary>
@@ -609,6 +616,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
         if (options.AltRefLevels is < 1 or > 5) throw new ArgumentOutOfRangeException(nameof(options), "AltRefLevels is 1 to 5.");
         if (options.AltRefLevels != 1 & !av1) throw new NotSupportedException("Several hidden frames at once (AltRefLevels) are for AV1 only.");
         if (options.Av1TemporalLayers is < 1 or > Av1InterFrameEncoderGpu.MostTemporalLayers) throw new ArgumentOutOfRangeException(nameof(options), $"Av1TemporalLayers is 1 to {Av1InterFrameEncoderGpu.MostTemporalLayers}.");
+        if (av1 & options.Av1Resize != null)
+        {
+            if (options.AltRefInterval != null) throw new NotSupportedException("Frames of several sizes (Av1Resize) are not coded while hidden frames (AltRefInterval) wait to be shown.");
+            if (q == 0) throw new NotSupportedException("A smaller picture is no lossless one (QIndex 0): not with Av1Resize.");
+            if (options.Av1Segments?.Map != null || options.Av1Superblocks is { } blocks && (blocks.Quantizer != null || blocks.FilterLevel != null))
+                throw new NotSupportedException("A map (Av1Segments, Av1Superblocks) is for one size of the frames: not with Av1Resize.");
+        }
         if (options.Av1TemporalLayers > 1 && av1 & options.AltRefInterval != null) throw new NotSupportedException("Hidden frames (AltRefInterval) are predicted from in both directions: not with Av1TemporalLayers.");
         if (options.AltRefInterval is { } interval)
         {
@@ -855,6 +869,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
             : vp8 ? Vp8InterFrameEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height, format.Chroma, format.BitDepth);
         Av1TileLayout av1Tiles = default;
         int codedWidth = av1 ? Av1SuperResolutionGpu.CodedWidth(width, vp8Options.Av1SuperResolution) : width;
+        var resize = av1 ? vp8Options.Av1Resize : null;
+        Av1TileLayout TilesOf(int codedWidth, int codedHeight)
+            => Av1Level.TileLayout(codedWidth, codedHeight, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
         var grain = av1 ? GrainOf(vp8Options, width, height, lossless: false) : null;
         // AV1: takes the noise out of the pictures and finds the grain that looks like it
         using var denoiser = av1 && vp8Options.Av1DenoiseLevel != null ? new Av1GrainEstimatorGpu(_acc, width, height, format.Chroma, format.BitDepth, vp8Options.Av1Monochrome, format.FullRange) : null;
@@ -863,7 +880,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // the level each frame signals depends on the rate it is shown at and on the tile grid (at most
             // Av1TileLayout.HardwareDecoderMaxTiles tiles). Key frames too come from the inter encoder: every
             // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
-            av1Tiles = Av1Level.TileLayout(codedWidth, height, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
+            av1Tiles = TilesOf(codedWidth, height);
             _av1Inter ??= NewAv1Encoder(_acc);
             _av1Inter.Restart();
             _av1Inter.Filter = vp8Options.Av1Filter;
@@ -875,13 +892,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
             _av1Inter.SuperblockStart = 0;
             _av1Inter.ErrorResilient = vp8Options.Av1ErrorResilient;
             _av1Inter.FrameParallel = vp8Options.Av1FrameParallel;
-            _av1Inter.RenderSize = vp8Options.DisplaySize;
+            _av1Inter.RenderSize = vp8Options.DisplaySize ?? (resize != null ? (width, height) : null);
+            _av1Inter.Resize = 0;
             _av1Inter.SwitchFrame = false;
             _av1Inter.TemporalLayer = 0;
             _av1Inter.FramesAhead = vp8Options.AltRefInterval == null ? 0 : vp8Options.AltRefLevels;
             _av1Inter.CompoundPrediction = vp8Options.AltRefInterval != null;
             _av1Inter.OrderHints = !(vp8Options.AltRefInterval >= Av1OrderHints.Reach);   // they cannot count farther
-            _av1Inter.Format = new Av1StreamFormat(TemporalLayers: vp8Options.Av1TemporalLayers, SuperResolution: vp8Options.Av1SuperResolution, Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8,
+            _av1Inter.Format = new Av1StreamFormat(TemporalLayers: vp8Options.Av1TemporalLayers, SuperResolution: vp8Options.Av1SuperResolution, Resizes: resize != null, Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8,
                 FilmGrain: grain != null || denoiser != null);
         }
         if (av1) Av1Setup?.Invoke(_av1Inter!);
@@ -1048,6 +1066,12 @@ public sealed class VideoFileEncoderGpu : IDisposable
             else if (av1)
             {
                 var tiles = av1Tiles;
+                if (resize != null)
+                {
+                    _av1Inter!.Resize = resize(k);
+                    var coded = _av1Inter.CodedSize(width, height);
+                    tiles = TilesOf(coded.Width, coded.Height);
+                }
                 var between = Av1Between(sinceKey);
                 key = k == 0 || sinceKey >= keyInterval || between != Av1BetweenKind.IntraOnly && planned == true;
                 // before a frame that waits for its turn there is no key frame, which would take its place
@@ -1087,7 +1111,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                     if (last - k > 1)
                     {
                         (double strength, _av1Inter.SmoothingStrength) = (_av1Inter.SmoothingStrength, Av1KeySmoothingStrength);
-                        await _av1Inter.SmoothAsync(y.View, u.View, v.View, width, height, Av1FramesAhead.AtRatio(steps, InterQuantizer(), 1 / keyFiner), av1Tiles, Enumerable.Range(k + 1, last - k - 1).ToList(), LoadAsync);
+                        await _av1Inter.SmoothAsync(y.View, u.View, v.View, width, height, Av1FramesAhead.AtRatio(steps, InterQuantizer(), 1 / keyFiner), tiles, Enumerable.Range(k + 1, last - k - 1).ToList(), LoadAsync);
                         MapOf(k);
                         _av1Inter.SmoothingStrength = strength;
                     }
