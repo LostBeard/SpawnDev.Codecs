@@ -703,7 +703,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>get_comp_group_idx_context.</summary>
-    private static int CompGroupIdxCtx(ArrayView<int> mi, int a, int l)
+    internal static int CompGroupIdxCtx(ArrayView<int> mi, int a, int l)
     {
         int ac = 0, lc = 0;
         if (a >= 0) { if (HasSecondRef(mi, a)) ac = mi[a + Av1Mi.CompIdx] >> 1; else if (mi[a + Av1Mi.RefFrame] == AltrefFrame) ac = 3; }

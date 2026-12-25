@@ -117,7 +117,7 @@ public abstract partial class CodecsTestBase
             Av1InterFrameEncoderGpu Every()
             {
                 var e = Files();
-                e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = true;
+                e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.WarpedMotion = e.MaskedCompound = true;
                 return e;
             }
             Av1InterFrameEncoderGpu Plain() => new(acc);   // 16x16 blocks, fixed probabilities, one filter

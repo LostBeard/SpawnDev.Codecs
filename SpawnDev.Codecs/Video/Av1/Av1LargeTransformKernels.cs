@@ -165,7 +165,7 @@ internal static class Av1LargeTransformKernels
             {
                 int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
                 same &= mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.SquareBlock(a.Log2 - 1) & reference > 0 & mi[m + Av1Mi.RefFrame] == reference
-                    & mi[m + Av1Mi.RefFrame1] == second & mi[m + Av1Mi.Mv1] == vector1 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx]
+                    & mi[m + Av1Mi.RefFrame1] == second & mi[m + Av1Mi.Mv1] == vector1 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx] & mi[m + Av1Mi.CompIdx] != Av1MaskKernels.Masked
                     & mi[m + Av1Mi.Mv0] == vector & mi[m + Av1Mi.InterpFilter] == filter & mi[m + Av1Mi.MotionMode] == 0;
                 coded |= mi[m + Av1Mi.Skip] == 0;
             }

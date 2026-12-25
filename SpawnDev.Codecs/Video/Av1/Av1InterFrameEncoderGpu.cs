@@ -137,6 +137,18 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     internal double WeightSteps = 0.25;
 
     /// <summary>
+    /// With <see cref="CompoundPrediction"/>: a mask can divide a block between its two references, along one of sixteen edges or by how far they are apart (Av1MaskKernels; enable_masked_compound):
+    /// something that moves before something else is in the last frame, and what was behind it in the other. Also for blocks that had one reference. Not in lossless frames. Set it before the first
+    /// frame. Not measured yet.
+    /// </summary>
+    internal bool MaskedCompound { get; set; }
+    private bool UsesMasks => MaskedCompound & CompoundPrediction & (OlderReference | FramesAhead > 0) & !KeyFramesOnly;
+
+    /// <summary>With <see cref="MaskedCompound"/>: a bit is worth the AC step over this of difference (samples), and a block that had one reference pays so many bits for the second and its vector.</summary>
+    internal double MaskCostDivisor = 32;
+    internal int MaskPairBits = 14;
+
+    /// <summary>
     /// The choices between vectors, references, block shapes and intra blocks go by the differences that an 8x8 Hadamard transform leaves, not by those of the pixels: nearer to what the residual costs.
     /// Set it before the first frame.
     /// </summary>
@@ -382,7 +394,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     internal Av1SequenceTools Tools => (FilterIntra ? Av1SequenceTools.FilterIntra : 0) | (IntraEdgeFilter ? Av1SequenceTools.EdgeFilter : 0) |
         (Restoration ? Av1SequenceTools.Restoration : 0) | (Palette ? Av1SequenceTools.Palette : 0) |
         (UsesOrderHints ? Av1SequenceTools.OrderHints : 0) | (UsesDualFilters ? Av1SequenceTools.DualFilters : 0) |
-        (UsesDistanceWeights ? Av1SequenceTools.DistanceWeights : 0) | (UsesWarpedMotion ? Av1SequenceTools.WarpedMotion : 0);
+        (UsesDistanceWeights ? Av1SequenceTools.DistanceWeights : 0) | (UsesWarpedMotion ? Av1SequenceTools.WarpedMotion : 0) |
+        (UsesMasks ? Av1SequenceTools.MaskedCompound : 0);
 
     /// <summary>The last frame's loop restoration (diagnostics).</summary>
     internal Av1RestorationChoice LastRestoration { get; private set; }
@@ -450,7 +463,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
     // what a frame's passes count, read while the passes after them run: one buffer each, for a copy that is not awaited yet must not meet another one or a kernel that writes
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _warpCount, _skipModeCount, _vectorCount, _shapeCount, _splitCount;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _warpCount, _maskCount, _skipModeCount, _vectorCount, _shapeCount, _splitCount;
     private MemoryBuffer1D<int, Stride1D.Dense>? _shapes;   // Av1BlockShapeKernels' vectors
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>? _chooseShapes;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _applyShapes;
@@ -549,6 +562,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _pairCount = accelerator.Allocate1D<int>(1);
         _overlapCount = accelerator.Allocate1D<int>(1);
         _warpCount = accelerator.Allocate1D<int>(1);
+        _maskCount = accelerator.Allocate1D<int>(2);
         _skipModeCount = accelerator.Allocate1D<int>(1);
         _vectorCount = accelerator.Allocate1D<int>(1);
         _shapeCount = accelerator.Allocate1D<int>(Av1BlockShapeKernels.Shapes);
@@ -738,6 +752,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => { if (RectangularBlocks) await LoadHalvesAsync(); },
             async () => { if (OverlappedBlocks | UsesWarpedMotion) await LoadOverlapAsync(); },
             async () => { if (UsesWarpedMotion) await LoadWarpsAsync(); },
+            async () => { if (UsesMasks) await LoadMasksAsync(); },
             async () => { if (InterpolationFilters | FrameFilter != null) await LoadFiltersAsync(); });
     }
 
@@ -841,6 +856,22 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int, int, int>(TransformedCosts ? Av1InterEncodeKernels.PairTransformedKernel : Av1InterEncodeKernels.PairKernel),
             async () => _pairInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.PairInfoKernel));
+    }
+
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>? _chooseMask;
+
+    private async Task LoadMasksAsync()
+        => _chooseMask ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+            Av1FrameSeqEncodeParams, int, int, int>(Av1MaskKernels.ChooseKernel);
+
+    /// <summary>The blocks that a mask divides between two references, to the mode info; the task has how many there are, and how many of them had one. After the filters, before the prediction.</summary>
+    private async Task<Task<int[]>> ChooseMasksAsync(int qAc, int second)
+    {
+        await LoadMasksAsync();
+        _maskCount.View.MemSetToZero();
+        _chooseMask!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _reference!.View, _meta!.View, _tables.View, _prices!.View, _source!.View, _mi!.View, _maskCount.View, _p, second,
+            Math.Max(1, (int)(qAc * 512 / MaskCostDivisor)), MaskPairBits);
+        return _maskCount.CopyToHostAsync();
     }
 
     private Task LoadFiltersAsync()
@@ -1035,6 +1066,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         StartPrices();
         if (VectorPrices & baseQIndex > 0) await ChooseVectorsAsync(qDc, qAc);
         var filtersUsed = InterpolationFilters | FrameFilter != null ? ChooseFilters(qAc) : null;
+        var maskCount = pairs & UsesMasks & baseQIndex > 0 ? await ChooseMasksAsync(qAc, second) : null;
         for (int plane = 0; plane < 3; plane++) Predict(plane);
         var warpCount = LastSyntax.Warps ? await ChooseWarpsAsync(qAc) : null;
         var overlapCount = OverlappedBlocks & baseQIndex > 0 ? await ChooseOverlapAsync(qAc) : null;
@@ -1066,16 +1098,17 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         await DecideModesAsync();   // before the filter, which knows the blocks' sizes
         if (LumaSteps != null) await KeepLumaAsync("before the filters");
         await FilterAsync();
-        int warps = warpCount != null ? (await warpCount)[0] : 0;
+        int warps = warpCount != null ? (await warpCount)[0] : 0, newPairs = maskCount != null ? (await maskCount)[1] : 0;
         if (filtersUsed != null & FrameFilter == null)
         {
-            // one filter in the whole frame: its header says it, and no block; warped blocks have the usual one only where every block says its own
+            // one filter in the whole frame: its header says it, and no block. Where every block says its own, warped ones have the usual one, and so do those that
+            // did not move until a mask gave them a second vector
             int[] used = await filtersUsed!;
             int one = Math.Max(0, Array.FindIndex(used, n => n != 0));
-            if (used.Count(n => n != 0) < 2 & (one == 0 | warps == 0)) SetSyntax(LastSyntax with { Filter = one });
+            if (used.Count(n => n != 0) < 2 & (one == 0 | warps + newPairs == 0)) SetSyntax(LastSyntax with { Filter = one });
         }
 
-        if (pairCount != null && (await pairCount)[0] == 0) SetSyntax(LastSyntax with { Pairs = false });   // no block says anything
+        if (pairCount != null && (await pairCount)[0] + newPairs == 0) SetSyntax(LastSyntax with { Pairs = false });   // no block says anything
         int overlaps = overlapCount != null ? (await overlapCount)[0] : 0;
         if (LastSyntax.Overlaps) SetSyntax(LastSyntax with { Overlaps = overlaps + warps > 0, Warps = warps > 0 });
         if (LastSyntax.Warps) _warpModels!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _meta!.View, _mi!.View, _tables.View, _p, 0, 0);   // which blocks say one of three modes, now that all sizes are settled
@@ -1633,6 +1666,20 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return blocks;
     }
 
+    /// <summary>With <see cref="MaskedCompound"/>: the last frame's blocks with a mask by difference, and those with a wedge (diagnostics).</summary>
+    internal async Task<int[]> CountMasksAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[2];
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+        {
+            int m = cell * Av1Mi.Stride;
+            if (mi[m + Av1Mi.RefFrame1] > 0 && mi[m + Av1Mi.CompIdx] == Av1MaskKernels.Masked && mi[m + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
+                n[(mi[m + Av1Mi.CompType] & 15) == Av1MaskKernels.Wedge ? 1 : 0]++;
+        }
+        return n;
+    }
+
     /// <summary>The last frame's blocks that skip_mode says all of, and the 8x8 units in them (diagnostics).</summary>
     internal async Task<(int Blocks, int Units)> CountSkipModesAsync()
     {
@@ -2188,7 +2235,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (Format.Chroma == ChromaSampling.Yuv440) throw new ArgumentException("AV1 has no 4:4:0.", nameof(Format));
         if (Format.Monochrome & Format.Chroma != ChromaSampling.Yuv420) throw new ArgumentException("A stream without chroma has no other format of it.", nameof(Format));
         if (baseQIndex is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex is 0 (lossless) to 255.");
-        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma, OlderReference, FramesAhead, UsesOrderHints, UsesDualFilters, UsesDistanceWeights, UsesWarpedMotion);
+        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma, OlderReference, FramesAhead, UsesOrderHints, UsesDualFilters, UsesDistanceWeights, UsesWarpedMotion, UsesMasks);
         if (key == _key)
         {
             ChangeQuantizer(baseQIndex);
@@ -2227,6 +2274,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowScreenContentTools] = Palette ? 1 : 0;
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableDualFilter] = UsesDualFilters ? 1 : 0;
+        constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableMaskedCompound] = UsesMasks ? 1 : 0;
         if (_weights)
         {
             constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableDistWtd] = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableOrderHint] = 1;
@@ -2241,7 +2289,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _meta.View.SubView(0, Av1FrameMeta.Size).CopyFromCPU(meta);
         _reference = _acc.Allocate1D<int>((long)_slotCount * _slotInts);
         _frame = _acc.Allocate1D<int>(_frameInts);
-        _noMask = _acc.Allocate1D<int>(1);        // the compound masks' buffer: no compound blocks here
+        _noMask = _acc.Allocate1D<int>(UsesMasks ? _p.ReconUOff : 1);   // the masks by difference, which the luma pass of the prediction leaves for chroma's
         _mvs = _acc.Allocate1D<int>((long)Av1InterEncodeKernels.Cols16(_p) * ((_p.FrameMiRows + 3) >> 2));
         _mvsNext = _acc.Allocate1D<int>(_mvs.Length);
         _costs = _acc.Allocate1D<int>(_mvs.Length);
@@ -2384,6 +2432,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _maskCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

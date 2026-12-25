@@ -160,6 +160,30 @@ public abstract partial class CodecsTestBase
             enc.WarpedMotion = on;
         }, async enc => (await enc.CountWarpsAsync()).Append((await enc.CountOverlapsAsync()).Sum()).ToArray(), 1);
 
+    /// <summary>
+    /// Bars that lean, of two textures, over a picture that stands still: three frames before (<see cref="Av1InterFrameEncoderGpu.OlderInterval"/>) and in the last one they cover other parts of it, with
+    /// edges in every direction through the blocks. Both have noise of their own in every frame, so that the mean is of use too.
+    /// </summary>
+    private static int Av1CoveringSample(int w, int x, int y, int f, int most)
+    {
+        uint hash = (uint)(x * 73856093 ^ y * 19349663 ^ f * 83492791) * 2654435761u;
+        hash = (hash ^ (hash >> 15)) * 2246822519u;
+        double lean = Math.Sin(y * 0.021) * 40, at = x + lean - f * 11, bar = at - Math.Floor(at / 90) * 90;
+        double v = bar < 34 ? 70 + 30 * Math.Sin(bar * 0.55 + y * 0.31) + 22 * Math.Cos(y * 0.47 - bar * 0.2)
+            : 140 + 36 * Math.Sin(x * 0.59 + 2.1 * Math.Sin(y * 0.093)) + 30 * Math.Cos(y * 0.53 + 1.9 * Math.Sin(x * 0.071));
+        return Math.Clamp((int)Math.Round((v + (hash >> 28) - 8) * most / 255), 0, most);
+    }
+
+    /// <summary>With and without masks between two references: edges and differences are both in use. The frames' other options are what depends on them: halves, filters, overlaps.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_MaskedCompound_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("masks between two references", Av1CoveringSample, (enc, on) =>
+        {
+            enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.RectangularBlocks = enc.InterpolationFilters = enc.OverlappedBlocks = true;
+            enc.OlderInterval = 3;
+            enc.MaskedCompound = on;
+        }, enc => enc.CountMasksAsync(), 1);
+
     /// <summary>Choices by transformed differences, with two references and halved blocks to choose from in both runs; the pictures are the same size give or take some.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_TransformedCosts_DecodesToTheReconstruction()
@@ -209,7 +233,7 @@ public abstract partial class CodecsTestBase
         => Av1ChoiceAsync("every new tool", Av1AreasSample, (enc, on) =>
         {
             enc.SmallBlocks = true;
-            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = enc.SplitTransforms = enc.WarpedMotion = on;
+            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = enc.SplitTransforms = enc.WarpedMotion = enc.MaskedCompound = on;
             if (on) enc.InterpolationFilters = true;
             enc.OlderInterval = 3;
         }, async enc => (await enc.CountHalvesAsync()).Concat(await enc.CountOverlapsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum())

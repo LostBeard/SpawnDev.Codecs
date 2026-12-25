@@ -36,6 +36,17 @@ internal static class Av1InterPred
     /// <summary>COMPOUND_DISTWTD: the same from the sum of the two samples, each times its share of 16 (<see cref="DistWeights"/>); with 8 and 8 it is <see cref="Average"/>.</summary>
     internal static int Weighted(int sum, int bd) => Mean(sum >> 4, bd);
 
+    /// <summary>Of the two samples of a pixel what a mask says, <paramref name="m"/> / 64 of the first (build_masked_compound_no_round).</summary>
+    internal static int Masked(int first, int second, int m, int bd) => Mean((m * first + (64 - m) * second) >> 6, bd);
+
+    /// <summary>COMPOUND_DIFFWTD: the mask of a pixel from how far the two luma samples are apart (DIFFWTD_38); the other one is what is left to 64.</summary>
+    internal static int DifferenceMask(int first, int second, int bd)
+    {
+        ConvRounds(bd, true, out int r0, out int r1);
+        int m = 38 + Round(Abs(first - second), 2 * FilterBits - r0 - r1 + bd - 8) / 16;
+        return m > 64 ? 64 : m;
+    }
+
     private static int Mean(int mean, int bd)
     {
         ConvRounds(bd, true, out int r0, out int r1);

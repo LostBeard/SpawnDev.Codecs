@@ -92,7 +92,8 @@ internal static class Av1InterEncodeKernels
     /// <summary>Scratch ints of a <see cref="SymbolizeKernel"/> thread: those, then a palette block's.</summary>
     public const int SymbolLocInts = LocInts + Av1PaletteKernels.LocInts;
 
-    private const int LastFrame = 1, NoneFrame = -1;
+    internal const int LastFrame = 1;
+    private const int NoneFrame = -1;
     /// <summary>GOLDEN_FRAME, the name an older reference than the last frame has here.</summary>
     internal const int OlderFrame = 4;
     /// <summary>ALTREF_FRAME, the name of a frame that is shown later than this one.</summary>
@@ -553,7 +554,7 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>
     /// After <see cref="ModeInfoKernel"/>: thread = mode-info cell; a block with two references gets the second one (<paramref name="with"/>) and both vectors. <paramref name="count"/> gets the 8x8 units
-    /// that have two.
+    /// that have two. A block of the last frame alone gets the vector into the second reference as <see cref="Av1MaskKernels.OtherVector"/>.
     /// </summary>
     public static void PairInfoKernel(Index1D i, ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> mvs8, ArrayView<int> otherMvs, ArrayView<int> otherMvs8, ArrayView<int> count,
         Av1FrameSeqEncodeParams p, int with)
@@ -562,8 +563,12 @@ internal static class Av1InterEncodeKernels
         int position = (row >> 2) * Cols16(p) + (col >> 2), unit = (row >> 1) * (p.FrameMiCols >> 1) + (col >> 1), first = mvs[position];
         bool split = InUnits(first);
         if (split) first = mvs8[unit];
-        if (!IsPair(first)) return;
         int second = split ? otherMvs8[unit] : otherMvs[position];
+        if (!IsPair(first))
+        {
+            if (mi[m + Av1Mi.RefFrame] == LastFrame) mi[m + Av1MaskKernels.OtherVector] = WithoutMark(second);
+            return;
+        }
         first = WithoutMark(first);
         if (MarkOf(second) == WeightedMark) mi[m + Av1Mi.CompIdx] = 0;
         second = WithoutMark(second);
@@ -1866,7 +1871,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// Merge pass, after the skip pass, for <paramref name="log2"/> 1, 2, 3: thread = one position of a 16x16, 32x32, 64x64 block that lies inside the picture
     /// (raster; the picture's width in such blocks, rounded down, a row). Its four quarters become that block where each is one block, all four are predicted
-    /// with the same vectors and filter from the same references, none overlaps its neighbours or is warped or beside a warped one, and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
+    /// with the same vectors and filter from the same references, none overlaps its neighbours, is warped or beside a warped one or has a mask, and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
     /// 8x8 blocks have chroma of 4x4, whose filters are of four taps where a 16x16 block's are of eight: they are merged where the vector ends on whole chroma samples, or chroma is full.
     /// (With 4:2:2 it is of 4x8: across only.)
     /// </summary>
@@ -1883,7 +1888,7 @@ internal static class Av1InterEncodeKernels
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
             same &= mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]
                 & mi[m + Av1Mi.RefFrame] == mi[first + Av1Mi.RefFrame] & mi[m + Av1Mi.RefFrame1] == mi[first + Av1Mi.RefFrame1] & mi[m + Av1Mi.Mv1] == mi[first + Av1Mi.Mv1]
-                & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter] & mi[m + Av1Mi.MotionMode] == 0 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx];
+                & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter] & mi[m + Av1Mi.MotionMode] == 0 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx] & mi[m + Av1Mi.CompIdx] != Av1MaskKernels.Masked;
         }
         if (!same) return;
         for (int r = 0; r < size4; r++)
@@ -2462,8 +2467,19 @@ internal static class Av1InterEncodeKernels
                 bool three = constants[MetaAt + Av1FrameMeta.AllowWarpedMotion] != 0 & mi[own + Av1WarpKernels.MayWarp] != 0;
                 Symbol(sym, slotBase, ref n, three ? Av1ContextLayout.MotionModeCdf + bsize * 4 : Av1ContextLayout.ObmcCdf + bsize * 3, mi[own + Av1Mi.MotionMode], three ? 3 : 2);
             }
-        // read_compound_type: compound_idx, 0 where the two are weighted by their distance
-        if (constants[MetaAt + Av1FrameMeta.EnableDistWtd] != 0 & pair)
+        // read_compound_type: comp_group_idx, 1 where the two have a mask, and which; else compound_idx, 0 where they are weighted by their distance
+        bool masked = pair & mi[own + Av1Mi.CompIdx] == Av1MaskKernels.Masked;
+        if (constants[MetaAt + Av1FrameMeta.EnableMaskedCompound] != 0 & pair)
+            Bool(sym, slotBase, ref n, Av1ContextLayout.CompGroupIdxCdf + Av1ParseKernels.CompGroupIdxCtx(mi, a, l) * 3, masked ? 1 : 0);
+        if (masked)
+        {
+            int mask = mi[own + Av1Mi.CompType];
+            bool wedge = (mask & 15) == Av1MaskKernels.Wedge;
+            Bool(sym, slotBase, ref n, Av1ContextLayout.CompoundTypeCdf + bsize * 3, wedge ? 0 : 1);
+            if (wedge) Symbol(sym, slotBase, ref n, Av1ContextLayout.WedgeIdxCdf + bsize * 17, (mask >> 4) & 15, 16);
+            Av1SymbolStreamGpu.Bits(sym, slotBase, ref n, (uint)((mask >> (wedge ? 8 : 9)) & 1), 1);   // wedge_sign, mask_type
+        }
+        else if (constants[MetaAt + Av1FrameMeta.EnableDistWtd] != 0 & pair)
             Bool(sym, slotBase, ref n, Av1ContextLayout.CompoundIndexCdf + Av1ParseKernels.CompIndexCtx(constants, MetaAt, mi, a, l, reference, second) * 3, mi[own + Av1Mi.CompIdx]);
         // read_mb_interp_filter: not for warped blocks, nor for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
         // with enable_dual_filter the vertical one, then the horizontal one
@@ -2557,7 +2573,7 @@ internal static class Av1InterEncodeKernels
         // skip_mode, where both vectors are the nearest ones too: one flag, less than any mode's symbols (with it, the frame's pairs are of the two references it stands for)
         bool switchable = constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter;
         bool skips = constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & pair & mi[own + Av1Mi.Skip] != 0 & (!switchable | mi[own + Av1Mi.InterpFilter] == 0)
-            & mi[own + Av1Mi.CompIdx] != 0;
+            & mi[own + Av1Mi.CompIdx] == 1;   // the mean
         if (switchable)
         {
             int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;

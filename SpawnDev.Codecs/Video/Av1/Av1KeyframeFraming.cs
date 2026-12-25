@@ -40,6 +40,8 @@ internal enum Av1SequenceTools
     DistanceWeights = 64,
     /// <summary>enable_warped_motion: every inter frame whose probabilities adapt then says whether its blocks may be warped.</summary>
     WarpedMotion = 128,
+    /// <summary>enable_masked_compound: a block of two references says whether a mask divides it between them.</summary>
+    MaskedCompound = 256,
 }
 
 /// <summary>When an inter frame is shown, counted in frames from its key frame on, and when those in the eight slots are, for a stream with <see cref="Av1SequenceTools.OrderHints"/>.</summary>
@@ -293,7 +295,7 @@ internal static class Av1KeyframeFraming
             EnableFilterIntra = (tools & Av1SequenceTools.FilterIntra) != 0,
             EnableIntraEdgeFilter = (tools & Av1SequenceTools.EdgeFilter) != 0,
             EnableInterintraCompound = false,
-            EnableMaskedCompound = false,
+            EnableMaskedCompound = (tools & Av1SequenceTools.MaskedCompound) != 0,
             EnableWarpedMotion = (tools & Av1SequenceTools.WarpedMotion) != 0,
             EnableDualFilter = (tools & Av1SequenceTools.DualFilters) != 0,
             EnableJntComp = (tools & Av1SequenceTools.DistanceWeights) != 0,
