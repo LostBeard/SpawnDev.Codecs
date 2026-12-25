@@ -175,6 +175,7 @@ internal sealed class AvifFile
         if (top.Any(b => b.Type == "moov"))
         {
             var tracks = Mp4Demuxer.Read(_data);
+            if (tracks.Any(t => t.IsCutOff)) throw new InvalidDataException("the file ends before the animation's last picture");
             ColorTrack = tracks.FirstOrDefault(t => t.SampleEntry == "av01" && t.Samples.Count > 0 && !t.References.ContainsKey("auxl"));
             if (ColorTrack != null)
             {

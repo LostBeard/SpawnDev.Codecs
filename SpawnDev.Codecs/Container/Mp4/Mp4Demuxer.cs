@@ -48,6 +48,11 @@ public sealed record Mp4Track(uint TrackId, string Handler, string SampleEntry, 
     public int Rotation { get; init; }
     /// <summary>The tracks this one refers to, by the kind of reference (tref).</summary>
     public IReadOnlyDictionary<string, uint[]> References { get; init; } = new Dictionary<string, uint[]>();
+    /// <summary>
+    /// The file ends before the track does, as a stopped download leaves it: <see cref="Samples"/> are those before the first one that is not whole. Also for a fragmented file that ends within
+    /// a fragment's tables. (A fragmented file that ends between two fragments does not show it.)
+    /// </summary>
+    public bool IsCutOff { get; init; }
     /// <summary>Every colr box of the sample description (<see cref="SampleEntryBoxes"/> has one).</summary>
     internal IReadOnlyList<byte[]>? ColourBoxes { get; init; }
 }
@@ -138,13 +143,43 @@ public static class Mp4Demuxer
         catch (Exception e) when (e is IndexOutOfRangeException or ArgumentOutOfRangeException or OverflowException) { throw new InvalidDataException("MP4: the file is damaged or cut off.", e); }
     }
 
+    /// <summary>
+    /// Where the file is cut off: the last box of the file itself, when it runs past the end. A sample in it that is not whole is missing because of that; one outside of the file otherwise is damage.
+    /// </summary>
+    private readonly record struct CutBox(string Type, long Start, long End, int FileLength)
+    {
+        public bool IsMedia => Type == "mdat";
+        /// <summary>The sample lies in the box, as far as its size says, and ends behind the end of the file.</summary>
+        public bool Loses(long at, uint size) => IsMedia && at >= Start && at <= End && size <= End - at && size > FileLength - at;
+    }
+
+    private static CutBox? CutBoxOf(ReadOnlySpan<byte> d, List<Box> top)
+    {
+        // (a last box without a size goes to the end of the file, wherever that is)
+        if (top.Count > 0 && top[^1] is { Type: "mdat" } last && U32(d, last.Start - 8) == 0) return new CutBox("mdat", last.Start, long.MaxValue, d.Length);
+        long p = top.Count == 0 ? 0 : top[^1].End;
+        // a fragment's tables are there, and its data have not begun: they are what is missing
+        CutBox? unbegun = top.Count > 0 && top[^1].Type == "moof" ? new CutBox("mdat", p, long.MaxValue, d.Length) : null;
+        if (p + 8 > d.Length) return unbegun;
+        long size = U32(d, p), header = 8;
+        if (size == 1)
+        {
+            if (p + 16 > d.Length) return unbegun;
+            (size, header) = ((long)U64(d, p + 8), 16);
+        }
+        return size >= header && size > d.Length - p ? new CutBox(Type(d, p + 4), p + header, size > long.MaxValue - p ? long.MaxValue : p + size, d.Length) : null;
+    }
+
     private static List<Mp4Track> ReadTracks(byte[] file)
     {
         var d = file.AsSpan();
         var top = Boxes(d, 0, file.Length);
         Box? moovBox = null;
         foreach (var b in top) if (b.Type == "moov") { moovBox = b; break; }
-        if (moovBox is not { } moov) throw new InvalidDataException("MP4: no moov box.");
+        var cut = CutBoxOf(d, top);
+        if (moovBox is not { } moov)
+            throw new InvalidDataException(cut != null ? "MP4: the film's index (the moov box) is missing. It stands at the end of many files, and this one is cut off: it needs the whole file."
+                : "MP4: the film's index (the moov box) is missing; it stands at the end of many files, so the file may be cut off.");
 
         // fragment defaults per track (mvex / trex): duration, size
         var trex = new Dictionary<uint, (uint Duration, uint Size)>();
@@ -254,26 +289,26 @@ public static class Mp4Demuxer
                 }
             }
             var samples = new List<Mp4Sample>();
-            if (stbl != null) ReadSampleTable(d, stbl.Value, budget, samples);
+            bool whole = stbl == null || ReadSampleTable(d, stbl.Value, budget, samples, cut);
             trex.TryGetValue(trackId, out var defaults);
-            if (fragments.TryGetValue(trackId, out var pieces)) ReadFragments(d, pieces, defaults.Duration, defaults.Size, budget, samples);
+            if (whole && fragments.TryGetValue(trackId, out var pieces)) whole = ReadFragments(d, pieces, defaults.Duration, defaults.Size, budget, samples, cut);
             tracks.Add(new Mp4Track(trackId, handler, entryType, entryBoxes, timescale, width, height, channels, rate, edits, samples)
             {
-                MovieTimescale = movieTimescale, Duration = duration, EditListRepeats = repeats, References = references, ColourBoxes = colours,
+                MovieTimescale = movieTimescale, Duration = duration, IsCutOff = !whole || cut is { Type: "moof" }, EditListRepeats = repeats, References = references, ColourBoxes = colours,
                 DisplaySize = display, Rotation = rotation,
             });
         }
         return tracks;
     }
 
-    /// <summary>The samples of a plain sample table: sizes (stsz), chunks (stsc, stco / co64), durations (stts).</summary>
-    private static void ReadSampleTable(ReadOnlySpan<byte> d, Box stbl, SampleBudget budget, List<Mp4Sample> samples)
+    /// <summary>The samples of a plain sample table: sizes (stsz), chunks (stsc, stco / co64), durations (stts). False: the file ends before the last one.</summary>
+    private static bool ReadSampleTable(ReadOnlySpan<byte> d, Box stbl, SampleBudget budget, List<Mp4Sample> samples, CutBox? cut)
     {
-        if (Child(d, stbl, "stsz") is not { } stsz || Child(d, stbl, "stsc") is not { } stsc) return;
+        if (Child(d, stbl, "stsz") is not { } stsz || Child(d, stbl, "stsc") is not { } stsc) return true;
         var stco = Child(d, stbl, "stco");
-        if ((stco ?? Child(d, stbl, "co64")) is not { } places) return;
+        if ((stco ?? Child(d, stbl, "co64")) is not { } places) return true;
         uint fixedSize = U32(d, stsz.Start + 4), claimed = U32(d, stsz.Start + 8);
-        if (claimed == 0) return;
+        if (claimed == 0) return true;
         if (fixedSize == 0 && claimed > (stsz.End - stsz.Start - 12) / 4) throw new InvalidDataException($"MP4: a table of {claimed} samples does not fit its box.");
         budget.Count(claimed);
         int sampleCount = (int)claimed;
@@ -312,16 +347,18 @@ public static class Mp4Demuxer
                 for (long s = 0; s < perChunk && sample < sampleCount; s++, sample++)
                 {
                     uint size = fixedSize != 0 ? fixedSize : U32(d, stsz.Start + 12 + 4L * sample);
+                    if (cut?.Loses(offset, size) == true) return false;
                     samples.Add(new Mp4Sample(budget.Take(d, offset, size), time, durations[sample]) { IsSync = sync == null || sync.Contains(sample) });
                     time += durations[sample];
                     offset += size;
                 }
             }
         }
+        return true;
     }
 
-    /// <summary>The samples of a fragmented file for one track, from its traf boxes (tfhd / tfdt / trun).</summary>
-    private static void ReadFragments(ReadOnlySpan<byte> d, List<(long MoofStart, Box Traf, Box Header)> fragments, uint trexDuration, uint trexSize, SampleBudget budget, List<Mp4Sample> samples)
+    /// <summary>The samples of a fragmented file for one track, from its traf boxes (tfhd / tfdt / trun). False: the file ends before the last one.</summary>
+    private static bool ReadFragments(ReadOnlySpan<byte> d, List<(long MoofStart, Box Traf, Box Header)> fragments, uint trexDuration, uint trexSize, SampleBudget budget, List<Mp4Sample> samples, CutBox? cut)
     {
         long time = samples.Count > 0 ? samples[^1].DecodeTime + samples[^1].Duration : 0;
         foreach (var (moofStart, traf, tfhd) in fragments)
@@ -355,6 +392,7 @@ public static class Mp4Demuxer
                     if ((rf & 0x200) != 0) { size = U32(d, q); q += 4; }
                     if ((rf & 0x400) != 0) q += 4;   // flags
                     if ((rf & 0x800) != 0) q += 4;   // composition offset
+                    if (cut?.Loses(offset, size) == true) return false;
                     samples.Add(new Mp4Sample(budget.Take(d, offset, size), time, duration));
                     time += duration;
                     offset += size;
@@ -362,5 +400,6 @@ public static class Mp4Demuxer
                 next = offset;
             }
         }
+        return true;
     }
 }

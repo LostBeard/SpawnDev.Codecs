@@ -19,9 +19,10 @@
 - **FIXED: a damaged or cut-off WebM or MKV file could take all memory, also without end** (`MatroskaContainer`, and with it `VideoLoaderGpu` and `AudioLoaderGpu`; since 1.0.0). Every error of a damaged file is an
   `InvalidDataException` there now, with the first error inside.
 - **FIXED: Opus sound in some WebM files lost a little at its end** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`, `MatroskaFrame.DiscardPaddingNs`; since 1.1.0).
-- **WebM and MKV films that are cut off give what is whole** (`MatroskaContainer.Frames`, `VideoLoaderGpu`, `WebMVideoLoaderGpu`, `AudioLoaderGpu`): a stopped download or recording gives every
-  frame and packet up to its end, and `IsCutOff` says that there was more. Until now it was refused when it ended within a frame. A file that ends before its first whole frame, or that is damaged
-  in its middle, is an `InvalidDataException`.
+- **WebM, MKV and MP4 films that are cut off give what is whole** (`MatroskaContainer.Frames`, `Mp4Demuxer`, `VideoLoaderGpu`, `WebMVideoLoaderGpu`, `AudioLoaderGpu`): a stopped download or
+  recording gives every frame and packet up to its end, and `IsCutOff` says that there was more. Until now it was refused when it ended within a frame, and MP4 always. An MP4 file needs its index
+  (the `moov` box) for that: where it stands at the end, the message says that it is missing. A file that ends before its first whole frame, or that is damaged in its middle, is an
+  `InvalidDataException`.
 - **NEW: `DecodeLimits`**: how much a decoder may make of a file, as the property `Limits` of every picture, film, sound and archive decoder and of the loaders. By default a picture or frame may have
   268,435,456 pixels (16384 x 16384), an archive may give 2 GB and a sound 8 GB; `DecodeLimits.None` lifts that. Above a limit there is a `DecodeLimitException`, before
   memory is taken; `DeflateDecodeOptions.MaxOutputBytes` throws it too. Until now only the formats themselves were a bound: pictures up to 2 GB of RGBA.

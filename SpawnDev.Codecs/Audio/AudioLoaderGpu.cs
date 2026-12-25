@@ -20,7 +20,7 @@ public sealed record LoadedAudioFile(LoadedAudio? Audio)
     /// <summary>The track of a WebM, Matroska, MP4, CAF or ADTS file whose codec does not decode here (AAC: SpawnDev.MultiMedia's decoder takes it), with what a decoder needs.</summary>
     public UndecodedAudio? UndecodedAudio { get; init; }
 
-    /// <summary>The file ends before the sound does (a stopped download or recording): these are the packets that are whole. WebM and Matroska say it.</summary>
+    /// <summary>The file ends before the sound does (a stopped download or recording): these are the packets that are whole. WebM, Matroska and MP4 say it.</summary>
     public bool IsCutOff { get; init; }
 }
 
@@ -83,7 +83,12 @@ public sealed class AudioLoaderGpu : IDisposable
             return One(SoundTrack.FromMatroska(track, packets, mkv.SegmentInfo.TimestampScaleNs));
         }
         if (file.AsSpan(Math.Min(4, file.Length)).StartsWith("ftyp"u8))
-            return One(SoundTrack.FromMp4(Mp4Demuxer.Read(file).FirstOrDefault(t => t.Handler == "soun") ?? throw new InvalidDataException("No sound track.")));
+        {
+            var track = Mp4Demuxer.Read(file).FirstOrDefault(t => t.Handler == "soun") ?? throw new InvalidDataException("No sound track.");
+            cutOff = track.IsCutOff;
+            if (cutOff && track.Samples.Count == 0) throw new InvalidDataException("The file ends before the sound's first whole packet.");
+            return One(SoundTrack.FromMp4(track));
+        }
         if (PcmFileReader.Read(file) is { } pcm) return ([pcm], null);
         if (CafReader.Read(file) is { } caf) return One(caf);
         if (file.AsSpan().StartsWith("OggS"u8)) return (OggSoundReader.Read(file), null);

@@ -272,6 +272,7 @@ public sealed class VideoLoaderGpu : IDisposable
     {
         var tracks = Mp4Demuxer.Read(file);
         var video = tracks.FirstOrDefault(t => t.Handler == "vide") ?? throw new InvalidDataException("No video track.");
+        if (video.IsCutOff && video.Samples.Count == 0) throw new InvalidDataException("The file ends before the film's first whole frame.");
         var codec = video.SampleEntry switch
         {
             "av01" => Codec.Av1,
@@ -287,6 +288,8 @@ public sealed class VideoLoaderGpu : IDisposable
         // VP8's and VP9's own headers have no transfer characteristics; ffmpeg takes the vpcC box's (behind its version, flags, profile, level, depth and primaries)
         int transfer = video.SampleEntryBoxes.TryGetValue("vpcC", out var vpcC) && vpcC.Length > 8 && vpcC[0] == 1 ? vpcC[8] : 2;
         var audio = tracks.FirstOrDefault(t => t.Handler == "soun");
+        bool cutOff = video.IsCutOff || audio?.IsCutOff == true;
+        if (audio is { IsCutOff: true, Samples.Count: 0 }) audio = null;   // the pictures are there, the sound has not begun
         var (sound, undecoded) = audio == null ? default : SoundTrack.FromMp4(audio);
         // the track header's size, unless the pixels' shape (pasp) says something else: that wins, as in ffmpeg
         var size = video.DisplaySize;
@@ -297,7 +300,7 @@ public sealed class VideoLoaderGpu : IDisposable
             double header = size.Width * video.Height / (size.Height * video.Width);
             if (double.IsFinite(ratio) && ratio > 0 && !(Math.Abs(header - ratio) <= 0.01 * ratio)) display = ((int)Math.Clamp(Math.Round(video.Width * ratio), 1, int.MaxValue), video.Height);
         }
-        return new Source(codec, packets, fps, transfer, sound, undecoded) { Display = display, Rotation = video.Rotation };
+        return new Source(codec, packets, fps, transfer, sound, undecoded) { Display = display, Rotation = video.Rotation, CutOff = cutOff };
     }
 
     private static Source OpenIvf(byte[] file)
