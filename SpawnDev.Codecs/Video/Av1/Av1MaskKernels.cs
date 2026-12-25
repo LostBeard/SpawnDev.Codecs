@@ -34,9 +34,10 @@ internal static class Av1MaskKernels
     /// Thread = 8x8 unit, after the vectors and filters are settled; the one a block starts in, of two references or of the last frame alone, compares what every mask leaves of luma with what the
     /// block leaves as it is. A bit is worth <paramref name="bitCost"/> / 512 of difference; the mask's symbols have the prices the frame starts with, and a block that had one reference pays
     /// <paramref name="pairBits"/> for the second. <paramref name="with"/>: the second reference. <paramref name="count"/>: the blocks with a mask, then those of them that had one reference.
+    /// With <paramref name="always"/> 1 the block gets the best mask, whatever it leaves as it is.
     /// </summary>
     public static void ChooseKernel(Index1D i, ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> src, ArrayView<int> mi, ArrayView<int> count,
-        Av1FrameSeqEncodeParams p, int with, int bitCost, int pairBits)
+        Av1FrameSeqEncodeParams p, int with, int bitCost, int pairBits, int always)
     {
         int cols = p.FrameMiCols >> 1, miRow = i / cols * 2, miCol = (i - i / cols * cols) * 2, own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, from = mi[own + Av1Mi.RefFrame];
         bool pair = mi[own + Av1Mi.RefFrame1] > 0;
@@ -90,6 +91,7 @@ internal static class Av1MaskKernels
             if (masked) price += 512 + Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(wedge ? 0 : 1, type, 2));
             if (wedge) price += Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry((k - 3) >> 1, Av1ContextLayout.WedgeIdxCdf + bsize * 17, 16));
             int cost = (errors[k] << 9) + (int)((long)price * bitCost >> 9);
+            if (k == 0 & always != 0) cost = int.MaxValue;
             if (cost < least) { least = cost; best = k; }
         }
         if (best == 0) return;

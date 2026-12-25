@@ -93,7 +93,7 @@ internal static class Av1InterEncodeKernels
     public const int SymbolLocInts = LocInts + Av1PaletteKernels.LocInts;
 
     internal const int LastFrame = 1;
-    private const int NoneFrame = -1;
+    internal const int NoneFrame = -1;
     /// <summary>GOLDEN_FRAME, the name an older reference than the last frame has here.</summary>
     internal const int OlderFrame = 4;
     /// <summary>ALTREF_FRAME, the name of a frame that is shown later than this one.</summary>
@@ -1238,9 +1238,9 @@ internal static class Av1InterEncodeKernels
     /// </summary>
     public const int IntraSteps = 14, FirstQuarter = 5;
 
-    private static long Long(ArrayView<int> a, int at) => ((long)a[at + 1] << 32) | (uint)a[at];
+    internal static long Long(ArrayView<int> a, int at) => ((long)a[at + 1] << 32) | (uint)a[at];
 
-    private static void SetLong(ArrayView<int> a, int at, long value)
+    internal static void SetLong(ArrayView<int> a, int at, long value)
     {
         a[at] = (int)value;
         a[at + 1] = (int)(value >> 32);
@@ -2454,74 +2454,109 @@ internal static class Av1InterEncodeKernels
             return;
         }
 
+        int reference = mi[own + Av1Mi.RefFrame], second = mi[own + Av1Mi.RefFrame1];
+        References<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, loc, a, l, reference, second);
+
+        // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
+        int count = FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(reference, second), p, out int modeCtx);
+        InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
+            constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
+        MotionAndMask<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, p, miRow, miCol, a, l, bsize, w4, h4, reference, second, mi[own + Av1WarpKernels.MayWarp] != 0, mi[own + Av1Mi.MotionMode],
+            mi[own + Av1Mi.CompIdx], mi[own + Av1Mi.CompType]);
+        // read_mb_interp_filter: not for warped blocks, nor for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
+        if (mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode & mi[own + Av1Mi.MotionMode] != Av1WarpKernels.Warped)
+            Filters<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, a, l, reference, second, mi[own + Av1Mi.InterpFilter]);
+    }
+
+    /// <summary>
+    /// The references of an inter block (ref_frames): <paramref name="reference"/>, and with <paramref name="second"/> above 0 that one too. <paramref name="mi"/>: its neighbours, at
+    /// <paramref name="a"/> above and <paramref name="l"/> to the left (-1: none in the tile). <typeparamref name="TSink"/> writes the symbols or adds up their prices.
+    /// </summary>
+    internal static void References<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> loc, int a, int l, int reference, int second)
+        where TSink : struct, IAv1CoefficientSink
+    {
         // single_ref_p1, p3, p4 = 0: LAST_FRAME; p1 = 0, p3, p5 = 1: GOLDEN_FRAME; p1, p2 = 1: ALTREF_FRAME (contexts: the neighbours' reference counts)
-        int reference = mi[own + Av1Mi.RefFrame], older = reference == OlderFrame ? 1 : 0, ahead = reference == AheadFrame ? 1 : 0;
+        int older = reference == OlderFrame ? 1 : 0, ahead = reference == AheadFrame ? 1 : 0;
         int cnt = Av1MvRef.Ints;
         for (int i = 0; i < 8; i++) loc[cnt + i] = 0;
         Av1ParseKernels.AddOne(loc, cnt, mi, a);
         Av1ParseKernels.AddOne(loc, cnt, mi, l);
         int last12 = loc[cnt + 1] + loc[cnt + 2], last34 = loc[cnt + 3] + loc[cnt + 4];
         int backward = loc[cnt + 5] + loc[cnt + 6] + loc[cnt + 7];
-        int second = mi[own + Av1Mi.RefFrame1];
         bool pair = second > 0;
-        if (constants[MetaAt + Av1FrameMeta.ReferenceMode] != 0) Bool(sym, slotBase, ref n, Av1ContextLayout.CompInterCdf + Av1ParseKernels.ReferenceModeCtx(mi, a, l) * 3, pair ? 1 : 0);
+        if (constants[MetaAt + Av1FrameMeta.ReferenceMode] != 0) Say<TSink>(to, at, ref n, Av1ContextLayout.CompInterCdf + Av1ParseKernels.ReferenceModeCtx(mi, a, l) * 3, pair ? 1 : 0, 2);
         int all = Av1ParseKernels.CountCtx(last12 + last34, backward), last = Av1ParseKernels.CountCtx(loc[cnt + 1], loc[cnt + 2]);
         int farthest = Av1ParseKernels.CountCtx(loc[cnt + 5] + loc[cnt + 6], loc[cnt + 7]);   // ALTREF against the two before it
         if (pair & second == AheadFrame)
         {
             // comp_ref_type BIDIR, then not LAST3 and GOLDEN, not LAST2, not BWDREF and ALTREF2: LAST_FRAME and ALTREF_FRAME
-            Bool(sym, slotBase, ref n, Av1ContextLayout.CompRefTypeCdf + Av1ParseKernels.CompRefTypeCtx(mi, a, l) * 3, 1);
-            Bool(sym, slotBase, ref n, Av1ContextLayout.CompRefCdf + (Av1ParseKernels.CountCtx(last12, last34) * 3 + 0) * 3, 0);
-            Bool(sym, slotBase, ref n, Av1ContextLayout.CompRefCdf + (last * 3 + 1) * 3, 0);
-            Bool(sym, slotBase, ref n, Av1ContextLayout.CompBwdrefCdf + (farthest * 2 + 0) * 3, 1);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.CompRefTypeCdf + Av1ParseKernels.CompRefTypeCtx(mi, a, l) * 3, 1, 2);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.CompRefCdf + (Av1ParseKernels.CountCtx(last12, last34) * 3 + 0) * 3, 0, 2);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.CompRefCdf + (last * 3 + 1) * 3, 0, 2);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.CompBwdrefCdf + (farthest * 2 + 0) * 3, 1, 2);
         }
         else if (pair)
         {
             // comp_ref_type UNIDIR, then not BWDREF and ALTREF, not LAST2, not LAST3: LAST_FRAME and GOLDEN_FRAME
-            Bool(sym, slotBase, ref n, Av1ContextLayout.CompRefTypeCdf + Av1ParseKernels.CompRefTypeCtx(mi, a, l) * 3, 0);
-            Bool(sym, slotBase, ref n, Av1ContextLayout.UniCompRefCdf + (all * 3 + 0) * 3, 0);
-            Bool(sym, slotBase, ref n, Av1ContextLayout.UniCompRefCdf + (Av1ParseKernels.CountCtx(loc[cnt + 2], last34) * 3 + 1) * 3, 1);
-            Bool(sym, slotBase, ref n, Av1ContextLayout.UniCompRefCdf + (Av1ParseKernels.CountCtx(loc[cnt + 3], loc[cnt + 4]) * 3 + 2) * 3, 1);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.CompRefTypeCdf + Av1ParseKernels.CompRefTypeCtx(mi, a, l) * 3, 0, 2);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.UniCompRefCdf + (all * 3 + 0) * 3, 0, 2);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.UniCompRefCdf + (Av1ParseKernels.CountCtx(loc[cnt + 2], last34) * 3 + 1) * 3, 1, 2);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.UniCompRefCdf + (Av1ParseKernels.CountCtx(loc[cnt + 3], loc[cnt + 4]) * 3 + 2) * 3, 1, 2);
         }
         else
         {
-            SingleRef(sym, slotBase, ref n, all, 0, ahead);
-            SingleRef(sym, slotBase, ref n, ahead != 0 ? farthest : Av1ParseKernels.CountCtx(last12, last34), 2 - ahead, older | ahead);
-            if (ahead == 0) SingleRef(sym, slotBase, ref n, older != 0 ? Av1ParseKernels.CountCtx(loc[cnt + 3], loc[cnt + 4]) : last, 3 + older, older);
+            SingleRef<TSink>(to, at, ref n, all, 0, ahead);
+            SingleRef<TSink>(to, at, ref n, ahead != 0 ? farthest : Av1ParseKernels.CountCtx(last12, last34), 2 - ahead, older | ahead);
+            if (ahead == 0) SingleRef<TSink>(to, at, ref n, older != 0 ? Av1ParseKernels.CountCtx(loc[cnt + 3], loc[cnt + 4]) : last, 3 + older, older);
         }
+    }
 
-        // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
-        int count = FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(reference, second), p, out int modeCtx);
-        InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
-            constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
+    /// <summary>
+    /// What an inter block says after its vectors: its motion mode <paramref name="motion"/> where it may have one (<paramref name="mayWarp"/>: a neighbour gives a sample for a model), or how its
+    /// two references come together (<paramref name="compIdx"/>, <paramref name="mask"/>: <see cref="Av1Mi.CompIdx"/> and <see cref="Av1Mi.CompType"/>). <paramref name="tile"/>: the
+    /// parameters of its tile. The rest as in <see cref="References"/>.
+    /// </summary>
+    internal static void MotionAndMask<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> constants, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int a, int l,
+        int bsize, int w4, int h4, int reference, int second, bool mayWarp, int motion, int compIdx, int mask) where TSink : struct, IAv1CoefficientSink
+    {
+        bool pair = second > 0;
         // read_motion_mode: use_obmc, or, where the frame allows warped motion and a neighbour gives a sample for a model, one of three
         if (constants[MetaAt + Av1FrameMeta.SwitchableMotionMode] != 0 & !pair)
-            if (Av1OverlapKernels.HasNeighbour(mi, p, miRow, miCol, w4, h4, p.TileMiRowStart, p.TileMiColStart))
+            if (Av1OverlapKernels.HasNeighbour(mi, tile, miRow, miCol, w4, h4, tile.TileMiRowStart, tile.TileMiColStart))
             {
-                bool three = constants[MetaAt + Av1FrameMeta.AllowWarpedMotion] != 0 & mi[own + Av1WarpKernels.MayWarp] != 0;
-                Symbol(sym, slotBase, ref n, three ? Av1ContextLayout.MotionModeCdf + bsize * 4 : Av1ContextLayout.ObmcCdf + bsize * 3, mi[own + Av1Mi.MotionMode], three ? 3 : 2);
+                bool three = constants[MetaAt + Av1FrameMeta.AllowWarpedMotion] != 0 & mayWarp;
+                Say<TSink>(to, at, ref n, three ? Av1ContextLayout.MotionModeCdf + bsize * 4 : Av1ContextLayout.ObmcCdf + bsize * 3, motion, three ? 3 : 2);
             }
         // read_compound_type: comp_group_idx, 1 where the two have a mask, and which; else compound_idx, 0 where they are weighted by their distance
-        bool masked = pair & mi[own + Av1Mi.CompIdx] == Av1MaskKernels.Masked;
+        bool masked = pair & compIdx == Av1MaskKernels.Masked;
         if (constants[MetaAt + Av1FrameMeta.EnableMaskedCompound] != 0 & pair)
-            Bool(sym, slotBase, ref n, Av1ContextLayout.CompGroupIdxCdf + Av1ParseKernels.CompGroupIdxCtx(mi, a, l) * 3, masked ? 1 : 0);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.CompGroupIdxCdf + Av1ParseKernels.CompGroupIdxCtx(mi, a, l) * 3, masked ? 1 : 0, 2);
         if (masked)
         {
-            int mask = mi[own + Av1Mi.CompType];
             bool wedge = (mask & 15) == Av1MaskKernels.Wedge;
-            Bool(sym, slotBase, ref n, Av1ContextLayout.CompoundTypeCdf + bsize * 3, wedge ? 0 : 1);
-            if (wedge) Symbol(sym, slotBase, ref n, Av1ContextLayout.WedgeIdxCdf + bsize * 17, (mask >> 4) & 15, 16);
-            Av1SymbolStreamGpu.Bits(sym, slotBase, ref n, (uint)((mask >> (wedge ? 8 : 9)) & 1), 1);   // wedge_sign, mask_type
+            Say<TSink>(to, at, ref n, Av1ContextLayout.CompoundTypeCdf + bsize * 3, wedge ? 0 : 1, 2);
+            if (wedge) Say<TSink>(to, at, ref n, Av1ContextLayout.WedgeIdxCdf + bsize * 17, (mask >> 4) & 15, 16);
+            default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.BitsEntry((mask >> (wedge ? 8 : 9)) & 1, 1));   // wedge_sign, mask_type
         }
         else if (constants[MetaAt + Av1FrameMeta.EnableDistWtd] != 0 & pair)
-            Bool(sym, slotBase, ref n, Av1ContextLayout.CompoundIndexCdf + Av1ParseKernels.CompIndexCtx(constants, MetaAt, mi, a, l, reference, second) * 3, mi[own + Av1Mi.CompIdx]);
-        // read_mb_interp_filter: not for warped blocks, nor for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
-        // with enable_dual_filter the vertical one, then the horizontal one
-        if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter & mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode & mi[own + Av1Mi.MotionMode] != Av1WarpKernels.Warped)
-            for (int dir = 0; dir <= constants[MetaAt + Av1FrameMeta.EnableDualFilter]; dir++)
-                Symbol(sym, slotBase, ref n, Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, dir) * 4,
-                    (mi[own + Av1Mi.InterpFilter] >> (dir * 16)) & 0xFFFF, BlockFilters);
+            Say<TSink>(to, at, ref n, Av1ContextLayout.CompoundIndexCdf + Av1ParseKernels.CompIndexCtx(constants, MetaAt, mi, a, l, reference, second) * 3, compIdx, 2);
     }
+
+    /// <summary>
+    /// The filter an inter block says it has, where every block of the frame does: with enable_dual_filter the vertical one, then the horizontal one (<paramref name="filters"/>: 16 bits each). The rest
+    /// as in <see cref="References"/>.
+    /// </summary>
+    internal static void Filters<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> constants, ArrayView<int> mi, int a, int l, int reference, int second, int filters)
+        where TSink : struct, IAv1CoefficientSink
+    {
+        if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter)
+            for (int dir = 0; dir <= constants[MetaAt + Av1FrameMeta.EnableDualFilter]; dir++)
+                Say<TSink>(to, at, ref n, Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, dir) * 4, (filters >> (dir * 16)) & 0xFFFF, BlockFilters);
+    }
+
+    /// <summary>A symbol of <paramref name="nsyms"/> with the CDF at <paramref name="cdf"/> of the context layout, for either sink.</summary>
+    private static void Say<TSink>(ArrayView<int> to, long at, ref int n, int cdf, int value, int nsyms) where TSink : struct, IAv1CoefficientSink
+        => default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(value, cdf, nsyms));
 
     /// <summary>
     /// An inter block's mode and vector, read_inter_mode, read_drl_idx and read_mv inverted, with the vector stack in <paramref name="loc"/> (<paramref name="count"/>
@@ -2602,7 +2637,6 @@ internal static class Av1InterEncodeKernels
         int mv = mi[own + Av1Mi.Mv0], mv1 = mi[own + Av1Mi.Mv1];
         bool pair = second > 0;
         bool highPrecision = constants[MetaAt + Av1FrameMeta.AllowHp] != 0;
-        int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], highPrecision, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], highPrecision, false);
         int filterPrice = 0;   // of every mode but GLOBALMV
         // skip_mode, where both vectors are the nearest ones too: one flag, less than any mode's symbols (with it, the frame's pairs are of the two references it stands for)
         bool switchable = constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter;
@@ -2611,10 +2645,22 @@ internal static class Av1InterEncodeKernels
         if (switchable)
         {
             int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;
-            for (int dir = 0; dir <= constants[MetaAt + Av1FrameMeta.EnableDualFilter]; dir++)
-                filterPrice += Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry((mi[own + Av1Mi.InterpFilter] >> (dir * 16)) & 0xFFFF,
-                    Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, dir) * 4, BlockFilters));
+            Filters<Av1SymbolPrice>(prices, 0, ref filterPrice, constants, mi, a, l, reference, second, mi[own + Av1Mi.InterpFilter]);
         }
+        CheapestMode(prices, loc, count, modeContext, pair, mv, mv1, highPrecision, predictors, filterPrice, skips, out int cheapest);
+        modes[unit] = cheapest;
+    }
+
+    /// <summary>
+    /// The price of the cheapest mode that gives a block its vectors <paramref name="mv"/> and, with two references (<paramref name="pair"/>), <paramref name="mv1"/>, with the stack in
+    /// <paramref name="loc"/> (<paramref name="count"/> entries): <paramref name="chosen"/>, as <see cref="ModeKernel"/> writes it. <paramref name="filterPrice"/>: what the block's filter costs,
+    /// which GLOBALMV does not say; <paramref name="skips"/>: skip_mode may say it all.
+    /// </summary>
+    internal static int CheapestMode(ArrayView<int> prices, ArrayView<int> loc, int count, int modeContext, bool pair, int mv, int mv1, bool highPrecision, int predictors, int filterPrice,
+        bool skips, out int chosen)
+    {
+        int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], highPrecision, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], highPrecision, false);
+        chosen = pair ? NewNewMvMode : NewMvMode;
         int best = int.MaxValue;
         // NEARESTMV, GLOBALMV, then NEARMV and NEWMV with each entry; of two references both nearest, either or both of them new or the global ones, then the same with near ones and
         // each entry. One call site, for the size of the shader
@@ -2647,9 +2693,10 @@ internal static class Av1InterEncodeKernels
                 InterMode<Av1SymbolPrice>(prices, 0, ref price, loc, count, modeContext, mode, index, mv, mv1, highPrecision);
                 bool flag = skips & mode == NearestNearestMvMode;
                 if (flag) price = 0;
-                if (price < best) { best = price; modes[unit] = mode | index << 8 | (flag ? 1 << 16 : 0); }
+                if (price < best) { best = price; chosen = mode | index << 8 | (flag ? 1 << 16 : 0); }
             }
         }
+        return best;
     }
 
     /// <summary>One thread per mode-info cell: its block's mode from <see cref="ModeKernel"/>.</summary>
@@ -2701,8 +2748,8 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>single_ref_p(pos + 1).</summary>
-    private static void SingleRef(ArrayView<int> sym, long slotBase, ref int n, int ctx, int pos, int value)
-        => Bool(sym, slotBase, ref n, Av1ContextLayout.SingleRefCdf + (ctx * 6 + pos) * 3, value);
+    private static void SingleRef<TSink>(ArrayView<int> to, long at, ref int n, int ctx, int pos, int value) where TSink : struct, IAv1CoefficientSink
+        => Say<TSink>(to, at, ref n, Av1ContextLayout.SingleRefCdf + (ctx * 6 + pos) * 3, value, 2);
 
     /// <summary>A two-valued symbol with the CDF at <paramref name="cdf"/> of the context layout.</summary>
     private static void Bool(ArrayView<int> sym, long slotBase, ref int n, int cdf, int value)

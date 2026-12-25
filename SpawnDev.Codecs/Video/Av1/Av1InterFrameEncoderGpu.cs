@@ -175,6 +175,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool VectorPrices { get; set; }
 
+    /// <summary>
+    /// Whether an inter block has the other reference or both (<see cref="OlderReference"/>, <see cref="CompoundPrediction"/>), a mask between them (<see cref="MaskedCompound"/>), is warped
+    /// (<see cref="WarpedMotion"/>) or overlaps its neighbours (<see cref="OverlappedBlocks"/>) goes by what its residual then leaves and costs and by the real prices of its symbols
+    /// (Av1AlternativeKernels), not by the difference of the prediction and one number for each tool. What the motion search chose is where it starts from. Not in lossless frames. Not measured yet.
+    /// </summary>
+    internal bool ToolPrices { get; set; }
+
     /// <summary>With <see cref="VectorPrices"/>: how often each block chooses; its neighbours have chosen in between.</summary>
     internal int VectorRounds = 2;
 
@@ -487,7 +494,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
     // what a frame's passes count, read while the passes after them run: one buffer each, for a copy that is not awaited yet must not meet another one or a kernel that writes
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _warpCount, _maskCount, _skipModeCount, _vectorCount, _shapeCount, _splitCount;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _warpCount, _maskCount, _skipModeCount, _vectorCount, _shapeCount, _splitCount, _alternativeCount;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _keptInfo, _alternativeCosts;   // the mode info before an alternative, and what the blocks cost (Av1AlternativeKernels)
     private MemoryBuffer1D<int, Stride1D.Dense>? _shapes;   // Av1BlockShapeKernels' vectors
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>? _chooseShapes;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _applyShapes;
@@ -600,6 +608,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _overlapCount = accelerator.Allocate1D<int>(1);
         _warpCount = accelerator.Allocate1D<int>(1);
         _maskCount = accelerator.Allocate1D<int>(2);
+        _alternativeCount = accelerator.Allocate1D<int>(2 * Av1AlternativeKernels.Kinds);
         _skipModeCount = accelerator.Allocate1D<int>(1);
         _vectorCount = accelerator.Allocate1D<int>(1);
         _shapeCount = accelerator.Allocate1D<int>(Av1BlockShapeKernels.Shapes);
@@ -792,7 +801,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.ModeKernel),
             async () => _applyModes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyModesKernel),
             async () => { if (OlderReference | FramesAhead > 0) await LoadReferenceChoiceAsync(); },
-            async () => { if ((OlderReference | FramesAhead > 0) & CompoundPrediction) await LoadPairsAsync(); },
+            async () => { if ((OlderReference | FramesAhead > 0) & (CompoundPrediction | ToolPrices)) await LoadPairsAsync(); },
+            async () => { if (ToolPrices) await LoadAlternativesAsync(); },
             async () => { if (UsesOrderHints & CompoundPrediction) await LoadSkipModesAsync(); },
             async () => { if (RectangularBlocks) await LoadHalvesAsync(); },
             async () => { if (OverlappedBlocks | UsesWarpedMotion) await LoadOverlapAsync(); },
@@ -907,6 +917,83 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return count;
     }
 
+    private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>? _proposeAlternative;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, Av1ResidualArgs>? _priceAlternative;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _decideAlternative;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _restoreAlternative;
+
+    private Task LoadAlternativesAsync()
+    {
+        var a = _acc;
+        return _proposeAlternative != null & _priceAlternative != null & _decideAlternative != null & _restoreAlternative != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+            async () => _proposeAlternative = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>(Av1AlternativeKernels.ProposeKernel),
+            async () => _priceAlternative = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, ArrayView<short>, Av1ResidualArgs>(Av1AlternativeKernels.CostKernel),
+            async () => _decideAlternative = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, int>(Av1AlternativeKernels.DecideKernel),
+            async () => _restoreAlternative = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams>(Av1AlternativeKernels.RestoreKernel));
+    }
+
+    /// <summary>
+    /// Every tool a block of the frame may have, weighed by its real cost against what the block is (<see cref="ToolPrices"/>): to the mode info, and the prediction to <c>_frame</c>, which has
+    /// that of every block. The task has <see cref="Av1AlternativeKernels.DecideKernel"/>'s counts. After the vectors and filters of all blocks and <see cref="StartPrices"/>;
+    /// <paramref name="second"/>: the second reference, where the frame has one (<paramref name="references"/>), <paramref name="pairs"/>: a block may have both.
+    /// </summary>
+    private async Task<Task<int[]>> ChooseAlternativesAsync(LaunchPacer pacer, int qDc, int qAc, bool references, bool pairs, int second)
+    {
+        _alternativeCount.View.MemSetToZero();
+        var kinds = new List<int>();
+        if (references) kinds.AddRange(pairs ? [Av1AlternativeKernels.Both, Av1AlternativeKernels.Other, Av1AlternativeKernels.FirstOfTwo, Av1AlternativeKernels.SecondOfTwo] : [Av1AlternativeKernels.Other]);
+        if (pairs & UsesMasks) kinds.Add(Av1AlternativeKernels.Mask);
+        if (LastSyntax.Warps) kinds.Add(Av1AlternativeKernels.Warp);
+        if (OverlappedBlocks) kinds.Add(Av1AlternativeKernels.Overlap);
+        if (kinds.Count == 0) return _alternativeCount.CopyToHostAsync();
+        await LoadAlternativesAsync();
+        if (kinds.Contains(Av1AlternativeKernels.Mask)) await LoadMasksAsync();
+        if (kinds.Contains(Av1AlternativeKernels.Warp)) await LoadWarpsAsync();
+        if (kinds.Contains(Av1AlternativeKernels.Overlap)) await LoadOverlapAsync();
+        int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, ownFilters = LastSyntax.Filter == Av1InterEncodeKernels.SwitchableFilter ? 1 : 0;
+        int wave = (int)Math.Min(units, _xfShort!.Length / Av1FrameSequentialEncodeKernel.XfShortLength);
+        var plain = (_prediction ??= _acc.Allocate1D<int>(_frameInts)).View;
+        var info = _mi!.View.SubView(0, (long)cells * Av1Mi.Stride);
+        var kept = (_keptInfo ??= _acc.Allocate1D<int>(info.Length)).View;
+        _alternativeCosts ??= _acc.Allocate1D<int>(Av1AlternativeKernels.CostInts(units));
+
+        async Task PriceAsync(int which)
+        {
+            for (int at = 0; at < units; at += wave)
+            {
+                _priceAlternative!(new Index1D(Math.Min(wave, units - at)), _source!.View, _frame!.View, _constants!.View, _prices!.View, _mi.View, kept, _alternativeCosts.View, _xfInt!.View,
+                    _xfShort.View, new Av1ResidualArgs(_p, at, _coefStride, -1, 0, which | (EveryPredictor ? 3 : 1), qDc, qAc, DropLambda(qAc), InterDeadZone));
+                await pacer.LaunchedAsync();
+            }
+        }
+        kept.CopyFrom(info);
+        await PriceAsync(0);
+        foreach (int kind in kinds)
+        {
+            if (kind != kinds[0]) kept.CopyFrom(info);
+            plain.CopyFrom(Frame);
+            if (kind == Av1AlternativeKernels.Mask)
+                _chooseMask!(new Index1D(units), _reference!.View, _meta!.View, _tables.View, _prices!.View, _source!.View, _mi.View, _maskCount.View, _p, second,
+                    Math.Max(1, (int)(qAc * 512 / MaskCostDivisor)), 0, 1);
+            else if (kind == Av1AlternativeKernels.Warp) _warpModels!(new Index1D(units), _meta!.View, _mi.View, _tables.View, _p, 1, ownFilters);
+            else if (kind == Av1AlternativeKernels.Overlap) _allowOverlap!(new Index1D(cells), _mi.View, _p);
+            else _proposeAlternative!(new Index1D(cells), _mi.View, _p, kind, second, ownFilters);
+            await pacer.LaunchedAsync();
+            for (int plane = 0; plane < 3; plane++) Predict(plane);
+            await PriceAsync(Av1AlternativeKernels.OfAlternative);
+            _decideAlternative!(new Index1D(units), _mi.View, kept, _alternativeCosts.View, _modes!.View, _alternativeCount.View, _p, kind);
+            _restoreAlternative!(new Index1D(_frameInts), plain, _frame!.View, _mi.View, _modes.View, _p);
+            await pacer.LaunchedAsync();
+        }
+        return _alternativeCount.CopyToHostAsync();
+    }
+
+    /// <summary>With <see cref="ToolPrices"/>: how many blocks of the last inter frame took each of Av1AlternativeKernels' alternatives (diagnostics).</summary>
+    internal async Task<int[]> CountAlternativesAsync() => (await _alternativeCount.CopyToHostAsync()).Where((_, k) => (k & 1) == 0).ToArray();
+
     private async Task LoadHalvesAsync()
         => _halves ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(TransformedCosts ? Av1InterEncodeKernels.HalvesTransformedKernel : Av1InterEncodeKernels.HalvesKernel);
@@ -940,11 +1027,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.PairInfoKernel));
     }
 
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int>? _chooseMask;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int, int>? _chooseMask;
 
     private async Task LoadMasksAsync()
         => _chooseMask ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-            Av1FrameSeqEncodeParams, int, int, int>(Av1MaskKernels.ChooseKernel);
+            Av1FrameSeqEncodeParams, int, int, int, int>(Av1MaskKernels.ChooseKernel);
 
     /// <summary>The blocks that a mask divides between two references, to the mode info; the task has how many there are, and how many of them had one. After the filters, before the prediction.</summary>
     private async Task<Task<int[]>> ChooseMasksAsync(int qAc, int second)
@@ -952,7 +1039,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         await LoadMasksAsync();
         _maskCount.View.MemSetToZero();
         _chooseMask!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _reference!.View, _meta!.View, _tables.View, _prices!.View, _source!.View, _mi!.View, _maskCount.View, _p, second,
-            Math.Max(1, (int)(qAc * 512 / MaskCostDivisor)), MaskPairBits);
+            Math.Max(1, (int)(qAc * 512 / MaskCostDivisor)), MaskPairBits, 0);
         return _maskCount.CopyToHostAsync();
     }
 
@@ -1138,8 +1225,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         // the decoder's own prediction of every inter block, then the residual on it: this frame's reconstruction
         PlaceBlocks();
         Task<int[]>? pairCount = null;
-        if (pairs)
+        bool byPrice = ToolPrices & baseQIndex > 0;
+        if (pairs | (byPrice & (older | ahead)))
         {
+            await LoadPairsAsync();
             _pairCount.View.MemSetToZero();
             _pairInfo!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _mvs.View, _mvs8!.View, (ahead ? _aheadMvs : _olderMvs)!.View, (ahead ? _aheadMvs8 : _olderMvs8)!.View,
                 _pairCount.View, _p, second);
@@ -1148,10 +1237,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         StartPrices();
         if (VectorPrices & baseQIndex > 0) await ChooseVectorsAsync(qDc, qAc);
         var filtersUsed = InterpolationFilters | FrameFilter != null ? ChooseFilters(qAc) : null;
-        var maskCount = pairs & UsesMasks & baseQIndex > 0 ? await ChooseMasksAsync(qAc, second) : null;
+        var maskCount = pairs & UsesMasks & baseQIndex > 0 & !byPrice ? await ChooseMasksAsync(qAc, second) : null;
         for (int plane = 0; plane < 3; plane++) Predict(plane);
-        var warpCount = LastSyntax.Warps ? await ChooseWarpsAsync(qAc) : null;
-        var overlapCount = OverlappedBlocks & baseQIndex > 0 ? await ChooseOverlapAsync(qAc) : null;
+        var alternativeCount = byPrice ? await ChooseAlternativesAsync(new LaunchPacer(_acc), qDc, qAc, older | ahead, pairs, second) : null;
+        var warpCount = LastSyntax.Warps & !byPrice ? await ChooseWarpsAsync(qAc) : null;
+        var overlapCount = OverlappedBlocks & baseQIndex > 0 & !byPrice ? await ChooseOverlapAsync(qAc) : null;
         Task<int[]>? splitCount = null;
         if (baseQIndex == 0) await CodeLosslessAsync();
         else
@@ -1180,18 +1270,29 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         await DecideModesAsync();   // before the filter, which knows the blocks' sizes
         if (LumaSteps != null) await KeepLumaAsync("before the filters");
         await FilterAsync();
-        int warps = warpCount != null ? (await warpCount)[0] : 0, newPairs = maskCount != null ? (await maskCount)[1] : 0;
+        int warps = warpCount != null ? (await warpCount)[0] : 0, newPairs = maskCount != null ? (await maskCount)[1] : 0, overlaps = overlapCount != null ? (await overlapCount)[0] : 0;
+        int changed = warps + newPairs;
+        if (alternativeCount != null)
+        {
+            int[] taken = await alternativeCount;
+            warps = taken[2 * Av1AlternativeKernels.Warp];
+            overlaps = taken[2 * Av1AlternativeKernels.Overlap];
+            for (int kind = 0; kind < Av1AlternativeKernels.Kinds; kind++)
+            {
+                changed += taken[2 * kind];
+                newPairs += taken[2 * kind + 1];   // fewer than none, where blocks of two references have one now
+            }
+        }
         if (filtersUsed != null & FrameFilter == null)
         {
             // one filter in the whole frame: its header says it, and no block. Where every block says its own, warped ones have the usual one, and so do those that
-            // did not move until a mask gave them a second vector
+            // did not move before they had another reference or a second one, or do not since
             int[] used = await filtersUsed!;
             int one = Math.Max(0, Array.FindIndex(used, n => n != 0));
-            if (used.Count(n => n != 0) < 2 & (one == 0 | warps + newPairs == 0)) SetSyntax(LastSyntax with { Filter = one });
+            if (used.Count(n => n != 0) < 2 & (one == 0 | changed == 0)) SetSyntax(LastSyntax with { Filter = one });
         }
 
         if (pairCount != null && (await pairCount)[0] + newPairs == 0) SetSyntax(LastSyntax with { Pairs = false });   // no block says anything
-        int overlaps = overlapCount != null ? (await overlapCount)[0] : 0;
         if (LastSyntax.Overlaps) SetSyntax(LastSyntax with { Overlaps = overlaps + warps > 0, Warps = warps > 0 });
         if (LastSyntax.Warps) _warpModels!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _meta!.View, _mi!.View, _tables.View, _p, 0, 0);   // which blocks say one of three modes, now that all sizes are settled
         if (splitCount != null && (await splitCount).Sum() == 0) SetSyntax(LastSyntax with { SelectTransforms = false });
@@ -2536,7 +2637,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _references = References.One(-1);
         _lastSlot = 0;
         _reference?.Dispose(); _frame?.Dispose(); _meta?.Dispose(); _noMask?.Dispose(); _mvs?.Dispose(); _searchArgs?.Dispose();
-        _shapes?.Dispose(); _shapes = null;
+        _shapes?.Dispose(); _keptInfo?.Dispose(); _alternativeCosts?.Dispose();
+        _shapes = _keptInfo = _alternativeCosts = null;
         _keptVectors?.Dispose(); _keptVectors = null;
         _mvsNext?.Dispose(); _costs?.Dispose(); _mvs8?.Dispose(); _mvs8Next?.Dispose(); _costs8?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
         _source?.Dispose(); _sourceLuma?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
@@ -2565,6 +2667,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _maskCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _maskCount.Dispose(); _alternativeCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

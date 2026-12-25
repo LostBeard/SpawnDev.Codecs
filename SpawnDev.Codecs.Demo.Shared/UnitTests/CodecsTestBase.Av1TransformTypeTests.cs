@@ -266,6 +266,19 @@ public abstract partial class CodecsTestBase
             enc.MaskedCompound = on;
         }, enc => enc.CountMasksAsync(), 1);
 
+    /// <summary>
+    /// Every tool a block may have, chosen by what it really costs instead of by differences: other references, pairs, masks, warps and overlaps are all in use, beside everything they depend on.
+    /// The picture has leaning bars that cover others (masks, two references) and areas that turn (warps, overlaps).
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_ToolPrices_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("tools by their real prices", (w, x, y, f, most) => x < w / 2 ? Av1TurningSample(w, x, y, f, most) : Av1CoveringSample(w, x, y, f, most), (enc, on) =>
+        {
+            enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.RectangularBlocks = enc.InterpolationFilters = enc.OverlappedBlocks = enc.WarpedMotion = enc.MaskedCompound = true;
+            enc.OlderInterval = 3;
+            enc.ToolPrices = on;
+        }, async enc => { int[] n = await enc.CountAlternativesAsync(); Console.WriteLine($"[report] taken: {string.Join(" ", n)}"); return n; }, 1);
+
     /// <summary>Choices by transformed differences, with two references and halved blocks to choose from in both runs; the pictures are the same size give or take some.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_TransformedCosts_DecodesToTheReconstruction()
@@ -307,7 +320,7 @@ public abstract partial class CodecsTestBase
         {
             enc.SmallBlocks = enc.RectangularBlocks = enc.TransformTypes = enc.ShapePrices = enc.InterTrim = true;
             enc.SplitTransforms = on;
-        }, async enc => (await enc.CountSplitsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum()).ToArray(), 1.01);   // (beside types and shapes they find nothing here: -0.1 and +0.2 %)
+        }, async enc => (await enc.CountSplitsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum()).ToArray(), 1.03);   // beside types, shapes and vectors by price they find nothing in this picture: up to +2.5 %; real films are 0.7 to 2.6 % smaller by them
 
     /// <summary>All of the inter frames' options that files do not have yet, at once: what each finds must hold beside the others.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]

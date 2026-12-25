@@ -1,0 +1,162 @@
+// SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
+//
+// AV1 inter blocks: what a block could be instead, by what it really costs. A block can have another reference or two, a mask between the two, be warped, or overlap its neighbours. By the
+// differences of the prediction alone such a block is often closer, and one number stands for everything it takes to code; whether the residual gets smaller by it the difference does not say.
+// So here each of these is an alternative to what the block is, one after the other, for all blocks of the frame at once:
+//   1. the mode info and the prediction are kept as they are; every block that may have the alternative takes it (ProposeKernel, or the kernels of masks, warps and overlaps);
+//   2. the decoder's own prediction (Av1InterPred.InterPredKernel) of the whole frame with that;
+//   3. CostKernel: what the transformed and quantized residual of all planes leaves and costs (Av1InterEncodeKernels.Trim), and the symbols for references, vectors, motion mode, mask and
+//      filter, with the probabilities the frame starts from and the neighbours as they are;
+//   4. DecideKernel keeps it where that is less than what the block cost before, and gives every other block its mode info back; RestoreKernel gives those their prediction back.
+// No block sees another's choice of the same turn: no order, the same on every backend.
+
+using ILGPU;
+using ILGPU.Runtime;
+using SpawnDev.Codecs.Video.Av1.Decoder;
+
+namespace SpawnDev.Codecs.Video.Av1;
+
+/// <summary>The passes that weigh other references, masks, warps and overlaps for AV1's inter blocks by their real cost (see the file header).</summary>
+internal static class Av1AlternativeKernels
+{
+    /// <summary>The alternatives, in the order they are tried: a block of one reference with both or with the second alone, one of two with the first or the second alone, then the others.</summary>
+    internal const int Both = 0, Other = 1, FirstOfTwo = 2, SecondOfTwo = 3, Mask = 4, Warp = 5, Overlap = 6, Kinds = 7;
+
+    /// <summary>In args.Modes, beside the most entries of the vector stack a mode may choose from: the costs are those of the alternative, for the blocks alone that have it.</summary>
+    internal const int OfAlternative = 256;
+
+    /// <summary>In a thread's transform ints, behind what the forward transform of 16x16 uses: the vector stack.</summary>
+    private const int LocAt = 2 * 256 + 32;
+
+    /// <summary>The length of the costs' buffer: two ints for each 8x8 unit, first of what the block is, then of the alternative.</summary>
+    internal static long CostInts(int units) => 4L * units;
+
+    /// <summary>
+    /// Thread = mode-info cell: the cell of a block that may have the alternative <paramref name="kind"/> (up to <see cref="SecondOfTwo"/>) takes it. The second reference is
+    /// <paramref name="with"/>, and what a block of the last frame would have there is <see cref="Av1MaskKernels.OtherVector"/> of its first cell. With <paramref name="ownFilters"/> 1 (the
+    /// blocks say their filters) one that does not move gets the usual filter, as it says none.
+    /// </summary>
+    public static void ProposeKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int kind, int with, int ownFilters)
+    {
+        int m = i * Av1Mi.Stride, from = mi[m + Av1Mi.RefFrame], first = mi[m + Av1Mi.Mv0], second = mi[m + Av1Mi.Mv1], origin = mi[m + Av1Mi.Origin];
+        bool pair = mi[m + Av1Mi.RefFrame1] > 0, ofTwo = kind == FirstOfTwo | kind == SecondOfTwo;
+        if (from <= 0 | pair != ofTwo | (!ofTwo & from != Av1InterEncodeKernels.LastFrame)) return;
+        if (!ofTwo) second = mi[((origin >> 16) * p.FrameMiCols + (origin & 0xFFFF)) * Av1Mi.Stride + Av1MaskKernels.OtherVector];
+        bool both = kind == Both, one = kind == Other | kind == SecondOfTwo;
+        int vector = one ? second : first, moves = both ? first | second : vector;
+        mi[m + Av1Mi.RefFrame] = one ? with : Av1InterEncodeKernels.LastFrame;
+        mi[m + Av1Mi.RefFrame1] = both ? with : Av1InterEncodeKernels.NoneFrame;
+        mi[m + Av1Mi.Mv0] = vector;
+        mi[m + Av1Mi.Mv1] = both ? second : 0;
+        mi[m + Av1Mi.YMode] = both ? moves == 0 ? Av1InterEncodeKernels.GlobalGlobalMvMode : Av1InterEncodeKernels.NewNewMvMode
+            : moves == 0 ? Av1InterEncodeKernels.GlobalMvMode : Av1InterEncodeKernels.NewMvMode;
+        mi[m + Av1Mi.CompIdx] = 1;
+        mi[m + Av1Mi.CompType] = 0;
+        if (ownFilters != 0 & moves == 0) mi[m + Av1Mi.InterpFilter] = 0;
+    }
+
+    /// <summary>
+    /// Thread = 8x8 unit (raster, from args.Start on): what the inter block that starts there costs, to <paramref name="costs"/>. <paramref name="mi"/> says what it is,
+    /// <paramref name="around"/> what its neighbours are; with <see cref="OfAlternative"/> in args.Modes a block that is the same in both is left out. <paramref name="frame"/>: the prediction;
+    /// args.Lambda: the squared error a bit is worth, in the transform's units.
+    /// </summary>
+    public static void CostKernel(Index1D i, ArrayView<int> src, ArrayView<int> frame, ArrayView<int> constants, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> around,
+        ArrayView<int> costs, ArrayView<int> xfInt, ArrayView<short> xfShort, Av1ResidualArgs args)
+    {
+        var p = args.P;
+        int unit = args.Start + i, cols = p.FrameMiCols >> 1, units = cols * (p.FrameMiRows >> 1);
+        if (unit >= units) return;
+        int miRow = unit / cols * 2, miCol = (unit - unit / cols * cols) * 2, own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, from = mi[own + Av1Mi.RefFrame];
+        bool alternative = (args.Modes & OfAlternative) != 0;
+        if (from <= 0 | mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;
+        if (alternative & Same(mi, around, own)) return;
+        int bsize = mi[own + Av1Mi.BSize] - 1, second = mi[own + Av1Mi.RefFrame1], mv = mi[own + Av1Mi.Mv0], mv1 = mi[own + Av1Mi.Mv1], motion = mi[own + Av1Mi.MotionMode];
+        Av1InterEncodeKernels.SizeOf(bsize, out int w4, out int h4);
+        var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
+        var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
+        var loc = ints.SubView(LocAt, Av1InterEncodeKernels.LocInts);
+        Av1InterEncodeKernels.SlotOf(p, miRow, miCol, 0, out var tile, out _);
+        bool highPrecision = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowHp] != 0, warps = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowWarpedMotion] != 0;
+        int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;
+
+        // the symbols. That a neighbour gives a sample for a model is taken for granted where the frame has warped blocks
+        int price = 0, filterPrice = 0;
+        Av1InterEncodeKernels.References<Av1SymbolPrice>(prices, 0, ref price, constants, around, loc, a, l, from, second);
+        Av1InterEncodeKernels.MotionAndMask<Av1SymbolPrice>(prices, 0, ref price, constants, around, tile, miRow, miCol, a, l, bsize, w4, h4, from, second, warps, motion,
+            mi[own + Av1Mi.CompIdx], mi[own + Av1Mi.CompType]);
+        if (motion != Av1WarpKernels.Warped) Av1InterEncodeKernels.Filters<Av1SymbolPrice>(prices, 0, ref filterPrice, constants, around, a, l, from, second, mi[own + Av1Mi.InterpFilter]);
+        int count = Av1InterEncodeKernels.FindStack(constants, around, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(from, second), tile, out int modeContext);
+        price += Av1InterEncodeKernels.CheapestMode(prices, loc, count, modeContext, second > 0, mv, mv1, highPrecision, args.Modes & (OfAlternative - 1), filterPrice, false, out _);
+
+        long cost = (long)args.Lambda * price >> 9;
+        int planes = Av1InterEncodeKernels.Planes(p);
+        for (int plane = 0; plane < planes; plane++)
+        {
+            int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane), x = miCol * 4 >> ssx, y = miRow * 4 >> ssy, w = w4 * 4 >> ssx, h = h4 * 4 >> ssy;
+            int srcW = plane == 0 ? p.Width : p.ChromaWidth, srcH = plane == 0 ? p.Height : p.ChromaHeight, srcAt = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
+            int at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
+            for (int r = 0; r < h; r++)
+            {
+                int sy = y + r < srcH ? y + r : srcH - 1;   // past the picture its last row and column, as the residual pass has it
+                for (int c = 0; c < w; c++)
+                {
+                    int sx = x + c < srcW ? x + c : srcW - 1;
+                    shorts[r * w + c] = (short)(src[srcAt + sy * srcW + sx] - frame[at + r * stride + c]);
+                }
+            }
+            Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, w * h, 2 * w * h, w, h, 0, 0);
+            cost += Av1InterEncodeKernels.Trim(ints, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0, out _);
+        }
+        Av1InterEncodeKernels.SetLong(costs, 2 * (alternative ? units + unit : unit), cost);
+    }
+
+    /// <summary>Whether the block that starts at mode info <paramref name="own"/> says the same in both grids, but for what no symbol says.</summary>
+    private static bool Same(ArrayView<int> mi, ArrayView<int> other, int own)
+    {
+        bool same = true;
+        for (int k = Av1Mi.RefFrame; k <= Av1Mi.CompIdx; k++)
+            if (k == Av1Mi.RefFrame | k >= Av1Mi.RefFrame1) same &= mi[own + k] == other[own + k];
+        return same;
+    }
+
+    /// <summary>
+    /// Thread = 8x8 unit, after <see cref="CostKernel"/>: the block that starts there stays the alternative it is in <paramref name="mi"/> where that costs less than what it was, which
+    /// <paramref name="kept"/> still has, else it gets that back. <paramref name="taken"/>: 1 where it stays. <paramref name="count"/>, from 2 * <paramref name="kind"/> on: how many do, and how
+    /// many 8x8 units more have two references by it.
+    /// </summary>
+    public static void DecideKernel(Index1D i, ArrayView<int> mi, ArrayView<int> kept, ArrayView<int> costs, ArrayView<int> taken, ArrayView<int> count, Av1FrameSeqEncodeParams p, int kind)
+    {
+        int cols = p.FrameMiCols >> 1, units = cols * (p.FrameMiRows >> 1), miRow = i / cols * 2, miCol = (i - i / cols * cols) * 2, own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+        taken[i] = 0;
+        if (mi[own + Av1Mi.RefFrame] <= 0 | mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;
+        if (Same(mi, kept, own)) return;
+        long cost = Av1InterEncodeKernels.Long(costs, 2 * (units + i));
+        Av1InterEncodeKernels.SizeOf(mi[own + Av1Mi.BSize] - 1, out int w4, out int h4);
+        if (cost < Av1InterEncodeKernels.Long(costs, 2 * i))
+        {
+            Av1InterEncodeKernels.SetLong(costs, 2 * i, cost);
+            taken[i] = 1;
+            int two = (mi[own + Av1Mi.RefFrame1] > 0 ? 1 : 0) - (kept[own + Av1Mi.RefFrame1] > 0 ? 1 : 0);
+            Atomic.Add(ref count[2 * kind], 1);
+            if (two != 0) Atomic.Add(ref count[2 * kind + 1], two * (w4 * h4 >> 2));
+            return;
+        }
+        for (int r = 0; r < h4; r++)
+            for (int c = 0; c < w4 * Av1Mi.Stride; c++)
+            {
+                int m = own + r * p.FrameMiCols * Av1Mi.Stride + c;
+                mi[m] = kept[m];
+            }
+    }
+
+    /// <summary>Thread = sample of the frame: the prediction it had, <paramref name="plain"/>, where <see cref="DecideKernel"/> did not take the alternative.</summary>
+    public static void RestoreKernel(Index1D i, ArrayView<int> plain, ArrayView<int> frame, ArrayView<int> mi, ArrayView<int> taken, Av1FrameSeqEncodeParams p)
+    {
+        int plane = i < p.ReconUOff ? 0 : i < p.ReconVOff ? 1 : 2, at = i - (plane == 0 ? 0 : plane == 1 ? p.ReconUOff : p.ReconVOff);
+        int stride = p.ReconWidth >> Av1InterEncodeKernels.SsX(p, plane), y = at / stride, x = at - y * stride;
+        int row = (y << Av1InterEncodeKernels.SsY(p, plane)) >> 2, col = (x << Av1InterEncodeKernels.SsX(p, plane)) >> 2;
+        if (row >= p.FrameMiRows | col >= p.FrameMiCols) return;
+        int origin = mi[(row * p.FrameMiCols + col) * Av1Mi.Stride + Av1Mi.Origin];
+        if (taken[(origin >> 17) * (p.FrameMiCols >> 1) + ((origin & 0xFFFF) >> 1)] == 0) frame[i] = plain[i];
+    }
+}
