@@ -87,8 +87,8 @@ internal static class Av1LargeTransformKernels
     /// the block's coefficients take off, and the quarters', and what the quarters cost besides their coefficients (<see cref="Choice"/>).
     /// </summary>
     public const int PricedPlanes = 5 * 3;
-    private const int WithoutAt = 4 + PricedPlanes, GainAt = SkippedAt + 1, SegmentAt = SidesAt + 4, BetterAt = SegmentAt + 1;
-    internal const int CodedAt = WithoutAt + 3, SkippedAt = CodedAt + 1, SidesAt = GainAt + 2;
+    private const int WithoutAt = 4 + PricedPlanes, GainAt = SkippedAt + 1, SegmentAt = SidesAt + 4;
+    internal const int CodedAt = WithoutAt + 3, SkippedAt = CodedAt + 1, SidesAt = GainAt + 2, BetterAt = SegmentAt + 1;
 
     /// <summary>With args.Motions: the quarters whose motion the block may have (Av1LargeMotionKernels.Motions), the one that it has, and the squared error with that.</summary>
     internal const int MotionsAt = BetterAt + 1, TakenAt = MotionsAt + 1, ErrorAt = TakenAt + 1;
@@ -127,7 +127,7 @@ internal static class Av1LargeTransformKernels
     internal static int Samples(Av1LargeTransformArgs a) => a.Half << a.Halves;
 
     /// <summary>The planes a block's record has prices of: its own, and those of the four or two blocks that it would replace.</summary>
-    internal static int Priced(Av1LargeTransformArgs a) => a.Halves != 0 ? 3 * 3 : PricedPlanes;
+    internal static int Priced(Av1LargeTransformArgs a) => a.Motions != 0 ? 3 : a.Halves != 0 ? 3 * 3 : PricedPlanes;   // (with motions Av1LargeMotionKernels.SlotPriceKernel says what the others cost)
 
     /// <summary>The block of a launch over blocks: its place among the records, and its position.</summary>
     internal static int BlockOf(int i, Av1LargeTransformArgs a, out int miRow, out int miCol)
@@ -265,7 +265,7 @@ internal static class Av1LargeTransformKernels
             if (same & (coded | a.Halves != 0)) state = Candidate;   // (two without levels: with them two others may become one)
             if (a.Motions != 0)
             {
-                int motions = same ? 1 : Av1LargeMotionKernels.Motions(mi, a, miRow, miCol, width, height, a.Halves != 0 ? 2 : 4, segment);
+                int motions = same ? 1 : Av1LargeMotionKernels.Motions(mi, a, miRow, miCol, width, height, segment);
                 blocks[block * BlockInts + MotionsAt] = motions;
                 if (!same & motions != 0) state = Candidate;
             }
@@ -532,10 +532,8 @@ internal static class Av1LargeTransformKernels
             off = 0;
             for (int plane = 0; plane < 3; plane++) blocks[record + 1 + plane] = 0;
         }
-        int price = 0;
+        int price = a.Motions != 0 ? blocks[record + SidesAt] : 0;
         for (int k = 3; k < Priced(a); k++) price += blocks[record + 4 + k];
-        if (a.Motions != 0)
-            for (int k = 0; k < (a.Halves != 0 ? 2 : 4); k++) price += blocks[record + SidesAt + k];
         blocks[record + GainAt] = (int)(off >> (6 + 2 * (p.BitDepth - 8)));   // diagnostics, in 8 bits' units
         blocks[record + GainAt + 1] = (int)(taken >> (6 + 2 * (p.BitDepth - 8)));
         long better = whole - taken + Worth(a, price);
@@ -547,9 +545,9 @@ internal static class Av1LargeTransformKernels
 
     /// <summary>
     /// Thread = an area whose halves <see cref="ChooseKernel"/> has weighed: what it is divided into, by what they are better than the squares in their places and by the prices of the
-    /// partitions (Av1LargePartitionKernels.Cheapest). The halves that become blocks are chosen, the others no candidates any more.
+    /// partitions (Av1LargePartitionKernels.Cheapest). The halves that become blocks are chosen, the others no candidates any more. <paramref name="positions"/>: Av1LargeMotionKernels.SlotPriceKernel's.
     /// </summary>
-    public static void DivideKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> blocks, Av1LargeTransformArgs a)
+    public static void DivideKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> blocks, ArrayView<int> positions, Av1LargeTransformArgs a)
     {
         int first = BlockOf(i * RecordsAnArea, a, out int miRow, out int miCol) * BlockInts, alike = 0, quantizer = 0;
         for (int k = 0; k < RecordsAnArea; k++)
@@ -561,7 +559,7 @@ internal static class Av1LargeTransformKernels
         if (alike == 0) return;
         a = Av1QuantizerSteps.OfBlock(a, tab, quantizer);
         int kind = Av1LargePartitionKernels.Cheapest(tab, prices, mi, a.P, miRow, miCol, a.Log2, alike, blocks[first + BetterAt], blocks[first + BlockInts + BetterAt], blocks[first + 2 * BlockInts + BetterAt],
-            blocks[first + 3 * BlockInts + BetterAt], a.Lambda, intra: false, a.Margin);   // (an intra block may be divided yet)
+            blocks[first + 3 * BlockInts + BetterAt], a.Lambda, intra: false, a.Margin, a.Motions != 0 ? Av1LargeMotionKernels.Partitions(positions, a, miRow, miCol) : -1);   // (an intra block may be divided yet)
         for (int k = 0; k < RecordsAnArea; k++) blocks[first + k * BlockInts] = ((Av1LargePartitionKernels.Halves(kind) >> k) & 1) != 0 ? Chosen : 0;
     }
 
