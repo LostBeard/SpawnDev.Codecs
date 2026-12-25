@@ -270,6 +270,14 @@ public abstract partial class CodecsTestBase
                             var packet = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, keyStep == 1 ? at : Av1FramesAhead.AtRatio(quantizerSteps, at, keyStep), tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, at, tiles);
                             clock.Stop();
                             if (f == 0) key = packet.Length;
+                            if (f == 0 && Environment.GetEnvironmentVariable("AV1_BENCH_DUMP") is { Length: > 0 } folder)   // the key frame, for libaom's inspect
+                            {
+                                using var ivf = new MemoryStream();
+                                var writer = new SpawnDev.Codecs.Container.Ivf.IvfWriter(ivf, "AV01", w, h);
+                                writer.WriteFrame(packet, 0);
+                                writer.Finish();
+                                File.WriteAllBytes(Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(Environment.GetEnvironmentVariable("AV1_BENCH_CLIP") ?? "clip")}_{string.Concat(config.Where(char.IsLetterOrDigit))}_{q}.ivf"), ivf.ToArray());
+                            }
                             bytes += packet.Length;
                             each[f].Bytes += packet.Length;
                             recon[f] = await enc.ReadReconAsync();

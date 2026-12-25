@@ -686,6 +686,7 @@ internal sealed class Vp8InterFrameEncoderGpu : IDisposable
         _metaQ = -1;
         SetAllReferences(0);
         _hasReference = false;
+        ResetProbabilities();   // a new stream: also where another encoder makes its key frame
     }
 
     /// <summary>
