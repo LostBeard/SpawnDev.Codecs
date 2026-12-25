@@ -144,7 +144,7 @@ internal static class Av1LargeTransformKernels
     private static int Scale(int samples) => samples > 1024 ? 2 : samples > 256 ? 1 : 0;
 
     /// <summary>log2 of a transform's width or height, less 2: the index of the square size.</summary>
-    private static int Log4(int n) => n == 64 ? 4 : n == 32 ? 3 : n == 16 ? 2 : n == 8 ? 1 : 0;
+    internal static int Log4(int n) => n == 64 ? 4 : n == 32 ? 3 : n == 16 ? 2 : n == 8 ? 1 : 0;
 
     /// <summary>The decoder's transform size (TX_SIZE) of <paramref name="w"/> x <paramref name="h"/>: a square, or one side twice the other.</summary>
     internal static int TxOf(int w, int h)
@@ -567,7 +567,32 @@ internal static class Av1LargeTransformKernels
         sym[slotBase] = header + (own < 0 ? 0 : own < share ? own : share);
     }
 
-    private const int LevelsStride = 32 + 4;   // a column of 32 levels, then TX_PAD_HOR zeros
+    internal const int LevelsStride = 32 + 4;   // a column of 32 levels, then TX_PAD_HOR zeros
+
+    /// <summary>Where the levels of a block have the one that the scan calls <paramref name="pos"/>: (column << <paramref name="log2"/>) + row.</summary>
+    internal static int LevelAt(int pos, int log2) => (pos >> log2) * LevelsStride + (pos & ((1 << log2) - 1));
+
+    /// <summary>
+    /// The levels after the one at <paramref name="l"/>, which decide its probabilities: <paramref name="near"/> for its first symbol, <paramref name="sum"/> for what it has over 2.
+    /// <paramref name="lines"/>: 0 where the transform goes both ways, 1 or 2 where it goes one way only (Av1Tables.TxTypeToClass).
+    /// </summary>
+    internal static void Around(ArrayView<byte> lv, int l, int lines, out int near, out int sum)
+    {
+        int a1 = lv[l + 1], a2 = lv[l + LevelsStride], a3 = lv[l + LevelsStride + 1];
+        int b1 = a3, b2 = lv[l + 2], b3 = lv[l + 2 * LevelsStride];
+        if (lines != 0)
+        {
+            // the next ones along the lines' own direction, instead of those around
+            int step = lines == 1 ? LevelsStride : 1;
+            b1 = lv[l + 2 * step]; b2 = lv[l + 3 * step]; b3 = lv[l + 4 * step];
+        }
+        near = (Three(a1) + Three(a2) + Three(b1) + Three(b2) + Three(b3) + 1) >> 1;
+        sum = (a1 + a2 + b1 + 1) >> 1;
+    }
+
+    /// <summary>The table of where a block's levels end, one for each number of coefficients: 16 << <paramref name="area"/>.</summary>
+    internal static int EndCdf(int area) => area == 0 ? Av1ContextLayout.EobFlagCdf16 : area == 1 ? Av1ContextLayout.EobFlagCdf32 : area == 2 ? Av1ContextLayout.EobFlagCdf64
+        : area == 3 ? Av1ContextLayout.EobFlagCdf128 : area == 4 ? Av1ContextLayout.EobFlagCdf256 : area == 5 ? Av1ContextLayout.EobFlagCdf512 : Av1ContextLayout.EobFlagCdf1024;
 
     /// <summary>
     /// One transform block's symbols, the decoder's ReadCoeffsTxbAfterSkip inverted: a block of <paramref name="w"/> x <paramref name="h"/>, 4 to 64 each and equal or one twice
@@ -597,10 +622,7 @@ internal static class Av1LargeTransformKernels
         int group = 1;
         while (group < 11 && tab[Av1Tables.EobGroupStart + group + 1] <= eob) group++;
         int offsetBits = tab[Av1Tables.EobOffsetBits + group], extra = eob - tab[Av1Tables.EobGroupStart + group];
-        // a table for each number of coefficients, 16 to 1024
-        int area = across + down;
-        int flags = area == 0 ? Av1ContextLayout.EobFlagCdf16 : area == 1 ? Av1ContextLayout.EobFlagCdf32 : area == 2 ? Av1ContextLayout.EobFlagCdf64 : area == 3 ? Av1ContextLayout.EobFlagCdf128
-            : area == 4 ? Av1ContextLayout.EobFlagCdf256 : area == 5 ? Av1ContextLayout.EobFlagCdf512 : Av1ContextLayout.EobFlagCdf1024;
+        int area = across + down, flags = EndCdf(area);
         default(TSink).Put(sym, symAt, ref n, from, Av1SymbolStreamGpu.NamedEntry(group - 1, flags + (type * 2 + (lines == 0 ? 0 : 1)) * (area + 6), area + 5));
         if (offsetBits > 0)
         {
@@ -621,16 +643,8 @@ internal static class Av1LargeTransformKernels
         {
             bool last = c == eob - 1;
             int pos = tab[scan + c], col = pos >> log2, r = pos & (coded - 1), l = col * LevelsStride + r, level = lv[l];
-            int a1 = lv[l + 1], a2 = lv[l + LevelsStride], a3 = lv[l + LevelsStride + 1];
-            int b1 = a3, b2 = lv[l + 2], b3 = lv[l + 2 * LevelsStride], line = r + col;
-            if (lines != 0)
-            {
-                // the next ones along the lines' own direction, instead of those around
-                int step = lines == 1 ? LevelsStride : 1;
-                b1 = lv[l + 2 * step]; b2 = lv[l + 3 * step]; b3 = lv[l + 4 * step];
-                line = lines == 1 ? col : r;
-            }
-            int near = (Three(a1) + Three(a2) + Three(b1) + Three(b2) + Three(b3) + 1) >> 1;
+            int line = lines == 1 ? col : r;
+            Around(lv, l, lines, out int near, out int sum);
             int levelContext = last ? (c == 0 ? 0 : c <= all / 8 ? 1 : c <= all / 4 ? 2 : 3)
                 : lines == 0 & pos == 0 ? 0 : (near < 4 ? near : 4) + tab[lines == 0 ? offsets + pos : Av1Tables.NzMapCtxOffset1d + line];
             int symbol = last ? (level < 3 ? level : 3) - 1 : Three(level);
@@ -639,7 +653,6 @@ internal static class Av1LargeTransformKernels
                 : Av1ContextLayout.CoeffBaseCdf + (row * Av1KeyframeConstantsGpu.SigCoefContexts + levelContext) * 5, last ? 3 : 4));
             if (level > 2)
             {
-                int sum = (a1 + a2 + b1 + 1) >> 1;
                 int br = (last ? 0 : sum < 6 ? sum : 6) + (pos == 0 ? 0 : (lines == 0 ? r < 2 & col < 2 : line == 0) ? 7 : 14);
                 int cdf = Av1ContextLayout.CoeffBrCdf + (brRow * Av1KeyframeConstantsGpu.LevelContexts + br) * 5;
                 int rest = level - 3;
@@ -676,7 +689,7 @@ internal static class Av1LargeTransformKernels
 
     private static int Three(int v) => v < 3 ? v : 3;
 
-    private static int Place(int col, int row, int w, int h, bool byRows) => byRows ? row * w + col : col * h + row;
+    internal static int Place(int col, int row, int w, int h, bool byRows) => byRows ? row * w + col : col * h + row;
 
     /// <summary>What says that an inter block's luma transform is DCT_DCT, of the reduced set; 0 for chroma, whose type follows, and 64 points, which have no other.</summary>
     internal static int InterType(int plane, int size)
