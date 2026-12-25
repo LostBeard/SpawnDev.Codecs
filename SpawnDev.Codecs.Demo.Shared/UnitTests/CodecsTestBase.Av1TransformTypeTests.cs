@@ -494,6 +494,24 @@ public abstract partial class CodecsTestBase
         return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
     }
 
+    /// <summary>With and without large blocks that have the motion of one of their quarters where these are not alike, beside what files have.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_LargeVectors_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("motions of their own for large blocks", Av1TurningSample, (enc, on) => { enc.LargeBlocks = enc.LargeTransforms = enc.LargeRectangles = true; enc.LargeVectors = on; }, enc => enc.CountLargeMotionsAsync(), 1);
+
+    /// <summary>The same beside segments, narrow blocks, warps, overlaps and masks.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_LargeVectors_BesideOtherTools()
+        => Av1ChoiceAsync("motions of their own for large blocks beside other tools", Av1TurningSample, (enc, on) =>
+        {
+            enc.LargeBlocks = enc.LargeTransforms = enc.LargeRectangles = true;
+            enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.WarpedMotion = enc.MaskedCompound = true;
+            enc.InterpolationFilters = enc.DualFilters = enc.SplitTransforms = enc.EarlierVectors = enc.InterTrim = enc.NarrowBlocks = true;
+            enc.OlderInterval = 3;
+            enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
+            enc.LargeVectors = on;
+        }, enc => enc.CountLargeMotionsAsync(), 1.01);
+
     /// <summary>With and without inter blocks of 32x16, 16x32, 64x32 and 32x64, beside what files have: every way to divide 32x32 and 64x64 is in use.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_LargeRectangles_DecodesToTheReconstruction()

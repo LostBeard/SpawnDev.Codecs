@@ -398,6 +398,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool LargeRectangles { get; set; }
 
+    /// <summary>
+    /// With <see cref="LargeTransforms"/>: a block of 32x32 or 64x64 (with <see cref="LargeRectangles"/> also half of one) may have the motion of one of its quarters where these are not alike, chosen
+    /// by what it really costs (Av1LargeMotionKernels). Not with references of another size.
+    /// </summary>
+    internal bool LargeVectors { get; set; }
+
     /// <summary><see cref="LargeRectangles"/>: how many bits less an area must cost with them, without coefficients and with them.</summary>
     internal int RectangleMergeMargin { get; set; }
 
@@ -1961,12 +1967,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The decoder's own prediction of a plane's inter blocks, with the vectors, sizes and filters in the mode info, to <c>_frame</c>.</summary>
-    private void Predict(int plane, MemoryBuffer1D<int, Stride1D.Dense>? to = null)
+    private void Predict(int plane, MemoryBuffer1D<int, Stride1D.Dense>? to = null) => Predict(plane, (to ?? _frame!).View, _mi!.View);
+
+    /// <summary>The same with other blocks (<paramref name="mi"/>), to another place.</summary>
+    private void Predict(int plane, ArrayView<int> to, ArrayView<int> mi)
     {
         // (where nothing is scaled, those in the frame's size are the same, and _meta has the models of the warped blocks behind it)
         if (_scaled) _sized!.PlaceReferences(_meta!.View, _slotInts);
         var (references, meta) = _scaled ? (_sized!.References, _sized.Meta) : (_reference!.View, _meta!.View);
-        _predict(new Index1D((_p.ReconWidth >> Av1InterEncodeKernels.SsX(_p, plane)) * (_p.ReconHeight >> Av1InterEncodeKernels.SsY(_p, plane))), (to ?? _frame!).View, references, meta, _mi!.View, _tables.View, _noMask!.View, plane);
+        _predict(new Index1D((_p.ReconWidth >> Av1InterEncodeKernels.SsX(_p, plane)) * (_p.ReconHeight >> Av1InterEncodeKernels.SsY(_p, plane))), to, references, meta, mi, _tables.View, _noMask!.View, plane);
     }
 
     /// <summary>
@@ -3086,8 +3095,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         var cells = new Index1D(_p.FrameMiCols * _p.FrameMiRows);
         int units = Av1LargeTransformKernels.Units(_p), half = units * Av1LargeTransformKernels.UnitIntsOf(_p);
-        bool rectangles = LargeRectangles & !_scaled;
+        bool rectangles = LargeRectangles & !_scaled, motions = LargeVectors & !_scaled;
         if (rectangles) await LoadLargeRectanglesAsync();
+        if (motions) await StartLargeMotionsAsync();
         FindSkipped();
         if (LargeBlocks) Merge(1);
         await PredictMergedAsync(pacer);
@@ -3098,6 +3108,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 {
                     P = _p, Log2 = log2, CoefStride = _coefStride, LevelsAt = _levelsAt, Half = half, QDc = qDc, QAc = qAc, DeadZone = InterDeadZone,
                     Lambda = DropLambda(qAc), Scaled = _scaled ? 1 : 0, Halves = halves, Margin = RectangleMargin * 512,
+                    Motions = motions ? EveryPredictor ? 3 : 1 : 0, Trial = motions ? _trialInts : 0,
                 };
                 var samples = new Index1D(Av1LargeTransformKernels.Samples(a));
                 await WeighLargeAsync(pacer, a);
@@ -3108,6 +3119,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     for (int block = 0; block < units * 4; block += log2 == 3 ? 4 : 1)
                         if (Av1LargeTransformKernels.Choice(weighed, block) is { } choice) LargeChoices.Add(choice);
                 }
+                if (motions)
+                {
+                    _takeMotion!(cells, _mi!.View, _trialMi!.View, _largeBlocks!.View, _largeMotionCount!.View, a);
+                    _takePrediction!(samples, _prediction!.View, _trial!.View, _largeBlocks.View, a);
+                }
                 _keep(samples, _coefs!.View, _largeBlocks!.View, a);
                 _place(cells, _mi!.View, _coefs.View, _largeBlocks.View, a);
                 if (LargeBlocks & halves == 0) Merge(log2);
@@ -3117,6 +3133,71 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             }
     }
 
+    // LargeVectors: the mode info and the prediction of the blocks that are weighed, those across, then those higher than wide
+    private MemoryBuffer1D<int, Stride1D.Dense>? _trialMi, _trial, _motionScratch, _largeMotionCount;
+    private int _trialInts;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>? _proposeMotion, _motionError;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>? _modePrices;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _takeMotion;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _takePrediction;
+
+    /// <summary>The last frame's blocks with the motion of one of their quarters that were not alike: of 32x32, of 64x64, of half of 32x32, of half of 64x64 (diagnostics).</summary>
+    internal async Task<int[]> CountLargeMotionsAsync() => _largeMotionCount == null ? new int[4] : await _largeMotionCount.CopyToHostAsync();
+
+    private async Task StartLargeMotionsAsync()
+    {
+        var a = _acc;
+        if (_takePrediction == null)
+            await KernelLoadBatch.TogetherAsync(a,
+                async () => _proposeMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeMotionKernels.ProposeKernel),
+                async () => _motionError = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeMotionKernels.ErrorKernel),
+                async () => _modePrices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(
+                    Av1LargeMotionKernels.ModePriceKernel),
+                async () => _takeMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeMotionKernels.TakeKernel),
+                async () => _takePrediction = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeMotionKernels.TakePredictionKernel));
+        int grids = LargeRectangles ? 2 : 1, info = _p.FrameMiCols * _p.FrameMiRows * Av1Mi.Stride;
+        _trialInts = (_frameInts + 63) & ~63;   // both parts are bound by themselves
+        if (_trial == null || _trial.Length < (long)grids * _trialInts)
+        {
+            _trial?.Dispose();
+            _trial = a.Allocate1D<int>((long)grids * _trialInts);
+        }
+        if (_trialMi == null || _trialMi.Length < (long)grids * info)
+        {
+            _trialMi?.Dispose();
+            _trialMi = a.Allocate1D<int>((long)grids * info);
+        }
+        _motionScratch ??= a.Allocate1D<int>((long)MotionWave * Av1InterEncodeKernels.LocInts);
+        _largeMotionCount ??= a.Allocate1D<int>(4);
+        _largeMotionCount.View.MemSetToZero();
+    }
+
+    /// <summary>The most threads of a launch that looks for vector stacks for large blocks.</summary>
+    private const int MotionWave = 8192;
+
+    /// <summary>The candidates with the best of their quarters' motions, their prediction, and what they and their quarters say besides coefficients.</summary>
+    private async Task TryMotionsAsync(LaunchPacer pacer, Av1LargeTransformArgs a, int blocks)
+    {
+        int cells = _p.FrameMiCols * _p.FrameMiRows, grids = a.Halves != 0 ? 2 : 1, quarters = a.Halves != 0 ? 2 : 4;
+        for (int k = 0; k <= quarters; k++)
+        {
+            _proposeMotion!(new Index1D(cells * grids), _mi!.View, _largeBlocks!.View, _trialMi!.View, a, k < quarters ? k : -1);
+            for (int grid = 0; grid < grids; grid++)
+                for (int plane = 0; plane < 3; plane++)
+                    Predict(plane, _trial!.View.SubView((long)grid * _trialInts, _frameInts), _trialMi.View.SubView((long)grid * cells * Av1Mi.Stride, (long)cells * Av1Mi.Stride));
+            await pacer.LaunchedAsync();
+            if (k == quarters) break;
+            _motionError!(new Index1D(blocks), _source!.View, _trial!.View, _largeBlocks.View, a, k);
+            await pacer.LaunchedAsync();
+        }
+        int threads = blocks * (quarters + 1);
+        for (int first = 0; first < threads; first += MotionWave)
+        {
+            _modePrices!(new Index1D(Math.Min(MotionWave, threads - first)), _constants!.View, _prices!.View, _mi!.View, _trialMi!.View, _largeBlocks!.View, _motionScratch!.View, a, first);
+            await pacer.LaunchedAsync();
+        }
+    }
+
     /// <summary>The candidates of a size with their levels, what they and the blocks they would replace cost, and the choice.</summary>
     private async Task WeighLargeAsync(LaunchPacer pacer, Av1LargeTransformArgs a)
     {
@@ -3124,7 +3205,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         var samples = new Index1D(Av1LargeTransformKernels.Samples(a));
         var price = LastSyntax.SelectTransforms ? _splitPrice : _price;
         _candidates(new Index1D(blocks), _mi!.View, _constants!.View, _largeBlocks!.View, a);
-        _largeResidual(samples, _source!.View, _prediction!.View, _largeBlocks.View, _largeWork!.View, a);
+        if (a.Motions != 0) await TryMotionsAsync(pacer, a, blocks);
+        var prediction = a.Motions != 0 ? _trial! : _prediction!;
+        _largeResidual(samples, _source!.View, prediction.View, _largeBlocks.View, _largeWork!.View, a);
         for (int pass = 0; pass < 2; pass++)
         {
             _transform(samples, _largeWork.View, _cosines!.View, _largeBlocks.View, a, pass);
@@ -3140,7 +3223,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _records(new Index1D(planes), _largeBlocks.View, _largeRecords!.View, a);
         _inverse(new Index1D(Math.Min(planes, Av1ReconKernels.ItxThreads)), _largeRecords.View, _largeWork.View, _tables.View, _inverseScratch!.View, planes, _p.BitDepth);
         await pacer.LaunchedAsync();
-        _choose(new Index1D(blocks), _tables.View, _source.View, _prediction.View, _frame!.View, _coefs.View, _largeBlocks.View, _largeWork.View, a);
+        _choose(new Index1D(blocks), _tables.View, _source.View, prediction.View, _frame!.View, _coefs.View, _largeBlocks.View, _largeWork.View, a);
         await pacer.LaunchedAsync();
     }
 
@@ -3784,6 +3867,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _filters?.Dispose(); _filtersNext?.Dispose(); _filterDifferences?.Dispose();
         _filters = _filtersNext = _filterDifferences = null;
         _coefs?.Dispose(); _xfInt?.Dispose(); _xfShort?.Dispose(); _intraLevels?.Dispose();
+        _trialMi?.Dispose(); _trial?.Dispose(); _motionScratch?.Dispose(); _largeMotionCount?.Dispose();
         _prediction?.Dispose(); _largeWork?.Dispose(); _largeBlocks?.Dispose(); _largeRecords?.Dispose(); _inverseScratch?.Dispose(); _priceLevels?.Dispose(); _gains?.Dispose(); _paletteScratch?.Dispose();
         _losslessScratch?.Dispose();
         _priceLevels = null;
