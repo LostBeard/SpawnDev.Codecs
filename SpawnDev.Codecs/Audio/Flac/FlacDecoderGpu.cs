@@ -57,11 +57,11 @@ public sealed class FlacDecoderGpu : IDisposable
     // creating a decoder never holds a browser page's thread, and each compile yields to the event loop first.
     private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, long> _findSync = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>> _countSync = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>> _syncOffsets = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, int> _syncOffsets = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>> _compactSync = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int> _frameEnd = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>> _walk = null!;
-    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, int> _decodeFrame = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _frameEnd = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>> _walk = null!;
+    private Action<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int> _decodeFrame = null!;
     private Action<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, long> _interleave = null!;
     private FlacMd5Gpu _md5 = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<float>, int, long, int, long> _toFloat = null!;
@@ -69,6 +69,9 @@ public sealed class FlacDecoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _crcTable;
 
     private const int ByteChunk = 1 << 22, FrameChunk = 4096, SampleChunk = 1 << 22;
+
+    /// <summary>The most samples (of all channels) that one launch decodes, and those of a frame above which each of its channels has a launch of its own.</summary>
+    private const int DecodeChunk = 1 << 25, LargeFrame = 1 << 15;
 
     /// <summary>A decoder bound to <paramref name="accelerator"/>. Compiles no kernels (see <see cref="WarmUpAsync"/>).</summary>
     public FlacDecoderGpu(Accelerator accelerator)
@@ -100,11 +103,11 @@ public sealed class FlacDecoderGpu : IDisposable
         await KernelLoadBatch.TogetherAsync(a,
             async () => _findSync = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, long>(K.FindSyncKernel),
             async () => _countSync = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>>(K.CountSyncKernel),
-            async () => _syncOffsets = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(K.SyncOffsetsKernel),
+            async () => _syncOffsets = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(K.SyncOffsetsKernel),
             async () => _compactSync = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>>(K.CompactSyncKernel),
-            async () => _frameEnd = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int>(K.FrameEndKernel),
-            async () => _walk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>>(K.WalkKernel),
-            async () => _decodeFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, int>(K.DecodeFrameKernel),
+            async () => _frameEnd = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(K.FrameEndKernel),
+            async () => _walk = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<long>>(K.WalkKernel),
+            async () => _decodeFrame = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, int, int, int>(K.DecodeFrameKernel),
             async () => _interleave = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, long>(K.InterleaveKernel),
             async () => _md5 = await FlacMd5Gpu.CreateAsync(a),
             async () => _toFloat = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<float>, int, long, int, long>(ToFloatKernel));
@@ -238,6 +241,7 @@ public sealed class FlacDecoderGpu : IDisposable
         m0[K.MChannels] = channels; m0[K.MBps] = bps; m0[K.MRate] = si.Rate; m0[K.MMaxFrame] = si.MaxFrame;
         m0[K.MSyncBlocks] = syncBlocks;
         m0[K.MBlockSize] = si.MinBlock == si.MaxBlock ? si.MinBlock : 0;
+        m0[K.MTotalLow] = unchecked((int)si.Total); m0[K.MTotalHigh] = (int)(si.Total >> 32);
         meta.View.CopyFromCPU(m0);
 
         // 1-2. frame header candidates, in file order
@@ -253,7 +257,11 @@ public sealed class FlacDecoderGpu : IDisposable
         if (length > 0)
         {
             _countSync(syncBlocks, flagView, blockCounts.View);
-            _syncOffsets(1, blockCounts.View, meta.View);
+            for (int first = 0; first < syncBlocks; first += K.OffsetBlocks)
+            {
+                _syncOffsets(1, blockCounts.View, meta.View, first);
+                await pacer.LaunchedAsync();
+            }
         }
         await a.SynchronizeAsync();
         var mHost = await meta.CopyToHostAsync();
@@ -266,19 +274,42 @@ public sealed class FlacDecoderGpu : IDisposable
         if (candidates > 0)
         {
             _compactSync(syncBlocks, flagView, blockCounts.View, cands.View);
-            // 3. where each candidate's frame ends (CRC-16)
-            for (int first = 0; first < candidates; first += FrameChunk)
+            // 3. where each candidate's frame ends (CRC-16); more than one step only where a frame can be longer than a step
+            bool unfinished = true;
+            for (int step = 0; unfinished; step++)
             {
-                _frameEnd(Math.Min(FrameChunk, candidates - first), dataView, cands.View, _crcTable.View, ends.View, meta.View, first);
-                await pacer.LaunchedAsync();
+                for (int first = 0; first < candidates; first += FrameChunk)
+                {
+                    _frameEnd(Math.Min(FrameChunk, candidates - first), dataView, cands.View, _crcTable.View, ends.View, meta.View, first, step);
+                    await pacer.LaunchedAsync();
+                }
+                unfinished = false;
+                if (length > K.FrameEndBytes)
+                {
+                    await a.SynchronizeAsync();
+                    var left = meta.View.SubView(K.MUnfinished, 1);
+                    unfinished = (await left.CopyToHostAsync())[0] > 0;
+                    if (unfinished) left.CopyFromCPU(new int[1]);
+                }
             }
         }
         // 4. the frame chain
-        _walk(1, dataView, cands.View, ends.View, frameOffsets.View, frameEnds.View, frameSamples.View, meta.View);
+        using var chain = a.Allocate1D<long>(K.WalkState);
+        chain.View.CopyFromCPU(new long[K.WalkState]);
+        for (int first = 0; first == 0 || first < candidates; first += K.WalkCandidates)
+        {
+            _walk(1, dataView, cands.View, ends.View, frameOffsets.View, frameEnds.View, frameSamples.View, meta.View, chain.View);
+            await pacer.LaunchedAsync();
+        }
         await a.SynchronizeAsync();
         mHost = await meta.CopyToHostAsync();
         int frames = mHost[K.MFrames];
+        if (frames == 0 && (length > 0 || si.Total > 0))
+            throw new InvalidDataException($"FLAC: the {length} bytes after the header hold no whole frame of {channels} channels, {bps} bits and {si.Rate} Hz.");
         long walked = (await frameSamples.View.SubView(frames, 1).CopyToHostAsync())[0];
+        // A file that was cut off is filled up with silence to the length it says. That length must be possible: a frame has at most 65535 samples and at least 10 bytes and one a channel.
+        long most = (length / (10L + channels) + 1) * 65535;
+        if (si.Total > most) throw new InvalidDataException($"FLAC: the header says {si.Total} samples, {length} bytes of frames hold {most} at most.");
         long total = Math.Max(walked, si.Total);
 
         // 5. frames -> channel-major regions
@@ -286,12 +317,15 @@ public sealed class FlacDecoderGpu : IDisposable
         using var wide = a.Allocate1D<long>(bps == 32 && channels == 2 ? Math.Max(1, walked) : 1);
         using var frameInfo = a.Allocate1D<int>(Math.Max(1, frames * K.FrameInts));
         using var coefs = a.Allocate1D<int>(Math.Max(1, (long)frames * K.MaxChannels * K.MaxLpcOrder));
-        for (int first = 0; first < frames; first += FrameChunk)
-        {
-            _decodeFrame(Math.Min(FrameChunk, frames - first), dataView, frameOffsets.View, frameEnds.View, frameSamples.View, frameInfo.View,
-                buf.View, wide.View, coefs.View, meta.View, first);
-            await pacer.LaunchedAsync();
-        }
+        int maxBlock = Math.Max(1, mHost[K.MMaxBlock]), channelsAtOnce = maxBlock * channels > LargeFrame ? 1 : channels;
+        int framesAtOnce = Math.Min(FrameChunk, DecodeChunk / (maxBlock * channelsAtOnce));
+        for (int c = 0; c < channels; c += channelsAtOnce)
+            for (int first = 0; first < frames; first += framesAtOnce)
+            {
+                _decodeFrame(Math.Min(framesAtOnce, frames - first), dataView, frameOffsets.View, frameEnds.View, frameSamples.View, frameInfo.View,
+                    buf.View, wide.View, coefs.View, meta.View, first, c, c + channelsAtOnce);
+                await pacer.LaunchedAsync();
+            }
         // 6. decorrelation + interleave
         using var output = a.Allocate1D<int>(Math.Max(1, total * channels));
         for (long first = 0; first < total; first += SampleChunk)
