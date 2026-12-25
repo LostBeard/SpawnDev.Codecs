@@ -59,7 +59,14 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      transform types most); ours is about 65 % larger on foreman, so inter frames lose more by how we choose than by what we lack. Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame counts both encoders' blocks
      and our bytes; what it shows decides what is changed first.
      Written 2026-12-25 (`VectorPrices`, off; not compiled): after the search every block weighs its vector against those of its real stack and zero, by its residual's error and price and the vector's own symbols
-     (Av1VectorChoiceKernels). TO DO in the same way, if it wins: one block against its halves and quarters, inter against intra (today differences of the source and one price for every vector).
+     (Av1VectorChoiceKernels). TO DO in the same way, if it wins: inter against intra (today differences of the source and one price for every vector).
+     Measured the same night, foreman's frames 1 to 3 at quantizer 140 from libaom's pictures (`_runs/aomladder/sim3.py`, `look2.py`): with blocks of 16x16 alone libaom has 749 B and 39.05 dB, ours 844 B and 38.30; it
+     codes 512 levels in 96 of 396 blocks, 25 of 86 read ones with transforms of 8x8 in a block of 16x16, and only 58 % of the blocks without levels have the vector of the least error. In a simulation one block or
+     four of 8x8 by error and bits takes 27 to 40 % of the luma levels' bits away at the same quality; our choice by differences took none (843 B against 844). Transforms of 8x8 and 4x4 in a block: 10 to 20 % without
+     such a choice, 2 to 5 % with it.
+     Written (`ShapePrices`, off; not compiled): Av1BlockShapeKernels tries one block, four, and with RectangularBlocks two across or tall, with prediction, transform, quantizer and the symbols' prices.
+     TO DO: TX_MODE_SELECT for inter blocks (a transform split, also 32x32 blocks with coefficients in transforms of 16x16: libaom has 37 % of the area in such blocks), then the fitted prices of Trim for blocks with few
+     levels (an empty 16x16 costs 7 bits there, in a film less than one).
      An older reference that stays the key frame (AV1_BENCH_OLDER=9999/0.5) with the fine key frame: +67.3 % against libaom instead of +96.7. The ratio waits until that is understood:
      `Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame` starts both encoders from libaom's key frame.
      libvpx, the same clip: VP9's key frame has exactly 0.25 of the step at every crf, its golden frames (the 8th, 10th, 16th) 0.50; VP8's golden frame, every 7th as ours, has quantizer index 8 to 14 where

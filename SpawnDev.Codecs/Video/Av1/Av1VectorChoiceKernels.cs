@@ -71,7 +71,7 @@ internal static class Av1VectorChoiceKernels
                 }
             }
 
-            int toLeft = -(miCol * 32), toRight = (p.FrameMiCols - w4 - miCol) * 32, toTop = -(miRow * 32), toBottom = (p.FrameMiRows - h4 - miRow) * 32, planes = Av1InterEncodeKernels.Planes(p);
+            int planes = Av1InterEncodeKernels.Planes(p);
             long least = long.MaxValue;
             for (int k = 0; k < vectors; k++)
             {
@@ -79,18 +79,7 @@ internal static class Av1VectorChoiceKernels
                 long cost = (long)args.Lambda * ints[VectorsAt + 2 * k + 1] >> 9;
                 for (int plane = 0; plane < planes; plane++)
                 {
-                    int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane), w = w4 * 4 >> ssx, h = h4 * 4 >> ssy, x = miCol * 4 >> ssx, y = miRow * 4 >> ssy;
-                    int srcW = plane == 0 ? p.Width : p.ChromaWidth, srcH = plane == 0 ? p.Height : p.ChromaHeight, srcAt = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
-                    for (int r = 0; r < h; r++)
-                    {
-                        int sy = y + r < srcH ? y + r : srcH - 1;   // past the picture its last row and column, as the residual pass has it
-                        for (int c = 0; c < w; c++)
-                        {
-                            int sx = x + c < srcW ? x + c : srcW - 1;
-                            shorts[r * w + c] = (short)(src[srcAt + sy * srcW + sx] - Av1InterPred.PredictTranslation(reference, meta, tables, from, plane, ssx, ssy, vector, 0, w, h, x, y, c, r,
-                                toLeft, toRight, toTop, toBottom, false, p.BitDepth));
-                        }
-                    }
+                    Residual(reference, meta, tables, src, shorts, p, miRow, miCol, w4, h4, plane, from, vector, out int w, out int h);
                     Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, w * h, 2 * w * h, w, h, 0, 0);
                     cost += Av1InterEncodeKernels.Trim(ints, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0, out _);
                 }
@@ -98,6 +87,30 @@ internal static class Av1VectorChoiceKernels
             }
         }
         chosen[unit] = best;
+    }
+
+    /// <summary>
+    /// What the prediction from reference <paramref name="name"/> with vector <paramref name="mv"/> and the regular filter leaves over of a plane of a block, row by row to <paramref name="shorts"/>;
+    /// <paramref name="w"/> x <paramref name="h"/>: its size there. <paramref name="meta"/>: the frame meta, <paramref name="tables"/>: the decoder's tables.
+    /// </summary>
+    internal static void Residual(ArrayView<int> reference, ArrayView<int> meta, ArrayView<int> tables, ArrayView<int> src, ArrayView<short> shorts, Av1FrameSeqEncodeParams p, int miRow, int miCol,
+        int w4, int h4, int plane, int name, int mv, out int w, out int h)
+    {
+        int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane), x = miCol * 4 >> ssx, y = miRow * 4 >> ssy;
+        w = w4 * 4 >> ssx;
+        h = h4 * 4 >> ssy;
+        int toLeft = -(miCol * 32), toRight = (p.FrameMiCols - w4 - miCol) * 32, toTop = -(miRow * 32), toBottom = (p.FrameMiRows - h4 - miRow) * 32;
+        int srcW = plane == 0 ? p.Width : p.ChromaWidth, srcH = plane == 0 ? p.Height : p.ChromaHeight, srcAt = plane == 0 ? p.YPlaneOff : plane == 1 ? p.UPlaneOff : p.VPlaneOff;
+        for (int r = 0; r < h; r++)
+        {
+            int sy = y + r < srcH ? y + r : srcH - 1;   // past the picture its last row and column, as the residual pass has it
+            for (int c = 0; c < w; c++)
+            {
+                int sx = x + c < srcW ? x + c : srcW - 1;
+                shorts[r * w + c] = (short)(src[srcAt + sy * srcW + sx] - Av1InterPred.PredictTranslation(reference, meta, tables, name, plane, ssx, ssy, mv, 0, w, h, x, y, c, r,
+                    toLeft, toRight, toTop, toBottom, false, p.BitDepth));
+            }
+        }
     }
 
     /// <summary>One thread per mode-info cell: an inter block's cells get its first vector from <see cref="ChooseKernel"/>; <paramref name="count"/>[0]: the blocks that took another.</summary>

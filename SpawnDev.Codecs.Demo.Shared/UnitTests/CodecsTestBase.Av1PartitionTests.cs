@@ -228,6 +228,17 @@ public abstract partial class CodecsTestBase
         return bits;
     }
 
+    /// <summary>One block or four by their real prices.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_ShapePrices_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("one block or four by their real prices", Av1AreasSample, (enc, on) => { enc.SmallBlocks = true; enc.ShapePrices = on; }, async enc => (await enc.CountShapesAsync()).Take(2).ToArray(), 1);
+
+    /// <summary>The same with blocks of 16x8 and 8x16, of which 4:2:2 has only the first, where no two blocks move alike.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_ShapePrices_WithRectangularBlocks()
+        => Av1ChoiceAsync("every shape by its real price", Av1TurningSample, (enc, on) => { enc.SmallBlocks = enc.RectangularBlocks = true; enc.ShapePrices = on; },
+            async enc => { int[] n = await enc.CountShapesAsync(); return new[] { n[0], n[1], n[2] + n[3] }; }, 1);
+
     /// <summary>Vectors by their real prices, where all blocks move alike but for noise: many take a neighbour's vector, whose residual is no worse.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_VectorPrices_DecodesToTheReconstruction()

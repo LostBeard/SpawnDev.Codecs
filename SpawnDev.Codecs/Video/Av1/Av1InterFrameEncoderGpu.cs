@@ -157,6 +157,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>With <see cref="VectorPrices"/>: how often each block chooses; its neighbours have chosen in between.</summary>
     internal int VectorRounds = 2;
 
+    /// <summary>
+    /// With <see cref="SmallBlocks"/>: whether a 16x16 position is one inter block, four of 8x8 or, with <see cref="RectangularBlocks"/>, two of 16x8 or 8x16, goes by what the residual of each
+    /// then leaves and costs and by the prices of the vectors (Av1BlockShapeKernels), not by the differences of the prediction and <see cref="SplitSteps"/> and <see cref="HalvesSteps"/>.
+    /// Positions with a block of two references still do. Not in lossless frames. Not measured yet.
+    /// </summary>
+    internal bool ShapePrices { get; set; }
+
     /// <summary>With <see cref="SmallBlocks"/>: inter blocks of 16x8 and 8x16 too (with 4:2:2 of 16x8 alone). Not in lossless frames.</summary>
     internal bool RectangularBlocks { get; set; }
 
@@ -421,7 +428,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
     // what a frame's passes count, read while the passes after them run: one buffer each, for a copy that is not awaited yet must not meet another one or a kernel that writes
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _skipModeCount, _vectorCount;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _skipModeCount, _vectorCount, _shapeCount;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _shapes;   // Av1BlockShapeKernels' vectors
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>? _chooseShapes;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _applyShapes;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _intraTables;   // those tables, then _prices: one binding for the intra pass, which has no more to spare
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
@@ -518,6 +528,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _overlapCount = accelerator.Allocate1D<int>(1);
         _skipModeCount = accelerator.Allocate1D<int>(1);
         _vectorCount = accelerator.Allocate1D<int>(1);
+        _shapeCount = accelerator.Allocate1D<int>(Av1BlockShapeKernels.Shapes);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
         var intraTables = new int[Av1TableData.Data.Length + Av1LargeTransformKernels.PricesLength];
         Av1TableData.Data.CopyTo(intraTables, 0);
@@ -720,6 +731,16 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => _applyVectors = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1VectorChoiceKernels.ApplyKernel));
     }
 
+    private Task LoadShapesAsync()
+    {
+        var a = _acc;
+        return _applyShapes != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+            async () => _chooseShapes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>(Av1BlockShapeKernels.ChooseKernel),
+            async () => _applyShapes = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, int>(Av1BlockShapeKernels.ApplyKernel));
+    }
+
     private Task LoadPairsAsync()
     {
         var a = _acc;
@@ -885,8 +906,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             if (ahead) Choose(_aheadMvs!.View, _aheadCosts!.View, _aheadMvs8!.View, _aheadCosts8!.View, Av1InterEncodeKernels.AheadMark);
         }
         else SearchMotion(Slot(known.Last), newMvCost);
-        if (SmallBlocks) _split(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _mvs8!.View, _costs8!.View, _p, (int)(choiceStep * SplitSteps));
-        if (SmallBlocks & RectangularBlocks & baseQIndex > 0)
+        // the quantizer's steps (the frame's base_q_idx: a frame parameter, as the key frame encoder's)
+        int qDc = DcStep(baseQIndex), qAc = AcStep(baseQIndex);
+        bool shapes = SmallBlocks & ShapePrices & baseQIndex > 0;
+        if (shapes) await ChooseShapesAsync(qDc, qAc, (int)(choiceStep * SplitSteps));
+        else if (SmallBlocks) _split(new Index1D(checked((int)_mvs!.Length)), _mvs.View, _costs!.View, _mvs8!.View, _costs8!.View, _p, (int)(choiceStep * SplitSteps));
+        if (SmallBlocks & RectangularBlocks & baseQIndex > 0 & !shapes)
         {
             await LoadHalvesAsync();
             _halves!(new Index1D(checked((int)_mvs!.Length)), _reference!.View, _meta!.View, _tables.View, _source.View, _mvs.View, _costs!.View, _mvs8!.View, _mvs8Next!.View, _p,
@@ -916,8 +941,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             pairCount = _pairCount.CopyToHostAsync();
         }
         StartPrices();
-        // the quantizer's steps (the frame's base_q_idx: a frame parameter, as the key frame encoder's)
-        int qDc = DcStep(baseQIndex), qAc = AcStep(baseQIndex);
         if (VectorPrices & baseQIndex > 0) await ChooseVectorsAsync(qDc, qAc);
         var filtersUsed = InterpolationFilters | FrameFilter != null ? ChooseFilters(qAc) : null;
         for (int plane = 0; plane < 3; plane++) Predict(plane);
@@ -1012,7 +1035,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             }
             if (_placed[name] == slot) continue;
             for (int plane = 0; plane < 3; plane++)
-                _fill(new Index1D(1), _meta!.View.SubView(Av1FrameMeta.RefPlaneAt + name * 3 + plane, 1), slot * _slotInts + (plane == 0 ? 0 : plane == 1 ? _p.ReconUOff : _p.ReconVOff));
+            {
+                int planeAt = slot * _slotInts + (plane == 0 ? 0 : plane == 1 ? _p.ReconUOff : _p.ReconVOff);
+                foreach (var buffer in new[] { _constants!, _meta! }) _fill(new Index1D(1), buffer.View.SubView(Av1FrameMeta.RefPlaneAt + name * 3 + plane, 1), planeAt);
+            }
             _placed[name] = slot;
         }
     }
@@ -1815,10 +1841,35 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _prices.View.SubView(Av1ContextLayout.Size, Av1LargeTransformKernels.PricesLength - Av1ContextLayout.Size).CopyFromCPU(Av1LargeTransformKernels.Prices());
         }
         // a 64x64 unit has 64 blocks of 8x8 and 60 planes of large blocks and their quarters
-        if (LargeTransforms | DropLambdaDivisor > 0 | TransformTypes) _priceLevels ??= _acc.Allocate1D<byte>(Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * 64L) * Av1FrameSequentialEncodeKernel.LevelsLength);
+        if (LargeTransforms | DropLambdaDivisor > 0 | TransformTypes | ShapePrices) _priceLevels ??= _acc.Allocate1D<byte>(Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * 64L) * Av1FrameSequentialEncodeKernel.LevelsLength);
         var (cdfs, cdfsAt) = StartingCdfs(_references.Context >= 0 && AdaptProbabilities && !keyFrame);
         _startContexts(new Index1D(Av1ContextLayout.Size), _prices.View, cdfs, cdfsAt);
     }
+
+    /// <summary>The shapes of the 16x16 positions, with the vectors of their blocks, to <c>_mvs</c> and <c>_mvs8</c> (<see cref="ShapePrices"/>). After the motion search.</summary>
+    private async Task ChooseShapesAsync(int qDc, int qAc, int splitBias)
+    {
+        await LoadShapesAsync();
+        StartPrices();
+        int units = checked((int)_mvs8!.Length), positions = checked((int)_mvs!.Length);
+        int wave = (int)Math.Min(positions, Math.Min(_xfShort!.Length / Av1FrameSequentialEncodeKernel.XfShortLength, _priceLevels!.Length / Av1FrameSequentialEncodeKernel.LevelsLength));
+        _shapes ??= _acc.Allocate1D<int>(Av1BlockShapeKernels.Length(units, positions));
+        _shapes.View.SubView(0, units).CopyFrom(_mvs8.View);
+        _shapes.View.SubView(Av1BlockShapeKernels.PositionsAt(units), positions).CopyFrom(_mvs.View);
+        _shapeCount.View.MemSetToZero();
+        var pacer = new LaunchPacer(_acc);
+        int modes = (RectangularBlocks ? Av1BlockShapeKernels.WithHalves : 0) | (InterTrim ? Av1BlockShapeKernels.WithTrim : 0);
+        for (int at = 0; at < positions; at += wave)
+        {
+            _chooseShapes!(new Index1D(Math.Min(wave, positions - at)), _reference!.View, _constants!.View, _source!.View, _prices!.View, _shapes.View, _xfInt!.View, _xfShort.View, _priceLevels.View,
+                new Av1ResidualArgs(_p, at, _coefStride, -1, 0, modes, qDc, qAc, DropLambda(qAc), InterDeadZone));
+            await pacer.LaunchedAsync();
+        }
+        _applyShapes!(new Index1D(positions), _mvs.View, _costs!.View, _mvs8.View, _costs8!.View, _shapes.View, _shapeCount.View, _p, splitBias);
+    }
+
+    /// <summary>The last inter frame's 16x16 positions of one block, of four, of two across and of two beside each other (<see cref="ShapePrices"/>; diagnostics).</summary>
+    internal async Task<int[]> CountShapesAsync() => await _shapeCount.CopyToHostAsync();
 
     /// <summary>The inter blocks' vectors in the mode info by their real prices (<see cref="VectorPrices"/>). After <see cref="PlaceBlocks"/> and <see cref="StartPrices"/>, before anything looks at the vectors.</summary>
     private async Task ChooseVectorsAsync(int qDc, int qAc)
@@ -2163,6 +2214,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _references = References.One(-1);
         _lastSlot = 0;
         _reference?.Dispose(); _frame?.Dispose(); _meta?.Dispose(); _noMask?.Dispose(); _mvs?.Dispose(); _searchArgs?.Dispose();
+        _shapes?.Dispose(); _shapes = null;
         _mvsNext?.Dispose(); _costs?.Dispose(); _mvs8?.Dispose(); _mvs8Next?.Dispose(); _costs8?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
         _source?.Dispose(); _sourceLuma?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
         _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _mvs8 = _mvs8Next = _costs8 = _searchArgs = _modes = _modeScratch = null;
@@ -2190,6 +2242,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _shapeCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

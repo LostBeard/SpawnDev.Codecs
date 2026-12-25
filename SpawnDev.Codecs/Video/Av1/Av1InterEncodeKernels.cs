@@ -190,7 +190,7 @@ internal static class Av1InterEncodeKernels
     /// A 16x16 position that starts inside the picture can be one 16x16 block when all of it is inside, else it is 8x8 blocks. What a position is
     /// (it can also be split by choice, <see cref="SplitKernel"/>) the mode info tells: <see cref="IsWhole"/>.
     /// </summary>
-    private static bool Whole16(Av1FrameSeqEncodeParams p, int miRow16, int miCol16)
+    internal static bool Whole16(Av1FrameSeqEncodeParams p, int miRow16, int miCol16)
         => (miRow16 + 2 < p.FrameMiRows) & (miCol16 + 2 < p.FrameMiCols);
 
     /// <summary>Whether the 16x16 position at (<paramref name="miRow16"/>, <paramref name="miCol16"/>), inside the picture, is one 16x16 block; else 8x8 blocks.</summary>
@@ -1700,7 +1700,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>Quantizes a block's coefficients in place, with the levels alone that are worth their bits (<see cref="Trim"/>).</summary>
-    private static void QuantizeTrimmed(ArrayView<int> c, int w, int h, int qDc, int qAc, long lambda, int deadZone, int once)
+    internal static void QuantizeTrimmed(ArrayView<int> c, int w, int h, int qDc, int qAc, long lambda, int deadZone, int once)
     {
         int n = w * h, log2 = w == 4 ? 2 : w == 8 ? 3 : 4, mask = (1 << log2) - 1;
         Trim(c, w, h, qDc, qAc, lambda, deadZone, once, out int last);
@@ -2579,7 +2579,7 @@ internal static class Av1InterEncodeKernels
     /// quarter-pel fraction and, with <paramref name="highPrecision"/>, the bit of the eighths. Without it differences are even, and that bit is the 1 the
     /// decoder assumes.
     /// </summary>
-    private static void MvDifference<TSink>(ArrayView<int> to, long at, ref int n, int diffRow, int diffCol, bool highPrecision) where TSink : struct, IAv1CoefficientSink
+    internal static void MvDifference<TSink>(ArrayView<int> to, long at, ref int n, int diffRow, int diffCol, bool highPrecision) where TSink : struct, IAv1CoefficientSink
     {
         int joint = (diffCol != 0 ? 1 : 0) | (diffRow != 0 ? 2 : 0);
         default(TSink).Put(to, at, ref n, 0, Av1SymbolStreamGpu.NamedEntry(joint, Av1ContextLayout.NmvcJointsCdf, 4));
