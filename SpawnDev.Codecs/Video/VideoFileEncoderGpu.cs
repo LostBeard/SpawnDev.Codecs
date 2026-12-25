@@ -242,6 +242,13 @@ public sealed record VideoFileEncodeOptions
     /// player (<see cref="Av1.Decoder.Av1DecoderGpu.OperatingPoint"/>) can leave them out, for half, a quarter or an eighth of the frame rate and fewer bits. Larger files. Not with hidden frames.
     /// </summary>
     public int Av1TemporalLayers { get; init; } = 1;
+
+    /// <summary>
+    /// AV1: super-resolution, 9 to 16. Only 8 / this of every frame's width is coded, down to half of it at 16, and every AV1 decoder makes the pictures as wide as they were, by a filter of the
+    /// format, before it shows them and predicts from them. For low bitrates, where coarser quantizers show more than less detail across does. 0, the default: the whole width. Maps for
+    /// <see cref="Av1Segments"/> and <see cref="Av1Superblocks"/> are of what is coded. Not with <see cref="QIndex"/> 0.
+    /// </summary>
+    public int Av1SuperResolution { get; init; }
     /// <summary>
     /// AV1: every so many frames after a key frame there is one that is coded without the frames before it, and none after it is predicted from those (an intra-only frame): from there on a
     /// player that lost frames shows the right pictures again. Players cannot start or seek there, as at a key frame. Null: none.
@@ -578,10 +585,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
             options.Av1QuantizerDeltas.Check();
             options.Av1QuantizerMatrices?.Check();
             options.Av1Segments?.Check();
-            CheckSegmentMap(options.Av1Segments?.Map, width, height, frameCount);
+            if (options.Av1SuperResolution is not 0 and (<= Av1SuperResolutionGpu.Eighths or > Av1SuperResolutionGpu.Most)) throw new ArgumentOutOfRangeException(nameof(options), "Av1SuperResolution is 0 (the whole width) or 9 to 16.");
+            int codedWidth = Av1SuperResolutionGpu.CodedWidth(width, options.Av1SuperResolution);
+            if (options.Av1SuperResolution != 0 & codedWidth < 16) throw new ArgumentOutOfRangeException(nameof(options), "Av1SuperResolution leaves 16 pixels of the width at least.");
+            if (options.Av1SuperResolution != 0 & q == 0) throw new NotSupportedException("Lossless films (QIndex 0) are coded in their whole width: not with Av1SuperResolution.");
+            CheckSegmentMap(options.Av1Segments?.Map, codedWidth, height, frameCount);
             options.Av1Superblocks?.Check();
             if (options.Av1IntraOnlyInterval < 1 | options.Av1SwitchFrameInterval < 1) throw new ArgumentOutOfRangeException(nameof(options), "Av1IntraOnlyInterval and Av1SwitchFrameInterval are 1 frame and more.");
-            CheckSuperblocks(options.Av1Superblocks, width, height, frameCount);
+            CheckSuperblocks(options.Av1Superblocks, codedWidth, height, frameCount);
             Av1GrainEstimatorGpu.Check(options.Av1DenoiseLevel, nameof(VideoFileEncodeOptions.Av1DenoiseLevel), options.Av1FilmGrainIso != null || options.Av1FilmGrain != null, lossless: q == 0);
         }
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
@@ -843,6 +854,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int max = av1 ? Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, format.Chroma)
             : vp8 ? Vp8InterFrameEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height, format.Chroma, format.BitDepth);
         Av1TileLayout av1Tiles = default;
+        int codedWidth = av1 ? Av1SuperResolutionGpu.CodedWidth(width, vp8Options.Av1SuperResolution) : width;
         var grain = av1 ? GrainOf(vp8Options, width, height, lossless: false) : null;
         // AV1: takes the noise out of the pictures and finds the grain that looks like it
         using var denoiser = av1 && vp8Options.Av1DenoiseLevel != null ? new Av1GrainEstimatorGpu(_acc, width, height, format.Chroma, format.BitDepth, vp8Options.Av1Monochrome, format.FullRange) : null;
@@ -851,7 +863,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             // the level each frame signals depends on the rate it is shown at and on the tile grid (at most
             // Av1TileLayout.HardwareDecoderMaxTiles tiles). Key frames too come from the inter encoder: every
             // intra mode by rate-distortion, fewer bytes at a lower error than Av1KeyframeEncoderGpu's DC prediction
-            av1Tiles = Av1Level.TileLayout(width, height, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
+            av1Tiles = Av1Level.TileLayout(codedWidth, height, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
             _av1Inter ??= NewAv1Encoder(_acc);
             _av1Inter.Restart();
             _av1Inter.Filter = vp8Options.Av1Filter;
@@ -869,7 +881,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             _av1Inter.FramesAhead = vp8Options.AltRefInterval == null ? 0 : vp8Options.AltRefLevels;
             _av1Inter.CompoundPrediction = vp8Options.AltRefInterval != null;
             _av1Inter.OrderHints = !(vp8Options.AltRefInterval >= Av1OrderHints.Reach);   // they cannot count farther
-            _av1Inter.Format = new Av1StreamFormat(TemporalLayers: vp8Options.Av1TemporalLayers, Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8,
+            _av1Inter.Format = new Av1StreamFormat(TemporalLayers: vp8Options.Av1TemporalLayers, SuperResolution: vp8Options.Av1SuperResolution, Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8,
                 FilmGrain: grain != null || denoiser != null);
         }
         if (av1) Av1Setup?.Invoke(_av1Inter!);
@@ -920,9 +932,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // AV1: frames since the last key frame, that key frame's bytes, the longest inter frame
         int sinceKey = 0, keyBytes = 0, longestInter = 0;
         // from one frame's segment map to the next (0: one map for all, or none)
-        int mbs = Vp8Macroblocks(width, height), mapStep = (av1 ? vp8Options.Av1Segments?.Map : vp8 ? vp8Options.Vp8Segments?.Map : vp8Options.Vp9Segments?.Map) is { } map && map.Length > mbs ? mbs : 0;
+        int mbs = Vp8Macroblocks(codedWidth, height), mapStep = (av1 ? vp8Options.Av1Segments?.Map : vp8 ? vp8Options.Vp8Segments?.Map : vp8Options.Vp9Segments?.Map) is { } map && map.Length > mbs ? mbs : 0;
         // AV1: the superblocks' values are those of each frame (one frame's for all: both views have them)
-        bool superblocksEach = av1 && EachFrame(vp8Options.Av1Superblocks, width, height);
+        bool superblocksEach = av1 && EachFrame(vp8Options.Av1Superblocks, codedWidth, height);
         // with hidden frames: the picture alt-ref holds ahead of time (none: -1), inter frames since golden was refreshed
         int layersFrom = 0;   // AV1: the frames after a key frame that the pattern of temporal layers starts at
         int altInterval = vp8Options.AltRefInterval ?? 0, altAt = -1, sinceGolden = 0;
@@ -968,7 +980,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // source picture k's segments, where each has its own
         void MapOf(int k)
         {
-            if (superblocksEach) _av1Inter!.SuperblockStart = checked(k * Av1SuperblockOptions.Count(width, height));
+            if (superblocksEach) _av1Inter!.SuperblockStart = checked(k * Av1SuperblockOptions.Count(codedWidth, height));
             if (mapStep == 0) return;
             if (av1) _av1Inter!.SegmentMapStart = checked(k * mapStep);
             else if (vp8) _vp8!.SegmentMapStart = checked(k * mapStep);

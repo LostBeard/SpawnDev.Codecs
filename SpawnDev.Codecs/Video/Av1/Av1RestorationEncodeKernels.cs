@@ -406,8 +406,10 @@ internal static class Av1RestorationEncodeKernels
     {
         int size = st[Av1FrameMeta.LrUnitSize + plane], cols = st[Av1FrameMeta.LrUnitCols + plane], rows = st[Av1FrameMeta.LrUnitRows + plane];
         int miW = plane > 0 ? 4 >> st[Av1FrameMeta.SsX] : 4, miH = plane > 0 ? 4 >> st[Av1FrameMeta.SsY] : 4;
-        int c = (miCol * miW + size - 1) / size, r = (miRow * miH + size - 1) / size;
-        bool here = c * size < (miCol + 16) * miW & r * size < (miRow + 16) * miH & c < cols & r < rows;
+        // a unit is in the picture as it is shown, a superblock in what is coded of it: with super-resolution denom / 8 as wide (units have 128 pixels or more then, so that at most one begins here)
+        int denom = st[Av1FrameMeta.UseSuperres] != 0 ? st[Av1FrameMeta.SuperresDenom] : 8;
+        int c = (miCol * miW * denom + size * 8 - 1) / (size * 8), r = (miRow * miH + size - 1) / size;
+        bool here = c * size * 8 < (miCol + 16) * miW * denom & r * size < (miRow + 16) * miH & c < cols & r < rows;
         return here ? st[Av1FrameMeta.LrUnitsAt + plane] + (r * cols + c) * Av1LrUnit.Stride : -1;
     }
 }

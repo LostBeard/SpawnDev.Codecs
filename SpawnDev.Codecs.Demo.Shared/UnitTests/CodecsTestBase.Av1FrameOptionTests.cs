@@ -485,12 +485,15 @@ public abstract partial class CodecsTestBase
                 ("a switch frame after a hidden one, an intra-only one, shown wider", With() with { Av1SwitchFrameInterval = 3, Av1IntraOnlyInterval = 2, AltRefInterval = 3, DisplaySize = (192, 96) }),
                 ("three temporal layers", With() with { Av1TemporalLayers = 3 }),
                 ("two temporal layers and an intra-only frame", With() with { Av1TemporalLayers = 2, Av1IntraOnlyInterval = 3 }),
+                ("three quarters of the width", With() with { Av1SuperResolution = 11 }),
+                ("half the width, hidden frames, an intra-only and a switch frame, for a bitrate", With() with { Av1SuperResolution = 16, AltRefInterval = 3, Av1IntraOnlyInterval = 2, Av1SwitchFrameInterval = 3, VideoBitrate = 400_000 }),
                 ("filter deltas", With(new() { ReferenceDeltas = new[] { 12, -10, 0, 0, -10, 0, 0, -10 }, ModeDeltas = new[] { -12, 12 } })),
             })
                 if (plain.Zip(await PicturesAsync(name, options)).All(p => p.First.AsSpan().SequenceEqual(p.Second))) failures.Add($"{name}: the option changes nothing");
             await PicturesAsync("default again", With());
-            foreach (var wrong in new[] { With() with { Av1IntraOnlyInterval = 0 }, With() with { Av1SwitchFrameInterval = -1 }, With() with { Av1TemporalLayers = 0 }, With() with { Av1TemporalLayers = 7 } })
+            foreach (var wrong in new[] { With() with { Av1IntraOnlyInterval = 0 }, With() with { Av1SwitchFrameInterval = -1 }, With() with { Av1TemporalLayers = 0 }, With() with { Av1TemporalLayers = 7 }, With() with { Av1SuperResolution = 8 }, With() with { Av1SuperResolution = 17 } })
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, wrong)) == null) failures.Add("a wrong interval or number of layers is not refused");
+            if (await CaughtAsync<NotSupportedException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With() with { Av1SuperResolution = 12, QIndex = 0 })) == null) failures.Add("a lossless film with super-resolution is not refused");
             if (await CaughtAsync<NotSupportedException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With() with { Av1TemporalLayers = 2, AltRefInterval = 4 })) == null) failures.Add("temporal layers with hidden frames are not refused");
             foreach (var wrong in new Av1FilterOptions[] { new() { Sharpness = 8 }, new() { ReferenceDeltas = new[] { 1, 2, 3, 4 } }, new() { ModeDeltas = new[] { 64, 0 } } })
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(wrong))) == null) failures.Add("a wrong filter option is not refused");
