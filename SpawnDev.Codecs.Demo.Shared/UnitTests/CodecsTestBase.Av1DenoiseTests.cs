@@ -200,12 +200,12 @@ public abstract partial class CodecsTestBase
             using var dec = new Av1DecoderGpu(acc);
             var failures = new List<string>();
             // R, G and B are the three planes of a 4:4:4 film
-            var source = new float[frames * w * h * 3];
+            var source = Enumerable.Range(0, frames).Select(_ => new float[w * h * 3]).ToList();
             double[][] noisy = new double[frames][], clean = new double[frames][];
             for (int k = 0; k < frames; k++)
             {
                 var (rough, smooth) = NoisyPicture(w, h, ChromaSampling.Yuv444, 8, k, 14);
-                for (int i = 0; i < w * h; i++) for (int c = 0; c < 3; c++) source[(k * w * h + i) * 3 + c] = rough[c * w * h + i] / 255f;
+                for (int i = 0; i < w * h; i++) for (int c = 0; c < 3; c++) source[k][i * 3 + c] = rough[c * w * h + i] / 255f;
                 (noisy[k], clean[k]) = (Luma(rough), Luma(smooth));
             }
             double[] Luma(byte[] planes) => Enumerable.Range(0, w * h).Select(i => 16 + (65.481 * planes[i] + 128.553 * planes[w * h + i] + 24.966 * planes[2 * w * h + i]) / 255).ToArray();
@@ -218,7 +218,7 @@ public abstract partial class CodecsTestBase
             })
             {
                 var asked = options with { Codec = VideoCodec.Av1, QIndex = options.VideoBitrate == null ? 60 : null };
-                byte[] file = await encoder.EncodeAsync(source, w, h, 25, 1, null, asked with { Av1DenoiseLevel = 25 }), plain = await encoder.EncodeAsync(source, w, h, 25, 1, null, asked);
+                byte[] file = await encoder.EncodeAsync(source, w, h, 25, 1, null, asked with { Av1DenoiseLevel = 35 }), plain = await encoder.EncodeAsync(source, w, h, 25, 1, null, asked);
                 var shown = await PicturesAsync(file, grain: true);
                 var bare = await PicturesAsync(file, grain: false);
                 if (shown.Count != frames || bare.Count != frames)
@@ -293,7 +293,7 @@ public abstract partial class CodecsTestBase
             })
             {
                 byte[] pixels = Pixels(noisy, grey), without = Pixels(clean, grey);
-                byte[] file = await encoder.EncodeAsync(pixels, w, h, options with { DenoiseLevel = grey ? 40 : 25 }), plain = await encoder.EncodeAsync(pixels, w, h, options);
+                byte[] file = await encoder.EncodeAsync(pixels, w, h, options with { DenoiseLevel = name == "in colour" ? 35 : 50 }), plain = await encoder.EncodeAsync(pixels, w, h, options);
                 byte[] shown = (await decoder.DecodeAsync(file)).Pixels;
                 double before = Noise(pixels), after = Noise(shown);
                 double Noise(byte[] of)
