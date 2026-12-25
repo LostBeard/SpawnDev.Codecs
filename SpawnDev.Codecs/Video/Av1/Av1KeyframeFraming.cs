@@ -43,6 +43,8 @@ internal enum Av1SequenceTools
     WarpedMotion = 128,
     /// <summary>enable_masked_compound: a block of two references says whether a mask divides it between them.</summary>
     MaskedCompound = 256,
+    /// <summary>enable_ref_frame_mvs: every inter frame whose probabilities adapt then says whether its blocks predict vectors from those of earlier frames. Only with <see cref="OrderHints"/>.</summary>
+    EarlierVectors = 512,
 }
 
 /// <summary>When an inter frame is shown, counted in frames from its key frame on, and when those in the eight slots are, for a stream with <see cref="Av1SequenceTools.OrderHints"/>.</summary>
@@ -95,8 +97,9 @@ internal readonly record struct Av1FrameSlots(int Last = 0, int Older = 0, int A
 /// <param name="Overlaps">Blocks of one reference beside an inter block say whether they overlap it, or with <paramref name="Warps"/> are warped (is_motion_mode_switchable).</param>
 /// <param name="SelectTransforms">The blocks say their transforms' sizes (tx_mode_select).</param>
 /// <param name="Warps">Blocks may be warped (allow_warped_motion): not with fixed probabilities, whose frames are error resilient.</param>
+/// <param name="EarlierVectors">The vectors of earlier frames are among those that a block predicts its own from (use_ref_frame_mvs): not with fixed probabilities either.</param>
 internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false, bool SkipModes = false,
-    bool SelectTransforms = false, bool Warps = false);
+    bool SelectTransforms = false, bool Warps = false, bool EarlierVectors = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -302,6 +305,7 @@ internal static class Av1KeyframeFraming
             EnableWarpedMotion = (tools & Av1SequenceTools.WarpedMotion) != 0,
             EnableDualFilter = (tools & Av1SequenceTools.DualFilters) != 0,
             EnableJntComp = (tools & Av1SequenceTools.DistanceWeights) != 0,
+            EnableRefFrameMvs = (tools & Av1SequenceTools.EarlierVectors) != 0,
             EnableOrderHint = (tools & Av1SequenceTools.OrderHints) != 0,
             OrderHintBitsMinus1 = Av1OrderHints.Bits - 1,
             SeqChooseScreenContentTools = false,
@@ -570,7 +574,7 @@ internal static class Av1KeyframeFraming
         bw.WriteFlag(everyBlocks);                      // is_filter_switchable
         if (!everyBlocks) bw.WriteBits(syntax.Filter, 2);   // interpolation_filter
         bw.WriteFlag(syntax.Overlaps);                  // is_motion_mode_switchable
-        // enable_ref_frame_mvs = 0: no use_ref_frame_mvs
+        if (!isFixed & sh.EnableRefFrameMvs) bw.WriteFlag(syntax.EarlierVectors);   // use_ref_frame_mvs: not where error resilient
         if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf
 
         int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0,

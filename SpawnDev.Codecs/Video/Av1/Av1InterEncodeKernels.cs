@@ -178,7 +178,7 @@ internal static class Av1InterEncodeKernels
             c[MetaAt + Av1FrameMeta.RefScaleX + rf] = 1 << 14; c[MetaAt + Av1FrameMeta.RefScaleY + rf] = 1 << 14;
             c[MetaAt + Av1FrameMeta.RefStepX + rf] = 1024; c[MetaAt + Av1FrameMeta.RefStepY + rf] = 1024;
         }
-        // zero = what the inter header signals: no order hints, no ref-frame MVs, IDENTITY global motion, no integer MVs, no reference
+        // zero = what the inter header signals: no order hints, no vectors of earlier frames, IDENTITY global motion, no integer MVs, no reference
         // sign bias; and what it signals until Av1InterFrameEncoderGpu says otherwise: no high precision, the EIGHTTAP filter
         int row = Av1DefaultContext.QContext(p.BaseQIndex) * Av1ContextLayout.Size;
         var cdfs = Av1DefaultContext.All;
@@ -2540,7 +2540,7 @@ internal static class Av1InterEncodeKernels
             TileColStart = tile.TileMiColStart, TileColEnd = tile.TileMiColEnd,
             Up = miRow > tile.TileMiRowStart, Left = miCol > tile.TileMiColStart,
         };
-        return Av1MvRef.Find(constants.SubView(MetaAt, Av1FrameMeta.Size), mi, constants.SubView(TabAt, constants.IntLength - TabAt), ref blk,
+        return Av1MvRef.Find(constants.SubView(MetaAt, constants.IntLength - MetaAt), mi, constants.SubView(TabAt, constants.IntLength - TabAt), ref blk,
             referenceType, loc, 0, out modeContext);
     }
 

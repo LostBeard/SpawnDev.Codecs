@@ -143,6 +143,57 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_OverlappedBlocks_DecodesToTheReconstruction()
         => Av1ChoiceAsync("overlapped blocks", Av1TurningSample, (enc, on) => { enc.SmallBlocks = true; enc.OverlappedBlocks = on; }, enc => enc.CountOverlapsAsync(), 0.995);
 
+    /// <summary>With and without vectors predicted from those of earlier frames: where every block goes on moving as it did, but no two move alike.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_EarlierVectors_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("vectors of earlier frames", Av1TurningSample, (enc, on) => { enc.SmallBlocks = true; enc.EarlierVectors = on; },
+            enc => Task.FromResult(new[] { enc.LastSyntax.EarlierVectors ? 1 : 0 }), 1);
+
+    /// <summary>The same where frames repeat and one of them is taken back, with two references: what is kept of each frame must stay what its decoder has.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_EarlierVectors_WithRepeatedFrames()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int w = 208, h = 146, q = 90;
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };   // its tile layout only
+            var tiles = layouts.GetTileLayout(w, h);
+            var failures = new List<string>();
+            foreach (bool two in new[] { false, true })
+            {
+                using var enc = VideoFileEncoderGpu.NewAv1Encoder(acc);
+                enc.EarlierVectors = enc.WarpedMotion = true;
+                enc.OlderReference = enc.CompoundPrediction = two;
+                enc.OlderInterval = 3;
+                using var dec = new Av1DecoderGpu(acc);
+                int frame = 0, projected = 0;
+                foreach (char kind in "KIIRIIURRIKII")   // key, inter, repeated, inter that is taken back and coded again
+                {
+                    var (y, u, v) = Av1ReferencePicture(Av1TurningSample, w, h, frame, default);
+                    if (kind != 'R') frame++;
+                    byte[] unit = kind == 'K' ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : kind == 'R' ? await enc.EncodeRepeatFrameAsync(w, h, q, tiles)
+                        : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                    if (kind == 'U')
+                    {
+                        enc.UndoFrame();
+                        byte[] again = await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                        if (!again.AsSpan().SequenceEqual(unit)) failures.Add($"{(two ? "two references" : "one")}: frame {frame}, taken back, is coded another way");
+                        unit = again;
+                    }
+                    if (kind is 'I' or 'U' && enc.LastSyntax.EarlierVectors) projected++;
+                    byte[] recon = await enc.ReadReconAsync();
+                    var picture = await dec.DecodePacketAsync(unit);
+                    if (picture == null || !picture.Planes.AsSpan().SequenceEqual(recon)) failures.Add($"{(two ? "two references" : "one")}: frame {frame} ({kind}) decodes to another picture");
+                }
+                if (projected != 6) failures.Add($"{(two ? "two references" : "one")}: {projected} frames have a motion field instead of the 6 that are not behind a key frame");
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>With and without warped motion: large and small blocks use it.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_WarpedMotion_DecodesToTheReconstruction()
@@ -233,7 +284,7 @@ public abstract partial class CodecsTestBase
         => Av1ChoiceAsync("every new tool", Av1AreasSample, (enc, on) =>
         {
             enc.SmallBlocks = true;
-            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = enc.SplitTransforms = enc.WarpedMotion = enc.MaskedCompound = on;
+            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = enc.SplitTransforms = enc.WarpedMotion = enc.MaskedCompound = enc.EarlierVectors = on;
             if (on) enc.InterpolationFilters = true;
             enc.OlderInterval = 3;
         }, async enc => (await enc.CountHalvesAsync()).Concat(await enc.CountOverlapsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum())

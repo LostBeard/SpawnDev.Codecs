@@ -334,8 +334,8 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         }
         m[Av1FrameMeta.PrevSegMapAt] = prevSegAt;
         // the projected motion field (av1_setup_motion_field, phase 4c): per 8x8 mfmv0 + offset; INVALID_MV until then
-        int tplCount = ((miRows + 32) >> 1) * (((miCols + 31) & ~31) >> 1);   // (mi_rows + MAX_MIB_SIZE) >> 1 rows of mi_stride >> 1
-        m[Av1FrameMeta.TplAt] = at; int tplAt = at; at += tplCount * 2;
+        int tplInts = Av1MotionField.FieldInts(miRows, miCols);   // (mi_rows + MAX_MIB_SIZE) >> 1 rows of mi_stride >> 1
+        m[Av1FrameMeta.TplAt] = at; int tplAt = at; at += tplInts;
         m[Av1FrameMeta.WarpAt] = at; at += miRows * miCols * Av1Warp.WarpInts;
         // this frame's MV field (av1_copy_frame_mvs) and av1_calculate_ref_frame_side
         m[Av1FrameMeta.SeqEnableRefFrameMvs] = sh.EnableRefFrameMvs ? 1 : 0;
@@ -346,7 +346,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
             int rel = RelDist(sh, fh.OrderHints[rf], fh.OrderHint);
             m[Av1FrameMeta.RefFrameSide + rf] = !sh.EnableOrderHint ? 0 : (rel > 0 ? 1 : (fh.OrderHints[rf] == fh.OrderHint ? -1 : 0));
         }
-        int projAt = at; at += 5 * 9;   // projection pass parameters, 9 a pass (one region a pass: host copies do not wait for kernels)
+        int projAt = at; at += Av1MotionField.MostPasses * Av1MotionField.PassInts;   // projection pass parameters (one region a pass: host copies do not wait for kernels)
         m[Av1FrameMeta.TileStateAt] = at; int tileStateAt = at; at += tiles * Av1TileState.Stride;
         m[Av1FrameMeta.AboveAt] = at; at += fh.TileRows * Av1Above.RowStride(miCols);
         m[Av1FrameMeta.LeftAt] = at; at += tiles * Av1Left.Stride;
@@ -375,7 +375,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
         stB.View.SubView(0, stInts).MemSetToZero();
         stB.View.SubView(0, Av1FrameMeta.Size).CopyFromCPU(m);
         stB.View.SubView(tileStateAt, tileState.Length).CopyFromCPU(tileState);
-        _fill!(tplCount * 2, stB.View, tplAt, tplCount * 2, Av1Mv.Invalid);
+        _fill!(tplInts, stB.View, tplAt, tplInts, Av1Mv.Invalid);
         if (fh.UseRefFrameMvs && refs != null) SetupMotionField(fh, sh, refs, stB, projAt, miRows, miCols);
         if (prevSegAt >= 0)
             stB.View.SubView(prevSegAt, cells).CopyFrom(_slotSeg!.View.SubView((long)fh.RefFrameIdx[fh.PrimaryRefFrame] * _slotSegStride, cells));
@@ -490,45 +490,26 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     }
 
     /// <summary>
-    /// av1_setup_motion_field's choice of projections (order hints and frame types of the reference slots: metadata), each
+    /// The projections of av1_setup_motion_field (Av1MotionField.Passes, from order hints and frame types of the reference slots: metadata), each
     /// a ProjectMotionFieldKernel pass over that reference's saved MV field.
     /// </summary>
     private void SetupMotionField(Av1FrameHeader fh, Av1SequenceHeader sh, Av1ReferenceState refs,
         MemoryBuffer1D<int, Stride1D.Dense> stB, int projAt, int miRows, int miCols)
     {
         if (!sh.EnableOrderHint || _slotMvs == null) return;
-        int cur = fh.OrderHint;
-        int RefHint(int rf) => fh.OrderHints[rf];
-        int pass = 0;
-        bool Project(int rf, int dir)
+        Av1MotionField.Kept Kept(int slot)
         {
-            int slot = fh.RefFrameIdx[rf - 1];
             var buf = refs.Slots[slot];
-            if (!buf.Valid) return false;
-            if (buf.FrameType == Av1FrameType.Key || buf.FrameType == Av1FrameType.IntraOnly) return false;
-            if (buf.MiRows != miRows || buf.MiCols != miCols || _slotMvRows[slot] != miRows || _slotMvCols[slot] != miCols) return false;
-            // start_to_current, dir, ref_offset[LAST .. ALTREF] (header metadata of the start frame's slot)
-            var q = new int[9];
-            q[0] = RelDist(sh, buf.OrderHint, cur); q[1] = dir;
-            for (int r = 1; r <= 7; r++) q[1 + r] = RelDist(sh, buf.OrderHint, buf.SavedOrderHints[r]);
-            int at = projAt + pass * 9;
-            stB.View.SubView(at, 9).CopyFromCPU(q);
-            _project!(1, stB.View, _tab!.View, _slotMvs!.View, slot * _slotMvsStride, at);
-            pass++;
-            return true;
+            bool usable = buf.FrameType is not (Av1FrameType.Key or Av1FrameType.IntraOnly) && buf.MiRows == miRows && buf.MiCols == miCols && _slotMvRows[slot] == miRows && _slotMvCols[slot] == miCols;
+            return new(buf.Valid, usable, buf.OrderHint, buf.SavedOrderHints);
         }
-        int refStamp = 2;   // MFMV_STACK_SIZE - 1
-        if (refs.Slots[fh.RefFrameIdx[0]].Valid)
+        int at = projAt;
+        foreach (var (slot, pass) in Av1MotionField.Passes(fh.OrderHint, rf => fh.RefFrameIdx[rf - 1], rf => fh.OrderHints[rf], Kept, (x, y) => RelDist(sh, x, y)))
         {
-            int altOfLast = refs.Slots[fh.RefFrameIdx[0]].SavedOrderHints[7];
-            bool isLastOverlay = altOfLast == RefHint(4);
-            if (!isLastOverlay) Project(1, 2);
-            --refStamp;
+            stB.View.SubView(at, Av1MotionField.PassInts).CopyFromCPU(pass);
+            _project!(1, stB.View, _tab!.View, _slotMvs!.View, slot * _slotMvsStride, at);
+            at += Av1MotionField.PassInts;
         }
-        if (RelDist(sh, RefHint(5), cur) > 0 && Project(5, 0)) --refStamp;
-        if (RelDist(sh, RefHint(6), cur) > 0 && Project(6, 0)) --refStamp;
-        if (RelDist(sh, RefHint(7), cur) > 0 && refStamp >= 0 && Project(7, 0)) --refStamp;
-        if (refStamp >= 0) Project(2, 2);
     }
 
     /// <summary>A new stream begins: no slot holds a frame any more.</summary>
