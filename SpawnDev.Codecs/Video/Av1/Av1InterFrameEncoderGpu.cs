@@ -607,7 +607,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private ((int, int, int, int, int, int) Size, (bool, int, ChromaSampling, bool, int, bool, bool, bool, bool, bool, bool, int, bool) Stream) _key;   // (no picture is 0 wide)
     private bool _neutralChroma;   // still to set: the chroma of a stream that has none
     private Av1FrameSeqEncodeParams _p;
-    private int _tileStride, _scratchIntLen, _intraScratchAt;
+    private int _tileStride, _scratchIntLen, _intraScratchAt, _intraThreads;
     private Av1TileLayout _tiles;
     private MemoryBuffer1D<int, Stride1D.Dense>? _constants, _mi, _scratchInt, _tileOff;
     private MemoryBuffer1D<byte, Stride1D.Dense>? _tile, _out;
@@ -1783,35 +1783,34 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         }
     }
 
-    /// <summary>The intra blocks, wave by wave (2 * row + column): each predicts from the blocks above, to its left and above right.</summary>
+    /// <summary>The intra blocks, wave by wave (2 * row + column of a tile, all tiles at once): each predicts from the blocks above, to its left and above right.</summary>
     private async Task ReconstructIntraAsync(LaunchPacer pacer, int qDc, int qAc, bool keyFrame = false)
     {
-        int cols16 = Av1InterEncodeKernels.Cols16(_p), rows16 = checked((int)_mvs!.Length) / cols16;
+        int cols16 = Av1InterEncodeKernels.IntraTile(_p, out int rows16), tileCount = _p.TileCols * _p.TileRows;
         bool palettes = Palette & IntraModes, prices = PricesIntra;
         if (prices) _intraTables.View.SubView(IntraPricesAt, _prices!.Length).CopyFrom(_prices.View);
         if (palettes) await ChoosePalettesAsync(pacer, qDc, qAc, SmallBlocks ? IntraSplitBits : 0);   // before the waves
         bool below8 = Intra4x4 & IntraModes, halves = IntraRectangles & IntraModes & SmallBlocks;
         // the inter blocks' skip flags, which the prices of the intra blocks next to them ask for
         if (below8 | halves) FindSkipped(keyFrame);
+        int modes = !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
+            | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
+            | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
+            | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
+            | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0) | (halves ? Av1InterEncodeKernels.WithIntraHalves : 0);
         for (int d = 0; d < 2 * (rows16 - 1) + cols16; d++)
-        for (int step = 0, next; step < Av1InterEncodeKernels.IntraSteps; step = next)
         {
-            // a frame of one column has no block in every other wave
-            int positions = Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16);
-            if (positions == 0) break;
-            // step by step: the 16x16 block, both kinds of halves, each 8x8 block with its four 4x4 blocks, the choice
-            int end = !(below8 & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1 : Math.Min(step + 2, Av1InterEncodeKernels.IntraSteps);
-            next = end == 1 & !halves ? Av1InterEncodeKernels.FirstQuarter : end;
-            _intraResidual(new Index1D(positions), _source!.View, _frame!.View, _coefs!.View,
-                _xfInt!.View, _xfShort!.View, _intraTables.View, _mi!.View,
-                new Av1ResidualArgs(_p, 0, _coefStride, d, _intraScratchAt,
-                    !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
-                        | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
-                        | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
-                        | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
-                        | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0) | (halves ? Av1InterEncodeKernels.WithIntraHalves : 0),
-                    qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, IntraPricesAt, step, end));
-            await pacer.LaunchedAsync();
+            int positions = Av1InterEncodeKernels.IntraWaveCount(d, cols16, rows16) * tileCount;   // (a tile of one column has none in every other wave)
+            for (int at = 0; at < positions; at += _intraThreads)
+            for (int step = 0, next; step < Av1InterEncodeKernels.IntraSteps; step = next)
+            {
+                // step by step: the 16x16 block, both kinds of halves, each 8x8 block with its four 4x4 blocks, the choice
+                int end = !(below8 & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1 : Math.Min(step + 2, Av1InterEncodeKernels.IntraSteps);
+                next = end == 1 & !halves ? Av1InterEncodeKernels.FirstQuarter : end;
+                _intraResidual(new Index1D(Math.Min(_intraThreads, positions - at)), _source!.View, _frame!.View, _coefs!.View, _xfInt!.View, _xfShort!.View, _intraTables.View, _mi!.View,
+                    new Av1ResidualArgs(_p, at, _coefStride, d, _intraScratchAt, modes, qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, IntraPricesAt, step, end));
+                await pacer.LaunchedAsync();
+            }
         }
     }
 
@@ -3124,11 +3123,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _inverseScratch = _acc.Allocate1D<int>((long)Math.Min(records, Av1ReconKernels.ItxThreads) * Av1Itx.ScratchInts);
         }
         long wave = Math.Min(ResidualWave, _mvs.Length);
-        // after the waves' transform scratch, the decoder intra predictor's scratch of each thread of an intra wave (at most a
+        // after the waves' transform scratch, the decoder intra predictor's scratch of each thread of an intra wave (in every tile at most a
         // column of positions, or every other one of a row)
         _intraScratchAt = checked((int)(wave * Av1FrameSequentialEncodeKernel.XfIntLength));
-        long intraThreads = Math.Min(_mvs.Length / Av1InterEncodeKernels.Cols16(_p), (Av1InterEncodeKernels.Cols16(_p) + 1) / 2);
-        _xfInt = _acc.Allocate1D<int>(_intraScratchAt + intraThreads * Av1InterEncodeKernels.IntraScratchInts);
+        int tileCols16 = Av1InterEncodeKernels.IntraTile(_p, out int tileRows16);
+        _intraThreads = (int)Math.Min(wave, (long)tileCount * Math.Min(tileRows16, (tileCols16 + 1) / 2));
+        _xfInt = _acc.Allocate1D<int>(_intraScratchAt + (long)_intraThreads * Av1InterEncodeKernels.IntraScratchInts);
         _xfShort = _acc.Allocate1D<short>(wave * Av1FrameSequentialEncodeKernel.XfShortLength);
         // the search's arguments (its mode-info units are 8x8 blocks)
         var a = new int[Vp9MArg.Count];
