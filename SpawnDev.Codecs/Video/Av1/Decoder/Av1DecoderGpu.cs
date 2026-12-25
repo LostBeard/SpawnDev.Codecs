@@ -73,6 +73,9 @@ public sealed class Av1DecoderGpu : IDisposable
 {
     private readonly Accelerator _acc;
     private readonly Av1DecodePipelineGpu _pipe;
+
+    /// <summary>What the last frame was decoded from (tests).</summary>
+    internal Av1DecodePipelineGpu Pipeline => _pipe;
     private Av1ObuParser _parser = new();
     private MemoryBuffer1D<byte, Stride1D.Dense>? _out;
 

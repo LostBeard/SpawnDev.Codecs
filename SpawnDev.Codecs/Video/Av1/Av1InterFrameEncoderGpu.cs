@@ -1330,7 +1330,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The last frame's mode info cells (Av1Mi).</summary>
-    private Task<int[]> ReadModeInfoAsync()
+    internal Task<int[]> ReadModeInfoAsync()
         => (_mi ?? throw new InvalidOperationException("No frame has been encoded.")).View.SubView(0, (long)_p.FrameMiCols * _p.FrameMiRows * Av1Mi.Stride).CopyToHostAsync();
 
     /// <summary>
