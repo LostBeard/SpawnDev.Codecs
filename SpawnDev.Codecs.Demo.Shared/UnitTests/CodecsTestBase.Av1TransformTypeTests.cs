@@ -477,15 +477,18 @@ public abstract partial class CodecsTestBase
     /// Areas of 64x64 and of 32x32, each in two halves or in one half and two quarters, in turn all six ways; in each part lies a patch that moves by up to a pixel a frame each way, on an even
     /// ground, so that a block with its vector leaves nothing.
     /// </summary>
-    private static int Av1LargePartsSample(int w, int x, int y, int f, int most)
+    private static int Av1LargePartsSample(int w, int x, int y, int f, int most) => Av1LargePart(x, y, f, most, undivided: false);
+
+    /// <summary><see cref="Av1LargePartsSample"/>'s, or that of a square of 64 pixels which is one part (<paramref name="undivided"/>).</summary>
+    private static int Av1LargePart(int x, int y, int f, int most, bool undivided)
     {
         static uint Mix(uint v) { v = (v ^ (v >> 15)) * 2654435761u; return v ^ (v >> 13); }
         int column = x >> 6, line = y >> 6;
-        bool large = (column + line & 1) == 0;
+        bool large = undivided || (column + line & 1) == 0;
         int size = large ? 64 : 32, half = size / 2, inX = x & (size - 1), inY = y & (size - 1);
         int kind = large ? (line * 5 + column) / 2 % 6 : (int)(Mix((uint)((x >> 5) * 73856093 ^ (y >> 5) * 19349663)) % 6);
         bool right = inX >= half, low = inY >= half;
-        bool wide = kind == 0 || kind == 2 && low || kind == 3 && !low, high = kind == 1 || kind == 4 && right || kind == 5 && !right;
+        bool wide = undivided || kind == 0 || kind == 2 && low || kind == 3 && !low, high = undivided || kind == 1 || kind == 4 && right || kind == 5 && !right;
         int left = wide || !right ? 0 : half, top = high || !low ? 0 : half, across = wide ? size : half, down = high ? size : half;
         uint part = Mix((uint)((x - inX + left) * 374761393 + (y - inY + top) * 668265263));
         double px = inX - left - ((int)(part % 3) - 1) * (f - 2), py = inY - top - ((int)(part / 3 % 3) - 1) * (f - 2);
@@ -494,15 +497,27 @@ public abstract partial class CodecsTestBase
         return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
     }
 
+    /// <summary>
+    /// The parts of <see cref="Av1LargePartsSample"/> with a little noise that is new in every frame: the squares of 16 pixels of a part find vectors that differ by an eighth of a pixel or more,
+    /// although all of it moves as one. Every fourth square of 64 pixels is one part.
+    /// </summary>
+    private static int Av1NoisyPartsSample(int w, int x, int y, int f, int most)
+    {
+        uint v = (uint)(x * 73856093 ^ y * 19349663 ^ f * 83492791);
+        v = (v ^ (v >> 15)) * 2654435761u;
+        v = (v ^ (v >> 13)) * 3266489917u;
+        return Math.Clamp(Av1LargePart(x, y, f, most, undivided: ((x >> 6) * 3 + (y >> 6) * 5) % 4 == 1) + ((int)(v >> 28) - 7) * most / 1275, 0, most);
+    }
+
     /// <summary>With and without large blocks that have the motion of one of their quarters where these are not alike, beside what files have.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_LargeVectors_DecodesToTheReconstruction()
-        => Av1ChoiceAsync("motions of their own for large blocks", Av1TurningSample, (enc, on) => { enc.LargeBlocks = enc.LargeTransforms = enc.LargeRectangles = true; enc.LargeVectors = on; }, enc => enc.CountLargeMotionsAsync(), 1);
+        => Av1ChoiceAsync("motions of their own for large blocks", Av1NoisyPartsSample, (enc, on) => { enc.LargeBlocks = enc.LargeTransforms = enc.LargeRectangles = true; enc.LargeVectors = on; }, enc => enc.CountLargeMotionsAsync(), 1);
 
     /// <summary>The same beside segments, narrow blocks, warps, overlaps and masks.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_LargeVectors_BesideOtherTools()
-        => Av1ChoiceAsync("motions of their own for large blocks beside other tools", Av1TurningSample, (enc, on) =>
+        => Av1ChoiceAsync("motions of their own for large blocks beside other tools", Av1NoisyPartsSample, (enc, on) =>
         {
             enc.LargeBlocks = enc.LargeTransforms = enc.LargeRectangles = true;
             enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.WarpedMotion = enc.MaskedCompound = true;

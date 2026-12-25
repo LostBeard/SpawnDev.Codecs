@@ -3003,12 +3003,17 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _codeMap!(new Index1D(1), _mapState.View, _constants!.View);
             _mapCoding = _mapState.CopyToHostAsync();
         }
-        else if (_mapCoded)
-        {
-            _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegUpdateMap, 1), 1);
-            _fill(new Index1D(1), _constants.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegTemporalUpdate, 1), 0);
-        }
+        else SayWholeMap();
         _mapCoded = compared;
+    }
+
+    /// <summary>Until it is known how the frame's map of segments is coded best, it is all there, whatever the last frame's was.</summary>
+    private void SayWholeMap()
+    {
+        if (!_mapCoded) return;
+        _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegUpdateMap, 1), 1);
+        _fill(new Index1D(1), _constants.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegTemporalUpdate, 1), 0);
+        _mapCoded = false;
     }
 
     /// <summary>The map of the frame's segments as a decoder has it, for the frames that go on from it. It takes the slot <paramref name="target"/>.</summary>
@@ -3198,6 +3203,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         var cells = new Index1D(_p.FrameMiCols * _p.FrameMiRows);
         _copyInfo!(cells, _mi!.View, _settledMi!.View);
         await ChooseModesAsync(pacer, _settledMi.View);
+        SayWholeMap();
         var symbols = PrepareSymbols(keyFrame: false);
         for (int w = 0; w < symbols.Slots; w += symbols.Wave)
         {
