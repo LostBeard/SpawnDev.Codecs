@@ -183,7 +183,8 @@ public abstract partial class CodecsTestBase
                             if (enc.LastSyntax.SkipModes != skipBlocks > 0) failures.Add($"{what}: frame {f} has {skipBlocks} blocks with skip_mode and says {enc.LastSyntax}");
                             small += n[4] + n[6];
                             if (waiting > 0) both += n[3];
-                            if ((waiting > 0) != (n[5] + (waiting > 0 ? n[3] : 0) > 0)) failures.Add($"{what}: frame {f} with {waiting} ahead has {n[5]} blocks from the one ahead, {n[3]} of two references");
+                            // (a single frame need not predict from the one ahead: that some do is checked at the end)
+                            if (waiting == 0 && n[5] > 0) failures.Add($"{what}: frame {f} with none ahead has {n[5]} blocks from one, {n[3]} of two references");
                             if (enc.LastSyntax.Slots.Hidden != isAhead || enc.LastSyntax.Slots.Follows != open.Count > 0) failures.Add($"{what}: frame {f} says {enc.LastSyntax}");
                         }
                         open.AddRange(part);

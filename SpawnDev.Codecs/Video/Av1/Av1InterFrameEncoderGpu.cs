@@ -170,7 +170,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// Inter blocks with one reference choose their vectors again, once every block has its place: between the one the search found, those the blocks around them have and none, by what the residual then
-    /// leaves and costs and by the real price of the vector (Av1VectorChoiceKernels). The search itself takes one price for every vector that no neighbour has. Not in lossless frames. Not measured yet.
+    /// leaves and costs and by the real price of the vector (Av1VectorChoiceKernels). The search itself takes one price for every vector that no neighbour has. Not in lossless frames. Files have it:
+    /// beside the options below, foreman's film is 4.1 and news' 0.9 points smaller by it.
     /// </summary>
     internal bool VectorPrices { get; set; }
 
@@ -180,7 +181,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>
     /// With <see cref="SmallBlocks"/>: whether a 16x16 position is one inter block, four of 8x8 or, with <see cref="RectangularBlocks"/>, two of 16x8 or 8x16, goes by what the residual of each
     /// then leaves and costs and by the prices of the vectors (Av1BlockShapeKernels), not by the differences of the prediction and <see cref="SplitSteps"/> and <see cref="HalvesSteps"/>.
-    /// Positions with a block of two references still do. Not in lossless frames. Not measured yet.
+    /// Positions with a block of two references still do. Not in lossless frames. Files have it: foreman's film is 7.8 % smaller by it, 10.4 % with <see cref="RectangularBlocks"/>.
     /// </summary>
     internal bool ShapePrices { get; set; }
 
@@ -268,7 +269,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>
     /// Inter blocks leave a transform block's coefficients out where they lower the error by less than their bits are worth, the AC step squared over this
     /// a bit (transform units; libaom's own is about a tenth of it). 0: every coefficient that does not round to zero is coded.
-    /// Files have 16. With the files' tools, two real clips, bytes at the same luma PSNR against the encoder's first tools (2026-12-23): neither -9.9 and -5.9 %; a dead
+    /// Files have 10, with <see cref="ShapePrices"/> and trimmed levels; without those 16 was better than 8. With the files' tools of then, two real clips, bytes at the same luma PSNR against the encoder's first tools (2026-12-23): neither -9.9 and -5.9 %; a dead
     /// zone of 100 / 48 alone -12.5 and -12.7 %; 16 alone -14.4 and -10.8 %; 16 with 80 / 48 -16.9 and -14.0 %, with 86 / 42 -14.9 and -14.2 %, with 100 / 48 -13.2 and -13.6 %.
     /// </summary>
     internal int DropLambdaDivisor;
@@ -609,7 +610,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _intraTables = accelerator.Allocate1D(intraTables);
     }
 
-    private Task? _kernelsLoad, _interLoad, _losslessLoad, _rectanglesLoad, _typesLoad, _splitsLoad;
+    private Task? _kernelsLoad, _interLoad, _losslessLoad, _squaresLoad, _rectanglesLoad, _typesLoad, _splitsLoad;
 
     /// <summary>Loads the kernels ahead of the first frame (nothing to do once they are loaded); those of <see cref="Cdef"/> if it is on.</summary>
     public Task WarmUpAsync() => EnsureKernelsAsync();
@@ -623,13 +624,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         static bool Again(Task? load) => load == null || load.IsFaulted || load.IsCanceled;
         if (Again(_kernelsLoad)) _kernelsLoad = LoadKernelsAsync();
         if (lossless && Again(_losslessLoad)) _losslessLoad = LoadLosslessAsync();
-        bool rectangles = (Format.Chroma == ChromaSampling.Yuv422 | TransformTypes | RectangularBlocks | IntraRectangles) & !lossless;
+        bool rectangles = WritesRectangles & !lossless, squares = !WritesRectangles & !lossless;
         if (TransformTypes & !lossless && Again(_typesLoad)) _typesLoad = LoadTypesAsync();
         if (rectangles && Again(_rectanglesLoad)) _rectanglesLoad = LoadRectanglesAsync();
+        if (squares && Again(_squaresLoad)) _squaresLoad = LoadSquaresAsync();
         await _kernelsLoad!;
         if (TransformTypes & !lossless) await _typesLoad!;
         if (lossless) await _losslessLoad!;
         if (rectangles) await _rectanglesLoad!;
+        if (squares) await _squaresLoad!;
         if (KeyFramesOnly) return;
         bool splits = SplitTransforms & !lossless;
         if (splits && Again(_splitsLoad)) _splitsLoad = LoadSplitsAsync();
@@ -656,14 +659,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
                 Av1ResidualArgs>(Av1InterEncodeKernels.IntraResidualKernel),
             async () => _skip = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SkipKernel),
-            async () =>
-            {
-                _symbolize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeKernel);
-                a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeKernel, out var info);   // the same kernel again, from the accelerator's cache: for its group size
-                _symbolizeGroup = info?.MinGroupSize ?? 1;
-            },
             async () => _fill = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Av1InterEncodeKernels.FillKernel),
             async () => { if (!KeyFramesOnly) await (_interLoad = LoadInterAsync()); },
             async () =>
@@ -745,7 +740,21 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             });
     }
 
-    /// <summary>What only 4:2:2 frames use, and those with <see cref="TransformTypes"/>.</summary>
+    /// <summary>Which pass writes the symbols of lossy frames without <see cref="SplitTransforms"/>: the one that knows transforms of two to one, or else the smaller one. An encoder loads one.</summary>
+    private bool WritesRectangles => Format.Chroma == ChromaSampling.Yuv422 | TransformTypes | RectangularBlocks & !KeyFramesOnly | IntraRectangles;
+
+    /// <summary>What writes the symbols where every transform is a square.</summary>
+    private async Task LoadSquaresAsync()
+    {
+        var a = _acc;
+        _symbolize = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeKernel);
+        a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeKernel, out var info);   // the same kernel again, from the accelerator's cache: for its group size
+        _symbolizeGroup = info?.MinGroupSize ?? 1;
+    }
+
+    /// <summary>What writes the symbols where transforms may be two to one (<see cref="WritesRectangles"/>).</summary>
     private async Task LoadRectanglesAsync()
     {
         var a = _acc;
@@ -2242,7 +2251,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         var strides = new Av1FrameBatchStrides { TileStride = _tileStride, ScratchIntStride = _scratchIntLen, WaveSlots = wave, CoefStride = _coefStride };
         bool lossless = _p.BaseQIndex == 0;
         var (symbolize, symbolizeGroup) = lossless ? (_symbolizeLossless, _symbolizeLosslessGroup) : LastSyntax.SelectTransforms & !keyFrame ? (_symbolizeSplit, _symbolizeSplitGroup)
-            : _p.HalfChroma != 0 | _p.AllTypes != 0 | RectangularBlocks & !keyFrame | IntraRectangles ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
+            : WritesRectangles ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
         var symPlacement = SerialThreadPlacement.Create(_acc, symbolizeGroup, threads);
         var tilePlacement = SerialThreadPlacement.Create(_acc, _rangeCodeGroup, tileCount);
         var largePlacement = LargeTransforms ? SerialThreadPlacement.Create(_acc, _coefficientsGroup, threads) : symPlacement;

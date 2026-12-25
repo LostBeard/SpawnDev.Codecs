@@ -601,12 +601,16 @@ public sealed class VideoFileEncoderGpu : IDisposable
         return layout;
     }
 
-    /// <summary>The AV1 encoder with the tools files have: those that save bytes at the same quality on real video (Bench_Av1InterFrameEncoder_RateDistortionAgainstLibaom).</summary>
+    /// <summary>
+    /// The AV1 encoder with the tools files have: those that save bytes at the same quality on real video (Bench_Av1InterFrameEncoder_RateDistortionAgainstLibaom). Shapes and vectors by their real
+    /// prices, blocks of 16x8 and 8x16 and trimmed levels came on 2026-12-25: 16.5, 13.6 and 12.9 % fewer bytes for foreman, news and mobile (17 frames), which are 39.8, 19.0 and 29.5 % more than
+    /// libaom's after it (67.6, 38.0 and 48.1 % before).
+    /// </summary>
     internal static Av1InterFrameEncoderGpu NewAv1Encoder(Accelerator accelerator) => new(accelerator)
     {
         Cdef = true, FilterIntra = true, IntraEdgeFilter = true, Restoration = true, AdaptProbabilities = true, Palette = true, IntraPrices = true,
-        SmallBlocks = true, LargeBlocks = true, LargeTransforms = true, Intra4x4 = true,
-        InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 16, HighPrecisionVectors = true, InterpolationFilters = true,
+        SmallBlocks = true, LargeBlocks = true, LargeTransforms = true, Intra4x4 = true, RectangularBlocks = true, ShapePrices = true, VectorPrices = true, InterTrim = true,
+        InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 10, HighPrecisionVectors = true, InterpolationFilters = true,
     };
 
     /// <summary>
