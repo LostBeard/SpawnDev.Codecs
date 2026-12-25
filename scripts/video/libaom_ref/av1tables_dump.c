@@ -228,6 +228,21 @@ int main(int argc, char **argv) {
   I16(WarpedFilter, av1_warped_filter, (WARPEDPIXEL_PREC_SHIFTS * 3 + 1) * 8);
   /* warped motion: div_lut[DIV_LUT_NUM + 1] (warped_motion.c resolve_divisor_*) */
   U16(DivLut, div_lut, DIV_LUT_NUM + 1);
+  /* quantizer matrices, what a step is multiplied with (32 = as it is), in the order of the scans' positions: per transform size the place of its matrix (sizes with a side of 64 have that
+   * of the size av1_get_adjusted_tx_size says), then [level 0..14][luma, chroma][QmLength] */
+  {
+    static CommonQuantParams qp;
+    int length = 0;
+    av1_qm_init(&qp, 3);
+    begin("QmSizeAt");
+    for (int t = 0; t < TX_SIZES_ALL; t++) data[n++] = (int)(qp.giqmatrix[0][0][t] - qp.giqmatrix[0][0][0]);
+    for (int t = 0; t < TX_SIZES_ALL; t++) if (av1_get_adjusted_tx_size((TX_SIZE)t) == t) length += tx_size_2d[t];
+    begin("QmInverse");
+    for (int q = 0; q < NUM_QM_LEVELS - 1; q++)
+      for (int c = 0; c < 2; c++)
+        for (int k = 0; k < length; k++) data[n++] = qp.giqmatrix[q][c][0][k];
+    npos += snprintf(names + npos, sizeof(names) - npos, "    /// <summary>Entries of the matrices of one level and kind of plane.</summary>\n    public const int QmLength = %d;\n", length);
+  }
 
   /* argv[1]: the packed tables as little-endian int32 (gen: gzip -> Av1Tables.bin.gz, embedded). stdout: the offsets class. */
   if (argc > 1) {

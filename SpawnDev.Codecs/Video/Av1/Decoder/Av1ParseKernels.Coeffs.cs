@@ -178,11 +178,14 @@ internal static partial class Av1ParseKernels
         return x - 1;
     }
 
-    /// <summary>read_coeffs_txb after a coded (not all-zero) all_zero flag: eob, levels, signs, dequantization.</summary>
+    /// <summary>
+    /// read_coeffs_txb after a coded (not all-zero) all_zero flag: eob, levels, signs, dequantization. <paramref name="matrixAt"/> is the block's quantizer matrix in the tables
+    /// (<see cref="MatrixAt"/>), or -1.
+    /// </summary>
     public static int ReadCoeffsTxbAfterSkip(
         ref Av1RangeDecoderGpuState r, ArrayView<byte> d, ArrayView<int> ctx, int cx, int upd, ArrayView<int> tab,
         ArrayView<int> coef, int coefAt, ArrayView<int> lv,
-        int tx, int plane, int txbCtx, int txType, int dqDc, int dqAc, int bitDepth, out int eobOut)
+        int tx, int plane, int txbCtx, int txType, int dqDc, int dqAc, int matrixAt, int bitDepth, out int eobOut)
     {
         eobOut = 0;
         int txsCtx = (T(tab, Av1Tables.TxsizeSqrMap, tx) + T(tab, Av1Tables.TxsizeSqrUpMap, tx) + 1) >> 1;
@@ -276,7 +279,8 @@ internal static partial class Av1ParseKernels
                 if (c == 0) dcVal = sign != 0 ? -level : level;
                 level &= 0xFFFFF;
                 culLevel += level;
-                int dqv = pos == 0 ? dqDc : dqAc;   // get_dqv without a quantizer matrix (pos: libaom passes scan[c])
+                int dqv = pos == 0 ? dqDc : dqAc;   // get_dqv (pos: libaom passes scan[c])
+                if (matrixAt >= 0) dqv = (tab[matrixAt + pos] * dqv + 16) >> 5;
                 long prod = (long)level * dqv;
                 int dq = (int)(prod & 0xFFFFFF);
                 dq >>= shift;
@@ -290,6 +294,13 @@ internal static partial class Av1ParseKernels
         else if (dcVal > 0) culLevel += 2 << CoeffContextBits;
         return culLevel;
     }
+
+    /// <summary>
+    /// av1_get_iqmatrix: where the quantizer matrix of a transform block is in the tables; -1 where every coefficient has the plane's step: at level 15, and for transform types that leave
+    /// a direction as it is (IDTX and the one-dimensional ones).
+    /// </summary>
+    public static int MatrixAt(ArrayView<int> tab, int level, int plane, int tx, int txType) =>
+        level >= 15 || txType >= 9 ? -1 : Av1Tables.QmInverse + (level * 2 + (plane > 0 ? 1 : 0)) * Av1Tables.QmLength + T(tab, Av1Tables.QmSizeAt, tx);
 
     /// <summary>av1_get_tx_scale: 1 for transforms of 512..1024 samples, 2 for 2048.. (64x64-class), else 0.</summary>
     private static int TxScale(int tx)

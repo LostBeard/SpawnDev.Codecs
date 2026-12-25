@@ -480,7 +480,8 @@ internal static partial class Av1ParseKernels
                     : (plane == 1 ? st[fm + Av1FrameMeta.DeltaQUDc] : st[fm + Av1FrameMeta.DeltaQVDc]), bitDepth);
                 int dqAc = AcQ(tab, segQ, plane == 0 ? 0
                     : (plane == 1 ? st[fm + Av1FrameMeta.DeltaQUAc] : st[fm + Av1FrameMeta.DeltaQVAc]), bitDepth);
-                cul = ReadCoeffsTxbAfterSkip(ref r, d, ctx, cx, upd, tab, coef, coefAt, loc, tx, plane, txbCtx, txType, dqDc, dqAc, bitDepth, out eob);
+                int level = lossless || st[fm + Av1FrameMeta.UsingQmatrix] == 0 ? 15 : st[fm + Av1FrameMeta.QmY + plane];
+                cul = ReadCoeffsTxbAfterSkip(ref r, d, ctx, cx, upd, tab, coef, coefAt, loc, tx, plane, txbCtx, txType, dqDc, dqAc, MatrixAt(tab, level, plane, tx, txType), bitDepth, out eob);
             }
             SetEntropyContexts(st, aAt, lAt, tab, tx, cul, toRight, toBottom, pbw, pbh, bc, br);
             if (eob > 0)

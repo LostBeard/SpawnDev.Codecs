@@ -1,6 +1,6 @@
 # SpawnDev.Codecs CHANGELOG
 
-## 1.1.22 (unreleased)
+## 1.1.23 (unreleased)
 
 - **WebM, MKV and MP4 films that are cut off give what is whole** (`MatroskaContainer.Frames`, `Mp4Demuxer`, `VideoLoaderGpu`, `WebMVideoLoaderGpu`, `AudioLoaderGpu`): a stopped download or
   recording gives every frame and packet up to its end, and `IsCutOff` says that there was more. Until now it was refused when it ended within a frame, and MP4 always. An MP4 file needs its index
@@ -328,6 +328,25 @@
 - SpawnDev.ILGPU 5.4.84 picks the worker count of small barrier dispatches on Wasm by timing: the WebP lossy encoder 2261 -> 1981 ms
   (512x384, Chrome); the other jobs within a few ms.
 - Requires SpawnDev.ILGPU 5.4.97.
+
+## 1.1.22 (unreleased)
+
+Fixes only, no new features. If your program reads or writes FLAC files on NVIDIA cards, please update.
+
+- **Fixed: a good FLAC file could fail with an "unspecified launch failure" on a slow NVIDIA card with CUDA, and make Windows restart
+  the graphics driver** (`FlacDecoderGpu`, `AudioLoaderGpu`; on a GeForce 940MX with 30 seconds of music). The MD5 that a FLAC file carries
+  took too long, and the driver got all of it at once. It takes much less time now and goes to the driver in small parts. The same MD5 is
+  part of writing a FLAC file (`FlacEncoderGpu`). The class `FlacMd5Kernels` is gone, and the kernels of `FlacStreamDecodeKernels` take
+  other arguments; the decoder and the encoder are used as before.
+- **Fixed: slow graphics cards could get more than two seconds of work at once, and Windows then restarts their driver** (all encoders and
+  decoders with many short steps; seen when a GeForce 940MX wrote FLAC). How much goes to the card at a time was a fixed number of steps.
+  It is now measured (`LaunchPacer`): on a fast card nothing changes, on a slow one the steps go in smaller groups.
+- **Fixed: a FLAC file whose header does not fit its frames could keep the decoder busy for long.** It throws an `InvalidDataException`.
+- **Fixed: AV1 films with quantizer matrices came out too sharp or too soft, without an error** (since AV1 files are read). Encoders
+  write such films when that option is on (`enable-qm` in libaom and SVT-AV1).
+- **Fixed: AV1 films from slow encoder settings could have slightly wrong edges**: where a block's transforms have more than one size, the
+  loop filter took one size for all.
+- Requires SpawnDev.EBML 3.1.2, and SpawnDev.ILGPU 5.4.80 as before.
 
 ## 1.1.21 (2026-12-24)
 
