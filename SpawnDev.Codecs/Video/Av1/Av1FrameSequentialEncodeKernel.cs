@@ -147,6 +147,12 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>The levels of the frame's quantizer matrices, four bits each for Y, U and V, as 15 less the level: 0, no matrices (Av1InterFrameEncoderGpu alone).</summary>
     public int Matrices;
 
+    /// <summary>Where the 16x16 positions' segments are in the encoder's constants; 0: the frame has no segments (Av1SegmentKernels; Av1InterFrameEncoderGpu alone).</summary>
+    public int SegmentMapAt;
+
+    /// <summary>1: no block reaches over two segments (a caller's map); 0: a larger block has one of its own; 2: that too, but blocks that are merged have the same one (skipped blocks say theirs).</summary>
+    public int SegmentsApart;
+
     /// <summary>Tile columns of the frame (<see cref="Av1TileLayout"/>).</summary>
     public int TileCols;
     /// <summary>Tile rows of the frame.</summary>

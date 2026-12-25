@@ -41,6 +41,7 @@ internal static class Av1TransformSplitKernels
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
         int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, bsize = mi[first + Av1Mi.BSize] - 1, largest = Av1LargeTransformKernels.TxOf(w4 * 4, h4 * 4);
+        args = Av1SegmentKernels.OfSegment(args, tab, mi[first + Av1Mi.Segment], false);
         int across = w4 >> 1, units = across * (h4 >> 1), ownType = p.AllTypes != 0 ? mi[first + Av1Mi.TxType] : 0;
         long whole = Av1LargeTransformKernels.Worth(args.Lambda, SplitPrice(tab, prices, bsize, largest, 0)), parts = Av1LargeTransformKernels.Worth(args.Lambda, SplitPrice(tab, prices, bsize, largest, 1));
         long one = 0, four = 0;   // the unit's, in one transform and in four
@@ -191,6 +192,7 @@ internal static class Av1TransformSplitKernels
         var p = args.P;
         int cols = Av1InterEncodeKernels.Cols16(p), pos = args.Start + i, miRow = pos / cols * 4, miCol = (pos - pos / cols * cols) * 4;
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
+        args = Av1SegmentKernels.OfSegment(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Segment], false);
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);

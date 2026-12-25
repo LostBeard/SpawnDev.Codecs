@@ -52,6 +52,7 @@ internal static class Av1BlockShapeKernels
         int cols = Av1InterEncodeKernels.Cols16(p), position = args.Start + i, row = position / cols, col = position - row * cols;
         int cols8 = p.FrameMiCols >> 1, rows8 = p.FrameMiRows >> 1, units = cols8 * rows8, positions = cols * ((p.FrameMiRows + 3) >> 2), first = row * 2 * cols8 + col * 2;
         int whole = vectors[PositionsAt(units) + position], shape = OneBlock;
+        args = Av1SegmentKernels.OfSegment(args, constants.SubView(Av1InterEncodeKernels.TabAt, constants.IntLength - Av1InterEncodeKernels.TabAt), constants[p.SegmentMapAt + position] & 7, false);
         if (!HasPair(vectors, p, position))
         {
             var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);

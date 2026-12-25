@@ -30,6 +30,8 @@ internal static class Av1TransformTypeKernels
     {
         var p = args.P;
         if (!Av1DropKernels.Locate(mi, p, args.Start + i, out int miRow, out int miCol, out int w4, out int h4)) return;
+        args = Av1SegmentKernels.OfSegment(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Segment], false);
+        p = args.P;
         int log4 = w4 < h4 ? w4 >> 1 : h4 >> 1, planes = Av1InterEncodeKernels.Planes(p);   // the largest square in it
         var work = ints.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
