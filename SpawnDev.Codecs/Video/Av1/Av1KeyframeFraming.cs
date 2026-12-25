@@ -539,8 +539,9 @@ internal static class Av1KeyframeFraming
             bool says = !continued || !quantizers.SegmentsHeld;
             if (continued)
             {
-                bw.WriteFlag(true);   // segmentation_update_map
-                bw.WriteFlag(false);  // segmentation_temporal_update
+                bool map = quantizers.SegmentMap != Av1SegmentMap.AsLast;
+                bw.WriteFlag(map);    // segmentation_update_map
+                if (map) bw.WriteFlag(quantizers.SegmentMap == Av1SegmentMap.AgainstLast);   // segmentation_temporal_update
                 bw.WriteFlag(says);   // segmentation_update_data: not where the frame's first reference has the same features
             }
             for (int s = 0; says && s < Av1Segments.Count; s++)

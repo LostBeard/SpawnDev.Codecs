@@ -111,6 +111,99 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// The map of segments coded against the last frame's: the same map again, a few positions of it changed, all of them, a frame without segments between, and as busy as the picture is. Every
+    /// frame decodes to the encoder's reconstruction here and in ffmpeg, which is the one of maps coded alone wherever skipped blocks have nothing of their segment; the inter frames take
+    /// fewer bytes; a frame that is taken back is coded again as it was; frames that go on from no other, or from one without segments, say their map alone.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_SegmentMapAgainstTheLast_DecodesToTheReconstruction()
+    {
+        const int w = 208, h = 146, positions = 13 * 10;
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };
+            var tiles = layouts.GetTileLayout(w, h);
+            // three maps: areas; the same but for five positions; every position in another segment than in the first
+            byte Of(int map, int i) => (byte)(map == 2 ? (i / 45 % 3 + 1 + i % 2) % 3 : map == 1 & i % 29 == 7 ? (i / 45 + 1) % 3 : i / 45 % 3);
+            using var maps = acc.Allocate1D(Enumerable.Range(0, 3 * positions).Select(i => Of(i / positions, i % positions)).ToArray());
+            int[] plan = { 0, 0, 1, 1, -1, 1, 2, 2, 0 };   // the map of each frame, -1: no segments
+            Av1Segments quantizers = new() { Quantizer = new[] { 0, -30, 25 }, Map = maps.View }, filters = new() { Quantizer = new[] { 10, 0, -10 }, FilterLevel = new[] { 0, -20, 12 }, Map = maps.View },
+                eight = new() { Quantizer = new[] { 0, 5, -5, 40, 0, -40, 25, 1 }, FilterLevel = new[] { 0, 0, 20, -20, 6, 0, -63, 63 } };
+            Av1InterFrameEncoderGpu Files() => VideoFileEncoderGpu.NewAv1Encoder(acc);
+            Av1InterFrameEncoderGpu Pairs() { var e = Files(); e.OlderReference = e.CompoundPrediction = true; e.OlderInterval = 2; return e; }
+            Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), grey = new(Monochrome: true);
+            var failures = new List<string>();
+            var ways = new int[3];
+            foreach (var (name, q, make, format, segments, compared, same) in new (string, int, Func<Av1InterFrameEncoderGpu>, Av1StreamFormat, Av1Segments, bool, bool)[]
+            {
+                ("quantizers", 60, Files, default, quantizers, true, true),
+                ("quantizers and filter levels, many skipped blocks", 150, Files, default, filters, true, true),
+                ("two references", 90, Pairs, default, quantizers, true, true),
+                ("4:4:4, 10 bits", 80, Files, deep, filters, true, true),
+                ("grey only, by activity", 80, Files, grey, Av1Segments.AdaptiveQuantization(0.4), true, true),
+                ("all eight by activity, with filter levels", 120, Files, default, eight, true, false),
+                ("no frame needs another's end", 60, () => { var e = Files(); e.FrameParallel = true; return e; }, default, quantizers, false, true),
+                ("fixed probabilities", 60, () => new(acc), default, quantizers, false, true),
+            })
+            {
+                try
+                {
+                    async Task<(List<byte[]> Units, List<byte[]> Recons, List<Av1SegmentMap> Ways)> EncodeAsync(bool against)
+                    {
+                        using var enc = make();
+                        (enc.Format, enc.MapsAgainstLast) = (format, against);
+                        var units = new List<byte[]>();
+                        var recons = new List<byte[]>();
+                        var codings = new List<Av1SegmentMap>();
+                        for (int f = 0; f < plan.Length; f++)
+                        {
+                            var (y, u, v) = Av1ReferencePicture(Av1NoisySample, w, h, f, format);
+                            enc.Segments = plan[f] < 0 ? null : segments;
+                            enc.SegmentMapStart = Math.Max(0, plan[f]) * positions;
+                            byte[] unit = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                            if (f is 1 or 3)
+                            {
+                                enc.UndoFrame();
+                                if (!(await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles)).AsSpan().SequenceEqual(unit)) failures.Add($"{name}: frame {f}, taken back, is coded another way");
+                            }
+                            units.Add(unit);
+                            recons.Add(await enc.ReadReconAsync());
+                            codings.Add(enc.LastSegmentMap);
+                        }
+                        return (units, recons, codings);
+                    }
+                    var alone = await EncodeAsync(false);
+                    var (units, recons, codings) = await EncodeAsync(true);
+                    for (int f = 0; f < plan.Length; f++) if (plan[f] >= 0 & f > 0) ways[(int)codings[f]]++;
+                    if (alone.Ways.Concat(compared ? new[] { codings[0], codings[4], codings[5] } : codings).Any(c => c != Av1SegmentMap.Alone)) failures.Add($"{name}: a map is coded against one that no decoder has: {string.Join(' ', codings)}");
+                    long before = alone.Units.Skip(1).Sum(x => (long)x.Length), after = units.Skip(1).Sum(x => (long)x.Length);
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: {plan.Length - 1} inter frames with maps coded alone {before} B, against the last {after} B: {string.Join(' ', codings)}");
+                    if (compared ? after >= before : after != before) failures.Add($"{name}: {after} B, {before} B with maps coded alone");
+                    using var dec = new Av1DecoderGpu(acc);
+                    for (int f = 0; f < plan.Length; f++)
+                    {
+                        if (same && !recons[f].AsSpan().SequenceEqual(alone.Recons[f])) failures.Add($"{name}, frame {f}: another picture than with maps coded alone");
+                        var decoded = await dec.DecodePacketAsync(units[f]);
+                        if (decoded == null || !decoded.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}, frame {f}: decodes to another picture than the encoder's reconstruction");
+                    }
+                    if (!FfmpegOracle.IsAvailable()) continue;
+                    var shown = FfmpegOracle.DecodeVideo(units.SelectMany(x => x).ToArray(), ".obu", format.Monochrome ? "gray" : format.Chroma == ChromaSampling.Yuv444 ? "yuv444p10le" : "yuv420p",
+                        format.Monochrome ? w * h : recons[0].Length);
+                    if (shown.Count != plan.Length) failures.Add($"{name}: ffmpeg decodes {shown.Count} of {plan.Length} frames");
+                    for (int f = 0; f < Math.Min(shown.Count, plan.Length); f++)
+                        if (!recons[f].AsSpan(0, shown[f].Length).SequenceEqual(shown[f])) failures.Add($"{name}, frame {f}: ffmpeg differs from the encoder's reconstruction");
+                }
+                catch (Exception e) { failures.Add($"{name}: {Cause(e)}"); }
+            }
+            for (int way = 0; way < 3; way++) if (ways[way] == 0) failures.Add($"no map is coded {(Av1SegmentMap)way}");
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// Superblocks with values of their own, in turn from frame to frame: quantizers from the finest to the coarsest; filter levels too, one a superblock and four; filter levels that follow the
     /// quantizer, with segments besides. Skipped superblocks keep those of the one before them.
     /// </summary>

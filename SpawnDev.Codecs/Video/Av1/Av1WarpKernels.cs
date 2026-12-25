@@ -25,8 +25,8 @@ internal static class Av1WarpKernels
     internal const int Warped = 2;
 
     /// <summary>
-    /// Mode info field of a block's first cell: 1 where a neighbour gives a sample for a model (the block then says one of three motion modes, where the frame allows warped motion). While
-    /// the blocks choose, every cell has its block's interpolation filters there. The decoder has something else in it (seg_id_predicted), which the encoder never codes.
+    /// Mode info field of a block's first cell: bit 0 is 1 where a neighbour gives a sample for a model (the block then says one of three motion modes, where the frame allows warped motion). While
+    /// the blocks choose, every cell has its block's interpolation filters there. The bits above are for the segments' map (<see cref="Av1SegmentKernels.OfLast"/>).
     /// </summary>
     internal const int MayWarp = Av1Mi.SegPredicted;
 
@@ -47,7 +47,7 @@ internal static class Av1WarpKernels
         if (Av1OverlapKernels.HasNeighbour(mi, p, miRow, miCol, w4, h4, rowStart, colStart))
             samples = Av1ParseKernels.FindSamplesCount(meta, 0, mi, tab, loc, 0, miRow, miCol, w4, h4, mi[own + Av1Mi.RefFrame], miRow > rowStart, miCol > colStart, colEnd, rowStart,
                 colStart, rowEnd, 0, 0);
-        if (choose == 0) mi[own + MayWarp] = samples > 0 ? 1 : 0;
+        if (choose == 0) mi[own + MayWarp] = (mi[own + MayWarp] & ~1) | (samples > 0 ? 1 : 0);
         else if (samples > 0)
         {
             int mv = mi[own + Av1Mi.Mv0], row = Av1Mv.Row(mv), col = Av1Mv.Col(mv), model = meta[Av1FrameMeta.WarpAt] + (miRow * p.FrameMiCols + miCol) * Av1Warp.WarpInts;
