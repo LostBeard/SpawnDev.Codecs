@@ -63,6 +63,8 @@
 - **NEW: AV1 films with quantizer matrices** (`VideoFileEncodeOptions.Av1QuantizerMatrices`; libaom's `enable-qm`, `qm-min`, `qm-max`): coarser steps for the fine detail whose errors are seen less.
 - **NEW: AV1 films with segments** (`VideoFileEncodeOptions.Av1Segments`): up to eight kinds of 16x16 positions, by a map on the accelerator (one for the film or one for each frame) or by how busy the
   picture is (`Av1Segments.AdaptiveQuantization()`), each with a quantizer and loop filter levels of its own, as VP8 and VP9 have them.
+- **NEW: AV1 films with a quantizer and loop filter levels for each superblock** (`VideoFileEncodeOptions.Av1Superblocks`; libaom's `deltaq-mode`, `deltalf-mode`): what each 64x64 pixels add to
+  `QIndex` and to the filter's levels, from the accelerator; also together with segments.
 - **AVIF animations are coded as films are** (`AvifEncoderGpu`): key frames with a finer quantizer than the frames predicted from them, and only the coefficients that are worth their bits.
 - **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
   byte. Now many threads prepare the message and the one only computes. API: `FlacMd5Kernels` is gone.

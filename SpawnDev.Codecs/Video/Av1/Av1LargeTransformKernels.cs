@@ -175,7 +175,7 @@ internal static class Av1LargeTransformKernels
             if (p.SegmentMapAt != 0) segment = (constants[p.SegmentMapAt + (miRow >> 2) * Av1InterEncodeKernels.Cols16(p) + (miCol >> 2)] >> (3 * (a.Log2 - 1))) & 7;
         }
         blocks[block * BlockInts] = state;
-        blocks[block * BlockInts + SegmentAt] = segment;
+        blocks[block * BlockInts + SegmentAt] = segment | Av1QuantizerSteps.IndexOf(constants, p, miRow, miCol, segment) << 3;
     }
 
     /// <summary>Residual: thread = sample; past the picture the difference at its last row and column goes on (Av1InterEncodeKernels.Residual).</summary>
@@ -243,7 +243,7 @@ internal static class Av1LargeTransformKernels
     {
         int block = Locate(i, a, out int plane, out int w, out int h, out int start, out int col, out int row);
         if (blocks[block * BlockInts] == 0) return;
-        a = Av1SegmentKernels.OfSegment(a, tab, blocks[block * BlockInts + SegmentAt]);
+        a = Av1QuantizerSteps.OfBlock(a, tab, blocks[block * BlockInts + SegmentAt] >> 3);
         int dc = plane == 0 ? a.QDc : plane == 1 ? a.P.UDc : a.P.VDc, ac = plane == 0 ? a.QAc : plane == 1 ? a.P.UAc : a.P.VAc;
         int c = work[i], q = i == start ? dc : ac, scale = Scale(w * h), high = h < 32 ? h : 32;   // (of 64 points the lower 32 frequencies are coded, with the matrix of 32)
         int matrixAt = (col < 32) & (row < 32) ? Av1InterEncodeKernels.MatrixOf(a.P, tab, plane, w, h, 0) : -1, step = Av1InterEncodeKernels.StepOf(tab, matrixAt, col * high + row, q);
@@ -381,7 +381,7 @@ internal static class Av1LargeTransformKernels
     {
         int block = BlockOf(i, a, out int miRow, out int miCol), record = block * BlockInts;
         if (blocks[record] == 0) return;
-        a = Av1SegmentKernels.OfSegment(a, tab, blocks[record + SegmentAt]);
+        a = Av1QuantizerSteps.OfBlock(a, tab, blocks[record + SegmentAt] >> 3);
         var p = a.P;
         int samples = BlockAt(p, block, a.Log2);
         long whole = 0;
@@ -511,7 +511,8 @@ internal static class Av1LargeTransformKernels
         mi[m + Av1Mi.TxSize] = a.Log2 + 1;
         mi[m + Av1Mi.InterTxSize] = a.Log2 + 1;
         mi[m + Av1Mi.Origin] = ((row & mask) << 16) | (col & mask);
-        mi[m + Av1Mi.Segment] = blocks[record + SegmentAt];
+        mi[m + Av1Mi.Segment] = blocks[record + SegmentAt] & 7;
+        mi[m + Av1Mi.QIndex] = blocks[record + SegmentAt] >> 3;
         mi[m + Av1Mi.Skip] = (y | u | v) == 0 ? 1 : 0;
         Av1InterEncodeKernels.SlotOf(p, row, col, a.CoefStride, out _, out int slotBase);
         coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, 0, row, col)] = y;

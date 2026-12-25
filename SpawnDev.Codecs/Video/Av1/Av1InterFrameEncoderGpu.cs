@@ -63,16 +63,20 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>>? _countSkipModes;
     // segments
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, int, int>? _placeSegments;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _segmentActivity, _segmentCells;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _segmentActivity;
     private Action<Index1D, ArrayView<int>, int>? _meanActivity;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>? _segmentsByActivity;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int>? _countSegments;
     private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>? _settleSegments;
     private MemoryBuffer1D<int, Stride1D.Dense>? _activity, _segmentCounts;
     private int _segmentMapAt;   // in _constants
-    private int[] _segmentSteps = System.Array.Empty<int>();   // what the tables' copies have
-    /// <summary>Where the prices are in <c>_intraTables</c>: behind the tables and the segments' steps.</summary>
-    private const int IntraPricesAt = Av1SegmentKernels.StepsAt + Av1SegmentKernels.Length;
+    // superblocks with quantizers and filter levels of their own; the steps of every quantizer index, for them and for segments
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1SuperblockArgs>? _placeSuperblocks;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _settleSuperblocks, _superblockLevels, _blockQuantizers;
+    private int _superblocksAt;   // in _constants
+    private (int Bits, Av1QuantizerDeltas Deltas, int Inter, int Intra) _stepsFor;   // what the tables' copies have the steps of
+    /// <summary>Where the prices are in <c>_intraTables</c>: behind the tables and the quantizers' steps.</summary>
+    private const int IntraPricesAt = Av1QuantizerSteps.StepsAt + Av1QuantizerSteps.Length;
 
     /// <summary>The segments of the last frame, or of the one that is being coded; null: it has none.</summary>
     internal Av1FrameSegments? LastSegments { get; private set; }
@@ -82,6 +86,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>Where the next frame's part of <see cref="Av1Segments.Map"/> starts.</summary>
     internal int SegmentMapStart;
+
+    /// <summary>What each superblock adds to the frame's quantizer and filter levels. Null: nothing. May change between frames.</summary>
+    internal Av1SuperblockOptions? Superblocks;
+
+    /// <summary>The next frame's first superblock in the values of <see cref="Superblocks"/>.</summary>
+    internal int SuperblockStart;
+
+    /// <summary>What the last frame's header says of its superblocks, or that of the one that is being coded.</summary>
+    internal Av1FrameSuperblocks LastSuperblocks { get; private set; }
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _filterErrors = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _chooseFilter = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyFilter = null!;
@@ -382,7 +395,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     internal Av1QuantizerMatrices? Matrices;
 
     /// <summary>The inter blocks' residual comes from the pass that knows transform types, which alone knows matrices.</summary>
-    private bool TypedResiduals => TransformTypes | Matrices != null | Segments != null;
+    private bool TypedResiduals => TransformTypes | Matrices != null | Segments != null | Superblocks != null;
 
     /// <summary>The loop filter gets levels of its own for each direction of edges, for U and for V: how many times it looks closer (<see cref="Av1LoopFilterGpu.Rounds"/>).</summary>
     internal int FilterLevelRounds;
@@ -669,7 +682,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _vectorCount = accelerator.Allocate1D<int>(1);
         _shapeCount = accelerator.Allocate1D<int>(Av1BlockShapeKernels.Shapes);
         _splitCount = accelerator.Allocate1D<int>(Av1TransformSplitKernels.Counts);
-        var tables = new int[Av1TableData.Data.Length + Av1SegmentKernels.Length];   // the segments' steps behind them
+        var tables = new int[Av1TableData.Data.Length + Av1QuantizerSteps.Length];   // the steps of every quantizer index behind them
         Av1TableData.Data.CopyTo(tables, 0);
         _tables = accelerator.Allocate1D(tables);
         var intraTables = new int[IntraPricesAt + Av1LargeTransformKernels.PricesLength];
@@ -1245,7 +1258,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
             SlotsOf(known, target, hidden), pairs, TransformTypes & baseQIndex > 0,
             (OverlappedBlocks | UsesWarpedMotion) & baseQIndex > 0, SkipModes: pairs & _hints, SelectTransforms: SplitTransforms & baseQIndex > 0, Warps: UsesWarpedMotion & baseQIndex > 0, EarlierVectors: ProjectVectors(known)));
-        await PlaceSegmentsAsync(Segments);
+        await PlaceQuantizersAsync(Segments, Superblocks);
         int choiceStep = await ChoiceStepAsync(baseQIndex), newMvCost = choiceStep * 3 / 2;   // as the VP9 encoder's cost of a coded vector
         int second = ahead ? Av1InterEncodeKernels.AheadFrame : Av1InterEncodeKernels.OlderFrame;   // LAST_FRAME's partner in a block of two references
         if (older | ahead)
@@ -1359,7 +1372,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             if (LastSyntax.SelectTransforms) splitCount = _splitCount.CopyToHostAsync();
         }
         await DecideModesAsync();   // before the filter, which knows the blocks' sizes
-        SettleSegments();
+        SettleQuantizers();
         if (LumaSteps != null) await KeepLumaAsync("before the filters");
         await FilterAsync();
         int warps = warpCount != null ? (await warpCount)[0] : 0, newPairs = maskCount != null ? (await maskCount)[1] : 0, overlaps = overlapCount != null ? (await overlapCount)[0] : 0;
@@ -1721,7 +1734,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _p.AllTypes = IntraTypes & TransformTypes & _p.BaseQIndex > 0 ? 1 : 0;   // a key frame's header says the reduced sets, unless its blocks choose from all
         _fill(new Index1D(checked((int)_mvs!.Length)), _mvs.View, Av1InterEncodeKernels.IntraBlock);
         LastIntraPositions = checked((int)_mvs.Length);
-        await PlaceSegmentsAsync(Segments);
+        await PlaceQuantizersAsync(Segments, Superblocks);
         PlaceBlocks();   // every block intra (DC so far) and skipped so far
         bool lossless = _p.BaseQIndex == 0;
         if (PricesIntra | lossless) StartPrices(keyFrame: true);
@@ -1730,7 +1743,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         {
             await ReconstructIntraAsync(new LaunchPacer(_acc), DcStep(_p.BaseQIndex), AcStep(_p.BaseQIndex), keyFrame: true);
             FindSkipped(keyFrame: true);
-            SettleSegments();
+            SettleQuantizers();
         }
         await FilterAsync(keyFrame: true);
         int length = await EncodeSymbolsAsync(_p.Width, _p.Height, tiles, output, target: 0, keyFrame: true);
@@ -1791,10 +1804,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int bOffset, bLen;
         byte[] framing = keyFrame
             ? Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
-                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices, LastSegments))
+                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices, LastSegments, Superblocks: LastSuperblocks))
             : Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
                 LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax,
-                new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices, LastSegments, LastSegments != null && LastSegments.Same(_references.Segments[LastSyntax.Slots.Last])));
+                new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices, LastSegments, LastSegments != null && LastSegments.Same(_references.Segments[LastSyntax.Slots.Last]), LastSuperblocks));
         if (_blob == null || _blob.Length < framing.Length)
         {
             _blob?.Dispose();
@@ -2203,7 +2216,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _references = InReach(_references, _hint);
         SetSyntax(new(Slots: SlotsOf(_references, _references.Last, hidden: false)));
         PlaceReferences(_references);
-        await PlaceSegmentsAsync(null);
+        await PlaceQuantizersAsync(null, null);
         PlaceBlocks();   // every block skipped
         StartPrices();
         await DecideModesAsync();
@@ -2224,7 +2237,68 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         var cells = new Index1D(_p.FrameMiCols * _p.FrameMiRows);
         _modeInfo(cells, _mi!.View, _mvs!.View, _mvs8!.View, _p);
-        if (_p.SegmentMapAt != 0) _segmentCells!(cells, _constants!.View, _mi.View, _p);
+        if ((_p.SegmentMapAt | _p.SuperblocksAt) != 0) _blockQuantizers!(cells, _constants!.View, _mi.View, _p);
+    }
+
+    /// <summary>
+    /// The quantizers of the frame's blocks where they are not all the frame's: its <paramref name="segments"/>, its <paramref name="superblocks"/>, and the steps of every quantizer index.
+    /// </summary>
+    private async Task PlaceQuantizersAsync(Av1Segments? segments, Av1SuperblockOptions? superblocks)
+    {
+        await PlaceSegmentsAsync(segments);
+        await PlaceSuperblocksAsync(superblocks);
+        if ((_p.SegmentMapAt | _p.SuperblocksAt) == 0) return;
+        _blockQuantizers ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1QuantizerSteps.CellsKernel);
+        var now = (Format.BitDepth, QuantizerDeltas, DropLambdaDivisor, IntraLambdaDivisor);
+        if (now == _stepsFor) return;
+        var of = _p;
+        var steps = new int[Av1QuantizerSteps.Length];
+        for (int index = 0; index < 256; index++)
+        {
+            int ac = AcStep(index);
+            ChromaSteps(ref of, index, QuantizerDeltas);
+            new[] { Av1DequantTables.DcQuantQtx(index, QuantizerDeltas.YDc, Format.BitDepth), ac, of.UDc, of.UAc, of.VDc, of.VAc, of.UWorth, of.VWorth, DropLambda(ac), IntraLambda(ac) }
+                .CopyTo(steps, index * Av1QuantizerSteps.StepInts);
+        }
+        await _acc.SynchronizeAsync();   // (what was launched before may still read the last ones)
+        foreach (var (buffer, tables) in new[] { (_tables, 0), (_intraTables, 0), (_constants!, Av1InterEncodeKernels.TabAt) })
+            buffer.View.SubView(tables + Av1QuantizerSteps.StepsAt, steps.Length).CopyFromCPU(steps);
+        _stepsFor = now;
+    }
+
+    /// <summary>What each superblock of the frame wants, to <c>_constants</c>; null, or a lossless frame: they have the frame's quantizer and filter levels.</summary>
+    private async Task PlaceSuperblocksAsync(Av1SuperblockOptions? superblocks)
+    {
+        var now = superblocks == null || _p.BaseQIndex == 0 ? default : superblocks.InHeader;
+        _p.SuperblocksAt = now.QuantizerStep == 0 ? 0 : _superblocksAt;
+        if (now.QuantizerStep != 0)
+        {
+            if (_settleSuperblocks == null)
+            {
+                var a = _acc;
+                await KernelLoadBatch.TogetherAsync(a,
+                    async () => _placeSuperblocks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1SuperblockArgs>(Av1SuperblockKernels.PlaceKernel),
+                    async () => _superblockLevels = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1SuperblockKernels.LevelsKernel),
+                    async () => _settleSuperblocks = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1SuperblockKernels.SettleKernel));
+            }
+            int count = ((_p.FrameMiCols + 15) >> 4) * ((_p.FrameMiRows + 15) >> 4);
+            superblocks!.CheckLength(count, SuperblockStart);
+            // (a view of its own for what is not there: a kernel's arguments must not be parts of one buffer)
+            _placeSuperblocks!(new Index1D(count), superblocks.Quantizer ?? _tables.View, superblocks.FilterLevel ?? _intraTables.View, _constants!.View, new Av1SuperblockArgs
+            {
+                QuantizersFrom = superblocks.Quantizer != null ? SuperblockStart : -1,
+                Levels = superblocks.FilterLevel != null ? superblocks.FilterLevelsApart ? 4 : 1 : superblocks.FilterFollowsQuantizer ? -1 : 0,
+                LevelsFrom = superblocks.FilterLevelsApart ? checked(SuperblockStart * 4) : SuperblockStart,
+                QuantizerStep = System.Numerics.BitOperations.Log2((uint)superblocks.QuantizerStep), FilterStep = System.Numerics.BitOperations.Log2((uint)superblocks.FilterStep),
+                BaseQIndex = _p.BaseQIndex, At = _superblocksAt,
+            });
+        }
+        if (now == LastSuperblocks) return;
+        foreach (var (buffer, at) in new[] { (_constants!, Av1InterEncodeKernels.MetaAt), (_meta!, 0) })
+            foreach (var (slot, value) in new[] { (Av1FrameMeta.DeltaQPresent, now.QuantizerStep != 0 ? 1 : 0), (Av1FrameMeta.DeltaQRes, now.QuantizerStep), (Av1FrameMeta.DeltaLfPresent, now.FilterStep != 0 ? 1 : 0),
+                         (Av1FrameMeta.DeltaLfRes, now.FilterStep), (Av1FrameMeta.DeltaLfMulti, now.FilterLevelsApart ? 1 : 0) })
+                _fill(new Index1D(1), buffer.View.SubView(at + slot, 1), value);
+        LastSuperblocks = now;
     }
 
     /// <summary>
@@ -2262,20 +2336,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _p.SegmentsApart = now == null ? 0 : segments!.Map != null ? 1 : now.BeforeSkip ? 2 : 0;
         if (now != null)
         {
-            var of = _p;
-            var steps = new int[Av1SegmentKernels.Length];
-            for (int s = 0; s < Av1Segments.Count; s++)
-            {
-                int index = now.QuantizerIndex(s, _p.BaseQIndex), ac = AcStep(index);
-                ChromaSteps(ref of, index);
-                new[] { DcStep(index), ac, of.UDc, of.UAc, of.VDc, of.VAc, of.UWorth, of.VWorth, DropLambda(ac), IntraLambda(ac) }.CopyTo(steps, s * Av1SegmentKernels.StepInts);
-            }
-            if (!steps.AsSpan().SequenceEqual(_segmentSteps))
-            {
-                foreach (var (buffer, tables) in new[] { (_tables, 0), (_intraTables, 0), (_constants!, Av1InterEncodeKernels.TabAt) })
-                    buffer.View.SubView(tables + Av1SegmentKernels.StepsAt, steps.Length).CopyFromCPU(steps);
-                _segmentSteps = steps;
-            }
             if (!now.Same(LastSegments))
             {
                 var meta = new int[Av1FrameMeta.SegFeatureData + now.Data.Length - Av1FrameMeta.SegEnabled];
@@ -2297,9 +2357,17 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         LastSegments = now;
     }
 
-    /// <summary>The skipped blocks' segments, where they do not say them: those a decoder predicts. Once all blocks have their sizes and skip flags, before the loop filter.</summary>
-    private void SettleSegments()
+    /// <summary>
+    /// What a decoder has for skipped blocks, which do not say it: the segment it predicts, the quantizer and filter levels of the superblock before. Once all blocks have their sizes and
+    /// skip flags, before the loop filter.
+    /// </summary>
+    private void SettleQuantizers()
     {
+        if (_p.SuperblocksAt != 0)
+        {
+            _settleSuperblocks!(new Index1D(_tiles.TileCount), _constants!.View, _mi!.View, _p);
+            if (LastSuperblocks.FilterStep != 0) _superblockLevels!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _constants.View, _mi.View, _p);
+        }
         if (LastSegments is { BeforeSkip: false }) _settleSegments!(new Index1D(_tiles.TileCount), _mi!.View, _p);
     }
 
@@ -2314,7 +2382,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => _meanActivity = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Vp8.Vp8InterEncodeKernels.MeanActivityKernel),
             async () => _segmentsByActivity = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp9.Vp9SegmentKernels.ByActivityKernel),
             async () => _countSegments = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Av1SegmentKernels.CountKernel),
-            async () => _segmentCells = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1SegmentKernels.CellsKernel),
             async () => _settleSegments = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1SegmentKernels.SettleKernel));
     }
 
@@ -2704,7 +2771,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _segmentMapAt = constants.Length;   // the segments of the 16x16 positions
         System.Array.Resize(ref constants, constants.Length + Av1InterEncodeKernels.Cols16(_p) * ((_p.FrameMiRows + 3) >> 2));
         LastSegments = null;
-        _segmentSteps = System.Array.Empty<int>();
+        _superblocksAt = constants.Length;   // what the superblocks want, then what decoders hold after each
+        System.Array.Resize(ref constants, constants.Length + 2 * Av1SuperblockKernels.Ints * ((_p.FrameMiCols + 15) >> 4) * ((_p.FrameMiRows + 15) >> 4));
+        LastSuperblocks = default;
+        _stepsFor = default;
         _fieldAt = constants.Length;   // the motion field, then the numbers of its projections
         _passesAt = _fieldAt + Av1MotionField.FieldInts(_p.FrameMiRows, _p.FrameMiCols);
         _passes = System.Array.Empty<int>();
@@ -2805,14 +2875,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The steps of U and V at the frame's quantizer index, and what a bit is worth there: the squared error it may cost goes with the square of the step.</summary>
     private void SetChromaSteps()
     {
-        ChromaSteps(ref _p, _p.BaseQIndex);
+        ChromaSteps(ref _p, _p.BaseQIndex, _p.BaseQIndex == 0 ? default : QuantizerDeltas);
         _p.Matrices = new Av1PlaneQuantizers(QuantizerDeltas, Matrices).LevelsAt(_p.BaseQIndex) is { } m ? (15 - m.Y) | (15 - m.U) << 4 | (15 - m.V) << 8 : 0;
     }
 
-    private void ChromaSteps(ref Av1FrameSeqEncodeParams p, int index)
+    private void ChromaSteps(ref Av1FrameSeqEncodeParams p, int index, Av1QuantizerDeltas d)
     {
         int bits = Format.BitDepth;
-        var d = index == 0 ? default : QuantizerDeltas;
         p.UDc = Av1DequantTables.DcQuantQtx(index, d.UDc, bits); p.UAc = Av1DequantTables.AcQuantQtx(index, d.UAc, bits);
         p.VDc = Av1DequantTables.DcQuantQtx(index, d.VDc ?? d.UDc, bits); p.VAc = Av1DequantTables.AcQuantQtx(index, d.VAc ?? d.UAc, bits);
         long luma = (long)AcStep(index) * AcStep(index);

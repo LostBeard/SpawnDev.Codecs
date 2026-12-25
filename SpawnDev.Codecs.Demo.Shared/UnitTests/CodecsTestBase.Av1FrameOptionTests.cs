@@ -109,6 +109,52 @@ public abstract partial class CodecsTestBase
         finally { few?.Dispose(); all?.Dispose(); }
     }
 
+    /// <summary>
+    /// Superblocks with values of their own, in turn from frame to frame: quantizers from the finest to the coarsest; filter levels too, one a superblock and four; filter levels that follow the
+    /// quantizer, with segments besides. Skipped superblocks keep those of the one before them.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_Superblocks_DecodeToTheReconstruction()
+    {
+        MemoryBuffer1D<int, Stride1D.Dense>? quantizers = null, levels = null;
+        MemoryBuffer1D<byte, Stride1D.Dense>? map = null;
+        (Av1SuperblockOptions Superblocks, Av1Segments? Segments)[] kinds = System.Array.Empty<(Av1SuperblockOptions, Av1Segments?)>();
+        int turn = 0;
+        try
+        {
+            await Av1ChoiceAsync("superblocks", Av1AreasSample, (enc, on) =>
+            {
+                if (quantizers == null)
+                {
+                    // for every size of picture: the harness's have 12 to 30 superblocks
+                    quantizers = enc.Device.Allocate1D(new[] { -20, 0, 35, -300, 3, 300, -7, 60, -60, 0, 0, 90, -90, 1, 17, -33 }.Concat(Enumerable.Range(0, 48).Select(i => i * 37 % 121 - 60)).ToArray());
+                    levels = enc.Device.Allocate1D(Enumerable.Range(0, 256).Select(i => i * 29 % 150 - 75).ToArray());
+                    map = enc.Device.Allocate1D(Enumerable.Range(0, 1024).Select(i => (byte)(i / 5 % 3)).ToArray());
+                    kinds = new (Av1SuperblockOptions, Av1Segments?)[]
+                    {
+                        (new() { Quantizer = quantizers.View }, null),
+                        (new() { Quantizer = quantizers.View, FilterLevel = levels.View, QuantizerStep = 1, FilterStep = 1 }, null),
+                        (new() { FilterLevel = levels.View, FilterLevelsApart = true, QuantizerStep = 8, FilterStep = 4 }, null),
+                        (new() { Quantizer = quantizers.View, FilterFollowsQuantizer = true, QuantizerStep = 2 },
+                            new() { Quantizer = new[] { 0, -30, 25 }, FilterLevel = new[] { 0, 9 }, Map = map.View }),
+                    };
+                }
+                (enc.Superblocks, enc.Segments) = on ? kinds[turn % kinds.Length] : (null, null);
+            }, async enc =>
+            {
+                int[] mi = await enc.ReadModeInfoAsync();
+                int own = 0, skipped = 0;
+                for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
+                    if (mi[m + Av1Mi.Skip] != 0) skipped++; else if (mi[m + Av1Mi.QIndex] != mi[Av1Mi.QIndex] | mi[m + Av1Mi.DeltaLf] != mi[Av1Mi.DeltaLf]) own++;
+                bool has = enc.LastSuperblocks.QuantizerStep != 0;
+                turn++;
+                (enc.Superblocks, enc.Segments) = kinds[turn % kinds.Length];
+                return new[] { has ? 1 : 0, own, skipped };
+            }, double.PositiveInfinity);   // (quantizers scattered over the picture without a reason: what they cost says nothing)
+        }
+        finally { quantizers?.Dispose(); levels?.Dispose(); map?.Dispose(); }
+    }
+
     /// <summary>A region of interest: with a map its part of the picture is closer to the source than without, the rest farther from it.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task Av1InterFrameEncoder_SegmentMap_MakesItsRegionBetter()
@@ -223,10 +269,12 @@ public abstract partial class CodecsTestBase
                 return pictures;
             }
             // one map for the clip, and one for each picture
-            const int positions = 9 * 6;
+            const int positions = 9 * 6, superblocks = 3 * 2;
+            using var quantizers = acc.Allocate1D(Enumerable.Range(0, superblocks * frames).Select(i => i % 3 == i / superblocks % 3 ? -48 : 12).ToArray());
+            using var levels = acc.Allocate1D(Enumerable.Range(0, superblocks * frames).Select(i => i % 5 * 4 - 8).ToArray());
             using var maps = acc.Allocate1D(Enumerable.Range(0, positions * frames).Select(i => (byte)(i % 9 < 3 + i / positions ? 2 : 0)).ToArray());
-            VideoFileEncodeOptions With(Av1FilterOptions? filter = null, Av1QuantizerDeltas quantizer = default, Av1QuantizerMatrices? matrices = null, Av1Segments? segments = null)
-                => new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM, QIndex = 120, FrameChannels = 3, Av1Filter = filter, Av1QuantizerDeltas = quantizer, Av1QuantizerMatrices = matrices, Av1Segments = segments };
+            VideoFileEncodeOptions With(Av1FilterOptions? filter = null, Av1QuantizerDeltas quantizer = default, Av1QuantizerMatrices? matrices = null, Av1Segments? segments = null, Av1SuperblockOptions? superblocks = null)
+                => new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM, QIndex = 120, FrameChannels = 3, Av1Filter = filter, Av1QuantizerDeltas = quantizer, Av1QuantizerMatrices = matrices, Av1Segments = segments, Av1Superblocks = superblocks };
             var plain = await PicturesAsync("default", With());
             foreach (var (name, options) in new[]
             {
@@ -239,6 +287,9 @@ public abstract partial class CodecsTestBase
                 ("a region by a map for each picture", With(segments: new() { Quantizer = new[] { 20, 0, -40 }, FilterLevel = new[] { 10 }, Map = maps.View })),
                 ("adaptive quantization", With(segments: Av1Segments.AdaptiveQuantization())),
                 ("a region by a map for each picture, with hidden frames", With(segments: new() { Quantizer = new[] { 20, 0, -40 }, Map = maps.View }) with { AltRefInterval = 3, AltRefLevels = 2 }),
+                ("a quantizer for each superblock", With(superblocks: new() { Quantizer = quantizers.View.SubView(0, superblocks), FilterFollowsQuantizer = true })),
+                ("a quantizer and a filter level for each superblock of each picture", With(superblocks: new() { Quantizer = quantizers.View, FilterLevel = levels.View })),
+                ("a quantizer for each superblock of each picture, with hidden frames and adaptive quantization", With(segments: Av1Segments.AdaptiveQuantization(), superblocks: new() { Quantizer = quantizers.View }) with { AltRefInterval = 3 }),
                 ("filter deltas", With(new() { ReferenceDeltas = new[] { 12, -10, 0, 0, -10, 0, 0, -10 }, ModeDeltas = new[] { -12, 12 } })),
             })
                 if (plain.Zip(await PicturesAsync(name, options)).All(p => p.First.AsSpan().SequenceEqual(p.Second))) failures.Add($"{name}: the option changes nothing");
@@ -249,6 +300,8 @@ public abstract partial class CodecsTestBase
             if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(quantizer: new(UAc: 64)))) == null) failures.Add("a wrong quantizer delta is not refused");
             foreach (var wrong in new Av1Segments[] { new() { Quantizer = new int[9] }, new() { Quantizer = new[] { 256 } }, new() { FilterLevel = new[] { -64 } }, new() { Map = maps.View.SubView(0, 50) } })
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(segments: wrong))) == null) failures.Add("wrong segments are not refused");
+            foreach (var wrong in new Av1SuperblockOptions[] { new() { QuantizerStep = 3 }, new() { FilterStep = 16 }, new() { FilterLevelsApart = true }, new() { Quantizer = quantizers.View.SubView(0, 5) }, new() { Quantizer = quantizers.View, FilterLevel = levels.View.SubView(0, superblocks) } })
+                if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(superblocks: wrong))) == null) failures.Add("wrong superblock values are not refused");
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }

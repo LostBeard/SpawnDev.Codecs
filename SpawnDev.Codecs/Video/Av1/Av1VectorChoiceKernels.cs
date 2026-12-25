@@ -47,7 +47,7 @@ internal static class Av1VectorChoiceKernels
             var loc = ints.SubView(LocAt, Av1InterEncodeKernels.LocInts);
             var tables = constants.SubView(Av1InterEncodeKernels.TabAt, constants.IntLength - Av1InterEncodeKernels.TabAt);
             Av1InterEncodeKernels.SlotOf(p, miRow, miCol, 0, out var tile, out _);
-            args = Av1SegmentKernels.OfSegment(args, tables, mi[own + Av1Mi.Segment], false);
+            args = Av1QuantizerSteps.OfBlock(args, tables, mi[own + Av1Mi.QIndex], false);
             bool highPrecision = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowHp] != 0;
             int count = Av1InterEncodeKernels.FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(from, second), tile, out int modeContext);
 
