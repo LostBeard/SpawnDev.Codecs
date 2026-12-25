@@ -170,6 +170,8 @@ public sealed record VideoFileEncodeOptions
     public Av1FilterOptions? Av1Filter { get; init; }
     /// <summary>AV1: what is added to <see cref="QIndex"/> for luma DC and for chroma, such as a finer chroma quantizer. The default: nothing.</summary>
     public Av1QuantizerDeltas Av1QuantizerDeltas { get; init; }
+    /// <summary>AV1: coarser steps for the frequencies whose errors are seen less, as libaom's enable-qm: <c>new()</c> for its levels 5 to 9. Null: every frequency has the plane's step.</summary>
+    public Av1QuantizerMatrices? Av1QuantizerMatrices { get; init; }
     /// <summary>
     /// VP8: the token partitions of a frame, 1, 2, 4 or 8: a decoder can read each with its own thread; every one past the first costs a frame
     /// about seven bytes. The pictures are the same. Null: 1, from 640x480 on 4, from 1280x720 on 8.
@@ -544,6 +546,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             GrainOf(options, width, height, lossless: q == 0);   // (throws where the options do not go together)
             options.Av1Filter?.Check();
             options.Av1QuantizerDeltas.Check();
+            options.Av1QuantizerMatrices?.Check();
             Av1GrainEstimatorGpu.Check(options.Av1DenoiseLevel, nameof(VideoFileEncodeOptions.Av1DenoiseLevel), options.Av1FilmGrainIso != null || options.Av1FilmGrain != null, lossless: q == 0);
         }
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
@@ -647,18 +650,19 @@ public sealed class VideoFileEncoderGpu : IDisposable
     internal double? KeyStepRatio;
 
     /// <summary>
-    /// How many times finer the step of a key frame is by itself: 1 for VP8 and VP9 without a bitrate, <see cref="VideoRateControl.UsualKeyFiner"/> with one. What an AV1 key frame shows
-    /// better, every frame predicted from it shows better too, and skips more of its blocks: half the step took 2.9 and 6.0 % off foreman's and news' bytes at the same quality (17 frames,
-    /// 2026-12-25), a third of it is 3.5 and 4.1 % worse than half (30 frames: 2.1 and 2.9 %). With few frames between the key frames there is less to win.
+    /// How many times finer the step of a key frame is by itself: for VP8 and VP9 with a bitrate <see cref="VideoRateControl.UsualKeyFiner"/>, for VP8 without one 1. What a key frame shows
+    /// better, every frame predicted from it shows better too, and skips more of its blocks. AV1: half the step took 2.9 and 6.0 % off foreman's and news' bytes at the same quality (17 frames,
+    /// 2026-12-25), a third of it is 3.5 and 4.1 % worse than half (30 frames: 2.1 and 2.9 %). VP9: half the step 7.6 and 8.6 % (30 frames), with golden frames of a finer step too no more. With
+    /// few frames between the key frames there is less to win.
     /// </summary>
     private static double KeyFiner(VideoCodec codec, int keyInterval, bool bitrate)
-        => codec != VideoCodec.Av1 ? bitrate ? VideoRateControl.UsualKeyFiner : 1 : 1 + (Av1KeyFiner - 1) * Math.Min(1, (keyInterval - 1) / 16.0);
+        => codec != VideoCodec.Av1 && bitrate ? VideoRateControl.UsualKeyFiner : codec == VideoCodec.Vp8 ? 1 : 1 + (FilmKeyFiner - 1) * Math.Min(1, (keyInterval - 1) / 16.0);
 
     /// <summary>AV1: <see cref="Av1InterFrameEncoderGpu.IntraLambdaDivisor"/> where the intra blocks' levels are trimmed by their price.</summary>
     internal const int Av1IntraLambdaDivisor = 16;
 
-    /// <summary>AV1: a key frame's step against that of the 16 frames or more that follow it.</summary>
-    private const double Av1KeyFiner = 2;
+    /// <summary>AV1 and VP9: how many times finer a key frame's step is than that of the 16 frames or more that follow it.</summary>
+    private const double FilmKeyFiner = 2;
 
     /// <summary>AV1: the quantizer index of the first of <paramref name="frames"/> frames, where the others have <paramref name="index"/>.</summary>
     internal static int Av1KeyIndex(int index, int frames, int bitDepth)
@@ -803,6 +807,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             _av1Inter.Restart();
             _av1Inter.Filter = vp8Options.Av1Filter;
             _av1Inter.QuantizerDeltas = vp8Options.Av1QuantizerDeltas;
+            _av1Inter.Matrices = vp8Options.Av1QuantizerMatrices;
             _av1Inter.FramesAhead = vp8Options.AltRefInterval == null ? 0 : vp8Options.AltRefLevels;
             _av1Inter.CompoundPrediction = vp8Options.AltRefInterval != null;
             _av1Inter.OrderHints = !(vp8Options.AltRefInterval >= Av1OrderHints.Reach);   // they cannot count farther

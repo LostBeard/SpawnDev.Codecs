@@ -50,6 +50,20 @@ public abstract partial class CodecsTestBase
         => Av1ChoiceAsync("a quantizer for each plane", Av1AreasSample, (enc, on) => enc.QuantizerDeltas = on ? new(-12, -30, -24, 20, 28) : default,
             enc => Task.FromResult(new[] { enc.QuantizerDeltas.Separate ? 1 : 0 }), 1.6);
 
+    /// <summary>
+    /// Quantizer matrices, from the steepest (level 0) to a flat one: levels are chosen by the steps the decoder has, in every size and type of transform, with V's level apart from U's.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_QuantizerMatrices_DecodeToTheReconstruction()
+    {
+        foreach (var matrices in new Av1QuantizerMatrices[] { new(0, 0), new(2, 14) })
+            await Av1ChoiceAsync($"quantizer matrices {matrices.Least} to {matrices.Most}", Av1AreasSample, (enc, on) =>
+            {
+                enc.Matrices = on ? matrices : null;
+                enc.QuantizerDeltas = on && matrices.Most > 0 ? new(0, -20, -20, 40, 40) : default;
+            }, enc => Task.FromResult(new[] { enc.Matrices != null ? 1 : 0 }), 2);
+    }
+
     /// <summary>A finer chroma quantizer gives better chroma for more bytes, a coarser one the contrary, and luma stays as it is.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task Av1InterFrameEncoder_ChromaQuantizer_ChangesChroma()
@@ -99,7 +113,12 @@ public abstract partial class CodecsTestBase
         try
         {
             const int w = 144, h = 96, frames = 4;
-            var clip = Enumerable.Range(0, frames).Select(n => Vp9AppearingPatchesFrame(w, h, n).Y.Select(p => p / 255f).ToArray()).ToList();
+            // in colour, or a quantizer of chroma's had nothing to change: G is what R shows, seen in a mirror, B the opposite of R
+            var clip = Enumerable.Range(0, frames).Select(n =>
+            {
+                byte[] patches = Vp9AppearingPatchesFrame(w, h, n).Y;
+                return Enumerable.Range(0, w * h * 3).Select(i => i / 3).Select((at, i) => (i % 3 == 0 ? patches[at] : i % 3 == 1 ? patches[at / w * w + w - 1 - at % w] : 255 - patches[at]) / 255f).ToArray();
+            }).ToList();
             using var encoder = new VideoFileEncoderGpu(acc);
             var failures = new List<string>();
             async Task<List<byte[]>> PicturesAsync(string name, VideoFileEncodeOptions options)
@@ -119,20 +138,23 @@ public abstract partial class CodecsTestBase
                 Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: {file.Length} B");
                 return pictures;
             }
-            VideoFileEncodeOptions With(Av1FilterOptions? filter = null, Av1QuantizerDeltas quantizer = default)
-                => new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM, QIndex = 120, FrameChannels = 1, Av1Filter = filter, Av1QuantizerDeltas = quantizer };
+            VideoFileEncodeOptions With(Av1FilterOptions? filter = null, Av1QuantizerDeltas quantizer = default, Av1QuantizerMatrices? matrices = null)
+                => new() { Codec = VideoCodec.Av1, Container = VideoContainer.WebM, QIndex = 120, FrameChannels = 3, Av1Filter = filter, Av1QuantizerDeltas = quantizer, Av1QuantizerMatrices = matrices };
             var plain = await PicturesAsync("default", With());
             foreach (var (name, options) in new[]
             {
                 ("a sharpness", With(new() { Sharpness = 6 })),
                 ("a finer DC", With(quantizer: new(YDc: -30, UDc: -30))),
                 ("V apart from U", With(quantizer: new(0, -20, -20, 30, 30))),
+                ("quantizer matrices", With(matrices: new())),
+                ("steep quantizer matrices", With(quantizer: new(0, 0, 0, -20, -20), matrices: new(0, 1))),
                 ("filter deltas", With(new() { ReferenceDeltas = new[] { 12, -10, 0, 0, -10, 0, 0, -10 }, ModeDeltas = new[] { -12, 12 } })),
             })
                 if (plain.Zip(await PicturesAsync(name, options)).All(p => p.First.AsSpan().SequenceEqual(p.Second))) failures.Add($"{name}: the option changes nothing");
             await PicturesAsync("default again", With());
             foreach (var wrong in new Av1FilterOptions[] { new() { Sharpness = 8 }, new() { ReferenceDeltas = new[] { 1, 2, 3, 4 } }, new() { ModeDeltas = new[] { 64, 0 } } })
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(wrong))) == null) failures.Add("a wrong filter option is not refused");
+            if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(matrices: new(9, 5)))) == null) failures.Add("wrong matrix levels are not refused");
             if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(quantizer: new(UAc: 64)))) == null) failures.Add("a wrong quantizer delta is not refused");
             NoFailures(failures);
         }

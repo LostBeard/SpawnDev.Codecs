@@ -144,6 +144,9 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>What a bit of U and of V is worth against one of luma, in 1/256: 256 where their AC step is luma's, less for a finer one (Av1InterFrameEncoderGpu alone).</summary>
     public int UWorth, VWorth;
 
+    /// <summary>The levels of the frame's quantizer matrices, four bits each for Y, U and V, as 15 less the level: 0, no matrices (Av1InterFrameEncoderGpu alone).</summary>
+    public int Matrices;
+
     /// <summary>Tile columns of the frame (<see cref="Av1TileLayout"/>).</summary>
     public int TileCols;
     /// <summary>Tile rows of the frame.</summary>

@@ -150,6 +150,27 @@ internal static class Av1InterEncodeKernels
         return args;
     }
 
+    /// <summary>Where the quantizer matrix of a transform block of <paramref name="type"/> is in the tables; -1: it has none (Av1ParseKernels.MatrixAt).</summary>
+    internal static int MatrixOf(Av1FrameSeqEncodeParams p, ArrayView<int> tab, int plane, int w, int h, int type)
+        => Av1ParseKernels.MatrixAt(tab, 15 - ((p.Matrices >> (plane * 4)) & 15), plane, Av1LargeTransformKernels.TxOf(w, h), type);
+
+    /// <summary>
+    /// The coefficients of a transform (row by row), each divided by what its matrix multiplies the step with: then the plane's step is right for all of them, and a squared error counts for less where the
+    /// step is coarser. Everything that chooses and weighs levels stays as it is without matrices.
+    /// </summary>
+    internal static void ThroughMatrix(ArrayView<int> c, ArrayView<int> tab, int matrixAt, int w, int h)
+    {
+        int n = matrixAt < 0 ? 0 : w * h;
+        for (int i = 0; i < n; i++)
+        {
+            int row = i / w, m = tab[matrixAt + (i - row * w) * h + row], v = c[i], a = ((v < 0 ? -v : v) * 32 + (m >> 1)) / m;
+            c[i] = v < 0 ? -a : a;
+        }
+    }
+
+    /// <summary>The step a decoder gives the coefficient at <paramref name="at"/> (column by column) of a block with the matrix at <paramref name="matrixAt"/>.</summary>
+    internal static int StepOf(ArrayView<int> tab, int matrixAt, int at, int step) => matrixAt < 0 ? step : (tab[matrixAt + at] * step + 16) >> 5;
+
     /// <summary>
     /// How much more than luma's a squared error of a <paramref name="plane"/> counts, in 256ths, where a decision adds up the planes at luma's price of a bit: 256 with luma's quantizer. Without it
     /// a finer chroma quantizer's levels were chosen by the plane's price (<see cref="OfPlane"/>) and then left out with the whole block, as not worth luma's.
@@ -1576,6 +1597,7 @@ internal static class Av1InterEncodeKernels
                         }
                     int tt = retype ? (t == 0 ? txType : tab[Av1Tables.ExtTxInv + set * 16 + t - 1]) : t == 0 | cfl ? ty : 0;
                     Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, tab[Av1Tables.VtxTab + tt], tab[Av1Tables.HtxTab + tt]);
+                    ThroughMatrix(ints, tab, MatrixOf(frameP, tab, pl, w, h, tt), w, h);
                     // luma's transform type is coded where the block has coefficients
                     int typePrice = 0;
                     if (priced & luma)
@@ -1802,6 +1824,8 @@ internal static class Av1InterEncodeKernels
     {
         int n = w * h, at = Residual(src, frame, shorts, miRow, miCol, plane, w, h, p, out int stride);
         Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, type == 0 ? 0 : tab[Av1Tables.VtxTab + type], type == 0 ? 0 : tab[Av1Tables.HtxTab + type]);
+        int matrixAt = MatrixOf(p, tab, plane, w, h, type);
+        ThroughMatrix(ints, tab, matrixAt, w, h);
         if (lambda > 0) QuantizeTrimmed(ints, w, h, qDc, qAc, lambda, deadZone, once);
         else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, n, qDc, qAc, deadZone);
         int any = 0, largest = (1 << (7 + p.BitDepth)) - 1;
@@ -1810,13 +1834,12 @@ internal static class Av1InterEncodeKernels
             int level = ints[i];
             coefs[coefBase + i] = level;
             any |= level;
-            // read_coeffs_txb's dequantization (no quantizer matrix, no scale up to 16x16), into [n, 2n) in the decoder's
+            // read_coeffs_txb's dequantization (no scale up to 16x16), into [n, 2n) in the decoder's
             // layout: coefficient (row r, column c) of this order at c * h + r
-            int a = level < 0 ? -level : level;
-            int dq = (int)(((long)a * (i == 0 ? qDc : qAc)) & 0xFFFFFF);
+            int a = level < 0 ? -level : level, row = i / w, at2 = (i - row * w) * h + row;
+            int dq = (int)(((long)a * StepOf(tab, matrixAt, at2, i == 0 ? qDc : qAc)) & 0xFFFFFF);
             dq = level < 0 ? -dq : dq;
-            int row = i / w;
-            ints[n + (i - row * w) * h + row] = dq > largest ? largest : dq < -largest - 1 ? -largest - 1 : dq;
+            ints[n + at2] = dq > largest ? largest : dq < -largest - 1 ? -largest - 1 : dq;
         }
         coefs[ctxIndex] = Av1CoefEncoderGpu.ContextOf(ints, 0, n);
         if (any != 0)
