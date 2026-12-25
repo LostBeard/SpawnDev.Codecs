@@ -5,15 +5,22 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <OverrideHtmlAssetPlaceholders>true</OverrideHtmlAssetPlaceholders>
-    <!-- Disable IL trimming to preserve ILGPU kernel methods invoked via reflection -->
-    <PublishTrimmed>false</PublishTrimmed>
-    <!-- Disable AOT compilation - ILGPU needs IL reflection to work -->
+    <!-- Published trimmed, as apps ship: every browser lane then tests SpawnDev.Codecs (IsTrimmable, as ILGPU is) the way it runs there -->
+    <PublishTrimmed>true</PublishTrimmed>
+    <!-- AOT works too (RunAOTCompilation=true with WasmStripILAfterAOT=false keeps the IL that ILGPU compiles from), but takes far longer to build -->
     <RunAOTCompilation>false</RunAOTCompilation>
     <!-- mark as testable by PlaywrightMultiTest -->
     <PlaywrightMultiTest>
 
     </PlaywrightMultiTest>
   </PropertyGroup>
+
+  <!-- The tests are found by reflection: the app and the shared test assembly stay whole. So does Concentus, whose own functions the Opus tests look up by name -->
+  <ItemGroup>
+    <TrimmerRootAssembly Include="SpawnDev.Codecs.Demo" />
+    <TrimmerRootAssembly Include="SpawnDev.Codecs.Demo.Shared" />
+    <TrimmerRootAssembly Include="Concentus" />
+  </ItemGroup>
 
   <!-- Inject build timestamp into assembly metadata so the app can print it to browser console -->
   <ItemGroup>
