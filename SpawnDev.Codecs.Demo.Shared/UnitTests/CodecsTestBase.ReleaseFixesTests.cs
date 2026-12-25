@@ -220,6 +220,47 @@ public abstract partial class CodecsTestBase
         finally { ReleaseAccelerator(ctx, acc); }
     }
 
+    /// <summary>
+    /// Two sounds whose variable bit rate files went wrong up to 1.1.20: values far over what the format can hold ran out of their granule, which ended the program on a CPU and could damage the
+    /// file on a GPU. A short noise over a loud low tone, with a whisper at 3100 Hz beside it (one window with a full peak and a very low mask, a quiet window in the same granule); and two tones
+    /// that begin and end at once, with silence around them.
+    /// </summary>
+    [TestMethod(Timeout = 600000)]
+    public async Task Mp3EncoderGpu_Vbr_NoiseOverATone_StaysWithinTheFormat()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, new() { RequiresScatterStores = true });
+        try
+        {
+            using var enc = new Mp3EncoderGpu(acc);
+            using var dec = new Mp3DecoderGpu(acc);
+            var failures = new List<string>();
+            const int noisy = 44100;
+            var random = new Random(1);
+            var noise = new float[noisy / 4];
+            for (int i = 0; i < noise.Length; i++) noise[i] = (float)(0.6 * Math.Sin(2 * Math.PI * 95 * i / noisy) + 4e-5 * Math.Sin(2 * Math.PI * 3100 * i / noisy));
+            for (int i = 0; i < 260; i++) noise[5760 + i] += (float)(0.2 * (random.NextDouble() * 2 - 1));
+            var tones = new float[3500];
+            for (int i = 0; i < 1024; i++) tones[1110 + i] = (float)(0.4 * Math.Sin(0.4356 * i));
+            for (int i = 0; i < 512; i++) tones[2371 + i] = (float)(0.4 * Math.Sin(1.8519 * i));
+            foreach (var (what, sound, rate, quality, least) in new[] { ("noise over a tone", noise, noisy, 0, 30), ("two tones", tones, 16000, 0, 25), ("two tones", tones, 16000, 5, 18) })
+            {
+                string name = $"{what}, {rate} Hz V{quality}";
+                try
+                {
+                    byte[] file = await enc.EncodeAsync(sound, 1, rate, new Mp3EncodeOptions { VbrQuality = quality });
+                    var heard = await dec.DecodeAsync(file);
+                    double snr = AlignedSnr(sound, heard.Interleaved, 1, 1).Snr;
+                    Console.WriteLine($"[report] {acc.AcceleratorType} {name}: {file.Length} bytes, {heard.LostFrames} frames lost, {snr:F1} dB");
+                    if (heard.LostFrames != 0 || !(snr > least)) failures.Add($"{name}: {heard.LostFrames} frames lost, {snr:F1} dB");
+                }
+                catch (Exception e) { failures.Add($"{name}: {Cause(e)}"); }
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>One encoder makes files of large pictures, then of smaller ones, in both codecs: each file is the one a new encoder makes.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL,GiantShader")]
     public async Task VideoFileEncoder_LargePicturesThenSmall_SameFilesAsNewEncoders()
