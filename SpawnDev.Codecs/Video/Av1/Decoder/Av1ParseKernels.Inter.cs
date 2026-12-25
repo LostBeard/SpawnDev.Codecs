@@ -289,19 +289,19 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>record_samples: a neighbour's centre (pts) and where its MV puts it (pts_inref), 1/8 pel, at sample np.</summary>
-    private static void RecordSample(ArrayView<int> mi, ArrayView<int> tab, ArrayView<int> loc, int m, int np,
+    private static void RecordSample(ArrayView<int> mi, ArrayView<int> tab, ArrayView<int> loc, int at, int m, int np,
         int rowOffset, int signR, int colOffset, int signC)
     {
         int bs = mi[m + Av1Mi.BSize] - 1;
         int bw = T(tab, Av1Tables.BlockSizeWide, bs), bh = T(tab, Av1Tables.BlockSizeHigh, bs);
         int x = colOffset * 4 + signC * bw / 2 - 1, y = rowOffset * 4 + signR * bh / 2 - 1;
         int mv = mi[m + Av1Mi.Mv0];
-        loc[LWarpPts + np * 2] = x * 8; loc[LWarpPts + np * 2 + 1] = y * 8;
-        loc[LWarpInref + np * 2] = x * 8 + Av1Mv.Col(mv); loc[LWarpInref + np * 2 + 1] = y * 8 + Av1Mv.Row(mv);
+        loc[at + np * 2] = x * 8; loc[at + np * 2 + 1] = y * 8;
+        loc[at + SampleInts / 2 + np * 2] = x * 8 + Av1Mv.Col(mv); loc[at + SampleInts / 2 + np * 2 + 1] = y * 8 + Av1Mv.Row(mv);
     }
 
-    /// <summary>av1_findSamples: the warped-motion samples (at most LEAST_SQUARES_SAMPLES_MAX 8) into loc, their count.</summary>
-    public static int FindSamplesCount(ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> tab, ArrayView<int> loc, int miRow, int miCol,
+    /// <summary>av1_findSamples: the warped-motion samples (at most LEAST_SQUARES_SAMPLES_MAX 8) into the <see cref="SampleInts"/> of loc from <paramref name="at"/> on, their count.</summary>
+    public static int FindSamplesCount(ArrayView<int> st, int fm, ArrayView<int> mi, ArrayView<int> tab, ArrayView<int> loc, int at, int miRow, int miCol,
         int w4, int h4, int rf0, bool up, bool left, int tileColEnd, int tileRowStart, int tileColStart, int tileRowEnd, int sbSize, int partition)
     {
         int np = 0;
@@ -316,7 +316,7 @@ internal static partial class Av1ParseKernels
                 int colOffset = -(miCol % sbw);   // C: -mi_col % w
                 if (colOffset < 0) doTl = false;
                 if (colOffset + sbw > w4) doTr = false;
-                if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, m, np, 0, -1, colOffset, 1); if (++np >= 8) return 8; }
+                if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, at, m, np, 0, -1, colOffset, 1); if (++np >= 8) return 8; }
             }
             else
             {
@@ -325,7 +325,7 @@ internal static partial class Av1ParseKernels
                 {
                     m = MiAt(st, fm, miRow - 1, miCol + i);
                     sbw = T(tab, Av1Tables.MiSizeWide, mi[m + Av1Mi.BSize] - 1);
-                    if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, m, np, 0, -1, i, 1); if (++np >= 8) return 8; }
+                    if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, at, m, np, 0, -1, i, 1); if (++np >= 8) return 8; }
                 }
             }
         }
@@ -337,7 +337,7 @@ internal static partial class Av1ParseKernels
             {
                 int rowOffset = -(miRow % sbh);
                 if (rowOffset < 0) doTl = false;
-                if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, m, np, rowOffset, 1, 0, -1); np++; if (np >= 8) return 8; }
+                if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, at, m, np, rowOffset, 1, 0, -1); np++; if (np >= 8) return 8; }
             }
             else
             {
@@ -346,14 +346,14 @@ internal static partial class Av1ParseKernels
                 {
                     m = MiAt(st, fm, miRow + i, miCol - 1);
                     sbh = T(tab, Av1Tables.MiSizeHigh, mi[m + Av1Mi.BSize] - 1);
-                    if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, m, np, i, 1, 0, -1); if (++np >= 8) return 8; }
+                    if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, at, m, np, i, 1, 0, -1); if (++np >= 8) return 8; }
                 }
             }
         }
         if (doTl && left && up)
         {
             int m = MiAt(st, fm, miRow - 1, miCol - 1);
-            if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, m, np, 0, -1, 0, -1); if (++np >= 8) return 8; }
+            if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, at, m, np, 0, -1, 0, -1); if (++np >= 8) return 8; }
         }
         if (doTr)
         {
@@ -363,7 +363,7 @@ internal static partial class Av1ParseKernels
                 && !(miRow - 1 < tileRowStart || miCol + w4 < tileColStart || miRow - 1 >= tileRowEnd || miCol + w4 >= tileColEnd))
             {
                 int m = MiAt(st, fm, miRow - 1, miCol + w4);
-                if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, m, np, 0, -1, w4, 1); if (++np >= 8) return 8; }
+                if (mi[m + Av1Mi.RefFrame] == rf0 && mi[m + Av1Mi.RefFrame1] == -1) { RecordSample(mi, tab, loc, at, m, np, 0, -1, w4, 1); if (++np >= 8) return 8; }
             }
         }
         return np;
@@ -660,7 +660,7 @@ internal static partial class Av1ParseKernels
         bool motionAllowedBsize = minDim >= 8;
         int numProjRef = 0;
         if (motionAllowedBsize && !skipMode && rf1 <= 0)
-            numProjRef = FindSamplesCount(st, fm, mi, tab, loc, miRow, miCol, w4, h4, rf0, up, leftAv, tileColEnd, tileRowStart, tileColStart, tileRowEnd,
+            numProjRef = FindSamplesCount(st, fm, mi, tab, loc, LWarpPts, miRow, miCol, w4, h4, rf0, up, leftAv, tileColEnd, tileRowStart, tileColStart, tileRowEnd,
                 st[fm + Av1FrameMeta.Sb128] != 0 ? 15 : 12, partition);
         bool overlappable = motionAllowedBsize && HasOverlappableNeighbor(st, fm, mi, tab, miRow, miCol, w4, h4, up, leftAv);
         int allowed = 0;

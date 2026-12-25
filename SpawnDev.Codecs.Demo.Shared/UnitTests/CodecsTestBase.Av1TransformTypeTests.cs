@@ -143,6 +143,23 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_OverlappedBlocks_DecodesToTheReconstruction()
         => Av1ChoiceAsync("overlapped blocks", Av1TurningSample, (enc, on) => { enc.SmallBlocks = true; enc.OverlappedBlocks = on; }, enc => enc.CountOverlapsAsync(), 0.995);
 
+    /// <summary>With and without warped motion: large and small blocks use it.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_WarpedMotion_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("warped motion", Av1TurningSample, (enc, on) => { enc.SmallBlocks = true; enc.WarpedMotion = on; }, enc => enc.CountWarpsAsync(), 0.995);
+
+    /// <summary>
+    /// The same beside everything that depends on it: neighbours that overlap a warped block, blocks of 16x8 and 8x16, a filter for each direction, larger transforms and blocks that merge, in
+    /// a picture with areas that turn no further than others.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_WarpedMotion_WithOverlapsAndHalves()
+        => Av1ChoiceAsync("warped motion beside overlaps and halves", (w, x, y, f, most) => x < w / 2 ? Av1TurningSample(w, x, y, f, most) : Av1AreasSample(w, x, y, f, most), (enc, on) =>
+        {
+            enc.SmallBlocks = enc.RectangularBlocks = enc.OverlappedBlocks = enc.InterpolationFilters = enc.DualFilters = true;
+            enc.WarpedMotion = on;
+        }, async enc => (await enc.CountWarpsAsync()).Append((await enc.CountOverlapsAsync()).Sum()).ToArray(), 1);
+
     /// <summary>Choices by transformed differences, with two references and halved blocks to choose from in both runs; the pictures are the same size give or take some.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_TransformedCosts_DecodesToTheReconstruction()
@@ -192,7 +209,7 @@ public abstract partial class CodecsTestBase
         => Av1ChoiceAsync("every new tool", Av1AreasSample, (enc, on) =>
         {
             enc.SmallBlocks = true;
-            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = enc.SplitTransforms = on;
+            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = enc.SplitTransforms = enc.WarpedMotion = on;
             if (on) enc.InterpolationFilters = true;
             enc.OlderInterval = 3;
         }, async enc => (await enc.CountHalvesAsync()).Concat(await enc.CountOverlapsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum())

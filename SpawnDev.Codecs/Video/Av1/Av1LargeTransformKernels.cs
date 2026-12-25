@@ -160,7 +160,7 @@ internal static class Av1LargeTransformKernels
         if ((miRow + size4 <= p.FrameMiRows) & (miCol + size4 <= p.FrameMiCols))
         {
             int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, vector = mi[first + Av1Mi.Mv0], filter = mi[first + Av1Mi.InterpFilter], reference = mi[first + Av1Mi.RefFrame], second = mi[first + Av1Mi.RefFrame1], vector1 = mi[first + Av1Mi.Mv1];
-            bool same = true, coded = false;
+            bool same = !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4), coded = false;
             for (int k = 0; k < 4; k++)
             {
                 int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;

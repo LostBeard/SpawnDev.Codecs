@@ -1866,7 +1866,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// Merge pass, after the skip pass, for <paramref name="log2"/> 1, 2, 3: thread = one position of a 16x16, 32x32, 64x64 block that lies inside the picture
     /// (raster; the picture's width in such blocks, rounded down, a row). Its four quarters become that block where each is one block, all four are predicted
-    /// with the same vectors and filter from the same references, none overlaps its neighbours and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
+    /// with the same vectors and filter from the same references, none overlaps its neighbours or is warped or beside a warped one, and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
     /// 8x8 blocks have chroma of 4x4, whose filters are of four taps where a 16x16 block's are of eight: they are merged where the vector ends on whole chroma samples, or chroma is full.
     /// (With 4:2:2 it is of 4x8: across only.)
     /// </summary>
@@ -1877,7 +1877,7 @@ internal static class Av1InterEncodeKernels
         int miRow = i / cols * size4, miCol = (i - i / cols * cols) * size4;
         int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         int fraction = SsY(p, 1) != 0 ? 0x000F000F : SsX(p, 1) != 0 ? 0x000F0000 : 0;   // (a sixteenth of a chroma sample a step; the row is the low half)
-        bool same = log2 > 1 | p.Monochrome != 0 | ((mi[first + Av1Mi.Mv0] | mi[first + Av1Mi.Mv1]) & fraction) == 0;
+        bool same = (log2 > 1 | p.Monochrome != 0 | ((mi[first + Av1Mi.Mv0] | mi[first + Av1Mi.Mv1]) & fraction) == 0) & !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4);
         for (int k = 0; k < 4; k++)
         {
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
@@ -2455,16 +2455,19 @@ internal static class Av1InterEncodeKernels
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(reference, second), p, out int modeCtx);
         InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
             constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
-        // read_motion_mode: use_obmc, where no frame has warped motion
+        // read_motion_mode: use_obmc, or, where the frame allows warped motion and a neighbour gives a sample for a model, one of three
         if (constants[MetaAt + Av1FrameMeta.SwitchableMotionMode] != 0 & !pair)
             if (Av1OverlapKernels.HasNeighbour(mi, p, miRow, miCol, w4, h4, p.TileMiRowStart, p.TileMiColStart))
-                Bool(sym, slotBase, ref n, Av1ContextLayout.ObmcCdf + bsize * 3, mi[own + Av1Mi.MotionMode]);
+            {
+                bool three = constants[MetaAt + Av1FrameMeta.AllowWarpedMotion] != 0 & mi[own + Av1WarpKernels.MayWarp] != 0;
+                Symbol(sym, slotBase, ref n, three ? Av1ContextLayout.MotionModeCdf + bsize * 4 : Av1ContextLayout.ObmcCdf + bsize * 3, mi[own + Av1Mi.MotionMode], three ? 3 : 2);
+            }
         // read_compound_type: compound_idx, 0 where the two are weighted by their distance
         if (constants[MetaAt + Av1FrameMeta.EnableDistWtd] != 0 & pair)
             Bool(sym, slotBase, ref n, Av1ContextLayout.CompoundIndexCdf + Av1ParseKernels.CompIndexCtx(constants, MetaAt, mi, a, l, reference, second) * 3, mi[own + Av1Mi.CompIdx]);
-        // read_mb_interp_filter: not for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
+        // read_mb_interp_filter: not for warped blocks, nor for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
         // with enable_dual_filter the vertical one, then the horizontal one
-        if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter & mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode)
+        if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter & mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode & mi[own + Av1Mi.MotionMode] != Av1WarpKernels.Warped)
             for (int dir = 0; dir <= constants[MetaAt + Av1FrameMeta.EnableDualFilter]; dir++)
                 Symbol(sym, slotBase, ref n, Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, dir) * 4,
                     (mi[own + Av1Mi.InterpFilter] >> (dir * 16)) & 0xFFFF, BlockFilters);

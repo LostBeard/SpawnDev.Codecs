@@ -4,11 +4,12 @@
 // Overlapped block motion of the AV1 encoder's inter blocks (motion mode OBMC_CAUSAL): in the half of a block next to the one above, and in that next to the one to the left, what the
 // neighbour's vector shows is blended in, with weights that fall away from the edge. Where neighbours move a little differently (a zoom, a turn, something that bends) this leaves
 // no edge between them. The neighbours count with their vectors only, whether they overlap themselves or not, so every block decides at once:
-//   1. AllowKernel marks every block that may have it;
+//   1. AllowKernel marks every block that may have it and is not warped already (Av1WarpKernels);
 //   2. the decoder's own prediction (Av1InterPred.InterPredKernel) of the whole frame with these marks, beside the plain one;
 //   3. ChooseKernel keeps the mark where the picture is closer that way;
 //   4. SelectKernel puts the plain prediction back everywhere else.
 
+using System.Runtime.CompilerServices;
 using ILGPU;
 using SpawnDev.Codecs.Video.Av1.Decoder;
 
@@ -40,7 +41,7 @@ internal static class Av1OverlapKernels
     public static void AllowKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p)
     {
         int m = i * Av1Mi.Stride;
-        if (mi[m + Av1Mi.RefFrame] <= 0 | mi[m + Av1Mi.RefFrame1] > 0) return;
+        if (mi[m + Av1Mi.RefFrame] <= 0 | mi[m + Av1Mi.RefFrame1] > 0 | mi[m + Av1Mi.MotionMode] != 0) return;
         int origin = mi[m + Av1Mi.Origin], row = origin >> 16, col = origin & 0xFFFF, tileRows = p.TileHeightSb * 16, tileCols = p.TileWidthSb * 16;
         Av1InterEncodeKernels.SizeOf(mi[m + Av1Mi.BSize] - 1, out int w4, out int h4);
         if (HasNeighbour(mi, p, row, col, w4, h4, row / tileRows * tileRows, col / tileCols * tileCols)) mi[m + Av1Mi.MotionMode] = Overlapped;
@@ -53,8 +54,22 @@ internal static class Av1OverlapKernels
     public static void ChooseKernel(Index1D i, ArrayView<int> src, ArrayView<int> plain, ArrayView<int> overlapped, ArrayView<int> mi, ArrayView<int> count, Av1FrameSeqEncodeParams p, int bias)
     {
         int cols = p.FrameMiCols >> 1, miRow = i / cols * 2, miCol = (i - i / cols * cols) * 2, own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
-        if (mi[own + Av1Mi.MotionMode] == 0 | mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;
+        if (mi[own + Av1Mi.MotionMode] != Overlapped | mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;
         Av1InterEncodeKernels.SizeOf(mi[own + Av1Mi.BSize] - 1, out int w4, out int h4);
+        if (Gain(src, plain, overlapped, p, miRow, miCol, w4, h4) > bias)
+        {
+            Atomic.Add(ref count[0], 1);
+            return;
+        }
+        for (int r = 0; r < h4; r++)
+            for (int c = 0; c < w4; c++)
+                mi[((miRow + r) * p.FrameMiCols + miCol + c) * Av1Mi.Stride + Av1Mi.MotionMode] = 0;
+    }
+
+    /// <summary>How much closer <paramref name="other"/> is to the source than <paramref name="plain"/> in a block of <paramref name="w4"/> x <paramref name="h4"/> mode-info cells: the absolute differences of every plane.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int Gain(ArrayView<int> src, ArrayView<int> plain, ArrayView<int> other, Av1FrameSeqEncodeParams p, int miRow, int miCol, int w4, int h4)
+    {
         int gain = 0, planes = Av1InterEncodeKernels.Planes(p);
         for (int plane = 0; plane < planes; plane++)
         {
@@ -66,18 +81,11 @@ internal static class Av1OverlapKernels
             for (int r = 0; r < h; r++)
                 for (int c = 0; c < w; c++)
                 {
-                    int s = src[srcAt + (y + r) * srcW + x + c], a = s - plain[at + r * stride + c], b = s - overlapped[at + r * stride + c];
+                    int s = src[srcAt + (y + r) * srcW + x + c], a = s - plain[at + r * stride + c], b = s - other[at + r * stride + c];
                     gain += (a < 0 ? -a : a) - (b < 0 ? -b : b);
                 }
         }
-        if (gain > bias)
-        {
-            Atomic.Add(ref count[0], 1);
-            return;
-        }
-        for (int r = 0; r < h4; r++)
-            for (int c = 0; c < w4; c++)
-                mi[((miRow + r) * p.FrameMiCols + miCol + c) * Av1Mi.Stride + Av1Mi.MotionMode] = 0;
+        return gain;
     }
 
     /// <summary>Thread = sample of the frame: the plain prediction where the block is not marked.</summary>

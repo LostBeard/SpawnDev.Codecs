@@ -179,6 +179,16 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     internal double OverlapSteps = 0.25;
 
     /// <summary>
+    /// Inter blocks of one reference may be warped: turned, zoomed or sheared as their own vector and their neighbours' say together (Av1WarpKernels; warped motion). Before
+    /// <see cref="OverlappedBlocks"/>, which is for the others. Not in lossless frames nor with fixed probabilities (<see cref="AdaptProbabilities"/>). Set it before the first frame. Not measured yet.
+    /// </summary>
+    internal bool WarpedMotion { get; set; }
+    private bool UsesWarpedMotion => WarpedMotion & AdaptProbabilities & !KeyFramesOnly;
+
+    /// <summary>With <see cref="WarpedMotion"/>: how much closer, in quantizer steps (the AC step) of the difference in all planes, a block has to be that way.</summary>
+    internal double WarpSteps = 0.25;
+
+    /// <summary>
     /// Inter blocks choose their transform type, of the sixteen that AV1 has (twelve for 16x16; larger blocks have the DCT): where what the prediction leaves over lies along an edge of
     /// the block, or is a few pixels, another type than the DCT has fewer levels. Not for lossless frames, which have none.
     /// </summary>
@@ -372,7 +382,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     internal Av1SequenceTools Tools => (FilterIntra ? Av1SequenceTools.FilterIntra : 0) | (IntraEdgeFilter ? Av1SequenceTools.EdgeFilter : 0) |
         (Restoration ? Av1SequenceTools.Restoration : 0) | (Palette ? Av1SequenceTools.Palette : 0) |
         (UsesOrderHints ? Av1SequenceTools.OrderHints : 0) | (UsesDualFilters ? Av1SequenceTools.DualFilters : 0) |
-        (UsesDistanceWeights ? Av1SequenceTools.DistanceWeights : 0);
+        (UsesDistanceWeights ? Av1SequenceTools.DistanceWeights : 0) | (UsesWarpedMotion ? Av1SequenceTools.WarpedMotion : 0);
 
     /// <summary>The last frame's loop restoration (diagnostics).</summary>
     internal Av1RestorationChoice LastRestoration { get; private set; }
@@ -440,7 +450,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
     // what a frame's passes count, read while the passes after them run: one buffer each, for a copy that is not awaited yet must not meet another one or a kernel that writes
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _skipModeCount, _vectorCount, _shapeCount, _splitCount;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _warpCount, _skipModeCount, _vectorCount, _shapeCount, _splitCount;
     private MemoryBuffer1D<int, Stride1D.Dense>? _shapes;   // Av1BlockShapeKernels' vectors
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>? _chooseShapes;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _applyShapes;
@@ -538,6 +548,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _filterCount = accelerator.Allocate1D<int>(Av1InterEncodeKernels.SwitchableFilter);
         _pairCount = accelerator.Allocate1D<int>(1);
         _overlapCount = accelerator.Allocate1D<int>(1);
+        _warpCount = accelerator.Allocate1D<int>(1);
         _skipModeCount = accelerator.Allocate1D<int>(1);
         _vectorCount = accelerator.Allocate1D<int>(1);
         _shapeCount = accelerator.Allocate1D<int>(Av1BlockShapeKernels.Shapes);
@@ -725,7 +736,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => { if ((OlderReference | FramesAhead > 0) & CompoundPrediction) await LoadPairsAsync(); },
             async () => { if (UsesOrderHints & CompoundPrediction) await LoadSkipModesAsync(); },
             async () => { if (RectangularBlocks) await LoadHalvesAsync(); },
-            async () => { if (OverlappedBlocks) await LoadOverlapAsync(); },
+            async () => { if (OverlappedBlocks | UsesWarpedMotion) await LoadOverlapAsync(); },
+            async () => { if (UsesWarpedMotion) await LoadWarpsAsync(); },
             async () => { if (InterpolationFilters | FrameFilter != null) await LoadFiltersAsync(); });
     }
 
@@ -737,6 +749,38 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>? _allowOverlap;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _chooseOverlap;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _selectOverlap;
+
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _warpModels;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _chooseWarp;
+
+    private Task LoadWarpsAsync()
+    {
+        var a = _acc;
+        return _warpModels != null & _chooseWarp != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+            async () => _warpModels = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1WarpKernels.ModelKernel),
+            async () => _chooseWarp = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                Av1FrameSeqEncodeParams, int>(Av1WarpKernels.ChooseKernel));
+    }
+
+    /// <summary>
+    /// The blocks that are warped, to the mode info, and their prediction to <c>_frame</c>, which has the plain one of every block; the task has how many there are. After the vectors and
+    /// filters of all blocks are settled, before <see cref="ChooseOverlapAsync"/>: a neighbour that overlaps a warped block sees its vector with the usual filter.
+    /// </summary>
+    private async Task<Task<int[]>> ChooseWarpsAsync(int qAc)
+    {
+        await LoadOverlapAsync();
+        await LoadWarpsAsync();
+        var plain = (_prediction ??= _acc.Allocate1D<int>(_frameInts)).View;
+        plain.CopyFrom(Frame);
+        var units = new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4);
+        _warpModels!(units, _meta!.View, _mi!.View, _tables.View, _p, 1, LastSyntax.Filter == Av1InterEncodeKernels.SwitchableFilter ? 1 : 0);
+        for (int plane = 0; plane < 3; plane++) Predict(plane);
+        _warpCount.View.MemSetToZero();
+        _chooseWarp!(units, _source!.View, plain, _frame!.View, _mi.View, _warpCount.View, _p, (int)(qAc * WarpSteps));
+        var count = _warpCount.CopyToHostAsync();
+        _selectOverlap!(new Index1D(_frameInts), plain, _frame.View, _mi.View, _p);
+        return count;
+    }
 
     private Task LoadOverlapAsync()
     {
@@ -914,7 +958,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         PlaceReferences(known);
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
             SlotsOf(known, target, hidden), pairs, TransformTypes & baseQIndex > 0,
-            OverlappedBlocks & baseQIndex > 0, SkipModes: pairs & _hints, SelectTransforms: SplitTransforms & baseQIndex > 0));
+            (OverlappedBlocks | UsesWarpedMotion) & baseQIndex > 0, SkipModes: pairs & _hints, SelectTransforms: SplitTransforms & baseQIndex > 0, Warps: UsesWarpedMotion & baseQIndex > 0));
         int choiceStep = await ChoiceStepAsync(baseQIndex), newMvCost = choiceStep * 3 / 2;   // as the VP9 encoder's cost of a coded vector
         int second = ahead ? Av1InterEncodeKernels.AheadFrame : Av1InterEncodeKernels.OlderFrame;   // LAST_FRAME's partner in a block of two references
         if (older | ahead)
@@ -992,7 +1036,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (VectorPrices & baseQIndex > 0) await ChooseVectorsAsync(qDc, qAc);
         var filtersUsed = InterpolationFilters | FrameFilter != null ? ChooseFilters(qAc) : null;
         for (int plane = 0; plane < 3; plane++) Predict(plane);
-        var overlapCount = LastSyntax.Overlaps ? await ChooseOverlapAsync(qAc) : null;
+        var warpCount = LastSyntax.Warps ? await ChooseWarpsAsync(qAc) : null;
+        var overlapCount = OverlappedBlocks & baseQIndex > 0 ? await ChooseOverlapAsync(qAc) : null;
         Task<int[]>? splitCount = null;
         if (baseQIndex == 0) await CodeLosslessAsync();
         else
@@ -1021,15 +1066,19 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         await DecideModesAsync();   // before the filter, which knows the blocks' sizes
         if (LumaSteps != null) await KeepLumaAsync("before the filters");
         await FilterAsync();
+        int warps = warpCount != null ? (await warpCount)[0] : 0;
         if (filtersUsed != null & FrameFilter == null)
         {
-            // one filter in the whole frame: its header says it, and no block
+            // one filter in the whole frame: its header says it, and no block; warped blocks have the usual one only where every block says its own
             int[] used = await filtersUsed!;
-            if (used.Count(n => n != 0) < 2) SetSyntax(LastSyntax with { Filter = Math.Max(0, Array.FindIndex(used, n => n != 0)) });
+            int one = Math.Max(0, Array.FindIndex(used, n => n != 0));
+            if (used.Count(n => n != 0) < 2 & (one == 0 | warps == 0)) SetSyntax(LastSyntax with { Filter = one });
         }
 
         if (pairCount != null && (await pairCount)[0] == 0) SetSyntax(LastSyntax with { Pairs = false });   // no block says anything
-        if (overlapCount != null && (await overlapCount)[0] == 0) SetSyntax(LastSyntax with { Overlaps = false });
+        int overlaps = overlapCount != null ? (await overlapCount)[0] : 0;
+        if (LastSyntax.Overlaps) SetSyntax(LastSyntax with { Overlaps = overlaps + warps > 0, Warps = warps > 0 });
+        if (LastSyntax.Warps) _warpModels!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _meta!.View, _mi!.View, _tables.View, _p, 0, 0);   // which blocks say one of three modes, now that all sizes are settled
         if (splitCount != null && (await splitCount).Sum() == 0) SetSyntax(LastSyntax with { SelectTransforms = false });
 
         int length = await EncodeSymbolsAsync(width, height, tiles, output, target);
@@ -1204,6 +1253,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SkipModeFlag, 1), syntax.SkipModes ? 1 : 0);
         if (syntax.Overlaps != LastSyntax.Overlaps)
             _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SwitchableMotionMode, 1), syntax.Overlaps ? 1 : 0);
+        if (syntax.Warps != LastSyntax.Warps)
+            _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowWarpedMotion, 1), syntax.Warps ? 1 : 0);
         if (syntax.Filter != LastSyntax.Filter)
             _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.InterpFilterFrame, 1), syntax.Filter);
         _p.AllTypes = syntax.AllTypes ? 1 : 0;
@@ -1613,14 +1664,19 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>With <see cref="OverlappedBlocks"/>: the last frame's blocks that overlap their neighbours, those of 16x16 and smaller ones (diagnostics).</summary>
-    internal async Task<int[]> CountOverlapsAsync()
+    internal Task<int[]> CountOverlapsAsync() => CountMotionModesAsync(1);
+
+    /// <summary>With <see cref="WarpedMotion"/>: the last frame's warped blocks, those of 16x16 and smaller ones (diagnostics).</summary>
+    internal Task<int[]> CountWarpsAsync() => CountMotionModesAsync(Av1WarpKernels.Warped);
+
+    private async Task<int[]> CountMotionModesAsync(int mode)
     {
         int[] mi = await ReadModeInfoAsync();
         var n = new int[2];
         for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
         {
             int m = cell * Av1Mi.Stride;
-            if (mi[m + Av1Mi.MotionMode] != 0 && mi[m + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
+            if (mi[m + Av1Mi.MotionMode] == mode && mi[m + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
                 n[mi[m + Av1Mi.BSize] - 1 >= Av1InterEncodeKernels.Block16x16 ? 0 : 1]++;
         }
         return n;
@@ -2132,7 +2188,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (Format.Chroma == ChromaSampling.Yuv440) throw new ArgumentException("AV1 has no 4:4:0.", nameof(Format));
         if (Format.Monochrome & Format.Chroma != ChromaSampling.Yuv420) throw new ArgumentException("A stream without chroma has no other format of it.", nameof(Format));
         if (baseQIndex is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex is 0 (lossless) to 255.");
-        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma, OlderReference, FramesAhead, UsesOrderHints, UsesDualFilters, UsesDistanceWeights);
+        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma, OlderReference, FramesAhead, UsesOrderHints, UsesDualFilters, UsesDistanceWeights, UsesWarpedMotion);
         if (key == _key)
         {
             ChangeQuantizer(baseQIndex);
@@ -2179,7 +2235,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p, Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize));
         _constants = _acc.Allocate1D(constants);
         LastSyntax = default;   // what they say
-        _meta = _acc.Allocate1D(constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray());
+        int[] meta = constants.AsSpan(Av1InterEncodeKernels.MetaAt, Av1FrameMeta.Size).ToArray();
+        meta[Av1FrameMeta.WarpAt] = Av1FrameMeta.Size;   // the models of the blocks that are warped, behind it
+        _meta = _acc.Allocate1D<int>(Av1FrameMeta.Size + (UsesWarpedMotion ? (long)_p.FrameMiCols * _p.FrameMiRows * Av1Warp.WarpInts : 0));
+        _meta.View.SubView(0, Av1FrameMeta.Size).CopyFromCPU(meta);
         _reference = _acc.Allocate1D<int>((long)_slotCount * _slotInts);
         _frame = _acc.Allocate1D<int>(_frameInts);
         _noMask = _acc.Allocate1D<int>(1);        // the compound masks' buffer: no compound blocks here
@@ -2325,6 +2384,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _shapeCount.Dispose(); _splitCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

@@ -38,6 +38,8 @@ internal enum Av1SequenceTools
     DualFilters = 32,
     /// <summary>enable_jnt_comp: a block of two references says whether it is their mean or weights them by how far away they are. Only with <see cref="OrderHints"/>.</summary>
     DistanceWeights = 64,
+    /// <summary>enable_warped_motion: every inter frame whose probabilities adapt then says whether its blocks may be warped.</summary>
+    WarpedMotion = 128,
 }
 
 /// <summary>When an inter frame is shown, counted in frames from its key frame on, and when those in the eight slots are, for a stream with <see cref="Av1SequenceTools.OrderHints"/>.</summary>
@@ -86,10 +88,11 @@ internal readonly record struct Av1FrameSlots(int Last = 0, int Older = 0, int A
 /// <param name="Slots">The slots of its references and its own.</param>
 /// <param name="Pairs">Every block says whether it has one reference or two (reference_select).</param>
 /// <param name="AllTypes">The blocks may have any transform type their size allows (reduced_tx_set 0).</param>
-/// <param name="Overlaps">Blocks of one reference beside an inter block say whether they overlap it (is_motion_mode_switchable).</param>
+/// <param name="Overlaps">Blocks of one reference beside an inter block say whether they overlap it, or with <paramref name="Warps"/> are warped (is_motion_mode_switchable).</param>
 /// <param name="SelectTransforms">The blocks say their transforms' sizes (tx_mode_select).</param>
+/// <param name="Warps">Blocks may be warped (allow_warped_motion): not with fixed probabilities, whose frames are error resilient.</param>
 internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false, bool SkipModes = false,
-    bool SelectTransforms = false);
+    bool SelectTransforms = false, bool Warps = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -291,7 +294,7 @@ internal static class Av1KeyframeFraming
             EnableIntraEdgeFilter = (tools & Av1SequenceTools.EdgeFilter) != 0,
             EnableInterintraCompound = false,
             EnableMaskedCompound = false,
-            EnableWarpedMotion = false,
+            EnableWarpedMotion = (tools & Av1SequenceTools.WarpedMotion) != 0,
             EnableDualFilter = (tools & Av1SequenceTools.DualFilters) != 0,
             EnableJntComp = (tools & Av1SequenceTools.DistanceWeights) != 0,
             EnableOrderHint = (tools & Av1SequenceTools.OrderHints) != 0,
@@ -526,7 +529,7 @@ internal static class Av1KeyframeFraming
     /// <see cref="BuildSequenceHeaderConfig"/> (no order hints, no frame ids, force_integer_mv = 0 with
     /// screen content tools or without): shown or hidden, with fixed probabilities error_resilient_mode = 1 (primary_ref_frame NONE: the default CDFs, as
     /// the frame's disable_cdf_update keeps them), its references and the one slot it refreshes as <paramref name="syntax"/> names them,
-    /// one reference a block or two, vectors and interpolation filters as <paramref name="syntax"/> says, plain or overlapped block motion as it says, identity global motion.
+    /// one reference a block or two, vectors and interpolation filters as <paramref name="syntax"/> says, plain, overlapped or warped block motion as it says, identity global motion.
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
@@ -571,7 +574,7 @@ internal static class Av1KeyframeFraming
         // skip_mode_present: allowed with order hints and two references that differ, as those of pairs always do (SkipModeFrame: LAST_FRAME, the nearest before, and the nearest ahead or,
         // where none is, the older one: the pairs' own two)
         if (sh.EnableOrderHint & syntax.Pairs) bw.WriteFlag(syntax.SkipModes);
-        // allow_warped_motion: no (error resilient)
+        if (!isFixed & sh.EnableWarpedMotion) bw.WriteFlag(syntax.Warps);   // allow_warped_motion: not where error resilient
         bw.WriteFlag(!syntax.AllTypes);                 // reduced_tx_set
         for (int rf = 0; rf < 7; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
         // film_grain_params_present = 0
