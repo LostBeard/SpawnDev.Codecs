@@ -51,6 +51,10 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      compiled): they compete wherever the decoder has no such pixels by the coding order (it repeats the last one to the left) or they lie in the position to the left. Left out are 5 of a superblock's 16
      positions, for 16x16 blocks and the lower left 8x8 block; those would need another wave order: with
      below left as a dependency a tile of 4x4 superblocks takes 86 waves instead of 46 (2x2: 38 instead of 22), so about twice the launches; only if the measurement says that these directions are worth much.
+     KEY FRAMES at one quantizer against libaom's: foreman +30.7, mobile +12.2, news +20.5 %. libaom with about our tools alone (_runs/aomladder/keyours.py: squares of 4 to 16, the mode's own
+     transform type, no trellis, tiles of 256) loses 11.3 / 6.9 / 11.6; of these the tiles are 3.4 / 0.9 / 3.3, trellis 2.5 / 1.9 / 2.5, rectangles 2.5 / 1.4 / 2.5, the choice of types 0.8 / 0.8 / 1.6. The rest
+     is how we choose: intra blocks round to nearest and code every level that is left, libaom has a dead zone of 80 / 48 and drops what is not worth its bits. Written 2026-12-25 (`IntraTrim`, `InterTrim`, off; not
+     compiled): a level stays only where it is worth its bits, and the last diagonal is chosen by the same sum (Av1InterEncodeKernels.Trim); to be measured with several IntraLambdaDivisors (32 now, libaom's is about 10).
      An older reference that stays the key frame (AV1_BENCH_OLDER=9999/0.5) with the fine key frame: +67.3 % against libaom instead of +96.7. The ratio waits until that is understood:
      `Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame` starts both encoders from libaom's key frame.
      libvpx, the same clip: VP9's key frame has exactly 0.25 of the step at every crf, its golden frames (the 8th, 10th, 16th) 0.50; VP8's golden frame, every 7th as ours, has quantizer index 8 to 14 where

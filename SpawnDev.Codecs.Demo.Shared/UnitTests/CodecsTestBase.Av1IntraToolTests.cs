@@ -68,6 +68,20 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_DirectionsFromBelowLeft_DecodeToTheReconstruction()
         => Av1ChoiceAsync("directions from below left", Av1BelowLeftSample, (enc, on) => enc.BelowLeft = on, async enc => new[] { (await enc.CountDirectionalCellsAsync())[3] }, 1);
 
+    /// <summary>Levels that are not worth their bits are left out: key frames get cheaper by it at the same quality (bytes times error, as above).</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_TrimmedLevels_KeyFramesCodeLess()
+        => Av1IntraToolAsync("trimmed levels", RestorationPicture,
+            (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, Intra4x4 = true, FilterIntra = true, IntraEdgeFilter = true, IntraPrices = true,
+                Palette = true, IntraTrim = on, InterTrim = on },
+            enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight", "from below left" }, countsTheTool: false,
+            chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreOfBoth: 1);
+
+    /// <summary>The same in inter frames, every format, both decoders.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_TrimmedLevels_DecodeToTheReconstruction()
+        => Av1ChoiceAsync("trimmed levels", Av1NoisySample, (enc, on) => enc.IntraTrim = enc.InterTrim = on, async enc => new[] { (await enc.CountCodedBlocksAsync()).Sum() }, 1);
+
     /// <summary>
     /// A screen: windows of 64x64 pixels with text-like dots, in two to eight colours of their own; every fourth window has a dithered slope of more colours.
     /// </summary>

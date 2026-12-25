@@ -1076,7 +1076,7 @@ internal static class Av1InterEncodeKernels
                     else
                     {
                         // the inverse transform's scratch is behind the coefficients of the largest block, twice
-                        bool any = TypedResidual(src, frame, coefs, at, ctx, qDc, qAc, ints, shorts, r, c, plane, w, h, typed ? type : 0, tile, ints, 512, tab, args.DeadZone);
+                        bool any = TypedResidual(src, frame, coefs, at, ctx, qDc, qAc, ints, shorts, r, c, plane, w, h, typed ? type : 0, tile, ints, 512, tab, args.DeadZone, args.Lambda, 0);
                         if (typed & plane == 0 & !any)
                         {
                             type = 0;
@@ -1165,11 +1165,11 @@ internal static class Av1InterEncodeKernels
                         int br = r + (b >> 1), bc = c + (b & 1), cell = (br * p.FrameMiCols + bc) * Av1Mi.Stride;
                         int w = small ? 4 : luma >> SsX(p, plane), h = small ? 4 : luma >> SsY(p, plane);
                         int at = PlaneCoefs(p, slotBase, large, leaf, plane) + SmallCoefs(p, plane, br, bc);
-                        cost += IntraPlane(src, frame, args.QDc, args.QAc, args.Lambda, br, bc, plane, w, h, bsize, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts, args.DeadZone, args.PricesAt);
+                        cost += IntraPlane(src, frame, args.QDc, args.QAc, args.Lambda, br, bc, plane, w, h, bsize, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts, args.DeadZone, args.PricesAt, out int once);
                         // the transform type: luma's is IntraPlane's choice, which the block codes; chroma's what the decoder derives from the uv mode
                         int type = plane == 0 ? mi[cell + Av1Mi.TxType] : tab[Av1Tables.UvModeToTxType + mi[cell + Av1Mi.UvMode]];
                         TypedResidual(src, frame, coefs, at, Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, br, bc), args.QDc, args.QAc, ints, shorts,
-                            br, bc, plane, w, h, type, tile, xfInt, sAt, tab, args.DeadZone);
+                            br, bc, plane, w, h, type, tile, xfInt, sAt, tab, args.DeadZone, (args.Modes & WithTrim) != 0 ? args.Lambda : 0, once);
                     }
                     if (!small) Av1FrameSequentialEncodeKernel.SpreadContexts(p, coefs, slotBase, r, c, units);
                     int side = 0;
@@ -1366,7 +1366,7 @@ internal static class Av1InterEncodeKernels
     /// With <see cref="WithPalette"/> luma's and chroma's palettes compete too (Av1PaletteKernels, which has worked them out); such a block is DC_PRED.
     /// <paramref name="bsize"/>: the block's size; a 4x4 block has no angle deltas and no palette, and the last of four has the chroma of all.
     /// With <see cref="WithTypes"/> luma's choice, a palette too, then tries every transform type that a block of its size may have.
-    /// Returns the choice's cost (plane 1: U and V together; plane 2: 0; no choice without modes).
+    /// Returns the choice's cost (plane 1: U and V together; plane 2: 0; no choice without modes); <paramref name="once"/>: what its transform type costs where it has levels, 512 a bit.
     /// </summary>
     /// <remarks>
     /// CFL's alphas: the one of the least squared error in closed form (alpha / 8 is the slope of the residual on the luma), and
@@ -1377,8 +1377,9 @@ internal static class Av1InterEncodeKernels
     /// </remarks>
     private static long IntraPlane(ArrayView<int> src, ArrayView<int> frame, int qDc, int qAc, int lambdaArg, int miRow, int miCol, int plane, int w, int h, int bsize,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, ArrayView<int> mi, int modes, Av1FrameSeqEncodeParams frameP,
-        ArrayView<int> ints, ArrayView<short> shorts, int deadZone, int pricesAt)
+        ArrayView<int> ints, ArrayView<short> shorts, int deadZone, int pricesAt, out int once)
     {
+        once = 0;
         int txSizeIdx = Av1LargeTransformKernels.TxOf(w, h);
         int cell = (miRow * frameP.FrameMiCols + miCol) * Av1Mi.Stride;
         // where the plane's samples start: the chroma of four 4x4 blocks, which the last one has, starts with the first
@@ -1406,7 +1407,7 @@ internal static class Av1InterEncodeKernels
         bool edgeFilter = (modes & WithEdgeFilter) != 0;
         int edgeType = edgeFilter ? EdgeType(mi, rowAt, colAt, plane, p, frameP.FrameMiCols) : 0;
         // the neighbours in the tile, whose modes and palettes decide what the block's cost
-        bool priced = (modes & WithPrices) != 0;
+        bool priced = (modes & WithPrices) != 0, trim = (modes & WithTrim) != 0;
         int above = miRow > p.TileMiRowStart ? cell - frameP.FrameMiCols * Av1Mi.Stride : -1, left = miCol > p.TileMiColStart ? cell - Av1Mi.Stride : -1;
         // how many colours the block's palette has, 0: none
         int palette = 0, choice = 0;
@@ -1420,7 +1421,7 @@ internal static class Av1InterEncodeKernels
             if (k == last & plane < 2 & palette != 0)
             {
                 long cost = Av1PaletteKernels.CostOf(mi, choice, plane, p.BitDepth) + (lambda * ModePrice(tab, pricesAt, mi, cell, above, left, plane, bsize, modes, DcPred, 0, -1, 0, 1) >> 9);
-                if (cost < best) { best = cost; mode = DcPred; delta = 0; txType = 0; filter = -1; }
+                if (cost < best) { best = cost; mode = DcPred; delta = 0; txType = 0; filter = -1; once = 0; }
                 else palette = 0;
             }
             bool retype = k == last & plane == 0 & tries > 0 & (modes & WithTypes) != 0;   // the choice's other transform types
@@ -1433,6 +1434,7 @@ internal static class Av1InterEncodeKernels
             // luma: [0] the mode's default type, [1] DCT_DCT (only where the default is another); chroma: [0] the derived type, U + V
             int defType = plane == 0 ? tab[Av1Tables.YModeToTxType + (fi >= 0 ? tab[Av1Tables.FimodeToIntradir + fi] : m)] : 0;
             long cost0 = 0, cost1 = long.MaxValue;
+            int once0 = 0, once1 = 0;
             for (int sub = 0; sub < planes; sub++)
             {
                 int pl = plane + sub;
@@ -1505,12 +1507,12 @@ internal static class Av1InterEncodeKernels
                     if (priced & luma)
                         typePrice = Av1SymbolPrice.Of(tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength),
                             Av1LargeTransformKernels.TypeEntry(tab, frameP.AllTypes != 0, false, txSizeIdx, tt, fi >= 0 ? tab[Av1Tables.FimodeToIntradir + fi] : m));
-                    long j = RdCost(ints, w, h, qDc, qAc, lambda, deadZone, priced, typePrice);
+                    long j = trim ? Trim(ints, w, h, qDc, qAc, lambda, deadZone, typePrice, out _) : RdCost(ints, w, h, qDc, qAc, lambda, deadZone, priced, typePrice);
                     if (retype)
                     {
                         if (!priced & t > 0) j += 2 * lambda;   // about what another type than the usual one takes to say
                         if (t == 0) had = j;
-                        if (j < bestAlpha) { bestAlpha = j; bestType = tt; }
+                        if (j < bestAlpha) { bestAlpha = j; bestType = tt; once = typePrice; }
                     }
                     else if (cfl)
                     {
@@ -1523,8 +1525,8 @@ internal static class Av1InterEncodeKernels
                             if (sub == 0) cflU = al; else cflV = al;
                         }
                     }
-                    else if (t == 0) cost0 += j;
-                    else cost1 = j;
+                    else if (t == 0) { cost0 += j; once0 = typePrice; }
+                    else { cost1 = j; once1 = typePrice; }
                 }
                 if (retype)
                 {
@@ -1544,8 +1546,8 @@ internal static class Av1InterEncodeKernels
             if (priced)
                 modeRate = lambda * ModePrice(tab, pricesAt, mi, cell, above, left, plane, bsize, modes, cfl ? UvCflPred : m, dl, fi,
                     (cflU == 0 ? 0 : cflU < 0 ? 3 : 6) + (cflV == 0 ? 0 : cflV < 0 ? 1 : 2) - 1, 0) >> 9;
-            if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = cfl ? UvCflPred : m; delta = dl; txType = defType; filter = fi; }
-            if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; delta = dl; txType = 0; filter = fi; }
+            if (cost0 + modeRate < best) { best = cost0 + modeRate; mode = cfl ? UvCflPred : m; delta = dl; txType = defType; filter = fi; once = once0; }
+            if (cost1 != long.MaxValue && cost1 + modeRate < best) { best = cost1 + modeRate; mode = m; delta = dl; txType = 0; filter = fi; once = once1; }
         }
         if (plane == 2) return 0;
         // as the decoder keeps them (read_cfl_alphas): idx U << 4 | idx V, the joint sign << 8; signs 0 zero, 1 negative, 2 positive
@@ -1640,15 +1642,76 @@ internal static class Av1InterEncodeKernels
             }
         }
         if (!priced) return d + lambda * (4 * levels + 2 * logs);
-        // 512 a bit: 4x4, 8x8, 16x16, then 4x8 and 8x16
-        int price;
-        if (levels == 0) price = n == 16 ? 1311 : n == 64 ? 2685 : n == 256 ? 3578 : n == 32 ? 1998 : 3131;
-        else if (n == 16) price = once - 7 + 937 * levels + 823 * logs + 1300 * diagonals;
-        else if (n == 64) price = once - 631 + 1378 * levels + 751 * logs + 1170 * diagonals;
-        else if (n == 256) price = once - 1212 + 1766 * levels + 499 * logs + 1012 * diagonals;
-        else if (n == 32) price = once - 319 + 1157 * levels + 787 * logs + 1235 * diagonals;
-        else price = once - 921 + 1572 * levels + 625 * logs + 1091 * diagonals;
+        Prices(n, out int none, out int some, out int level1, out int doubling, out int diagonal1);
+        int price = levels == 0 ? none : once + some + level1 * levels + doubling * logs + diagonal1 * diagonals;
         return d + (lambda * price >> 9);
+    }
+
+    /// <summary>
+    /// What a block of <paramref name="n"/> coefficients costs, 512 a bit: without a level; else with some, for each level, for each doubling of a level, and for each diagonal
+    /// up to that of the last level. Sizes 4x4, 8x8, 16x16, then 4x8 and 8x16. See <see cref="RdCost"/>.
+    /// </summary>
+    private static void Prices(int n, out int none, out int some, out int level, out int doubling, out int diagonal)
+    {
+        none = n == 16 ? 1311 : n == 64 ? 2685 : n == 256 ? 3578 : n == 32 ? 1998 : 3131;
+        some = n == 16 ? -7 : n == 64 ? -631 : n == 256 ? -1212 : n == 32 ? -319 : -921;
+        level = n == 16 ? 937 : n == 64 ? 1378 : n == 256 ? 1766 : n == 32 ? 1157 : 1572;
+        doubling = n == 16 ? 823 : n == 64 ? 751 : n == 256 ? 499 : n == 32 ? 787 : 625;
+        diagonal = n == 16 ? 1300 : n == 64 ? 1170 : n == 256 ? 1012 : n == 32 ? 1235 : 1091;
+    }
+
+    /// <summary>
+    /// As <see cref="RdCost"/> with prices, of the block that <see cref="QuantizeTrimmed"/> makes: a level stays only where it lowers the squared error by more than its bits are worth, and
+    /// the last diagonal that has any (<paramref name="last"/> of them, 0: none) is where the sum of both is least. One far level takes the bits of every diagonal before it with it.
+    /// Uses <paramref name="c"/> behind the coefficients: two ints for each diagonal.
+    /// </summary>
+    internal static long Trim(ArrayView<int> c, int w, int h, int qDc, int qAc, long lambda, int deadZone, int once, out int last)
+    {
+        int n = w * h, log2 = w == 4 ? 2 : w == 8 ? 3 : 4, mask = (1 << log2) - 1, diagonals = w + h - 1;
+        Prices(n, out int none, out int some, out int level, out int doubling, out int diagonal);
+        for (int k = 0; k < 2 * diagonals; k++) c[n + k] = 0;
+        long energy = 0;
+        for (int i = 0; i < n; i++)
+        {
+            int v = c[i] < 0 ? -c[i] : c[i], at = n + 2 * ((i >> log2) + (i & mask));
+            energy += (long)v * v;
+            long gain = Gain(v, i == 0 ? qDc : qAc, lambda, deadZone, level, doubling, out _);
+            if (gain > 0) SetLong(c, at, Long(c, at) + gain);
+        }
+        long without = lambda * none >> 9, step = lambda * diagonal >> 9, sum = without - (lambda * (once + some) >> 9), most = 0;
+        last = 0;
+        for (int k = 0; k < diagonals; k++)
+        {
+            sum += Long(c, n + 2 * k) - step;
+            if (sum > most) { most = sum; last = k + 1; }
+        }
+        return energy + without - most;
+    }
+
+    /// <summary>The squared error a coefficient's level takes away, less what its bits are worth; <paramref name="kept"/>: the level, 0 where that is not more than nothing.</summary>
+    private static long Gain(int magnitude, int q, long lambda, int deadZone, int level, int doubling, out int kept)
+    {
+        kept = Av1ForwardQuantizerGpu.LevelOf(magnitude, q, deadZone);
+        int price = level;
+        for (int t = kept; t > 1; t >>= 1) price += doubling;
+        long e = magnitude - (long)kept * q, gain = (long)magnitude * magnitude - e * e - (lambda * price >> 9);
+        if (gain <= 0) kept = 0;
+        return gain;
+    }
+
+    /// <summary>Quantizes a block's coefficients in place, with the levels alone that are worth their bits (<see cref="Trim"/>).</summary>
+    private static void QuantizeTrimmed(ArrayView<int> c, int w, int h, int qDc, int qAc, long lambda, int deadZone, int once)
+    {
+        int n = w * h, log2 = w == 4 ? 2 : w == 8 ? 3 : 4, mask = (1 << log2) - 1;
+        Trim(c, w, h, qDc, qAc, lambda, deadZone, once, out int last);
+        Prices(n, out _, out _, out int level, out int doubling, out _);
+        for (int i = 0; i < n; i++)
+        {
+            int v = c[i];
+            Gain(v < 0 ? -v : v, i == 0 ? qDc : qAc, lambda, deadZone, level, doubling, out int kept);
+            if ((i >> log2) + (i & mask) >= last) kept = 0;
+            c[i] = v < 0 ? -kept : kept;
+        }
     }
 
     /// <summary>
@@ -1656,15 +1719,17 @@ internal static class Av1InterEncodeKernels
     /// to the prediction in <paramref name="frame"/>, the forward transform (Av1ForwardTypedGpu), the shared quantizer, the
     /// coefficients and entropy context to <paramref name="coefs"/> as the shared path stores them, then the reconstruction exactly as
     /// the decoder makes it: read_coeffs_txb's dequantization and its inverse transform (Av1Itx.Inverse2d, scratch at
-    /// <paramref name="sAt"/>), the residual added and clipped. <paramref name="p"/>: the block's tile.
+    /// <paramref name="sAt"/>), the residual added and clipped. <paramref name="p"/>: the block's tile. <paramref name="lambda"/> other than 0: with the levels alone that are
+    /// worth their bits (<see cref="QuantizeTrimmed"/>, <paramref name="once"/>: what is coded once where there is a level).
     /// </summary>
     private static bool TypedResidual(ArrayView<int> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex,
         int qDc, int qAc, ArrayView<int> ints, ArrayView<short> shorts, int miRow, int miCol, int plane, int w, int h, int type,
-        Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, int deadZone)
+        Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, int deadZone, long lambda, int once)
     {
         int n = w * h, at = Residual(src, frame, shorts, miRow, miCol, plane, w, h, p, out int stride);
         Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, type == 0 ? 0 : tab[Av1Tables.VtxTab + type], type == 0 ? 0 : tab[Av1Tables.HtxTab + type]);
-        Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, n, qDc, qAc, deadZone);
+        if (lambda > 0) QuantizeTrimmed(ints, w, h, qDc, qAc, lambda, deadZone, once);
+        else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, n, qDc, qAc, deadZone);
         int any = 0, largest = (1 << (7 + p.BitDepth)) - 1;
         for (int i = 0; i < n; i++)
         {
@@ -1729,9 +1794,9 @@ internal static class Av1InterEncodeKernels
 
     /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra, the intra edge filter and palettes (<see cref="Av1SequenceTools"/>); the directions past 180 degrees where they can be (<see cref="NeedsLater"/>);
     /// the syntax at its real price instead of about 2 bits a mode (palettes need that); a key frame, whose luma modes have other probabilities. Of a lossless frame's
-    /// <see cref="ModePrice"/>: Lossless, and NoCfl for a chroma block that cannot be predicted from luma, whose mode then has other probabilities.</summary>
+    /// WithTrim (with WithPrices): only levels worth their bits (<see cref="Trim"/>). <see cref="ModePrice"/>: Lossless, and NoCfl for a chroma block that cannot be predicted from luma, whose mode then has other probabilities.</summary>
     public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8, WithPalette = 16, WithPrices = 32, KeyFrame = 64, WithIntra4x4 = 128, Lossless = 256, NoCfl = 512,
-        WithTypes = 1024, WithBelowLeft = 2048;
+        WithTypes = 1024, WithBelowLeft = 2048, WithTrim = 4096;
 
     /// <summary>
     /// An intra transform block's prediction into <paramref name="frame"/> at <paramref name="at"/>: the decoder's

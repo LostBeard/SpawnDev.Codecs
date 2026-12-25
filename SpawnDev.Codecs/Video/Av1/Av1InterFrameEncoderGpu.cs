@@ -184,6 +184,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>With <see cref="IntraModes"/>: the directions from below left (past 180 degrees) too, where their pixels are there when the block's turn comes. Until 2026-12-25 no block had them.</summary>
     internal bool BelowLeft = true;
 
+    /// <summary>
+    /// With real prices (<see cref="IntraPrices"/>): intra blocks keep a level only where it lowers the error by more than its bits are worth, and end where that is best
+    /// (<see cref="Av1InterEncodeKernels.Trim"/>, with the intra lambda); off, every coefficient that does not round to zero is coded. <see cref="InterTrim"/>: inter blocks, with
+    /// <see cref="DropLambdaDivisor"/>'s lambda, before whole transform blocks are left out. Both are not measured yet.
+    /// </summary>
+    internal bool IntraTrim, InterTrim;
+
     /// <summary>Tests only: false leaves chroma from luma out of the intra modes (what it gains is measured against it).</summary>
     internal bool ChromaFromLuma = true;
 
@@ -895,7 +902,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             {
                 residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
                     _xfInt!.View, _xfShort!.View, _tables.View, _mi!.View,
-                    new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, 0, InterDeadZone));
+                    new Av1ResidualArgs(_p, at, _coefStride, -1, _intraScratchAt, 0, qDc, qAc, InterTrim ? DropLambda(qAc) : 0, InterDeadZone));
                 await pacer.LaunchedAsync();
             }
             if (drop) await DropResidualsAsync(pacer, qAc);
@@ -1157,7 +1164,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         for (int at = 0; at < blocks; at += threads)
         {
             _choosePalettes(new Index1D(Math.Min(threads, blocks - at)), _source!.View, _mi!.View, _tables.View, _prices!.View, _paletteScratch.View, _xfShort!.View,
-                new Av1ResidualArgs(_p, at, _coefStride, -1, 0, 0, qDc, qAc, IntraLambda(qAc), IntraDeadZone, splitBits));
+                new Av1ResidualArgs(_p, at, _coefStride, -1, 0, IntraTrim ? Av1InterEncodeKernels.WithTrim : 0, qDc, qAc, IntraLambda(qAc), IntraDeadZone, splitBits));
             await pacer.LaunchedAsync();
         }
     }
@@ -1187,7 +1194,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                         | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
                         | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
                         | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
-                        | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0),
+                        | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0),
                     qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, Av1TableData.Data.Length, step, next));
             await pacer.LaunchedAsync();
         }
