@@ -13,6 +13,7 @@ using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.Codecs.Images;
 using SpawnDev.Codecs.Images.Avif;
+using SpawnDev.Codecs.Images.Jpeg;
 using SpawnDev.Codecs.Images.Png;
 using SpawnDev.Codecs.Images.Psd;
 using SpawnDev.Codecs.Images.WebP;
@@ -197,6 +198,7 @@ public abstract partial class CodecsTestBase
             using var png = new PngDecoderGpu(acc);
             using var psd = new PsdDecoderGpu(acc);
             using var webp = new WebPDecoderGpu(acc);
+            using var jpeg = new JpegDecoderGpu(acc);
             using var flac = new FlacDecoderGpu(acc);
             using var pack = new WeightPackGpu(acc);
             var failures = new List<string>();
@@ -240,6 +242,13 @@ public abstract partial class CodecsTestBase
             await Refused<ImageDecodeException>("the facts of a lossy WebP of 268 megapixels", () => webp.ReadInfoAsync(Vp8(16383, 16383, 90)));
             await Refused<ImageDecodeException>("PSD, a row too many", () => psd.DecodeAsync(StrangePsd(side, 1032 * square.Length / side + 1, square)));
             await Refused<ImageDecodeException>("PSD of 400 megapixels", () => psd.DecodeAsync(StrangePsd(20000, 20000, square)));
+
+            // 400 bytes of codes of one bit, two for each block of a sequential picture (its DC code and the end of block), one for each block of a progressive one's DC scan
+            await Read("JPEG", async () => Equal(320 * 320 * 4, (await jpeg.DecodeAsync(StrangeJpeg(320, 320))).Pixels.Length, "bytes"));
+            await Refused<ImageDecodeException>("JPEG, a row of blocks too many", () => jpeg.DecodeAsync(StrangeJpeg(320, 328)));
+            await Refused<ImageDecodeException>("JPEG of 268 megapixels", () => jpeg.DecodeAsync(StrangeJpeg(16384, 16384)));
+            await Read("progressive JPEG", async () => Equal(640 * 320 * 4, (await jpeg.DecodeAsync(StrangeJpeg(640, 320, progressive: true))).Pixels.Length, "bytes"));
+            await Refused<ImageDecodeException>("progressive JPEG, a row of blocks too many", () => jpeg.DecodeAsync(StrangeJpeg(640, 328, progressive: true)));
 
             // a VP8 key frame's header (its first partition says 20 bytes) and nothing behind it: 16 macroblocks fit, 16383 x 16383 pixels do not
             byte[] Vp8(int width, int height, int bytes)
@@ -308,13 +317,13 @@ public abstract partial class CodecsTestBase
     private static byte[] StrangeGif(int width, int height) => "GIF89a"u8.ToArray()
         .Concat(new byte[] { (byte)width, (byte)(width >> 8), (byte)height, (byte)(height >> 8), 0x80, 0, 0, 0, 0, 0, 255, 255, 255, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3B }).ToArray();
 
-    /// <summary>A grey JPEG whose tables have one code each, and zeros as data.</summary>
-    private static byte[] StrangeJpeg(int width, int height)
+    /// <summary>A grey JPEG whose tables have one code each, and zeros as data: a sequential scan, or the DC scan of a progressive picture.</summary>
+    private static byte[] StrangeJpeg(int width, int height, bool progressive = false)
     {
         static byte[] Segment(byte marker, params byte[][] content) => new byte[] { 0xFF, marker }.Concat(BigEndian(2, 2 + content.Sum(c => c.Length))).Concat(content.SelectMany(c => c)).ToArray();
         byte[] codes = new byte[] { 1 }.Concat(new byte[15]).Append((byte)0).ToArray();
-        return new byte[] { 0xFF, 0xD8 }.Concat(Segment(0xDB, new byte[1], Enumerable.Repeat((byte)1, 64).ToArray())).Concat(Segment(0xC0, new byte[] { 8 }, BigEndian(2, height), BigEndian(2, width), new byte[] { 1, 1, 0x11, 0 }))
-            .Concat(Segment(0xC4, new byte[1], codes)).Concat(Segment(0xC4, new byte[] { 0x10 }, codes)).Concat(Segment(0xDA, new byte[] { 1, 1, 0, 0, 63, 0 })).Concat(new byte[400]).Concat(new byte[] { 0xFF, 0xD9 }).ToArray();
+        return new byte[] { 0xFF, 0xD8 }.Concat(Segment(0xDB, new byte[1], Enumerable.Repeat((byte)1, 64).ToArray())).Concat(Segment(progressive ? (byte)0xC2 : (byte)0xC0, new byte[] { 8 }, BigEndian(2, height), BigEndian(2, width), new byte[] { 1, 1, 0x11, 0 }))
+            .Concat(Segment(0xC4, new byte[1], codes)).Concat(Segment(0xC4, new byte[] { 0x10 }, codes)).Concat(Segment(0xDA, new byte[] { 1, 1, 0, 0, progressive ? (byte)0 : (byte)63, 0 })).Concat(new byte[400]).Concat(new byte[] { 0xFF, 0xD9 }).ToArray();
     }
 
     /// <summary>

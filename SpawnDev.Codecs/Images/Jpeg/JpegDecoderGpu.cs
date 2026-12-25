@@ -439,6 +439,14 @@ public sealed class JpegDecoderGpu : IDisposable
                 throw new ImageDecodeException(ImageFormat.Jpeg,
                     $"{DescribeError(JpegError.BadRestart, 0)} (scan {s + 1}: {si.RstCount} restart markers found, " +
                     $"{si.SegmentCount - 1} expected from the restart interval {si.RestartInterval} and {si.TotalMcus} MCUs)");
+            // Every Huffman code has a bit at least: a block its DC code and an end of block, a block of a DC scan or a lossless sample one. In a scan of AC coefficients a code and 14 bits pass 32767
+            // blocks at most. A scan that is too short for its blocks is refused here, before memory is taken for them. (Arithmetic data have no such bound, and may end early.)
+            if (!l.Arithmetic)
+            {
+                long blocks = si.TotalMcus * si.BlocksPerMcu;
+                long bits = l.IsLossless || l.SofType == 2 && si.Ss == 0 ? blocks : l.SofType == 2 ? blocks / 32767 * 15 + (blocks % 32767 > 0 ? 1 : 0) : 2 * blocks;
+                if (bits > 8L * (si.EcsEnd - si.EcsStart)) throw Fail(JpegError.EntropyTruncated);
+            }
             if (si.SegmentCount > l.MaxSegments) l.MaxSegments = si.SegmentCount;
             l.Scans[s] = si;
             if (l.IsLossless)

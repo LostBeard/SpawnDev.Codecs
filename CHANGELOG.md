@@ -12,7 +12,7 @@
 - **NEW: `DecodeLimits`**: how much a decoder may make of a file, as the property `Limits` of every picture, film, sound and archive decoder and of the loaders. By default a picture or frame may have
   268,435,456 pixels (16384 x 16384), an archive may give 2 GB and a sound 8 GB; `DecodeLimits.None` lifts that. Above a limit there is a `DecodeLimitException`, before
   memory is taken; `DeflateDecodeOptions.MaxOutputBytes` throws it too. Until now only the formats themselves were a bound: pictures up to 2 GB of RGBA.
-- **Files whose data cannot hold what their headers say are refused before memory is taken**: PNG, PSD, lossy WebP, FLAC, Vorbis and WeightPack. AVIF takes its output when the first picture
+- **Files whose data cannot hold what their headers say are refused before memory is taken**: PNG, PSD, JPEG (not with arithmetic coding), lossy WebP, FLAC, Vorbis and WeightPack. AVIF takes its output when the first picture
   has been decoded, and refuses grids with cells outside of the picture. Lossy WebP and animated PNG of this kind are refused already when their facts are read.
 - **NEW: AV1 files with 10 and 12 bits a sample, with named colours and without colour**: `VideoFileEncodeOptions.Av1BitDepth`, `Av1Colors` (`VideoColors.Bt709`, `Bt2020`, `Bt2020Pq` and
   `Bt2020Hlg` for high dynamic range, or any codes of H.273 with a matrix of BT.601, BT.709, SMPTE 240M or BT.2020) and `Av1Monochrome`. The frames' floats become samples of that depth
