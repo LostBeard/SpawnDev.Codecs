@@ -136,11 +136,12 @@ public sealed class Av1ObuParser
             else
             {
                 size = 0;
+                if (fh.TileSizeBytes > end - pos) throw new InvalidDataException($"AV1: the size of tile {tileNum} runs past its tile group.");
                 for (int i = 0; i < fh.TileSizeBytes; i++) size |= tu[pos + i] << (8 * i);
                 size += 1;
                 pos += fh.TileSizeBytes;
             }
-            if (size <= 0 || pos + size > end) throw new InvalidDataException($"AV1: tile {tileNum} size {size} runs past its tile group.");
+            if (size <= 0 || size > end - pos) throw new InvalidDataException($"AV1: tile {tileNum} size {size} runs past its tile group.");
             _pendingFrame!.Tiles.Add(new Av1TileData(tileNum, pos, size));
             pos += size;
         }
@@ -158,6 +159,7 @@ public sealed class Av1ObuParser
         int temporalId = 0, spatialId = 0;
         if (ext)
         {
+            if (p >= d.Length) throw new InvalidDataException("AV1: an OBU header is cut off.");
             int e = d[p++];
             temporalId = e >> 5;
             spatialId = (e >> 3) & 3;
@@ -168,17 +170,19 @@ public sealed class Av1ObuParser
             long v = 0;
             for (int i = 0; i < 8; i++)
             {
+                if (p >= d.Length) throw new InvalidDataException("AV1: the size of an OBU is cut off.");
                 int b = d[p++];
                 v |= (long)(b & 0x7F) << (7 * i);
                 if ((b & 0x80) == 0) break;
             }
-            size = checked((int)v);
+            // (not p + v > d.Length: a size near 2^31 would wrap)
+            if (v > d.Length - p) throw new InvalidDataException($"AV1: OBU of {v} bytes runs past the temporal unit.");
+            size = (int)v;
         }
         else
         {
             size = d.Length - p;
         }
-        if (p + size > d.Length) throw new InvalidDataException($"AV1: OBU of {size} bytes runs past the temporal unit.");
         return (type, temporalId, spatialId, ext, p, size);
     }
 }

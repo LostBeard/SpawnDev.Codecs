@@ -109,7 +109,7 @@ public static class Av1ObuParser
                     throw new InvalidDataException($"AV1 OBU size {size} out of range.");
                 payloadOffset = pos + hdrSize + leb128Bytes;
                 payloadLength = (int)size;
-                if (payloadOffset + payloadLength > data.Length)
+                if (payloadLength > data.Length - payloadOffset)
                     throw new InvalidDataException(
                         $"AV1 OBU at {pos}: declared payload {payloadLength}B overruns buffer end {data.Length}.");
             }
