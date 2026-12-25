@@ -104,9 +104,19 @@ public sealed class Av1DecoderGpu : IDisposable
     /// </summary>
     public void Reset()
     {
-        _parser = new Av1ObuParser();
+        _parser = new Av1ObuParser { OperatingPoint = _parser.OperatingPoint, MaxSpatialLayer = _parser.MaxSpatialLayer };
         _pipe.ForgetReferences();
         _damaged = false;
+    }
+
+    /// <summary>
+    /// Which of a layered stream's operating points is decoded, as its sequence header numbers them: 0, the default, has all layers; each one after it usually fewer. A packet that has nothing for it
+    /// gives no picture.
+    /// </summary>
+    public int OperatingPoint
+    {
+        get => _parser.OperatingPoint;
+        set { ArgumentOutOfRangeException.ThrowIfNegative(value); _parser.OperatingPoint = value; }
     }
 
     /// <summary>Which layers of a scalable stream are decoded: AVIF's a1op and lsel properties.</summary>

@@ -71,8 +71,9 @@ internal readonly record struct Av1OrderHints(int Own, int[] Slots)
 /// <param name="Chroma">4:2:0, 4:2:2 (chroma half as wide as luma, and as high) or 4:4:4 (as large); AV1 has no 4:4:0.</param>
 /// <param name="FilmGrain">The frames' headers say what film grain a player is to add to them.</param>
 /// <param name="SpatialLayers">More than 1: every picture is there so many times, each time better than before, as layers of one temporal unit; a decoder shows the last it takes.</param>
+/// <param name="TemporalLayers">More than 1: every frame is of one of so many layers, and refers to none of a higher one: a decoder can leave the higher ones out.</param>
 internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool StillPicture = false, bool FullRange = false, (int Primaries, int Transfer, int Matrix)? Color = null, int ExtraBits = 0,
-    ChromaSampling Chroma = ChromaSampling.Yuv420, int SpatialLayers = 1, bool FilmGrain = false)
+    ChromaSampling Chroma = ChromaSampling.Yuv420, int SpatialLayers = 1, bool FilmGrain = false, int TemporalLayers = 1)
 {
     /// <summary>Bits a sample.</summary>
     public int BitDepth => 8 + ExtraBits;
@@ -88,7 +89,20 @@ internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool St
 /// <param name="Target">The one the frame takes (refresh_frame_flags).</param>
 /// <param name="Hidden">It is not shown now: show_existing_frame shows it when it is its turn.</param>
 /// <param name="Follows">It is in the temporal unit of the hidden frame before it: no temporal delimiter.</param>
-internal readonly record struct Av1FrameSlots(int Last = 0, int Older = 0, int Ahead = 0, int Target = 0, bool Hidden = false, bool Follows = false);
+/// <param name="Kept">It takes a slot; false: no frame after it refers to it.</param>
+/// <param name="Layer">Its temporal layer, in a stream that has several.</param>
+internal readonly record struct Av1FrameSlots(int Last = 0, int Older = 0, int Ahead = 0, int Target = 0, bool Hidden = false, bool Follows = false, bool Kept = true, int Layer = 0);
+
+/// <summary>What a frame between key frames is.</summary>
+internal enum Av1BetweenKind
+{
+    /// <summary>Predicted from its references; it takes one slot.</summary>
+    Inter,
+    /// <summary>No block is predicted from another frame, as in a key frame, but the sequence goes on (INTRA_ONLY_FRAME). Every later frame is predicted from it or from later ones.</summary>
+    IntraOnly,
+    /// <summary>An inter frame that takes every slot and needs nothing but its references' pictures (SWITCH_FRAME): a player can come from another encoding of the film to this one here.</summary>
+    Switch,
+}
 
 /// <summary>What an inter frame's header says of its vectors and references.</summary>
 /// <param name="HighPrecision">They have eighths of a pixel (allow_high_precision_mv).</param>
@@ -100,8 +114,11 @@ internal readonly record struct Av1FrameSlots(int Last = 0, int Older = 0, int A
 /// <param name="SelectTransforms">The blocks say their transforms' sizes (tx_mode_select).</param>
 /// <param name="Warps">Blocks may be warped (allow_warped_motion): not with fixed probabilities, whose frames are error resilient.</param>
 /// <param name="EarlierVectors">The vectors of earlier frames are among those that a block predicts its own from (use_ref_frame_mvs): not with fixed probabilities either.</param>
+/// <param name="Kind">What kind of frame it is.</param>
+/// <param name="Resilient">Nothing of another frame but its picture is needed to read it (error_resilient_mode); so it is with fixed probabilities and in a switch frame anyway.</param>
+/// <param name="OwnProbabilities">What it leaves its probabilities as is not kept with it (disable_frame_end_update_cdf): the frames after it can be read before it is.</param>
 internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false, bool SkipModes = false,
-    bool SelectTransforms = false, bool Warps = false, bool EarlierVectors = false);
+    bool SelectTransforms = false, bool Warps = false, bool EarlierVectors = false, Av1BetweenKind Kind = Av1BetweenKind.Inter, bool Resilient = false, bool OwnProbabilities = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -138,20 +155,20 @@ internal static class Av1KeyframeFraming
         int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen,
         Av1FilterLevels filter = default, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
         Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default, bool allTypes = false,
-        Av1FilmGrainParams? grain = null, Av1PlaneQuantizers quantizers = default)
+        Av1FilmGrainParams? grain = null, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null, bool ownProbabilities = false)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null, tools, format);
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null, tools, format));
-        var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, filter, cdef, restoration, probabilities, allTypes, grain, quantizers);
+        var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, filter, cdef, restoration, probabilities, allTypes, grain, quantizers, renderSize, ownProbabilities);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
         bOffset = tableLen + candidates.Sum(c => c.Prefix.Length);
         bLen = uncompressedHeader.Length;
         var blob = new byte[bOffset + bLen];
         WriteInt32(blob, 0, candidates.Count);
-        WriteTileFields(blob, tileFieldsAt, tiles, probabilities);
+        WriteTileFields(blob, tileFieldsAt, tiles, probabilities, format.TemporalLayers > 1 ? 0 : -1);
         int at = tableLen;
         for (int c = 0; c < candidates.Count; c++)
         {
@@ -174,18 +191,19 @@ internal static class Av1KeyframeFraming
     internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen,
         Av1FilterLevels filter = default, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
         Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default,
-        Av1InterSyntax syntax = default, Av1OrderHints order = default, Av1FilmGrainParams? grain = null, int grainFrom = -1, Av1PlaneQuantizers quantizers = default)
+        Av1InterSyntax syntax = default, Av1OrderHints order = default, Av1FilmGrainParams? grain = null, int grainFrom = -1, Av1PlaneQuantizers quantizers = default,
+        (int Width, int Height)? renderSize = null)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, new Av1LevelSignal(Av1Level.MaximumParameters, 0), cdef != null, tools, format));
         byte[] prefix = syntax.Slots.Follows ? System.Array.Empty<byte>() : Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
-        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, filter, cdef, restoration, probabilities, syntax, order, grain, grainFrom, quantizers);
+        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, filter, cdef, restoration, probabilities, syntax, order, grain, grainFrom, quantizers, renderSize);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
         bLen = header.Length;
         var blob = new byte[bOffset + bLen];
         WriteInt32(blob, 0, 1);
-        WriteTileFields(blob, tileFieldsAt, tiles, probabilities);
+        WriteTileFields(blob, tileFieldsAt, tiles, probabilities, format.TemporalLayers > 1 ? syntax.Slots.Layer : -1);
         WriteInt32(blob, LevelTableHeaderBytes, int.MaxValue);
         WriteInt32(blob, LevelTableHeaderBytes + 4, at);
         WriteInt32(blob, LevelTableHeaderBytes + 8, prefix.Length);
@@ -209,15 +227,16 @@ internal static class Av1KeyframeFraming
         return follows ? header : Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true).Concat(header).ToArray();
     }
 
-    private static void WriteTileFields(byte[] blob, int tileFieldsAt, Av1TileLayout tiles, Av1Probabilities probabilities)
+    private static void WriteTileFields(byte[] blob, int tileFieldsAt, Av1TileLayout tiles, Av1Probabilities probabilities, int temporalLayer)
     {
         WriteInt32(blob, 4, tileFieldsAt);
         WriteInt32(blob, 8, tiles.TileColsLog2 + tiles.TileRowsLog2);
         WriteInt32(blob, 12, probabilities == Av1Probabilities.Fixed ? 0 : 1);
+        WriteInt32(blob, 16, temporalLayer < 0 ? -1 : temporalLayer << 5);   // obu_extension_header(): temporal_id, spatial_id (0)
     }
 
-    /// <summary>Bytes of the candidate count and the tile fields' place at the start of the framing blob.</summary>
-    internal const int LevelTableHeaderBytes = 16;
+    /// <summary>Bytes of the candidate count, the tile fields' place and the Frame OBU's extension at the start of the framing blob.</summary>
+    internal const int LevelTableHeaderBytes = 20;
     /// <summary>Bytes of one candidate's entry in the framing blob's level table (limit, prefix offset, prefix length).</summary>
     internal const int LevelTableEntryBytes = 12;
 
@@ -296,6 +315,7 @@ internal static class Av1KeyframeFraming
             Monochrome = format.Monochrome,
             StillPicture = format.StillPicture,
             SpatialLayers = Math.Max(1, format.SpatialLayers),   // (0: a default value of the struct)
+            TemporalLayers = Math.Max(1, format.TemporalLayers),
             SubsamplingX = format.Chroma.SubsamplingX(),
             SubsamplingY = format.Chroma.SubsamplingY(),
             ColorRangeFull = format.FullRange,
@@ -341,6 +361,8 @@ internal static class Av1KeyframeFraming
             SeqTier0 = cfg.SeqTier0,
             MaxFrameWidth = cfg.MaxFrameWidth,
             MaxFrameHeight = cfg.MaxFrameHeight,
+            FrameWidthBitsMinus1 = Av1SequenceHeaderWriter.MinBitsForValue(cfg.MaxFrameWidth - 1) - 1,
+            FrameHeightBitsMinus1 = Av1SequenceHeaderWriter.MinBitsForValue(cfg.MaxFrameHeight - 1) - 1,
             BitDepth = cfg.BitDepth,
             Monochrome = cfg.Monochrome,
             SubsamplingX = cfg.SubsamplingX,
@@ -393,7 +415,7 @@ internal static class Av1KeyframeFraming
     private static (byte[] Bytes, int TileFieldsAt) WriteUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int tileSizeBytes, Av1FilterLevels filter = default,
         Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, bool allTypes = false,
-        Av1FilmGrainParams? grain = null, Av1PlaneQuantizers quantizers = default)
+        Av1FilmGrainParams? grain = null, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null, bool ownProbabilities = false)
     {
         var bw = new Av1BitWriter();
 
@@ -422,11 +444,11 @@ internal static class Av1KeyframeFraming
 
         // ---- Post-prefix ----
         // SH.EnableSuperres=false: no superres bits.
-        bw.WriteFlag(false); // render_and_frame_size_different
+        WriteRenderSize(bw, renderSize, width, height);
         if (sh.SeqForceScreenContentTools == 1) bw.WriteFlag(false);   // allow_intrabc: only with screen content tools
         // disable_cdf_update=true -&gt; mightBwdAdapt=false -&gt; NO refresh_frame_context bit.
         // (libaom encoder gates this on `!disable_cdf_update`.)
-        if (probabilities != Av1Probabilities.Fixed) bw.WriteFlag(false);   // disable_frame_end_update_cdf: the frame's references keep its CDFs
+        if (probabilities != Av1Probabilities.Fixed) bw.WriteFlag(ownProbabilities);   // disable_frame_end_update_cdf: 0, the frame's references keep its CDFs
 
         int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, tileSizeBytes, baseQIndex, filter, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0,
             quantizers: quantizers, separateChroma: sh.SeparateUvDeltas);
@@ -607,52 +629,80 @@ internal static class Av1KeyframeFraming
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, Av1FilterLevels filter = default,
         Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1InterSyntax syntax = default,
-        Av1OrderHints order = default, Av1FilmGrainParams? grain = null, int grainFrom = -1, Av1PlaneQuantizers quantizers = default)
+        Av1OrderHints order = default, Av1FilmGrainParams? grain = null, int grainFrom = -1, Av1PlaneQuantizers quantizers = default, (int Width, int Height)? renderSize = null)
     {
         var bw = new Av1BitWriter();
         bw.WriteFlag(false);                            // show_existing_frame
-        bw.WriteBits((int)Av1FrameType.InterFrame, 2);  // frame_type
+        bool intra = syntax.Kind == Av1BetweenKind.IntraOnly, switches = syntax.Kind == Av1BetweenKind.Switch;
+        bw.WriteBits((int)(intra ? Av1FrameType.IntraOnlyFrame : switches ? Av1FrameType.SwitchFrame : Av1FrameType.InterFrame), 2);  // frame_type
         bw.WriteFlag(!syntax.Slots.Hidden);             // show_frame
         if (syntax.Slots.Hidden) bw.WriteFlag(true);    // showable_frame
         bool isFixed = probabilities == Av1Probabilities.Fixed;
-        bw.WriteFlag(isFixed);                          // error_resilient_mode
+        bool resilient = isFixed | syntax.Resilient | switches;
+        if (!switches) bw.WriteFlag(resilient);         // error_resilient_mode
         bw.WriteFlag(isFixed);                          // disable_cdf_update
-        bw.WriteFlag(false);                            // frame_size_override_flag
+        if (!switches) bw.WriteFlag(false);             // frame_size_override_flag: a switch frame says its size
         if (sh.EnableOrderHint) bw.WriteBits(Av1OrderHints.Coded(order.Own), sh.OrderHintBits);
-        // primary_ref_frame: NONE when error resilient, no bits; else LAST_FRAME's place in ref_frame_idx, or 7: NONE
-        if (!isFixed) bw.WriteBits(probabilities == Av1Probabilities.Continued ? 0 : 7, 3);
-        bw.WriteBits(1 << syntax.Slots.Target, 8);      // refresh_frame_flags
+        // primary_ref_frame: NONE in an intra frame or when error resilient, no bits; else LAST_FRAME's place in ref_frame_idx, or 7: NONE
+        if (!resilient & !intra) bw.WriteBits(probabilities == Av1Probabilities.Continued ? 0 : 7, 3);
+        // refresh_frame_flags: its slot, if it takes one; all for a switch frame, which does not say it, and all but one, which no frame after it refers to, for an intra-only one, which must not take all
+        if (!switches) bw.WriteBits(intra ? 0xFF ^ 1 << SlotLeft(syntax.Slots.Target) : syntax.Slots.Kept ? 1 << syntax.Slots.Target : 0, 8);
         if (sh.EnableOrderHint)
         {
-            for (int slot = 0; isFixed && slot < 8; slot++) bw.WriteBits(Av1OrderHints.Coded(order.Slots[slot]), sh.OrderHintBits);   // ref_order_hint, error resilient
-            bw.WriteFlag(false);                        // frame_refs_short_signaling
+            for (int slot = 0; resilient && slot < 8; slot++) bw.WriteBits(Av1OrderHints.Coded(order.Slots[slot]), sh.OrderHintBits);   // ref_order_hint, error resilient
+            if (!intra) bw.WriteFlag(false);            // frame_refs_short_signaling
         }
         // ref_frame_idx[LAST .. ALTREF]
-        for (int rf = 1; rf < 8; rf++)
+        for (int rf = 1; rf < 8 & !intra; rf++)
             bw.WriteBits(rf == Av1InterEncodeKernels.OlderFrame ? syntax.Slots.Older : rf == Av1InterEncodeKernels.AheadFrame ? syntax.Slots.Ahead : syntax.Slots.Last, 3);
-        // error resilient: frame_size() (no override, no superres bits) and render_size()
-        bw.WriteFlag(false);                            // render_and_frame_size_different
-        bw.WriteFlag(syntax.HighPrecision);             // allow_high_precision_mv
-        bool everyBlocks = syntax.Filter == Av1InterEncodeKernels.SwitchableFilter;
-        bw.WriteFlag(everyBlocks);                      // is_filter_switchable
-        if (!everyBlocks) bw.WriteBits(syntax.Filter, 2);   // interpolation_filter
-        bw.WriteFlag(syntax.Overlaps);                  // is_motion_mode_switchable
-        if (!isFixed & sh.EnableRefFrameMvs) bw.WriteFlag(syntax.EarlierVectors);   // use_ref_frame_mvs: not where error resilient
-        if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf
+        // frame_size() (without an override only the superres bits, which there are not) and render_size()
+        if (switches)
+        {
+            bw.WriteBits(width - 1, sh.FrameWidthBitsMinus1 + 1);
+            bw.WriteBits(height - 1, sh.FrameHeightBitsMinus1 + 1);
+        }
+        WriteRenderSize(bw, renderSize, width, height);
+        if (intra)
+        {
+            if (sh.SeqForceScreenContentTools == 1) bw.WriteFlag(false);   // allow_intrabc
+        }
+        else
+        {
+            bw.WriteFlag(syntax.HighPrecision);             // allow_high_precision_mv
+            bool everyBlocks = syntax.Filter == Av1InterEncodeKernels.SwitchableFilter;
+            bw.WriteFlag(everyBlocks);                      // is_filter_switchable
+            if (!everyBlocks) bw.WriteBits(syntax.Filter, 2);   // interpolation_filter
+            bw.WriteFlag(syntax.Overlaps);                  // is_motion_mode_switchable
+        }
+        if (!resilient & !intra & sh.EnableRefFrameMvs) bw.WriteFlag(syntax.EarlierVectors);   // use_ref_frame_mvs: not where error resilient
+        if (!isFixed) bw.WriteFlag(syntax.OwnProbabilities);   // disable_frame_end_update_cdf
 
         int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, filter, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0,
             syntax.SelectTransforms, quantizers, sh.SeparateUvDeltas, probabilities == Av1Probabilities.Continued);
 
-        bw.WriteFlag(syntax.Pairs);                     // reference_select (frame_reference_mode)
+        if (!intra) bw.WriteFlag(syntax.Pairs);         // reference_select (frame_reference_mode)
         // skip_mode_present: allowed with order hints and two references that differ, as those of pairs always do (SkipModeFrame: LAST_FRAME, the nearest before, and the nearest ahead or,
         // where none is, the older one: the pairs' own two)
         if (sh.EnableOrderHint & syntax.Pairs) bw.WriteFlag(syntax.SkipModes);
-        if (!isFixed & sh.EnableWarpedMotion) bw.WriteFlag(syntax.Warps);   // allow_warped_motion: not where error resilient
+        if (!resilient & !intra & sh.EnableWarpedMotion) bw.WriteFlag(syntax.Warps);   // allow_warped_motion: not where error resilient
         bw.WriteFlag(!syntax.AllTypes);                 // reduced_tx_set
-        for (int rf = 0; rf < 7; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
-        if (sh.FilmGrainParamsPresent) Av1FilmGrainSyntax.Write(bw, grain, sh, interFrame: true, grainFrom);   // (hidden frames too: they are showable)
+        for (int rf = 0; rf < 7 & !intra; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
+        if (sh.FilmGrainParamsPresent) Av1FilmGrainSyntax.Write(bw, grain, sh, interFrame: syntax.Kind == Av1BetweenKind.Inter, grainFrom);   // (hidden frames too: they are showable)
         bw.ByteAlign();                                 // byte_alignment() before the tile group (Frame OBU)
         return (bw.ToArray(), tileFieldsAt);
+    }
+
+    /// <summary>The slot that an intra-only frame in <paramref name="target"/> leaves as it is.</summary>
+    internal static int SlotLeft(int target) => (target + 1) & 7;
+
+    /// <summary>render_size(): the size the picture is meant to be shown at, where it is not the coded one.</summary>
+    private static void WriteRenderSize(Av1BitWriter bw, (int Width, int Height)? render, int width, int height)
+    {
+        bool differs = render is { } r && r != (width, height);
+        bw.WriteFlag(differs);   // render_and_frame_size_different
+        if (!differs) return;
+        bw.WriteBits(render!.Value.Width - 1, 16);
+        bw.WriteBits(render.Value.Height - 1, 16);
     }
 
     /// <summary>The most bytes a <c>tile_size_minus_1</c> field can have. A frame's have as many as its largest tile needs (<see cref="TileSizeBytesFor"/>).</summary>

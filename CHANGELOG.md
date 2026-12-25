@@ -65,6 +65,10 @@
   picture is (`Av1Segments.AdaptiveQuantization()`), each with a quantizer and loop filter levels of its own, as VP8 and VP9 have them.
 - **NEW: AV1 films with a quantizer and loop filter levels for each superblock** (`VideoFileEncodeOptions.Av1Superblocks`; libaom's `deltaq-mode`, `deltalf-mode`): what each 64x64 pixels add to
   `QIndex` and to the filter's levels, from the accelerator; also together with segments.
+- **NEW: AV1 films for connections that lose frames** (`VideoFileEncodeOptions`): `Av1ErrorResilient` (a lost frame costs those after it no more than its picture), `Av1IntraOnlyInterval` (frames
+  coded without those before them: from there on the pictures are right again), `Av1SwitchFrameInterval` (libaom's `sframe-dist`: a player can change there to another encoding of the film),
+  `Av1FrameParallel` (decoders can read several frames at once), `Av1TemporalLayers` (2 to 6: a server or a player can leave out the upper ones, for a lower frame rate and fewer bits;
+  `Av1DecoderGpu.OperatingPoint` chooses). `DisplaySize` is in AV1's frame headers too, as in VP9's, not in the container alone.
 - **AVIF animations are coded as films are** (`AvifEncoderGpu`): key frames with a finer quantizer than the frames predicted from them, and only the coefficients that are worth their bits.
 - **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
   byte. Now many threads prepare the message and the one only computes. API: `FlacMd5Kernels` is gone.

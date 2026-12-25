@@ -9,6 +9,7 @@ using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
+using Av1DecodedType = SpawnDev.Codecs.Video.Av1.Decoder.Av1FrameType;
 
 namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 
@@ -155,6 +156,192 @@ public abstract partial class CodecsTestBase
         finally { quantizers?.Dispose(); levels?.Dispose(); map?.Dispose(); }
     }
 
+    /// <summary>
+    /// An intra-only frame and a switch frame in the middle of a stream, each taken back and coded again, in several formats and with several sets of tools, also with resilient frames and without
+    /// kept probabilities. Here and in ffmpeg: every frame decodes to the encoder's reconstruction; after the frames before the intra-only one were lost, those from it on are as before; and from
+    /// the switch frame on the stream can be another encoding of the same pictures.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_IntraOnlyAndSwitchFrames_DecodeToTheReconstruction()
+    {
+        const int frames = 9, intraAt = 3, switchAt = 6;
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };
+            var failures = new List<string>();
+            Av1InterFrameEncoderGpu Files() => VideoFileEncoderGpu.NewAv1Encoder(acc);
+            Av1InterFrameEncoderGpu Pairs() { var e = Files(); e.OlderReference = e.CompoundPrediction = true; e.OlderInterval = 2; return e; }
+            Av1StreamFormat deep = new(ExtraBits: 2, Chroma: ChromaSampling.Yuv444), grey = new(Monochrome: true);
+            foreach (var (name, q, make, format, resilient, parallel) in new (string, int, Func<Av1InterFrameEncoderGpu>, Av1StreamFormat, bool, bool)[]
+            {
+                ("files' tools", 100, Files, default, false, false),
+                ("two references, resilient", 90, Pairs, default, true, false),
+                ("two references, no frame needs another's end", 90, Pairs, default, false, true),
+                ("one reference, fixed probabilities", 60, () => new(acc), default, false, false),
+                ("4:4:4, 10 bits, resilient, no frame needs another's end", 80, Files, deep, true, true),
+                ("grey only", 80, Files, grey, false, false),
+            })
+            {
+                try
+                {
+                    const int w = 208, h = 146;
+                    var tiles = layouts.GetTileLayout(w, h);
+                    async Task<(List<byte[]> Units, List<byte[]> Recons)> EncodeAsync(int at)
+                    {
+                        using var enc = make();
+                        (enc.Format, enc.ErrorResilient, enc.FrameParallel, enc.RenderSize) = (format, resilient, parallel, (300, 200));
+                        var units = new List<byte[]>();
+                        var recons = new List<byte[]>();
+                        for (int f = 0; f < frames; f++)
+                        {
+                            var (y, u, v) = Av1ReferencePicture(Av1AreasSample, w, h, f, format);
+                            enc.SwitchFrame = f == switchAt;
+                            Task<byte[]> FrameAsync() => f == 0 ? enc.EncodeKeyFrameAsync(y, u, v, w, h, at, tiles)
+                                : f == intraAt ? enc.EncodeIntraOnlyFrameAsync(y, u, v, w, h, at, tiles) : enc.EncodeFrameAsync(y, u, v, w, h, at, tiles);
+                            byte[] unit = await FrameAsync();
+                            if (f is intraAt or switchAt or switchAt + 1)
+                            {
+                                enc.UndoFrame();
+                                if (!(await FrameAsync()).AsSpan().SequenceEqual(unit)) failures.Add($"{name}: frame {f}, taken back, is coded another way");
+                            }
+                            units.Add(unit);
+                            recons.Add(await enc.ReadReconAsync());
+                        }
+                        return (units, recons);
+                    }
+                    var (units, recons) = await EncodeAsync(q);
+                    var (others, otherRecons) = await EncodeAsync(q + 40);
+                    var parser = new SpawnDev.Codecs.Video.Av1.Decoder.Av1ObuParser();
+                    for (int f = 0; f < frames; f++)
+                        foreach (var frame in parser.ParseTemporalUnit(units[f]))
+                        {
+                            var head = frame.Header;
+                            var kind = f == 0 ? Av1DecodedType.Key : f == intraAt ? Av1DecodedType.IntraOnly : f == switchAt ? Av1DecodedType.Switch : Av1DecodedType.Inter;
+                            if (head.FrameType != kind) failures.Add($"{name}: frame {f} is one of type {head.FrameType}");
+                            if ((head.RenderWidth, head.RenderHeight) != (300, 200)) failures.Add($"{name}: frame {f} is to be shown at {head.RenderWidth}x{head.RenderHeight}");
+                            bool independent = head.ErrorResilientMode;
+                            if (independent != (f == 0 || f == switchAt || resilient || name.Contains("fixed"))) failures.Add($"{name}: frame {f} {(independent ? "is" : "is not")} resilient");
+                            if (parallel && !head.DisableFrameEndUpdateCdf) failures.Add($"{name}: frame {f} keeps its probabilities");
+                            Av1FrameHeaderReader.UpdateReferences(parser.References, parser.Sequence!, head);
+                        }
+
+                    async Task ShowsAsync(string what, IReadOnlyList<byte[]> packets, Action<int, byte[], string> check)
+                    {
+                        using var dec = new Av1DecoderGpu(acc);
+                        for (int f = 0; f < packets.Count; f++)
+                        {
+                            var picture = await dec.DecodePacketAsync(packets[f]);
+                            if (picture == null) failures.Add($"{name}, {what}: no picture {f}");
+                            else check(f, picture.Planes, "");
+                        }
+                        if (!FfmpegOracle.IsAvailable()) return;
+                        var shown = FfmpegOracle.DecodeVideo(packets.SelectMany(x => x).ToArray(), ".obu", format.Monochrome ? "gray" : format.BitDepth > 8 ? "yuv444p10le" : "yuv420p", format.Monochrome ? w * h : recons[0].Length);
+                        if (shown.Count != packets.Count) failures.Add($"{name}, {what}: ffmpeg decodes {shown.Count} of {packets.Count} frames");
+                        for (int f = 0; f < Math.Min(shown.Count, packets.Count); f++) check(f, shown[f], " in ffmpeg");
+                    }
+                    void Same(string what, byte[] want, byte[] picture, int f, string where)
+                    {
+                        if (!want.AsSpan(0, Math.Min(want.Length, picture.Length)).SequenceEqual(picture)) failures.Add($"{name}, {what}: frame {f} is another picture than the encoder's reconstruction{where}");
+                    }
+                    await ShowsAsync("whole", units, (f, picture, where) => Same("whole", recons[f], picture, f, where));
+                    // the key frame, then nothing until the intra-only one
+                    await ShowsAsync("two frames lost", units.Take(1).Concat(units.Skip(intraAt)).ToList(), (f, picture, where) => Same("two frames lost", recons[f == 0 ? 0 : f + intraAt - 1], picture, f, where));
+                    // a coarser encoding from the switch frame on: not its own pictures, as the references are the finer ones, but close to them
+                    double worst = double.MaxValue;
+                    await ShowsAsync("switched", units.Take(switchAt).Concat(others.Skip(switchAt)).ToList(), (f, picture, where) =>
+                    {
+                        if (f < switchAt) { Same("switched", recons[f], picture, f, where); return; }
+                        double error = 0;
+                        for (int i = 0; i < w * h; i++)
+                        {
+                            double d = format.BitDepth > 8 ? (BitConverter.ToUInt16(picture, 2 * i) - BitConverter.ToUInt16(otherRecons[f], 2 * i)) / 4.0 : picture[i] - otherRecons[f][i];
+                            error += d * d / (w * h);
+                        }
+                        double psnr = 10 * Math.Log10(255 * 255 / Math.Max(error, 1e-6));
+                        worst = Math.Min(worst, psnr);
+                        if (psnr < 25) failures.Add($"{name}, switched: frame {f} is {psnr:F1} dB from the other encoding's{where}");
+                    });
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: {string.Join(' ', units.Select(x => x.Length))} B, coarser {string.Join(' ', others.Select(x => x.Length))} B; switched, {worst:F1} dB from the coarser one's pictures");
+                }
+                catch (Exception e) { failures.Add($"{name}: {Cause(e)}"); }
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// Temporal layers: the whole stream decodes to the encoder's reconstruction, here and in ffmpeg, and each lower operating point, by the decoder's choice or with the other packets left out, to
+    /// the pictures of its layers. A switch frame starts the pattern anew.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_TemporalLayers_EachDecodesWithoutThoseAbove()
+    {
+        const int frames = 11, switchAt = 6;
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var layouts = new Av1KeyframeEncoderGpu(acc) { TileSizeSuperblocks = VideoFileEncoderGpu.Av1TileSuperblocks };
+            var failures = new List<string>();
+            Av1InterFrameEncoderGpu Files() => VideoFileEncoderGpu.NewAv1Encoder(acc);
+            Av1InterFrameEncoderGpu Pairs() { var e = Files(); e.OlderReference = e.CompoundPrediction = true; return e; }
+            foreach (var (name, layers, make) in new (string, int, Func<Av1InterFrameEncoderGpu>)[]
+            {
+                ("two layers", 2, Files), ("three layers, two references", 3, Pairs), ("four layers, fixed probabilities", 4, () => new(acc)),
+            })
+            {
+                try
+                {
+                    const int w = 208, h = 146, q = 100;
+                    var tiles = layouts.GetTileLayout(w, h);
+                    using var enc = make();
+                    enc.Format = new(TemporalLayers: layers);
+                    var units = new List<byte[]>();
+                    var recons = new List<byte[]>();
+                    var of = new List<int>();
+                    for (int f = 0; f < frames; f++)
+                    {
+                        var (y, u, v) = Av1ReferencePicture(Av1AreasSample, w, h, f, enc.Format);
+                        enc.SwitchFrame = f == switchAt;
+                        enc.TemporalLayer = Av1FramesAhead.TemporalLayer(f < switchAt ? f : f - switchAt, layers);
+                        of.Add(enc.TemporalLayer);
+                        byte[] unit = f == 0 ? await enc.EncodeKeyFrameAsync(y, u, v, w, h, q, tiles) : await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
+                        if (f is > 0 and < 5)
+                        {
+                            enc.UndoFrame();
+                            if (!(await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles)).AsSpan().SequenceEqual(unit)) failures.Add($"{name}: frame {f}, taken back, is coded another way");
+                        }
+                        units.Add(unit);
+                        recons.Add(await enc.ReadReconAsync());
+                    }
+                    for (int point = 0; point < layers; point++)
+                    {
+                        var wanted = Enumerable.Range(0, frames).Where(f => of[f] < layers - point).ToArray();
+                        using (var dec = new Av1DecoderGpu(acc) { OperatingPoint = point })
+                            for (int f = 0; f < frames; f++)
+                            {
+                                var picture = await dec.DecodePacketAsync(units[f]);
+                                if (picture != null != wanted.Contains(f)) failures.Add($"{name}, operating point {point}: {(picture == null ? "no" : "a")} picture for frame {f} of layer {of[f]}");
+                                else if (picture != null && !picture.Planes.AsSpan().SequenceEqual(recons[f])) failures.Add($"{name}, operating point {point}: frame {f} is another picture than the encoder's reconstruction");
+                            }
+                        if (!FfmpegOracle.IsAvailable()) continue;
+                        var shown = FfmpegOracle.DecodeVideo(wanted.SelectMany(f => units[f]).ToArray(), ".obu", "yuv420p", recons[0].Length);
+                        if (shown.Count != wanted.Length) failures.Add($"{name}, {layers - point} layers alone: ffmpeg decodes {shown.Count} of {wanted.Length} frames");
+                        for (int i = 0; i < Math.Min(shown.Count, wanted.Length); i++)
+                            if (!shown[i].AsSpan().SequenceEqual(recons[wanted[i]])) failures.Add($"{name}, {layers - point} layers alone, frame {wanted[i]}: ffmpeg differs from the encoder's reconstruction");
+                    }
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {name}: {string.Join(' ', units.Select((x, f) => $"{x.Length} ({of[f]})"))} B");
+                }
+                catch (Exception e) { failures.Add($"{name}: {Cause(e)}"); }
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     /// <summary>A region of interest: with a map its part of the picture is closer to the source than without, the rest farther from it.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public async Task Av1InterFrameEncoder_SegmentMap_MakesItsRegionBetter()
@@ -290,10 +477,21 @@ public abstract partial class CodecsTestBase
                 ("a quantizer for each superblock", With(superblocks: new() { Quantizer = quantizers.View.SubView(0, superblocks), FilterFollowsQuantizer = true })),
                 ("a quantizer and a filter level for each superblock of each picture", With(superblocks: new() { Quantizer = quantizers.View, FilterLevel = levels.View })),
                 ("a quantizer for each superblock of each picture, with hidden frames and adaptive quantization", With(segments: Av1Segments.AdaptiveQuantization(), superblocks: new() { Quantizer = quantizers.View }) with { AltRefInterval = 3 }),
+                ("resilient frames", With() with { Av1ErrorResilient = true }),
+                ("frames that can be read at once, with hidden frames", With() with { Av1FrameParallel = true, AltRefInterval = 3 }),
+                ("an intra-only frame", With() with { Av1IntraOnlyInterval = 2 }),
+                ("an intra-only frame after a hidden one, for a bitrate", With() with { Av1IntraOnlyInterval = 3, AltRefInterval = 3, VideoBitrate = 400_000 }),
+                ("switch frames", With() with { Av1SwitchFrameInterval = 1 }),
+                ("a switch frame after a hidden one, an intra-only one, shown wider", With() with { Av1SwitchFrameInterval = 3, Av1IntraOnlyInterval = 2, AltRefInterval = 3, DisplaySize = (192, 96) }),
+                ("three temporal layers", With() with { Av1TemporalLayers = 3 }),
+                ("two temporal layers and an intra-only frame", With() with { Av1TemporalLayers = 2, Av1IntraOnlyInterval = 3 }),
                 ("filter deltas", With(new() { ReferenceDeltas = new[] { 12, -10, 0, 0, -10, 0, 0, -10 }, ModeDeltas = new[] { -12, 12 } })),
             })
                 if (plain.Zip(await PicturesAsync(name, options)).All(p => p.First.AsSpan().SequenceEqual(p.Second))) failures.Add($"{name}: the option changes nothing");
             await PicturesAsync("default again", With());
+            foreach (var wrong in new[] { With() with { Av1IntraOnlyInterval = 0 }, With() with { Av1SwitchFrameInterval = -1 }, With() with { Av1TemporalLayers = 0 }, With() with { Av1TemporalLayers = 7 } })
+                if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, wrong)) == null) failures.Add("a wrong interval or number of layers is not refused");
+            if (await CaughtAsync<NotSupportedException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With() with { Av1TemporalLayers = 2, AltRefInterval = 4 })) == null) failures.Add("temporal layers with hidden frames are not refused");
             foreach (var wrong in new Av1FilterOptions[] { new() { Sharpness = 8 }, new() { ReferenceDeltas = new[] { 1, 2, 3, 4 } }, new() { ModeDeltas = new[] { 64, 0 } } })
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(wrong))) == null) failures.Add("a wrong filter option is not refused");
             if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(matrices: new(9, 5)))) == null) failures.Add("wrong matrix levels are not refused");

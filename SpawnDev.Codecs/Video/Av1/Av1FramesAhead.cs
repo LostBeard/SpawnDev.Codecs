@@ -22,6 +22,16 @@ internal static class Av1FramesAhead
     }
 
     /// <summary>
+    /// The temporal layer of the frame <paramref name="after"/> frames after one of layer 0 that takes every reference, of <paramref name="layers"/>: every other frame is of the highest, every
+    /// other one of the rest of the next, and so on (with three: 0 2 1 2).
+    /// </summary>
+    public static int TemporalLayer(int after, int layers)
+    {
+        int within = after & ((1 << (layers - 1)) - 1);
+        return within == 0 ? 0 : layers - 1 - System.Numerics.BitOperations.TrailingZeroCount(within);
+    }
+
+    /// <summary>
     /// The quantizer index whose step is <paramref name="ratio"/> times that of <paramref name="index"/>, or the next coarser one there is; <paramref name="steps"/>: every index's step.
     /// Index 0 is lossless: it stays, and no other becomes it.
     /// </summary>
