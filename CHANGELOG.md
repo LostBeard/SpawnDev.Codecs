@@ -70,10 +70,14 @@
   `Av1FrameParallel` (decoders can read several frames at once), `Av1TemporalLayers` (2 to 6: a server or a player can leave out the upper ones, for a lower frame rate and fewer bits;
   `Av1DecoderGpu.OperatingPoint` chooses). `DisplaySize` is in AV1's frame headers too, as in VP9's, not in the container alone.
 - **NEW: AV1 films with super-resolution** (`VideoFileEncodeOptions.Av1SuperResolution`, 9 to 16; libaom's `superres-mode`): only 8 / this of the width is coded, and every decoder widens the pictures by
-  the format's own filter, before loop restoration.
+  the format's own filter, before loop restoration. For low bitrates: 3 to 21 % smaller files at the same SSIM (Docs/video.md).
+- **NEW: AV1 films whose frames have several sizes** (`VideoFileEncodeOptions.Av1Resize`; libaom's `resize-mode`): a function says for each picture how much of its width and height is coded.
+- **FIXED: films whose pictures change their size loaded as pictures of different sizes** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`; VP9 and AV1 from streaming, VP8 at key frames): all are as large as the
+  largest now, as a player shows them.
 - **AVIF animations are coded as films are** (`AvifEncoderGpu`): key frames with a finer quantizer than the frames predicted from them, and only the coefficients that are worth their bits.
 - **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
   byte. Now many threads prepare the message and the one only computes. API: `FlacMd5Kernels` is gone.
+- **How much work goes to the graphics card at a time is measured** (`LaunchPacer`, all codecs) and no longer a fixed number of steps: slow cards get less at once.
 - **The FLAC decoder works in steps of a limited size**, however long the file is. A file in which no frame fits the header (cut off within its first frame, another number of channels) is an
   `InvalidDataException`; one cut off later still ends in silence. A frame number behind the end is no gap to fill. API: the kernels of `FlacStreamDecodeKernels` take other arguments.
 - **FIXED: writing an MP3 had launches as long as the music**: the bit reservoir's plan, the variable bit rate's frame layout and the frames' main data

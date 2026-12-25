@@ -1971,16 +1971,16 @@ internal static class Av1InterEncodeKernels
     /// (raster; the picture's width in such blocks, rounded down, a row). Its four quarters become that block where each is one block, all four are predicted
     /// with the same vectors and filter from the same references, none overlaps its neighbours, is warped or beside a warped one or has a mask, and none has a coefficient: the same picture, for one block's syntax. The modes are chosen after it.
     /// 8x8 blocks have chroma of 4x4, whose filters are of four taps where a 16x16 block's are of eight: they are merged where the vector ends on whole chroma samples, or chroma is full.
-    /// (With 4:2:2 it is of 4x8: across only.)
+    /// (With 4:2:2 it is of 4x8: across only.) <paramref name="scaled"/> 1: a reference is, and the block is not the same picture (<see cref="WholeKernel"/>).
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void MergeKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int log2)
+    public static void MergeKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int log2, int scaled)
     {
         int size4 = 2 << log2, half = size4 >> 1, cols = p.FrameMiCols / size4;
         int miRow = i / cols * size4, miCol = (i - i / cols * cols) * size4;
         int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         int fraction = SsY(p, 1) != 0 ? 0x000F000F : SsX(p, 1) != 0 ? 0x000F0000 : 0;   // (a sixteenth of a chroma sample a step; the row is the low half)
-        bool same = (log2 > 1 | p.Monochrome != 0 | ((mi[first + Av1Mi.Mv0] | mi[first + Av1Mi.Mv1]) & fraction) == 0) & !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4);
+        bool same = (log2 > 1 | p.Monochrome != 0 | ((mi[first + Av1Mi.Mv0] | mi[first + Av1Mi.Mv1]) & fraction) == 0) & !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4, scaled);
         for (int k = 0; k < 4; k++)
         {
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
@@ -1998,6 +1998,22 @@ internal static class Av1InterEncodeKernels
                 mi[m + Av1Mi.InterTxSize] = log2 + 1;
                 mi[m + Av1Mi.Origin] = (miRow << 16) | miCol;
             }
+    }
+
+    /// <summary>
+    /// Where a reference has another size, a block's samples lie in it by steps from the block's corner, rounded: a block that four became is another picture than theirs. Thread = a sample of the
+    /// three planes; <paramref name="whole"/>: the frame's inter blocks predicted as they are now, which <paramref name="prediction"/> takes over, and <paramref name="frame"/> where there is
+    /// nothing to add. (Blocks that overlap their neighbours keep theirs: nothing beside them was merged.)
+    /// </summary>
+    public static void WholeKernel(Index1D i, ArrayView<int> mi, ArrayView<int> whole, ArrayView<int> prediction, ArrayView<int> frame, Av1FrameSeqEncodeParams p)
+    {
+        int plane = i < p.ReconUOff ? 0 : i < p.ReconVOff ? 1 : 2, at = plane == 0 ? i : plane == 1 ? i - p.ReconUOff : i - p.ReconVOff;
+        int stride = p.ReconWidth >> SsX(p, plane), y = at / stride, x = at - y * stride;
+        int m = ((y << SsY(p, plane) >> 2) * p.FrameMiCols + (x << SsX(p, plane) >> 2)) * Av1Mi.Stride;
+        if (mi[m + Av1Mi.RefFrame] <= 0 | mi[m + Av1Mi.MotionMode] != 0) return;
+        int v = whole[i];
+        prediction[i] = v;
+        if (mi[m + Av1Mi.Skip] != 0) frame[i] = v;
     }
 
     /// <summary>

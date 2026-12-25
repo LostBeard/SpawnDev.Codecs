@@ -50,7 +50,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
         Av1FrameSeqEncodeParams, int, int, int> _refine = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _unitMotion = null!;
-    private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int> _merge = null!;
+    private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _merge = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _takeWhole;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _whole;   // the prediction of blocks that others were merged to, where a reference is scaled
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _split = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _chooseReference;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int, int, int, int>? _choosePair;
@@ -255,7 +257,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <see cref="OverlappedBlocks"/>, which is for the others. Not in lossless frames nor with fixed probabilities (<see cref="AdaptProbabilities"/>). Set it before the first frame. Not measured yet.
     /// </summary>
     internal bool WarpedMotion { get; set; }
-    private bool UsesWarpedMotion => WarpedMotion & AdaptProbabilities & !ErrorResilient & !KeyFramesOnly & Format.SuperResolution == 0;   // (no block is warped from a reference of another size)
+    private bool UsesWarpedMotion => WarpedMotion & AdaptProbabilities & !ErrorResilient & !KeyFramesOnly & (Format.SuperResolution == 0 | Format.Resizes);   // (no block is warped from a reference of another size)
 
     /// <summary>With <see cref="WarpedMotion"/>: how much closer, in quantizer steps (the AC step) of the difference in all planes, a block has to be that way.</summary>
     internal double WarpSteps = 0.25;
@@ -502,6 +504,16 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The next inter frames are switch frames (<see cref="Av1BetweenKind.Switch"/>), until it is false again. An intra-only frame has a method of its own.</summary>
     internal bool SwitchFrame { get; set; }
 
+    /// <summary>
+    /// In a stream whose frames can have several sizes (<see cref="Av1StreamFormat.Resizes"/>): 9 to 16, only 8 / this of the next frames' width and height is coded (libaom's resize-denominator);
+    /// 0: all of it. The pictures come in one size; players show all as large (<see cref="RenderSize"/>). The tile grid is that of what is coded.
+    /// </summary>
+    internal int Resize { get; set; }
+
+    /// <summary>The size of what is coded of a picture of <paramref name="width"/> x <paramref name="height"/> now: for the tile grid.</summary>
+    internal (int Width, int Height) CodedSize(int width, int height)
+        => (Av1SuperResolutionGpu.CodedWidth(Av1SuperResolutionGpu.CodedWidth(width, Resize), Format.SuperResolution), Av1SuperResolutionGpu.CodedWidth(height, Resize));
+
     /// <summary>The size the pictures are to be shown at, as every frame header says it (render_size); null: their own.</summary>
     internal (int Width, int Height)? RenderSize { get; set; }
 
@@ -592,7 +604,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
     // per picture size and tile grid
-    private (int, int, int, int, int, bool, int, ChromaSampling, bool, int, bool, bool, bool, bool, bool, bool, int) _key = (-1, 0, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false, false, false, false, false, false, 1);
+    private ((int, int, int, int, int, int) Size, (bool, int, ChromaSampling, bool, int, bool, bool, bool, bool, bool, bool, int, bool) Stream) _key;   // (no picture is 0 wide)
     private bool _neutralChroma;   // still to set: the chroma of a stream that has none
     private Av1FrameSeqEncodeParams _p;
     private int _tileStride, _scratchIntLen, _intraScratchAt;
@@ -675,8 +687,16 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private int _fieldAt, _passesAt, _keptVectorInts;
     private int[] _passes = System.Array.Empty<int>();
     private MemoryBuffer1D<int, Stride1D.Dense>? _keptVectors;
-    // with Format.SuperResolution: the pictures and the references as wide as they are shown. All else here is as wide as what is coded: _source, _frame and _reference have them shrunk
+    // all here is as large as what is coded: _source, _frame and _reference. _wide, with Format.SuperResolution: the picture and its reconstruction as wide as they are shown. _sized, with that
+    // or Format.Resizes: the references as large as they are shown, which frames are predicted from; _reference then has them in the frame's size, for the choices. _picture, with Resize: the
+    // picture as it came in
     private Av1SuperResolutionGpu? _wide;
+    private Av1SizedReferencesGpu? _sized;
+    private Av1PlaneScalerGpu? _scaler;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _picture;
+    private Av1FrameSeqEncodeParams _pictureLayout;
+    private bool _scaled;   // the frame that is coded predicts from a reference of another size
+    private readonly bool[] _hasVectors = new bool[8];   // the slots whose frames' vectors are in _keptVectors
     private Av1FrameSeqEncodeParams Shown => _wide?.P ?? _p;
     private ArrayView1D<int, Stride1D.Dense> Slot(int slot) => _reference!.View.SubView((long)slot * _slotInts, _frameInts);
     private ArrayView1D<int, Stride1D.Dense> Frame => _frame!.View.SubView(0, _frameInts);
@@ -939,7 +959,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => { if (SmallBlocks & ShapePrices) await LoadShapesAsync(); },
             async () => { if (VectorPrices) await LoadVectorChoiceAsync(); },
             async () => _unitMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.UnitMotionKernel),
-            async () => _merge = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.MergeKernel),
+            async () => _merge = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.MergeKernel),
             async () => _downsample = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, int, int, int, int, int, int>(Vp9MotionSearchKernels.DownsampleKernel),
             async () => _fullPel = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>,
                 ArrayView<int>, ArrayView<int>>(Vp9MotionSearchKernels.FullPelKernel),
@@ -992,8 +1012,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private bool ProjectVectors(References at)
     {
         if (!_earlier) return false;
-        var passes = Av1MotionField.Passes(_hint, at.Named, name => at.Hints[at.Named(name)], slot => new(true, at.Before[slot] != null, at.Hints[slot], at.Before[slot] ?? new int[8]), (a, b) => a - b);
+        // a decoder can carry on the vectors of every inter frame of which as many blocks are coded as of this one
+        bool Usable(int slot) => at.Before[slot] != null && (_sized == null || (_sized[slot].MiCols, _sized[slot].MiRows) == (_p.FrameMiCols, _p.FrameMiRows));
+        var passes = Av1MotionField.Passes(_hint, at.Named, name => at.Hints[at.Named(name)], slot => new(true, Usable(slot), at.Hints[slot], at.Before[slot] ?? new int[8]), (a, b) => a - b);
         if (passes.Count == 0) return false;
+        if (_sized != null && passes.Any(pass => !_hasVectors[pass.Slot])) return false;   // they went when the size changed, and it changed back since
         int[] numbers = passes.SelectMany(pass => pass.Pass).ToArray();
         if (!numbers.AsSpan().SequenceEqual(_passes)) _constants!.View.SubView(_passesAt, numbers.Length).CopyFromCPU(numbers);
         _passes = numbers;
@@ -1007,7 +1030,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary><see cref="EarlierVectors"/>: the vectors of the frame whose blocks are all settled, for the frames behind it. It takes the slot <paramref name="target"/>.</summary>
     private void KeepVectors(int target)
     {
-        if (_earlier) _keepVectors!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _mi!.View, _keptVectors!.View, ContextPlace(target) * _keptVectorInts, _p, _mirrored ? 1 : 0);
+        if (!_earlier) return;
+        _keepVectors!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _mi!.View, _keptVectors!.View, ContextPlace(target) * _keptVectorInts, _p, _mirrored ? 1 : 0);
+        _hasVectors[target] = true;
     }
 
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _warpModels;
@@ -1251,7 +1276,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     public void SetReference(ArrayView1D<byte, Stride1D.Dense> recon, int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
-        if (Format.SuperResolution != 0) throw new InvalidOperationException("With super-resolution the key frames come from this encoder.");
+        if (Format.SuperResolution != 0 | Format.Resizes) throw new InvalidOperationException("Where frames have several sizes the key frames come from this encoder.");
         Prepare(width, height, baseQIndex, tiles);
         if (recon.Length != _frameInts) throw new ArgumentException("The reconstruction has another layout than this picture size.", nameof(recon));
         _toSamples(new Index1D(checked((int)recon.Length)), recon, Slot(0));
@@ -1312,7 +1337,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (SwitchFrame & (hidden | ahead)) throw new InvalidOperationException(StillWaiting);   // it takes every slot
         if (hidden & Layers > 1) throw new InvalidOperationException("With temporal layers no frame is coded ahead.");
         _references = known;
-        bool resilient = ErrorResilient | SwitchFrame, mayWarp = UsesWarpedMotion & !resilient & baseQIndex > 0;
+        bool resilient = ErrorResilient | SwitchFrame, mayWarp = UsesWarpedMotion & !resilient & baseQIndex > 0 & !_scaled;
         SetSyntax(new(HighPrecisionVectors & SubPixelMotion & baseQIndex < HighPrecisionLimit, FrameFilter ?? (InterpolationFilters ? Av1InterEncodeKernels.SwitchableFilter : 0),
             SlotsOf(known, target, hidden) with { Kept = kept, Layer = TemporalLayer }, pairs, TransformTypes & baseQIndex > 0,
             OverlappedBlocks & baseQIndex > 0 | mayWarp, SkipModes: pairs & _hints, SelectTransforms: SplitTransforms & baseQIndex > 0, Warps: mayWarp, EarlierVectors: !resilient && ProjectVectors(known),
@@ -1410,7 +1435,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         else
         {
             bool drop = DropLambdaDivisor > 0;
-            if (LargeTransforms | drop) (_prediction ??= _acc.Allocate1D<int>(_frameInts)).View.CopyFrom(Frame);
+            if (LargeTransforms | drop | _scaled) (_prediction ??= _acc.Allocate1D<int>(_frameInts)).View.CopyFrom(Frame);
             if (LumaSteps != null) await KeepLumaAsync("the prediction");
             int positions = checked((int)_mvs!.Length), wave = Math.Min(ResidualWave, positions);
             var pacer = new LaunchPacer(_acc);
@@ -1426,6 +1451,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             }
             if (drop) await DropResidualsAsync(pacer, qAc);
             if (LargeTransforms) await CodeLargeBlocksAsync(pacer, qDc, qAc);   // before the intra blocks, which predict from this
+            if (LargeBlocks & _scaled)
+            {
+                FindSkipped();
+                for (int log2 = 1; log2 <= 3; log2++) Merge(log2);
+                await PredictMergedAsync(pacer);
+            }
             if (LastIntraPositions > 0) await ReconstructIntraAsync(pacer, qDc, qAc);
             FindSkipped();
             if (LastSyntax.SelectTransforms) splitCount = _splitCount.CopyToHostAsync();
@@ -1483,10 +1514,26 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The frame just coded, which is finished, to <paramref name="target"/>.</summary>
     private void KeepFrame(int target)
     {
-        if (_wide != null) _wide.KeepFrame(target, KeyFramesOnly ? null : Slot(target));
+        if (_sized != null)
+        {
+            _sized.Keep(target, _wide?.Frame ?? Frame, Shown, RenderSize ?? (_wide?.P.Width ?? _p.Width, _p.Height), _p.FrameMiCols, _p.FrameMiRows);
+            if (KeyFramesOnly) return;
+            if (_wide != null) _scaler!.Planes(_wide.Frame, _wide.P, true, Slot(target), _p, true);   // also the even chroma of a stream that has none
+            else Slot(target).CopyFrom(Frame);
+        }
         else if (_slotCount == 1) (_reference, _frame) = (_frame, _reference);
         else Slot(target).CopyFrom(Frame);
     }
+
+    private static IEnumerable<int> SlotsIn(References at) => new[] { at.Last, at.Older }.Concat(at.Ahead).Concat(at.Layers ?? System.Array.Empty<int>()).Distinct();
+
+    /// <summary>Whether the frame that is coded predicts from a reference of another size.</summary>
+    private bool AnyScaled(References at) => _sized != null && Enumerable.Range(1, 7).Any(name => _sized.Scaled(at.Named(name), _p.Width, _p.Height));
+
+    /// <summary>The name of the first reference that is as large as the frame, and to be shown as large (0: none).</summary>
+    private int SizeOf(References at)
+        => _sized == null ? 0 : Enumerable.Range(1, 7).FirstOrDefault(name => _sized[at.Named(name)] is var r && (r.Layout.Width, r.Layout.Height) == (Shown.Width, Shown.Height)
+            && r.Render == (RenderSize ?? (Shown.Width, Shown.Height)));
 
     /// <summary>The shown frame in <paramref name="slot"/> is the last one from now on, and the older reference when it is time for the next.</summary>
     private void TakeLast(References at, int slot, int context)
@@ -1517,6 +1564,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The references' planes to the frame meta that the predictions read.</summary>
     private void PlaceReferences(References at)
     {
+        _scaled = AnyScaled(at);
         bool distances = _weights | _earlier;
         if (_slotCount == 1 & !distances) return;
         bool mirrored = _hints & at.Ahead.Length > 0;
@@ -1602,11 +1650,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The decoder's own prediction of a plane's inter blocks, with the vectors, sizes and filters in the mode info, to <c>_frame</c>.</summary>
-    private void Predict(int plane)
+    private void Predict(int plane, MemoryBuffer1D<int, Stride1D.Dense>? to = null)
     {
-        _wide?.PlaceReferences(_meta!.View, _slotInts);
-        var (references, meta) = _wide != null ? (_wide.References, _wide.Meta) : (_reference!.View, _meta!.View);
-        _predict(new Index1D((_p.ReconWidth >> Av1InterEncodeKernels.SsX(_p, plane)) * (_p.ReconHeight >> Av1InterEncodeKernels.SsY(_p, plane))), _frame!.View, references, meta, _mi!.View, _tables.View, _noMask!.View, plane);
+        // (where nothing is scaled, those in the frame's size are the same, and _meta has the models of the warped blocks behind it)
+        if (_scaled) _sized!.PlaceReferences(_meta!.View, _slotInts);
+        var (references, meta) = _scaled ? (_sized!.References, _sized.Meta) : (_reference!.View, _meta!.View);
+        _predict(new Index1D((_p.ReconWidth >> Av1InterEncodeKernels.SsX(_p, plane)) * (_p.ReconHeight >> Av1InterEncodeKernels.SsY(_p, plane))), (to ?? _frame!).View, references, meta, _mi!.View, _tables.View, _noMask!.View, plane);
     }
 
     /// <summary>
@@ -1777,7 +1826,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v,
         int width, int height, int baseQIndex, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int frameRateNum = 30, int frameRateDen = 1)
     {
-        await StartAsync(width, height, baseQIndex, tiles);
+        await StartAsync(width, height, baseQIndex, tiles, keyFrame: true);
         if (output.Length < Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.Chroma)) throw new ArgumentException("output is shorter than GetMaxEncodedSize.", nameof(output));
         TakePlanes(y, u, v);
         return await EncodeKeySourceAsync(tiles, output, frameRateNum, frameRateDen);
@@ -1788,7 +1837,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         ReadOnlyMemory<byte> y, ReadOnlyMemory<byte> u, ReadOnlyMemory<byte> v, int width, int height, int baseQIndex, Av1TileLayout tiles,
         int frameRateNum = 30, int frameRateDen = 1)
     {
-        await StartAsync(width, height, baseQIndex, tiles);
+        await StartAsync(width, height, baseQIndex, tiles, keyFrame: true);
         TakePlanes(y, u, v);
         int length = await EncodeKeySourceAsync(tiles, _out!.View, frameRateNum, frameRateDen);
         return await _out.View.SubView(0, length).CopyToHostAsync();
@@ -1937,10 +1986,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int bOffset, bLen;
         byte[] framing = keyFrame
             ? Av1KeyframeFraming.BuildFramingBlob(Shown.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
-                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices, LastSegments, Superblocks: LastSuperblocks), RenderSize, FrameParallel)
+                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices, LastSegments, Superblocks: LastSuperblocks), RenderSize, FrameParallel, Largest)
             : Av1KeyframeFraming.BuildInterFramingBlob(Shown.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
                 LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax,
-                new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices, LastSegments, LastSegments != null && LastSegments.Same(_references.Segments[LastSyntax.Slots.Last]), LastSuperblocks), RenderSize);
+                new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices, LastSegments, LastSegments != null && LastSegments.Same(_references.Segments[LastSyntax.Slots.Last]), LastSuperblocks), RenderSize, Largest,
+                _intraOnly ? 0 : SizeOf(_references));
         if (_blob == null || _blob.Length < framing.Length)
         {
             _blob?.Dispose();
@@ -1953,15 +2003,18 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return (_blob.View, bOffset, bLen);
     }
 
-    /// <summary>The last frame's reconstruction: Y, U, V planes cropped to the picture, tightly packed; above 8 bits two bytes a sample (diagnostics).</summary>
+    /// <summary>The size of the stream's pictures, which its frames can be smaller than; null: all are as large.</summary>
+    private (int Width, int Height)? Largest => Format.Resizes ? (_pictureLayout.Width, _pictureLayout.Height) : null;
+
+    /// <summary>The last frame's reconstruction: Y, U, V planes cropped to the picture, tightly packed; above 8 bits two bytes a sample (diagnostics). As large as the frame is coded (<see cref="Resize"/>).</summary>
     public async Task<byte[]> ReadReconAsync()
     {
         if (!_hasReference) throw new InvalidOperationException("No frame has been encoded.");
         await EnsureKernelsAsync();   // SetReference alone loads none
-        var p = Shown;
+        var p = _sized?[_lastSlot].Layout ?? _p;
         int length = (p.Width * p.Height + 2 * p.ChromaWidth * p.ChromaHeight) * (p.BitDepth > 8 ? 2 : 1);
         using var packed = _acc.Allocate1D<byte>(length);
-        _pack(new Index1D(length), _wide?.Reconstruction(_lastSlot) ?? Slot(_lastSlot), packed.View, p);
+        _pack(new Index1D(length), _sized?.Slot(_lastSlot) ?? Slot(_lastSlot), packed.View, p);
         return await packed.View.CopyToHostAsync();
     }
 
@@ -2344,7 +2397,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     public async Task<byte[]> EncodeRepeatFrameAsync(int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
         if (KeyFramesOnly) throw new InvalidOperationException("This encoder is for key frames only.");
-        if (Format.SuperResolution != 0) throw new InvalidOperationException("A repeated frame would be coded narrower than the one it repeats.");
+        if (Format.SuperResolution != 0 | Format.Resizes) throw new InvalidOperationException("A repeated frame would be coded in another size than the one it repeats.");
         if (Layers > 1) throw new InvalidOperationException("A repeated frame takes its reference's place, which can be of a lower layer.");
         await StartAsync(width, height, baseQIndex, tiles);
         _mvs!.View.MemSetToZero();
@@ -2525,7 +2578,19 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private void Merge(int log2)
     {
         int positions = _p.FrameMiCols / (2 << log2) * (_p.FrameMiRows / (2 << log2));
-        if (positions > 0) _merge(new Index1D(positions), _mi!.View, _p, log2);
+        if (positions > 0) _merge(new Index1D(positions), _mi!.View, _p, log2, _scaled ? 1 : 0);
+    }
+
+    /// <summary>
+    /// After blocks were merged: where a reference is scaled, the larger ones' own prediction (Av1InterEncodeKernels.WholeKernel). Before the intra blocks, which are predicted from this.
+    /// </summary>
+    private async Task PredictMergedAsync(LaunchPacer pacer)
+    {
+        if (!_scaled) return;
+        _whole ??= _acc.Allocate1D<int>(_frameInts);
+        for (int plane = 0; plane < 3; plane++) Predict(plane, _whole);
+        _takeWhole!(new Index1D(_frameInts), _mi!.View, _whole.View, _prediction!.View, _frame!.View, _p);
+        await pacer.LaunchedAsync();
     }
 
     /// <summary>The inter blocks of 32x32, then of 64x64, that are cheaper with transforms of that size than as four (<see cref="LargeTransforms"/>).</summary>
@@ -2537,13 +2602,14 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         var price = LastSyntax.SelectTransforms ? _splitPrice : _price;
         FindSkipped();
         if (LargeBlocks) Merge(1);
+        await PredictMergedAsync(pacer);
         for (int log2 = 2; log2 <= Av1LargeTransformKernels.LargestLog2(_p); log2++)
         {
             int blocks = log2 == 2 ? units * 4 : units, records = blocks * 3;
             var a = new Av1LargeTransformArgs
             {
                 P = _p, Log2 = log2, CoefStride = _coefStride, LevelsAt = _levelsAt, Half = half, QDc = qDc, QAc = qAc, DeadZone = InterDeadZone,
-                Lambda = DropLambda(qAc),
+                Lambda = DropLambda(qAc), Scaled = _scaled ? 1 : 0,
             };
             _candidates(new Index1D(blocks), _mi!.View, _constants!.View, _largeBlocks!.View, a);
             _largeResidual(samples, _source!.View, _prediction!.View, _largeBlocks.View, _largeWork!.View, a);
@@ -2572,10 +2638,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     if (Av1LargeTransformKernels.Choice(weighed, block) is { } choice) LargeChoices.Add(choice);
             }
             _keep(samples, _coefs.View, _largeBlocks.View, a);
-            _largeReconstruct(samples, _prediction.View, _frame.View, _largeBlocks.View, _largeWork.View, a);
             _place(cells, _mi.View, _coefs.View, _largeBlocks.View, a);
-            await pacer.LaunchedAsync();
             if (LargeBlocks) Merge(log2);
+            await PredictMergedAsync(pacer);
+            _largeReconstruct(samples, _prediction.View, _frame.View, _largeBlocks.View, _largeWork.View, a);
+            await pacer.LaunchedAsync();
         }
     }
 
@@ -2586,7 +2653,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private async Task DecideModesAsync()
     {
         int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, wave = checked((int)(_modeScratch!.Length / Av1InterEncodeKernels.LocInts));
-        if (LargeBlocks)
+        if (LargeBlocks & !_scaled)   // (else they are already: the picture depends on it)
             for (int log2 = 1; log2 <= 3; log2++) Merge(log2);
         var pacer = new LaunchPacer(_acc);
         for (int at = 0; at < units; at += wave)
@@ -2804,12 +2871,35 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The buffers and kernels for a picture.</summary>
-    private async Task StartAsync(int width, int height, int baseQIndex, Av1TileLayout tiles)
+    private async Task StartAsync(int width, int height, int baseQIndex, Av1TileLayout tiles, bool keyFrame = false)
     {
-        Prepare(width, height, baseQIndex, tiles);
+        // a frame of another size than the last one, in the middle of a stream: its references go on
+        var (key, _, _) = KeyOf(width, height, baseQIndex, tiles);
+        bool goesOn = _sized != null & _hasReference & !keyFrame & key.Size != _key.Size & key.Stream == _key.Stream;
+        if (goesOn)
+        {
+            if (_references.Ahead.Length > 0) throw new InvalidOperationException(StillWaiting);
+            await _acc.SynchronizeAsync();   // before the buffers go
+        }
+        Prepare(width, height, baseQIndex, tiles, goesOn);
         await EnsureKernelsAsync(lossless: baseQIndex == 0);
         if (_wide != null) await _wide.LoadAsync();
+        if (_sized != null)
+        {
+            await _sized.LoadAsync();
+            await _scaler!.LoadAsync();
+            _takeWhole ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.WholeKernel);
+        }
         if (_earlier) await LoadEarlierVectorsAsync();   // loaded already, unless the options changed since
+        FillNeutralChroma();
+        if (_sized == null) return;
+        if (goesOn)
+            foreach (int slot in SlotsIn(_references)) _scaler!.Planes(_sized.Slot(slot), _sized[slot].Layout, true, Slot(slot), _p, true);
+        _sized.Begin(_p.Width, _p.Height);
+    }
+
+    private void FillNeutralChroma()
+    {
         if (!_neutralChroma) return;
         // a stream without chroma: its planes are 128 (of 8 bits) and its blocks' chroma has no coefficients, once and for all, as no pass changes either
         // (every filter leaves an even plane as it is)
@@ -2825,8 +2915,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The picture's planes on the accelerator to <c>_source</c>; of a stream without chroma only the luma.</summary>
     private void TakePlanes(ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v)
     {
-        var p = Shown;
-        var source = _wide?.Source ?? _source!.View;
+        var (source, p) = Incoming();
         int yLen = p.Width * p.Height, uvLen = Format.Monochrome ? 0 : p.ChromaWidth * p.ChromaHeight;
         int size = p.BitDepth > 8 ? 2 : 1, most = (1 << p.BitDepth) - 1;
         if (y.Length < (long)yLen * size || u.Length < (long)uvLen * size || v.Length < (long)uvLen * size) throw new ArgumentException("A plane is too short.");
@@ -2836,13 +2925,25 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _takePlane(new Index1D(uvLen), u, source, p.UPlaneOff, most);
             _takePlane(new Index1D(uvLen), v, source, p.VPlaneOff, most);
         }
-        _wide?.ShrinkSource(_source!.View);
+        ShrinkIncoming();
+    }
+
+    /// <summary>Where a picture goes, and how it is laid out there.</summary>
+    private (ArrayView1D<int, Stride1D.Dense> Planes, Av1FrameSeqEncodeParams Layout) Incoming()
+        => _picture != null ? (_picture.View, _pictureLayout) : _wide != null ? (_wide.Source, _wide.P) : (_source!.View, _p);
+
+    /// <summary>The picture in the size in which it is coded.</summary>
+    private void ShrinkIncoming()
+    {
+        int planes = Format.Monochrome ? 1 : 3;
+        if (_picture != null) _scaler!.Planes(_picture.View, _pictureLayout, false, _wide?.Source ?? _source!.View, Shown, false, planes);
+        if (_wide != null) _scaler!.Planes(_wide.Source, _wide.P, false, _source!.View, _p, false, planes);
     }
 
     /// <summary><see cref="TakePlanes(ArrayView1D{byte, Stride1D.Dense}, ArrayView1D{byte, Stride1D.Dense}, ArrayView1D{byte, Stride1D.Dense})"/> of host planes.</summary>
     private void TakePlanes(ReadOnlyMemory<byte> y, ReadOnlyMemory<byte> u, ReadOnlyMemory<byte> v)
     {
-        var p = Shown;
+        var (source, p) = Incoming();
         int yLen = p.Width * p.Height, uvLen = Format.Monochrome ? 0 : p.ChromaWidth * p.ChromaHeight;
         int size = p.BitDepth > 8 ? 2 : 1, most = (1 << p.BitDepth) - 1, all = checked((yLen + 2 * uvLen) * size);
         if (y.Length < (long)yLen * size || u.Length < (long)uvLen * size || v.Length < (long)uvLen * size) throw new ArgumentException("A plane is too short.");
@@ -2854,25 +2955,36 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             DeviceTransfer.Upload(planes.SubView(yLen * size, uvLen * size), u.Span.Slice(0, uvLen * size));
             DeviceTransfer.Upload(planes.SubView((yLen + uvLen) * size, uvLen * size), v.Span.Slice(0, uvLen * size));
         }
-        _takePlane(new Index1D(yLen + 2 * uvLen), planes, _wide?.Source ?? _source!.View, 0, most);
-        _wide?.ShrinkSource(_source!.View);
+        _takePlane(new Index1D(yLen + 2 * uvLen), planes, source, 0, most);
+        ShrinkIncoming();
     }
 
-    private void Prepare(int width, int height, int baseQIndex, Av1TileLayout tiles)
+    /// <summary>What a frame's buffers are made for: its size, and all else of the stream; with the sizes that the picture is shown at and coded in. Throws for what cannot be coded.</summary>
+    private (((int, int, int, int, int, int) Size, (bool, int, ChromaSampling, bool, int, bool, bool, bool, bool, bool, bool, int, bool) Stream) Key, (int Width, int Height) Shown, (int Width, int Height) Coded)
+        KeyOf(int width, int height, int baseQIndex, Av1TileLayout tiles)
     {
         if (Format.ExtraBits is not (0 or 2 or 4)) throw new ArgumentOutOfRangeException(nameof(Format), "AV1 samples have 8, 10 or 12 bits.");
         if (Format.Chroma == ChromaSampling.Yuv440) throw new ArgumentException("AV1 has no 4:4:0.", nameof(Format));
         if (Format.Monochrome & Format.Chroma != ChromaSampling.Yuv420) throw new ArgumentException("A stream without chroma has no other format of it.", nameof(Format));
         if (baseQIndex is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex is 0 (lossless) to 255.");
-        int shownWidth = width, superResolution = Format.SuperResolution;
-        if (superResolution != 0)
-        {
-            if (superResolution is <= Av1SuperResolutionGpu.Eighths or > Av1SuperResolutionGpu.Most) throw new ArgumentOutOfRangeException(nameof(Format), "Super-resolution codes 8/9 to 8/16 of the width.");
-            if (baseQIndex == 0) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "A lossless frame (0) is coded in its whole width: not with super-resolution.");
-            width = Av1SuperResolutionGpu.CodedWidth(width, superResolution);
-            if (width < 16) throw new ArgumentOutOfRangeException(nameof(width), "Super-resolution leaves 16 pixels of the width at least.");
-        }
-        var key = (shownWidth, superResolution, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma, OlderReference, FramesAhead, UsesOrderHints, UsesDualFilters, UsesDistanceWeights, UsesWarpedMotion, UsesMasks, UsesEarlierVectors, Layers);
+        int superResolution = Format.SuperResolution;
+        if (superResolution is not 0 and (<= Av1SuperResolutionGpu.Eighths or > Av1SuperResolutionGpu.Most)) throw new ArgumentOutOfRangeException(nameof(Format), "Super-resolution codes 8/9 to 8/16 of the width.");
+        if (Resize is not 0 and (<= Av1SuperResolutionGpu.Eighths or > Av1SuperResolutionGpu.Most)) throw new ArgumentOutOfRangeException(nameof(Resize), "8/9 to 8/16 of the width and height can be coded.");
+        if (Resize != 0 & !Format.Resizes) throw new InvalidOperationException("The stream's format does not say that its frames have several sizes.");
+        if (superResolution != 0 & baseQIndex == 0) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "A lossless frame (0) is coded in its whole width: not with super-resolution.");
+        var shown = (Width: Av1SuperResolutionGpu.CodedWidth(width, Resize), Height: Av1SuperResolutionGpu.CodedWidth(height, Resize));
+        var coded = CodedSize(width, height);
+        if (superResolution != 0 & coded.Width < 16 | Resize != 0 & Math.Min(coded.Width, coded.Height) < 16) throw new ArgumentOutOfRangeException(nameof(width), "16 pixels of the width (and, with Resize, of the height) are coded at least.");
+        if (Format.Resizes & (2 * coded.Width < width | 2 * coded.Height < height)) throw new ArgumentException("Resize and super-resolution together leave half of the width at least: no reference may be more than twice as wide as a frame.");
+        return (((width, height, Resize, superResolution, tiles.TileColsLog2, tiles.TileRowsLog2), (Format.Monochrome, Format.BitDepth, Format.Chroma, OlderReference, FramesAhead, UsesOrderHints, UsesDualFilters, UsesDistanceWeights, UsesWarpedMotion, UsesMasks, UsesEarlierVectors, Layers, Format.Resizes)),
+            shown, coded);
+    }
+
+    /// <summary>The buffers for a frame like this, or nothing where they are there already. <paramref name="goesOn"/>: the references stay (<see cref="_sized"/>), the frame has another size only.</summary>
+    private void Prepare(int width, int height, int baseQIndex, Av1TileLayout tiles, bool goesOn = false)
+    {
+        var (key, shownSize, coded) = KeyOf(width, height, baseQIndex, tiles);
+        int superResolution = Format.SuperResolution;
         if (key == _key)
         {
             ChangeQuantizer(baseQIndex);
@@ -2880,7 +2992,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             return;
         }
         if (_references.Ahead.Length > 0) throw new InvalidOperationException(StillWaiting);
-        DisposeFrameBuffers();
+        DisposeFrameBuffers(goesOn);
+        var picture = (Width: width, Height: height);
+        (width, height) = coded;
         _p = Av1KeyframeEncoderGpu.BuildParams(width, height, baseQIndex, tiles, out _scratchIntLen);
         _p.Monochrome = Format.Monochrome ? 1 : 0;
         if (Format.Chroma != ChromaSampling.Yuv420)
@@ -2902,9 +3016,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int references = Math.Max(1 + (_keepsOlder ? 1 : 0) + _mostAhead, Layers > 1 ? Math.Max(2, Layers - 1) : 1);   // (with layers a frame that nobody refers to must not take the only slot)
         if (Layers > MostTemporalLayers) throw new ArgumentOutOfRangeException(nameof(Format), $"At most {MostTemporalLayers} temporal layers.");
         if (references > 7 | _mostAhead < 0) throw new ArgumentOutOfRangeException(nameof(FramesAhead), "AV1 has eight reference slots: at most five frames ahead with an older reference, six without.");
-        _slotCount = references == 1 & (superResolution == 0 | KeyFramesOnly) ? 1 : references + 1;   // (the only reference changes places with the frame, unless that is not as wide)
+        bool sized = superResolution != 0 | Format.Resizes;
+        _slotCount = references == 1 & (!sized | KeyFramesOnly) ? 1 : references + 1;   // (the only reference changes places with the frame, unless that can have another size)
         _slotInts = _slotCount == 1 ? _frameInts : (_frameInts + 63) & ~63;   // where WebGPU can bind a view
         System.Array.Clear(_placed);
+        System.Array.Clear(_hasVectors);
         _hints = UsesOrderHints;
         _weights = UsesDistanceWeights;
         _earlier = UsesEarlierVectors;
@@ -2921,16 +3037,23 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableOrderHint] = 1;
             constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.OrderHintBits] = Av1OrderHints.Bits;
         }
-        var shown = superResolution == 0 ? _p : Av1SuperResolutionGpu.Wide(_p, shownWidth);
+        var shown = superResolution == 0 ? _p : Av1SizedReferencesGpu.Layout(_p, shownSize.Width, shownSize.Height);
+        if (sized)
+        {
+            _pictureLayout = Av1SizedReferencesGpu.Layout(_p, picture.Width, picture.Height);
+            (_scaler ??= new Av1PlaneScalerGpu(_acc)).Restart(Format.Resizes ? _pictureLayout.UPlaneOff : 0);
+            _sized ??= new Av1SizedReferencesGpu(_acc, _pictureLayout, _slotCount);
+            if (Resize != 0) _picture = _acc.Allocate1D<int>(_pictureLayout.VPlaneOff + _pictureLayout.ChromaWidth * _pictureLayout.ChromaHeight);
+        }
         if (superResolution != 0)
         {
             constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.UseSuperres] = 1;
             constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SuperresDenom] = superResolution;
-            constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.UpscaledWidth] = shownWidth;
+            constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.UpscaledWidth] = shownSize.Width;
         }
         int unitsAt = constants.Length;
         if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, shown, UnitSize(shown));
-        if (superResolution != 0) _wide = new Av1SuperResolutionGpu(_acc, _p, shown, constants, unitsAt, constants.Length, _slotCount);
+        if (superResolution != 0) _wide = new Av1SuperResolutionGpu(_acc, _p, shown, constants, unitsAt, constants.Length);
         _segmentMapAt = constants.Length;   // the segments of the 16x16 positions
         System.Array.Resize(ref constants, constants.Length + Av1InterEncodeKernels.Cols16(_p) * ((_p.FrameMiRows + 3) >> 2));
         LastSegments = null;
@@ -3078,7 +3201,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _levels = _acc.Allocate1D<byte>((long)threads * Av1FrameSequentialEncodeKernel.LevelsLength);
     }
 
-    private void DisposeFrameBuffers()
+    /// <param name="goesOn">The stream's references stay, those of <see cref="_sized"/>.</param>
+    private void DisposeFrameBuffers(bool goesOn = false)
     {
         _constants?.Dispose(); _mi?.Dispose(); _scratchInt?.Dispose(); _tileOff?.Dispose();
         _tile?.Dispose(); _out?.Dispose(); _tileLen?.Dispose(); _contexts?.Dispose();
@@ -3087,10 +3211,16 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _tileLen = null;
         _contexts = null;
         _undo = null;
-        _references = References.One(-1);
-        _lastSlot = 0;
-        _wide?.Dispose();
-        _wide = null;
+        if (!goesOn)
+        {
+            _references = References.One(-1);
+            _lastSlot = 0;
+            _hasReference = false;
+            _sized?.Dispose();
+            _sized = null;
+        }
+        _wide?.Dispose(); _picture?.Dispose(); _whole?.Dispose();
+        _wide = null; _picture = null; _whole = null;
         _reference?.Dispose(); _frame?.Dispose(); _meta?.Dispose(); _noMask?.Dispose(); _mvs?.Dispose(); _searchArgs?.Dispose();
         _shapes?.Dispose(); _keptInfo?.Dispose();
         _shapes = _keptInfo = null;
@@ -3113,14 +3243,14 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _coefs = _xfInt = null; _xfShort = null;
         _source = null;
         _sourceLuma = _referenceLuma = _half = _quarter = null;
-        _hasReference = false;
-        _key = (-1, 0, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false, false, false, false, false, false, 1);
+        _key = default;
     }
 
     /// <inheritdoc/>
     public void Dispose()
     {
         DisposeFrameBuffers();
+        _scaler?.Dispose();
         _sym?.Dispose(); _levels?.Dispose();
         _activity?.Dispose(); _segmentCounts?.Dispose(); _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _maskCount.Dispose(); _alternativeCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }

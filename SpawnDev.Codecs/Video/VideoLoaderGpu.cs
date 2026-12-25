@@ -150,6 +150,7 @@ public sealed class VideoLoaderGpu : IDisposable
         using var pictures = new LoadedPictures(_acc, _rgb) { Limits = Limits };
         var frameMs = new List<double>();
         double kernels = await DecodeAsync(source, pictures, frameMs);
+        await pictures.MakeOneSizeAsync();
         LoadedAudio? sound = null;
         double soundKernels = 0, soundMs = 0;
         if (source.Sound != null) (sound, soundKernels, soundMs) = await _sounds.DecodeAsync(source.Sound);
