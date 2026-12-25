@@ -335,7 +335,7 @@ internal static partial class Av1ParseKernels
 
     private static int UvToY(int uvMode) => uvMode == UvCflPred ? DcPred : uvMode;   // get_uv_mode: UV modes 0..12 equal the Y ones
 
-    private static int TxSizeCat(int bsize)
+    internal static int TxSizeCat(int bsize)
     {
         // bsize_to_tx_size_cat: depth table - 1
         if (bsize <= 0) return -1;

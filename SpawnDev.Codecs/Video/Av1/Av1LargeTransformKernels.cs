@@ -294,6 +294,16 @@ internal static class Av1LargeTransformKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void PriceKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> coefs, ArrayView<int> blocks, ArrayView<byte> levels,
         Av1LargeTransformArgs a, int first)
+        => Price(i, tab, prices, mi, coefs, blocks, levels, a, first, false);
+
+    /// <summary><see cref="PriceKernel"/> of a frame whose 16x16 blocks may have several luma transforms (Av1TransformSplitKernels).</summary>
+    public static void PriceSplitKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> coefs, ArrayView<int> blocks, ArrayView<byte> levels,
+        Av1LargeTransformArgs a, int first)
+        => Price(i, tab, prices, mi, coefs, blocks, levels, a, first, true);
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]   // for the constant
+    private static void Price(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> coefs, ArrayView<int> blocks, ArrayView<byte> levels,
+        Av1LargeTransformArgs a, int first, bool splits)
     {
         var p = a.P;
         int index = first + i, b = index / PricedPlanes, priced = index - b * PricedPlanes, part = priced / 3 - 1, plane = priced % 3;   // part -1: the block
@@ -322,8 +332,10 @@ internal static class Av1LargeTransformKernels
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             int w = WidthOf(p, log2, plane), h = HeightOf(p, log2, plane), type = p.AllTypes != 0 & log2 == 1 ? mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.TxType] : 0;
-            Coefficients<Av1SymbolPrice>(tab, coefs, at, log2 == 1, prices, 0, ref price, 0,
-                levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength), w, h, plane, skipContext, signContext,
+            var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
+            if (splits & plane == 0 & log2 == 1)
+                Av1TransformSplitKernels.Luma<Av1SymbolPrice>(tab, mi, tileCoefs, at - g * a.CoefStride, prices, 0, ref price, scratch, tile, sbCols, miRow, miCol, 4, 4, type);
+            else Coefficients<Av1SymbolPrice>(tab, coefs, at, log2 == 1, prices, 0, ref price, 0, scratch, w, h, plane, skipContext, signContext,
                 plane > 0 | p.AllTypes == 0 | log2 != 1 ? InterType(plane, w) : TypeEntry(tab, true, true, 2, type, 0), type);
             if (part < 0)
                 blocks[record + WithoutAt + plane] = Av1SymbolPrice.Of(prices,

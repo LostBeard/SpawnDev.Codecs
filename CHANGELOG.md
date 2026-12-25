@@ -41,6 +41,9 @@
   284 us for each 64 bytes, eight such launches in one submission; Windows resets a GPU that works about 2 s on one). The digest is one
   chain, so one thread computes it, and that thread also gathered every byte, with a 64-bit division each. Now many threads prepare the message and
   the one only computes. API: `FlacMd5Kernels` is gone.
+- **The FLAC decoder's launches have a bound for every file**: those that look for a frame's end, walk the frames and decode them do a limited number of bytes, frames and
+  samples each, however long the file is and whatever its header says. A file in which no frame fits the header (cut off within its first frame, another number of channels) is an
+  `InvalidDataException`; one cut off later still ends in silence. A frame number behind the end is no gap to fill. API: the kernels of `FlacStreamDecodeKernels` take other arguments.
 - **FIXED: writing an MP3 had launches as long as the music**: the bit reservoir's plan, the variable bit rate's frame layout and the frames' main data
   positions each walked every frame with one thread in one launch, and the audio's CRC a megabyte. A launch now does 512 frames, and the CRC is computed in
   segments, side by side, and joined; the constant bit rate's quantizer does 4 of its up to 64 iterations a launch, and the quantizers' launches are

@@ -87,7 +87,9 @@ internal readonly record struct Av1FrameSlots(int Last = 0, int Older = 0, int A
 /// <param name="Pairs">Every block says whether it has one reference or two (reference_select).</param>
 /// <param name="AllTypes">The blocks may have any transform type their size allows (reduced_tx_set 0).</param>
 /// <param name="Overlaps">Blocks of one reference beside an inter block say whether they overlap it (is_motion_mode_switchable).</param>
-internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false, bool SkipModes = false);
+/// <param name="SelectTransforms">The blocks say their transforms' sizes (tx_mode_select).</param>
+internal readonly record struct Av1InterSyntax(bool HighPrecision = false, int Filter = 0, Av1FrameSlots Slots = default, bool Pairs = false, bool AllTypes = false, bool Overlaps = false, bool SkipModes = false,
+    bool SelectTransforms = false);
 
 /// <summary>The probabilities a frame is coded with.</summary>
 internal enum Av1Probabilities
@@ -441,14 +443,14 @@ internal static class Av1KeyframeFraming
 
     /// <summary>
     /// tile_info() through read_tx_mode(), the same for key and inter frames of this encoder (<paramref name="baseQIndex"/> 0: lossless): no delta Q or
-    /// segmentation, TX_MODE_LARGEST; the loop filter's levels (the luma one for both edge directions, the chroma one for U and V;
+    /// segmentation, TX_MODE_LARGEST or TX_MODE_SELECT (<paramref name="selectTransforms"/>); the loop filter's levels (the luma one for both edge directions, the chroma one for U and V;
     /// luma 0: no filtering at all), sharpness 0, no reference or mode deltas; CDEF's parameters when the sequence header enables it
     /// (<paramref name="cdef"/> not null): its damping and its strength sets (with one the blocks code no cdef_idx);
     /// loop restoration's when the sequence header enables that (<paramref name="restoration"/> not null). A <paramref name="monochrome"/> stream has none of it for
     /// chroma, one with <paramref name="chromaAsHigh"/> as luma (4:2:2, 4:4:4) units of one size in all planes. Returns what <see cref="EmitTileInfo"/> does.
     /// </summary>
     private static int EmitTileInfoThroughTxMode(Av1BitWriter bw, Av1TileLayout tiles, int tileSizeBytes, int baseQIndex, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
-        Av1CdefChoice? cdef = null, Av1RestorationChoice? restoration = null, bool monochrome = false, bool chromaAsHigh = false)
+        Av1CdefChoice? cdef = null, Av1RestorationChoice? restoration = null, bool monochrome = false, bool chromaAsHigh = false, bool selectTransforms = false)
     {
         // ---- Tile info (Av1CompleteFrameHeaderParser.ReadTileInfo) ----
         int tileFieldsAt = EmitTileInfo(bw, tiles, tileSizeBytes);
@@ -514,8 +516,8 @@ internal static class Av1KeyframeFraming
             }
         }
 
-        // ---- tx_mode: emit 0 (Largest) ----
-        bw.WriteFlag(false); // tx_mode == TX_MODE_SELECT? No -&gt; LARGEST
+        // ---- tx_mode ----
+        bw.WriteFlag(selectTransforms);   // tx_mode_select: TX_MODE_SELECT, else TX_MODE_LARGEST
         return tileFieldsAt;
     }
 
@@ -562,7 +564,8 @@ internal static class Av1KeyframeFraming
         // enable_ref_frame_mvs = 0: no use_ref_frame_mvs
         if (!isFixed) bw.WriteFlag(false);              // disable_frame_end_update_cdf
 
-        int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0);
+        int tileFieldsAt = EmitTileInfoThroughTxMode(bw, tiles, TileSizeBytes, baseQIndex, lumaFilterLevel, chromaFilterLevel, cdef, sh.EnableRestoration ? restoration : null, sh.Monochrome, sh.SubsamplingY == 0,
+            syntax.SelectTransforms);
 
         bw.WriteFlag(syntax.Pairs);                     // reference_select (frame_reference_mode)
         // skip_mode_present: allowed with order hints and two references that differ, as those of pairs always do (SkipModeFrame: LAST_FRAME, the nearest before, and the nearest ahead or,

@@ -726,7 +726,7 @@ internal static partial class Av1ParseKernels
     }
 
     /// <summary>txfm_partition_context.</summary>
-    private static int TxfmPartitionCtx(ArrayView<int> tab, int aboveCtx, int leftCtx, int bsize, int tx)
+    internal static int TxfmPartitionCtx(ArrayView<int> tab, int aboveCtx, int leftCtx, int bsize, int tx)
     {
         if (tx <= 0) return 0;
         int above = aboveCtx < T(tab, Av1Tables.TxSizeWide, tx) ? 1 : 0;

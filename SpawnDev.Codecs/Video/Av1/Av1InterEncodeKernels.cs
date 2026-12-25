@@ -1233,7 +1233,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// Whether the block at a mode info cell has a coefficient, from its entropy contexts. Of 4x4 blocks (<paramref name="small"/>) not all have chroma (<see cref="HasChroma"/>).
     /// </summary>
-    private static bool Coded(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int row, int col, bool small)
+    internal static bool Coded(Av1FrameSeqEncodeParams p, ArrayView<int> coefs, int slotBase, int row, int col, bool small)
     {
         int any = 0, planes = HasChroma(p, small ? Block4x4 : Block8x8, row, col) ? 3 : 1;
         for (int plane = 0; plane < planes; plane++) any |= coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, row, col)];
@@ -1722,7 +1722,7 @@ internal static class Av1InterEncodeKernels
     /// <paramref name="sAt"/>), the residual added and clipped. <paramref name="p"/>: the block's tile. <paramref name="lambda"/> other than 0: with the levels alone that are
     /// worth their bits (<see cref="QuantizeTrimmed"/>, <paramref name="once"/>: what is coded once where there is a level).
     /// </summary>
-    private static bool TypedResidual(ArrayView<int> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex,
+    internal static bool TypedResidual(ArrayView<int> src, ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex,
         int qDc, int qAc, ArrayView<int> ints, ArrayView<short> shorts, int miRow, int miCol, int plane, int w, int h, int type,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, int deadZone, long lambda, int once)
     {
@@ -1926,9 +1926,22 @@ internal static class Av1InterEncodeKernels
         Av1FrameSeqEncodeParams p, Av1FrameBatchStrides s, int waveStart, int keyFrame)
         => Symbolize<Av1RectangularTransforms>(idx, constsByte, constsUshort, constants, mi, coefs, sym, levels, p, s, waveStart, keyFrame);
 
-    /// <summary>How a block that is not skipped codes its coefficients: <see cref="Av1LargestTransforms"/>, <see cref="Av1RectangularTransforms"/>, <see cref="Av1LosslessTransforms"/>.</summary>
+    /// <summary><see cref="SymbolizeKernel"/> of an inter frame whose blocks choose their transform sizes (Av1TransformSplitKernels), in any chroma format.</summary>
+    public static void SymbolizeSplitKernel(
+        Index1D idx,
+        ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants,
+        ArrayView<int> mi, ArrayView<int> coefs, ArrayView<int> sym, ArrayView<byte> levels,
+        Av1FrameSeqEncodeParams p, Av1FrameBatchStrides s, int waveStart, int keyFrame)
+        => Symbolize<Av1SplitTransforms>(idx, constsByte, constsUshort, constants, mi, coefs, sym, levels, p, s, waveStart, keyFrame);
+
+    /// <summary>
+    /// How a block codes its transforms: <see cref="Av1LargestTransforms"/>, <see cref="Av1RectangularTransforms"/>, <see cref="Av1SplitTransforms"/>, <see cref="Av1LosslessTransforms"/>.
+    /// </summary>
     internal interface IBlockCoefficients
     {
+        /// <summary>What a block of any size says of its transforms' sizes, after its modes.</summary>
+        void Sizes(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, ArrayView<int> mi, int miRow, int miCol, int bsize, int w4, int h4, Av1FrameSeqEncodeParams p);
+
         /// <summary>The block at (miRow, miCol) in the slot that starts at <paramref name="slotAt"/> of the tile's coefficients; <paramref name="leaf"/>: the 8x8 block it is, or is in.</summary>
         void Code(ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
             ArrayView<int> coefs, int slotAt, int leaf, ArrayView<byte> levels, int sbCols, int miRow, int miCol, int bsize, Av1FrameSeqEncodeParams p);
@@ -1937,6 +1950,8 @@ internal static class Av1InterEncodeKernels
     /// <summary>A transform as large as the block in each plane (TX_MODE_LARGEST).</summary>
     internal struct Av1LargestTransforms : IBlockCoefficients
     {
+        public void Sizes(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, ArrayView<int> mi, int miRow, int miCol, int bsize, int w4, int h4, Av1FrameSeqEncodeParams p) { }
+
         public void Code(ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
             ArrayView<int> coefs, int slotAt, int leaf, ArrayView<byte> levels, int sbCols, int miRow, int miCol, int bsize, Av1FrameSeqEncodeParams p)
         {
@@ -1953,8 +1968,15 @@ internal static class Av1InterEncodeKernels
     /// </summary>
     internal struct Av1RectangularTransforms : IBlockCoefficients
     {
+        public void Sizes(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, ArrayView<int> mi, int miRow, int miCol, int bsize, int w4, int h4, Av1FrameSeqEncodeParams p) { }
+
         public void Code(ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
             ArrayView<int> coefs, int slotAt, int leaf, ArrayView<byte> levels, int sbCols, int miRow, int miCol, int bsize, Av1FrameSeqEncodeParams p)
+            => CodePlanes(sym, slotBase, ref n, constants, mi, coefs, slotAt, leaf, levels, sbCols, miRow, miCol, bsize, p, 0);
+
+        /// <summary>The planes from <paramref name="first"/> on.</summary>
+        internal static void CodePlanes(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, ArrayView<int> mi,
+            ArrayView<int> coefs, int slotAt, int leaf, ArrayView<byte> levels, int sbCols, int miRow, int miCol, int bsize, Av1FrameSeqEncodeParams p, int first)
         {
             var tab = constants.SubView(TabAt, constants.IntLength - TabAt);
             int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
@@ -1968,7 +1990,7 @@ internal static class Av1InterEncodeKernels
             int filter = mi[own + Av1Mi.FilterIntra], mode = (filter & 1) != 0 ? tab[Av1Tables.FimodeToIntradir + (filter >> 1)] : mi[own + Av1Mi.YMode];
             int type = inter & p.AllTypes == 0 ? 0 : mi[own + Av1Mi.TxType];
             int typeEntry = Av1LargeTransformKernels.TypeEntry(tab, p.AllTypes != 0, inter, lumaTx, type, mode);
-            for (int plane = 0; plane < planes; plane++)
+            for (int plane = first; plane < planes; plane++)
             {
                 int ssx = SsX(p, plane), ssy = SsY(p, plane), w = small ? 4 : w4 * 4 >> ssx, h = small ? 4 : h4 * 4 >> ssy;
                 int row = miRow & ~ssy, col = miCol & ~ssx, across = (w << ssx) >> 2, down = (h << ssy) >> 2;
@@ -1979,12 +2001,35 @@ internal static class Av1InterEncodeKernels
         }
     }
 
+    /// <summary>As <see cref="Av1RectangularTransforms"/>, but an inter block's luma may have several transforms (TX_MODE_SELECT).</summary>
+    internal struct Av1SplitTransforms : IBlockCoefficients
+    {
+        public void Sizes(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, ArrayView<int> mi, int miRow, int miCol, int bsize, int w4, int h4, Av1FrameSeqEncodeParams p)
+            => Av1TransformSplitKernels.Sizes(sym, slotBase, ref n, constants.SubView(TabAt, constants.IntLength - TabAt), mi, p, miRow, miCol, bsize, w4, h4);
+
+        public void Code(ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
+            ArrayView<int> coefs, int slotAt, int leaf, ArrayView<byte> levels, int sbCols, int miRow, int miCol, int bsize, Av1FrameSeqEncodeParams p)
+        {
+            int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+            bool inter = mi[own + Av1Mi.RefFrame] > 0;
+            if (inter)
+            {
+                SizeOf(bsize, out int w4, out int h4);
+                Av1TransformSplitKernels.Luma<Av1EverySymbol>(constants.SubView(TabAt, constants.IntLength - TabAt), mi, coefs, PlaneCoefs(p, slotAt, w4, h4, leaf, 0), sym, slotBase, ref n, levels, p,
+                    sbCols, miRow, miCol, w4, h4, p.AllTypes == 0 ? 0 : mi[own + Av1Mi.TxType]);
+            }
+            Av1RectangularTransforms.CodePlanes(sym, slotBase, ref n, constants, mi, coefs, slotAt, leaf, levels, sbCols, miRow, miCol, bsize, p, inter ? 1 : 0);
+        }
+    }
+
     /// <summary>
     /// A lossless frame's: 4x4 transform blocks in raster order, plane after plane, those that begin outside of the picture left out. A plane's are where
     /// Av1LosslessKernels.ResidualKernel has them: in raster order of the whole 16x16 position. Not every 4x4 block has chroma (<see cref="HasChroma"/>).
     /// </summary>
     internal struct Av1LosslessTransforms : IBlockCoefficients
     {
+        public void Sizes(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, ArrayView<int> mi, int miRow, int miCol, int bsize, int w4, int h4, Av1FrameSeqEncodeParams p) { }
+
         public void Code(ArrayView<int> sym, long slotBase, ref int n, ArrayView<byte> constsByte, ArrayView<ushort> constsUshort, ArrayView<int> constants, ArrayView<int> mi,
             ArrayView<int> coefs, int slotAt, int leaf, ArrayView<byte> levels, int sbCols, int miRow, int miCol, int bsize, Av1FrameSeqEncodeParams p)
         {
@@ -2016,10 +2061,7 @@ internal static class Av1InterEncodeKernels
             int left = col > p.TileMiColStart ? Av1FrameSequentialEncodeKernel.BlockContextAt(coefs, p, sbCols, plane, row, col - 1) : 0;
             if (plane > 0) return 7 + (above != 0 ? 1 : 0) + (left != 0 ? 1 : 0) + (blocks > 1 ? 3 : 0);
             if (blocks == 1) return 0;
-            above &= Av1TxbCommonGpu.CoeffContextMask;
-            left &= Av1TxbCommonGpu.CoeffContextMask;
-            int most = above > left ? above : left, least = above > left ? left : above;
-            return most == 0 ? 1 : least == 0 ? most > 3 ? 3 : 2 : most <= 3 ? 4 : least <= 3 ? 5 : 6;
+            return Av1TransformSplitKernels.SkipContext(above, left);
         }
     }
 
@@ -2141,8 +2183,9 @@ internal static class Av1InterEncodeKernels
             {
                 int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, bsize = small ? Block4x4 : whole ? SquareBlock(log2) : halves != 0 ? size16 : Block8x8;
                 if (!whole & (unit & 3) == 0 & halves == 0) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow, miCol, 0, small ? -1 : 0);
-                SymbolizeInterBlock(sym, slotBase, ref n, constants, mi, loc, miRow, miCol, bsize,
-                    small ? 1 : whole ? 2 << log2 : halves == PartitionHorizontal ? 4 : 2, small ? 1 : whole ? 2 << log2 : halves == PartitionVertical ? 4 : 2, p, keyFrame);
+                int w4 = small ? 1 : whole ? 2 << log2 : halves == PartitionHorizontal ? 4 : 2, h4 = small ? 1 : whole ? 2 << log2 : halves == PartitionVertical ? 4 : 2;
+                SymbolizeInterBlock(sym, slotBase, ref n, constants, mi, loc, miRow, miCol, bsize, w4, h4, p, keyFrame);
+                default(TCoefficients).Sizes(sym, slotBase, ref n, constants, mi, miRow, miCol, bsize, w4, h4, p);
                 if (mi[own + Av1Mi.Skip] == 0 & log2 < 2)   // a larger block's: Av1LargeTransformKernels.CoefficientsKernel
                     default(TCoefficients).Code(sym, slotBase, ref n, constsByte, constsUshort, constants, mi, coefs, slot * Av1FrameSequentialEncodeKernel.SlotIntsOf(p), k,
                         levels, sbCols, miRow, miCol, bsize, p);

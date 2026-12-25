@@ -172,13 +172,27 @@ public abstract partial class CodecsTestBase
         => Av1ChoiceAsync("a filter for each direction", Av1TwoWaySample, (enc, on) => { enc.SmallBlocks = enc.InterpolationFilters = true; enc.DualFilters = on; },
             enc => enc.CountFilterPairsAsync(), 1.003);
 
+    /// <summary>With and without luma transforms smaller than their block, where a part of a block is another than the rest: 8x8 units of larger blocks have one transform or four.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_SplitTransforms_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("smaller transforms", Av1AreasSample, (enc, on) => { enc.SmallBlocks = true; enc.SplitTransforms = on; }, enc => enc.CountSplitsAsync(), 1);
+
+    /// <summary>The same with everything that touches it: every transform type, blocks of 16x8 and 8x16, shapes by their real price, and levels worth their bits alone.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_SplitTransforms_WithTypesAndShapes()
+        => Av1ChoiceAsync("smaller transforms beside types and shapes", Av1TurningSample, (enc, on) =>
+        {
+            enc.SmallBlocks = enc.RectangularBlocks = enc.TransformTypes = enc.ShapePrices = enc.InterTrim = true;
+            enc.SplitTransforms = on;
+        }, async enc => (await enc.CountSplitsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum()).ToArray(), 1);
+
     /// <summary>All of the inter frames' options that files do not have yet, at once: what each finds must hold beside the others.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_EveryNewTool_DecodesToTheReconstruction()
         => Av1ChoiceAsync("every new tool", Av1AreasSample, (enc, on) =>
         {
             enc.SmallBlocks = true;
-            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = on;
+            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = enc.SplitTransforms = on;
             if (on) enc.InterpolationFilters = true;
             enc.OlderInterval = 3;
         }, async enc => (await enc.CountHalvesAsync()).Concat(await enc.CountOverlapsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum())

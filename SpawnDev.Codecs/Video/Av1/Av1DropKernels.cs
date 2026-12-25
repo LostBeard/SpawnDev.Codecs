@@ -71,6 +71,16 @@ internal static class Av1DropKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ChooseKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> coefs, ArrayView<int> mi, ArrayView<int> gains, ArrayView<byte> levels,
         Av1ResidualArgs args)
+        => Choose(i, tab, prices, coefs, mi, gains, levels, args, false);
+
+    /// <summary>The same for a frame whose blocks may have several luma transforms (Av1TransformSplitKernels): all of them stay or none.</summary>
+    public static void ChooseSplitKernel(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> coefs, ArrayView<int> mi, ArrayView<int> gains, ArrayView<byte> levels,
+        Av1ResidualArgs args)
+        => Choose(i, tab, prices, coefs, mi, gains, levels, args, true);
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]   // for the constant
+    private static void Choose(Index1D i, ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> coefs, ArrayView<int> mi, ArrayView<int> gains, ArrayView<byte> levels,
+        Av1ResidualArgs args, bool splits)
     {
         var p = args.P;
         int block = args.Start + i;
@@ -88,7 +98,10 @@ internal static class Av1DropKernels
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, w4, h4);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, w4, h4);
             int price = 0;
-            Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.PlaneCoefs(p, slotBase, w4, h4, block & 3, plane), true, prices, 0, ref price, 0,
+            if (splits & plane == 0)
+                Av1TransformSplitKernels.Luma<Av1SymbolPrice>(tab, mi, tileCoefs, Av1InterEncodeKernels.PlaneCoefs(p, slotBase - g * args.CoefStride, w4, h4, block & 3, 0), prices, 0, ref price,
+                    scratch, tile, sbCols, miRow, miCol, w4, h4, type);
+            else Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.PlaneCoefs(p, slotBase, w4, h4, block & 3, plane), true, prices, 0, ref price, 0,
                 scratch, w, h, plane, skipContext, signContext,
                 type == 0 & p.AllTypes == 0 ? Av1LargeTransformKernels.InterType(plane, w < h ? w : h) : plane > 0 ? 0 : Av1LargeTransformKernels.TypeEntry(tab, true, true, w4 < h4 ? w4 >> 1 : h4 >> 1, type, 0), type);
             long with = ((long)gains[block * 3 + plane] << (6 + GainShift(p))) - Av1LargeTransformKernels.Worth(args.Lambda, price);
@@ -101,7 +114,7 @@ internal static class Av1DropKernels
         gains[block * 3] = value > 0 ? kept : 0;
     }
 
-    /// <summary>Apply: thread = a plane of a block.</summary>
+    /// <summary>Apply: thread = a plane of a block. Luma without coefficients is one transform (Av1TransformSplitKernels).</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ApplyKernel(Index1D i, ArrayView<int> prediction, ArrayView<int> frame, ArrayView<int> coefs, ArrayView<int> mi, ArrayView<int> gains, Av1ResidualArgs args)
     {
@@ -119,5 +132,11 @@ internal static class Av1DropKernels
         }
         coefs[Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, miRow, miCol)] = 0;
         Av1FrameSequentialEncodeKernel.SpreadContext(p, coefs, slotBase, plane, miRow, miCol, w4, h4);
+        for (int k = 0; k < (plane == 0 ? w4 * h4 : 0); k++)
+        {
+            int cell = ((miRow + k / w4) * p.FrameMiCols + miCol + k % w4) * Av1Mi.Stride, tx = Av1LargeTransformKernels.TxOf(w, h);
+            mi[cell + Av1Mi.TxSize] = tx;
+            mi[cell + Av1Mi.InterTxSize] = tx;
+        }
     }
 }
