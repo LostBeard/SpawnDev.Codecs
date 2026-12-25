@@ -392,6 +392,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     internal bool LargeBlocks;
 
     /// <summary>
+    /// Two blocks side by side of one vector where the four are not alike: with <see cref="LargeTransforms"/> they become one of 32x16, 16x32, 64x32 or 32x64 with a transform of its size (with
+    /// 4:2:2 only wider than high, and with that and 4:4:4 no larger than 32x32), with <see cref="LargeBlocks"/> one without coefficients, where the area costs less that way
+    /// (Av1LargePartitionKernels). Not with references of another size.
+    /// </summary>
+    internal bool LargeRectangles { get; set; }
+
+    /// <summary>
     /// Inter frames, with <see cref="LargeBlocks"/>: blocks of 32x32 and 64x64 with coefficients too, of transforms as large, where that is worth more for its
     /// bits than the four quarters' own (Av1LargeTransformKernels). 0.7 and 0.8 % fewer bytes.
     /// </summary>
@@ -3027,6 +3034,35 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (positions > 0) _merge(new Index1D(positions), _mi!.View, _p, log2, _scaled ? 1 : 0);
     }
 
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _proposeRectangles;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _applyRectangles;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _divide;
+
+    private Task LoadLargeRectanglesAsync()
+    {
+        var a = _acc;
+        return _applyRectangles != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+            async () => _divide = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.DivideKernel),
+            async () => _proposeRectangles = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1LargePartitionKernels.ProposeKernel),
+            async () => _applyRectangles = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1LargePartitionKernels.ApplyKernel));
+    }
+
+    /// <summary>Of four blocks that are not alike, two that are become one (<see cref="LargeRectangles"/>): of 32x32, then of 64x64, whose squares may be what no area of 32x32 is divided into.</summary>
+    private async Task MergeRectanglesAsync()
+    {
+        await LoadLargeRectanglesAsync();
+        for (int log2 = 2; log2 <= 3; log2++)
+        {
+            int areas = _p.FrameMiCols / (2 << log2) * (_p.FrameMiRows / (2 << log2));
+            if (areas == 0) continue;
+            _proposeRectangles!(new Index1D(areas), _tables.View, _prices!.View, _mi!.View, _modes!.View, _p, log2);
+            _applyRectangles!(new Index1D(areas), _mi.View, _modes.View, _p, log2);
+        }
+    }
+
+    /// <summary>With <see cref="LargeRectangles"/>: how the areas of the last frame are divided (Av1LargePartitionKernels.Count; diagnostics).</summary>
+    internal async Task<int[]> CountLargePartitionsAsync() => Av1LargePartitionKernels.Count(await ReadModeInfoAsync(), _p);
+
     /// <summary>
     /// After blocks were merged: where a reference is scaled, the larger ones' own prediction (Av1InterEncodeKernels.WholeKernel). Before the intra blocks, which are predicted from this.
     /// </summary>
@@ -3044,52 +3080,62 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         var cells = new Index1D(_p.FrameMiCols * _p.FrameMiRows);
         int units = Av1LargeTransformKernels.Units(_p), half = units * Av1LargeTransformKernels.UnitIntsOf(_p);
-        var samples = new Index1D(half);
-        var price = LastSyntax.SelectTransforms ? _splitPrice : _price;
+        bool rectangles = LargeRectangles & !_scaled;
+        if (rectangles) await LoadLargeRectanglesAsync();
         FindSkipped();
         if (LargeBlocks) Merge(1);
         await PredictMergedAsync(pacer);
         for (int log2 = 2; log2 <= Av1LargeTransformKernels.LargestLog2(_p); log2++)
+            for (int halves = 0; halves <= (rectangles ? 1 : 0); halves++)   // four squares as one, then where they stay four, two of them
+            {
+                var a = new Av1LargeTransformArgs
+                {
+                    P = _p, Log2 = log2, CoefStride = _coefStride, LevelsAt = _levelsAt, Half = half, QDc = qDc, QAc = qAc, DeadZone = InterDeadZone,
+                    Lambda = DropLambda(qAc), Scaled = _scaled ? 1 : 0, Halves = halves,
+                };
+                var samples = new Index1D(Av1LargeTransformKernels.Samples(a));
+                await WeighLargeAsync(pacer, a);
+                if (halves != 0) _divide!(new Index1D(Av1LargeTransformKernels.Blocks(a) / Av1LargeTransformKernels.RecordsAnArea), _tables.View, _prices!.View, _mi!.View, _largeBlocks!.View, a);
+                else if (LargeChoices != null)
+                {
+                    int[] weighed = await _largeBlocks!.View.CopyToHostAsync();
+                    for (int block = 0; block < units * 4; block += log2 == 3 ? 4 : 1)
+                        if (Av1LargeTransformKernels.Choice(weighed, block) is { } choice) LargeChoices.Add(choice);
+                }
+                _keep(samples, _coefs!.View, _largeBlocks!.View, a);
+                _place(cells, _mi!.View, _coefs.View, _largeBlocks.View, a);
+                if (LargeBlocks & halves == 0) Merge(log2);
+                await PredictMergedAsync(pacer);
+                _largeReconstruct(samples, _prediction!.View, _frame!.View, _largeBlocks.View, _largeWork!.View, a);
+                await pacer.LaunchedAsync();
+            }
+    }
+
+    /// <summary>The candidates of a size with their levels, what they and the blocks they would replace cost, and the choice.</summary>
+    private async Task WeighLargeAsync(LaunchPacer pacer, Av1LargeTransformArgs a)
+    {
+        int blocks = Av1LargeTransformKernels.Blocks(a), planes = blocks * 3, priced = blocks * Av1LargeTransformKernels.Priced(a), wave = (int)Math.Min(priced, _priceLevels!.Length / Av1FrameSequentialEncodeKernel.LevelsLength);
+        var samples = new Index1D(Av1LargeTransformKernels.Samples(a));
+        var price = LastSyntax.SelectTransforms ? _splitPrice : _price;
+        _candidates(new Index1D(blocks), _mi!.View, _constants!.View, _largeBlocks!.View, a);
+        _largeResidual(samples, _source!.View, _prediction!.View, _largeBlocks.View, _largeWork!.View, a);
+        for (int pass = 0; pass < 2; pass++)
         {
-            int blocks = log2 == 2 ? units * 4 : units, records = blocks * 3;
-            var a = new Av1LargeTransformArgs
-            {
-                P = _p, Log2 = log2, CoefStride = _coefStride, LevelsAt = _levelsAt, Half = half, QDc = qDc, QAc = qAc, DeadZone = InterDeadZone,
-                Lambda = DropLambda(qAc), Scaled = _scaled ? 1 : 0,
-            };
-            _candidates(new Index1D(blocks), _mi!.View, _constants!.View, _largeBlocks!.View, a);
-            _largeResidual(samples, _source!.View, _prediction!.View, _largeBlocks.View, _largeWork!.View, a);
-            for (int pass = 0; pass < 2; pass++)
-            {
-                _transform(samples, _largeWork.View, _cosines!.View, _largeBlocks.View, a, pass);
-                await pacer.LaunchedAsync();
-            }
-            _candidateLevels(samples, _tables.View, _coefs!.View, _largeBlocks.View, _largeWork.View, a);
-            for (int first = 0; first < blocks * Av1LargeTransformKernels.PricedPlanes; first += PriceWave)
-            {
-                price(new Index1D(Math.Min(PriceWave, blocks * Av1LargeTransformKernels.PricedPlanes - first)), _tables.View, _prices!.View, _mi.View, _coefs.View, _largeBlocks.View,
-                    _priceLevels!.View, a, first);
-                await pacer.LaunchedAsync();
-            }
-            // what a decoder would show of every candidate: the choice is made on it
-            _records(new Index1D(records), _largeBlocks.View, _largeRecords!.View, a);
-            _inverse(new Index1D(Math.Min(records, Av1ReconKernels.ItxThreads)), _largeRecords.View, _largeWork.View, _tables.View, _inverseScratch!.View, records, _p.BitDepth);
-            await pacer.LaunchedAsync();
-            _choose(new Index1D(blocks), _tables.View, _source.View, _prediction.View, _frame!.View, _coefs.View, _largeBlocks.View, _largeWork.View, a);
-            await pacer.LaunchedAsync();
-            if (LargeChoices != null)
-            {
-                int[] weighed = await _largeBlocks.View.CopyToHostAsync();
-                for (int block = 0; block < units * 4; block += log2 == 3 ? 4 : 1)
-                    if (Av1LargeTransformKernels.Choice(weighed, block) is { } choice) LargeChoices.Add(choice);
-            }
-            _keep(samples, _coefs.View, _largeBlocks.View, a);
-            _place(cells, _mi.View, _coefs.View, _largeBlocks.View, a);
-            if (LargeBlocks) Merge(log2);
-            await PredictMergedAsync(pacer);
-            _largeReconstruct(samples, _prediction.View, _frame.View, _largeBlocks.View, _largeWork.View, a);
+            _transform(samples, _largeWork.View, _cosines!.View, _largeBlocks.View, a, pass);
             await pacer.LaunchedAsync();
         }
+        _candidateLevels(samples, _tables.View, _coefs!.View, _largeBlocks.View, _largeWork.View, a);
+        for (int first = 0; first < priced; first += wave)
+        {
+            price(new Index1D(Math.Min(wave, priced - first)), _tables.View, _prices!.View, _mi.View, _coefs.View, _largeBlocks.View, _priceLevels!.View, a, first);
+            await pacer.LaunchedAsync();
+        }
+        // what a decoder would show of every candidate: the choice is made on it
+        _records(new Index1D(planes), _largeBlocks.View, _largeRecords!.View, a);
+        _inverse(new Index1D(Math.Min(planes, Av1ReconKernels.ItxThreads)), _largeRecords.View, _largeWork.View, _tables.View, _inverseScratch!.View, planes, _p.BitDepth);
+        await pacer.LaunchedAsync();
+        _choose(new Index1D(blocks), _tables.View, _source.View, _prediction.View, _frame!.View, _coefs.View, _largeBlocks.View, _largeWork.View, a);
+        await pacer.LaunchedAsync();
     }
 
     /// <summary>
@@ -3100,7 +3146,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, wave = checked((int)(_modeScratch!.Length / Av1InterEncodeKernels.LocInts));
         if (LargeBlocks & !_scaled)   // (else they are already: the picture depends on it)
+        {
             for (int log2 = 1; log2 <= 3; log2++) Merge(log2);
+            if (LargeRectangles) await MergeRectanglesAsync();
+        }
         SettleGlobalBlocks();
         var pacer = new LaunchPacer(_acc);
         for (int at = 0; at < units; at += wave)
@@ -3602,12 +3651,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _coefStride = checked(sbCols * sbRows * 16 * Av1FrameSequentialEncodeKernel.SlotIntsOf(_p));
         _levelsAt = checked(tileCount * _coefStride);
         int largeInts = LargeTransforms | UsesLargeIntra ? checked(Av1LargeTransformKernels.Units(_p) * Av1LargeTransformKernels.UnitIntsOf(_p)) : 0;
-        _coefs = _acc.Allocate1D<int>(_levelsAt + (LargeTransforms ? 2L : 1L) * largeInts);   // the chosen large blocks' levels, then the inter candidates'
+        int shapes = LargeRectangles ? 2 : 1;   // halves of an area lie both ways
+        _coefs = _acc.Allocate1D<int>(_levelsAt + (LargeTransforms ? 1L + shapes : 1L) * largeInts);   // the chosen large blocks' levels, then the inter candidates'
         if (LargeTransforms)
         {
-            int records = Av1LargeTransformKernels.Units(_p) * 4 * 3;
-            _largeWork = _acc.Allocate1D<int>(2L * largeInts);
-            _largeBlocks = _acc.Allocate1D<int>(Av1LargeTransformKernels.Units(_p) * 4 * Av1LargeTransformKernels.BlockInts);
+            int blocks = Av1LargeTransformKernels.Units(_p) * 4, records = blocks * 3 * (LargeRectangles ? Av1LargeTransformKernels.RecordsAnArea : 1);
+            _largeWork = _acc.Allocate1D<int>(2L * shapes * largeInts);
+            _largeBlocks = _acc.Allocate1D<int>(blocks * Av1LargeTransformKernels.RecordsAnArea * Av1LargeTransformKernels.BlockInts);
             _largeRecords = _acc.Allocate1D<int>(records * Av1TxRec.Stride);
             _inverseScratch = _acc.Allocate1D<int>((long)Math.Min(records, Av1ReconKernels.ItxThreads) * Av1Itx.ScratchInts);
         }

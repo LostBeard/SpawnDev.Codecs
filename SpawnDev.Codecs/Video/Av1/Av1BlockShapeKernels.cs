@@ -215,7 +215,7 @@ internal static class Av1BlockShapeKernels
         }
         int context = plane == 0 ? 0 : 7, price = 0;   // a transform as large as the block; chroma between blocks without any
         Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, ints, 0, true, prices, 0, ref price, 0, scratch, w, h, plane, context, 0,
-            plane == 0 & args.P.AllTypes != 0 ? Av1LargeTransformKernels.TypeEntry(tab, true, true, w < h ? w >> 3 : h >> 3, 0, 0) : Av1LargeTransformKernels.InterType(plane, w < h ? w : h));
+            plane == 0 & args.P.AllTypes != 0 ? Av1LargeTransformKernels.TypeEntry(tab, true, true, w < h ? w >> 3 : h >> 3, 0, 0) : Av1LargeTransformKernels.InterType(plane, w, h));
         long with = left + Av1LargeTransformKernels.Worth(args.Lambda, price), without = energy + Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
             Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + context) * 3, 2)));
         int weight = Av1InterEncodeKernels.WeightOf(args.P, plane);

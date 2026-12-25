@@ -123,7 +123,7 @@ internal static class Av1DropKernels
                     scratch, tile, sbCols, miRow, miCol, w4, h4, type);
             else Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.BlockCoefs(p, slotBase, w4, h4, miRow, miCol, plane, 0), true, prices, 0, ref price, 0,
                 scratch, w, h, plane, skipContext, signContext,
-                type == 0 & p.AllTypes == 0 ? Av1LargeTransformKernels.InterType(plane, w < h ? w : h) : plane > 0 ? 0 : Av1LargeTransformKernels.TypeEntry(tab, true, true, w4 < h4 ? w4 >> 1 : h4 >> 1, type, 0), type);
+                type == 0 & p.AllTypes == 0 ? Av1LargeTransformKernels.InterType(plane, w, h) : plane > 0 ? 0 : Av1LargeTransformKernels.TypeEntry(tab, true, true, w4 < h4 ? w4 >> 1 : h4 >> 1, type, 0), type);
             long with = Av1InterEncodeKernels.Weighed((long)gains[block * 3 + plane] << (6 + GainShift(p)), Av1InterEncodeKernels.WeightOf(p, plane))
                 - Av1LargeTransformKernels.Worth(args.Lambda, price);
             long without = -Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,

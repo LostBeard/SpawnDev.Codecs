@@ -47,7 +47,7 @@ internal static class Av1WarpKernels
         int samples = 0;
         if (Av1OverlapKernels.HasNeighbour(mi, p, miRow, miCol, w4, h4, rowStart, colStart))
             samples = Av1ParseKernels.FindSamplesCount(meta, 0, mi, tab, loc, 0, miRow, miCol, w4, h4, mi[own + Av1Mi.RefFrame], miRow > rowStart, miCol > colStart, colEnd, rowStart,
-                colStart, rowEnd, 0, 0);
+                colStart, rowEnd, 0, Av1LargePartitionKernels.BesideTall(mi, p, miRow, miCol, mi[own + Av1Mi.BSize] - 1, w4, h4));
         if (choose == 0) mi[own + MayWarp] = (mi[own + MayWarp] & ~1) | (samples > 0 ? 1 : 0);
         else if (samples > 0)
         {
@@ -90,19 +90,19 @@ internal static class Av1WarpKernels
     }
 
     /// <summary>
-    /// Whether a warped block is beside the square of <paramref name="size4"/> mode-info cells at (<paramref name="miRow"/>, <paramref name="miCol"/>) that may have a sample of it: to the
-    /// right, below, or cornerwise below. If the square became one block, that one's model would be another than the one it was predicted with. <paramref name="overlapped"/> 1: also one that
+    /// Whether a warped block is beside the <paramref name="w4"/> x <paramref name="h4"/> mode-info cells at (<paramref name="miRow"/>, <paramref name="miCol"/>) that may have a sample of them: to
+    /// the right, below, or cornerwise below. If they became one block, that one's model would be another than the one it was predicted with. <paramref name="overlapped"/> 1: also one that
     /// overlaps its neighbours, whose vectors it takes from where they begin when a reference is scaled.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static bool Beside(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow, int miCol, int size4, int overlapped)
+    internal static bool Beside(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow, int miCol, int w4, int h4, int overlapped)
     {
         bool any = false;
-        for (int k = 0; k < size4 * 2 + 2; k++)
+        for (int k = 0; k < h4 + w4 + 2; k++)
         {
             // down the right side, then along the bottom from one cell left of it to the corner
-            bool right = k < size4;
-            int row = right ? miRow + k : miRow + size4, col = right ? miCol + size4 : miCol - 1 + (k - size4);
+            bool right = k < h4;
+            int row = right ? miRow + k : miRow + h4, col = right ? miCol + w4 : miCol - 1 + (k - h4);
             if (row < p.FrameMiRows & col >= 0 & col < p.FrameMiCols) any |= mi[(row * p.FrameMiCols + col) * Av1Mi.Stride + Av1Mi.MotionMode] >= Warped - overlapped;
         }
         return any;
