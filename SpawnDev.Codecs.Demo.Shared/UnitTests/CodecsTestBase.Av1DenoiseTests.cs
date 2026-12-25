@@ -13,6 +13,7 @@ using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
 using SpawnDev.UnitTesting;
 using static SpawnDev.Codecs.Demo.Shared.UnitTests.TestHelpers;
+using Av1FilmGrainParams = SpawnDev.Codecs.Video.Av1.Decoder.Av1FilmGrainParams;   // (the reference parser has one of its own)
 
 namespace SpawnDev.Codecs.Demo.Shared.UnitTests;
 
@@ -295,14 +296,15 @@ public abstract partial class CodecsTestBase
                 byte[] pixels = Pixels(noisy, grey), without = Pixels(clean, grey);
                 byte[] file = await encoder.EncodeAsync(pixels, w, h, options with { DenoiseLevel = name == "in colour" ? 35 : 50 }), plain = await encoder.EncodeAsync(pixels, w, h, options);
                 byte[] shown = (await decoder.DecodeAsync(file)).Pixels;
-                double before = Noise(pixels), after = Noise(shown);
+                // (against the noise that the other file shows: fewer colours than pixels have less of it)
+                double before = Noise((await decoder.DecodeAsync(plain)).Pixels), after = Noise(shown);
                 double Noise(byte[] of)
                 {
                     double sum = 0;
                     for (int i = 0; i < w * h; i++) sum += Math.Pow(of[4 * i + 1] - without[4 * i + 1], 2);
                     return Math.Sqrt(sum / (w * h));
                 }
-                Console.WriteLine($"[report] {acc.AcceleratorType}: AVIF {name}: {file.Length} bytes, with the noise coded {plain.Length}; green's noise {before:F2}, shown {after:F2}");
+                Console.WriteLine($"[report] {acc.AcceleratorType}: AVIF {name}: {file.Length} bytes, with the noise coded {plain.Length}; green's noise {Noise(pixels):F2}, that file shows {before:F2}, the one with grain {after:F2}");
                 if (file.Length > 0.6 * plain.Length) failures.Add($"{name}: {file.Length} bytes against {plain.Length} with the noise");
                 if (after < 0.6 * before || after > 1.4 * before) failures.Add($"{name}: noise of {after:F2} shown for {before:F2}");
             }
