@@ -285,12 +285,13 @@ internal static class Av1PaletteKernels
     /// <summary>
     /// palette_mode_info of an intra block: for DC_PRED luma and UV_DC_PRED chroma whether it has a palette, its size and its colours. The colour maps
     /// (<see cref="SymbolizeMaps"/>) come after the filter intra mode. <paramref name="above"/>, <paramref name="left"/>: the neighbours' cells in the tile, or -1.
+    /// <paramref name="chroma"/>: the block has any (Av1InterEncodeKernels.HasChroma): one of 16x4 or 4x16 may be the first of two that share it.
     /// </summary>
-    public static void SymbolizeModes(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> mi, ArrayView<int> loc, int own, int above, int left, int miRow, int bsize,
+    public static void SymbolizeModes(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> mi, ArrayView<int> loc, int own, int above, int left, int miRow, int bsize, bool chroma,
         Av1FrameSeqEncodeParams p)
     {
         int sizes = mi[own + Av1Mi.PaletteSize], choice = ChoiceOf(mi, p, own), sizeCtx = bsize == Av1InterEncodeKernels.Block16x16 ? 2 : 0;
-        int first = mi[own + Av1Mi.YMode] == 0 ? 0 : 1, end = p.Monochrome == 0 & mi[own + Av1Mi.UvMode] == 0 ? 2 : 1;
+        int first = mi[own + Av1Mi.YMode] == 0 ? 0 : 1, end = chroma & mi[own + Av1Mi.UvMode] == 0 ? 2 : 1;
         for (int plane = first; plane < end; plane++)
         {
             int size = (sizes >> (plane * 8)) & 255;
