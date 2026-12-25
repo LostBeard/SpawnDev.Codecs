@@ -6,7 +6,8 @@
 // what its key frame left.) AV1_BENCH_FLAT=1: libaom's key frame has the same quantizer as the frames after it.
 //
 // Reported for each frame: bytes and luma PSNR, ours the levels of its filters, the 16x16 positions that are one block and that are smaller ones, inter and intra, and the blocks with
-// coefficients. AV1_BENCH_CLIP: a video of one's own, its sides multiples of 8 (a reference has the picture's own layout then); AV1_BENCH_FRAMES (default 4, with the key frame);
+// coefficients, and what its bytes are spent on. First of all our own key frame at the same quantizer index as libaom's, with the same account (AV1_BENCH_FLAT=1 makes the two comparable).
+// AV1_BENCH_CLIP: a video of one's own, its sides multiples of 8 (a reference has the picture's own layout then); AV1_BENCH_FRAMES (default 4, with the key frame);
 // AV1_BENCH_Q: the quantizer index (default 140, libaom's crf 35); AV1_BENCH_CONFIGS: parts of the configurations' names;
 // AV1_BENCH_SET: more of them, as in CodecsTestBase.Av1EncoderBench.cs.
 
@@ -81,20 +82,51 @@ public abstract partial class CodecsTestBase
                     if (only.Length > 0 && !only.Any(config.Contains)) continue;
                     using var enc = make();
                     await enc.WarmUpAsync();
+                    enc.TileSymbols = new();
+                    var (keyY, keyU, keyV) = Vp8BenchPlanes(clip[0], w, h);
+                    int keyBytes = (await enc.EncodeKeyFrameAsync(keyY, keyU, keyV, w, h, q, tiles)).Length;
+                    Console.WriteLine(FormattableString.Invariant($"[report] {config}, a key frame of its own: {keyBytes} B, {Psnr(0, await enc.ReadReconAsync()):F2} dB; {Av1BytesByGroup(enc.TileSymbols)}"));
                     enc.SetReference(start.View, w, h, q, tiles);
                     for (int f = 1; f < clip.Count; f++)
                     {
                         var (y, u, v) = Vp8BenchPlanes(clip[f], w, h);
+                        enc.TileSymbols = new();
                         int bytes = (await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles)).Length;
                         double psnr = Psnr(f, await enc.ReadReconAsync());
                         int[] at = await enc.CountPositionsAsync(), blocks = await enc.CountBlocksAsync(), coded = await enc.CountCodedBlocksAsync();
                         Console.WriteLine(FormattableString.Invariant($"[report] {config}, frame {f}: {bytes} B ({100.0 * bytes / sizes[f] - 100:+0;-0;0} %), {psnr:F2} dB ({psnr - Psnr(f, shown[f]):+0.00;-0.00;0.00}); ")
                             + $"levels {enc.LastFilterLevels.Luma}/{enc.LastFilterLevels.Chroma}, CDEF {(enc.LastCdef is { } c ? string.Join(" ", c.Sets.Select(s => $"{s.YPri}/{s.YSec}")) : "none")}; "
-                            + $"positions inter {at[0]} + {at[1]} split, intra {at[2]} + {at[3]} split; blocks 8 to 64: {string.Join(" ", blocks)}, coded {string.Join(" ", coded)}");
+                            + $"positions inter {at[0]} + {at[1]} split, intra {at[2]} + {at[3]} split; blocks 8 to 64: {string.Join(" ", blocks)}, coded {string.Join(" ", coded)}; {Av1BytesByGroup(enc.TileSymbols)}");
                     }
                 }
             }
         }
         finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>What a frame's symbols (<see cref="Av1InterFrameEncoderGpu.TileSymbols"/>) cost, in bytes, by what they say; frame headers and tile sizes are not in it.</summary>
+    private static string Av1BytesByGroup(List<List<int>> symbols)
+    {
+        static string Group(string cdf) => cdf switch
+        {
+            "raw" => "raw bits (signs, large levels, vectors' and palettes' digits)",
+            _ when cdf.StartsWith("Coeff") => "levels",
+            _ when cdf.StartsWith("Eob") || cdf.StartsWith("TxbSkip") => "ends and empty blocks",
+            _ when cdf.StartsWith("DcSign") => "DC signs",
+            _ when cdf.Contains("ExtTx") => "transform types",
+            _ when cdf.StartsWith("TxSize") || cdf.StartsWith("TxfmPartition") => "transform sizes",
+            _ when cdf.StartsWith("Partition") => "partitions",
+            _ when cdf.StartsWith("SkipTxfm") => "skip flags",
+            _ when cdf.StartsWith("IntraInter") || cdf.Contains("Ref") && !cdf.StartsWith("Refmv") => "references",
+            _ when cdf.StartsWith("KfY") || cdf.StartsWith("YMode") || cdf.StartsWith("UvMode") || cdf.StartsWith("Angle") || cdf.StartsWith("FilterIntra") || cdf.StartsWith("Cfl") => "intra modes",
+            _ when cdf.StartsWith("Palette") => "palettes",
+            _ when cdf.StartsWith("Newmv") || cdf.StartsWith("Zeromv") || cdf.StartsWith("Refmv") || cdf.StartsWith("Drl") || cdf.StartsWith("InterCompoundMode") => "inter modes",
+            _ when cdf.StartsWith("Nmvc") => "vectors",
+            _ when cdf.StartsWith("SwitchableInterp") => "interpolation filters",
+            _ when cdf.EndsWith("RestoreCdf") => "restoration",
+            _ => cdf,
+        };
+        var groups = Av1BitsByKind(symbols).GroupBy(k => Group(k.Key), k => k.Value).Select(g => (Name: g.Key, Bytes: g.Sum() / 8)).OrderByDescending(g => g.Bytes);
+        return "bytes for " + string.Join(", ", groups.Select(g => FormattableString.Invariant($"{g.Name} {g.Bytes:F0}")));
     }
 }
