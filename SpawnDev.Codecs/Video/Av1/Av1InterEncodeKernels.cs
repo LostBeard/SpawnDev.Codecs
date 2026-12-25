@@ -2434,7 +2434,7 @@ internal static class Av1InterEncodeKernels
     /// for what each vector is, and an entry of the stack has two. <paramref name="highPrecision"/>: the frame's vectors have eighths of a pixel. <typeparamref name="TSink"/> writes the
     /// symbols or adds up their prices.
     /// </summary>
-    private static void InterMode<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> loc, int count, int modeContext, int mode, int refMvIdx, int mv, int mv1, bool highPrecision)
+    internal static void InterMode<TSink>(ArrayView<int> to, long at, ref int n, ArrayView<int> loc, int count, int modeContext, int mode, int refMvIdx, int mv, int mv1, bool highPrecision)
         where TSink : struct, IAv1CoefficientSink
     {
         bool pair = mode >= NearestNearestMvMode, isNew = mode == NewMvMode | mode == NewNewMvMode;
@@ -2468,7 +2468,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>The decoder's MV stack search (Av1MvRef.Find) for a block of the encoder's grid, for its references (Av1MvRef.RefFrameType): the stack and the two-entry list in <paramref name="loc"/>.</summary>
-    private static int FindStack(ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> loc, int miRow, int miCol, int bsize, int w4, int h4, int referenceType,
+    internal static int FindStack(ArrayView<int> constants, ArrayView<int> mi, ArrayView<int> loc, int miRow, int miCol, int bsize, int w4, int h4, int referenceType,
         Av1FrameSeqEncodeParams tile, out int modeContext)
     {
         var blk = new Av1MvRef.Block

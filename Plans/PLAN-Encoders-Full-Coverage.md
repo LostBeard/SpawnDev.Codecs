@@ -58,6 +58,8 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      FILMS of 17 frames at one quantizer (_runs/aomladder/filmours.py): libaom with about our tools alone loses 21.8 % on foreman and 13.8 on news against itself (each tool back alone wins 2 to 6 points,
      transform types most); ours is about 65 % larger on foreman, so inter frames lose more by how we choose than by what we lack. Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame counts both encoders' blocks
      and our bytes; what it shows decides what is changed first.
+     Written 2026-12-25 (`VectorPrices`, off; not compiled): after the search every block weighs its vector against those of its real stack and zero, by its residual's error and price and the vector's own symbols
+     (Av1VectorChoiceKernels). TO DO in the same way, if it wins: one block against its halves and quarters, inter against intra (today differences of the source and one price for every vector).
      An older reference that stays the key frame (AV1_BENCH_OLDER=9999/0.5) with the fine key frame: +67.3 % against libaom instead of +96.7. The ratio waits until that is understood:
      `Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame` starts both encoders from libaom's key frame.
      libvpx, the same clip: VP9's key frame has exactly 0.25 of the step at every crf, its golden frames (the 8th, 10th, 16th) 0.50; VP8's golden frame, every 7th as ours, has quantizer index 8 to 14 where

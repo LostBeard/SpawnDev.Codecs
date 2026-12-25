@@ -56,6 +56,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _halves;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _mode = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, Av1ResidualArgs>? _chooseVectors;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _applyVectors;
     private Action<Index1D, ArrayView<int>, ArrayView<int>>? _countSkipModes;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _filterErrors = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _chooseFilter = null!;
@@ -145,6 +147,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>With <see cref="CompoundPrediction"/>: how much closer, in quantizer steps (the AC step) of luma difference, a block of two references has to be than one of either.</summary>
     internal double CompoundSteps = 0.5;
+
+    /// <summary>
+    /// Inter blocks with one reference choose their vectors again, once every block has its place: between the one the search found, those the blocks around them have and none, by what the residual then
+    /// leaves and costs and by the real price of the vector (Av1VectorChoiceKernels). The search itself takes one price for every vector that no neighbour has. Not in lossless frames. Not measured yet.
+    /// </summary>
+    internal bool VectorPrices { get; set; }
+
+    /// <summary>With <see cref="VectorPrices"/>: how often each block chooses; its neighbours have chosen in between.</summary>
+    internal int VectorRounds = 2;
 
     /// <summary>With <see cref="SmallBlocks"/>: inter blocks of 16x8 and 8x16 too (with 4:2:2 of 16x8 alone). Not in lossless frames.</summary>
     internal bool RectangularBlocks { get; set; }
@@ -399,7 +410,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
     // what a frame's passes count, read while the passes after them run: one buffer each, for a copy that is not awaited yet must not meet another one or a kernel that writes
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _skipModeCount;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _skipModeCount, _vectorCount;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _intraTables;   // those tables, then _prices: one binding for the intra pass, which has no more to spare
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
@@ -495,6 +506,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _pairCount = accelerator.Allocate1D<int>(1);
         _overlapCount = accelerator.Allocate1D<int>(1);
         _skipModeCount = accelerator.Allocate1D<int>(1);
+        _vectorCount = accelerator.Allocate1D<int>(1);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
         var intraTables = new int[Av1TableData.Data.Length + Av1LargeTransformKernels.PricesLength];
         Av1TableData.Data.CopyTo(intraTables, 0);
@@ -687,6 +699,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private async Task LoadHalvesAsync()
         => _halves ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
             ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(TransformedCosts ? Av1InterEncodeKernels.HalvesTransformedKernel : Av1InterEncodeKernels.HalvesKernel);
+
+    private Task LoadVectorChoiceAsync()
+    {
+        var a = _acc;
+        return _applyVectors != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+            async () => _chooseVectors = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<int>, ArrayView<short>, Av1ResidualArgs>(Av1VectorChoiceKernels.ChooseKernel),
+            async () => _applyVectors = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1VectorChoiceKernels.ApplyKernel));
+    }
 
     private Task LoadPairsAsync()
     {
@@ -886,6 +907,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         StartPrices();
         // the quantizer's steps (the frame's base_q_idx: a frame parameter, as the key frame encoder's)
         int qDc = DcStep(baseQIndex), qAc = AcStep(baseQIndex);
+        if (VectorPrices & baseQIndex > 0) await ChooseVectorsAsync(qDc, qAc);
         var filtersUsed = InterpolationFilters | FrameFilter != null ? ChooseFilters(qAc) : null;
         for (int plane = 0; plane < 3; plane++) Predict(plane);
         var overlapCount = LastSyntax.Overlaps ? await ChooseOverlapAsync(qAc) : null;
@@ -1785,6 +1807,29 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _startContexts(new Index1D(Av1ContextLayout.Size), _prices.View, cdfs, cdfsAt);
     }
 
+    /// <summary>The inter blocks' vectors in the mode info by their real prices (<see cref="VectorPrices"/>). After <see cref="PlaceBlocks"/> and <see cref="StartPrices"/>, before anything looks at the vectors.</summary>
+    private async Task ChooseVectorsAsync(int qDc, int qAc)
+    {
+        await LoadVectorChoiceAsync();
+        int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, wave = (int)Math.Min(units, _xfShort!.Length / Av1FrameSequentialEncodeKernel.XfShortLength);
+        var pacer = new LaunchPacer(_acc);
+        _vectorCount.View.MemSetToZero();
+        for (int turn = 0; turn < 2 * VectorRounds; turn++)
+        {
+            for (int at = 0; at < units; at += wave)
+            {
+                _chooseVectors!(new Index1D(Math.Min(wave, units - at)), _reference!.View, _meta!.View, _constants!.View, _source!.View, _prices!.View, _mi!.View, _modes!.View, _xfInt!.View, _xfShort.View,
+                    new Av1ResidualArgs(_p, at, _coefStride, turn & 1, 0, EveryPredictor ? 3 : 1, qDc, qAc, DropLambda(qAc), InterDeadZone));
+                await pacer.LaunchedAsync();
+            }
+            _applyVectors!(new Index1D(cells), _mi!.View, _modes!.View, _vectorCount.View, _p);
+            await pacer.LaunchedAsync();
+        }
+    }
+
+    /// <summary>How often a block of the last inter frame took another vector than it had (<see cref="VectorPrices"/>; diagnostics).</summary>
+    internal async Task<int> CountVectorChoicesAsync() => (await _vectorCount.CopyToHostAsync())[0];
+
     /// <summary>The inter blocks' transform types to the mode info (Av1TransformTypeKernels). After <see cref="StartPrices"/>; <c>_frame</c> has the prediction.</summary>
     private async Task ChooseTypesAsync(LaunchPacer pacer, int qDc, int qAc)
     {
@@ -2132,6 +2177,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }
