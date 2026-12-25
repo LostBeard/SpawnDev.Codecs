@@ -163,6 +163,7 @@ public sealed class AvifEncoderGpu : IDisposable
         if (o.Orientation is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(o), "Orientation must be 1..8.");
         if (o.ColorPrimaries is < 0 or > 255 || o.TransferCharacteristics is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(o), "ColorPrimaries and TransferCharacteristics must be 0..255.");
         if (o.BitDepth is not (8 or 10 or 12 or 16)) throw new ArgumentOutOfRangeException(nameof(o), "BitDepth is 8, 10, 12 or 16.");
+        if (o.TileSize is < 1 or > 64) throw new ArgumentOutOfRangeException(nameof(o), "TileSize is 1 .. 64 superblocks.");
         int matrix = MatrixOf(o);
         if (o.BitDepth == 16 && (!o.Lossless || matrix != 0 || o.AlphaQuality != null || o.InputFormat != PixelFormat.Rgba16 || animated))
             throw new ArgumentException("A BitDepth of 16 is for lossless still pictures (Lossless, without AlphaQuality and with MatrixCoefficients 0 or null) from Rgba16; take 12 for others.", nameof(o));
@@ -280,7 +281,7 @@ public sealed class AvifEncoderGpu : IDisposable
         int[] rougher = o.LayerQualities?.Select(QIndex).ToArray() ?? System.Array.Empty<int>();
         // (the level a decoder must have depends on the pictures a second: layers are as many)
         int rate = delays == null ? 1 + rougher.Length : 1000, per = delays?.Min() ?? 1;
-        var tiles = Av1Level.TileLayout(cellWidth, cellHeight, VideoFileEncoderGpu.Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, rate, per, Av1Level.MaximumParameters);
+        var tiles = Av1Level.TileLayout(cellWidth, cellHeight, o.TileSize ?? VideoFileEncoderGpu.Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, rate, per, Av1Level.MaximumParameters);
         int quality = o.Lossless ? 100 : o.Quality, quantizer = QIndex(quality), alphaQuantizer = QIndex(o.AlphaQuality ?? quality);
         var (colours, alphas) = await CodePartsAsync();
         AvifStream? lowColours = null, lowAlphas = null;

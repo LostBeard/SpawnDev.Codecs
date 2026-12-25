@@ -102,6 +102,12 @@ public sealed record AvifEncodeOptions
     public int? DenoiseLevel { get; init; }
 
     /// <summary>
+    /// The most superblocks of 64x64 that a tile is wide and high, 1 .. 64 (avifenc's <c>--tilecolslog2</c> and <c>--tilerowslog2</c>): larger tiles make smaller files that take longer to encode and to
+    /// decode. The picture's size, and the 256 tiles that players' chips decode at most, may ask for larger ones. Null: 4.
+    /// </summary>
+    public int? TileSize { get; init; }
+
+    /// <summary>
     /// The picture as a grid of so many pictures across (1 to 256), each coded by itself and of the same size, 64x64 pixels or more: hardware decoders take pictures up to a level only. 0, here or in
     /// <see cref="GridRows"/>: as few as level 5.1 allows, which the AVIF Baseline Profile has as its limit (8192x4352 pixels each). Not for animations.
     /// </summary>
