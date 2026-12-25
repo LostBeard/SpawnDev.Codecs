@@ -110,6 +110,10 @@ internal static class Av1LargeTransformKernels
     /// <summary>Where a block's samples start.</summary>
     private static int BlockAt(Av1FrameSeqEncodeParams p, int block, int log2) => (block >> 2) * UnitIntsOf(p) + (log2 == 3 ? 0 : (block & 3) * (UnitIntsOf(p) >> 2));
 
+    /// <summary>Where the samples of the 32x32 block at a mode info position start.</summary>
+    internal static int Block32At(Av1FrameSeqEncodeParams p, int miRow, int miCol)
+        => BlockAt(p, ((miRow >> 4) * UnitCols(p) + (miCol >> 4)) * 4 + ((miRow >> 3) & 1) * 2 + ((miCol >> 3) & 1), log2: 2);
+
     /// <summary>The width of a block's transform of a plane.</summary>
     private static int WidthOf(Av1FrameSeqEncodeParams p, int log2, int plane) => (8 << log2) >> Av1InterEncodeKernels.SsX(p, plane);
 
@@ -192,7 +196,7 @@ internal static class Av1LargeTransformKernels
     }
 
     /// <summary>A source pixel of a block; past the picture that of its last column or row, which <paramref name="col"/> and <paramref name="row"/> then are.</summary>
-    private static int Source(ArrayView<int> src, Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, ref int col, ref int row)
+    internal static int Source(ArrayView<int> src, Av1FrameSeqEncodeParams p, int plane, int miRow, int miCol, ref int col, ref int row)
     {
         int w = plane == 0 ? p.Width : p.ChromaWidth, h = plane == 0 ? p.Height : p.ChromaHeight;
         int x = miCol * 4 >> Av1InterEncodeKernels.SsX(p, plane), y = miRow * 4 >> Av1InterEncodeKernels.SsY(p, plane);
@@ -293,7 +297,7 @@ internal static class Av1LargeTransformKernels
     private static int BoolPrice(ArrayView<int> prices, int cdf, int value) => Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(value, cdf, 2));
 
     /// <summary>The price of partition <paramref name="symbol"/> (0: none, 3: split) of a square of 8 &lt;&lt; <paramref name="log2"/> pixels, 16 or more.</summary>
-    private static int PartitionPrice(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int log2, int symbol)
+    internal static int PartitionPrice(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, Av1FrameSeqEncodeParams tile, int miRow, int miCol, int log2, int symbol)
     {
         int ctx = Av1InterEncodeKernels.PartitionContext(tab, Av1Tables.PartitionContextLookup, mi, tile, miRow, miCol, log2);
         return Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(symbol, Av1ContextLayout.PartitionCdf + ctx * 11, 10));
@@ -471,7 +475,7 @@ internal static class Av1LargeTransformKernels
         coefs[a.LevelsAt + i] = blocks[block * BlockInts + 1 + plane] != 0 ? coefs[a.LevelsAt + a.Half + i] : 0;
     }
 
-    private static int Sample(int v, Av1FrameSeqEncodeParams p)
+    internal static int Sample(int v, Av1FrameSeqEncodeParams p)
     {
         int white = (1 << p.BitDepth) - 1;
         return v < 0 ? 0 : v > white ? white : v;
@@ -541,6 +545,7 @@ internal static class Av1LargeTransformKernels
         if (!((miRow < tile.TileMiRowEnd) & (miCol < tile.TileMiColEnd) & (miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
         int cell = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, log2 = Av1InterEncodeKernels.BlockLog2(mi, cell);
         if (log2 < 2 || mi[cell + Av1Mi.Skip] != 0) return;
+        bool intra = mi[cell + Av1Mi.RefFrame] == 0;   // (its luma transform has no other type at this size)
 
         int part = slot & ((1 << (2 * log2 - 2)) - 1);
         miRow = mi[cell + Av1Mi.Origin] >> 16; miCol = mi[cell + Av1Mi.Origin] & 0xFFFF;
@@ -556,7 +561,7 @@ internal static class Av1LargeTransformKernels
             int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, 2 << log2, 2 << log2);
             Coefficients<Av1SlotShare>(tab, coefs, levelsAt + BlockAt(p, block, log2) + PlaneOffset(p, log2, plane), false, room, 0, ref n, from, lv,
-                WidthOf(p, log2, plane), HeightOf(p, log2, plane), plane, skipContext, signContext, InterType(plane, 8 << log2));
+                WidthOf(p, log2, plane), HeightOf(p, log2, plane), plane, skipContext, signContext, intra ? 0 : InterType(plane, 8 << log2));
         }
         int own = n - from;
         sym[slotBase] = header + (own < 0 ? 0 : own < share ? own : share);

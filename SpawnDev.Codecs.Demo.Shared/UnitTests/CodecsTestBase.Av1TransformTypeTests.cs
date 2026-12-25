@@ -4,6 +4,8 @@
 // cell of 8x8 pixels of a still picture changes by a pattern of its own, which one of the sixteen types codes with few levels: even, rising, falling or a single line, each way. Blocks: areas
 // that move each its own way, with edges in the middle of the 16x16 positions. Overlap: a texture that turns and grows. Our decoder and ffmpeg's are the judges of the reconstruction.
 
+using ILGPU;
+using ILGPU.Runtime;
 using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Av1;
 using SpawnDev.Codecs.Video.Av1.Decoder;
@@ -76,6 +78,41 @@ public abstract partial class CodecsTestBase
             enc.IntraRectangles = on;
             enc.RectangularBlocks = enc.SplitTransforms = enc.TransformTypes = enc.IntraTypes = enc.IntraTrim = enc.InterTrim = newer;
         }, enc => enc.CountIntraRectanglesAsync(), (_, kind) => kind switch { 5 or 6 => null, _ => true });   // (skipped ones, and those next to inter blocks: as it comes)
+
+    /// <summary>Areas of 64x64: slopes, soft stripes of one direction, and those with a small busy square in every other 16x16.</summary>
+    private static int Av1WideAreasSample(int w, int x, int y, int scene, int most)
+    {
+        uint hash = (uint)((x >> 6) * 374761393 + (y >> 6) * 668265263 + scene * 91138233);
+        hash = (hash ^ (hash >> 13)) * 1274126177;
+        double middle = 90 + (hash >> 16 & 63), v, angle = (hash >> 4 & 15) * Math.PI / 16, along = x * Math.Cos(angle) + y * Math.Sin(angle);
+        if ((hash >> 24 & 3) == 0) v = middle + ((int)(hash >> 8 & 7) - 3.5) * 0.35 * ((x & 63) - 32) + ((int)(hash >> 11 & 7) - 3.5) * 0.35 * ((y & 63) - 32);
+        else v = middle + 26 * Math.Sin(along * (0.08 + (hash >> 26 & 3) * 0.05));
+        if ((hash >> 24 & 3) == 3 && ((x >> 4) + (y >> 4) & 1) != 0) v += 40 * Math.Sin(x * 1.3) * Math.Cos(y * 1.1);
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    /// <summary>
+    /// Key frames with and without intra blocks of 32x32, with the tools that files have, and with quantizer matrices, segments by activity and superblocks with quantizers of their own besides (blocks
+    /// of one quantizer only). Inter frames have none.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_LargeIntraBlocks_DecodesToTheReconstruction()
+    {
+        MemoryBuffer1D<int, Stride1D.Dense>? quantizers = null;
+        try
+        {
+            await Av1IntraChoiceAsync("blocks of 32x32", ("the files' tools", "quantizers of their own"), Av1WideAreasSample, (enc, rich, on) =>
+            {
+                enc.LargeIntraBlocks = on;
+                if (!rich) return;
+                quantizers ??= enc.Device.Allocate1D(Enumerable.Range(0, 64).Select(i => i * 37 % 41 - 20).ToArray());
+                enc.Matrices = new(2, 14);
+                enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
+                enc.Superblocks = new() { Quantizer = quantizers.View, QuantizerStep = 2 };
+            }, enc => enc.CountLargeIntraAsync(), (rich, kind) => kind == 6 | (rich & kind == 3) ? null : true);   // (without levels, and smooth ones where few areas have one quantizer: as it comes)
+        }
+        finally { quantizers?.Dispose(); }
+    }
 
     /// <summary>
     /// Key frames, and inter frames of a new scene, with and without a choice of intra blocks (<paramref name="set"/>), each in two sets of tools (<paramref name="tools"/>; the second argument:
