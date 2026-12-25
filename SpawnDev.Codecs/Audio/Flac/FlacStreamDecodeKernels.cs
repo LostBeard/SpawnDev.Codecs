@@ -13,6 +13,8 @@
 //   4. Walk: one thread follows the frames from the first verified one, end to start, and gives each its first sample.
 //   5. DecodeFrame: one thread per frame decodes its subframes into a channel-major region (the side channel of a 32-bit
 //      stream, 33 bits wide, into a separate int64 view).
+// However a file is made, a launch does a bounded amount of work: steps 2 to 5 go on where the launch before stopped (OffsetBlocks,
+// FrameEndBytes, WalkCandidates, and the channels of large frames one by one).
 //   6. Interleave: one thread per sample undoes the stereo decorrelation and writes interleaved int32.
 // libFLAC's decoder checks frames the same way (header CRC-8, frame CRC-16); a frame that fails comes out as silence.
 
@@ -29,13 +31,23 @@ public static class FlacStreamDecodeKernels
 
     /// <summary>The meta view (ints): STREAMINFO fields in, counts out.</summary>
     public const int MChannels = 0, MBps = 1, MRate = 2, MMaxFrame = 3, MCandidates = 4, MFrames = 5, MSkippedBytes = 6,
-        MBadFrames = 7, MSyncBlocks = 8, MBlockSize = 9, MGapSamples = 10, MFromFirst = 11, MetaSize = 12;
+        MBadFrames = 7, MSyncBlocks = 8, MBlockSize = 9, MGapSamples = 10, MFromFirst = 11, MTotalLow = 12, MTotalHigh = 13, MUnfinished = 14, MMaxBlock = 15,
+        MetaSize = 16;
 
     /// <summary>FLAC's largest channel count and LPC order (the per-frame coefficient scratch: frames x 8 x 32 ints).</summary>
     public const int MaxChannels = 8, MaxLpcOrder = 32;
 
-    /// <summary>Per-frame ints: block size, channel assignment, status (0 = decoded).</summary>
-    public const int FBlockSize = 0, FAssign = 1, FStatus = 2, FrameInts = 3;
+    /// <summary>Per-frame ints: block size, channel assignment, status (0 = decoded), and the bit its next subframe starts at.</summary>
+    public const int FBlockSize = 0, FAssign = 1, FStatus = 2, FPosLow = 3, FPosHigh = 4, FrameInts = 5;
+
+    /// <summary>The most work of one launch: blocks of <see cref="SyncOffsetsKernel"/>, bytes of a frame in <see cref="FrameEndKernel"/>, candidates of <see cref="WalkKernel"/>.</summary>
+    public const int OffsetBlocks = 1 << 15, FrameEndBytes = 1 << 16, WalkCandidates = 4096;
+
+    /// <summary>What <see cref="WalkKernel"/> keeps from launch to launch (longs, 0 before the first).</summary>
+    public const int WCandidate = 0, WFrames = 1, WSample = 2, WGap = 3, WSkipped = 4, WStart = 5, WExpect = 6, WalkState = 7;
+
+    /// <summary>In <see cref="FrameEndKernel"/>'s results: the end is not found yet, less the CRC so far.</summary>
+    private const int Searching = -2;
 
     // ------------------------------------------------------------------ bit reading (MSB first)
 
@@ -207,12 +219,12 @@ public static class FlacStreamDecodeKernels
         blockCounts[b] = n;
     }
 
-    /// <summary>One thread: exclusive prefix of the block counts; the total into MCandidates.</summary>
-    public static void SyncOffsetsKernel(Index1D _, ArrayView<int> blockCounts, ArrayView<int> meta)
+    /// <summary>One thread: exclusive prefix of the block counts, <see cref="OffsetBlocks"/> of them from <paramref name="first"/>; the total so far in MCandidates.</summary>
+    public static void SyncOffsetsKernel(Index1D _, ArrayView<int> blockCounts, ArrayView<int> meta, int first)
     {
-        int blocks = meta[MSyncBlocks];
-        int sum = 0;
-        for (int b = 0; b < blocks; b++)
+        int end = XMath.Min(meta[MSyncBlocks], first + OffsetBlocks);
+        int sum = first == 0 ? 0 : meta[MCandidates];
+        for (int b = first; b < end; b++)
         {
             int c = blockCounts[b];
             blockCounts[b] = sum;
@@ -234,14 +246,17 @@ public static class FlacStreamDecodeKernels
 
     /// <summary>
     /// One thread per candidate: the byte where its frame ends - the first sync code (or the end of the file) the CRC-16
-    /// of the bytes between comes out 0 at - or -1 when none does within a frame's largest size.
+    /// of the bytes between comes out 0 at - or -1 when none does within a frame's largest size. A launch reads
+    /// <see cref="FrameEndBytes"/> of a frame, the next <paramref name="step"/> goes on there; MUnfinished counts the candidates that need one.
     /// </summary>
     public static void FrameEndKernel(Index1D index, ArrayView<byte> data, ArrayView<int> candidates, ArrayView<int> crcTable,
-        ArrayView<int> ends, ArrayView<int> meta, int firstCandidate)
+        ArrayView<int> ends, ArrayView<int> meta, int firstCandidate, int step)
     {
         int k = firstCandidate + index;
         int count = meta[MCandidates];
         if (k >= count) return;
+        int before = step == 0 ? Searching : ends[k];
+        if (before > Searching) return;   // found, or known not to end
         long start = candidates[k];
         long length = data.Length;
         int hl = ParseHeader(data, start, length, meta[MChannels], meta[MBps], meta[MRate], out int blockSize, out _, out int bps, out _, out _);
@@ -250,19 +265,25 @@ public static class FlacStreamDecodeKernels
         long limit = 64 + 2L * meta[MChannels] * (8 + ((long)blockSize * (bps + 1) + 7) / 8);
         if (meta[MMaxFrame] > limit) limit = meta[MMaxFrame];
         long stop = XMath.Min(length, start + limit);
-        int crc = 0;
+        int crc = Searching - before;
         int result = -1;
         long minEnd = start + hl + 2;
-        for (long p = start; p < stop; p++)
+        long from = start + (long)step * FrameEndBytes, to = XMath.Min(stop, from + FrameEndBytes);
+        for (long p = from; p < to & result < 0; p++)
         {
             crc = ((crc << 8) ^ crcTable[((crc >> 8) ^ data[p]) & 0xFF]) & 0xFFFF;
             long end = p + 1;
-            if (crc != 0 || end <= minEnd) continue;
-            if (end == length || (end + 1 < length && data[end] == 0xFF && (data[end + 1] & 0xFE) == 0xF8))
+            if (crc == 0 & end > minEnd)
             {
-                result = (int)end;
-                break;
+                bool frame = end == length;
+                if (end + 1 < length) frame = data[end] == 0xFF & (data[end + 1] & 0xFE) == 0xF8;
+                if (frame) result = (int)end;
             }
+        }
+        if (result < 0 & to < stop)
+        {
+            result = Searching - crc;
+            Atomic.Add(ref meta[MUnfinished], 1);
         }
         ends[k] = result;
     }
@@ -274,48 +295,55 @@ public static class FlacStreamDecodeKernels
     /// sample. The first sample is the one the header codes (the sample number, or the frame number times STREAMINFO's
     /// block size) when that lies past the previous frame: frames lost to damage leave a gap of silence, as libFLAC
     /// does, and the samples after it keep their time. Candidates that do not end a frame are skipped.
+    /// A number that puts the frame past the end STREAMINFO says is wrong: the frame follows the one before. Without that end, a gap is as
+    /// long as libFLAC lets it be, 5 seconds or 50 blocks, and there is none before the first frame.
+    /// A launch takes <see cref="WalkCandidates"/> candidates; <paramref name="state"/> is where the next goes on.
     /// </summary>
     public static void WalkKernel(Index1D index, ArrayView<byte> data, ArrayView<int> candidates, ArrayView<int> ends,
-        ArrayView<int> frameOffsets, ArrayView<int> frameEnds, ArrayView<long> frameSamples, ArrayView<int> meta)
+        ArrayView<int> frameOffsets, ArrayView<int> frameEnds, ArrayView<long> frameSamples, ArrayView<int> meta, ArrayView<long> state)
     {
-        int count = meta[MCandidates];
-        int siBlock = meta[MBlockSize];
-        int frames = 0;
-        long sample = 0, gap = 0, skipped = 0, start = 0;
-        int k = 0;
-        long expect = 0;   // where the next frame should start
-        while (k < count)
+        int siBlock = meta[MBlockSize], maxBlock = meta[MMaxBlock];
+        long total = ((long)meta[MTotalHigh] << 32) | (uint)meta[MTotalLow];
+        int k = (int)state[WCandidate], frames = (int)state[WFrames];
+        long sample = state[WSample], gap = state[WGap], skipped = state[WSkipped], start = state[WStart];
+        long expect = state[WExpect];   // where the next frame should start: the first candidate there or past it
+        int last = XMath.Min(meta[MCandidates], k + WalkCandidates);
+        for (; k < last; k++)
         {
-            if (ends[k] < 0)
+            int at = candidates[k], end = ends[k];
+            if (end >= 0 & at >= expect)
             {
-                k++;
-                continue;
+                skipped += at - expect;
+                ParseHeader(data, at, data.Length, meta[MChannels], meta[MBps], meta[MRate], out int blockSize, out _, out _,
+                    out long number, out bool variable);
+                long coded = variable ? number : number * (siBlock > 0 ? siBlock : blockSize);
+                // a track cut out of a longer stream keeps its frame numbers: its first frame is the start
+                if (frames == 0 & meta[MFromFirst] != 0) start = coded;
+                coded -= start;
+                long missing = XMath.Max(0L, coded - sample);
+                if (total > 0) missing = coded + blockSize > total ? 0L : missing;
+                else missing = frames == 0 ? 0L : XMath.Min(missing, XMath.Min(5L * meta[MRate], 50L * blockSize));
+                gap += missing;
+                sample += missing;
+                frameOffsets[frames] = at;
+                frameEnds[frames] = end;
+                frameSamples[frames] = sample;
+                frames++;
+                sample += blockSize;
+                maxBlock = XMath.Max(maxBlock, blockSize);
+                expect = end;
             }
-            int at = candidates[k];
-            if (at > expect) skipped += at - expect;
-            ParseHeader(data, at, data.Length, meta[MChannels], meta[MBps], meta[MRate], out int blockSize, out _, out _,
-                out long number, out bool variable);
-            long coded = variable ? number : number * (siBlock > 0 ? siBlock : blockSize);
-            // a track cut out of a longer stream keeps its frame numbers: its first frame is the start
-            if (frames == 0 && meta[MFromFirst] != 0) start = coded;
-            coded -= start;
-            if (coded > sample)
-            {
-                gap += coded - sample;
-                sample = coded;
-            }
-            frameOffsets[frames] = at;
-            frameEnds[frames] = ends[k];
-            frameSamples[frames] = sample;
-            frames++;
-            sample += blockSize;
-            expect = ends[k];
-            // the next frame starts at the first candidate at or past this one's end
-            k++;
-            while (k < count && candidates[k] < expect) k++;
         }
+        state[WCandidate] = k;
+        state[WFrames] = frames;
+        state[WSample] = sample;
+        state[WGap] = gap;
+        state[WSkipped] = skipped;
+        state[WStart] = start;
+        state[WExpect] = expect;
         if (data.Length > expect) skipped += data.Length - expect;
         frameSamples[frames] = sample;
+        meta[MMaxBlock] = maxBlock;
         meta[MFrames] = frames;
         meta[MSkippedBytes] = (int)XMath.Min(skipped, int.MaxValue);
         meta[MGapSamples] = (int)XMath.Min(gap, int.MaxValue);
@@ -383,9 +411,10 @@ public static class FlacStreamDecodeKernels
     /// One thread per frame: parse the header and every subframe; the samples of channel c go to the channel-major region
     /// at frameSamples[f] * channels + c * blockSize (the side channel of a 32-bit stream to wide[frameSamples[f] + i]).
     /// A frame that fails (reserved subframe type, invalid residual) comes out as silence with a non-zero status.
+    /// A launch decodes the channels from <paramref name="firstChannel"/> to <paramref name="endChannel"/>; the launch with the last one finishes the frame.
     /// </summary>
     public static void DecodeFrameKernel(Index1D index, ArrayView<byte> data, ArrayView<int> frameOffsets, ArrayView<int> frameEnds, ArrayView<long> frameSamples,
-        ArrayView<int> frameInfo, ArrayView<int> buf, ArrayView<long> wide, ArrayView<int> coefs, ArrayView<int> meta, int firstFrame)
+        ArrayView<int> frameInfo, ArrayView<int> buf, ArrayView<long> wide, ArrayView<int> coefs, ArrayView<int> meta, int firstFrame, int firstChannel, int endChannel)
     {
         int f = firstFrame + index;
         if (f >= meta[MFrames]) return;
@@ -399,7 +428,12 @@ public static class FlacStreamDecodeKernels
         long pos = (at + hl) * 8;
         int side = SideChannel(assign);
         int status = 0;
-        for (int c = 0; c < channels && status == 0; c++)
+        if (firstChannel > 0)
+        {
+            pos = ((long)frameInfo[f * FrameInts + FPosHigh] << 32) | (uint)frameInfo[f * FrameInts + FPosLow];
+            status = frameInfo[f * FrameInts + FStatus];
+        }
+        for (int c = firstChannel; c < endChannel && status == 0; c++)
         {
             int sbps = bps + (c == side ? 1 : 0);
             bool isWide = sbps > 32;
@@ -487,13 +521,15 @@ public static class FlacStreamDecodeKernels
                     Store(buf, wide, chBase, wideBase, isWide, i, Load(buf, wide, chBase, wideBase, isWide, i) << wasted);
             if (pos > endBit) status = 9;
         }
-        if (status != 0)
+        if (status != 0 & endChannel == channels)
         {
             for (long i = 0; i < (long)n * channels; i++) buf[sample0 * channels + i] = 0;
             if (side >= 0 && bps == 32) for (int i = 0; i < n; i++) wide[sample0 + i] = 0;
             Atomic.Add(ref meta[MBadFrames], 1);
         }
         frameInfo[f * FrameInts + FStatus] = status;
+        frameInfo[f * FrameInts + FPosLow] = (int)pos;
+        frameInfo[f * FrameInts + FPosHigh] = (int)(pos >> 32);
     }
 
     // ------------------------------------------------------------------ 6. decorrelation + interleave

@@ -175,9 +175,14 @@ public abstract partial class CodecsTestBase
     private static byte[] StrangePsd(int width, int height, byte[] zlib) => "8BPS"u8.ToArray().Concat(BigEndian(2, 1)).Concat(new byte[6]).Concat(BigEndian(2, 1)).Concat(BigEndian(4, height)).Concat(BigEndian(4, width))
         .Concat(BigEndian(2, 8)).Concat(BigEndian(2, 1)).Concat(new byte[12]).Concat(BigEndian(2, 2)).Concat(zlib).ToArray();
 
-    /// <summary>A FLAC file without a frame that says how long it is: 16 bits, one channel.</summary>
-    private static byte[] StrangeFlac(long samples) => "fLaC"u8.ToArray().Concat(new byte[] { 0x80, 0, 0, 34 }).Concat(BigEndian(2, 4096)).Concat(BigEndian(2, 4096)).Concat(new byte[6])
-        .Concat(BigEndian(8, 48000L << 44 | 15L << 36 | samples)).Concat(new byte[16]).ToArray();
+    /// <summary>A FLAC file with one frame, 4096 samples of silence, that says how long it is: 16 bits, one channel.</summary>
+    private static byte[] StrangeFlac(long samples)
+    {
+        byte[] frame = { 0xFF, 0xF8, 0xC0, 0x08, 0, 0, 0, 0, 0, 0, 0 };   // sync code, 4096 samples, one channel of 16 bits, frame 0, CRC-8, "constant", 0, CRC-16
+        SetFlacChecksums(frame, 0, 5, frame.Length);
+        return "fLaC"u8.ToArray().Concat(new byte[] { 0x80, 0, 0, 34 }).Concat(BigEndian(2, 4096)).Concat(BigEndian(2, 4096)).Concat(new byte[6])
+            .Concat(BigEndian(8, 48000L << 44 | 15L << 36 | samples)).Concat(new byte[16]).Concat(frame).ToArray();
+    }
 
     /// <summary>
     /// Headers that claim more than the data behind them can hold: refused as damaged before memory is taken. For each format one file just inside of what is possible, which is read, and one just
@@ -247,9 +252,11 @@ public abstract partial class CodecsTestBase
             await Refused<ImageDecodeException>("lossy WebP of 268 megapixels", () => webp.DecodeAsync(Vp8(16383, 16383, 90)));
             await Read("lossy WebP of 64x64", () => webp.DecodeAsync(Vp8(64, 64, 90)));
 
-            // without a frame, or cut off within the first: silence for the 65535 samples that one can have
-            await Read("FLAC", async () => Equal(65535L, (await flac.DecodeAsync(StrangeFlac(65535))).TotalSamplesPerChannel, "samples"));
-            await Refused<InvalidDataException>("FLAC, one sample too many", () => flac.DecodeAsync(StrangeFlac(65536)));
+            // one frame of the shortest kind, and silence for the 65535 samples that one more can have; without a whole frame there is nothing to fill up
+            await Read("FLAC", async () => Equal(2 * 65535L, (await flac.DecodeAsync(StrangeFlac(2 * 65535))).TotalSamplesPerChannel, "samples"));
+            await Refused<InvalidDataException>("FLAC, one sample too many", () => flac.DecodeAsync(StrangeFlac(2 * 65535 + 1)));
+            await Refused<InvalidDataException>("FLAC, cut off within its first frame", () => flac.DecodeAsync(StrangeFlac(4096)[..^1]));
+            await Refused<InvalidDataException>("FLAC without a frame", () => flac.DecodeAsync(StrangeFlac(4096)[..42]));
             await Refused<InvalidDataException>("FLAC of 100 million samples", () => flac.DecodeAsync(StrangeFlac(100_000_000)));
 
             // the table has 4 bytes a chunk; the chunks themselves are not there
@@ -442,7 +449,7 @@ public abstract partial class CodecsTestBase
             using (var d = new DeflateDecoderGpu(acc))
                 await ThrowsAsync<DecodeLimitException>(() => d.DecodeAsync(StrangeZlib(5000), new DeflateDecodeOptions { MaxOutputBytes = 4999 }), "DeflateDecodeOptions.MaxOutputBytes");
 
-            // sound: silence of one FLAC frame's length, and a WAV file through the loader
+            // sound: a FLAC frame and silence after it, and a WAV file through the loader
             using (var d = new FlacDecoderGpu(acc))
                 await Check("FLAC", 4 * 60000, async l => { d.Limits = l; await d.DecodeAsync(StrangeFlac(60000)); });
             byte[] wav = "RIFF"u8.ToArray().Concat(new byte[4]).Concat("WAVEfmt "u8.ToArray()).Concat(new byte[] { 16, 0, 0, 0, 1, 0, 1, 0, 0x80, 0xBB, 0, 0, 0, 0x77, 1, 0, 2, 0, 16, 0 }).Concat("data"u8.ToArray()).Concat(new byte[] { 0x20, 0x4E, 0, 0 }).Concat(new byte[20000]).ToArray();

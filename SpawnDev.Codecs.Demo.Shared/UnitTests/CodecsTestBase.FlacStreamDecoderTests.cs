@@ -195,6 +195,98 @@ public abstract partial class CodecsTestBase
         return c;
     }
 
+    /// <summary>The checksums of the frame at <paramref name="start"/>, whose header has <paramref name="header"/> bytes before its CRC-8 and which ends at <paramref name="end"/>, made right again.</summary>
+    private static void SetFlacChecksums(byte[] file, int start, int header, int end)
+    {
+        int crc = 0;
+        for (int i = 0; i < header; i++)
+        {
+            crc ^= file[start + i];
+            for (int k = 0; k < 8; k++) crc = (crc & 0x80) != 0 ? ((crc << 1) ^ 0x07) & 0xFF : (crc << 1) & 0xFF;
+        }
+        file[start + header] = (byte)crc;
+        crc = Crc16(file, start, end - start - 2);
+        file[end - 2] = (byte)(crc >> 8);
+        file[end - 1] = (byte)crc;
+    }
+
+    /// <summary>
+    /// What a file says of itself against what its frames are: other channels than any frame has are refused; a frame whose number lies past the file's end follows the
+    /// frame before it; and where the file does not say its length, such a number leaves a gap of 5 seconds at most, as in libFLAC.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task FlacDecoderGpu_HeadersThatDoNotFitTheFrames()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var dec = new FlacDecoderGpu(acc);
+            byte[] good = ReadEmbedded(FlacDecPrefix + "ff_st16_l5.flac");
+            int[] src = FlacDecSource("st16_44k");
+            const int block = 4608, channelsAt = 8 + 12, lengthAt = 8 + 13;
+
+            byte[] bad = (byte[])good.Clone();
+            bad[channelsAt] = (byte)(bad[channelsAt] & ~0x0E | 4 << 1);   // 5 channels
+            await ThrowsAsync<InvalidDataException>(() => dec.DecodeAsync(bad), "5 channels in the header, 2 in the frames");
+
+            // frame 3 says it is frame 120
+            var frames = FlacFrameOffsets(good);
+            bad = (byte[])good.Clone();
+            Equal(3, (int)bad[frames[3] + 4], "the number in the header of frame 3");
+            bad[frames[3] + 4] = 120;
+            SetFlacChecksums(bad, frames[3], 5, frames[4]);
+            var r = await dec.DecodeAsync(bad);
+            Equal(-1, FirstDifference(r.InterleavedSamples, src), "a frame past the end: first difference");
+            Equal(0L, r.LostSamples, "a frame past the end: lost samples");
+            True(r.Md5Matches, "a frame past the end: the MD5");
+
+            bad[lengthAt] &= 0xF0;
+            bad.AsSpan(lengthAt + 1, 4).Clear();
+            r = await dec.DecodeAsync(bad);
+            const long gap = 5 * 44100;
+            Equal(gap, r.LostSamples, "without a length: the gap");
+            Equal(src.Length / 2 + gap, r.TotalSamplesPerChannel, "without a length: samples");
+            Equal(-1, FirstDifference(r.InterleavedSamples[..(3 * block * 2)], src[..(3 * block * 2)]), "without a length, before the gap: first difference");
+            Equal(-1, FirstDifference(r.InterleavedSamples[(int)((3 * block + gap) * 2)..], src[(3 * block * 2)..]), "without a length, after the gap: first difference");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>Files whose work takes more than one launch of a kind: frames of 1.5 MB, whose ends are 24 steps away and whose channels are decoded one by one, and more frames than one launch follows.</summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task FlacDecoderGpu_LargeFramesAndManyFrames()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            using var enc = new FlacEncoderGpu(acc);
+            using var dec = new FlacDecoderGpu(acc);
+            foreach (var (what, channels, bits, block, samples) in new[] { ("large frames", 8, 24, 65535, 65535 + 5000), ("many frames", 1, 16, 16, 16 * 9000 + 5) })
+            {
+                var random = new Random(channels);
+                int[] pcm = Enumerable.Range(0, samples * channels).Select(_ => random.Next(-(1 << (bits - 1)), 1 << (bits - 1))).ToArray();
+                byte[] file = await enc.EncodeAsync(pcm, channels, 48000, bits, new FlacEncodeOptions { CompressionLevel = 0, BlockSize = block });
+                var r = await dec.DecodeAsync(file);
+                Equal((samples + block - 1) / block, r.Frames, $"{what}: frames");
+                Equal(-1, FirstDifference(r.InterleavedSamples, pcm), $"{what}: first difference");
+                Equal(0L, r.LostSamples, $"{what}: lost samples");
+                Equal(0, r.BadFrames, $"{what}: bad frames");
+                True(r.Md5Matches, $"{what}: the MD5");
+
+                // the last large frame damaged at its end: found, and silent
+                if (block < 65535) continue;
+                file[^5] ^= 0x40;
+                r = await dec.DecodeAsync(file);
+                Equal(1, r.Frames, "a damaged large frame: frames");
+                Equal(5000L, r.LostSamples, "a damaged large frame: lost samples");
+                Equal(-1, FirstDifference(r.InterleavedSamples[..(block * channels)], pcm[..(block * channels)]), "a damaged large frame, the one before it: first difference");
+            }
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
     [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
     public async Task FlacDecoderGpu_DamagedFrames_ComeOutAsSilence_OthersKeepTheirPlace()
     {
