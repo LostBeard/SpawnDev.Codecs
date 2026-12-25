@@ -40,7 +40,7 @@ public abstract partial class CodecsTestBase
                     using var input = acc.Allocate1D<int>(Math.Max(1, n));
                     if (n > 0) input.View.CopyFromCPU(samples);
                     using var digest = acc.Allocate1D<uint>(FlacMd5Gpu.Size);
-                    await md5.RunAsync(input.View, digest.View, bytes, (long)n * bytes, new LaunchPacer(acc));
+                    await md5.RunAsync(input.View, digest.View, bytes, (long)n * bytes);
                     byte[] actual = (await digest.View.SubView(FlacMd5Gpu.Digest, 16).CopyToHostAsync()).Select(x => (byte)x).ToArray();
                     checks++;
                     if (!actual.AsSpan().SequenceEqual(expected)) failures.Add($"{n} samples of {bytes} bytes: {Convert.ToHexString(actual)}, expected {Convert.ToHexString(expected)}");
@@ -53,7 +53,7 @@ public abstract partial class CodecsTestBase
             using var result = acc.Allocate1D<uint>(FlacMd5Gpu.Size);
             await acc.SynchronizeAsync();
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            await md5.RunAsync(second.View, result.View, 2, 2L * length, new LaunchPacer(acc));
+            await md5.RunAsync(second.View, result.View, 2, 2L * length);
             Console.WriteLine($"[report] {acc.AcceleratorType}: FLAC MD5, {checks} lengths right: {failures.Count == 0}; 10 s of 16-bit stereo: {clock.Elapsed.TotalMilliseconds:F1} ms");
             True(failures.Count == 0, $"{failures.Count} of {checks}:\n" + string.Join("\n", failures.Take(10)));
         }
