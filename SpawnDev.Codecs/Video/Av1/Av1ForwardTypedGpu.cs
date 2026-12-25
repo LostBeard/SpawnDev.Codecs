@@ -10,6 +10,7 @@
 // the root of half its length (av1_fidentity4_c to 16_c). The two passes share one loop: every 1-D transform has one call site (WebGPU inlines every call).
 // Blocks twice as high as wide, or as wide as high (4x8 to 16x16): between the passes the larger square's shift, and the result times sqrt(2) (NewSqrt2,
 // 5793 / 4096), so that the coefficients of all sizes have one scale, 8x orthonormal, as the inverse transforms take them (their 1 / sqrt(2)).
+// Four times as high as wide, or as wide as high (4x16, 16x4): the shift of 8x8, which has as many samples, and no factor.
 
 using ILGPU;
 
@@ -19,14 +20,15 @@ namespace SpawnDev.Codecs.Video.Av1;
 internal static class Av1ForwardTypedGpu
 {
     /// <summary>
-    /// The residual (<paramref name="input"/>, <paramref name="w"/> x <paramref name="h"/>, 4 to 16 each and equal or one twice the other, row-major) to coefficients at
+    /// The residual (<paramref name="input"/>, <paramref name="w"/> x <paramref name="h"/>, 4 to 16 each and equal or one two or four times the other, row-major) to coefficients at
     /// <paramref name="io"/>[<paramref name="outAt"/> ..] (w * h, row-major), through <paramref name="io"/>[<paramref name="bufAt"/> ..]
     /// (w * h) and [<paramref name="tmpAt"/> ..] (32). <paramref name="vertical"/>, <paramref name="horizontal"/>: 0 DCT, 1 ADST,
     /// 2 flipped ADST, 3 identity (the decoder's Av1Tables.VtxTab and HtxTab of the transform type).
     /// </summary>
     public static void Forward2d(ArrayView<short> input, ArrayView<int> io, int outAt, int bufAt, int tmpAt, int w, int h, int vertical, int horizontal)
     {
-        int larger = w > h ? w : h, shift1 = larger == 4 ? 0 : larger == 8 ? 1 : 2;   // the between-pass right shift
+        int larger = w > h ? w : h, shift1 = larger == 4 ? 0 : larger == 8 | w * h == 64 ? 1 : 2;   // the between-pass right shift
+        bool plain = w == h | w * h == 64;
         int cosRow = w * h == 256 ? 12 : 13;
         // pass 0: columns (load pre-scaled by 4, transform, round-shift, to buf column c); pass 1: rows of buf to the output
         for (int pass = 0; pass < 2; pass++)
@@ -50,7 +52,7 @@ internal static class Av1ForwardTypedGpu
                 {
                     int v = io[tout + j];
                     if (pass == 0) io[bufAt + j * w + k] = shift1 == 0 ? v : (v + (1 << (shift1 - 1))) >> shift1;
-                    else io[outAt + k * w + j] = w == h ? v : (v * 5793 + 2048) >> 12;   // (of 12-bit samples at most 2^18: the residual's 2^12, 8 times the root of 128)
+                    else io[outAt + k * w + j] = plain ? v : (v * 5793 + 2048) >> 12;   // (of 12-bit samples at most 2^18: the residual's 2^12, 8 times the root of 128)
                 }
             }
         }

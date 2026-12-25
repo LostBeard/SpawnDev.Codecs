@@ -195,8 +195,7 @@ internal static class Av1SegmentKernels
                 int cell = (row * p.FrameMiCols + col) * Av1Mi.Stride;
                 if (mi[cell + Av1Mi.Skip] != 0)
                 {
-                    int w4 = 1, h4 = 1;
-                    if (mi[cell + Av1Mi.BSize] - 1 >= Av1InterEncodeKernels.Block8x8) Av1InterEncodeKernels.SizeOf(mi[cell + Av1Mi.BSize] - 1, out w4, out h4);
+                    Av1InterEncodeKernels.UnitsOf(mi[cell + Av1Mi.BSize] - 1, out int w4, out int h4);
                     int first = ((row & -h4) * p.FrameMiCols + (col & -w4)) * Av1Mi.Stride;
                     mi[cell + Av1Mi.Segment] = first == cell ? Predicted(mi, p, cell, row > tile.TileMiRowStart, col > tile.TileMiColStart, out _) : mi[first + Av1Mi.Segment];
                 }

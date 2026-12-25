@@ -391,7 +391,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     private int IntraLambda(int qAc) => (int)Math.Min(int.MaxValue, (long)qAc * qAc / IntraLambdaDivisor);
 
-    private bool PricesIntra => IntraPrices | ((Palette | Intra4x4 | IntraRectangles) & IntraModes);
+    private bool PricesIntra => IntraPrices | ((Palette | Intra4x4 | IntraRectangles | IntraStrips) & IntraModes);
 
     /// <summary>Tests only: the loop filter level of luma and chroma of every frame; null: the encoder picks them (0: no filter).</summary>
     internal int? LoopFilterLevel;
@@ -473,6 +473,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal int IntraRunners { get; set; }
 
+    /// <summary>
+    /// Intra blocks of 16x4 and 4x16, four where a block of 16x16 is, and of 8x4 and 4x8, two where one of 8x8 is, with <see cref="SmallBlocks"/> and <see cref="IntraModes"/>; it takes the modes at
+    /// their real prices, as <see cref="IntraPrices"/>. With 4:2:2 only those wider than high. They have no palettes. Not in lossless frames.
+    /// </summary>
+    internal bool IntraStrips { get; set; }
+
     /// <summary>Whether the blocks of the frame say their transforms' sizes (tx_mode_select).</summary>
     private bool SaysSizes(bool keyFrame) => keyFrame ? _p.BaseQIndex > 0 & UsesDepths : LastSyntax.SelectTransforms;
     private bool UsesDepths => IntraDepths & SplitTransforms & IntraModes & PricesIntra & IntraTrim;
@@ -481,8 +487,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private bool _keyFrameSizes;
 
     /// <summary>
-    /// With <see cref="Intra4x4"/>: a wave of intra blocks is six launches, one for each size and 8x8 block (eight with <see cref="IntraRectangles"/>), instead of one: shorter ones, the same
-    /// choice.
+    /// With <see cref="Intra4x4"/> or <see cref="IntraStrips"/>: a wave of intra blocks is six launches, one for each size and 8x8 block (eight with <see cref="IntraRectangles"/>, thirteen with
+    /// <see cref="IntraStrips"/>), instead of one: shorter ones, the same choice.
     /// </summary>
     internal bool IntraStepByStep { get; init; }
 
@@ -971,7 +977,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>Which pass writes the symbols of lossy frames without <see cref="SplitTransforms"/>: the one that knows transforms of two to one, or else the smaller one. An encoder loads one.</summary>
-    private bool WritesRectangles => Format.Chroma == ChromaSampling.Yuv422 | TransformTypes | RectangularBlocks & !KeyFramesOnly | IntraRectangles;
+    private bool WritesRectangles => Format.Chroma == ChromaSampling.Yuv422 | TransformTypes | RectangularBlocks & !KeyFramesOnly | IntraRectangles | IntraStrips;
 
     /// <summary>What writes the symbols where every transform is a square.</summary>
     private async Task LoadSquaresAsync()
@@ -1894,14 +1900,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         bool palettes = Palette & IntraModes, prices = PricesIntra;
         if (prices) _intraTables.View.SubView(IntraPricesAt, _prices!.Length).CopyFrom(_prices.View);
         if (palettes) await ChoosePalettesAsync(pacer, qDc, qAc, SmallBlocks ? IntraSplitBits : 0);   // before the waves
-        bool below8 = Intra4x4 & IntraModes, halves = IntraRectangles & IntraModes & SmallBlocks;
+        bool below8 = Intra4x4 & IntraModes, halves = IntraRectangles & IntraModes & SmallBlocks, strips = IntraStrips & IntraModes & SmallBlocks & prices;
         // the inter blocks' skip flags, which the prices of the intra blocks next to them ask for
-        if (below8 | halves) FindSkipped(keyFrame);
+        if (below8 | halves | strips) FindSkipped(keyFrame);
         int modes = !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
             | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
             | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
             | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
             | (PricesIntra & IntraTrim ? Math.Clamp(IntraRunners, 0, Av1InterEncodeKernels.MostRunners) << Av1InterEncodeKernels.RunnersShift : 0)
+            | (strips ? Av1InterEncodeKernels.WithIntraStrips : 0)
             | (UsesDepths & SaysSizes(keyFrame) ? Av1InterEncodeKernels.WithDepths : 0) | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0) | (halves ? Av1InterEncodeKernels.WithIntraHalves : 0);
         // with blocks of 32x32 the waves go by those: each one's four positions, then whether it is one block instead
         bool large = keyFrame & UsesLargeIntra;
@@ -1923,10 +1930,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 for (args.Quarter = large ? 1 : 0; args.Quarter < (large ? 5 : 1); args.Quarter++)
                     for (int step = 0, next; step < Av1InterEncodeKernels.IntraSteps; step = next)
                     {
-                        // step by step: the 16x16 block, both kinds of halves, each 8x8 block with its four 4x4 blocks, the choice
+                        // step by step: the 16x16 block, both kinds of halves, the strips, each 8x8 block as one and in two, in two and in four, the choice
                         args.FirstStep = step;
-                        args.LastStep = !(below8 & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1 : Math.Min(step + 2, Av1InterEncodeKernels.IntraSteps);
-                        next = args.LastStep == 1 & !halves ? Av1InterEncodeKernels.FirstQuarter : args.LastStep;
+                        args.LastStep = !((below8 | strips) & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1
+                            : Math.Min(step + (step < Av1InterEncodeKernels.FirstQuarter | strips ? 2 : 4), Av1InterEncodeKernels.IntraSteps);
+                        next = args.LastStep;
+                        if (next == 1 & !halves) next = Av1InterEncodeKernels.FirstStrips;
+                        if (next == Av1InterEncodeKernels.FirstStrips & !strips) next = Av1InterEncodeKernels.FirstQuarter;
                         _intraResidual(new Index1D(count), _source!.View, _frame!.View, _coefs!.View, _xfInt!.View, _xfShort!.View, _intraTables.View, _mi!.View, _intraLevels!.View,
                             args);
                         await pacer.LaunchedAsync();
@@ -2179,14 +2189,14 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
-    /// <summary>The blocks of the last frame by size: 8x8, 16x16, 32x32, 64x64 (diagnostics; not those of 4x4).</summary>
+    /// <summary>The blocks of the last frame by size: 8x8, 16x16, 32x32, 64x64, each with those twice as high or wide (diagnostics; not those with a side of 4).</summary>
     internal async Task<int[]> CountBlocksAsync()
     {
         int[] mi = await ReadModeInfoAsync();
         var n = new int[4];
         for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
             if (mi[cell * Av1Mi.Stride + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
-                if (mi[cell * Av1Mi.Stride + Av1Mi.BSize] - 1 > Av1InterEncodeKernels.Block4x4) n[(mi[cell * Av1Mi.Stride + Av1Mi.BSize] - 1) / 3 - 1]++;
+                if (mi[cell * Av1Mi.Stride + Av1Mi.BSize] - 1 is >= Av1InterEncodeKernels.Block8x8 and < Av1InterEncodeKernels.Block4x16) n[(mi[cell * Av1Mi.Stride + Av1Mi.BSize] - 1) / 3 - 1]++;
         return n;
     }
 
@@ -2378,7 +2388,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         var n = new int[4];
         for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
             if (mi[cell * Av1Mi.Stride + Av1Mi.Skip] == 0 && mi[cell * Av1Mi.Stride + Av1Mi.Origin] == ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols))
-                if (mi[cell * Av1Mi.Stride + Av1Mi.BSize] - 1 > Av1InterEncodeKernels.Block4x4) n[(mi[cell * Av1Mi.Stride + Av1Mi.BSize] - 1) / 3 - 1]++;
+                if (mi[cell * Av1Mi.Stride + Av1Mi.BSize] - 1 is >= Av1InterEncodeKernels.Block8x8 and < Av1InterEncodeKernels.Block4x16) n[(mi[cell * Av1Mi.Stride + Av1Mi.BSize] - 1) / 3 - 1]++;
         return n;
     }
 
@@ -2447,6 +2457,28 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 if (mode is >= 1 and <= 8) n[4]++;
                 if (mi[m + Av1Mi.Skip] != 0) n[5]++;
                 if ((row > 0 && mi[m - _p.FrameMiCols * Av1Mi.Stride + Av1Mi.RefFrame] > 0) || (col > 0 && mi[m - Av1Mi.Stride + Av1Mi.RefFrame] > 0)) n[6]++;
+            }
+        return n;
+    }
+
+    /// <summary>
+    /// The intra blocks of 16x4, 4x16, 8x4 and 4x8 of the last frame, and how many of all these have chroma from luma, filter, go by an angle, have smaller transforms (diagnostics).
+    /// </summary>
+    internal async Task<int[]> CountIntraStripsAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[8];
+        for (int m = 0, row = 0; row < _p.FrameMiRows; row++)
+            for (int col = 0; col < _p.FrameMiCols; col++, m += Av1Mi.Stride)
+            {
+                int size = mi[m + Av1Mi.BSize] - 1;
+                int kind = size switch { Av1InterEncodeKernels.Block16x4 => 0, Av1InterEncodeKernels.Block4x16 => 1, Av1InterEncodeKernels.Block8x4 => 2, Av1InterEncodeKernels.Block4x8 => 3, _ => -1 };
+                if (mi[m + Av1Mi.RefFrame] != 0 || kind < 0 || mi[m + Av1Mi.Origin] != ((row << 16) | col)) continue;
+                n[kind]++;
+                if (_p.Monochrome == 0 && Av1InterEncodeKernels.HasChroma(_p, size, row, col) && mi[m + Av1Mi.UvMode] == 13) n[4]++;
+                if ((mi[m + Av1Mi.FilterIntra] & 1) != 0) n[5]++;
+                if (mi[m + Av1Mi.YMode] is >= 1 and <= 8) n[6]++;
+                if (mi[m + Av1Mi.InterTxSize] != Av1LargeTransformKernels.TxOf(kind == 0 ? 16 : kind == 2 ? 8 : 4, kind == 1 ? 16 : kind == 3 ? 8 : 4)) n[7]++;
             }
         return n;
     }

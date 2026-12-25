@@ -57,11 +57,17 @@ public abstract partial class CodecsTestBase
             (all, type) => type < 4 | type == 9 | (all & type is 10 or 11));   // DCT and ADST each way, none, and one way only
 
     /// <summary>Bands of 8 rows here and of 8 columns there, each with stripes of its own direction and brightness: blocks of 16x8 and 8x16.</summary>
-    private static int Av1BandsSample(int w, int x, int y, int scene, int most)
+    private static int Av1BandsSample(int w, int x, int y, int scene, int most) => Av1Bands(x, y, scene, most, 3, 5);
+
+    /// <summary>The same in bands of 4, in areas of 16x16 on the left of each 64 columns and of 8x8 on the right: blocks of 16x4, 4x16, 8x4 and 4x8.</summary>
+    private static int Av1NarrowBandsSample(int w, int x, int y, int scene, int most) => Av1Bands(x, y, scene, most, 2, (x & 32) == 0 ? 4 : 3);
+
+    /// <summary>Bands of 1 &lt;&lt; <paramref name="band2"/> rows or columns in areas of 1 &lt;&lt; <paramref name="area2"/> each way.</summary>
+    private static int Av1Bands(int x, int y, int scene, int most, int band2, int area2)
     {
-        bool upright = ((x >> 5) + (y >> 5) + scene & 1) != 0;
-        int band = upright ? x >> 3 : y >> 3, along = upright ? y : x, across = upright ? x : y;
-        uint hash = (uint)(band * 374761393 + (along >> 5) * 668265263 + scene * 91138233);
+        bool upright = ((x >> area2) + (y >> area2) + scene & 1) != 0;
+        int band = upright ? x >> band2 : y >> band2, along = upright ? y : x, across = upright ? x : y;
+        uint hash = (uint)(band * 374761393 + (along >> area2) * 668265263 + scene * 91138233);
         hash = (hash ^ (hash >> 13)) * 1274126177;
         double slope = ((int)(hash >> 8 & 7) - 3.5) * 0.35, v = 70 + (hash >> 16 & 127) + 24 * Math.Sin((along + across * slope) * (0.25 + (hash >> 24 & 3) * 0.15));
         return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
@@ -93,6 +99,21 @@ public abstract partial class CodecsTestBase
             enc.Matrices = new(2, 14);
             enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
         }, enc => enc.CountIntraDepthsAsync(), (_, _) => true);
+
+    /// <summary>
+    /// Key frames, and inter frames of a new scene, with and without intra blocks of 16x4, 4x16, 8x4 and 4x8, with the tools that files have, and with more modes tried in full, quantizer matrices and
+    /// segments by activity besides.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_IntraStrips_DecodesToTheReconstruction()
+        => Av1IntraChoiceAsync("blocks with a side of 4", ("the files' tools", "more modes, quantizers of their own"), Av1NarrowBandsSample, (enc, rich, on) =>
+        {
+            enc.IntraStrips = on;
+            if (!rich) return;
+            enc.IntraRunners = 2;
+            enc.Matrices = new(2, 14);
+            enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
+        }, enc => enc.CountIntraStripsAsync(), (_, _) => true);
 
     /// <summary>
     /// Key frames, and inter frames of a new scene, with and without the next-best luma modes tried in full: three with the tools that files have, eight without transforms smaller than their block and
