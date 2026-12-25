@@ -118,6 +118,8 @@ public sealed class VideoLoaderGpu : IDisposable
         /// <summary>The size to show the pictures at when the file names one, and the degrees to turn them clockwise.</summary>
         public (int Width, int Height)? Display { get; init; }
         public int Rotation { get; init; }
+        /// <summary>The file ends before the film does.</summary>
+        public bool CutOff { get; init; }
     }
 
     /// <summary>The size the file asks for; for VP8, whose key frames have hints of their own, those when the file has none or only the coded size.</summary>
@@ -156,6 +158,7 @@ public sealed class VideoLoaderGpu : IDisposable
             UndecodedAudio = source.Undecoded,
             DisplaySize = DisplayOf(source, pictures.Width, pictures.Height),
             Rotation = source.Rotation,
+            IsCutOff = source.CutOff,
             BitDepth = pictures.BitDepth,
             TransferCharacteristics = pictures.TransferCharacteristics ?? source.Transfer,
             Timings = new LoadTimings(kernels, frameMs, soundKernels, soundMs, demux, total.Elapsed.TotalMilliseconds),
@@ -237,17 +240,20 @@ public sealed class VideoLoaderGpu : IDisposable
         };
         var frames = mkv.Frames.ToList();
         var blocks = frames.Where(f => f.TrackNumber == video.TrackNumber).ToList();
+        if (mkv.IsCutOff && blocks.Count == 0) throw new InvalidDataException("The file ends before the film's first whole frame.");
         ulong scaleNs = mkv.SegmentInfo.TimestampScaleNs;
         // the frame rate: the track's DefaultDuration, else the mean spacing of the frames
         double fps = video.DefaultDurationNs is > 0 and var each ? WebMVideoLoaderGpu.RateFromDuration(each) : MeanRate(blocks.Select(b => b.Timestamp).ToList(), 1e9 / scaleNs);
         // AV1's packets start with what the CodecPrivate holds of the stream
         var packets = codec == Codec.Av1 ? Av1Packets.ReadFile(file).ToList() : blocks.Select(b => b.Data).ToList();
         var audio = tracks.FirstOrDefault(t => t.IsAudio);
+        if (mkv.IsCutOff && audio != null && !frames.Any(f => f.TrackNumber == audio.TrackNumber)) audio = null;   // the pictures are there, the sound has not begun
         var (sound, undecoded) = audio == null ? default : SoundTrack.FromMatroska(audio, frames.Where(f => f.TrackNumber == audio.TrackNumber).ToList(), scaleNs);
         // VP8 and VP9 carry no transfer characteristics: ffmpeg (ComfyUI's color_space) takes the container's Colour tag
         return new Source(codec, packets, fps, video.ColourTransferCharacteristics is { } tc and <= 255 ? (int)tc : 2, sound, undecoded)
         {
             Display = MatroskaDisplay(video),
+            CutOff = mkv.IsCutOff,
             // (degrees counterclockwise there)
             Rotation = video.PoseRoll is { } roll && double.IsFinite(roll) && roll % 90 == 0 ? (int)((360 - roll % 360) % 360) : 0,
         };

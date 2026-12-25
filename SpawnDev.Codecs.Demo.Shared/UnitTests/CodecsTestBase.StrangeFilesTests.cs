@@ -470,7 +470,7 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// WebM elements that claim a gigabyte in files of about 100 bytes: every element that is read whole, in clusters and segments of known and of unknown size. Each is an
-    /// <see cref="InvalidDataException"/>, and no memory is taken for what is not there; with their true sizes the same files are read.
+    /// <see cref="InvalidDataException"/>, or where nothing around a block has an end a film that is cut off, and no memory is taken for what is not there; with their true sizes the same files are read.
     /// </summary>
     [TestMethod(Category = "CpuOnly", Timeout = 60000)]
     public async Task StrangeFiles_MatroskaElementsThatClaimMore()
@@ -485,7 +485,7 @@ public abstract partial class CodecsTestBase
         string Tracks(MatroskaContainer m) => string.Join(";", m.Tracks.Select(t => $"{t.TrackNumber} {t.CodecId} {t.CodecPrivate?.Length ?? -1}"));
         string Frames(MatroskaContainer m) => string.Join(";", m.Frames.Select(f => $"{f.Data.Length} {f.BlockAdditional?.Length ?? -1}"));
         var failures = new List<string>();
-        int read = 0;
+        int read = 0, cut = 0;
         foreach (bool open in new[] { false, true })
             foreach (long wrong in new[] { 0, claim, 1 })
             {
@@ -497,6 +497,7 @@ public abstract partial class CodecsTestBase
                 foreach (var (what, file, read1, want) in new (string, byte[], Func<MatroskaContainer, string>, string)[]
                 {
                     ("the document type", Whole("1A45DFA3", Claims("4282", webm)), m => m.DocType ?? "", "webm"),
+                    ("the document type, with a film behind it", Whole("1A45DFA3", Claims("4282", webm)).Concat(Around("18538067", Whole("1654AE6B", Whole("AE", number, type, codec)))).ToArray(), m => $"{m.DocType} {Tracks(m)}", "webm 1 V_VP8 -1"),
                     ("a codec's name", Track(number, type, Claims("86", name)), Tracks, "1 V_VP8 -1"),
                     ("a codec's set-up data", Track(number, type, codec, Claims("63A2", setup)), Tracks, "1 V_VP8 4"),
                     ("a track's number", Track(type, codec, Claims("D7", one)), Tracks, "1 V_VP8 -1"),
@@ -509,7 +510,10 @@ public abstract partial class CodecsTestBase
                     long before = GC.GetAllocatedBytesForCurrentThread();
                     try
                     {
-                        string got = read1(new MatroskaContainer(new MemoryStream(file, writable: false)));
+                        var mkv = new MatroskaContainer(new MemoryStream(file, writable: false));
+                        string got = read1(mkv);
+                        // a block behind the end of the file, and nothing around it says where that should be: a film that is cut off
+                        if (wrong != 0 && open && what == "a simple block" && got == "" && mkv.IsCutOff) { cut++; continue; }
                         if (wrong != 0) failures.Add($"{how}: is read as \"{got}\"");
                         else if (got != want) failures.Add($"{how}: \"{got}\", not \"{want}\"");
                         read++;
@@ -520,7 +524,8 @@ public abstract partial class CodecsTestBase
                     if (more > 20) failures.Add($"{how}: {more} MB");
                 }
             }
-        Console.WriteLine($"[report] WebM elements that claim more: {read} files read, {failures.Count} failures");
+        Console.WriteLine($"[report] WebM elements that claim more: {read} files read, {cut} that are cut off, {failures.Count} failures");
+        if (cut != 2) failures.Add($"{cut} files are said to be cut off, not the two whose block has nothing around it that ends");
         NoFailures(failures);
     }
 
@@ -740,6 +745,116 @@ public abstract partial class CodecsTestBase
                 catch (InvalidDataException) { }
                 catch (Exception e) { failures.Add($"{what}, {how}: {Cause(e)}"); }
         Console.WriteLine($"[report] AV1 OBUs of impossible sizes: {packets.Length} packets, {failures.Count} failures");
+        NoFailures(failures);
+    }
+
+    /// <summary>A file whose reader is stopped when it goes round: more calls than any good reading of a small file needs.</summary>
+    private sealed class CountedStream(byte[] data, int most) : MemoryStream(data, writable: false)
+    {
+        public int Calls { get; private set; }
+        public bool Stopped => Calls > most;
+        private void Count()
+        {
+            Calls++;
+            if (Stopped) throw new IOException($"The file was asked more than {most} times.");
+        }
+        public override int Read(byte[] buffer, int offset, int count) { Count(); return base.Read(buffer, offset, count); }
+        public override int Read(Span<byte> buffer) { Count(); return base.Read(buffer); }
+        public override int ReadByte() { Count(); return base.ReadByte(); }
+        public override long Seek(long offset, SeekOrigin from) { Count(); return base.Seek(offset, from); }
+        public override long Position { get => base.Position; set { Count(); base.Position = value; } }
+    }
+
+    /// <summary>
+    /// A small WebM film with three clusters, cut at every one of its bytes, and with every byte changed to five other values; with known and with unknown sizes of segment and clusters, written
+    /// with 8 bytes and as short as they can be. Whatever comes of it, the reading ends, with frames or with an <see cref="InvalidDataException"/>, and takes little memory. (Up to SpawnDev.EBML
+    /// 3.1.1 a header that was cut or damaged led round for ever.)
+    /// </summary>
+    [TestMethod(Category = "CpuOnly", Timeout = 300000)]
+    public async Task StrangeFiles_MatroskaCutOrChangedAtAnyByte_Ends()
+    {
+        CpuOnlyTest();
+        await Task.Yield();
+        var failures = new List<string>();
+        int files = 0, read = 0, refused = 0, most = 0;
+        var parser = new SpawnDev.EBML.Schemas.EBMLParser();   // one for all files: making it reads the schemas, which takes longer than such a file
+        foreach (bool open in new[] { false, true })
+            foreach (bool brief in new[] { false, true })
+            {
+                byte[] Size(long n) => !brief ? BigEndian(7, n).Prepend((byte)1).ToArray() : n < 127 ? [(byte)(0x80 | n)] : [(byte)(0x40 | n >> 8), (byte)n];
+                byte[] Whole(string id, params byte[][] content) => Convert.FromHexString(id).Concat(Size(content.Sum(c => c.Length))).Concat(content.SelectMany(c => c)).ToArray();
+                byte[] Around(string id, params byte[][] content) => !open ? Whole(id, content) : Convert.FromHexString(id).Concat(new byte[] { 1, 255, 255, 255, 255, 255, 255, 255 }).Concat(content.SelectMany(c => c)).ToArray();
+                byte[] Block(int number, int bytes) => new byte[] { 0x81, 0, (byte)number, 0x80 }.Concat(Enumerable.Repeat((byte)(0xC0 + number), bytes)).ToArray();
+                byte[] Cluster(int k) => Around("1F43B675", Whole("E7", [(byte)k]), Whole("A3", Block(3 * k, 20)), Whole("A0", Whole("A1", Block(3 * k + 1, 9)), Whole("9B", [1])), Whole("A3", Block(3 * k + 2, 14)));
+                byte[] film = Whole("1A45DFA3", Whole("4282", "webm"u8.ToArray())).Concat(Around("18538067", Whole("1654AE6B", Whole("AE", Whole("D7", [1]), Whole("83", [1]), Whole("86", "V_VP9"u8.ToArray()))),
+                    Cluster(0), Cluster(1), Cluster(2))).ToArray();
+                string sizes = $"{(open ? "unknown" : "known")} sizes of {(brief ? "few" : "8")} bytes";
+                void Try(string what, byte[] file, int frames = -1)
+                {
+                    files++;
+                    var stream = new CountedStream(file, 5000);
+                    long before = GC.GetAllocatedBytesForCurrentThread();
+                    try
+                    {
+                        var mkv = new MatroskaContainer(stream, parser);
+                        _ = (mkv.DocType, mkv.SegmentInfo, mkv.Tracks.Count());
+                        int n = mkv.Frames.Count();
+                        read++;
+                        if (frames >= 0 && n != frames) failures.Add($"{sizes}, {what}: {n} frames");
+                    }
+                    catch (InvalidDataException) when (frames < 0) { refused++; }
+                    catch (Exception e) { failures.Add($"{sizes}, {what}: {Cause(e)}"); }
+                    // (the container makes an InvalidDataException of the stream's exception, too)
+                    if (stream.Stopped) failures.Add($"{sizes}, {what}: goes round");
+                    most = Math.Max(most, stream.Calls);
+                    long more = GC.GetAllocatedBytesForCurrentThread() - before >> 20;
+                    if (more > 60) failures.Add($"{sizes}, {what}: takes {more} MB");
+                }
+                Try("the whole film", film, 9);
+                for (int cut = 0; cut < film.Length; cut++) Try($"cut to {cut} of {film.Length} bytes", film[..cut]);
+                for (int at = 0; at < film.Length; at++)
+                    foreach (byte value in new[] { (byte)0, (byte)0xFF, (byte)0x80, (byte)(film[at] ^ 1), (byte)(film[at] + 1) }.Distinct().Where(v => v != film[at]))
+                    {
+                        var changed = (byte[])film.Clone();
+                        changed[at] = value;
+                        Try($"byte {at} is {value:X2}, not {film[at]:X2}", changed);
+                    }
+            }
+        Console.WriteLine($"[report] {files} WebM files: {read} read, {refused} refused, {failures.Count} failures; at most {most} calls of the stream");
+        foreach (string f in failures.Take(12)) Console.WriteLine($"[report] {f}");
+        NoFailures(failures);
+    }
+
+    /// <summary>
+    /// The time to drop at a block's end keeps its sign, with however many bytes it is written. (Up to SpawnDev.EBML 3.1.1 a negative one was read as a large positive one, and the loaders cut that
+    /// much sound off.)
+    /// </summary>
+    [TestMethod(Category = "CpuOnly", Timeout = 60000)]
+    public async Task MatroskaContainer_DiscardPadding_KeepsItsSign()
+    {
+        CpuOnlyTest();
+        await Task.Yield();
+        static byte[] Element(string id, params byte[][] content) => Convert.FromHexString(id).Append((byte)1).Concat(BigEndian(7, content.Sum(c => c.Length))).Concat(content.SelectMany(c => c)).ToArray();
+        var failures = new List<string>();
+        int files = 0;
+        foreach (long value in new[] { 0, 1, -1, 127, -128, 200, -200, 32767, -32768, 6_500_000, -6_500_000, int.MaxValue, int.MinValue, long.MaxValue, long.MinValue })
+            for (int bytes = 1; bytes <= 8; bytes++)
+            {
+                if (bytes < 8 && (value >= 1L << 8 * bytes - 1 || value < -(1L << 8 * bytes - 1))) continue;
+                files++;
+                byte[] number = Enumerable.Range(0, bytes).Select(k => (byte)(value >> 8 * (bytes - 1 - k))).ToArray();
+                byte[] file = Element("1A45DFA3", Element("4282", "webm"u8.ToArray())).Concat(Element("18538067",
+                    Element("1654AE6B", Element("AE", Element("D7", [1]), Element("83", [2]), Element("86", "A_OPUS"u8.ToArray()))),
+                    Element("1F43B675", Element("E7", [0]), Element("A0", Element("A1", [0x81, 0, 0, 0, 1, 2, 3]), Element("75A2", number))))).ToArray();
+                try
+                {
+                    long? got = new MatroskaContainer(new MemoryStream(file, writable: false)).Frames.Single().DiscardPaddingNs;
+                    if (got != value) failures.Add($"{value} in {bytes} bytes is read as {got}");
+                }
+                catch (Exception e) { failures.Add($"{value} in {bytes} bytes: {Cause(e)}"); }
+            }
+        Console.WriteLine($"[report] {files} signed numbers, {failures.Count} failures");
+        foreach (string f in failures.Take(12)) Console.WriteLine($"[report] {f}");
         NoFailures(failures);
     }
 }

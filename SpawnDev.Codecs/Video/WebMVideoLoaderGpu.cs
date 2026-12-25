@@ -63,6 +63,9 @@ public sealed record LoadedVideo(int Width, int Height, double FrameRate, IReadO
     /// </summary>
     public UndecodedAudio? UndecodedAudio { get; init; }
 
+    /// <summary>The file ends before the film does (a stopped download or recording): these are the frames that are whole. WebM and Matroska say it.</summary>
+    public bool IsCutOff { get; init; }
+
     /// <summary>Bits per sample of the decoded video (8, 10 or 12): ComfyUI's GetVideoComponents bit_depth.</summary>
     public int BitDepth { get; init; } = 8;
 

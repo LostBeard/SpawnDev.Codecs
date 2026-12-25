@@ -189,21 +189,53 @@ public sealed class MatroskaContainer
     /// (ns per tick; 1_000_000 in most WebM files so ticks = ms) to get
     /// nanoseconds. Frames that the file stores without their common first bytes or
     /// compressed with zlib (ContentEncodings, as mkvmerge can write them) come out as they were.
+    /// A file that ends too early gives the frames of its whole blocks: the enumeration ends there, without an exception,
+    /// and <see cref="IsCutOff"/> says so afterwards.
     /// </remarks>
+    /// <exception cref="InvalidDataException">The file is damaged: a size runs past the end of the file, but not that of an element around it.</exception>
     /// <exception cref="NotSupportedException">A track is encrypted, or compressed with bzlib or lzo1x.</exception>
     public IEnumerable<MatroskaFrame> Frames => Walk(ReadFrames());
 
+    /// <summary>
+    /// The file ends before the film does, as a stopped download or recording leaves it: its last block, or a cluster or segment with a known size, runs past the end of the file. Only known
+    /// once <see cref="Frames"/> has been read to its end; false before. (In a file whose sizes are all unknown, as live recordings have them, only a block that is cut shows it, and a damaged
+    /// size of one looks the same.)
+    /// </summary>
+    public bool IsCutOff { get; private set; }
+
+    /// <summary>Whether an element ends behind the end of the file; null: its size is unknown, it goes on as long as there is something.</summary>
+    private bool? RunsPast(BaseElement element) => element.Size == null ? null : element.DataSize > _length - element.DataOffset;
+
+    /// <summary>The end of the file cuts through the element: it runs past it, and so does everything around it whose size is known. Otherwise its size is damaged.</summary>
+    private bool CutsThrough(BaseElement element, BaseElement? cluster, BaseElement? segment)
+        => RunsPast(element) == true && (cluster == null || RunsPast(cluster) != false) && (segment == null || RunsPast(segment) != false);
+
     private IEnumerable<MatroskaFrame> ReadFrames()
     {
+        IsCutOff = false;
+        var segment = _doc.First<MasterElement>("/Segment");
         var packings = new Dictionary<ulong, List<Packing>>();
         foreach (var entry in _doc.First<MasterElement>("/Segment/Tracks")?.Find<MasterElement>("TrackEntry") ?? [])
             if (entry.First<UintElement>("TrackNumber")?.Data is { } number && PackingOf(entry) is { Count: > 0 } packing) packings[number] = packing;
         MatroskaFrame Plain(MatroskaFrame f) => packings.TryGetValue(f.TrackNumber, out var p) ? f with { Data = Unpack(f.Data, p, FrameScope) } : f;
         foreach (var cluster in _doc.Find<MasterElement>("/Segment/Cluster"))
         {
-            long clusterTs = (long)(cluster.First<UintElement>("Timestamp")?.Data ?? 0UL);
+            bool past = RunsPast(cluster) == true;
+            if (past && segment != null && RunsPast(segment) == false) throw new InvalidDataException("Matroska: a cluster runs past the end of the file, but the segment around it does not.");
+            var timestamp = cluster.First<UintElement>("Timestamp");
+            if (timestamp != null && CutsThrough(timestamp, cluster, segment))
+            {
+                IsCutOff = true;
+                yield break;
+            }
+            long clusterTs = (long)(timestamp?.Data ?? 0UL);
             foreach (var child in cluster.Children)
             {
+                if (CutsThrough(child, cluster, segment))
+                {
+                    IsCutOff = true;
+                    yield break;
+                }
                 // SimpleBlock (id 0xA3) and BlockGroup/Block (id 0xA1)
                 // are the two places frame bytes live. We dispatch on
                 // element ID rather than name so a future alias doesn't
@@ -231,7 +263,9 @@ public sealed class MatroskaContainer
                         yield return additional == null && discard == null ? Plain(f) : Plain(f) with { BlockAdditional = additional, DiscardPaddingNs = discard };
                 }
             }
+            IsCutOff = past;
         }
+        if (segment != null && RunsPast(segment) == true) IsCutOff = true;
     }
 
     /// <summary>One way a track's data was packed (ContentEncoding): what of it, and ContentCompAlgo with its settings (<see cref="Encrypted"/>: not compressed but encrypted).</summary>

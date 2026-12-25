@@ -19,6 +19,9 @@ public sealed record LoadedAudioFile(LoadedAudio? Audio)
 {
     /// <summary>The track of a WebM, Matroska, MP4, CAF or ADTS file whose codec does not decode here (AAC: SpawnDev.MultiMedia's decoder takes it), with what a decoder needs.</summary>
     public UndecodedAudio? UndecodedAudio { get; init; }
+
+    /// <summary>The file ends before the sound does (a stopped download or recording): these are the packets that are whole. WebM and Matroska say it.</summary>
+    public bool IsCutOff { get; init; }
 }
 
 /// <summary>
@@ -43,7 +46,7 @@ public sealed class AudioLoaderGpu : IDisposable
     public Task WarmUpAsync(byte[] file)
     {
         ArgumentNullException.ThrowIfNull(file);
-        return _sounds.HoldAsync(Open(file).Tracks.FirstOrDefault());
+        return _sounds.HoldAsync(Open(file, out _).Tracks.FirstOrDefault());
     }
 
     /// <summary>
@@ -53,8 +56,8 @@ public sealed class AudioLoaderGpu : IDisposable
     public async Task<LoadedAudioFile> LoadAsync(byte[] file)
     {
         ArgumentNullException.ThrowIfNull(file);
-        var (tracks, undecoded) = Open(file);
-        if (undecoded != null) return new LoadedAudioFile((LoadedAudio?)null) { UndecodedAudio = undecoded };
+        var (tracks, undecoded) = Open(file, out bool cutOff);
+        if (undecoded != null) return new LoadedAudioFile((LoadedAudio?)null) { UndecodedAudio = undecoded, IsCutOff = cutOff };
         var sounds = new List<LoadedAudio>();
         foreach (var track in tracks)
         {
@@ -63,17 +66,21 @@ public sealed class AudioLoaderGpu : IDisposable
                 throw new NotSupportedException($"A chained Ogg file whose links differ: {sounds[0].Channels} channels at {sounds[0].SampleRate} Hz, then {sound.Channels} at {sound.SampleRate}.");
             sounds.Add(sound);
         }
-        if (sounds.Count == 1) return new LoadedAudioFile(sounds[0]);
+        if (sounds.Count == 1) return new LoadedAudioFile(sounds[0]) { IsCutOff = cutOff };
         return new LoadedAudioFile(sounds[0] with { Samples = SoundLoaderGpu.Cut(sounds.Select(s => s.Samples).ToList(), sounds[0].Channels, 0, 0, -1) });
     }
 
-    private (IReadOnlyList<SoundTrack> Tracks, UndecodedAudio? Undecoded) Open(byte[] file)
+    private (IReadOnlyList<SoundTrack> Tracks, UndecodedAudio? Undecoded) Open(byte[] file, out bool cutOff)
     {
+        cutOff = false;
         if (VideoLoaderGpu.IsMatroska(file))
         {
             var mkv = new MatroskaContainer(new MemoryStream(file, writable: false)) { Limits = Limits };
             var track = mkv.Tracks.FirstOrDefault(t => t.IsAudio) ?? throw new InvalidDataException("No sound track.");
-            return One(SoundTrack.FromMatroska(track, mkv.Frames.Where(f => f.TrackNumber == track.TrackNumber).ToList(), mkv.SegmentInfo.TimestampScaleNs));
+            var packets = mkv.Frames.Where(f => f.TrackNumber == track.TrackNumber).ToList();
+            cutOff = mkv.IsCutOff;
+            if (cutOff && packets.Count == 0) throw new InvalidDataException("The file ends before the sound's first whole packet.");
+            return One(SoundTrack.FromMatroska(track, packets, mkv.SegmentInfo.TimestampScaleNs));
         }
         if (file.AsSpan(Math.Min(4, file.Length)).StartsWith("ftyp"u8))
             return One(SoundTrack.FromMp4(Mp4Demuxer.Read(file).FirstOrDefault(t => t.Handler == "soun") ?? throw new InvalidDataException("No sound track.")));
