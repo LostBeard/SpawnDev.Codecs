@@ -1198,13 +1198,15 @@ internal static class Av1InterEncodeKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void IntraResidualKernel(
         Index1D i, ArrayView<int> src, ArrayView<int> frame, ArrayView<int> coefs,
-        ArrayView<int> xfInt, ArrayView<short> xfShort, ArrayView<int> tab, ArrayView<int> mi, Av1ResidualArgs args)
+        ArrayView<int> xfInt, ArrayView<short> xfShort, ArrayView<int> tab, ArrayView<int> mi, ArrayView<byte> levels, Av1ResidualArgs args)
     {
         var p = args.P;
         if (!IntraPosition(p, args.Diagonal, args.Start + i, args.Quarter, out int miRow, out int miCol)) return;
         args = Av1QuantizerSteps.OfBlock(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.QIndex], true);
         p = args.P;
-        SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
+        int tileIndex = SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
+        var tileCoefs = coefs.SubView((long)tileIndex * args.CoefStride, args.CoefStride);
+        var lv = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         int sAt = args.ScratchStart + (int)i * IntraScratchInts, positionAt = sAt + Av1IntraPred.ScratchInts, leafAt = positionAt + PositionInts, stateAt = leafAt + LeafInts;
@@ -1271,7 +1273,7 @@ internal static class Av1InterEncodeKernels
                         int at = PlaneCoefs(p, slotBase, w4, h4, leaf, plane) + SmallCoefs(p, plane, br, bc);
                         var quantizer = OfPlane(args, plane);
                         cost += Weighed(IntraPlane(src, frame, quantizer.QDc, quantizer.QAc, quantizer.Lambda, br, bc, plane, w, h, bsize, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts,
-                            args.DeadZone, args.PricesAt, out int once), WeightOf(p, plane));
+                            args.DeadZone, args.PricesAt, tileCoefs, lv, out int once), WeightOf(p, plane));
                         // the transform type: luma's is IntraPlane's choice, which the block codes; chroma's what the decoder derives from the uv mode
                         int type = plane == 0 ? mi[cell + Av1Mi.TxType] : tab[Av1Tables.UvModeToTxType + mi[cell + Av1Mi.UvMode]];
                         TypedResidual(src, frame, coefs, at, Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, br, bc), quantizer.QDc, quantizer.QAc, ints, shorts,
@@ -1510,7 +1512,7 @@ internal static class Av1InterEncodeKernels
     /// </remarks>
     private static long IntraPlane(ArrayView<int> src, ArrayView<int> frame, int qDc, int qAc, int lambdaArg, int miRow, int miCol, int plane, int w, int h, int bsize,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, ArrayView<int> mi, int modes, Av1FrameSeqEncodeParams frameP,
-        ArrayView<int> ints, ArrayView<short> shorts, int deadZone, int pricesAt, out int once)
+        ArrayView<int> ints, ArrayView<short> shorts, int deadZone, int pricesAt, ArrayView<int> tileCoefs, ArrayView<byte> lv, out int once)
     {
         once = 0;
         int txSizeIdx = Av1LargeTransformKernels.TxOf(w, h), typeSize = Av1LargeTransformKernels.TxOf(w < h ? w : h, w < h ? w : h);   // (transform types go by the largest square in the transform)
@@ -1618,6 +1620,13 @@ internal static class Av1InterEncodeKernels
                 int set = retype ? Av1LargeTransformKernels.TypeSet(tab, frameP.AllTypes != 0, false, typeSize) : 0, bestType = txType;
                 int trials = retype ? 1 + tab[Av1Tables.NumExtTxSet + set] : cfl ? 3 : luma && ty != 0 ? 2 : 1;
                 long bestAlpha = long.MaxValue, had = 0;
+                int skipContext = 0, signContext = 0;
+                if (trim)
+                {
+                    int sbCols = SbCols(p), blockW = (w << ssx) >> 2, blockH = (h << ssy) >> 2;
+                    skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, p, sbCols, pl, rowAt, colAt, blockW, blockH);
+                    signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, p, sbCols, pl, rowAt, colAt, blockW, blockH);
+                }
                 for (int t = 0; t < trials; t++)
                 {
                     int al = alpha - 1 + t;
@@ -1641,7 +1650,8 @@ internal static class Av1InterEncodeKernels
                     if (priced & luma)
                         typePrice = Av1SymbolPrice.Of(tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength),
                             Av1LargeTransformKernels.TypeEntry(tab, frameP.AllTypes != 0, false, typeSize, tt, fi >= 0 ? tab[Av1Tables.FimodeToIntradir + fi] : m));
-                    long j = trim ? Trim(ints, w, h, qDc, qAc, lambda, deadZone, typePrice, !luma, out _) : RdCost(ints, w, h, qDc, qAc, lambda, deadZone, priced, typePrice, !luma);
+                    long j = trim ? TrimPriced(ints, 0, w, h, true, qDc, qAc, lambda, deadZone, ref typePrice, !luma, ints, n, tab, pricesAt, pl, tt, skipContext, signContext, lv)
+                        : RdCost(ints, w, h, qDc, qAc, lambda, deadZone, priced, typePrice, !luma);
                     if (retype)
                     {
                         if (!priced & t > 0) j += 2 * lambda;   // about what another type than the usual one takes to say
@@ -1835,6 +1845,43 @@ internal static class Av1InterEncodeKernels
         }
         return energy + without - most;
     }
+
+    /// <summary>
+    /// What <see cref="Trim"/> does, with the price that the levels it keeps really have: their symbols' in a transform of <paramref name="w"/> x <paramref name="h"/> of type <paramref name="type"/>
+    /// that starts at <paramref name="from"/> of <paramref name="c"/>, line by line or (not <paramref name="byRows"/>) column by column. Where no level at all costs less,
+    /// <paramref name="once"/> becomes so high that <see cref="QuantizeTrimmed"/> keeps none. Uses the ints from <paramref name="at"/> of <paramref name="scratch"/>: 2 (w + h) and w * h; and
+    /// <paramref name="levels"/>: Av1FrameSequentialEncodeKernel.LevelsLength.
+    /// </summary>
+    internal static long TrimPriced(ArrayView<int> c, int from, int w, int h, bool byRows, int qDc, int qAc, long lambda, int deadZone, ref int once, bool chroma, ArrayView<int> scratch, int at,
+        ArrayView<int> tab, int pricesAt, int plane, int type, int skipContext, int signContext, ArrayView<byte> levels)
+    {
+        int line = byRows ? w : h, n = w * h, log2 = line == 4 ? 2 : line == 8 ? 3 : line == 16 ? 4 : 5, keptAt = at + 2 * (w + h);
+        Trim(c, from, line, n / line, qDc, qAc, lambda, deadZone, once, chroma, scratch, at, out int last);
+        Prices(n, chroma, out _, out _, out int level, out int doubling, out _);
+        long error = 0, energy = 0;
+        for (int i = 0; i < n; i++)
+        {
+            int s = c[from + i], v = s < 0 ? -s : s, q = i == 0 ? qDc : qAc;
+            Gain(v, q, lambda, deadZone, level, doubling, out int kept);
+            if ((i >> log2) + (i & (line - 1)) >= last) kept = 0;
+            long e = v - (long)kept * q;
+            error += e * e;
+            energy += (long)v * v;
+            scratch[keptAt + i] = s < 0 ? -kept : kept;
+        }
+        var prices = tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength);
+        int price = 0;
+        Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, scratch, keptAt, byRows, prices, 0, ref price, 0, levels, w, h, plane, skipContext, signContext, 0, type);
+        int none = Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf
+            + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
+        long with = error + (lambda * (price + once) >> 9), without = energy + (lambda * none >> 9);
+        if (last > 0 & with < without) return with;
+        once = NoLevels;
+        return without;
+    }
+
+    /// <summary>What is coded once for a block's levels (<see cref="QuantizeTrimmed"/>), where it is to have none.</summary>
+    private const int NoLevels = 1 << 24;
 
     /// <summary>The squared error a coefficient's level takes away, less what its bits are worth; <paramref name="kept"/>: the level, 0 where that is not more than nothing.</summary>
     internal static long Gain(int magnitude, int q, long lambda, int deadZone, int level, int doubling, out int kept)

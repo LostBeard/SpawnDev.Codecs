@@ -10,7 +10,7 @@
 //   1. Residual (thread = candidate of a block): the decoder's prediction from the reconstruction around the block, for the modes without a direction, up, left, and the
 //      directions its quarters took; what the source leaves over.
 //   2. Transform (thread = coefficient), columns, then rows, as the sum it is (Av1LargeTransformKernels.TransformKernel says why).
-//   3. Cost (thread = candidate): the levels that are worth their bits (Av1InterEncodeKernels.Trim).
+//   3. Cost (thread = candidate): the levels that are worth their bits, by the price of their symbols (Av1InterEncodeKernels.TrimPriced).
 //   4. Choice (thread = block): the cheapest mode for luma, then for chroma, against what the quarters cost. Where the block wins: its prediction, levels and mode info
 //      take the quarters' places.
 //   5. The decoder's inverse transform (Av1ReconKernels.InverseTransformKernel), then the reconstruction (thread = sample).
@@ -189,18 +189,24 @@ internal static class Av1LargeIntraKernels
     }
 
     /// <summary>Cost: thread = a candidate of a block (args.FirstStep: the first of the launch): the squared error and the bits of the levels that are worth them.</summary>
-    public static void CostKernel(Index1D i, ArrayView<int> work, ArrayView<int> blocks, ArrayView<int> tab, ArrayView<int> scratch, Av1ResidualArgs args)
+    public static void CostKernel(Index1D i, ArrayView<int> work, ArrayView<int> blocks, ArrayView<int> tab, ArrayView<int> scratch, ArrayView<int> coefs, ArrayView<byte> levels,
+        Av1ResidualArgs args)
     {
         int thread = args.FirstStep + i, block = thread / Candidates, candidate = thread - block * Candidates, record = block * BlockInts, choice = blocks[record + ModesAt + candidate];
         if (blocks[record] == 0 | choice == 0) return;
         args = Av1QuantizerSteps.OfBlock(args, tab, blocks[record + QuantizerAt], true);
         var p = args.P;
         int planes = candidate < PlaneCandidates ? 1 : 2, gainsAt = i * ScratchInts;
+        Av1InterEncodeKernels.IntraPosition(p, args.Diagonal, args.Start + block, 1, out int miRow, out int miCol);
+        int tileIndex = Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out _), sbCols = Av1InterEncodeKernels.SbCols(tile);
+        var tileCoefs = coefs.SubView((long)tileIndex * args.CoefStride, args.CoefStride);
+        var lv = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
         long cost = 0;
         for (int k = 0; k < planes; k++)
         {
             int plane = candidate < PlaneCandidates ? 0 : 1 + k, w = Side >> Av1InterEncodeKernels.SsX(p, plane), h = Side >> Av1InterEncodeKernels.SsY(p, plane);
-            int at = block * CandidateIntsOf(p) + CandidateAt(p, candidate, plane), matrixAt = Av1InterEncodeKernels.MatrixOf(p, tab, plane, w, h, TypeOf(tab, plane, w, h, (choice & 255) - 1));
+            int at = block * CandidateIntsOf(p) + CandidateAt(p, candidate, plane), type = TypeOf(tab, plane, w, h, (choice & 255) - 1);
+            int matrixAt = Av1InterEncodeKernels.MatrixOf(p, tab, plane, w, h, type);
             int divided = matrixAt < 0 ? 0 : w * h;
             for (int n = 0; n < divided; n++)
             {
@@ -208,9 +214,10 @@ internal static class Av1LargeIntraKernels
                 work[at + n] = v < 0 ? -a : a;
             }
             var quantizer = Av1InterEncodeKernels.OfPlane(args, plane);
-            // (column by column: the block's height is the length of a line)
-            cost += Av1InterEncodeKernels.Weighed(Av1InterEncodeKernels.Trim(work, at, h, w, quantizer.QDc, quantizer.QAc, quantizer.Lambda, args.DeadZone, 0, plane != 0, scratch, gainsAt, out _),
-                Av1InterEncodeKernels.WeightOf(p, plane));
+            int skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, miRow, miCol, Units4, Units4);
+            int signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, miRow, miCol, Units4, Units4), once = 0;
+            cost += Av1InterEncodeKernels.Weighed(Av1InterEncodeKernels.TrimPriced(work, at, w, h, false, quantizer.QDc, quantizer.QAc, quantizer.Lambda, args.DeadZone, ref once, plane != 0,
+                scratch, gainsAt, tab, args.PricesAt, plane, type, skipContext, signContext, lv), Av1InterEncodeKernels.WeightOf(p, plane));
         }
         Av1InterEncodeKernels.SetLong(blocks, record + CostsAt + 2 * candidate, cost);
     }
