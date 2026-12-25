@@ -38,7 +38,8 @@ internal static class Av1WarpKernels
     public static void ModelKernel(Index1D i, ArrayView<int> meta, ArrayView<int> mi, ArrayView<int> tab, Av1FrameSeqEncodeParams p, int choose, int ownFilters)
     {
         int cols = p.FrameMiCols >> 1, miRow = i / cols * 2, miCol = (i - i / cols * cols) * 2, own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
-        if (mi[own + Av1Mi.RefFrame] <= 0 | mi[own + Av1Mi.RefFrame1] > 0 | mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol) | (choose != 0 & mi[own + Av1SegmentKernels.Rule] == Av1SegmentKernels.StandsStill)) return;
+        if (mi[own + Av1Mi.RefFrame] <= 0 | mi[own + Av1Mi.RefFrame1] > 0 | mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol) | (choose != 0 & (mi[own + Av1SegmentKernels.Rule] == Av1SegmentKernels.StandsStill
+            | Av1GlobalMotionKernels.IsGlobal(mi, own, p)))) return;
         Av1InterEncodeKernels.SizeOf(mi[own + Av1Mi.BSize] - 1, out int w4, out int h4);
         int tileRows = p.TileHeightSb * 16, tileCols = p.TileWidthSb * 16, rowStart = miRow / tileRows * tileRows, colStart = miCol / tileCols * tileCols;
         int rowEnd = rowStart + tileRows < p.FrameMiRows ? rowStart + tileRows : p.FrameMiRows, colEnd = colStart + tileCols < p.FrameMiCols ? colStart + tileCols : p.FrameMiCols;

@@ -39,7 +39,8 @@ internal static class Av1VectorChoiceKernels
         int had = mi[own + Av1Mi.Mv0], from = mi[own + Av1Mi.RefFrame], second = mi[own + Av1Mi.RefFrame1], bsize = mi[own + Av1Mi.BSize] - 1;
         Av1InterEncodeKernels.SizeOf(bsize, out int w4, out int h4);
         int colour = (w4 == 4 & h4 == 4 ? (row8 >> 1) + (col8 >> 1) : row8 + col8) & 1, best = had;
-        if (mi[own + Av1Mi.Origin] == ((miRow << 16) | miCol) & from > 0 & second <= 0 & colour == args.Diagonal & mi[own + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill)
+        if (mi[own + Av1Mi.Origin] == ((miRow << 16) | miCol) & from > 0 & second <= 0 & colour == args.Diagonal & mi[own + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill
+            & !Av1GlobalMotionKernels.IsGlobal(mi, own, p))
         {
             var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
             var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
@@ -59,7 +60,7 @@ internal static class Av1VectorChoiceKernels
                 int mode = candidate == 0 ? Av1InterEncodeKernels.NearestMvMode : candidate == 1 ? Av1InterEncodeKernels.GlobalMvMode
                     : (candidate & 1) == 0 ? Av1InterEncodeKernels.NearMvMode : Av1InterEncodeKernels.NewMvMode;
                 int entry = mode == Av1InterEncodeKernels.NearMvMode ? index + 1 : index;
-                if (index == 0 | count > entry)
+                if ((index == 0 | count > entry) & !(candidate == 1 & Av1GlobalMotionKernels.Has(p, from)))
                 {
                     int vector = mode == Av1InterEncodeKernels.NewMvMode ? had : mode == Av1InterEncodeKernels.GlobalMvMode ? 0
                         : index > 0 ? loc[Av1MvRef.SThis + entry] : Av1Mv.Lower(loc[Av1MvRef.SCompList + entry], highPrecision, false);
@@ -129,7 +130,7 @@ internal static class Av1VectorChoiceKernels
             int vector = chosen[(origin >> 17) * (p.FrameMiCols >> 1) + ((origin & 0xFFFF) >> 1)];
             if (vector != mi[m + Av1Mi.Mv0] & origin == ((i / p.FrameMiCols << 16) | i % p.FrameMiCols)) Atomic.Add(ref count[0], 1);
             mi[m + Av1Mi.Mv0] = vector;
-            if (mi[m + Av1Mi.RefFrame1] <= 0) mi[m + Av1Mi.YMode] = vector == 0 ? Av1InterEncodeKernels.GlobalMvMode : Av1InterEncodeKernels.NewMvMode;   // as ModeInfoKernel has them
+            if (mi[m + Av1Mi.RefFrame1] <= 0 & !Av1GlobalMotionKernels.IsGlobal(mi, m, p)) mi[m + Av1Mi.YMode] = Av1GlobalMotionKernels.ModeOf(p, mi[m + Av1Mi.RefFrame], vector);
         }
     }
 }

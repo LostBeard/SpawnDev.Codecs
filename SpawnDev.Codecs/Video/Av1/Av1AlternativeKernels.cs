@@ -19,8 +19,8 @@ namespace SpawnDev.Codecs.Video.Av1;
 /// <summary>The passes that weigh other references, masks, warps and overlaps for AV1's inter blocks by their real cost (see the file header).</summary>
 internal static class Av1AlternativeKernels
 {
-    /// <summary>The alternatives, in the order they are tried: a block of one reference with both or with the second alone, one of two with the first or the second alone, then the others.</summary>
-    internal const int Both = 0, Other = 1, FirstOfTwo = 2, SecondOfTwo = 3, Mask = 4, Warp = 5, Overlap = 6, Kinds = 7;
+    /// <summary>The alternatives, in the order they are tried: a block of one reference with both or with the second alone, one of two with the first or the second alone, then the others (the picture's own movement, Av1GlobalMotion, before warps and overlaps, which go by the vectors around them).</summary>
+    internal const int Both = 0, Other = 1, FirstOfTwo = 2, SecondOfTwo = 3, Mask = 4, Warp = 5, Overlap = 6, Global = 7, Kinds = 8;
 
     /// <summary>In <see cref="ProposeKernel"/>'s options: the blocks say their filters; blocks that have the second reference alone are asked, too.</summary>
     internal const int OwnFilters = 1, EveryStart = 2;
@@ -61,8 +61,7 @@ internal static class Av1AlternativeKernels
         mi[m + Av1Mi.RefFrame1] = both ? with : Av1InterEncodeKernels.NoneFrame;
         mi[m + Av1Mi.Mv0] = vector;
         mi[m + Av1Mi.Mv1] = both ? second : 0;
-        mi[m + Av1Mi.YMode] = both ? moves == 0 ? Av1InterEncodeKernels.GlobalGlobalMvMode : Av1InterEncodeKernels.NewNewMvMode
-            : moves == 0 ? Av1InterEncodeKernels.GlobalMvMode : Av1InterEncodeKernels.NewMvMode;
+        mi[m + Av1Mi.YMode] = both ? Av1GlobalMotionKernels.PairModeOf(p, Av1InterEncodeKernels.LastFrame, with, moves) : Av1GlobalMotionKernels.ModeOf(p, mi[m + Av1Mi.RefFrame], moves);
         mi[m + Av1Mi.CompIdx] = 1;
         mi[m + Av1Mi.CompType] = 0;
         if ((options & OwnFilters) != 0 & moves == 0) mi[m + Av1Mi.InterpFilter] = 0;
@@ -93,17 +92,19 @@ internal static class Av1AlternativeKernels
         args = Av1QuantizerSteps.OfBlock(args, tab, mi[own + Av1Mi.QIndex], false);
         p = args.P;
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, 0, out var tile, out _);
+        bool global = Av1GlobalMotionKernels.IsGlobal(mi, own, p);   // it says no filter and no motion mode
         bool highPrecision = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowHp] != 0, warps = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowWarpedMotion] != 0;
         int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;
 
         // the symbols. That a neighbour gives a sample for a model is taken for granted where the frame has warped blocks
         int price = 0, filterPrice = 0;
         Av1InterEncodeKernels.References<Av1SymbolPrice>(prices, 0, ref price, constants, around, loc, a, l, from, second);
-        Av1InterEncodeKernels.MotionAndMask<Av1SymbolPrice>(prices, 0, ref price, constants, around, tile, miRow, miCol, a, l, bsize, w4, h4, from, second, warps, motion,
+        if (!global) Av1InterEncodeKernels.MotionAndMask<Av1SymbolPrice>(prices, 0, ref price, constants, around, tile, miRow, miCol, a, l, bsize, w4, h4, from, second, warps, motion,
             mi[own + Av1Mi.CompIdx], mi[own + Av1Mi.CompType]);
-        if (motion != Av1WarpKernels.Warped) Av1InterEncodeKernels.Filters<Av1SymbolPrice>(prices, 0, ref filterPrice, constants, around, a, l, from, second, mi[own + Av1Mi.InterpFilter]);
+        if (motion != Av1WarpKernels.Warped & !global) Av1InterEncodeKernels.Filters<Av1SymbolPrice>(prices, 0, ref filterPrice, constants, around, a, l, from, second, mi[own + Av1Mi.InterpFilter]);
         int count = Av1InterEncodeKernels.FindStack(constants, around, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(from, second), tile, out int modeContext);
-        price += Av1InterEncodeKernels.CheapestMode(prices, loc, count, modeContext, second > 0, mv, mv1, highPrecision, args.Modes & (OfAlternative - 1), filterPrice, false, out _);
+        price += Av1InterEncodeKernels.CheapestMode(prices, loc, count, modeContext, second > 0, mv, mv1, highPrecision, args.Modes & (OfAlternative - 1), filterPrice, false,
+            Av1GlobalMotionKernels.VectorOf(constants, p, from, second, bsize, w4, h4, miRow, miCol), global, out _);
 
         Av1BlockShapeKernels.StartCost(prices, args.Lambda, out long coded, out long empty);
         int planes = Av1InterEncodeKernels.Planes(p);
@@ -119,7 +120,7 @@ internal static class Av1AlternativeKernels
     /// <summary>Whether the block that starts at mode info <paramref name="own"/> says the same in both grids, but for what no symbol says.</summary>
     private static bool Same(ArrayView<int> mi, ArrayView<int> other, int own)
     {
-        bool same = true;
+        bool same = mi[own + Av1Mi.YMode] == other[own + Av1Mi.YMode];
         for (int k = Av1Mi.RefFrame; k <= Av1Mi.CompIdx; k++)
             if (k == Av1Mi.RefFrame | k >= Av1Mi.RefFrame1) same &= mi[own + k] == other[own + k];
         return same;

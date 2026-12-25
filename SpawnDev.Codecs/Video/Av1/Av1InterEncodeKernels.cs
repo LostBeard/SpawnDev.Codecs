@@ -672,7 +672,7 @@ internal static class Av1InterEncodeKernels
         first = WithoutMark(first);
         if (MarkOf(second) == WeightedMark) mi[m + Av1Mi.CompIdx] = 0;
         second = WithoutMark(second);
-        mi[m + Av1Mi.YMode] = (first | second) == 0 ? GlobalGlobalMvMode : NewNewMvMode;
+        mi[m + Av1Mi.YMode] = Av1GlobalMotionKernels.PairModeOf(p, LastFrame, with, first | second);
         mi[m + Av1Mi.RefFrame] = LastFrame;
         mi[m + Av1Mi.RefFrame1] = with;
         mi[m + Av1Mi.Mv0] = first;
@@ -1103,7 +1103,7 @@ internal static class Av1InterEncodeKernels
         mv = WithoutMark(mv);
         for (int k = 0; k < Av1Mi.Stride; k++) mi[m + k] = 0;
         mi[m + Av1Mi.BSize] = (whole ? Block16x16 : w4 > h4 ? Block16x8 : w4 < h4 ? Block8x16 : Block8x8) + 1;
-        mi[m + Av1Mi.YMode] = intra ? DcPred : mv == 0 ? GlobalMvMode : NewMvMode;   // the chroma mode is 0: UV_DC_PRED
+        mi[m + Av1Mi.YMode] = intra ? DcPred : Av1GlobalMotionKernels.ModeOf(p, reference, mv);   // the chroma mode is 0: UV_DC_PRED
         mi[m + Av1Mi.Mv0] = intra ? 0 : mv;
         mi[m + Av1Mi.Skip] = 1;
         int tx = whole ? 2 : w4 == h4 ? 1 : w4 > h4 ? 8 : 7;   // TX_16X16, TX_8X8, TX_16X8, TX_8X16 (TX_MODE_LARGEST)
@@ -2438,11 +2438,15 @@ internal static class Av1InterEncodeKernels
         int miRow = i / cols * size4, miCol = (i - i / cols * cols) * size4;
         int first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         int fraction = SsY(p, 1) != 0 ? 0x000F000F : SsX(p, 1) != 0 ? 0x000F0000 : 0;   // (a sixteenth of a chroma sample a step; the row is the low half)
-        bool same = (log2 > 1 | p.Monochrome != 0 | ((mi[first + Av1Mi.Mv0] | mi[first + Av1Mi.Mv1]) & fraction) == 0) & !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4, scaled);
+        // blocks that the picture's own movement predicts have different vectors, and the large one another: nothing beside it may predict from that. Chroma of 4x4 is not warped with them
+        bool global = Av1GlobalMotionKernels.IsGlobal(mi, first, p);
+        bool same = (log2 > 1 | p.Monochrome != 0 | (global ? fraction : (mi[first + Av1Mi.Mv0] | mi[first + Av1Mi.Mv1]) & fraction) == 0)
+            & !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4, global ? 1 : scaled);
         for (int k = 0; k < 4; k++)
         {
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
-            same &= (p.SegmentsApart == 0 | mi[m + Av1Mi.Segment] == mi[first + Av1Mi.Segment]) & mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0 & mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]
+            same &= (p.SegmentsApart == 0 | mi[m + Av1Mi.Segment] == mi[first + Av1Mi.Segment]) & mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0
+                & (global | mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]) & Av1GlobalMotionKernels.IsGlobal(mi, m, p) == global
                 & mi[m + Av1Mi.RefFrame] == mi[first + Av1Mi.RefFrame] & mi[m + Av1Mi.RefFrame1] == mi[first + Av1Mi.RefFrame1] & mi[m + Av1Mi.Mv1] == mi[first + Av1Mi.Mv1]
                 & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter] & mi[m + Av1Mi.MotionMode] == 0 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx] & mi[m + Av1Mi.CompIdx] != Av1MaskKernels.Masked;
         }
@@ -3049,9 +3053,9 @@ internal static class Av1InterEncodeKernels
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(reference, second), p, out int modeCtx);
         if ((given & 6) == 0) InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
             constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
-        if (!narrow) MotionAndMask<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, p, miRow, miCol, a, l, bsize, w4, h4, reference, second, (mi[own + Av1WarpKernels.MayWarp] & 1) != 0, mi[own + Av1Mi.MotionMode],
+        if (!narrow & !Av1GlobalMotionKernels.IsGlobal(mi, own, p)) MotionAndMask<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, p, miRow, miCol, a, l, bsize, w4, h4, reference, second, (mi[own + Av1WarpKernels.MayWarp] & 1) != 0, mi[own + Av1Mi.MotionMode],
             mi[own + Av1Mi.CompIdx], mi[own + Av1Mi.CompType]);
-        // read_mb_interp_filter: not for warped blocks, nor for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion, if the block is not below 8x8 (is_nontrans_global_motion)
+        // read_mb_interp_filter: not for warped blocks, nor for GLOBALMV, GLOBAL_GLOBALMV of a block that is not below 8x8 (is_nontrans_global_motion: the picture stands still, or has a model)
         if (narrow | mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode & mi[own + Av1Mi.MotionMode] != Av1WarpKernels.Warped)
             Filters<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, a, l, reference, second, mi[own + Av1Mi.InterpFilter]);
     }
@@ -3222,8 +3226,8 @@ internal static class Av1InterEncodeKernels
             // (inside of a block there is nothing to do, and an intra block has its mode)
             if (mi[own + Av1Mi.Origin] == ((miRow << 16) | miCol) & mi[own + Av1Mi.RefFrame] > 0)
             {
-                int mode = mi[own + Av1Mi.YMode];   // GLOBALMV, where the block's segment stands still
-                if (mi[own + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill)
+                int mode = mi[own + Av1Mi.YMode];   // GLOBALMV, where the block's segment stands still, or it moves as the picture does
+                if (mi[own + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill & !Av1GlobalMotionKernels.IsGlobal(mi, own, p))
                     mode = ModeOf(constants, prices, mi, scratch.SubView((long)(int)i * LocInts, LocInts), p, miRow, miCol, predictors);
                 modes[cell] = mode;
             }
@@ -3251,17 +3255,19 @@ internal static class Av1InterEncodeKernels
             int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;
             Filters<Av1SymbolPrice>(prices, 0, ref filterPrice, constants, mi, a, l, reference, second, mi[own + Av1Mi.InterpFilter]);
         }
-        CheapestMode(prices, loc, count, modeContext, pair, mv, mv1, highPrecision, predictors, filterPrice, skips, out int cheapest);
+        CheapestMode(prices, loc, count, modeContext, pair, mv, mv1, highPrecision, predictors, filterPrice, skips,
+            Av1GlobalMotionKernels.VectorOf(constants, p, mi[own + Av1Mi.RefFrame], mi[own + Av1Mi.RefFrame1], bsize, w4, h4, miRow, miCol), false, out int cheapest);
         return cheapest;
     }
 
     /// <summary>
     /// The price of the cheapest mode that gives a block its vectors <paramref name="mv"/> and, with two references (<paramref name="pair"/>), <paramref name="mv1"/>, with the stack in
     /// <paramref name="loc"/> (<paramref name="count"/> entries): <paramref name="chosen"/>, as <see cref="ModeKernel"/> writes it. <paramref name="filterPrice"/>: what the block's filter costs,
-    /// which GLOBALMV does not say; <paramref name="skips"/>: skip_mode may say it all.
+    /// which GLOBALMV does not say; <paramref name="skips"/>: skip_mode may say it all; <paramref name="global"/>: the vector that GLOBALMV gives (Av1GlobalMotionKernels.VectorOf),
+    /// <paramref name="onlyGlobal"/>: the block has that mode.
     /// </summary>
     internal static int CheapestMode(ArrayView<int> prices, ArrayView<int> loc, int count, int modeContext, bool pair, int mv, int mv1, bool highPrecision, int predictors, int filterPrice,
-        bool skips, out int chosen)
+        bool skips, int global, bool onlyGlobal, out int chosen)
     {
         int nearest = Av1Mv.Lower(loc[Av1MvRef.SCompList], highPrecision, false), near = Av1Mv.Lower(loc[Av1MvRef.SCompList + 1], highPrecision, false);
         chosen = pair ? NewNewMvMode : NewMvMode;
@@ -3281,15 +3287,15 @@ internal static class Av1InterEncodeKernels
                     : kind == 0 ? NearNearMvMode : kind == 1 ? NearNewMvMode : kind == 2 ? NewNearMvMode : NewNewMvMode;
                 int entry = candidate < 4 ? 0 : mode == NewNewMvMode ? index : index + 1;
                 bool first = Av1Mv.Lower(loc[Av1MvRef.SThis + entry], highPrecision, false) == mv, other = Av1Mv.Lower(loc[Av1MvRef.SComp + entry], highPrecision, false) == mv1;
-                gives = count > entry & (kind == 0 ? first & other : kind == 1 ? first : kind == 2 ? other : candidate >= 4 | (mv | mv1) == 0);
+                gives = count > entry & (kind == 0 ? first & other : kind == 1 ? first : kind == 2 ? other : candidate >= 4 | (mv | mv1 | global) == 0);
             }
             else
             {
                 index = candidate < 2 ? 0 : (candidate - 2) >> 1;
                 mode = candidate == 0 ? NearestMvMode : candidate == 1 ? GlobalMvMode : (candidate & 1) == 0 ? NearMvMode : NewMvMode;
                 int entry = mode == NearMvMode ? index + 1 : index;   // of the stack; without one, both modes have the list
-                int vector = mode == NearestMvMode ? nearest : mode == GlobalMvMode ? 0 : mode == NewMvMode ? mv : index == 0 ? near : loc[Av1MvRef.SThis + entry];
-                gives = vector == mv & (index == 0 | count > entry);
+                int vector = mode == NearestMvMode ? nearest : mode == GlobalMvMode ? global : mode == NewMvMode ? mv : index == 0 ? near : loc[Av1MvRef.SThis + entry];
+                gives = onlyGlobal ? mode == GlobalMvMode : vector == mv & (index == 0 | count > entry);
             }
             if (gives)
             {

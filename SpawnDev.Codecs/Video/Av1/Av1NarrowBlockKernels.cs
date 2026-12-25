@@ -51,7 +51,7 @@ internal static class Av1NarrowBlockKernels
         {
             int m = first + (k / size4 * p.FrameMiCols + k % size4) * Av1Mi.Stride;
             fits &= mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.RefFrame1] <= 0 & mi[m + Av1Mi.MotionMode] == 0 & mi[m + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill
-                & (size4 == 4 | mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block8x8);
+                & !Av1GlobalMotionKernels.IsGlobal(mi, m, p) & (size4 == 4 | mi[m + Av1Mi.BSize] - 1 == Av1InterEncodeKernels.Block8x8);
         }
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         if (fits)
@@ -96,7 +96,7 @@ internal static class Av1NarrowBlockKernels
                         Av1InterEncodeKernels.Filters<Av1SymbolPrice>(prices, 0, ref filterPrice, constants, mi, above, left, name, Av1InterEncodeKernels.NoneFrame, filters);
                         if (narrow) price += filterPrice;
                         int count = Av1InterEncodeKernels.FindStack(constants, mi, loc, row, col, bsize, blockW, blockH, Av1MvRef.RefFrameType(name, Av1InterEncodeKernels.NoneFrame), tile, out int modeContext);
-                        int best = had, centre = had;
+                        int best = had, centre = had, global = Av1GlobalMotionKernels.VectorOf(constants, p, name, Av1InterEncodeKernels.NoneFrame, bsize, blockW, blockH, row, col);
                         long nearest = long.MaxValue;
                         Av1BlockShapeKernels.StartCost(prices, args.Lambda, out long coded, out long empty);
                         // the search, for a part; then the planes with the vector it found, or that the block has
@@ -137,7 +137,8 @@ internal static class Av1NarrowBlockKernels
                             long worth = 0;
                             if (tries & (looks | plane == 0))
                             {
-                                int mode = Av1InterEncodeKernels.CheapestMode(prices, loc, count, modeContext, false, vector, 0, highPrecision, args.Modes & (WithTrim - 1), narrow ? 0 : filterPrice, false, out _);
+                                int mode = Av1InterEncodeKernels.CheapestMode(prices, loc, count, modeContext, false, vector, 0, highPrecision, args.Modes & (WithTrim - 1), narrow ? 0 : filterPrice, false, global,
+                                    false, out _);
                                 if (looks)
                                 {
                                     worth = (long)mode * root;
@@ -277,7 +278,7 @@ internal static class Av1NarrowBlockKernels
         mi[m + Av1Mi.RefFrame] = word & 15;
         mi[m + Av1Mi.InterpFilter] = (word >> 4) & 15 | (word >> 8) << 16;
         mi[m + Av1Mi.Mv0] = vector;
-        mi[m + Av1Mi.YMode] = vector == 0 ? Av1InterEncodeKernels.GlobalMvMode : Av1InterEncodeKernels.NewMvMode;   // as ModeInfoKernel has them
+        mi[m + Av1Mi.YMode] = Av1GlobalMotionKernels.ModeOf(p, word & 15, vector);
         mi[m + Av1Mi.TxSize] = tx;
         mi[m + Av1Mi.InterTxSize] = tx;
         if (row == originRow & col == originCol) Atomic.Add(ref count[log2 == 0 ? division - 1 : 2 + division], 1);

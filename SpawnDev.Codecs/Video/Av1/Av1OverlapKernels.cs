@@ -41,7 +41,8 @@ internal static class Av1OverlapKernels
     public static void AllowKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p)
     {
         int m = i * Av1Mi.Stride;
-        if (mi[m + Av1Mi.RefFrame] <= 0 | mi[m + Av1Mi.RefFrame1] > 0 | mi[m + Av1Mi.MotionMode] != 0 | mi[m + Av1SegmentKernels.Rule] == Av1SegmentKernels.StandsStill) return;
+        if (mi[m + Av1Mi.RefFrame] <= 0 | mi[m + Av1Mi.RefFrame1] > 0 | mi[m + Av1Mi.MotionMode] != 0 | mi[m + Av1SegmentKernels.Rule] == Av1SegmentKernels.StandsStill
+            | Av1GlobalMotionKernels.IsGlobal(mi, m, p)) return;
         int origin = mi[m + Av1Mi.Origin], row = origin >> 16, col = origin & 0xFFFF, tileRows = p.TileHeightSb * 16, tileCols = p.TileWidthSb * 16;
         Av1InterEncodeKernels.SizeOf(mi[m + Av1Mi.BSize] - 1, out int w4, out int h4);
         if (HasNeighbour(mi, p, row, col, w4, h4, row / tileRows * tileRows, col / tileCols * tileCols)) mi[m + Av1Mi.MotionMode] = Overlapped;

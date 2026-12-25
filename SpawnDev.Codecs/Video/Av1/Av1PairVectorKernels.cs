@@ -67,7 +67,7 @@ internal static class Av1PairVectorKernels
                     ? kind == 0 ? Av1InterEncodeKernels.NearestNearestMvMode : kind == 1 ? Av1InterEncodeKernels.NearestNewMvMode : kind == 2 ? Av1InterEncodeKernels.NewNearestMvMode : Av1InterEncodeKernels.GlobalGlobalMvMode
                     : kind == 0 ? Av1InterEncodeKernels.NearNearMvMode : kind == 1 ? Av1InterEncodeKernels.NearNewMvMode : kind == 2 ? Av1InterEncodeKernels.NewNearMvMode : Av1InterEncodeKernels.NewNewMvMode;
                 int entry = candidate < 4 | mode == Av1InterEncodeKernels.NewNewMvMode ? index : index + 1;
-                if (count > entry)
+                if (count > entry & !(candidate == 3 & (Av1GlobalMotionKernels.Has(p, from) | Av1GlobalMotionKernels.Has(p, second))))
                 {
                     bool global = candidate == 3;
                     int vector = global ? 0 : kind >= 2 ? had : Av1Mv.Lower(loc[Av1MvRef.SThis + entry], highPrecision, false);
@@ -216,7 +216,7 @@ internal static class Av1PairVectorKernels
         if ((vector != mi[m + Av1Mi.Mv0] | vector1 != mi[m + Av1Mi.Mv1]) & origin == ((i / p.FrameMiCols << 16) | i % p.FrameMiCols)) Atomic.Add(ref count[0], 1);
         mi[m + Av1Mi.Mv0] = vector;
         mi[m + Av1Mi.Mv1] = vector1;
-        mi[m + Av1Mi.YMode] = (vector | vector1) == 0 ? Av1InterEncodeKernels.GlobalGlobalMvMode : Av1InterEncodeKernels.NewNewMvMode;   // as PairInfoKernel has them
+        mi[m + Av1Mi.YMode] = Av1GlobalMotionKernels.PairModeOf(p, mi[m + Av1Mi.RefFrame], mi[m + Av1Mi.RefFrame1], vector | vector1);
     }
 
     /// <summary>One thread per mode-info cell, after a choice of filters that comes behind that of warped blocks: these have the regular one, as nothing says theirs.</summary>

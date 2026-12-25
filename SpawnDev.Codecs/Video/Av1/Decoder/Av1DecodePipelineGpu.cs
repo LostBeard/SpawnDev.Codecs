@@ -461,7 +461,7 @@ internal sealed class Av1DecodePipelineGpu : IDisposable
     }
 
     /// <summary>av1_get_shear_params of a global motion model (header metadata) at m[g]: alpha .. delta; false = invalid.</summary>
-    private static bool GmShear(int[] m, int g)
+    internal static bool GmShear(int[] m, int g)
     {
         static long R64(long v, int n) => (v + ((1L << n) >> 1)) >> n;
         static long RS64(long v, int n) => v < 0 ? -R64(-v, n) : R64(v, n);
