@@ -22,6 +22,9 @@ internal static class Av1AlternativeKernels
     /// <summary>The alternatives, in the order they are tried: a block of one reference with both or with the second alone, one of two with the first or the second alone, then the others.</summary>
     internal const int Both = 0, Other = 1, FirstOfTwo = 2, SecondOfTwo = 3, Mask = 4, Warp = 5, Overlap = 6, Kinds = 7;
 
+    /// <summary>In <see cref="ProposeKernel"/>'s options: the blocks say their filters; blocks that have the second reference alone are asked, too.</summary>
+    internal const int OwnFilters = 1, EveryStart = 2;
+
     /// <summary>In args.Modes, beside the most entries of the vector stack a mode may choose from: the costs are those of the alternative, for the blocks alone that have it.</summary>
     internal const int OfAlternative = 256;
 
@@ -37,16 +40,22 @@ internal static class Av1AlternativeKernels
 
     /// <summary>
     /// Thread = mode-info cell: the cell of a block that may have the alternative <paramref name="kind"/> (up to <see cref="SecondOfTwo"/>) takes it. The second reference is
-    /// <paramref name="with"/>, and what a block of the last frame would have there is <see cref="Av1MaskKernels.OtherVector"/> of its first cell. With <paramref name="ownFilters"/> 1 (the
+    /// <paramref name="with"/>, and what a block of the last frame would have there is <see cref="Av1MaskKernels.OtherVector"/> of its first cell. With <see cref="OwnFilters"/> in <paramref name="options"/> (the
     /// blocks say their filters) one that does not move gets the usual filter, as it says none.
     /// </summary>
-    public static void ProposeKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int kind, int with, int ownFilters)
+    public static void ProposeKernel(Index1D i, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int kind, int with, int options)
     {
         int m = i * Av1Mi.Stride, from = mi[m + Av1Mi.RefFrame], first = mi[m + Av1Mi.Mv0], second = mi[m + Av1Mi.Mv1], origin = mi[m + Av1Mi.Origin];
         bool pair = mi[m + Av1Mi.RefFrame1] > 0, ofTwo = kind == FirstOfTwo | kind == SecondOfTwo;
-        if (from <= 0 | pair != ofTwo | (!ofTwo & from != Av1InterEncodeKernels.LastFrame) | mi[m + Av1SegmentKernels.Rule] != 0) return;
-        if (!ofTwo) second = mi[((origin >> 16) * p.FrameMiCols + (origin & 0xFFFF)) * Av1Mi.Stride + Av1MaskKernels.OtherVector];
-        bool both = kind == Both, one = kind == Other | kind == SecondOfTwo;
+        bool last = from == Av1InterEncodeKernels.LastFrame, far = from == with & (options & EveryStart) != 0;
+        if (from <= 0 | pair != ofTwo | (!ofTwo & !last & !far) | mi[m + Av1SegmentKernels.Rule] != 0) return;
+        if (!ofTwo)
+        {
+            int other = mi[((origin >> 16) * p.FrameMiCols + (origin & 0xFFFF)) * Av1Mi.Stride + Av1MaskKernels.OtherVector];
+            second = last ? other : first;
+            first = last ? first : other;
+        }
+        bool both = kind == Both, one = kind == Other ? last : kind == SecondOfTwo;   // whether it has the second reference alone then
         int vector = one ? second : first, moves = both ? first | second : vector;
         mi[m + Av1Mi.RefFrame] = one ? with : Av1InterEncodeKernels.LastFrame;
         mi[m + Av1Mi.RefFrame1] = both ? with : Av1InterEncodeKernels.NoneFrame;
@@ -56,7 +65,7 @@ internal static class Av1AlternativeKernels
             : moves == 0 ? Av1InterEncodeKernels.GlobalMvMode : Av1InterEncodeKernels.NewMvMode;
         mi[m + Av1Mi.CompIdx] = 1;
         mi[m + Av1Mi.CompType] = 0;
-        if (ownFilters != 0 & moves == 0) mi[m + Av1Mi.InterpFilter] = 0;
+        if ((options & OwnFilters) != 0 & moves == 0) mi[m + Av1Mi.InterpFilter] = 0;
     }
 
     /// <summary>

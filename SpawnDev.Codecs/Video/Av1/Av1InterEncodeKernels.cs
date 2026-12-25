@@ -670,6 +670,17 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
+    /// After <see cref="PairInfoKernel"/>, for blocks that have the second reference (<paramref name="with"/>) alone: thread = mode-info cell; as <see cref="Av1MaskKernels.OtherVector"/> it gets the
+    /// vector into the last frame that the search found for its place (<paramref name="lastMvs"/>, <paramref name="lastMvs8"/>: before another reference took it).
+    /// </summary>
+    public static void LastVectorKernel(Index1D i, ArrayView<int> mi, ArrayView<int> mvs, ArrayView<int> lastMvs, ArrayView<int> lastMvs8, Av1FrameSeqEncodeParams p, int with)
+    {
+        int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, m = i * Av1Mi.Stride, position = (row >> 2) * Cols16(p) + (col >> 2);
+        if (mi[m + Av1Mi.RefFrame] == with & mi[m + Av1Mi.RefFrame1] <= 0)
+            mi[m + Av1MaskKernels.OtherVector] = InUnits(mvs[position]) ? lastMvs8[(row >> 1) * (p.FrameMiCols >> 1) + (col >> 1)] : lastMvs[position];
+    }
+
+    /// <summary>
     /// The choice of one more reference: thread = 16x16 position or 8x8 unit; the vector into it takes the place of what was chosen so far where its cost is lower by more than
     /// <paramref name="bias"/>, and gets the reference's <paramref name="mark"/> (<see cref="OlderMark"/>, <see cref="AheadMark"/>).
     /// </summary>

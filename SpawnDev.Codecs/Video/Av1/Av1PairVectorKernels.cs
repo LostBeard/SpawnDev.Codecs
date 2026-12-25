@@ -109,6 +109,66 @@ internal static class Av1PairVectorKernels
         around[to + 1] = best1;
     }
 
+    /// <summary>The steps of <see cref="SearchKernel"/>'s rounds, in eighths of a pixel, four bits each: whole pixels twice, halves, quarters and, where the frame has them, eighths.</summary>
+    private const int SearchSteps = 0x12488;
+
+    /// <summary>
+    /// The two vectors of a block of two references searched together, as libaom's joint motion search does it: found each alone, neither knows that the mean takes away half of what is wrong with it.
+    /// Thread = 8x8 unit (raster, from args.Start on). For a block that starts there and is the mean of two references, in every round one vector stays and the other goes to the best of its place and
+    /// the 8 around it, by the luma difference between the source and the mean of both predictions (the regular filter), then the other way round. No neighbour is looked at. The two go behind
+    /// <paramref name="around"/>, from where <see cref="ApplyKernel"/> takes them. <paramref name="xfInt"/>: scratch.
+    /// </summary>
+    public static void SearchKernel(Index1D i, ArrayView<int> reference, ArrayView<int> constants, ArrayView<int> src, ArrayView<int> mi, ArrayView<int> around, ArrayView<int> xfInt, Av1ResidualArgs args)
+    {
+        var p = args.P;
+        int unit = args.Start + i, cols = p.FrameMiCols >> 1;
+        if (unit >= cols * (p.FrameMiRows >> 1)) return;
+        int row8 = unit / cols, col8 = unit - row8 * cols, miRow = row8 * 2, miCol = col8 * 2, own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
+        int first = mi[own + Av1Mi.Mv0], second = mi[own + Av1Mi.Mv1];
+        if (mi[own + Av1Mi.Origin] == ((miRow << 16) | miCol) & IsMean(mi, own))
+        {
+            Av1InterEncodeKernels.SizeOf(mi[own + Av1Mi.BSize] - 1, out int w4, out int h4);
+            int w = w4 * 4, h = h4 * 4, x = miCol * 4, y = miRow * 4, from = mi[own + Av1Mi.RefFrame], with = mi[own + Av1Mi.RefFrame1];
+            int insideW = p.Width - x < w ? p.Width - x : w, insideH = p.Height - y < h ? p.Height - y : h;
+            int toLeft = -(miCol * 32), toRight = (p.FrameMiCols - w4 - miCol) * 32, toTop = -(miRow * 32), toBottom = (p.FrameMiRows - h4 - miRow) * 32;
+            var tables = constants.SubView(Av1InterEncodeKernels.TabAt, constants.IntLength - Av1InterEncodeKernels.TabAt);
+            var stays = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, 256);
+            int rounds = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowHp] != 0 ? 10 : 8, least = int.MaxValue;
+            for (int round = 0; round < rounds; round++)
+            {
+                bool moves = (round & 1) == 0;   // the first one
+                int step = (SearchSteps >> ((round >> 1) * 4)) & 15, centre = moves ? first : second, still = moves ? second : first, best = centre;
+                // k = 0: the prediction of the one that stays, once; then the other's nine places, its own first
+                for (int k = 0; k < 10; k++)
+                {
+                    int j = k < 2 ? 4 : k - 2 + (k > 5 ? 1 : 0), mv = k == 0 ? still : Av1Mv.Make(Av1Mv.Row(centre) + (j / 3 - 1) * step, Av1Mv.Col(centre) + (j % 3 - 1) * step), cost = 0;
+                    bool one = k == 0 ? !moves : moves;   // whether this is a vector into the first reference
+                    if (k != 1 | round == 0)   // (its own place's cost is known after the first round)
+                    {
+                        for (int r = 0; r < insideH; r++)
+                            if (cost < least | k == 0)
+                                for (int c = 0; c < insideW; c++)
+                                {
+                                    int v = Av1InterPred.PredictTranslation(reference, constants, tables, one ? from : with, 0, 0, 0, mv, 0, w, h, x, y, c, r, toLeft, toRight, toTop, toBottom, true, p.BitDepth);
+                                    if (k == 0) stays[r * w + c] = v;
+                                    else
+                                    {
+                                        int d = src[p.YPlaneOff + (y + r) * p.Width + x + c] - Av1InterPred.Average(stays[r * w + c] + v, p.BitDepth);
+                                        cost += d < 0 ? -d : d;
+                                    }
+                                }
+                        if (k > 0 & cost < least) { least = cost; best = mv; }
+                    }
+                }
+                if (moves) first = best;
+                else second = best;
+            }
+        }
+        int to = ChosenAt(p, unit);
+        around[to] = first;
+        around[to + 1] = second;
+    }
+
     /// <summary>The colour of the block at mode info <paramref name="own"/>, as Av1VectorChoiceKernels.ChooseKernel has them, and its size.</summary>
     private static int Colour(ArrayView<int> mi, int own, int row8, int col8, out int bsize, out int w4, out int h4)
     {

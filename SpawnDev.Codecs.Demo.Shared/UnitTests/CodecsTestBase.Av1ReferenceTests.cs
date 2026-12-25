@@ -106,17 +106,22 @@ public abstract partial class CodecsTestBase
     public Task Av1InterFrameEncoder_DistanceWeights_DecodesToTheReconstruction() => Av1FramesAheadAsync("weights");
 
     /// <summary>
-    /// The frames of <see cref="Av1InterFrameEncoder_FramesAhead_DecodeToTheReconstruction"/> with both vectors of a block of two references by their real price (PairVectors), and all
+    /// The frames of <see cref="Av1InterFrameEncoder_FramesAhead_DecodeToTheReconstruction"/> with both vectors of a block of two references by their real price (PairVectors), searched
+    /// together (JointVectors), with every block asked for the other reference and both (AskEveryStart), and all
     /// vectors chosen again behind the other choices (VectorsAgain): blocks do take other vectors than the search's.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public Task Av1InterFrameEncoder_PairVectors_DecodeToTheReconstruction() => Av1FramesAheadAsync("", byPrice: true);
+    public Task Av1InterFrameEncoder_PairVectors_DecodeToTheReconstruction() => Av1FramesAheadAsync("", byPrice: true, half: 1);
+
+    /// <summary>The second half of its cases: 4:4:4 with 10 bits, grey, lossless, and no order hints.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_PairVectors_InOtherFormats_DecodeToTheReconstruction() => Av1FramesAheadAsync("", byPrice: true, half: 2);
 
     /// <summary>The same of a fade, where skip_mode says most of what is between two frames.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_PairVectors_InAFade_DecodeToTheReconstruction() => Av1FramesAheadAsync("a fade", byPrice: true);
 
-    private async Task Av1FramesAheadAsync(string kind, bool byPrice = false)
+    private async Task Av1FramesAheadAsync(string kind, bool byPrice = false, int half = 0)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -151,6 +156,7 @@ public abstract partial class CodecsTestBase
             })
             {
                 if ((name.EndsWith("a fade") ? "a fade" : name.EndsWith("weights") ? "weights" : "") != kind) continue;
+                if (half != 0 && half != (name.StartsWith("lossless") || name.StartsWith("4:4:4") || name.StartsWith("grey") || name.Contains("no order hints") ? 2 : 1)) continue;
                 bool fade = name.Contains("a fade");   // both sides together are all that its frames need, and nothing is left to code: skip_mode says it
                 string what = $"{w}x{h} q{q}, {name}";
                 try
@@ -164,7 +170,7 @@ public abstract partial class CodecsTestBase
                     enc.CompoundPrediction = pairs;
                     enc.DistanceWeights = kind == "weights";
                     enc.TransformedCosts = name.Contains("transformed costs");
-                    if (byPrice) enc.ToolPrices = enc.PairVectors = enc.VectorsAgain = true;
+                    if (byPrice) enc.ToolPrices = enc.PairVectors = enc.VectorsAgain = enc.JointVectors = enc.AskEveryStart = true;
                     int others = 0;   // blocks with other two vectors than the search found
                     enc.Format = format;
                     var units = new List<byte[]>();
