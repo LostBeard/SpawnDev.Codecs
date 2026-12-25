@@ -39,7 +39,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         Av1ResidualArgs> _residual = null!, _typedResidual = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, Av1ResidualArgs> _chooseTypes = null!;
     private Action<Index1D, ArrayView<byte>, ArrayView<int>, int, int> _takePlane = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
         Av1ResidualArgs> _intraResidual = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, Av1ResidualArgs> _choosePalettes = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _intra = null!;
@@ -581,7 +581,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _dropGains = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1ResidualArgs> _dropChoose = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _dropApply = null!;
-    private MemoryBuffer1D<byte, Stride1D.Dense>? _priceLevels;
+    private MemoryBuffer1D<byte, Stride1D.Dense>? _priceLevels, _intraLevels;
     // SplitTransforms' own passes, and its forms of the others
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, Av1ResidualArgs> _chooseSplits = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _splitResidual = null!;
@@ -819,7 +819,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => _takePlane = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, int>(Av1InterEncodeKernels.SourceKernel),
             async () => _pack = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.PackKernel),
             async () => _intraResidual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>,
+                ArrayView<int>, ArrayView<short>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
                 Av1ResidualArgs>(Av1InterEncodeKernels.IntraResidualKernel),
             async () => { if (UsesLargeIntra) await LoadLargeIntraAsync(); },
             async () => _skip = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.SkipKernel),
@@ -1816,7 +1816,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                         args.FirstStep = step;
                         args.LastStep = !(below8 & IntraStepByStep) ? Av1InterEncodeKernels.IntraSteps : step == 0 ? 1 : Math.Min(step + 2, Av1InterEncodeKernels.IntraSteps);
                         next = args.LastStep == 1 & !halves ? Av1InterEncodeKernels.FirstQuarter : args.LastStep;
-                        _intraResidual(new Index1D(count), _source!.View, _frame!.View, _coefs!.View, _xfInt!.View, _xfShort!.View, _intraTables.View, _mi!.View, args);
+                        _intraResidual(new Index1D(count), _source!.View, _frame!.View, _coefs!.View, _xfInt!.View, _xfShort!.View, _intraTables.View, _mi!.View, _intraLevels!.View,
+                            args);
                         await pacer.LaunchedAsync();
                     }
                 if (large) await ChooseLargeIntraAsync(pacer, args, count);
@@ -3159,6 +3160,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _intraScratchAt = checked((int)(wave * Av1FrameSequentialEncodeKernel.XfIntLength));
         int tileCols16 = Av1InterEncodeKernels.IntraTile(_p, out int tileRows16);
         _intraThreads = (int)Math.Min(wave, (long)tileCount * Math.Min(tileRows16, (tileCols16 + 1) / 2));
+        _intraLevels = _acc.Allocate1D<byte>((long)_intraThreads * Av1FrameSequentialEncodeKernel.LevelsLength);
         _xfInt = _acc.Allocate1D<int>(_intraScratchAt + (long)_intraThreads * (Av1InterEncodeKernels.IntraScratchInts + 4 * 2));   // (then what the four positions of a 32x32 block cost)
         _xfShort = _acc.Allocate1D<short>(wave * Av1FrameSequentialEncodeKernel.XfShortLength);
         // the search's arguments (its mode-info units are 8x8 blocks)
@@ -3266,13 +3268,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _olderMvs = _olderCosts = _olderMvs8 = _olderCosts8 = _aheadMvs = _aheadCosts = _aheadMvs8 = _aheadCosts8 = null;
         _filters?.Dispose(); _filtersNext?.Dispose(); _filterDifferences?.Dispose();
         _filters = _filtersNext = _filterDifferences = null;
-        _coefs?.Dispose(); _xfInt?.Dispose(); _xfShort?.Dispose();
+        _coefs?.Dispose(); _xfInt?.Dispose(); _xfShort?.Dispose(); _intraLevels?.Dispose();
         _prediction?.Dispose(); _largeWork?.Dispose(); _largeBlocks?.Dispose(); _largeRecords?.Dispose(); _inverseScratch?.Dispose(); _priceLevels?.Dispose(); _gains?.Dispose(); _paletteScratch?.Dispose();
         _losslessScratch?.Dispose();
         _priceLevels = null;
         _gains = _paletteScratch = _losslessScratch = null;
         _prediction = _largeWork = _largeBlocks = _largeRecords = _inverseScratch = null;
-        _coefs = _xfInt = null; _xfShort = null;
+        _coefs = _xfInt = null; _xfShort = null; _intraLevels = null;
         _source = null;
         _sourceLuma = _referenceLuma = _half = _quarter = null;
         _key = default;

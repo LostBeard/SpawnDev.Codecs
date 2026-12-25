@@ -24,12 +24,13 @@ internal sealed partial class Av1InterFrameEncoderGpu
 
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _largeIntraResidual = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs, int> _largeIntraTransform = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _largeIntraCost = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1ResidualArgs> _largeIntraCost = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _largeIntraChoose = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs> _largeIntraReconstruct = null!;
     private Task? _largeIntraLoad, _inverseLoad, _coefficientsLoad;
 
     private MemoryBuffer1D<int, Stride1D.Dense>? _largeIntraWork, _largeIntraBlocks, _largeIntraScratch, _largeIntraRecords, _largeIntraInverse;
+    private MemoryBuffer1D<byte, Stride1D.Dense>? _largeIntraLevels;
     private int _largeIntraWave, _largeIntraThreads;
 
     private Task LoadLargeIntraAsync()
@@ -41,7 +42,8 @@ internal sealed partial class Av1InterFrameEncoderGpu
                 ArrayView<int>, Av1ResidualArgs>(Av1LargeIntraKernels.ResidualKernel),
             async () => _largeIntraTransform = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs, int>(
                 Av1LargeIntraKernels.TransformKernel),
-            async () => _largeIntraCost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs>(Av1LargeIntraKernels.CostKernel),
+            async () => _largeIntraCost = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>,
+                Av1ResidualArgs>(Av1LargeIntraKernels.CostKernel),
             async () => _largeIntraChoose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<int>, Av1ResidualArgs>(Av1LargeIntraKernels.ChooseKernel),
             async () => _largeIntraReconstruct = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs>(Av1LargeIntraKernels.ReconstructKernel),
@@ -82,6 +84,7 @@ internal sealed partial class Av1InterFrameEncoderGpu
         _largeIntraWork = _acc.Allocate1D<int>(2L * _largeIntraWave * Av1LargeIntraKernels.CandidateIntsOf(_p));
         _largeIntraBlocks = _acc.Allocate1D<int>(_largeIntraWave * Av1LargeIntraKernels.BlockInts);
         _largeIntraScratch = _acc.Allocate1D<int>((long)_largeIntraThreads * Av1LargeIntraKernels.ScratchInts);
+        _largeIntraLevels = _acc.Allocate1D<byte>((long)_largeIntraThreads * Av1FrameSequentialEncodeKernel.LevelsLength);
         _largeIntraRecords = _acc.Allocate1D<int>(records * Av1TxRec.Stride);
         _largeIntraInverse = _acc.Allocate1D<int>((long)Math.Min(records, Av1ReconKernels.ItxThreads) * Av1Itx.ScratchInts);
     }
@@ -89,6 +92,8 @@ internal sealed partial class Av1InterFrameEncoderGpu
     private void DisposeLargeIntra()
     {
         _largeIntraWork?.Dispose(); _largeIntraBlocks?.Dispose(); _largeIntraScratch?.Dispose(); _largeIntraRecords?.Dispose(); _largeIntraInverse?.Dispose();
+        _largeIntraLevels?.Dispose();
+        _largeIntraLevels = null;
         _largeIntraWork = _largeIntraBlocks = _largeIntraScratch = _largeIntraRecords = _largeIntraInverse = null;
     }
 
@@ -111,7 +116,8 @@ internal sealed partial class Av1InterFrameEncoderGpu
         }
         for (args.FirstStep = 0; args.FirstStep < threads; args.FirstStep += _largeIntraThreads)
         {
-            _largeIntraCost(new Index1D(Math.Min(_largeIntraThreads, threads - args.FirstStep)), _largeIntraWork.View, _largeIntraBlocks!.View, _intraTables.View, _largeIntraScratch!.View, args);
+            _largeIntraCost(new Index1D(Math.Min(_largeIntraThreads, threads - args.FirstStep)), _largeIntraWork.View, _largeIntraBlocks!.View, _intraTables.View, _largeIntraScratch!.View,
+                _coefs!.View, _largeIntraLevels!.View, args);
             await pacer.LaunchedAsync();
         }
         _largeIntraChoose(new Index1D(blocks), _frame!.View, _coefs!.View, _largeIntraWork.View, _largeIntraBlocks!.View, _largeIntraRecords!.View, _intraTables.View, _mi!.View, _xfInt!.View, args);
