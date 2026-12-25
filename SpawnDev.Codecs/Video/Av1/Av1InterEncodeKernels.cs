@@ -3015,7 +3015,7 @@ internal static class Av1InterEncodeKernels
             }
             if (bsize >= Block8x8 && uvMode >= VPred && uvMode <= D67Pred) Symbol(sym, slotBase, ref n, Av1ContextLayout.AngleDeltaCdf + (uvMode - VPred) * 8, angles >> 4, 7);
             bool palettes = constants[MetaAt + Av1FrameMeta.AllowScreenContentTools] != 0 & bsize >= Block8x8;
-            if (palettes) Av1PaletteKernels.SymbolizeModes(sym, slotBase, ref n, mi, loc.SubView(LocInts, Av1PaletteKernels.LocInts), own, a, l, miRow, bsize, p);
+            if (palettes) Av1PaletteKernels.SymbolizeModes(sym, slotBase, ref n, mi, loc.SubView(LocInts, Av1PaletteKernels.LocInts), own, a, l, miRow, bsize, chroma, p);
             // read_filter_intra_mode_info: allowed for DC_PRED up to 32x32, without a luma palette
             if (yMode == DcPred && constants[MetaAt + Av1FrameMeta.EnableFilterIntra] != 0 && (mi[own + Av1Mi.PaletteSize] & 255) == 0)
             {
