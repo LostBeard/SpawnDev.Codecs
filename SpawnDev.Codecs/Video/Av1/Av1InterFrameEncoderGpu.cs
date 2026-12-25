@@ -467,6 +467,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool IntraDepths { get; set; }
 
+    /// <summary>
+    /// How many modes of an intra block's luma are tried in full, with every transform type and, with <see cref="IntraDepths"/>, with smaller transforms, after the one that is the cheapest in one
+    /// transform of its usual type; 0 to 8. With <see cref="IntraModes"/>, IntraTrim and prices.
+    /// </summary>
+    internal int IntraRunners { get; set; }
+
     /// <summary>Whether the blocks of the frame say their transforms' sizes (tx_mode_select).</summary>
     private bool SaysSizes(bool keyFrame) => keyFrame ? _p.BaseQIndex > 0 & UsesDepths : LastSyntax.SelectTransforms;
     private bool UsesDepths => IntraDepths & SplitTransforms & IntraModes & PricesIntra & IntraTrim;
@@ -1895,6 +1901,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
             | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
             | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
+            | (PricesIntra & IntraTrim ? Math.Clamp(IntraRunners, 0, Av1InterEncodeKernels.MostRunners) << Av1InterEncodeKernels.RunnersShift : 0)
             | (UsesDepths & SaysSizes(keyFrame) ? Av1InterEncodeKernels.WithDepths : 0) | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0) | (halves ? Av1InterEncodeKernels.WithIntraHalves : 0);
         // with blocks of 32x32 the waves go by those: each one's four positions, then whether it is one block instead
         bool large = keyFrame & UsesLargeIntra;

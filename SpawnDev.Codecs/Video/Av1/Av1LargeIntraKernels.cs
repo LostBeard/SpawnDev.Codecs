@@ -11,7 +11,7 @@
 //      directions its quarters took; what the source leaves over.
 //   2. Transform (thread = coefficient), columns, then rows, as the sum it is (Av1LargeTransformKernels.TransformKernel says why).
 //   3. Cost (thread = candidate): the levels that cost the least, by the price of their symbols (Av1LevelChoice).
-//      Then, where blocks say their transforms' size: luma in four transforms of 16x16, each predicted from those before it, in the mode that is the cheapest with one (PickKernel, then
+//      Then, where blocks say their transforms' size: luma in four transforms of 16x16, each predicted from those before it, in the modes that are the cheapest with one (PickKernel, then
 //      Av1InterEncodeKernels.IntraResidualKernel, whose passes those of a smaller block are, too).
 //   4. Choice (thread = block): the cheapest mode for luma, then for chroma, against what the quarters cost. Where the block wins: its prediction, levels and mode info
 //      take the quarters' places.
@@ -225,7 +225,7 @@ internal static class Av1LargeIntraKernels
         Av1InterEncodeKernels.SetLong(blocks, record + CostsAt + 2 * candidate, cost);
     }
 
-    /// <summary>The candidate of the least cost with what its mode costs, of luma's (<paramref name="group"/> 0) or of chroma's, beside luma's candidate <paramref name="luma"/>.</summary>
+    /// <summary>The candidate of the least cost with what its mode costs, of luma's (<paramref name="group"/> 0) or of chroma's, beside the luma mode <paramref name="luma"/>.</summary>
     private static int Cheapest(ArrayView<int> blocks, int record, ArrayView<int> tab, ArrayView<int> mi, Av1ResidualArgs args, int cell, int above, int left, int group, int luma, out long least)
     {
         least = long.MaxValue;
@@ -236,7 +236,7 @@ internal static class Av1LargeIntraKernels
             if (choice != 0)
             {
                 int price = Av1InterEncodeKernels.ModePrice(tab, args.PricesAt, mi, cell, above, left, group, Block32x32, args.Modes, (choice & 255) - 1, (choice >> 8) - 3, -1, 0, 0,
-                    (blocks[record + ModesAt + luma] & 255) - 1);
+                    luma);
                 long cost = Av1InterEncodeKernels.Long(blocks, record + CostsAt + 2 * candidate) + ((long)args.Lambda * price >> 9);
                 if (cost < least) { least = cost; chosen = candidate; }
             }
@@ -245,12 +245,13 @@ internal static class Av1LargeIntraKernels
     }
 
     /// <summary>
-    /// Thread = block: its cheapest luma mode, and what the levels and errors of four transforms may cost at most, to its thread's place in <paramref name="scratch"/>, where
-    /// Av1InterEncodeKernels.IntraResidualKernel tries them.
+    /// Thread = block: its luma modes in line (Av1InterEncodeKernels.Line) by what they cost with one transform, and what luma may cost with four at most, to its thread's place in
+    /// <paramref name="scratch"/>, where Av1InterEncodeKernels.IntraResidualKernel tries them.
     /// </summary>
     public static void PickKernel(Index1D i, ArrayView<int> blocks, ArrayView<int> tab, ArrayView<int> mi, ArrayView<int> scratch, Av1ResidualArgs args)
     {
-        int record = i * BlockInts, joinedAt = args.ScratchStart + i * Av1InterEncodeKernels.IntraScratchInts + Av1InterEncodeKernels.JoinedAt;
+        int record = i * BlockInts, threadAt = args.ScratchStart + i * Av1InterEncodeKernels.IntraScratchInts, joinedAt = threadAt + Av1InterEncodeKernels.JoinedAt;
+        int lineAt = threadAt + Av1InterEncodeKernels.RunnersAt, runners = args.Modes >> Av1InterEncodeKernels.RunnersShift & 15;
         scratch[joinedAt] = 0;
         if (blocks[record] == 0) return;
         Av1InterEncodeKernels.IntraPosition(args.P, args.Diagonal, args.Start + i, 1, out int miRow, out int miCol);
@@ -259,14 +260,20 @@ internal static class Av1LargeIntraKernels
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out _);
         int cell = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         int above = miRow > tile.TileMiRowStart ? cell - p.FrameMiCols * Av1Mi.Stride : -1, left = miCol > tile.TileMiColStart ? cell - Av1Mi.Stride : -1;
-        int chosen = Cheapest(blocks, record, tab, mi, args, cell, above, left, 0, 0, out _), sizes = 0;
-        for (int depth = 0; depth < 2; depth++)
+        for (int k = -1; k < PlaneCandidates; k++)
         {
-            int price = Av1InterEncodeKernels.DepthPrice(tab, args.PricesAt, mi, tile, miRow, miCol, Block32x32, Units4, Units4, depth);
-            sizes += depth == 0 ? price : -price;
+            int choice = k < 0 ? 0 : blocks[record + ModesAt + k];
+            long cost = 0, price = 0;
+            if (choice != 0)
+            {
+                price = (long)args.Lambda * Av1InterEncodeKernels.ModePrice(tab, args.PricesAt, mi, cell, above, left, 0, Block32x32, args.Modes, (choice & 255) - 1, (choice >> 8) - 3, -1, 0, 0) >> 9;
+                cost = Av1InterEncodeKernels.Long(blocks, record + CostsAt + 2 * k) + price;
+            }
+            if (k < 0 | choice != 0) Av1InterEncodeKernels.Line(scratch, lineAt, runners, choice, cost, price);   // (first emptied)
         }
-        scratch[joinedAt] = blocks[record + ModesAt + chosen];
-        Av1InterEncodeKernels.SetLong(scratch, joinedAt + 1, Av1InterEncodeKernels.Long(blocks, record + CostsAt + 2 * chosen) + ((long)args.Lambda * sizes >> 9));
+        scratch[joinedAt] = 1;
+        Av1InterEncodeKernels.SetLong(scratch, joinedAt + 1, Av1InterEncodeKernels.Long(scratch, lineAt + 1)
+            + ((long)args.Lambda * Av1InterEncodeKernels.DepthPrice(tab, args.PricesAt, mi, tile, miRow, miCol, Block32x32, Units4, Units4, 0) >> 9));
     }
 
     /// <summary>
@@ -287,26 +294,34 @@ internal static class Av1LargeIntraKernels
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out _);
         int cell = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         int above = miRow > tile.TileMiRowStart ? cell - p.FrameMiCols * Av1Mi.Stride : -1, left = miCol > tile.TileMiColStart ? cell - Av1Mi.Stride : -1;
-        int groups = p.Monochrome != 0 ? 1 : 2, chosenLuma = 0, chosenChroma = PlaneCandidates;
-        long total = 0;
-        for (int group = 0; group < groups; group++)
-        {
-            int chosen = Cheapest(blocks, record, tab, mi, args, cell, above, left, group, chosenLuma, out long least);
-            if (group == 0) chosenLuma = chosen;
-            else chosenChroma = chosen;
-            total += least;
-        }
         // luma in four transforms, where that costs less
         int threadAt = args.ScratchStart + i * Av1InterEncodeKernels.IntraScratchInts, joinedAt = threadAt + Av1InterEncodeKernels.JoinedAt, lumaAt = threadAt + Av1InterEncodeKernels.JoinedLumaAt;
         bool sizes = (args.Modes & Av1InterEncodeKernels.WithDepths) != 0, four4 = sizes && scratch[joinedAt] != 0;
-        if (four4) total += Av1InterEncodeKernels.Long(scratch, joinedAt + 1) - Av1InterEncodeKernels.Long(blocks, record + CostsAt + 2 * chosenLuma);
+        int groups = p.Monochrome != 0 ? 1 : 2, chosenLuma = 0, chosenChroma = PlaneCandidates, y = 0;
+        long total = 0;
+        for (int group = 0; group < groups; group++)
+        {
+            int chosen = Cheapest(blocks, record, tab, mi, args, cell, above, left, group, (y & 255) - 1, out long least);
+            if (group == 0)
+            {
+                chosenLuma = chosen;
+                y = blocks[record + ModesAt + chosen];
+                if (four4)
+                {
+                    y = scratch[joinedAt];
+                    least = Av1InterEncodeKernels.Long(scratch, joinedAt + 1);
+                }
+            }
+            else chosenChroma = chosen;
+            total += least;
+        }
         long quarters = 0;
         for (int k = 0; k < 4; k++) quarters += Av1InterEncodeKernels.Long(scratch, args.CostsAt + (i * 4 + k) * 2);
         // one block says so, and that it is not skipped; four say that they are (the rest is in what they cost)
         var prices = tab.SubView(args.PricesAt, Av1LargeTransformKernels.PricesLength);
         int skips = (above >= 0 ? mi[above + Av1Mi.Skip] : 0) + (left >= 0 ? mi[left + Av1Mi.Skip] : 0);
         int whole = Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, 2, 0) + Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(0, Av1ContextLayout.SkipTxfmCdfs + skips * 3, 2));
-        if (sizes) whole += Av1InterEncodeKernels.DepthPrice(tab, args.PricesAt, mi, tile, miRow, miCol, Block32x32, Units4, Units4, four4 ? 1 : 0);
+        if (sizes & !four4) whole += Av1InterEncodeKernels.DepthPrice(tab, args.PricesAt, mi, tile, miRow, miCol, Block32x32, Units4, Units4, 0);   // (four transforms' is in what they cost)
         int four = Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, 2, 3);
         if (total + ((long)args.Lambda * (whole - four) >> 9) >= quarters)
         {
@@ -318,14 +333,13 @@ internal static class Av1LargeIntraKernels
         int levelsAt = args.LevelsAt + Av1LargeTransformKernels.Block32At(p, miRow, miCol), samplesAt = args.Half + i * SamplesOf(p);
         if (four4)
         {
-            // their levels are in place, row by row: column by column, as large blocks have them; the samples come from the scratch
+            // their levels row by row to column by column, as large blocks have them
+            int at = Av1InterEncodeKernels.PlaneAt(p, 0, miRow, miCol, out int stride);
             for (int n = 0; n < 1024; n++)
             {
-                int row = n >> 4 & 15, col = n & 15, a = levelsAt + n, b = levelsAt + (n & ~255) + col * 16 + row;
-                if (col > row) (coefs[a], coefs[b]) = (coefs[b], coefs[a]);
+                coefs[levelsAt + (n & ~255) + (n & 15) * 16 + (n >> 4 & 15)] = scratch[lumaAt + 1152 + n];
+                frame[at + (n >> 5) * stride + (n & 31)] = scratch[lumaAt + n];
             }
-            int at = Av1InterEncodeKernels.PlaneAt(p, 0, miRow, miCol, out int stride);
-            for (int n = 0; n < 1024; n++) frame[at + (n >> 5) * stride + (n & 31)] = scratch[lumaAt + n];
             for (int n = 0; n < 64; n++) any |= scratch[lumaAt + 1024 + n];
             blocks[record + ContextsAt] = 0;
         }
@@ -355,7 +369,7 @@ internal static class Av1LargeIntraKernels
             Av1InterEncodeKernels.PredictIntra(frame, at, stride, tab, scratch, sAt, Av1LargeTransformKernels.TxOf(w, h), mode, delta * 3, -1,
                 (args.Modes & Av1InterEncodeKernels.WithEdgeFilter) != 0, edge, plane, w, h, Block32x32, miRow, miCol, tile, p);
         }
-        int y = blocks[record + ModesAt + chosenLuma], uv = p.Monochrome != 0 ? 1 | 3 << 8 : blocks[record + ModesAt + chosenChroma];
+        int uv = p.Monochrome != 0 ? 1 | 3 << 8 : blocks[record + ModesAt + chosenChroma];
         for (int k = 0; k < Units4 * Units4; k++)
         {
             int row = miRow + (k >> 3), col = miCol + (k & 7), m = (row * p.FrameMiCols + col) * Av1Mi.Stride;
