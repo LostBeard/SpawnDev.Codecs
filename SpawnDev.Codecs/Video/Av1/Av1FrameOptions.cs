@@ -50,6 +50,38 @@ public readonly record struct Av1QuantizerDeltas(int YDc = 0, int UDc = 0, int U
     }
 }
 
+/// <summary>
+/// Quantizer matrices of an AV1 film: high frequencies, whose errors are seen less, get coarser steps than low ones. A frame has one of 16 levels for luma and one for chroma, from 0, the steepest, to
+/// 15, which is flat; by its quantizer index, <see cref="Least"/> at the finest and <see cref="Most"/> at the coarsest, as libaom's qm-min and qm-max say. By PSNR such a film is worse at the same
+/// size; measures that weigh what is seen, such as SSIMULACRA 2, prefer it.
+/// </summary>
+public readonly record struct Av1QuantizerMatrices(int Least = 5, int Most = 9)
+{
+    /// <summary>The matrices of <see cref="Least"/> 5 and <see cref="Most"/> 9, libaom's own choice.</summary>
+    public Av1QuantizerMatrices() : this(5, 9) { }
+
+    /// <summary>aom_get_qmlevel.</summary>
+    internal int LevelAt(int qIndex) => Least + Math.Clamp(qIndex, 0, 255) * (Most + 1 - Least) / 256;
+
+    internal void Check()
+    {
+        if (Least is < 0 or > 15 || Most is < 0 or > 15 || Least > Most)
+            throw new ArgumentOutOfRangeException(nameof(Av1QuantizerMatrices), "The levels of AV1 quantizer matrices are 0 .. 15, Least at most Most.");
+    }
+}
+
+/// <summary>What a frame's quantizers have besides its quantizer index.</summary>
+internal readonly record struct Av1PlaneQuantizers(Av1QuantizerDeltas Deltas, Av1QuantizerMatrices? Matrices = null)
+{
+    /// <summary>The levels of the frame's matrices for Y, U and V; null: it has none.</summary>
+    public (int Y, int U, int V)? LevelsAt(int qIndex)
+    {
+        if (Matrices is not { } m || qIndex == 0) return null;
+        int u = m.LevelAt(qIndex + Deltas.UAc);
+        return (m.LevelAt(qIndex), u, Deltas.Separate ? m.LevelAt(qIndex + (Deltas.VAc ?? Deltas.UAc)) : u);
+    }
+}
+
 /// <summary>A frame's loop filter as its header has it: the levels (0 .. 63) of luma's vertical and horizontal edges (both 0: nothing is filtered), of U and of V, and what else it has.</summary>
 internal readonly record struct Av1FilterLevels(int Vertical, int Horizontal, int U, int V, Av1FilterOptions? Options = null)
 {

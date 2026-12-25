@@ -235,13 +235,16 @@ internal static class Av1LargeTransformKernels
     /// takes the coefficients' place.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void LevelsKernel(Index1D i, ArrayView<int> coefs, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
+    public static void LevelsKernel(Index1D i, ArrayView<int> tab, ArrayView<int> coefs, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
     {
-        int block = Locate(i, a, out int plane, out int w, out int h, out int start, out _, out _);
+        int block = Locate(i, a, out int plane, out int w, out int h, out int start, out int col, out int row);
         if (blocks[block * BlockInts] == 0) return;
         int dc = plane == 0 ? a.QDc : plane == 1 ? a.P.UDc : a.P.VDc, ac = plane == 0 ? a.QAc : plane == 1 ? a.P.UAc : a.P.VAc;
-        int c = work[i], q = i == start ? dc : ac, scale = Scale(w * h), level = Av1ForwardQuantizerGpu.LevelOf(Abs(c) << scale, q, a.DeadZone);
-        int value = ((level * q) & 0xFFFFFF) >> scale, most = 1 << (7 + a.P.BitDepth);   // read_coeffs_txb's
+        int c = work[i], q = i == start ? dc : ac, scale = Scale(w * h), high = h < 32 ? h : 32;   // (of 64 points the lower 32 frequencies are coded, with the matrix of 32)
+        int matrixAt = (col < 32) & (row < 32) ? Av1InterEncodeKernels.MatrixOf(a.P, tab, plane, w, h, 0) : -1, step = Av1InterEncodeKernels.StepOf(tab, matrixAt, col * high + row, q);
+        // the level that its own step gives: as Av1InterEncodeKernels.ThroughMatrix makes it for the smaller transforms
+        int level = Av1ForwardQuantizerGpu.LevelOf(Abs(c) << scale, step, a.DeadZone);
+        int value = (int)(((long)level * step) & 0xFFFFFF) >> scale, most = 1 << (7 + a.P.BitDepth);   // read_coeffs_txb's
         coefs[a.LevelsAt + a.Half + i] = c < 0 ? -level : level;
         work[i] = c < 0 ? (value > most ? -most : -value) : value >= most ? most - 1 : value;
     }

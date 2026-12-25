@@ -355,6 +355,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>What is added to a frame's quantizer index for luma DC and for chroma. The default: nothing.</summary>
     internal Av1QuantizerDeltas QuantizerDeltas;
 
+    /// <summary>The frames have quantizer matrices. Null: every coefficient has its plane's step.</summary>
+    internal Av1QuantizerMatrices? Matrices;
+
+    /// <summary>The inter blocks' residual comes from the pass that knows transform types, which alone knows matrices.</summary>
+    private bool TypedResiduals => TransformTypes | Matrices != null;
+
     /// <summary>The loop filter gets levels of its own for each direction of edges, for U and for V: how many times it looks closer (<see cref="Av1LoopFilterGpu.Rounds"/>).</summary>
     internal int FilterLevelRounds;
 
@@ -487,7 +493,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int> _transform = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _choose = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1LargeTransformArgs, int> _price = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidateLevels = null!, _place = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _place = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _candidateLevels = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _records = null!, _keep = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _inverse = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs> _largeReconstruct = null!;
@@ -676,10 +683,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The passes for the inter blocks' residual that the options use, but for <see cref="LoadSplitsAsync"/>'s.</summary>
     private async Task LoadResidualsAsync()
     {
-        bool loaded = (TransformTypes ? _typedResidual : _residual) != null & (_dropChoose != null | DropLambdaDivisor == 0) & (_price != null | !LargeTransforms);
+        bool loaded = (TypedResiduals ? _typedResidual : _residual) != null & (_dropChoose != null | DropLambdaDivisor == 0) & (_price != null | !LargeTransforms);
         if (SplitTransforms | loaded) return;
         await KernelLoadBatch.TogetherAsync(_acc,
-            async () => { if (TransformTypes) await LoadTypedResidualAsync(); else await LoadPlainResidualAsync(); },
+            async () => { if (TypedResiduals) await LoadTypedResidualAsync(); else await LoadPlainResidualAsync(); },
             async () => { if (DropLambdaDivisor > 0) await LoadDropChoiceAsync(); },
             async () => { if (LargeTransforms) await LoadLargePriceAsync(); });
     }
@@ -1126,7 +1133,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => _largeResidual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1LargeTransformArgs>(Av1LargeTransformKernels.ResidualKernel),
             async () => _transform = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeTransformKernels.TransformKernel),
-            async () => _candidateLevels = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.LevelsKernel),
+            async () => _candidateLevels = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.LevelsKernel),
             async () => _choose = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1LargeTransformArgs>(Av1LargeTransformKernels.ChooseKernel),
             async () => _keep = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.KeepKernel),
@@ -1306,7 +1313,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             var pacer = new LaunchPacer(_acc);
             if (LastSyntax.AllTypes) await ChooseTypesAsync(pacer, qDc, qAc);
             if (LastSyntax.SelectTransforms) await ChooseSplitsAsync(pacer, qDc, qAc);
-            var residual = LastSyntax.SelectTransforms ? _splitResidual : LastSyntax.AllTypes ? _typedResidual : _residual;
+            var residual = LastSyntax.SelectTransforms ? _splitResidual : LastSyntax.AllTypes | Matrices != null ? _typedResidual : _residual;
             for (int at = 0; at < positions; at += wave)
             {
                 residual(new Index1D(Math.Min(wave, positions - at)), _source.View, _frame!.View, _coefs!.View,
@@ -1750,10 +1757,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int bOffset, bLen;
         byte[] framing = keyFrame
             ? Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
-                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, QuantizerDeltas)
+                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices))
             : Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
                 LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax,
-                new(_hint, _references.Hints), FilmGrain, GrainFrom(), QuantizerDeltas);
+                new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices));
         if (_blob == null || _blob.Length < framing.Length)
         {
             _blob?.Dispose();
@@ -2211,7 +2218,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 _transform(samples, _largeWork.View, _cosines!.View, _largeBlocks.View, a, pass);
                 await pacer.LaunchedAsync();
             }
-            _candidateLevels(samples, _coefs!.View, _largeBlocks.View, _largeWork.View, a);
+            _candidateLevels(samples, _tables.View, _coefs!.View, _largeBlocks.View, _largeWork.View, a);
             for (int first = 0; first < blocks * Av1LargeTransformKernels.PricedPlanes; first += PriceWave)
             {
                 price(new Index1D(Math.Min(PriceWave, blocks * Av1LargeTransformKernels.PricedPlanes - first)), _tables.View, _prices!.View, _mi.View, _coefs.View, _largeBlocks.View,
@@ -2668,6 +2675,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _p.UDc = Av1DequantTables.DcQuantQtx(index, d.UDc, bits); _p.UAc = Av1DequantTables.AcQuantQtx(index, d.UAc, bits);
         _p.VDc = Av1DequantTables.DcQuantQtx(index, d.VDc ?? d.UDc, bits); _p.VAc = Av1DequantTables.AcQuantQtx(index, d.VAc ?? d.UAc, bits);
         long luma = (long)AcStep(index) * AcStep(index);
+        _p.Matrices = new Av1PlaneQuantizers(QuantizerDeltas, Matrices).LevelsAt(index) is { } m ? (15 - m.Y) | (15 - m.U) << 4 | (15 - m.V) << 8 : 0;
         _p.UWorth = (int)Math.Max(1, (256L * _p.UAc * _p.UAc + luma / 2) / luma);
         _p.VWorth = (int)Math.Max(1, (256L * _p.VAc * _p.VAc + luma / 2) / luma);
     }

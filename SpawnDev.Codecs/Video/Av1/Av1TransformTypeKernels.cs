@@ -47,6 +47,7 @@ internal static class Av1TransformTypeKernels
                     int w = w4 * 4 >> Av1InterEncodeKernels.SsX(p, plane), h = h4 * 4 >> Av1InterEncodeKernels.SsY(p, plane), n = w * h, any = 0;
                     Av1InterEncodeKernels.Residual(src, prediction, residual, miRow, miCol, plane, w, h, p, out _);
                     Av1ForwardTypedGpu.Forward2d(residual, work, 0, n, 2 * n, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type]);
+                    Av1InterEncodeKernels.ThroughMatrix(work, tab, Av1InterEncodeKernels.MatrixOf(p, tab, plane, w, h, type), w, h);
                     var q = Av1InterEncodeKernels.OfPlane(args, plane);
                     for (int c = 0; c < n; c++) work[KeptAt + c] = work[c];
                     if ((args.Modes & WithTrim) != 0) Av1InterEncodeKernels.QuantizeTrimmed(work, w, h, q.QDc, q.QAc, q.Lambda, args.DeadZone, 0);

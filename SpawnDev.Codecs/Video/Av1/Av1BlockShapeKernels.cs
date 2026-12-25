@@ -200,6 +200,7 @@ internal static class Av1BlockShapeKernels
         int n = w * h;
         args = Av1InterEncodeKernels.OfPlane(args, plane);
         Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, 0, 0);
+        Av1InterEncodeKernels.ThroughMatrix(ints, tab, Av1InterEncodeKernels.MatrixOf(args.P, tab, plane, w, h, 0), w, h);
         for (int c = 0; c < n; c++) ints[KeptAt + c] = ints[c];
         if (trim) Av1InterEncodeKernels.QuantizeTrimmed(ints, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0);
         else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, n, args.QDc, args.QAc, args.DeadZone);

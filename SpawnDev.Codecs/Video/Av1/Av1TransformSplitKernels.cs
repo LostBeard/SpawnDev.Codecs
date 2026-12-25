@@ -56,6 +56,7 @@ internal static class Av1TransformSplitKernels
                 int type = own ? ownType : 0;
                 Av1InterEncodeKernels.Residual(src, prediction, residual, miRow + r4, miCol + c4, 0, w, h, p, out _);
                 Av1ForwardTypedGpu.Forward2d(residual, work, 0, n, 2 * n, w, h, type == 0 ? 0 : tab[Av1Tables.VtxTab + type], type == 0 ? 0 : tab[Av1Tables.HtxTab + type]);
+                Av1InterEncodeKernels.ThroughMatrix(work, tab, Av1InterEncodeKernels.MatrixOf(args.P, tab, 0, w, h, type), w, h);
                 for (int c = 0; c < n; c++) work[KeptAt + c] = work[c];
                 if ((args.Modes & WithTrim) != 0) Av1InterEncodeKernels.QuantizeTrimmed(work, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0);
                 else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(work, 0, n, args.QDc, args.QAc, args.DeadZone);
