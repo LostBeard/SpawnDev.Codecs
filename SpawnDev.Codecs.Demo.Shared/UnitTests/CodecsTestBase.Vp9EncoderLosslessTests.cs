@@ -158,7 +158,7 @@ public abstract partial class CodecsTestBase
                 $"its squared error {Enumerable.Range(0, n).Sum(k => SquaredError(keys.Pictures[k], lossy.Pictures[k]))}");
             await ThrowsAsync<ArgumentException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { FrameChannels = 1, QIndex = 0, VideoBitrate = 500_000 }));
             await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { FrameChannels = 1, QIndex = 256 }));
-            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { FrameChannels = 1, Codec = VideoCodec.Av1, QIndex = 0 }));
+            await ThrowsAsync<ArgumentOutOfRangeException>(() => enc.EncodeAsync(frames, w, h, 24, 1, null, new VideoFileEncodeOptions { FrameChannels = 1, Codec = VideoCodec.Av1, QIndex = -1 }));
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }
