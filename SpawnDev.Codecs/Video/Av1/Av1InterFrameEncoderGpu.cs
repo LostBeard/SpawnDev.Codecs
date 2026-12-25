@@ -69,8 +69,18 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, int>? _meanActivity;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>? _segmentsByActivity;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, int>? _countSegments;
-    private Action<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>? _settleSegments;
-    private MemoryBuffer1D<int, Stride1D.Dense>? _activity, _segmentCounts;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _settleSegments;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _lastMap, _priceMap;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>>? _codeMap;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _keepMap;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _activity, _segmentCounts, _mapState;
+    // the map of the frame in every slot that has segments, where its probabilities are (ContextPlace); which places have one of a frame of this size; where the one is that the frame's
+    // is compared with (-1: none); how it is coded, once it is known; whether _constants have a frame's that was compared
+    private MemoryBuffer1D<int, Stride1D.Dense>? _keptMaps;
+    private readonly bool[] _hasMap = new bool[8];
+    private int _mapFrom = -1;
+    private Task<int[]>? _mapCoding;
+    private bool _mapCoded;
     private int _segmentMapAt;   // in _constants
     // superblocks with quantizers and filter levels of their own; the steps of every quantizer index, for them and for segments
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1SuperblockArgs>? _placeSuperblocks;
@@ -85,6 +95,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>Segments of the picture with quantizers and loop filter levels of their own. Null: none. May change between frames.</summary>
     internal Av1Segments? Segments;
+
+    /// <summary>How the last frame's map of segments was coded.</summary>
+    internal Av1SegmentMap LastSegmentMap { get; private set; }
+
+    /// <summary>A frame's map of segments may be coded against that of the frame it goes on from, where that takes fewer bits.</summary>
+    internal bool MapsAgainstLast = true;
 
     /// <summary>Where the next frame's part of <see cref="Av1Segments.Map"/> starts.</summary>
     internal int SegmentMapStart;
@@ -1609,6 +1625,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (splitCount != null && (await splitCount).Sum() == 0) SetSyntax(LastSyntax with { SelectTransforms = false });
 
         KeepVectors(target);
+        KeepSegments(target);
         int length = await EncodeSymbolsAsync(width, height, tiles, output, target);
         _undo = before;
         KeepFrame(target);
@@ -2049,9 +2066,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             await ReconstructIntraAsync(new LaunchPacer(_acc), DcStep(_p.BaseQIndex), AcStep(_p.BaseQIndex), keyFrame: true);
             FindSkipped(keyFrame: true);
             _keyFrameSizes = SaysSizes(keyFrame: true) && (await _splitCount.CopyToHostAsync()).Sum() > 0;
-            SettleQuantizers();
+            SettleQuantizers(keyFrame: true);
         }
         await FilterAsync(keyFrame: true);
+        KeepSegments(target);
         int length = await EncodeSymbolsAsync(_p.Width, _p.Height, tiles, output, target, keyFrame: true);
         KeepFrame(target);
         _hasReference = true;
@@ -2128,7 +2146,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices, LastSegments, Superblocks: LastSuperblocks), RenderSize, FrameParallel, Largest, _keyFrameSizes)
             : Av1KeyframeFraming.BuildInterFramingBlob(Shown.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
                 LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _intraOnly ? LastSyntax with { SelectTransforms = _keyFrameSizes } : LastSyntax,
-                new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices, LastSegments, LastSegments != null && LastSegments.Same(_references.Segments[LastSyntax.Slots.Last]), LastSuperblocks), RenderSize, Largest,
+                new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices, LastSegments, LastSegments != null && LastSegments.Same(_references.Segments[LastSyntax.Slots.Last]), LastSuperblocks, LastSegmentMap), RenderSize, Largest,
                 _intraOnly ? 0 : SizeOf(_references));
         if (_blob == null || _blob.Length < framing.Length)
         {
@@ -2745,20 +2763,56 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// What a decoder has for skipped blocks, which do not say it: the segment it predicts, the quantizer and filter levels of the superblock before. Once all blocks have their sizes and
     /// skip flags, before the loop filter.
     /// </summary>
-    private void SettleQuantizers()
+    private void SettleQuantizers(bool keyFrame = false)
     {
         if (_p.SuperblocksAt != 0)
         {
             _settleSuperblocks!(new Index1D(_tiles.TileCount), _constants!.View, _mi!.View, _p);
             if (LastSuperblocks.FilterStep != 0) _superblockLevels!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _constants.View, _mi.View, _p);
         }
-        if (LastSegments is { BeforeSkip: false }) _settleSegments!(new Index1D(_tiles.TileCount), _mi!.View, _p);
+        _mapFrom = -1;
+        _mapCoding = null;
+        if (LastSegments is not { } segments) return;
+        int cells = _p.FrameMiCols * _p.FrameMiRows, everyBlock = segments.BeforeSkip ? 1 : 0;
+        if (MapsAgainstLast && Continues(keyFrame) && _hasMap[_references.Context] && _references.Segments[LastSyntax.Slots.Last] != null) _mapFrom = _references.Context * cells;
+        bool compared = _mapFrom >= 0;
+        if (compared)
+        {
+            _mapState!.View.MemSetToZero();
+            _lastMap!(new Index1D(cells), _mi!.View, _keptMaps!.View, _mapState.View, _p, _mapFrom, everyBlock);
+        }
+        if (everyBlock == 0) _settleSegments!(new Index1D(_tiles.TileCount), _mi!.View, _mapState!.View, _p, compared ? 1 : 0);
+        if (compared)
+        {
+            StartPrices();
+            _priceMap!(new Index1D(cells), _mi!.View, _prices!.View, _mapState!.View, _p, everyBlock, segments.Last + 1);
+            _codeMap!(new Index1D(1), _mapState.View, _constants!.View);
+            _mapCoding = _mapState.CopyToHostAsync();
+        }
+        else if (_mapCoded)
+        {
+            _fill(new Index1D(1), _constants!.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegUpdateMap, 1), 1);
+            _fill(new Index1D(1), _constants.View.SubView(Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegTemporalUpdate, 1), 0);
+        }
+        _mapCoded = compared;
+    }
+
+    /// <summary>The map of the frame's segments as a decoder has it, for the frames that go on from it. It takes the slot <paramref name="target"/>.</summary>
+    private void KeepSegments(int target)
+    {
+        if (LastSegments == null | !AdaptProbabilities) return;   // (without its probabilities no frame goes on from it)
+        int cells = _p.FrameMiCols * _p.FrameMiRows, place = ContextPlace(target);
+        _keptMaps ??= _acc.Allocate1D<int>((long)Math.Max(2, _slotCount) * cells);
+        _keepMap!(new Index1D(cells), _mi!.View, _keptMaps.View, _mapState!.View, _mapFrom, place * cells);
+        _hasMap[place] = true;
     }
 
     private async Task LoadSegmentsAsync()
     {
         if (_settleSegments != null) return;
         _segmentCounts ??= _acc.Allocate1D<int>(Av1Segments.Count);
+        _mapState ??= _acc.Allocate1D<int>(Av1SegmentKernels.StateInts);
+        _mapState.View.MemSetToZero();
         var a = _acc;
         await KernelLoadBatch.TogetherAsync(a,
             async () => _placeSegments = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<int>, int, int>(Vp9.Vp9SegmentKernels.PlaceKernel),
@@ -2766,7 +2820,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => _meanActivity = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int>(Vp8.Vp8InterEncodeKernels.MeanActivityKernel),
             async () => _segmentsByActivity = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int, int, int>(Vp9.Vp9SegmentKernels.ByActivityKernel),
             async () => _countSegments = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, int>(Av1SegmentKernels.CountKernel),
-            async () => _settleSegments = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1SegmentKernels.SettleKernel));
+            async () => _lastMap = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1SegmentKernels.LastMapKernel),
+            async () => _priceMap = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1SegmentKernels.PriceKernel),
+            async () => _codeMap = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Av1SegmentKernels.CodingKernel),
+            async () => _keepMap = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Av1SegmentKernels.KeepKernel),
+            async () => _settleSegments = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1SegmentKernels.SettleKernel));
     }
 
     /// <summary>Four blocks of one vector without coefficients become one of 8 &lt;&lt; <paramref name="log2"/> pixels.</summary>
@@ -3056,6 +3114,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         }
 
         int cap = Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.Chroma);
+        LastSegmentMap = LastSegments != null & _mapCoding != null ? (Av1SegmentMap)(await _mapCoding!)[Av1SegmentKernels.Coding] : Av1SegmentMap.Alone;
         var (blob, bOffset, bLen) = Framing(keyFrame && !_intraOnly);
         _obu.Run(blob, _tile.View, _tileLen.View, _tileOff!.View, output, _outLen.View, bOffset, bLen, tileCount, _tileStride, cap);
         if (AdaptProbabilities)
@@ -3220,6 +3279,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _slotInts = _slotCount == 1 ? _frameInts : (_frameInts + 63) & ~63;   // where WebGPU can bind a view
         System.Array.Clear(_placed);
         System.Array.Clear(_hasVectors);
+        System.Array.Clear(_hasMap);
+        _mapCoded = false;
         _hints = UsesOrderHints;
         _weights = UsesDistanceWeights;
         _earlier = UsesEarlierVectors;
@@ -3426,6 +3487,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _shapes?.Dispose(); _keptInfo?.Dispose();
         _shapes = _keptInfo = null;
         _keptVectors?.Dispose(); _keptVectors = null;
+        _keptMaps?.Dispose(); _keptMaps = null;
         _mvsNext?.Dispose(); _costs?.Dispose(); _mvs8?.Dispose(); _mvs8Next?.Dispose(); _costs8?.Dispose(); _modes?.Dispose(); _modeScratch?.Dispose();
         _source?.Dispose(); _sourceLuma?.Dispose(); _referenceLuma?.Dispose(); _half?.Dispose(); _quarter?.Dispose();
         _reference = _frame = _meta = _noMask = _mvs = _mvsNext = _costs = _mvs8 = _mvs8Next = _costs8 = _searchArgs = _modes = _modeScratch = null;
@@ -3454,6 +3516,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         DisposeFrameBuffers();
         _scaler?.Dispose();
         _sym?.Dispose(); _levels?.Dispose();
-        _activity?.Dispose(); _segmentCounts?.Dispose(); _pairVectorCount.Dispose(); _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _maskCount.Dispose(); _alternativeCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _activity?.Dispose(); _segmentCounts?.Dispose(); _mapState?.Dispose(); _pairVectorCount.Dispose(); _shapeCount.Dispose(); _splitCount.Dispose(); _warpCount.Dispose(); _maskCount.Dispose(); _alternativeCount.Dispose(); _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _vectorCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }

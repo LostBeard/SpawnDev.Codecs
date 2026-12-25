@@ -8,6 +8,9 @@
 //
 // A block that is skipped says nothing of its segment, unless a feature of the frame asks for it before the skip flag (AV1: any but quantizer and filter levels): it has the one a
 // decoder predicts from its neighbours. SettleKernel gives it that one, before the loop filter and the next blocks' predictions look at it.
+//
+// A frame that goes on from another can code its map against that one's (Av1SegmentMap): every block first says whether it has the segment the last map has there, or, where all of
+// them have, the frame says so once. LastMapKernel, PriceKernel and CodingKernel find the cheapest way; KeepKernel keeps the map a decoder then has.
 
 using System.Linq;
 using ILGPU;
@@ -122,8 +125,93 @@ internal sealed record Av1FrameSegments(int[] Mask, int[] Data)
     public bool Same(Av1FrameSegments? other) => other != null && Mask.AsSpan().SequenceEqual(other.Mask) && Data.AsSpan().SequenceEqual(other.Data);
 }
 
+/// <summary>How a frame codes its segments' map.</summary>
+internal enum Av1SegmentMap
+{
+    /// <summary>Every block's segment, by its neighbours'.</summary>
+    Alone = 0,
+    /// <summary>First whether it is the one that the last map has there (segmentation_temporal_update).</summary>
+    AgainstLast = 1,
+    /// <summary>Not at all: it is the last frame's (no segmentation_update_map).</summary>
+    AsLast = 2,
+}
+
 internal static class Av1SegmentKernels
 {
+    /// <summary>
+    /// The coding's state: how many blocks have another segment than the last map lets expect, of those that say theirs; what the map costs by itself and against the last one, in 1/32 bit;
+    /// an <see cref="Av1SegmentMap"/>.
+    /// </summary>
+    public const int Others = 0, PriceAlone = 1, PriceAgainst = 2, Coding = 3, StateInts = 4;
+
+    /// <summary>
+    /// Mode info field of every cell of a block, where the last map is looked at: seg_id_predicted in bit 1, and the segment that map has for the block from bit 2 on. Bit 0 is
+    /// <see cref="Av1WarpKernels.MayWarp"/>'s.
+    /// </summary>
+    internal const int OfLast = Av1Mi.SegPredicted, Expected = 2, LastShift = 2;
+
+    /// <summary>
+    /// Thread = a mode-info cell; that of a block's corner looks what the last map (<paramref name="kept"/> from <paramref name="from"/> on, an int a cell) has for the block: the smallest
+    /// segment of its cells (get_segment_id), to <see cref="OfLast"/>. <paramref name="everyBlock"/> 1: skipped blocks say their segment too.
+    /// </summary>
+    public static void LastMapKernel(Index1D i, ArrayView<int> mi, ArrayView<int> kept, ArrayView<int> state, Av1FrameSeqEncodeParams p, int from, int everyBlock)
+    {
+        int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, own = i * Av1Mi.Stride;
+        Av1InterEncodeKernels.UnitsOf(mi[own + Av1Mi.BSize] - 1, out int w4, out int h4);
+        if (((row & (h4 - 1)) | (col & (w4 - 1))) != 0) return;
+        if (w4 > p.FrameMiCols - col) w4 = p.FrameMiCols - col;
+        if (h4 > p.FrameMiRows - row) h4 = p.FrameMiRows - row;
+        int least = Av1Segments.Count;
+        for (int r = 0; r < h4; r++)
+            for (int c = 0; c < w4; c++)
+            {
+                int segment = kept[from + i + r * p.FrameMiCols + c];
+                if (segment < least) least = segment;
+            }
+        bool says = everyBlock != 0 | mi[own + Av1Mi.Skip] == 0, expected = says & least == mi[own + Av1Mi.Segment];
+        if (says & !expected) Atomic.Add(ref state[Others], 1);
+        for (int r = 0; r < h4; r++)
+            for (int c = 0; c < w4; c++) mi[own + (r * p.FrameMiCols + c) * Av1Mi.Stride + OfLast] = (expected ? Expected : 0) | (least << LastShift);
+    }
+
+    /// <summary>seg_id_predicted's context: how many of the blocks above and to the left have the segment the last map has for them.</summary>
+    internal static int ExpectedContext(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int own, bool up, bool left)
+        => (up ? (mi[own - p.FrameMiCols * Av1Mi.Stride + OfLast] >> 1) & 1 : 0) + (left ? (mi[own - Av1Mi.Stride + OfLast] >> 1) & 1 : 0);
+
+    /// <summary>
+    /// Thread = a mode-info cell; that of a block's corner adds up what its segment costs, by its neighbours' and by the last map, with the probabilities the frame starts from. After
+    /// <see cref="LastMapKernel"/> and <see cref="SettleKernel"/>. <paramref name="count"/>: the segments there are.
+    /// </summary>
+    public static void PriceKernel(Index1D i, ArrayView<int> mi, ArrayView<int> prices, ArrayView<int> state, Av1FrameSeqEncodeParams p, int everyBlock, int count)
+    {
+        int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, own = i * Av1Mi.Stride;
+        Av1InterEncodeKernels.UnitsOf(mi[own + Av1Mi.BSize] - 1, out int w4, out int h4);
+        if (((row & (h4 - 1)) | (col & (w4 - 1))) != 0 | (everyBlock == 0 & mi[own + Av1Mi.Skip] != 0)) return;
+        int tileRows = p.TileHeightSb * 16, tileCols = p.TileWidthSb * 16;
+        bool up = row % tileRows != 0, left = col % tileCols != 0;
+        int predicted = Predicted(mi, p, own, up, left, out int context), expected = (mi[own + OfLast] >> 1) & 1;
+        int alone = Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(Coded(mi[own + Av1Mi.Segment], predicted, count), Av1ContextLayout.SegSpatialPredSegCdf + context * 9, 8));
+        int against = Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(expected, Av1ContextLayout.SegPredCdf + ExpectedContext(mi, p, own, up, left) * 3, 2)) + (expected != 0 ? 0 : alone);
+        Atomic.Add(ref state[PriceAlone], (alone + 8) >> 4);
+        Atomic.Add(ref state[PriceAgainst], (against + 8) >> 4);
+    }
+
+    /// <summary>One thread: how the map is coded, to <paramref name="state"/> and to the frame meta in <paramref name="constants"/>, where the symbols' kernels look.</summary>
+    public static void CodingKernel(Index1D i, ArrayView<int> state, ArrayView<int> constants)
+    {
+        int coding = state[Others] == 0 ? (int)Av1SegmentMap.AsLast : state[PriceAgainst] < state[PriceAlone] ? (int)Av1SegmentMap.AgainstLast : (int)Av1SegmentMap.Alone;
+        state[Coding] = coding;
+        constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegUpdateMap] = coding == (int)Av1SegmentMap.AsLast ? 0 : 1;
+        constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegTemporalUpdate] = coding == (int)Av1SegmentMap.AgainstLast ? 1 : 0;
+    }
+
+    /// <summary>
+    /// Thread = a mode-info cell: the map a decoder has of the finished frame, to <paramref name="kept"/> from <paramref name="to"/> on. <paramref name="from"/>: where the last one is that
+    /// it was compared with (-1: with none); a frame that says nothing of its map has that one.
+    /// </summary>
+    public static void KeepKernel(Index1D i, ArrayView<int> mi, ArrayView<int> kept, ArrayView<int> state, int from, int to)
+        => kept[to + i] = from >= 0 & state[Coding] == (int)Av1SegmentMap.AsLast ? kept[(from < 0 ? to : from) + i] : mi[i * Av1Mi.Stride + Av1Mi.Segment];
+
     /// <summary>
     /// Thread = a 16x16 position: its activity, as <see cref="Vp8InterEncodeKernels.ActivityKernel"/>'s: log2 of the source luma's squared deviation from its mean (plus 1), in 1/16
     /// octaves. At the picture's edge that of the pixels inside, for as many as a whole position has.
@@ -184,10 +272,12 @@ internal static class Av1SegmentKernels
 
     /// <summary>
     /// Thread = a tile, once its blocks have their sizes and skip flags: the blocks that are skipped get the segment a decoder predicts for them, in the order of their first cells, which
-    /// comes after those of the cells they are predicted from.
+    /// comes after those of the cells they are predicted from. <paramref name="compared"/> 1: after <see cref="LastMapKernel"/>; if every block that says its segment has the last map's, no
+    /// block will say it, and the skipped ones have the last map's too.
     /// </summary>
-    public static void SettleKernel(Index1D g, ArrayView<int> mi, Av1FrameSeqEncodeParams p)
+    public static void SettleKernel(Index1D g, ArrayView<int> mi, ArrayView<int> state, Av1FrameSeqEncodeParams p, int compared)
     {
+        bool asLast = compared != 0 & state[Others] == 0;
         var tile = Av1FrameSequentialEncodeKernel.TileParams(p, g);
         for (int row = tile.TileMiRowStart; row < tile.TileMiRowEnd; row++)
             for (int col = tile.TileMiColStart; col < tile.TileMiColEnd; col++)
@@ -197,7 +287,7 @@ internal static class Av1SegmentKernels
                 {
                     Av1InterEncodeKernels.UnitsOf(mi[cell + Av1Mi.BSize] - 1, out int w4, out int h4);
                     int first = ((row & -h4) * p.FrameMiCols + (col & -w4)) * Av1Mi.Stride;
-                    mi[cell + Av1Mi.Segment] = first == cell ? Predicted(mi, p, cell, row > tile.TileMiRowStart, col > tile.TileMiColStart, out _) : mi[first + Av1Mi.Segment];
+                    mi[cell + Av1Mi.Segment] = asLast ? mi[cell + OfLast] >> LastShift : first == cell ? Predicted(mi, p, cell, row > tile.TileMiRowStart, col > tile.TileMiColStart, out _) : mi[first + Av1Mi.Segment];
                 }
             }
     }

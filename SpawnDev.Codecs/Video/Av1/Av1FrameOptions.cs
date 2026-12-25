@@ -70,9 +70,9 @@ public readonly record struct Av1QuantizerMatrices(int Least = 5, int Most = 9)
     }
 }
 
-/// <summary>What a frame's quantizers have besides its quantizer index: offsets by plane, matrices, segments, superblocks. <paramref name="SegmentsHeld"/>: the frame's first reference has the same features.</summary>
+/// <summary>What a frame's quantizers have besides its quantizer index: offsets by plane, matrices, segments, superblocks. <paramref name="SegmentsHeld"/>: the frame's first reference has the same features; <paramref name="SegmentMap"/>: how the map is coded.</summary>
 internal readonly record struct Av1PlaneQuantizers(Av1QuantizerDeltas Deltas, Av1QuantizerMatrices? Matrices = null, Av1FrameSegments? Segments = null, bool SegmentsHeld = false,
-    Av1FrameSuperblocks Superblocks = default)
+    Av1FrameSuperblocks Superblocks = default, Av1SegmentMap SegmentMap = Av1SegmentMap.Alone)
 {
     /// <summary>The levels of the frame's matrices for Y, U and V; null: it has none.</summary>
     public (int Y, int U, int V)? LevelsAt(int qIndex)

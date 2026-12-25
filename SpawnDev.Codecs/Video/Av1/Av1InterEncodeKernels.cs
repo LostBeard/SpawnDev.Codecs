@@ -2907,12 +2907,25 @@ internal static class Av1InterEncodeKernels
         }
     }
 
-    /// <summary>segment_id: by how far the block's segment is from the one its neighbours let expect.</summary>
+    /// <summary>
+    /// segment_id: by how far the block's segment is from the one its neighbours let expect; where the map is coded against the last one, only if it is not what that has there
+    /// (seg_id_predicted); nothing where the whole map is the last one.
+    /// </summary>
     private static void SegmentOf(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int own, bool up, bool left)
     {
-        int predicted = Av1SegmentKernels.Predicted(mi, p, own, up, left, out int context);
-        Symbol(sym, slotBase, ref n, Av1ContextLayout.SegSpatialPredSegCdf + context * 9,
-            Av1SegmentKernels.Coded(mi[own + Av1Mi.Segment], predicted, constants[MetaAt + Av1FrameMeta.LastActiveSegId] + 1), 8);
+        bool says = constants[MetaAt + Av1FrameMeta.SegUpdateMap] != 0;
+        if (says & constants[MetaAt + Av1FrameMeta.SegTemporalUpdate] != 0)
+        {
+            int expected = (mi[own + Av1SegmentKernels.OfLast] >> 1) & 1;
+            Bool(sym, slotBase, ref n, Av1ContextLayout.SegPredCdf + Av1SegmentKernels.ExpectedContext(mi, p, own, up, left) * 3, expected);
+            says = expected == 0;
+        }
+        if (says)
+        {
+            int predicted = Av1SegmentKernels.Predicted(mi, p, own, up, left, out int context);
+            Symbol(sym, slotBase, ref n, Av1ContextLayout.SegSpatialPredSegCdf + context * 9,
+                Av1SegmentKernels.Coded(mi[own + Av1Mi.Segment], predicted, constants[MetaAt + Av1FrameMeta.LastActiveSegId] + 1), 8);
+        }
     }
 
     /// <summary>
@@ -3009,7 +3022,7 @@ internal static class Av1InterEncodeKernels
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(reference, second), p, out int modeCtx);
         InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
             constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
-        MotionAndMask<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, p, miRow, miCol, a, l, bsize, w4, h4, reference, second, mi[own + Av1WarpKernels.MayWarp] != 0, mi[own + Av1Mi.MotionMode],
+        MotionAndMask<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, p, miRow, miCol, a, l, bsize, w4, h4, reference, second, (mi[own + Av1WarpKernels.MayWarp] & 1) != 0, mi[own + Av1Mi.MotionMode],
             mi[own + Av1Mi.CompIdx], mi[own + Av1Mi.CompType]);
         // read_mb_interp_filter: not for warped blocks, nor for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
         if (mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode & mi[own + Av1Mi.MotionMode] != Av1WarpKernels.Warped)
