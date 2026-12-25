@@ -995,6 +995,12 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
+    /// The entropy context an intra block's units have until it is coded, for the choices among the inter blocks next to it, which come before (Av1DropKernels, Av1LargeTransformKernels):
+    /// it most likely has coefficients, and the sign of its DC is not known. Without it they would read what the last frame left there.
+    /// </summary>
+    internal const int ContextToCome = 1;
+
+    /// <summary>
     /// Residual pass of the inter blocks: thread = one 16x16 position (raster, from args.Start). <paramref name="frame"/> has the frame's prediction and gets
     /// its reconstruction; the coefficients and entropy contexts go to the position's slot of <paramref name="coefs"/>, laid out as the key frame's transform
     /// pass leaves them. The intra blocks (<see cref="IntraResidualKernel"/>) come after it.
@@ -1031,21 +1037,31 @@ internal static class Av1InterEncodeKernels
         for (int k = 0; k < 4; k++)
         {
             int r = miRow + (k >> 1) * 2, c = miCol + (k & 1) * 2;   // a block starts here, or it is a part of one
-            // the intra blocks (reference frame INTRA_FRAME: 0) are IntraResidualKernel's
+            // the intra blocks (reference frame INTRA_FRAME: 0) are IntraResidualKernel's: here each of their units says what is known of them
             int own = (r * p.FrameMiCols + c) * Av1Mi.Stride;
-            if ((r < p.FrameMiRows) & (c < p.FrameMiCols) && mi[own + Av1Mi.RefFrame] != 0 & mi[own + Av1Mi.Origin] == ((r << 16) | c))
+            bool intra = false, codes = (r < p.FrameMiRows) & (c < p.FrameMiCols);
+            if (codes)
             {
-                SizeOf(mi[own + Av1Mi.BSize] - 1, out int w4, out int h4);
+                intra = mi[own + Av1Mi.RefFrame] == 0;
+                codes = intra | mi[own + Av1Mi.Origin] == ((r << 16) | c);
+            }
+            if (codes)
+            {
+                SizeOf(intra ? Block8x8 : mi[own + Av1Mi.BSize] - 1, out int w4, out int h4);
                 int type = typed ? mi[own + Av1Mi.TxType] : 0;
                 for (int plane = 0; plane < planes; plane++)
                 {
                     int w = w4 * 4 >> SsX(p, plane), h = h4 * 4 >> SsY(p, plane), at = PlaneCoefs(p, slotBase, w4, h4, k, plane), ctx = Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, r, c);
-                    // the inverse transform's scratch is behind the coefficients of the largest block, twice
-                    bool any = TypedResidual(src, frame, coefs, at, ctx, qDc, qAc, ints, shorts, r, c, plane, w, h, typed ? type : 0, tile, ints, 512, tab, args.DeadZone);
-                    if (typed & plane == 0 & !any)
+                    if (intra) coefs[ctx] = ContextToCome;
+                    else
                     {
-                        type = 0;
-                        mi[own + Av1Mi.TxType] = 0;
+                        // the inverse transform's scratch is behind the coefficients of the largest block, twice
+                        bool any = TypedResidual(src, frame, coefs, at, ctx, qDc, qAc, ints, shorts, r, c, plane, w, h, typed ? type : 0, tile, ints, 512, tab, args.DeadZone);
+                        if (typed & plane == 0 & !any)
+                        {
+                            type = 0;
+                            mi[own + Av1Mi.TxType] = 0;
+                        }
                     }
                 }
                 Av1FrameSequentialEncodeKernel.SpreadContexts(p, coefs, slotBase, r, c, w4, h4);

@@ -237,6 +237,7 @@ public abstract partial class CodecsTestBase
                                 enc.UndoFrame();
                                 byte[] again = await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
                                 if (!again.AsSpan().SequenceEqual(unit)) failures.Add($"{what}: frame {f}, taken back, is coded another way");
+                                unit = again;   // whose reconstruction is there
                             }
                             units.Add(unit);
                             recons.Add(await enc.ReadReconAsync());

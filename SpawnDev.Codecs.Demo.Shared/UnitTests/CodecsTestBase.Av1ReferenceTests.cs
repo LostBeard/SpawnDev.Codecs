@@ -94,7 +94,13 @@ public abstract partial class CodecsTestBase
     /// it, alone and with the last frame, and no others do; a hidden and a shown frame taken back are coded again as they were; a hidden one is shown with a few bytes.
     /// </summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
-    public async Task Av1InterFrameEncoder_FramesAhead_DecodeToTheReconstruction()
+    public Task Av1InterFrameEncoder_FramesAhead_DecodeToTheReconstruction() => Av1FramesAheadAsync(fades: false);
+
+    /// <summary>The same of a fade, whose frames are the mean of those on both sides of them: most blocks say so with one flag (skip_mode).</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_SkipMode_DecodesToTheReconstruction() => Av1FramesAheadAsync(fades: true);
+
+    private async Task Av1FramesAheadAsync(bool fades)
     {
         var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
         RequireFeatures(acc, SerialStreamKernels);
@@ -125,6 +131,8 @@ public abstract partial class CodecsTestBase
                 ("files' tools, three ahead, a fade", 208, 146, 100, 8, 3, false, true, 9, Av1FadingSample, Files, default),
             })
             {
+                bool fade = name.EndsWith("a fade");   // both sides together are all that its frames need, and nothing is left to code: skip_mode says it
+                if (fade != fades) continue;
                 string what = $"{w}x{h} q{q}, {name}";
                 try
                 {
@@ -151,6 +159,7 @@ public abstract partial class CodecsTestBase
                             enc.UndoFrame();
                             byte[] again = await enc.EncodeFrameAsync(y, u, v, w, h, q, tiles);
                             if (!again.AsSpan().SequenceEqual(part)) failures.Add($"{what}: frame {f}{(isAhead ? " (hidden)" : "")}, taken back, is coded another way");
+                            part = again;   // whose reconstruction is there
                         }
                         recons[f] = await enc.ReadReconAsync();
                         if (f > 0)
@@ -205,7 +214,6 @@ public abstract partial class CodecsTestBase
                     }
                     for (int f = at + 1; f < frames; f++) await CodeAsync(f, false, 0);   // the rest in its order
 
-                    bool fade = name.EndsWith("a fade");   // both sides together are all that its frames need, and nothing is left to code: skip_mode says it
                     if (alone == 0 && !fade) failures.Add($"{what}: no block predicts from a frame ahead alone");
                     if ((both == 0) == pairs) failures.Add($"{what}: {both} blocks predict from both sides");
                     if (small == 0 && !fade && !name.StartsWith("16x16")) failures.Add($"{what}: no 8x8 block predicts from a frame ahead");
