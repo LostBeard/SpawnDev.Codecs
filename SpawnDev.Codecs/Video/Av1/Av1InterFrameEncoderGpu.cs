@@ -301,7 +301,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     /// <summary>
     /// With <see cref="ToolPrices"/> and <see cref="VectorPrices"/>, in frames with a second reference: the vectors and filters are chosen once more behind the choice of references, which gives blocks
-    /// vectors that were only searched, and has changed their neighbours. Not in frames with warped blocks. Against libaom, 17 frames with hidden ones: foreman 0.6 to 1.2 points closer, news -0.1 to 0.4 (2026-12-25).
+    /// vectors that were only searched, and has changed their neighbours. Not in frames with warped blocks. Against libaom, 17 frames with hidden ones: foreman 0.6 to 1.2 points closer, news -0.1 to 0.4; without hidden ones foreman 1.5, bbb 0.6, news and mobile -0.1 (2026-12-25).
     /// </summary>
     internal bool VectorsAgain;
 
