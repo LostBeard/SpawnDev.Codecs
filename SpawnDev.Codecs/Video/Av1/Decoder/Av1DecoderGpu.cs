@@ -82,6 +82,9 @@ public sealed class Av1DecoderGpu : IDisposable
     /// <summary>How large a frame may be (<see cref="DecodeLimits.MaxPixels"/>). A larger one is refused with a <see cref="DecodeLimitException"/> before memory is taken for it.</summary>
     public DecodeLimits Limits { get; set; } = DecodeLimits.Default;
 
+    /// <summary>Whether the pictures get the film grain their stream describes, as players show them. False: the decoded pictures themselves.</summary>
+    public bool ApplyFilmGrain { get; set; } = true;
+
     /// <summary>A decoder on <paramref name="accelerator"/>. Compiles no kernels: they load (awaited) with the first packet.</summary>
     public Av1DecoderGpu(Accelerator accelerator)
     {
@@ -192,7 +195,7 @@ public sealed class Av1DecoderGpu : IDisposable
             {
                 _pipe.ShowExistingFrame(h.FrameToShowMapIdx);
                 if (h.FrameType == Av1FrameType.Key) _pipe.ShowExistingKeyFrame(h.FrameToShowMapIdx);
-                await _pipe.FilmGrainAsync(h.FilmGrain, sh);
+                if (ApplyFilmGrain) await _pipe.FilmGrainAsync(h.FilmGrain, sh);
                 shown = Pack(sh);
             }
             else
@@ -209,7 +212,7 @@ public sealed class Av1DecoderGpu : IDisposable
                 _pipe.EndFrame();
                 if (h.ShowFrame)
                 {
-                    await _pipe.FilmGrainAsync(h.FilmGrain, sh);
+                    if (ApplyFilmGrain) await _pipe.FilmGrainAsync(h.FilmGrain, sh);
                     shown = Pack(sh);
                 }
             }

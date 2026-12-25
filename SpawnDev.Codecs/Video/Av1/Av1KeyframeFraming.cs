@@ -15,6 +15,7 @@
 // seq_tier (and by one bit of length: the tier is coded from level 4.0 up).
 //
 using SpawnDev.Codecs.EntropyCoders;
+using Av1FilmGrainParams = SpawnDev.Codecs.Video.Av1.Decoder.Av1FilmGrainParams;
 
 namespace SpawnDev.Codecs.Video.Av1;
 
@@ -64,9 +65,10 @@ internal readonly record struct Av1OrderHints(int Own, int[] Slots)
 /// <param name="Color">The colour primaries, transfer characteristics and matrix coefficients (ITU-T H.273); null: not named.</param>
 /// <param name="ExtraBits">Bits a sample above 8: 0, 2 or 4.</param>
 /// <param name="Chroma">4:2:0, 4:2:2 (chroma half as wide as luma, and as high) or 4:4:4 (as large); AV1 has no 4:4:0.</param>
+/// <param name="FilmGrain">The frames' headers say what film grain a player is to add to them.</param>
 /// <param name="SpatialLayers">More than 1: every picture is there so many times, each time better than before, as layers of one temporal unit; a decoder shows the last it takes.</param>
 internal readonly record struct Av1StreamFormat(bool Monochrome = false, bool StillPicture = false, bool FullRange = false, (int Primaries, int Transfer, int Matrix)? Color = null, int ExtraBits = 0,
-    ChromaSampling Chroma = ChromaSampling.Yuv420, int SpatialLayers = 1)
+    ChromaSampling Chroma = ChromaSampling.Yuv420, int SpatialLayers = 1, bool FilmGrain = false)
 {
     /// <summary>Bits a sample.</summary>
     public int BitDepth => 8 + ExtraBits;
@@ -130,13 +132,14 @@ internal static class Av1KeyframeFraming
     internal static byte[] BuildFramingBlob(
         int width, int height, int baseQIndex, Av1TileLayout tiles, int frameRateNum, int frameRateDen, out int bOffset, out int bLen,
         int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
-        Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default, bool allTypes = false)
+        Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default, bool allTypes = false,
+        Av1FilmGrainParams? grain = null)
     {
         if (width <= 0) throw new ArgumentOutOfRangeException(nameof(width));
         if (height <= 0) throw new ArgumentOutOfRangeException(nameof(height));
         var candidates = BuildLevelCandidates(width, height, tiles, frameRateNum, frameRateDen, cdef != null, tools, format);
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, candidates[0].Signal, cdef != null, tools, format));
-        var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities, allTypes);
+        var (uncompressedHeader, tileFieldsAt) = WriteUncompressedHeader(sh, width, height, baseQIndex, tiles, TileSizeBytes, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities, allTypes, grain);
 
         int tableLen = LevelTableHeaderBytes + candidates.Count * LevelTableEntryBytes;
         bOffset = tableLen + candidates.Sum(c => c.Prefix.Length);
@@ -166,12 +169,12 @@ internal static class Av1KeyframeFraming
     internal static byte[] BuildInterFramingBlob(int width, int height, int baseQIndex, Av1TileLayout tiles, out int bOffset, out int bLen,
         int lumaFilterLevel = 0, int chromaFilterLevel = 0, Av1CdefChoice? cdef = null, Av1SequenceTools tools = Av1SequenceTools.None,
         Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1StreamFormat format = default,
-        Av1InterSyntax syntax = default, Av1OrderHints order = default)
+        Av1InterSyntax syntax = default, Av1OrderHints order = default, Av1FilmGrainParams? grain = null, int grainFrom = -1)
     {
         // the level fields do not appear in a frame header: any signal gives the same sequence header otherwise
         var sh = SynthesizeSequenceHeader(BuildSequenceHeaderConfig(width, height, new Av1LevelSignal(Av1Level.MaximumParameters, 0), cdef != null, tools, format));
         byte[] prefix = syntax.Slots.Follows ? System.Array.Empty<byte>() : Av1ObuWriter.EmitObu(Av1ObuType.TemporalDelimiter, ReadOnlySpan<byte>.Empty, hasSizeField: true);
-        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities, syntax, order);
+        var (header, tileFieldsAt) = BuildInterUncompressedHeader(sh, width, height, baseQIndex, tiles, lumaFilterLevel, chromaFilterLevel, cdef, restoration, probabilities, syntax, order, grain, grainFrom);
         int at = LevelTableHeaderBytes + LevelTableEntryBytes;
         bOffset = at + prefix.Length;
         bLen = header.Length;
@@ -314,7 +317,7 @@ internal static class Av1KeyframeFraming
             MatrixCoefficients = format.Color?.Matrix ?? 2,
             ChromaSamplePosition = 0,
             SeparateUvDeltas = false,
-            FilmGrainParamsPresent = false,
+            FilmGrainParamsPresent = format.FilmGrain,
         };
     }
 
@@ -383,7 +386,8 @@ internal static class Av1KeyframeFraming
     /// </summary>
     private static (byte[] Bytes, int TileFieldsAt) WriteUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int tileSizeBytes, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
-        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, bool allTypes = false)
+        Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, bool allTypes = false,
+        Av1FilmGrainParams? grain = null)
     {
         var bw = new Av1BitWriter();
 
@@ -429,7 +433,7 @@ internal static class Av1KeyframeFraming
         // ---- reduced_tx_set ----
         bw.WriteFlag(!allTypes);
 
-        // ---- film_grain skipped: SH.FilmGrainParamsPresent=false ----
+        if (sh.FilmGrainParamsPresent) Av1FilmGrainSyntax.Write(bw, grain, sh, interFrame: false, -1);
 
         // Per AV1 spec sec 5.3.4 + 5.3.5, the Frame OBU lays out as:
         //   frame_header_obu (uncompressed_header)
@@ -536,7 +540,7 @@ internal static class Av1KeyframeFraming
     private static (byte[] Bytes, int TileFieldsAt) BuildInterUncompressedHeader(
         Av1SequenceHeader sh, int width, int height, int baseQIndex, Av1TileLayout tiles, int lumaFilterLevel = 0, int chromaFilterLevel = 0,
         Av1CdefChoice? cdef = null, Av1RestorationChoice restoration = default, Av1Probabilities probabilities = Av1Probabilities.Fixed, Av1InterSyntax syntax = default,
-        Av1OrderHints order = default)
+        Av1OrderHints order = default, Av1FilmGrainParams? grain = null, int grainFrom = -1)
     {
         var bw = new Av1BitWriter();
         bw.WriteFlag(false);                            // show_existing_frame
@@ -579,7 +583,7 @@ internal static class Av1KeyframeFraming
         if (!isFixed & sh.EnableWarpedMotion) bw.WriteFlag(syntax.Warps);   // allow_warped_motion: not where error resilient
         bw.WriteFlag(!syntax.AllTypes);                 // reduced_tx_set
         for (int rf = 0; rf < 7; rf++) bw.WriteFlag(false);   // is_global (LAST .. ALTREF): IDENTITY
-        // film_grain_params_present = 0
+        if (sh.FilmGrainParamsPresent) Av1FilmGrainSyntax.Write(bw, grain, sh, interFrame: true, grainFrom);   // (hidden frames too: they are showable)
         bw.ByteAlign();                                 // byte_alignment() before the tile group (Frame OBU)
         return (bw.ToArray(), tileFieldsAt);
     }

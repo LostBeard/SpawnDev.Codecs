@@ -37,6 +37,7 @@ using SpawnDev.Codecs.Container.Matroska;
 using SpawnDev.Codecs.Container.Mp4;
 using SpawnDev.Codecs.Images.Yuv;
 using SpawnDev.Codecs.Video.Av1;
+using Av1FilmGrainParams = SpawnDev.Codecs.Video.Av1.Decoder.Av1FilmGrainParams;
 using SpawnDev.Codecs.Video.Vp8;
 using SpawnDev.Codecs.Video.Vp9;
 using SpawnDev.ILGPU;
@@ -150,6 +151,14 @@ public sealed record VideoFileEncodeOptions
     /// which few hardware decoders have, those with 4:2:2 of the Professional one.
     /// </summary>
     public ChromaSampling Av1Chroma { get; init; }
+    /// <summary>
+    /// AV1: players add the noise that a camera at this ISO sensitivity would have (<see cref="Av1FilmGrainTable.PhotonNoise"/>): 100 to 400 is hardly seen, 1600 plainly, 6400 and more is
+    /// strong. It hides what coding smooths out and the steps in gradients, for a few bytes a picture; the coded pictures stay as they are. For frames without noise: that of noisy ones is
+    /// coded as before. Null: none.
+    /// </summary>
+    public int? Av1FilmGrainIso { get; init; }
+    /// <summary>AV1: the film grain that players add, as a table of libaom's tools or parameters of one's own have it, instead of <see cref="Av1FilmGrainIso"/>. Null: none.</summary>
+    public Av1FilmGrainTable? Av1FilmGrain { get; init; }
     /// <summary>
     /// VP8: the token partitions of a frame, 1, 2, 4 or 8: a decoder can read each with its own thread; every one past the first costs a frame
     /// about seven bytes. The pictures are the same. Null: 1, from 640x480 on 4, from 1280x720 on 8.
@@ -517,6 +526,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
             if (options.Av1Monochrome && options.Av1Chroma != ChromaSampling.Yuv420) throw new ArgumentException("A film without colour (Av1Monochrome) has no colour samples: leave Av1Chroma as it is.", nameof(options));
             if (options.Av1Colors is { Matrix: 0 } && options.Av1Chroma != ChromaSampling.Yuv444)
                 throw new ArgumentException("AV1 has R, G and B (matrix 0) as 4:4:4 only: set Av1Chroma to Yuv444.", nameof(options));
+            GrainOf(options, width, height, lossless: q == 0);   // (throws where the options do not go together)
         }
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
         if (codec == VideoCodec.Vp9)
@@ -701,6 +711,14 @@ public sealed class VideoFileEncoderGpu : IDisposable
             throw new ArgumentException($"The segment map has {map.Length} bytes; a {width}x{height} picture has {mbs} macroblocks: one map, or one for each of the {frameCount} frames.", "options");
     }
 
+    /// <summary>The film grain table of an AV1 film's options (null: none).</summary>
+    private static Av1FilmGrainTable? GrainOf(VideoFileEncodeOptions options, int width, int height, bool lossless)
+    {
+        var format = PlaneFormat.Of(VideoCodec.Av1, options);
+        return Av1FilmGrainTable.Of(options.Av1FilmGrainIso, options.Av1FilmGrain, nameof(VideoFileEncodeOptions.Av1FilmGrainIso), nameof(VideoFileEncodeOptions.Av1FilmGrain), lossless,
+            width, height, format.Transfer, format.FullRange, format.Matrix == 0, options.Av1Monochrome, format.Chroma);
+    }
+
     /// <summary>The video's frames, coded in order.</summary>
     /// <param name="rate">Chooses each frame's quantizer; null: <paramref name="q"/> for all.</param>
     /// <param name="measure">The first of two passes: no packets, only <paramref name="rate"/>'s log.</param>
@@ -718,6 +736,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int max = av1 ? Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, format.Chroma)
             : vp8 ? Vp8InterFrameEncoderGpu.GetMaxEncodedSize(width, height) : Vp9EncoderGpu.GetMaxEncodedSize(width, height, format.Chroma, format.BitDepth);
         Av1TileLayout av1Tiles = default;
+        var grain = av1 ? GrainOf(vp8Options, width, height, lossless: false) : null;
         if (av1)
         {
             // the level each frame signals depends on the rate it is shown at and on the tile grid (at most
@@ -729,7 +748,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
             _av1Inter.FramesAhead = vp8Options.AltRefInterval == null ? 0 : vp8Options.AltRefLevels;
             _av1Inter.CompoundPrediction = vp8Options.AltRefInterval != null;
             _av1Inter.OrderHints = !(vp8Options.AltRefInterval >= Av1OrderHints.Reach);   // they cannot count farther
-            _av1Inter.Format = new Av1StreamFormat(Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8);
+            _av1Inter.Format = new Av1StreamFormat(Monochrome: vp8Options.Av1Monochrome, FullRange: format.FullRange, Chroma: format.Chroma, Color: format.Matrix == 2 ? null : (format.Primaries, format.Transfer, format.Matrix), ExtraBits: format.BitDepth - 8,
+                FilmGrain: grain != null);
         }
         if (av1) Av1Setup?.Invoke(_av1Inter!);
         else
@@ -885,6 +905,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 key = planned ?? (k == 0 || sinceKey >= keyInterval);
                 // before a frame that waits for its turn there is no key frame, which would take its place
                 bool settled = planned != null || coming.Count > 0;
+                _av1Inter!.FilmGrain = GrainAt(k);
                 int mostIntra = settled ? 100 : 50;
                 if (!key) q = Av1FramesAhead.AtRatio(steps, InterQuantizer(), coming.Count > 0 ? Av1BetweenSteps : 1);
                 n = key ? 0 : await _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, maxIntraPercent: mostIntra);
@@ -966,6 +987,9 @@ public sealed class VideoFileEncoderGpu : IDisposable
             hiddenWaits = false;
         }
 
+        // AV1: the film grain of picture k, by its time
+        Av1FilmGrainParams? GrainAt(int k) => grain?.At(TimeSpan.FromTicks((long)((decimal)k * TimeSpan.TicksPerSecond * fpsDen / fpsNum)), k);
+
         // AV1: the hidden frames that are due before picture k is shown, the farthest first
         async Task CodeAheadAsync(int k)
         {
@@ -984,6 +1008,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 }
                 Task<int> HiddenFrameAsync(int index) => _av1Inter!.EncodeFrameAsync(y.View, u.View, v.View, width, height, index, av1Tiles, output.View, maxIntraPercent: planned == null ? 50 : 100);
                 _av1Inter!.CodeAhead = next - k;
+                _av1Inter.FilmGrain = GrainAt(next);
                 int length = await HiddenFrameAsync(at);
                 if (planned == null && length > KeyBytesAt(at))
                 {

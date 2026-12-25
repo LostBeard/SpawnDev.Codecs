@@ -1,6 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 
 using SpawnDev.Codecs.Video;
+using SpawnDev.Codecs.Video.Av1;
 
 namespace SpawnDev.Codecs.Images.Avif;
 
@@ -83,6 +84,15 @@ public sealed record AvifEncodeOptions
     /// libavif 1.1 or newer may show in wrong colours. Null: 6, as libavif, and 0 with <see cref="Lossless"/>.
     /// </summary>
     public int? MatrixCoefficients { get; init; }
+
+    /// <summary>
+    /// Readers add the noise that a camera at this ISO sensitivity would have (<see cref="Av1FilmGrainTable.PhotonNoise"/>): 100 to 400 is hardly seen, 1600 plainly, 6400 and more is strong. It
+    /// hides what coding smooths out, for a few bytes. Not with <see cref="Lossless"/>. Null: none.
+    /// </summary>
+    public int? FilmGrainIso { get; init; }
+
+    /// <summary>The film grain that readers add, as a table of libaom's tools or parameters of one's own have it, instead of <see cref="FilmGrainIso"/>. Null: none.</summary>
+    public Av1FilmGrainTable? FilmGrain { get; init; }
 
     /// <summary>
     /// The picture as a grid of so many pictures across (1 to 256), each coded by itself and of the same size, 64x64 pixels or more: hardware decoders take pictures up to a level only. 0, here or in

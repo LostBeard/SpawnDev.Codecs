@@ -384,6 +384,12 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal Av1StreamFormat Format { get; set; }
 
+    /// <summary>
+    /// The film grain a player is to add to the next frame, if <see cref="Format"/> says that frames have some; null: none to this one. The encoder takes no notice of it otherwise: its
+    /// reconstruction, which later frames are predicted from, has no grain.
+    /// </summary>
+    internal Av1FilmGrainParams? FilmGrain { get; set; }
+
     /// <summary>For pictures: there are only key frames, and the kernels of inter frames are not loaded (until this is false again).</summary>
     internal bool KeyFramesOnly { get; set; }
 
@@ -492,18 +498,20 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>
     /// Which slot is which reference: the last frame's, the older one's (the last frame's where there is none), those of the frames ahead, the nearest first; how many frames the older one
     /// is behind the last; where the last frame's probabilities are kept (-1: nowhere); whether the temporal unit has no shown frame yet; when each slot's frame is shown, counted from the
-    /// key frame, and the next one.
+    /// key frame, and the next one; the film grain each slot's frame has.
     /// </summary>
-    private readonly record struct References(int Last, int Older, int[] Ahead, int SinceOlder, int Context, bool Open, int[] Hints, int Next)
+    private readonly record struct References(int Last, int Older, int[] Ahead, int SinceOlder, int Context, bool Open, int[] Hints, int Next, Av1FilmGrainParams?[] Grains)
     {
         /// <summary>One frame is every reference.</summary>
-        public static References One(int context) => new(0, 0, System.Array.Empty<int>(), 0, context, false, new int[8], 1);
-        /// <summary>The frame in <paramref name="slot"/> is shown at <paramref name="hint"/>.</summary>
-        public References WithHint(int slot, int hint)
+        public static References One(int context, Av1FilmGrainParams? grain = null) => new(0, 0, System.Array.Empty<int>(), 0, context, false, new int[8], 1, Enumerable.Repeat(grain, 8).ToArray());
+        /// <summary>The frame in <paramref name="slot"/> is shown at <paramref name="hint"/> with <paramref name="grain"/>.</summary>
+        public References WithFrame(int slot, int hint, Av1FilmGrainParams? grain)
         {
             var hints = (int[])Hints.Clone();
             hints[slot] = hint;
-            return this with { Hints = hints };
+            var grains = (Av1FilmGrainParams?[])Grains.Clone();
+            grains[slot] = grain;
+            return this with { Hints = hints, Grains = grains };
         }
     }
     private References _references = References.One(-1);
@@ -1119,7 +1127,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (_slotCount == 1) (_reference, _frame) = (_frame, _reference);
         else Slot(target).CopyFrom(Frame);
         _lastSlot = target;
-        var after = known.WithHint(target, _hint);
+        var after = known.WithFrame(target, _hint, FilmGrain);
         if (hidden) _references = after with { Ahead = known.Ahead.Prepend(target).ToArray(), Open = true };
         else TakeLast(after with { Next = _hint + 1 }, target, AdaptProbabilities ? ContextPlace(target) : -1);
         return length;
@@ -1455,7 +1463,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (_slotCount == 1) (_reference, _frame) = (_frame, _reference);
         else Slot(0).CopyFrom(Frame);
         _hasReference = true;
-        _references = References.One(AdaptProbabilities ? ContextPlace(0) : -1);   // a key frame takes every slot
+        _references = References.One(AdaptProbabilities ? ContextPlace(0) : -1, FilmGrain);   // a key frame takes every slot
         _lastSlot = 0;
         return length;
     }
@@ -1490,6 +1498,15 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize), EveryRestorationSet);
     }
 
+    /// <summary>A slot among the frame's references whose frame has the same film grain but for its seed (-1: none): three bits instead of all parameters.</summary>
+    private int GrainFrom()
+    {
+        if (!Format.FilmGrain || FilmGrain is not { ApplyGrain: true } grain) return -1;
+        foreach (int slot in new[] { LastSyntax.Slots.Last, LastSyntax.Slots.Older, LastSyntax.Slots.Ahead })
+            if (_references.Grains[slot] is { } other && Av1FilmGrainSyntax.Same(grain, other)) return slot;
+        return -1;
+    }
+
     /// <summary>
     /// The framing blob of the frame just coded: its headers with the last frame's filters and probabilities; a key frame's with the level candidates and
     /// their Sequence Header OBUs. One buffer: whoever calls has waited for the frame before.
@@ -1499,10 +1516,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int bOffset, bLen;
         byte[] framing = keyFrame
             ? Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
-                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0)
+                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain)
             : Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
                 LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax,
-                new(_hint, _references.Hints));
+                new(_hint, _references.Hints), FilmGrain, GrainFrom());
         if (_blob == null || _blob.Length < framing.Length)
         {
             _blob?.Dispose();
@@ -1897,7 +1914,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         LastRestoration = default;
         if (Restoration) _restoration!.Clear(_constants!.View);
         int length = await EncodeSymbolsAsync(width, height, tiles, _out!.View, _references.Last);
-        _references = _references.WithHint(_references.Last, _hint) with { Context = AdaptProbabilities ? ContextPlace(_references.Last) : -1, Open = false, Next = _hint + 1 };
+        _references = _references.WithFrame(_references.Last, _hint, FilmGrain) with { Context = AdaptProbabilities ? ContextPlace(_references.Last) : -1, Open = false, Next = _hint + 1 };
         _lastSlot = _references.Last;
         _undo = null;
         return await _out.View.SubView(0, length).CopyToHostAsync();

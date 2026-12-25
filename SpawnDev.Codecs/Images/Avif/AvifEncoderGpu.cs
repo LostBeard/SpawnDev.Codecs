@@ -170,6 +170,7 @@ public sealed class AvifEncoderGpu : IDisposable
         if (matrix is 0 or 16 && chroma != ChromaSampling.Yuv444) throw new ArgumentException($"MatrixCoefficients {matrix} needs 4:4:4.", nameof(o));
         if (matrix == 16 && o.BitDepth == 8) throw new ArgumentException("MatrixCoefficients 16 (YCgCo-Re) needs two bits more than the colours have: a BitDepth of 10 or 12.", nameof(o));
         if (o.Lossless && matrix is not (0 or 16)) throw new ArgumentException($"Lossless needs MatrixCoefficients 0 (R, G and B themselves) or 16 (YCgCo-Re), not {matrix}.", nameof(o));
+        GrainOf(o, width, height, matrix, chroma, monochrome: false);   // (throws where the options do not go together)
         if (o.LayerQualities is { Count: > 0 } layers)
         {
             if (layers.Count > 3 || layers.Any(q => q is < 0 or > 100)) throw new ArgumentOutOfRangeException(nameof(o), "LayerQualities has up to three qualities of 0..100.");
@@ -194,6 +195,10 @@ public sealed class AvifEncoderGpu : IDisposable
         if (delays.Count != count) throw new ArgumentException($"FrameDelaysMs has {delays.Count} entries for {count} frame(s).", nameof(o));
         foreach (int d in delays) if (d is < 1 or > 655350) throw new ArgumentOutOfRangeException(nameof(o), "Frame delays must be 1..655350 ms.");
     }
+
+    /// <summary>The film grain table of the options (null: none).</summary>
+    private static Av1FilmGrainTable? GrainOf(AvifEncodeOptions o, int width, int height, int matrix, ChromaSampling chroma, bool monochrome) => Av1FilmGrainTable.Of(o.FilmGrainIso, o.FilmGrain,
+        nameof(AvifEncodeOptions.FilmGrainIso), nameof(AvifEncodeOptions.FilmGrain), o.Lossless || o.Quality == 100, width, height, o.TransferCharacteristics, fullRange: true, rgb: matrix == 0, monochrome, chroma);
 
     /// <summary>A profile for RGB pixels: a file of luma alone cannot have one.</summary>
     private static bool IsRgbProfile(byte[]? icc) => icc is { Length: >= 20 } && icc.AsSpan(16, 4).SequenceEqual("RGB "u8);
@@ -291,14 +296,18 @@ public sealed class AvifEncoderGpu : IDisposable
             int chroma = ((cellWidth + arg.SubsamplingX) >> arg.SubsamplingX) * ((cellHeight + arg.SubsamplingY) >> arg.SubsamplingY) * size;
             ArrayView1D<byte, Stride1D.Dense> y = planes.SubView(0, pixels), u = planes.SubView(arg.UAt, chroma), v = planes.SubView(arg.VAt, chroma), a = planes.SubView(arg.AlphaAt, pixels);
             bool manyFrames = animated || rougher.Length > 0;
+            var grain = GrainOf(o, width, height, format.Matrix, format.Chroma, grey);
+            long shownAt = 0;
             var colourCoder = Coder(ref _colour, manyFrames, new Av1StreamFormat(grey, StillPicture: !manyFrames, FullRange: true, (o.ColorPrimaries, o.TransferCharacteristics, format.Matrix),
-                format.BitDepth - 8, Chroma: grey ? ChromaSampling.Yuv420 : format.Chroma, SpatialLayers: 1 + rougher.Length));
+                format.BitDepth - 8, Chroma: grey ? ChromaSampling.Yuv420 : format.Chroma, SpatialLayers: 1 + rougher.Length, FilmGrain: grain != null));
             var alphaCoder = transparent ? Coder(ref _alpha, manyFrames, new Av1StreamFormat(Monochrome: true, StillPicture: !manyFrames, FullRange: true, ExtraBits: format.BitDepth - 8,
                 SpatialLayers: 1 + rougher.Length)) : null;
             AvifStream? colourStream = null, alphaStream = null;
             for (int k = 0; k < parts; k++)
             {
                 if (again) Convert(k);
+                colourCoder.FilmGrain = grain?.At(TimeSpan.FromMilliseconds(shownAt), k);   // (each cell of a grid has a seed of its own too)
+                shownAt += delays?[k] ?? 0;
                 colourStream = await AddAsync(colourStream, colourCoder, y, u, v, grey, quantizer);
                 if (alphaCoder != null) alphaStream = await AddAsync(alphaStream, alphaCoder, a, a, a, true, alphaQuantizer);
             }
