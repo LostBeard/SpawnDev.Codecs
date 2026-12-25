@@ -559,7 +559,7 @@ public sealed partial class FlacEncoderGpu
         // MD5 of the samples (little-endian, ceil(bits / 8) bytes each, interleaved)
         int bytesPerSample = (plan.Bps + 7) / 8;
         long totalBytes = plan.Samples * plan.Channels * bytesPerSample;
-        await k.Md5.RunAsync(inView, md5.View, bytesPerSample, totalBytes, pacer);
+        await k.Md5.RunAsync(inView, md5.View, bytesPerSample, totalBytes);
         k.Patch(1, meta.View, md5.View, target, plan.Frames);
         await a.SynchronizeAsync();
         var m = await meta.CopyToHostAsync();

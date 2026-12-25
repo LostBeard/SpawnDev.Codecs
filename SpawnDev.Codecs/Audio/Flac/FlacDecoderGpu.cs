@@ -315,7 +315,7 @@ public sealed class FlacDecoderGpu : IDisposable
             int bytesPerSample = (bps + 7) / 8;
             long totalBytes = total * channels * bytesPerSample;
             var outView = output.View.SubView(0, Math.Max(1, total * channels));
-            await _md5.RunAsync(outView, md5.View, bytesPerSample, totalBytes, pacer);
+            await _md5.RunAsync(outView, md5.View, bytesPerSample, totalBytes);
             var digest = await md5.View.SubView(FlacMd5Gpu.Digest, 16).CopyToHostAsync();
             md5Matches = true;
             for (int i = 0; i < 16; i++) md5Matches &= digest[i] == si.Md5[i];

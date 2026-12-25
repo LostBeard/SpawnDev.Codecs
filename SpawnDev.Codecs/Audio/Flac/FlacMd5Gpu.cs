@@ -7,7 +7,9 @@
 // long a file takes. So everything that can be done beside it is: WordsKernel (one thread per word) gathers the samples' bytes into the
 // padded message, and ChainKernel (one thread) only loads a block's 16 words and computes, its 64 steps written out with their
 // constants. (One kernel did both until 2026-12-23: four bytes a step, a 64-bit division each, and the constants from a table: 284 us
-// a block on a Radeon RX 590.) Bounded launches: BlocksPerLaunch blocks each, the state in md5[0..4) between them.
+// a block on a Radeon RX 590.) Bounded launches: BlocksPerLaunch blocks each, the state in md5[0..4) between them. And few of them in
+// flight: Windows resets a card that works for two seconds on what was submitted together, and the CUDA driver submits launches that
+// nothing waits for together. A sound of 30 s did that on a GeForce 940MX with Codecs 1.1.21, whose launches were short enough each.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -22,6 +24,9 @@ internal sealed class FlacMd5Gpu
 
     /// <summary>Blocks per launch: a multiple of 3, so that a launch starts at a whole sample whatever the bytes of one (1 to 4).</summary>
     public const int BlocksPerLaunch = 3 * 1024;
+
+    /// <summary>Launches, two for each <see cref="BlocksPerLaunch"/> blocks, before the next one waits for the accelerator to finish.</summary>
+    private const int LaunchesInFlight = 8;
 
     private readonly Accelerator _accelerator;
     private Action<Index1D, ArrayView<int>, ArrayView<uint>, int, long, int, int, long> _words = null!;
@@ -43,8 +48,9 @@ internal sealed class FlacMd5Gpu
     /// The digest of the first <paramref name="totalBytes"/> bytes of <paramref name="input"/>'s samples (interleaved, <paramref name="bytesPerSample"/>
     /// bytes each) to <paramref name="md5"/> (<see cref="Size"/> elements). It is there when the task ends.
     /// </summary>
-    public async Task RunAsync(ArrayView1D<int, Stride1D.Dense> input, ArrayView1D<uint, Stride1D.Dense> md5, int bytesPerSample, long totalBytes, LaunchPacer pacer)
+    public async Task RunAsync(ArrayView1D<int, Stride1D.Dense> input, ArrayView1D<uint, Stride1D.Dense> md5, int bytesPerSample, long totalBytes)
     {
+        var pacer = new LaunchPacer(_accelerator, LaunchesInFlight, LaunchesInFlight);
         md5.SubView(0, 4).CopyFromCPU(new uint[] { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476 });
         long blocks = (totalBytes + 8) / 64 + 1;   // with the 0x80 and the 8 bytes of length
         using var words = _accelerator.Allocate1D<uint>(Math.Min(blocks, BlocksPerLaunch) * 16);
