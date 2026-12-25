@@ -55,12 +55,9 @@
 - **FIXED: the AV1 decoder filtered some edges within inter blocks by the wrong size** (`Av1DecoderGpu`, `VideoLoaderGpu`, AVIF animations): in blocks whose transforms have more than one size,
   which slow encoder settings write now and then, the loop filter took the size of the last one for all. Such a picture came out slightly wrong, and those after it that refer to it. None
   of libaom's test vectors has such a block; two files that do are among the tests now.
-- **FIXED: the MD5 of a FLAC file's samples took far too long, and up to 1.2 s in one launch** (`FlacEncoderGpu`, `FlacDecoderGpu`; Radeon RX 590:
-  284 us for each 64 bytes, eight such launches in one submission; Windows resets a GPU that works about 2 s on one). The digest is one
-  chain, so one thread computes it, and that thread also gathered every byte, with a 64-bit division each. Now many threads prepare the message and
-  the one only computes. API: `FlacMd5Kernels` is gone.
-- **The FLAC decoder's launches have a bound for every file**: those that look for a frame's end, walk the frames and decode them do a limited number of bytes, frames and
-  samples each, however long the file is and whatever its header says. A file in which no frame fits the header (cut off within its first frame, another number of channels) is an
+- **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
+  byte. Now many threads prepare the message and the one only computes. API: `FlacMd5Kernels` is gone.
+- **The FLAC decoder works in steps of a limited size**, however long the file is. A file in which no frame fits the header (cut off within its first frame, another number of channels) is an
   `InvalidDataException`; one cut off later still ends in silence. A frame number behind the end is no gap to fill. API: the kernels of `FlacStreamDecodeKernels` take other arguments.
 - **FIXED: writing an MP3 had launches as long as the music**: the bit reservoir's plan, the variable bit rate's frame layout and the frames' main data
   positions each walked every frame with one thread in one launch, and the audio's CRC a megabyte. A launch now does 512 frames, and the CRC is computed in
@@ -68,16 +65,11 @@
   submitted one by one. The best region split of a granule is found from sums per band instead of by counting every value again for each of about 125
   splits (constant and variable bit rate). The files are the same.
   API: `Mp3EncodeKernels`' kernels for these take other arguments.
-- **FIXED: the libwebp-exact lossless WebP encoder had launches of up to a second on a slow GPU** (RX 590: 951 ms, eight in a row 1988 ms, where Windows resets
-  a GPU after about 2 s). Its launches are bounded by the work in them now, not by a count of tiles or iterations; copying, clearing and adding up the
+- **FIXED: the libwebp-exact lossless WebP encoder had launches of up to a second on a slow GPU**. Its launches are bounded by the work in them now, not by a count of tiles or iterations; copying, clearing and adding up the
   histograms is spread over the GPU instead of one thread; the match search no longer covers a whole picture in one launch; and a submission holds at most
   eight long launches. The files are the same.
-- **FIXED: GDeflate decompression could work for over 2 s on one submission on a slow GPU** (`GDeflateDecompressorGpu`; RX 590, weights: 137 ms for a launch of
-  2048 tiles, and eight launches of 4096 went out together). The default is 1024 tiles a launch now, and a submission holds at most 2048 or one launch.
-- **FIXED: `WeightPackGpu` could decompress for over a second in one launch on a slow GPU** (RX 590: 1338 ms with its default of 8192 chunks, eight such launches in
-  one submission). The default is 2048 chunks, which that card also decompresses fastest (171 ms, 0.71 instead of 0.38 GB/s), each launch a submission of its own.
-- **FIXED: a large RLE-compressed BMP was unpacked by one thread in one launch**, however long its data; Windows resets a GPU that works
-  about 2 s on one submission. A launch now does a fixed amount of work (16384 bytes and pixels) and the next one goes on from there.
+- **Shorter launches on slow GPUs**: `GDeflateDecompressorGpu` does 1024 tiles a launch by default (at most 2048 in one submission), `WeightPackGpu` decompresses 2048 chunks a launch, which a
+  Radeon RX 590 also does fastest (0.71 instead of 0.38 GB/s), and RLE-compressed BMP files are unpacked in steps.
   API: `BmpKernels.Rle` is now `RleAsync`.
 - **VP9 files load with the colours of every matrix and range that VP9's frame headers name** (`WebMVideoLoaderGpu`, `VideoLoaderGpu`), as in ffmpeg and ComfyUI; 1.1.21 did so for BT.709 in
   studio range. `Vp9PictureFormat` has `ColorSpace`, `MatrixCoefficients` and `FullRange`. VP9 in MP4 reports the transfer characteristics its container names.
