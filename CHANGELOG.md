@@ -7,7 +7,7 @@
   right size but does not decompress to what went in. The Huffman codes were assigned to four symbols that no block uses, by lengths that were never written: whatever the memory
   held became an index and the number of rounds of a loop. Memory that held zeros, as it usually does, gave the right stream. Found on a Radeon RX 590,
   where `WeightPackGpu` hung after GDeflate; it could happen on every GPU.
-- **FIXED: MP3 files with a variable bit rate could be damaged, or end the program, at a hard hit that comes out of near silence** (`Mp3EncoderGpu` with `VbrQuality`; since 1.1.0).
+- **FIXED: MP3 files with a variable bit rate could lose a frame, or their encoding could end the program, where a short noise and a loud, clean tone meet within a few milliseconds** (`Mp3EncoderGpu` with `VbrQuality`; since 1.1.0).
   A short window's gain multiplies its values by up to 16384, and that was left out where the finest step was worked out: the granule got values far over the 8206 that MP3 can hold, and its
   bits ran into its neighbour's.
 - **FIXED: damaged EXIF data in a PNG or WebP file could end the program** (`WebPDecoderGpu` since 1.0.0, `PngDecoderGpu` since 1.1.4, and all that load pictures through them).
