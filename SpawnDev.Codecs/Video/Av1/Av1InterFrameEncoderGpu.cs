@@ -3125,8 +3125,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _prices = _acc.Allocate1D<int>(Av1LargeTransformKernels.PricesLength);
             _prices.View.SubView(Av1ContextLayout.Size, Av1LargeTransformKernels.PricesLength - Av1ContextLayout.Size).CopyFromCPU(Av1LargeTransformKernels.Prices());
         }
-        // a 64x64 unit has 64 blocks of 8x8 and 60 planes of large blocks and their quarters
-        if (LargeTransforms | DropLambdaDivisor > 0 | TransformTypes | SplitTransforms | ShapePrices | VectorPrices | ToolPrices | NarrowBlocks) _priceLevels ??= _acc.Allocate1D<byte>(Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * 64L) * Av1FrameSequentialEncodeKernel.LevelsLength);
+        // a 64x64 unit has 64 blocks of 8x8 (256 of 4x4, where there are such) and 60 planes of large blocks and their quarters
+        if (LargeTransforms | DropLambdaDivisor > 0 | TransformTypes | SplitTransforms | ShapePrices | VectorPrices | ToolPrices | NarrowBlocks) _priceLevels ??= _acc.Allocate1D<byte>(Math.Min(PriceWave, Av1LargeTransformKernels.Units(_p) * (NarrowBlocks ? 256L : 64L)) * Av1FrameSequentialEncodeKernel.LevelsLength);
         var (cdfs, cdfsAt) = StartingCdfs(Continues(keyFrame));
         _startContexts(new Index1D(Av1ContextLayout.Size), _prices.View, cdfs, cdfsAt);
     }
@@ -3267,7 +3267,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int blocks = BlockStarts;
         _gains ??= _acc.Allocate1D<int>(blocks * 3L);
         _dropGains(new Index1D(blocks * 3), _source!.View, _prediction!.View, _frame!.View, _mi!.View, _gains.View, _p);
-        int lambda = DropLambda(qAc), wave = Math.Min(PriceWave, blocks);
+        int lambda = DropLambda(qAc), wave = (int)Math.Min(blocks, _priceLevels!.Length / Av1FrameSequentialEncodeKernel.LevelsLength);
         var choose = LastSyntax.SelectTransforms ? _splitDropChoose : _dropChoose;
         for (int at = 0; at < blocks; at += wave)
         {
