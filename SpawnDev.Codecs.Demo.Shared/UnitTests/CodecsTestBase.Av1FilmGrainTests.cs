@@ -187,7 +187,8 @@ public abstract partial class CodecsTestBase
                 if (wrong > 0) failures.Add($"{wrong} pixels are not those ffmpeg shows");
             }
             byte[] byIso = await encoder.EncodeAsync(rgba, w, h, options with { FilmGrain = null, FilmGrainIso = 6400 });
-            if (!byIso.AsSpan().SequenceEqual(await encoder.EncodeAsync(rgba, w, h, options with { FilmGrain = Av1FilmGrainTable.PhotonNoise(6400, w, h, rgb: true) }))) failures.Add("an ISO is not its table");
+            byte[] byTable = await encoder.EncodeAsync(rgba, w, h, options with { FilmGrain = Av1FilmGrainTable.PhotonNoise(6400, w, h, rgb: true) });
+            if (!byIso.AsSpan().SequenceEqual(byTable)) failures.Add("an ISO is not its table");
             // a grid: the same grey in both cells, not the same grain
             var grey = Enumerable.Repeat((byte)128, w * h * 4).ToArray();
             for (int i = 3; i < grey.Length; i += 4) grey[i] = 255;
