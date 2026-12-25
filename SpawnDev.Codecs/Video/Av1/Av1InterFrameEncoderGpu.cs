@@ -329,6 +329,14 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// </summary>
     internal bool PairVectors;
 
+    /// <summary>With <see cref="ToolPrices"/>: a block that the difference gave the second reference alone is asked, too, whether the last frame or both would cost less.
+    /// Beside <see cref="JointVectors"/> 0.2 to 0.4 points on foreman and news, one frame ahead or three; without it nothing (2026-12-25).</summary>
+    internal bool AskEveryStart;
+
+    /// <summary>With <see cref="PairVectors"/>: where a block of two references is proposed its two vectors are searched together, by the mean of both predictions (Av1PairVectorKernels.SearchKernel).
+    /// Against libaom, 17 frames with hidden ones: foreman 0.7 and 1.3 points closer, news 0.9 and 0.4 (one frame ahead, three; 2026-12-25).</summary>
+    internal bool JointVectors;
+
     /// <summary>Tests only: false leaves chroma from luma out of the intra modes (what it gains is measured against it).</summary>
     internal bool ChromaFromLuma = true;
 
@@ -762,6 +770,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private ArrayView1D<int, Stride1D.Dense> Slot(int slot) => _reference!.View.SubView((long)slot * _slotInts, _frameInts);
     private ArrayView1D<int, Stride1D.Dense> Frame => _frame!.View.SubView(0, _frameInts);
     // the search in the older reference and that in the nearest one ahead: vectors and costs of the 16x16 positions and the 8x8 units
+    private MemoryBuffer1D<int, Stride1D.Dense>? _lastMvs, _lastMvs8;   // AskEveryStart: the vectors into the last frame before another reference takes their place
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _lastVectors;
     private MemoryBuffer1D<int, Stride1D.Dense>? _olderMvs, _olderCosts, _olderMvs8, _olderCosts8, _aheadMvs, _aheadCosts, _aheadMvs8, _aheadCosts8;
     private bool _hasReference;
     private MemoryBuffer1D<int, Stride1D.Dense>? _meta, _noMask, _mvs, _mvsNext, _costs, _searchArgs, _modes, _modeScratch;
@@ -1180,16 +1190,18 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>? _choosePairVectors;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>? _applyPairVectors;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs>? _searchPairs;
 
     private Action<Index1D, ArrayView<int>>? _warpedFilters;
 
     private Task LoadPairVectorsAsync()
     {
         var a = _acc;
-        return _applyPairVectors != null & _choosePairVectors != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
+        return _applyPairVectors != null & _choosePairVectors != null & (_searchPairs != null | !JointVectors) ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
             async () => _choosePairVectors = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 ArrayView<int>, ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>(Av1PairVectorKernels.ChooseKernel),
-            async () => _applyPairVectors = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1PairVectorKernels.ApplyKernel));
+            async () => _applyPairVectors = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1PairVectorKernels.ApplyKernel),
+            async () => { if (JointVectors) _searchPairs = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1ResidualArgs>(Av1PairVectorKernels.SearchKernel); });
     }
 
     /// <summary>
@@ -1204,6 +1216,19 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _choosePairVectors!(new Index1D(Math.Min(wave, units - at)), _reference!.View, _constants!.View, _source!.View, _prices!.View, _mi!.View, _keptInfo!.View, _xfInt!.View, _xfShort!.View,
                 _priceLevels!.View, new Av1ResidualArgs(_p, at, _coefStride, colour, 0, (InterTrim ? Av1VectorChoiceKernels.WithTrim : 0) | (EveryPredictor ? 3 : 1), qDc, qAc, DropLambda(qAc), InterDeadZone,
                     (int)Math.Round(margin * 512)));
+            await pacer.LaunchedAsync();
+        }
+        _applyPairVectors!(new Index1D(cells), _mi!.View, _keptInfo!.View, _pairVectorCount.View, _p);
+        await pacer.LaunchedAsync();
+    }
+
+    /// <summary>The two vectors of every block with two references searched together, to the mode info (<see cref="JointVectors"/>).</summary>
+    private async Task SearchPairsAsync(LaunchPacer pacer)
+    {
+        int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, wave = PriceThreads(units);
+        for (int at = 0; at < units; at += wave)
+        {
+            _searchPairs!(new Index1D(Math.Min(wave, units - at)), _reference!.View, _constants!.View, _source!.View, _mi!.View, _keptInfo!.View, _xfInt!.View, new Av1ResidualArgs(_p, at, _coefStride, -1, 0, 0, 0, 0, 0, 0));
             await pacer.LaunchedAsync();
         }
         _applyPairVectors!(new Index1D(cells), _mi!.View, _keptInfo!.View, _pairVectorCount.View, _p);
@@ -1272,8 +1297,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     Math.Max(1, (int)(qAc * 512 / MaskCostDivisor)), 0, 1);
             else if (kind == Av1AlternativeKernels.Warp) _warpModels!(new Index1D(units), _meta!.View, _mi.View, _tables.View, _p, 1, ownFilters);
             else if (kind == Av1AlternativeKernels.Overlap) _allowOverlap!(new Index1D(cells), _mi.View, _p);
-            else _proposeAlternative!(new Index1D(cells), _mi.View, _p, kind, second, ownFilters);
+            else _proposeAlternative!(new Index1D(cells), _mi.View, _p, kind, second, ownFilters | (AskEveryStart ? Av1AlternativeKernels.EveryStart : 0));
             await pacer.LaunchedAsync();
+            if (PairVectors & JointVectors & kind == Av1AlternativeKernels.Both) await SearchPairsAsync(pacer);
             if (PairVectors & kind == Av1AlternativeKernels.Both) await ChoosePairVectorsAsync(pacer, qDc, qAc, Av1PairVectorKernels.EveryBlock, 0);   // the neighbours are what they were
             for (int plane = 0; plane < 3; plane++) Predict(plane);
             await PriceAsync(Av1AlternativeKernels.OfAlternative);
@@ -1474,6 +1500,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             }
             SearchMotion(Slot(known.Last), newMvCost);
             if (rules) ApplyRules(Av1InterEncodeKernels.LastFrame);
+            if (AskEveryStart & ToolPrices & baseQIndex > 0)
+            {
+                (_lastMvs ??= _acc.Allocate1D<int>(_mvs!.Length)).View.CopyFrom(_mvs!.View);
+                if (SmallBlocks) (_lastMvs8 ??= _acc.Allocate1D<int>(_mvs8!.Length)).View.CopyFrom(_mvs8!.View);
+            }
             int bias = (int)(choiceStep * OlderSteps);
             if (pairs)
             {
@@ -1539,6 +1570,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _pairInfo!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _mvs.View, _mvs8!.View, (ahead ? _aheadMvs : _olderMvs)!.View, (ahead ? _aheadMvs8 : _olderMvs8)!.View,
                 _pairCount.View, _p, second);
             pairCount = _pairCount.CopyToHostAsync();
+            if (AskEveryStart & byPrice)
+            {
+                _lastVectors ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.LastVectorKernel);
+                _lastVectors(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _mvs.View, _lastMvs!.View, (_lastMvs8 ??= _acc.Allocate1D<int>(_mvs8!.Length)).View, _p, second);
+            }
         }
         StartPrices();
         if (VectorPrices & baseQIndex > 0) await ChooseVectorsAsync(qDc, qAc);
@@ -3532,7 +3568,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         DisposeSmoothing();
         DisposeLargeIntra();
         _olderMvs?.Dispose(); _olderCosts?.Dispose(); _olderMvs8?.Dispose(); _olderCosts8?.Dispose();
-        _aheadMvs?.Dispose(); _aheadCosts?.Dispose(); _aheadMvs8?.Dispose(); _aheadCosts8?.Dispose();
+        _aheadMvs?.Dispose(); _aheadCosts?.Dispose(); _aheadMvs8?.Dispose(); _aheadCosts8?.Dispose(); _lastMvs?.Dispose(); _lastMvs8?.Dispose();
+        _lastMvs = _lastMvs8 = null;
         _olderMvs = _olderCosts = _olderMvs8 = _olderCosts8 = _aheadMvs = _aheadCosts = _aheadMvs8 = _aheadCosts8 = null;
         _filters?.Dispose(); _filtersNext?.Dispose(); _filterDifferences?.Dispose();
         _filters = _filtersNext = _filterDifferences = null;
