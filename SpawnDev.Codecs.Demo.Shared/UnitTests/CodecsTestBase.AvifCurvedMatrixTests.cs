@@ -212,6 +212,7 @@ public abstract partial class CodecsTestBase
             string all = Convert.ToHexString(digest.GetHashAndReset()), more = Convert.ToHexString(digestOfMore.GetHashAndReset());
             Console.WriteLine($"[report] {acc.AcceleratorType}: constant luminance, ICtCp, IPT-C2 and Y'D'zD'x, {pictures} pictures, furthest from the exact value {furthest:F3}, digests {all[..16]} and {more[..16]}, {failures.Count} failures");
             if (all[..16] != "9D3E59B94A6C8215") failures.Add($"digest {all[..16]}: not the bits other backends write");
+            if (more[..16] != "5ABC9B88A8BE11BF") failures.Add($"digest {more[..16]} for the matrices 11 and 15: not the bits other backends write");
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
