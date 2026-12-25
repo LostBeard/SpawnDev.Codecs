@@ -242,8 +242,8 @@ internal static class Av1PaletteKernels
                         residual[k] = (short)(Source(src, p, plane + sub, x + k % w, y + k / w) - io[CentersAt + sub * 8 + io[PixelsAt + k]]);
                     Av1ForwardTypedGpu.Forward2d(residual, io, 0, pixels, 2 * pixels, w, h, 0, 0);
                     Av1InterEncodeKernels.ThroughMatrix(io, tab, Av1InterEncodeKernels.MatrixOf(p, tab, plane + sub, w, h, 0), w, h);
-                    cost += (args.Modes & Av1InterEncodeKernels.WithTrim) != 0 ? Av1InterEncodeKernels.Trim(io, w, h, q.QDc, q.QAc, q.Lambda, args.DeadZone, 0, out _)
-                        : Av1InterEncodeKernels.RdCost(io, w, h, q.QDc, q.QAc, q.Lambda, args.DeadZone, true);
+                    cost += (args.Modes & Av1InterEncodeKernels.WithTrim) != 0 ? Av1InterEncodeKernels.Trim(io, w, h, q.QDc, q.QAc, q.Lambda, args.DeadZone, 0, plane != 0, out _)
+                        : Av1InterEncodeKernels.RdCost(io, w, h, q.QDc, q.QAc, q.Lambda, args.DeadZone, true, 0, plane != 0);
                 }
                 cost >>= CostShift(p.BitDepth);
                 if (cost < best)
@@ -271,7 +271,8 @@ internal static class Av1PaletteKernels
     public static int FlagEntry(ArrayView<int> mi, int above, int left, int plane, int sizes, int bsize, int value)
     {
         int neighbours = (above >= 0 && (mi[above + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0) + (left >= 0 && (mi[left + Av1Mi.PaletteSize] & 255) != 0 ? 1 : 0);
-        int cdf = plane == 0 ? Av1ContextLayout.PaletteYModeCdf + ((bsize == Av1InterEncodeKernels.Block16x16 ? 6 : bsize == Av1InterEncodeKernels.Block8x8 ? 0 : 3) + neighbours) * 3
+        int above8 = bsize - Av1InterEncodeKernels.Block8x8, size = above8 / 3 * 2 + (above8 % 3 != 0 ? 1 : 0);   // how often the block is twice an 8x8: 8x16 1, 16x16 2, 32x32 4
+        int cdf = plane == 0 ? Av1ContextLayout.PaletteYModeCdf + (size * 3 + neighbours) * 3
             : Av1ContextLayout.PaletteUvModeCdf + ((sizes & 255) != 0 ? 3 : 0);
         return Av1SymbolStreamGpu.NamedEntry(value, cdf, 2);
     }
