@@ -20,7 +20,7 @@
 // AV1_BENCH_AHEAD: what files have, with hidden frames: pictures a group / how many wait at once / the quantizer steps of each of these against the frames without any, and those of the
 // frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above),
 // AV1_BENCH_INTRATYPES=1: what files have, with every transform type for intra blocks, and with every one for all blocks; AV1_BENCH_TRANSFORMED: what files have, chosen by transformed differences, with what a bit is worth times this (TransformedSteps, such as 1); AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_SMOOTH: the farthest hidden picture averaged with so many on either side / SmoothingStrength (such as 3/1);
-// AV1_BENCH_LAG: how many frames libaom looks ahead.
+// AV1_BENCH_DUAL=1: what files have, with an interpolation filter for each direction; AV1_BENCH_LAG: how many frames libaom looks ahead.
 // A desktop test stops at 300 s: name fewer configurations for more frames.
 
 using System.Globalization;
@@ -161,6 +161,8 @@ public abstract partial class CodecsTestBase
             string lag = Environment.GetEnvironmentVariable("AV1_BENCH_LAG") ?? "0";
             bool everyType = Environment.GetEnvironmentVariable("AV1_BENCH_TYPES") == "1";
             if (everyType) configs.Add(("files, every transform type", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.TransformTypes = true; return e; }));
+            if (Environment.GetEnvironmentVariable("AV1_BENCH_DUAL") == "1")
+                configs.Add(("files, a filter for each direction", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.DualFilters = true; return e; }));
             if (Environment.GetEnvironmentVariable("AV1_BENCH_INTRATYPES") == "1")
                 foreach (bool all in new[] { false, true })
                     configs.Add(($"files, more transform types for {(all ? "every block" : "intra blocks")}", () => { var e = VideoFileEncoderGpu.NewAv1Encoder(acc); e.IntraTypes = true; e.TransformTypes = all; return e; }));

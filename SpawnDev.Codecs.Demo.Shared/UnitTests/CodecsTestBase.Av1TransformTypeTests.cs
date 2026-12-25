@@ -153,15 +153,36 @@ public abstract partial class CodecsTestBase
             enc.TransformedCosts = on;
         }, enc => enc.CountHalvesAsync(), 1.03);
 
+    /// <summary>
+    /// Areas of 48x48 pixels that move by half pixels both ways. Each direction has a texture of its own: near the finest a picture can have, which only the sharp filter keeps, the same but
+    /// fading from frame to frame, where the smooth filter is closest, or a gentle one, and each of the nine pairs has its areas.
+    /// </summary>
+    private static int Av1TwoWaySample(int w, int x, int y, int f, int most)
+    {
+        double px = x + f * 2.5, py = y - f * 1.5;
+        double Fine(int kind) => kind == 0 ? 0 : kind == 1 ? 34 : 34 * Math.Pow(0.65, f);
+        double v = 128 + 18 * Math.Sin(px * 0.31 + 0.7 * Math.Sin(py * 0.05)) + 16 * Math.Cos(py * 0.27 + 0.9 * Math.Sin(px * 0.043))
+            + Fine(x / 48 % 3) * Math.Sin(px * 1.9 + 1.1 * Math.Sin(py * 0.06)) + Fine(y / 48 % 3) * Math.Cos(py * 1.8 + 1.1 * Math.Sin(px * 0.05));
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    /// <summary>With and without a filter for each direction: all nine pairs are in use.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_DualFilters_DecodesToTheReconstruction()
+        => Av1ChoiceAsync("a filter for each direction", Av1TwoWaySample, (enc, on) => { enc.SmallBlocks = enc.InterpolationFilters = true; enc.DualFilters = on; },
+            enc => enc.CountFilterPairsAsync(), 1);
+
     /// <summary>All of the inter frames' options that files do not have yet, at once: what each finds must hold beside the others.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_EveryNewTool_DecodesToTheReconstruction()
         => Av1ChoiceAsync("every new tool", Av1AreasSample, (enc, on) =>
         {
             enc.SmallBlocks = true;
-            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = on;
+            enc.OlderReference = enc.CompoundPrediction = enc.TransformTypes = enc.RectangularBlocks = enc.OverlappedBlocks = enc.IntraTypes = enc.DualFilters = on;
+            if (on) enc.InterpolationFilters = true;
             enc.OlderInterval = 3;
-        }, async enc => (await enc.CountHalvesAsync()).Concat(await enc.CountOverlapsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum()).ToArray(), 1);
+        }, async enc => (await enc.CountHalvesAsync()).Concat(await enc.CountOverlapsAsync()).Append((await enc.CountTransformTypesAsync()).Skip(1).Sum())
+            .Append((await enc.CountFilterPairsAsync()).Where((_, pair) => pair % 4 != 0).Sum()).ToArray(), 1);
 
     /// <summary>
     /// With and without a choice (<paramref name="set"/>), in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in

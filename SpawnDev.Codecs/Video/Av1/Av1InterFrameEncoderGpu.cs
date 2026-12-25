@@ -58,7 +58,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyModes = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>>? _countSkipModes;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _filterErrors = null!;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int> _chooseFilter = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int> _chooseFilter = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _applyFilter = null!;
 
     /// <summary>Tests only: false leaves the motion at whole pixels (what sub-pixel motion gains is measured against it).</summary>
@@ -75,6 +75,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// source and its symbol's price. A frame whose blocks all have the same says so in its header. Set it before the first inter frame.
     /// </summary>
     internal bool InterpolationFilters { get; set; }
+
+    /// <summary>With <see cref="InterpolationFilters"/>: a block has a filter for each direction (enable_dual_filter), of the nine pairs the one that costs least. Set it before the first frame.</summary>
+    internal bool DualFilters { get; set; }
+    private bool UsesDualFilters => DualFilters & !KeyFramesOnly;
 
     /// <summary>Tests only: the interpolation filter of every block, in the frame's header: 0 the usual one, 1 smooth, 2 sharp, 3 bilinear. null: as <see cref="InterpolationFilters"/> says.</summary>
     internal int? FrameFilter { get; init; }
@@ -312,7 +316,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>What the stream's sequence header must enable for this encoder's frames.</summary>
     internal Av1SequenceTools Tools => (FilterIntra ? Av1SequenceTools.FilterIntra : 0) | (IntraEdgeFilter ? Av1SequenceTools.EdgeFilter : 0) |
         (Restoration ? Av1SequenceTools.Restoration : 0) | (Palette ? Av1SequenceTools.Palette : 0) |
-        (UsesOrderHints ? Av1SequenceTools.OrderHints : 0);
+        (UsesOrderHints ? Av1SequenceTools.OrderHints : 0) | (UsesDualFilters ? Av1SequenceTools.DualFilters : 0);
 
     /// <summary>The last frame's loop restoration (diagnostics).</summary>
     internal Av1RestorationChoice LastRestoration { get; private set; }
@@ -377,7 +381,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
     // per picture size and tile grid
-    private (int, int, int, int, bool, int, ChromaSampling, bool, int, bool) _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false);
+    private (int, int, int, int, bool, int, ChromaSampling, bool, int, bool, bool) _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false, false);
     private bool _neutralChroma;   // still to set: the chroma of a stream that has none
     private Av1FrameSeqEncodeParams _p;
     private int _tileStride, _scratchIntLen, _intraScratchAt;
@@ -673,7 +677,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             async () => _filterErrors = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                 Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.FilterErrorKernel),
             async () => _chooseFilter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
-                Av1FrameSeqEncodeParams, int>(Av1InterEncodeKernels.ChooseFilterKernel),
+                Av1FrameSeqEncodeParams, int, int>(Av1InterEncodeKernels.ChooseFilterKernel),
             async () => _applyFilter = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.ApplyFilterKernel));
     }
 
@@ -1081,21 +1085,22 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         (_mvs8, _mvs8Next) = (_mvs8Next, _mvs8);
     }
 
-    /// <summary>The inter blocks' interpolation filters to the mode info; the task has how many blocks that move have each. After <see cref="StartPrices"/>.</summary>
+    /// <summary>The inter blocks' interpolation filters to the mode info; the task has how many blocks that move have each, both directions together. After <see cref="StartPrices"/>.</summary>
     private Task<int[]> ChooseFilters(int qAc)
     {
         int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4;
         _filters ??= _acc.Allocate1D<int>(units);
-        _fill(new Index1D(units), _filters.View, FrameFilter ?? Av1InterEncodeKernels.BlockFilters);   // the latter: none has one yet
+        _fill(new Index1D(units), _filters.View, FrameFilter * 0x10001 ?? Av1InterEncodeKernels.NoFilters);   // the latter: none has one yet
         if (FrameFilter == null)
         {
             _filtersNext ??= _acc.Allocate1D<int>(units);
-            _filterDifferences ??= _acc.Allocate1D<int>((long)units * Av1InterEncodeKernels.BlockFilters);
-            _filterErrors(new Index1D(checked(units * Av1InterEncodeKernels.BlockFilters)), _reference!.View, _meta!.View, _tables.View, _source!.View, _mi!.View, _filterDifferences.View, _p);
+            int candidates = UsesDualFilters ? Av1InterEncodeKernels.FilterPairs : Av1InterEncodeKernels.BlockFilters;
+            _filterDifferences ??= _acc.Allocate1D<int>((long)units * candidates);
+            _filterErrors(new Index1D(checked(units * candidates)), _reference!.View, _meta!.View, _tables.View, _source!.View, _mi!.View, _filterDifferences.View, _p);
             int bitCost = Math.Max(1, (int)(qAc * 512 / FilterCostDivisor));
             for (int pass = 0; pass < 3; pass++)
             {
-                _chooseFilter(new Index1D(units), _filterDifferences.View, _prices!.View, _mi.View, _filters!.View, _filtersNext!.View, _p, bitCost);
+                _chooseFilter(new Index1D(units), _filterDifferences.View, _prices!.View, _mi.View, _filters!.View, _filtersNext!.View, _p, bitCost, candidates);
                 (_filters, _filtersNext) = (_filtersNext, _filters);
             }
         }
@@ -1352,8 +1357,23 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
+    /// <summary>The blocks of the last frame that move and say their filters, by both: three times the vertical one plus the horizontal one (diagnostics).</summary>
+    internal async Task<int[]> CountFilterPairsAsync()
+    {
+        int[] mi = await ReadModeInfoAsync();
+        var n = new int[Av1InterEncodeKernels.FilterPairs];
+        if (LastSyntax.Filter != Av1InterEncodeKernels.SwitchableFilter) return n;
+        for (int cell = 0; cell < _p.FrameMiCols * _p.FrameMiRows; cell++)
+        {
+            int m = cell * Av1Mi.Stride, filters = mi[m + Av1Mi.InterpFilter];
+            if (mi[m + Av1Mi.RefFrame] <= 0 || (mi[m + Av1Mi.Mv0] | mi[m + Av1Mi.Mv1]) == 0 || mi[m + Av1Mi.Origin] != ((cell / _p.FrameMiCols << 16) | cell % _p.FrameMiCols)) continue;
+            n[(filters & 0xFFFF) * Av1InterEncodeKernels.BlockFilters + (filters >> 16)]++;
+        }
+        return n;
+    }
+
     /// <summary>
-    /// The blocks of the last frame that move, by the interpolation filter they have (the usual one, smooth, sharp, bilinear), then those whose vector has an eighth of a
+    /// The blocks of the last frame that move, by the vertical interpolation filter they have (the usual one, smooth, sharp, bilinear), then those whose vector has an eighth of a
     /// pixel and those with a filter of their own in the stream (diagnostics).
     /// </summary>
     internal async Task<int[]> CountFiltersAsync()
@@ -1871,7 +1891,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (Format.Chroma == ChromaSampling.Yuv440) throw new ArgumentException("AV1 has no 4:4:0.", nameof(Format));
         if (Format.Monochrome & Format.Chroma != ChromaSampling.Yuv420) throw new ArgumentException("A stream without chroma has no other format of it.", nameof(Format));
         if (baseQIndex is < 0 or > 255) throw new ArgumentOutOfRangeException(nameof(baseQIndex), "baseQIndex is 0 (lossless) to 255.");
-        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma, OlderReference, FramesAhead, UsesOrderHints);
+        var key = (width, height, tiles.TileColsLog2, tiles.TileRowsLog2, Format.Monochrome, Format.BitDepth, Format.Chroma, OlderReference, FramesAhead, UsesOrderHints, UsesDualFilters);
         if (key == _key)
         {
             ChangeQuantizer(baseQIndex);
@@ -1907,6 +1927,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _cdefBits = 0;
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableFilterIntra] = FilterIntra ? 1 : 0;
         constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowScreenContentTools] = Palette ? 1 : 0;
+        constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.EnableDualFilter] = UsesDualFilters ? 1 : 0;
         if (Restoration) constants = Av1RestorationEncodeKernels.AddUnits(constants, _p, Av1RestorationEncodeKernels.UnitSize(_p, RestorationUnitSize));
         _constants = _acc.Allocate1D(constants);
         LastSyntax = default;   // what they say
@@ -2047,7 +2068,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _source = null;
         _sourceLuma = _referenceLuma = _half = _quarter = null;
         _hasReference = false;
-        _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false);
+        _key = (-1, 0, 0, 0, false, 0, ChromaSampling.Yuv420, false, 0, false, false);
     }
 
     /// <inheritdoc/>

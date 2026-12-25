@@ -301,6 +301,19 @@ internal static class Av1InterEncodeKernels
     /// <summary>EIGHTTAP, EIGHTTAP_SMOOTH and EIGHTTAP_SHARP, what a block can have.</summary>
     internal const int BlockFilters = 3;
 
+    /// <summary>What a block can choose where a stream has filters for each direction (enable_dual_filter): every pair of the three.</summary>
+    internal const int FilterPairs = BlockFilters * BlockFilters;
+
+    /// <summary>
+    /// A block's filters as the mode info has them, the vertical one in the low 16 bits and the horizontal one above it: the first <see cref="BlockFilters"/> have the same both ways, the
+    /// others up to <see cref="FilterPairs"/> two that differ.
+    /// </summary>
+    private static int FiltersOf(int candidate)
+    {
+        int mixed = candidate - BlockFilters, down = mixed >> 1, across = down + 1 + (mixed & 1);
+        return mixed < 0 ? candidate * 0x10001 : down | (across < BlockFilters ? across : across - BlockFilters) << 16;
+    }
+
     /// <summary>
     /// One thread per 16x16 position, or per 8x8 unit (<paramref name="size"/>: 16 or 8; the buffers have a value per thread): of its vector in <paramref name="mvsIn"/> and this pass's candidates, the one with the least
     /// cost: the luma difference between the source and the decoder's own prediction (Av1InterPred.PredictTranslation: EIGHTTAP,
@@ -658,7 +671,7 @@ internal static class Av1InterEncodeKernels
     }
 
     /// <summary>
-    /// What each interpolation filter leaves of the inter blocks: thread = 8x8 unit (raster) of filter i / units. The unit that starts a block writes the
+    /// What each interpolation filter leaves of the inter blocks: thread = 8x8 unit (raster) of filters i / units (FiltersOf). The unit that starts a block writes the
     /// difference between the source and the decoder's own prediction with that filter, of every plane; 0 where all are the same, at whole pixels in every plane.
     /// After <see cref="ModeInfoKernel"/>: the blocks are of 16x16 at most.
     /// </summary>
@@ -667,7 +680,7 @@ internal static class Av1InterEncodeKernels
         ArrayView<int> mi, ArrayView<int> errors, Av1FrameSeqEncodeParams p)
     {
         int cols = p.FrameMiCols >> 1, units = cols * (p.FrameMiRows >> 1);
-        int filter = i / units, unit = i - filter * units;
+        int candidate = i / units, unit = i - candidate * units, filters = FiltersOf(candidate);
         int miRow = unit / cols * 2, miCol = (unit - unit / cols * cols) * 2;
         int m = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, mv = mi[m + Av1Mi.Mv0], second = mi[m + Av1Mi.Mv1], from = mi[m + Av1Mi.RefFrame];
         int with = mi[m + Av1Mi.RefFrame1];
@@ -689,7 +702,7 @@ internal static class Av1InterEncodeKernels
                     int predicted = 0;
                     for (int k = 0; k < references; k++)
                         predicted += Av1InterPred.PredictTranslation(reference, meta, tables, k == 0 ? from : with, plane, ssx, ssy,
-                            k == 0 ? mv : second, filter * 0x10001, across, down, x, y, dx, dy, toLeft, toRight, toTop, toBottom, pair, p.BitDepth);
+                            k == 0 ? mv : second, filters, across, down, x, y, dx, dy, toLeft, toRight, toTop, toBottom, pair, p.BitDepth);
                     error += Difference(src[at + (y + dy) * width + x + dx], pair ? Av1InterPred.Average(predicted, p.BitDepth) : predicted);
                 }
         }
@@ -699,12 +712,12 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// One pass of the filters' choice: thread = 8x8 unit; its block's filter to <paramref name="chosen"/>, the one with the least of its difference (<paramref name="errors"/>,
     /// <see cref="FilterErrorKernel"/>) and its symbol's price, <paramref name="bitCost"/> / 512 a bit, with the probabilities the frame starts from and the filters that the last
-    /// pass gave the blocks above and to the left (<paramref name="filters"/>; 3 before the first). Every pass starts from one snapshot, and any choice is valid. A block that does not
-    /// move has the first filter: as GLOBALMV it codes none.
+    /// pass gave the blocks above and to the left (<paramref name="filters"/>; 3 each way before the first). Every pass starts from one snapshot, and any choice is valid. A block that does
+    /// not move has the first filter: as GLOBALMV it codes none. <paramref name="candidates"/>: <see cref="BlockFilters"/>, or <see cref="FilterPairs"/>, which have a symbol each way.
     /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ChooseFilterKernel(Index1D i, ArrayView<int> errors, ArrayView<int> prices, ArrayView<int> mi, ArrayView<int> filters, ArrayView<int> chosen,
-        Av1FrameSeqEncodeParams p, int bitCost)
+        Av1FrameSeqEncodeParams p, int bitCost, int candidates)
     {
         int cols = p.FrameMiCols >> 1, units = cols * (p.FrameMiRows >> 1), row = i / cols, col = i - row * cols;
         int m = (row * 2 * p.FrameMiCols + col * 2) * Av1Mi.Stride, origin = mi[m + Av1Mi.Origin], miRow = origin >> 16, miCol = origin & 0xFFFF;
@@ -712,30 +725,41 @@ internal static class Av1InterEncodeKernels
         if (reference > 0 & (mi[m + Av1Mi.Mv0] | mi[m + Av1Mi.Mv1]) != 0)
         {
             SlotOf(p, miRow, miCol, 0, out var tile, out _);
-            int above = 3, left = 3, unit = (miRow >> 1) * cols + (miCol >> 1);
+            int above = NoFilters, left = NoFilters, unit = (miRow >> 1) * cols + (miCol >> 1);
             if (miRow > tile.TileMiRowStart)
                 if (Uses(mi, ((miRow - 1) * p.FrameMiCols + miCol) * Av1Mi.Stride, reference)) above = filters[unit - cols];
             if (miCol > tile.TileMiColStart)
                 if (Uses(mi, (miRow * p.FrameMiCols + miCol - 1) * Av1Mi.Stride, reference)) left = filters[unit - 1];
-            int cdf = Av1ContextLayout.SwitchableInterpCdf + (Av1ParseKernels.InterpTypes(left, above) + (mi[m + Av1Mi.RefFrame1] > 0 ? 4 : 0)) * 4, best = int.MaxValue;
-            for (int k = 0; k < BlockFilters; k++)
+            int cdf = Av1ContextLayout.SwitchableInterpCdf + (mi[m + Av1Mi.RefFrame1] > 0 ? 4 : 0) * 4, best = int.MaxValue, bits = candidates > BlockFilters ? 32 : 16;
+            for (int k = 0; k < candidates; k++)
             {
-                int cost = (errors[k * units + unit] << 9) + (int)((long)Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(k, cdf, BlockFilters)) * bitCost >> 9);
-                if (cost < best) { best = cost; filter = k; }
+                int two = FiltersOf(k), price = 0;
+                for (int at = 0; at < bits; at += 16)   // the vertical filter's symbol, then the horizontal one's, whose contexts are 8 further
+                    price += Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry((two >> at) & 0xFFFF,
+                        cdf + (Av1ParseKernels.InterpTypes((left >> at) & 0xFFFF, (above >> at) & 0xFFFF) + (at >> 1)) * 4, BlockFilters));
+                int cost = (errors[k * units + unit] << 9) + (int)((long)price * bitCost >> 9);
+                if (cost < best) { best = cost; filter = two; }
             }
         }
         chosen[i] = filter;
     }
 
+    /// <summary>The filters of a neighbour that does not count, both ways.</summary>
+    internal const int NoFilters = BlockFilters * 0x10001;
+
     private static bool Uses(ArrayView<int> mi, int m, int reference) => mi[m + Av1Mi.RefFrame] == reference | mi[m + Av1Mi.RefFrame1] == reference;
 
-    /// <summary>One thread per mode-info cell: its block's filter, for both directions; <paramref name="count"/> gets the blocks that move by the filter they have.</summary>
+    /// <summary>One thread per mode-info cell: its block's filters; <paramref name="count"/> gets the blocks that move by the filters they have, each once for either direction.</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void ApplyFilterKernel(Index1D i, ArrayView<int> mi, ArrayView<int> filters, ArrayView<int> count, Av1FrameSeqEncodeParams p)
     {
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, m = i * Av1Mi.Stride, filter = filters[(row >> 1) * (p.FrameMiCols >> 1) + (col >> 1)];
-        mi[m + Av1Mi.InterpFilter] = filter * 0x10001;
-        if (mi[m + Av1Mi.Origin] == ((row << 16) | col) & mi[m + Av1Mi.RefFrame] > 0 & (mi[m + Av1Mi.Mv0] | mi[m + Av1Mi.Mv1]) != 0) Atomic.Add(ref count[filter], 1);
+        mi[m + Av1Mi.InterpFilter] = filter;
+        if (mi[m + Av1Mi.Origin] == ((row << 16) | col) & mi[m + Av1Mi.RefFrame] > 0 & (mi[m + Av1Mi.Mv0] | mi[m + Av1Mi.Mv1]) != 0)
+        {
+            Atomic.Add(ref count[filter & 0xFFFF], 1);
+            Atomic.Add(ref count[filter >> 16], 1);
+        }
     }
 
     /// <summary>
@@ -2279,8 +2303,11 @@ internal static class Av1InterEncodeKernels
             if (Av1OverlapKernels.HasNeighbour(mi, p, miRow, miCol, w4, h4, p.TileMiRowStart, p.TileMiColStart))
                 Bool(sym, slotBase, ref n, Av1ContextLayout.ObmcCdf + bsize * 3, mi[own + Av1Mi.MotionMode]);
         // read_mb_interp_filter: not for GLOBALMV, GLOBAL_GLOBALMV with an identity global motion (is_nontrans_global_motion; no inter block is below 8x8)
+        // with enable_dual_filter the vertical one, then the horizontal one
         if (constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter & mi[own + Av1Mi.YMode] != GlobalMvMode & mi[own + Av1Mi.YMode] != GlobalGlobalMvMode)
-            Symbol(sym, slotBase, ref n, Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, 0) * 4, mi[own + Av1Mi.InterpFilter] & 0xFFFF, BlockFilters);
+            for (int dir = 0; dir <= constants[MetaAt + Av1FrameMeta.EnableDualFilter]; dir++)
+                Symbol(sym, slotBase, ref n, Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, dir) * 4,
+                    (mi[own + Av1Mi.InterpFilter] >> (dir * 16)) & 0xFFFF, BlockFilters);
     }
 
     /// <summary>
@@ -2366,12 +2393,13 @@ internal static class Av1InterEncodeKernels
         int filterPrice = 0;   // of every mode but GLOBALMV
         // skip_mode, where both vectors are the nearest ones too: one flag, less than any mode's symbols (with it, the frame's pairs are of the two references it stands for)
         bool switchable = constants[MetaAt + Av1FrameMeta.InterpFilterFrame] == SwitchableFilter;
-        bool skips = constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & pair & mi[own + Av1Mi.Skip] != 0 & (!switchable | (mi[own + Av1Mi.InterpFilter] & 0xFFFF) == 0);
+        bool skips = constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & pair & mi[own + Av1Mi.Skip] != 0 & (!switchable | mi[own + Av1Mi.InterpFilter] == 0);
         if (switchable)
         {
             int a = miRow > tile.TileMiRowStart ? own - p.FrameMiCols * Av1Mi.Stride : -1, l = miCol > tile.TileMiColStart ? own - Av1Mi.Stride : -1;
-            filterPrice = Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(mi[own + Av1Mi.InterpFilter] & 0xFFFF,
-                Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, 0) * 4, BlockFilters));
+            for (int dir = 0; dir <= constants[MetaAt + Av1FrameMeta.EnableDualFilter]; dir++)
+                filterPrice += Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry((mi[own + Av1Mi.InterpFilter] >> (dir * 16)) & 0xFFFF,
+                    Av1ContextLayout.SwitchableInterpCdf + Av1ParseKernels.InterpCtx(mi, a, l, reference, second, dir) * 4, BlockFilters));
         }
         int best = int.MaxValue;
         // NEARESTMV, GLOBALMV, then NEARMV and NEWMV with each entry; of two references both nearest, either or both of them new or the global ones, then the same with near ones and
