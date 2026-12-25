@@ -395,7 +395,7 @@ public sealed class Av1KeyframeEncoderGpu : IDisposable
         {
             byte[] blob = Av1KeyframeFraming.BuildFramingBlob(
                 width, height, baseQIndex, tiles, _frameRateNum, _frameRateDen, out _blobBOffset, out _blobBLen,
-                filterLevels.Luma, filterLevels.Chroma, cdef);
+                Av1FilterLevels.Of(filterLevels.Luma, filterLevels.Chroma), cdef);
             if (blob.Length > BlobCapacity) throw new InvalidOperationException("AV1 framing blob exceeds its buffer (internal error).");
             DeviceTransfer.Upload(_blob.View, blob);
             _blobKey = key;

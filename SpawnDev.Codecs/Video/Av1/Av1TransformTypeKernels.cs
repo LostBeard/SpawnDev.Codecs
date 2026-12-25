@@ -47,13 +47,14 @@ internal static class Av1TransformTypeKernels
                     int w = w4 * 4 >> Av1InterEncodeKernels.SsX(p, plane), h = h4 * 4 >> Av1InterEncodeKernels.SsY(p, plane), n = w * h, any = 0;
                     Av1InterEncodeKernels.Residual(src, prediction, residual, miRow, miCol, plane, w, h, p, out _);
                     Av1ForwardTypedGpu.Forward2d(residual, work, 0, n, 2 * n, w, h, tab[Av1Tables.VtxTab + type], tab[Av1Tables.HtxTab + type]);
+                    var q = Av1InterEncodeKernels.OfPlane(args, plane);
                     for (int c = 0; c < n; c++) work[KeptAt + c] = work[c];
-                    if ((args.Modes & WithTrim) != 0) Av1InterEncodeKernels.QuantizeTrimmed(work, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0);
-                    else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(work, 0, n, args.QDc, args.QAc, args.DeadZone);
+                    if ((args.Modes & WithTrim) != 0) Av1InterEncodeKernels.QuantizeTrimmed(work, w, h, q.QDc, q.QAc, q.Lambda, args.DeadZone, 0);
+                    else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(work, 0, n, q.QDc, q.QAc, args.DeadZone);
                     long left = 0, energy = 0;
                     for (int c = 0; c < n; c++)
                     {
-                        long v = work[KeptAt + c], e = v - (long)work[c] * (c == 0 ? args.QDc : args.QAc);
+                        long v = work[KeptAt + c], e = v - (long)work[c] * (c == 0 ? q.QDc : q.QAc);
                         energy += v * v;
                         left += e * e;
                         any |= work[c];
@@ -61,10 +62,11 @@ internal static class Av1TransformTypeKernels
                     int context = plane == 0 ? 0 : 7, price = 0;   // chroma between blocks without any
                     Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, work, 0, true, prices, 0, ref price, 0, scratch, w, h, plane, context, 0,
                         plane == 0 ? Av1LargeTransformKernels.TypeEntry(tab, true, true, log4, type, 0) : 0, type);
-                    long with = left + Av1LargeTransformKernels.Worth(args.Lambda, price), without = energy + Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
+                    long with = left + Av1LargeTransformKernels.Worth(q.Lambda, price), without = energy + Av1LargeTransformKernels.Worth(q.Lambda, Av1SymbolPrice.Of(prices,
                         Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + context) * 3, 2)));
                     // luma without levels cannot say a type: that is DCT_DCT's case alone, and with another luma keeps its levels (Av1DropKernels)
-                    cost += plane == 0 & type != 0 ? any != 0 ? with : long.MaxValue / 2 : with < without ? with : without;
+                    cost += plane == 0 & type != 0 ? any != 0 ? with : long.MaxValue / 2
+                        : Av1InterEncodeKernels.Weighed(with < without ? with : without, Av1InterEncodeKernels.WeightOf(p, plane));
                 }
             }
             if (cost < least | (cost == least & type == 0)) { least = cost; best = type; }

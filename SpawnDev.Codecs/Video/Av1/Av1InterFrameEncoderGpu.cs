@@ -346,8 +346,20 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>Tests only: the loop filter level of luma and chroma of every frame; null: the encoder picks them (0: no filter).</summary>
     internal int? LoopFilterLevel;
 
-    /// <summary>The loop filter levels (luma, chroma) of the last frame (diagnostics).</summary>
-    internal (int Luma, int Chroma) LastFilterLevels { get; private set; }
+    /// <summary>Tests only: a frame's four levels, whatever suits it best.</summary>
+    internal Func<int, Av1FilterLevels>? LoopFilterLevels;
+
+    /// <summary>The loop filter's sharpness and deltas. Null: sharpness 0, no deltas.</summary>
+    internal Av1FilterOptions? Filter;
+
+    /// <summary>What is added to a frame's quantizer index for luma DC and for chroma. The default: nothing.</summary>
+    internal Av1QuantizerDeltas QuantizerDeltas;
+
+    /// <summary>The loop filter gets levels of its own for each direction of edges, for U and for V: how many times it looks closer (<see cref="Av1LoopFilterGpu.Rounds"/>).</summary>
+    internal int FilterLevelRounds;
+
+    /// <summary>The loop filter levels of the last frame (diagnostics).</summary>
+    internal Av1FilterLevels LastFilterLevels { get; private set; }
 
     /// <summary>
     /// CDEF after the loop filter, strengths by squared error. The stream's sequence header must enable CDEF too (the key frame
@@ -434,7 +446,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         (Restoration ? Av1SequenceTools.Restoration : 0) | (Palette ? Av1SequenceTools.Palette : 0) |
         (UsesOrderHints ? Av1SequenceTools.OrderHints : 0) | (UsesDualFilters ? Av1SequenceTools.DualFilters : 0) |
         (UsesDistanceWeights ? Av1SequenceTools.DistanceWeights : 0) | (UsesWarpedMotion ? Av1SequenceTools.WarpedMotion : 0) |
-        (UsesMasks ? Av1SequenceTools.MaskedCompound : 0) | (UsesEarlierVectors ? Av1SequenceTools.EarlierVectors : 0);
+        (UsesMasks ? Av1SequenceTools.MaskedCompound : 0) | (UsesEarlierVectors ? Av1SequenceTools.EarlierVectors : 0) |
+        (QuantizerDeltas.Separate ? Av1SequenceTools.SeparateChroma : 0);
 
     /// <summary>The last frame's loop restoration (diagnostics).</summary>
     internal Av1RestorationChoice LastRestoration { get; private set; }
@@ -1693,15 +1706,16 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         if (_p.BaseQIndex == 0)
         {
-            LastFilterLevels = (0, 0);
+            LastFilterLevels = default;
             LastCdef = Cdef ? Av1CdefChoice.Off(0) : null;   // the sequence has it, this frame does not
             LastRestoration = default;
             if (Restoration) _restoration!.Clear(_constants!.View);
             return;
         }
-        LastFilterLevels = LoopFilterLevel is int level ? (level, level)
-            : await _filter!.PickAsync(Frame, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame);
-        await _filter!.ApplyAsync(Frame, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels.Luma, LastFilterLevels.Chroma);
+        _filter!.Rounds = FilterLevelRounds;
+        LastFilterLevels = LoopFilterLevels is { } set ? set(_p.BaseQIndex) with { Options = Filter } : LoopFilterLevel is int level ? Av1FilterLevels.Of(level, level, Filter)
+            : await _filter.PickAsync(Frame, _source!.View, _mi!.View, _meta!.View, _tables.View, _p, keyFrame, Filter);
+        await _filter.ApplyAsync(Frame, _mi!.View, _meta!.View, _tables.View, _p, LastFilterLevels);
         LastCdef = null;
         LastRestoration = default;
         if (Restoration) _restoration!.KeepDeblocked(Frame);
@@ -1736,10 +1750,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int bOffset, bLen;
         byte[] framing = keyFrame
             ? Av1KeyframeFraming.BuildFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
-                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain)
+                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, QuantizerDeltas)
             : Av1KeyframeFraming.BuildInterFramingBlob(_p.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
-                LastFilterLevels.Luma, LastFilterLevels.Chroma, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax,
-                new(_hint, _references.Hints), FilmGrain, GrainFrom());
+                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax,
+                new(_hint, _references.Hints), FilmGrain, GrainFrom(), QuantizerDeltas);
         if (_blob == null || _blob.Length < framing.Length)
         {
             _blob?.Dispose();
@@ -2151,7 +2165,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         PlaceBlocks();   // every block skipped
         StartPrices();
         await DecideModesAsync();
-        LastFilterLevels = (0, 0);
+        LastFilterLevels = default;
         LastCdef = Cdef ? Av1CdefChoice.Off(baseQIndex) : null;   // every block skipped: no unit is filtered
         LastRestoration = default;
         if (Restoration) _restoration!.Clear(_constants!.View);
@@ -2504,6 +2518,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (key == _key)
         {
             ChangeQuantizer(baseQIndex);
+            SetChromaSteps();
             return;
         }
         if (_references.Ahead.Length > 0) throw new InvalidOperationException(StillWaiting);
@@ -2636,13 +2651,26 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _contexts = _acc.Allocate1D<int>((long)tileCount * Av1ContextLayout.Size);
         _out = _acc.Allocate1D<byte>(Av1KeyframeEncoderGpu.MaxEncodedSize(width, height, Format.Chroma));
         _key = key;
+        SetChromaSteps();
     }
 
     /// <summary>The motion search's cost of a vector's length at a quantizer.</summary>
     private static int LengthCost(int baseQIndex) => 1 + Av1DequantTables.AcLookup8[baseQIndex] / 32;   // of the bytes it compares
 
     /// <summary>The quantizer's steps at a quantizer index, for the stream's bits a sample.</summary>
-    private int DcStep(int baseQIndex) => Av1DequantTables.DcQuantQtx(baseQIndex, 0, Format.BitDepth);
+    private int DcStep(int baseQIndex) => Av1DequantTables.DcQuantQtx(baseQIndex, baseQIndex == 0 ? 0 : QuantizerDeltas.YDc, Format.BitDepth);
+
+    /// <summary>The steps of U and V at the frame's quantizer index, and what a bit is worth there: the squared error it may cost goes with the square of the step.</summary>
+    private void SetChromaSteps()
+    {
+        int index = _p.BaseQIndex, bits = Format.BitDepth;
+        var d = index == 0 ? default : QuantizerDeltas;
+        _p.UDc = Av1DequantTables.DcQuantQtx(index, d.UDc, bits); _p.UAc = Av1DequantTables.AcQuantQtx(index, d.UAc, bits);
+        _p.VDc = Av1DequantTables.DcQuantQtx(index, d.VDc ?? d.UDc, bits); _p.VAc = Av1DequantTables.AcQuantQtx(index, d.VAc ?? d.UAc, bits);
+        long luma = (long)AcStep(index) * AcStep(index);
+        _p.UWorth = (int)Math.Max(1, (256L * _p.UAc * _p.UAc + luma / 2) / luma);
+        _p.VWorth = (int)Math.Max(1, (256L * _p.VAc * _p.VAc + luma / 2) / luma);
+    }
     private int AcStep(int baseQIndex) => Av1DequantTables.AcQuantQtx(baseQIndex, 0, Format.BitDepth);
 
     /// <summary>

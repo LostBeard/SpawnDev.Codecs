@@ -107,7 +107,7 @@ public abstract partial class CodecsTestBase
                         double psnr = Psnr(f, await enc.ReadReconAsync());
                         int[] at = await enc.CountPositionsAsync(), blocks = await enc.CountBlocksAsync(), coded = await enc.CountCodedBlocksAsync();
                         Console.WriteLine(FormattableString.Invariant($"[report] {config}, frame {f}: {bytes} B ({100.0 * bytes / sizes[f] - 100:+0;-0;0} %), {psnr:F2} dB ({psnr - Psnr(f, shown[f]):+0.00;-0.00;0.00}); ")
-                            + $"levels {enc.LastFilterLevels.Luma}/{enc.LastFilterLevels.Chroma}, CDEF {(enc.LastCdef is { } c ? string.Join(" ", c.Sets.Select(s => $"{s.YPri}/{s.YSec}")) : "none")}; "
+                            + $"levels {enc.LastFilterLevels.Vertical}/{enc.LastFilterLevels.Horizontal}/{enc.LastFilterLevels.U}/{enc.LastFilterLevels.V}, CDEF {(enc.LastCdef is { } c ? string.Join(" ", c.Sets.Select(s => $"{s.YPri}/{s.YSec}")) : "none")}; "
                             + $"positions inter {at[0]} + {at[1]} split, intra {at[2]} + {at[3]} split; blocks 8 to 64: {string.Join(" ", blocks)}, coded {string.Join(" ", coded)}; {Av1BytesByGroup(enc.TileSymbols)}");
                         Console.WriteLine($"[report] {config}, frame {f}, luma: {string.Join(", ", enc.LumaSteps.Select(s => FormattableString.Invariant($"{s.Step} {Psnr(f, s.Luma):F2} dB")))}, after them {psnr:F2} dB");
                         Console.WriteLine($"[report] {config}, frame {f}: {Av1Blocks(await enc.ReadModeInfoAsync(), (w + 3) >> 2, clip[f], await enc.ReadReconAsync())}; {Av1LevelsOf(enc.TileSymbols)}");

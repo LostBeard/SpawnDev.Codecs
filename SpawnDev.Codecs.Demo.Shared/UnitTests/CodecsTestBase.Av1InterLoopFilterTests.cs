@@ -55,7 +55,7 @@ public abstract partial class CodecsTestBase
                         double error = LumaMae(recons[^1], Y(f), w, h);
                         errors[mode] += error / frames;
                         if (mode != 1) continue;
-                        picked += (f > 1 ? ", " : "") + $"{inter.LastFilterLevels.Luma}/{inter.LastFilterLevels.Chroma}";
+                        picked += (f > 1 ? ", " : "") + $"{inter.LastFilterLevels.Vertical}/{inter.LastFilterLevels.U}";
                         if (f == 1) firstError = error;
                         lastError = error;
                     }

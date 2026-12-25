@@ -166,6 +166,10 @@ public sealed record VideoFileEncodeOptions
     /// <see cref="Av1FilmGrain"/> or lossless frames. Null: the noise is coded with the pictures.
     /// </summary>
     public int? Av1DenoiseLevel { get; init; }
+    /// <summary>AV1: the loop filter's sharpness and deltas (its level the encoder chooses for each frame). Null: sharpness 0, no deltas.</summary>
+    public Av1FilterOptions? Av1Filter { get; init; }
+    /// <summary>AV1: what is added to <see cref="QIndex"/> for luma DC and for chroma, such as a finer chroma quantizer. The default: nothing.</summary>
+    public Av1QuantizerDeltas Av1QuantizerDeltas { get; init; }
     /// <summary>
     /// VP8: the token partitions of a frame, 1, 2, 4 or 8: a decoder can read each with its own thread; every one past the first costs a frame
     /// about seven bytes. The pictures are the same. Null: 1, from 640x480 on 4, from 1280x720 on 8.
@@ -487,6 +491,10 @@ public sealed class VideoFileEncoderGpu : IDisposable
     internal double Av1BetweenSteps = 1;
     /// <summary>AV1: the farthest hidden frame of a group is coded from its picture averaged with this many before and after it (0: from the picture as it is).</summary>
     internal int Av1SmoothingReach;
+    /// <summary>AV1: a key frame is coded from its picture averaged with this many after it: noise it does not have, no frame after it has to correct. 0: from the picture as it is.</summary>
+    internal int Av1KeySmoothingReach;
+    /// <summary>With <see cref="Av1KeySmoothingReach"/>: <see cref="Av1InterFrameEncoderGpu.SmoothingStrength"/>.</summary>
+    internal double Av1KeySmoothingStrength = 2;
     /// <summary>Tests: the last word on the AV1 encoder's options, before a file's first frame.</summary>
     internal Action<Av1InterFrameEncoderGpu>? Av1Setup;
     /// <summary>Tests: the pictures of the last AV1 file (its last pass) that were coded ahead, in coding order.</summary>
@@ -534,6 +542,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
             if (options.Av1Colors is { Matrix: 0 } && options.Av1Chroma != ChromaSampling.Yuv444)
                 throw new ArgumentException("AV1 has R, G and B (matrix 0) as 4:4:4 only: set Av1Chroma to Yuv444.", nameof(options));
             GrainOf(options, width, height, lossless: q == 0);   // (throws where the options do not go together)
+            options.Av1Filter?.Check();
+            options.Av1QuantizerDeltas.Check();
             Av1GrainEstimatorGpu.Check(options.Av1DenoiseLevel, nameof(VideoFileEncodeOptions.Av1DenoiseLevel), options.Av1FilmGrainIso != null || options.Av1FilmGrain != null, lossless: q == 0);
         }
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
@@ -616,7 +626,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         Cdef = true, FilterIntra = true, IntraEdgeFilter = true, Restoration = true, AdaptProbabilities = true, Palette = true, IntraPrices = true,
         SmallBlocks = true, LargeBlocks = true, LargeTransforms = true, Intra4x4 = true, RectangularBlocks = true, ShapePrices = true, VectorPrices = true, InterTrim = true,
         SplitTransforms = true, OlderReference = true, TransformTypes = true, EarlierVectors = true, IntraTypes = true, IntraRectangles = true, DualFilters = true, ToolPrices = true,
-        InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 10, IntraTrim = true, IntraLambdaDivisor = 16, HighPrecisionVectors = true, InterpolationFilters = true,
+        InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 10, IntraTrim = true, IntraLambdaDivisor = Av1IntraLambdaDivisor, HighPrecisionVectors = true, InterpolationFilters = true,
     };
 
     /// <summary>
@@ -644,8 +654,23 @@ public sealed class VideoFileEncoderGpu : IDisposable
     private static double KeyFiner(VideoCodec codec, int keyInterval, bool bitrate)
         => codec != VideoCodec.Av1 ? bitrate ? VideoRateControl.UsualKeyFiner : 1 : 1 + (Av1KeyFiner - 1) * Math.Min(1, (keyInterval - 1) / 16.0);
 
+    /// <summary>AV1: <see cref="Av1InterFrameEncoderGpu.IntraLambdaDivisor"/> where the intra blocks' levels are trimmed by their price.</summary>
+    internal const int Av1IntraLambdaDivisor = 16;
+
     /// <summary>AV1: a key frame's step against that of the 16 frames or more that follow it.</summary>
     private const double Av1KeyFiner = 2;
+
+    /// <summary>AV1: the quantizer index of the first of <paramref name="frames"/> frames, where the others have <paramref name="index"/>.</summary>
+    internal static int Av1KeyIndex(int index, int frames, int bitDepth)
+        => Av1FramesAhead.AtRatio(QuantizerSteps(VideoCodec.Av1, bitDepth), index, 1 / KeyFiner(VideoCodec.Av1, frames, bitrate: false));
+
+    /// <summary>AV1: about how long a key frame of <paramref name="bytes"/> at the quantizer <paramref name="keyIndex"/> would be at <paramref name="index"/>.</summary>
+    internal static double Av1KeyBytesAt(int bytes, int keyIndex, int index, int bitDepth)
+    {
+        if (index == keyIndex) return bytes;
+        var steps = QuantizerSteps(VideoCodec.Av1, bitDepth);
+        return VideoRateControl.KeyBytesAt(bytes, steps[keyIndex], steps[index]);
+    }
 
     /// <summary>
     /// VP8 and VP9: how many times finer the quantizer step of an inter frame is that becomes the golden frame, which the frames after it are predicted from, too. 1: as any other.
@@ -776,6 +801,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
             av1Tiles = Av1Level.TileLayout(width, height, Av1TileSuperblocks, Av1TileLayout.HardwareDecoderMaxTiles, fpsNum, fpsDen, av1LevelLimit);
             _av1Inter ??= NewAv1Encoder(_acc);
             _av1Inter.Restart();
+            _av1Inter.Filter = vp8Options.Av1Filter;
+            _av1Inter.QuantizerDeltas = vp8Options.Av1QuantizerDeltas;
             _av1Inter.FramesAhead = vp8Options.AltRefInterval == null ? 0 : vp8Options.AltRefLevels;
             _av1Inter.CompoundPrediction = vp8Options.AltRefInterval != null;
             _av1Inter.OrderHints = !(vp8Options.AltRefInterval >= Av1OrderHints.Reach);   // they cannot count farther
@@ -950,6 +977,13 @@ public sealed class VideoFileEncoderGpu : IDisposable
                 }
                 if (key)
                 {
+                    int last = Math.Min(frameCount, k + Math.Min(keyInterval, 1 + Av1KeySmoothingReach));
+                    if (last - k > 1)
+                    {
+                        (double strength, _av1Inter.SmoothingStrength) = (_av1Inter.SmoothingStrength, Av1KeySmoothingStrength);
+                        await _av1Inter.SmoothAsync(y.View, u.View, v.View, width, height, Av1FramesAhead.AtRatio(steps, InterQuantizer(), 1 / keyFiner), av1Tiles, Enumerable.Range(k + 1, last - k - 1).ToList(), LoadAsync);
+                        _av1Inter.SmoothingStrength = strength;
+                    }
                     // its reconstruction becomes the next inter frame's reference
                     n = keyBytes = await KeyFrameAsync(() => _av1Inter!.EncodeKeyFrameAsync(y.View, u.View, v.View, width, height, q, tiles, output.View, fpsNum, fpsDen));
                     sinceKey = 0;

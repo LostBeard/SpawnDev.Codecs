@@ -237,9 +237,10 @@ internal static class Av1LargeTransformKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void LevelsKernel(Index1D i, ArrayView<int> coefs, ArrayView<int> blocks, ArrayView<int> work, Av1LargeTransformArgs a)
     {
-        int block = Locate(i, a, out _, out int w, out int h, out int start, out _, out _);
+        int block = Locate(i, a, out int plane, out int w, out int h, out int start, out _, out _);
         if (blocks[block * BlockInts] == 0) return;
-        int c = work[i], q = i == start ? a.QDc : a.QAc, scale = Scale(w * h), level = Av1ForwardQuantizerGpu.LevelOf(Abs(c) << scale, q, a.DeadZone);
+        int dc = plane == 0 ? a.QDc : plane == 1 ? a.P.UDc : a.P.VDc, ac = plane == 0 ? a.QAc : plane == 1 ? a.P.UAc : a.P.VAc;
+        int c = work[i], q = i == start ? dc : ac, scale = Scale(w * h), level = Av1ForwardQuantizerGpu.LevelOf(Abs(c) << scale, q, a.DeadZone);
         int value = ((level * q) & 0xFFFFFF) >> scale, most = 1 << (7 + a.P.BitDepth);   // read_coeffs_txb's
         coefs[a.LevelsAt + a.Half + i] = c < 0 ? -level : level;
         work[i] = c < 0 ? (value > most ? -most : -value) : value >= most ? most - 1 : value;
@@ -375,14 +376,14 @@ internal static class Av1LargeTransformKernels
         if (blocks[record] == 0) return;
         int samples = BlockAt(p, block, a.Log2);
         long whole = 0;
-        long taken = 0, off = 0;   // the quarters' and the block's
+        long taken = 0, off = 0;   // the quarters' and the block's, 64 a squared sample
         bool any = false;
         for (int plane = 0; plane < 3; plane++)
         {
             int w = WidthOf(p, a.Log2, plane), h = HeightOf(p, a.Log2, plane), from = samples + PlaneOffset(p, a.Log2, plane);
             int at = Av1InterEncodeKernels.PlaneAt(p, plane, miRow, miCol, out int stride);
-            long gain = 0;
-            int sum = 0, dc = coefs[a.LevelsAt + a.Half + from];
+            long gain = 0, quartersGain = 0;
+            int sum = 0, dc = coefs[a.LevelsAt + a.Half + from], weight = Av1InterEncodeKernels.WeightOf(p, plane);
             for (int col = 0; col < w; col++)
             {
                 int quarters = 0, whole1 = 0;   // of a column: at most 64 * 4095^2
@@ -396,10 +397,12 @@ internal static class Av1LargeTransformKernels
                     quarters += before * before - after * after;
                     whole1 += before * before - own * own;
                 }
-                taken += quarters;
+                quartersGain += quarters;
                 gain += whole1;
             }
-            long value = 64 * gain - Worth(a, blocks[record + 4 + plane]), none = -Worth(a, blocks[record + WithoutAt + plane]);
+            gain = Av1InterEncodeKernels.Weighed(64 * gain, weight);
+            taken += Av1InterEncodeKernels.Weighed(64 * quartersGain, weight);
+            long value = gain - Worth(a, blocks[record + 4 + plane]), none = -Worth(a, blocks[record + WithoutAt + plane]);
             bool coded = sum != 0 & value > none;
             whole += coded ? value : none;
             if (coded) off += gain;
@@ -416,9 +419,9 @@ internal static class Av1LargeTransformKernels
         }
         int price = 0;
         for (int k = 3; k < PricedPlanes; k++) price += blocks[record + 4 + k];
-        blocks[record + GainAt] = (int)(off >> (2 * (p.BitDepth - 8)));   // diagnostics, in 8 bits' units
-        blocks[record + GainAt + 1] = (int)(taken >> (2 * (p.BitDepth - 8)));
-        if (whole >= 64 * taken - Worth(a, price)) blocks[record] = Chosen;
+        blocks[record + GainAt] = (int)(off >> (6 + 2 * (p.BitDepth - 8)));   // diagnostics, in 8 bits' units
+        blocks[record + GainAt + 1] = (int)(taken >> (6 + 2 * (p.BitDepth - 8)));
+        if (whole >= taken - Worth(a, price)) blocks[record] = Chosen;
     }
 
     /// <summary>

@@ -68,17 +68,14 @@ public sealed class AvifEncoderGpu : IDisposable
         if (gainMaps) await (_maker ??= new(_accelerator)).EnsureKernelsAsync();
     }
 
-    /// <summary><see cref="Av1InterFrameEncoderGpu.IntraLambdaDivisor"/> of still pictures, whose levels are trimmed by their price.</summary>
-    private const int StillLambdaDivisor = 16;
-
     private Av1InterFrameEncoderGpu Coder(ref Av1InterFrameEncoderGpu? coder, bool animated, Av1StreamFormat format)
     {
         coder ??= VideoFileEncoderGpu.NewAv1Encoder(_accelerator);
         coder.KeyFramesOnly = !animated;
+        // levels by their price, as files have them, but not in layers: there the last one pays for what the first leaves out (2026-12-25: 1822 bytes against 1794 at 44.5 dB)
+        bool layered = format.SpatialLayers > 1;
+        (coder.IntraTrim, coder.IntraLambdaDivisor) = layered ? (false, Av1InterFrameEncoderGpu.DefaultIntraLambdaDivisor) : (true, VideoFileEncoderGpu.Av1IntraLambdaDivisor);
         coder.Format = format;
-        // levels by their price: with the types and shapes files have, 6.5, 5.4, 6.8 and 6.9 % fewer bytes at the same luma PSNR for the first pictures of foreman, mobile, news and Big Buck Bunny
-        // (2026-12-25), which are 16.3, 5.6, 11.5 and 10.1 % more than libaom's. Not in animations: there the frames after the first one pay for what it leaves out.
-        (coder.IntraTrim, coder.IntraLambdaDivisor) = animated ? (false, Av1InterFrameEncoderGpu.DefaultIntraLambdaDivisor) : (true, StillLambdaDivisor);
         return coder;
     }
 
@@ -339,8 +336,10 @@ public sealed class AvifEncoderGpu : IDisposable
             // (a layer is always coded from the one before)
             int n = layer == 0 && (stream == null || !animated) ? 0 : await coder.EncodeFrameAsync(first, second, third, cellWidth, cellHeight, q, tiles, unit, layer > 0 ? 100 : MostIntraPercent);
             // the first one, or a new scene: more than the last frame that stands alone needed is no gain
-            bool key = n == 0 || layer == 0 && n - DelimiterBytes > stream!.Samples.FindLast(s => s.Key).Length;
-            if (key) n = await coder.EncodeKeyFrameAsync(first, second, third, cellWidth, cellHeight, q, tiles, unit, rate, per);
+            // (what a frame that stands alone shows better, those after it show better too: as in a film it has a finer quantizer)
+            int keyQ = animated && rougher.Length == 0 ? VideoFileEncoderGpu.Av1KeyIndex(q, parts, format.BitDepth) : q;
+            bool key = n == 0 || layer == 0 && n - DelimiterBytes > VideoFileEncoderGpu.Av1KeyBytesAt(stream!.Samples.FindLast(s => s.Key).Length, keyQ, q, format.BitDepth);
+            if (key) n = await coder.EncodeKeyFrameAsync(first, second, third, cellWidth, cellHeight, keyQ, tiles, unit, rate, per);
             stream ??= new AvifStream(coder.KeyFrameHeaders(cellWidth, cellHeight, tiles, rate, per), monochrome, new());
             // (the header it has: the first that allows a frame as long as what is behind it)
             int header = !key ? -1 : stream.Headers.FindIndex(h => h.MaxFrameObuBytes >= n - h.Prefix.Length);

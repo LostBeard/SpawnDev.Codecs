@@ -18,12 +18,20 @@ internal sealed class Av1LoopFilterGpu : IDisposable
     private const int Candidates = 5;
     private readonly Accelerator _acc;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int> _deblock = null!;
-    private Action<Index1D, ArrayView<int>, int, int> _filterLevels = null!;
+    private Action<Index1D, ArrayView<int>, int, int, int, int> _filterLevels = null!;
     private readonly LaunchPacer _pacer;   // every candidate is seven launches over the whole picture
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams> _rowError = null!;
     private Action<Index1D, ArrayView<int>, ArrayView<long>, int, int> _errorSum = null!;
+    private Action<Index1D, ArrayView<int>, ArrayView<long>, int, int, int>? _planeErrorSum;
     private readonly MemoryBuffer1D<long, Stride1D.Dense> _errors;   // per candidate the luma and the chroma error
+    private MemoryBuffer1D<long, Stride1D.Dense>? _planeErrors;      // with rounds: per candidate that of Y, U and V
     private MemoryBuffer1D<int, Stride1D.Dense>? _trial, _rowErrors;
+
+    /// <summary>
+    /// How many times <see cref="PickAsync"/> looks closer around the best level: other ones for vertical than for horizontal edges and for U than for V, at first a quarter away, then an eighth.
+    /// A round is six filtered pictures. 0: one level for luma and one for chroma, among the five.
+    /// </summary>
+    public int Rounds;
 
     private Av1LoopFilterGpu(Accelerator accelerator)
     {
@@ -40,7 +48,7 @@ internal sealed class Av1LoopFilterGpu : IDisposable
         {
             await KernelLoadBatch.TogetherAsync(accelerator,
                 async () => filter._deblock = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Av1Deblock.DeblockKernel),
-                async () => filter._filterLevels = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int>(Av1InterEncodeKernels.FilterLevelsKernel),
+                async () => filter._filterLevels = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, int, int, int, int>(Av1InterEncodeKernels.FilterLevelsKernel),
                 async () => filter._rowError = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams>(Av1InterEncodeKernels.RowErrorKernel),
                 async () => filter._errorSum = await accelerator.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int>(Av1InterEncodeKernels.ErrorSumKernel));
             return filter;
@@ -53,9 +61,9 @@ internal sealed class Av1LoopFilterGpu : IDisposable
     /// closest to <paramref name="source"/> (Y, U, V, tightly packed). <paramref name="frame"/> (int samples in the layout of
     /// <paramref name="p"/>) is only read; <paramref name="mi"/>, <paramref name="meta"/>, <paramref name="tables"/>: as the decoder's kernel takes them.
     /// </summary>
-    public async Task<(int Luma, int Chroma)> PickAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> source,
+    public async Task<Av1FilterLevels> PickAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> source,
         ArrayView1D<int, Stride1D.Dense> mi, ArrayView1D<int, Stride1D.Dense> meta, ArrayView1D<int, Stride1D.Dense> tables,
-        Av1FrameSeqEncodeParams p, bool keyFrame)
+        Av1FrameSeqEncodeParams p, bool keyFrame, Av1FilterOptions? options = null)
     {
         int rows = p.Height + 2 * p.ChromaHeight;
         if (_trial == null || _trial.Length != frame.Length || _rowErrors!.Length != rows)
@@ -74,7 +82,7 @@ internal sealed class Av1LoopFilterGpu : IDisposable
         {
             levels[k] = Math.Min(levels[k], 63);
             _trial.View.CopyFrom(frame);
-            if (k > 0) await ApplyAsync(_trial.View, mi, meta, tables, p, levels[k], levels[k]);
+            if (k > 0) await ApplyAsync(_trial.View, mi, meta, tables, p, Av1FilterLevels.Of(levels[k], levels[k], options));
             _rowError(new Index1D(rows), _trial.View, source, _rowErrors.View, p);
             await _pacer.LaunchedAsync();
             _errorSum(new Index1D(2), _rowErrors.View, _errors.View, k, p.Height);
@@ -87,17 +95,55 @@ internal sealed class Av1LoopFilterGpu : IDisposable
             if (errors[k * 2] < errors[luma * 2]) luma = k;
             if (errors[k * 2 + 1] < errors[chroma * 2 + 1]) chroma = k;
         }
-        return luma == 0 ? (0, 0) : (levels[luma], levels[chroma]);   // without a luma level the header has no chroma level
+        if (luma == 0) return Av1FilterLevels.Of(0, 0, options);   // without a luma level the header has no chroma level
+        var best = Av1FilterLevels.Of(levels[luma], levels[chroma], options);
+        if (Rounds == 0) return best;
+        long yError = errors[luma * 2], uError = long.MaxValue, vError = long.MaxValue;
+        _planeErrorSum ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<long>, int, int, int>(Av1InterEncodeKernels.PlaneErrorSumKernel);
+        const int around = 6;
+        _planeErrors ??= _acc.Allocate1D<long>(around * 3);
+        for (int round = 0, part = 4; round < Rounds; round++, part *= 2)
+        {
+            int dy = Math.Max(1, (best.Vertical + best.Horizontal) / 2 / part), du = Math.Max(1, best.U / part), dv = Math.Max(1, best.V / part);
+            // (luma's directions belong together, U and V are apart from them and from each other: one trial has a change of each. The first one of all has the chroma levels as they are)
+            var moves = new (int V, int H, int C)[] { (0, dy, 0), (dy, 0, 1), (0, -dy, -1), (-dy, 0, 2), (dy, dy, -2), (-dy, -dy, 3) };
+            var trials = moves.Select(m => best with
+            {
+                Vertical = Math.Clamp(best.Vertical + m.V, 0, 63), Horizontal = Math.Clamp(best.Horizontal + m.H, 0, 63),
+                U = Math.Clamp(best.U + m.C * du, 0, 63), V = Math.Clamp(best.V + m.C * dv, 0, 63),
+            }).ToArray();
+            for (int k = 0; k < around; k++)
+            {
+                _trial!.View.CopyFrom(frame);
+                await ApplyAsync(_trial.View, mi, meta, tables, p, trials[k]);
+                _rowError(new Index1D(rows), _trial.View, source, _rowErrors!.View, p);
+                await _pacer.LaunchedAsync();
+                _planeErrorSum(new Index1D(3), _rowErrors.View, _planeErrors.View, k, p.Height, p.ChromaHeight);
+                await _pacer.LaunchedAsync();
+            }
+            long[] found = await _planeErrors.CopyToHostAsync();
+            var from = best;
+            for (int k = 0; k < around; k++)
+            {
+                if (found[k * 3] < yError && !trials[k].IsOff) (yError, best) = (found[k * 3], best with { Vertical = trials[k].Vertical, Horizontal = trials[k].Horizontal });
+                if (!trials[k].IsOff && found[k * 3 + 1] < uError) (uError, best) = (found[k * 3 + 1], best with { U = trials[k].U });
+                if (!trials[k].IsOff && found[k * 3 + 2] < vError) (vError, best) = (found[k * 3 + 2], best with { V = trials[k].V });
+            }
+            if (best == from && dy == 1 && du == 1 && dv == 1) break;
+        }
+        return best;
     }
 
     /// <summary>The decoder's deblocking passes over <paramref name="frame"/>: every plane's vertical edges, then its horizontal ones.</summary>
     public async Task ApplyAsync(ArrayView1D<int, Stride1D.Dense> frame, ArrayView1D<int, Stride1D.Dense> mi, ArrayView1D<int, Stride1D.Dense> meta,
-        ArrayView1D<int, Stride1D.Dense> tables, Av1FrameSeqEncodeParams p, int luma, int chroma)
+        ArrayView1D<int, Stride1D.Dense> tables, Av1FrameSeqEncodeParams p, Av1FilterLevels levels)
     {
-        if (luma == 0) return;
-        _filterLevels(new Index1D(4), meta, luma, chroma);
-        for (int plane = 0; plane < (chroma > 0 ? 3 : 1); plane++)
+        if (levels.IsOff) return;
+        var (a, b, c, d) = levels.Packed();
+        _filterLevels(new Index1D(16), meta, a, b, c, d);
+        for (int plane = 0; plane < 3; plane++)
         {
+            if (plane == 1 && levels.U == 0 || plane == 2 && levels.V == 0) continue;
             int ssx = Av1InterEncodeKernels.SsX(p, plane), ssy = Av1InterEncodeKernels.SsY(p, plane);
             for (int dir = 0; dir < 2; dir++)
             {
@@ -109,7 +155,7 @@ internal sealed class Av1LoopFilterGpu : IDisposable
 
     public void Dispose()
     {
-        _trial?.Dispose(); _rowErrors?.Dispose(); _errors.Dispose();
+        _trial?.Dispose(); _rowErrors?.Dispose(); _errors.Dispose(); _planeErrors?.Dispose();
     }
 }
 
@@ -344,8 +390,9 @@ internal sealed class Av1KeyFrameFilterGpu : IDisposable
         _toSamples(new Index1D(checked((int)recon.Length)), recon, _frame!.View);
         _toSamples(new Index1D(sourceLength), sourceBytes, _source!.View);
         var source = _source.View;
-        (int Luma, int Chroma) levels = deblock ? await _filter.PickAsync(_frame.View, source, _mi!.View, _meta!.View, _tables.View, p, keyFrame: true) : (0, 0);
-        await _filter.ApplyAsync(_frame.View, _mi!.View, _meta!.View, _tables.View, p, levels.Luma, levels.Chroma);
+        var filter = deblock ? await _filter.PickAsync(_frame.View, source, _mi!.View, _meta!.View, _tables.View, p, keyFrame: true) : default;
+        await _filter.ApplyAsync(_frame.View, _mi!.View, _meta!.View, _tables.View, p, filter);
+        (int Luma, int Chroma) levels = (filter.Vertical, filter.U);
         Av1CdefChoice? strengths = null;
         if (cdef)
         {

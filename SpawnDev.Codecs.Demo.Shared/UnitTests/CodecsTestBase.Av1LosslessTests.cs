@@ -84,7 +84,7 @@ public abstract partial class CodecsTestBase
                             same = FirstDifference(source, shown.Planes);
                             if (same < source.Length) failures.Add($"{what} frame {f}: not the source, from byte {same} of {source.Length} on");
                             if (!(await plain.ReadReconAsync()).AsSpan(0, source.Length).SequenceEqual(source)) failures.Add($"{what} frame {f} without tools: not the source");
-                            if (enc.LastFilterLevels != (0, 0) || enc.LastRestoration.Any) failures.Add($"{what} frame {f}: a filter is on");
+                            if (!enc.LastFilterLevels.IsOff || enc.LastRestoration.Any) failures.Add($"{what} frame {f}: a filter is on");
                             raw += source.Length * 8L / size * bits / 8;
                             bytes += units[f].Length;
                             plainBytes += other.Length;

@@ -138,6 +138,12 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>Bits a sample: 8, 10 or 12 (above 8 in Av1InterFrameEncoderGpu's streams alone).</summary>
     public int BitDepth;
 
+    /// <summary>The quantizer's DC and AC steps of U and of V (Av1InterFrameEncoderGpu alone; luma's are launch arguments).</summary>
+    public int UDc, UAc, VDc, VAc;
+
+    /// <summary>What a bit of U and of V is worth against one of luma, in 1/256: 256 where their AC step is luma's, less for a finer one (Av1InterFrameEncoderGpu alone).</summary>
+    public int UWorth, VWorth;
+
     /// <summary>Tile columns of the frame (<see cref="Av1TileLayout"/>).</summary>
     public int TileCols;
     /// <summary>Tile rows of the frame.</summary>
