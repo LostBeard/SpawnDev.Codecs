@@ -80,10 +80,16 @@ public sealed class LaunchPacer
     internal static string Caller(params string[] skip)
     {
         // an async method's frame is its state machine's MoveNext: Type+<Method>d__n; a lambda's is Type+<>c__DisplayClass.<Method>b__n
-        var caller = new System.Diagnostics.StackTrace().GetFrames().Select(f => f.GetMethod())
-            .FirstOrDefault(m => m?.DeclaringType is { } t && t != typeof(LaunchPacer) && t.DeclaringType != typeof(LaunchPacer) && t.Namespace?.StartsWith("SpawnDev.Codecs") == true
-                && !skip.Any(s => m.Name == s || m.Name.StartsWith($"<{s}>")));
-        return caller == null ? "?" : $"{caller.DeclaringType!.FullName!["SpawnDev.Codecs.".Length..]}.{caller.Name}".Replace(".MoveNext", "");
+        // (DiagnosticMethodInfo and not GetMethod: names are all that is needed, and a trimmed app has those)
+        const string library = "SpawnDev.Codecs.", self = library + nameof(LaunchPacer);
+        foreach (var frame in new System.Diagnostics.StackTrace().GetFrames())
+        {
+            if (System.Diagnostics.DiagnosticMethodInfo.Create(frame) is not { DeclaringTypeName: { } type } method) continue;
+            if (!type.StartsWith(library) || type == self || type.StartsWith(self + "+")) continue;
+            if (skip.Any(s => method.Name == s || method.Name.StartsWith($"<{s}>"))) continue;
+            return $"{type[library.Length..]}.{method.Name}".Replace(".MoveNext", "");
+        }
+        return "?";
     }
 
     private async ValueTask TimedAsync(List<(string Owner, double Ms)> times, string owner)
