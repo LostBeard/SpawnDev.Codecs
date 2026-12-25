@@ -9,6 +9,9 @@ Fixes only, no new features. If your program reads or writes FLAC files on NVIDI
   took too long, and the driver got all of it at once. It takes much less time now and goes to the driver in small parts. The same MD5 is
   part of writing a FLAC file (`FlacEncoderGpu`). The class `FlacMd5Kernels` is gone, and the kernels of `FlacStreamDecodeKernels` take
   other arguments; the decoder and the encoder are used as before.
+- **Fixed: slow graphics cards could get more than two seconds of work at once, and Windows then restarts their driver** (all encoders and
+  decoders with many short steps; seen when a GeForce 940MX wrote FLAC). How much goes to the card at a time was a fixed number of steps.
+  It is now measured (`LaunchPacer`): on a fast card nothing changes, on a slow one the steps go in smaller groups.
 - **Fixed: a FLAC file whose header does not fit its frames could keep the decoder busy for long.** It throws an `InvalidDataException`.
 - **Fixed: AV1 and AVIF files with quantizer matrices came out too sharp or too soft, without an error** (since AV1 files are read).
   Newer versions of libavif write such pictures by default.
