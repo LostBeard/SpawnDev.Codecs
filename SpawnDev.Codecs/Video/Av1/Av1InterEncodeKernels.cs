@@ -2948,7 +2948,9 @@ internal static class Av1InterEncodeKernels
         // a superblock's first block says its quantizer and filter levels, unless it is all of it and skipped
         bool says = constants[MetaAt + Av1FrameMeta.DeltaQPresent] != 0 & ((miRow | miCol) & 15) == 0 & (bsize != Block64x64 | mi[own + Av1Mi.Skip] == 0);
         if (segments & first) SegmentOf(sym, slotBase, ref n, constants, mi, p, own, up, left);
-        if (constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & keyFrame == 0 & w4 > 1 & h4 > 1)
+        // what the segment gives its blocks, they do not say: 1: their reference, 2: no coefficients, 4: no vector (GLOBALMV)
+        int given = segments ? constants[MetaAt + Av1FrameMeta.SegFeatureMask + mi[own + Av1Mi.Segment]] >> 5 : 0;
+        if (constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & keyFrame == 0 & w4 > 1 & h4 > 1 & given == 0)
         {
             // skip_mode: both references, both nearest vectors, the regular filter and no coefficients, all in this one flag
             Bool(sym, slotBase, ref n, Av1ContextLayout.SkipModeCdfs + ((a >= 0 ? mi[a + Av1Mi.SkipMode] : 0) + (l >= 0 ? mi[l + Av1Mi.SkipMode] : 0)) * 3, mi[own + Av1Mi.SkipMode]);
@@ -2959,7 +2961,7 @@ internal static class Av1InterEncodeKernels
             }
         }
         int skipCtx = (a >= 0 ? mi[a + Av1Mi.Skip] : 0) + (l >= 0 ? mi[l + Av1Mi.Skip] : 0);
-        Bool(sym, slotBase, ref n, Av1ContextLayout.SkipTxfmCdfs + skipCtx * 3, mi[own + Av1Mi.Skip]);
+        if ((given & 2) == 0) Bool(sym, slotBase, ref n, Av1ContextLayout.SkipTxfmCdfs + skipCtx * 3, mi[own + Av1Mi.Skip]);
         if (segments & !first & mi[own + Av1Mi.Skip] == 0) SegmentOf(sym, slotBase, ref n, constants, mi, p, own, up, left);   // of a skipped block a decoder takes the one it predicts
         int cdefBits = constants[MetaAt + Av1FrameMeta.CdefBits], cdefCode = mi[own + Av1Mi.CdefCode];
         if (cdefBits != 0 & cdefCode != 0)
@@ -2971,7 +2973,7 @@ internal static class Av1InterEncodeKernels
         if (says) SuperblockOf(sym, slotBase, ref n, constants, p, miRow, miCol);
         bool intra = mi[own + Av1Mi.RefFrame] == 0;
         // a key frame (intra_frame_mode_info) codes no is_inter, and its y mode with the above / left modes' contexts (DC outside the tile)
-        if (keyFrame == 0)
+        if (keyFrame == 0 & (given & 5) == 0)
             Bool(sym, slotBase, ref n, Av1ContextLayout.IntraInterCdf + Av1ParseKernels.IntraInterCtx(mi, a, l) * 3, intra ? 0 : 1);
         if (intra)
         {
@@ -3016,11 +3018,11 @@ internal static class Av1InterEncodeKernels
         }
 
         int reference = mi[own + Av1Mi.RefFrame], second = mi[own + Av1Mi.RefFrame1];
-        References<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, loc, a, l, reference, second);
+        if (given == 0) References<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, loc, a, l, reference, second);
 
         // new_mv (0: NEWMV), zero_mv (0: GLOBALMV), in the mode context of the MV stack search
         int count = FindStack(constants, mi, loc, miRow, miCol, bsize, w4, h4, Av1MvRef.RefFrameType(reference, second), p, out int modeCtx);
-        InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
+        if ((given & 6) == 0) InterMode<Av1EverySymbol>(sym, slotBase, ref n, loc, count, modeCtx, mi[own + Av1Mi.YMode], mi[own + Av1Mi.RefMvIdx], mi[own + Av1Mi.Mv0], mi[own + Av1Mi.Mv1],
             constants[MetaAt + Av1FrameMeta.AllowHp] != 0);
         MotionAndMask<Av1EverySymbol>(sym, slotBase, ref n, constants, mi, p, miRow, miCol, a, l, bsize, w4, h4, reference, second, (mi[own + Av1WarpKernels.MayWarp] & 1) != 0, mi[own + Av1Mi.MotionMode],
             mi[own + Av1Mi.CompIdx], mi[own + Av1Mi.CompType]);
@@ -3189,7 +3191,8 @@ internal static class Av1InterEncodeKernels
         int miRow = unit / cols * 2, miCol = (unit - unit / cols * cols) * 2;
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         if (mi[own + Av1Mi.Origin] != ((miRow << 16) | miCol)) return;   // inside a block
-        if (mi[own + Av1Mi.RefFrame] == 0) { modes[unit] = mi[own + Av1Mi.YMode]; return; }   // the intra pass's choice
+        // the intra pass's choice, and GLOBALMV of a block whose segment stands still
+        if (mi[own + Av1Mi.RefFrame] == 0 | mi[own + Av1SegmentKernels.Rule] == Av1SegmentKernels.StandsStill) { modes[unit] = mi[own + Av1Mi.YMode]; return; }
         SlotOf(p, miRow, miCol, 0, out var tile, out _);
         var loc = scratch.SubView((long)(int)i * LocInts, LocInts);
         int bsize = mi[own + Av1Mi.BSize] - 1, reference = mi[own + Av1Mi.RefFrame], second = mi[own + Av1Mi.RefFrame1];

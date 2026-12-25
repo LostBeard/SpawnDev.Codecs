@@ -177,8 +177,8 @@ internal static class Av1LargeTransformKernels
                 coded |= mi[m + Av1Mi.Skip] == 0;
             }
             if (same & coded) state = Candidate;
-            // the area's own segment
-            if (p.SegmentMapAt != 0) segment = (constants[p.SegmentMapAt + (miRow >> 2) * Av1InterEncodeKernels.Cols16(p) + (miCol >> 2)] >> (3 * (a.Log2 - 1))) & 7;
+            // the area's own segment, unless no block may reach over two
+            if (p.SegmentMapAt != 0 & p.SegmentsApart != 1) segment = (constants[p.SegmentMapAt + (miRow >> 2) * Av1InterEncodeKernels.Cols16(p) + (miCol >> 2)] >> (3 * (a.Log2 - 1))) & 7;
         }
         blocks[block * BlockInts] = state;
         blocks[block * BlockInts + SegmentAt] = segment | Av1QuantizerSteps.IndexOf(constants, p, miRow, miCol, segment) << 3;

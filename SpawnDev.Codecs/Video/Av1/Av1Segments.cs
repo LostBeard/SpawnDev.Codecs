@@ -20,8 +20,21 @@ using SpawnDev.Codecs.Video.Vp8;
 
 namespace SpawnDev.Codecs.Video.Av1;
 
+/// <summary>What the blocks of an AV1 segment predict from.</summary>
+public enum Av1SegmentReference
+{
+    /// <summary>Nothing outside the picture: intra blocks.</summary>
+    Intra = 0,
+    /// <summary>LAST_FRAME: the frame before.</summary>
+    Last = 1,
+    /// <summary>GOLDEN_FRAME: an older frame. The one before, where the stream or the frame has no older one.</summary>
+    Golden = 4,
+    /// <summary>ALTREF_FRAME: a later frame that was coded ahead as a hidden one (<see cref="VideoFileEncodeOptions.AltRefInterval"/>). The one before, where there is none.</summary>
+    AltRef = 7,
+}
+
 /// <summary>
-/// Up to eight segments of an AV1 picture, each with its own quantizer and loop filter levels: a region of interest (<see cref="Map"/>), or adaptive quantization by how busy the
+/// Up to eight segments of an AV1 picture, each with its own quantizer, loop filter levels and reference: a region of interest (<see cref="Map"/>), or adaptive quantization by how busy the
 /// picture is (no map). Each list has a value for each segment; 0, or a list that ends before it: as the frame has it.
 /// </summary>
 public sealed class Av1Segments
@@ -43,6 +56,16 @@ public sealed class Av1Segments
     /// <summary>The same for chroma alone. Null: as <see cref="FilterLevel"/>.</summary>
     public int[]? ChromaFilterLevel { get; init; }
 
+    /// <summary>What each segment's blocks predict from, in frames that can predict from others. Null, or a list that ends before the segment: what suits each block.</summary>
+    public Av1SegmentReference?[] Reference { get; init; } = Array.Empty<Av1SegmentReference?>();
+
+    /// <summary>
+    /// True: the segment stands still. In frames that can predict from others its blocks repeat what their reference (<see cref="Reference"/>, else the frame before) has at the same place,
+    /// whatever the source shows, for next to no bytes. With a <see cref="FilterLevel"/> that comes to 0 they repeat it exactly, but for the pixels next to other segments, and where loop
+    /// restoration changes them.
+    /// </summary>
+    public bool[] Still { get; init; } = Array.Empty<bool>();
+
     /// <summary>
     /// The segment (0 .. 7) of each 16x16 position of the picture (<c>((width + 15) / 16) * ((height + 15) / 16)</c>), a byte each in raster order, on the encoder's accelerator;
     /// it must live while frames are encoded and may change between them. No block reaches over two segments, so a map with large areas costs less than a ragged one.
@@ -63,8 +86,9 @@ public sealed class Av1Segments
 
     /// <summary>
     /// The segments of a frame of <paramref name="baseQIndex"/>, of which <paramref name="positions"/> has how much of the picture each covers. Null: every block of it is as the frame.
+    /// <paramref name="named"/>: the name the frame has for the slot of a reference; null: it cannot predict from others.
     /// </summary>
-    internal Av1FrameSegments? Of(int baseQIndex, int bitDepth, bool monochrome, int[] positions)
+    internal Av1FrameSegments? Of(int baseQIndex, int bitDepth, bool monochrome, int[] positions, Func<int, int>? named)
     {
         var features = new Av1FrameSegments(new int[Count], new int[Count * Decoder.Av1FrameHeader.SegLvlMax]);
         void Set(int segment, int feature, int value)
@@ -72,9 +96,26 @@ public sealed class Av1Segments
             features.Mask[segment] |= 1 << feature;
             features.Data[segment * Decoder.Av1FrameHeader.SegLvlMax + feature] = value;
         }
+        bool rules = false, still = false, intra = false;
         for (int s = 0; s < Count; s++)
         {
             if (positions[s] == 0) continue;
+            if (named != null)
+            {
+                if (s < Reference.Length && Reference[s] is { } wantedReference)
+                {
+                    int name = wantedReference == Av1SegmentReference.Intra ? 0 : named((int)wantedReference);
+                    Set(s, ReferenceFeature, name);
+                    rules = true;
+                    intra |= name == 0;
+                }
+                if (s < Still.Length && Still[s])
+                {
+                    Set(s, SkipFeature, 0);   // without coefficients, and
+                    Set(s, GlobalFeature, 0);   // without a vector
+                    rules = still = true;
+                }
+            }
             int wanted = StepPerOctave is { } strength ? NearestStep(Av1DequantTables.AcQuantQtx(baseQIndex, 0, bitDepth) * Math.Pow(2, strength * (s - 3.5)), bitDepth)
                 : baseQIndex + At(Quantizer, s);
             int quantizer = Math.Clamp(wanted, 1, 255) - baseQIndex, luma = At(FilterLevel, s), chroma = monochrome ? 0 : At(ChromaFilterLevel ?? FilterLevel, s);
@@ -85,14 +126,14 @@ public sealed class Av1Segments
         if (features.Mask.All(m => m == 0)) return null;
         // the filter's levels are for every block of a segment, also those without coefficients, which say theirs only where a segment has a feature of the later kind: one that nobody uses can
         int unused = Array.IndexOf(positions, 0);
-        if (features.Mask.Any(m => m >> 1 != 0) && unused >= 0) Set(unused, ReferenceFeature, 0);
+        if (features.Mask.Any(m => m >> 1 != 0) && !rules && unused >= 0) Set(unused, ReferenceFeature, 0);
         // a decoder takes the last segment with a feature for the last there is
         int highest = Array.FindLastIndex(positions, n => n != 0);
         if (features.Last < highest) Set(highest, Quantizers, 0);
-        return features;
+        return features with { Rules = rules, Still = still, Intra = intra };
     }
 
-    private const int Quantizers = 0, ReferenceFeature = 5;   // SEG_LVL_ALT_Q (then the four of the filter), SEG_LVL_REF_FRAME
+    private const int Quantizers = 0, ReferenceFeature = 5, SkipFeature = 6, GlobalFeature = 7;   // SEG_LVL_ALT_Q (then the four of the filter), SEG_LVL_REF_FRAME, _SKIP, _GLOBALMV
 
     private static int At(int[] values, int segment) => segment < values.Length ? values[segment] : 0;
 
@@ -101,8 +142,15 @@ public sealed class Av1Segments
 
     internal void Check()
     {
-        if (Quantizer is null || FilterLevel is null || Quantizer.Length > Count || FilterLevel.Length > Count || ChromaFilterLevel?.Length > Count)
-            throw new ArgumentException("AV1 has eight segments: at most eight quantizers and filter levels.");
+        if (Quantizer is null || FilterLevel is null || Reference is null || Still is null || Quantizer.Length > Count || FilterLevel.Length > Count || ChromaFilterLevel?.Length > Count
+            || Reference.Length > Count || Still.Length > Count)
+            throw new ArgumentException("AV1 has eight segments: at most eight quantizers, filter levels, references and stills.");
+        for (int s = 0; s < Reference.Length; s++)
+        {
+            if (Reference[s] is not (null or Av1SegmentReference.Intra or Av1SegmentReference.Last or Av1SegmentReference.Golden or Av1SegmentReference.AltRef))
+                throw new ArgumentOutOfRangeException(nameof(Reference), "A segment's reference is Intra, Last, Golden or AltRef.");
+            if (Reference[s] == Av1SegmentReference.Intra && s < Still.Length && Still[s]) throw new ArgumentException("A segment that stands still repeats a reference: its Reference cannot be Intra.");
+        }
         if (Quantizer.Any(q => q is > 255 or < -255)) throw new ArgumentOutOfRangeException(nameof(Quantizer), "A segment's quantizer is -255 .. 255 more than the frame's.");
         if (FilterLevel.Concat(ChromaFilterLevel ?? Array.Empty<int>()).Any(l => l is > 63 or < -63))
             throw new ArgumentOutOfRangeException(nameof(FilterLevel), "A segment's loop filter level is -63 .. 63 more than the frame's.");
@@ -112,6 +160,13 @@ public sealed class Av1Segments
 /// <summary>A frame's segments as its header has them: the features of each, a bit each in <paramref name="Mask"/>, and their values, eight a segment.</summary>
 internal sealed record Av1FrameSegments(int[] Mask, int[] Data)
 {
+    /// <summary>Blocks of a segment have a given reference or stand still; some stand still; some are given to be intra blocks.</summary>
+    public bool Rules { get; init; }
+    /// <summary><inheritdoc cref="Rules"/></summary>
+    public bool Still { get; init; }
+    /// <summary><inheritdoc cref="Rules"/></summary>
+    public bool Intra { get; init; }
+
     /// <summary>The last segment there is (LastActiveSegId).</summary>
     public int Last => Array.FindLastIndex(Mask, m => m != 0);
 
@@ -138,6 +193,44 @@ internal enum Av1SegmentMap
 
 internal static class Av1SegmentKernels
 {
+    /// <summary>
+    /// Mode info field of an inter block's cells: 0, or its segment gives its reference (<see cref="Given"/>), and it does not move and has no coefficients (<see cref="StandsStill"/>). For the
+    /// choices between the motion search and the symbols. (use_intrabc for decoders, which inter frames never have.)
+    /// </summary>
+    internal const int Rule = Av1Mi.IntraBc, Given = 1, StandsStill = 2;
+
+    private const int Never = 1 << 28;   // a cost that no block has
+
+    /// <summary>
+    /// The reference the segment <paramref name="segment"/> of the frame gives its blocks (0: none, intra blocks), -1: it gives none. <paramref name="still"/>: they stand still. From the
+    /// frame meta in <paramref name="constants"/>.
+    /// </summary>
+    internal static int GivenReference(ArrayView<int> constants, int segment, out bool still)
+    {
+        int mask = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegFeatureMask + segment] >> 5;
+        still = (mask & 2) != 0;
+        return (mask & 1) != 0 ? constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.SegFeatureData + segment * 8 + 5] : still ? Av1InterEncodeKernels.LastFrame : -1;
+    }
+
+    /// <summary>
+    /// After the search in the reference <paramref name="reference"/>, before the choice among them: thread = a 16x16 position, or with <paramref name="size"/> 8 an 8x8 unit. Where its
+    /// segment gives another reference, this one costs more than any; where the segment stands still, the vector is 0. <paramref name="reference"/> -1: before the choice between inter
+    /// and intra blocks: where a reference is given, no intra block is cheaper, and where intra blocks are, every one is.
+    /// </summary>
+    public static void RuleKernel(Index1D i, ArrayView<int> constants, ArrayView<int> mvs, ArrayView<int> costs, Av1FrameSeqEncodeParams p, int size, int reference)
+    {
+        int cols = size == 8 ? p.FrameMiCols >> 1 : Av1InterEncodeKernels.Cols16(p), row = i / cols, col = i - row * cols, position = i;
+        if (size == 8) position = (row >> 1) * Av1InterEncodeKernels.Cols16(p) + (col >> 1);
+        int given = GivenReference(constants, constants[p.SegmentMapAt + position] & 7, out bool still);
+        if (given < 0) return;
+        if (reference < 0 ? given == 0 : given != reference) costs[i] = Never;
+        else if (still | reference < 0)
+        {
+            if (still & reference >= 0) mvs[i] = 0;
+            costs[i] = 0;
+        }
+    }
+
     /// <summary>
     /// The coding's state: how many blocks have another segment than the last map lets expect, of those that say theirs; what the map costs by itself and against the last one, in 1/32 bit;
     /// an <see cref="Av1SegmentMap"/>.

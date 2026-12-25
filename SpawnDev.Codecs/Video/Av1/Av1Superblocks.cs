@@ -134,12 +134,17 @@ internal static class Av1QuantizerSteps
         return index < 0 ? 0 : index > 255 ? 255 : index;
     }
 
-    /// <summary>Thread = a mode info cell: the segment of its 16x16 position and the quantizer index of the blocks there.</summary>
+    /// <summary>Thread = a mode info cell: the segment of its 16x16 position, what that gives its block (<see cref="Av1SegmentKernels.Rule"/>), and the quantizer index of the blocks there.</summary>
     public static void CellsKernel(Index1D i, ArrayView<int> constants, ArrayView<int> mi, Av1FrameSeqEncodeParams p)
     {
         int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols, segment = 0;
         if (p.SegmentMapAt != 0) segment = constants[p.SegmentMapAt + (row >> 2) * Av1InterEncodeKernels.Cols16(p) + (col >> 2)] & 7;
         mi[i * Av1Mi.Stride + Av1Mi.Segment] = segment;
+        if (p.SegmentMapAt != 0 & mi[i * Av1Mi.Stride + Av1Mi.RefFrame] > 0)
+        {
+            int given = Av1SegmentKernels.GivenReference(constants, segment, out bool still);
+            mi[i * Av1Mi.Stride + Av1SegmentKernels.Rule] = still ? Av1SegmentKernels.StandsStill : given >= 0 ? Av1SegmentKernels.Given : 0;
+        }
         mi[i * Av1Mi.Stride + Av1Mi.QIndex] = IndexOf(constants, p, row, col, segment);
     }
 }

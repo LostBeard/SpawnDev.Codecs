@@ -39,7 +39,7 @@ internal static class Av1VectorChoiceKernels
         int had = mi[own + Av1Mi.Mv0], from = mi[own + Av1Mi.RefFrame], second = mi[own + Av1Mi.RefFrame1], bsize = mi[own + Av1Mi.BSize] - 1;
         Av1InterEncodeKernels.SizeOf(bsize, out int w4, out int h4);
         int colour = (w4 == 4 & h4 == 4 ? (row8 >> 1) + (col8 >> 1) : row8 + col8) & 1, best = had;
-        if (mi[own + Av1Mi.Origin] == ((miRow << 16) | miCol) & from > 0 & second <= 0 & colour == args.Diagonal)
+        if (mi[own + Av1Mi.Origin] == ((miRow << 16) | miCol) & from > 0 & second <= 0 & colour == args.Diagonal & mi[own + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill)
         {
             var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
             var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);

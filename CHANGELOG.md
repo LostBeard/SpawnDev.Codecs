@@ -66,7 +66,8 @@
   and chroma AC, also U and V apart, add to `QIndex`), as VP8 and VP9 have them. A finer chroma quantizer also makes chroma's errors count for more wherever the encoder chooses.
 - **NEW: AV1 films with quantizer matrices** (`VideoFileEncodeOptions.Av1QuantizerMatrices`; libaom's `enable-qm`, `qm-min`, `qm-max`): coarser steps for the fine detail whose errors are seen less.
 - **NEW: AV1 films with segments** (`VideoFileEncodeOptions.Av1Segments`): up to eight kinds of 16x16 positions, by a map on the accelerator (one for the film or one for each frame) or by how busy the
-  picture is (`Av1Segments.AdaptiveQuantization()`), each with a quantizer and loop filter levels of its own, as VP8 and VP9 have them.
+  picture is (`Av1Segments.AdaptiveQuantization()`), each with a quantizer and loop filter levels of its own, as VP8 and VP9 have them; with a reference of its own (`Reference`), or standing
+  still (`Still`). A map that stays the same from frame to frame is not coded again, one that changes a little only where it does.
 - **NEW: AV1 films with a quantizer and loop filter levels for each superblock** (`VideoFileEncodeOptions.Av1Superblocks`; libaom's `deltaq-mode`, `deltalf-mode`): what each 64x64 pixels add to
   `QIndex` and to the filter's levels, from the accelerator; also together with segments.
 - **NEW: AV1 films for connections that lose frames** (`VideoFileEncodeOptions`): `Av1ErrorResilient` (a lost frame costs those after it no more than its picture), `Av1IntraOnlyInterval` (frames
