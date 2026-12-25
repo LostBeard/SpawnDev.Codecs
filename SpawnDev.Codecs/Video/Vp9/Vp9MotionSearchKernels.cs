@@ -299,6 +299,117 @@ internal static class Vp9MotionSearchKernels
         mvsOut[index] = bestMv;
     }
 
+    /// <summary><see cref="PairRefine"/>'s steps after those by <see cref="PairSteps"/>: taking the vectors of others.</summary>
+    public const int PairMerge = 8;
+    /// <summary>The steps of the first ones, in 1/8 pixels, four bits each: whole pixels twice, halves, quarters, each for either vector.</summary>
+    private const int PairSteps = 0x2488;
+
+    /// <summary><see cref="PairRefine"/> for bytes.</summary>
+    public static void PairRefineKernel(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a, ArrayView<int> mi, ArrayView<int> vectors,
+        ArrayView<int> scratch, int mode, int set) =>
+        PairRefine<Vp9Bits8>(index, pool, src, tmp, a, mi, vectors, scratch, mode, set);
+
+    /// <summary>
+    /// One thread per leaf, whose block has two references (<see cref="Vp9InterEncodeKernels.CompoundKernel"/>, 0): of a few pairs of vectors, the one with which the mean of both predictions
+    /// is nearest to the source, as libvpx's joint_motion_search does it. In <paramref name="vectors"/> are three sets of what that kernel reads: the leaves' vectors in each frame. The
+    /// pairs come from set <paramref name="set"/> (0 or 1), the better ones go to the other; the third set has the vectors that were found in each frame alone. <paramref name="mode"/>
+    /// below <see cref="PairMerge"/>: one of the two vectors, by its lowest bit, moves to its 8 neighbours, the other stays. <see cref="PairMerge"/>: the leaf can also take both vectors as
+    /// they were found alone, zero, or those of the leaf to the left, above, right or below.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void PairRefine<TB>(Index1D index, ArrayView<byte> pool, ArrayView<byte> src, ArrayView<byte> tmp, ArrayView<int> a, ArrayView<int> mi, ArrayView<int> vectors,
+        ArrayView<int> scratch, int mode, int set) where TB : struct, IVp9Bits
+    {
+        int miCols = a[Vp9RArg.MiCols], miRows = a[Vp9RArg.MiRows];
+        int cols16 = (miCols + 1) >> 1, rows16 = (miRows + 1) >> 1, leaves = cols16 * rows16;
+        int r16 = index / cols16, c16 = index - r16 * cols16, miRow = r16 * 2, miCol = c16 * 2;
+        int shape = Vp9InterEncodeKernels.LeafShape(miRow, miCol, miRows, miCols);
+        int bw = shape == 0 | shape == 1 ? 16 : 8, bh = shape == 0 | shape == 2 ? 16 : 8;
+        int unit = miRow * miCols + miCol, b = unit * Vp9Mi.Stride;
+        int stride = a[Vp9MArg.Stride], srcAt = a[Vp9MArg.SrcAt] + r16 * 16 * stride + c16 * 16, tmpAt = index * LeafBytes;
+        int first = mi[b + Vp9Mi.Ref0], second = mi[b + Vp9Mi.Ref1];
+        // where the frames' vectors begin in a set
+        int at0 = (a[Vp9IArg.SameFrame + first] - 1) * leaves, at1 = (a[Vp9IArg.SameFrame + second] - 1) * leaves, sets = 3 * leaves, now = set * sets;
+        int center0 = vectors[now + at0 + index], center1 = vectors[now + at1 + index];
+        bool merge = mode == PairMerge, still = a[Vp9IArg.Of(mi, unit) + Vp9IArg.Still] != 0;
+        int step = merge ? 0 : (PairSteps >> ((mode >> 1) * 4)) & 15;
+        // a pair of the leaf's own costs two vectors in the stream
+        int pairCost = a[Vp9MArg.NewMvCost] * 2;
+        int insideW = a[Vp9MArg.Width] - c16 * 16, insideH = a[Vp9MArg.Height] - r16 * 16;
+        if (bw > insideW) bw = insideW;
+        if (bh > insideH) bh = insideH;
+
+        int best0 = center0, best1 = center1, best = int.MaxValue;
+        for (int k = 0; k < 9; k++)
+        {
+            int mv0 = center0, mv1 = center1;
+            bool valid = k == 0, free = false;
+            if (merge)
+            {
+                if (k == 1)
+                {
+                    mv0 = vectors[2 * sets + at0 + index];
+                    mv1 = vectors[2 * sets + at1 + index];
+                    valid = true;
+                }
+                else if (k >= 2 & k <= 6)
+                {
+                    int nr = r16, nc = c16;
+                    if (k == 2) nc = c16 - 1;
+                    if (k == 3) nr = r16 - 1;
+                    if (k == 4) nc = c16 + 1;
+                    if (k == 5) nr = r16 + 1;
+                    valid = nr >= 0 & nc >= 0 & nr < rows16 & nc < cols16;
+                    free = true;
+                    if (valid)
+                    {
+                        mv0 = vectors[now + at0 + nr * cols16 + nc];
+                        mv1 = vectors[now + at1 + nr * cols16 + nc];
+                    }
+                    if (k == 6)
+                    {
+                        mv0 = 0;
+                        mv1 = 0;
+                    }
+                }
+            }
+            else if (k != 0)
+            {
+                int j = k - 1 + (k > 4 ? 1 : 0);   // 0..8 without the centre (4): a 3x3 neighbourhood
+                int from = (mode & 1) == 0 ? center0 : center1;
+                int moved = Vp9ParseKernels.PackMv(Vp9ParseKernels.MvRow(from) + (j / 3 - 1) * step, Vp9ParseKernels.MvCol(from) + (j % 3 - 1) * step);
+                if ((mode & 1) == 0) mv0 = moved;
+                else mv1 = moved;
+                valid = true;
+            }
+            if (k != 0) valid &= !still;
+            if (valid)
+            {
+                mi[b + Vp9Mi.Mv0] = mv0;
+                mi[b + Vp9Mi.Mv0 + 1] = mv1;
+                Vp9InterPred.PredictBlockPlane<TB>(0, 0, miRow, miCol, miRows, miCols, mi, b, pool, Vp9ReconKernels.RefPlane(a, first, 0), Vp9ReconKernels.RefPlane(a, second, 0), tmp, tmpAt, 16,
+                    scratch, index * Vp9InterPred.ScratchInts);
+                int cost = merge & !free ? pairCost : 0;
+                for (int r = 0; r < bh; r++)
+                    for (int c = 0; c < bw; c++)
+                    {
+                        int d = default(TB).Get(src, srcAt + r * stride + c) - default(TB).Get(tmp, tmpAt + r * 16 + c);
+                        cost += d < 0 ? -d : d;
+                    }
+                // of the same cost: the later one, which others have too
+                if (cost < best | (cost == best & free))
+                {
+                    best = cost;
+                    best0 = mv0;
+                    best1 = mv1;
+                }
+            }
+        }
+        int other = (1 - set) * sets;
+        vectors[other + at0 + index] = best0;
+        vectors[other + at1 + index] = best1;
+    }
+
     /// <summary>Whether a superblock with the flags <paramref name="small"/> and <paramref name="even"/> (no eighths) can have the vector.</summary>
     private static bool Fits(int mv, bool small, bool even) => (!small | Vp9ParseKernels.UseMvHp(mv)) & (!even | (mv & 0x10001) == 0);
 

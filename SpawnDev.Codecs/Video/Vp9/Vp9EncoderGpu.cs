@@ -104,6 +104,9 @@ public sealed class Vp9EncoderGpu : IDisposable
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _vectorFlags;
     /// <summary>Loaded with the first frame whose blocks may have two references (<see cref="CompoundPrediction"/>).</summary>
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _compoundChoice;
+    /// <summary>With <see cref="JointVectors"/>: the pairs' search, and its three sets of vectors.</summary>
+    private Action<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>? _pairRefine;
+    private MemoryBuffer1D<int, Stride1D.Dense>? _pairVectors;
     /// <summary>Loaded with the first inter frame that may choose filters (<see cref="SwitchableFilters"/>).</summary>
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<long>, ArrayView<int>, int, int>? _filterChoice;
     /// <summary>Loaded with the first inter frame that may split its blocks (<see cref="SmallBlocks"/>).</summary>
@@ -342,9 +345,11 @@ public sealed class Vp9EncoderGpu : IDisposable
     /// <summary>
     /// In frames with references on both sides in time (<see cref="Vp9FrameOptions.AltRefSignBias"/>, <see cref="Vp9FrameOptions.GoldenSignBias"/>) the blocks of a 16x16
     /// position, and larger ones, can predict from the mean of two, one of each side, where that costs less (the default). VP9 allows it in no others. One coding pass for each
-    /// pair (at most two). Needs what <see cref="GoldenReferences"/> needs. The vectors are those found in each reference alone.
+    /// pair (at most two). Needs what <see cref="GoldenReferences"/> needs.
     /// </summary>
     internal bool CompoundPrediction { get; set; } = true;
+    /// <summary>The two vectors of such blocks are searched together, from those found in each reference alone (<see cref="Vp9MotionSearchKernels.PairRefine"/>; the default); without, they are those.</summary>
+    internal bool JointVectors { get; set; } = true;
     /// <summary>The 16x16 positions of the last frame that took two references, before some of them became four blocks, parts of larger ones or intra blocks.</summary>
     internal int LastCompoundPositions { get; private set; }
 
@@ -546,7 +551,7 @@ public sealed class Vp9EncoderGpu : IDisposable
             // Samples of another size: the kernels that touch them are others. Every earlier encode ended with a wait, so nothing pending uses the filter's buffers
             _kernelsHigh = _bitDepth > 8;
             _kernelsLoad = null;
-            (_smallRefine, _tinyRefine, _large, _areaSad, _intraTest, _intra, _largeIntra, _activityKernel) = (null, null, null, null, null, null, null, null);
+            (_smallRefine, _tinyRefine, _large, _areaSad, _intraTest, _intra, _largeIntra, _activityKernel, _pairRefine) = (null, null, null, null, null, null, null, null, null);
             _filter?.Dispose();
             _filter = null;
         }
@@ -617,6 +622,9 @@ public sealed class Vp9EncoderGpu : IDisposable
 
     private async Task LoadCompoundAsync() => _compoundChoice ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<long>,
         ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, int, int>(Vp9InterEncodeKernels.CompoundKernel);
+
+    private async Task LoadPairRefineAsync() => _pairRefine ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<byte>, ArrayView<byte>, ArrayView<int>, ArrayView<int>,
+        ArrayView<int>, ArrayView<int>, int, int>(_kernelsHigh ? Vp9MotionSearchKernels.PairRefine<Vp9Bits16> : Vp9MotionSearchKernels.PairRefineKernel);
 
     private async Task LoadSegmentsAsync()
     {
@@ -833,6 +841,8 @@ public sealed class Vp9EncoderGpu : IDisposable
         _refChoices = _acc.Allocate1D<int>(2L * leafCount);   // the references, then the vectors into second ones
         _vectorsByReference = _acc.Allocate1D<int>(3L * leafCount);
         _compoundFound = _acc.Allocate1D<int>(1);
+        _pairVectors?.Dispose();
+        _pairVectors = null;
         _mvsTried = _acc.Allocate1D<int>(leafCount);
         _intraFound = _acc.Allocate1D<int>(1L + ((miCols + 1) >> 1) + ((miRows + 1) >> 1));
         _activity = _acc.Allocate1D<int>(leafCount + 1L);
@@ -1379,13 +1389,31 @@ public sealed class Vp9EncoderGpu : IDisposable
                 {
                     await LoadCompoundAsync();   // loaded with the first frame that has pairs
                     _compoundFound!.MemSetToZero();
-                    void Pair(int other, int choose) => _compoundChoice!(leaves, _args.View, _mi!.View, _sb!.View, _leafCosts!.View, _mvs!.View, _vectorsByReference!.View, _refChoices!.View,
+                    ArrayView<int> alone = _vectorsByReference!.View;
+                    void Pair(int other, int choose, ArrayView<int> vectors) => _compoundChoice!(leaves, _args.View, _mi!.View, _sb!.View, _leafCosts!.View, _mvs!.View, vectors, _refChoices!.View,
                         _compoundFound.View, other, choose);
                     foreach (int other in pairedWith)
                     {
-                        Pair(other, 0);
+                        Pair(other, 0, alone);
+                        var vectors = alone;
+                        if (JointVectors)
+                        {
+                            await LoadPairRefineAsync();
+                            _pairVectors ??= _acc.Allocate1D<int>(9L * leaves);
+                            _pairVectors.View.SubView(0, 3L * leaves).CopyFrom(alone);
+                            _pairVectors.View.SubView(6L * leaves, 3L * leaves).CopyFrom(alone);
+                            int set = 0;
+                            for (int step = 0; step < Vp9MotionSearchKernels.PairMerge + 2; step++)
+                            {
+                                _pairRefine!(leaves, pool, src, _leafPred!.View, _args.View, _mi!.View, _pairVectors.View, _scratch!.View, Math.Min(step, Vp9MotionSearchKernels.PairMerge), set);
+                                set = 1 - set;
+                                await passes.LaunchedAsync();
+                            }
+                            vectors = _pairVectors.View.SubView(set * 3L * leaves, 3L * leaves);
+                            Pair(other, 0, vectors);
+                        }
                         await CodeAsync(Vp9InterEncodeKernels.OtherReference);
-                        Pair(other, 1);
+                        Pair(other, 1, vectors);
                     }
                     LastCompoundPositions = (await _compoundFound.CopyToHostAsync())[0];   // one int: whether the header lets blocks have two, which costs each block a bool
                     await Vp9KeyframeEncoderGpu.TraceLaunchAsync(_acc, "inter: two references");
@@ -1917,7 +1945,7 @@ public sealed class Vp9EncoderGpu : IDisposable
         _pad.Dispose();
         _assemble.Dispose();
         _frames.Dispose();
-        _scaler?.Dispose(); _shrunk?.Dispose(); _searchPlane?.Dispose();
+        _scaler?.Dispose(); _shrunk?.Dispose(); _searchPlane?.Dispose(); _pairVectors?.Dispose();
         _tables.Dispose(); _contexts.Dispose(); _args.Dispose(); _entropyArgs.Dispose(); _state.Dispose(); _segmentCounts.Dispose(); _maps?.Dispose();
         _compressedHeader.Dispose(); _headerSegments.Dispose(); _probNodes.Dispose(); _probChoices.Dispose(); _uncompressedHeader.Dispose();
         _compressedLen.Dispose(); _uncompressedLen.Dispose(); _tileLen.Dispose(); _frameLen.Dispose();
