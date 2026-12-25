@@ -274,7 +274,7 @@ public abstract partial class CodecsTestBase
                 return f;
             }
             using var loader = new VideoLoaderGpu(acc);
-            using var webm = new WebMVideoLoaderGpu(acc);
+            var webm = new WebMVideoLoaderGpu(acc);
             using var dec = new SpawnDev.Codecs.Video.Vp9.Decoder.Vp9DecoderGpu(acc);
             var convert = new SpawnDev.Codecs.Images.Yuv.Yuv420ToRgb16Gpu(acc);
             await convert.EnsureKernelsAsync();
