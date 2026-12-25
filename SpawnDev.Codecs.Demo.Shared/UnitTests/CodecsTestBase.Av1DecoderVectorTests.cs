@@ -804,6 +804,46 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// Inter blocks whose transform is split unevenly, one part of 16x16 and three of 8x8 for example: the loop filter goes by the size of each part (libaom's get_transform_size,
+    /// inter_tx_size). One conformance vector whose frames have such blocks beside filter levels above 0 gives libaom's pictures.
+    /// </summary>
+    [TestMethod(Timeout = 600000, Category = "NotOnWebGL")]
+    public async Task Av1Decoder_UnevenTransformSplits_AreFilteredByTheirSizes()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            var v = Av1Vectors().First(x => x.Name.Contains("quantizer-32"));
+            using var dec = new SpawnDev.Codecs.Video.Av1.Decoder.Av1DecoderGpu(acc);
+            var failures = new List<string>();
+            int i = 0, uneven = 0, inter = 0, filtered = 0;
+            await foreach (var pic in dec.DecodeFileAsync(ReadEmbedded(Av1VectorPrefix + v.Name)))
+            {
+                int[] state = await dec.Pipeline.State.CopyToHostAsync();
+                int cols = state[Av1FrameMeta.MiCols], rows = state[Av1FrameMeta.MiRows];
+                int[] mi = await dec.Pipeline.ModeInfo.SubView(0, (long)rows * cols * Av1Mi.Stride).CopyToHostAsync();
+                if (state[Av1FrameMeta.LfLevel] != 0 | state[Av1FrameMeta.LfLevel + 1] != 0) filtered++;
+                var sizes = new Dictionary<int, HashSet<int>>();
+                for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
+                    if (mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] == 0)
+                    {
+                        if (!sizes.TryGetValue(mi[m + Av1Mi.Origin], out var set)) sizes[mi[m + Av1Mi.Origin]] = set = new HashSet<int>();
+                        set.Add(mi[m + Av1Mi.InterTxSize]);
+                    }
+                inter += sizes.Count;
+                uneven += sizes.Values.Count(s => s.Count > 1);
+                if (Md5Hex(pic.Planes) != v.Frames[i].Md5) failures.Add($"{v.Name} picture {i + 1}: MD5 differs");
+                i++;
+            }
+            Console.WriteLine($"[report] {acc.AcceleratorType}: {v.Name}: {i} pictures, {filtered} filtered; {inter} inter blocks with coefficients, {uneven} of them with transforms of more than one size");
+            NoFailures(failures);
+            True(uneven > 0 && filtered > 0, "no block with transforms of more than one size in a filtered frame");
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
     /// The public decoder: every conformance vector (IVF and Matroska files, read by Av1Packets) decoded with
     /// Av1DecoderGpu.DecodeFileAsync gives each output picture the vector's MD5 (aomdec --rawvideo: tight planar, 16-bit
     /// little endian above 8 bits, grey chroma for monochrome), show-existing frames, film grain and intra block copy
