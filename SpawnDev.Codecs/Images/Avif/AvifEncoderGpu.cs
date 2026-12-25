@@ -68,11 +68,17 @@ public sealed class AvifEncoderGpu : IDisposable
         if (gainMaps) await (_maker ??= new(_accelerator)).EnsureKernelsAsync();
     }
 
+    /// <summary><see cref="Av1InterFrameEncoderGpu.IntraLambdaDivisor"/> of still pictures, whose levels are trimmed by their price.</summary>
+    private const int StillLambdaDivisor = 16;
+
     private Av1InterFrameEncoderGpu Coder(ref Av1InterFrameEncoderGpu? coder, bool animated, Av1StreamFormat format)
     {
         coder ??= VideoFileEncoderGpu.NewAv1Encoder(_accelerator);
         coder.KeyFramesOnly = !animated;
         coder.Format = format;
+        // levels by their price: with the types and shapes files have, 6.5, 5.4, 6.8 and 6.9 % fewer bytes at the same luma PSNR for the first pictures of foreman, mobile, news and Big Buck Bunny
+        // (2026-12-25), which are 16.3, 5.6, 11.5 and 10.1 % more than libaom's. Not in animations: there the frames after the first one pay for what it leaves out.
+        (coder.IntraTrim, coder.IntraLambdaDivisor) = animated ? (false, Av1InterFrameEncoderGpu.DefaultIntraLambdaDivisor) : (true, StillLambdaDivisor);
         return coder;
     }
 
