@@ -1,6 +1,6 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// The intra modes of AV1 intra blocks in inter frames (V, H, the directional modes but D203, smooth and Paeth beside DC): a panning
+// The intra modes of AV1 intra blocks in inter frames (V, H, the directional modes, smooth and Paeth beside DC): a panning
 // picture in which a striped object appears (vertical, horizontal and both diagonal stripes, a quarter each), so the blocks inside it
 // predict well from the stripes reconstructed above, to the left and above right of them. With every mode the frame must cost fewer
 // bytes or come out closer to the source than with DC alone (IntraModes = false), and every decoder must get the encoder's

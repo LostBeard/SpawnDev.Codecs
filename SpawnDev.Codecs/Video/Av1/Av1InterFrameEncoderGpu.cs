@@ -181,6 +181,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>Tests only: false predicts every intra block in DC (what the other intra modes gain is measured against it).</summary>
     internal bool IntraModes = true;
 
+    /// <summary>With <see cref="IntraModes"/>: the directions from below left (past 180 degrees) too, where their pixels are there when the block's turn comes. Until 2026-12-25 no block had them.</summary>
+    internal bool BelowLeft = true;
+
     /// <summary>Tests only: false leaves chroma from luma out of the intra modes (what it gains is measured against it).</summary>
     internal bool ChromaFromLuma = true;
 
@@ -1183,7 +1186,8 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     !IntraModes ? 0 : Av1InterEncodeKernels.EveryMode | (ChromaFromLuma ? Av1InterEncodeKernels.WithCfl : 0)
                         | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
                         | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
-                        | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0),
+                        | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
+                        | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0),
                     qDc, qAc, IntraLambda(qAc), IntraDeadZone, SmallBlocks ? IntraSplitBits : 0, Av1TableData.Data.Length, step, next));
             await pacer.LaunchedAsync();
         }
@@ -1587,17 +1591,17 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         return n;
     }
 
-    /// <summary>The 4x4 cells of the last frame whose luma is predicted from above, from both sides, straight (90 or 180 degrees), by angle (diagnostics).</summary>
+    /// <summary>The 4x4 cells of the last frame whose luma is predicted from above, from both sides, straight (90 or 180 degrees), from below left, by angle (diagnostics).</summary>
     internal async Task<int[]> CountDirectionalCellsAsync()
     {
         int[] mi = await ReadModeInfoAsync();
-        var n = new int[3];
+        var n = new int[4];
         for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
         {
             int mode = mi[m + Av1Mi.YMode];
             if (mi[m + Av1Mi.RefFrame] != 0 || mode < 1 || mode > 8) continue;
             int angle = Av1TableData.Data[Av1Tables.ModeToAngleMap + mode] + ((mi[m + Av1Mi.AngleDelta] & 15) - 3) * 3;
-            n[angle == 90 || angle == 180 ? 2 : angle < 90 ? 0 : 1]++;
+            n[angle == 90 || angle == 180 ? 2 : angle < 90 ? 0 : angle > 180 ? 3 : 1]++;
         }
         return n;
     }

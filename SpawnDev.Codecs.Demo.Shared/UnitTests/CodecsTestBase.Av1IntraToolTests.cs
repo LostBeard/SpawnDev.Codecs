@@ -44,15 +44,29 @@ public abstract partial class CodecsTestBase
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_IntraEdgeFilter_CodesNoMore()
         => Av1IntraToolAsync("intra edge filter", EdgeFilterPicture, (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, IntraEdgeFilter = on },
-            enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight" }, countsTheTool: false);
+            enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight", "from below left" }, countsTheTool: false);
 
     /// <summary>The modes at their real prices: fewer bytes at the same quality. (Bytes times error: at a coarser quantizer one falls about as fast as the other grows.)</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_IntraPrices_CodesFewerBytes()
         => Av1IntraToolAsync("real prices of the intra modes", RestorationPicture,
             (acc, on) => new Av1InterFrameEncoderGpu(acc) { Cdef = true, AdaptProbabilities = true, SmallBlocks = true, FilterIntra = true, IntraEdgeFilter = true, IntraPrices = on },
-            enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight" }, countsTheTool: false,
+            enc => enc.CountDirectionalCellsAsync(), new[] { "from above", "from both sides", "straight", "from below left" }, countsTheTool: false,
             chroma: (x, y) => RestorationPicture(x * 2, y * 2), moreOfBoth: 1.01);
+
+    /// <summary>Stripes that fall by 5 to 29 degrees towards the left, a direction, period and phase of its own in every 64x64 square of every frame, with a little noise.</summary>
+    private static int Av1BelowLeftSample(int w, int x, int y, int f, int most)
+    {
+        int k = x / 64 + y / 64 * 5 + 7 * f;
+        double down = (5 + k % 5 * 6) * Math.PI / 180, across = y * Math.Cos(down) + x * Math.Sin(down);
+        uint hash = ((uint)x * 374761393u + (uint)y * 668265263u + (uint)f * 2246822519u) * 1274126177u;
+        return Math.Clamp((int)Math.Round((128 + 90 * Math.Sin(across * 2 * Math.PI / (9 + k % 3 * 5) + k) + (int)((hash ^ (hash >> 15)) % 9) - 4) * most / 255), 0, most);
+    }
+
+    /// <summary>The directions past 180 degrees, whose pixels lie below left of the block: every frame is a new picture, so inter frames have intra blocks, too.</summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_DirectionsFromBelowLeft_DecodeToTheReconstruction()
+        => Av1ChoiceAsync("directions from below left", Av1BelowLeftSample, (enc, on) => enc.BelowLeft = on, async enc => new[] { (await enc.CountDirectionalCellsAsync())[3] }, 1);
 
     /// <summary>
     /// A screen: windows of 64x64 pixels with text-like dots, in two to eight colours of their own; every fourth window has a dithered slope of more colours.

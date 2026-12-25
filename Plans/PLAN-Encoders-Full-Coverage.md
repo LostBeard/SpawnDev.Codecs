@@ -46,7 +46,11 @@ with the output decoding to the encoder's own reconstruction byte for byte in OU
      674 bytes at 39.5 dB from a key frame of 45.2 dB; its GOLDEN (slot 0) stays the key frame for all 16 frames, no pairs, one interpolation filter a frame. Libaom itself, the same clip: one quantizer for all frames is 2.2 % BETTER than its fine key frame, nearly every tool off (no warped, global, overlap, rectangles, dual filter, 256 tiles, DCT
      alone, blocks from 8x8) only 14 % larger. So most of our gap is in the basics: our key frame by itself takes 30.7 % more bytes at the same quality (43 to 61 % more at one index, for 1 dB). SUSPECT:
      dead zones, lambdas and split prices were chosen on two clips that VP8 had coded before (no noise, coefficients on its grid): to be measured again on real clips (AV1_BENCH_SET sets any option by
-     its name; first IntraDeadZone and IntraLambdaDivisor on key frames alone, AV1_BENCH_FRAMES=1). The ratio waits until that is understood:
+     its name; first IntraDeadZone and IntraLambdaDivisor on key frames alone, AV1_BENCH_FRAMES=1). FOUND on the way: no intra block could be predicted from below left (angles past 180
+     degrees, D203 and H_PRED with a positive delta), because the wave order never has the 16x16 position below left; libaom loses 21 % without directions at all. Written 2026-12-25 (`BelowLeft`, on; not
+     compiled): they compete wherever the decoder has no such pixels by the coding order (it repeats the last one to the left) or they lie in the position to the left. Left out are 5 of a superblock's 16
+     positions, for 16x16 blocks and the lower left 8x8 block; those would need another wave order.
+     An older reference that stays the key frame (AV1_BENCH_OLDER=9999/0.5) with the fine key frame: +67.3 % against libaom instead of +96.7. The ratio waits until that is understood:
      `Bench_Av1InterFrameEncoder_FrameByFrameFromLibaomsKeyFrame` starts both encoders from libaom's key frame.
      libvpx, the same clip: VP9's key frame has exactly 0.25 of the step at every crf, its golden frames (the 8th, 10th, 16th) 0.50; VP8's golden frame, every 7th as ours, has quantizer index 8 to 14 where
      the frames around it have 19 to 88 (1 Mbit/s). Ours gave golden frames no finer step: `GoldenStepRatio` (1), in the crf bench as `4/2`. The bitrate modes have 1.25 for key frames

@@ -88,6 +88,17 @@ internal static class Av1IntraPred
             nTop, nTopRight, nLeft, nBottomLeft, edgeFilterType, bd);
     }
 
+    /// <summary>
+    /// Whether <see cref="Predict"/> reads the pixels below left of a plane's block that is one transform block, for an angle past 180 degrees: it does where the block has them by the coding
+    /// order. Elsewhere the last pixel to the left stands for them. The arguments as there.
+    /// </summary>
+    public static bool ReadsBelowLeft(ArrayView<int> tab, int tx, int ssx, int ssy, int hpx, int mbBottom, bool haveLeft, int miRow, int miCol, int bsize, int partition, int sbSize, int tileMiRowEnd)
+    {
+        int below = (mbBottom >> (3 + ssy)) + hpx - T(tab, Av1Tables.TxSizeHigh, tx);
+        bool bottomAvailable = below > 0 & miRow + (T(tab, Av1Tables.TxSizeHighUnit, tx) << ssy) < tileMiRowEnd;
+        return HasBottomLeft(tab, sbSize, (ssx | ssy) != 0 ? ScaleChromaBsize(bsize, ssx, ssy) : bsize, miRow, miCol, bottomAvailable, haveLeft, partition, tx, 0, 0, ssx, ssy);
+    }
+
     /// <summary>scale_chroma_bsize.</summary>
     private static int ScaleChromaBsize(int bsize, int ssx, int ssy)
     {

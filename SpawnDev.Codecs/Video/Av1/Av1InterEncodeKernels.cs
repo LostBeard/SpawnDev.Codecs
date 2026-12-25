@@ -1002,7 +1002,7 @@ internal static class Av1InterEncodeKernels
     /// <summary>
     /// The first position row of the intra wave <paramref name="wave"/>: the positions with 2 * row + column == wave, so each
     /// comes after the positions above, to its left and above right of it (the decoder may predict from all three; the one below
-    /// left always comes later, so no mode needs it: see <see cref="PredictIntra"/>).
+    /// left always comes later: see <see cref="NeedsLater"/>).
     /// </summary>
     public static int IntraWaveFirstRow(int wave, int cols) => wave - (cols - 1) <= 0 ? 0 : (wave - (cols - 1) + 1) >> 1;
 
@@ -1387,8 +1387,9 @@ internal static class Av1InterEncodeKernels
         int n = w * h;
         long lambda = lambdaArg;
         // every mode the wave order allows, then the best again (one predictor call site, one forward transform call site)
-        // candidates: mode k / 7 with angle delta k % 7 - 3 (directional modes only; an angle past 180 degrees reads below left,
-        // which the wave order has not reconstructed: D203 and H_PRED with a positive delta are left out)
+        // candidates: mode k / 7 with angle delta k % 7 - 3 (directional modes only; an angle past 180 degrees, D203 and H_PRED with a positive delta, reads
+        // below left: left out where the wave order has not reconstructed that)
+        bool noBelowLeft = (modes & WithBelowLeft) == 0 | NeedsLater(tab, txSizeIdx, plane, h, bsize, miRow, miCol, p, frameP);
         int tries = plane < 2 && modes != 0 ? IntraModes * 7 : 0;
         // chroma from luma: one more candidate after the modes (plane 1, for U and V), and its alphas so far
         bool tryCfl = plane == 1 & (modes & WithCfl) != 0;
@@ -1427,7 +1428,7 @@ internal static class Av1InterEncodeKernels
             int fi = k < tries ? -1 : k == last ? filter : tryFilter ? k - tries : -1;   // the filter intra mode, -1: none
             int m = k < tries ? k / 7 : cfl | fi >= 0 ? DcPred : mode, dl = k < tries ? k - k / 7 * 7 - 3 : cfl | fi >= 0 ? 0 : delta;
             bool directional = m >= VPred && m <= D67Pred;
-            if (k < tries && (m == D203Pred || ((!directional | below8) && dl != 0) || (directional && tab[Av1Tables.ModeToAngleMap + m] + dl * 3 > 180))) continue;
+            if (k < tries && (((!directional | below8) && dl != 0) || (noBelowLeft & directional && tab[Av1Tables.ModeToAngleMap + m] + dl * 3 > 180))) continue;
             int planes = k < last && plane == 1 ? 2 : 1;
             // luma: [0] the mode's default type, [1] DCT_DCT (only where the default is another); chroma: [0] the derived type, U + V
             int defType = plane == 0 ? tab[Av1Tables.YModeToTxType + (fi >= 0 ? tab[Av1Tables.FimodeToIntradir + fi] : m)] : 0;
@@ -1724,21 +1725,21 @@ internal static class Av1InterEncodeKernels
         return (plane == 0 ? 0 : plane == 1 ? p.ReconUOff : p.ReconVOff) + (miRow * 4 >> SsY(p, plane)) * stride + (miCol * 4 >> ssx);
     }
 
-    private const int IntraModes = 13, D203Pred = 7, UvCflPred = 13, FilterIntraModes = 5;
+    private const int IntraModes = 13, UvCflPred = 13, FilterIntraModes = 5;
 
-    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra, the intra edge filter and palettes (<see cref="Av1SequenceTools"/>);
+    /// <summary>Bits of <see cref="Av1ResidualArgs.Modes"/>: every intra mode, chroma from luma, filter intra, the intra edge filter and palettes (<see cref="Av1SequenceTools"/>); the directions past 180 degrees where they can be (<see cref="NeedsLater"/>);
     /// the syntax at its real price instead of about 2 bits a mode (palettes need that); a key frame, whose luma modes have other probabilities. Of a lossless frame's
     /// <see cref="ModePrice"/>: Lossless, and NoCfl for a chroma block that cannot be predicted from luma, whose mode then has other probabilities.</summary>
     public const int EveryMode = 1, WithCfl = 2, WithFilterIntra = 4, WithEdgeFilter = 8, WithPalette = 16, WithPrices = 32, KeyFrame = 64, WithIntra4x4 = 128, Lossless = 256, NoCfl = 512,
-        WithTypes = 1024;
+        WithTypes = 1024, WithBelowLeft = 2048;
 
     /// <summary>
     /// An intra transform block's prediction into <paramref name="frame"/> at <paramref name="at"/>: the decoder's
     /// Av1IntraPred.Predict with the geometry the decoder has for this encoder's blocks (a 16x16, 8x8 or 4x4 block, one
     /// transform block a plane, 64x64 superblocks). <paramref name="w"/> x <paramref name="h"/> is the plane block's (and the
     /// transform's) size. The wave order (<see cref="IntraWaveFirstRow"/>) has every pixel the decoder may read from above, the left
-    /// and above right reconstructed; below left is never ready, so the caller leaves out every angle past 180 degrees (D203, and
-    /// H_PRED with a positive angle delta). <paramref name="angleDelta"/> in degrees (angle_delta * 3). <paramref name="filter"/>: the filter intra
+    /// and above right reconstructed; an angle past 180 degrees (D203, and H_PRED with a positive angle delta) reads below left, so the
+    /// caller asks <see cref="NeedsLater"/> first. <paramref name="angleDelta"/> in degrees (angle_delta * 3). <paramref name="filter"/>: the filter intra
     /// mode (with DC_PRED), or -1.
     /// </summary>
     private static void PredictIntra(ArrayView<int> frame, int at, int stride, ArrayView<int> tab, ArrayView<int> scratch, int sAt,
@@ -1751,6 +1752,18 @@ internal static class Av1InterEncodeKernels
             w, h, 0, 0, (frameP.FrameMiCols - bw4 - miCol) * 32, (frameP.FrameMiRows - bw4 - miRow) * 32,
             up > tile.TileMiRowStart, before > tile.TileMiColStart, miRow, miCol, bsize, PartitionNone,
             Block64x64, tile.TileMiColEnd, tile.TileMiRowEnd, edgeFilter, edgeType);
+    }
+
+    /// <summary>
+    /// Whether the decoder reads pixels below left of the block, for an angle past 180 degrees, that the wave order reconstructs only after it: those of the 16x16 position below the one to the left.
+    /// That is so at 5 of a superblock's 16 positions. Elsewhere it has no such pixels, or they are in the position to the left, which is complete.
+    /// </summary>
+    private static bool NeedsLater(ArrayView<int> tab, int txSizeIdx, int plane, int h, int bsize, int miRow, int miCol, Av1FrameSeqEncodeParams tile, Av1FrameSeqEncodeParams frameP)
+    {
+        int ssx = SsX(frameP, plane), ssy = SsY(frameP, plane), bw4 = 1 << (bsize / 3);
+        if (((miRow & ~ssy) & 3) + (h << ssy >> 1) <= 4) return false;   // twice the block's height, in luma's 4x4 units, ends within the position
+        return Av1IntraPred.ReadsBelowLeft(tab, txSizeIdx, ssx, ssy, h, (frameP.FrameMiRows - bw4 - miRow) * 32, (miCol & ~ssx) > tile.TileMiColStart, miRow, miCol, bsize, PartitionNone, Block64x64,
+            tile.TileMiRowEnd);
     }
 
     /// <summary>
