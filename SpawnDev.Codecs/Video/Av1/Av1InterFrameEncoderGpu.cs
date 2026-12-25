@@ -376,7 +376,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     private const int PriceWave = 8192;
     private readonly MemoryBuffer1D<ushort, Stride1D.Dense> _constsUshort;
     private readonly MemoryBuffer1D<byte, Stride1D.Dense> _constsByte;
-    private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount, _filterCount;
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _outLen, _intraCount;
+    // what a frame's passes count, read while the passes after them run: one buffer each, for a copy that is not awaited yet must not meet another one or a kernel that writes
+    private readonly MemoryBuffer1D<int, Stride1D.Dense> _filterCount, _pairCount, _overlapCount, _skipModeCount;
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _intraTables;   // those tables, then _prices: one binding for the intra pass, which has no more to spare
     private readonly MemoryBuffer1D<int, Stride1D.Dense> _tables;   // the decoder's, for the prediction (a binding of its own)
 
@@ -467,6 +469,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _keptContexts = accelerator.Allocate1D<int>(8L * ContextStride);
         _intraCount = accelerator.Allocate1D<int>(1);
         _filterCount = accelerator.Allocate1D<int>(Av1InterEncodeKernels.SwitchableFilter);
+        _pairCount = accelerator.Allocate1D<int>(1);
+        _overlapCount = accelerator.Allocate1D<int>(1);
+        _skipModeCount = accelerator.Allocate1D<int>(1);
         _tables = accelerator.Allocate1D(Av1TableData.Data);
         var intraTables = new int[Av1TableData.Data.Length + Av1LargeTransformKernels.PricesLength];
         Av1TableData.Data.CopyTo(intraTables, 0);
@@ -649,9 +654,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         plain.CopyFrom(Frame);
         _allowOverlap!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _p);
         for (int plane = 0; plane < 3; plane++) Predict(plane);
-        _filterCount.View.MemSetToZero();
-        _chooseOverlap!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _source!.View, plain, _frame!.View, _mi.View, _filterCount.View, _p, (int)(qAc * OverlapSteps));
-        var count = _filterCount.CopyToHostAsync();
+        _overlapCount.View.MemSetToZero();
+        _chooseOverlap!(new Index1D(_p.FrameMiCols * _p.FrameMiRows / 4), _source!.View, plain, _frame!.View, _mi.View, _overlapCount.View, _p, (int)(qAc * OverlapSteps));
+        var count = _overlapCount.CopyToHostAsync();
         _selectOverlap!(new Index1D(_frameInts), plain, _frame.View, _mi.View, _p);
         return count;
     }
@@ -850,10 +855,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         Task<int[]>? pairCount = null;
         if (pairs)
         {
-            _filterCount.View.MemSetToZero();
+            _pairCount.View.MemSetToZero();
             _pairInfo!(new Index1D(_p.FrameMiCols * _p.FrameMiRows), _mi!.View, _mvs.View, _mvs8!.View, (ahead ? _aheadMvs : _olderMvs)!.View, (ahead ? _aheadMvs8 : _olderMvs8)!.View,
-                _filterCount.View, _p, second);
-            pairCount = _filterCount.CopyToHostAsync();
+                _pairCount.View, _p, second);
+            pairCount = _pairCount.CopyToHostAsync();
         }
         StartPrices();
         // the quantizer's steps (the frame's base_q_idx: a frame parameter, as the key frame encoder's)
@@ -1717,9 +1722,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (!LastSyntax.SkipModes) return;
         // without such a block the header says that there is none, and no block says anything
         await LoadSkipModesAsync();
-        _filterCount.View.MemSetToZero();
-        _countSkipModes!(new Index1D(cells), _mi.View, _filterCount.View);
-        if ((await _filterCount.CopyToHostAsync())[0] == 0) SetSyntax(LastSyntax with { SkipModes = false });
+        _skipModeCount.View.MemSetToZero();
+        _countSkipModes!(new Index1D(cells), _mi.View, _skipModeCount.View);
+        if ((await _skipModeCount.CopyToHostAsync())[0] == 0) SetSyntax(LastSyntax with { SkipModes = false });
     }
 
     /// <summary>The probabilities this frame starts from to <c>_prices</c>, and the buffers of the passes that price symbols.</summary>
@@ -2076,6 +2081,6 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     {
         DisposeFrameBuffers();
         _sym?.Dispose(); _levels?.Dispose();
-        _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
+        _hostPlanes.Dispose(); _constsUshort.Dispose(); _constsByte.Dispose(); _outLen.Dispose(); _blob?.Dispose(); _cosines?.Dispose(); _prices?.Dispose(); _intraTables.Dispose(); _keptContexts.Dispose(); _intraCount.Dispose(); _filterCount.Dispose(); _pairCount.Dispose(); _overlapCount.Dispose(); _skipModeCount.Dispose(); _filter?.Dispose(); _cdef?.Dispose(); _restoration?.Dispose(); _tables.Dispose();
     }
 }
