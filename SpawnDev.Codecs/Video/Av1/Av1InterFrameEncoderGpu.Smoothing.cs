@@ -84,7 +84,7 @@ internal sealed partial class Av1InterFrameEncoderGpu
     /// <summary>
     /// The picture in <paramref name="y"/>, <paramref name="u"/>, <paramref name="v"/>, averaged with the pictures <paramref name="others"/>, which <paramref name="load"/> puts into the same
     /// planes one after the other: for a frame that is to be coded ahead at <paramref name="baseQIndex"/>. Needs <see cref="FramesAhead"/>, whose free slot it works in; what the encoder knows of
-    /// the frames so far stays. A lossless frame's picture is left as it is.
+    /// the frames so far stays. A lossless frame's picture is left as it is. Of a stream without colour only the luma is averaged: its chroma planes, which nothing reads, keep what was loaded last.
     /// </summary>
     internal async Task SmoothAsync(ArrayView1D<byte, Stride1D.Dense> y, ArrayView1D<byte, Stride1D.Dense> u, ArrayView1D<byte, Stride1D.Dense> v, int width, int height, int baseQIndex,
         Av1TileLayout tiles, IReadOnlyList<int> others, Action<int> load)
