@@ -4,8 +4,8 @@
 		<TargetFramework>net10.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
-		<Version>1.1.21</Version>
-		<PackageReleaseNotes>1.1.21: fixes only. Damaged files can no longer end, hang or fill the memory of a program; zlib and PNG compression, AV1 palettes, VP9 colours and MP3 VBR corrected. Requires SpawnDev.ILGPU 5.4.80 and SpawnDev.EBML 3.1.2. Full list: CHANGELOG.</PackageReleaseNotes>
+		<Version>1.1.22</Version>
+		<PackageReleaseNotes>1.1.22: fixes only. FLAC files on slow NVIDIA cards (CUDA); AV1 and AVIF files with quantizer matrices; AV1 loop filter. Requires SpawnDev.ILGPU 5.4.80 and SpawnDev.EBML 3.1.2. Full list: CHANGELOG.md.</PackageReleaseNotes>
 		<GeneratePackageOnBuild>True</GeneratePackageOnBuild>
 		<!-- WebGPU shaders of the [PrecompiledKernel] kernels generated at build time and embedded in this DLL (SpawnDev.ILGPU
 		     registers them itself on the first lookup of a Codecs kernel: consumers do nothing); the three WebGPU device classes -->
