@@ -4,6 +4,7 @@
 
 using ILGPU;
 using ILGPU.Runtime;
+using SpawnDev.Codecs.Video;
 using SpawnDev.Codecs.Video.Vp9;
 using SpawnDev.Codecs.Video.Vp9.Decoder;
 using SpawnDev.ILGPU;
@@ -146,6 +147,105 @@ public abstract partial class CodecsTestBase
             }
             Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 two references in a fade: " + string.Join(" | ", report));
             True(failures.Count == 0, $"{failures.Count} failures:\n" + string.Join("\n", failures.Take(16)));
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// The two vectors of a block searched together (<see cref="Vp9EncoderGpu.JointVectors"/>) against those found in each reference alone, in the fade: the pictures between cost less, in bytes and
+    /// error together. That decoders agree is <see cref="Vp9EncoderGpu_CompoundPrediction_CostsLessInAFade"/>'s to show.
+    /// </summary>
+    [TestMethod(Timeout = 900000, Category = "NotOnWebGL")]
+    public async Task Vp9EncoderGpu_JointVectors_CostLessInAFade()
+    {
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            const int last = 4;
+            var failures = new List<string>();
+            foreach (var (w, h, q, depth) in new[] { (176, 144, 70, 8), (143, 99, 60, 10) })
+            {
+                using var together = new Vp9EncoderGpu(acc) { BitDepth = depth };
+                using var alone = new Vp9EncoderGpu(acc) { BitDepth = depth, JointVectors = false };
+                int cw = (w + 1) >> 1, ch = (h + 1) >> 1;
+                double bit = Math.Pow(Vp9Dequantizer.AcQuant(q, 0, depth) / (double)(1 << (depth - 8)), 2) / 1024 * 8;   // a byte in squared error, as the encoder weighs it
+                double[] cost = new double[2];
+                int[] pairs = new int[2], bytes = new int[2];
+                foreach (int n in new[] { 0, last, 1, 2, 3 })
+                {
+                    byte[] y = Vp9DeepPlane(Vp9FadingPlane(w, h, n, 0), depth, true), u = Vp9DeepPlane(Vp9FadingPlane(cw, ch, n, 1), depth, true), v = Vp9DeepPlane(Vp9FadingPlane(cw, ch, n, 2), depth, true);
+                    foreach (var (enc, e) in new[] { (together, 0), (alone, 1) })
+                    {
+                        enc.Frame = n == 0 ? null : n == last ? new() { Show = false, RefreshLast = false, RefreshAltRef = true } : new() { AltRefSignBias = true };
+                        byte[] frame = (await enc.EncodeFrameAsync(y, u, v, w, h, q)).Bytes;
+                        if (n is 0 or last) continue;
+                        byte[] recon = await enc.ReadReconAsync();
+                        for (int k = 0; k < w * h; k++) cost[e] += Math.Pow((Vp9SampleAt(recon, k, depth) - Vp9SampleAt(y, k, depth)) / (double)(1 << (depth - 8)), 2);
+                        cost[e] += frame.Length * bit;
+                        bytes[e] += frame.Length;
+                        pairs[e] += enc.LastCompoundPositions;
+                    }
+                }
+                Console.WriteLine($"[report] {acc.AcceleratorType}: VP9 {w}x{h} q{q} {depth} bits, both vectors searched together: {bytes[0]} B, {pairs[0]} positions with two; alone: {bytes[1]} B, {pairs[1]}; cost {100 * (cost[0] / cost[1] - 1):F1} %");
+                if (cost[0] >= 0.99 * cost[1]) failures.Add($"{w}x{h}, {depth} bits: {bytes[0]} B, cost {cost[0]:F0} with vectors searched together, {bytes[1]} B, {cost[1]:F0} without");
+            }
+            NoFailures(failures);
+        }
+        finally { ReleaseAccelerator(ctx, acc); }
+    }
+
+    /// <summary>
+    /// What an option of the VP9 encoder is worth in films with hidden frames: each clip with it and without, luma PSNR and SSIM of what ffmpeg shows (CODECS_BENCH=1, desktop).
+    /// VP9_BENCH_OPTION: a bool property of <see cref="Vp9EncoderGpu"/> (JointVectors); VIDEO_BENCH_CLIP, VIDEO_BENCH_ONLY, VIDEO_BENCH_FRAMES (17), VIDEO_BENCH_INDICES (60,100,140,190),
+    /// VIDEO_BENCH_ALTREF (8; 0: no hidden frames).
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Bench_VideoFileEncoder_Vp9Option()
+    {
+        RequireBenchmarks();
+        FfmpegOracle.RequireAvailable();
+        var (ctx, acc) = await AcquireAcceleratorOrSkipAsync();
+        RequireFeatures(acc, SerialStreamKernels);
+        try
+        {
+            static int[] Numbers(string name, string usual) => (Environment.GetEnvironmentVariable(name) ?? usual).Split(',').Select(int.Parse).ToArray();
+            string option = Environment.GetEnvironmentVariable("VP9_BENCH_OPTION") ?? nameof(Vp9EncoderGpu.JointVectors);
+            var property = typeof(Vp9EncoderGpu).GetProperty(option, System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic)
+                ?? throw new Exception($"Vp9EncoderGpu has no {option}");
+            int[] indices = Numbers("VIDEO_BENCH_INDICES", "60,100,140,190");
+            int hidden = Numbers("VIDEO_BENCH_ALTREF", "8")[0];
+            using var encoder = new VideoFileEncoderGpu(acc);
+            foreach (var (name, w, h, clip) in Vp8BenchClips(Numbers("VIDEO_BENCH_FRAMES", "17")[0], "VIDEO_BENCH_CLIP"))
+            {
+                if (!name.Contains(Environment.GetEnvironmentVariable("VIDEO_BENCH_ONLY") ?? "", StringComparison.OrdinalIgnoreCase)) continue;
+                var luma = clip.Select(f => f.AsSpan(0, w * h).ToArray()).ToList();
+                var grey = luma.Select(y => y.Select(v => v / 255f).ToArray()).ToList();
+                var source = luma.Select(y => y.Select(v => (byte)Math.Round(16 + 219 * v / 255.0)).Concat(Enumerable.Repeat((byte)128, 2 * ((w + 1) / 2) * ((h + 1) / 2))).ToArray()).ToList();
+                List<(double, double)>? without = null, withoutSsim = null;
+                foreach (bool on in new[] { false, true })
+                {
+                    encoder.Vp9Setup = e => property.SetValue(e, on);
+                    List<(double, double)> psnr = new(), ssim = new();
+                    string detail = "";
+                    foreach (int index in indices)
+                    {
+                        byte[] file = await encoder.EncodeAsync(grey, w, h, 30, 1, null, new VideoFileEncodeOptions
+                        {
+                            Codec = VideoCodec.Vp9, Container = VideoContainer.WebM, FrameChannels = 1, QIndex = index, KeyFrameInterval = 9999, AltRefInterval = hidden == 0 ? null : hidden,
+                        });
+                        var shown = FfmpegOracle.DecodeVideoI420(file, ".webm", w, h);
+                        if (shown.Count != clip.Count) throw new Exception($"ffmpeg decoded {shown.Count} of {clip.Count} frames");
+                        double p = LumaPsnr(source, shown, w, h), q = LumaSsim(source, shown, w, h);
+                        psnr.Add((file.Length, p));
+                        ssim.Add((file.Length, q));
+                        detail += $"; {index}: {file.Length} B, {p:F2} dB, SSIM {q:F2} dB";
+                    }
+                    without ??= psnr;
+                    withoutSsim ??= ssim;
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {name}, a hidden frame every {hidden}, {option} {on}: {BdRate(without, psnr):+0.0;-0.0;0.0} % by PSNR, {BdRate(withoutSsim, ssim):+0.0;-0.0;0.0} % by SSIM{detail}");
+                }
+            }
         }
         finally { ReleaseAccelerator(ctx, acc); }
     }

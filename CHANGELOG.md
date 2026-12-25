@@ -74,6 +74,7 @@
 - **NEW: VP9 and AV1 films whose frames have several sizes** (`VideoFileEncodeOptions.Resize`; the `resize-mode` of libvpx and libaom): a function says for each picture how much of its width and height is coded.
 - **FIXED: films whose pictures change their size loaded as pictures of different sizes** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`; VP9 and AV1 from streaming, VP8 at key frames): all are as large as the
   largest now, as a player shows them.
+- **VP9 films with hidden frames are smaller** (`AltRefInterval`): where a block is predicted from an earlier and a later picture, both vectors are searched together.
 - **The VP8 and VP9 decoders read MP4 files too** (`Vp8DecoderGpu.DecodeFileAsync`, `Vp9DecoderGpu.DecodeFileAsync`), as the AV1 one does; `VideoLoaderGpu` did already.
 - **AVIF animations are coded as films are** (`AvifEncoderGpu`): key frames with a finer quantizer than the frames predicted from them, and only the coefficients that are worth their bits.
 - **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
