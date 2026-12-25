@@ -462,6 +462,19 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     internal bool IntraRectangles { get; set; }
 
     /// <summary>
+    /// The luma of an intra block of 8x8 to 16x16 may have four transforms of half its size, or sixteen of a quarter (two and eight in one of 16x8 or 8x16), each predicted from the ones before it
+    /// and of a type of its own, where that costs less than one. With <see cref="SplitTransforms"/>, <see cref="IntraModes"/>, IntraTrim and prices.
+    /// </summary>
+    internal bool IntraDepths { get; set; }
+
+    /// <summary>Whether the blocks of the frame say their transforms' sizes (tx_mode_select).</summary>
+    private bool SaysSizes(bool keyFrame) => keyFrame ? _p.BaseQIndex > 0 & UsesDepths : LastSyntax.SelectTransforms;
+    private bool UsesDepths => IntraDepths & SplitTransforms & IntraModes & PricesIntra & IntraTrim;
+
+    /// <summary>Whether a key frame's blocks say their transforms' sizes: some have smaller ones.</summary>
+    private bool _keyFrameSizes;
+
+    /// <summary>
     /// With <see cref="Intra4x4"/>: a wave of intra blocks is six launches, one for each size and 8x8 block (eight with <see cref="IntraRectangles"/>), instead of one: shorter ones, the same
     /// choice.
     /// </summary>
@@ -773,7 +786,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _intraTables = accelerator.Allocate1D(intraTables);
     }
 
-    private Task? _kernelsLoad, _interLoad, _losslessLoad, _squaresLoad, _rectanglesLoad, _typesLoad, _splitsLoad;
+    private Task? _kernelsLoad, _interLoad, _losslessLoad, _squaresLoad, _rectanglesLoad, _typesLoad, _splitsLoad, _depthsLoad;
 
     /// <summary>Loads the kernels ahead of the first frame (nothing to do once they are loaded); those of <see cref="Cdef"/> if it is on.</summary>
     public Task WarmUpAsync() => EnsureKernelsAsync();
@@ -795,6 +808,11 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         if (lossless) await _losslessLoad!;
         if (rectangles) await _rectanglesLoad!;
         if (squares) await _squaresLoad!;
+        if (UsesDepths & !lossless)
+        {
+            if (Again(_depthsLoad)) _depthsLoad = LoadDepthsAsync();
+            await _depthsLoad!;
+        }
         if (KeyFramesOnly) return;
         bool splits = SplitTransforms & !lossless, types = TransformTypes & !lossless;
         if (types && Again(_typesLoad)) _typesLoad = LoadTypesAsync();
@@ -913,7 +931,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                 ArrayView<short>, ArrayView<byte>, Av1ResidualArgs>(Av1TransformSplitKernels.ChooseKernel),
             async () => _splitResidual = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<short>, ArrayView<int>,
                 ArrayView<int>, Av1ResidualArgs>(Av1TransformSplitKernels.ResidualKernel),
-            async () => _splitSkip = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1TransformSplitKernels.SkipKernel),
+            async () => _splitSkip ??= await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1TransformSplitKernels.SkipKernel),
             async () =>
             {
                 if (DropLambdaDivisor > 0)
@@ -926,14 +944,24 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     _splitPrice = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>,
                         ArrayView<byte>, Av1LargeTransformArgs, int>(Av1LargeTransformKernels.PriceSplitKernel);
             },
-            async () =>
-            {
-                _symbolizeSplit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
-                    ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeSplitKernel);
-                a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
-                    ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeSplitKernel, out var info);   // from the accelerator's cache: for its group size
-                _symbolizeSplitGroup = info?.MinGroupSize ?? 1;
-            });
+            LoadSplitSymbolsAsync);
+    }
+
+    /// <summary>What the key frames of <see cref="IntraDepths"/> use.</summary>
+    private Task LoadDepthsAsync()
+        => KernelLoadBatch.TogetherAsync(_acc,
+            async () => _splitSkip ??= await _acc.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1TransformSplitKernels.SkipKernel),
+            LoadSplitSymbolsAsync);
+
+    private async Task LoadSplitSymbolsAsync()
+    {
+        if (_symbolizeSplit != null) return;
+        var a = _acc;
+        _symbolizeSplit = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeSplitKernel);
+        a.LoadAutoGroupedStreamKernel<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>,
+            ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int>(Av1InterEncodeKernels.SymbolizeSplitKernel, out var info);   // from the accelerator's cache: for its group size
+        _symbolizeSplitGroup = info?.MinGroupSize ?? 1;
     }
 
     /// <summary>Which pass writes the symbols of lossy frames without <see cref="SplitTransforms"/>: the one that knows transforms of two to one, or else the smaller one. An encoder loads one.</summary>
@@ -1867,7 +1895,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             | (FilterIntra ? Av1InterEncodeKernels.WithFilterIntra : 0) | (IntraEdgeFilter ? Av1InterEncodeKernels.WithEdgeFilter : 0)
             | (palettes ? Av1InterEncodeKernels.WithPalette : 0) | (prices ? Av1InterEncodeKernels.WithPrices : 0) | (keyFrame ? Av1InterEncodeKernels.KeyFrame : 0)
             | (below8 ? Av1InterEncodeKernels.WithIntra4x4 : 0) | (IntraTypes ? Av1InterEncodeKernels.WithTypes : 0)
-            | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0) | (halves ? Av1InterEncodeKernels.WithIntraHalves : 0);
+            | (UsesDepths & SaysSizes(keyFrame) ? Av1InterEncodeKernels.WithDepths : 0) | (BelowLeft ? Av1InterEncodeKernels.WithBelowLeft : 0) | (prices & IntraTrim ? Av1InterEncodeKernels.WithTrim : 0) | (halves ? Av1InterEncodeKernels.WithIntraHalves : 0);
         // with blocks of 32x32 the waves go by those: each one's four positions, then whether it is one block instead
         bool large = keyFrame & UsesLargeIntra;
         int cols = cols16, rows = rows16, threads = _intraThreads;
@@ -1990,12 +2018,14 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         await PlaceQuantizersAsync(Segments, Superblocks);
         PlaceBlocks();   // every block intra (DC so far) and skipped so far
         bool lossless = _p.BaseQIndex == 0;
+        _keyFrameSizes = false;
         if (PricesIntra | lossless) StartPrices(keyFrame: true);
         if (lossless) await CodeLosslessAsync(keyFrame: true);
         else
         {
             await ReconstructIntraAsync(new LaunchPacer(_acc), DcStep(_p.BaseQIndex), AcStep(_p.BaseQIndex), keyFrame: true);
             FindSkipped(keyFrame: true);
+            _keyFrameSizes = SaysSizes(keyFrame: true) && (await _splitCount.CopyToHostAsync()).Sum() > 0;
             SettleQuantizers();
         }
         await FilterAsync(keyFrame: true);
@@ -2072,9 +2102,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         int bOffset, bLen;
         byte[] framing = keyFrame
             ? Av1KeyframeFraming.BuildFramingBlob(Shown.Width, _p.Height, _p.BaseQIndex, _tiles, _frameRate.Num, _frameRate.Den, out bOffset, out bLen,
-                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices, LastSegments, Superblocks: LastSuperblocks), RenderSize, FrameParallel, Largest)
+                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _p.AllTypes != 0, FilmGrain, new(QuantizerDeltas, Matrices, LastSegments, Superblocks: LastSuperblocks), RenderSize, FrameParallel, Largest, _keyFrameSizes)
             : Av1KeyframeFraming.BuildInterFramingBlob(Shown.Width, _p.Height, _p.BaseQIndex, _tiles, out bOffset, out bLen,
-                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, LastSyntax,
+                LastFilterLevels, LastCdef, Tools, LastRestoration, LastProbabilities, Format, _intraOnly ? LastSyntax with { SelectTransforms = _keyFrameSizes } : LastSyntax,
                 new(_hint, _references.Hints), FilmGrain, GrainFrom(), new(QuantizerDeltas, Matrices, LastSegments, LastSegments != null && LastSegments.Same(_references.Segments[LastSyntax.Slots.Last]), LastSuperblocks), RenderSize, Largest,
                 _intraOnly ? 0 : SizeOf(_references));
         if (_blob == null || _blob.Length < framing.Length)
@@ -2867,13 +2897,16 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     }
 
     /// <summary>The last inter frame's 8x8 units of larger blocks with a luma transform of their own, and those with four (<see cref="SplitTransforms"/>; diagnostics).</summary>
-    internal async Task<int[]> CountSplitsAsync() => await _splitCount.CopyToHostAsync();
+    internal async Task<int[]> CountSplitsAsync() => (await _splitCount.CopyToHostAsync())[..2];
+
+    /// <summary>The last frame's intra blocks with luma transforms of half their size, and of a quarter (<see cref="IntraDepths"/>; diagnostics).</summary>
+    internal async Task<int[]> CountIntraDepthsAsync() => (await _splitCount.CopyToHostAsync())[2..];
 
     /// <summary>The blocks' skip flags to the mode info, from the coefficients that are there now.</summary>
     private void FindSkipped(bool keyFrame = false)
     {
         var cells = new Index1D(_p.FrameMiCols * _p.FrameMiRows);
-        if (keyFrame | !LastSyntax.SelectTransforms)
+        if (!SaysSizes(keyFrame))
         {
             _skip(cells, _mi!.View, _coefs!.View, _p, _coefStride);
             return;
@@ -2923,7 +2956,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         EnsureSymbolBuffers(threads);
         var strides = new Av1FrameBatchStrides { TileStride = _tileStride, ScratchIntStride = _scratchIntLen, WaveSlots = wave, CoefStride = _coefStride };
         bool lossless = _p.BaseQIndex == 0;
-        var (symbolize, symbolizeGroup) = lossless ? (_symbolizeLossless, _symbolizeLosslessGroup) : LastSyntax.SelectTransforms & !keyFrame ? (_symbolizeSplit, _symbolizeSplitGroup)
+        var (symbolize, symbolizeGroup) = lossless ? (_symbolizeLossless, _symbolizeLosslessGroup) : (keyFrame ? _keyFrameSizes : LastSyntax.SelectTransforms) ? (_symbolizeSplit, _symbolizeSplitGroup)
             : WritesRectangles ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
         var symPlacement = SerialThreadPlacement.Create(_acc, symbolizeGroup, threads);
         var tilePlacement = SerialThreadPlacement.Create(_acc, _rangeCodeGroup, tileCount);

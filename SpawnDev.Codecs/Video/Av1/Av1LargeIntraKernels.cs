@@ -268,6 +268,7 @@ internal static class Av1LargeIntraKernels
         var prices = tab.SubView(args.PricesAt, Av1LargeTransformKernels.PricesLength);
         int skips = (above >= 0 ? mi[above + Av1Mi.Skip] : 0) + (left >= 0 ? mi[left + Av1Mi.Skip] : 0);
         int whole = Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, 2, 0) + Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(0, Av1ContextLayout.SkipTxfmCdfs + skips * 3, 2));
+        if ((args.Modes & Av1InterEncodeKernels.WithDepths) != 0) whole += Av1InterEncodeKernels.DepthPrice(tab, args.PricesAt, mi, tile, miRow, miCol, Block32x32, Units4, Units4, 0);
         int four = Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, 2, 3);
         if (total + ((long)args.Lambda * (whole - four) >> 9) >= quarters)
         {
