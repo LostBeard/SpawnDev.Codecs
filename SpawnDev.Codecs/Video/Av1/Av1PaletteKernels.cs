@@ -226,7 +226,8 @@ internal static class Av1PaletteKernels
                 Map<Av1SymbolPrice>(prices, 0, ref price, io, PixelsAt, io.SubView(OrderAt, 16), tab, n, plane, w, h);
                 // of a lossless frame: 512 a bit, with what the levels take (Av1LosslessKernels)
                 bool lossless = p.BaseQIndex == 0;
-                long cost = lossless ? price : (long)args.Lambda * price >> 9;
+                var q = Av1InterEncodeKernels.OfPlane(args, plane);   // (V's too: the other chroma modes, which it competes with, are chosen by U's quantizer)
+                long cost = lossless ? price : (long)q.Lambda * price >> 9;
                 for (int block = 0; block < (lossless ? planes * (pixels >> 4) : 0); block++)
                 {
                     int sub = block / (pixels >> 4), tx = block - sub * (pixels >> 4), left = tx % (w >> 2) * 4, top = tx / (w >> 2) * 4;
@@ -239,8 +240,8 @@ internal static class Av1PaletteKernels
                     for (int k = 0; k < pixels; k++)
                         residual[k] = (short)(Source(src, p, plane + sub, x + k % w, y + k / w) - io[CentersAt + sub * 8 + io[PixelsAt + k]]);
                     Av1ForwardTypedGpu.Forward2d(residual, io, 0, pixels, 2 * pixels, w, h, 0, 0);
-                    cost += (args.Modes & Av1InterEncodeKernels.WithTrim) != 0 ? Av1InterEncodeKernels.Trim(io, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0, out _)
-                        : Av1InterEncodeKernels.RdCost(io, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, true);
+                    cost += (args.Modes & Av1InterEncodeKernels.WithTrim) != 0 ? Av1InterEncodeKernels.Trim(io, w, h, q.QDc, q.QAc, q.Lambda, args.DeadZone, 0, out _)
+                        : Av1InterEncodeKernels.RdCost(io, w, h, q.QDc, q.QAc, q.Lambda, args.DeadZone, true);
                 }
                 cost >>= CostShift(p.BitDepth);
                 if (cost < best)

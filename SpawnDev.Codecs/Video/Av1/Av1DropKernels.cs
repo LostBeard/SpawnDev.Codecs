@@ -104,7 +104,8 @@ internal static class Av1DropKernels
             else Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, coefs, Av1InterEncodeKernels.PlaneCoefs(p, slotBase, w4, h4, block & 3, plane), true, prices, 0, ref price, 0,
                 scratch, w, h, plane, skipContext, signContext,
                 type == 0 & p.AllTypes == 0 ? Av1LargeTransformKernels.InterType(plane, w < h ? w : h) : plane > 0 ? 0 : Av1LargeTransformKernels.TypeEntry(tab, true, true, w4 < h4 ? w4 >> 1 : h4 >> 1, type, 0), type);
-            long with = ((long)gains[block * 3 + plane] << (6 + GainShift(p))) - Av1LargeTransformKernels.Worth(args.Lambda, price);
+            long with = Av1InterEncodeKernels.Weighed((long)gains[block * 3 + plane] << (6 + GainShift(p)), Av1InterEncodeKernels.WeightOf(p, plane))
+                - Av1LargeTransformKernels.Worth(args.Lambda, price);
             long without = -Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
                 Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2)));
             bool keep = with > without | (plane == 0 & type != 0);   // never where it has none: the same price, and no gain

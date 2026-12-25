@@ -234,8 +234,11 @@ internal static class Av1TransformSplitKernels
                                 coefs[context] = 0;
                             }
                             else
-                                any |= Av1InterEncodeKernels.TypedResidual(src, frame, coefs, at + part * 16, context, args.QDc, args.QAc, ints, shorts, r + r4, c + c4, plane, w, h, type, tile, ints,
-                                    512, tab, args.DeadZone, args.Lambda, 0);
+                            {
+                                var quantizer = Av1InterEncodeKernels.OfPlane(args, plane);
+                                any |= Av1InterEncodeKernels.TypedResidual(src, frame, coefs, at + part * 16, context, quantizer.QDc, quantizer.QAc, ints, shorts, r + r4, c + c4, plane, w, h, type, tile,
+                                    ints, 512, tab, args.DeadZone, quantizer.Lambda, 0);
+                            }
                             Av1FrameSequentialEncodeKernel.SpreadContext(p, coefs, slotBase, plane, r + r4, c + c4, across, down);
                         }
                     }

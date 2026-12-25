@@ -140,6 +140,25 @@ internal static class Av1InterEncodeKernels
     /// <summary>The vector itself.</summary>
     internal static int WithoutMark(int vector) => vector ^ MarkOf(vector);
 
+    /// <summary>The launch arguments with the quantizer's steps, and the worth of a bit, of a <paramref name="plane"/>.</summary>
+    internal static Av1ResidualArgs OfPlane(Av1ResidualArgs args, int plane)
+    {
+        if (plane == 0) return args;
+        args.QDc = plane == 1 ? args.P.UDc : args.P.VDc;
+        args.QAc = plane == 1 ? args.P.UAc : args.P.VAc;
+        args.Lambda = (int)((long)args.Lambda * (plane == 1 ? args.P.UWorth : args.P.VWorth) >> 8);
+        return args;
+    }
+
+    /// <summary>
+    /// How much more than luma's a squared error of a <paramref name="plane"/> counts, in 256ths, where a decision adds up the planes at luma's price of a bit: 256 with luma's quantizer. Without it
+    /// a finer chroma quantizer's levels were chosen by the plane's price (<see cref="OfPlane"/>) and then left out with the whole block, as not worth luma's.
+    /// </summary>
+    internal static int WeightOf(Av1FrameSeqEncodeParams p, int plane) => plane == 0 ? 256 : 65536 / (plane == 1 ? p.UWorth : p.VWorth);
+
+    /// <summary>A plane's squared error, or its cost at its own price of a bit, as part of a block's at luma's price (<see cref="WeightOf"/>).</summary>
+    internal static long Weighed(long value, int weight) => value * weight >> 8;
+
     /// <summary>Whether a value of the vector buffers is the first vector of a block with two references.</summary>
     internal static bool IsPair(int vector) => MarkOf(vector) == PairMark & vector != IntraBlock & !InUnits(vector);
 
@@ -889,9 +908,16 @@ internal static class Av1InterEncodeKernels
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
     public static void FillKernel(Index1D i, ArrayView<int> v, int value) => v[i] = value;
 
-    /// <summary>Threads 0 .. 3: the loop filter levels the deblocking kernel reads (Y vertical, Y horizontal, U, V edges).</summary>
+    /// <summary>
+    /// Threads 0 .. 15: what the deblocking kernel reads of a frame's loop filter, a byte each of the four words (<see cref="Av1FilterLevels.Packed"/>): the levels of the vertical and horizontal
+    /// edges of Y, of U and V, the sharpness, whether there are deltas, eight of them by reference and two by mode.
+    /// </summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
-    public static void FilterLevelsKernel(Index1D i, ArrayView<int> meta, int luma, int chroma) => meta[Av1FrameMeta.LfLevel + i] = i < 2 ? luma : chroma;
+    public static void FilterLevelsKernel(Index1D i, ArrayView<int> meta, int a, int b, int c, int d)
+    {
+        int word = i < 8 ? i < 4 ? a : b : i < 12 ? c : d;
+        meta[Av1FrameMeta.LfLevel + i] = word << (24 - ((i & 3) << 3)) >> 24;
+    }
 
     /// <summary>
     /// One thread per picture row (luma, then U, then V): the squared error of the frame's row against the source, to
@@ -925,6 +951,15 @@ internal static class Av1InterEncodeKernels
         long sum = 0;
         for (int r = from; r < to; r++) sum += rows[r];
         sums[slot * 2 + i] = sum;
+    }
+
+    /// <summary>Threads 0, 1 and 2: the sums of the luma, the U and the V rows (<see cref="RowErrorKernel"/>), to <paramref name="sums"/>[slot * 3 + thread].</summary>
+    public static void PlaneErrorSumKernel(Index1D i, ArrayView<int> rows, ArrayView<long> sums, int slot, int lumaRows, int chromaRows)
+    {
+        int from = i == 0 ? 0 : lumaRows + (i - 1) * chromaRows, to = from + (i == 0 ? lumaRows : chromaRows);
+        long sum = 0;
+        for (int r = from; r < to; r++) sum += rows[r];
+        sums[slot * 3 + i] = sum;
     }
 
     /// <summary>
@@ -1055,7 +1090,6 @@ internal static class Av1InterEncodeKernels
         int miRow = pos / cols * 4, miCol = (pos - pos / cols * cols) * 4;
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
         SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
-        int qDc = args.QDc, qAc = args.QAc;
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         int planes = Planes(p);
@@ -1081,7 +1115,9 @@ internal static class Av1InterEncodeKernels
                     else
                     {
                         // the inverse transform's scratch is behind the coefficients of the largest block, twice
-                        bool any = TypedResidual(src, frame, coefs, at, ctx, qDc, qAc, ints, shorts, r, c, plane, w, h, typed ? type : 0, tile, ints, 512, tab, args.DeadZone, args.Lambda, 0);
+                        var quantizer = OfPlane(args, plane);
+                        bool any = TypedResidual(src, frame, coefs, at, ctx, quantizer.QDc, quantizer.QAc, ints, shorts, r, c, plane, w, h, typed ? type : 0, tile, ints, 512, tab, args.DeadZone,
+                            quantizer.Lambda, 0);
                         if (typed & plane == 0 & !any)
                         {
                             type = 0;
@@ -1177,11 +1213,13 @@ internal static class Av1InterEncodeKernels
                         int br = r + (b >> 1), bc = c + (b & 1), cell = (br * p.FrameMiCols + bc) * Av1Mi.Stride;
                         int w = small ? 4 : w4 * 4 >> SsX(p, plane), h = small ? 4 : h4 * 4 >> SsY(p, plane);
                         int at = PlaneCoefs(p, slotBase, w4, h4, leaf, plane) + SmallCoefs(p, plane, br, bc);
-                        cost += IntraPlane(src, frame, args.QDc, args.QAc, args.Lambda, br, bc, plane, w, h, bsize, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts, args.DeadZone, args.PricesAt, out int once);
+                        var quantizer = OfPlane(args, plane);
+                        cost += Weighed(IntraPlane(src, frame, quantizer.QDc, quantizer.QAc, quantizer.Lambda, br, bc, plane, w, h, bsize, tile, xfInt, sAt, tab, mi, args.Modes, p, ints, shorts,
+                            args.DeadZone, args.PricesAt, out int once), WeightOf(p, plane));
                         // the transform type: luma's is IntraPlane's choice, which the block codes; chroma's what the decoder derives from the uv mode
                         int type = plane == 0 ? mi[cell + Av1Mi.TxType] : tab[Av1Tables.UvModeToTxType + mi[cell + Av1Mi.UvMode]];
-                        TypedResidual(src, frame, coefs, at, Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, br, bc), args.QDc, args.QAc, ints, shorts,
-                            br, bc, plane, w, h, type, tile, xfInt, sAt, tab, args.DeadZone, (args.Modes & WithTrim) != 0 ? args.Lambda : 0, once);
+                        TypedResidual(src, frame, coefs, at, Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, br, bc), quantizer.QDc, quantizer.QAc, ints, shorts,
+                            br, bc, plane, w, h, type, tile, xfInt, sAt, tab, args.DeadZone, (args.Modes & WithTrim) != 0 ? quantizer.Lambda : 0, once);
                     }
                     if (!small) Av1FrameSequentialEncodeKernel.SpreadContexts(p, coefs, slotBase, r, c, w4, h4);
                     int side = 0;
@@ -1402,7 +1440,7 @@ internal static class Av1InterEncodeKernels
     /// With <see cref="WithPalette"/> luma's and chroma's palettes compete too (Av1PaletteKernels, which has worked them out); such a block is DC_PRED.
     /// <paramref name="bsize"/>: the block's size; a 4x4 block has no angle deltas and no palette, and the last of four has the chroma of all.
     /// With <see cref="WithTypes"/> luma's choice, a palette too, then tries every transform type that a block of its size may have.
-    /// Returns the choice's cost (plane 1: U and V together; plane 2: 0; no choice without modes); <paramref name="once"/>: what its transform type costs where it has levels, 512 a bit.
+    /// Returns the choice's cost (plane 1: U and V together, with U's quantizer; plane 2: 0; no choice without modes); <paramref name="once"/>: what its transform type costs where it has levels, 512 a bit.
     /// </summary>
     /// <remarks>
     /// CFL's alphas: the one of the least squared error in closed form (alpha / 8 is the slope of the residual on the luma), and

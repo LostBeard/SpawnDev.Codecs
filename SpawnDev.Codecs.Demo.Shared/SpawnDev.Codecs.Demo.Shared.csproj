@@ -79,6 +79,8 @@
 		<!-- YuvToRgbGpu and the loaders in every format, against ffmpeg: scripts/video/make_yuv_rgb_fixtures.py -->
 		<EmbeddedResource Include="TestData\YuvRgb\*" />
 		<EmbeddedResource Include="TestData\Av1Palette\*" />
+		<!-- AV1 with quantizer matrices, against libdav1d: scripts/video/make_av1_matrix_fixtures.py -->
+		<EmbeddedResource Include="TestData\Av1Matrix\*" />
 		<EmbeddedResource Include="TestData\VideoSound\*" />
 		<EmbeddedResource Include="TestData\SoundFiles\*" />
 		<EmbeddedResource Include="TestData\OpusMultistream\*" />

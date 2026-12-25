@@ -198,6 +198,7 @@ internal static class Av1BlockShapeKernels
         int w, int h, ref long coded, ref long empty)
     {
         int n = w * h;
+        args = Av1InterEncodeKernels.OfPlane(args, plane);
         Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, 0, 0);
         for (int c = 0; c < n; c++) ints[KeptAt + c] = ints[c];
         if (trim) Av1InterEncodeKernels.QuantizeTrimmed(ints, w, h, args.QDc, args.QAc, args.Lambda, args.DeadZone, 0);
@@ -214,8 +215,9 @@ internal static class Av1BlockShapeKernels
             plane == 0 & args.P.AllTypes != 0 ? Av1LargeTransformKernels.TypeEntry(tab, true, true, w < h ? w >> 3 : h >> 3, 0, 0) : Av1LargeTransformKernels.InterType(plane, w < h ? w : h));
         long with = left + Av1LargeTransformKernels.Worth(args.Lambda, price), without = energy + Av1LargeTransformKernels.Worth(args.Lambda, Av1SymbolPrice.Of(prices,
             Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + context) * 3, 2)));
-        coded += with < without ? with : without;
-        empty += energy;
+        int weight = Av1InterEncodeKernels.WeightOf(args.P, plane);
+        coded += Av1InterEncodeKernels.Weighed(with < without ? with : without, weight);
+        empty += Av1InterEncodeKernels.Weighed(energy, weight);
     }
 
     /// <summary>The price of a block's skip flag, where one of its two neighbours has it.</summary>
