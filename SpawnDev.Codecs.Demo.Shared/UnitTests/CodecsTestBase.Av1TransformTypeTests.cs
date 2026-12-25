@@ -186,9 +186,13 @@ public abstract partial class CodecsTestBase
 
     /// <summary>
     /// With and without a choice (<paramref name="set"/>), in several formats and with several sets of tools: every frame decodes to the encoder's reconstruction, in our decoder and in
-    /// ffmpeg's, the inter frames of the files' tools have less than <paramref name="limit"/> of the bytes, a frame that is taken back is coded again as it was, and everything that
-    /// <paramref name="count"/> counts is in use.
+    /// ffmpeg's, the inter frames of the files' tools have less than <paramref name="limit"/> of the bytes for the same quality, a frame that is taken back is coded again as it was, and
+    /// everything that <paramref name="count"/> counts is in use.
     /// </summary>
+    /// <remarks>
+    /// The same quality: at one quantizer a better prediction gives fewer bytes or a better picture, where the coefficients are left out only the second. A decibel of luma counts as 20 % of the
+    /// bytes, as in G. Bjontegaard's measure (0.05 dB for 1 %).
+    /// </remarks>
     private async Task Av1ChoiceAsync(string option, Func<int, int, int, int, int, int> picture, Action<Av1InterFrameEncoderGpu, bool> set, Func<Av1InterFrameEncoderGpu, Task<int[]>> count,
         double limit)
     {
@@ -219,6 +223,7 @@ public abstract partial class CodecsTestBase
                 {
                     var tiles = layouts.GetTileLayout(w, h);
                     var bytes = new long[2];
+                    var error = new double[2];
                     long[] used = System.Array.Empty<long>();
                     foreach (bool on in new[] { false, true })
                     {
@@ -243,6 +248,11 @@ public abstract partial class CodecsTestBase
                             recons.Add(await enc.ReadReconAsync());
                             if (f == 0) continue;
                             bytes[on ? 1 : 0] += unit.Length;
+                            for (int i = 0; i < w * h; i++)
+                            {
+                                double d = format.BitDepth > 8 ? BitConverter.ToUInt16(y, 2 * i) - BitConverter.ToUInt16(recons[f], 2 * i) : y[i] - recons[f][i];
+                                error[on ? 1 : 0] += d * d / (w * h) / (frames - 1);
+                            }
                             if (!on) continue;
                             int[] n = await count(enc);
                             used = n.Select((v, t) => v + (t < used.Length ? used[t] : 0)).ToArray();
@@ -260,8 +270,9 @@ public abstract partial class CodecsTestBase
                         for (int f = 0; f < Math.Min(shown.Count, frames); f++)
                             if (!recons[f].AsSpan(0, shown[f].Length).SequenceEqual(shown[f])) failures.Add($"{form}, frame {f}: ffmpeg differs from the encoder's reconstruction");
                     }
-                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames - 1} inter frames of {bytes[0]} B, with {option} of {bytes[1]} B; blocks: {string.Join(" ", used)}");
-                    if (name == "files' tools" && bytes[1] >= bytes[0] * limit) failures.Add($"{what}: {bytes[1]} B with {option}, {bytes[0]} B without");
+                    double better = 10 * Math.Log10(Math.Max(error[0], 1e-6) / Math.Max(error[1], 1e-6)), share = bytes[1] / (double)bytes[0] * Math.Pow(1.2, -better);
+                    Console.WriteLine($"[report] {acc.AcceleratorType}: {what}: {frames - 1} inter frames of {bytes[0]} B, with {option} of {bytes[1]} B; luma {better:+0.000;-0.000} dB; {100 * (share - 1):+0.0;-0.0} % for the same quality; blocks: {string.Join(" ", used)}");
+                    if (name == "files' tools" && share >= limit) failures.Add($"{what}: {bytes[1]} B with {option} and luma {better:+0.000;-0.000} dB, {bytes[0]} B without: {100 * (share - 1):+0.0;-0.0} %");
                     every = used.Select((v, t) => v + (t < every.Length ? every[t] : 0)).ToArray();
                 }
                 catch (Exception e) { failures.Add($"{what}: {Cause(e)}"); }
