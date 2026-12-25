@@ -3051,13 +3051,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
 
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _proposeRectangles;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>? _applyRectangles;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _divide;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _divide;
 
     private Task LoadLargeRectanglesAsync()
     {
         var a = _acc;
         return _applyRectangles != null ? Task.CompletedTask : KernelLoadBatch.TogetherAsync(a,
-            async () => _divide = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.DivideKernel),
+            async () => _divide = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeTransformKernels.DivideKernel),
             async () => _proposeRectangles = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1LargePartitionKernels.ProposeKernel),
             async () => _applyRectangles = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int>(Av1LargePartitionKernels.ApplyKernel));
     }
@@ -3111,8 +3111,9 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     Motions = motions ? EveryPredictor ? 3 : 1 : 0, Trial = motions ? _trialInts : 0,
                 };
                 var samples = new Index1D(Av1LargeTransformKernels.Samples(a));
+                if (motions & halves == 0) await PricePositionsAsync(pacer);   // (two of four squares become one where the four stay: nothing changes there)
                 await WeighLargeAsync(pacer, a);
-                if (halves != 0) _divide!(new Index1D(Av1LargeTransformKernels.Blocks(a) / Av1LargeTransformKernels.RecordsAnArea), _tables.View, _prices!.View, _mi!.View, _largeBlocks!.View, a);
+                if (halves != 0) _divide!(new Index1D(Av1LargeTransformKernels.Blocks(a) / Av1LargeTransformKernels.RecordsAnArea), _tables.View, _prices!.View, _mi!.View, _largeBlocks!.View, motions ? _positionPrices!.View : _tables.View, a);
                 else if (LargeChoices != null)
                 {
                     int[] weighed = await _largeBlocks!.View.CopyToHostAsync();
@@ -3134,10 +3135,13 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     }
 
     // LargeVectors: the mode info and the prediction of the blocks that are weighed, those across, then those higher than wide
-    private MemoryBuffer1D<int, Stride1D.Dense>? _trialMi, _trial, _motionScratch, _largeMotionCount;
+    // and the blocks as they are with their modes, and what each 16x16 position costs
+    private MemoryBuffer1D<int, Stride1D.Dense>? _trialMi, _trial, _motionScratch, _largeMotionCount, _settledMi, _positionPrices;
     private int _trialInts;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>? _proposeMotion, _motionError;
-    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>? _modePrices;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>? _modePrices;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>>? _copyInfo;
+    private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>? _slotPrices;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _takeMotion;
     private Action<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>? _takePrediction;
 
@@ -3151,8 +3155,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             await KernelLoadBatch.TogetherAsync(a,
                 async () => _proposeMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeMotionKernels.ProposeKernel),
                 async () => _motionError = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(Av1LargeMotionKernels.ErrorKernel),
-                async () => _modePrices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(
+                async () => _modePrices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs, int>(
                     Av1LargeMotionKernels.ModePriceKernel),
+                async () => _copyInfo = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>>(Av1LargeMotionKernels.CopyKernel),
+                async () => _slotPrices = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1FrameSeqEncodeParams, int, int>(Av1LargeMotionKernels.SlotPriceKernel),
                 async () => _takeMotion = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeMotionKernels.TakeKernel),
                 async () => _takePrediction = await a.LoadAutoGroupedStreamKernelAsync<Index1D, ArrayView<int>, ArrayView<int>, ArrayView<int>, Av1LargeTransformArgs>(Av1LargeMotionKernels.TakePredictionKernel));
         int grids = LargeRectangles ? 2 : 1, info = _p.FrameMiCols * _p.FrameMiRows * Av1Mi.Stride;
@@ -3167,6 +3173,17 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
             _trialMi?.Dispose();
             _trialMi = a.Allocate1D<int>((long)grids * info);
         }
+        if (_settledMi == null || _settledMi.Length < info)
+        {
+            _settledMi?.Dispose();
+            _settledMi = a.Allocate1D<int>(info);
+        }
+        int positions = _p.FrameMiCols * _p.FrameMiRows / 4 * Av1LargeMotionKernels.PositionInts;   // (more than there are)
+        if (_positionPrices == null || _positionPrices.Length < positions)
+        {
+            _positionPrices?.Dispose();
+            _positionPrices = a.Allocate1D<int>(positions);
+        }
         _motionScratch ??= a.Allocate1D<int>((long)MotionWave * Av1InterEncodeKernels.LocInts);
         _largeMotionCount ??= a.Allocate1D<int>(4);
         _largeMotionCount.View.MemSetToZero();
@@ -3175,25 +3192,39 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The most threads of a launch that looks for vector stacks for large blocks.</summary>
     private const int MotionWave = 8192;
 
-    /// <summary>The candidates with the best of their quarters' motions, their prediction, and what they and their quarters say besides coefficients.</summary>
+    /// <summary>What every 16x16 position costs as it is now (Av1LargeMotionKernels.SlotPriceKernel).</summary>
+    private async Task PricePositionsAsync(LaunchPacer pacer)
+    {
+        var cells = new Index1D(_p.FrameMiCols * _p.FrameMiRows);
+        _copyInfo!(cells, _mi!.View, _settledMi!.View);
+        await ChooseModesAsync(pacer, _settledMi.View);
+        var symbols = PrepareSymbols(keyFrame: false);
+        for (int w = 0; w < symbols.Slots; w += symbols.Wave)
+        {
+            await SymbolizeWaveAsync(pacer, symbols, _settledMi.View, w, keyFrame: false);
+            _slotPrices!(new Index1D(symbols.Threads), _prices!.View, _settledMi.View, _sym!.View, _positionPrices!.View, _p, symbols.Wave, w);
+            await pacer.LaunchedAsync();
+        }
+    }
+
+    /// <summary>The candidates with the best of the motions they may have, their prediction, and what they say besides coefficients.</summary>
     private async Task TryMotionsAsync(LaunchPacer pacer, Av1LargeTransformArgs a, int blocks)
     {
-        int cells = _p.FrameMiCols * _p.FrameMiRows, grids = a.Halves != 0 ? 2 : 1, quarters = a.Halves != 0 ? 2 : 4;
-        for (int k = 0; k <= quarters; k++)
+        int cells = _p.FrameMiCols * _p.FrameMiRows, grids = a.Halves != 0 ? 2 : 1, motions = Av1LargeMotionKernels.Most(a);
+        for (int k = 0; k <= motions; k++)
         {
-            _proposeMotion!(new Index1D(cells * grids), _mi!.View, _largeBlocks!.View, _trialMi!.View, a, k < quarters ? k : -1);
+            _proposeMotion!(new Index1D(cells * grids), _mi!.View, _largeBlocks!.View, _trialMi!.View, a, k < motions ? k : -1);
             for (int grid = 0; grid < grids; grid++)
                 for (int plane = 0; plane < 3; plane++)
                     Predict(plane, _trial!.View.SubView((long)grid * _trialInts, _frameInts), _trialMi.View.SubView((long)grid * cells * Av1Mi.Stride, (long)cells * Av1Mi.Stride));
             await pacer.LaunchedAsync();
-            if (k == quarters) break;
+            if (k == motions) break;
             _motionError!(new Index1D(blocks), _source!.View, _trial!.View, _largeBlocks.View, a, k);
             await pacer.LaunchedAsync();
         }
-        int threads = blocks * (quarters + 1);
-        for (int first = 0; first < threads; first += MotionWave)
+        for (int first = 0; first < blocks; first += MotionWave)
         {
-            _modePrices!(new Index1D(Math.Min(MotionWave, threads - first)), _constants!.View, _prices!.View, _mi!.View, _trialMi!.View, _largeBlocks!.View, _motionScratch!.View, a, first);
+            _modePrices!(new Index1D(Math.Min(MotionWave, blocks - first)), _constants!.View, _prices!.View, _settledMi!.View, _trialMi!.View, _largeBlocks!.View, _motionScratch!.View, _positionPrices!.View, a, first);
             await pacer.LaunchedAsync();
         }
     }
@@ -3227,26 +3258,32 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         await pacer.LaunchedAsync();
     }
 
+    /// <summary>The inter blocks' modes, each the cheapest that gives its vector.</summary>
+    private async Task ChooseModesAsync(LaunchPacer pacer, ArrayView<int> mi)
+    {
+        int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, wave = checked((int)(_modeScratch!.Length / Av1InterEncodeKernels.LocInts));
+        for (int at = 0; at < units; at += wave)
+        {
+            _mode(new Index1D(Math.Min(wave, units - at)), _constants!.View, _prices!.View, mi, _modes!.View, _modeScratch.View, _p, at, EveryPredictor ? 3 : 1);
+            await pacer.LaunchedAsync();
+        }
+        _applyModes(new Index1D(cells), mi, _modes!.View, _p);
+    }
+
     /// <summary>
     /// The inter blocks' modes, each the cheapest that gives its vector, once the frame is coded: before it, blocks of one vector without coefficients
     /// become larger ones (<see cref="LargeBlocks"/>), whose neighbours are others.
     /// </summary>
     private async Task DecideModesAsync()
     {
-        int cells = _p.FrameMiCols * _p.FrameMiRows, units = cells / 4, wave = checked((int)(_modeScratch!.Length / Av1InterEncodeKernels.LocInts));
+        int cells = _p.FrameMiCols * _p.FrameMiRows;
         if (LargeBlocks & !_scaled)   // (else they are already: the picture depends on it)
         {
             for (int log2 = 1; log2 <= 3; log2++) Merge(log2);
             if (LargeRectangles) await MergeRectanglesAsync();
         }
         SettleGlobalBlocks();
-        var pacer = new LaunchPacer(_acc);
-        for (int at = 0; at < units; at += wave)
-        {
-            _mode(new Index1D(Math.Min(wave, units - at)), _constants!.View, _prices!.View, _mi!.View, _modes!.View, _modeScratch.View, _p, at, EveryPredictor ? 3 : 1);
-            await pacer.LaunchedAsync();
-        }
-        _applyModes(new Index1D(cells), _mi!.View, _modes!.View, _p);
+        await ChooseModesAsync(new LaunchPacer(_acc), _mi!.View);
         if (!LastSyntax.SkipModes) return;
         // without such a block the header says that there is none, and no block says anything
         await LoadSkipModesAsync();
@@ -3419,6 +3456,40 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
     /// <summary>The CDFs a frame starts from: those kept of the frame before, or the defaults for its quantizer; and where they start in their buffer.</summary>
     private (ArrayView<int> Cdfs, int At) StartingCdfs(bool continued) => continued ? (_keptContexts.View, _references.Context * ContextStride) : (_constants!.View, Av1InterEncodeKernels.CtxAt);
 
+    /// <summary>How a frame's symbols are written: <see cref="Wave"/> slots of every tile at once, <see cref="Threads"/> in all, of the <see cref="Slots"/> of the largest one.</summary>
+    private readonly record struct SymbolWaves(int Slots, int Wave, int Threads, Av1FrameBatchStrides Strides, SerialThreadPlacement Placement, SerialThreadPlacement LargePlacement, bool Larges);
+
+    private SymbolWaves PrepareSymbols(bool keyFrame)
+    {
+        int tileCount = _p.TileCols * _p.TileRows;
+        var (sbCols, sbRows) = Av1FrameSequentialEncodeKernel.LargestTileSb(_p);
+        int slots = sbCols * sbRows * 16, wave = Av1FrameSequentialEncodeKernel.GetWaveSlots(tileCount, slots), threads = checked(tileCount * wave);
+        EnsureSymbolBuffers(threads);
+        var placement = SerialThreadPlacement.Create(_acc, SymbolizerOf(keyFrame).Group, threads);
+        bool larges = (keyFrame ? UsesLargeIntra : LargeTransforms) & _p.BaseQIndex != 0;
+        return new(slots, wave, threads, new Av1FrameBatchStrides { TileStride = _tileStride, ScratchIntStride = _scratchIntLen, WaveSlots = wave, CoefStride = _coefStride }, placement,
+            larges ? SerialThreadPlacement.Create(_acc, _coefficientsGroup, threads) : placement, larges);
+    }
+
+    private (Action<Index1D, ArrayView<byte>, ArrayView<ushort>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<int>, ArrayView<byte>, Av1FrameSeqEncodeParams, Av1FrameBatchStrides, int, int> Run,
+        int Group) SymbolizerOf(bool keyFrame)
+        => _p.BaseQIndex == 0 ? (_symbolizeLossless, _symbolizeLosslessGroup) : (keyFrame ? _keyFrameSizes : LastSyntax.SelectTransforms) ? (_symbolizeSplit, _symbolizeSplitGroup)
+            : WritesRectangles ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
+
+    /// <summary>The symbols of the slots from <paramref name="first"/> on, of the blocks in <paramref name="mi"/>.</summary>
+    private async Task SymbolizeWaveAsync(LaunchPacer pacer, SymbolWaves symbols, ArrayView<int> mi, int first, bool keyFrame)
+    {
+        var strides = symbols.Strides;
+        strides.Placement = symbols.Placement;
+        SymbolizerOf(keyFrame).Run(new Index1D(checked((int)symbols.Placement.Extent)), _constsByte.View, _constsUshort.View, _constants!.View, mi, _coefs!.View, _sym!.View, _levels!.View, _p, strides, first,
+            keyFrame ? 1 : 0);
+        await pacer.LaunchedAsync();
+        if (!symbols.Larges) return;
+        strides.Placement = symbols.LargePlacement;
+        _coefficients(new Index1D(checked((int)symbols.LargePlacement.Extent)), _tables.View, mi, _coefs.View, _sym.View, _levels.View, _p, strides, first, _levelsAt);
+        await pacer.LaunchedAsync();
+    }
+
     /// <summary>The temporal unit of the frame whose mode info is in <c>_mi</c> and whose coefficients are in <c>_coefs</c>. Its probabilities are kept for <paramref name="target"/>, the slot it takes.</summary>
     private async Task<int> EncodeSymbolsAsync(int width, int height, Av1TileLayout tiles, ArrayView1D<byte, Stride1D.Dense> output, int target, bool keyFrame = false)
     {
@@ -3430,19 +3501,10 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _cdefBits = cdefBits;
 
         int tileCount = tiles.TileCount;
-        var (sbCols, sbRows) = Av1FrameSequentialEncodeKernel.LargestTileSb(_p);
-        int slots = sbCols * sbRows * 16;
-        int wave = Av1FrameSequentialEncodeKernel.GetWaveSlots(tileCount, slots);
-        int threads = checked(tileCount * wave);
-        EnsureSymbolBuffers(threads);
-        var strides = new Av1FrameBatchStrides { TileStride = _tileStride, ScratchIntStride = _scratchIntLen, WaveSlots = wave, CoefStride = _coefStride };
-        bool lossless = _p.BaseQIndex == 0;
-        var (symbolize, symbolizeGroup) = lossless ? (_symbolizeLossless, _symbolizeLosslessGroup) : (keyFrame ? _keyFrameSizes : LastSyntax.SelectTransforms) ? (_symbolizeSplit, _symbolizeSplitGroup)
-            : WritesRectangles ? (_symbolizeRectangles, _symbolizeRectanglesGroup) : (_symbolize, _symbolizeGroup);
-        var symPlacement = SerialThreadPlacement.Create(_acc, symbolizeGroup, threads);
+        var symbols = PrepareSymbols(keyFrame);
+        int slots = symbols.Slots, wave = symbols.Wave, threads = symbols.Threads;
+        var strides = symbols.Strides;
         var tilePlacement = SerialThreadPlacement.Create(_acc, _rangeCodeGroup, tileCount);
-        bool larges = (keyFrame ? UsesLargeIntra : LargeTransforms) & !lossless;
-        var largePlacement = larges ? SerialThreadPlacement.Create(_acc, _coefficientsGroup, threads) : symPlacement;
         var pacer = new LaunchPacer(_acc);
         LastProbabilities = !AdaptProbabilities ? Av1Probabilities.Fixed : Continues(keyFrame) ? Av1Probabilities.Continued : Av1Probabilities.Adapted;
         var (cdfs, cdfsAt) = StartingCdfs(LastProbabilities == Av1Probabilities.Continued);
@@ -3454,16 +3516,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         }
         for (int w = 0; w < slots; w += wave)
         {
-            strides.Placement = symPlacement;
-            symbolize(new Index1D(checked((int)symPlacement.Extent)), _constsByte.View, _constsUshort.View, _constants!.View, _mi!.View, _coefs!.View, _sym!.View, _levels!.View, _p, strides, w,
-                keyFrame ? 1 : 0);
-            await pacer.LaunchedAsync();
-            if (larges)
-            {
-                strides.Placement = largePlacement;
-                _coefficients(new Index1D(checked((int)largePlacement.Extent)), _tables.View, _mi.View, _coefs.View, _sym.View, _levels.View, _p, strides, w, _levelsAt);
-                await pacer.LaunchedAsync();
-            }
+            await SymbolizeWaveAsync(pacer, symbols, _mi!.View, w, keyFrame);
             if (TileSymbols != null)
             {
                 int[] entries = await _sym!.View.CopyToHostAsync();
@@ -3472,7 +3525,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
                     TileSymbols[TileSymbols.Count - tileCount + t / wave].AddRange(entries.AsSpan(t * slotInts + 1, entries[t * slotInts]).ToArray());
             }
             strides.Placement = tilePlacement;
-            _rangeCode(new Index1D(checked((int)tilePlacement.Extent)), _tile.View, _tileLen.View, _sym.View, _scratchInt.View, _contexts.View, _p, strides, w,
+            _rangeCode(new Index1D(checked((int)tilePlacement.Extent)), _tile.View, _tileLen.View, _sym!.View, _scratchInt.View, _contexts.View, _p, strides, w,
                 AdaptProbabilities ? 1 : 0);
             await pacer.LaunchedAsync();
         }
@@ -3867,7 +3920,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         _filters?.Dispose(); _filtersNext?.Dispose(); _filterDifferences?.Dispose();
         _filters = _filtersNext = _filterDifferences = null;
         _coefs?.Dispose(); _xfInt?.Dispose(); _xfShort?.Dispose(); _intraLevels?.Dispose();
-        _trialMi?.Dispose(); _trial?.Dispose(); _motionScratch?.Dispose(); _largeMotionCount?.Dispose();
+        _trialMi?.Dispose(); _trial?.Dispose(); _settledMi?.Dispose(); _positionPrices?.Dispose(); _motionScratch?.Dispose(); _largeMotionCount?.Dispose();
         _prediction?.Dispose(); _largeWork?.Dispose(); _largeBlocks?.Dispose(); _largeRecords?.Dispose(); _inverseScratch?.Dispose(); _priceLevels?.Dispose(); _gains?.Dispose(); _paletteScratch?.Dispose();
         _losslessScratch?.Dispose();
         _priceLevels = null;

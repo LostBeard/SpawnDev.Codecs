@@ -74,32 +74,35 @@ internal static class Av1LargePartitionKernels
     /// What costs least against four squares in the area of 8 &lt;&lt; <paramref name="log2"/> pixels (2 or 3) at a mode info position, all of it inside the picture: a partition, or 0.
     /// <paramref name="alike"/>: the halves that may be one block (1 the upper, 2 the lower, 4 the left, 8 the right one), and what each gains besides the partitions, in squared error, a bit's
     /// worth of which is <paramref name="lambda"/>, and all of it <paramref name="margin"/> (1/512 bit) at least. <paramref name="intra"/>: the other two may be intra blocks.
+    /// <paramref name="partitions"/>: what the four say of their own partitions, where they may be divided themselves; -1: they are not.
     /// </summary>
     internal static int Cheapest(ArrayView<int> tab, ArrayView<int> prices, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int miRow, int miCol, int log2, int alike, int upper, int lower, int left, int right,
-        int lambda, bool intra, int margin)
+        int lambda, bool intra, int margin, int partitions = -1)
     {
-        int half = 1 << log2, square = Av1InterEncodeKernels.SquareBlock(log2 - 1), divided = 0;
+        int half = 1 << log2, square = Av1InterEncodeKernels.SquareBlock(log2 - 1), divided = partitions < 0 ? 0 : partitions, squares = 0;
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, 0, out var tile, out _);
-        bool whole = true, stillLeft = false, stillRight = false;   // four squares; one of the two on that side is intra or warped
+        bool stillLeft = false, stillRight = false;   // one of the two on that side is intra or warped
         for (int k = 0; k < 4; k++)
         {
             int row = miRow + (k >> 1) * half, col = miCol + (k & 1) * half, m = (row * p.FrameMiCols + col) * Av1Mi.Stride;
             bool still = mi[m + Av1Mi.RefFrame] <= 0 | mi[m + Av1Mi.MotionMode] >= Av1WarpKernels.Warped;
-            whole &= mi[m + Av1Mi.BSize] - 1 == square & (intra | mi[m + Av1Mi.RefFrame] > 0);
+            if (mi[m + Av1Mi.BSize] - 1 == square & (intra | mi[m + Av1Mi.RefFrame] > 0)) squares |= 1 << k;
             stillLeft |= still & (k & 1) == 0;
             stillRight |= still & (k & 1) != 0;
-            divided += Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, row, col, log2 - 1, None);
+            if (partitions < 0) divided += Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, row, col, log2 - 1, None);
         }
         int chosen = None;
-        if (whole)
+        if (squares == 15 | partitions >= 0)
         {
             divided += Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, log2, Split);
             long best = Av1LargeTransformKernels.Worth(lambda, margin);
             for (int kind = Horizontal; kind <= VerticalB; kind++)
             {
                 int halves = Halves(kind);
+                // what is no part of a half stays the square that it is
+                int covered = ((halves & 1) != 0 ? 3 : 0) | ((halves & 2) != 0 ? 12 : 0) | ((halves & 4) != 0 ? 5 : 0) | ((halves & 8) != 0 ? 10 : 0);
                 // beside a high block an intra one has other neighbours, and in the first of the two so has a warped one
-                bool may = halves != 0 & (alike & halves) == halves & (kind != VerticalA | !stillLeft) & (kind != VerticalB | !stillRight);
+                bool may = halves != 0 & (alike & halves) == halves & (squares | covered) == 15 & (kind != VerticalA | !stillLeft) & (kind != VerticalB | !stillRight);
                 if (may)
                 {
                     long gain = Av1LargeTransformKernels.Worth(lambda, divided - Av1LargeTransformKernels.PartitionPrice(tab, prices, mi, tile, miRow, miCol, log2, kind));
