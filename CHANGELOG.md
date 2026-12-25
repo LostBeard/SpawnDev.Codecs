@@ -69,6 +69,8 @@
   coded without those before them: from there on the pictures are right again), `Av1SwitchFrameInterval` (libaom's `sframe-dist`: a player can change there to another encoding of the film),
   `Av1FrameParallel` (decoders can read several frames at once), `Av1TemporalLayers` (2 to 6: a server or a player can leave out the upper ones, for a lower frame rate and fewer bits;
   `Av1DecoderGpu.OperatingPoint` chooses). `DisplaySize` is in AV1's frame headers too, as in VP9's, not in the container alone.
+- **NEW: AV1 films with super-resolution** (`VideoFileEncodeOptions.Av1SuperResolution`, 9 to 16; libaom's `superres-mode`): only 8 / this of the width is coded, and every decoder widens the pictures by
+  the format's own filter, before loop restoration.
 - **AVIF animations are coded as films are** (`AvifEncoderGpu`): key frames with a finer quantizer than the frames predicted from them, and only the coefficients that are worth their bits.
 - **The MD5 of a FLAC file's samples is computed much faster** (`FlacEncoderGpu`, `FlacDecoderGpu`): the digest is one chain, so one thread computes it, and that thread also gathered every
   byte. Now many threads prepare the message and the one only computes. API: `FlacMd5Kernels` is gone.

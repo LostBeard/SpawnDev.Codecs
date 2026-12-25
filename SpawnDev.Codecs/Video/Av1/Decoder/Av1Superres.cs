@@ -19,11 +19,20 @@ internal static class Av1Superres
     public static void UpscaleKernel(Index1D index, ArrayView<int> dst, ArrayView<int> src, ArrayView<int> st, ArrayView<int> tab, int plane)
     {
         int ssx = plane > 0 ? st[Av1FrameMeta.SsX] : 0, ssy = plane > 0 ? st[Av1FrameMeta.SsY] : 0;
-        int w1 = (st[Av1FrameMeta.FrameWidth] + ssx) >> ssx;      // ROUND_POWER_OF_TWO(cm->width, ss_x)
         int w2 = (st[Av1FrameMeta.UpscaledWidth] + ssx) >> ssx;
         int h = (st[Av1FrameMeta.FrameHeight] + ssy) >> ssy;      // the plane's crop height
         if (index >= w2 * h) return;
-        int y = index / w2, x = index - y * w2;
+        int y = index / w2, x = index - y * w2, row = st[Av1FrameMeta.PlaneAt + plane] + y * st[Av1FrameMeta.PlaneStride + plane];
+        dst[row + x] = Sample(src, row, st, tab, plane, x);
+    }
+
+    /// <summary>The upscaled sample <paramref name="x"/> of a row of plane <paramref name="plane"/> whose downscaled samples begin at <paramref name="row"/>.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static int Sample(ArrayView<int> src, int row, ArrayView<int> st, ArrayView<int> tab, int plane, int x)
+    {
+        int ssx = plane > 0 ? st[Av1FrameMeta.SsX] : 0;
+        int w1 = (st[Av1FrameMeta.FrameWidth] + ssx) >> ssx;      // ROUND_POWER_OF_TWO(cm->width, ss_x)
+        int w2 = (st[Av1FrameMeta.UpscaledWidth] + ssx) >> ssx;
         int step = ((w1 << RsScaleSubpelBits) + w2 / 2) / w2;
         // get_upscale_convolve_x0
         int err = w2 * step - (w1 << RsScaleSubpelBits);
@@ -44,8 +53,6 @@ internal static class Av1Superres
         }
         bool padLeft = j == 0, padRight = j == tileCols - 1;
         int xqn = x0qn + (x - ux0) * step;
-        int at = st[Av1FrameMeta.PlaneAt + plane], stride = st[Av1FrameMeta.PlaneStride + plane];
-        int row = at + y * stride;
         int bse = dx0 - 1 - 3 + (xqn >> RsScaleSubpelBits);   // input - 1, then src -= UPSCALE_NORMATIVE_TAPS / 2 - 1
         int filter = Av1Tables.ResizeFilterNormative + ((xqn & RsScaleSubpelMask) >> RsScaleExtraBits) * 8;
         int sum = 0;
@@ -58,6 +65,6 @@ internal static class Av1Superres
         }
         int v = (sum + 64) >> 7;
         int max = (1 << st[Av1FrameMeta.BitDepth]) - 1;
-        dst[row + x] = v < 0 ? 0 : (v > max ? max : v);
+        return v < 0 ? 0 : (v > max ? max : v);
     }
 }
