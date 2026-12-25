@@ -1,7 +1,7 @@
 // SpawnDev.Codecs is licensed under MIT (see LICENSE.txt).
 //
-// H.273's matrices that need the transfer curve: constant luminance (10, 13) and ICtCp (14). The truth is written down here in double precision. The formulas were compared with zimg
-// (FFmpeg's zscale) in linear light on 2026-12-24: equal within 1.4e-4 where zimg uses the curve the file names (BT.709's with 10 and 13, PQ with 14).
+// H.273's matrices that need the transfer curve: constant luminance (10, 13), ICtCp (14) and IPT-C2 (15); and Y'D'zD'x (11), which needs none. The truth is written down here in double precision. The formulas were compared with zimg
+// (FFmpeg's zscale) in linear light on 2026-12-24: equal within 1.4e-4 where zimg uses the curve the file names (BT.709's with 10 and 13, PQ with 14). zimg has neither 11 nor 15: those are H.273's equations (edition 4, 07/2024: 17 to 19, 76 to 78, 85 to 87) alone.
 
 using ILGPU;
 using ILGPU.Runtime;
@@ -32,10 +32,11 @@ public abstract partial class CodecsTestBase
         _ => GainStored(transfer, light),
     };
 
-    /// <summary>BT.2100's matrices, and what undoes one.</summary>
-    private static readonly double[] LmsOfRgb = { 1688 / 4096.0, 2146 / 4096.0, 262 / 4096.0, 683 / 4096.0, 2951 / 4096.0, 462 / 4096.0, 99 / 4096.0, 309 / 4096.0, 3688 / 4096.0 };
+    /// <summary>BT.2100's matrices and those of IPT-C2, and what undoes one.</summary>
+    private static double[] LmsOfRgb(int matrix) => matrix == 15 ? new[] { 1747 / 4096.0, 2169 / 4096.0, 180 / 4096.0, 673 / 4096.0, 3029 / 4096.0, 394 / 4096.0, 50 / 4096.0, 207 / 4096.0, 3839 / 4096.0 }
+        : new[] { 1688 / 4096.0, 2146 / 4096.0, 262 / 4096.0, 683 / 4096.0, 2951 / 4096.0, 462 / 4096.0, 99 / 4096.0, 309 / 4096.0, 3688 / 4096.0 };
 
-    private static double[] IctcpOfLms(int transfer) => (transfer == 18 ? new[] { 2048, 2048, 0, 3625, -7465, 3840, 9500, -9212, -288.0 } : new[] { 2048, 2048, 0, 6610, -13613, 7003, 17933, -17390, -543.0 })
+    private static double[] IctcpOfLms(int matrix, int transfer) => (matrix == 15 ? new[] { 1638, 1638, 820, 18248, -19870, 1622, 3300, 1463, -4763.0 } : transfer == 18 ? new[] { 2048, 2048, 0, 3625, -7465, 3840, 9500, -9212, -288.0 } : new[] { 2048, 2048, 0, 6610, -13613, 7003, 17933, -17390, -543.0 })
         .Select(x => x / 4096).ToArray();
 
     /// <summary>m * x = v, by Cramer's rule.</summary>
@@ -73,12 +74,13 @@ public abstract partial class CodecsTestBase
             double red2 = y + 2 * (1 - wr) * v, blue2 = y + 2 * (1 - wb) * u;
             return (new[] { Within(red2), Within((y - wr * red2 - wb * blue2) / (1 - wr - wb)), Within(blue2) }, new[] { 5e-7, 5e-7, 5e-7 });
         }
+        if (matrix == 11) return (new[] { Within(2 * v + 0.991902 * y), Within(y), Within((2 * u + y) / 0.986566) }, new[] { 5e-7, 5e-7, 5e-7 });
         const double floats = 4e-6;   // of the brightest light: a dark colour beside a bright one is the difference of large numbers
         static double Inside(double x) => Math.Clamp(x, 0, 1);
         double Moved(double light, double error) => Inside(SceneStored(transfer, light + error)) - Inside(SceneStored(transfer, light - error));
-        if (matrix == 14)
+        if (matrix is 14 or 15)
         {
-            double[] lms = Solve(IctcpOfLms(transfer), new[] { y, u, v }).Select(x => SceneLight(transfer, Inside(x))).ToArray(), rgb = Solve(LmsOfRgb, lms);
+            double[] lms = Solve(IctcpOfLms(matrix, transfer), new[] { y, u, v }).Select(x => SceneLight(transfer, Inside(x))).ToArray(), rgb = Solve(LmsOfRgb(matrix), lms);
             return (rgb.Select(x => Inside(SceneStored(transfer, x))).ToArray(), rgb.Select(x => Moved(x, floats * lms.Max())).ToArray());
         }
         var (kr, kb) = ConstantWeights(matrix, primaries);
@@ -155,11 +157,12 @@ public abstract partial class CodecsTestBase
             await kernel.EnsureKernelsAsync();
             var failures = new List<string>();
             using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            using var digestOfMore = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);   // (11 and 15 came later)
             var random = new Random(1014);
             const int w = 45, h = 27;
             double furthest = 0;
             int pictures = 0;
-            foreach (var (matrix, primaries, transfer) in new[] { (10, 9, 14), (10, 9, 1), (13, 9, 14), (13, 12, 13), (13, 1, 1), (13, 9, 16), (14, 9, 16), (14, 9, 18) })
+            foreach (var (matrix, primaries, transfer) in new[] { (10, 9, 14), (10, 9, 1), (13, 9, 14), (13, 12, 13), (13, 1, 1), (13, 9, 16), (14, 9, 16), (14, 9, 18), (11, 10, 16), (11, 10, 2), (15, 9, 16), (15, 9, 18) })
                 foreach (int depth in new[] { 8, 10, 12 })
                     foreach (var (sx, sy) in new[] { (0, 0), (1, 0), (1, 1) })
                     {
@@ -176,7 +179,8 @@ public abstract partial class CodecsTestBase
                             {
                                 double[] rgb = { random.NextDouble(), random.NextDouble(), random.NextDouble() }, yuv;
                                 if (x < 20) rgb = new[] { x / 19.0, x / 19.0, x / 19.0 };
-                                if (matrix == 14) yuv = Product(IctcpOfLms(transfer), Product(LmsOfRgb, rgb.Select(v => SceneLight(transfer, v)).ToArray()).Select(l => SceneStored(transfer, l)).ToArray());
+                                if (matrix == 11) yuv = new[] { rgb[1], (0.986566 * rgb[2] - rgb[1]) / 2, (rgb[0] - 0.991902 * rgb[1]) / 2 };
+                                else if (matrix is 14 or 15) yuv = Product(IctcpOfLms(matrix, transfer), Product(LmsOfRgb(matrix), rgb.Select(v => SceneLight(transfer, v)).ToArray()).Select(l => SceneStored(transfer, l)).ToArray());
                                 else
                                 {
                                     var (kr, kb) = ConstantWeights(matrix, primaries);
@@ -199,14 +203,14 @@ public abstract partial class CodecsTestBase
                         var arg = AvifPixelKernels.Arguments(picture, matrix, primaries, full, alpha, kind == 2, format) ?? throw new Exception(name + ": no conversion");
                         kernel.Convert(planesOn.View, alphaOn.View, output.View, arg, picture, full, matrix, primaries, transfer);
                         byte[] got = await DeviceTransfer.DownloadAsync(output.View, size);
-                        digest.AppendData(got);
+                        (matrix is 11 or 15 ? digestOfMore : digest).AppendData(got);
                         var (off, wrong) = CurvedDifference(planes, picture, full, matrix, primaries, transfer, got, format, kind == 0 ? null : opaque.Select(a => a / 255.0).ToArray(), kind == 2);
                         furthest = Math.Max(furthest, off);
                         if (wrong != null) failures.Add($"{name}: {wrong}");
                         pictures++;
                     }
-            string all = Convert.ToHexString(digest.GetHashAndReset());
-            Console.WriteLine($"[report] {acc.AcceleratorType}: constant luminance and ICtCp, {pictures} pictures, furthest from the exact value {furthest:F3}, digest {all[..16]}, {failures.Count} failures");
+            string all = Convert.ToHexString(digest.GetHashAndReset()), more = Convert.ToHexString(digestOfMore.GetHashAndReset());
+            Console.WriteLine($"[report] {acc.AcceleratorType}: constant luminance, ICtCp, IPT-C2 and Y'D'zD'x, {pictures} pictures, furthest from the exact value {furthest:F3}, digests {all[..16]} and {more[..16]}, {failures.Count} failures");
             if (all[..16] != "9D3E59B94A6C8215") failures.Add($"digest {all[..16]}: not the bits other backends write");
             NoFailures(failures);
         }
@@ -234,7 +238,7 @@ public abstract partial class CodecsTestBase
             }
             int read = 0;
             foreach (string name in new[] { "matrix9_9_full_10", "matrix1_1_limited_8", "alpha10_limited", "alpha10_limited_premultiplied", "libavif_420_full" })
-                foreach (var (primaries, transfer, matrix, curve) in new[] { (9, 14, 10, 14), (9, 2, 10, 14), (12, 13, 13, 13), (12, 2, 13, 13), (9, 16, 14, 16), (9, 2, 14, 16), (9, 18, 14, 18) })
+                foreach (var (primaries, transfer, matrix, curve) in new[] { (9, 14, 10, 14), (9, 2, 10, 14), (12, 13, 13, 13), (12, 2, 13, 13), (9, 16, 14, 16), (9, 2, 14, 16), (9, 18, 14, 18), (10, 16, 11, 16), (9, 16, 15, 16), (9, 2, 15, 16) })
                     try
                     {
                         var x = fixtures[name];
@@ -255,11 +259,11 @@ public abstract partial class CodecsTestBase
                     }
                     catch (Exception e) { failures.Add($"{name}, matrix {matrix}: {Cause(e)}"); }
 
-            foreach (int unknown in new[] { 3, 11, 15 })
+            foreach (int unknown in new[] { 3, 18 })
                 await ThrowsAsync<NotSupportedException>(() => dec.DecodeAsync(With("matrix1_1_limited_8", 1, 1, unknown)), $"matrix {unknown}");
             await ThrowsAsync<NotSupportedException>(() => dec.DecodeAsync(With("matrix1_1_limited_8", 9, 3, 14)), "ICtCp with a curve that is not known");
             await ThrowsAsync<NotSupportedException>(() => dec.DecodeAsync(With("matrix1_1_limited_8", 3, 13, 13)), "constant luminance with primaries that are not known");
-            Console.WriteLine($"[report] {acc.AcceleratorType}: files with constant luminance and ICtCp, {read} pictures, {failures.Count} failures");
+            Console.WriteLine($"[report] {acc.AcceleratorType}: files with constant luminance, ICtCp, IPT-C2 and Y'D'zD'x, {read} pictures, {failures.Count} failures");
             NoFailures(failures);
         }
         finally { ReleaseAccelerator(ctx, acc); }
