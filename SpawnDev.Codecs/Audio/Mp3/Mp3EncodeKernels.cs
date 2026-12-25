@@ -341,17 +341,18 @@ public static class Mp3EncodeKernels
     /// <summary>
     /// One thread per frame (and one more for the end): the frame's byte offset f * coeff * kbps / rate (a padding byte
     /// where the running total needs it), its bit rate index and padding bit, and the bit budget of each of its
-    /// granule-channels: the frame's main data shared by perceptual entropy (SplitBudget).
+    /// granule-channels: the frame's main data shared by perceptual entropy (SplitBudget). <paramref name="before"/>: frames before the first of these, which the padding
+    /// counts from (a stream's later parts).
     /// </summary>
     public static void FrameLayoutKernel(Index1D index, ArrayView<long> frameOffsets, ArrayView<int> frameInfo, ArrayView<int> side,
         ArrayView<float> pe, long frames, long num, int sampleRate, int bitrateIndex, int sideBytes, int granulesPerFrame, int channels,
-        long baseOffset)
+        long baseOffset, long before)
     {
         long f = index;
-        long t0 = f * num / sampleRate;
-        frameOffsets[f] = baseOffset + t0;
+        long t0 = (before + f) * num / sampleRate;
+        frameOffsets[f] = baseOffset + t0 - before * num / sampleRate;
         if (f >= frames) return;
-        long size = (f + 1) * num / sampleRate - t0;
+        long size = (before + f + 1) * num / sampleRate - t0;
         frameInfo[f * 2] = bitrateIndex;
         frameInfo[f * 2 + 1] = (int)(size - num / sampleRate);
         SplitBudget(side, pe, f * granulesPerFrame * channels, granulesPerFrame * channels, (int)((size - 4 - sideBytes) * 8));
@@ -502,7 +503,7 @@ public static class Mp3EncodeKernels
 
     /// <summary>InfoFrameKernel's parameter view (longs).</summary>
     public const int InfoVersion = 0, InfoRate = 1, InfoBitrate = 2, InfoChannels = 3, InfoSide = 4, InfoBytes = 5, InfoFrames = 6,
-        InfoTotal = 7, InfoVbr = 8, InfoDelay = 9, InfoPadding = 10, InfoParams = 11;
+        InfoTotal = 7, InfoVbr = 8, InfoDelay = 9, InfoPadding = 10, InfoNum = 11, InfoHz = 12, InfoParams = 13;
 
     /// <summary>The CRC-16 the Info frame's extension carries (polynomial 0x8005 bit-reversed, initial 0).</summary>
     private static int Crc16Step(int crc, int b, ArrayView<int> table) => ((crc >> 8) ^ table[(crc ^ b) & 0xFF]) & 0xFFFF;
@@ -530,6 +531,21 @@ public static class Mp3EncodeKernels
         for (int i = 0; i < count; i++) crc = shift[crc & 0xFF] ^ shift[256 + (crc >> 8)] ^ segments[i];
         state[0] = crc;
     }
+
+    /// <summary>
+    /// One thread: <paramref name="total"/>[0], the CRC of a stream's audio so far, with the next <paramref name="bytes"/>, whose own is <paramref name="part"/>[0]: the CRC of so many zeros after
+    /// what came before (whole segments by <paramref name="shift"/>, the rest one by one), and the part's.
+    /// </summary>
+    public static void MusicCrcAppendKernel(Index1D _, ArrayView<int> total, ArrayView<int> part, ArrayView<int> shift, ArrayView<int> table, long bytes)
+    {
+        int crc = total[0], segments = (int)(bytes / CrcSegment), rest = (int)(bytes % CrcSegment);
+        for (int i = 0; i < segments; i++) crc = shift[crc & 0xFF] ^ shift[256 + (crc >> 8)];
+        for (int i = 0; i < rest; i++) crc = Crc16Step(crc, 0, table);
+        total[0] = crc ^ part[0];
+    }
+
+    /// <summary>One thread per byte: to[at + i] = from[start + i].</summary>
+    public static void MoveBytesKernel(Index1D i, ArrayView<byte> from, ArrayView<byte> to, long start, long at) => to[at + i] = from[start + i];
 
     /// <summary>What a CRC becomes over <see cref="CrcSegment"/> zero bytes: the part of its low byte (256 entries), and of its high byte. A CRC is linear, so the bits' parts add up.</summary>
     public static int[] CrcShiftTable()
@@ -580,7 +596,8 @@ public static class Mp3EncodeKernels
             if (i > 0)
             {
                 long j = (long)i * frames / 100;
-                v = frameOffsets[j + 1] * 256 / totalBytes;
+                // a constant bit rate's frames lie where its bytes a frame say
+                v = (vbr != 0 ? frameOffsets[j + 1] : infoBytes + (j + 1) * p[InfoNum] / p[InfoHz]) * 256 / totalBytes;
                 if (v > 255) v = 255;
             }
             output[x + 16 + i] = (byte)v;
@@ -2053,31 +2070,88 @@ public static class Mp3EncodeKernels
                     if (inRun) runExcess += e;
                 }
             }
-            long want;
-            if (over > 0)
-            {
-                // a run of demanding frames starts or continues here: it cannot refill the reservoir, so the frames of the
-                // run share what is in it by their excess demand instead of the first taking it all
-                want = own * 8 + XMath.Min(over, reservoir * 8 * over / runExcess);
-            }
-            else
-            {
-                // a frame that needs less saves only what the demanding frames ahead will lack: with nothing ahead to
-                // spend it on (a steady passage, the end of the stream) it keeps its own bits
-                long lacking = XMath.Max(ahead - reservoir * 8, 0L);
-                want = own * 8 - XMath.Min(-over, lacking);
-            }
-            long available = (reservoir + own) * 8;
-            long bits = XMath.Clamp(want, XMath.Max(available - (long)maxBack * 8, 0L), available);
-            long hold = 0;
-            for (int u = 0; u < units; u++) hold += side[(u0 + u) * SideInts + SHold];
-            bits = XMath.Max(XMath.Min(bits, (long)units * 4095), hold);
-            SplitBudget(side, pe, u0, units, (int)bits);
-            long used = 0;
-            for (int u = 0; u < units; u++) used += side[(u0 + u) * SideInts + SBudget];
-            reservoir = XMath.Min((long)maxBack, reservoir + own - (used + 7) / 8);
+            reservoir = Spend(side, pe, u0, units, own, over, runExcess, ahead, reservoir, maxBack);
         }
         state[0] = reservoir;
+    }
+
+    /// <summary>
+    /// A frame's bits, shared among its granule-channels, and the reservoir's bytes after it. <paramref name="own"/>: the bytes of its own area; <paramref name="over"/>: the bits it wants over
+    /// those; <paramref name="runExcess"/>: what it and the demanding frames right behind it want over theirs; <paramref name="ahead"/>: what all demanding frames of the next few do.
+    /// </summary>
+    private static long Spend(ArrayView<int> side, ArrayView<float> pe, long u0, int units, long own, long over, long runExcess, long ahead, long reservoir, int maxBack)
+    {
+        long want;
+        if (over > 0)
+        {
+            // a run of demanding frames starts or continues here: it cannot refill the reservoir, so the frames of the
+            // run share what is in it by their excess demand instead of the first taking it all
+            want = own * 8 + XMath.Min(over, reservoir * 8 * over / runExcess);
+        }
+        else
+        {
+            // a frame that needs less saves only what the demanding frames ahead will lack: with nothing ahead to
+            // spend it on (a steady passage, the end of the stream) it keeps its own bits
+            long lacking = XMath.Max(ahead - reservoir * 8, 0L);
+            want = own * 8 - XMath.Min(-over, lacking);
+        }
+        long available = (reservoir + own) * 8;
+        long bits = XMath.Clamp(want, XMath.Max(available - (long)maxBack * 8, 0L), available);
+        long hold = 0;
+        for (int u = 0; u < units; u++) hold += side[(u0 + u) * SideInts + SHold];
+        bits = XMath.Max(XMath.Min(bits, (long)units * 4095), hold);
+        SplitBudget(side, pe, u0, units, (int)bits);
+        long used = 0;
+        for (int u = 0; u < units; u++) used += side[(u0 + u) * SideInts + SBudget];
+        return XMath.Min((long)maxBack, reservoir + own - (used + 7) / 8);
+    }
+
+    /// <summary>Frames after a frame that the plan of the bit reservoir looks at.</summary>
+    public const int FramesAhead = 7;
+
+    /// <summary>What a stream's bit reservoir carries from launch to launch: its bytes, and the perceptual entropy of the frames so far in sixteenths.</summary>
+    public const int BReservoir = 0, BEntropy = 1, BudgetLongs = 2;
+
+    /// <summary>
+    /// <see cref="ReservoirBudgetKernel"/> for a sound that comes in parts. The mean frame is not that of the whole sound, which nobody knows yet, but of the frames up to the
+    /// <see cref="FramesAhead"/>th after this one, so a frame gets the same bits however the sound was divided. <paramref name="before"/>: frames before the run's first;
+    /// <paramref name="frames"/>: those of the run, whose last <see cref="FramesAhead"/> are only looked at unless the sound ends there. <paramref name="state"/> is 0 at the start.
+    /// </summary>
+    public static void StreamBudgetKernel(Index1D _, ArrayView<int> side, ArrayView<float> pe, ArrayView<long> frameOffsets, ArrayView<long> state, long before, int frames, int first, int count,
+        int granulesPerFrame, int channels, int sideBytes, int maxBack)
+    {
+        int units = granulesPerFrame * channels;
+        long reservoir = state[BReservoir], entropy = state[BEntropy];
+        for (int f = first; f < first + count; f++)
+        {
+            int end = XMath.Min(f + FramesAhead + 1, frames);
+            // the total has all frames up to the one before the last that this one looks at
+            for (int j = before + f == 0 ? 0 : f + FramesAhead; j < end; j++) entropy += (long)(FrameEntropy(pe, j, units) * 16f);
+            float mean = (int)(entropy / (before + end)) / 16f;
+            long over = 0, runExcess = 0, ahead = 0;
+            bool inRun = true;
+            for (int j = f; j < end; j++)
+            {
+                long area = AreaStart(frameOffsets, j + 1, sideBytes) - AreaStart(frameOffsets, j, sideBytes);
+                long e = Wanted(FrameEntropy(pe, j, units), area, mean) - area * 8;
+                if (e <= 0) inRun = false;
+                if (j == f) over = e;
+                else ahead += XMath.Max(e, 0L);
+                if (inRun) runExcess += e;
+            }
+            long own = AreaStart(frameOffsets, f + 1, sideBytes) - AreaStart(frameOffsets, f, sideBytes);
+            reservoir = Spend(side, pe, (long)f * units, units, own, over, runExcess, ahead, reservoir, maxBack);
+        }
+        state[BReservoir] = reservoir;
+        state[BEntropy] = entropy;
+    }
+
+    /// <summary>A frame's perceptual entropy: that of its granule-channels together.</summary>
+    private static float FrameEntropy(ArrayView<float> pe, int f, int units)
+    {
+        float sum = 0;
+        for (int u = 0; u < units; u++) sum += pe[(long)f * units + u];
+        return sum;
     }
 
     /// <summary>One thread: the perceptual entropy of the units from <paramref name="first"/> on added to total[0], in their order (so its rounding is the same however many a launch does).</summary>
@@ -2088,13 +2162,13 @@ public static class Mp3EncodeKernels
         total[0] = sum;
     }
 
-    /// <summary>One thread per frame: the bits it wants (<see cref="FrameWant"/>) over those of its own main-data area.</summary>
+    /// <summary>One thread per frame: the bits it wants (<see cref="Wanted"/>) over those of its own main-data area.</summary>
     public static void FrameExcessKernel(Index1D i, ArrayView<float> pe, ArrayView<long> frameOffsets, ArrayView<float> total, ArrayView<long> excess, int frames,
         int units, int sideBytes)
     {
         int f = i;
         long own = AreaStart(frameOffsets, f + 1, sideBytes) - AreaStart(frameOffsets, f, sideBytes);
-        excess[f] = FrameWant(pe, frameOffsets, f, units, sideBytes, total[0] / frames) - own * 8;
+        excess[f] = Wanted(FrameEntropy(pe, f, units), own, total[0] / frames) - own * 8;
     }
 
     /// <summary>
@@ -2103,11 +2177,8 @@ public static class Mp3EncodeKernels
     /// signal's PE wanders by a few dB from frame to frame, and moving bits on that noise only costs quality (an even
     /// split is best for a steady signal).
     /// </summary>
-    private static long FrameWant(ArrayView<float> pe, ArrayView<long> frameOffsets, int f, int units, int sideBytes, float meanFrame)
+    private static long Wanted(float framePe, long own, float meanFrame)
     {
-        long own = AreaStart(frameOffsets, f + 1, sideBytes) - AreaStart(frameOffsets, f, sideBytes);
-        float framePe = 0;
-        for (int u = 0; u < units; u++) framePe += pe[(long)f * units + u];
         float ratio = meanFrame > 0 ? framePe / meanFrame : 1f;
         const float Zone = 1.18920712f;   // 2^(1/4)
         ratio = ratio > Zone ? ratio / Zone : ratio < 1f / Zone ? ratio * Zone : 1f;
@@ -2118,13 +2189,13 @@ public static class Mp3EncodeKernels
     /// One thread, after quantization: each frame's main_data_begin from the bits the granules really used. Frame f's main
     /// data starts where the previous frame's ended (rounded up to a byte), at most maxBack bytes before its own area, and at most <see cref="DecoderBytes"/> with the frame
     /// (0 = no reservoir: every frame holds its own main data). A launch does <paramref name="count"/> frames from
-    /// <paramref name="first"/> on, with that end in state[0] between them.
+    /// <paramref name="first"/> on, with that end in state[0] between them; <paramref name="moved"/>: so many bytes later the run begins that it now counts from (a stream's next part).
     /// </summary>
     public static void MainDataKernel(Index1D _, ArrayView<int> side, ArrayView<long> frameOffsets, ArrayView<int> mainDataBegin, ArrayView<long> state,
-        int first, int count, int granulesPerFrame, int channels, int sideBytes, int maxBack)
+        int first, int count, int granulesPerFrame, int channels, int sideBytes, int maxBack, long moved)
     {
         int units = granulesPerFrame * channels;
-        long end = first == 0 ? 0 : state[0];   // virtual byte where the previous frame's main data ended
+        long end = first == 0 ? 0 : state[0] - moved;   // virtual byte where the previous frame's main data ended
         for (int f = first; f < first + count; f++)
         {
             long area = AreaStart(frameOffsets, f, sideBytes);
