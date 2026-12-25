@@ -6,15 +6,16 @@ Fixes only; nothing else changes. If your program opens files from others, pleas
 
 - **Fixed: damaged picture, video and sound files could end the program, hang it or take all of its memory** (EXIF data in WebP
   files since 1.0.0 and in PNG files since 1.1.4; MP4, WebM and Matroska files; AV1 streams; GDeflate streams). The readers now
-  throw an `InvalidDataException`.
+  throw an `InvalidDataException`. A damaged or cut-off WebM or Matroska file could take all memory without end (since 1.0.0).
 - **Fixed: the zlib, PNG and weight compressors could write a damaged stream on desktop GPUs, without an error.**
 - **Fixed: AV1 pictures with palettes (screen content) had wrong colours in some blocks** (since 1.1.17).
 - **Fixed: VP9 files in BT.709 loaded with the colours of BT.601** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`; since 1.1.0).
 - **Fixed: the VP9 encoder threw when a smaller picture followed a larger one** (since 1.1.0).
 - **Fixed: MP3 files with a variable bit rate could lose a frame, or their encoding could fail** (since 1.1.0), where a short noise
   and a loud, clean tone meet within a few milliseconds. A short noise over a steady low tone at a high quality was enough.
+- **Fixed: Opus sound in some WebM files lost a little at its end** (`VideoLoaderGpu`, `WebMVideoLoaderGpu`; since 1.1.0).
 - **Fixed: VP8 key frames were garbage on a Radeon RX 590 with OpenCL** (since 1.0.0).
-- Requires SpawnDev.ILGPU 5.4.80, as before.
+- Requires SpawnDev.EBML 3.1.2, and SpawnDev.ILGPU 5.4.80 as before.
 
 ## 1.1.20 (2026-12-16)
 
