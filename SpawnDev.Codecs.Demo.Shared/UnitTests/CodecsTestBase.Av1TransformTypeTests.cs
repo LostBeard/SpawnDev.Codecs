@@ -115,6 +115,39 @@ public abstract partial class CodecsTestBase
             enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
         }, enc => enc.CountIntraStripsAsync(), (_, _) => true);
 
+    /// <summary>Areas of 16x16, each a half of one texture and two quarters of others: stripes with a direction and a brightness of their own.</summary>
+    private static int Av1ThreePartsSample(int w, int x, int y, int scene, int most)
+    {
+        uint Hash(int part)
+        {
+            uint hash = (uint)((x >> 4) * 374761393 + (y >> 4) * 668265263 + scene * 91138233 + part * 1431655781);
+            hash = (hash ^ (hash >> 13)) * 1274126177;
+            return hash ^ (hash >> 16);
+        }
+        uint kind = Hash(0);
+        bool turned = (kind & 1) != 0, after = (kind & 2) != 0;
+        int over = (turned ? x : y) & 15, along = (turned ? y : x) & 15;
+        uint own = Hash(over < 8 == after ? 1 : 2 + (along >> 3));
+        double angle = (own & 15) * Math.PI / 16, v = 70 + (own >> 8 & 127) + 24 * Math.Sin((x * Math.Cos(angle) + y * Math.Sin(angle)) * (0.3 + (own >> 16 & 3) * 0.15));
+        return Math.Clamp((int)Math.Round(v * most / 255), 0, most);
+    }
+
+    /// <summary>
+    /// Key frames, and inter frames of a new scene, with and without three intra blocks in a 16x16 position, with the tools that files have, and with narrower blocks, more modes tried in full,
+    /// quantizer matrices and segments by activity besides.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public Task Av1InterFrameEncoder_IntraThrees_DecodesToTheReconstruction()
+        => Av1IntraChoiceAsync("three blocks", ("the files' tools", "narrower blocks, more modes, quantizers of their own"), Av1ThreePartsSample, (enc, rich, on) =>
+        {
+            enc.IntraThrees = on;
+            if (!rich) return;
+            enc.IntraStrips = true;
+            enc.IntraRunners = 2;
+            enc.Matrices = new(2, 14);
+            enc.Segments = Av1Segments.AdaptiveQuantization(0.4);
+        }, enc => enc.CountIntraThreesAsync(), (_, _) => true);
+
     /// <summary>
     /// Key frames, and inter frames of a new scene, with and without the next-best luma modes tried in full: three with the tools that files have, eight without transforms smaller than their block and
     /// without blocks of 32x32, with quantizers of their own.
