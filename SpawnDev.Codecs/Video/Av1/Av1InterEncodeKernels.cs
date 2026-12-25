@@ -2441,14 +2441,11 @@ internal static class Av1InterEncodeKernels
         // blocks that the picture's own movement predicts have different vectors, and the large one another: nothing beside it may predict from that. Chroma of 4x4 is not warped with them
         bool global = Av1GlobalMotionKernels.IsGlobal(mi, first, p);
         bool same = (log2 > 1 | p.Monochrome != 0 | (global ? fraction : (mi[first + Av1Mi.Mv0] | mi[first + Av1Mi.Mv1]) & fraction) == 0)
-            & !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4, global ? 1 : scaled);
+            & !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4, size4, global ? 1 : scaled);
         for (int k = 0; k < 4; k++)
         {
             int m = ((miRow + (k >> 1) * half) * p.FrameMiCols + miCol + (k & 1) * half) * Av1Mi.Stride;
-            same &= (p.SegmentsApart == 0 | mi[m + Av1Mi.Segment] == mi[first + Av1Mi.Segment]) & mi[m + Av1Mi.BSize] - 1 == SquareBlock(log2 - 1) & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0
-                & (global | mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]) & Av1GlobalMotionKernels.IsGlobal(mi, m, p) == global
-                & mi[m + Av1Mi.RefFrame] == mi[first + Av1Mi.RefFrame] & mi[m + Av1Mi.RefFrame1] == mi[first + Av1Mi.RefFrame1] & mi[m + Av1Mi.Mv1] == mi[first + Av1Mi.Mv1]
-                & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter] & mi[m + Av1Mi.MotionMode] == 0 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx] & mi[m + Av1Mi.CompIdx] != Av1MaskKernels.Masked;
+            same &= Alike(mi, p, first, m, SquareBlock(log2 - 1), global);
         }
         if (!same) return;
         for (int r = 0; r < size4; r++)
@@ -2461,6 +2458,16 @@ internal static class Av1InterEncodeKernels
                 mi[m + Av1Mi.Origin] = (miRow << 16) | miCol;
             }
     }
+
+    /// <summary>
+    /// Whether the inter block at cell <paramref name="m"/> (its index times the stride) is one of size <paramref name="size"/> without coefficients that is predicted as the one at
+    /// <paramref name="first"/> is; <paramref name="global"/>: that one moves as the picture does.
+    /// </summary>
+    internal static bool Alike(ArrayView<int> mi, Av1FrameSeqEncodeParams p, int first, int m, int size, bool global)
+        => (p.SegmentsApart == 0 | mi[m + Av1Mi.Segment] == mi[first + Av1Mi.Segment]) & mi[m + Av1Mi.BSize] - 1 == size & mi[m + Av1Mi.RefFrame] > 0 & mi[m + Av1Mi.Skip] != 0
+            & (global | mi[m + Av1Mi.Mv0] == mi[first + Av1Mi.Mv0]) & Av1GlobalMotionKernels.IsGlobal(mi, m, p) == global
+            & mi[m + Av1Mi.RefFrame] == mi[first + Av1Mi.RefFrame] & mi[m + Av1Mi.RefFrame1] == mi[first + Av1Mi.RefFrame1] & mi[m + Av1Mi.Mv1] == mi[first + Av1Mi.Mv1]
+            & mi[m + Av1Mi.InterpFilter] == mi[first + Av1Mi.InterpFilter] & mi[m + Av1Mi.MotionMode] == 0 & mi[m + Av1Mi.CompIdx] == mi[first + Av1Mi.CompIdx] & mi[m + Av1Mi.CompIdx] != Av1MaskKernels.Masked;
 
     /// <summary>
     /// Where a reference has another size, a block's samples lie in it by steps from the block's corner, rounded: a block that four became is another picture than theirs. Thread = a sample of the
@@ -2732,7 +2739,8 @@ internal static class Av1InterEncodeKernels
         int sb = slot >> 4, q = slot & 15;
         int sbRow = sb / sbCols, sbCol = sb - sbRow * sbCols;
         int sbMiRow = p.TileMiRowStart + sbRow * 16, sbMiCol = p.TileMiColStart + sbCol * 16;
-        int q32 = q >> 2, q16 = q & 3;
+        // the slots are in coding order, which is that of the positions unless three blocks have the largest on the right
+        int place = Av1LargePartitionKernels.PlaceOf(mi, p, sbMiRow, sbMiCol, q, out int kind64, out int kind32), q32 = place >> 2, q16 = place & 3;
         int miRow32 = sbMiRow + (q32 >> 1) * 8, miCol32 = sbMiCol + (q32 & 1) * 8;
         int miRow16 = miRow32 + (q16 >> 1) * 4, miCol16 = miCol32 + (q16 & 1) * 4;
 
@@ -2744,10 +2752,10 @@ internal static class Av1InterEncodeKernels
         if (q == 0)
         {
             SymbolizeRestoration(sym, slotBase, ref n, constants, sbMiRow, sbMiCol);
-            Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, sbMiRow, sbMiCol, 3, log2);
+            Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, sbMiRow, sbMiCol, 3, log2, kind64);
         }
-        if (q16 == 0 & log2 < 3) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow32, miCol32, 2, log2);
-        if (log2 < 2) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow16, miCol16, 1, log2, halves);
+        if (q16 == 0 & log2 < 3 & kind64 == PartitionNone) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow32, miCol32, 2, log2, kind32);
+        if (log2 < 2 & (kind64 | kind32) == PartitionNone) Partition(sym, slotBase, ref n, constsUshort, constants, mi, p, miRow16, miCol16, 1, log2, halves);
         else if (mi[m16 + Av1Mi.Origin] != ((miRow16 << 16) | miCol16)) return;
 
         bool whole = log2 > 0;
@@ -2762,8 +2770,8 @@ internal static class Av1InterEncodeKernels
                 UnitsOf(bsize, out int w4, out int h4);
                 SymbolizeInterBlock(sym, slotBase, ref n, constants, mi, loc, miRow, miCol, bsize, w4, h4, p, keyFrame);
                 default(TCoefficients).Sizes(sym, slotBase, ref n, constants, mi, miRow, miCol, bsize, w4, h4, p);
-                if (mi[own + Av1Mi.Skip] == 0 & log2 < 2)   // a larger block's: Av1LargeTransformKernels.CoefficientsKernel
-                    default(TCoefficients).Code(sym, slotBase, ref n, constsByte, constsUshort, constants, mi, coefs, slot * Av1FrameSequentialEncodeKernel.SlotIntsOf(p), k,
+                if (mi[own + Av1Mi.Skip] == 0 & w4 * h4 <= 16)   // a larger block's: Av1LargeTransformKernels.CoefficientsKernel
+                    default(TCoefficients).Code(sym, slotBase, ref n, constsByte, constsUshort, constants, mi, coefs, (sb * 16 + place) * Av1FrameSequentialEncodeKernel.SlotIntsOf(p), k,
                         levels, sbCols, miRow, miCol, bsize, p);
             }
         }
@@ -3198,7 +3206,7 @@ internal static class Av1InterEncodeKernels
     {
         var blk = new Av1MvRef.Block
         {
-            MiRow = miRow, MiCol = miCol, W4 = w4, H4 = h4, Bsize = bsize, Partition = PartitionNone,
+            MiRow = miRow, MiCol = miCol, W4 = w4, H4 = h4, Bsize = bsize, Partition = Av1LargePartitionKernels.BesideTall(mi, tile, miRow, miCol, bsize, w4, h4),
             TileRowStart = tile.TileMiRowStart, TileRowEnd = tile.TileMiRowEnd,
             TileColStart = tile.TileMiColStart, TileColEnd = tile.TileMiColEnd,
             Up = miRow > tile.TileMiRowStart, Left = miCol > tile.TileMiColStart,

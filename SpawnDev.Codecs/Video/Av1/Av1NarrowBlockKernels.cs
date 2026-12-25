@@ -46,7 +46,7 @@ internal static class Av1NarrowBlockKernels
         int size4 = 2 << args.Diagonal, cols = p.FrameMiCols / size4, area = args.Start + i;
         if (area >= cols * (p.FrameMiRows / size4)) return;
         int miRow = area / cols * size4, miCol = (area - area / cols * cols) * size4, first = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride, division = 0;
-        bool fits = !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4, 1);
+        bool fits = !Av1WarpKernels.Beside(mi, p, miRow, miCol, size4, size4, 1);
         for (int k = 0; k < size4 * size4; k++)
         {
             int m = first + (k / size4 * p.FrameMiCols + k % size4) * Av1Mi.Stride;
