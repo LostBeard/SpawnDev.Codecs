@@ -3,9 +3,8 @@
 // AV1 encoder, segments (AV1 spec 5.9.14, 7.12.2): up to eight kinds of blocks in a picture, each with a quantizer and loop filter levels of its own. Which 16x16 position is of
 // which kind is the caller's map, or follows from how busy the picture is there. VP9's are in Video/Vp9/Vp9Segments.cs; the kernels that fill a map are the same.
 //
-// The map of a frame is behind the tables in the encoder's constants (Av1FrameSeqEncodeParams.SegmentMapAt), and each block's segment in its mode info. The quantizer's steps and
-// the worth of a bit in each segment are behind the tables, wherever these are bound (Av1SegmentKernels.StepsAt), so a kernel that chooses for a block takes its segment's
-// (OfSegment) and goes on as it does without segments.
+// The map of a frame is behind the tables in the encoder's constants (Av1FrameSeqEncodeParams.SegmentMapAt), and each block's segment and quantizer index in its mode info. How kernels
+// take that quantizer: Av1Superblocks.cs.
 //
 // A block that is skipped says nothing of its segment, unless a feature of the frame asks for it before the skip flag (AV1: any but quantizer and filter levels): it has the one a
 // decoder predicts from its neighbours. SettleKernel gives it that one, before the loop filter and the next blocks' predictions look at it.
@@ -126,40 +125,6 @@ internal sealed record Av1FrameSegments(int[] Mask, int[] Data)
 internal static class Av1SegmentKernels
 {
     /// <summary>
-    /// Where the segments' steps are behind the tables, and how many ints: for each segment the DC and AC steps of Y, U and V, the worth of a bit of U and of V (as in
-    /// <see cref="Av1FrameSeqEncodeParams"/>), and lambda for inter and for intra blocks.
-    /// </summary>
-    public const int StepsAt = Av1Tables.Total, StepInts = 10, Length = Av1Segments.Count * StepInts;
-
-    /// <summary>The launch arguments with the quantizer's steps, and the worth of a bit, of a block's <paramref name="segment"/>. A lambda of 0 stays: it says that there is none.</summary>
-    internal static Av1ResidualArgs OfSegment(Av1ResidualArgs args, ArrayView<int> tab, int segment, bool intra)
-    {
-        if (args.P.SegmentMapAt != 0)
-        {
-            int at = StepsAt + segment * StepInts;
-            args.QDc = tab[at]; args.QAc = tab[at + 1];
-            args.P.UDc = tab[at + 2]; args.P.UAc = tab[at + 3]; args.P.VDc = tab[at + 4]; args.P.VAc = tab[at + 5];
-            args.P.UWorth = tab[at + 6]; args.P.VWorth = tab[at + 7];
-            if (args.Lambda != 0) args.Lambda = tab[at + (intra ? 9 : 8)];
-        }
-        return args;
-    }
-
-    /// <summary>The same for blocks of 32x32 and 64x64.</summary>
-    internal static Av1LargeTransformArgs OfSegment(Av1LargeTransformArgs args, ArrayView<int> tab, int segment)
-    {
-        if (args.P.SegmentMapAt != 0)
-        {
-            int at = StepsAt + segment * StepInts;
-            args.QDc = tab[at]; args.QAc = tab[at + 1];
-            args.P.UDc = tab[at + 2]; args.P.UAc = tab[at + 3]; args.P.VDc = tab[at + 4]; args.P.VAc = tab[at + 5];
-            args.P.UWorth = tab[at + 6]; args.P.VWorth = tab[at + 7];
-            args.Lambda = tab[at + 8];
-        }
-        return args;
-    }
-
-    /// <summary>
     /// Thread = a 16x16 position: its activity, as <see cref="Vp8InterEncodeKernels.ActivityKernel"/>'s: log2 of the source luma's squared deviation from its mean (plus 1), in 1/16
     /// octaves. At the picture's edge that of the pixels inside, for as many as a whole position has.
     /// </summary>
@@ -190,13 +155,6 @@ internal static class Av1SegmentKernels
     {
         int entry = constants[at + i];
         for (int level = 0; level < 3; level++) Atomic.Add(ref counts[(entry >> (3 * level)) & 7], 1);
-    }
-
-    /// <summary>Thread = a mode info cell: its 16x16 position's segment.</summary>
-    public static void CellsKernel(Index1D i, ArrayView<int> constants, ArrayView<int> mi, Av1FrameSeqEncodeParams p)
-    {
-        int row = i / p.FrameMiCols, col = i - row * p.FrameMiCols;
-        mi[i * Av1Mi.Stride + Av1Mi.Segment] = constants[p.SegmentMapAt + (row >> 2) * Av1InterEncodeKernels.Cols16(p) + (col >> 2)] & 7;
     }
 
     /// <summary>

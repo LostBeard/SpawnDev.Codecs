@@ -528,8 +528,17 @@ internal static class Av1KeyframeFraming
         if (baseQIndex == 0) return tileFieldsAt;
 
         // ---- delta_q / delta_lf (gated on baseQIndex &gt; 0) ----
-        // baseQIndex &gt; 0 -&gt; emit delta_q_present.
-        bw.WriteFlag(false); // delta_q_present_flag
+        bw.WriteFlag(quantizers.Superblocks.QuantizerStep != 0); // delta_q_present_flag
+        if (quantizers.Superblocks is { QuantizerStep: not 0 } superblocks)
+        {
+            bw.WriteBits(System.Numerics.BitOperations.Log2((uint)superblocks.QuantizerStep), 2);   // delta_q_res
+            bw.WriteFlag(superblocks.FilterStep != 0);   // delta_lf_present_flag
+            if (superblocks.FilterStep != 0)
+            {
+                bw.WriteBits(System.Numerics.BitOperations.Log2((uint)superblocks.FilterStep), 2);   // delta_lf_res
+                bw.WriteFlag(superblocks.FilterLevelsApart);   // delta_lf_multi
+            }
+        }
 
         // ---- Loop filter (skipped when allow_intrabc, which does not apply here) ----
         bw.WriteBits(filter.Vertical, 6); // filter_level[0]: vertical edges (0 and 0: the filter is off)

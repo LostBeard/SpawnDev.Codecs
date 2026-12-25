@@ -81,7 +81,7 @@ internal static class Av1AlternativeKernels
         var scratch = levels.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.LevelsLength, Av1FrameSequentialEncodeKernel.LevelsLength);
         var tab = constants.SubView(Av1InterEncodeKernels.TabAt, constants.IntLength - Av1InterEncodeKernels.TabAt);
         var loc = ints.SubView(LocAt, Av1InterEncodeKernels.LocInts);
-        args = Av1SegmentKernels.OfSegment(args, tab, mi[own + Av1Mi.Segment], false);
+        args = Av1QuantizerSteps.OfBlock(args, tab, mi[own + Av1Mi.QIndex], false);
         p = args.P;
         Av1InterEncodeKernels.SlotOf(p, miRow, miCol, 0, out var tile, out _);
         bool highPrecision = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowHp] != 0, warps = constants[Av1InterEncodeKernels.MetaAt + Av1FrameMeta.AllowWarpedMotion] != 0;

@@ -187,7 +187,7 @@ internal static class Av1InterEncodeKernels
     public static int[] BuildConstants(Av1FrameSeqEncodeParams p)
     {
         var tables = Av1TableData.Data;
-        var c = new int[TabAt + tables.Length + Av1SegmentKernels.Length];   // the segments' steps behind the tables
+        var c = new int[TabAt + tables.Length + Av1QuantizerSteps.Length];   // the steps of every quantizer index behind the tables
         c[MetaAt + Av1FrameMeta.MiCols] = p.FrameMiCols;
         c[MetaAt + Av1FrameMeta.MiRows] = p.FrameMiRows;
         c[MetaAt + Av1FrameMeta.MiStride] = p.FrameMiCols;
@@ -1110,7 +1110,7 @@ internal static class Av1InterEncodeKernels
         int cols = Cols16(p), pos = args.Start + i;
         int miRow = pos / cols * 4, miCol = (pos - pos / cols * cols) * 4;
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
-        if (typed) args = Av1SegmentKernels.OfSegment(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Segment], false);
+        if (typed) args = Av1QuantizerSteps.OfBlock(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.QIndex], false);
         SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
         var shorts = xfShort.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
@@ -1171,7 +1171,7 @@ internal static class Av1InterEncodeKernels
         int row16 = IntraWaveFirstRow(args.Diagonal, Cols16(p)) + i;
         int miRow = row16 * 4, miCol = (args.Diagonal - 2 * row16) * 4;
         if (!((miRow < p.FrameMiRows) & (miCol < p.FrameMiCols))) return;
-        args = Av1SegmentKernels.OfSegment(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Segment], true);
+        args = Av1QuantizerSteps.OfBlock(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.QIndex], true);
         p = args.P;
         SlotOf(p, miRow, miCol, args.CoefStride, out var tile, out int slotBase);
         var ints = xfInt.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfIntLength, Av1FrameSequentialEncodeKernel.XfIntLength);
@@ -1954,7 +1954,7 @@ internal static class Av1InterEncodeKernels
         return type;
     }
 
-    private const int Block64x64 = 12;
+    internal const int Block64x64 = 12;
 
     /// <summary>Skip pass: thread = one mode-info cell; its block's skip flag (no coefficient in any plane).</summary>
     [global::SpawnDev.ILGPU.PrecompiledKernel(global::ILGPU.Runtime.AcceleratorType.WebGPU, "WebGPU-Dekker-Subgroups-NativeF16")]
@@ -2441,6 +2441,27 @@ internal static class Av1InterEncodeKernels
         }
     }
 
+    /// <summary>read_delta_qindex and read_delta_lflevel: by how many steps the superblock's quantizer index and filter levels differ from the last one's.</summary>
+    private static void SuperblockOf(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, Av1FrameSeqEncodeParams p, int miRow, int miCol)
+    {
+        bool apart = constants[MetaAt + Av1FrameMeta.DeltaLfMulti] != 0;
+        int count = constants[MetaAt + Av1FrameMeta.DeltaLfPresent] == 0 ? 1 : !apart ? 2 : p.Monochrome != 0 ? 3 : 5;
+        for (int k = 0; k < count; k++)
+        {
+            int difference = Av1SuperblockKernels.Difference(constants, p, miRow, miCol, k), size = difference < 0 ? -difference : difference;
+            Symbol(sym, slotBase, ref n, k == 0 ? Av1ContextLayout.DeltaQCdf : apart ? Av1ContextLayout.DeltaLfMultiCdf + (k - 1) * 5 : Av1ContextLayout.DeltaLfCdf, size < 3 ? size : 3, 4);
+            if (size > 0)
+            {
+                // from 3 on: how many bits, less one, in three, then those of what is above 2^bits; the sign
+                int bits = 0;
+                for (int b = 1; b < 8; b++)
+                    if (size >= 3 & (size - 1) >> b != 0) bits = b;
+                n++;
+                sym[slotBase + n] = Av1SymbolStreamGpu.BitsEntry((bits == 0 ? 0 : ((bits - 1) << bits | (size - (1 << bits) - 1)) << 1) | (difference < 0 ? 1 : 0), bits == 0 ? 1 : 3 + bits + 1);
+            }
+        }
+    }
+
     /// <summary>segment_id: by how far the block's segment is from the one its neighbours let expect.</summary>
     private static void SegmentOf(ArrayView<int> sym, long slotBase, ref int n, ArrayView<int> constants, ArrayView<int> mi, Av1FrameSeqEncodeParams p, int own, bool up, bool left)
     {
@@ -2466,12 +2487,18 @@ internal static class Av1InterEncodeKernels
 
         int own = (miRow * p.FrameMiCols + miCol) * Av1Mi.Stride;
         bool segments = constants[MetaAt + Av1FrameMeta.SegEnabled] != 0, first = constants[MetaAt + Av1FrameMeta.SegIdPreSkip] != 0;
+        // a superblock's first block says its quantizer and filter levels, unless it is all of it and skipped
+        bool says = constants[MetaAt + Av1FrameMeta.DeltaQPresent] != 0 & ((miRow | miCol) & 15) == 0 & (bsize != Block64x64 | mi[own + Av1Mi.Skip] == 0);
         if (segments & first) SegmentOf(sym, slotBase, ref n, constants, mi, p, own, up, left);
         if (constants[MetaAt + Av1FrameMeta.SkipModeFlag] != 0 & keyFrame == 0 & bsize != Block4x4)
         {
             // skip_mode: both references, both nearest vectors, the regular filter and no coefficients, all in this one flag
             Bool(sym, slotBase, ref n, Av1ContextLayout.SkipModeCdfs + ((a >= 0 ? mi[a + Av1Mi.SkipMode] : 0) + (l >= 0 ? mi[l + Av1Mi.SkipMode] : 0)) * 3, mi[own + Av1Mi.SkipMode]);
-            if (mi[own + Av1Mi.SkipMode] != 0) return;
+            if (mi[own + Av1Mi.SkipMode] != 0)
+            {
+                if (says) SuperblockOf(sym, slotBase, ref n, constants, p, miRow, miCol);
+                return;
+            }
         }
         int skipCtx = (a >= 0 ? mi[a + Av1Mi.Skip] : 0) + (l >= 0 ? mi[l + Av1Mi.Skip] : 0);
         Bool(sym, slotBase, ref n, Av1ContextLayout.SkipTxfmCdfs + skipCtx * 3, mi[own + Av1Mi.Skip]);
@@ -2483,6 +2510,7 @@ internal static class Av1InterEncodeKernels
             n++;
             sym[slotBase + n] = Av1SymbolStreamGpu.BitsEntry(cdefCode - 1, cdefBits);
         }
+        if (says) SuperblockOf(sym, slotBase, ref n, constants, p, miRow, miCol);
         bool intra = mi[own + Av1Mi.RefFrame] == 0;
         // a key frame (intra_frame_mode_info) codes no is_inter, and its y mode with the above / left modes' contexts (DC outside the tile)
         if (keyFrame == 0)

@@ -118,7 +118,7 @@ internal static class Av1PaletteKernels
         can = can & (miRow < p.FrameMiRows) & (miCol < p.FrameMiCols);
         if (can & p.BaseQIndex != 0) can = mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.RefFrame] == 0;
         if (!can) return;
-        args = Av1SegmentKernels.OfSegment(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.Segment], true);
+        args = Av1QuantizerSteps.OfBlock(args, tab, mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1Mi.QIndex], true);
         var io = scratch.SubView((long)(int)i * ScratchInts, ScratchInts);
         var residual = shorts.SubView((long)(int)i * Av1FrameSequentialEncodeKernel.XfShortLength, Av1FrameSequentialEncodeKernel.XfShortLength);
         for (int plane = 0; plane < (p.Monochrome != 0 ? 1 : 2); plane++) ChoosePlane(src, mi, tab, prices, io, residual, args, choice, miRow, miCol, plane, whole);

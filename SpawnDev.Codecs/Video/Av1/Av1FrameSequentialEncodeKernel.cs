@@ -153,6 +153,9 @@ public struct Av1FrameSeqEncodeParams
     /// <summary>1: no block reaches over two segments (a caller's map); 0: a larger block has one of its own; 2: that too, but blocks that are merged have the same one (skipped blocks say theirs).</summary>
     public int SegmentsApart;
 
+    /// <summary>Where the superblocks' quantizers and filter levels are in the encoder's constants; 0: they have the frame's (Av1SuperblockKernels; Av1InterFrameEncoderGpu alone).</summary>
+    public int SuperblocksAt;
+
     /// <summary>Tile columns of the frame (<see cref="Av1TileLayout"/>).</summary>
     public int TileCols;
     /// <summary>Tile rows of the frame.</summary>

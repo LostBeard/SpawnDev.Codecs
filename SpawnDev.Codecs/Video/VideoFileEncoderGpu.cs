@@ -179,6 +179,11 @@ public sealed record VideoFileEncodeOptions
     /// </summary>
     public Av1Segments? Av1Segments { get; init; }
     /// <summary>
+    /// AV1: a quantizer and loop filter levels for each superblock of 64x64 (libaom's <c>deltaq-mode</c>, <c>deltalf-mode</c>), by values on the encoder's accelerator: one picture's for
+    /// the clip, or those of each frame. Null: every superblock has the frame's.
+    /// </summary>
+    public Av1SuperblockOptions? Av1Superblocks { get; init; }
+    /// <summary>
     /// VP8: the token partitions of a frame, 1, 2, 4 or 8: a decoder can read each with its own thread; every one past the first costs a frame
     /// about seven bytes. The pictures are the same. Null: 1, from 640x480 on 4, from 1280x720 on 8.
     /// </summary>
@@ -555,6 +560,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
             options.Av1QuantizerMatrices?.Check();
             options.Av1Segments?.Check();
             CheckSegmentMap(options.Av1Segments?.Map, width, height, frameCount);
+            options.Av1Superblocks?.Check();
+            CheckSuperblocks(options.Av1Superblocks, width, height, frameCount);
             Av1GrainEstimatorGpu.Check(options.Av1DenoiseLevel, nameof(VideoFileEncodeOptions.Av1DenoiseLevel), options.Av1FilmGrainIso != null || options.Av1FilmGrain != null, lossless: q == 0);
         }
         if (codec == VideoCodec.Vp8) CheckVp8Options(options, width, height, frameCount);
@@ -777,6 +784,18 @@ public sealed class VideoFileEncoderGpu : IDisposable
             throw new ArgumentException($"The segment map has {map.Length} bytes; a {width}x{height} picture has {mbs} macroblocks: one map, or one for each of the {frameCount} frames.", "options");
     }
 
+    /// <summary>The superblocks' values are one picture's, or those of each frame, and in both lists the same.</summary>
+    private static void CheckSuperblocks(Av1SuperblockOptions? superblocks, int width, int height, int frameCount)
+    {
+        if (superblocks == null) return;
+        long count = Av1SuperblockOptions.Count(width, height), frames = EachFrame(superblocks, width, height) ? frameCount : 1;
+        if (superblocks.Quantizer is { } q && q.Length != count * frames || superblocks.FilterLevel is { } f && f.Length != count * frames * (superblocks.FilterLevelsApart ? 4 : 1))
+            throw new ArgumentException($"A {width}x{height} picture has {count} superblocks: Av1Superblocks has a quantizer and a filter level (or four) for each, of one picture, or of each of the {frameCount} frames.", "options");
+    }
+
+    private static bool EachFrame(Av1SuperblockOptions? superblocks, int width, int height) => superblocks != null
+        && Math.Max(superblocks.Quantizer?.Length ?? 0, (superblocks.FilterLevel?.Length ?? 0) / (superblocks.FilterLevelsApart ? 4 : 1)) > Av1SuperblockOptions.Count(width, height);
+
     /// <summary>The film grain table of an AV1 film's options (null: none).</summary>
     private static Av1FilmGrainTable? GrainOf(VideoFileEncodeOptions options, int width, int height, bool lossless)
     {
@@ -818,6 +837,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
             _av1Inter.Matrices = vp8Options.Av1QuantizerMatrices;
             _av1Inter.Segments = vp8Options.Av1Segments;
             _av1Inter.SegmentMapStart = 0;
+            _av1Inter.Superblocks = vp8Options.Av1Superblocks;
+            _av1Inter.SuperblockStart = 0;
             _av1Inter.FramesAhead = vp8Options.AltRefInterval == null ? 0 : vp8Options.AltRefLevels;
             _av1Inter.CompoundPrediction = vp8Options.AltRefInterval != null;
             _av1Inter.OrderHints = !(vp8Options.AltRefInterval >= Av1OrderHints.Reach);   // they cannot count farther
@@ -873,6 +894,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         int sinceKey = 0, keyBytes = 0, longestInter = 0;
         // from one frame's segment map to the next (0: one map for all, or none)
         int mbs = Vp8Macroblocks(width, height), mapStep = (av1 ? vp8Options.Av1Segments?.Map : vp8 ? vp8Options.Vp8Segments?.Map : vp8Options.Vp9Segments?.Map) is { } map && map.Length > mbs ? mbs : 0;
+        // AV1: the superblocks' values are those of each frame (one frame's for all: both views have them)
+        bool superblocksEach = av1 && EachFrame(vp8Options.Av1Superblocks, width, height);
         // with hidden frames: the picture alt-ref holds ahead of time (none: -1), inter frames since golden was refreshed
         int altInterval = vp8Options.AltRefInterval ?? 0, altAt = -1, sinceGolden = 0;
         // no hidden frame is tried up to this picture: there is a scene cut before it
@@ -917,6 +940,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // source picture k's segments, where each has its own
         void MapOf(int k)
         {
+            if (superblocksEach) _av1Inter!.SuperblockStart = checked(k * Av1SuperblockOptions.Count(width, height));
             if (mapStep == 0) return;
             if (av1) _av1Inter!.SegmentMapStart = checked(k * mapStep);
             else if (vp8) _vp8!.SegmentMapStart = checked(k * mapStep);
