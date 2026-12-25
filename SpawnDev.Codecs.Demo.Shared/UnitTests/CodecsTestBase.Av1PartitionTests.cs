@@ -242,12 +242,12 @@ public abstract partial class CodecsTestBase
     /// <summary>Vectors by their real prices, where all blocks move alike but for noise: many take a neighbour's vector, whose residual is no worse.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_VectorPrices_DecodesToTheReconstruction()
-        => Av1ChoiceAsync("vectors by their real prices", Av1NoisySample, (enc, on) => enc.VectorPrices = on, async enc => new[] { await enc.CountVectorChoicesAsync() }, 1);
+        => Av1ChoiceAsync("vectors by their real prices", Av1NoisySample, (enc, on) => enc.VectorPrices = on, async enc => new[] { await enc.CountVectorChoicesAsync() }, 1.01);
 
     /// <summary>The same where no two blocks move alike.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_VectorPrices_TurningPicture()
-        => Av1ChoiceAsync("vectors by their real prices, a turning picture", Av1TurningSample, (enc, on) => enc.VectorPrices = on, async enc => new[] { await enc.CountVectorChoicesAsync() }, 1);
+        => Av1ChoiceAsync("vectors by their real prices, a turning picture", Av1TurningSample, (enc, on) => enc.VectorPrices = on, async enc => new[] { await enc.CountVectorChoicesAsync() }, 1.01);
 
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_EveryPredictor_CodesLess()

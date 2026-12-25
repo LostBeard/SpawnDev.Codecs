@@ -2320,7 +2320,7 @@ internal sealed partial class Av1InterFrameEncoderGpu : IDisposable
         for (int at = 0; at < blocks; at += wave)
         {
             _chooseTypes(new Index1D(Math.Min(wave, blocks - at)), _source!.View, _frame!.View, _tables.View, _prices!.View, _mi!.View, _xfInt!.View, _xfShort.View, _priceLevels.View,
-                new Av1ResidualArgs(_p, at, _coefStride, -1, 0, 0, qDc, qAc, DropLambda(qAc), InterDeadZone));
+                new Av1ResidualArgs(_p, at, _coefStride, -1, 0, InterTrim ? Av1TransformTypeKernels.WithTrim : 0, qDc, qAc, DropLambda(qAc), InterDeadZone));
             await pacer.LaunchedAsync();
         }
     }

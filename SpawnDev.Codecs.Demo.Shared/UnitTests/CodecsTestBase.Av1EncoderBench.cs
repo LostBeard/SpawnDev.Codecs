@@ -19,6 +19,7 @@
 // AV1_BENCH_CDEFSETS: what files have, with up to so many CDEF strength sets a frame (2, 4, 8).
 // AV1_BENCH_AHEAD: what files have, with hidden frames: pictures a group / how many wait at once / the quantizer steps of each of these against the frames without any, and those of the
 // frames between them (such as 8/3/0.7/0.85/1/1.1); AV1_BENCH_AHEADTOOLS=1: these with every tool that came after files' (the four above),
+// AV1_BENCH_EACH=1: a line for every quantizer with each frame's bytes and luma PSNR, in the order they are shown: key, a (coded ahead; its number is how many waited before it), b (between those), p.
 // AV1_BENCH_AHEADTOOLS=2: also with more transform types for intra blocks and a filter for each direction; AV1_BENCH_NEWER=1: all of those without hidden frames,
 // AV1_BENCH_INTRATYPES=1: what files have, with every transform type for intra blocks, and with every one for all blocks; AV1_BENCH_TRANSFORMED: what files have, chosen by transformed differences, with what a bit is worth times this (TransformedSteps, such as 1); AV1_BENCH_ORDERHINTS=0: without order hints; AV1_BENCH_SMOOTH: the farthest hidden picture averaged with so many on either side / SmoothingStrength (such as 3/1);
 // AV1_BENCH_WEIGHTS: the configurations of AV1_BENCH_AHEAD, also with references weighted by their distance, that have to be so many steps closer than the mean (such as 0.25,0.5);
@@ -163,12 +164,13 @@ public abstract partial class CodecsTestBase
                     var e = VideoFileEncoderGpu.NewAv1Encoder(acc);
                     e.FramesAhead = levels;
                     e.CompoundPrediction = true;
-                    e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.OlderReference = tools;
-                    e.IntraTypes = e.DualFilters = all;
+                    if (tools) e.TransformTypes = e.RectangularBlocks = e.OverlappedBlocks = e.OlderReference = true;   // (what files have stays on)
+                    if (all) e.IntraTypes = e.DualFilters = true;
                     e.OrderHints = Environment.GetEnvironmentVariable("AV1_BENCH_ORDERHINTS") != "0";
                     e.SmoothingStrength = smoothing[1];
                     e.DistanceWeights = weights != "";
                     if (weights != "") e.WeightSteps = double.Parse(weights, CultureInfo.InvariantCulture);
+                    foreach (string option in (Environment.GetEnvironmentVariable("AV1_BENCH_AHEADSET") ?? "").Split('+', StringSplitOptions.RemoveEmptyEntries)) SetAv1Option(e, option);
                     return e;
                 }));
             }
@@ -257,6 +259,7 @@ public abstract partial class CodecsTestBase
                         await enc.WarmUpAsync();
                         long bytes = 0, key = 0;
                         var recon = new byte[clip.Count][];
+                        var each = new (int Bytes, string Kind)[clip.Count];
                         var clock = new System.Diagnostics.Stopwatch();
                         async Task CodeAsync(int f, int at, bool smooth = false)
                         {
@@ -268,6 +271,7 @@ public abstract partial class CodecsTestBase
                             clock.Stop();
                             if (f == 0) key = packet.Length;
                             bytes += packet.Length;
+                            each[f].Bytes += packet.Length;
                             recon[f] = await enc.ReadReconAsync();
                         }
                         bool hides = plans.TryGetValue(config, out var plan);
@@ -277,17 +281,26 @@ public abstract partial class CodecsTestBase
                             for (int next; hides && f > 0 && (next = Av1FramesAhead.Next(waiting, f, plan.Steps.Length, Math.Min(f - 1 + plan.Group, clip.Count - 1))) >= 0; waiting.Add(next))
                             {
                                 enc.CodeAhead = next - f;
+                                each[next].Kind = $"a{waiting.Count}";
                                 await CodeAsync(next, Av1FramesAhead.AtRatio(quantizerSteps, q, plan.Steps[waiting.Count]), smooth: smoothing[0] > 0 && waiting.Count == 0);
                                 enc.CodeAhead = null;
                             }
                             if (waiting.Count > 0 && waiting[^1] == f)
                             {
-                                bytes += enc.ShowAhead().Length;
+                                int says = enc.ShowAhead().Length;
+                                bytes += says;
+                                each[f].Bytes += says;
                                 waiting.RemoveAt(waiting.Count - 1);
                             }
-                            else await CodeAsync(f, waiting.Count > 0 ? Av1FramesAhead.AtRatio(quantizerSteps, q, plan.Between) : q);
+                            else
+                            {
+                                each[f].Kind = f == 0 ? "key" : waiting.Count > 0 ? "b" : "p";
+                                await CodeAsync(f, waiting.Count > 0 ? Av1FramesAhead.AtRatio(quantizerSteps, q, plan.Between) : q);
+                            }
                         }
                         curve.Add((bytes, LumaPsnr(clip, recon.ToList(), w, h)));
+                        if (Environment.GetEnvironmentVariable("AV1_BENCH_EACH") == "1")
+                            Console.WriteLine($"[report] each frame, {config}, q {q}: " + string.Join(" | ", each.Select((e, f) => FormattableString.Invariant($"{f} {e.Kind} {e.Bytes} B {LumaPsnr(clip.Skip(f).Take(1).ToList(), recon.Skip(f).Take(1).ToList(), w, h):F2}"))));
                         keyCurve.Add((key, LumaPsnr(clip.Take(1).ToList(), recon.Take(1).ToList(), w, h)));
                         detail += $"; q {q}: {bytes} B (key {key}), {curve[^1].Psnr:F3} dB, {clock.Elapsed.TotalMilliseconds / clip.Count:F0} ms a frame";
                     }

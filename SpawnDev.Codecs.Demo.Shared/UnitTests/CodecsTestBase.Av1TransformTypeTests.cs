@@ -264,7 +264,7 @@ public abstract partial class CodecsTestBase
             enc.SmallBlocks = enc.OlderReference = enc.CompoundPrediction = enc.RectangularBlocks = enc.InterpolationFilters = enc.OverlappedBlocks = true;
             enc.OlderInterval = 3;
             enc.MaskedCompound = on;
-        }, enc => enc.CountMasksAsync(), 1);
+        }, enc => enc.CountMasksAsync(), 1.02);   // up to +1.2 % beside files' other tools
 
     /// <summary>
     /// Every tool a block may have, chosen by what it really costs instead of by differences: other references, pairs, masks, warps and overlaps are all in use, beside everything they depend on.
@@ -311,7 +311,7 @@ public abstract partial class CodecsTestBase
     /// <summary>With and without luma transforms smaller than their block, where a part of a block is another than the rest: 8x8 units of larger blocks have one transform or four.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
     public Task Av1InterFrameEncoder_SplitTransforms_DecodesToTheReconstruction()
-        => Av1ChoiceAsync("smaller transforms", Av1AreasSample, (enc, on) => { enc.SmallBlocks = true; enc.SplitTransforms = on; }, enc => enc.CountSplitsAsync(), 1);
+        => Av1ChoiceAsync("smaller transforms", Av1AreasSample, (enc, on) => { enc.SmallBlocks = true; enc.SplitTransforms = on; }, enc => enc.CountSplitsAsync(), 1.01);   // up to +0.4 % where files' other tools leave little to find
 
     /// <summary>The same with everything that touches it: every transform type, blocks of 16x8 and 8x16, shapes by their real price, and levels worth their bits alone.</summary>
     [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]

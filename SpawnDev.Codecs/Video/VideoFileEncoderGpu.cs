@@ -67,12 +67,12 @@ public sealed record VideoFileEncodeOptions
     /// <summary>
     /// Base quantizer index (VP9 and AV1 0..255, VP8 0..127; lower is better quality, bigger file). Null: 30 for VP8 and VP9, 32 for AV1. VP9's and AV1's 0 is lossless: the decoded
     /// YUV pictures are those the RGB frames were converted to, every sample; with <see cref="Vp9ColorSpace"/> Srgb, or <see cref="Av1Colors"/> <see cref="VideoColors.Srgb"/>, those are
-    /// the RGB pictures themselves. It has no <see cref="VideoBitrate"/>.
+    /// the RGB pictures themselves. It has no <see cref="VideoBitrate"/>. An AV1 key frame gets a finer one than the frames predicted from it, which makes the file smaller at the same quality.
     /// </summary>
     public int? QIndex { get; init; }
     /// <summary>
     /// The video's bitrate in bits per second, on average over the file: the encoder picks each frame's quantizer (in one pass, or two: <see cref="VideoTwoPass"/>). <see cref="QIndex"/> is then
-    /// the finest one it may use, for pictures that need fewer bits than this; null: no limit. Null: <see cref="QIndex"/> for every frame.
+    /// the finest one it may use, for pictures that need fewer bits than this; null: no limit. Null: <see cref="QIndex"/> for every frame, but for AV1's key frames.
     /// </summary>
     public long? VideoBitrate { get; init; }
     /// <summary>
@@ -572,16 +572,17 @@ public sealed class VideoFileEncoderGpu : IDisposable
             long pixels = (long)width * height * PlaneFormat.Of(codec, options).Chroma.MacroblockSamples() / ChromaSampling.Yuv420.MacroblockSamples();
             var steps = QuantizerSteps(codec, PlaneFormat.Of(codec, options).BitDepth);
             int finest = options.QIndex ?? (codec == VideoCodec.Vp8 ? 0 : 1);
+            double keyFiner = RateKeyStepRatio ?? KeyFiner(codec, Math.Min(keyInterval, frameCount), bitrate: true);
             if (options.VideoTwoPass)
             {
                 // what each frame needs, at quantizers near the final ones: one pass for the average alone, its frames thrown away
-                var first = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, keyFiner: RateKeyStepRatio);
+                var first = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, keyFiner: keyFiner);
                 await VideoAsync(first, measure: true);
                 LastVideoPasses.Add(first.Log);
-                planFrom = (log, exponent) => new VideoTwoPassRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, log, exponent, RateKeyStepRatio);
+                planFrom = (log, exponent) => new VideoTwoPassRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, log, exponent, keyFiner);
                 rate = planFrom(first.Log, VideoRateControl.UsualExponent);
             }
-            else rate = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, keyFiner: RateKeyStepRatio);
+            else rate = new VideoRateControl(bitrate, fps, frameCount, keyInterval, pixels, steps, finest, options.VideoBufferSeconds, keyFiner: keyFiner);
         }
         var packets = await VideoAsync(rate, measure: false);
         if (rate != null) LastVideoPasses.Add(rate.Log);
@@ -611,8 +612,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
     {
         Cdef = true, FilterIntra = true, IntraEdgeFilter = true, Restoration = true, AdaptProbabilities = true, Palette = true, IntraPrices = true,
         SmallBlocks = true, LargeBlocks = true, LargeTransforms = true, Intra4x4 = true, RectangularBlocks = true, ShapePrices = true, VectorPrices = true, InterTrim = true,
-        SplitTransforms = true, OlderReference = true, TransformTypes = true, EarlierVectors = true, IntraTypes = true, IntraRectangles = true, DualFilters = true,
-        InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 10, HighPrecisionVectors = true, InterpolationFilters = true,
+        SplitTransforms = true, OlderReference = true, TransformTypes = true, EarlierVectors = true, IntraTypes = true, IntraRectangles = true, DualFilters = true, ToolPrices = true,
+        InterDeadZone = Av1ForwardQuantizerGpu.DeadZone(80, 48), DropLambdaDivisor = 10, IntraTrim = true, IntraLambdaDivisor = 16, HighPrecisionVectors = true, InterpolationFilters = true,
     };
 
     /// <summary>
@@ -628,9 +629,20 @@ public sealed class VideoFileEncoderGpu : IDisposable
 
     /// <summary>
     /// Without a bitrate: how many times finer a key frame's quantizer step is than that of the frames predicted from it. 1: the same quantizer index for every
-    /// frame, as <see cref="VideoFileEncodeOptions.QIndex"/> says.
+    /// frame, as <see cref="VideoFileEncodeOptions.QIndex"/> says. Null: as the codec has it (<see cref="KeyFiner"/>).
     /// </summary>
-    internal double KeyStepRatio = 1;
+    internal double? KeyStepRatio;
+
+    /// <summary>
+    /// How many times finer the step of a key frame is by itself: 1 for VP8 and VP9 without a bitrate, <see cref="VideoRateControl.UsualKeyFiner"/> with one. What an AV1 key frame shows
+    /// better, every frame predicted from it shows better too, and skips more of its blocks: half the step took 2.9 and 6.0 % off foreman's and news' bytes at the same quality (17 frames,
+    /// 2026-12-25), a third of it is 3.5 and 4.1 % worse than half (30 frames: 2.1 and 2.9 %). With few frames between the key frames there is less to win.
+    /// </summary>
+    private static double KeyFiner(VideoCodec codec, int keyInterval, bool bitrate)
+        => codec != VideoCodec.Av1 ? bitrate ? VideoRateControl.UsualKeyFiner : 1 : 1 + (Av1KeyFiner - 1) * Math.Min(1, (keyInterval - 1) / 16.0);
+
+    /// <summary>AV1: a key frame's step against that of the 16 frames or more that follow it.</summary>
+    private const double Av1KeyFiner = 2;
 
     /// <summary>
     /// VP8 and VP9: how many times finer the quantizer step of an inter frame is that becomes the golden frame, which the frames after it are predicted from, too. 1: as any other.
@@ -639,7 +651,7 @@ public sealed class VideoFileEncoderGpu : IDisposable
     internal double GoldenStepRatio = 1;
 
     /// <summary>With a bitrate: <see cref="KeyStepRatio"/>.</summary>
-    internal double RateKeyStepRatio = VideoRateControl.UsualKeyFiner;
+    internal double? RateKeyStepRatio;
 
     /// <summary>A later picture's hidden frame: alt-ref for the frames up to it, nothing else.</summary>
     private static readonly Vp8FrameOptions HiddenAltRef = new() { Show = false, RefreshLast = false, RefreshAltRef = true };
@@ -833,7 +845,8 @@ public sealed class VideoFileEncoderGpu : IDisposable
         // without one: the quantizer of the key frames and that of the others
         var steps = QuantizerSteps(codec, format.BitDepth);
         int interQ = q, fixedKeyQ = q;
-        while (rate == null && fixedKeyQ > (vp8 ? 0 : 1) && steps[interQ] > steps[fixedKeyQ] * KeyStepRatio) fixedKeyQ--;
+        double keyFiner = KeyStepRatio ?? KeyFiner(codec, Math.Min(keyInterval, frameCount), bitrate: false);
+        while (rate == null && fixedKeyQ > (vp8 ? 0 : 1) && steps[interQ] > steps[fixedKeyQ] * keyFiner) fixedKeyQ--;
         int InterQuantizer() => rate?.Next(key: false) ?? interQ;
         int InterQuantizerOf(bool golden) => Av1FramesAhead.AtRatio(steps, InterQuantizer(), golden ? 1 / GoldenStepRatio : 1);
         bool undo = (altInterval != 0 && !vp8) || (vp8Options.VideoBufferSeconds != null && !measure);   // VP9: a hidden frame behind a scene cut is taken back
