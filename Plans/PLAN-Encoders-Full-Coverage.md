@@ -226,7 +226,7 @@ reference_select = 0, every global motion type IDENTITY.
 - [~] M13 every transform type for intra blocks (WRITTEN 2026-12-24, not compiled or measured, off in files: `IntraTypes`; AV1_BENCH_INTRATYPES=1). The mode is chosen as before, with its own type or the
       DCT; then the choice, a palette too, tries every type of its set: five (none at all among them), or V_DCT and H_DCT as well for 8x8 and 4x4 blocks where the frame has every type (with
       `TransformTypes`, then key frames too). Open: the same for AVIF pictures, if it is worth its time; the type tried together with the mode, not after it.
-- [~] M14 a filter for each direction (WRITTEN 2026-12-24, not compiled or measured, off in files: `DualFilters`; AV1_BENCH_DUAL=1). Every block's nine pairs are compared by the difference they leave and
+- [~] M14 a filter for each direction (written 2026-12-24, decodes right on Velocity, +0.1 to -10.2 % bytes for the same quality on the test's pictures; films not measured yet, off in files: `DualFilters`; AV1_BENCH_DUAL=1). Every block's nine pairs are compared by the difference they leave and
       their two symbols' prices. It takes nine predictions of a block where the choice of one filter takes three.
 - [~] M15 two references weighted by their distance (WRITTEN 2026-12-24, not compiled or measured, off in files: `DistanceWeights`, `WeightSteps`; AV1_BENCH_WEIGHTS beside AV1_BENCH_AHEAD).
       The choice of pairs has both predictions of every sample anyway, so it adds up the weighted difference beside that of the mean: no prediction more. A weighted block cannot be
