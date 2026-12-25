@@ -204,6 +204,58 @@ public abstract partial class CodecsTestBase
     }
 
     /// <summary>
+    /// Segments that give their blocks what they predict from (the last frame, an older one, nothing outside the picture) or stand still, in turn from frame to frame, by a map with single positions and
+    /// with large areas, also with quantizers and filter levels, and by activity: every block does as its segment says, and the frames decode to the encoder's reconstruction.
+    /// </summary>
+    [TestMethod(Timeout = 1800000, Category = "NotOnWebGL")]
+    public async Task Av1InterFrameEncoder_SegmentsWithReferences_DecodeToTheReconstruction()
+    {
+        MemoryBuffer1D<byte, Stride1D.Dense>? single = null, areas = null;
+        Av1Segments[] kinds = System.Array.Empty<Av1Segments>();
+        int turn = 0;
+        try
+        {
+            const Av1SegmentReference last = Av1SegmentReference.Last, golden = Av1SegmentReference.Golden, intra = Av1SegmentReference.Intra, altRef = Av1SegmentReference.AltRef;
+            await Av1ChoiceAsync("references by segment", Av1AreasSample, (enc, on) =>
+            {
+                if (single == null)
+                {
+                    single = enc.Device.Allocate1D(Enumerable.Range(0, 1024).Select(i => (byte)(i % 7)).ToArray());
+                    areas = enc.Device.Allocate1D(Enumerable.Range(0, 1024).Select(i => (byte)(i / 30 % 6)).ToArray());
+                    kinds = new Av1Segments[]
+                    {
+                        new() { Reference = new Av1SegmentReference?[] { null, last, golden, altRef, intra, null, golden }, Still = new[] { false, false, false, false, false, true, true }, Map = single.View },
+                        new() { Quantizer = new[] { 0, -30, 20, 5 }, FilterLevel = new[] { 0, 5, 0, 0, 0, -63 }, Reference = new Av1SegmentReference?[] { null, golden, intra, last }, Still = new[] { false, false, false, false, false, true }, Map = areas!.View },
+                        new() { Still = new[] { false, true }, Map = areas.View },
+                        new() { Quantizer = new[] { -20, -10, 0, 0, 10 }, Reference = new Av1SegmentReference?[] { null, null, golden, intra }, Still = new[] { false, true } },
+                    };
+                }
+                enc.Segments = on ? kinds[turn % kinds.Length] : null;
+            }, async enc =>
+            {
+                var segments = enc.Segments!;
+                int[] mi = await enc.ReadModeInfoAsync();
+                int older = 0, given = 0, inside = 0, still = 0;
+                for (int m = 0; m < mi.Length; m += Av1Mi.Stride)
+                {
+                    int s = mi[m + Av1Mi.Segment], reference = mi[m + Av1Mi.RefFrame];
+                    var wanted = s < segments.Reference.Length ? segments.Reference[s] : null;
+                    bool stands = s < segments.Still.Length && segments.Still[s];
+                    if (wanted == null & !stands) continue;
+                    // (a frame without another older reference, or without one ahead, has the last frame for it)
+                    bool right = wanted == null ? reference == 1 : reference == (int)wanted || (wanted is golden or altRef && reference == 1);
+                    if (!right || mi[m + Av1Mi.RefFrame1] > 0) throw new Exception($"cell {m / Av1Mi.Stride} of segment {s} predicts from {reference} and {mi[m + Av1Mi.RefFrame1]}, not from {wanted?.ToString() ?? "Last"}");
+                    if (stands && (mi[m + Av1Mi.Mv0] != 0 || mi[m + Av1Mi.Skip] == 0)) throw new Exception($"cell {m / Av1Mi.Stride} of segment {s} does not stand still");
+                    if (stands) still++; else if (wanted == intra) inside++; else if (reference != 1) older++; else given++;
+                }
+                enc.Segments = kinds[++turn % kinds.Length];
+                return new[] { older, given, inside, still };
+            }, double.PositiveInfinity);   // (references without a reason: what they cost says nothing)
+        }
+        finally { single?.Dispose(); areas?.Dispose(); }
+    }
+
+    /// <summary>
     /// Superblocks with values of their own, in turn from frame to frame: quantizers from the finest to the coarsest; filter levels too, one a superblock and four; filter levels that follow the
     /// quantizer, with segments besides. Skipped superblocks keep those of the one before them.
     /// </summary>
@@ -567,6 +619,7 @@ public abstract partial class CodecsTestBase
                 ("a region by a map for each picture", With(segments: new() { Quantizer = new[] { 20, 0, -40 }, FilterLevel = new[] { 10 }, Map = maps.View })),
                 ("adaptive quantization", With(segments: Av1Segments.AdaptiveQuantization())),
                 ("a region by a map for each picture, with hidden frames", With(segments: new() { Quantizer = new[] { 20, 0, -40 }, Map = maps.View }) with { AltRefInterval = 3, AltRefLevels = 2 }),
+                ("references by a map, a region that stands still, with hidden frames", With(segments: new() { Reference = new Av1SegmentReference?[] { Av1SegmentReference.AltRef }, Still = new[] { false, false, true }, Map = maps.View }) with { AltRefInterval = 3 }),
                 ("a quantizer for each superblock", With(superblocks: new() { Quantizer = quantizers.View.SubView(0, superblocks), FilterFollowsQuantizer = true })),
                 ("a quantizer and a filter level for each superblock of each picture", With(superblocks: new() { Quantizer = quantizers.View, FilterLevel = levels.View })),
                 ("a quantizer for each superblock of each picture, with hidden frames and adaptive quantization", With(segments: Av1Segments.AdaptiveQuantization(), superblocks: new() { Quantizer = quantizers.View }) with { AltRefInterval = 3 }),
@@ -592,7 +645,7 @@ public abstract partial class CodecsTestBase
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(wrong))) == null) failures.Add("a wrong filter option is not refused");
             if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(matrices: new(9, 5)))) == null) failures.Add("wrong matrix levels are not refused");
             if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(quantizer: new(UAc: 64)))) == null) failures.Add("a wrong quantizer delta is not refused");
-            foreach (var wrong in new Av1Segments[] { new() { Quantizer = new int[9] }, new() { Quantizer = new[] { 256 } }, new() { FilterLevel = new[] { -64 } }, new() { Map = maps.View.SubView(0, 50) } })
+            foreach (var wrong in new Av1Segments[] { new() { Quantizer = new int[9] }, new() { Quantizer = new[] { 256 } }, new() { FilterLevel = new[] { -64 } }, new() { Reference = new Av1SegmentReference?[] { (Av1SegmentReference)2 } }, new() { Reference = new Av1SegmentReference?[] { Av1SegmentReference.Intra }, Still = new[] { true } }, new() { Still = new bool[9] }, new() { Map = maps.View.SubView(0, 50) } })
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(segments: wrong))) == null) failures.Add("wrong segments are not refused");
             foreach (var wrong in new Av1SuperblockOptions[] { new() { QuantizerStep = 3 }, new() { FilterStep = 16 }, new() { FilterLevelsApart = true }, new() { Quantizer = quantizers.View.SubView(0, 5) }, new() { Quantizer = quantizers.View, FilterLevel = levels.View.SubView(0, superblocks) } })
                 if (await CaughtAsync<ArgumentException>(() => encoder.EncodeAsync(clip, w, h, 24, 1, null, With(superblocks: wrong))) == null) failures.Add("wrong superblock values are not refused");

@@ -114,7 +114,14 @@ internal static class Av1DropKernels
             if (keep) kept |= 1 << plane;
             value += keep ? with : without;
         }
-        gains[block * 3] = value > 0 ? kept : 0;
+        gains[block * 3] = value > 0 & mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill ? kept : 0;
+    }
+
+    /// <summary>In the place of the gains and the choice, where a frame drops nothing by its price: thread = block; those of a segment that stands still lose their coefficients.</summary>
+    public static void StillKernel(Index1D block, ArrayView<int> mi, ArrayView<int> gains, Av1FrameSeqEncodeParams p)
+    {
+        if (!Locate(mi, p, block, out int miRow, out int miCol, out _, out _)) return;
+        gains[block * 3] = mi[(miRow * p.FrameMiCols + miCol) * Av1Mi.Stride + Av1SegmentKernels.Rule] != Av1SegmentKernels.StandsStill ? 7 : 0;
     }
 
     /// <summary>Apply: thread = a plane of a block. Luma without coefficients is one transform (Av1TransformSplitKernels).</summary>

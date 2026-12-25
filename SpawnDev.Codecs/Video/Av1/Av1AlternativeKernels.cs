@@ -44,7 +44,7 @@ internal static class Av1AlternativeKernels
     {
         int m = i * Av1Mi.Stride, from = mi[m + Av1Mi.RefFrame], first = mi[m + Av1Mi.Mv0], second = mi[m + Av1Mi.Mv1], origin = mi[m + Av1Mi.Origin];
         bool pair = mi[m + Av1Mi.RefFrame1] > 0, ofTwo = kind == FirstOfTwo | kind == SecondOfTwo;
-        if (from <= 0 | pair != ofTwo | (!ofTwo & from != Av1InterEncodeKernels.LastFrame)) return;
+        if (from <= 0 | pair != ofTwo | (!ofTwo & from != Av1InterEncodeKernels.LastFrame) | mi[m + Av1SegmentKernels.Rule] != 0) return;
         if (!ofTwo) second = mi[((origin >> 16) * p.FrameMiCols + (origin & 0xFFFF)) * Av1Mi.Stride + Av1MaskKernels.OtherVector];
         bool both = kind == Both, one = kind == Other | kind == SecondOfTwo;
         int vector = one ? second : first, moves = both ? first | second : vector;
