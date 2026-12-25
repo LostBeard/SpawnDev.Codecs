@@ -1276,8 +1276,17 @@ internal static class Av1InterEncodeKernels
                             args.DeadZone, args.PricesAt, tileCoefs, lv, out int once), WeightOf(p, plane));
                         // the transform type: luma's is IntraPlane's choice, which the block codes; chroma's what the decoder derives from the uv mode
                         int type = plane == 0 ? mi[cell + Av1Mi.TxType] : tab[Av1Tables.UvModeToTxType + mi[cell + Av1Mi.UvMode]];
-                        TypedResidual(src, frame, coefs, at, Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, br, bc), quantizer.QDc, quantizer.QAc, ints, shorts,
-                            br, bc, plane, w, h, type, tile, xfInt, sAt, tab, args.DeadZone, (args.Modes & WithTrim) != 0 ? quantizer.Lambda : 0, once, plane != 0);
+                        int sampleAt = TypedTransform(src, frame, ints, shorts, br, bc, plane, w, h, type, tile, tab, out int stride, out int matrixAt);
+                        if ((args.Modes & WithTrim) != 0)
+                        {
+                            LevelContexts(tileCoefs, tile, plane, br, bc, w, h, out int skipContext, out int signContext);
+                            Av1LevelChoice.Choose(tab, tab.SubView(args.PricesAt, Av1LargeTransformKernels.PricesLength), ints, 0, true, w, h, plane, type, once, skipContext, signContext,
+                                quantizer.QDc, quantizer.QAc, quantizer.Lambda, args.DeadZone, lv);
+                            Av1LevelChoice.Keep(ints, 0, true, w, h, quantizer.QDc, quantizer.QAc, args.DeadZone, lv);
+                        }
+                        else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, w * h, quantizer.QDc, quantizer.QAc, args.DeadZone);
+                        TypedReconstruct(frame, coefs, at, Av1FrameSequentialEncodeKernel.ContextAt(p, slotBase, plane, br, bc), sampleAt, stride, matrixAt, quantizer.QDc, quantizer.QAc, ints,
+                            w, h, type, tile, xfInt, sAt, tab);
                     }
                     if (!small) Av1FrameSequentialEncodeKernel.SpreadContexts(p, coefs, slotBase, r, c, w4, h4);
                     int side = 0;
@@ -1621,12 +1630,7 @@ internal static class Av1InterEncodeKernels
                 int trials = retype ? 1 + tab[Av1Tables.NumExtTxSet + set] : cfl ? 3 : luma && ty != 0 ? 2 : 1;
                 long bestAlpha = long.MaxValue, had = 0;
                 int skipContext = 0, signContext = 0;
-                if (trim)
-                {
-                    int sbCols = SbCols(p), blockW = (w << ssx) >> 2, blockH = (h << ssy) >> 2;
-                    skipContext = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, p, sbCols, pl, rowAt, colAt, blockW, blockH);
-                    signContext = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, p, sbCols, pl, rowAt, colAt, blockW, blockH);
-                }
+                if (trim) LevelContexts(tileCoefs, p, pl, miRow, miCol, w, h, out skipContext, out signContext);
                 for (int t = 0; t < trials; t++)
                 {
                     int al = alpha - 1 + t;
@@ -1650,7 +1654,7 @@ internal static class Av1InterEncodeKernels
                     if (priced & luma)
                         typePrice = Av1SymbolPrice.Of(tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength),
                             Av1LargeTransformKernels.TypeEntry(tab, frameP.AllTypes != 0, false, typeSize, tt, fi >= 0 ? tab[Av1Tables.FimodeToIntradir + fi] : m));
-                    long j = trim ? TrimPriced(ints, 0, w, h, true, qDc, qAc, lambda, deadZone, ref typePrice, !luma, ints, n, tab, pricesAt, pl, tt, skipContext, signContext, lv)
+                    long j = trim ? Av1LevelChoice.Choose(tab, tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength), ints, 0, true, w, h, pl, tt, typePrice, skipContext, signContext, qDc, qAc, lambda, deadZone, lv)
                         : RdCost(ints, w, h, qDc, qAc, lambda, deadZone, priced, typePrice, !luma);
                     if (retype)
                     {
@@ -1846,43 +1850,6 @@ internal static class Av1InterEncodeKernels
         return energy + without - most;
     }
 
-    /// <summary>
-    /// What <see cref="Trim"/> does, with the price that the levels it keeps really have: their symbols' in a transform of <paramref name="w"/> x <paramref name="h"/> of type <paramref name="type"/>
-    /// that starts at <paramref name="from"/> of <paramref name="c"/>, line by line or (not <paramref name="byRows"/>) column by column. Where no level at all costs less,
-    /// <paramref name="once"/> becomes so high that <see cref="QuantizeTrimmed"/> keeps none. Uses the ints from <paramref name="at"/> of <paramref name="scratch"/>: 2 (w + h) and w * h; and
-    /// <paramref name="levels"/>: Av1FrameSequentialEncodeKernel.LevelsLength.
-    /// </summary>
-    internal static long TrimPriced(ArrayView<int> c, int from, int w, int h, bool byRows, int qDc, int qAc, long lambda, int deadZone, ref int once, bool chroma, ArrayView<int> scratch, int at,
-        ArrayView<int> tab, int pricesAt, int plane, int type, int skipContext, int signContext, ArrayView<byte> levels)
-    {
-        int line = byRows ? w : h, n = w * h, log2 = line == 4 ? 2 : line == 8 ? 3 : line == 16 ? 4 : 5, keptAt = at + 2 * (w + h);
-        Trim(c, from, line, n / line, qDc, qAc, lambda, deadZone, once, chroma, scratch, at, out int last);
-        Prices(n, chroma, out _, out _, out int level, out int doubling, out _);
-        long error = 0, energy = 0;
-        for (int i = 0; i < n; i++)
-        {
-            int s = c[from + i], v = s < 0 ? -s : s, q = i == 0 ? qDc : qAc;
-            Gain(v, q, lambda, deadZone, level, doubling, out int kept);
-            if ((i >> log2) + (i & (line - 1)) >= last) kept = 0;
-            long e = v - (long)kept * q;
-            error += e * e;
-            energy += (long)v * v;
-            scratch[keptAt + i] = s < 0 ? -kept : kept;
-        }
-        var prices = tab.SubView(pricesAt, Av1LargeTransformKernels.PricesLength);
-        int price = 0;
-        Av1LargeTransformKernels.Coefficients<Av1SymbolPrice>(tab, scratch, keptAt, byRows, prices, 0, ref price, 0, levels, w, h, plane, skipContext, signContext, 0, type);
-        int none = Av1SymbolPrice.Of(prices, Av1SymbolStreamGpu.NamedEntry(1, Av1ContextLayout.TxbSkipCdf
-            + (Av1LargeTransformKernels.SizeContext(w, h) * Av1KeyframeConstantsGpu.TxbSkipContexts + skipContext) * 3, 2));
-        long with = error + (lambda * (price + once) >> 9), without = energy + (lambda * none >> 9);
-        if (last > 0 & with < without) return with;
-        once = NoLevels;
-        return without;
-    }
-
-    /// <summary>What is coded once for a block's levels (<see cref="QuantizeTrimmed"/>), where it is to have none.</summary>
-    private const int NoLevels = 1 << 24;
-
     /// <summary>The squared error a coefficient's level takes away, less what its bits are worth; <paramref name="kept"/>: the level, 0 where that is not more than nothing.</summary>
     internal static long Gain(int magnitude, int q, long lambda, int deadZone, int level, int doubling, out int kept)
     {
@@ -1921,13 +1888,37 @@ internal static class Av1InterEncodeKernels
         int qDc, int qAc, ArrayView<int> ints, ArrayView<short> shorts, int miRow, int miCol, int plane, int w, int h, int type,
         Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab, int deadZone, long lambda, int once, bool chroma = false)
     {
-        int n = w * h, at = Residual(src, frame, shorts, miRow, miCol, plane, w, h, p, out int stride);
-        Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, type == 0 ? 0 : tab[Av1Tables.VtxTab + type], type == 0 ? 0 : tab[Av1Tables.HtxTab + type]);
-        int matrixAt = MatrixOf(p, tab, plane, w, h, type);
-        ThroughMatrix(ints, tab, matrixAt, w, h);
+        int at = TypedTransform(src, frame, ints, shorts, miRow, miCol, plane, w, h, type, p, tab, out int stride, out int matrixAt);
         if (lambda > 0) QuantizeTrimmed(ints, w, h, qDc, qAc, lambda, deadZone, once, chroma);
-        else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, n, qDc, qAc, deadZone);
-        int any = 0, largest = (1 << (7 + p.BitDepth)) - 1;
+        else Av1ForwardQuantizerGpu.QuantizeBlockDeadZone(ints, 0, w * h, qDc, qAc, deadZone);
+        return TypedReconstruct(frame, coefs, coefBase, ctxIndex, at, stride, matrixAt, qDc, qAc, ints, w, h, type, p, scratch, sAt, tab);
+    }
+
+    /// <summary>The contexts of a block's levels: of whether it has any and of its first one's sign, by the blocks above and to the left. <paramref name="tileCoefs"/>, <paramref name="tile"/>: its tile.</summary>
+    private static void LevelContexts(ArrayView<int> tileCoefs, Av1FrameSeqEncodeParams tile, int plane, int miRow, int miCol, int w, int h, out int skip, out int sign)
+    {
+        // (the chroma of four 4x4 blocks, which the last one has, starts with the first)
+        int ssx = SsX(tile, plane), ssy = SsY(tile, plane), row = miRow & ~ssy, col = miCol & ~ssx, w4 = (w << ssx) >> 2, h4 = (h << ssy) >> 2, sbCols = SbCols(tile);
+        skip = Av1FrameSequentialEncodeKernel.GetTxbSkipContext(tileCoefs, tile, sbCols, plane, row, col, w4, h4);
+        sign = Av1FrameSequentialEncodeKernel.GetDcSignContext(tileCoefs, tile, sbCols, plane, row, col, w4, h4);
+    }
+
+    /// <summary>The first part of <see cref="TypedResidual"/>: a transform block's coefficients to <paramref name="ints"/>; returns where the block starts in the frame.</summary>
+    private static int TypedTransform(ArrayView<int> src, ArrayView<int> frame, ArrayView<int> ints, ArrayView<short> shorts, int miRow, int miCol, int plane, int w, int h, int type,
+        Av1FrameSeqEncodeParams p, ArrayView<int> tab, out int stride, out int matrixAt)
+    {
+        int n = w * h, at = Residual(src, frame, shorts, miRow, miCol, plane, w, h, p, out stride);
+        Av1ForwardTypedGpu.Forward2d(shorts, ints, 0, n, 2 * n, w, h, type == 0 ? 0 : tab[Av1Tables.VtxTab + type], type == 0 ? 0 : tab[Av1Tables.HtxTab + type]);
+        matrixAt = MatrixOf(p, tab, plane, w, h, type);
+        ThroughMatrix(ints, tab, matrixAt, w, h);
+        return at;
+    }
+
+    /// <summary>The last part of <see cref="TypedResidual"/>: the levels in <paramref name="ints"/> to their slot, and what a decoder makes of them to the frame.</summary>
+    private static bool TypedReconstruct(ArrayView<int> frame, ArrayView<int> coefs, int coefBase, int ctxIndex, int at, int stride, int matrixAt, int qDc, int qAc, ArrayView<int> ints,
+        int w, int h, int type, Av1FrameSeqEncodeParams p, ArrayView<int> scratch, int sAt, ArrayView<int> tab)
+    {
+        int n = w * h, any = 0, largest = (1 << (7 + p.BitDepth)) - 1;
         for (int i = 0; i < n; i++)
         {
             int level = ints[i];
